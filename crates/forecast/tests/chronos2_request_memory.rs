@@ -1,7 +1,9 @@
 //! Fresh Chronos-2 request allocations with warmed CPU backend infrastructure.
 //!
-//! The tiny shapes keep Rust matmul work on the caller thread. This checks one
-//! fixture against deterministic accounting, not RSS or excluded backend storage.
+//! The fixtures have at most two GEMM rows and 1,024 multiply-adds. That stays
+//! below the Rust matmul row and single-row column split thresholds, so the
+//! thread-local counter sees their Rust allocations. Backend storage and RSS
+//! are outside the request budget.
 
 use std::hint::black_box;
 use std::mem::size_of;
@@ -90,19 +92,21 @@ fn residual(
     );
 }
 
-fn tiny_model() -> Chronos2 {
+fn tiny_model(num_layers: usize, quantile_count: usize) -> Chronos2 {
     let config = Chronos2Config {
         d_model: 8,
         d_kv: 4,
         num_heads: 2,
         d_ff: 16,
-        num_layers: 1,
+        num_layers,
         layer_norm_epsilon: 1e-6,
         rope_theta: 10_000.0,
         context_length: 64,
         patch_size: 4,
         max_output_patches: 3,
-        quantiles: vec![0.5],
+        quantiles: (1..=quantile_count)
+            .map(|index| index as f32 / (quantile_count + 1) as f32)
+            .collect(),
         time_encoding_scale: 64.0,
         use_arcsinh: true,
         use_reg_token: false,
@@ -194,41 +198,71 @@ fn tiny_model() -> Chronos2 {
     Chronos2::from_safetensors(config, &file).unwrap()
 }
 
-fn accounted_bound<T: std::fmt::Debug>(result: Result<T, InferenceError>) -> usize {
-    let Err(InferenceError::InvalidInput(message)) = result else {
-        panic!("zero budget did not produce a request-memory refusal: {result:?}");
-    };
-    let decimal = message
-        .strip_prefix("Chronos-2: request memory requires ")
-        .and_then(|value| value.strip_suffix(" bytes, exceeding budget 0 bytes"))
-        .expect("exact request-memory refusal format");
-    assert!(!decimal.is_empty() && decimal.bytes().all(|byte| byte.is_ascii_digit()));
-    let bound = decimal.parse::<usize>().unwrap();
-    assert!(bound > 0);
-    assert_eq!(
-        message,
-        format!("Chronos-2: request memory requires {bound} bytes, exceeding budget 0 bytes")
+struct FixtureBytes {
+    run: usize,
+    snapshot: usize,
+    time_attention: usize,
+}
+
+fn fixture_bytes(config: &Chronos2Config) -> FixtureBytes {
+    // The fixtures use one series, one context patch and one output patch.
+    let positions = 2;
+    let float_bytes = size_of::<f32>();
+    let snapshot = positions * config.d_model * float_bytes;
+    let patch_inputs = positions * 3 * config.patch_size * float_bytes;
+    let key_mask = positions * float_bytes;
+    let location_and_scale = size_of::<(f32, f32)>();
+    let embeddings = 2 * snapshot; // Context, future and combined encoder state.
+    let rotary_tables = 2 * positions * config.d_kv * float_bytes;
+    let run = patch_inputs
+        + key_mask
+        + location_and_scale
+        + embeddings
+        + rotary_tables
+        + size_of::<u64>();
+
+    let normalized_input_and_output = 2 * snapshot;
+    let projected_rows = 4 * positions * config.num_heads * config.d_kv * float_bytes;
+    let head_major_rows = 3 * positions * config.d_kv * float_bytes;
+    let scores = positions * positions * float_bytes;
+    FixtureBytes {
+        run,
+        snapshot,
+        time_attention: normalized_input_and_output + projected_rows + head_major_rows + scores,
+    }
+}
+
+fn assert_budget_boundary<T: std::fmt::Debug>(
+    label: &str,
+    model: &mut Chronos2,
+    peak_bytes: usize,
+    request: impl Fn(&Chronos2) -> Result<T, InferenceError>,
+) {
+    let rejected_budget_bytes = peak_bytes - 1;
+    model.set_request_memory_budget(Some(rejected_budget_bytes));
+    let result = request(model);
+    assert!(
+        matches!(result, Err(InferenceError::InvalidInput(_))),
+        "{label}: budget of {rejected_budget_bytes} bytes must refuse the observed {peak_bytes}-byte peak"
     );
-    bound
+    model.set_request_memory_budget(Some(peak_bytes));
+    request(model).expect("a budget equal to the observed peak must admit the same request");
 }
 
 fn assert_observation(
     label: &str,
     observed: AllocationInfo,
-    bound: usize,
+    expected_peak_bytes: usize,
     retained_bytes: usize,
-    retained_allocations: i64,
-) {
+    retained_allocations: usize,
+) -> usize {
     assert!(
         observed.count_total > 0,
         "{label}: no allocation was observed"
     );
-    assert!(
-        observed.bytes_max > 0,
-        "{label}: no live-byte peak was observed"
-    );
     assert_eq!(
-        observed.count_current, retained_allocations,
+        observed.count_current,
+        i64::try_from(retained_allocations).unwrap(),
         "{label}: retained allocations"
     );
     assert_eq!(
@@ -236,25 +270,21 @@ fn assert_observation(
         i64::try_from(retained_bytes).unwrap(),
         "{label}: live bytes must match the returned buffers"
     );
+    let peak_bytes = usize::try_from(observed.bytes_max).unwrap();
+    assert_eq!(peak_bytes, expected_peak_bytes, "{label}: live-byte peak");
     assert!(
-        observed.bytes_max >= retained_bytes as u64,
+        peak_bytes >= retained_bytes,
         "{label}: peak below retained bytes"
     );
     assert!(
         observed.bytes_total >= observed.bytes_max,
         "{label}: peak above cumulative bytes"
     );
-    let peak = usize::try_from(observed.bytes_max).unwrap();
-    assert!(
-        peak <= bound,
-        "{label}: observed request peak {peak} exceeds accounted request peak {bound}"
-    );
     println!(
-        "{label}: accounted={bound} observed={peak} slack={} live={} allocations={}",
-        bound - peak,
-        observed.bytes_current,
+        "{label}: peak={peak_bytes} bytes, live={retained_bytes} bytes, allocations={}",
         observed.count_total
     );
+    peak_bytes
 }
 
 fn measure_call<T>(operation: impl FnOnce() -> T + UnwindSafe) -> (T, AllocationInfo) {
@@ -270,53 +300,56 @@ fn measure_call<T>(operation: impl FnOnce() -> T + UnwindSafe) -> (T, Allocation
 
 #[test]
 fn predict_peak_fits_request_memory_account() {
-    let mut model = tiny_model();
+    let mut model = tiny_model(1, 1);
     let context = [2.0];
-    model.set_request_memory_budget(Some(0));
-    let bound = accounted_bound(model.predict(&context, 3));
-    model.set_request_memory_budget(None);
-    drop(model.predict(&context, 3).unwrap());
+    let horizon = 3;
+    let fixture = fixture_bytes(model.config());
+    let expected_peak_bytes = fixture.run + fixture.time_attention + size_of_val(&context);
+    drop(model.predict(&context, horizon).unwrap());
 
     // The model and input are borrowed; their existing allocations cannot be freed
     // by this call. The result slot starts empty and keeps returned storage live.
     let (result, observed) =
-        measure_call(|| black_box(model.predict(black_box(&context), black_box(3))));
+        measure_call(|| black_box(model.predict(black_box(&context), black_box(horizon))));
     let forecast = result.unwrap();
-    assert_eq!(forecast.horizon, 3);
+    assert_eq!(forecast.horizon, horizon);
     assert_eq!(forecast.values, [2.0; 3]);
-    assert_observation(
+    let peak_bytes = assert_observation(
         "predict",
         observed,
-        bound,
+        expected_peak_bytes,
         forecast.values.capacity() * size_of::<f32>(),
-        1,
+        usize::from(forecast.values.capacity() > 0),
     );
+    assert_budget_boundary("predict", &mut model, peak_bytes, |model| {
+        model.predict(&context, horizon)
+    });
 }
 
-#[test]
-fn trace_peak_fits_request_memory_account() {
-    let mut model = tiny_model();
+fn assert_trace_peak(label: &str, mut model: Chronos2, expected_peak_bytes: usize) {
     let batch = [Chronos2Series {
         context: vec![2.0],
         ..Default::default()
     }];
-    model.set_request_memory_budget(Some(0));
-    let bound = accounted_bound(model.forward_with_trace(&batch, 1));
-    model.set_request_memory_budget(None);
     drop(model.forward_with_trace(&batch, 1).unwrap());
 
     let (result, observed) =
         measure_call(|| black_box(model.forward_with_trace(black_box(&batch), black_box(1))));
     let (forecasts, trace) = result.unwrap();
+    let config = model.config();
     assert_eq!(forecasts.len(), 1);
-    assert_eq!(forecasts[0].horizon, 4);
-    assert_eq!(forecasts[0].values, [2.0; 4]);
-    assert_eq!(trace.blocks.len(), 1);
-    for state in std::iter::once(&trace.embeddings)
+    assert_eq!(forecasts[0].horizon, config.patch_size);
+    assert_eq!(
+        forecasts[0].values.len(),
+        config.quantiles.len() * config.patch_size
+    );
+    assert!(forecasts[0].values.iter().all(|value| *value == 2.0));
+    assert_eq!(trace.blocks.len(), config.num_layers);
+    let snapshots = std::iter::once(&trace.embeddings)
         .chain(&trace.blocks)
-        .chain(std::iter::once(&trace.final_state))
-    {
-        assert_eq!(state.len(), 16);
+        .chain(std::iter::once(&trace.final_state));
+    for state in snapshots.clone() {
+        assert_eq!(state.len(), 2 * config.d_model);
         assert!(state.iter().all(|value| *value == 0.0));
     }
     let retained_bytes = forecasts.capacity() * size_of::<QuantileForecast>()
@@ -324,17 +357,60 @@ fn trace_peak_fits_request_memory_account() {
             .iter()
             .map(|forecast| forecast.values.capacity() * size_of::<f32>())
             .sum::<usize>()
-        + trace.embeddings.capacity() * size_of::<f32>()
         + trace.blocks.capacity() * size_of::<Vec<f32>>()
-        + trace
-            .blocks
-            .iter()
+        + snapshots
+            .clone()
             .map(|state| state.capacity() * size_of::<f32>())
-            .sum::<usize>()
-        + trace.final_state.capacity() * size_of::<f32>();
-    // The growing descriptor vector's spare capacity is included in observation.
-    // This geometry's earlier attention peak exceeds that later trace/output peak.
-    assert_observation("trace", observed, bound, retained_bytes, 6);
+            .sum::<usize>();
+    let retained_allocations = usize::from(forecasts.capacity() > 0)
+        + forecasts.len()
+        + usize::from(trace.blocks.capacity() > 0)
+        + snapshots.count();
+    let peak_bytes = assert_observation(
+        label,
+        observed,
+        expected_peak_bytes,
+        retained_bytes,
+        retained_allocations,
+    );
+    assert_budget_boundary(label, &mut model, peak_bytes, |model| {
+        model.forward_with_trace(&batch, 1)
+    });
+}
+
+#[test]
+fn trace_encoder_peak_counts_preceding_block_descriptors() {
+    let model = tiny_model(5, 1);
+    let block_count = model.config().num_layers;
+    let fixture = fixture_bytes(model.config());
+    // Attention in block five retains four descriptors, exactly the capacity of
+    // the descriptor vector at that point. Its later growth stays below this peak.
+    let retained_trace_bytes =
+        block_count * fixture.snapshot + (block_count - 1) * size_of::<Vec<f32>>();
+    let expected_peak_bytes = fixture.run + retained_trace_bytes + fixture.time_attention;
+    assert_trace_peak("trace encoder", model, expected_peak_bytes);
+}
+
+#[test]
+fn trace_output_peak_counts_all_block_descriptors() {
+    let model = tiny_model(4, 16);
+    let config = model.config();
+    let fixture = fixture_bytes(config);
+    let block_count = config.num_layers;
+    let retained_trace_bytes =
+        (block_count + 2) * fixture.snapshot + block_count * size_of::<Vec<f32>>();
+    // Sixteen quantiles make the output residual projection dominate the
+    // earlier encoder peak, including the descriptor vector's spare capacity.
+    let future_encoder_bytes = config.d_model * size_of::<f32>();
+    let projection_hidden_bytes = config.d_ff * size_of::<f32>();
+    let prediction_and_residual_bytes =
+        2 * config.quantiles.len() * config.patch_size * size_of::<f32>();
+    let expected_peak_bytes = fixture.run
+        + retained_trace_bytes
+        + future_encoder_bytes
+        + projection_hidden_bytes
+        + prediction_and_residual_bytes;
+    assert_trace_peak("trace output", model, expected_peak_bytes);
 }
 
 #[test]
