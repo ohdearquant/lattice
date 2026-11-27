@@ -791,6 +791,25 @@ pub struct QwenModel {
     _storage: ManuallyDrop<SafetensorsStorage>,
 }
 
+/// Validated input for repeatable CPU embedding forwards in benchmark tooling.
+#[doc(hidden)]
+pub struct PreparedCpuEmbedding<'model> {
+    model: &'model QwenModel,
+    token_ids: Vec<u32>,
+}
+
+impl PreparedCpuEmbedding<'_> {
+    /// Unpadded IDs, including EOS, consumed by the forward pass.
+    pub fn token_ids(&self) -> &[u32] {
+        &self.token_ids
+    }
+
+    /// Runs a fresh CPU forward and returns its final hidden row before embedding normalization.
+    pub fn forward(&self) -> Vec<f32> {
+        self.model.forward_cpu_embedding_row(&self.token_ids)
+    }
+}
+
 impl Drop for QwenModel {
     fn drop(&mut self) {
         // SAFETY: `weights` holds slice references into the data owned by `_storage`.
@@ -1222,6 +1241,19 @@ impl QwenModel {
         Ok((ids, seq_len))
     }
 
+    /// Validates and tokenizes text once so the same IDs can be reused for CPU and GPU timings.
+    #[doc(hidden)]
+    pub fn prepare_cpu_embedding(
+        &self,
+        text: &str,
+    ) -> Result<PreparedCpuEmbedding<'_>, InferenceError> {
+        let (token_ids, _) = self.tokenize_for_embedding(text)?;
+        Ok(PreparedCpuEmbedding {
+            model: self,
+            token_ids,
+        })
+    }
+
     /// **Unstable**: token counts of `text` as `encode` and `encode_batch` consume it.
     ///
     /// `before_truncation` comes from the tokenizer's own pre-truncation length, so one
@@ -1259,13 +1291,7 @@ impl QwenModel {
         }
 
         let pooled = if self.metal.is_none() {
-            self.forward_cpu(
-                &ids,
-                seq_len,
-                FinalRowObserver {
-                    hidden_size: self.config.hidden_size,
-                },
-            )
+            self.forward_cpu_embedding_row(&ids)
         } else {
             let hidden_states = self.forward(&ids, seq_len);
 
@@ -1315,13 +1341,7 @@ impl QwenModel {
         let (ids, seq_len) = self.tokenize_for_embedding(text)?;
         let (pooled, backend) = if self.metal.is_none() {
             (
-                self.forward_cpu(
-                    &ids,
-                    seq_len,
-                    FinalRowObserver {
-                        hidden_size: self.config.hidden_size,
-                    },
-                ),
+                self.forward_cpu_embedding_row(&ids),
                 QwenEmbeddingBackend::Cpu,
             )
         } else {
@@ -1615,6 +1635,16 @@ impl QwenModel {
         (
             self.forward_cpu(input_ids, seq_len, NoopObserver),
             QwenEmbeddingBackend::Cpu,
+        )
+    }
+
+    fn forward_cpu_embedding_row(&self, input_ids: &[u32]) -> Vec<f32> {
+        self.forward_cpu(
+            input_ids,
+            input_ids.len(),
+            FinalRowObserver {
+                hidden_size: self.config.hidden_size,
+            },
         )
     }
 

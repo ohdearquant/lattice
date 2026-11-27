@@ -221,10 +221,7 @@ fn run_bench() {
     let medium = "The Qwen3 embedding model uses a decoder-only transformer architecture with grouped query attention, rotary position embeddings, SwiGLU FFN, and RMS normalization for efficient multilingual text representation across 100+ languages.";
     let long_text = "The Qwen3 embedding model uses a decoder-only transformer architecture with grouped query attention and rotary position embeddings for efficient multilingual text representation. ".repeat(5);
 
-    // Warmup CPU
-    let _ = cpu_model.encode("warmup").unwrap();
-
-    println!("--- Comparison: CPU encode() vs GPU forward() ---\n");
+    println!("--- Comparison: CPU and GPU forwards ---\n");
     println!(
         "{:>10}  {:>12}  {:>12}  {:>10}",
         "Text", "CPU (ms)", "GPU (ms)", "CosSim"
@@ -236,10 +233,9 @@ fn run_bench() {
         ("medium", medium),
         ("long", long_text.as_str()),
     ] {
-        // Tokenize for GPU
-        let input = cpu_model.tokenizer().tokenize(text);
-        let seq_len = input.real_length;
-        let input_ids: Vec<u32> = input.input_ids[..seq_len].to_vec();
+        let prepared = cpu_model.prepare_cpu_embedding(text).unwrap();
+        let input_ids = prepared.token_ids();
+        let seq_len = input_ids.len();
 
         // CPU benchmark
         let n_cpu = match label {
@@ -247,12 +243,12 @@ fn run_bench() {
             "medium" => 5,
             _ => 3,
         };
+        let mut cpu_hidden = prepared.forward();
         let t = Instant::now();
-        let mut cpu_emb = Vec::new();
         for _ in 0..n_cpu {
-            cpu_emb = cpu_model.encode(text).unwrap();
+            cpu_hidden = prepared.forward();
         }
-        let cpu_ms = t.elapsed().as_millis() as f64 / n_cpu as f64;
+        let cpu_ms = t.elapsed().as_secs_f64() * 1_000.0 / n_cpu as f64;
 
         // GPU benchmark
         let n_gpu = match label {
@@ -263,7 +259,7 @@ fn run_bench() {
         let mut gpu_hidden = Vec::new();
         let measurement = measure_gpu_case(
             n_gpu,
-            || gpu_model.forward(&input_ids, seq_len),
+            || gpu_model.forward(input_ids, seq_len),
             |hidden| gpu_hidden = hidden,
             || gpu_model.submit_count(),
         )
@@ -282,14 +278,13 @@ fn run_bench() {
 
         // L2 normalize for cosine similarity
         let gpu_norm = l2_norm(gpu_last_hidden);
-        let cpu_norm = l2_norm(&cpu_emb);
+        let cpu_norm = l2_norm(&cpu_hidden);
 
-        // Cosine similarity (cpu_emb is already normalized, but be safe)
         let cos_sim = if gpu_norm > 0.0 && cpu_norm > 0.0 {
-            let min_len = gpu_last_hidden.len().min(cpu_emb.len());
+            let min_len = gpu_last_hidden.len().min(cpu_hidden.len());
             let mut dot = 0.0f64;
             for i in 0..min_len {
-                dot += gpu_last_hidden[i] as f64 * cpu_emb[i] as f64;
+                dot += gpu_last_hidden[i] as f64 * cpu_hidden[i] as f64;
             }
             dot / (gpu_norm * cpu_norm)
         } else {

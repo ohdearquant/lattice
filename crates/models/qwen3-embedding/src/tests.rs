@@ -2144,6 +2144,39 @@ fn qwen_full_report_records_successful_sharded_load() {
 }
 
 #[test]
+fn repeated_benchmark_cpu_forwards_bypass_the_embedding_cache() {
+    let model = build_forward_test_model();
+    let prepared = model.prepare_cpu_embedding("two").unwrap();
+    let ids = prepared.token_ids();
+    assert_eq!(ids, [2, 1]);
+    let key = hash_token_ids(ids);
+    let poison = vec![42.0; model.dimensions()];
+    model.cache.lock().unwrap().insert(
+        key,
+        EmbeddingCacheEntry {
+            token_ids_sha256: embedding_cache_token_ids_sha256(ids),
+            embedding: poison.clone(),
+        },
+    );
+
+    for _ in 0..3 {
+        let mut embedding = prepared.forward();
+        assert_ne!(embedding, poison, "the timed forward must bypass the cache");
+        l2_normalize(&mut embedding);
+        assert_matches_reference(&embedding, FORWARD_REFERENCES[1].pooled);
+    }
+    assert_eq!(model.encode("two").unwrap(), poison);
+}
+
+#[test]
+fn prepared_benchmark_input_appends_the_configured_eos_when_needed() {
+    let mut model = build_forward_test_model();
+    model.inference_config.eos_token_id = 0;
+    let prepared = model.prepare_cpu_embedding("two").unwrap();
+    assert_eq!(prepared.token_ids(), [2, 1, 0]);
+}
+
+#[test]
 fn identified_encode_bypasses_poisoned_cache_and_reports_cpu() {
     let model = build_forward_test_model();
     let (ids, _) = model.tokenize_for_embedding("two").unwrap();
