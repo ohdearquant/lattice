@@ -198,7 +198,7 @@ fn waiting_config_rechecks_verified_publication_before_fetch() {
     let second_calls = Arc::clone(&calls);
     let second = std::thread::spawn(move || {
         let observer_tx = event_tx.clone();
-        staging::observe_next_lock(move |contended| {
+        staging::test_support::observe_next_lock(move |contended| {
             let _ = observer_tx.send(Event::Contention(contended));
         });
         materialize_with(&second_dir, Some(&digest(GOOD)), false, || {
