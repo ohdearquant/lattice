@@ -5,7 +5,7 @@
 //! over HTTPS), this test never touches the network — it loads the fixtures
 //! already committed at `tests/fixtures/gemma4/tokenizer/`, produced by a
 //! single real run of that script against the pinned checkpoint revision
-//! (`google/gemma-4-E2B-it` @ `9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf`,
+//! (`google/gemma-4-E2B-it` @ `4adf15748de9e1a0097b6274cee9c15836c41c37`,
 //! HF `tokenizers==0.22.2` / `jinja2==3.1.6` — see `manifest.json`).
 //!
 //! Four things are asserted:
@@ -154,7 +154,7 @@ fn manifest_matches_committed_tokenizer_json_bytes() {
     assert_eq!(manifest.source_repo, "google/gemma-4-E2B-it");
     assert_eq!(
         manifest.revision,
-        "9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf"
+        "4adf15748de9e1a0097b6274cee9c15836c41c37"
     );
 
     for (name, entry) in &manifest.files {

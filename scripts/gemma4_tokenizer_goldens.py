@@ -16,7 +16,7 @@ to a duration-derived, capped count) sourced from the fetched
 `processor_config.json`, not hardcoded.
 
 Pinned checkpoint (ADR-082): `google/gemma-4-E2B-it` @ revision
-`9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf`.
+`4adf15748de9e1a0097b6274cee9c15836c41c37`.
 
 Usage:
     # Verify (default): re-fetch the four files, diff their SHA-256 against
@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 REPO = "google/gemma-4-E2B-it"
-REVISION = "9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf"
+REVISION = "4adf15748de9e1a0097b6274cee9c15836c41c37"
 BASE_URL = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
 
 # Hard cap on total bytes fetched by this script across all four files.
