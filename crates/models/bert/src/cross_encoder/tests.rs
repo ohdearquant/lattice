@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HIDDEN: usize = 4;
 
@@ -308,4 +309,61 @@ fn hooked_scoring_rejects_geometry_before_scoring() {
             baseline.to_bits()
         );
     }
+}
+
+#[derive(Default)]
+struct CountingGeometryHook {
+    validations: AtomicUsize,
+}
+
+impl LoraHook for CountingGeometryHook {
+    fn apply(&self, _layer: usize, _module: &str, _input: &[f32], _output: &mut [f32]) {}
+
+    fn validate_geometry(
+        &self,
+        _geometry: &dyn lattice_compute::lora_hook::LoraTargetGeometry,
+    ) -> Result<(), String> {
+        self.validations.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[test]
+fn hooked_scoring_validates_once_per_request() {
+    let directory = checkpoint();
+    let model = CrossEncoderModel::from_directory(directory.path()).unwrap();
+    let hook = CountingGeometryHook::default();
+    let documents = ["short", "long document", ""];
+
+    let scores = model
+        .score_batch_with_hook("query", &documents, &hook)
+        .unwrap();
+    assert_eq!(scores.len(), documents.len());
+    assert_eq!(
+        hook.validations.swap(0, Ordering::Relaxed),
+        1,
+        "the batch must validate the hook once"
+    );
+
+    for (document, batch_score) in documents.into_iter().zip(scores) {
+        let score = model.score_with_hook("query", document, &hook).unwrap();
+        assert_eq!(score.to_bits(), batch_score.to_bits());
+        assert_eq!(
+            hook.validations.swap(0, Ordering::Relaxed),
+            1,
+            "a single score must validate the hook once"
+        );
+    }
+
+    assert!(
+        model
+            .score_batch_with_hook("query", &[], &hook)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        hook.validations.load(Ordering::Relaxed),
+        1,
+        "an empty batch must still validate the hook"
+    );
 }
