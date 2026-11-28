@@ -107,8 +107,11 @@ state and every remote asset before retrying.
 
 Steps 8 and 9 are what put the `lattice` CLI tarballs and the macOS app on the release. A release
 published directly, without the draft and the dispatch, has none of those assets, and the asset
-workflow refuses a release that is already published, so the assets for that version can then only
-ship under a new tag.
+workflow refuses a release that is already published: return it to draft before dispatching.
+
+The upload job runs in the `release` environment, whose required reviewer cannot be the account
+that dispatched the workflow. Plan for a second maintainer to approve the run; until one does, the
+builds finish and the upload job waits.
 
 ## Post-release
 
