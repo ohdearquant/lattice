@@ -9,35 +9,13 @@ order; if this document and either of them ever disagree, re-derive the order fr
 
 ## Publish Order
 
-Publish order follows the internal dependency DAG, leaf crates first:
-
-```
-lattice-lora, lattice-transport,  (leaf crates, no internal deps)
-lattice-inference-core
-        │
-        ▼  (wait for crates.io indexing)
-lattice-fann (depends on lattice-lora),
-lattice-tokenizer, lattice-grammar, lattice-weights, lattice-metal-runtime, lattice-model-io
-                                (depend on lattice-inference-core)
-        │
-        ▼  (wait for crates.io indexing)
-lattice-arch            (depends on lattice-inference-core, lattice-grammar and lattice-weights)
-        │
-        ▼  (wait for crates.io indexing)
-lattice-quant, lattice-compute  (depend on lattice-inference-core, lattice-weights and lattice-arch;
-                                 lattice-compute also on lattice-tokenizer)
-        │
-        ▼  (wait for crates.io indexing)
-lattice-inference               (depends on lattice-inference-core, lattice-tokenizer, lattice-grammar,
-                                 lattice-weights, lattice-quant, lattice-arch, lattice-compute, lattice-model-io; optional lattice-metal-runtime via `metal-gpu`,
-                                 optional lattice-fann via `mixture` or `metal-gpu`)
-        │
-        ▼  (wait for crates.io indexing)
-lattice-embed, lattice-tune,      (depend on lattice-inference / lattice-transport / lattice-fann;
-lattice-serve                     lattice-serve requires the exact lattice-inference version)
-```
-
-This is the order implemented by `scripts/publish.sh` and run via `make publish`. When a feature
+Publish order follows the internal dependency DAG, leaf crates first. `scripts/publish.sh` holds
+the order and the crate list; read it there rather than from a copy here. It publishes in tiers: the
+leaf crates, then `lattice-fann`, then the crates that depend only on `lattice-inference-core`, then
+`lattice-arch`, then `lattice-quant` and `lattice-compute`, then the model-family crates with
+`lattice-forecast`, `lattice-router` and `lattice-backward`, then `lattice-inference`, and last
+`lattice-embed`, `lattice-tune` and `lattice-serve`, with a wait for crates.io indexing between
+tiers. `make publish` runs it. When a feature
 adds a new internal dependency (for example, `mixture` making `lattice-inference` depend on
 `lattice-fann`), the publish order can change — re-derive it from `crates/*/Cargo.toml` path
 dependencies rather than assuming the order above still holds.
@@ -60,14 +38,14 @@ make ci  # fmt + clippy + doc lint + test + release build
 # 4. Dry-run publish (catches missing fields, version conflicts)
 make publish-dry
 
-# 5. Package size against the crates.io upload limit, all fifteen crates
+# 5. Package size against the crates.io upload limit, every publishable workspace member
+#    (scripts/publish.sh also runs this before it publishes anything)
 scripts/package-size-check.sh
 ```
 
-`make publish-dry` only validates the leaf tier (`lattice-lora`, `lattice-transport`,
-`lattice-inference-core`) — Cargo cannot dry-run a crate whose internal path dependencies are not
-yet live on the registry, so `lattice-fann`, `lattice-tokenizer`, `lattice-grammar`, `lattice-weights`,
-`lattice-metal-runtime`, `lattice-compute`, `lattice-model-io`, `lattice-quant`, `lattice-arch`, `lattice-inference`, `lattice-embed`, `lattice-tune`, and `lattice-serve` are not covered by the dry run.
+`make publish-dry` only validates the leaf tier (the crates `scripts/publish.sh` lists under
+Tier 1) — Cargo cannot dry-run a crate whose internal path dependencies are not yet live on the
+registry, so no later tier is covered by the dry run.
 
 ### Package size
 
@@ -108,45 +86,9 @@ git push origin v{VERSION}
 make publish
 ```
 
-`make publish` runs `scripts/publish.sh`, which expands to:
-
-```sh
-cargo publish -p lattice-lora
-cargo publish -p lattice-transport
-cargo publish -p lattice-inference-core
-
-sleep 30   # wait for crates.io indexing
-
-cargo publish -p lattice-fann
-
-cargo publish -p lattice-tokenizer
-
-sleep 30   # lattice-grammar's tests depend on lattice-tokenizer
-
-cargo publish -p lattice-grammar
-cargo publish -p lattice-weights
-cargo publish -p lattice-metal-runtime
-cargo publish -p lattice-model-io
-
-sleep 30   # wait for crates.io indexing
-
-cargo publish -p lattice-arch
-
-sleep 30   # wait for crates.io indexing
-
-cargo publish -p lattice-quant
-cargo publish -p lattice-compute
-
-sleep 30   # wait for crates.io indexing
-
-cargo publish -p lattice-inference
-
-sleep 30   # wait for crates.io indexing
-
-cargo publish -p lattice-embed
-cargo publish -p lattice-tune
-cargo publish -p lattice-serve
-```
+`make publish` runs `scripts/publish.sh`, which runs the package-size check, then publishes each
+tier in order with a 30-second wait for crates.io indexing between tiers. The script is the crate
+list.
 
 ```sh
 # 8. Create the tagged GitHub release as a draft
@@ -163,11 +105,15 @@ workflow notices and stops. The release can be published after the final state r
 workflow's publish edit. After a state-change or asset-verification failure, inspect the release
 state and every remote asset before retrying.
 
+Steps 8 and 9 are what put the `lattice` CLI tarballs and the macOS app on the release. A release
+published directly, without the draft and the dispatch, has none of those assets, and the asset
+workflow refuses a release that is already published, so the assets for that version can then only
+ship under a new tag.
+
 ## Post-release
 
-- [ ] Verify on crates.io: all crates (`lattice-lora`, `lattice-fann`, `lattice-transport`,
-      `lattice-inference-core`, `lattice-tokenizer`, `lattice-grammar`, `lattice-weights`,
-      `lattice-metal-runtime`, `lattice-quant`, `lattice-arch`, `lattice-compute`, `lattice-model-io`, `lattice-inference`, `lattice-embed`, `lattice-tune`, `lattice-serve`) show `v{VERSION}`.
+- [ ] Verify on crates.io: every crate `scripts/publish.sh` publishes shows `v{VERSION}`.
+- [ ] Verify the GitHub release carries the CLI tarballs, the macOS app and their `.sha256` files.
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project.
 - [ ] Update `docs/getting-started.md` only if the public API changed.
 - [ ] Close the relevant milestone/issues.
