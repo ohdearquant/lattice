@@ -27,6 +27,7 @@ use crate::model::qwen35::{
 };
 use crate::weights::q8_weights::{validate_cfg_len, validate_gdn_shapes};
 use lattice_arch::qwen35_config::Qwen35Config;
+use lattice_compute::attention::gdn_fused::retrieval_decay_factor;
 use lattice_compute::forward::cpu::{elementwise_mul, silu_inplace};
 use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
@@ -535,12 +536,20 @@ fn gdn_step_q8_neon(
             }
             gdn_scratch.kv_mem[j] = dot;
         }
+        let kv_decay = retrieval_decay_factor(
+            s,
+            &gdn_scratch.k_head[..key_dim],
+            g,
+            &mut gdn_scratch.kv_mem[..value_dim],
+            key_dim,
+            value_dim,
+        );
 
         // Delta: (v - g * kv_mem) * beta
         let beta_h = gdn_scratch.beta_proj[h];
         for j in 0..value_dim {
             let v_j = gdn_scratch.conv_output[v_start + j];
-            gdn_scratch.delta[j] = (v_j - gdn_scratch.kv_mem[j] * g) * beta_h;
+            gdn_scratch.delta[j] = (v_j - gdn_scratch.kv_mem[j] * kv_decay) * beta_h;
         }
 
         // Update: S = g*S + outer(k, delta)

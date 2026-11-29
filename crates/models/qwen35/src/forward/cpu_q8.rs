@@ -22,6 +22,7 @@ use crate::weights::q8_weights::{
     Q8MatmulScratch, Q8ModelWeights, matmul_bt_q8_with_scratch,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
+use lattice_compute::attention::gdn_fused::retrieval_decay_factor;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, silu_inplace};
 use lattice_compute::rope::RopeTable;
 use lattice_tokenizer::bpe::BpeTokenizer;
@@ -209,6 +210,14 @@ fn gated_delta_net_step_fused_q8_with_scratch(
             key_dim,
             value_dim,
         );
+        let kv_decay = retrieval_decay_factor(
+            s,
+            &scratch.k_head[..key_dim],
+            g,
+            &mut scratch.kv_mem[..value_dim],
+            key_dim,
+            value_dim,
+        );
 
         // Delta: (v - g * kv_mem) * beta
         let beta_h = scratch.beta_proj[h];
@@ -217,7 +226,7 @@ fn gated_delta_net_step_fused_q8_with_scratch(
             .zip(&v[..value_dim])
             .zip(&scratch.kv_mem[..value_dim])
         {
-            *d = (vj - mem * g) * beta_h;
+            *d = (vj - mem * kv_decay) * beta_h;
         }
 
         // Fused decay + rank-1 update: S = g*S + outer(k, delta) (SIMD-accelerated)

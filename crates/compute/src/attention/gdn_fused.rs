@@ -120,6 +120,37 @@ fn scalar_matvec_transpose(
     }
 }
 
+/// **Unstable**: the decay factor still owed by `kv_mem = S^T k` taken from the undecayed
+/// state.
+///
+/// The fused steps retrieve from `S` and scale by `g` afterwards, which equals the reference
+/// retrieval from `g * S` while every lane of `S^T k` is finite. When a lane overflowed,
+/// `g * inf` is inf, or NaN when `g == 0`, where the retrieval from `g * S` can still be
+/// finite. In that case `kv_mem` is recomputed from `g * S` in the reference's order and 1.0 is
+/// returned. Otherwise `kv_mem` is left as it is and `g` is returned.
+#[inline]
+pub fn retrieval_decay_factor(
+    s: &[f32],
+    k: &[f32],
+    g: f32,
+    kv_mem: &mut [f32],
+    key_dim: usize,
+    value_dim: usize,
+) -> f32 {
+    if kv_mem[..value_dim].iter().all(|m| m.is_finite()) {
+        return g;
+    }
+    kv_mem[..value_dim].fill(0.0);
+    for i in 0..key_dim {
+        let ki = k[i];
+        let row = &s[i * value_dim..(i + 1) * value_dim];
+        for j in 0..value_dim {
+            kv_mem[j] += (g * row[j]) * ki;
+        }
+    }
+    1.0
+}
+
 #[inline]
 fn scalar_decay_and_rank1_update(
     s: &mut [f32],
@@ -529,13 +560,21 @@ pub fn gated_delta_net_step_fused(
             key_dim,
             value_dim,
         );
+        let kv_decay = retrieval_decay_factor(
+            s,
+            &scratch.k_head[..key_dim],
+            g,
+            &mut scratch.kv_mem[..value_dim],
+            key_dim,
+            value_dim,
+        );
 
         // Delta: (v - g * kv_mem) * beta
         // Using (v - g * kv_mem) preserves the reference semantics where
         // retrieval happens from the decayed state g * S_old.
         let beta_h = scratch.beta_proj[h];
         for j in 0..value_dim {
-            scratch.delta[j] = (v[j] - scratch.kv_mem[j] * g) * beta_h;
+            scratch.delta[j] = (v[j] - scratch.kv_mem[j] * kv_decay) * beta_h;
         }
 
         // Fused decay + rank-1 update: S = g*S + outer(k, delta) (SIMD-accelerated)

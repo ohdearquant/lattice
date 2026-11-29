@@ -24,6 +24,7 @@ use crate::weights::f16_weights::{
     F16GatedDeltaNetWeights, F16ModelWeights, F16MoeLayerWeights, f16_to_f32_slice, matmul_bt_f16,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
+use lattice_compute::attention::gdn_fused::retrieval_decay_factor;
 use lattice_compute::forward::cpu::{elementwise_mul, silu_inplace};
 use lattice_compute::rope::RopeTable;
 use lattice_tokenizer::bpe::BpeTokenizer;
@@ -160,6 +161,14 @@ pub fn gated_delta_net_step_fused_f16(
             key_dim,
             value_dim,
         );
+        let kv_decay = retrieval_decay_factor(
+            s,
+            &scratch.k_head[..key_dim],
+            g,
+            &mut scratch.kv_mem[..value_dim],
+            key_dim,
+            value_dim,
+        );
 
         // Delta: (v - g * kv_mem) * beta
         let beta_h = scratch.beta_proj[h];
@@ -168,7 +177,7 @@ pub fn gated_delta_net_step_fused_f16(
             .zip(&v[..value_dim])
             .zip(&scratch.kv_mem[..value_dim])
         {
-            *d = (vj - mem * g) * beta_h;
+            *d = (vj - mem * kv_decay) * beta_h;
         }
 
         // Fused decay + rank-1 update: S = g*S + outer(k, delta) (SIMD-accelerated)

@@ -1295,3 +1295,91 @@ fn gated_delta_net_step_fused_k_poison_window_state_isolation_production_kernel(
         "test must run strictly more steps than the conv window to prove post-window convergence"
     );
 }
+
+#[test]
+fn retrieval_decay_factor_recomputes_only_an_overflowed_retrieval() {
+    let (key_dim, value_dim) = (4, 3);
+    let s = vec![f32::MAX * 0.75; key_dim * value_dim];
+    let k = vec![0.5f32; key_dim];
+
+    let mut kv_mem = vec![0.0f32; value_dim];
+    scalar_matvec_transpose(&s, &k, &mut kv_mem, key_dim, value_dim);
+    assert!(kv_mem.iter().all(|m| m.is_infinite()), "{kv_mem:?}");
+    let factor = retrieval_decay_factor(&s, &k, 0.0, &mut kv_mem, key_dim, value_dim);
+    assert_eq!(factor, 1.0);
+    assert!(
+        kv_mem.iter().all(|m| m.to_bits() == 0.0f32.to_bits()),
+        "{kv_mem:?}"
+    );
+
+    scalar_matvec_transpose(&s, &k, &mut kv_mem, key_dim, value_dim);
+    let factor = retrieval_decay_factor(&s, &k, 0.25, &mut kv_mem, key_dim, value_dim);
+    assert_eq!(factor, 1.0);
+    let expected = (0..key_dim).fold(0.0f32, |acc, _| acc + (0.25 * f32::MAX * 0.75) * 0.5);
+    assert!(
+        kv_mem.iter().all(|&m| m == expected),
+        "{kv_mem:?} vs {expected}"
+    );
+
+    let small = vec![2.0f32; key_dim * value_dim];
+    scalar_matvec_transpose(&small, &k, &mut kv_mem, key_dim, value_dim);
+    let before = kv_mem.clone();
+    let factor = retrieval_decay_factor(&small, &k, 0.25, &mut kv_mem, key_dim, value_dim);
+    assert_eq!(factor, 0.25);
+    assert_eq!(kv_mem, before);
+}
+
+#[test]
+fn full_decay_resets_a_saturated_state_like_the_reference() {
+    let (mut weights, geometry) = make_test_weights(42);
+    for a in weights.a_log.iter_mut() {
+        *a = 100.0;
+    }
+    let input: Vec<f32> = (0..geometry.hidden_size())
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+        .collect();
+    let mut state_ref = GatedDeltaNetState::from_geometry(&geometry);
+    state_ref.s_matrices.fill(f32::MAX);
+    let mut state_fused = state_ref.clone();
+    let mut scratch_ref = GatedDeltaNetScratch::default();
+    let mut scratch_fused = GatedDeltaNetFusedScratch::default();
+    let mut output_ref = vec![0.0f32; geometry.hidden_size()];
+    let mut output_fused = vec![0.0f32; geometry.hidden_size()];
+
+    gated_delta_net_step(
+        &input,
+        &mut state_ref,
+        &weights,
+        &geometry,
+        &mut scratch_ref,
+        &mut output_ref,
+    );
+    gated_delta_net_step_fused(
+        &input,
+        &mut state_fused,
+        &weights,
+        &geometry,
+        &mut scratch_fused,
+        &mut output_fused,
+        &crate::lora_hook::NoopLoraHook,
+        0,
+    );
+
+    assert!(state_ref.s_matrices.iter().all(|v| v.is_finite()));
+    assert!(
+        state_fused.s_matrices.iter().all(|v| v.is_finite()),
+        "fused state must reset under full decay, found {} non-finite",
+        state_fused
+            .s_matrices
+            .iter()
+            .filter(|v| !v.is_finite())
+            .count()
+    );
+    assert_close_slice(&output_ref, &output_fused, 1e-4, "full-decay output");
+    assert_close_slice(
+        &state_ref.s_matrices,
+        &state_fused.s_matrices,
+        1e-4,
+        "full-decay state",
+    );
+}
