@@ -99,12 +99,24 @@ pub fn materialize_pinned_config(
 ///
 /// # Errors
 ///
-/// Returns an error for unsupported models, missing pins, a path that is not a regular
-/// file, a file over the size limit, or a digest mismatch.
+/// Returns an error for unsupported models, and for a present file whose model has no
+/// valid pin, that is not a regular file, that is over the size limit, or whose digest
+/// does not match. An absent file is not an error, whether or not the model has a pin.
 pub fn verify_pinned_config(model_name: &str, cache_dir: &Path) -> Result<bool, InferenceError> {
     let model_name = canonical_model_name(model_name)?;
-    let expected = valid_pin(pinned_config_sha256(model_name))?;
-    verify_existing(&cache_dir.join(model_name).join("config.json"), expected)
+    verify_present(
+        &cache_dir.join(model_name).join("config.json"),
+        pinned_config_sha256(model_name),
+    )
+}
+
+fn verify_present(target: &Path, expected: Option<&str>) -> Result<bool, InferenceError> {
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(InferenceError::Io(error)),
+        Ok(_) => {}
+    }
+    verify_existing(target, valid_pin(expected)?)
 }
 
 fn pinned_config_sha256(model_name: &str) -> Option<&'static str> {
