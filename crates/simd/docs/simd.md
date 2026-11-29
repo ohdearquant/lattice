@@ -317,10 +317,17 @@ INT4 uses unsigned symmetric quantization. For finite input values:
 
 ```text
 max_abs = max(abs(v[i]))
-scale   = 15 / (2 * max_abs), if max_abs > 1e-10; otherwise 1
+scale   = 7.5 / max_abs, if max_abs > 1e-10; otherwise 1
 q[i]    = clamp(round((v[i] + max_abs) * scale), 0, 15)
 v[i]    = q[i] / scale - max_abs
 ```
+
+`7.5 / max_abs` is the same value as `15 / (2 * max_abs)` wherever the doubling
+is finite. When `max_abs` exceeds `f32::MAX / 2`, `v[i] + max_abs` and
+`q[i] / scale` can overflow, so both directions are computed on half the range,
+`(v[i] / 2 + max_abs / 2) * (2 * scale)` and `((q[i] / 2) / scale - max_abs / 2) * 2`,
+which give the same results wherever the full-range forms are finite. That case
+runs in the scalar implementation.
 
 Two values share one byte: the even-indexed dimension is bits 7 through 4 and
 the odd-indexed dimension is bits 3 through 0. Storage is `ceil(dimensions / 2)`

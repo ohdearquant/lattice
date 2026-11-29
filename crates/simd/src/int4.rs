@@ -32,16 +32,19 @@ impl Int4Params {
     pub fn from_vector(vector: &[f32]) -> Self {
         let max_abs = max_abs_finite(vector);
 
-        // Epsilon guard: avoid division by near-zero
-        let scale = if max_abs > 1e-10 {
-            15.0 / (2.0 * max_abs)
-        } else {
-            1.0
-        };
+        // Epsilon guard: avoid division by near-zero. `7.5 / max_abs` is bit-identical to
+        // `15 / (2 * max_abs)` while the doubling is finite, and stays nonzero above
+        // `LARGE_MAX_ABS`, where the doubling overflows to infinity.
+        let scale = if max_abs > 1e-10 { 7.5 / max_abs } else { 1.0 };
 
         Self { scale, max_abs }
     }
 }
+
+/// Above this `max_abs`, `value + max_abs` and `15 / scale` can exceed `f32::MAX`, so
+/// quantization and dequantization work on half the range, which is exact for every
+/// finite input and gives the same nibbles and values wherever the full-range form is finite.
+const LARGE_MAX_ABS: f32 = f32::MAX / 2.0;
 
 fn max_abs_finite(vector: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
@@ -197,7 +200,12 @@ impl Int4Vector {
             } else {
                 self.data[byte_idx] & 0x0F
             };
-            result.push(q as f32 / scale - self.params.max_abs);
+            let value = if self.params.max_abs > LARGE_MAX_ABS {
+                ((q as f32 * 0.5) / scale - self.params.max_abs * 0.5) * 2.0
+            } else {
+                q as f32 / scale - self.params.max_abs
+            };
+            result.push(value);
         }
         result
     }
@@ -228,6 +236,9 @@ impl Int4Vector {
 }
 
 fn quantize_int4(vector: &[f32], params: Int4Params) -> Vec<u8> {
+    if params.max_abs > LARGE_MAX_ABS {
+        return quantize_int4_scalar(vector, params);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if simd_config().avx2_enabled {
@@ -265,9 +276,12 @@ fn quantize_int4_scalar_tail(vector: &[f32], params: Int4Params, data: &mut [u8]
 #[inline]
 fn quantize_int4_value(value: f32, params: Int4Params) -> u8 {
     let finite_value = if value.is_finite() { value } else { 0.0 };
-    ((finite_value + params.max_abs) * params.scale)
-        .round()
-        .clamp(0.0, 15.0) as u8
+    let scaled = if params.max_abs > LARGE_MAX_ABS {
+        (finite_value * 0.5 + params.max_abs * 0.5) * (params.scale * 2.0)
+    } else {
+        (finite_value + params.max_abs) * params.scale
+    };
+    scaled.round().clamp(0.0, 15.0) as u8
 }
 
 #[cfg(test)]

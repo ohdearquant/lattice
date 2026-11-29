@@ -158,6 +158,39 @@ fn test_int4_roundtrip_accuracy() {
 }
 
 #[test]
+fn test_int4_roundtrip_near_f32_max() {
+    let pattern = [
+        f32::MAX,
+        -f32::MAX,
+        0.0,
+        f32::MAX / 3.0,
+        -f32::MAX / 3.0,
+        f32::MAX / 2.0,
+        -f32::MAX * 0.9,
+        1.0,
+    ];
+    let original: Vec<f32> = pattern.iter().copied().cycle().take(19).collect();
+    let quantized = Int4Vector::from_f32(&original);
+    assert!(
+        quantized.params.scale.is_finite() && quantized.params.scale > 0.0,
+        "scale={}",
+        quantized.params.scale
+    );
+
+    let dequantized = quantized.to_f32();
+    assert_eq!(dequantized.len(), original.len());
+    let step = f32::MAX / 7.5;
+    for (i, (orig, deq)) in original.iter().zip(dequantized.iter()).enumerate() {
+        assert!(deq.is_finite(), "index {i}: orig={orig}, deq={deq}");
+        let error = (orig - deq).abs();
+        assert!(
+            error <= step * 0.5 * 1.0001,
+            "index {i}: orig={orig}, deq={deq}, error={error}, step={step}"
+        );
+    }
+}
+
+#[test]
 fn test_int4_packing_correctness() {
     // Verify nibble packing: even index -> high nibble, odd -> low
     let v = vec![0.5, -0.5, 0.0, 1.0]; // 4 values -> 2 packed bytes
