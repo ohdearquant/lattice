@@ -2160,7 +2160,7 @@ fn repeated_benchmark_cpu_forwards_bypass_the_embedding_cache() {
     );
 
     for _ in 0..3 {
-        let mut embedding = prepared.forward();
+        let mut embedding = prepared.forward_cpu();
         assert_ne!(embedding, poison, "the timed forward must bypass the cache");
         l2_normalize(&mut embedding);
         assert_matches_reference(&embedding, FORWARD_REFERENCES[1].pooled);

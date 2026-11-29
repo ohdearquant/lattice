@@ -16,6 +16,21 @@ pub mod gpu;
 
 pub use encoder::QwenEncoder;
 
+#[cfg(feature = "test-utils")]
+std::thread_local! {
+    static CPU_FORWARD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the result and the number of CPU forwards completed on this thread during the call.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn observe_cpu_forwards<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = CPU_FORWARD_COUNT.with(std::cell::Cell::get);
+    let result = run();
+    let after = CPU_FORWARD_COUNT.with(std::cell::Cell::get);
+    (result, after.wrapping_sub(before))
+}
+
 use crate::metal::MetalForwardPass;
 use embedding_result::{FinalRowObserver, FinalRowsObserver};
 #[doc(inline)]
@@ -805,7 +820,7 @@ impl PreparedCpuEmbedding<'_> {
     }
 
     /// Runs a fresh CPU forward and returns its final hidden row before embedding normalization.
-    pub fn forward(&self) -> Vec<f32> {
+    pub fn forward_cpu(&self) -> Vec<f32> {
         self.model.forward_cpu_embedding_row(&self.token_ids)
     }
 }
@@ -906,16 +921,27 @@ impl QwenModel {
     /// checkpoint, local backing and fused-weight state are dropped and no
     /// partially built model is returned.
     pub fn from_directory(dir: &Path) -> Result<Self, InferenceError> {
-        Self::load_directory(dir, false)
+        Self::load_directory(dir, false, true)
     }
 
     /// Load with Full reports from the inputs consumed by this successful load.
     #[doc(hidden)]
     pub fn from_directory_with_full_report(dir: &Path) -> Result<Self, InferenceError> {
-        Self::load_directory(dir, true)
+        Self::load_directory(dir, true, true)
     }
 
-    fn load_directory(dir: &Path, reporting: bool) -> Result<Self, InferenceError> {
+    /// Loads a local checkpoint fixture without initializing a Metal backend.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn load_cpu_fixture(dir: &Path) -> Result<Self, InferenceError> {
+        Self::load_directory(dir, false, false)
+    }
+
+    fn load_directory(
+        dir: &Path,
+        reporting: bool,
+        allow_metal: bool,
+    ) -> Result<Self, InferenceError> {
         let (tokenizer, tokenizer_report) = if reporting {
             let (tokenizer, report) = lattice_tokenizer::common::load_tokenizer_with_report(dir)?;
             (tokenizer, Some(report))
@@ -1023,7 +1049,9 @@ impl QwenModel {
             )));
         }
 
-        let metal = if lattice_model_io::env_switch_enabled("LATTICE_NO_GPU") {
+        let metal = if !allow_metal {
+            None
+        } else if lattice_model_io::env_switch_enabled("LATTICE_NO_GPU") {
             tracing::info!("Metal GPU disabled by LATTICE_NO_GPU env var");
             None
         } else {
@@ -1908,7 +1936,10 @@ impl QwenModel {
         observer.final_norm(hidden, self.weights.norm_weight.data, hidden_size, eps);
         observer.record(ForwardStage::FinalNorm, stamp);
 
-        observer.finish(hidden)
+        let output = observer.finish(hidden);
+        #[cfg(feature = "test-utils")]
+        CPU_FORWARD_COUNT.with(|count| count.set(count.get().wrapping_add(1)));
+        output
     }
 }
 

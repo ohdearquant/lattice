@@ -17,6 +17,8 @@ use lattice_inference::forward::gpu::{
     GpuForwardError, GpuModelState, GpuRuntimeConfig, Qwen3Config as GpuQwen3Config,
     Qwen3LayerWeights as GpuLayerWeights, Qwen3Weights as GpuWeights,
 };
+#[cfg(feature = "wgpu-gpu")]
+use lattice_model_qwen3_embedding::{PreparedCpuEmbedding, QwenModel};
 
 fn main() {
     #[cfg(not(feature = "wgpu-gpu"))]
@@ -31,6 +33,22 @@ fn main() {
     } else {
         run_bench();
     }
+}
+
+#[cfg(feature = "wgpu-gpu")]
+fn measure_cpu_case<'model>(
+    cpu_model: &'model QwenModel,
+    text: &str,
+    n_cpu: usize,
+) -> Result<(PreparedCpuEmbedding<'model>, Vec<f32>, f64), lattice_inference::InferenceError> {
+    let prepared = cpu_model.prepare_cpu_embedding(text)?;
+    let mut cpu_hidden = prepared.forward_cpu();
+    let t = Instant::now();
+    for _ in 0..n_cpu {
+        cpu_hidden = prepared.forward_cpu();
+    }
+    let mean_ms = t.elapsed().as_secs_f64() * 1_000.0 / n_cpu as f64;
+    Ok((prepared, cpu_hidden, mean_ms))
 }
 
 #[cfg(feature = "wgpu-gpu")]
@@ -233,22 +251,14 @@ fn run_bench() {
         ("medium", medium),
         ("long", long_text.as_str()),
     ] {
-        let prepared = cpu_model.prepare_cpu_embedding(text).unwrap();
-        let input_ids = prepared.token_ids();
-        let seq_len = input_ids.len();
-
-        // CPU benchmark
         let n_cpu = match label {
             "short" => 10,
             "medium" => 5,
             _ => 3,
         };
-        let mut cpu_hidden = prepared.forward();
-        let t = Instant::now();
-        for _ in 0..n_cpu {
-            cpu_hidden = prepared.forward();
-        }
-        let cpu_ms = t.elapsed().as_secs_f64() * 1_000.0 / n_cpu as f64;
+        let (prepared, cpu_hidden, cpu_ms) = measure_cpu_case(&cpu_model, text, n_cpu).unwrap();
+        let input_ids = prepared.token_ids();
+        let seq_len = input_ids.len();
 
         // GPU benchmark
         let n_gpu = match label {
@@ -460,6 +470,73 @@ fn run_gpu_only() {
 mod tests {
     use super::measure_gpu_case;
     use std::cell::Cell;
+
+    #[cfg(feature = "test-utils")]
+    #[test]
+    fn cpu_case_forwards_once_for_warmup_and_each_repeat() {
+        use super::{QwenModel, measure_cpu_case};
+        use lattice_model_qwen3_embedding::observe_cpu_forwards;
+        use lattice_weights::test_fixtures::bert_namespace::{Tensor, safetensors_bytes};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("config.json"),
+            r#"{"vocab_size":6,"hidden_size":2,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":2,"intermediate_size":2,"max_position_embeddings":8}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("vocab.txt"),
+            "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\na\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inference_config.json"), r#"{"eos_token_id":1}"#).unwrap();
+        let mut tensors = vec![
+            Tensor::new("embed_tokens.weight", &[6, 2], [1.0, 2.0].repeat(6)),
+            Tensor::new("norm.weight", &[2], vec![1.0, 1.0]),
+        ];
+        for (name, shape) in [
+            ("self_attn.q_proj.weight", &[2, 2][..]),
+            ("self_attn.k_proj.weight", &[2, 2][..]),
+            ("self_attn.v_proj.weight", &[2, 2][..]),
+            ("self_attn.o_proj.weight", &[2, 2][..]),
+            ("self_attn.q_norm.weight", &[2][..]),
+            ("self_attn.k_norm.weight", &[2][..]),
+            ("input_layernorm.weight", &[2][..]),
+            ("mlp.gate_proj.weight", &[2, 2][..]),
+            ("mlp.up_proj.weight", &[2, 2][..]),
+            ("mlp.down_proj.weight", &[2, 2][..]),
+            ("post_attention_layernorm.weight", &[2][..]),
+        ] {
+            tensors.push(Tensor::new(
+                &format!("layers.0.{name}"),
+                shape,
+                vec![0.5; shape.iter().product()],
+            ));
+        }
+        std::fs::write(root.join("model.safetensors"), safetensors_bytes(&tensors)).unwrap();
+        let cpu_model = QwenModel::load_cpu_fixture(root).unwrap();
+        assert!(!cpu_model.has_gpu());
+        let text = "a";
+        let cached = cpu_model.encode(text).unwrap();
+        assert_eq!(cpu_model.cache_size(), 1);
+
+        for repeats in [1, 3] {
+            let (result, forwards) =
+                observe_cpu_forwards(|| measure_cpu_case(&cpu_model, text, repeats));
+            let (prepared, raw_row, _) = result.unwrap();
+            assert_eq!(
+                forwards,
+                1 + repeats,
+                "one warmup plus {repeats} timed forwards"
+            );
+            assert_eq!(prepared.token_ids().last(), Some(&1));
+            assert_ne!(raw_row, cached, "the timed loop returns the raw CPU row");
+        }
+        let (output, forwards) = observe_cpu_forwards(|| cpu_model.encode(text).unwrap());
+        assert_eq!(forwards, 0, "ordinary encode still hits the primed cache");
+        assert_eq!(output, cached);
+    }
 
     #[test]
     fn case_counts_only_submits_after_successful_warmup() {
