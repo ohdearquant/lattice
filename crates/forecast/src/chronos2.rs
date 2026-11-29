@@ -8,6 +8,12 @@
 //! share a group id attend to each other; series in different groups never mix, so a batch of
 //! distinct ids is a batch of independent univariate forecasts.
 //!
+//! A context patch that every series of a group is missing has no key it may attend to in group
+//! attention, and the additive mask then spreads that position's weight evenly over the whole
+//! batch. No unmasked position ever reads a masked one, so forecasts stay independent of other
+//! groups; the hidden state at the masked position itself, as `forward_with_trace` reports it,
+//! does not.
+//!
 //! Context preparation follows the reference model exactly: each series is standardised by its
 //! own mean and population standard deviation over present values and passed through `asinh`,
 //! missing values (`NaN`) are masked, and the series is cut into fixed patches aligned to its end.
@@ -1566,6 +1572,79 @@ mod tests {
         assert!(
             matches!(&result, Err(InferenceError::InvalidInput(message)) if message == &expected),
             "expected request memory refusal {expected:?}, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn a_patch_missing_from_its_whole_group_keeps_other_groups_out_of_the_forecast() {
+        let mut model = request_memory_fixture(2);
+        let mut seed = 0.0f32;
+        let mut fill = |linear: &mut Linear| {
+            for w in linear
+                .weight
+                .iter_mut()
+                .chain(linear.bias.iter_mut().flatten())
+            {
+                seed += 0.37;
+                *w = seed.sin() * 0.5;
+            }
+        };
+        for embedding in [&mut model.input_embedding, &mut model.output_embedding] {
+            fill(&mut embedding.hidden);
+            fill(&mut embedding.output);
+            fill(&mut embedding.residual);
+        }
+        for block in &mut model.blocks {
+            for attention in [&mut block.time_attn, &mut block.group_attn] {
+                fill(&mut attention.q);
+                fill(&mut attention.k);
+                fill(&mut attention.v);
+                fill(&mut attention.o);
+            }
+            fill(&mut block.wi);
+            fill(&mut block.wo);
+        }
+        let run = |a: &[f32], b: &[f32]| {
+            let batch = [
+                Chronos2Series {
+                    context: a.to_vec(),
+                    group_id: 1,
+                    ..Default::default()
+                },
+                Chronos2Series {
+                    context: b.to_vec(),
+                    group_id: 2,
+                    ..Default::default()
+                },
+            ];
+            model.forward_with_trace(&batch, 1).unwrap()
+        };
+        let nan = f32::NAN;
+        let a = [nan, nan, nan, nan, 1.0, 3.0, 2.0, 4.0];
+        let (base, base_trace) = run(&a, &[0.5, 1.5, -1.0, 2.0, 0.0, 1.0, 3.0, -2.0]);
+        let (other, other_trace) = run(&a, &[4.0, -3.0, 2.5, 0.25, 1.0, -1.0, 0.5, 6.0]);
+
+        assert_ne!(
+            base_trace.blocks[0][..2],
+            other_trace.blocks[0][..2],
+            "the fully masked position of series 0 must see the other group, or this test does \
+             not reach the case it guards"
+        );
+        assert_ne!(
+            base[1].values, other[1].values,
+            "series 1 must react to its own data"
+        );
+        assert_eq!(
+            base[0].values, other[0].values,
+            "series 0 must not depend on a series of another group"
+        );
+        let (changed, _) = run(
+            &[nan, nan, nan, nan, 1.0, 3.0, 2.0, 9.0],
+            &[0.5, 1.5, -1.0, 2.0, 0.0, 1.0, 3.0, -2.0],
+        );
+        assert_ne!(
+            base[0].values, changed[0].values,
+            "series 0 must react to its own data"
         );
     }
 
