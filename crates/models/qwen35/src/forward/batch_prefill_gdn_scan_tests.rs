@@ -73,14 +73,14 @@ impl Workspace {
     fn new(cfg: &Qwen35Config) -> Self {
         let qkv_dim = cfg.linear_qkv_dim();
         let output_dim = cfg.linear_output_dim();
-        let key_heads_dim = cfg.linear_num_value_heads() * cfg.linear_key_head_dim;
+        let value_heads_key_dim = cfg.linear_num_value_heads() * cfg.linear_key_head_dim;
         let history = (CONV_BLOCKS + 1) * (cfg.linear_conv_kernel_dim - 1) * qkv_dim;
         Self {
             conv_token: vec![f32::NAN; qkv_dim],
             conv_history: vec![f32::NAN; history],
             conv_acc: vec![f32::NAN; CONV_BLOCKS * qkv_dim],
-            q: vec![f32::NAN; key_heads_dim],
-            k: vec![f32::NAN; key_heads_dim],
+            q: vec![f32::NAN; value_heads_key_dim],
+            k: vec![f32::NAN; value_heads_key_dim],
             kv_mem: vec![f32::NAN; output_dim],
             delta: vec![f32::NAN; output_dim],
             out_head: vec![f32::NAN; output_dim],
@@ -208,4 +208,100 @@ fn heads_scan_matches_the_token_loop_bitwise_with_every_conv_block() {
     // 36 rows.
     let cfg = config(2, 2, 8, 8);
     assert_scans_match(&cfg, 2113, true, 0x94d0_49bb_1331_11eb);
+}
+
+#[test]
+fn one_head_run_alone_matches_its_slice_of_the_token_loop() {
+    // Each head is stepped on its own, with its own state and temporaries, and
+    // compared with the token-by-token loop's output and state for that head.
+    let cfg = config(2, 4, 32, 24);
+    let seq_len = 70;
+    let mut rng = 0x6a09_e667_f3bc_c908;
+    let weights = weights(&cfg, &mut rng);
+    let mut start = GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&cfg));
+    start.s_matrices = noise(&mut rng, start.s_matrices.len(), 0.5);
+    start.conv_buffer = noise(&mut rng, start.conv_buffer.len(), 1.0);
+    let d = Dims::new(&cfg);
+    let qkv = noise(&mut rng, seq_len * d.qkv_dim, 1.0);
+    let z = noise(&mut rng, seq_len * d.output_dim, 1.0);
+    let beta: Vec<f32> = noise(&mut rng, seq_len * d.value_heads, 1.0)
+        .into_iter()
+        .map(|x| 0.5 + 0.5 * x)
+        .collect();
+    let alpha = noise(&mut rng, seq_len * d.value_heads, 2.0);
+
+    let mut expected_state = start.clone();
+    let mut expected = vec![f32::NAN; seq_len * d.output_dim];
+    {
+        let mut qkv = qkv.clone();
+        let mut z = z.clone();
+        let mut workspace = Workspace::new(&cfg);
+        let rows = ScanRows {
+            qkv: &mut qkv,
+            z: &mut z,
+            beta: &beta,
+            alpha: &alpha,
+            out: &mut expected,
+        };
+        scan_per_token(
+            &cfg,
+            &weights,
+            &mut expected_state,
+            seq_len,
+            rows,
+            workspace.work(),
+            0,
+        );
+    }
+    assert!(expected.iter().all(|v| v.is_finite()));
+
+    let mut conv = qkv.clone();
+    let mut conv_state = start.conv_buffer.clone();
+    let mut workspace = Workspace::new(&cfg);
+    conv_in_place(
+        &d,
+        &weights.conv1d_weight,
+        &mut conv_state,
+        &mut conv,
+        &mut workspace.conv_history,
+        &mut workspace.conv_acc,
+        seq_len,
+    );
+    let inputs = HeadInputs {
+        qkv: &conv,
+        gate: &z,
+        beta: &beta,
+        alpha: &alpha,
+        norm_weight: &weights.norm_weight[..d.value_dim],
+        seq_len,
+    };
+    for h in 0..d.value_heads {
+        let mut s = start.s_matrices[h * d.s_size..][..d.s_size].to_vec();
+        let mut out = vec![f32::NAN; seq_len * d.value_dim];
+        let mut q = vec![f32::NAN; d.key_dim];
+        let mut k = vec![f32::NAN; d.key_dim];
+        let mut kv_mem = vec![f32::NAN; d.value_dim];
+        let mut delta = vec![f32::NAN; d.value_dim];
+        let mut out_head = vec![f32::NAN; d.value_dim];
+        let work = HeadWork {
+            s: &mut s,
+            out: &mut out,
+            q: &mut q,
+            k: &mut k,
+            kv_mem: &mut kv_mem,
+            delta: &mut delta,
+            out_head: &mut out_head,
+        };
+        scan_head(&d, &weights, &inputs, h, work);
+
+        let expected_head: Vec<f32> = (0..seq_len)
+            .flat_map(|t| expected[t * d.output_dim + h * d.value_dim..][..d.value_dim].to_vec())
+            .collect();
+        assert_eq!(bits(&out), bits(&expected_head), "head {h}: output");
+        assert_eq!(
+            bits(&s),
+            bits(&expected_state.s_matrices[h * d.s_size..][..d.s_size]),
+            "head {h}: recurrent state"
+        );
+    }
 }

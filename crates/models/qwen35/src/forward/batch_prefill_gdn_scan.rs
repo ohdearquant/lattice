@@ -126,10 +126,15 @@ pub(super) fn scan_by_head(
         work.conv_acc,
         seq_len,
     );
-    let qkv = &*qkv;
-    let gate = &*z;
+    let inputs = HeadInputs {
+        qkv: &*qkv,
+        gate: &*z,
+        beta,
+        alpha,
+        norm_weight: &weights.norm_weight[..d.value_dim],
+        seq_len,
+    };
     let head_rows = seq_len * d.value_dim;
-    let norm_weight = &weights.norm_weight[..d.value_dim];
     // `zip` stops at the shortest operand, so each one must split into
     // exactly `value_heads` chunks or the trailing heads are skipped; the
     // transpose below reads the same per-head layout.
@@ -144,75 +149,18 @@ pub(super) fn scan_by_head(
         .zip(work.delta[..d.output_dim].par_chunks_mut(d.value_dim))
         .zip(work.out_head[..d.output_dim].par_chunks_mut(d.value_dim))
         .enumerate()
-        .for_each(
-            |(h, ((((((s, head_out), q_tmp), k_tmp), kv_mem), delta), out_head))| {
-                let k_head = h / d.ratio;
-                let q_start = k_head * d.key_dim;
-                let k_start = d.q_total + k_head * d.key_dim;
-                let v_start = d.v_offset + h * d.value_dim;
-                let z_start = h * d.value_dim;
-                let value_dim = d.value_dim;
-
-                for t in 0..seq_len {
-                    let conv = &qkv[t * d.qkv_dim..(t + 1) * d.qkv_dim];
-                    q_tmp.copy_from_slice(&conv[q_start..q_start + d.key_dim]);
-                    k_tmp.copy_from_slice(&conv[k_start..k_start + d.key_dim]);
-                    let v_vec = &conv[v_start..v_start + value_dim];
-
-                    l2_normalize_vec(q_tmp);
-                    l2_normalize_vec(k_tmp);
-
-                    let g = compute_decay_gate_prefill(
-                        weights.a_log[h],
-                        alpha[t * d.value_heads + h],
-                        weights.dt_bias[h],
-                    );
-
-                    // Decay each state row, then add it into kv_mem = S^T @ k.
-                    kv_mem.fill(0.0);
-                    for (i, &k_i) in k_tmp.iter().enumerate() {
-                        let row = &mut s[i * value_dim..(i + 1) * value_dim];
-                        for (mem, r) in kv_mem.iter_mut().zip(row.iter_mut()) {
-                            *r *= g;
-                            *mem += *r * k_i;
-                        }
-                    }
-
-                    // delta = (v - kv_mem) * beta
-                    let beta_h = beta[t * d.value_heads + h];
-                    for (dl, (&v_j, &mem_j)) in
-                        delta.iter_mut().zip(v_vec.iter().zip(kv_mem.iter()))
-                    {
-                        *dl = (v_j - mem_j) * beta_h;
-                    }
-
-                    // Add outer(k, delta) to each state row, then add the row into
-                    // output = S^T @ q.
-                    out_head.fill(0.0);
-                    for (i, (&k_i, &q_i)) in k_tmp.iter().zip(q_tmp.iter()).enumerate() {
-                        let row = &mut s[i * value_dim..(i + 1) * value_dim];
-                        for ((r, &dl), o) in
-                            row.iter_mut().zip(delta.iter()).zip(out_head.iter_mut())
-                        {
-                            *r += k_i * dl;
-                            *o += *r * q_i;
-                        }
-                    }
-                    for o in out_head.iter_mut() {
-                        *o *= d.retrieval_scale;
-                    }
-
-                    let z_row = &gate[t * d.output_dim + z_start..][..value_dim];
-                    gated_rms_norm(
-                        out_head,
-                        z_row,
-                        norm_weight,
-                        &mut head_out[t * value_dim..(t + 1) * value_dim],
-                        d.eps,
-                    );
-                }
-            },
-        );
+        .for_each(|(h, ((((((s, out), q), k), kv_mem), delta), out_head))| {
+            let work = HeadWork {
+                s,
+                out,
+                q,
+                k,
+                kv_mem,
+                delta,
+                out_head,
+            };
+            scan_head(&d, weights, &inputs, h, work);
+        });
 
     // Back to token-major rows, into the gate rows the heads no longer read.
     let out = &*out;
@@ -225,6 +173,120 @@ pub(super) fn scan_by_head(
                 dst.copy_from_slice(&out[src..src + d.value_dim]);
             }
         });
+}
+
+/// The rows every value head reads during the by-head scan.
+struct HeadInputs<'a> {
+    /// The conv output: `[seq_len, qkv_dim]`.
+    qkv: &'a [f32],
+    /// The output gate: `[seq_len, output_dim]`.
+    gate: &'a [f32],
+    /// `[seq_len, value_heads]`.
+    beta: &'a [f32],
+    /// `[seq_len, value_heads]`.
+    alpha: &'a [f32],
+    /// `[value_dim]`.
+    norm_weight: &'a [f32],
+    seq_len: usize,
+}
+
+/// One value head's state, output and temporaries.
+struct HeadWork<'a> {
+    /// The head's recurrent state: `[key_dim, value_dim]`.
+    s: &'a mut [f32],
+    /// The head's scan output, head-major: `[seq_len, value_dim]`.
+    out: &'a mut [f32],
+    /// `[key_dim]`.
+    q: &'a mut [f32],
+    /// `[key_dim]`.
+    k: &'a mut [f32],
+    /// `[value_dim]`.
+    kv_mem: &'a mut [f32],
+    /// `[value_dim]`.
+    delta: &'a mut [f32],
+    /// `[value_dim]`.
+    out_head: &'a mut [f32],
+}
+
+/// Run value head `h` over the whole prompt: decay, `kv_mem`, delta, the
+/// outer-product update, retrieval and the gated norm, one token at a time.
+fn scan_head(
+    d: &Dims,
+    weights: &GatedDeltaNetWeights,
+    inputs: &HeadInputs<'_>,
+    h: usize,
+    work: HeadWork<'_>,
+) {
+    let HeadWork {
+        s,
+        out: head_out,
+        q: q_tmp,
+        k: k_tmp,
+        kv_mem,
+        delta,
+        out_head,
+    } = work;
+    let k_head = h / d.ratio;
+    let q_start = k_head * d.key_dim;
+    let k_start = d.q_total + k_head * d.key_dim;
+    let v_start = d.v_offset + h * d.value_dim;
+    let z_start = h * d.value_dim;
+    let value_dim = d.value_dim;
+
+    for t in 0..inputs.seq_len {
+        let conv = &inputs.qkv[t * d.qkv_dim..(t + 1) * d.qkv_dim];
+        q_tmp.copy_from_slice(&conv[q_start..q_start + d.key_dim]);
+        k_tmp.copy_from_slice(&conv[k_start..k_start + d.key_dim]);
+        let v_vec = &conv[v_start..v_start + value_dim];
+
+        l2_normalize_vec(q_tmp);
+        l2_normalize_vec(k_tmp);
+
+        let g = compute_decay_gate_prefill(
+            weights.a_log[h],
+            inputs.alpha[t * d.value_heads + h],
+            weights.dt_bias[h],
+        );
+
+        // Decay each state row, then add it into kv_mem = S^T @ k.
+        kv_mem.fill(0.0);
+        for (i, &k_i) in k_tmp.iter().enumerate() {
+            let row = &mut s[i * value_dim..(i + 1) * value_dim];
+            for (mem, r) in kv_mem.iter_mut().zip(row.iter_mut()) {
+                *r *= g;
+                *mem += *r * k_i;
+            }
+        }
+
+        // delta = (v - kv_mem) * beta
+        let beta_h = inputs.beta[t * d.value_heads + h];
+        for (dl, (&v_j, &mem_j)) in delta.iter_mut().zip(v_vec.iter().zip(kv_mem.iter())) {
+            *dl = (v_j - mem_j) * beta_h;
+        }
+
+        // Add outer(k, delta) to each state row, then add the row into
+        // output = S^T @ q.
+        out_head.fill(0.0);
+        for (i, (&k_i, &q_i)) in k_tmp.iter().zip(q_tmp.iter()).enumerate() {
+            let row = &mut s[i * value_dim..(i + 1) * value_dim];
+            for ((r, &dl), o) in row.iter_mut().zip(delta.iter()).zip(out_head.iter_mut()) {
+                *r += k_i * dl;
+                *o += *r * q_i;
+            }
+        }
+        for o in out_head.iter_mut() {
+            *o *= d.retrieval_scale;
+        }
+
+        let z_row = &inputs.gate[t * d.output_dim + z_start..][..value_dim];
+        gated_rms_norm(
+            out_head,
+            z_row,
+            inputs.norm_weight,
+            &mut head_out[t * value_dim..(t + 1) * value_dim],
+            d.eps,
+        );
+    }
 }
 
 /// Replace each qkv row with SiLU of its causal depthwise conv, and advance
@@ -446,9 +508,6 @@ pub(super) fn scan_per_token(
                     }
 
                     // Gated RMSNorm for this head.
-                    // Note: pass norm_weight[..value_dim] to match the decode path
-                    // in gated_delta_net_step, which passes the full norm_weight
-                    // and the function only reads the first `dim` elements.
                     let z_start = h * value_dim;
                     gated_rms_norm(
                         out_head,
