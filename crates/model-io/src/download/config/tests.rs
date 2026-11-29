@@ -111,6 +111,34 @@ fn mismatched_existing_or_download_never_overwrites_or_publishes() {
 }
 
 #[test]
+fn managed_config_check_accepts_absence_and_refuses_unpinned_bytes() {
+    let cache = tempfile::tempdir().unwrap();
+    let model_dir = cache.path().join("bge-small-en-v1.5");
+    fs::create_dir(&model_dir).unwrap();
+    assert!(!verify_pinned_config("bge-small-en-v1.5", cache.path()).unwrap());
+
+    let target = model_dir.join("config.json");
+    fs::write(&target, GOOD).unwrap();
+    for name in ["bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"] {
+        assert!(matches!(
+            verify_pinned_config(name, cache.path()),
+            Err(InferenceError::ChecksumMismatch { .. })
+        ));
+    }
+    assert_eq!(fs::read(&target).unwrap(), GOOD, "a refused file stays");
+    assert!(verify_existing(&target, &digest(GOOD)).unwrap());
+
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(verify_pinned_config("bge-small-en-v1.5", cache.path()).is_err());
+
+    assert!(matches!(
+        verify_pinned_config("local-bert", cache.path()),
+        Err(InferenceError::UnsupportedModel(_))
+    ));
+}
+
+#[test]
 fn offline_missing_config_never_fetches() {
     let dir = tempfile::tempdir().unwrap();
     let result = materialize_with(dir.path(), Some(&digest(GOOD)), true, || {
