@@ -25,6 +25,7 @@ static DOT_PRODUCT_KERNEL: OnceLock<DotKernel> = OnceLock::new();
 /// Resolve the best available f32 dot-product kernel once and return it.
 ///
 /// Used by `batch_dot_product` to hoist SIMD dispatch out of batch loops.
+/// The returned kernel returns `0.0` when the slice lengths differ, like [`dot_product`].
 #[inline]
 pub fn resolved_dot_product_kernel() -> DotKernel {
     *DOT_PRODUCT_KERNEL.get_or_init(resolve_dot_product_kernel)
@@ -75,6 +76,8 @@ static DOT_PRODUCT_BATCH4_KERNEL: OnceLock<DotBatch4Kernel> = OnceLock::new();
 /// Resolve the best available batch-4 f32 dot-product kernel once and return it.
 ///
 /// Used by HNSW expansion loop and `batch_dot_product` for same-query chunks.
+/// The returned kernel returns `[0.0; 4]` when any candidate length differs from the query
+/// length, like [`dot_product_batch4`].
 #[inline]
 pub fn resolved_dot_product_batch4_kernel() -> DotBatch4Kernel {
     *DOT_PRODUCT_BATCH4_KERNEL.get_or_init(resolve_dot_product_batch4_kernel)
@@ -218,6 +221,9 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 /// Scalar dot product implementation.
 #[inline]
 pub(crate) fn dot_product_scalar(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
