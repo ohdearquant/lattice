@@ -35,6 +35,8 @@ impl AdamState {
 
     /// Perform an Adam or AdamW update on `params` using `grads`.
     /// `key` identifies a stable, fixed-length tensor; `decoupled` selects AdamW.
+    /// Without `decoupled`, a non-zero `weight_decay` is L2 regularization: it adds
+    /// `weight_decay * theta` to the gradient before the moments are updated.
     ///
     /// # Panics
     ///
@@ -82,7 +84,12 @@ impl AdamState {
         let bc2 = 1.0 - beta2.powi(t as i32);
 
         for i in 0..n {
-            let g = grads[i];
+            // Adam with L2: coupled weight decay enters the gradient, and so the moments.
+            let g = if decoupled {
+                grads[i]
+            } else {
+                grads[i] + weight_decay * params[i]
+            };
 
             // Update biased first moment: m = β₁·m + (1-β₁)·g
             m[i] = beta1 * m[i] + (1.0 - beta1) * g;
