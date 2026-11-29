@@ -82,6 +82,47 @@ fn test_softmax_numerical_stability() {
 }
 
 #[test]
+fn relu_batch_keeps_nan_in_the_vector_body_and_the_scalar_tail() {
+    // 17 values: index 3 sits in the first SIMD chunk on both NEON (4 lanes) and AVX2
+    // (8 lanes); index 16 is past the last full chunk on both, so it takes the tail.
+    let mut values: Vec<f32> = (0..17)
+        .map(|i| if i % 2 == 0 { i as f32 } else { -(i as f32) })
+        .collect();
+    values[3] = f32::NAN;
+    values[16] = f32::NAN;
+    Activation::ReLU.forward_batch(&mut values);
+
+    assert!(values[3].is_nan(), "NaN in the vector body: {}", values[3]);
+    assert!(
+        values[16].is_nan(),
+        "NaN in the scalar tail: {}",
+        values[16]
+    );
+    for (i, v) in values.iter().enumerate() {
+        if i == 3 || i == 16 {
+            continue;
+        }
+        let expect = if i % 2 == 0 { i as f32 } else { 0.0 };
+        assert_eq!(*v, expect, "index {i}");
+    }
+}
+
+#[test]
+fn relu_forward_keeps_nan() {
+    let out = Activation::ReLU.forward(f32::NAN);
+    assert!(out.is_nan(), "ReLU forward of NaN: {out}");
+}
+
+#[test]
+fn relu_scalar_keeps_nan_and_zeroes_negatives() {
+    // The expression the two non-SIMD forward_batch fallbacks apply per element.
+    assert!(super::relu_scalar(f32::NAN).is_nan());
+    assert_eq!(super::relu_scalar(-2.5), 0.0);
+    assert_eq!(super::relu_scalar(2.5), 2.5);
+    assert_eq!(super::relu_scalar(-0.0).to_bits(), (-0.0_f32).to_bits());
+}
+
+#[test]
 fn test_forward_batch_consistency() {
     let activations = vec![
         Activation::Linear,
