@@ -626,6 +626,26 @@ fn assert_forward_equivalence_snapshot<S: OriginalTensorSource>(
         )));
     }
 
+    // 3. Every fused norm must be exactly zero after fusion. The chain probe sees
+    //    a norm left non-zero only through its effect on the logits, within
+    //    tolerance; this reads the norm itself.
+    for target in &fusion_plan {
+        let norm = rotated.get(&target.norm_tensor).ok_or_else(|| {
+            InferenceError::Inference(format!(
+                "assert_forward_equivalence_qwen35: fused norm `{}` missing from rotated \
+                 working set",
+                target.norm_tensor
+            ))
+        })?;
+        if let Some((index, value)) = norm.data.iter().enumerate().find(|(_, v)| **v != 0.0) {
+            return Err(InferenceError::Inference(format!(
+                "forward-equivalence refused: fused norm `{}` holds {value} at index {index}; \
+                 fusion must leave every fused norm at zero. Do NOT write conversion artifacts.",
+                target.norm_tensor
+            )));
+        }
+    }
+
     let max_abs = chain_max_abs.max(per_tensor_max_abs);
     Ok(ForwardEquivalenceReport {
         max_abs_error: max_abs,

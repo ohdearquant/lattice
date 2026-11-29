@@ -880,7 +880,8 @@ struct Rule {
 
 /// Plan binding tensor-name patterns to [`TensorRotation`] entries.
 ///
-/// Patterns are matched as suffixes of the tensor's SafeTensors name —
+/// Patterns are matched as whole dot-separated suffixes of the tensor's
+/// SafeTensors name —
 /// e.g., a pattern `"self_attn.q_proj.weight"` matches
 /// `"model.layers.0.self_attn.q_proj.weight"` and
 /// `"model.layers.23.self_attn.q_proj.weight"`. This is intentionally
@@ -898,6 +899,15 @@ struct Rule {
 #[derive(Debug, Clone)]
 pub struct RotationPlan {
     rules: Vec<Rule>,
+}
+
+/// Whether `name` ends with `suffix` as whole dot-separated components:
+/// `name` is `suffix` itself or ends with `.{suffix}`. A plain `ends_with`
+/// would let a partial component match, so `proj.weight` would match
+/// `self_attn.q_proj.weight`.
+fn ends_with_components(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .is_some_and(|head| head.is_empty() || head.ends_with('.'))
 }
 
 /// Plan rules for the linear-layer subset of Qwen3.5 residual-stream rotation.
@@ -1017,14 +1027,15 @@ impl RotationPlan {
     pub fn for_tensor(&self, name: &str) -> Option<TensorRotation> {
         self.rules
             .iter()
-            .find(|rule| name.ends_with(&rule.pattern))
+            .find(|rule| ends_with_components(name, &rule.pattern))
             .map(|rule| rule.rotation)
     }
 
     /// Look up the absorption side for a LoRA module name (e.g., `"q_proj"`).
     ///
     /// Returns `Some(InputSide)` or `Some(OutputSide)` if any plan rule's
-    /// pattern ends with `"{module}.weight"`, or `None` if the module is not
+    /// pattern ends with the whole components `"{module}.weight"` (so a partial
+    /// name such as `"proj"` matches nothing), or `None` if the module is not
     /// in the plan (e.g., not a residual-stream projection).
     ///
     /// Used by the adapter rotation logic (ADR-045) to decide:
@@ -1034,7 +1045,7 @@ impl RotationPlan {
         let suffix = format!("{module}.weight");
         self.rules
             .iter()
-            .find(|rule| rule.pattern.ends_with(&suffix))
+            .find(|rule| ends_with_components(&rule.pattern, &suffix))
             .map(|rule| rule.rotation.side)
     }
 
@@ -1098,7 +1109,7 @@ impl RotationPlan {
         let mut unmatched_optional_rules: Vec<String> = Vec::new();
 
         for rule in &self.rules {
-            let any = names.iter().any(|n| n.ends_with(&rule.pattern));
+            let any = names.iter().any(|n| ends_with_components(n, &rule.pattern));
             if !any {
                 match rule.requirement {
                     RuleRequirement::Required => {
@@ -1114,7 +1125,7 @@ impl RotationPlan {
             let match_count = self
                 .rules
                 .iter()
-                .filter(|rule| name.ends_with(&rule.pattern))
+                .filter(|rule| ends_with_components(name, &rule.pattern))
                 .count();
             match match_count {
                 0 => unplanned_tensors.push((*name).to_string()),

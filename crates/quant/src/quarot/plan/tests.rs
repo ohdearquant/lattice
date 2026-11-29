@@ -366,6 +366,51 @@ fn absorption_for_module_unknown() {
 }
 
 #[test]
+fn plan_lookups_match_whole_name_components_only() {
+    let plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    for module in ["proj", "p_proj", "n_proj", "_proj", "attn.q_proj"] {
+        assert_eq!(
+            plan.absorption_for_module(module),
+            None,
+            "{module} is not a whole module name"
+        );
+    }
+    assert_eq!(
+        plan.absorption_for_module("q_proj"),
+        Some(AbsorptionSide::InputSide)
+    );
+    assert_eq!(
+        plan.absorption_for_module("in_proj_b"),
+        Some(AbsorptionSide::InputSide)
+    );
+
+    for name in [
+        "x_lm_head.weight",
+        "model.layers.0.xself_attn.q_proj.weight",
+    ] {
+        assert!(plan.for_tensor(name).is_none(), "{name}");
+    }
+    assert!(plan.for_tensor("lm_head.weight").is_some());
+    assert!(
+        plan.for_tensor("model.language_model.embed_tokens.weight")
+            .is_some()
+    );
+
+    let report = plan.validate_coverage(["x_lm_head.weight"]);
+    assert_eq!(
+        report.unplanned_tensors,
+        vec!["x_lm_head.weight".to_string()]
+    );
+    assert!(report.matched_tensors.is_empty(), "{report:?}");
+    assert!(
+        report
+            .unmatched_optional_rules
+            .contains(&"lm_head.weight".to_string()),
+        "{report:?}"
+    );
+}
+
+#[test]
 fn qwen3_plan_covers_residual_stream_tensors() {
     let plan = RotationPlan::qwen3_residual_stream_linear_layers();
     // 8 required + 1 optional = 9 rules (no GDN)

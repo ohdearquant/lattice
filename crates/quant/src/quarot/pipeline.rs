@@ -145,6 +145,15 @@ pub fn fuse_rmsnorms(
                 target.norm_tensor, gamma.shape
             )));
         }
+        if gamma.shape[0] != gamma.data.len() {
+            return Err(InferenceError::Inference(format!(
+                "fuse_rmsnorms: norm tensor `{}` shape {:?} disagrees with its {} data \
+                 elements",
+                target.norm_tensor,
+                gamma.shape,
+                gamma.data.len()
+            )));
+        }
         let gamma_data = gamma.data.clone();
         let cols = gamma_data.len();
 
@@ -196,6 +205,7 @@ pub fn fuse_rmsnorms(
 ///
 /// # Errors
 ///
+/// - A working-set key differs from its entry's `name`.
 /// - A planned tensor's shape is not 2-D.
 /// - Input-side absorption: tensor `cols != rotation.dim()`.
 /// - Output-side absorption: tensor `rows != rotation.dim()`.
@@ -204,8 +214,17 @@ pub fn absorb_rotations(
     rotation_plan: &RotationPlan,
     rotation: &RandomizedHadamard,
 ) -> Result<(), InferenceError> {
-    for entry in tensors.values_mut() {
-        let Some(tensor_rotation) = rotation_plan.for_tensor(&entry.name) else {
+    // Plans are looked up by the key, which is also what `fuse_rmsnorms` and the
+    // converter use, so an entry whose own name differs is refused before any
+    // tensor is rotated.
+    if let Some((key, entry)) = tensors.iter().find(|(key, entry)| **key != entry.name) {
+        return Err(InferenceError::Inference(format!(
+            "absorb_rotations: working-set key `{key}` holds a tensor named `{}`",
+            entry.name
+        )));
+    }
+    for (key, entry) in tensors.iter_mut() {
+        let Some(tensor_rotation) = rotation_plan.for_tensor(key) else {
             continue;
         };
         if tensor_rotation.rotation_id != RotationId::ResidualStream {

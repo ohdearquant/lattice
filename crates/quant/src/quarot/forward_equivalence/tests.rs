@@ -1274,3 +1274,48 @@ fn prefusion_adapter_on_every_input_side_projection_matches_the_unconverted_mode
         );
     }
 }
+
+/// A fused norm left a hair off zero moves the logits by far less than the
+/// tolerance, so the chain probe and the per-tensor check both pass; the norm
+/// check reads the norm itself and refuses.
+#[test]
+fn forward_equivalence_refuses_a_fused_norm_left_non_zero() {
+    let cfg = tiny_test_cfg();
+    let mut original = build_working_set(&cfg, 43);
+    insert_tensor(
+        &mut original,
+        QWEN35_LM_HEAD_NAME,
+        vec![cfg.vocab_size, cfg.hidden_size],
+        synthetic_f64(cfg.vocab_size * cfg.hidden_size, 998),
+    );
+    let mut rotated = original.clone();
+    materialize_lm_head_for_qwen35(&mut rotated, &cfg).unwrap();
+    let (fusion, rot_plan) = full_pipeline_plans(&cfg);
+    fuse_rmsnorms(&mut rotated, &fusion).unwrap();
+    let rotation = RandomizedHadamard::new(0xC0FFEE, cfg.hidden_size).unwrap();
+    absorb_rotations(&mut rotated, &rot_plan, &rotation).unwrap();
+    let control = assert_forward_equivalence_qwen35(
+        &original,
+        &rotated,
+        &cfg,
+        &rotation,
+        &ForwardEquivalenceConfig::default(),
+    );
+    assert!(control.is_ok(), "{control:?}");
+
+    let norm = "model.language_model.layers.0.input_layernorm.weight";
+    rotated.get_mut(norm).unwrap().data[3] = 1e-9;
+    let err = assert_forward_equivalence_qwen35(
+        &original,
+        &rotated,
+        &cfg,
+        &rotation,
+        &ForwardEquivalenceConfig::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains(&format!("fused norm `{norm}` holds 0.000000001 at index 3")),
+        "{err}"
+    );
+}

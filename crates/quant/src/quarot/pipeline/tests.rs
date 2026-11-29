@@ -547,3 +547,51 @@ fn quarot_rotated_q4_forward_matches_f64_reference() {
         "o_proj forward max_abs_diff {max_o:.2e} > 1e-5: composed rotated+Q4 path is broken"
     );
 }
+
+#[test]
+fn fuse_rmsnorms_refuses_a_norm_whose_shape_and_data_disagree() {
+    let mut tensors = HashMap::new();
+    let norm = "layers.0.input_layernorm.weight";
+    let weight = "layers.0.self_attn.q_proj.weight";
+    insert_tensor(&mut tensors, norm, vec![4], synthetic_f64(8, 1));
+    insert_tensor(&mut tensors, weight, vec![2, 8], synthetic_f64(16, 2));
+    let before = tensors[weight].data.clone();
+    let plan = [RmsNormFusionTarget {
+        norm_tensor: norm.to_string(),
+        downstream_weights: vec![weight.to_string()],
+    }];
+    let err = fuse_rmsnorms(&mut tensors, &plan).unwrap_err().to_string();
+    assert!(
+        err.contains("shape [4] disagrees with its 8 data elements"),
+        "{err}"
+    );
+    assert_eq!(tensors[weight].data, before);
+}
+
+#[test]
+fn absorb_rotations_refuses_a_key_that_differs_from_its_tensor_name() {
+    let mut tensors = HashMap::new();
+    let q = "model.layers.0.self_attn.q_proj.weight";
+    let up = "model.layers.0.mlp.up_proj.weight";
+    insert_tensor(&mut tensors, q, vec![2, 8], synthetic_f64(16, 3));
+    insert_tensor(&mut tensors, up, vec![2, 8], synthetic_f64(16, 4));
+    tensors.get_mut(up).unwrap().name = "model.layers.0.mlp.down_proj.weight".to_string();
+    let before = tensors.clone();
+    let plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    let rotation = RandomizedHadamard::new(5, 8).unwrap();
+    let err = absorb_rotations(&mut tensors, &plan, &rotation)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "working-set key `{up}` holds a tensor named `model.layers.0.mlp.down_proj.weight`"
+        )),
+        "{err}"
+    );
+    for (key, entry) in &before {
+        assert_eq!(
+            tensors[key].data, entry.data,
+            "{key} changed before the refusal"
+        );
+    }
+}
