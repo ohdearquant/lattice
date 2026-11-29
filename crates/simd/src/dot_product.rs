@@ -138,6 +138,9 @@ fn dot_product_batch4_scalar(
     c2: &[f32],
     c3: &[f32],
 ) -> [f32; 4] {
+    if c0.len() != q.len() || c1.len() != q.len() || c2.len() != q.len() || c3.len() != q.len() {
+        return [0.0; 4];
+    }
     let mut out = [0.0f32; 4];
     for i in 0..q.len() {
         let qi = q[i];
@@ -152,14 +155,22 @@ fn dot_product_batch4_scalar(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn dot_product_avx512_kernel(a: &[f32], b: &[f32]) -> f32 {
-    // SAFETY: only stored in DOT_PRODUCT_KERNEL when avx512f was detected at init time.
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    // SAFETY: only stored in DOT_PRODUCT_KERNEL when avx512f was detected at init time,
+    // and the lengths are equal.
     unsafe { dot_product_avx512_unrolled(a, b) }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn dot_product_avx2_kernel(a: &[f32], b: &[f32]) -> f32 {
-    // SAFETY: only stored in DOT_PRODUCT_KERNEL when avx2+fma were detected at init time.
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    // SAFETY: only stored in DOT_PRODUCT_KERNEL when avx2+fma were detected at init time,
+    // and the lengths are equal.
     if a.len() == 384 {
         unsafe { dot_product_384_avx2(a, b) }
     } else {
@@ -170,16 +181,24 @@ fn dot_product_avx2_kernel(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn dot_product_neon_kernel(a: &[f32], b: &[f32]) -> f32 {
-    // SAFETY: only stored in DOT_PRODUCT_KERNEL when neon was detected at init time (always true on aarch64).
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    // SAFETY: only stored in DOT_PRODUCT_KERNEL when neon was detected at init time (always true on aarch64),
+    // and the lengths are equal.
     unsafe { dot_product_neon_unrolled(a, b) }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 fn dot_product_simd128_kernel(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     // SAFETY: only stored in DOT_PRODUCT_KERNEL when compiled with the wasm32
     // `simd128` target feature (the `#[cfg(target_feature = "simd128")]` gate
-    // above is compile-time, not runtime -- see `SimdConfig::simd128_enabled`).
+    // above is compile-time, not runtime -- see `SimdConfig::simd128_enabled`),
+    // and the lengths are equal.
     unsafe { dot_product_simd128_unrolled(a, b) }
 }
 
@@ -494,6 +513,10 @@ fn dot_product_batch4_avx2_kernel(
     c2: &[f32],
     c3: &[f32],
 ) -> [f32; 4] {
+    if c0.len() != q.len() || c1.len() != q.len() || c2.len() != q.len() || c3.len() != q.len() {
+        return [0.0; 4];
+    }
+    // SAFETY: only stored when AVX2+FMA was detected at init time, and the five lengths are equal.
     if q.len() == 384 {
         unsafe { dot_product_384_batch4_avx2(q, c0, c1, c2, c3) }
     } else {
@@ -798,7 +821,11 @@ fn dot_product_batch4_neon_kernel(
     c2: &[f32],
     c3: &[f32],
 ) -> [f32; 4] {
-    // SAFETY: only stored when NEON detected, which is mandatory on aarch64.
+    if c0.len() != q.len() || c1.len() != q.len() || c2.len() != q.len() || c3.len() != q.len() {
+        return [0.0; 4];
+    }
+    // SAFETY: only stored when NEON detected, which is mandatory on aarch64, and the five
+    // lengths are equal.
     unsafe { dot_product_batch4_neon(q, c0, c1, c2, c3) }
 }
 

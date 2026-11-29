@@ -1068,3 +1068,28 @@ fn test_quantization_params_non_finite_lanes_are_skipped() {
     assert_eq!(p.max_val, 0.0);
     assert_eq!(p.scale, 1.0);
 }
+
+#[test]
+fn resolved_kernels_return_zero_on_length_mismatch() {
+    let ones = [1.0_f32; 64];
+    let backing = [7.0_f32; 64];
+    let full = &backing[..];
+    let short = &backing[..0];
+
+    let dot = resolved_dot_product_kernel();
+    assert_eq!(dot(&ones, full), 448.0);
+    assert_eq!(dot(&ones, short), 0.0);
+    assert_eq!(dot(&ones, &backing[..63]), 0.0);
+
+    let batch4 = resolved_dot_product_batch4_kernel();
+    assert_eq!(batch4(&ones, full, full, full, full), [448.0; 4]);
+    assert_eq!(batch4(&ones, short, full, full, full), [0.0; 4]);
+    assert_eq!(batch4(&ones, full, full, full, short), [0.0; 4]);
+
+    let ones_i8 = [1_i8; 64];
+    let backing_i8 = [7_i8; 64];
+    let dot_i8 = resolved_i8_dot_kernel();
+    assert_eq!(dot_i8(&ones_i8, &backing_i8[..]), 448.0);
+    assert_eq!(dot_i8(&ones_i8, &backing_i8[..0]), 0.0);
+    assert_eq!(dot_i8(&ones_i8, &backing_i8[..63]), 0.0);
+}
