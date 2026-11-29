@@ -425,7 +425,9 @@ pub fn batch_approximate_cosine_distance_prepared_into(
 
 /// Computes distances from one prepared INT8 query without re-quantizing it.
 ///
-/// Returns [`SimdError::TierMismatch`] unless the query is INT8.
+/// Returns [`SimdError::TierMismatch`] unless the query is INT8, and
+/// [`SimdError::DimensionMismatch`] for the first candidate whose length differs; every length
+/// is checked before any distance is computed.
 #[inline]
 pub fn approximate_int8_batch_prepared(
     query: &PreparedQuery,
@@ -438,6 +440,11 @@ pub fn approximate_int8_batch_prepared(
             actual: query.tier(),
         });
     };
+    check_batch_dims(
+        "approximate_int8_batch_prepared",
+        q.len(),
+        candidates.iter().map(QuantizedVector::len),
+    )?;
     Ok(candidates
         .iter()
         .map(|candidate| 1.0 - cosine_similarity_i8_trusted(candidate, q))
@@ -446,7 +453,9 @@ pub fn approximate_int8_batch_prepared(
 
 /// Writes prepared INT8 distances into a reusable buffer, clearing it on error.
 ///
-/// Returns [`SimdError::TierMismatch`] unless the query is INT8.
+/// Returns [`SimdError::TierMismatch`] unless the query is INT8, and
+/// [`SimdError::DimensionMismatch`] for the first candidate whose length differs; every length
+/// is checked before any distance is written.
 #[inline]
 pub fn approximate_int8_batch_prepared_into(
     query: &PreparedQuery,
@@ -461,6 +470,11 @@ pub fn approximate_int8_batch_prepared_into(
             actual: query.tier(),
         });
     };
+    check_batch_dims(
+        "approximate_int8_batch_prepared_into",
+        q.len(),
+        candidates.iter().map(QuantizedVector::len),
+    )?;
     out.reserve(candidates.len());
     out.extend(
         candidates
@@ -472,7 +486,9 @@ pub fn approximate_int8_batch_prepared_into(
 
 /// Computes distances from one prepared INT4 query without re-quantizing it.
 ///
-/// Returns [`SimdError::TierMismatch`] unless the query is INT4.
+/// Returns [`SimdError::TierMismatch`] unless the query is INT4, and
+/// [`SimdError::DimensionMismatch`] for the first candidate whose dimension differs; every
+/// dimension is checked before any distance is computed.
 #[inline]
 pub fn approximate_int4_batch_prepared(
     query: &PreparedQuery,
@@ -485,6 +501,11 @@ pub fn approximate_int4_batch_prepared(
             actual: query.tier(),
         });
     };
+    check_batch_dims(
+        "approximate_int4_batch_prepared",
+        q.dims,
+        candidates.iter().map(|candidate| candidate.dims),
+    )?;
     Ok(candidates
         .iter()
         .map(|candidate| candidate.cosine_distance(q))
@@ -493,7 +514,9 @@ pub fn approximate_int4_batch_prepared(
 
 /// Writes prepared INT4 distances into a reusable buffer, clearing it on error.
 ///
-/// Returns [`SimdError::TierMismatch`] unless the query is INT4.
+/// Returns [`SimdError::TierMismatch`] unless the query is INT4, and
+/// [`SimdError::DimensionMismatch`] for the first candidate whose dimension differs; every
+/// dimension is checked before any distance is written.
 #[inline]
 pub fn approximate_int4_batch_prepared_into(
     query: &PreparedQuery,
@@ -508,6 +531,11 @@ pub fn approximate_int4_batch_prepared_into(
             actual: query.tier(),
         });
     };
+    check_batch_dims(
+        "approximate_int4_batch_prepared_into",
+        q.dims,
+        candidates.iter().map(|candidate| candidate.dims),
+    )?;
     out.reserve(candidates.len());
     out.extend(
         candidates
@@ -515,6 +543,24 @@ pub fn approximate_int4_batch_prepared_into(
             .map(|candidate| candidate.cosine_distance(q)),
     );
     Ok(())
+}
+
+// One pass over the candidate dimensions, so the distance loops run unchanged over a batch that
+// is known to match; the kernels would otherwise score a mismatched candidate as distance 1.0.
+#[inline]
+fn check_batch_dims(
+    op: &'static str,
+    query_dims: usize,
+    mut candidate_dims: impl Iterator<Item = usize>,
+) -> Result<()> {
+    match candidate_dims.find(|&dims| dims != query_dims) {
+        Some(dims) => Err(SimdError::DimensionMismatch {
+            op,
+            expected: dims,
+            actual: query_dims,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// **Unstable**: quantizes an `f32` query and computes tiered cosine distance.

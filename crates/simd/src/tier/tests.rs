@@ -1331,3 +1331,79 @@ fn test_int4_batch_prepared_wrong_tier_returns_typed_error() {
         "buffer must be cleared, not left with stale data"
     );
 }
+
+#[test]
+fn test_int8_batch_prepared_dimension_mismatch_returns_typed_error() {
+    let query = PreparedQuery::from_f32(&generate_vector(64, 8), QuantizationTier::Int8);
+    let candidates = vec![
+        QuantizedVector::from_f32(&generate_vector(64, 9)),
+        QuantizedVector::from_f32(&generate_vector(48, 10)),
+        QuantizedVector::from_f32(&generate_vector(32, 11)),
+    ];
+    assert_eq!(
+        approximate_int8_batch_prepared(&query, &candidates).unwrap_err(),
+        SimdError::DimensionMismatch {
+            op: "approximate_int8_batch_prepared",
+            expected: 48,
+            actual: 64,
+        }
+    );
+
+    let mut out = vec![9.0];
+    assert_eq!(
+        approximate_int8_batch_prepared_into(&query, &candidates, &mut out).unwrap_err(),
+        SimdError::DimensionMismatch {
+            op: "approximate_int8_batch_prepared_into",
+            expected: 48,
+            actual: 64,
+        }
+    );
+    assert!(
+        out.is_empty(),
+        "buffer must be cleared on a dimension mismatch"
+    );
+
+    approximate_int8_batch_prepared_into(&query, &candidates[..1], &mut out).unwrap();
+    assert_eq!(
+        out,
+        approximate_int8_batch_prepared(&query, &candidates[..1]).unwrap()
+    );
+}
+
+#[test]
+fn test_int4_batch_prepared_dimension_mismatch_returns_typed_error() {
+    let query = PreparedQuery::from_f32(&generate_vector(64, 12), QuantizationTier::Int4);
+    let candidates = vec![
+        Int4Vector::from_f32(&generate_vector(64, 13)),
+        Int4Vector::from_f32(&generate_vector(48, 14)),
+        Int4Vector::from_f32(&generate_vector(32, 15)),
+    ];
+    assert_eq!(
+        approximate_int4_batch_prepared(&query, &candidates).unwrap_err(),
+        SimdError::DimensionMismatch {
+            op: "approximate_int4_batch_prepared",
+            expected: 48,
+            actual: 64,
+        }
+    );
+
+    let mut out = vec![9.0];
+    assert_eq!(
+        approximate_int4_batch_prepared_into(&query, &candidates, &mut out).unwrap_err(),
+        SimdError::DimensionMismatch {
+            op: "approximate_int4_batch_prepared_into",
+            expected: 48,
+            actual: 64,
+        }
+    );
+    assert!(
+        out.is_empty(),
+        "buffer must be cleared on a dimension mismatch"
+    );
+
+    approximate_int4_batch_prepared_into(&query, &candidates[..1], &mut out).unwrap();
+    assert_eq!(
+        out,
+        approximate_int4_batch_prepared(&query, &candidates[..1]).unwrap()
+    );
+}
