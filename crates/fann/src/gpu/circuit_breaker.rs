@@ -128,8 +128,19 @@ impl CircuitBreaker {
                 }
             }
             CircuitBreakerState::HalfOpen => {
-                // Only allow limited requests in half-open state
-                true
+                // The call that entered HalfOpen was the probe; later callers wait for its
+                // outcome. A probe that records nothing for a whole recovery timeout is
+                // presumed lost, and the next caller becomes the probe so the breaker
+                // cannot stay half-open forever.
+                let Ok(mut last_change) = self.last_state_change.lock() else {
+                    return false;
+                };
+                if last_change.elapsed() >= self.recovery_timeout {
+                    *last_change = Instant::now();
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -296,5 +307,43 @@ mod tests {
         // Failure in half-open should re-open
         cb.record_failure();
         assert_eq!(cb.state(), CircuitBreakerState::Open);
+    }
+
+    #[test]
+    fn half_open_admits_one_probe_until_an_outcome_is_recorded() {
+        let cb = CircuitBreaker::new(1, Duration::from_millis(50));
+        cb.record_failure();
+        std::thread::sleep(Duration::from_millis(60));
+
+        assert!(
+            cb.allow_request(),
+            "the first caller after the timeout is the probe"
+        );
+        assert_eq!(cb.state(), CircuitBreakerState::HalfOpen);
+        assert!(
+            !cb.allow_request(),
+            "a second caller is refused while the probe has no outcome"
+        );
+        assert_eq!(cb.state(), CircuitBreakerState::HalfOpen);
+
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitBreakerState::Closed);
+        assert!(cb.allow_request());
+    }
+
+    #[test]
+    fn half_open_admits_a_new_probe_when_the_first_records_nothing() {
+        let cb = CircuitBreaker::new(1, Duration::from_millis(50));
+        cb.record_failure();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(cb.allow_request());
+        assert!(!cb.allow_request());
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            cb.allow_request(),
+            "a probe lost for a whole recovery timeout is replaced"
+        );
+        assert!(!cb.allow_request());
     }
 }
