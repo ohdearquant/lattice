@@ -520,6 +520,43 @@ fn sample_full_logits_top_k_one_stays_argmax_with_top_n_sigma() {
 }
 
 #[test]
+fn sample_full_logits_top_k_one_is_argmax_at_a_near_tie_above_temperature_one() {
+    let temperature = 4.0_f32 / 3.0;
+    let inv_temp = 1.0 / temperature;
+    assert!(inv_temp < 1.0);
+    // Two adjacent floats whose scaled values round together: the scaled top-1 can no
+    // longer tell them apart, while the unscaled argmax still can.
+    let mut a = 1.5_f32;
+    let mut found = None;
+    for _ in 0..1000 {
+        let b = a.next_up();
+        if a * inv_temp == b * inv_temp {
+            found = Some((a, b));
+            break;
+        }
+        a = b;
+    }
+    let (low, high) = found.expect("an adjacent pair that collides after scaling");
+    assert!(low < high);
+
+    let cfg = GenerateConfig {
+        temperature,
+        top_k: 1,
+        top_p: 1.0,
+        repetition_penalty: 1.0,
+        ..Default::default()
+    };
+    for (logits, want) in [([low, high], 1_u32), ([high, low], 0)] {
+        let mut rng = 7_u64;
+        assert_eq!(
+            sample_full_logits(&logits, &cfg, &[], &mut rng, 0.0, 0.0),
+            want,
+            "top_k == 1 must pick the larger logit of {logits:?}"
+        );
+    }
+}
+
+#[test]
 fn min_p_filters_by_probability_relative_to_maximum() {
     let candidates = || {
         CandidateSet::from_candidates(vec![
