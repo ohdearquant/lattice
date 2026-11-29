@@ -6,7 +6,7 @@ similarity matching.
 ## Features
 
 - **Native Embeddings**: Generate embeddings locally using pure Rust inference (no ONNX, no Python)
-- **SIMD Acceleration**: AVX2/AVX-512/NEON optimized vector operations (7x speedup)
+- **SIMD Acceleration**: AVX2/AVX-512/NEON optimized vector operations (12.6x for 384-dim cosine on an Apple M4)
 - **LRU Cache**: SHA-256-based caching to avoid recomputation
 - **Async API**: Full async/await support with tokio
 
@@ -97,15 +97,17 @@ has it.
 
 ### Performance (384-dim vectors)
 
-Measured by `crates/embed/benches/simd_bench.rs`; run `cargo bench -p lattice-embed` to
-reproduce on your own hardware — these are illustrative, not a portability guarantee.
+Criterion medians from `crates/embed/benches/simd.rs` on an Apple M4 (16 GiB), 2026-11-29,
+commit `ce4d91e4`, rustc 1.94.1. Run `cargo bench -p lattice-embed --bench simd` to
+reproduce on your own hardware — these are illustrative, not a portability guarantee. The
+benchmark has no scalar arm for the int8 dot product, so that row has no scalar figure.
 
-| Operation         | Scalar | SIMD  | Speedup |
-| ----------------- | ------ | ----- | ------- |
-| cosine_similarity | ~650ns | ~90ns | 7x      |
-| dot_product       | ~230ns | ~35ns | 6.5x    |
-| normalize         | ~400ns | ~60ns | 6.5x    |
-| dot_product_i8    | ~300ns | ~25ns | 12x     |
+| Operation         | Scalar | SIMD    | Speedup |
+| ----------------- | ------ | ------- | ------- |
+| cosine_similarity | 349 ns | 27.8 ns | 12.6x   |
+| dot_product       | 118 ns | 19.2 ns | 6.1x    |
+| normalize         | 212 ns | 70.8 ns | 3.0x    |
+| dot_product_i8    | n/a    | 6.1 ns  | n/a     |
 
 ### Usage
 

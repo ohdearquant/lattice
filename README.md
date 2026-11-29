@@ -45,7 +45,7 @@ single window. To build and install it, follow the step-by-step guide in
 | Pure Rust compute      | Hand-written SIMD kernels (AVX2/NEON). No C++, no ONNX, no CUDA.                                                                                                                                                                                                                                                     |
 | Metal GPU backend      | Native Apple Silicon acceleration via Metal MSL shaders. WGPU fallback for cross-platform.                                                                                                                                                                                                                           |
 | Generation models      | Qwen3.5-0.8B / 2B via `lattice chat`/`serve`. Qwen3.6-27B via `lattice chat`/`serve` from a native Q4 checkpoint (requires the Metal GPU build, `--features "f16 metal-gpu"`); safetensors 27B is loader-level only. Qwen3.6-35B-A3B (MoE): config + weight loader support. Hybrid GatedDeltaNet + GQA architecture. |
-| Embedding models       | 9 models: BGE, E5, MiniLM, Qwen3-Embedding families. Auto-download for 7 BERT-family variants.                                                                                                                                                                                                                       |
+| Embedding models       | 10 local models: BGE, E5, MiniLM, Qwen3-Embedding and EmbeddingGemma 2 families. Auto-download for the 7 BERT-family variants; Qwen3-Embedding and EmbeddingGemma 2 load from a local directory.                                                                                                                     |
 | Tokenizers             | WordPiece, SentencePiece, Qwen-style BPE, and Gemma BPE. No Hugging Face tokenizers C extension.                                                                                                                                                                                                                     |
 | Quantization           | Q8, Q4, and QuaRot (rotation-based 4-bit), including Q4 + LoRA inference on Qwen3.5.                                                                                                                                                                                                                                 |
 | LoRA                   | Inference hooks, load-time adapter selection, PEFT safetensors format, training via `lattice-tune`.                                                                                                                                                                                                                  |
@@ -54,7 +54,7 @@ single window. To build and install it, follow the step-by-step guide in
 | KV cache               | Incremental decoding with key-value caching.                                                                                                                                                                                                                                                                         |
 | Speculative decoding   | Draft-model acceleration on the CPU path.                                                                                                                                                                                                                                                                            |
 | Grammar decoding       | Constrained output via a pushdown automaton. OpenAI string-level stop sequences.                                                                                                                                                                                                                                     |
-| MRL support            | Matryoshka truncation for Qwen3-Embedding models (output dimension >= 32).                                                                                                                                                                                                                                           |
+| MRL support            | Matryoshka truncation for Qwen3-Embedding and EmbeddingGemma 2 models (output dimension >= 32).                                                                                                                                                                                                                      |
 | LRU cache              | `CachedEmbeddingService` with sharded in-memory cache and hit/miss stats.                                                                                                                                                                                                                                            |
 | Knowledge distillation | Distillation pipeline in `lattice-tune`: teacher-label schema, batching, and stats. Live Claude/GPT/Gemini teacher transport is not yet wired; labeling fails closed rather than simulating (a deterministic simulated-teacher path exists behind a non-default feature for tests).                                  |
 | Optimal transport      | Sinkhorn-Knopp solver for embedding drift detection via `lattice-transport`.                                                                                                                                                                                                                                         |
@@ -308,7 +308,8 @@ cargo build --release -p lattice-serve --bin lattice --features metal-gpu,f16
 
 ### Get a model
 
-The embedding models above download automatically on first use. Generation
+The seven BERT-family embedding models above download automatically on first
+use; Qwen3-Embedding and EmbeddingGemma 2 load from a local directory. Generation
 checkpoints for `lattice chat` and `lattice serve` are not auto-fetched yet, so
 download one into the model cache before your first chat:
 
@@ -477,12 +478,13 @@ run.
 | `MultilingualE5Base`                | `intfloat/multilingual-e5-base`                               | 768   | 512        | yes            |
 | `AllMiniLmL6V2`                     | `sentence-transformers/all-MiniLM-L6-v2`                      | 384   | 256        | yes            |
 | `ParaphraseMultilingualMiniLmL12V2` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | 384   | 128        | yes            |
-| `Qwen3Embedding0_6B`                | `Qwen/Qwen3-Embedding-0.6B`                                   | 1024  | 2048       | local dir only |
+| `Qwen3Embedding0_6B`                | `Qwen/Qwen3-Embedding-0.6B`                                   | 1024* | 2048       | local dir only |
 | `Qwen3Embedding4B`                  | `Qwen/Qwen3-Embedding-4B`                                     | 2560* | 2048       | local dir only |
+| `EmbeddingGemma2`                   | `google/embeddinggemma-2`                                     | 768*  | 8192       | local dir only |
 
-*Qwen3-Embedding-4B and 0.6B support MRL truncation to any dimension >= 32. BGE
-v1.5 uses CLS pooling. E5 and MiniLM use mean pooling. E5 `embed_passage()`
-applies the `"passage: "` prefix automatically.
+*Qwen3-Embedding-0.6B, Qwen3-Embedding-4B and EmbeddingGemma 2 support MRL truncation
+to any dimension >= 32. BGE v1.5 uses CLS pooling. E5 and MiniLM use mean pooling. E5
+`embed_passage()` applies the `"passage: "` prefix automatically.
 
 ### Generation models (local files required)
 
@@ -525,6 +527,9 @@ let model = EmbeddingModel::MultilingualE5Base;  // 768-dim, 100+ languages
 // Decoder-based, multilingual (local files required)
 let model = EmbeddingModel::Qwen3Embedding0_6B;  // 1024-dim, 2K context
 
+// Bidirectional Gemma-family encoder, MRL (local files required)
+let model = EmbeddingModel::EmbeddingGemma2;     // 768-dim, 8K context
+
 // MRL: variable output dimension
 use lattice_embed::ModelConfig;
 let config = ModelConfig::try_new(EmbeddingModel::Qwen3Embedding4B, Some(512))?;
@@ -551,14 +556,15 @@ utils::normalize(&mut vector);  // in-place L2 normalization
 let sims = utils::batch_cosine_similarity(&pairs);
 ```
 
-Measured performance on normalized vectors (internal benchmarks, subject to
-hardware):
+Criterion medians from `cargo bench -p lattice-embed --bench simd` on an Apple M4
+(16 GiB), 2026-11-29, commit `ce4d91e4`, rustc 1.94.1. The inputs are deterministic
+random vectors with components in [-1, 1], not normalized. Results vary by hardware.
 
-| Operation                    | Scalar   | SIMD    |
-| ---------------------------- | -------- | ------- |
-| cosine similarity (384-dim)  | ~650 ns  | ~90 ns  |
-| cosine similarity (768-dim)  | ~1300 ns | ~180 ns |
-| cosine similarity (1024-dim) | ~1700 ns | ~240 ns |
+| Operation                    | Scalar  | SIMD    |
+| ---------------------------- | ------- | ------- |
+| cosine similarity (384-dim)  | 349 ns  | 27.8 ns |
+| cosine similarity (768-dim)  | 890 ns  | 50.9 ns |
+| cosine similarity (1024-dim) | 1269 ns | 65.6 ns |
 
 ---
 
