@@ -1016,6 +1016,11 @@ fn count_valid_select_blocks(qt: usize, lp: usize, max_sblocks: usize) -> usize 
 /// index outside `[0, p_cmp.len())` — negative for small `sj`, or beyond the causal
 /// frontier — carries no probability mass and contributes 0. See ADR-042 §KDC 5 for the
 /// worked index expansion.
+///
+/// The formula is taken verbatim and indexes backwards from `cps*sj`: selection block `sj`
+/// aggregates the compression blocks that end at index `cps*sj`, not the ones that start
+/// there, and at `sj = 0` every index except 0 is negative. This matches the published
+/// equation; it is not a transcription error.
 #[inline]
 fn aggregate_selection_importance(p_cmp: &[f32], sj: usize, cps: usize, ipc: usize) -> f32 {
     let base = cps * sj;
