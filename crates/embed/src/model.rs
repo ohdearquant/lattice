@@ -397,7 +397,7 @@ impl std::str::FromStr for EmbeddingModel {
                 Ok(EmbeddingModel::TextEmbedding3Small)
             }
             _ => Err(format!(
-                "unknown embedding model: '{s}'. Valid: bge-small-en-v1.5, bge-base-en-v1.5, bge-large-en-v1.5, multilingual-e5-small, multilingual-e5-base, text-embedding-3-small"
+                "unknown embedding model: '{s}'. Valid: bge-small-en-v1.5, bge-base-en-v1.5, bge-large-en-v1.5, multilingual-e5-small, multilingual-e5-base, all-minilm-l6-v2, paraphrase-multilingual-minilm-l12-v2, qwen3-embedding-0.6b, qwen3-embedding-4b, embeddinggemma-2, text-embedding-3-small"
             )),
         }
     }
