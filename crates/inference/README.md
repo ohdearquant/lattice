@@ -79,6 +79,12 @@ run it with `--example`):
 cargo run --release -p lattice-inference --example bench_embedding --features f16
 ```
 
+One run on an Apple M4 (16 GiB), 2026-11-29, commit `ce4d91e4`: load 2265 ms; encode 4.9 ms
+for an 11-character text, 15.2 ms for 232 characters, 255.7 ms for 4,475 characters. Each
+figure is the mean of 10, 5 and 3 encodes after one warm-up (`examples/bench_embedding.rs:35-52`),
+timed at whole-millisecond resolution. The ONNX comparison needs `--features bench-ort` and was
+not run.
+
 For the concise forward-pass trace (safetensors load → tokenize → prefill → decode-loop
 sampling), see [`docs/architecture.md` § Forward Pass Pipeline](../../docs/architecture.md#forward-pass-pipeline).
 A deeper Qwen3.5-specific walkthrough lives in `docs/forward-pass.md`.
