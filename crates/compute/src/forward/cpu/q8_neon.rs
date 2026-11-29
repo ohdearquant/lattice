@@ -261,16 +261,25 @@ pub fn matmul_q8_neon(x: &[f32], weights: &[u8], n: usize, k: usize) -> Vec<f32>
 /// Quantize `x` into `x_q`, reusing its allocated capacity. Returns x_scale.
 pub fn quantize_vec_q8_into(x: &[f32], x_q: &mut Vec<i8>) -> f32 {
     let max_abs = x.iter().copied().fold(0.0f32, |m, v| m.max(v.abs()));
-    if max_abs == 0.0 {
+    // Zero when max_abs is zero or small enough that the division underflows.
+    let x_scale = max_abs / 127.0;
+    if x_scale == 0.0 {
         x_q.clear();
         x_q.resize(x.len(), 0);
         return 0.0;
     }
-    let x_scale = max_abs / 127.0;
     let inv = 1.0 / x_scale;
     x_q.resize(x.len(), 0);
-    for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
-        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    if inv.is_finite() {
+        for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
+            *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    } else {
+        // `1 / x_scale` overflows once max_abs is below about 3.7e-37; dividing keeps every
+        // quotient within the int8 range.
+        for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
+            *dst = (v / x_scale).round().clamp(-127.0, 127.0) as i8;
+        }
     }
     x_scale
 }
@@ -364,7 +373,14 @@ pub fn pack_weights_q8(weights: &[f32], n: usize, k: usize) -> Result<Vec<u8>, I
             let off = b * Q8_0_BLOCK_BYTES;
             dst[off..off + 4].copy_from_slice(&scale.to_ne_bytes());
             for i in 0..QK8_0 {
-                dst[off + 4 + i] = (block_data[i] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                // `1 / scale` overflows once max_abs is below about 3.7e-37; dividing keeps
+                // every quotient within the int8 range.
+                let q = if inv.is_finite() {
+                    block_data[i] * inv
+                } else {
+                    block_data[i] / scale
+                };
+                dst[off + 4 + i] = q.round().clamp(-127.0, 127.0) as i8 as u8;
             }
         }
     }

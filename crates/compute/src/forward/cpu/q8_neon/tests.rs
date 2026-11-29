@@ -232,6 +232,42 @@ fn test_quantize_vec_pins_scale_and_values() {
 }
 
 #[test]
+fn test_quantize_vec_tiny_magnitudes_keep_relative_values() {
+    let x = [1.0e-38f32, -5.0e-39, 0.0, 2.5e-39];
+    let (q, s) = quantize_vec_q8(&x);
+    assert!(s > 0.0, "scale={s}");
+    assert!(
+        !(1.0 / s).is_finite(),
+        "fixture must make 1 / scale overflow, scale={s}"
+    );
+    assert_eq!(q[0], 127);
+    assert!((-65..=-63).contains(&q[1]), "q={q:?}");
+    assert_eq!(q[2], 0);
+    assert!((31..=33).contains(&q[3]), "q={q:?}");
+}
+
+#[test]
+fn pack_weights_q8_tiny_block_keeps_relative_values() {
+    let mut w = vec![0.0f32; QK8_0];
+    w[0] = 1.0e-38;
+    w[1] = -5.0e-39;
+    w[3] = 2.5e-39;
+    let packed = pack_weights_q8(&w, 1, QK8_0).expect("finite block packs");
+    let scale = load_q8_scale(&packed);
+    assert!(scale > 0.0, "scale={scale}");
+    assert!(
+        !(1.0 / scale).is_finite(),
+        "fixture must make 1 / scale overflow"
+    );
+    let q: Vec<i8> = packed[4..4 + QK8_0].iter().map(|&b| b as i8).collect();
+    assert_eq!(q[0], 127);
+    assert!((-65..=-63).contains(&q[1]), "q={q:?}");
+    assert_eq!(q[2], 0);
+    assert!((31..=33).contains(&q[3]), "q={q:?}");
+    assert!(q[4..].iter().all(|&v| v == 0), "q={q:?}");
+}
+
+#[test]
 fn test_quantize_vec_into_zero_input_clears_reused_scratch() {
     let mut scratch = Vec::new();
     assert_eq!(
