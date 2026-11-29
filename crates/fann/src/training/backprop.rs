@@ -39,6 +39,12 @@ impl BackpropTrainer {
     /// After the forward pass, copies the final output so weights and activations can be
     /// borrowed directly from the network. Delta vectors are allocated per sample; layer
     /// weights and activation buffers are not cloned.
+    ///
+    /// The returned error is the sample's mean squared error,
+    /// `sum((output - target)^2) / output_len`. The deltas are not that value's
+    /// gradient: they are the gradient of half the sum of squared errors,
+    /// `0.5 * sum((output - target)^2)`, so they equal `output_len / 2` times the
+    /// gradient of the returned MSE.
     fn compute_gradients(
         &self,
         network: &mut Network,
@@ -56,7 +62,8 @@ impl BackpropTrainer {
         // Reborrow immutably to reference layer data without cloning.
         let layers = network.layers();
 
-        // Compute output error (MSE derivative)
+        // Output deltas follow the gradient of 0.5 * SSE; `error` accumulates the SSE
+        // that is returned divided by output_len as the sample MSE.
         let mut error = 0.0;
         let mut deltas: Vec<Vec<f32>> = Vec::with_capacity(num_layers);
 
@@ -65,7 +72,7 @@ impl BackpropTrainer {
         let mut output_deltas = vec![0.0_f32; output_len];
         if matches!(output_activation, crate::activation::Activation::Softmax) {
             // Full Jacobian for softmax: J[i,j] = s[j]*(delta[i,j] - s[i])
-            // Chain rule with MSE loss: delta[i] = sum_j((output[j]-target[j]) * J[j,i])
+            // Chain rule with 0.5 * SSE loss: delta[i] = sum_j((output[j]-target[j]) * J[j,i])
             for i in 0..output_len {
                 let mut delta = 0.0_f32;
                 for j in 0..output_len {

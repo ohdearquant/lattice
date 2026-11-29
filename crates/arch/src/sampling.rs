@@ -919,8 +919,14 @@ const MAX_PLAUSIBLE_ABS_LOGIT: f32 = 1.0e4;
 ///   plausible logit (`t` roughly below `MAX_PLAUSIBLE_ABS_LOGIT / f32::MAX ≈ 2.94e-35`).
 ///   The scaled logits saturate to +inf, the softmax's non-finite-max guard then
 ///   returns an arbitrary candidate instead of the true argmax. Both overflow bands
-///   are well below any valid sampling temperature, and the `t -> 0+` limit is argmax
-///   for all of them, so routing them to greedy is exact, not a behavior change.
+///   are well below any valid sampling temperature.
+///
+/// Greedy argmax equals the `t -> 0+` limit except in two cases. When the top logits
+/// tie exactly, the limit spreads probability evenly over the tied set while argmax
+/// returns one of them. When the gap between the top two logits is near zero, on the
+/// order of `t` itself, sampling at that `t` would still pick the runner-up with real
+/// probability while argmax never does. Outside those two cases, routing these
+/// temperatures to greedy gives the same token sampling would.
 ///
 /// Shared by every sampling entry point (CPU `Sampler::sample`, the CPU
 /// `model/qwen35::sample_token`, and the Metal `sample_from_candidates` /
