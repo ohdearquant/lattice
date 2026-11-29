@@ -145,6 +145,44 @@ fn submit_valid_request_returns_seq_id() {
 }
 
 #[test]
+fn submitted_page_table_uses_the_pool_page_size() {
+    let mut worker = test_worker();
+    let id = worker
+        .submit(InferenceRequest {
+            prompt_ids: vec![1, 2, 3],
+            sampling: SamplingConfig::greedy(),
+            lora_adapter: None,
+            max_new_tokens: 4,
+        })
+        .expect("valid request must be accepted");
+    let table = worker
+        .seq_manager
+        .page_table_mut(id)
+        .expect("submitted sequence has a page table");
+    table.push_page(10);
+    table.push_page(11);
+    // test_kv_config has 4 tokens per page, so token 5 is offset 1 of the second page.
+    assert_eq!(table.resolve(5), (11, 1));
+}
+
+#[test]
+fn batch_worker_try_new_rejects_zero_page_size() {
+    let config = BatchConfig {
+        max_batch_size: 4,
+        max_seq_len: 64,
+        chunk_size: 8,
+        prefill_reserve_pages: 2,
+    };
+    let mut kv_pool_config = test_kv_config();
+    kv_pool_config.page_size = 0;
+    let r = BatchWorker::try_new(config, kv_pool_config, 16, 8, Some(2));
+    assert!(
+        matches!(r, Err(InferenceError::InvalidInput(_))),
+        "expected InvalidInput for a zero page size"
+    );
+}
+
+#[test]
 fn submit_empty_prompt_returns_none() {
     let mut worker = test_worker();
     let req = InferenceRequest {
