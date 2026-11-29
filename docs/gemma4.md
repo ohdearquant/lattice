@@ -105,6 +105,11 @@ and `LATTICE_OFFLINE`'s fail-closed behavior on a cache miss.
 
 ## Tokenizer + prompt-template parity (Stage 1, G17)
 
+The Stage 1 tokenizer and chat template pin `google/gemma-4-E2B-it` at
+revision `4adf15748de9e1a0097b6274cee9c15836c41c37`. Its chat template combines consecutive
+assistant messages into one model turn. It strips hidden thought spans and trims each
+message before joining the visible text.
+
 [`crates/inference/tests/fixtures/gemma4/tokenizer/`](../crates/inference/tests/fixtures/gemma4/tokenizer/)
 commits the target tokenizer assets verbatim — `tokenizer.json` (~32.2 MB; large for a fixture but
 still a small text/JSON file with zero weight bytes, matching the Stage-0 table above), plus
