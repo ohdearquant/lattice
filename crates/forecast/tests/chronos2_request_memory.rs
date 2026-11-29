@@ -7,6 +7,7 @@
 
 use std::hint::black_box;
 use std::mem::size_of;
+use std::ops::RangeInclusive;
 use std::panic::{UnwindSafe, catch_unwind, resume_unwind};
 
 use allocation_counter::{AllocationInfo, measure};
@@ -235,24 +236,24 @@ fn fixture_bytes(config: &Chronos2Config) -> FixtureBytes {
 fn assert_budget_boundary<T: std::fmt::Debug>(
     label: &str,
     model: &mut Chronos2,
-    peak_bytes: usize,
+    accounted_peak_bytes: usize,
     request: impl Fn(&Chronos2) -> Result<T, InferenceError>,
 ) {
-    let rejected_budget_bytes = peak_bytes - 1;
+    let rejected_budget_bytes = accounted_peak_bytes - 1;
     model.set_request_memory_budget(Some(rejected_budget_bytes));
     let result = request(model);
     assert!(
         matches!(result, Err(InferenceError::InvalidInput(_))),
-        "{label}: budget of {rejected_budget_bytes} bytes must refuse the observed {peak_bytes}-byte peak"
+        "{label}: budget of {rejected_budget_bytes} bytes must refuse the {accounted_peak_bytes}-byte accounted peak"
     );
-    model.set_request_memory_budget(Some(peak_bytes));
-    request(model).expect("a budget equal to the observed peak must admit the same request");
+    model.set_request_memory_budget(Some(accounted_peak_bytes));
+    request(model).expect("a budget equal to the accounted peak must admit the same request");
 }
 
 fn assert_observation(
     label: &str,
     observed: AllocationInfo,
-    expected_peak_bytes: usize,
+    peak_bounds: RangeInclusive<usize>,
     retained_bytes: usize,
     retained_allocations: usize,
 ) -> usize {
@@ -271,7 +272,10 @@ fn assert_observation(
         "{label}: live bytes must match the returned buffers"
     );
     let peak_bytes = usize::try_from(observed.bytes_max).unwrap();
-    assert_eq!(peak_bytes, expected_peak_bytes, "{label}: live-byte peak");
+    assert!(
+        peak_bounds.contains(&peak_bytes),
+        "{label}: live-byte peak {peak_bytes} outside {peak_bounds:?}"
+    );
     assert!(
         peak_bytes >= retained_bytes,
         "{label}: peak below retained bytes"
@@ -317,7 +321,7 @@ fn predict_peak_fits_request_memory_account() {
     let peak_bytes = assert_observation(
         "predict",
         observed,
-        expected_peak_bytes,
+        expected_peak_bytes..=expected_peak_bytes,
         forecast.values.capacity() * size_of::<f32>(),
         usize::from(forecast.values.capacity() > 0),
     );
@@ -326,7 +330,12 @@ fn predict_peak_fits_request_memory_account() {
     });
 }
 
-fn assert_trace_peak(label: &str, mut model: Chronos2, expected_peak_bytes: usize) {
+enum TracePeak {
+    Encoder,
+    Output,
+}
+
+fn assert_trace_peak(mut model: Chronos2, phase: TracePeak) {
     let batch = [Chronos2Series {
         context: vec![2.0],
         ..Default::default()
@@ -352,12 +361,46 @@ fn assert_trace_peak(label: &str, mut model: Chronos2, expected_peak_bytes: usiz
         assert_eq!(state.len(), 2 * config.d_model);
         assert!(state.iter().all(|value| *value == 0.0));
     }
+    let fixture = fixture_bytes(config);
+    let block_count = config.num_layers;
+    let descriptor_bytes = size_of::<Vec<f32>>();
+    let preceding_descriptor_bytes = (block_count - 1) * descriptor_bytes;
+    let descriptor_capacity_bytes = trace.blocks.capacity() * descriptor_bytes;
+    let encoder_bytes = fixture.run + block_count * fixture.snapshot + fixture.time_attention;
+    let output_bytes = fixture.run
+        + (block_count + 2) * fixture.snapshot
+        + config.d_model * size_of::<f32>()
+        + (config.d_ff * size_of::<f32>()).max(size_of::<QuantileForecast>())
+        + 2 * config.quantiles.len() * config.patch_size * size_of::<f32>();
+    let encoder_accounted_peak = encoder_bytes + preceding_descriptor_bytes;
+    let output_accounted_peak = output_bytes + block_count * descriptor_bytes;
+
+    // A growth-triggering push has a full old buffer and can transiently hold
+    // it beside the new one. The new capacity is bounded by the returned capacity.
+    let growth_bytes =
+        fixture.run + (block_count + 1) * fixture.snapshot + preceding_descriptor_bytes;
+    let before_output_bytes = encoder_bytes.max(growth_bytes);
+    let (label, accounted_peak_bytes) = match phase {
+        TracePeak::Encoder => {
+            assert!(encoder_accounted_peak > output_accounted_peak);
+            ("trace encoder", encoder_accounted_peak)
+        }
+        TracePeak::Output => {
+            assert!(output_bytes > before_output_bytes);
+            ("trace output", output_accounted_peak)
+        }
+    };
+
+    // At the encoder peak, there are at least block_count - 1 slots. At the
+    // output peak, the budget excludes the unused slots in the final capacity.
+    let allocation_peak_min = encoder_accounted_peak.max(output_bytes + descriptor_capacity_bytes);
+    let allocation_peak_max = before_output_bytes.max(output_bytes) + descriptor_capacity_bytes;
     let retained_bytes = forecasts.capacity() * size_of::<QuantileForecast>()
         + forecasts
             .iter()
             .map(|forecast| forecast.values.capacity() * size_of::<f32>())
             .sum::<usize>()
-        + trace.blocks.capacity() * size_of::<Vec<f32>>()
+        + descriptor_capacity_bytes
         + snapshots
             .clone()
             .map(|state| state.capacity() * size_of::<f32>())
@@ -366,51 +409,30 @@ fn assert_trace_peak(label: &str, mut model: Chronos2, expected_peak_bytes: usiz
         + forecasts.len()
         + usize::from(trace.blocks.capacity() > 0)
         + snapshots.count();
-    let peak_bytes = assert_observation(
+    assert_observation(
         label,
         observed,
-        expected_peak_bytes,
+        allocation_peak_min..=allocation_peak_max,
         retained_bytes,
         retained_allocations,
     );
-    assert_budget_boundary(label, &mut model, peak_bytes, |model| {
+    println!(
+        "{label}: accounted_peak={accounted_peak_bytes} bytes, descriptor_capacity={}",
+        trace.blocks.capacity()
+    );
+    assert_budget_boundary(label, &mut model, accounted_peak_bytes, |model| {
         model.forward_with_trace(&batch, 1)
     });
 }
 
 #[test]
 fn trace_encoder_peak_counts_preceding_block_descriptors() {
-    let model = tiny_model(5, 1);
-    let block_count = model.config().num_layers;
-    let fixture = fixture_bytes(model.config());
-    // Attention in block five retains four descriptors, exactly the capacity of
-    // the descriptor vector at that point. Its later growth stays below this peak.
-    let retained_trace_bytes =
-        block_count * fixture.snapshot + (block_count - 1) * size_of::<Vec<f32>>();
-    let expected_peak_bytes = fixture.run + retained_trace_bytes + fixture.time_attention;
-    assert_trace_peak("trace encoder", model, expected_peak_bytes);
+    assert_trace_peak(tiny_model(5, 1), TracePeak::Encoder);
 }
 
 #[test]
 fn trace_output_peak_counts_all_block_descriptors() {
-    let model = tiny_model(4, 16);
-    let config = model.config();
-    let fixture = fixture_bytes(config);
-    let block_count = config.num_layers;
-    let retained_trace_bytes =
-        (block_count + 2) * fixture.snapshot + block_count * size_of::<Vec<f32>>();
-    // Sixteen quantiles make the output residual projection dominate the
-    // earlier encoder peak, including the descriptor vector's spare capacity.
-    let future_encoder_bytes = config.d_model * size_of::<f32>();
-    let projection_hidden_bytes = config.d_ff * size_of::<f32>();
-    let prediction_and_residual_bytes =
-        2 * config.quantiles.len() * config.patch_size * size_of::<f32>();
-    let expected_peak_bytes = fixture.run
-        + retained_trace_bytes
-        + future_encoder_bytes
-        + projection_hidden_bytes
-        + prediction_and_residual_bytes;
-    assert_trace_peak("trace output", model, expected_peak_bytes);
+    assert_trace_peak(tiny_model(4, 16), TracePeak::Output);
 }
 
 #[test]
