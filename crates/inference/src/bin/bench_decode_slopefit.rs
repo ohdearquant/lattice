@@ -38,8 +38,10 @@
 //!
 //! # Output (stdout)
 //!
-//!   One tagged line per measured repeat:
+//!   Two tagged lines per measured repeat: the full run, then the one-token run
+//!   timed beside it in the same repeat (`order` says which of the two ran first):
 //!     SLOPEFIT `ctx=<N> tokens=<actual> warmup_ms=0.0 measure_ms=<f> rep=<i>`
+//!     SLOPEFIT_PREFILL1 `ctx=<N> tokens=<actual> measure_ms=<f> rep=<i> order=<before|after>`
 //!
 //!   Plus `SLOPEFIT_META` lines carrying data the post-processor needs for its
 //!   ADR-064 TBV self-checks (KV-cache-cap corruption, token-count sanity):
@@ -236,15 +238,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             metal.reset_state();
             let _ = metal.generate(&prompt, &tokenizer, &make_cfg(warmup_tokens))?;
 
-            // Measurement phase: fresh reset → identical KV state each repeat.
-            metal.reset_state();
-            let t = std::time::Instant::now();
-            let result = metal.generate(&prompt, &tokenizer, &make_cfg(measure_tokens))?;
-            let measure_ms = t.elapsed().as_secs_f64() * 1000.0;
-            let actual_tokens = result.generated_tokens;
+            // Measurement phase: fresh reset → identical KV state for every timed run.
+            // The full run times prefill plus `tokens - 1` decode steps. A one-token run
+            // in the same repeat times the prefill alone, so their difference is decode
+            // time. It runs before the full run on even repeats and after it on odd
+            // repeats, so drift within a repeat falls on both orders equally.
+            let prefill_first = rep % 2 == 0;
+            let mut prefill1 = (0.0_f64, 0_usize);
+            let mut full = (0.0_f64, 0_usize);
+            for is_prefill1 in [prefill_first, !prefill_first] {
+                let n_tokens = if is_prefill1 { 1 } else { measure_tokens };
+                metal.reset_state();
+                let t = std::time::Instant::now();
+                let result = metal.generate(&prompt, &tokenizer, &make_cfg(n_tokens))?;
+                let timed = (t.elapsed().as_secs_f64() * 1000.0, result.generated_tokens);
+                if is_prefill1 {
+                    prefill1 = timed;
+                } else {
+                    full = timed;
+                }
+            }
+            let (prefill1_ms, prefill1_tokens) = prefill1;
+            let (measure_ms, actual_tokens) = full;
+            let order = if prefill_first { "before" } else { "after" };
 
             println!(
                 "SLOPEFIT ctx={ctx} tokens={actual_tokens} warmup_ms=0.0 measure_ms={measure_ms:.3} rep={rep}"
+            );
+            println!(
+                "SLOPEFIT_PREFILL1 ctx={ctx} tokens={prefill1_tokens} measure_ms={prefill1_ms:.3} rep={rep} order={order}"
             );
         }
     }
