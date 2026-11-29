@@ -2039,3 +2039,59 @@ fn present_eos_token_id_is_read_unchanged() {
 }
 
 mod validation_bounds;
+
+/// A `layer_types` array the file supplies is the checkpoint's own layer mix. When its
+/// length disagrees with `num_hidden_layers` the parse refuses, naming the field as the
+/// file spells it, instead of loading the pattern `full_attention_interval` computes.
+#[test]
+fn supplied_layer_types_of_the_wrong_length_is_refused_in_both_forms() {
+    for (form, json, prefix) in [
+        ("wrapped", wrapped_config_json(), "text_config."),
+        ("flat", flat_config_json(), ""),
+    ] {
+        let five_layers = json.replace(r#""num_hidden_layers": 4,"#, r#""num_hidden_layers": 5,"#);
+        assert_ne!(five_layers, json, "{form}: fixture edit did not apply");
+        let err = Qwen35Config::from_config_json_str(&five_layers)
+            .expect_err("a 4-entry layer_types for 5 layers must be refused")
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "{prefix}layer_types has 4 entries but {prefix}num_hidden_layers is 5"
+            )),
+            "{form}: wrong error: {err}"
+        );
+        if prefix.is_empty() {
+            assert!(
+                !err.contains("text_config."),
+                "{form}: a flat file's error must not claim a text_config prefix: {err}"
+            );
+        }
+        // Control: the unedited fixture, whose four entries match, still parses.
+        assert!(
+            Qwen35Config::from_config_json_str(&json).is_ok(),
+            "{form}: matching layer_types must parse"
+        );
+    }
+}
+
+/// Presence is read from the file, not inferred from the parsed value: with
+/// `layer_types` absent the container default carries the preset's 40 entries, and the
+/// pattern is still computed from `full_attention_interval` for the file's layer count.
+#[test]
+fn absent_layer_types_is_still_computed_when_the_preset_length_differs() {
+    for (form, json) in [
+        (
+            "wrapped",
+            r#"{"text_config": {"num_hidden_layers": 4, "full_attention_interval": 4}}"#,
+        ),
+        (
+            "flat",
+            r#"{"num_hidden_layers": 4, "hidden_size": 2048, "full_attention_interval": 4}"#,
+        ),
+    ] {
+        assert_ne!(Qwen35Config::default().layer_types.len(), 4);
+        let cfg = Qwen35Config::from_config_json_str(json)
+            .unwrap_or_else(|e| panic!("{form}: absent layer_types must be computed: {e}"));
+        assert_eq!(cfg.layer_types, compute_layer_types(4, 4), "{form}");
+    }
+}
