@@ -111,6 +111,34 @@ fn mismatched_existing_or_download_never_overwrites_or_publishes() {
 }
 
 #[test]
+fn config_stage_cleanup_waits_for_verified_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_stage = dir.path().join(".config.json.part-99-1");
+    let other_stage = dir.path().join(".config.bin.part-99-1");
+    fs::write(&target_stage, b"old JSON stage").unwrap();
+    fs::write(&other_stage, b"old binary stage").unwrap();
+    let pin = digest(GOOD);
+
+    let result = materialize_with(dir.path(), Some(&pin), false, || {
+        Err(InferenceError::Download("simulated fetch failure".into()))
+    });
+    assert!(matches!(result, Err(InferenceError::Download(_))));
+    assert_eq!(fs::read(&target_stage).unwrap(), b"old JSON stage");
+
+    let result = materialize_with(dir.path(), Some(&pin), false, || reader(BAD));
+    assert!(matches!(
+        result,
+        Err(InferenceError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(fs::read(&target_stage).unwrap(), b"old JSON stage");
+
+    let result = materialize_with(dir.path(), Some(&pin), false, || reader(GOOD)).unwrap();
+    assert_eq!(result, ConfigMaterialization::Created);
+    assert!(!target_stage.exists());
+    assert_eq!(fs::read(&other_stage).unwrap(), b"old binary stage");
+}
+
+#[test]
 fn offline_missing_config_never_fetches() {
     let dir = tempfile::tempdir().unwrap();
     let result = materialize_with(dir.path(), Some(&digest(GOOD)), true, || {

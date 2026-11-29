@@ -12,8 +12,13 @@ point at its original path, `lattice_inference::download::ensure_model_files`.
 Within each cached model directory, downloads use `.<filename>.part-<pid>-<sequence>`
 until the artifact is ready to publish. A per-target `.<filename>.lock` file
 persists between downloads so concurrent waiters always lock the same inode.
-The next writer for that target removes its stale stages, including the
-legacy `.part` path.
+The downloader attempts cleanup when allocating a stage, after opening the
+download body. Config downloads also verify the body before stage allocation.
+A cleanup error aborts allocation. Unique stage names encode the full target
+filename, so their cleanup matches that exact target. Cleanup also removes
+the legacy path formed by replacing the target's extension with `.part`.
+Different targets can share that legacy path, such as `config.json` and
+`config.bin` both mapping to `config.part`.
 
 ## Crate reference
 
