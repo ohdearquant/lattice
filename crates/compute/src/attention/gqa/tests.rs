@@ -218,6 +218,23 @@ fn non_divisible_head_config_panics() {
 }
 
 #[test]
+#[should_panic(expected = "head_dim must be > 0")]
+fn zero_head_dim_panics_before_unsafe_blas() {
+    let cfg = GqaConfig {
+        num_heads: 2,
+        num_kv_heads: 1,
+        head_dim: 0,
+    };
+    let seq_len = 3usize;
+    let q: Vec<f32> = Vec::new();
+    let k: Vec<f32> = Vec::new();
+    let v: Vec<f32> = Vec::new();
+    let mut out: Vec<f32> = Vec::new();
+    let mut scratch = GqaScratch::default();
+    apply_gqa_attention(&q, &k, &v, &mut out, seq_len, cfg, &mut scratch);
+}
+
+#[test]
 #[should_panic(expected = "k_buf length mismatch")]
 fn short_buffer_panics_before_unsafe_blas() {
     // A too-short K buffer must fail fast at the release-active length assert at

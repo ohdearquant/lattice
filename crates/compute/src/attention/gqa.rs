@@ -104,6 +104,10 @@ pub fn apply_gqa_attention(
         0,
         "num_heads must be divisible by num_kv_heads"
     );
+    // A zero head_dim makes every buffer empty, so the length asserts below pass for any
+    // seq_len, while the strided-BLAS call takes head_dim and kv_dim as leading dimensions,
+    // which BLAS requires to be at least 1, and the score scale becomes 1/0.
+    assert!(cfg.head_dim > 0, "head_dim must be > 0");
     let groups = cfg.groups();
     let q_dim = cfg.q_dim();
     let kv_dim = cfg.kv_dim();
