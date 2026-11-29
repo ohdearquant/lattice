@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 mod config;
 mod staging;
 pub use config::{ConfigMaterialization, materialize_pinned_config};
+pub use staging::is_partial_download_file;
 #[cfg(all(test, feature = "download", not(target_arch = "wasm32")))]
 use test_support::{
     DOWNLOAD_BODY_IDLE_OVERRIDE, create_download_target, download_lock_path, write_download_body,
@@ -524,7 +525,7 @@ fn sha256_hex(path: &Path) -> Result<String, InferenceError> {
 #[cfg(all(test, feature = "download", not(target_arch = "wasm32")))]
 mod test_support {
     pub(super) use super::staging::{
-        create_target as create_download_target, lock_path as download_lock_path,
+        lock_path as download_lock_path, test_support::create_target as create_download_target,
     };
     use super::{InferenceError, Path, staging, write_download_body_locked};
 
