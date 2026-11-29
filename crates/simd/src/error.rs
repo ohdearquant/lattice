@@ -21,6 +21,18 @@ pub enum SimdError {
         /// Tier actually supplied.
         actual: QuantizationTier,
     },
+
+    /// A prepared SIMD operation received a query and stored data of the same tier with
+    /// different dimension counts.
+    #[error("dimension mismatch in {op}: expected {expected}, got {actual}")]
+    DimensionMismatch {
+        /// Name of the operation where the mismatch was detected.
+        op: &'static str,
+        /// Dimension count of the stored data.
+        expected: usize,
+        /// Dimension count of the prepared query.
+        actual: usize,
+    },
 }
 
 /// **Unstable**: result type alias for prepared quantized-tier operations.
