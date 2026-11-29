@@ -508,6 +508,31 @@ fn a_pair_mixing_peft_and_mlx_key_forms_is_refused() {
 }
 
 #[test]
+fn a_pair_split_across_blocks_is_refused() {
+    let a_key = format!("{Q_PREFIX}.lora_A.weight");
+    let b_key = "base_model.model.model.layers.0.mlp.q_proj.lora_B.weight";
+    let bytes = adapter_bytes(&[
+        (&a_key, &[0.5, -1.0], &[1, 2]),
+        (b_key, &[2.0, 3.0], &[2, 1]),
+    ]);
+    let err = decode_peft_safetensors(&bytes).unwrap_err();
+    assert!(matches!(err, LoraError::Format(_)), "got {err:?}");
+    let msg = err.message();
+    assert!(
+        msg.contains("layer 0 module 'q_proj' under different blocks"),
+        "got {msg}"
+    );
+    assert!(msg.contains(&a_key) && msg.contains(b_key), "got {msg}");
+
+    let same_block = adapter_bytes(&[
+        (&a_key, &[0.5, -1.0], &[1, 2]),
+        (&format!("{Q_PREFIX}.lora_B.weight"), &[2.0, 3.0], &[2, 1]),
+    ]);
+    let decoded = decode_peft_safetensors(&same_block).unwrap();
+    assert!(decoded.layers.contains_key(&(0, "q_proj".to_string())));
+}
+
+#[test]
 fn a_file_mixing_peft_and_mlx_modules_is_refused() {
     let k_prefix = "base_model.model.model.layers.0.self_attn.k_proj";
     let peft_a = format!("{Q_PREFIX}.lora_A.weight");
