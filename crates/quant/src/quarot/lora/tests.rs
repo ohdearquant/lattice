@@ -13,6 +13,16 @@ fn synthetic_vector(len: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// Pre-fusion norms for a one-layer model with distinct, nonzero weights.
+fn one_layer_norms(hidden_dim: usize) -> PrefusionNorms {
+    PrefusionNorms::new(
+        hidden_dim,
+        vec![synthetic_vector(hidden_dim, 900)],
+        vec![synthetic_vector(hidden_dim, 901)],
+    )
+    .unwrap()
+}
+
 fn matvec(mat: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     assert_eq!(x.len(), cols);
     (0..rows)
@@ -258,7 +268,10 @@ fn rotate_adapter_batch_applies_both_sides() {
         },
     ];
 
-    let report = rotate_adapter_for_quarot(layers, seed, hidden_dim, &plan).unwrap();
+    let norms = one_layer_norms(hidden_dim);
+    let report =
+        rotate_adapter_for_quarot_with_prefusion_norms(layers, seed, hidden_dim, &plan, &norms)
+            .unwrap();
 
     assert_eq!(report.num_a_rotated(), 1);
     assert_eq!(report.num_b_rotated(), 1);
@@ -342,8 +355,11 @@ fn rotate_adapter_input_side_dimension_mismatch_rejected() {
         d_out: 64,
     }];
 
-    let result = rotate_adapter_for_quarot(layers, 7, 64, &plan);
-    assert!(result.is_err());
+    let norms = one_layer_norms(64);
+    let err = rotate_adapter_for_quarot_with_prefusion_norms(layers, 7, 64, &plan, &norms)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("d_in=32"), "{err}");
 }
 
 #[test]
@@ -396,4 +412,167 @@ fn b_rotation_deterministic_across_calls() {
     rotate_b_output_side(&mut b2, d_out, rank, &r).unwrap();
 
     assert_eq!(b1, b2, "same seed must produce identical B rotation");
+}
+
+// --- Pre-fusion norms (ADR-045 Amendment 1) ---
+
+#[test]
+fn rotate_adapter_without_prefusion_norms_refuses_input_side_before_touching_any_matrix() {
+    let hidden_dim = 64;
+    let rank = 4;
+    let plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    let mut a_o = synthetic_vector(rank * hidden_dim, 700);
+    let mut b_o = synthetic_vector(hidden_dim * rank, 701);
+    let mut a_g = synthetic_vector(rank * hidden_dim, 702);
+    let mut b_g = synthetic_vector(hidden_dim * rank, 703);
+    let originals = (a_o.clone(), b_o.clone(), a_g.clone(), b_g.clone());
+
+    let layers = vec![
+        LoraLayerMut {
+            layer_idx: 0,
+            module: "o_proj",
+            a: a_o.as_mut_slice(),
+            b: b_o.as_mut_slice(),
+            rank,
+            d_in: hidden_dim,
+            d_out: hidden_dim,
+        },
+        LoraLayerMut {
+            layer_idx: 2,
+            module: "gate_proj",
+            a: a_g.as_mut_slice(),
+            b: b_g.as_mut_slice(),
+            rank,
+            d_in: hidden_dim,
+            d_out: hidden_dim,
+        },
+    ];
+    let err = rotate_adapter_for_quarot(layers, 7, hidden_dim, &plan).unwrap_err();
+    match &err {
+        InferenceError::QuarotPrefusionNormsMissing { layer, module } => {
+            assert_eq!((*layer, module.as_str()), (2, "gate_proj"));
+        }
+        other => panic!("expected QuarotPrefusionNormsMissing, got {other}"),
+    }
+    assert_eq!(
+        (a_o, b_o, a_g, b_g),
+        originals,
+        "a refusal must modify nothing"
+    );
+}
+
+#[test]
+fn rotate_adapter_without_prefusion_norms_still_rotates_an_output_side_only_adapter() {
+    let hidden_dim = 64;
+    let rank = 4;
+    let plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    let mut a = synthetic_vector(rank * hidden_dim, 710);
+    let mut b = synthetic_vector(hidden_dim * rank, 711);
+    let b_orig = b.clone();
+    let report = rotate_adapter_for_quarot(
+        vec![LoraLayerMut {
+            layer_idx: 0,
+            module: "down_proj",
+            a: a.as_mut_slice(),
+            b: b.as_mut_slice(),
+            rank,
+            d_in: hidden_dim,
+            d_out: hidden_dim,
+        }],
+        7,
+        hidden_dim,
+        &plan,
+    )
+    .unwrap();
+    assert_eq!(report.num_b_rotated(), 1);
+    assert_ne!(b, b_orig);
+}
+
+#[test]
+fn rotate_adapter_with_prefusion_norms_applies_one_plus_gamma_before_the_rotation() {
+    let hidden_dim = 64;
+    let rank = 4;
+    let seed = 11_u64;
+    let plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    let norms = one_layer_norms(hidden_dim);
+    for (module, kind) in [
+        ("v_proj", PrefusionNormKind::InputLayernorm),
+        ("up_proj", PrefusionNormKind::PostAttentionLayernorm),
+    ] {
+        let a = synthetic_vector(rank * hidden_dim, 720);
+        let mut rotated = a.clone();
+        let mut b = synthetic_vector(hidden_dim * rank, 721);
+        rotate_adapter_for_quarot_with_prefusion_norms(
+            vec![LoraLayerMut {
+                layer_idx: 0,
+                module,
+                a: rotated.as_mut_slice(),
+                b: b.as_mut_slice(),
+                rank,
+                d_in: hidden_dim,
+                d_out: hidden_dim,
+            }],
+            seed,
+            hidden_dim,
+            &plan,
+            &norms,
+        )
+        .unwrap();
+
+        let gamma = norms.weight(0, kind).unwrap();
+        let mut expected = a.clone();
+        for row in expected.chunks_exact_mut(hidden_dim) {
+            for (v, g) in row.iter_mut().zip(gamma) {
+                *v *= 1.0 + g;
+            }
+        }
+        let r = RandomizedHadamard::new(seed, hidden_dim).unwrap();
+        counter_rotate_a(&mut expected, rank, hidden_dim, &r).unwrap();
+        assert_eq!(rotated, expected, "{module}");
+    }
+}
+
+#[test]
+fn rotate_adapter_with_prefusion_norms_refuses_another_hidden_dim_and_a_layer_past_them() {
+    let rank = 4;
+    let plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    let mut a = synthetic_vector(rank * 64, 730);
+    let mut b = synthetic_vector(64 * rank, 731);
+    let err = rotate_adapter_for_quarot_with_prefusion_norms(
+        vec![LoraLayerMut {
+            layer_idx: 0,
+            module: "q_proj",
+            a: a.as_mut_slice(),
+            b: b.as_mut_slice(),
+            rank,
+            d_in: 64,
+            d_out: 64,
+        }],
+        7,
+        64,
+        &plan,
+        &one_layer_norms(32),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("hidden_dim 32"), "{err}");
+
+    let err = rotate_adapter_for_quarot_with_prefusion_norms(
+        vec![LoraLayerMut {
+            layer_idx: 1,
+            module: "q_proj",
+            a: a.as_mut_slice(),
+            b: b.as_mut_slice(),
+            rank,
+            d_in: 64,
+            d_out: 64,
+        }],
+        7,
+        64,
+        &plan,
+        &one_layer_norms(64),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("past the 1 layers"), "{err}");
 }

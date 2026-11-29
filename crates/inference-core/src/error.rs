@@ -40,6 +40,14 @@ pub enum InferenceError {
     /// specific condition by type instead of pattern-matching the message
     /// text.
     GrammarConstraintBlocked(String),
+    /// A LoRA adapter with an input-side module was loaded onto a QuaRot-rotated base
+    /// without that base's pre-fusion RMSNorm weights (ADR-045 Amendment 1). The
+    /// rotation alone would drop the `(1 + γ)` scale the converter folded into the
+    /// base weights, so the load is refused.
+    QuarotPrefusionNormsMissing {
+        layer: usize,
+        module: String,
+    },
 }
 
 impl Display for InferenceError {
@@ -74,6 +82,14 @@ impl Display for InferenceError {
             Self::GrammarConstraintBlocked(msg) => {
                 write!(f, "Grammar constraint blocked: {msg}")
             }
+            Self::QuarotPrefusionNormsMissing { layer, module } => write!(
+                f,
+                "QuaRot base has no pre-fusion norm weights for LoRA module '{module}' on \
+                 layer {layer}: reconvert the base with a converter that records \
+                 prefusion_norms in quantize_index.json, or load the adapter with the \
+                 unconverted checkpoint's norm weights through the explicit pre-fusion entry \
+                 point"
+            ),
         }
     }
 }
@@ -101,5 +117,20 @@ mod tests {
     fn invalid_input_display() {
         let e = InferenceError::InvalidInput("Empty prompt".into());
         assert_eq!(e.to_string(), "Invalid input: Empty prompt");
+    }
+
+    #[test]
+    fn quarot_prefusion_norms_missing_display_names_module_and_both_remedies() {
+        let e = InferenceError::QuarotPrefusionNormsMissing {
+            layer: 3,
+            module: "q_proj".into(),
+        };
+        let text = e.to_string();
+        assert!(
+            text.contains("'q_proj'") && text.contains("layer 3"),
+            "{text}"
+        );
+        assert!(text.contains("reconvert"), "{text}");
+        assert!(text.contains("explicit pre-fusion entry point"), "{text}");
     }
 }

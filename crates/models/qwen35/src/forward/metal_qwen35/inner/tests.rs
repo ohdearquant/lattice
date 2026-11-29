@@ -9,6 +9,7 @@ mod grammar;
 mod layers;
 mod lm_head;
 mod lora;
+mod lora_prefusion;
 mod moe;
 mod moe_device_route;
 mod mtp_hidden_tap;

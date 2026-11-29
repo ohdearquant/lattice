@@ -998,6 +998,9 @@ mod weights_parity {
     }
 }
 
+#[path = "support/quarot_prefusion_parity.rs"]
+mod quarot_prefusion_parity;
+
 mod quant_parity {
     use lattice_inference::quant as facade;
     use lattice_quant as extracted;
