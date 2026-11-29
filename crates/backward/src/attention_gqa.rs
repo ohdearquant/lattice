@@ -38,6 +38,8 @@ pub struct AttnCache {
     pub rope_dim: usize,
     pub cos_vals: Vec<Vec<f32>>,
     pub sin_vals: Vec<Vec<f32>>,
+    /// RMSNorm epsilon the forward used for q_norm and k_norm; the backward reuses it.
+    pub norm_eps: f32,
 }
 
 /// Gradients of the GQA attention w.r.t. LoRA params and input.
@@ -121,6 +123,7 @@ pub(crate) fn gqa_backward_with<M: BackwardMath>(
         rope_dim,
         cos_vals,
         sin_vals,
+        norm_eps,
     } = cache;
 
     let q_dim = num_q_heads * head_dim;
@@ -205,7 +208,7 @@ pub(crate) fn gqa_backward_with<M: BackwardMath>(
     }
 
     // ---- Phase 2: per-position rope → norm (RAW pre-norm input) → projection ----
-    let eps = 1e-6f32;
+    let eps = *norm_eps;
 
     for t in 0..*seq_len {
         let x_t = &x_input[t * hidden..(t + 1) * hidden];
@@ -623,6 +626,7 @@ pub fn gqa_forward_with_cache(
         rope_dim,
         cos_vals,
         sin_vals,
+        norm_eps: eps,
     };
     (output, cache)
 }
@@ -655,7 +659,18 @@ mod tests {
         run_gqa_lora_gradcheck(true);
     }
 
+    // A large norm eps shrinks the normed Q signal, so a 1e-3 f32 central
+    // difference is dominated by rounding on the q-path LoRA grads; 1e-2 is not.
+    #[test]
+    fn gqa_lora_gradcheck_with_large_norm_eps() {
+        run_gqa_lora_gradcheck_with_eps(false, 0.1, 1e-2);
+    }
+
     fn run_gqa_lora_gradcheck(forced: bool) {
+        run_gqa_lora_gradcheck_with_eps(forced, 1e-6, 1e-3);
+    }
+
+    fn run_gqa_lora_gradcheck_with_eps(forced: bool, eps_norm: f32, fd_eps: f32) {
         let seq_len = 3;
         let hidden = 8;
         let num_q_heads = 2;
@@ -665,7 +680,6 @@ mod tests {
         let lora_rank = 2;
         let lora_alpha = 4.0f32;
         let lora_scale = lora_alpha / lora_rank as f32;
-        let eps_norm = 1e-6f32;
 
         let q_dim = num_q_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
@@ -813,8 +827,6 @@ mod tests {
         } else {
             grads
         };
-        let fd_eps = 1e-3f32;
-
         // FD for grad_A_q
         let mut fd_a_q = vec![0.0f32; lora_rank * hidden];
         for k in 0..lora_rank * hidden {
