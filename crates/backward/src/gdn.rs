@@ -976,9 +976,6 @@ pub(crate) fn gdn_backward_with<M: BackwardMath>(
         let dx_t = &mut grad_inputs[t * hidden..(t + 1) * hidden];
         for j in 0..output_dim {
             let dz_j = d_z_proj[j];
-            if dz_j.abs() < f32::EPSILON {
-                continue;
-            }
             for i in 0..hidden {
                 dx_t[i] += in_proj_z[j * hidden + i] * dz_j;
             }
@@ -1320,9 +1317,6 @@ pub(crate) fn gdn_backward_with<M: BackwardMath>(
         let dx_t = &mut grad_inputs[t * hidden..(t + 1) * hidden];
         for j in 0..qkv_dim {
             let dq = d_qkv_proj_all[t * qkv_dim + j];
-            if dq.abs() < f32::EPSILON {
-                continue;
-            }
             for i in 0..hidden {
                 dx_t[i] += in_proj_qkv[j * hidden + i] * dq;
             }
@@ -1893,6 +1887,81 @@ mod tests {
             assert!(
                 v.abs() < 1e-10,
                 "zero upstream grad should give zero input grad at [{i}], got {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn input_grad_scales_linearly_with_a_tiny_upstream_grad() {
+        let hidden = 16;
+        let num_kh = 1;
+        let num_vh = 1;
+        let key_dim = 4;
+        let value_dim = 4;
+        let kernel_size = 2;
+        let seq_len = 3;
+
+        let cfg = tiny_cfg(hidden, num_kh, num_vh, key_dim, value_dim, kernel_size);
+        let weights = make_tiny_weights(hidden, num_kh, num_vh, key_dim, value_dim, kernel_size, 7);
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+        let scale = 1.0 / (key_dim as f32).sqrt();
+
+        let mut rng = Rng::new(889);
+        let mut inputs = vec![0.0f32; seq_len * hidden];
+        rng.fill(&mut inputs, -0.5, 0.5);
+        let mut grad_out = vec![0.0f32; seq_len * hidden];
+        rng.fill(&mut grad_out, -0.5, 0.5);
+
+        let mut saved = GdnSaved::new(
+            seq_len,
+            num_kh,
+            num_vh,
+            key_dim,
+            value_dim,
+            hidden,
+            qkv_dim,
+            output_dim,
+            kernel_size,
+            scale,
+            cfg.rms_norm_eps,
+        );
+        let mut outputs = vec![0.0f32; seq_len * hidden];
+        gdn_forward_save(
+            &inputs,
+            &weights,
+            &cfg,
+            &mut saved,
+            &mut outputs,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+            0.0,
+        );
+
+        const TINY: f32 = 1e-9;
+        let dx = gdn_backward(&grad_out, &saved, &weights).dx;
+        let tiny_grad_out: Vec<f32> = grad_out.iter().map(|g| g * TINY).collect();
+        let dx_tiny = gdn_backward(&tiny_grad_out, &saved, &weights).dx;
+
+        let max_dx = dx.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            max_dx > 1e-6,
+            "reference input grad is degenerate: {max_dx}"
+        );
+        for (i, (&big, &tiny)) in dx.iter().zip(&dx_tiny).enumerate() {
+            let want = big * TINY;
+            assert!(
+                (tiny - want).abs() <= 1e-4 * max_dx * TINY,
+                "input grad at [{i}] did not scale with the upstream grad: got {tiny:e}, want {want:e}"
             );
         }
     }
