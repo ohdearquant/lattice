@@ -220,6 +220,25 @@ fn corpus_goldens_decode_round_trips_plain_text() {
 // ---------------------------------------------------------------------
 
 #[test]
+fn revised_vocabulary_cases_are_present_in_the_publisher_goldens() {
+    let corpus = load_corpus();
+    let case = |text: &str| {
+        corpus
+            .iter()
+            .find(|case| case.text == text)
+            .unwrap_or_else(|| panic!("missing tokenizer case {text:?}"))
+    };
+    assert_eq!(case("𡉺").ids, [478, 399, 375, 424]);
+    assert_eq!(case("AWSJavaScript").ids, [55205, 44195]);
+    let decode = load_decode_goldens();
+    let pruned = decode
+        .iter()
+        .find(|case| case.ids == [249788])
+        .expect("missing pruned vocabulary ID");
+    assert_eq!(pruned.decoded, "<glitch_pruned_249788>");
+}
+
+#[test]
 fn byte_fallback_decode_matches_exact_hf_output() {
     let cases = load_decode_goldens();
     assert!(

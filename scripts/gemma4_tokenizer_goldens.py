@@ -89,6 +89,7 @@ DECODE_CASES: list[tuple[str, list[int]]] = [
     ("decode_two_byte_incomplete_run", [467, 381]),
     ("decode_valid_three_byte_fallback_run", [467, 381, 409]),
     ("decode_incomplete_run_then_ordinary_token", [467, 381, "a"]),
+    ("decode_pruned_vocab_id", [249788]),
 ]
 
 # Runtime versions this script was validated against (pinned in uv.lock as
@@ -105,6 +106,8 @@ EXPECTED_JINJA2_VERSION = "3.1.6"
 # image/audio wrapper markers, and thought/tool markers.
 CORPUS: list[tuple[str, str, str]] = [
     ("ascii_ordinary", "text", "The quick brown fox jumps over the lazy dog."),
+    ("removed_vocabulary_character", "byte_fallback", "𡉺"),
+    ("removed_merge_aws_javascript", "text", "AWSJavaScript"),
     (
         "ascii_punctuation",
         "text",
