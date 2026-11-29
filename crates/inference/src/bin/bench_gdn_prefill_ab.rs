@@ -395,7 +395,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // --interleaved: toggle the two arms (chunked/serial) per repeat rather than
     // running all repeats of one arm before the other, so thermal/clock drift over
     // the run lands symmetrically on both arms instead of biasing whichever arm
-    // runs second. Off by default to keep today's acquisition order unchanged.
+    // runs second. The arm that runs first alternates by repeat, so an effect of
+    // running first or second in a pair also lands on both arms. Each sweep also
+    // reports the median of the per-repeat serial/chunked ratios, which compares
+    // the two arms inside each pair. Off by default to keep today's acquisition
+    // order unchanged.
     let interleaved: bool = std::env::args().any(|a| a == "--interleaved");
     if interleaved {
         eprintln!("[bench] mode=interleaved (per-prefill arm toggling)");
@@ -577,6 +581,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             suspect: iqr_pct_of_median > 15.0,
         }
     }
+    fn paired_ratio_median(serial: &[f64], chunked: &[f64]) -> f64 {
+        let mut ratios: Vec<f64> = serial.iter().zip(chunked).map(|(s, c)| s / c).collect();
+        ratios.sort_by(f64::total_cmp);
+        let n = ratios.len();
+        if n % 2 == 1 {
+            ratios[n / 2]
+        } else {
+            (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0
+        }
+    }
 
     struct RowResult {
         length: usize,
@@ -651,13 +665,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut total_samples: [Vec<f64>; 2] =
                 [Vec::with_capacity(repeats), Vec::with_capacity(repeats)];
-            for _ in 0..repeats {
-                for (i, &(chunked, _)) in prod_arms.iter().enumerate() {
-                    state.set_gdn_chunked(chunked);
+            for repeat in 0..repeats {
+                let order = if repeat % 2 == 0 { [0, 1] } else { [1, 0] };
+                for i in order {
+                    state.set_gdn_chunked(prod_arms[i].0);
                     state.reset_state();
                     total_samples[i].push(run_once_production(&mut state, &tokens)?);
                 }
             }
+            eprintln!(
+                "[bench] len={length:6} serial_prod/chunked_prod paired ratio median={:.4} \
+                 over {repeats} pairs (production calibration)",
+                paired_ratio_median(&total_samples[1], &total_samples[0]),
+            );
             for (i, &(_, path_name)) in prod_arms.iter().enumerate() {
                 let total = stats(std::mem::take(&mut total_samples[i]));
                 eprintln!(
@@ -737,9 +757,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 [Vec::with_capacity(repeats), Vec::with_capacity(repeats)];
             let mut non_gdn_samples: [Vec<f64>; 2] =
                 [Vec::with_capacity(repeats), Vec::with_capacity(repeats)];
-            for _ in 0..repeats {
-                for (i, &(chunked, _)) in isolated_arms.iter().enumerate() {
-                    state.set_gdn_chunked(chunked);
+            for repeat in 0..repeats {
+                let order = if repeat % 2 == 0 { [0, 1] } else { [1, 0] };
+                for i in order {
+                    state.set_gdn_chunked(isolated_arms[i].0);
                     state.reset_state();
                     let t = run_once(&mut state, &tokens)?;
                     gdn_samples[i].push(t.gdn_ms);
@@ -747,6 +768,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     non_gdn_samples[i].push(t.non_gdn_ms);
                 }
             }
+            eprintln!(
+                "[bench] len={length:6} serial/chunked gdn_ms paired ratio median={:.4} \
+                 over {repeats} pairs",
+                paired_ratio_median(&gdn_samples[1], &gdn_samples[0]),
+            );
             for (i, &(_, path_name)) in isolated_arms.iter().enumerate() {
                 let gdn = stats(std::mem::take(&mut gdn_samples[i]));
                 let total = stats(std::mem::take(&mut total_samples[i]));
