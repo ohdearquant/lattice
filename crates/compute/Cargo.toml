@@ -55,6 +55,11 @@ name = "whisper_log_mel"
 path = "benches/whisper_log_mel.rs"
 harness = false
 
+[[bench]]
+name = "vision_attention"
+path = "benches/vision_attention.rs"
+harness = false
+
 [[example]]
 name = "qwen2_audio_stem_fixture"
 path = "examples/qwen2_audio_stem_fixture.rs"

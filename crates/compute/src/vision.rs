@@ -111,6 +111,13 @@ pub fn apply_rope_inplace(x: &mut [f32], cos: &[f32], sin: &[f32]) {
 /// the entire `[n, ...]` sequence is one attention segment).
 /// `qkv`: `[n, 3 * hidden]` with per-row layout `[Q(hidden) | K(hidden) | V(hidden)]`,
 /// each of Q/K/V split into `n_heads` contiguous `head_dim`-wide chunks.
+///
+/// Allocates its scratch for this call; [`multihead_attention_full_into`] reuses a
+/// caller-owned [`MultiheadAttentionScratch`] and output buffer instead.
+///
+/// # Panics
+///
+/// Panics if `n_heads * head_dim != hidden` or `qkv.len() != n * 3 * hidden`.
 pub fn multihead_attention_full(
     qkv: &[f32],
     n: usize,
@@ -119,49 +126,124 @@ pub fn multihead_attention_full(
     head_dim: usize,
     scale: f32,
 ) -> Vec<f32> {
+    assert!(
+        n.checked_mul(hidden).is_some(),
+        "multihead_attention_full: output shape overflow: n*hidden"
+    );
     let mut out = vec![0.0f32; n * hidden];
+    let mut scratch = MultiheadAttentionScratch::default();
+    multihead_attention_full_into(
+        qkv,
+        n,
+        hidden,
+        n_heads,
+        head_dim,
+        scale,
+        &mut scratch,
+        &mut out,
+    );
+    out
+}
+
+/// Per-head buffers for [`multihead_attention_full_into`], grown on demand and kept
+/// across calls.
+#[derive(Debug, Default, Clone)]
+pub struct MultiheadAttentionScratch {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v_t: Vec<f32>,
+    scores: Vec<f32>,
+    head_out: Vec<f32>,
+}
+
+/// [`multihead_attention_full`] into a caller-owned `out` (`[n, hidden]`), using
+/// `scratch` for the per-head buffers. Scores and the value product run through
+/// [`matmul_bt`](crate::forward::cpu::matmul_bt).
+///
+/// # Panics
+///
+/// Panics if `n_heads * head_dim != hidden`, `qkv.len() != n * 3 * hidden` or
+/// `out.len() != n * hidden`.
+#[allow(clippy::too_many_arguments)]
+pub fn multihead_attention_full_into(
+    qkv: &[f32],
+    n: usize,
+    hidden: usize,
+    n_heads: usize,
+    head_dim: usize,
+    scale: f32,
+    scratch: &mut MultiheadAttentionScratch,
+    out: &mut [f32],
+) {
+    assert_eq!(
+        n_heads.checked_mul(head_dim),
+        Some(hidden),
+        "multihead_attention_full: n_heads * head_dim must equal hidden"
+    );
+    assert!(
+        hidden.checked_mul(3).is_some(),
+        "multihead_attention_full: qkv row overflow: 3*hidden"
+    );
+    let row = 3 * hidden;
+    assert_eq!(
+        n.checked_mul(row),
+        Some(qkv.len()),
+        "multihead_attention_full: qkv length must be n * 3 * hidden"
+    );
+    assert_eq!(
+        n.checked_mul(hidden),
+        Some(out.len()),
+        "multihead_attention_full: out length must be n * hidden"
+    );
+    if n == 0 || hidden == 0 {
+        return;
+    }
+    assert!(
+        n.checked_mul(n).is_some(),
+        "multihead_attention_full: score shape overflow: n*n"
+    );
+    let head_len = n * head_dim;
+    let score_len = n * n;
+    scratch.q.resize(head_len, 0.0);
+    scratch.k.resize(head_len, 0.0);
+    scratch.v_t.resize(head_len, 0.0);
+    scratch.head_out.resize(head_len, 0.0);
+    scratch.scores.resize(score_len, 0.0);
 
     for h in 0..n_heads {
-        let mut q_h = vec![0.0f32; n * head_dim];
-        let mut k_h = vec![0.0f32; n * head_dim];
-        let mut v_h = vec![0.0f32; n * head_dim];
-        for i in 0..n {
-            let base = i * 3 * hidden;
-            q_h[i * head_dim..(i + 1) * head_dim]
-                .copy_from_slice(&qkv[base + h * head_dim..base + (h + 1) * head_dim]);
-            k_h[i * head_dim..(i + 1) * head_dim].copy_from_slice(
-                &qkv[base + hidden + h * head_dim..base + hidden + (h + 1) * head_dim],
-            );
-            v_h[i * head_dim..(i + 1) * head_dim].copy_from_slice(
-                &qkv[base + 2 * hidden + h * head_dim..base + 2 * hidden + (h + 1) * head_dim],
-            );
+        let col = h * head_dim;
+        for (i, qkv_row) in qkv.chunks_exact(row).enumerate() {
+            let dst = i * head_dim..(i + 1) * head_dim;
+            scratch.q[dst.clone()].copy_from_slice(&qkv_row[col..col + head_dim]);
+            scratch.k[dst].copy_from_slice(&qkv_row[hidden + col..hidden + col + head_dim]);
+            let v_row = &qkv_row[2 * hidden + col..2 * hidden + col + head_dim];
+            for (d, &v) in v_row.iter().enumerate() {
+                scratch.v_t[d * n + i] = v;
+            }
         }
 
-        let mut scores = vec![0.0f32; n * n];
-        for i in 0..n {
-            let qi = &q_h[i * head_dim..(i + 1) * head_dim];
-            for j in 0..n {
-                let kj = &k_h[j * head_dim..(j + 1) * head_dim];
-                let dot: f32 = qi.iter().zip(kj.iter()).map(|(a, b)| a * b).sum();
-                scores[i * n + j] = dot * scale;
+        crate::forward::cpu::matmul_bt(&scratch.q, &scratch.k, &mut scratch.scores, n, head_dim, n);
+        for score_row in scratch.scores.chunks_exact_mut(n) {
+            for s in score_row.iter_mut() {
+                *s *= scale;
             }
+            softmax_inplace(score_row);
         }
-        for i in 0..n {
-            softmax_inplace(&mut scores[i * n..(i + 1) * n]);
-        }
-        for i in 0..n {
-            let attn_row = &scores[i * n..(i + 1) * n];
-            for j in 0..head_dim {
-                let mut acc = 0.0f32;
-                for k in 0..n {
-                    acc += attn_row[k] * v_h[k * head_dim + j];
-                }
-                out[i * hidden + h * head_dim + j] = acc;
-            }
+        crate::forward::cpu::matmul_bt(
+            &scratch.scores,
+            &scratch.v_t,
+            &mut scratch.head_out,
+            n,
+            n,
+            head_dim,
+        );
+        for (out_row, head_row) in out
+            .chunks_exact_mut(hidden)
+            .zip(scratch.head_out.chunks_exact(head_dim))
+        {
+            out_row[col..col + head_dim].copy_from_slice(head_row);
         }
     }
-
-    out
 }
 
 /// Error-function approximation (Abramowitz & Stegun 7.1.26, max absolute
