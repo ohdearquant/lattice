@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 mod config;
 mod staging;
-pub use config::{ConfigMaterialization, materialize_pinned_config};
+pub use config::{ConfigMaterialization, materialize_pinned_config, verify_pinned_config};
 #[cfg(all(test, feature = "download", not(target_arch = "wasm32")))]
 use test_support::{
     DOWNLOAD_BODY_IDLE_OVERRIDE, create_download_target, download_lock_path, write_download_body,

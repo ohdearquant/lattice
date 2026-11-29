@@ -70,10 +70,7 @@ pub fn materialize_pinned_config(
     cache_dir: &Path,
 ) -> Result<ConfigMaterialization, InferenceError> {
     let model_name = canonical_model_name(model_name)?;
-    let expected = CONFIG_SHA256
-        .iter()
-        .find(|(name, _)| *name == model_name)
-        .and_then(|(_, hash)| *hash);
+    let expected = pinned_config_sha256(model_name);
     let offline = crate::env_switch_enabled("LATTICE_OFFLINE");
     let model_dir = cache_dir.join(model_name);
     materialize_with(&model_dir, expected, offline, || {
@@ -92,6 +89,42 @@ pub fn materialize_pinned_config(
     })
 }
 
+/// **Unstable**: check a managed model's existing `config.json` against its pinned digest.
+///
+/// Returns `Ok(true)` when the file is present and matches the pin, and `Ok(false)` when
+/// it is absent. Nothing is fetched, written or removed. A loader that reads `config.json`
+/// from a managed directory checks it here first: the file sets the model's configuration
+/// and the tokenizer's sequence-length cap, and the managed download does not otherwise
+/// verify it.
+///
+/// # Errors
+///
+/// Returns an error for unsupported models, missing pins, a path that is not a regular
+/// file, a file over the size limit, or a digest mismatch.
+pub fn verify_pinned_config(model_name: &str, cache_dir: &Path) -> Result<bool, InferenceError> {
+    let model_name = canonical_model_name(model_name)?;
+    let expected = valid_pin(pinned_config_sha256(model_name))?;
+    verify_existing(&cache_dir.join(model_name).join("config.json"), expected)
+}
+
+fn pinned_config_sha256(model_name: &str) -> Option<&'static str> {
+    CONFIG_SHA256
+        .iter()
+        .find(|(name, _)| *name == model_name)
+        .and_then(|(_, hash)| *hash)
+}
+
+fn valid_pin(expected: Option<&str>) -> Result<&str, InferenceError> {
+    expected
+        .filter(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or_else(|| InferenceError::Download("missing or invalid pinned config SHA-256".into()))
+}
+
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn fetch_config(url: &str) -> Result<Box<dyn Read>, InferenceError> {
     let response = super::download_agent()
@@ -108,16 +141,7 @@ fn materialize_with(
     offline: bool,
     fetch: impl FnOnce() -> Result<Box<dyn Read>, InferenceError>,
 ) -> Result<ConfigMaterialization, InferenceError> {
-    let expected = expected
-        .filter(|hash| {
-            hash.len() == 64
-                && hash
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-        .ok_or_else(|| {
-            InferenceError::Download("missing or invalid pinned config SHA-256".into())
-        })?;
+    let expected = valid_pin(expected)?;
     let target = model_dir.join("config.json");
     if verify_existing(&target, expected)? {
         return Ok(ConfigMaterialization::AlreadyVerified);

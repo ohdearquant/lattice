@@ -1,4 +1,7 @@
 use super::BertModel;
+use lattice_tokenizer::common::{
+    load_tokenizer_capped_by_config_with_report, load_wordpiece_vocab,
+};
 use lattice_tokenizer::wordpiece::WordPieceTokenizer;
 use lattice_weights::consumed::WeightDigestMode;
 use lattice_weights::test_fixtures::bert_namespace::{
@@ -95,6 +98,71 @@ fn managed_vocab_directory_report_names_only_the_pinned_vocab() {
         !names.iter().any(|name| name.ends_with("/tokenizer.json")),
         "{names:?}"
     );
+}
+
+#[test]
+fn managed_directory_takes_the_length_cap_from_config_alone() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["bge-small-en-v1.5", "multilingual-e5-small"] {
+        let dir = root.path().join(name);
+        write_model(&dir);
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"model_max_length": 8}"#,
+        )
+        .unwrap();
+
+        let direct = BertModel::from_directory(&dir).unwrap();
+        assert_eq!(direct.tokenizer().max_seq_len(), 8, "{name}");
+
+        let managed = BertModel::from_managed_directory(&dir).unwrap();
+        assert_eq!(managed.tokenizer().max_seq_len(), 32, "{name}");
+
+        let reported = BertModel::from_managed_directory_with_digest_mode(
+            &dir,
+            WeightDigestMode::Header,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(reported.tokenizer().max_seq_len(), 32, "{name}");
+        let names: Vec<&str> = reported
+            .load_report()
+            .unwrap()
+            .tokenizer()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.ends_with("/tokenizer_config.json")),
+            "{name}: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn config_capped_tokenizer_without_config_uses_the_default_cap() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("vocab.txt"), VOCAB).unwrap();
+    std::fs::write(
+        root.path().join("tokenizer_config.json"),
+        r#"{"model_max_length": 8}"#,
+    )
+    .unwrap();
+
+    assert_eq!(load_wordpiece_vocab(root.path()).unwrap().max_seq_len(), 8);
+    for wordpiece_vocab_only in [true, false] {
+        let (tokenizer, report) =
+            load_tokenizer_capped_by_config_with_report(root.path(), wordpiece_vocab_only).unwrap();
+        assert_eq!(tokenizer.max_seq_len(), 512);
+        let names: Vec<&str> = report
+            .inputs
+            .iter()
+            .map(|input| input.logical_identifier.as_str())
+            .collect();
+        assert_eq!(names, ["vocab.txt"]);
+    }
 }
 
 #[test]
