@@ -273,3 +273,89 @@ Steps 1-4 complete. Prefill falls back to sequential when adapter active (no bat
   the shipped decode mixture uses weighted rank-sum CPU pre-blend, not W2 barycenter transport
 - Hu et al. 2021, "LoRA: Low-Rank Adaptation of Large Language Models", arXiv:2106.09685
 - Ashkboos et al. 2024, "QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs", arXiv:2404.00456
+
+## Amendment 1 (2026-11-28): input-side correction under RMSNorm fusion
+
+The accepted body above is unchanged. This amendment corrects the input-side derivation in §The Math and adds the artifact and loader contract it requires.
+
+### What the derivation missed
+
+§The Math treats the input to an input-side projection as `h`, the output of an untouched RMSNorm. ADR-044's conversion does not leave that norm untouched. Qwen3.5 RMSNorm scales by `(1 + γ)`, and the fusion step folds `diag(1 + γ)` into every downstream input-side weight and then sets the norm's `γ` to zero. After conversion the base weight is `W_rot = W · diag(1 + γ) · R^T`, and the activation every input-side projection reads, base matmul and adapter alike, is `R · n`, where `n = h / rms(h)` is the normalized activation with no `(1 + γ)` scale.
+
+The adapter was trained on `diag(1 + γ) · n`. With `A_cr = A · R^T` the runtime adapter output is `s · B · A · n`, which differs from the trained `s · B · A · diag(1 + γ) · n` whenever `γ ≠ 0`. The base path stays exact because its `(1 + γ)` moved into `W_rot`; the adapter path loses it.
+
+### Corrected input-side rule
+
+For every input-side module the load-time correction is
+
+```
+A_cr = A · diag(1 + γ) · R^T
+```
+
+so that `s · B · A_cr · (R · n) = s · B · A · diag(1 + γ) · n`. Here `γ` is the pre-fusion weight of the norm the fusion plan names for that module:
+
+| Module                         | Norm whose pre-fusion `γ` applies |
+| ------------------------------ | --------------------------------- |
+| `q_proj`, `k_proj`, `v_proj`   | `input_layernorm`                 |
+| GDN `in_proj_qkv`, `in_proj_z` | `input_layernorm`                 |
+| `gate_proj`, `up_proj`         | `post_attention_layernorm`        |
+
+The fusion plan also folds `input_layernorm` into GDN `in_proj_b` and `in_proj_a`. Those modules are refused at adapter load today (§Gaps, item 2); if they become servable, the same rule applies to them.
+
+Output-side modules (`o_proj`, GDN `out_proj`, `down_proj`) are unchanged: their input is not a fused norm output, and `B_rot = R · B` remains exact.
+
+The derivation in §The Math, and the statement at its end that both corrections are exact, holds for input-side modules only when `γ = 0` for the corresponding norm. For a real checkpoint that is not the case.
+
+### Where `γ` comes from
+
+An adapter must be loadable from the converted artifact alone, so the converter persists the pre-fusion norm weights. The home is `quantize_index.json`, which already carries `quarot_seed` for the rotation (the planned `quarot` block in §Prerequisites was realized as that field). A new top-level field, versioned from its first release:
+
+```json
+"prefusion_norms": {
+  "version": 1,
+  "scale": "one_plus_weight",
+  "dtype": "f32",
+  "hidden_dim": 1024,
+  "entries": [
+    { "layer": 0, "norm": "input_layernorm", "tensor": "quarot.prefusion.layers.0.input_layernorm.weight" },
+    { "layer": 0, "norm": "post_attention_layernorm", "tensor": "quarot.prefusion.layers.0.post_attention_layernorm.weight" }
+  ]
+}
+```
+
+- One entry per norm the fusion plan fuses, holding the checkpoint's weight `γ` as read before fusion (the stored value is `γ`, and `scale` names how the loader turns it into `1 + γ`).
+- Each `tensor` names an unquantized entry in the manifest's `tensors` list, one hidden-length f32 vector per fused norm. This follows the precedent of the original final norm, which the converter already stores beside the quantized tensors under a reserved `quarot.` name. The vectors live in tensor files rather than inline JSON so the manifest stays inside the size bound its reader enforces.
+- The loader refuses an unknown `version`, a `hidden_dim` that disagrees with the model, a missing or duplicated entry for a fused norm, a tensor of the wrong length, and any non-finite value.
+- An absent field means the artifact predates this amendment.
+
+### Existing artifacts
+
+The adapter loader refuses, with a dedicated typed error, when all three hold: the base is QuaRot-rotated, the adapter contains at least one input-side module, and the artifact carries no `prefusion_norms`. The error names both remedies: reconvert with a converter that writes the field, or use the explicit entry point below.
+
+One explicit entry point takes the original norm weights from the caller (the unconverted checkpoint's `input_layernorm` and `post_attention_layernorm` weights per layer), validated against the same rules as the artifact field, so an already-converted artifact can be used without reconversion. There is no silent path: an adapter with input-side modules on a rotated base loads only with `γ` from the artifact or from that entry point. Adapters with output-side modules only are unaffected and load as before.
+
+### What could have been affected
+
+Every load of an adapter with input-side modules on a QuaRot-rotated base applied `A · R^T` without `diag(1 + γ)`. Loading with `quarot_seed = None` resolves to the base's own seed on a rotated base, so the callers below take the same path whether or not they pass a seed.
+
+| Path | Input-side modules on a rotated base | Effect |
+| ---- | ------------------------------------ | ------ |
+| `eval_perplexity --random-lora-rank` with `--quarot-q4-dir` | yes (`q_proj`, `in_proj_qkv`, `in_proj_z`, `gate_proj`) | The perplexity measured an adapter other than the one generated. The adapter is random, so no quality claim rests on it, but any perplexity recorded for that combination does not describe the intended adapter. |
+| `metal_decode_bench` group `forward_step/lora_rank8` (base `qwen3.5-0.8b-q4-quarot`) | yes (`q_proj`, `k_proj`, `v_proj`, `in_proj_qkv`, `in_proj_z`, `gate_proj`, `up_proj`) | Timing only. Shapes and dispatches are the same, so the throughput figure is unaffected; it never checked outputs. |
+| `bench_lora_mixture` | `q_proj` with `A = 0` | Delta is zero either way; timing unaffected. |
+| `chat_metal --lora` on a QuaRot Q4 directory | yes, for any PEFT adapter targeting them | Generated text used the wrong adapter delta. |
+| Serving provider adapter load on a QuaRot Q4 worker | yes, same as above | Served outputs used the wrong adapter delta. |
+| Router admission reference path | yes: it admits input-side modules on a rotated base and loads with `None` | Reference outputs used the wrong adapter delta. |
+| Multi-adapter blend load | yes, same resolution | Same as above. |
+| Existing QuaRot LoRA tests | buffer comparison on an output-side module only | Could not detect this. |
+
+A search of the repository's documentation, scripts, workflows and crate READMEs found no recorded number from any of these paths. Numbers recorded outside the repository were not searched.
+
+### Acceptance
+
+1. A conversion-level test that compares the converted base plus rotated adapter against the unconverted base plus original adapter on the same input: passes for `γ = 0`, fails on the code before the fix for nonzero `γ`, passes after it.
+2. The same comparison for a GDN `in_proj` module and for a `gate_proj`/`up_proj` module, so both fused norms are covered.
+3. A refusal test: rotated base, adapter with an input-side module, artifact without `prefusion_norms`, returns the typed error.
+4. The explicit entry point given the original norm weights produces the same adapter as a load from an artifact that carries them.
+5. An end-to-end test on the Metal path that compares model outputs with the adapter loaded on a converted base against the unconverted reference, with input-side modules in the adapter.
+6. A manifest round-trip test for `prefusion_norms` and refusal tests for an unknown version and a wrong-length tensor.
