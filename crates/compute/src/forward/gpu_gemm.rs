@@ -1,8 +1,8 @@
 //! WebGPU-accelerated GEMM via `wgpu`.
 //!
-//! Key design: model weights are uploaded to GPU **once** at load time and stay
-//! resident. Only small input/output tensors transfer per inference call.
-//! Activation buffers are recycled across layers.
+//! Each call uploads both operands and creates its own operand, output, parameter
+//! and readback buffers; nothing stays resident on the GPU between calls. Work below
+//! `GPU_THRESHOLD` returns `false` so the caller can take the CPU path.
 
 #[cfg(feature = "wgpu-gpu")]
 mod inner {
