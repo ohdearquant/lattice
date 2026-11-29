@@ -11,20 +11,17 @@ fn tensor(name: impl Into<String>, shape: &[usize], values: &[f32]) -> Tensor {
     (name.into(), shape.to_vec(), values.to_vec())
 }
 
-/// A minimal, self-contained BERT-style checkpoint: no pooler tensors (direct
-/// CLS classification), zero-gamma final LayerNorm so the pooled row is a fixed
-/// bias vector independent of attention/input. Needs no files from the repo.
+/// A poolerless BERT checkpoint where the CLS row attends to document tokens.
 fn checkpoint() -> tempfile::TempDir {
+    const VOCAB: [&str; 9] = [
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "query", "short", "long", "document",
+    ];
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("vocab.txt"),
-        "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nquery\nshort\nlong\ndocument\n",
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("vocab.txt"), VOCAB.join("\n")).unwrap();
     std::fs::write(
         dir.path().join("config.json"),
         json!({
-            "vocab_size": 9,
+            "vocab_size": VOCAB.len(),
             "hidden_size": HIDDEN,
             "num_hidden_layers": 1,
             "num_attention_heads": 1,
@@ -37,11 +34,25 @@ fn checkpoint() -> tempfile::TempDir {
     )
     .unwrap();
 
+    let words = VOCAB.map(|word| match word {
+        "[CLS]" => [2.0, -1.0, 0.0, 0.0],
+        "short" => [0.0, 1.0, -1.0, 0.0],
+        "long" => [0.0, 0.0, 1.0, -1.0],
+        "document" => [-1.0, 0.0, 0.0, 1.0],
+        _ => [0.0; HIDDEN],
+    });
+    let identity: [f32; HIDDEN * HIDDEN] = std::array::from_fn(|index| {
+        if index / HIDDEN == index % HIDDEN {
+            1.0
+        } else {
+            0.0
+        }
+    });
     let mut tensors = vec![
         tensor(
             "embeddings.word_embeddings.weight",
-            &[9, HIDDEN],
-            &[0.0; 36],
+            &[VOCAB.len(), HIDDEN],
+            words.as_flattened(),
         ),
         tensor(
             "embeddings.position_embeddings.weight",
@@ -66,10 +77,17 @@ fn checkpoint() -> tempfile::TempDir {
         "intermediate.dense",
         "output.dense",
     ] {
+        // Zero query and key weights give uniform attention. Identity value
+        // and output weights let the document embeddings reach the CLS row.
+        let weights = if matches!(module, "attention.self.value" | "attention.output.dense") {
+            &identity
+        } else {
+            &[0.0; HIDDEN * HIDDEN]
+        };
         tensors.push(tensor(
             format!("encoder.layer.0.{module}.weight"),
             &[HIDDEN, HIDDEN],
-            &[0.0; HIDDEN * HIDDEN],
+            weights,
         ));
         tensors.push(tensor(
             format!("encoder.layer.0.{module}.bias"),
@@ -87,17 +105,15 @@ fn checkpoint() -> tempfile::TempDir {
         &[HIDDEN],
         &[0.0; HIDDEN],
     ));
-    // Zero gamma: every final hidden row is exactly beta, so the pooled CLS
-    // vector below is fixed regardless of tokenization/attention.
     tensors.push(tensor(
         "encoder.layer.0.output.LayerNorm.weight",
         &[HIDDEN],
-        &[0.0; HIDDEN],
+        &[1.0; HIDDEN],
     ));
     tensors.push(tensor(
         "encoder.layer.0.output.LayerNorm.bias",
         &[HIDDEN],
-        &[0.25, -0.5, 0.75, 1.0],
+        &[0.0; HIDDEN],
     ));
 
     write_safetensors(dir.path(), tensors);
@@ -312,12 +328,17 @@ fn hooked_scoring_rejects_geometry_before_scoring() {
 }
 
 #[derive(Default)]
-struct CountingGeometryHook {
+struct CountingAttentionHook {
     validations: AtomicUsize,
 }
 
-impl LoraHook for CountingGeometryHook {
-    fn apply(&self, _layer: usize, _module: &str, _input: &[f32], _output: &mut [f32]) {}
+impl LoraHook for CountingAttentionHook {
+    fn apply(&self, layer: usize, module: &str, input: &[f32], output: &mut [f32]) {
+        if layer == 0 && module == "attn_output" {
+            // Rank-one adapter from the first input lane to the third output lane.
+            output[2] += input[0];
+        }
+    }
 
     fn validate_geometry(
         &self,
@@ -332,37 +353,63 @@ impl LoraHook for CountingGeometryHook {
 fn hooked_scoring_validates_once_per_request() {
     let directory = checkpoint();
     let model = CrossEncoderModel::from_directory(directory.path()).unwrap();
-    let hook = CountingGeometryHook::default();
-    let documents = ["short", "long document", ""];
-
-    let scores = model
-        .score_batch_with_hook("query", &documents, &hook)
-        .unwrap();
-    assert_eq!(scores.len(), documents.len());
-    assert_eq!(
-        hook.validations.swap(0, Ordering::Relaxed),
-        1,
-        "the batch must validate the hook once"
-    );
-
-    for (document, batch_score) in documents.into_iter().zip(scores) {
+    let documents = ["short", "long", ""];
+    let individual_scores = documents.map(|document| {
+        let hook = CountingAttentionHook::default();
         let score = model.score_with_hook("query", document, &hook).unwrap();
-        assert_eq!(score.to_bits(), batch_score.to_bits());
+        let unhooked = model.score("query", document);
+        assert!(
+            (score - unhooked).abs() > 0.001,
+            "the hook must change the score for {document:?}"
+        );
         assert_eq!(
-            hook.validations.swap(0, Ordering::Relaxed),
+            hook.validations.load(Ordering::Relaxed),
             1,
             "a single score must validate the hook once"
         );
+        score
+    });
+    for (index, &score) in individual_scores.iter().enumerate() {
+        assert!(
+            individual_scores[..index]
+                .iter()
+                .all(|other| (score - other).abs() > 0.001),
+            "document {:?} must have a distinct hooked score",
+            documents[index]
+        );
     }
 
+    let batch_hook = CountingAttentionHook::default();
+    let batch_scores = model
+        .score_batch_with_hook("query", &documents, &batch_hook)
+        .unwrap();
+    assert_eq!(batch_scores.len(), documents.len());
+    assert_eq!(
+        batch_hook.validations.load(Ordering::Relaxed),
+        1,
+        "the batch must validate the hook once"
+    );
+    for ((document, expected), actual) in documents
+        .into_iter()
+        .zip(individual_scores)
+        .zip(batch_scores)
+    {
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "document {document:?}: batch score {actual}, separately scored {expected}"
+        );
+    }
+
+    let empty_hook = CountingAttentionHook::default();
     assert!(
         model
-            .score_batch_with_hook("query", &[], &hook)
+            .score_batch_with_hook("query", &[], &empty_hook)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        hook.validations.load(Ordering::Relaxed),
+        empty_hook.validations.load(Ordering::Relaxed),
         1,
         "an empty batch must still validate the hook"
     );
