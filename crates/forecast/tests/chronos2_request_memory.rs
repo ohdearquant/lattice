@@ -366,6 +366,11 @@ fn assert_trace_peak(mut model: Chronos2, phase: TracePeak) {
     let descriptor_bytes = size_of::<Vec<f32>>();
     let preceding_descriptor_bytes = (block_count - 1) * descriptor_bytes;
     let descriptor_capacity_bytes = trace.blocks.capacity() * descriptor_bytes;
+    let mut preceding_descriptors: Vec<Vec<f32>> = Vec::new();
+    for _ in 1..block_count {
+        preceding_descriptors.push(Vec::new());
+    }
+    let preceding_capacity_bytes = preceding_descriptors.capacity() * descriptor_bytes;
     let encoder_bytes = fixture.run + block_count * fixture.snapshot + fixture.time_attention;
     let output_bytes = fixture.run
         + (block_count + 2) * fixture.snapshot
@@ -391,10 +396,12 @@ fn assert_trace_peak(mut model: Chronos2, phase: TracePeak) {
         }
     };
 
-    // At the encoder peak, there are at least block_count - 1 slots. At the
-    // output peak, the budget excludes the unused slots in the final capacity.
+    // The encoder peak precedes the last block push, so its descriptor buffer has
+    // the capacity left by block_count - 1 pushes. At the output peak, the budget
+    // excludes the unused slots in the final capacity.
     let allocation_peak_min = encoder_accounted_peak.max(output_bytes + descriptor_capacity_bytes);
-    let allocation_peak_max = before_output_bytes.max(output_bytes) + descriptor_capacity_bytes;
+    let allocation_peak_max = (encoder_bytes + preceding_capacity_bytes)
+        .max(growth_bytes.max(output_bytes) + descriptor_capacity_bytes);
     let retained_bytes = forecasts.capacity() * size_of::<QuantileForecast>()
         + forecasts
             .iter()
