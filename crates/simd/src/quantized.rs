@@ -458,14 +458,15 @@ pub(crate) fn dot_product_i8_trusted(a: &QuantizedVector, b: &QuantizedVector) -
 
 /// **Unstable**: SIMD INT8 cosine similarity; norm storage approach may change.
 ///
-/// Uses pre-computed norms for efficiency.
+/// Uses pre-computed norms for efficiency. The quantized dot over the original
+/// norms can exceed one in magnitude, so the result is clamped to `[-1, 1]`.
 #[inline]
 pub fn cosine_similarity_i8(a: &QuantizedVector, b: &QuantizedVector) -> f32 {
     let denom = a.norm * b.norm;
     if denom == 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    dot_product_i8(a, b) / denom
+    (dot_product_i8(a, b) / denom).clamp(-1.0, 1.0)
 }
 
 /// Computes INT8 cosine similarity for constructor-owned vectors without a release scan.
@@ -477,7 +478,7 @@ pub(crate) fn cosine_similarity_i8_trusted(a: &QuantizedVector, b: &QuantizedVec
     if denom == 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    dot_product_i8_trusted(a, b) / denom
+    (dot_product_i8_trusted(a, b) / denom).clamp(-1.0, 1.0)
 }
 
 /// Computes an INT8 dot product with FEAT_DotProd and guarded prefetch.
