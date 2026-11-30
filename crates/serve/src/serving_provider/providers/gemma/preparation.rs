@@ -199,20 +199,24 @@ impl PromptAdapter for GemmaPromptAdapter {
             push_turn_close(&mut prompt)?;
             turns = rest;
         }
-        let mut previous: Option<NormalizedChatRole> = None;
-        for message in turns {
-            let continues_model_turn = message.role == NormalizedChatRole::Assistant
-                && previous == Some(NormalizedChatRole::Assistant);
+        let mut continues_model_turn = false;
+        for (index, message) in turns.iter().enumerate() {
             if !continues_model_turn {
                 push_turn_open(&mut prompt, gemma_role(message.role))?;
             }
-            if message.role == NormalizedChatRole::Assistant {
+            let is_assistant = message.role == NormalizedChatRole::Assistant;
+            if is_assistant {
                 prompt.text(&strip_thinking(&message.content))?;
             } else {
                 prompt.text(template_trim(&message.content))?;
             }
-            push_turn_close(&mut prompt)?;
-            previous = Some(message.role);
+            continues_model_turn = is_assistant
+                && turns
+                    .get(index + 1)
+                    .is_some_and(|next| next.role == NormalizedChatRole::Assistant);
+            if !continues_model_turn {
+                push_turn_close(&mut prompt)?;
+            }
         }
         push_turn_open(&mut prompt, "model")?;
         Ok(prompt.finish().into_framed())

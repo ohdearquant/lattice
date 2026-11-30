@@ -30,6 +30,38 @@
     "decoded": "The quick brown fox jumps over the lazy dog."
   },
   {
+    "id": "removed_vocabulary_character",
+    "category": "byte_fallback",
+    "text": "𡉺",
+    "ids": [
+      478,
+      399,
+      375,
+      424
+    ],
+    "tokens": [
+      "<0xF0>",
+      "<0xA1>",
+      "<0x89>",
+      "<0xBA>"
+    ],
+    "decoded": "𡉺"
+  },
+  {
+    "id": "removed_merge_aws_javascript",
+    "category": "text",
+    "text": "AWSJavaScript",
+    "ids": [
+      55205,
+      44195
+    ],
+    "tokens": [
+      "AWS",
+      "JavaScript"
+    ],
+    "decoded": "AWSJavaScript"
+  },
+  {
     "id": "ascii_punctuation",
     "category": "text",
     "text": "Hello, world! How are you? (fine, thanks) -- 100% sure.",
