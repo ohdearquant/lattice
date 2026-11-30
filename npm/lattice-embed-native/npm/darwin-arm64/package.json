@@ -3,6 +3,11 @@
   "version": "0.19.0",
   "description": "Native binary for @khive-ai/lattice-embed on darwin-arm64.",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ohdearquant/lattice.git",
+    "directory": "npm/lattice-embed-native/npm/darwin-arm64"
+  },
   "main": "lattice-embed-native.darwin-arm64.node",
   "files": [
     "lattice-embed-native.darwin-arm64.node"
