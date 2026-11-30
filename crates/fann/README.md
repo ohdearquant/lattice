@@ -261,20 +261,6 @@ lattice-fann = { version = "0.12", features = ["parallel"] } # Parallel inferenc
 lattice-fann = { version = "0.12", features = ["gpu"] }      # GPU acceleration
 ```
 
-## Performance
-
-Average inference time <5ms for networks up to 128->256->128->64->10.
-
-| Network Size     | Parameters | Inference Time |
-| ---------------- | ---------- | -------------- |
-| 4->8->2          | 50         | ~10us          |
-| 128->256->64->10 | 50K        | ~500us         |
-| 784->128->64->10 | 109K       | ~1ms           |
-
-No committed benchmark target currently produces these numbers
-(`crates/fann/examples/router_online.rs` measures online-learning convergence, not raw forward-pass
-latency) — treat this table as illustrative rather than reproducible until a forward-pass bench lands.
-
 ## GPU Acceleration
 
 Enable the `gpu` feature for wgpu-based GPU acceleration.

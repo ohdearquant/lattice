@@ -163,6 +163,10 @@ pub enum EvictionPolicy {
     /// Panic when out of pages (fail-fast for debugging).
     None,
     /// Evict least-recently-used page.
+    ///
+    /// Evicting a page does not subtract its tokens from the sequence length: the
+    /// length is only clamped to the remaining capacity, so after an eviction it can
+    /// count positions whose page was cleared.
     Lru,
 }
 

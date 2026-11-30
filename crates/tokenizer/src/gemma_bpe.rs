@@ -13,7 +13,7 @@
 //! `tests/gemma4_tokenizer_goldens_test.rs`.
 //!
 //! Pipeline, read directly from the target `tokenizer.json`
-//! (`google/gemma-4-E2B-it` @ `9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf`):
+//! (`google/gemma-4-E2B-it` @ `4adf15748de9e1a0097b6274cee9c15836c41c37`):
 //!
 //! - `normalizer`: `Replace(" " -> "▁")` — a literal replace, with no
 //!   dummy-prefix insertion and no leading/trailing-whitespace stripping

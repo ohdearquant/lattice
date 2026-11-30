@@ -2037,7 +2037,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683cb613d4ff7d29ceb2fe421b81294b4319512a # 1.93.1
       - name: Pin the real toolchain bin on PATH
         run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: msrv
           cache-on-failure: true
@@ -2469,7 +2469,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: semver-checks
       # metal-gpu does not compile on Linux and must stay off; default-features
@@ -2547,6 +2547,34 @@ jobs:
             echo "::warning::semver-checks disclosure step did not run to completion (exit $status) — this job's zero-check instrument produced no verdict at all, healthy or otherwise."
           fi
 
+  # A docs-only change skips `ci`, and `ci` is where `scripts/lint-docs.sh`
+  # runs (through `scripts/ci.sh`). This job runs the same script for exactly
+  # those changes, so Markdown that fails `deno fmt --check` cannot reach main
+  # through a commit that touches nothing else. It compiles nothing.
+  docs-lint:
+    name: docs-lint
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+      # Same reason as the step of this name in `ci`: the source-marker lint
+      # scans with ripgrep and the runner image does not ship it.
+      - name: Install ripgrep (source-marker lint dependency)
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
+      - name: Doc lint
+        env:
+          LATTICE_REQUIRE_DENO: "1"
+        run: ./scripts/lint-docs.sh
+
   # REQUIRED status check (see the rollout note at the top of this file).
   # Always runs, always reports. `ci`, `feature-matrix`, and `msrv` are matrix
   # and/or docs-gated, so none of them is individually a
@@ -2568,6 +2596,7 @@ jobs:
         ios-cross,
         semver-checks,
         decode-harness-unit-tests,
+        docs-lint,
       ]
     if: always()
     runs-on: ubuntu-latest
@@ -2582,7 +2611,8 @@ jobs:
           IOS_CROSS_RESULT="${{ needs.ios-cross.result }}"
           SEMVER_RESULT="${{ needs.semver-checks.result }}"
           DECODE_HARNESS_RESULT="${{ needs.decode-harness-unit-tests.result }}"
-          echo "changes=$CHANGES_RESULT code=$CODE ci=$CI_RESULT feature-matrix=$FEATURE_MATRIX_RESULT msrv=$MSRV_RESULT ios-cross=$IOS_CROSS_RESULT semver-checks=$SEMVER_RESULT decode-harness-unit-tests=$DECODE_HARNESS_RESULT"
+          DOCS_LINT_RESULT="${{ needs.docs-lint.result }}"
+          echo "changes=$CHANGES_RESULT code=$CODE ci=$CI_RESULT feature-matrix=$FEATURE_MATRIX_RESULT msrv=$MSRV_RESULT ios-cross=$IOS_CROSS_RESULT semver-checks=$SEMVER_RESULT decode-harness-unit-tests=$DECODE_HARNESS_RESULT docs-lint=$DOCS_LINT_RESULT"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::change-detection did not succeed, failing closed."
             exit 1
@@ -2595,8 +2625,18 @@ jobs:
             echo "::error::code selector output is missing or invalid (value=$CODE)."
             exit 1
           fi
+          # docs-lint runs only on a docs-only change and is skipped otherwise,
+          # so skipped is accepted here; any other non-success result refuses.
+          if [ "$DOCS_LINT_RESULT" != "success" ] && [ "$DOCS_LINT_RESULT" != "skipped" ]; then
+            echo "::error::docs-lint did not succeed (result=$DOCS_LINT_RESULT)."
+            exit 1
+          fi
           if [ "$CODE" = "false" ]; then
-            echo "Docs-only change, heavy compile jobs not required. PASS."
+            if [ "$DOCS_LINT_RESULT" != "success" ]; then
+              echo "::error::Docs-only change: docs-lint must run and succeed (result=$DOCS_LINT_RESULT)."
+              exit 1
+            fi
+            echo "Docs-only change, heavy compile jobs not required; docs-lint PASSED."
             exit 0
           fi
           # Fail closed on drafts. The macOS legs are dropped from the matrix

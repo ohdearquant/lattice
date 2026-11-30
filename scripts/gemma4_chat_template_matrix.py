@@ -100,6 +100,27 @@ CASES: list[dict[str, Any]] = [
         ],
     },
     {
+        "name": "trailing_consecutive_assistant",
+        "messages": [
+            {"role": "user", "content": "Count to two."},
+            {"role": "assistant", "content": " One. "},
+            {"role": "assistant", "content": " \t "},
+            {
+                "role": "assistant",
+                "content": "<|channel>thought\nPrivate history.\n<channel|>Two.",
+            },
+        ],
+    },
+    {
+        "name": "empty_consecutive_assistant",
+        "messages": [
+            {"role": "user", "content": "Wait."},
+            {"role": "assistant", "content": ""},
+            {"role": "assistant", "content": "<|channel>thought\nUnclosed history."},
+            {"role": "user", "content": "Go."},
+        ],
+    },
+    {
         "name": "assistant_after_system",
         "messages": [
             {"role": "system", "content": "Be brief."},
