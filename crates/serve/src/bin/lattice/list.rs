@@ -3,7 +3,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use lattice_model_io::{default_cache_dir, download::has_cached_model_files};
+use lattice_model_io::default_cache_dir;
+use lattice_model_io::download::{has_cached_model_files, is_partial_download_file};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Status {
@@ -24,22 +25,6 @@ struct Entry {
 
 fn path_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-}
-
-fn is_partial_file(name: &std::ffi::OsStr) -> bool {
-    let bytes = name.as_encoded_bytes();
-    if bytes.ends_with(b".part") {
-        return true;
-    }
-    let mut suffix = bytes.rsplitn(3, |byte| *byte == b'-');
-    let numeric = |part: Option<&[u8]>| {
-        part.is_some_and(|part| !part.is_empty() && part.iter().all(u8::is_ascii_digit))
-    };
-    numeric(suffix.next())
-        && numeric(suffix.next())
-        && suffix
-            .next()
-            .is_some_and(|prefix| prefix.ends_with(b".part"))
 }
 
 fn directory_size(root: &Path) -> io::Result<(u64, u64, u64)> {
@@ -63,7 +48,7 @@ fn directory_size(root: &Path) -> io::Result<(u64, u64, u64)> {
                 bytes = bytes.checked_add(metadata.len()).ok_or_else(|| {
                     path_error(&path, io::Error::other("file size total overflow"))
                 })?;
-                if is_partial_file(&entry.file_name()) {
+                if is_partial_download_file(&entry.file_name()) {
                     parts = parts.checked_add(1).ok_or_else(|| {
                         path_error(&path, io::Error::other("partial file count overflow"))
                     })?;
@@ -224,6 +209,7 @@ mod tests {
             ".model.safetensors.part-123-0",
             ".config.json.part-7-42",
             "model.partial",
+            "payload.part-1-2",
             "x.part-abc",
             "x.part-1-",
             "x.part--2",

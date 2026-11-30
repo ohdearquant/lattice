@@ -1,5 +1,5 @@
 name: embed-parity-release
-# Release-cadence embedding verification across the four BERT-class production
+# Release-cadence embedding verification across the BERT-class production
 # models. The per-PR drift job checks lattice against frozen release baselines;
 # this workflow also checks lattice against the Hugging Face reference. Both run
 # here because they detect different failure classes.
@@ -51,6 +51,12 @@ jobs:
           path: ~/.lattice/models/multilingual-e5-small
           key: multilingual-e5-small-v1
 
+      - name: Cache multilingual-e5-base weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.lattice/models/multilingual-e5-base
+          key: multilingual-e5-base-v1
+
       - name: Cache all-minilm-l6-v2 weights
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -71,6 +77,7 @@ jobs:
           for model in \
             bge-small-en-v1.5 \
             multilingual-e5-small \
+            multilingual-e5-base \
             all-minilm-l6-v2 \
             paraphrase-multilingual-minilm-l12-v2; do
             echo "::group::provision $model"
