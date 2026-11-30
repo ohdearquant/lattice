@@ -1772,28 +1772,57 @@ mod tests {
     fn request_memory_budget_trace_descriptor_charge() {
         let mut config = request_memory_fixture(2).config;
         let block_count = 2;
-        let descriptor = std::mem::size_of::<Vec<f32>>();
-        let live_run = 184; // Patch inputs, metadata, retained embeddings and rotary tables.
-        let retained_before_last_block = 32; // Embedding and first-block snapshots.
-        let attention = 160; // Encoder copies, Q/K/V/attended rows, head rows and scores.
-        let encoder_numeric = live_run + retained_before_last_block + attention;
+        let positions = 2; // One context patch and one output patch.
+        let float_bytes = std::mem::size_of::<f32>();
+        let descriptor_bytes = std::mem::size_of::<Vec<f32>>();
+        let snapshot_bytes = positions * config.d_model * float_bytes;
+        let patch_input_bytes = positions * 3 * config.patch_size * float_bytes;
+        let key_mask_bytes = positions * float_bytes;
+        let location_scale_bytes = std::mem::size_of::<(f32, f32)>();
+        let embedding_bytes = 2 * snapshot_bytes; // Context, future and combined encoder state.
+        let rotary_bytes = 2 * positions * config.d_kv * float_bytes;
+        let group_id_bytes = std::mem::size_of::<u64>();
+        let live_run_bytes = patch_input_bytes
+            + key_mask_bytes
+            + location_scale_bytes
+            + embedding_bytes
+            + rotary_bytes
+            + group_id_bytes;
+        let attention_copy_bytes = 2 * snapshot_bytes; // Normalized input and projected output.
+        let attention_projection_bytes =
+            4 * positions * config.num_heads * config.d_kv * float_bytes;
+        let attention_head_bytes = 3 * positions * config.d_kv * float_bytes;
+        let attention_score_bytes = positions * positions * float_bytes;
+        let retained_snapshot_bytes = block_count * snapshot_bytes; // Embedding and first block.
+        let encoder_numeric_bytes = live_run_bytes
+            + retained_snapshot_bytes
+            + attention_copy_bytes
+            + attention_projection_bytes
+            + attention_head_bytes
+            + attention_score_bytes;
         let extents = checked_request_extents(&config, 1, 1, 1, true).unwrap();
         assert_eq!(
             request_memory_peak_bytes(&config, &extents, 1, 1, block_count, true, None),
-            Some(encoder_numeric + descriptor),
+            Some(encoder_numeric_bytes + descriptor_bytes),
             "the second block retains one heap descriptor for its preceding snapshot"
         );
 
         config.quantiles = vec![0.1, 0.5, 0.9];
-        let final_snapshots = 64; // Embedding, both blocks and final normalized state.
-        let future_encoder = 8; // One future row of width two.
-        let predictions_and_values = 96; // Two copies of three quantiles of four f32 values.
-        let output_numeric = live_run + final_snapshots + future_encoder + predictions_and_values;
+        let final_snapshot_bytes = (block_count + 2) * snapshot_bytes;
+        let future_encoder_bytes = config.d_model * float_bytes;
+        let prediction_and_value_bytes =
+            2 * config.quantiles.len() * config.patch_size * float_bytes;
+        let output_numeric_bytes = live_run_bytes
+            + final_snapshot_bytes
+            + future_encoder_bytes
+            + prediction_and_value_bytes;
         let extents = checked_request_extents(&config, 1, 1, 1, true).unwrap();
         assert_eq!(
             request_memory_peak_bytes(&config, &extents, 1, 1, block_count, true, None),
             Some(
-                output_numeric + std::mem::size_of::<QuantileForecast>() + block_count * descriptor
+                output_numeric_bytes
+                    + std::mem::size_of::<QuantileForecast>()
+                    + block_count * descriptor_bytes
             ),
             "forecast construction retains a heap descriptor for every block snapshot"
         );
