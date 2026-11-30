@@ -205,18 +205,21 @@ pub(crate) fn push_eos_preserving_limit(ids: &mut Vec<u32>, eos_id: u32, max_seq
     ids.push(eos_id);
 }
 
-/// Best-effort model max-length inference from `config.json` / `tokenizer_config.json`.
+/// Files the max-length inference reads, in priority order.
+const LENGTH_FILES: [&str; 2] = ["tokenizer_config.json", "config.json"];
+
+/// Length source for a directory whose verified inputs are its tokenizer file and an
+/// optional `config.json`.
+const CONFIG_LENGTH_FILE: [&str; 1] = ["config.json"];
+
+/// Best-effort model max-length inference from the named files of `model_dir`.
 fn infer_model_max_seq_len_with_inputs(
     model_dir: &Path,
+    length_files: &[&str],
     default_value: usize,
     observe: &mut dyn FnMut(&str, &[u8]),
 ) -> usize {
-    let candidates = [
-        model_dir.join("tokenizer_config.json"),
-        model_dir.join("config.json"),
-    ];
-
-    for path in candidates {
+    for path in length_files.iter().map(|name| model_dir.join(name)) {
         if !path.exists() {
             continue;
         }
@@ -358,7 +361,7 @@ pub(crate) fn report_tokens(
 pub fn load_tokenizer_with_report(
     model_dir: &Path,
 ) -> Result<(Box<dyn Tokenizer>, TokenizerLoadReport), InferenceError> {
-    load_with_report(model_dir, false)
+    load_with_report(model_dir, false, &LENGTH_FILES)
 }
 
 /// **Unstable**: [`load_wordpiece_vocab`] with the same consumed-input
@@ -366,21 +369,35 @@ pub fn load_tokenizer_with_report(
 pub fn load_wordpiece_vocab_with_report(
     model_dir: &Path,
 ) -> Result<(Box<dyn Tokenizer>, TokenizerLoadReport), InferenceError> {
-    load_with_report(model_dir, true)
+    load_with_report(model_dir, true, &LENGTH_FILES)
+}
+
+/// **Unstable**: [`load_tokenizer_capped_by_config`] with the same consumed-input
+/// reporting as [`load_tokenizer_with_report`].
+pub fn load_tokenizer_capped_by_config_with_report(
+    model_dir: &Path,
+    wordpiece_vocab_only: bool,
+) -> Result<(Box<dyn Tokenizer>, TokenizerLoadReport), InferenceError> {
+    load_with_report(model_dir, wordpiece_vocab_only, &CONFIG_LENGTH_FILE)
 }
 
 fn load_with_report(
     model_dir: &Path,
     wordpiece_vocab_only: bool,
+    length_files: &[&str],
 ) -> Result<(Box<dyn Tokenizer>, TokenizerLoadReport), InferenceError> {
     let mut inputs = Vec::new();
-    let (tokenizer, format) =
-        load_tokenizer_recording(model_dir, wordpiece_vocab_only, &mut |name, bytes| {
+    let (tokenizer, format) = load_tokenizer_recording(
+        model_dir,
+        wordpiece_vocab_only,
+        length_files,
+        &mut |name, bytes| {
             inputs.push(ConsumedTokenizerInput {
                 logical_identifier: name.into(),
                 bytes: bytes.to_vec(),
             });
-        })?;
+        },
+    )?;
     let settings = tokenizer.embedding_settings().ok_or_else(|| {
         InferenceError::Tokenizer("loaded tokenizer has no effective-setting declaration".into())
     })?;
@@ -402,7 +419,8 @@ fn load_with_report(
 /// 3. `vocab.txt`
 /// 4. `tokenizer.model`
 pub fn load_tokenizer(model_dir: &Path) -> Result<Box<dyn Tokenizer>, InferenceError> {
-    load_tokenizer_recording(model_dir, false, &mut |_, _| {}).map(|(tokenizer, _)| tokenizer)
+    load_tokenizer_recording(model_dir, false, &LENGTH_FILES, &mut |_, _| {})
+        .map(|(tokenizer, _)| tokenizer)
 }
 
 /// **Unstable**: load `vocab.txt` from a model directory as a WordPiece
@@ -412,12 +430,35 @@ pub fn load_tokenizer(model_dir: &Path) -> Result<Box<dyn Tokenizer>, InferenceE
 /// `tokenizer.json` beside it, which [`load_tokenizer`] would prefer, is not
 /// read. The sequence-length cap is resolved as [`load_tokenizer`] resolves it.
 pub fn load_wordpiece_vocab(model_dir: &Path) -> Result<Box<dyn Tokenizer>, InferenceError> {
-    load_tokenizer_recording(model_dir, true, &mut |_, _| {}).map(|(tokenizer, _)| tokenizer)
+    load_tokenizer_recording(model_dir, true, &LENGTH_FILES, &mut |_, _| {})
+        .map(|(tokenizer, _)| tokenizer)
+}
+
+/// **Unstable**: [`load_tokenizer`], or [`load_wordpiece_vocab`] when
+/// `wordpiece_vocab_only` is set, with the sequence-length cap read from
+/// `config.json` alone.
+///
+/// For a directory whose verified inputs are its tokenizer file and an optional
+/// `config.json`: a `tokenizer_config.json` beside them is not read, so it cannot
+/// change the length the tokenizer truncates to. Without a `config.json` the cap
+/// is the default of 512 tokens.
+pub fn load_tokenizer_capped_by_config(
+    model_dir: &Path,
+    wordpiece_vocab_only: bool,
+) -> Result<Box<dyn Tokenizer>, InferenceError> {
+    load_tokenizer_recording(
+        model_dir,
+        wordpiece_vocab_only,
+        &CONFIG_LENGTH_FILE,
+        &mut |_, _| {},
+    )
+    .map(|(tokenizer, _)| tokenizer)
 }
 
 fn load_tokenizer_recording(
     model_dir: &Path,
     wordpiece_vocab_only: bool,
+    length_files: &[&str],
     observe: &mut dyn FnMut(&str, &[u8]),
 ) -> Result<(Box<dyn Tokenizer>, &'static str), InferenceError> {
     let read_text =
@@ -430,7 +471,8 @@ fn load_tokenizer_recording(
             Ok(text)
         };
     if wordpiece_vocab_only {
-        let max_seq_len = infer_model_max_seq_len_with_inputs(model_dir, 512, observe);
+        let max_seq_len =
+            infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
         let vocab = read_text("vocab.txt", observe)?;
         return Ok((
             Box::new(WordPieceTokenizer::from_str(&vocab)?.with_max_seq_len(max_seq_len)),
@@ -444,7 +486,8 @@ fn load_tokenizer_recording(
         let model_type = json_path(&root, &["model", "type"])
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        let max_seq_len = infer_model_max_seq_len_with_inputs(model_dir, 512, observe);
+        let max_seq_len =
+            infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
         match model_type {
             "WordPiece" => {
@@ -485,7 +528,7 @@ fn load_tokenizer_recording(
         }
     }
 
-    let max_seq_len = infer_model_max_seq_len_with_inputs(model_dir, 512, observe);
+    let max_seq_len = infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
     let vocab_json = model_dir.join("vocab.json");
     let vocab_txt = model_dir.join("vocab.txt");
