@@ -1020,6 +1020,19 @@ fn page_table_front_pop_drops_the_evicted_page_tokens_from_the_length() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "pop_front_page: seq_len 9 exceeds the capacity of 2 pages of 4")]
+fn page_table_front_pop_rejects_a_length_past_capacity() {
+    let mut table = PageTable::new(4);
+    table.push_page(10);
+    table.push_page(20);
+    // `set_seq_len` would refuse this length itself, so the field is set directly to
+    // reach the state a release-build caller can leave behind.
+    table.seq_len = 9;
+    let _ = table.pop_front_page();
+}
+
+#[test]
 fn page_table_empty_and_clear_reuse_do_not_restore_retired_pages() {
     let mut table = PageTable::new(4);
     assert_eq!(table.pop_front_page(), None);
@@ -1198,7 +1211,8 @@ fn page_table_mixed_operations_match_ordered_reference() {
         Clear,
         Push(0),
     ];
-    let mut table = PageTable::new(4);
+    const PAGE_SIZE: usize = 4;
+    let mut table = PageTable::new(PAGE_SIZE);
     let mut expected = Vec::new();
     let mut expected_seq_len = 0usize;
     for operation in operations {
@@ -1219,14 +1233,14 @@ fn page_table_mixed_operations_match_ordered_reference() {
                 };
                 assert_eq!(table.pop_front_page(), removed);
                 if removed.is_some() {
-                    expected_seq_len = expected_seq_len.saturating_sub(4);
+                    expected_seq_len = expected_seq_len.saturating_sub(PAGE_SIZE);
                 }
             }
             Back => {
                 let removed = expected.pop();
                 assert_eq!(table.pop_page(), removed);
                 if removed.is_some() {
-                    expected_seq_len = expected_seq_len.min(expected.len() * 4);
+                    expected_seq_len = expected_seq_len.min(expected.len() * PAGE_SIZE);
                 }
             }
             Clear => {
@@ -1239,8 +1253,11 @@ fn page_table_mixed_operations_match_ordered_reference() {
         assert_eq!(table.num_pages(), expected.len());
         assert_eq!(table.seq_len(), expected_seq_len);
         for (logical, &page) in expected.iter().enumerate() {
-            assert_eq!(table.resolve(logical * 4), (page, 0));
-            assert_eq!(table.resolve(logical * 4 + 3), (page, 3));
+            assert_eq!(table.resolve(logical * PAGE_SIZE), (page, 0));
+            assert_eq!(
+                table.resolve(logical * PAGE_SIZE + PAGE_SIZE - 1),
+                (page, PAGE_SIZE - 1)
+            );
         }
         assert_live_mapping_storage(&table);
     }
