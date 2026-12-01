@@ -8,7 +8,26 @@ use syn::visit::Visit;
 use syn::{Expr, Item, Pat, Stmt};
 
 const SOURCE: &str = include_str!("../examples/bench_quality.rs");
-const STATES: [&str; 3] = ["state", "state8", "state12"];
+#[derive(Clone, Copy)]
+struct StateExpectation {
+    name: &'static str,
+    score_calls: usize,
+}
+
+const STATES: &[StateExpectation] = &[
+    StateExpectation {
+        name: "state",
+        score_calls: 1,
+    },
+    StateExpectation {
+        name: "state8",
+        score_calls: 0,
+    },
+    StateExpectation {
+        name: "state12",
+        score_calls: 0,
+    },
+];
 
 fn metal_cfg(attrs: &[syn::Attribute]) -> bool {
     lock_contract::metal_cfg(attrs, false)
@@ -18,18 +37,20 @@ fn direct_guard(stmt: &Stmt) -> bool {
     lock_contract::guard(stmt, "_gpu_lock", false)
 }
 
-fn state_index(expr: &Expr) -> Option<usize> {
-    STATES.iter().position(|name| path_is(expr, &[*name]))
+fn state_index(expr: &Expr, states: &[StateExpectation]) -> Option<usize> {
+    states.iter().position(|state| path_is(expr, &[state.name]))
 }
 
-fn state_binding(stmt: &Stmt) -> Option<usize> {
+fn state_binding(stmt: &Stmt, states: &[StateExpectation]) -> Option<usize> {
     let Stmt::Local(local) = stmt else {
         return None;
     };
     let Pat::Ident(binding) = &local.pat else {
         return None;
     };
-    let index = STATES.iter().position(|name| binding.ident == *name)?;
+    let index = states
+        .iter()
+        .position(|state| binding.ident == state.name)?;
     let init = local.init.as_ref()?;
     let Expr::MethodCall(expect) = init.expr.as_ref() else {
         return None;
@@ -51,49 +72,33 @@ fn state_binding(stmt: &Stmt) -> Option<usize> {
     .then_some(index)
 }
 
-fn sensitive(tokens: proc_macro2::TokenStream) -> bool {
-    lock_contract::sensitive_tokens(
-        tokens,
-        &[
-            "state",
-            "state8",
-            "state12",
-            "_gpu_lock",
-            "gpu_test_lock",
-            "reset_state",
-            "forward_prefill",
-            "score_layer_importance",
-        ],
-        &["state", "state8", "state12", "_gpu_lock"],
-    )
+fn sensitive(tokens: proc_macro2::TokenStream, states: &[StateExpectation]) -> bool {
+    let mut captures: Vec<_> = states.iter().map(|state| state.name).collect();
+    captures.push("_gpu_lock");
+    let mut names = captures.clone();
+    names.extend([
+        "gpu_test_lock",
+        "reset_state",
+        "forward_prefill",
+        "score_layer_importance",
+    ]);
+    lock_contract::sensitive_tokens(tokens, &names, &captures)
+}
+
+#[derive(Clone, Copy, Default)]
+struct StateVisits {
+    bindings: usize,
+    paths: usize,
+    reset: usize,
+    prefill: usize,
+    score: usize,
+    drops: usize,
 }
 
 #[derive(Default)]
-struct StateCounts {
-    state: usize,
-    state8: usize,
-    state12: usize,
-}
-
-impl StateCounts {
-    fn increment(&mut self, index: usize) {
-        match index {
-            0 => self.state += 1,
-            1 => self.state8 += 1,
-            2 => self.state12 += 1,
-            _ => unreachable!("state index is derived from STATES"),
-        }
-    }
-}
-
-#[derive(Default)]
-struct QualityPolicy {
-    bindings: StateCounts,
-    paths: StateCounts,
-    reset: StateCounts,
-    prefill: StateCounts,
-    score: StateCounts,
-    drops: StateCounts,
+struct QualityPolicy<'a> {
+    inventory: &'a [StateExpectation],
+    visits: Vec<StateVisits>,
     guard_bindings: usize,
     guard_calls: usize,
     run_calls: usize,
@@ -101,9 +106,8 @@ struct QualityPolicy {
     deferred: usize,
     bad: bool,
 }
-type Work = lock_contract::Work<QualityPolicy>;
 
-impl lock_contract::WorkPolicy for QualityPolicy {
+impl lock_contract::WorkPolicy for QualityPolicy<'_> {
     fn deferred(&mut self) -> &mut usize {
         &mut self.deferred
     }
@@ -111,14 +115,22 @@ impl lock_contract::WorkPolicy for QualityPolicy {
         self.attributes += 1;
     }
     fn pat_ident(&mut self, pat: &syn::PatIdent) {
-        if let Some(index) = STATES.iter().position(|name| pat.ident == *name) {
-            self.bindings.increment(index);
+        if let Some(index) = self
+            .inventory
+            .iter()
+            .position(|state| pat.ident == state.name)
+        {
+            self.visits[index].bindings += 1;
         }
         self.guard_bindings += usize::from(pat.ident == "_gpu_lock");
     }
     fn expr_path(&mut self, path: &syn::ExprPath) {
-        if let Some(index) = STATES.iter().position(|name| path.path.is_ident(*name)) {
-            self.paths.increment(index);
+        if let Some(index) = self
+            .inventory
+            .iter()
+            .position(|state| path.path.is_ident(state.name))
+        {
+            self.visits[index].paths += 1;
         }
         if path.path.is_ident("_gpu_lock") {
             self.bad = true;
@@ -136,22 +148,25 @@ impl lock_contract::WorkPolicy for QualityPolicy {
         }
         if path_is(&call.func, &["drop"])
             && call.args.len() == 1
-            && let Some(index) = call.args.first().and_then(state_index)
+            && let Some(index) = call
+                .args
+                .first()
+                .and_then(|arg| state_index(arg, self.inventory))
         {
             self.bad |= self.deferred > 0 || !call.attrs.is_empty();
-            self.drops.increment(index);
+            self.visits[index].drops += 1;
         }
     }
     fn expr_method_call(&mut self, call: &syn::ExprMethodCall) {
         let work = call.method == "reset_state"
             || call.method == "forward_prefill"
             || call.method == "score_layer_importance";
-        if let Some(index) = state_index(&call.receiver) {
+        if let Some(index) = state_index(&call.receiver, self.inventory) {
             self.bad |= self.deferred > 0 || !call.attrs.is_empty();
             match call.method.to_string().as_str() {
-                "reset_state" => self.reset.increment(index),
-                "forward_prefill" => self.prefill.increment(index),
-                "score_layer_importance" => self.score.increment(index),
+                "reset_state" => self.visits[index].reset += 1,
+                "forward_prefill" => self.visits[index].prefill += 1,
+                "score_layer_importance" => self.visits[index].score += 1,
                 _ => self.bad = true,
             }
         } else if work {
@@ -159,12 +174,16 @@ impl lock_contract::WorkPolicy for QualityPolicy {
         }
     }
     fn macro_action(&mut self, mac: &syn::Macro) -> lock_contract::MacroAction {
-        self.bad |= sensitive(mac.tokens.clone());
+        self.bad |= sensitive(mac.tokens.clone(), self.inventory);
         lock_contract::MacroAction::Walk
     }
 }
 
 fn check(source: &str) -> Result<(), String> {
+    check_with_states(source, STATES)
+}
+
+fn check_with_states(source: &str, states: &[StateExpectation]) -> Result<(), String> {
     let file = lock_contract::check(source)?;
     let find = |name: &str| {
         file.items
@@ -207,9 +226,9 @@ fn check(source: &str) -> Result<(), String> {
         .stmts
         .iter()
         .enumerate()
-        .filter_map(|(pos, stmt)| state_binding(stmt).map(|index| (pos, index)))
+        .filter_map(|(pos, stmt)| state_binding(stmt, states).map(|index| (pos, index)))
         .collect::<Vec<_>>();
-    if bindings.len() != 3
+    if bindings.len() != states.len()
         || bindings
             .iter()
             .enumerate()
@@ -217,10 +236,17 @@ fn check(source: &str) -> Result<(), String> {
     {
         return Err("unreviewed state construction".into());
     }
-    let all = lock_contract::visit_file_bodies(&file, Work::default());
-    let mut inside = Work::default();
+    let work = || {
+        lock_contract::Work::new(QualityPolicy {
+            inventory: states,
+            visits: vec![StateVisits::default(); states.len()],
+            ..QualityPolicy::default()
+        })
+    };
+    let all = lock_contract::visit_file_bodies(&file, work());
+    let mut inside = work();
     inside.visit_block(&run.block);
-    let mut before = Work::default();
+    let mut before = work();
     for stmt in &run.block.stmts[..*guard_index] {
         before.visit_stmt(stmt);
     }
@@ -232,56 +258,122 @@ fn check(source: &str) -> Result<(), String> {
         ("all.guard_calls", all.guard_calls, 1),
         ("all.guard_bindings", all.guard_bindings, 1),
         ("inside.guard_bindings", inside.guard_bindings, 1),
-        ("all.bindings.state", all.bindings.state, 1),
-        ("all.bindings.state8", all.bindings.state8, 1),
-        ("all.bindings.state12", all.bindings.state12, 1),
-        ("inside.bindings.state", inside.bindings.state, 1),
-        ("inside.bindings.state8", inside.bindings.state8, 1),
-        ("inside.bindings.state12", inside.bindings.state12, 1),
-        ("all.paths.state", all.paths.state, 4),
-        ("all.paths.state8", all.paths.state8, 3),
-        ("all.paths.state12", all.paths.state12, 3),
-        ("inside.paths.state", inside.paths.state, 4),
-        ("inside.paths.state8", inside.paths.state8, 3),
-        ("inside.paths.state12", inside.paths.state12, 3),
-        ("all.reset.state", all.reset.state, 1),
-        ("all.reset.state8", all.reset.state8, 1),
-        ("all.reset.state12", all.reset.state12, 1),
-        ("inside.reset.state", inside.reset.state, 1),
-        ("inside.reset.state8", inside.reset.state8, 1),
-        ("inside.reset.state12", inside.reset.state12, 1),
-        ("all.prefill.state", all.prefill.state, 1),
-        ("all.prefill.state8", all.prefill.state8, 1),
-        ("all.prefill.state12", all.prefill.state12, 1),
-        ("inside.prefill.state", inside.prefill.state, 1),
-        ("inside.prefill.state8", inside.prefill.state8, 1),
-        ("inside.prefill.state12", inside.prefill.state12, 1),
-        ("all.score.state", all.score.state, 1),
-        ("all.score.state8", all.score.state8, 0),
-        ("all.score.state12", all.score.state12, 0),
-        ("inside.score.state", inside.score.state, 1),
-        ("inside.score.state8", inside.score.state8, 0),
-        ("inside.score.state12", inside.score.state12, 0),
-        ("all.drops.state", all.drops.state, 1),
-        ("all.drops.state8", all.drops.state8, 1),
-        ("all.drops.state12", all.drops.state12, 1),
-        ("inside.drops.state", inside.drops.state, 1),
-        ("inside.drops.state8", inside.drops.state8, 1),
-        ("inside.drops.state12", inside.drops.state12, 1),
-        ("before.bindings.state", before.bindings.state, 0),
-        ("before.bindings.state8", before.bindings.state8, 0),
-        ("before.bindings.state12", before.bindings.state12, 0),
-        ("before.paths.state", before.paths.state, 0),
-        ("before.paths.state8", before.paths.state8, 0),
-        ("before.paths.state12", before.paths.state12, 0),
-        ("all.run_calls", all.run_calls, 1),
     ])?;
+
+    for (i, state) in states.iter().enumerate() {
+        let all = &all.visits[i];
+        let inside = &inside.visits[i];
+        let before = &before.visits[i];
+        let paths = state.score_calls + 3; // reset, prefill and drop each reference the state
+        for (name, observed, expected) in [
+            ("all.bindings", all.bindings, 1),
+            ("inside.bindings", inside.bindings, 1),
+            ("all.paths", all.paths, paths),
+            ("inside.paths", inside.paths, paths),
+            ("all.reset", all.reset, 1),
+            ("inside.reset", inside.reset, 1),
+            ("all.prefill", all.prefill, 1),
+            ("inside.prefill", inside.prefill, 1),
+            ("all.score", all.score, state.score_calls),
+            ("inside.score", inside.score, state.score_calls),
+            ("all.drops", all.drops, 1),
+            ("inside.drops", inside.drops, 1),
+            ("before.bindings", before.bindings, 0),
+            ("before.paths", before.paths, 0),
+        ] {
+            lock_contract::check_counts(&[(
+                &format!("{name}.{}", state.name),
+                observed,
+                expected,
+            )])?;
+        }
+    }
+    lock_contract::check_counts(&[("all.run_calls", all.run_calls, 1)])?;
     Ok(())
 }
 
 #[test]
 fn quality_benchmark_keeps_resets_prefill_and_scoring_under_guard() {
     assert_eq!(check(SOURCE), Ok(()));
+}
+
+fn fixture_for_states(states: &[StateExpectation]) -> String {
+    use std::fmt::Write;
+
+    let mut source = String::from(
+        r#"#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn run() {
+    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
+"#,
+    );
+    for state in states {
+        let name = state.name;
+        writeln!(
+            source,
+            r#"let mut {name} = MetalQwen35State::from_q4_dir(a, b, c, d).expect("load");
+    {name}.reset_state();
+    {name}.forward_prefill();
+"#
+        )
+        .unwrap();
+        for _ in 0..state.score_calls {
+            writeln!(source, "{name}.score_layer_importance();").unwrap();
+        }
+        writeln!(source, "drop({name});").unwrap();
+    }
+    source.push_str(
+        r#"}
+fn main() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    run();
+}"#,
+    );
+    source
+}
+
+#[test]
+fn quality_contract_accepts_every_configured_state() {
+    assert_eq!(check(&fixture_for_states(STATES)), Ok(()));
+
+    for state in STATES {
+        let name = state.name;
+        let tokens = format!(r#""{{{name}:?}}""#).parse().unwrap();
+        assert!(
+            sensitive(tokens, STATES),
+            "missing format capture for {name}"
+        );
+    }
+}
+
+#[test]
+fn fourth_state_checks_construction_visits_and_macro_captures() {
+    let mut states = STATES.to_vec();
+    states.push(StateExpectation {
+        name: "state4",
+        score_calls: 2,
+    });
+    let source = fixture_for_states(&states);
+    assert_eq!(check_with_states(&source, &states), Ok(()));
+
+    let missing_binding = source.replace("let mut state4 =", "let mut other =");
+    assert_eq!(
+        check_with_states(&missing_binding, &states),
+        Err("unreviewed state construction".into())
+    );
+    let missing_score = source.replacen("state4.score_layer_importance();", "", 1);
+    assert!(
+        check_with_states(&missing_score, &states)
+            .unwrap_err()
+            .contains("state4")
+    );
+    let captured = source.replace(
+        "state4.reset_state();",
+        r#"println!("{state4:?}"); state4.reset_state();"#,
+    );
+    assert_eq!(
+        check_with_states(&captured, &states),
+        Err("unreviewed guard, state or work use".into())
+    );
 }
 
 #[test]
