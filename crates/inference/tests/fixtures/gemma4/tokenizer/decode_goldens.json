@@ -31,5 +31,12 @@
       236746
     ],
     "decoded": "��a"
+  },
+  {
+    "id": "decode_pruned_vocab_id",
+    "ids": [
+      249788
+    ],
+    "decoded": "<glitch_pruned_249788>"
   }
 ]

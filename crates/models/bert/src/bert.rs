@@ -13,7 +13,7 @@ use lattice_compute::pool::{BertPooling, cls_pool, l2_normalize, mean_pool};
 use lattice_inference_core::InferenceError;
 use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{
-    EmbeddingTokenCounts, Tokenizer, load_tokenizer, load_wordpiece_vocab,
+    EmbeddingTokenCounts, Tokenizer, load_tokenizer, load_tokenizer_capped_by_config,
 };
 use lattice_weights::{BertWeights, SafetensorsFile, TransformerLayerWeights};
 use std::fs;
@@ -258,17 +258,17 @@ impl BertModel {
     }
 
     /// Load a managed cache directory, reading only the tokenizer file its
-    /// checksum entry pins.
+    /// checksum entry pins, with the sequence-length cap from `config.json` alone.
     fn from_managed_directory(dir: &Path) -> Result<Self, InferenceError> {
-        Self::from_directory_selecting_tokenizer(dir, pins_wordpiece_vocab(dir))
+        Self::from_directory_selecting_tokenizer(dir, true)
     }
 
     fn from_directory_selecting_tokenizer(
         dir: &Path,
-        wordpiece_vocab_only: bool,
+        managed: bool,
     ) -> Result<Self, InferenceError> {
-        let tokenizer = if wordpiece_vocab_only {
-            load_wordpiece_vocab(dir)?
+        let tokenizer = if managed {
+            load_tokenizer_capped_by_config(dir, pins_wordpiece_vocab(dir))?
         } else {
             load_tokenizer(dir)?
         };
@@ -1376,11 +1376,12 @@ fn apply_ffn_intermediate_lora_and_activation(
 /// Managed models whose `config.json` changes how the weights are read: a
 /// RoBERTa-family checkpoint numbers positions from `pad_token_id + 1`, which only
 /// its config states. The cache holds the weights and tokenizer, so these also
-/// fetch the pinned config. Other managed models load as before, without one.
+/// fetch the pinned config. Other managed models load without one.
 const CONFIG_REQUIRED_MODELS: [&str; 1] = ["multilingual-e5-base"];
 
 /// Cache directory of a managed model, with its pinned `config.json` when the
-/// model needs one to load correctly.
+/// model needs one to load correctly. A `config.json` already in the directory
+/// is read by the load, so it must match its pin for every managed model.
 pub(crate) fn ensure_pretrained_dir(
     model_name: &str,
 ) -> Result<std::path::PathBuf, InferenceError> {
@@ -1389,6 +1390,8 @@ pub(crate) fn ensure_pretrained_dir(
     let canonical = model_dir.file_name().and_then(|name| name.to_str());
     if canonical.is_some_and(|name| CONFIG_REQUIRED_MODELS.contains(&name)) {
         lattice_model_io::download::materialize_pinned_config(model_name, &cache_dir)?;
+    } else {
+        lattice_model_io::download::verify_pinned_config(model_name, &cache_dir)?;
     }
     Ok(model_dir)
 }
