@@ -10,6 +10,10 @@ workspace version; the workspace release notes are in
 
 ## [Unreleased]
 
+### Changed
+
+- Loading a BERT-family model from a managed cache directory now checks a `config.json` already in that directory against the model's pinned digest, for every managed model, and refuses the load when it does not match. The tokenizer's sequence-length cap there comes from `config.json` alone: a `tokenizer_config.json` beside it is no longer read, and without a `config.json` the cap is 512 tokens (#3064).
+
 ## [0.13.0] - 2026-10-18
 
 No changes in this crate; the version follows the workspace.

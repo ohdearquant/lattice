@@ -163,6 +163,9 @@ pub enum EvictionPolicy {
     /// Panic when out of pages (fail-fast for debugging).
     None,
     /// Evict least-recently-used page.
+    ///
+    /// Each eviction lowers the sequence length by the evicted page's tokens; see
+    /// [`PageTable::pop_front_page`].
     Lru,
 }
 
@@ -723,15 +726,22 @@ impl PageTable {
     /// **Unstable**: remove and return the FIRST (oldest) physical page index.
     ///
     /// Used by LRU eviction: the oldest physical page always corresponds to the
-    /// first logical page for a single-sequence cache. Removal is amortized O(1);
-    /// a call may compact retired mappings.
+    /// first logical page for a single-sequence cache. The sequence length drops
+    /// by the tokens that page held, so it never counts a cleared position.
+    /// Removal is amortized O(1); a call may compact retired mappings.
     pub fn pop_front_page(&mut self) -> Option<usize> {
+        debug_assert!(
+            self.seq_len <= self.num_pages() * self.page_size,
+            "pop_front_page: seq_len {} exceeds the capacity of {} pages of {}",
+            self.seq_len,
+            self.num_pages(),
+            self.page_size
+        );
         let phys = self.physical_pages().first().copied()?;
         self.head += 1;
-        let max = self.num_pages() * self.page_size;
-        if self.seq_len > max {
-            self.seq_len = max;
-        }
+        // The front page holds the first `page_size` tokens (all of them when it
+        // is the only page), whether or not the last page is full.
+        self.seq_len = self.seq_len.saturating_sub(self.page_size);
         self.compact_retired_prefix();
         Some(phys)
     }

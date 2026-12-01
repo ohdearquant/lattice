@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 mod config;
 mod staging;
-pub use config::{ConfigMaterialization, materialize_pinned_config};
+pub use config::{ConfigMaterialization, materialize_pinned_config, verify_pinned_config};
 pub use staging::is_partial_download_file;
 #[cfg(all(test, feature = "download", not(target_arch = "wasm32")))]
 use test_support::{

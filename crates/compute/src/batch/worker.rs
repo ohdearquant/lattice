@@ -276,6 +276,8 @@ pub struct BatchWorker {
     seq_manager: SequenceManager,
     gdn_pool: GdnStatePool,
     kv_pool: PagePool,
+    /// Tokens per KV page, taken from the pool config; every sequence's page table uses it.
+    kv_page_size: usize,
     scheduler: FifoScheduler,
     /// Per-sequence samplers (one Sampler per sequence, indexed by SeqId).
     samplers: HashMap<SeqId, Sampler>,
@@ -332,6 +334,7 @@ impl BatchWorker {
             seq_manager: SequenceManager::new(),
             gdn_pool,
             kv_pool,
+            kv_page_size: kv_pool_config.page_size,
             scheduler,
             samplers: HashMap::new(),
             eos_token_id,
@@ -349,6 +352,11 @@ impl BatchWorker {
         eos_token_id: Option<u32>,
     ) -> Result<Self, InferenceError> {
         config.validate().map_err(InferenceError::InvalidInput)?;
+        if kv_pool_config.page_size == 0 {
+            return Err(InferenceError::InvalidInput(
+                "PagedKVCacheConfig.page_size must be non-zero".into(),
+            ));
+        }
         let floats_per_page = kv_pool_config.try_floats_per_page_pub()?;
         let kv_pool = PagePool::try_new(kv_pool_config.max_pages, floats_per_page)?;
         let gdn_pool = GdnStatePool::try_new(
@@ -362,6 +370,7 @@ impl BatchWorker {
             seq_manager: SequenceManager::new(),
             gdn_pool,
             kv_pool,
+            kv_page_size: kv_pool_config.page_size,
             scheduler,
             samplers: HashMap::new(),
             eos_token_id,
@@ -401,8 +410,7 @@ impl BatchWorker {
         if request.max_new_tokens == 0 {
             seq.state = SequenceState::Finished(FinishReason::MaxLength);
         }
-        let page_size = self.kv_pool_page_size();
-        self.seq_manager.add(seq, page_size);
+        self.seq_manager.add(seq, self.kv_page_size);
         if request.max_new_tokens > 0 {
             self.samplers.insert(id, sampler);
             self.scheduler.enqueue(id);
@@ -633,14 +641,6 @@ impl BatchWorker {
         }
         self.gdn_pool.free(seq_id);
         self.samplers.remove(&seq_id);
-    }
-
-    /// Page size used by the KV pool (needed when creating PageTables).
-    fn kv_pool_page_size(&self) -> usize {
-        // The PagePool doesn't directly expose page_size; we track it via config.
-        // In Phase 1 the KV pool page size defaults to 256 tokens.
-        // If needed, store it explicitly in the worker.
-        256
     }
 }
 
