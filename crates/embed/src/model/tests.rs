@@ -258,6 +258,55 @@ fn test_from_str_invalid() {
     assert!(result.unwrap_err().contains("unknown embedding model"));
 }
 
+#[test]
+fn from_str_error_lists_every_variant_name() {
+    fn assert_variants_exhaustively_covered(m: &EmbeddingModel) {
+        match m {
+            EmbeddingModel::BgeSmallEnV15
+            | EmbeddingModel::BgeBaseEnV15
+            | EmbeddingModel::BgeLargeEnV15
+            | EmbeddingModel::MultilingualE5Small
+            | EmbeddingModel::MultilingualE5Base
+            | EmbeddingModel::AllMiniLmL6V2
+            | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2
+            | EmbeddingModel::Qwen3Embedding0_6B
+            | EmbeddingModel::Qwen3Embedding4B
+            | EmbeddingModel::EmbeddingGemma2
+            | EmbeddingModel::TextEmbedding3Small => {}
+        }
+    }
+
+    let variants = [
+        EmbeddingModel::BgeSmallEnV15,
+        EmbeddingModel::BgeBaseEnV15,
+        EmbeddingModel::BgeLargeEnV15,
+        EmbeddingModel::MultilingualE5Small,
+        EmbeddingModel::MultilingualE5Base,
+        EmbeddingModel::AllMiniLmL6V2,
+        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
+        EmbeddingModel::Qwen3Embedding0_6B,
+        EmbeddingModel::Qwen3Embedding4B,
+        EmbeddingModel::EmbeddingGemma2,
+        EmbeddingModel::TextEmbedding3Small,
+    ];
+
+    let message = "unknown-model".parse::<EmbeddingModel>().unwrap_err();
+    let listed: Vec<&str> = message
+        .split_once("Valid: ")
+        .map(|(_, names)| names.split(", ").collect())
+        .unwrap_or_default();
+    assert_eq!(listed.len(), variants.len(), "{message}");
+    for model in variants {
+        assert_variants_exhaustively_covered(&model);
+        let name = model.to_string();
+        assert_eq!(name.parse::<EmbeddingModel>(), Ok(model), "{name}");
+        assert!(
+            listed.contains(&name.as_str()),
+            "{name} missing from: {message}"
+        );
+    }
+}
+
 // -------------------------------------------------------------------------
 // bert_pooling() routing tests (P1-E3) — require `native` feature
 // -------------------------------------------------------------------------

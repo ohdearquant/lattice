@@ -111,6 +111,108 @@ fn mismatched_existing_or_download_never_overwrites_or_publishes() {
 }
 
 #[test]
+fn managed_config_check_accepts_absence_and_refuses_unpinned_bytes() {
+    let cache = tempfile::tempdir().unwrap();
+    let model_dir = cache.path().join("bge-small-en-v1.5");
+    fs::create_dir(&model_dir).unwrap();
+    assert!(!verify_pinned_config("bge-small-en-v1.5", cache.path()).unwrap());
+
+    let target = model_dir.join("config.json");
+    fs::write(&target, GOOD).unwrap();
+    for name in ["bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"] {
+        assert!(matches!(
+            verify_pinned_config(name, cache.path()),
+            Err(InferenceError::ChecksumMismatch { .. })
+        ));
+    }
+    assert_eq!(fs::read(&target).unwrap(), GOOD, "a refused file stays");
+    assert!(verify_existing(&target, &digest(GOOD)).unwrap());
+
+    fs::remove_file(&target).unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(verify_pinned_config("bge-small-en-v1.5", cache.path()).is_err());
+
+    assert!(matches!(
+        verify_pinned_config("local-bert", cache.path()),
+        Err(InferenceError::UnsupportedModel(_))
+    ));
+}
+
+#[test]
+fn every_managed_name_accepts_an_empty_directory() {
+    let cache = tempfile::tempdir().unwrap();
+    for (canonical, alias) in [
+        ("bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+        ("bge-base-en-v1.5", "BAAI/bge-base-en-v1.5"),
+        ("bge-large-en-v1.5", "BAAI/bge-large-en-v1.5"),
+        ("multilingual-e5-small", "intfloat/multilingual-e5-small"),
+        ("multilingual-e5-base", "intfloat/multilingual-e5-base"),
+        ("all-minilm-l6-v2", "sentence-transformers/all-MiniLM-L6-v2"),
+        (
+            "paraphrase-multilingual-minilm-l12-v2",
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        ),
+    ] {
+        assert!(
+            valid_pin(pinned_config_sha256(canonical)).is_ok(),
+            "{canonical}"
+        );
+        fs::create_dir(cache.path().join(canonical)).unwrap();
+        for name in [canonical, alias] {
+            assert_eq!(canonical_model_name(name).unwrap(), canonical);
+            assert!(!verify_pinned_config(name, cache.path()).unwrap(), "{name}");
+        }
+    }
+    assert_eq!(
+        fs::read_dir(cache.path()).unwrap().count(),
+        CONFIG_SHA256.len()
+    );
+}
+
+#[test]
+fn unpinned_check_refuses_only_a_present_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("config.json");
+    for pin in [None, Some("not-a-sha256")] {
+        assert!(!verify_present(&target, pin).unwrap());
+    }
+    fs::write(&target, GOOD).unwrap();
+    for pin in [None, Some("not-a-sha256")] {
+        assert!(verify_present(&target, pin).is_err());
+    }
+    assert_eq!(fs::read(&target).unwrap(), GOOD);
+    assert!(verify_present(&target, Some(&digest(GOOD))).unwrap());
+}
+
+#[test]
+fn config_stage_cleanup_waits_for_verified_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let target_stage = dir.path().join(".config.json.part-99-1");
+    let other_stage = dir.path().join(".config.bin.part-99-1");
+    fs::write(&target_stage, b"old JSON stage").unwrap();
+    fs::write(&other_stage, b"old binary stage").unwrap();
+    let pin = digest(GOOD);
+
+    let result = materialize_with(dir.path(), Some(&pin), false, || {
+        Err(InferenceError::Download("simulated fetch failure".into()))
+    });
+    assert!(matches!(result, Err(InferenceError::Download(_))));
+    assert_eq!(fs::read(&target_stage).unwrap(), b"old JSON stage");
+
+    let result = materialize_with(dir.path(), Some(&pin), false, || reader(BAD));
+    assert!(matches!(
+        result,
+        Err(InferenceError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(fs::read(&target_stage).unwrap(), b"old JSON stage");
+
+    let result = materialize_with(dir.path(), Some(&pin), false, || reader(GOOD)).unwrap();
+    assert_eq!(result, ConfigMaterialization::Created);
+    assert!(!target_stage.exists());
+    assert_eq!(fs::read(&other_stage).unwrap(), b"old binary stage");
+}
+
+#[test]
 fn offline_missing_config_never_fetches() {
     let dir = tempfile::tempdir().unwrap();
     let result = materialize_with(dir.path(), Some(&digest(GOOD)), true, || {
@@ -198,7 +300,7 @@ fn waiting_config_rechecks_verified_publication_before_fetch() {
     let second_calls = Arc::clone(&calls);
     let second = std::thread::spawn(move || {
         let observer_tx = event_tx.clone();
-        staging::observe_next_lock(move |contended| {
+        staging::test_support::observe_next_lock(move |contended| {
             let _ = observer_tx.send(Event::Contention(contended));
         });
         materialize_with(&second_dir, Some(&digest(GOOD)), false, || {

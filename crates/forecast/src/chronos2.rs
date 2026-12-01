@@ -8,6 +8,12 @@
 //! share a group id attend to each other; series in different groups never mix, so a batch of
 //! distinct ids is a batch of independent univariate forecasts.
 //!
+//! A context patch that every series of a group is missing has no key it may attend to in group
+//! attention, and the additive mask then spreads that position's weight evenly over the whole
+//! batch. No unmasked position ever reads a masked one, so forecasts stay independent of other
+//! groups; the hidden state at the masked position itself, as `forward_with_trace` reports it,
+//! does not.
+//!
 //! Context preparation follows the reference model exactly: each series is standardised by its
 //! own mean and population standard deviation over present values and passed through `asinh`,
 //! missing values (`NaN`) are masked, and the series is cut into fixed patches aligned to its end.
@@ -1570,6 +1576,79 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_missing_from_its_whole_group_keeps_other_groups_out_of_the_forecast() {
+        let mut model = request_memory_fixture(2);
+        let mut seed = 0.0f32;
+        let mut fill = |linear: &mut Linear| {
+            for w in linear
+                .weight
+                .iter_mut()
+                .chain(linear.bias.iter_mut().flatten())
+            {
+                seed += 0.37;
+                *w = seed.sin() * 0.5;
+            }
+        };
+        for embedding in [&mut model.input_embedding, &mut model.output_embedding] {
+            fill(&mut embedding.hidden);
+            fill(&mut embedding.output);
+            fill(&mut embedding.residual);
+        }
+        for block in &mut model.blocks {
+            for attention in [&mut block.time_attn, &mut block.group_attn] {
+                fill(&mut attention.q);
+                fill(&mut attention.k);
+                fill(&mut attention.v);
+                fill(&mut attention.o);
+            }
+            fill(&mut block.wi);
+            fill(&mut block.wo);
+        }
+        let run = |a: &[f32], b: &[f32]| {
+            let batch = [
+                Chronos2Series {
+                    context: a.to_vec(),
+                    group_id: 1,
+                    ..Default::default()
+                },
+                Chronos2Series {
+                    context: b.to_vec(),
+                    group_id: 2,
+                    ..Default::default()
+                },
+            ];
+            model.forward_with_trace(&batch, 1).unwrap()
+        };
+        let nan = f32::NAN;
+        let a = [nan, nan, nan, nan, 1.0, 3.0, 2.0, 4.0];
+        let (base, base_trace) = run(&a, &[0.5, 1.5, -1.0, 2.0, 0.0, 1.0, 3.0, -2.0]);
+        let (other, other_trace) = run(&a, &[4.0, -3.0, 2.5, 0.25, 1.0, -1.0, 0.5, 6.0]);
+
+        assert_ne!(
+            base_trace.blocks[0][..2],
+            other_trace.blocks[0][..2],
+            "the fully masked position of series 0 must see the other group, or this test does \
+             not reach the case it guards"
+        );
+        assert_ne!(
+            base[1].values, other[1].values,
+            "series 1 must react to its own data"
+        );
+        assert_eq!(
+            base[0].values, other[0].values,
+            "series 0 must not depend on a series of another group"
+        );
+        let (changed, _) = run(
+            &[nan, nan, nan, nan, 1.0, 3.0, 2.0, 9.0],
+            &[0.5, 1.5, -1.0, 2.0, 0.0, 1.0, 3.0, -2.0],
+        );
+        assert_ne!(
+            base[0].values, changed[0].values,
+            "series 0 must react to its own data"
+        );
+    }
+
+    #[test]
     fn request_memory_budget_default_and_disable_preserve_outputs() {
         let mut model = request_memory_fixture(0);
         let batch = [Chronos2Series {
@@ -1693,28 +1772,57 @@ mod tests {
     fn request_memory_budget_trace_descriptor_charge() {
         let mut config = request_memory_fixture(2).config;
         let block_count = 2;
-        let descriptor = std::mem::size_of::<Vec<f32>>();
-        let live_run = 184; // Patch inputs, metadata, retained embeddings and rotary tables.
-        let retained_before_last_block = 32; // Embedding and first-block snapshots.
-        let attention = 160; // Encoder copies, Q/K/V/attended rows, head rows and scores.
-        let encoder_numeric = live_run + retained_before_last_block + attention;
+        let positions = 2; // One context patch and one output patch.
+        let float_bytes = std::mem::size_of::<f32>();
+        let descriptor_bytes = std::mem::size_of::<Vec<f32>>();
+        let snapshot_bytes = positions * config.d_model * float_bytes;
+        let patch_input_bytes = positions * 3 * config.patch_size * float_bytes;
+        let key_mask_bytes = positions * float_bytes;
+        let location_scale_bytes = std::mem::size_of::<(f32, f32)>();
+        let embedding_bytes = 2 * snapshot_bytes; // Context, future and combined encoder state.
+        let rotary_bytes = 2 * positions * config.d_kv * float_bytes;
+        let group_id_bytes = std::mem::size_of::<u64>();
+        let live_run_bytes = patch_input_bytes
+            + key_mask_bytes
+            + location_scale_bytes
+            + embedding_bytes
+            + rotary_bytes
+            + group_id_bytes;
+        let attention_copy_bytes = 2 * snapshot_bytes; // Normalized input and projected output.
+        let attention_projection_bytes =
+            4 * positions * config.num_heads * config.d_kv * float_bytes;
+        let attention_head_bytes = 3 * positions * config.d_kv * float_bytes;
+        let attention_score_bytes = positions * positions * float_bytes;
+        let retained_snapshot_bytes = block_count * snapshot_bytes; // Embedding and first block.
+        let encoder_numeric_bytes = live_run_bytes
+            + retained_snapshot_bytes
+            + attention_copy_bytes
+            + attention_projection_bytes
+            + attention_head_bytes
+            + attention_score_bytes;
         let extents = checked_request_extents(&config, 1, 1, 1, true).unwrap();
         assert_eq!(
             request_memory_peak_bytes(&config, &extents, 1, 1, block_count, true, None),
-            Some(encoder_numeric + descriptor),
+            Some(encoder_numeric_bytes + descriptor_bytes),
             "the second block retains one heap descriptor for its preceding snapshot"
         );
 
         config.quantiles = vec![0.1, 0.5, 0.9];
-        let final_snapshots = 64; // Embedding, both blocks and final normalized state.
-        let future_encoder = 8; // One future row of width two.
-        let predictions_and_values = 96; // Two copies of three quantiles of four f32 values.
-        let output_numeric = live_run + final_snapshots + future_encoder + predictions_and_values;
+        let final_snapshot_bytes = (block_count + 2) * snapshot_bytes;
+        let future_encoder_bytes = config.d_model * float_bytes;
+        let prediction_and_value_bytes =
+            2 * config.quantiles.len() * config.patch_size * float_bytes;
+        let output_numeric_bytes = live_run_bytes
+            + final_snapshot_bytes
+            + future_encoder_bytes
+            + prediction_and_value_bytes;
         let extents = checked_request_extents(&config, 1, 1, 1, true).unwrap();
         assert_eq!(
             request_memory_peak_bytes(&config, &extents, 1, 1, block_count, true, None),
             Some(
-                output_numeric + std::mem::size_of::<QuantileForecast>() + block_count * descriptor
+                output_numeric_bytes
+                    + std::mem::size_of::<QuantileForecast>()
+                    + block_count * descriptor_bytes
             ),
             "forecast construction retains a heap descriptor for every block snapshot"
         );

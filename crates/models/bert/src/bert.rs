@@ -12,7 +12,9 @@ use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
 use lattice_compute::pool::{BertPooling, cls_pool, l2_normalize, mean_pool};
 use lattice_inference_core::InferenceError;
 use lattice_model_io::download::ensure_model_files;
-use lattice_tokenizer::common::{EmbeddingTokenCounts, Tokenizer, load_tokenizer};
+use lattice_tokenizer::common::{
+    EmbeddingTokenCounts, Tokenizer, load_tokenizer, load_tokenizer_capped_by_config,
+};
 use lattice_weights::{BertWeights, SafetensorsFile, TransformerLayerWeights};
 use std::fs;
 use std::path::Path;
@@ -252,7 +254,24 @@ impl BertModel {
     /// `Self` is assembled. A validation failure returns an error and drops all
     /// local loading state; callers cannot observe a partially built model.
     pub fn from_directory(dir: &Path) -> Result<Self, InferenceError> {
-        let tokenizer = load_tokenizer(dir)?;
+        Self::from_directory_selecting_tokenizer(dir, false)
+    }
+
+    /// Load a managed cache directory, reading only the tokenizer file its
+    /// checksum entry pins, with the sequence-length cap from `config.json` alone.
+    fn from_managed_directory(dir: &Path) -> Result<Self, InferenceError> {
+        Self::from_directory_selecting_tokenizer(dir, true)
+    }
+
+    fn from_directory_selecting_tokenizer(
+        dir: &Path,
+        managed: bool,
+    ) -> Result<Self, InferenceError> {
+        let tokenizer = if managed {
+            load_tokenizer_capped_by_config(dir, pins_wordpiece_vocab(dir))?
+        } else {
+            load_tokenizer(dir)?
+        };
 
         let model_path = dir.join("model.safetensors");
         if !model_path.exists() {
@@ -280,7 +299,7 @@ impl BertModel {
 
     /// **Stable** (provisional): load from default cache dir, downloading if needed.
     pub fn from_pretrained(model_name: &str) -> Result<Self, InferenceError> {
-        Self::from_directory(&ensure_pretrained_dir(model_name)?)
+        Self::from_managed_directory(&ensure_pretrained_dir(model_name)?)
     }
 
     /// **Unstable**: construct a model from in-memory bytes, without touching the
@@ -1357,11 +1376,12 @@ fn apply_ffn_intermediate_lora_and_activation(
 /// Managed models whose `config.json` changes how the weights are read: a
 /// RoBERTa-family checkpoint numbers positions from `pad_token_id + 1`, which only
 /// its config states. The cache holds the weights and tokenizer, so these also
-/// fetch the pinned config. Other managed models load as before, without one.
+/// fetch the pinned config. Other managed models load without one.
 const CONFIG_REQUIRED_MODELS: [&str; 1] = ["multilingual-e5-base"];
 
 /// Cache directory of a managed model, with its pinned `config.json` when the
-/// model needs one to load correctly.
+/// model needs one to load correctly. A `config.json` already in the directory
+/// is read by the load, so it must match its pin for every managed model.
 pub(crate) fn ensure_pretrained_dir(
     model_name: &str,
 ) -> Result<std::path::PathBuf, InferenceError> {
@@ -1370,8 +1390,17 @@ pub(crate) fn ensure_pretrained_dir(
     let canonical = model_dir.file_name().and_then(|name| name.to_str());
     if canonical.is_some_and(|name| CONFIG_REQUIRED_MODELS.contains(&name)) {
         lattice_model_io::download::materialize_pinned_config(model_name, &cache_dir)?;
+    } else {
+        lattice_model_io::download::verify_pinned_config(model_name, &cache_dir)?;
     }
     Ok(model_dir)
+}
+
+/// Whether a managed directory's checksum entry pins `vocab.txt`. Such a
+/// directory loads that file alone: a `tokenizer.json` beside it is not
+/// verified by the download path, so it is not read.
+fn pins_wordpiece_vocab(dir: &Path) -> bool {
+    lattice_model_io::download::pinned_tokenizer_filename(dir) == Some("vocab.txt")
 }
 
 fn parse_config_json_if_present(path: &Path) -> Result<Option<BertConfig>, InferenceError> {
@@ -1488,6 +1517,9 @@ mod tests;
 
 #[cfg(test)]
 mod embedding_rows_tests;
+
+#[cfg(test)]
+mod managed_tokenizer_tests;
 
 /// Compile-time guard for the struct field drop-order invariant.
 ///

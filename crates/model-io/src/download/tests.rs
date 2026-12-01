@@ -33,6 +33,11 @@ fn cache_presence_requires_each_models_tokenizer() {
         };
         let directory = root.path().join(name);
         std::fs::create_dir(&directory).unwrap();
+        assert_eq!(
+            pinned_tokenizer_filename(&directory),
+            Some(required),
+            "{name}"
+        );
         assert!(
             !has_cached_model_files(&directory),
             "{name}: empty directory"
@@ -237,17 +242,39 @@ fn download_paths_are_not_group_writable_under_a_group_writable_umask() {
         return;
     }
     let temp = tempfile::tempdir().expect("tempdir");
-    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",
-            "download::tests::download_paths_are_not_group_writable_under_a_group_writable_umask",
+            child_test_name(&download_paths_are_not_group_writable_under_a_group_writable_umask),
             "--nocapture",
             "--test-threads=1",
         ])
         .env(ROOT_ENV, temp.path())
-        .status()
+        .output()
         .expect("spawn child test");
-    assert!(status.success(), "child test under umask 0002 failed");
+    assert_one_child_test_passed(output);
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn child_test_name<T>(test: &T) -> &'static str {
+    let full_name = std::any::type_name_of_val(test);
+    let (_, test_name) = full_name
+        .split_once("::")
+        .expect("crate-qualified test function");
+    test_name
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn assert_one_child_test_passed(output: std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && stdout
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "child failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn fixture_checksums() -> ExpectedChecksums {
@@ -257,11 +284,10 @@ fn fixture_checksums() -> ExpectedChecksums {
     }
 }
 
-fn write_fixture_cache(test_name: &str, model: &[u8], tokenizer: &[u8]) -> (PathBuf, PathBuf) {
-    let tmp = std::env::temp_dir().join(format!("lattice_{test_name}_{}", std::process::id()));
-    let model_dir = tmp.join("all-minilm-l6-v2");
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&model_dir).expect("create temp model dir");
+fn write_fixture_cache(model: &[u8], tokenizer: &[u8]) -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().expect("create temp cache dir");
+    let model_dir = tmp.path().join("all-minilm-l6-v2");
+    std::fs::create_dir(&model_dir).expect("create temp model dir");
     std::fs::write(model_dir.join("model.safetensors"), model).expect("write safetensors fixture");
     std::fs::write(model_dir.join("vocab.txt"), tokenizer).expect("write vocab fixture");
     (tmp, model_dir)
@@ -270,14 +296,12 @@ fn write_fixture_cache(test_name: &str, model: &[u8], tokenizer: &[u8]) -> (Path
 /// Offline mode + cache miss must error immediately, never attempting a download.
 #[test]
 fn offline_cache_miss_errors_without_download() {
-    let tmp = std::env::temp_dir().join(format!("lattice_offline_miss_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let res = ensure_model_files_inner("all-minilm-l6-v2", &tmp, true);
+    let tmp = tempfile::tempdir().expect("create temp root");
+    let res = ensure_model_files_inner("all-minilm-l6-v2", &tmp.path().join("missing"), true);
     assert!(
         matches!(res, Err(InferenceError::ModelNotFound(_))),
         "offline + cache miss must return ModelNotFound, got {res:?}"
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// Serializes tests in this module that mutate `LATTICE_OFFLINE` in the real
@@ -321,14 +345,11 @@ fn with_lattice_offline_env<R>(value: &str, f: impl FnOnce() -> R) -> R {
 /// network access is made either way, so the test cannot hang or flake on it.
 #[test]
 fn lattice_offline_is_read_by_value_not_presence() {
-    let not_a_dir =
-        std::env::temp_dir().join(format!("lattice_offline_value_{}", std::process::id()));
-    let _ = std::fs::remove_file(&not_a_dir);
+    let tmp = tempfile::tempdir().expect("create temp root");
+    let not_a_dir = tmp.path().join("not-a-directory");
     std::fs::write(&not_a_dir, b"not a directory").expect("write stand-in file");
 
     let res = with_lattice_offline_env("0", || ensure_model_files("all-minilm-l6-v2", &not_a_dir));
-
-    let _ = std::fs::remove_file(&not_a_dir);
 
     match res {
         Err(InferenceError::ModelNotFound(msg)) if msg.contains("LATTICE_OFFLINE") => {
@@ -345,11 +366,10 @@ fn lattice_offline_is_read_by_value_not_presence() {
 /// Offline mode still serves a populated cache — it blocks the network, not cache reads.
 #[test]
 fn verified_offline_cache_hit_succeeds() {
-    let (tmp, model_dir) =
-        write_fixture_cache("offline_verified_hit", MODEL_FIXTURE, TOKENIZER_FIXTURE);
+    let (tmp, model_dir) = write_fixture_cache(MODEL_FIXTURE, TOKENIZER_FIXTURE);
     let res = ensure_model_files_inner_with_checksums(
         "all-minilm-l6-v2",
-        &tmp,
+        tmp.path(),
         true,
         fixture_checksums(),
     );
@@ -357,20 +377,15 @@ fn verified_offline_cache_hit_succeeds() {
         res.expect("verified offline cache hit must succeed"),
         model_dir
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn corrupt_cached_model_fails_before_online_download() {
-    let (tmp, model_dir) = write_fixture_cache(
-        "corrupt_cached_model",
-        b"corrupt model fixture",
-        TOKENIZER_FIXTURE,
-    );
+    let (tmp, model_dir) = write_fixture_cache(b"corrupt model fixture", TOKENIZER_FIXTURE);
     let model_path = model_dir.join("model.safetensors");
     let res = ensure_model_files_inner_with_checksums(
         "all-minilm-l6-v2",
-        &tmp,
+        tmp.path(),
         false,
         fixture_checksums(),
     );
@@ -382,20 +397,15 @@ fn corrupt_cached_model_fails_before_online_download() {
         model_path.exists(),
         "cache-hit verification must preserve caller-managed artifacts"
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn corrupt_cached_tokenizer_fails_offline_without_deleting_it() {
-    let (tmp, model_dir) = write_fixture_cache(
-        "corrupt_cached_tokenizer",
-        MODEL_FIXTURE,
-        b"corrupt tokenizer fixture",
-    );
+    let (tmp, model_dir) = write_fixture_cache(MODEL_FIXTURE, b"corrupt tokenizer fixture");
     let tokenizer_path = model_dir.join("vocab.txt");
     let res = ensure_model_files_inner_with_checksums(
         "all-minilm-l6-v2",
-        &tmp,
+        tmp.path(),
         true,
         fixture_checksums(),
     );
@@ -407,17 +417,12 @@ fn corrupt_cached_tokenizer_fails_offline_without_deleting_it() {
         tokenizer_path.exists(),
         "offline verification must preserve the prefetched artifact"
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 #[test]
 fn downloaded_checksum_mismatch_removes_artifact() {
-    let (tmp, model_dir) = write_fixture_cache(
-        "corrupt_downloaded_model",
-        b"corrupt model fixture",
-        TOKENIZER_FIXTURE,
-    );
+    let (_tmp, model_dir) = write_fixture_cache(b"corrupt model fixture", TOKENIZER_FIXTURE);
     let model_path = model_dir.join("model.safetensors");
     let res = verify_file_checksum(
         &model_path,
@@ -432,7 +437,6 @@ fn downloaded_checksum_mismatch_removes_artifact() {
         !model_path.exists(),
         "failed download verification must retain its self-healing cleanup"
     );
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -1130,7 +1134,7 @@ fn verified_download_waiter_checks_the_published_digest() {
         let second_calls = Arc::clone(&calls);
         let second = std::thread::spawn(move || {
             let observer_tx = event_tx.clone();
-            staging::observe_next_lock(move |contended| {
+            staging::test_support::observe_next_lock(move |contended| {
                 let _ = observer_tx.send(WaiterEvent::Contention(contended));
             });
             download_with(&second_path, waiter_pin, || {
@@ -1261,7 +1265,7 @@ fn contended_download_observations() -> (bool, usize, usize, Vec<u8>) {
     let second_calls = Arc::clone(&calls);
     let second = std::thread::spawn(move || {
         let observer_tx = event_tx.clone();
-        staging::observe_next_lock(move |contended| {
+        staging::test_support::observe_next_lock(move |contended| {
             let _ = observer_tx.send(WaiterEvent::Contention(contended));
         });
         download_with(&second_path, &fixture_digest(CONTENDED_FIRST_BODY), || {
@@ -1442,18 +1446,21 @@ fn download_target_lock_contends_across_processes_and_releases_on_drop() {
     drop(file);
     let run_child = |held| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args(["download::tests::download_target_lock_contends_across_processes_and_releases_on_drop", "--exact", "--nocapture", "--test-threads=1"])
-            .env(ROOT, temp.path()).env_remove(HELD);
+        command
+            .args([
+                child_test_name(
+                    &download_target_lock_contends_across_processes_and_releases_on_drop,
+                ),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROOT, temp.path())
+            .env_remove(HELD);
         if held {
             command.env(HELD, "1");
         }
-        let output = command.output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "child failed: {stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_one_child_test_passed(command.output().unwrap());
     };
     run_child(true);
     assert_eq!(std::fs::read(&stage.path).unwrap(), b"live parent stage");
@@ -1490,7 +1497,7 @@ fn download_file_ignores_proxy_settings_in_the_environment() {
     let dead_proxy = "http://127.0.0.1:9";
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([
-            "download::tests::download_file_ignores_proxy_settings_in_the_environment",
+            child_test_name(&download_file_ignores_proxy_settings_in_the_environment),
             "--exact",
             "--test-threads=1",
             "--nocapture",
@@ -1503,12 +1510,7 @@ fn download_file_ignores_proxy_settings_in_the_environment() {
         .env_remove("no_proxy")
         .output()
         .expect("child test process");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "child failed: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_one_child_test_passed(output);
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -1713,7 +1715,7 @@ mod transport_idle {
             let Ok(()) = waiter_gate_rx.recv() else {
                 return;
             };
-            staging::observe_next_lock(move |contended| {
+            staging::test_support::observe_next_lock(move |contended| {
                 let _ = contention_tx.send(contended);
             });
             let result =
