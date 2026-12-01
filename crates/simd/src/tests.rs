@@ -1137,3 +1137,59 @@ fn test_quantization_params_non_finite_lanes_are_skipped() {
     assert_eq!(p.max_val, 0.0);
     assert_eq!(p.scale, 1.0);
 }
+
+#[test]
+fn resolved_kernels_return_zero_on_length_mismatch() {
+    const LEN: usize = 64;
+    const FILL: i8 = 7;
+    const FULL_DOT: f32 = (LEN as i32 * FILL as i32) as f32;
+
+    let ones = [1.0_f32; LEN];
+    let backing = [f32::from(FILL); LEN];
+    let full = &backing[..];
+    let short = &backing[..0];
+    let one_short = &backing[..LEN - 1];
+
+    let dot = resolved_dot_product_kernel();
+    assert_eq!(dot(&ones, full), FULL_DOT);
+    assert_eq!(dot(&ones, short), 0.0);
+    assert_eq!(dot(&ones, one_short), 0.0);
+    assert_eq!(dot(one_short, &ones), 0.0);
+
+    let batch4 = resolved_dot_product_batch4_kernel();
+    assert_eq!(batch4(&ones, full, full, full, full), [FULL_DOT; 4]);
+    assert_eq!(batch4(&ones, short, full, full, full), [0.0; 4]);
+    assert_eq!(batch4(&ones, full, one_short, full, full), [0.0; 4]);
+    assert_eq!(batch4(&ones, full, full, one_short, full), [0.0; 4]);
+    assert_eq!(batch4(&ones, full, full, full, short), [0.0; 4]);
+    assert_eq!(batch4(one_short, full, full, full, full), [0.0; 4]);
+
+    let ones_i8 = [1_i8; LEN];
+    let backing_i8 = [FILL; LEN];
+    let dot_i8 = resolved_i8_dot_kernel();
+    assert_eq!(dot_i8(&ones_i8, &backing_i8[..]), FULL_DOT);
+    assert_eq!(dot_i8(&ones_i8, &backing_i8[..0]), 0.0);
+    assert_eq!(dot_i8(&ones_i8, &backing_i8[..LEN - 1]), 0.0);
+    assert_eq!(dot_i8(&backing_i8[..LEN - 1], &ones_i8), 0.0);
+}
+
+#[test]
+fn scalar_fallback_kernels_return_zero_on_length_mismatch() {
+    let a = [1.0_f32; 8];
+    let b = [2.0_f32; 8];
+    assert_eq!(dot_product::dot_product_scalar(&a, &b), 16.0);
+    assert_eq!(dot_product::dot_product_scalar(&a, &b[..7]), 0.0);
+    assert_eq!(dot_product::dot_product_scalar(&a[..7], &b), 0.0);
+
+    let a_i8 = [1_i8; 8];
+    let b_i8 = [2_i8; 8];
+    assert_eq!(quantized::dot_product_i8_scalar_kernel(&a_i8, &b_i8), 16.0);
+    assert_eq!(
+        quantized::dot_product_i8_scalar_kernel(&a_i8, &b_i8[..7]),
+        0.0
+    );
+    assert_eq!(
+        quantized::dot_product_i8_scalar_kernel(&a_i8[..7], &b_i8),
+        0.0
+    );
+}

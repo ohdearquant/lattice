@@ -5,7 +5,7 @@
 //! over HTTPS), this test never touches the network — it loads the fixtures
 //! already committed at `tests/fixtures/gemma4/tokenizer/`, produced by a
 //! single real run of that script against the pinned checkpoint revision
-//! (`google/gemma-4-E2B-it` @ `9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf`,
+//! (`google/gemma-4-E2B-it` @ `4adf15748de9e1a0097b6274cee9c15836c41c37`,
 //! HF `tokenizers==0.22.2` / `jinja2==3.1.6` — see `manifest.json`).
 //!
 //! Four things are asserted:
@@ -154,7 +154,7 @@ fn manifest_matches_committed_tokenizer_json_bytes() {
     assert_eq!(manifest.source_repo, "google/gemma-4-E2B-it");
     assert_eq!(
         manifest.revision,
-        "9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf"
+        "4adf15748de9e1a0097b6274cee9c15836c41c37"
     );
 
     for (name, entry) in &manifest.files {
@@ -218,6 +218,25 @@ fn corpus_goldens_decode_round_trips_plain_text() {
 // Byte-fallback decode goldens (exact HF decode parity for invalid/
 // incomplete UTF-8 byte-fallback runs; ADR-082 Stage 1 major finding)
 // ---------------------------------------------------------------------
+
+#[test]
+fn revised_vocabulary_cases_are_present_in_the_publisher_goldens() {
+    let corpus = load_corpus();
+    let case = |text: &str| {
+        corpus
+            .iter()
+            .find(|case| case.text == text)
+            .unwrap_or_else(|| panic!("missing tokenizer case {text:?}"))
+    };
+    assert_eq!(case("𡉺").ids, [478, 399, 375, 424]);
+    assert_eq!(case("AWSJavaScript").ids, [55205, 44195]);
+    let decode = load_decode_goldens();
+    let pruned = decode
+        .iter()
+        .find(|case| case.ids == [249788])
+        .expect("missing pruned vocabulary ID");
+    assert_eq!(pruned.decoded, "<glitch_pruned_249788>");
+}
 
 #[test]
 fn byte_fallback_decode_matches_exact_hf_output() {

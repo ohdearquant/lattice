@@ -777,6 +777,8 @@ pub type I8DotKernel = fn(&[i8], &[i8]) -> f32;
 static I8_DOT_KERNEL: OnceLock<I8DotKernel> = OnceLock::new();
 
 /// Return the cached INT8 dot-product kernel for tight loops.
+///
+/// The returned kernel returns `0.0` when the slice lengths differ, like [`dot_product_i8_raw`].
 #[inline]
 pub fn resolved_i8_dot_kernel() -> I8DotKernel {
     *I8_DOT_KERNEL.get_or_init(resolve_i8_dot_kernel)
@@ -809,27 +811,40 @@ fn resolve_i8_dot_kernel() -> I8DotKernel {
 
 #[cfg(target_arch = "aarch64")]
 fn dot_product_i8_neon_kernel(a: &[i8], b: &[i8]) -> f32 {
-    // SAFETY: stored only when NEON+dotprod detected at init time.
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    // SAFETY: stored only when NEON+dotprod detected at init time, and the lengths are equal.
     unsafe { dot_product_i8_neon_unrolled(a, b) }
 }
 
 #[cfg(target_arch = "x86_64")]
 fn dot_product_i8_avx512vnni_kernel(a: &[i8], b: &[i8]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     debug_assert!(a.iter().all(|&v| v != i8::MIN));
     debug_assert!(b.iter().all(|&v| v != i8::MIN));
-    // SAFETY: stored only when AVX-512F+VNNI+BW were detected at init time.
+    // SAFETY: stored only when AVX-512F+VNNI+BW were detected at init time, and the lengths are
+    // equal.
     unsafe { dot_product_i8_avx512vnni(a, b) }
 }
 
 #[cfg(target_arch = "x86_64")]
 fn dot_product_i8_avx2_kernel(a: &[i8], b: &[i8]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     debug_assert!(a.iter().all(|&v| v != i8::MIN));
     debug_assert!(b.iter().all(|&v| v != i8::MIN));
-    // SAFETY: stored only when AVX2 was detected at init time.
+    // SAFETY: stored only when AVX2 was detected at init time, and the lengths are equal.
     unsafe { dot_product_i8_avx2_unrolled(a, b) }
 }
 
-fn dot_product_i8_scalar_kernel(a: &[i8], b: &[i8]) -> f32 {
+pub(crate) fn dot_product_i8_scalar_kernel(a: &[i8], b: &[i8]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
     a.iter()
         .zip(b.iter())
         .map(|(&x, &y)| x as i32 * y as i32)

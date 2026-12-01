@@ -974,7 +974,7 @@ fn page_table_front_pop_preserves_live_order_and_resolve() {
     assert_eq!(table.head, 1);
     assert_eq!(table.physical_pages(), &[11, 22, 33]);
     assert_eq!(table.num_pages(), 3);
-    assert_eq!(table.seq_len(), 12);
+    assert_eq!(table.seq_len(), 11);
     assert_eq!(table.resolve(0), (11, 0));
     assert_eq!(table.resolve(3), (11, 3));
     assert_eq!(table.resolve(4), (22, 0));
@@ -985,7 +985,7 @@ fn page_table_front_pop_preserves_live_order_and_resolve() {
 
     assert_eq!(table.physical_pages(), &[22, 33]);
     assert_eq!(table.num_pages(), 2);
-    assert_eq!(table.seq_len(), 8);
+    assert_eq!(table.seq_len(), 7);
     assert_eq!(table.resolve(0), (22, 0));
     assert_eq!(table.resolve(3), (22, 3));
     assert_eq!(table.resolve(4), (33, 0));
@@ -994,7 +994,7 @@ fn page_table_front_pop_preserves_live_order_and_resolve() {
 }
 
 #[test]
-fn page_table_front_pop_preserves_partial_tail_capacity_clamp() {
+fn page_table_front_pop_drops_the_evicted_page_tokens_from_the_length() {
     let mut table = PageTable::new(4);
     table.push_page(10);
     table.push_page(20);
@@ -1003,9 +1003,33 @@ fn page_table_front_pop_preserves_partial_tail_capacity_clamp() {
     assert_eq!(table.pop_front_page(), Some(10));
 
     assert_eq!(table.physical_pages(), &[20]);
-    assert_eq!(table.seq_len(), 4);
-    assert_eq!(table.resolve(3), (20, 3));
+    assert_eq!(
+        table.seq_len(),
+        3,
+        "only the 3 tokens written to page 20 remain; position 3 of that page was never written"
+    );
+    assert_eq!(table.resolve(2), (20, 2));
     assert_live_mapping_storage(&table);
+
+    let mut single = PageTable::new(4);
+    single.push_page(30);
+    single.set_seq_len(2);
+    assert_eq!(single.pop_front_page(), Some(30));
+    assert_eq!(single.num_pages(), 0);
+    assert_eq!(single.seq_len(), 0);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "pop_front_page: seq_len 9 exceeds the capacity of 2 pages of 4")]
+fn page_table_front_pop_rejects_a_length_past_capacity() {
+    let mut table = PageTable::new(4);
+    table.push_page(10);
+    table.push_page(20);
+    // `set_seq_len` would refuse this length itself, so the field is set directly to
+    // reach the state a release-build caller can leave behind.
+    table.seq_len = 9;
+    let _ = table.pop_front_page();
 }
 
 #[test]
@@ -1119,18 +1143,18 @@ fn page_table_clone_and_debug_preserve_only_live_mappings() {
     assert_eq!(table.head, 1);
     assert_eq!(
         format!("{table:?}"),
-        "PageTable { entries: [11, 22, 33], seq_len: 12, page_size: 4 }"
+        "PageTable { entries: [11, 22, 33], seq_len: 11, page_size: 4 }"
     );
 
     let mut cloned = table.clone();
 
     assert_eq!(cloned.head, 0);
     assert_eq!(cloned.entries, vec![11, 22, 33]);
-    assert_eq!(cloned.seq_len(), 12);
+    assert_eq!(cloned.seq_len(), 11);
     assert_eq!(cloned.page_size, 4);
     assert_eq!(cloned.pop_front_page(), Some(11));
     assert_eq!(table.physical_pages(), &[11, 22, 33]);
-    assert_eq!(table.seq_len(), 12);
+    assert_eq!(table.seq_len(), 11);
     table.push_page(44);
     cloned.push_page(55);
     assert_eq!(table.physical_pages(), &[11, 22, 33, 44]);
@@ -1139,7 +1163,7 @@ fn page_table_clone_and_debug_preserve_only_live_mappings() {
     assert_eq!(cloned.resolve(0), (22, 0));
     assert_eq!(
         format!("{cloned:?}"),
-        "PageTable { entries: [22, 33, 55], seq_len: 8, page_size: 4 }"
+        "PageTable { entries: [22, 33, 55], seq_len: 7, page_size: 4 }"
     );
     assert_live_mapping_storage(&table);
     assert_live_mapping_storage(&cloned);
@@ -1187,7 +1211,8 @@ fn page_table_mixed_operations_match_ordered_reference() {
         Clear,
         Push(0),
     ];
-    let mut table = PageTable::new(4);
+    const PAGE_SIZE: usize = 4;
+    let mut table = PageTable::new(PAGE_SIZE);
     let mut expected = Vec::new();
     let mut expected_seq_len = 0usize;
     for operation in operations {
@@ -1208,14 +1233,14 @@ fn page_table_mixed_operations_match_ordered_reference() {
                 };
                 assert_eq!(table.pop_front_page(), removed);
                 if removed.is_some() {
-                    expected_seq_len = expected_seq_len.min(expected.len() * 4);
+                    expected_seq_len = expected_seq_len.saturating_sub(PAGE_SIZE);
                 }
             }
             Back => {
                 let removed = expected.pop();
                 assert_eq!(table.pop_page(), removed);
                 if removed.is_some() {
-                    expected_seq_len = expected_seq_len.min(expected.len() * 4);
+                    expected_seq_len = expected_seq_len.min(expected.len() * PAGE_SIZE);
                 }
             }
             Clear => {
@@ -1228,8 +1253,11 @@ fn page_table_mixed_operations_match_ordered_reference() {
         assert_eq!(table.num_pages(), expected.len());
         assert_eq!(table.seq_len(), expected_seq_len);
         for (logical, &page) in expected.iter().enumerate() {
-            assert_eq!(table.resolve(logical * 4), (page, 0));
-            assert_eq!(table.resolve(logical * 4 + 3), (page, 3));
+            assert_eq!(table.resolve(logical * PAGE_SIZE), (page, 0));
+            assert_eq!(
+                table.resolve(logical * PAGE_SIZE + PAGE_SIZE - 1),
+                (page, PAGE_SIZE - 1)
+            );
         }
         assert_live_mapping_storage(&table);
     }
