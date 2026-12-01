@@ -279,27 +279,6 @@ fn accumulate_decode_v_scalar(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline]
-fn fast_exp_decode(x: f32) -> f32 {
-    let x = x.clamp(-87.0, 88.0);
-    let val = (12_102_203.0f32 * x + 1_065_353_216.0f32) as i32;
-    f32::from_bits(val as u32)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn fast_exp_neon_decode(
-    x: std::arch::aarch64::float32x4_t,
-) -> std::arch::aarch64::float32x4_t {
-    use std::arch::aarch64::*;
-    let x = vmaxq_f32(x, vdupq_n_f32(-87.0));
-    let x = vminq_f32(x, vdupq_n_f32(88.0));
-    let t = vfmaq_f32(vdupq_n_f32(1_065_353_216.0), x, vdupq_n_f32(12_102_203.0));
-    vreinterpretq_f32_s32(vcvtq_s32_f32(t))
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn decode_scores_neon(
     q_buf: &[f32],
@@ -425,7 +404,9 @@ unsafe fn softmax_decode_neon(
         // Pass 2: exp(x - max) + accumulate sum
         let vmax_bcast = vdupq_n_f32(max_val);
         let neg_inf = vdupq_n_f32(f32::NEG_INFINITY);
-        let masked_exp = fast_exp_neon_decode(neg_inf);
+        // A `-inf` score gets weight exactly 0.0, as in `softmax_decode_scores` and
+        // `softmax_attention`; a clamped exp would leave it about 1.7e-38.
+        let zero = vdupq_n_f32(0.0);
         let mut s0 = vdupq_n_f32(0.0);
         let mut s1 = s0;
         let mut s2 = s0;
@@ -438,22 +419,22 @@ unsafe fn softmax_decode_neon(
             let raw3 = vld1q_f32(ptr.add(base + 12) as *const f32);
             let e0 = vbslq_f32(
                 vceqq_f32(raw0, neg_inf),
-                masked_exp,
+                zero,
                 crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw0, vmax_bcast)),
             );
             let e1 = vbslq_f32(
                 vceqq_f32(raw1, neg_inf),
-                masked_exp,
+                zero,
                 crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw1, vmax_bcast)),
             );
             let e2 = vbslq_f32(
                 vceqq_f32(raw2, neg_inf),
-                masked_exp,
+                zero,
                 crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw2, vmax_bcast)),
             );
             let e3 = vbslq_f32(
                 vceqq_f32(raw3, neg_inf),
-                masked_exp,
+                zero,
                 crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw3, vmax_bcast)),
             );
             vst1q_f32(ptr.add(base), e0);
@@ -469,7 +450,7 @@ unsafe fn softmax_decode_neon(
         for i in (chunks * 16)..kv_seq_len {
             let raw = *ptr.add(i);
             let e = if raw == f32::NEG_INFINITY {
-                fast_exp_decode(raw)
+                0.0
             } else {
                 (raw - max_val).exp()
             };
@@ -715,7 +696,7 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn neon_decode_softmax_preserves_nonfinite_row_behavior() {
+    fn neon_decode_softmax_gives_neg_inf_scores_zero_weight() {
         let mut mixed = vec![-1000.0f32; 17];
         mixed[0] = 0.0;
         mixed[1] = f32::NEG_INFINITY;
@@ -725,7 +706,20 @@ mod tests {
             softmax_decode_neon(&mut mixed, 1, 17, 17);
         }
         assert!(mixed.iter().all(|value| value.is_finite()));
-        assert!(mixed[1] > 0.0 && mixed[16] > 0.0, "{mixed:?}");
+        assert_eq!(mixed[1].to_bits(), 0.0f32.to_bits(), "{mixed:?}");
+        assert_eq!(mixed[16].to_bits(), 0.0f32.to_bits(), "{mixed:?}");
+
+        let mut scalar = vec![-1000.0f32; 17];
+        scalar[0] = 0.0;
+        scalar[1] = f32::NEG_INFINITY;
+        scalar[16] = f32::NEG_INFINITY;
+        softmax_decode_scores(&mut scalar, 1, 17, 17);
+        assert_eq!(mixed[1].to_bits(), scalar[1].to_bits());
+        assert_eq!(mixed[16].to_bits(), scalar[16].to_bits());
+        assert!(
+            (mixed[0] - scalar[0]).abs() <= 1e-6,
+            "{mixed:?} vs {scalar:?}"
+        );
 
         for special in [f32::NEG_INFINITY, f32::INFINITY, f32::NAN] {
             let mut row = vec![special; 17];

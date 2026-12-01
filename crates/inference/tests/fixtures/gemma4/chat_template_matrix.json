@@ -6,13 +6,13 @@
   "jinja2": "3.1.6",
   "unicode_version": "15.0.0",
   "source_repo": "google/gemma-4-E2B-it",
-  "revision": "9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf",
+  "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37",
   "files": {
     "chat_template.jinja": {
-      "sha256": "2f1b4d75d067bae3fe44e676721c7f077d243bc007156cb9c2f8b5836613d082"
+      "sha256": "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5"
     },
     "tokenizer_config.json": {
-      "sha256": "90c3a3ba5bf53818383a58e1a776cbcacd2a038d4812eaa373e1522f2d06f3df"
+      "sha256": "9f4fec4b1dc6ecddf8f4a92e9caea5971c0e67d81309f3f9066a2bee8c362633"
     },
     "generation_config.json": {
       "sha256": "d4226bbe3117d2d253ba4609720ba82c6c4ce4627a9a6ae05387c78983ac03de"
@@ -21,7 +21,7 @@
       "sha256": "1b28f3d2c3100f6c594754b81107428bd7b822a7f48272ca681dae9d2ec38330"
     },
     "tokenizer.json": {
-      "sha256": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f"
+      "sha256": "ab26b2add729e6f645bd869f228f14190a06615538f3be6f7786f33d13d78ad2"
     }
   },
   "render_kwargs": {
@@ -209,7 +209,51 @@
           "content": "Again."
         }
       ],
-      "rendered": "<bos><|turn>user\nCount to two.<turn|>\n<|turn>model\nOne.<turn|>\nTwo.<turn|>\n<|turn>user\nAgain.<turn|>\n<|turn>model\n"
+      "rendered": "<bos><|turn>user\nCount to two.<turn|>\n<|turn>model\nOne.Two.<turn|>\n<|turn>user\nAgain.<turn|>\n<|turn>model\n"
+    },
+    {
+      "name": "trailing_consecutive_assistant",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Count to two."
+        },
+        {
+          "role": "assistant",
+          "content": " One. "
+        },
+        {
+          "role": "assistant",
+          "content": " \t "
+        },
+        {
+          "role": "assistant",
+          "content": "<|channel>thought\nPrivate history.\n<channel|>Two."
+        }
+      ],
+      "rendered": "<bos><|turn>user\nCount to two.<turn|>\n<|turn>model\nOne.Two.<turn|>\n<|turn>model\n"
+    },
+    {
+      "name": "empty_consecutive_assistant",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Wait."
+        },
+        {
+          "role": "assistant",
+          "content": ""
+        },
+        {
+          "role": "assistant",
+          "content": "<|channel>thought\nUnclosed history."
+        },
+        {
+          "role": "user",
+          "content": "Go."
+        }
+      ],
+      "rendered": "<bos><|turn>user\nWait.<turn|>\n<|turn>model\n<turn|>\n<|turn>user\nGo.<turn|>\n<|turn>model\n"
     },
     {
       "name": "assistant_after_system",

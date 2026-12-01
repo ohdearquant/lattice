@@ -16,7 +16,7 @@ to a duration-derived, capped count) sourced from the fetched
 `processor_config.json`, not hardcoded.
 
 Pinned checkpoint (ADR-082): `google/gemma-4-E2B-it` @ revision
-`9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf`.
+`4adf15748de9e1a0097b6274cee9c15836c41c37`.
 
 Usage:
     # Verify (default): re-fetch the four files, diff their SHA-256 against
@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 REPO = "google/gemma-4-E2B-it"
-REVISION = "9dbdf8a839e4e9e0eb56ed80cc8886661d3817cf"
+REVISION = "4adf15748de9e1a0097b6274cee9c15836c41c37"
 BASE_URL = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
 
 # Hard cap on total bytes fetched by this script across all four files.
@@ -89,6 +89,7 @@ DECODE_CASES: list[tuple[str, list[int]]] = [
     ("decode_two_byte_incomplete_run", [467, 381]),
     ("decode_valid_three_byte_fallback_run", [467, 381, 409]),
     ("decode_incomplete_run_then_ordinary_token", [467, 381, "a"]),
+    ("decode_pruned_vocab_id", [249788]),
 ]
 
 # Runtime versions this script was validated against (pinned in uv.lock as
@@ -105,6 +106,8 @@ EXPECTED_JINJA2_VERSION = "3.1.6"
 # image/audio wrapper markers, and thought/tool markers.
 CORPUS: list[tuple[str, str, str]] = [
     ("ascii_ordinary", "text", "The quick brown fox jumps over the lazy dog."),
+    ("removed_vocabulary_character", "byte_fallback", "𡉺"),
+    ("removed_merge_aws_javascript", "text", "AWSJavaScript"),
     (
         "ascii_punctuation",
         "text",

@@ -820,17 +820,18 @@ pub fn sample_full_logits(
 
         // A degenerate temperature (non-finite, <= 0, or finite-but-tiny so its
         // reciprocal overflows) carries no valid scaling; the t -> 0+ limit is
-        // greedy argmax over the already-penalized logits.
-        if temperature_degenerate(cfg.temperature) {
+        // greedy argmax over the already-penalized logits. `top_k == 1` keeps only
+        // the largest logit, so it takes the same argmax as `Sampler::sample`:
+        // scaling first could round two nearly equal logits to one value and
+        // leave the pick to token order.
+        if temperature_degenerate(cfg.temperature) || cfg.top_k == 1 {
             return argmax_f32(logit_scratch);
         }
 
-        // Top-n-sigma runs after the degenerate-temperature return above and
-        // is skipped for `top_k == 1`: masking strictly below the max can
-        // change neither an argmax nor a k=1 selection, so in both
-        // argmax-shaped cases the filter would spend two full-vocabulary
-        // passes to produce the token those paths already produce without it.
-        let top_n_sigma_enabled = top_n_sigma_active(top_n_sigma) && cfg.top_k != 1;
+        // Top-n-sigma runs after the argmax returns above: masking strictly below
+        // the max cannot change an argmax, so there the filter would spend two
+        // full-vocabulary passes to produce the token those paths already produce.
+        let top_n_sigma_enabled = top_n_sigma_active(top_n_sigma);
         if top_n_sigma_enabled {
             apply_top_n_sigma(logit_scratch, top_n_sigma);
         }
@@ -919,8 +920,14 @@ const MAX_PLAUSIBLE_ABS_LOGIT: f32 = 1.0e4;
 ///   plausible logit (`t` roughly below `MAX_PLAUSIBLE_ABS_LOGIT / f32::MAX ≈ 2.94e-35`).
 ///   The scaled logits saturate to +inf, the softmax's non-finite-max guard then
 ///   returns an arbitrary candidate instead of the true argmax. Both overflow bands
-///   are well below any valid sampling temperature, and the `t -> 0+` limit is argmax
-///   for all of them, so routing them to greedy is exact, not a behavior change.
+///   are well below any valid sampling temperature.
+///
+/// Greedy argmax equals the `t -> 0+` limit except in two cases. When the top logits
+/// tie exactly, the limit spreads probability evenly over the tied set while argmax
+/// returns one of them. When the gap between the top two logits is near zero, on the
+/// order of `t` itself, sampling at that `t` would still pick the runner-up with real
+/// probability while argmax never does. Outside those two cases, routing these
+/// temperatures to greedy gives the same token sampling would.
 ///
 /// Shared by every sampling entry point (CPU `Sampler::sample`, the CPU
 /// `model/qwen35::sample_token`, and the Metal `sample_from_candidates` /
