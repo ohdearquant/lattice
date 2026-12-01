@@ -638,7 +638,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo clippy --locked -p lattice-inference --example bench_gpu --features f16,wgpu-gpu,qwen3 -- -D warnings
-          cargo test --locked -p lattice-inference --example bench_gpu --features f16,wgpu-gpu,qwen3
+          cargo test --locked -p lattice-inference --example bench_gpu --features f16,wgpu-gpu,qwen3,test-utils
       - name: serve - test-utils clippy (Linux only)
         if: runner.os == 'Linux'
         run: cargo clippy --locked -p lattice-serve --all-targets --features test-utils -- -D warnings
