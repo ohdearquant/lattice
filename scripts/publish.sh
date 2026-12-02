@@ -52,13 +52,14 @@ esac
 # PUBLISH_RETRY_MAX attempts. A crate whose version is already on the registry is
 # skipped, so running the script again after a stop resumes where it stopped.
 # Any other failure stops the script, as before.
+NOVERIFY="${PUBLISH_NO_VERIFY:+--no-verify}"
 PUBLISH_RETRY_WAIT="${PUBLISH_RETRY_WAIT:-610}"
 PUBLISH_RETRY_MAX="${PUBLISH_RETRY_MAX:-12}"
 publish_crate() {
     attempt=1
     while :; do
         log=$(mktemp "${TMPDIR:-/tmp}/lattice-publish.XXXXXX")
-        if cargo publish -p "$1" $FLAG >"$log" 2>&1; then
+        if cargo publish -p "$1" $FLAG $NOVERIFY >"$log" 2>&1; then
             cat "$log"
             rm -f "$log"
             return 0
