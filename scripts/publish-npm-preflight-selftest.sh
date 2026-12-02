@@ -1455,8 +1455,8 @@ build_native_fixture "$NPC_NATIVE" "darwin-arm64:1.2.3"
 add_valid_platform "$NPC_NATIVE" "darwin-arm64" "1.2.3"
 
 # A no-op sleep keeps the publish-mode run from paying main()'s real
-# inter-package indexing wait; it is sandbox-local (first on PATH) and the
-# script's single `sleep 30` is not what this arm is testing.
+# registry read-back retry wait; it is sandbox-local (first on PATH) and that
+# wait is not what this arm is testing.
 cat > "$NPCS/stub-bin/sleep" <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -1481,12 +1481,23 @@ case "\$1" in
       echo "UNEXPECTED PUBLISH ARGV in NODE_PATH stub: \$*" >&2
       exit 98
     fi
+    # A live publish makes the package readable on the stub registry below.
+    if [ "\${2:-}" != "--dry-run" ]; then
+      node -p "require('./package.json').name + '@' + require('./package.json').version" >> "$NPCS/published.list"
+    fi
     exit 0
     ;;
   run)
     exit 0
     ;;
   view)
+    echo "view \$2" >> "$NPCS/calls.log"
+    # The stub registry shows what this run published live, unless the
+    # hide-published marker says the registry never shows it.
+    if [ ! -f "$NPCS/hide-published" ] && [ -f "$NPCS/published.list" ] && grep -qxF -- "\$2" "$NPCS/published.list"; then
+      echo "\"\${2##*@}\""
+      exit 0
+    fi
     echo '{"error":{"code":"E404","summary":"Not Found"}}'
     exit 1
     ;;
@@ -1529,6 +1540,7 @@ native_publish_rows() {
 
 run_node_path_callset() {  # $1 = extra argv ("--dry-run" or "") $2 = TMPDIR for isolation
   : > "$NPCS/calls.log"
+  : > "$NPCS/published.list"
   mkdir -p "$2"
   OUT="$(cd "$NPCS/repo" && PATH="$NPCS/stub-bin:$PATH" TMPDIR="$2" NPM_CONFIG_CACHE="$SB/npm-cache-node-path" /bin/sh scripts/publish-npm.sh "$1" 2>&1)"
   return $?
@@ -1599,6 +1611,65 @@ if [ -z "$np6_tmp_left" ]; then
   echo "  PASS:   -> the publish exit path left no temporary root behind"; pass=$((pass+1))
 else
   echo "  FAIL:   -> temporary root still present after exit: $np6_tmp_left"; fail=$((fail+1))
+fi
+
+echo
+echo "=== publish-npm.sh platform registry read-back self-test ==="
+# The main native package pins every platform package at the release's exact
+# version, so it may publish only after the registry shows each one. Both arms
+# run the real, unsourced script in publish mode against the call-site fixture
+# above; the stub registry shows a package once it was published live, unless
+# the hide-published marker is present.
+live_publish_dirs() {  # the cwd of every live (non --dry-run) publish, in order
+  grep '^publish  -- ' "$NPCS/calls.log" | sed 's/.* -- //'
+}
+platform_ref="@khive-ai/lattice-embed-darwin-arm64@1.2.3"
+
+# (rb1) control: the registry shows the platform package, so the read-back
+#       passes and the main package and wasm publish after it.
+run_node_path_callset "" "$NPCS/tmp-rb1"; rc=$?
+check "(rb1) publish mode completes when the registry shows every platform package" 0 $rc
+rb1_live="$(live_publish_dirs | tr '\n' ' ')"
+if [ "$rb1_live" = "darwin-arm64 lattice-embed-native lattice-embed-wasm " ]; then
+  echo "  PASS:   -> live publishes ran platform, main, wasm in that order"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> live publish order was '$rb1_live'"; fail=$((fail+1))
+fi
+# Reads of the platform package logged before the main package's live publish:
+# the preflight availability check is one, so a read-back makes it two.
+rb1_reads_before_main="$(awk -v v="view $platform_ref" '$0 == v { n++ } /^publish  -- .* -- lattice-embed-native$/ { print n + 0; exit }' "$NPCS/calls.log")"
+if [ "$rb1_reads_before_main" = "2" ]; then
+  echo "  PASS:   -> the platform package was read back after its publish and before the main package's"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> expected 2 reads of $platform_ref before the main live publish, got '$rb1_reads_before_main'"; fail=$((fail+1))
+fi
+
+# (rb2) a platform package the registry never shows stops the script before
+#       the main package: no live main or wasm publish, a nonzero exit, an
+#       error naming the package, and exactly the configured number of reads.
+touch "$NPCS/hide-published"
+export PLATFORM_READBACK_ATTEMPTS=3
+run_node_path_callset "" "$NPCS/tmp-rb2"; rc=$?
+unset PLATFORM_READBACK_ATTEMPTS
+rm -f "$NPCS/hide-published"
+check "(rb2) publish mode stops when the registry does not show a platform package" 1 $rc
+rb2_live="$(live_publish_dirs | tr '\n' ' ')"
+if [ "$rb2_live" = "darwin-arm64 " ]; then
+  echo "  PASS:   -> only the platform package published live; main and wasm did not"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> live publishes were '$rb2_live', expected only darwin-arm64"; fail=$((fail+1))
+fi
+if printf '%s' "$OUT" | grep -qF "$platform_ref is not readable on the npm registry after"; then
+  echo "  PASS:   -> the error names the unreadable platform package"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> no error naming $platform_ref"; fail=$((fail+1))
+fi
+# One read is the preflight availability check; the other three are the read-back.
+rb2_views="$(grep -cxF "view $platform_ref" "$NPCS/calls.log")"
+if [ "$rb2_views" -eq 4 ]; then
+  echo "  PASS:   -> the platform package was read 4 times (1 preflight + 3 read-back attempts)"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> expected 4 reads of $platform_ref, got $rb2_views"; fail=$((fail+1))
 fi
 
 echo
