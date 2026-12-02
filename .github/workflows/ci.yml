@@ -8,8 +8,8 @@ name: CI
 # `feature-matrix`, and `msrv` on the `changes` job below.
 #
 # `ci` and `feature-matrix` are matrix jobs, so their required-check contexts
-# come from matrix expansion ("CI (macos-latest)", "feature-matrix
-# (ubuntu-latest)", etc). `jobs.<id>.if` is evaluated BEFORE the matrix
+# come from matrix expansion ("CI (ubuntu-latest)", "feature-matrix
+# (macos-latest)", etc). `jobs.<id>.if` is evaluated BEFORE the matrix
 # expands, so a docs-only skip at job level never even creates those
 # per-combination check runs; a required context that never gets created
 # stays "Expected, waiting for status" forever, the exact trap this
@@ -30,8 +30,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-    # `ready_for_review` is load-bearing, not decorative. The macOS legs of
-    # `ci` and `feature-matrix` are dropped from the matrix while a PR is a
+    # `ready_for_review` is load-bearing, not decorative. The macOS leg of
+    # `feature-matrix` is dropped from the matrix while a PR is a
     # draft (see the `oslist` step in `changes`), and the DEFAULT type set is
     # [opened, synchronize, reopened] — it contains no event for the
     # draft-to-ready transition. Without this line, a PR marked ready that
@@ -148,12 +148,15 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
             echo "→ docs-only change: full matrix skipped"
           fi
-      # Measured on a real run: `CI (macos-latest)` takes 9.5 min and
-      # `feature-matrix (macos-latest)` 6.6 min, so each run of this workflow
-      # spends 16.1 minutes on the macOS pool. Every other leg is Linux and
-      # finishes in a fraction of that. A draft PR cannot merge, so paying
-      # those 16.1 minutes on every draft push buys nothing the ready-flip does
-      # not buy again, while the runs that CAN merge queue behind them.
+      # `ci` has no macOS leg. Its macOS work (`scripts/ci.sh` and the steps
+      # after it) runs as the first steps of the macOS leg of `feature-matrix`,
+      # so one macOS runner builds the workspace once and the feature steps
+      # reuse that build, instead of two macOS jobs each restoring a cache and
+      # compiling the workspace on their own. Measured on one run before the
+      # fold: `CI (macos-latest)` 25.9 min and `feature-matrix (macos-latest)`
+      # 37.8 min. A draft PR cannot merge, so paying the macOS leg on every
+      # draft push buys nothing the ready-flip does not buy again, while the
+      # runs that CAN merge queue behind it.
       #
       # The matrix is computed here rather than guarded with a job-level `if`
       # because `jobs.<id>.if` is evaluated BEFORE matrix expansion and cannot
@@ -175,12 +178,11 @@ jobs:
           IS_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
+          echo 'oslist=["ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
           if [ "$IS_DRAFT" = "true" ]; then
-            echo 'oslist=["ubuntu-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
             echo 'featureoslist=["ubuntu-latest"]' >> "$GITHUB_OUTPUT"
-            echo "→ draft PR: macOS legs deferred until ready for review"
+            echo "→ draft PR: macOS leg deferred until ready for review"
           else
-            echo 'oslist=["ubuntu-latest","macos-latest","ubuntu-24.04-arm"]' >> "$GITHUB_OUTPUT"
             echo 'featureoslist=["ubuntu-latest","macos-latest"]' >> "$GITHUB_OUTPUT"
             echo "→ full matrix including macOS"
           fi
@@ -281,20 +283,13 @@ jobs:
         run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
       - name: ERNIE4.5 — PaddleOCR-VL tests
         run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
-      - name: ERNIE4.5 — Metal and PaddleOCR-VL tests
-        if: matrix.os == 'macos-latest'
-        run: cargo test --locked -p lattice-model-ernie45 --lib --features f16,image,metal-gpu,paddleocr-vl
-      # Bench compilation, folded in from the former standalone `bench-compile`
-      # job. It only ever ran on macOS (metal-gpu), so it maps onto this matrix
-      # leg exactly. Folding it here costs one fewer macOS runner slot per PR
-      # and reuses this job's already-warm dependency build instead of paying
-      # for a second cold one under its own cache key. The commands are
-      # unchanged, and a failure still propagates to `ci-gate` through this job.
-      - name: inference benches (bench-internals) — macOS only
-        if: matrix.os == 'macos-latest'
-        run: cargo bench -p lattice-inference --features bench-internals,metal-gpu,f16 --no-run
-      - name: embed benches — macOS only
-        if: matrix.os == 'macos-latest'
+      # Compiles and links every lattice-embed bench target without running
+      # one. The bench sources carry no target_os or cfg gate, so the aarch64
+      # Linux leg compiles the same bench code the macOS runner did, and the
+      # macOS-only library paths they link against are still built by
+      # `scripts/ci.sh` in the macOS leg of `feature-matrix`.
+      - name: embed benches (compile only)
+        if: matrix.os == 'ubuntu-24.04-arm'
         run: cargo bench -p lattice-embed --no-run
 
   # The default `cargo test/clippy --workspace` only ever compiles DEFAULT
@@ -317,10 +312,51 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/rust-setup
         with:
-          components: clippy
+          components: rustfmt, clippy
           pin-cargo-path: true
           shared-key: feature-matrix
           cache-on-failure: true
+      # The macOS work of `ci` runs here, first, so the feature steps below
+      # reuse the workspace it builds. These are the steps the `ci` job ran on
+      # its macOS leg, with the same commands; `ci` has no macOS leg now.
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        if: matrix.os == 'macos-latest'
+        with:
+          deno-version: v2.x
+      - name: Install ripgrep (source-marker lint dependency, macOS)
+        if: matrix.os == 'macos-latest'
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          brew install ripgrep
+          rg --version
+      - name: Clean lattice crates (force rebuild, keep dep cache, macOS)
+        if: matrix.os == 'macos-latest'
+        run: cargo clean --workspace
+      - name: scripts/ci.sh (macOS)
+        if: matrix.os == 'macos-latest'
+        run: ./scripts/ci.sh
+        env:
+          LATTICE_REQUIRE_DENO: '1'
+      - name: inference — ADR-092 pipeline boundary contract (macOS)
+        if: matrix.os == 'macos-latest'
+        run: cargo test --locked -p lattice-inference --test pipeline_boundary_contract -- --nocapture
+      - name: ERNIE4.5 — PaddleOCR-VL tests (macOS)
+        if: matrix.os == 'macos-latest'
+        run: cargo test --locked -p lattice-model-ernie45 --all-targets --features f16,image,paddleocr-vl
+      - name: ERNIE4.5 — Metal and PaddleOCR-VL tests
+        if: matrix.os == 'macos-latest'
+        run: cargo test --locked -p lattice-model-ernie45 --lib --features f16,image,metal-gpu,paddleocr-vl
+      # Compiles and links every lattice-inference bench target the bench
+      # features select, in the bench profile, without running one. The
+      # release clippy step below type-checks the same targets but neither
+      # generates code nor links, so this is the step that would catch a
+      # link-time or post-monomorphization failure in a Metal bench.
+      - name: inference benches (bench-internals) — macOS only
+        if: matrix.os == 'macos-latest'
+        run: cargo bench -p lattice-inference --features bench-internals,metal-gpu,f16 --no-run
       - name: qwen35 — GDN state observer tests (macOS)
         if: matrix.os == 'macos-latest'
         run: |
@@ -2639,14 +2675,15 @@ jobs:
             echo "Docs-only change, heavy compile jobs not required; docs-lint PASSED."
             exit 0
           fi
-          # Fail closed on drafts. The macOS legs are dropped from the matrix
-          # while a PR is a draft, so `ci` and `feature-matrix` report success
-          # off their Linux legs alone. Without this branch the gate would read
+          # Fail closed on drafts. The macOS leg of `feature-matrix`, which also
+          # runs `scripts/ci.sh` on macOS, is dropped from the matrix while a PR
+          # is a draft, so `ci` and `feature-matrix` report success off their
+          # Linux legs alone. Without this branch the gate would read
           # green while macOS was never compiled — a pass in the shape of a
           # verdict, which is the failure mode this gate exists to prevent.
           DRAFT="${{ github.event.pull_request.draft }}"
           if [ "$DRAFT" = "true" ]; then
-            echo "::error::Draft PR: the macOS legs of ci and feature-matrix, and the macOS msrv job, are deferred while this PR is a draft, so macOS coverage is UNVERIFIED and this gate fails by design. Mark the PR ready for review and they run automatically on the ready_for_review event."
+            echo "::error::Draft PR: the macOS leg of feature-matrix (which runs scripts/ci.sh on macOS), and the macOS msrv and ios-cross jobs, are deferred while this PR is a draft, so macOS coverage is UNVERIFIED and this gate fails by design. Mark the PR ready for review and they run automatically on the ready_for_review event."
             exit 1
           fi
           if [ "$CI_RESULT" != "success" ]; then
