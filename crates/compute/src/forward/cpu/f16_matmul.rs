@@ -136,9 +136,15 @@ pub fn matmul_bt_f16(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n:
             let b_tile = &b[col * k..(col + tile_n) * k];
             let buf = &mut b_f32[..tile_n * k];
 
-            // Bulk f16→f32 conversion
-            for i in 0..tile_n * k {
-                buf[i] = F16(b_tile[i]).to_f32();
+            // `half` widens with the hardware FP16 conversion where the CPU has it
+            // (runtime-detected on aarch64). Every non-NaN value is bit-identical to
+            // `F16::to_f32`, which converts one element at a time in software; a
+            // signaling NaN may come out quiet.
+            {
+                use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+                b_tile
+                    .reinterpret_cast::<half::f16>()
+                    .convert_to_f32_slice(buf);
             }
 
             // FP-052: use a separate tile output buffer to avoid overlap between

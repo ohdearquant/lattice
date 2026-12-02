@@ -717,6 +717,55 @@ pub(crate) fn forward_step_f16(
     injected_embedding: Option<&[f32]>,
     mrope_cos_sin: Option<(&[f32], &[f32])>,
 ) -> Result<(), lattice_inference_core::InferenceError> {
+    forward_step_f16_hidden(
+        weights,
+        cfg,
+        rope,
+        token_id,
+        position,
+        gdn_states,
+        kv_cache,
+        scratch,
+        injected_embedding,
+        mrope_cos_sin,
+    )?;
+    let hidden = cfg.hidden_size;
+
+    // Logits: hidden @ embed_tokens^T (tied weights, f16)
+    // hidden [1, hidden] @ embed_tokens^T [hidden, vocab] = logits [1, vocab]
+    // embed_tokens is [vocab, hidden] in row-major f16, so matmul_bt_f16 computes
+    // hidden @ embed_tokens^T correctly.
+    resize(&mut scratch.logits, cfg.vocab_size);
+    matmul_bt_f16(
+        &scratch.hidden[..hidden],
+        &weights.embed_tokens,
+        &mut scratch.logits[..cfg.vocab_size],
+        1,
+        hidden,
+        cfg.vocab_size,
+    );
+
+    Ok(())
+}
+
+/// [`forward_step_f16`] without the language-model head: advances the
+/// recurrent and KV state and leaves the final-norm hidden state in
+/// `scratch.hidden`, but leaves `scratch.logits` untouched. The vocabulary
+/// projection reads the whole tied embedding table, so a prompt position
+/// whose logits are never read skips it.
+#[allow(clippy::too_many_arguments)]
+fn forward_step_f16_hidden(
+    weights: &F16ModelWeights,
+    cfg: &Qwen35Config,
+    rope: &RopeTable,
+    token_id: u32,
+    position: usize,
+    gdn_states: &mut [GatedDeltaNetState],
+    kv_cache: &mut KvCache,
+    scratch: &mut ForwardScratch,
+    injected_embedding: Option<&[f32]>,
+    mrope_cos_sin: Option<(&[f32], &[f32])>,
+) -> Result<(), lattice_inference_core::InferenceError> {
     let hidden = cfg.hidden_size;
 
     scratch.ensure_capacity(cfg, kv_cache.seq_len + 1);
@@ -852,20 +901,6 @@ pub(crate) fn forward_step_f16(
         &weights.final_norm,
         hidden,
         cfg.rms_norm_eps,
-    );
-
-    // Logits: hidden @ embed_tokens^T (tied weights, f16)
-    // hidden [1, hidden] @ embed_tokens^T [hidden, vocab] = logits [1, vocab]
-    // embed_tokens is [vocab, hidden] in row-major f16, so matmul_bt_f16 computes
-    // hidden @ embed_tokens^T correctly.
-    resize(&mut scratch.logits, cfg.vocab_size);
-    matmul_bt_f16(
-        &scratch.hidden[..hidden],
-        &weights.embed_tokens,
-        &mut scratch.logits[..cfg.vocab_size],
-        1,
-        hidden,
-        cfg.vocab_size,
     );
 
     Ok(())
@@ -1133,7 +1168,12 @@ pub fn generate_multimodal_f16(
             None
         };
 
-        forward_step_f16(
+        let step = if pos + 1 == prompt_len {
+            forward_step_f16
+        } else {
+            forward_step_f16_hidden
+        };
+        step(
             weights,
             cfg,
             &rope,
@@ -1441,7 +1481,7 @@ pub fn prefill_hidden_states_f16(
             None
         };
 
-        forward_step_f16(
+        forward_step_f16_hidden(
             weights,
             cfg,
             &rope,
