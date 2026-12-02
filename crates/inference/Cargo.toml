@@ -468,6 +468,14 @@ name = "dump_embeddinggemma2_vision"
 required-features = ["embeddinggemma2"]
 
 [[example]]
+name = "bench_embeddinggemma2_paths"
+required-features = ["embeddinggemma2"]
+
+[[example]]
+name = "bench_qwen35_image_embed_paths"
+required-features = ["qwen35", "image"]
+
+[[example]]
 name = "bench_embed_quality"
 required-features = ["bert", "qwen3"]
 
