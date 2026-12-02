@@ -198,6 +198,11 @@ fn softmax_decode_scores(
         let mut m = f32::NEG_INFINITY;
         let mut l = 0.0f32;
         for &s in row.iter() {
+            // A -inf score has zero weight. Skipping it keeps a leading -inf from
+            // making `s - m_new` = -inf - -inf = NaN and zeroing the whole row.
+            if s.is_infinite() && s.is_sign_negative() {
+                continue;
+            }
             let m_new = m.max(s);
             #[allow(clippy::float_cmp)]
             let alpha = if m == f32::NEG_INFINITY {
@@ -1072,6 +1077,28 @@ mod tests {
         );
         let sum: f32 = head1.iter().sum();
         assert!((sum - 1.0).abs() < 1e-4, "head1 must sum to ~1: {head1:?}");
+    }
+
+    /// A leading `-inf` score carries zero weight; the finite scores after it
+    /// normalize as if it were absent instead of the row failing closed.
+    #[test]
+    fn test_decode_softmax_scalar_leading_neg_inf_has_zero_weight() {
+        let kv_seq_len = 4;
+        let mut scores = vec![f32::NEG_INFINITY, 1.0, 2.0, 0.5];
+        softmax_decode_scores(&mut scores, 1, kv_seq_len, kv_seq_len);
+
+        let mut finite = vec![1.0f32, 2.0, 0.5];
+        softmax_decode_scores(&mut finite, 1, 3, 3);
+
+        assert_eq!(
+            scores[0], 0.0,
+            "-inf score must get zero weight: {scores:?}"
+        );
+        for (got, want) in scores[1..].iter().zip(&finite) {
+            assert!((got - want).abs() < 1e-6, "{scores:?} vs {finite:?}");
+        }
+        let sum: f32 = scores.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "row must sum to ~1: {scores:?}");
     }
 
     /// A `NaN` score in the scalar tail (`kv_seq_len % 16 != 0`) must fail closed
