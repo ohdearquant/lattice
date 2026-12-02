@@ -438,6 +438,46 @@ check_version_available() {
     fi
 }
 
+# Guard: read every platform package just published back from the npm
+# registry, at this release's exact version, before the main native package
+# publishes. The main package pins each platform in optionalDependencies at
+# that exact version, so publishing it while a platform version is not yet
+# readable on the registry would leave installers on that platform without
+# their binary. A platform publish that exits zero is not that evidence; the
+# registry answering with the version is. Each package is read up to
+# PLATFORM_READBACK_ATTEMPTS times, PLATFORM_READBACK_WAIT seconds apart, to
+# allow for indexing; a package still unreadable after the last attempt stops
+# the script before the main package or the wasm package is published.
+# Reads PLATFORM_DIRS as a global, like run_version_checks below.
+platform_registry_readback() {
+    readback_attempts="${PLATFORM_READBACK_ATTEMPTS:-10}"
+    readback_wait="${PLATFORM_READBACK_WAIT:-15}"
+    for pkgdir in $PLATFORM_DIRS; do
+        name=$(node -p "require('$pkgdir/package.json').name")
+        version=$(node -p "require('$pkgdir/package.json').version")
+        attempt=1
+        while :; do
+            # A failed lookup lands in the `if` condition so errexit does not
+            # fire on it; only an exact version answer counts as present.
+            if seen=$(npm view "$name@$version" version --json 2>/dev/null); then
+                seen=$(printf '%s' "$seen" | tr -d '"[:space:]')
+                if [ "$seen" = "$version" ]; then
+                    echo "registry: $name@$version is published"
+                    break
+                fi
+            fi
+            if [ "$attempt" -ge "$readback_attempts" ]; then
+                echo "ERROR: $name@$version is not readable on the npm registry after" >&2
+                echo "       $readback_attempts attempts. The main native package pins it in" >&2
+                echo "       optionalDependencies, so it and the wasm package are not published." >&2
+                exit 1
+            fi
+            attempt=$((attempt + 1))
+            sleep "$readback_wait"
+        done
+    done
+}
+
 # Call check_version_available on every package about to be published: the
 # portable wasm package, every validated platform subpackage, then the
 # native main package. Reads WASM_DIR/PLATFORM_DIRS/NATIVE_DIR as globals so
@@ -597,8 +637,8 @@ main() {
         ( cd "$pkgdir" && npm publish $PROV )
     done
 
-    echo "Waiting for npm indexing before the main package resolves its optional deps..."
-    sleep 30
+    echo "=== Registry read-back: every platform package before the main package ==="
+    platform_registry_readback
 
     echo "--- @khive-ai/lattice-embed (native main) ---"
     ( cd "$NATIVE_DIR" && NODE_PATH="$native_node_path" npm publish $PROV )
