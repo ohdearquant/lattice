@@ -5,7 +5,7 @@ name: bench evidence
 # request and the head this run judged, so a merge reader binds a success to one
 # pull request through the title and never through the run's associated-PR list.
 run-name: >-
-  ${{ github.event_name == 'pull_request_target'
+  ${{ github.event_name == 'pull_request'
   && format('bench evidence: PR #{0} head {1}', github.event.pull_request.number, github.event.pull_request.head.sha)
   || format('bench evidence: {0} {1}', github.event_name, github.ref) }}
 
@@ -24,13 +24,14 @@ run-name: >-
 # confidence intervals disjoint at every size, undetected for four days because
 # nothing enforced the rule.
 #
-# Trusted-enforcement shape. This runs as pull_request_target, so the workflow
-# definition and the checker script both come from the BASE branch, never the PR's
-# tree. A PR cannot edit this job (or scripts/bench_disposition_check.sh) to exit 0
-# and forge the named check. It checks out only the base ref and runs no code from the
-# PR: the PR body and file list are read through the GitHub API, and the body is piped
-# as inert text to the base-controlled checker. Nothing from the PR executes here, so
-# pull_request_target's usual "untrusted code with a write token" hazard does not apply.
+# Enforcement shape. GitHub restricts pull_request_target on public repositories by
+# default, so this runs as pull_request. The job checks out only the BASE commit and
+# runs the checker script from there; the PR body and file list are read through the
+# GitHub API with a read-only token, and the body is piped as inert text to the
+# checker. Under pull_request the workflow definition itself is taken from the PR's
+# merge ref, so a PR that edits this file can change what the job does, including
+# making it exit 0. A change to this file is therefore a review item of its own: the
+# check is evidence about pull requests that leave it alone.
 #
 # This gate checks that the disposition EXISTS and says something. It does not judge
 # whether the numbers are real; a workflow cannot, and pretending otherwise would trade
@@ -38,7 +39,7 @@ run-name: >-
 # disposition impossible.
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
     # `edited` is required: the body is the artifact under test, so a description fixed
     # after the fact must be re-evaluated rather than needing an empty push to clear.
@@ -47,12 +48,12 @@ on:
     branches: [main]
     types: [checks_requested]
 
-# One gate job reports the required status context on both pull_request_target and
+# One gate job reports the required status context on both pull_request and
 # merge_group under the same name, mirroring e2e-parity.yml, so branch protection can
 # require it in one place. Supersede a PR's own in-flight runs; never a queued check.
 concurrency:
   group: bench-evidence-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -64,10 +65,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the base ref (trusted) for the checker script
-        if: github.event_name == 'pull_request_target'
-        # Pinned to a full commit SHA: this is a pull_request_target job, so a
-        # moved or compromised tag would run in the trusted context before the
-        # checker does. SHA is actions/checkout v4 (the v4 tag as of 2026-07-20).
+        if: github.event_name == 'pull_request'
+        # Pinned to a full commit SHA, so a moved or compromised tag cannot change
+        # what runs before the checker does.
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
@@ -86,14 +86,14 @@ jobs:
           # merge commit, so unlike e2e-parity (which re-runs its code parity test
           # on the merge_group ref) this check has nothing to re-derive at queue
           # time. It is enforced at PR time: a required check must pass before a PR
-          # can enter a merge queue, and the pull_request_target `edited` trigger
+          # can enter a merge queue, and the pull_request `edited` trigger
           # re-runs this gate on every body change, so a missing disposition fails
           # the PR run and keeps the PR out of the queue. Reporting the same context
           # green on merge_group only prevents the required-check-that-never-reports-
           # on-the-queue trap that would otherwise wedge the merge group. No merge
           # queue is configured on this branch today; this path is defensive and
           # matches e2e-parity's own merge_group handling.
-          if [ "$EVENT" != "pull_request_target" ]; then
+          if [ "$EVENT" != "pull_request" ]; then
             echo "event=$EVENT: disposition is a PR-description check enforced at PR time; merge-queue events report green to avoid wedging the queue."
             exit 0
           fi
