@@ -2979,3 +2979,5 @@ mod hidden_step_tests;
 
 #[path = "batch_prefill_tests.rs"]
 mod batch_prefill_tests;
+#[path = "moe_prefill_bench.rs"]
+mod moe_prefill_bench;
