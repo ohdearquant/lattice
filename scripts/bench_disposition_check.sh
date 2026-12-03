@@ -8,9 +8,8 @@
 #
 #   gh pr view <N> --json body -q .body | scripts/bench_disposition_check.sh
 #
-# The bench-evidence workflow runs this from the BASE checkout under
-# pull_request_target, so the logic that decides a merge is never taken from
-# the PR's own tree.
+# The bench-evidence workflow runs this from the BASE checkout, so the checker
+# logic is taken from the base commit, not the PR's own tree.
 set -euo pipefail
 
 BODY=$(cat)
