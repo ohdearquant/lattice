@@ -2,7 +2,9 @@
 //! time and one layer at a time within a chunk.
 //!
 //! Each projection of a layer is one [`matmul_bt_f16`] call over all the rows
-//! of the chunk. The GatedDeltaNet recurrence, the causal attention over the
+//! of the chunk, except a mixture-of-experts feed-forward block, which routes
+//! each position on its own through the single-token step's expert code. The
+//! GatedDeltaNet recurrence, the causal attention over the
 //! KV cache, the norms and the residual adds stay per position and run the
 //! same code as the single-token step, so a chunk of one position computes
 //! exactly what that step computes; a wider chunk differs from it only by the

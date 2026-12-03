@@ -1402,8 +1402,8 @@ pub enum PoolingStrategy {
 ///
 /// The prompt runs a chunk of positions at a time and layer by layer within a
 /// chunk, with each projection computed for all the chunk's rows in one
-/// matrix product; the recurrence and the attention still advance one
-/// position at a time. The hidden states agree with a token-by-token prefill
+/// matrix product; the recurrence, the attention and a mixture-of-experts
+/// feed-forward block still advance one position at a time. The hidden states agree with a token-by-token prefill
 /// up to the rounding of those batched products.
 ///
 /// Shares `generate_multimodal_f16`'s request validation, checkpoint-binding
