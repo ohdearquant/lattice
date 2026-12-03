@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn bulk_widening_matches_scalar_for_every_f16_bit_pattern() {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+
+    const QUIET_BIT: u32 = 1 << 22;
+    let bits: Vec<u16> = (0..=u16::MAX).collect();
+    let mut wide = vec![0.0f32; bits.len()];
+    bits.reinterpret_cast::<half::f16>()
+        .convert_to_f32_slice(&mut wide);
+    let mut nans = 0usize;
+    for (&b, &w) in bits.iter().zip(&wide) {
+        let scalar = F16(b).to_f32();
+        if scalar.is_nan() {
+            nans += 1;
+            assert!(w.is_nan(), "f16 bits {b:#06x}");
+            assert_eq!(
+                w.to_bits() | QUIET_BIT,
+                scalar.to_bits() | QUIET_BIT,
+                "f16 bits {b:#06x}: a NaN keeps its sign and payload"
+            );
+        } else {
+            assert_eq!(w.to_bits(), scalar.to_bits(), "f16 bits {b:#06x}");
+        }
+    }
+    assert_eq!(nans, 2 * 1023, "every f16 NaN encoding is checked");
+}
+
+#[test]
 #[should_panic(expected = "a too short for m*k")]
 fn test_matmul_bt_f16_rejects_short_a() {
     let m = 1usize;

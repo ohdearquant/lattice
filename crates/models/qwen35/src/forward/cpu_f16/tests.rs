@@ -2973,3 +2973,6 @@ fn embed_image_f16_matches_independently_computed_golden_pool() {
 #[cfg(feature = "gdn-state-observer")]
 #[path = "observer_tests.rs"]
 mod observer_tests;
+
+#[path = "hidden_step_tests.rs"]
+mod hidden_step_tests;
