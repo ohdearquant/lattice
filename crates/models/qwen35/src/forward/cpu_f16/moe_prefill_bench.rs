@@ -88,8 +88,12 @@ fn reference_from_env() -> Reference {
     }
 }
 
+/// A non-finite difference, scale or floor is a FAIL: the comparisons below
+/// are all false for NaN and would otherwise fall through to a later arm.
 fn verdict(diff: f32, scale: f32, floor: f32) -> &'static str {
-    if diff <= 1e-5 * scale {
+    if !(diff.is_finite() && scale.is_finite() && floor.is_finite()) {
+        "FAIL"
+    } else if diff <= 1e-5 * scale {
         "PASS"
     } else if diff <= 2.0 * floor {
         "UNDECIDED"
@@ -106,16 +110,19 @@ fn floor_path(dir: &Path, arm: &str) -> PathBuf {
     dir.join(format!("{arm}-floor.txt"))
 }
 
+/// The largest of `values`, or NaN if any value is NaN. `f32::max` returns
+/// the other operand when one is NaN, so a plain fold would drop it.
+fn max_or_nan(values: impl Iterator<Item = f32>) -> f32 {
+    values.fold(0.0f32, |m, v| if v.is_nan() || v > m { v } else { m })
+}
+
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "compared hidden states have one length");
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+    max_or_nan(a.iter().zip(b).map(|(x, y)| (x - y).abs()))
 }
 
 fn max_abs(values: &[f32]) -> f32 {
-    values.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    max_or_nan(values.iter().map(|v| v.abs()))
 }
 
 struct Workload {
@@ -690,4 +697,30 @@ fn moe_prefill_parity_rule_has_three_outcomes() {
     assert_eq!(verdict(2.9e-5, 1.0, 1.5e-5), "UNDECIDED");
     assert_eq!(verdict(3.1e-5, 1.0, 1.5e-5), "FAIL");
     assert_eq!(verdict(2e-5, 1.0, 0.0), "FAIL");
+}
+
+/// A NaN or infinity anywhere in either output fails the parity rule.
+#[test]
+fn moe_prefill_parity_rule_fails_non_finite_output() {
+    let good = [0.5f32, -0.25, 1.0];
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for at in 0..good.len() {
+            let mut broken = good;
+            broken[at] = bad;
+            let diff = max_abs_diff(&good, &broken);
+            assert_eq!(
+                verdict(diff, max_abs(&good), 1.5e-5),
+                "FAIL",
+                "{bad} at {at}"
+            );
+            assert_eq!(
+                verdict(0.0, max_abs(&broken), 1.5e-5),
+                "FAIL",
+                "{bad} at {at}"
+            );
+        }
+    }
+    assert_eq!(verdict(0.0, 1.0, f32::NAN), "FAIL");
+    assert_eq!(max_abs_diff(&good, &good), 0.0);
+    assert_eq!(max_abs(&good), 1.0);
 }

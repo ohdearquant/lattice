@@ -32,7 +32,8 @@ impl GenerationEntryContract {
     /// their errors take precedence over `check_prompt_not_empty` and every
     /// later step for a request that violates more than one guard at once.
     /// Every variant except `MetalPrefixCacheStreaming` (built only for tests
-    /// and the macOS Metal backend) has no pre-tokenization guards and returns `Ok(())` unconditionally, leaving
+    /// and the macOS Metal backend) has no pre-tokenization guards and
+    /// returns `Ok(())` unconditionally, leaving
     /// its existing step order (tokenize first, capabilities checked in
     /// [`Self::validate_capabilities`] afterward) exactly as it was.
     fn validate_before_tokenization(self, gen_cfg: &GenerateConfig) -> Result<(), InferenceError> {

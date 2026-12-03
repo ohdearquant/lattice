@@ -240,12 +240,13 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
         .zip(b)
         .map(|(p, q)| (p - q).abs())
         .enumerate()
-        .fold(
-            (0.0f32, 0),
-            |(best, at), (index, d)| {
-                if d > best { (d, index) } else { (best, at) }
-            },
-        )
+        .fold((0.0f32, 0), |(best, at), (index, d)| {
+            if best.is_nan() || !(d.is_nan() || d > best) {
+                (best, at)
+            } else {
+                (d, index)
+            }
+        })
 }
 
 fn summarize(arm: &str, mut times: Vec<f64>) -> f64 {
@@ -295,7 +296,13 @@ fn measure(arms: &mut [(&str, &mut Arm<'_>)], args: &Args) -> Result<(), BoxErro
     if let (Some(Some(a)), Some(Some(b))) = (first.first(), first.get(1)) {
         let cos = cosine(a, b)?;
         let (diff, at) = max_abs_diff(a, b);
-        let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let scale = a.iter().fold(0.0f32, |m, v| {
+            if v.is_nan() || v.abs() > m {
+                v.abs()
+            } else {
+                m
+            }
+        });
         println!(
             "@@q35img compare case=image {}_over_{}={:.3} cosine={cos:.6} \
              max_abs_diff={diff:.6e} at_index={at} max_abs_value={scale:.6e}",
