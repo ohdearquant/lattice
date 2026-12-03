@@ -268,6 +268,8 @@ Changes to `inference` affect `embed` in an ordinary build, and affect `tune` on
 
 Publish order follows the internal dependency DAG (deps before dependents): lora, transport, simd, inference-core (leaves) → (wait 30s) → fann (depends on lora), tokenizer, grammar, weights, metal-runtime, model-io (depend on inference-core at runtime) → (wait 30s) → arch (depends on inference-core, grammar and weights) → (wait 30s) → quant, compute (both depend on arch and directly on inference-core and weights; compute also on tokenizer) → (wait 30s) → inference (depends on fann via `mixture` or `metal-gpu`, plus inference-core, tokenizer, grammar, weights, quant, arch, compute, model-io and the optional metal-runtime) → (wait 30s) → embed, tune. Use `make publish`. Internal path deps' `version =` field must match the current workspace version (bump them in lockstep when bumping `[workspace.package].version`). When a feature adds a new internal dep (e.g. `mixture` made inference depend on fann), the publish order changes — re-derive it from `crates/*/Cargo.toml` path deps, do not assume the old order.
 
+`make publish` runs `scripts/package-size-check.sh` before the first crate uploads, and that script needs Python 3.11 or newer. It takes `PYTHON_BIN` if set, otherwise the first of `python3.13`, `python3.12`, `python3.11` and `python3` on `PATH` that meets the floor, and refuses otherwise. macOS's `/usr/bin/python3` is 3.9, so a shell whose `PATH` holds only that one stops at this step: put a newer interpreter on `PATH`, or name one with `PYTHON_BIN`, before running `make publish`.
+
 **Shipped-bug recovery (bump-and-yank).** crates.io versions are immutable. When a published release has a correctness bug:
 
 1. Bump workspace + path-dep versions to the next patch
