@@ -296,10 +296,10 @@ fn wider_chunks_match_the_token_step_within_rounding() {
 /// Wider chunks through the mixture-of-experts arm, under the same bound as
 /// the dense fixture. On macOS the batched rounding on this fixture measured
 /// at most `4.8e-7` against a largest hidden magnitude of about `1.07`, about
-/// a twentieth of the bound. Feeding every position of a chunk the first
-/// position's normalized row instead of its own measured `1.0e-2` at a chunk
-/// of two, about nine hundred times above it; a chunk of one cannot see that
-/// mistake, which is why this test exists beside the exact one.
+/// a twentieth of the bound. A mistaken arm that hands every position of a
+/// chunk the first position's normalized row moved the hidden states by
+/// `1.0e-2` at a chunk of two, about nine hundred times the bound. A chunk of
+/// one cannot show that mistake, so this test is needed beside the exact one.
 #[test]
 fn moe_wider_chunks_match_the_token_step_within_rounding() {
     let (cfg, weights, rope) = make_moe_f16_cpu_test_model();

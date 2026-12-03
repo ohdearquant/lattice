@@ -25,8 +25,11 @@ use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
 
 /// Positions per chunk. Bounds the row buffers (the widest is
-/// `chunk * intermediate_size` floats) while keeping each matrix product wide
-/// enough that converting its f16 weight tiles is shared by many rows.
+/// `chunk * intermediate_size` floats). On macOS [`matmul_bt_f16`] converts
+/// each f16 weight tile once per call and runs one sgemm over all the rows,
+/// so a wider chunk shares that conversion across more rows. On other
+/// targets it converts the weights again for every row, so the chunk changes
+/// the order of the work but not its amount.
 pub(super) const PREFILL_CHUNK_TOKENS: usize = 256;
 
 /// One prompt position: its token id, the row that replaces its embedding
@@ -67,6 +70,8 @@ fn set_len(buf: &mut Vec<f32>, n: usize) {
 /// and `kv_cache` as the token-by-token step does, and return each position's
 /// final-norm hidden state as a flat `[tokens.len() * hidden_size]` buffer.
 /// `chunk_tokens` is the number of positions batched per matrix product.
+/// The first token takes position `kv_cache.seq_len`, so a fresh prompt
+/// passes an empty cache; on return `seq_len` has advanced by `tokens.len()`.
 pub(super) fn prefill_hidden_f16(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
