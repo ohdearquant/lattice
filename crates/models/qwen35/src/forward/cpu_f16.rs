@@ -29,6 +29,8 @@ use lattice_compute::rope::RopeTable;
 use lattice_tokenizer::bpe::BpeTokenizer;
 use lattice_tokenizer::common::Tokenizer;
 
+mod batch_prefill;
+
 // ---------------------------------------------------------------------------
 // GatedDeltaNet step (f16 weights)
 // ---------------------------------------------------------------------------
@@ -57,14 +59,11 @@ pub fn gated_delta_net_step_fused_f16(
     output: &mut [f32],
 ) {
     let hidden = cfg.hidden_size;
-    let num_heads = cfg.linear_num_key_heads;
     let value_heads = cfg.linear_num_value_heads();
-    let ratio = value_heads / num_heads;
     let key_dim = cfg.linear_key_head_dim;
     let value_dim = cfg.linear_value_head_dim;
     let qkv_dim = cfg.linear_qkv_dim();
     let output_dim = cfg.linear_output_dim();
-    let kernel_size = cfg.linear_conv_kernel_dim;
 
     debug_assert!(input.len() >= hidden);
     debug_assert!(output.len() >= hidden);
@@ -107,6 +106,38 @@ pub fn gated_delta_net_step_fused_f16(
         hidden,
         value_heads,
     );
+
+    gdn_recurrence_f16(state, weights, cfg, scratch);
+
+    // Output projection (f16 weights)
+    matmul_bt_f16(
+        &scratch.gated_norm_buf[..output_dim],
+        &weights.out_proj,
+        &mut output[..hidden],
+        1,
+        output_dim,
+        hidden,
+    );
+}
+
+/// The part of [`gated_delta_net_step_fused_f16`] between its input and output
+/// projections, for one token. Reads the projected rows from `scratch.qkv_proj`,
+/// `scratch.z_proj`, `scratch.beta_proj` and `scratch.alpha_proj`, advances
+/// `state`, and leaves the gated, normalized head outputs in
+/// `scratch.gated_norm_buf[..cfg.linear_output_dim()]`.
+fn gdn_recurrence_f16(
+    state: &mut GatedDeltaNetState,
+    weights: &F16GatedDeltaNetWeights,
+    cfg: &Qwen35Config,
+    scratch: &mut GatedDeltaNetFusedScratch,
+) {
+    let num_heads = cfg.linear_num_key_heads;
+    let value_heads = cfg.linear_num_value_heads();
+    let ratio = value_heads / num_heads;
+    let key_dim = cfg.linear_key_head_dim;
+    let value_dim = cfg.linear_value_head_dim;
+    let qkv_dim = cfg.linear_qkv_dim();
+    let kernel_size = cfg.linear_conv_kernel_dim;
 
     // sigmoid(beta)
     for b in &mut scratch.beta_proj[..value_heads] {
@@ -206,16 +237,6 @@ pub fn gated_delta_net_step_fused_f16(
             cfg.rms_norm_eps,
         );
     }
-
-    // Output projection (f16 weights)
-    matmul_bt_f16(
-        &scratch.gated_norm_buf[..output_dim],
-        &weights.out_proj,
-        &mut output[..hidden],
-        1,
-        output_dim,
-        hidden,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -241,10 +262,6 @@ fn full_attention_step_f16(
     let input: Vec<f32> = scratch.attn_out[..hidden].to_vec();
     let q_dim = cfg.full_q_dim();
     let kv_dim = cfg.full_kv_dim();
-    let head_dim = cfg.head_dim;
-    let num_q_heads = cfg.num_attention_heads;
-    let num_kv_heads = cfg.num_key_value_heads;
-    let rope_dim = cfg.rope_dim();
 
     // Q projection produces [Q, gate] interleaved per head:
     // view(num_heads, head_dim*2) -> chunk(2) -> Q[num_heads, head_dim], gate[num_heads, head_dim]
@@ -258,15 +275,6 @@ fn full_attention_step_f16(
         hidden,
         q_proj_dim,
     );
-    // Scatter per-head: each head has [Q_h, gate_h] of size head_dim*2
-    let mut gate_z = vec![0.0f32; q_dim];
-    for h in 0..num_q_heads {
-        let src = h * head_dim * 2;
-        let dst = h * head_dim;
-        scratch.q_buf[dst..dst + head_dim].copy_from_slice(&q_and_gate[src..src + head_dim]);
-        gate_z[dst..dst + head_dim]
-            .copy_from_slice(&q_and_gate[src + head_dim..src + head_dim * 2]);
-    }
     matmul_bt_f16(
         &input,
         &weights.k_proj,
@@ -283,6 +291,64 @@ fn full_attention_step_f16(
         hidden,
         kv_dim,
     );
+
+    full_attention_core_f16(
+        weights,
+        &q_and_gate,
+        cache_idx,
+        position,
+        kv_cache,
+        scratch,
+        cfg,
+        rope,
+        mrope_cos_sin,
+    );
+
+    // Output projection: context [1, q_dim] @ o_proj^T [hidden, q_dim] (f16 weights)
+    matmul_bt_f16(
+        &scratch.context[..q_dim],
+        &weights.o_proj,
+        &mut scratch.attn_out[..hidden],
+        1,
+        q_dim,
+        hidden,
+    );
+}
+
+/// The part of [`full_attention_step_f16`] between its input and output
+/// projections, for one token at `position`. Takes the projected `[Q | gate]`
+/// row, reads the projected K and V rows from `scratch.k_buf` and
+/// `scratch.v_buf`, appends them to layer `cache_idx` of `kv_cache`, attends
+/// over the `kv_cache.seq_len + 1` cached positions, and leaves the gated
+/// context in `scratch.context[..cfg.full_q_dim()]`.
+#[allow(clippy::too_many_arguments)]
+fn full_attention_core_f16(
+    weights: &F16FullAttentionLayerWeights,
+    q_and_gate: &[f32],
+    cache_idx: usize,
+    position: usize,
+    kv_cache: &mut KvCache,
+    scratch: &mut ForwardScratch,
+    cfg: &Qwen35Config,
+    rope: &RopeTable,
+    mrope_cos_sin: Option<(&[f32], &[f32])>,
+) {
+    let q_dim = cfg.full_q_dim();
+    let kv_dim = cfg.full_kv_dim();
+    let head_dim = cfg.head_dim;
+    let num_q_heads = cfg.num_attention_heads;
+    let num_kv_heads = cfg.num_key_value_heads;
+    let rope_dim = cfg.rope_dim();
+
+    // Scatter per-head: each head has [Q_h, gate_h] of size head_dim*2
+    let mut gate_z = vec![0.0f32; q_dim];
+    for h in 0..num_q_heads {
+        let src = h * head_dim * 2;
+        let dst = h * head_dim;
+        scratch.q_buf[dst..dst + head_dim].copy_from_slice(&q_and_gate[src..src + head_dim]);
+        gate_z[dst..dst + head_dim]
+            .copy_from_slice(&q_and_gate[src + head_dim..src + head_dim * 2]);
+    }
 
     // Per-head QK-norm (Qwen3.5 RMSNorm: 1 + gamma, f32 norms)
     for h in 0..num_q_heads {
@@ -424,16 +490,6 @@ fn full_attention_step_f16(
         let sig = 1.0 / (1.0 + (-gz).exp());
         *ctx *= sig;
     }
-
-    // Output projection: context [1, q_dim] @ o_proj^T [hidden, q_dim] (f16 weights)
-    matmul_bt_f16(
-        &scratch.context[..q_dim],
-        &weights.o_proj,
-        &mut scratch.attn_out[..hidden],
-        1,
-        q_dim,
-        hidden,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -776,19 +832,7 @@ fn forward_step_f16_hidden(
         // `masked_scatter` contract). Fail closed rather than poison the KV state with a
         // wrong-shape or non-finite row.
         Some(row) => {
-            if row.len() != hidden {
-                return Err(lattice_inference_core::InferenceError::InvalidInput(
-                    format!(
-                        "injected_embedding length {} does not match hidden_size {hidden}",
-                        row.len()
-                    ),
-                ));
-            }
-            if let Some(bad) = row.iter().find(|v| !v.is_finite()) {
-                return Err(lattice_inference_core::InferenceError::InvalidInput(
-                    format!("injected_embedding contains a non-finite value: {bad}"),
-                ));
-            }
+            check_injected_row(row, hidden)?;
             scratch.hidden[..hidden].copy_from_slice(row);
         }
         None => {
@@ -903,6 +947,28 @@ fn forward_step_f16_hidden(
         cfg.rms_norm_eps,
     );
 
+    Ok(())
+}
+
+/// Refuse an injected embedding row of the wrong length or with a non-finite
+/// value, rather than let it into the recurrent and KV state.
+fn check_injected_row(
+    row: &[f32],
+    hidden: usize,
+) -> Result<(), lattice_inference_core::InferenceError> {
+    if row.len() != hidden {
+        return Err(lattice_inference_core::InferenceError::InvalidInput(
+            format!(
+                "injected_embedding length {} does not match hidden_size {hidden}",
+                row.len()
+            ),
+        ));
+    }
+    if let Some(bad) = row.iter().find(|v| !v.is_finite()) {
+        return Err(lattice_inference_core::InferenceError::InvalidInput(
+            format!("injected_embedding contains a non-finite value: {bad}"),
+        ));
+    }
     Ok(())
 }
 
@@ -1334,6 +1400,12 @@ pub enum PoolingStrategy {
 /// hidden state (post-final-norm, pre-lm_head projection) as a flat
 /// row-major `[seq_len * cfg.hidden_size]` buffer.
 ///
+/// The prompt runs a chunk of positions at a time and layer by layer within a
+/// chunk, with each projection computed for all the chunk's rows in one
+/// matrix product; the recurrence and the attention still advance one
+/// position at a time. The hidden states agree with a token-by-token prefill
+/// up to the rounding of those batched products.
+///
 /// Shares `generate_multimodal_f16`'s request validation, checkpoint-binding
 /// checks, and M-RoPE/injection wiring; the only behavioral difference is
 /// that this never samples a token, so it takes no [`GenerateConfig`].
@@ -1455,16 +1527,13 @@ pub fn prefill_hidden_states_f16(
         .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
         .collect();
     let mut kv_cache = KvCache::new(num_full);
-    let mut scratch = ForwardScratch::new();
 
     // Text-only requests route through the plain 1-D RopeTable (cos_sin =
     // None below), bit-identical to generate_f16/generate_multimodal_f16;
     // only image-bearing requests use the M-RoPE table.
     let rope = call_rope_table(cfg, prompt_len);
 
-    let hidden = cfg.hidden_size;
-    let mut hidden_states: Vec<f32> = Vec::with_capacity(prompt_len * hidden);
-
+    let mut tokens = Vec::with_capacity(prompt_len);
     let mut visual_row = 0usize;
     for (pos, &token_id) in prompt_ids.iter().enumerate() {
         let injected = if token_id == request.image_token_id {
@@ -1480,29 +1549,22 @@ pub fn prefill_hidden_states_f16(
         } else {
             None
         };
-
-        forward_step_f16_hidden(
-            weights,
-            cfg,
-            &rope,
+        tokens.push(batch_prefill::PrefillToken {
             token_id,
-            pos,
-            &mut gdn_states,
-            &mut kv_cache,
-            &mut scratch,
             injected,
             cos_sin,
-        )?;
-
-        hidden_states.extend_from_slice(&scratch.hidden[..hidden]);
-
-        if pos < prompt_len - 1 {
-            kv_cache.seq_len += 1;
-        }
+        });
     }
-    kv_cache.seq_len = prompt_len;
 
-    Ok(hidden_states)
+    batch_prefill::prefill_hidden_f16(
+        weights,
+        cfg,
+        &rope,
+        &tokens,
+        &mut gdn_states,
+        &mut kv_cache,
+        batch_prefill::PREFILL_CHUNK_TOKENS,
+    )
 }
 
 /// Mean-pool `hidden_states` (flat row-major `[seq_len, hidden_size]`) over
