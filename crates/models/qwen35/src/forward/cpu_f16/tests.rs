@@ -2976,3 +2976,6 @@ mod observer_tests;
 
 #[path = "hidden_step_tests.rs"]
 mod hidden_step_tests;
+
+#[path = "batch_prefill_tests.rs"]
+mod batch_prefill_tests;
