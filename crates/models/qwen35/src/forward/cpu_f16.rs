@@ -1627,7 +1627,7 @@ fn pool_hidden_states(
 }
 
 /// Run prefill over an image + text [`Qwen35VisionRequest`] and return a
-/// pooled, L2-normalized embedding of length `cfg.hidden_size` (2048 for the
+/// pooled, L2-normalized embedding of length `cfg.hidden_size` (1024 for the
 /// Qwen3.5-0.8B checkpoint).
 ///
 /// See [`PoolingStrategy`] for the honesty note on retrieval quality: this
