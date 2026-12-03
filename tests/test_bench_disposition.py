@@ -53,7 +53,7 @@ class BenchEvidenceWorkflow(unittest.TestCase):
         # The check run attaches to a head sha that two pull requests can share,
         # while the body it judged is one pull request's. A merge reader binds a
         # success to a pull request only through the run title, so the title must
-        # name the pull request number and the head sha on pull_request_target.
+        # name the pull request number and the head sha on pull_request.
         workflow = WORKFLOW.read_text(encoding="utf-8")
         blocks = re.findall(
             r"^run-name: >-\n((?:  .*\n)+)", workflow, flags=re.MULTILINE
@@ -61,7 +61,7 @@ class BenchEvidenceWorkflow(unittest.TestCase):
         self.assertEqual(len(blocks), 1, "expected one top-level run-name block")
         expression = " ".join(line.strip() for line in blocks[0].splitlines())
         self.assertIn(
-            "github.event_name == 'pull_request_target' && "
+            "github.event_name == 'pull_request' && "
             "format('bench evidence: PR #{0} head {1}', "
             "github.event.pull_request.number, github.event.pull_request.head.sha)",
             expression,
