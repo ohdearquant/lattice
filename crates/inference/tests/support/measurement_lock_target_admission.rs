@@ -40,7 +40,7 @@ struct Record {
 // not execute them. `scripts/ci.sh` runs them through `cargo test --workspace`
 // without skipped filters.
 /// Targets that remain `Status::Pending`. #1527 stays open while this is nonzero.
-const KNOWN_PENDING_TARGETS: usize = 17;
+const KNOWN_PENDING_TARGETS: usize = 19;
 
 const STANDALONE_BINARIES: &[&str] = &[
     "bench_embedding_lock_contract",
@@ -142,6 +142,14 @@ const RECORDS: &[Record] = &[
     },
     Record {
         package: ".",
+        path: "examples/bench_embeddinggemma2_paths.rs",
+        standalone: None,
+        status: Status::Pending(
+            "Metal work runs inside a closure under the run-scoped guard; no work owner selected",
+        ),
+    },
+    Record {
+        package: ".",
         path: "examples/bench_gdn_decode.rs",
         standalone: None,
         status: Status::Selected(&[Owner::State]),
@@ -223,6 +231,14 @@ const RECORDS: &[Record] = &[
         path: "examples/bench_quality.rs",
         standalone: Some("quality_lock_contract"),
         status: Status::Selected(&[Owner::State]),
+    },
+    Record {
+        package: ".",
+        path: "examples/bench_qwen35_image_embed_paths.rs",
+        standalone: None,
+        status: Status::Pending(
+            "Metal work runs inside a closure under the run-scoped guard; no work owner selected",
+        ),
     },
     Record {
         package: "../serve",
