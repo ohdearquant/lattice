@@ -6,7 +6,10 @@ use super::super::forward_step_f16_hidden;
 use super::make_nonzero_f16_cpu_test_model;
 use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
 use crate::model::qwen35::{ForwardScratch, KvCache};
-use crate::weights::f16_weights::F16ModelWeights;
+use crate::weights::f16_weights::{
+    F16, F16FeedForwardWeights, F16ModelWeights, F16MoeLayerWeights, F16MoeRouter,
+    F16RoutedExperts, F16SharedExpert,
+};
 use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_compute::rope::RopeTable;
 
@@ -154,20 +157,117 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+/// The nonzero fixture with every feed-forward block replaced by a
+/// mixture-of-experts block (four routed experts, two chosen per position,
+/// and a shared expert), so the batched path takes its per-position
+/// mixture-of-experts arm instead of the dense matrix products.
+fn make_moe_f16_cpu_test_model() -> (Qwen35Config, F16ModelWeights, RopeTable) {
+    let (mut cfg, mut weights, rope) = make_nonzero_f16_cpu_test_model();
+    let hidden = cfg.hidden_size;
+    let (num_experts, top_k, inter, shared_inter) = (4, 2, 48, 32);
+    cfg.num_experts = Some(num_experts);
+    cfg.num_experts_per_tok = Some(top_k);
+    cfg.moe_intermediate_size = Some(inter);
+    cfg.shared_expert_intermediate_size = Some(shared_inter);
+
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut draw = |n: usize, scale: f32| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let unit = (seed >> 40) as f32 / (1u64 << 24) as f32;
+                F16::from_f32((unit - 0.5) * scale).0
+            })
+            .collect()
+    };
+    for (_, common) in &mut weights.layers {
+        let router = F16MoeRouter::new(draw(num_experts * hidden, 1.0), num_experts, top_k, hidden)
+            .expect("router");
+        let experts = F16RoutedExperts::new(
+            draw(num_experts * 2 * inter * hidden, 0.25),
+            draw(num_experts * hidden * inter, 0.25),
+            num_experts,
+            hidden,
+            inter,
+        )
+        .expect("routed experts");
+        let shared_expert = F16SharedExpert::new(
+            draw(shared_inter * hidden, 0.25),
+            draw(shared_inter * hidden, 0.25),
+            draw(hidden * shared_inter, 0.25),
+            draw(hidden, 0.25),
+            hidden,
+            shared_inter,
+        )
+        .expect("shared expert");
+        common.ffn = F16FeedForwardWeights::Moe(F16MoeLayerWeights {
+            router,
+            experts,
+            shared_expert,
+        });
+    }
+    (cfg, weights, rope)
+}
+
+fn assert_chunk_of_one_is_exact(cfg: &Qwen35Config, weights: &F16ModelWeights, rope: &RopeTable) {
+    let inputs = image_inputs(cfg);
+    for tokens in [text_tokens(), image_tokens(&inputs)] {
+        let want = token_by_token(weights, cfg, rope, &tokens);
+        let got = chunked(weights, cfg, rope, &tokens, 1);
+        assert_eq!(got.hidden.len(), PROMPT.len() * cfg.hidden_size);
+        assert_eq!(bits(&got.hidden), bits(&want.hidden));
+        assert_same_state(&got, &want);
+    }
+}
+
+fn assert_wider_chunks_within_rounding(
+    cfg: &Qwen35Config,
+    weights: &F16ModelWeights,
+    rope: &RopeTable,
+) {
+    let inputs = image_inputs(cfg);
+    for tokens in [text_tokens(), image_tokens(&inputs)] {
+        let want = token_by_token(weights, cfg, rope, &tokens);
+        let scale = want.hidden.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(scale > 0.1, "fixture hidden states are not trivially small");
+        for chunk_tokens in [2, 3, 4, PROMPT.len(), 256] {
+            let got = chunked(weights, cfg, rope, &tokens, chunk_tokens);
+            let diff = max_abs_diff(&got.hidden, &want.hidden);
+            assert!(
+                diff <= 1e-5 * scale,
+                "chunk {chunk_tokens}: max abs diff {diff} against scale {scale}"
+            );
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert_eq!(bits(&got.hidden), bits(&want.hidden));
+                assert_same_state(&got, &want);
+            }
+            assert_eq!(got.kv.seq_len, PROMPT.len());
+            for layer in 0..want.kv.k.len() {
+                assert_eq!(got.kv.k[layer].len(), want.kv.k[layer].len());
+            }
+        }
+    }
+}
+
 /// A chunk of one position runs every matrix product with one row, so it must
 /// reproduce the token step bit for bit: hidden states, recurrent states, and
 /// the KV cache.
 #[test]
 fn chunk_of_one_reproduces_the_token_step_exactly() {
     let (cfg, weights, rope) = make_nonzero_f16_cpu_test_model();
-    let inputs = image_inputs(&cfg);
-    for tokens in [text_tokens(), image_tokens(&inputs)] {
-        let want = token_by_token(&weights, &cfg, &rope, &tokens);
-        let got = chunked(&weights, &cfg, &rope, &tokens, 1);
-        assert_eq!(got.hidden.len(), PROMPT.len() * cfg.hidden_size);
-        assert_eq!(bits(&got.hidden), bits(&want.hidden));
-        assert_same_state(&got, &want);
-    }
+    assert_chunk_of_one_is_exact(&cfg, &weights, &rope);
+}
+
+/// The mixture-of-experts arm routes each position through the token step's
+/// own expert code, so a chunk of one reproduces the token step bit for bit.
+#[test]
+fn moe_chunk_of_one_reproduces_the_token_step_exactly() {
+    let (cfg, weights, rope) = make_moe_f16_cpu_test_model();
+    assert!(cfg.is_moe());
+    assert_chunk_of_one_is_exact(&cfg, &weights, &rope);
 }
 
 /// Wider chunks, including ones that split the prompt unevenly, agree with
@@ -190,29 +290,21 @@ fn chunk_of_one_reproduces_the_token_step_exactly() {
 #[test]
 fn wider_chunks_match_the_token_step_within_rounding() {
     let (cfg, weights, rope) = make_nonzero_f16_cpu_test_model();
-    let inputs = image_inputs(&cfg);
-    for tokens in [text_tokens(), image_tokens(&inputs)] {
-        let want = token_by_token(&weights, &cfg, &rope, &tokens);
-        let scale = want.hidden.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(scale > 0.1, "fixture hidden states are not trivially small");
-        for chunk_tokens in [2, 3, 4, PROMPT.len(), 256] {
-            let got = chunked(&weights, &cfg, &rope, &tokens, chunk_tokens);
-            let diff = max_abs_diff(&got.hidden, &want.hidden);
-            assert!(
-                diff <= 1e-5 * scale,
-                "chunk {chunk_tokens}: max abs diff {diff} against scale {scale}"
-            );
-            #[cfg(not(target_os = "macos"))]
-            {
-                assert_eq!(bits(&got.hidden), bits(&want.hidden));
-                assert_same_state(&got, &want);
-            }
-            assert_eq!(got.kv.seq_len, PROMPT.len());
-            for layer in 0..want.kv.k.len() {
-                assert_eq!(got.kv.k[layer].len(), want.kv.k[layer].len());
-            }
-        }
-    }
+    assert_wider_chunks_within_rounding(&cfg, &weights, &rope);
+}
+
+/// Wider chunks through the mixture-of-experts arm, under the same bound as
+/// the dense fixture. On macOS the batched rounding on this fixture measured
+/// at most `4.8e-7` against a largest hidden magnitude of about `1.07`, about
+/// a twentieth of the bound. Feeding every position of a chunk the first
+/// position's normalized row instead of its own measured `1.0e-2` at a chunk
+/// of two, about nine hundred times above it; a chunk of one cannot see that
+/// mistake, which is why this test exists beside the exact one.
+#[test]
+fn moe_wider_chunks_match_the_token_step_within_rounding() {
+    let (cfg, weights, rope) = make_moe_f16_cpu_test_model();
+    assert!(cfg.is_moe());
+    assert_wider_chunks_within_rounding(&cfg, &weights, &rope);
 }
 
 #[test]
