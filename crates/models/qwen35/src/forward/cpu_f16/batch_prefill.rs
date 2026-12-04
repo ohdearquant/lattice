@@ -72,6 +72,9 @@ fn set_len(buf: &mut Vec<f32>, n: usize) {
 /// `chunk_tokens` is the number of positions batched per matrix product.
 /// The first token takes position `kv_cache.seq_len`, so a fresh prompt
 /// passes an empty cache; on return `seq_len` has advanced by `tokens.len()`.
+/// An injected row of the wrong length or with a non-finite value is refused
+/// before the first chunk runs, so that refusal leaves `gdn_states` and
+/// `kv_cache` as they were passed in.
 pub(super) fn prefill_hidden_f16(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
@@ -87,6 +90,9 @@ pub(super) fn prefill_hidden_f16(
         ));
     }
     let hidden = cfg.hidden_size;
+    for injected in tokens.iter().filter_map(|token| token.injected) {
+        check_injected_row(injected, hidden)?;
+    }
     let mut scratch = ForwardScratch::new();
     let mut rows = ChunkRows::default();
     let mut out = Vec::with_capacity(tokens.len() * hidden);
@@ -112,7 +118,6 @@ pub(super) fn prefill_hidden_f16(
 
 /// One chunk whose first position is `start`. Leaves the chunk's final-norm
 /// hidden states in `rows.hidden`.
-#[allow(clippy::too_many_arguments)]
 fn prefill_chunk(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
@@ -257,7 +262,6 @@ fn prefill_chunk(
 /// GatedDeltaNet over the chunk: batched input projections of `rows.normed`,
 /// the recurrence one position at a time, then the batched output projection
 /// into `rows.mixer_out`.
-#[allow(clippy::too_many_arguments)]
 fn linear_attention_rows(
     weights: &F16GatedDeltaNetWeights,
     state: &mut GatedDeltaNetState,
@@ -351,8 +355,9 @@ fn linear_attention_rows(
 /// Gated full attention over the chunk: batched Q, K and V projections of
 /// `rows.normed`, then per position the norms, rotary embedding, KV append
 /// and causal attention, then the batched output projection into
-/// `rows.mixer_out`.
-#[allow(clippy::too_many_arguments)]
+/// `rows.mixer_out`. Position `start + i` attends over the `start + i`
+/// positions already cached plus itself; `kv_cache.seq_len` is left alone,
+/// because a position counts only once every layer has run it.
 fn full_attention_rows(
     weights: &F16FullAttentionLayerWeights,
     cache_idx: usize,
@@ -389,11 +394,11 @@ fn full_attention_rows(
     for (i, token) in chunk.iter().enumerate() {
         scratch.k_buf[..kv_dim].copy_from_slice(&rows.proj_k[i * kv_dim..(i + 1) * kv_dim]);
         scratch.v_buf[..kv_dim].copy_from_slice(&rows.proj_v[i * kv_dim..(i + 1) * kv_dim]);
-        kv_cache.seq_len = start + i;
         full_attention_core_f16(
             weights,
             &rows.proj_q_gate[i * q_proj_dim..(i + 1) * q_proj_dim],
             cache_idx,
+            start + i,
             start + i,
             kv_cache,
             scratch,
