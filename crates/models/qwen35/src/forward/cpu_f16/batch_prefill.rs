@@ -357,7 +357,9 @@ fn linear_attention_rows(
 /// Gated full attention over the chunk: batched Q, K and V projections of
 /// `rows.normed`, then per position the norms, rotary embedding, KV append
 /// and causal attention, then the batched output projection into
-/// `rows.mixer_out`.
+/// `rows.mixer_out`. Position `start + i` attends over the `start + i`
+/// positions already cached plus itself; `kv_cache.seq_len` is left alone,
+/// because a position counts only once every layer has run it.
 #[allow(clippy::too_many_arguments)]
 fn full_attention_rows(
     weights: &F16FullAttentionLayerWeights,
@@ -395,11 +397,11 @@ fn full_attention_rows(
     for (i, token) in chunk.iter().enumerate() {
         scratch.k_buf[..kv_dim].copy_from_slice(&rows.proj_k[i * kv_dim..(i + 1) * kv_dim]);
         scratch.v_buf[..kv_dim].copy_from_slice(&rows.proj_v[i * kv_dim..(i + 1) * kv_dim]);
-        kv_cache.seq_len = start + i;
         full_attention_core_f16(
             weights,
             &rows.proj_q_gate[i * q_proj_dim..(i + 1) * q_proj_dim],
             cache_idx,
+            start + i,
             start + i,
             kv_cache,
             scratch,

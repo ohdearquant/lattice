@@ -292,11 +292,13 @@ fn full_attention_step_f16(
         kv_dim,
     );
 
+    let cached_len = kv_cache.seq_len;
     full_attention_core_f16(
         weights,
         &q_and_gate,
         cache_idx,
         position,
+        cached_len,
         kv_cache,
         scratch,
         cfg,
@@ -319,14 +321,16 @@ fn full_attention_step_f16(
 /// projections, for one token at `position`. Takes the projected `[Q | gate]`
 /// row, reads the projected K and V rows from `scratch.k_buf` and
 /// `scratch.v_buf`, appends them to layer `cache_idx` of `kv_cache`, attends
-/// over the `kv_cache.seq_len + 1` cached positions, and leaves the gated
-/// context in `scratch.context[..cfg.full_q_dim()]`.
+/// over the `cached_len` positions that layer already held plus this one, and
+/// leaves the gated context in `scratch.context[..cfg.full_q_dim()]`. It does
+/// not read or move `kv_cache.seq_len`; the caller owns that count.
 #[allow(clippy::too_many_arguments)]
 fn full_attention_core_f16(
     weights: &F16FullAttentionLayerWeights,
     q_and_gate: &[f32],
     cache_idx: usize,
     position: usize,
+    cached_len: usize,
     kv_cache: &mut KvCache,
     scratch: &mut ForwardScratch,
     cfg: &Qwen35Config,
@@ -428,7 +432,7 @@ fn full_attention_core_f16(
         &scratch.k_buf[..kv_dim],
         &scratch.v_buf[..kv_dim],
     );
-    let cur_seq_len = kv_cache.seq_len + 1; // including current token
+    let cur_seq_len = cached_len + 1; // including current token
 
     // Compute attention: for each Q head, find its KV head, compute scaled dot-product
     let groups = num_q_heads / num_kv_heads;
