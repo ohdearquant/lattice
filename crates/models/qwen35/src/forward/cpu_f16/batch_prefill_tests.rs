@@ -341,3 +341,34 @@ fn a_short_injected_row_is_refused() {
         lattice_inference_core::InferenceError::InvalidInput(_)
     ));
 }
+
+/// A bad row in the second chunk is refused before the first chunk runs, so
+/// the recurrent states and the KV cache stay exactly as they were passed in.
+#[test]
+fn a_bad_row_in_a_later_chunk_leaves_the_state_untouched() {
+    let (cfg, weights, rope) = make_nonzero_f16_cpu_test_model();
+    let mut bad = vec![0.0f32; cfg.hidden_size];
+    bad[0] = f32::NAN;
+    let mut tokens: Vec<PrefillToken<'_>> = text_tokens();
+    tokens[6].injected = Some(&bad);
+    let (mut states, mut kv) = fresh_state(&cfg);
+    let err = prefill_hidden_f16(&weights, &cfg, &rope, &tokens, &mut states, &mut kv, 4)
+        .expect_err("a non-finite injected row must be refused");
+    assert!(matches!(
+        err,
+        lattice_inference_core::InferenceError::InvalidInput(_)
+    ));
+    let (fresh_states, fresh_kv) = fresh_state(&cfg);
+    assert_same_state(
+        &Prefilled {
+            hidden: Vec::new(),
+            states,
+            kv,
+        },
+        &Prefilled {
+            hidden: Vec::new(),
+            states: fresh_states,
+            kv: fresh_kv,
+        },
+    );
+}

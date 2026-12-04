@@ -72,6 +72,9 @@ fn set_len(buf: &mut Vec<f32>, n: usize) {
 /// `chunk_tokens` is the number of positions batched per matrix product.
 /// The first token takes position `kv_cache.seq_len`, so a fresh prompt
 /// passes an empty cache; on return `seq_len` has advanced by `tokens.len()`.
+/// An injected row of the wrong length or with a non-finite value is refused
+/// before the first chunk runs, so that refusal leaves `gdn_states` and
+/// `kv_cache` as they were passed in.
 pub(super) fn prefill_hidden_f16(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
@@ -87,6 +90,9 @@ pub(super) fn prefill_hidden_f16(
         ));
     }
     let hidden = cfg.hidden_size;
+    for injected in tokens.iter().filter_map(|token| token.injected) {
+        check_injected_row(injected, hidden)?;
+    }
     let mut scratch = ForwardScratch::new();
     let mut rows = ChunkRows::default();
     let mut out = Vec::with_capacity(tokens.len() * hidden);
