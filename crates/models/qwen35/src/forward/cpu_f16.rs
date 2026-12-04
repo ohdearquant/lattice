@@ -628,6 +628,9 @@ fn moe_ffn_step_f16(moe: &F16MoeLayerWeights, scratch: &mut ForwardScratch, hidd
         }
     }
 
+    #[cfg(test)]
+    moe_route_probe::record(&scratch.router_selected[..top_k]);
+
     let top_sum: f32 = scratch.router_selected[..top_k]
         .iter()
         .map(|(_, p)| *p)
@@ -1630,7 +1633,7 @@ fn pool_hidden_states(
 }
 
 /// Run prefill over an image + text [`Qwen35VisionRequest`] and return a
-/// pooled, L2-normalized embedding of length `cfg.hidden_size` (2048 for the
+/// pooled, L2-normalized embedding of length `cfg.hidden_size` (1024 for the
 /// Qwen3.5-0.8B checkpoint).
 ///
 /// See [`PoolingStrategy`] for the honesty note on retrieval quality: this
@@ -1734,6 +1737,33 @@ pub fn embed_text_vlm_f16(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Records the experts each mixture-of-experts step selects, for the prefill
+/// bench's routing report. Recording is off until [`start`](moe_route_probe::start).
+#[cfg(test)]
+mod moe_route_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ROUTES: RefCell<Option<Vec<Vec<usize>>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn start() {
+        ROUTES.with(|routes| *routes.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(super) fn take() -> Vec<Vec<usize>> {
+        ROUTES.with(|routes| routes.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn record(selected: &[(usize, f32)]) {
+        ROUTES.with(|routes| {
+            if let Some(routes) = routes.borrow_mut().as_mut() {
+                routes.push(selected.iter().map(|&(expert, _)| expert).collect());
+            }
+        });
+    }
+}
 
 #[cfg(test)]
 mod tests;
