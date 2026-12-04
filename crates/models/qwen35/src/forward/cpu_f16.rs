@@ -324,7 +324,6 @@ fn full_attention_step_f16(
 /// over the `cached_len` positions that layer already held plus this one, and
 /// leaves the gated context in `scratch.context[..cfg.full_q_dim()]`. It does
 /// not read or move `kv_cache.seq_len`; the caller owns that count.
-#[allow(clippy::too_many_arguments)]
 fn full_attention_core_f16(
     weights: &F16FullAttentionLayerWeights,
     q_and_gate: &[f32],

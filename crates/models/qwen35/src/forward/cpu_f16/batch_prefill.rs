@@ -118,7 +118,6 @@ pub(super) fn prefill_hidden_f16(
 
 /// One chunk whose first position is `start`. Leaves the chunk's final-norm
 /// hidden states in `rows.hidden`.
-#[allow(clippy::too_many_arguments)]
 fn prefill_chunk(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
@@ -263,7 +262,6 @@ fn prefill_chunk(
 /// GatedDeltaNet over the chunk: batched input projections of `rows.normed`,
 /// the recurrence one position at a time, then the batched output projection
 /// into `rows.mixer_out`.
-#[allow(clippy::too_many_arguments)]
 fn linear_attention_rows(
     weights: &F16GatedDeltaNetWeights,
     state: &mut GatedDeltaNetState,
@@ -360,7 +358,6 @@ fn linear_attention_rows(
 /// `rows.mixer_out`. Position `start + i` attends over the `start + i`
 /// positions already cached plus itself; `kv_cache.seq_len` is left alone,
 /// because a position counts only once every layer has run it.
-#[allow(clippy::too_many_arguments)]
 fn full_attention_rows(
     weights: &F16FullAttentionLayerWeights,
     cache_idx: usize,
