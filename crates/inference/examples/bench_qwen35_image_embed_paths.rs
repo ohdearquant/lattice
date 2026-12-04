@@ -19,7 +19,9 @@
 //!
 //! Reported, as `@@q35img` lines on stdout: the load time, the first call on each arm before
 //! any warmup, the median, minimum and maximum call time per arm, the host-over-Metal ratio
-//! of the medians, and the cosine between the two arms' embeddings. After warmup the two arms
+//! of the medians, and the cosine and the largest per-value difference between the two arms'
+//! embeddings, with the index it falls at and the largest magnitude in the host arm's vector
+//! for scale. Both comparisons read each arm's first timed call. After warmup the two arms
 //! alternate call by call, and the arm that goes first alternates between repetitions.
 //!
 //! With `--stages <n>` the run times the pipeline stage by stage instead, over `n` repetitions
@@ -233,6 +235,20 @@ fn cosine(a: &[f32], b: &[f32]) -> Result<f64, BoxError> {
     Ok(dot / (na * nb))
 }
 
+fn max_abs_diff(a: &[f32], b: &[f32]) -> (f32, usize) {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| (p - q).abs())
+        .enumerate()
+        .fold((0.0f32, 0), |(best, at), (index, d)| {
+            if best.is_nan() || !(d.is_nan() || d > best) {
+                (best, at)
+            } else {
+                (d, index)
+            }
+        })
+}
+
 fn summarize(arm: &str, mut times: Vec<f64>) -> f64 {
     times.sort_by(f64::total_cmp);
     let len = times.len();
@@ -278,12 +294,21 @@ fn measure(arms: &mut [(&str, &mut Arm<'_>)], args: &Args) -> Result<(), BoxErro
         medians.push(summarize(name, std::mem::take(&mut times[index])));
     }
     if let (Some(Some(a)), Some(Some(b))) = (first.first(), first.get(1)) {
+        let cos = cosine(a, b)?;
+        let (diff, at) = max_abs_diff(a, b);
+        let scale = a.iter().fold(0.0f32, |m, v| {
+            if v.is_nan() || v.abs() > m {
+                v.abs()
+            } else {
+                m
+            }
+        });
         println!(
-            "@@q35img compare case=image {}_over_{}={:.3} cosine={:.6}",
+            "@@q35img compare case=image {}_over_{}={:.3} cosine={cos:.6} \
+             max_abs_diff={diff:.6e} at_index={at} max_abs_value={scale:.6e}",
             arms[0].0,
             arms[1].0,
             medians[0] / medians[1],
-            cosine(a, b)?
         );
     }
     for (index, (name, _)) in arms.iter().enumerate() {

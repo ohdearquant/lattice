@@ -40,7 +40,7 @@ use lattice_tokenizer::common::Tokenizer;
 /// Encode `image_bytes` through the real Qwen3.5-0.8B vision pipeline
 /// (preprocess -> ViT -> merger), assemble a minimal vision-prompt scaffold
 /// around `prompt`, run decoder prefill, and return a pooled, L2-normalized
-/// `[cfg.hidden_size]` embedding vector (2048 for the 0.8B checkpoint).
+/// `[cfg.hidden_size]` embedding vector (1024 for the 0.8B checkpoint).
 ///
 /// # Errors
 ///
