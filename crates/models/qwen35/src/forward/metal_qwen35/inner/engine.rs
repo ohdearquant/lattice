@@ -87,6 +87,12 @@ pub struct MetalQwen35Engine {
     /// adapter's own (optional) seed against this value instead of silently
     /// skipping rotation when the adapter carries no seed of its own.
     pub(crate) base_quarot_seed: Option<u64>,
+    /// The unconverted checkpoint's pre-fusion RMSNorm weights, read from the
+    /// `prefusion_norms` record of a rotated base's `quantize_index.json`.
+    /// `None` for an unrotated base and for a rotated base converted before the
+    /// record existed. `load_lora_adapter` needs them to rotate an adapter that
+    /// targets an input-side module (q/k/v, the GDN input projections, gate/up).
+    pub(crate) base_prefusion_norms: Option<lattice_quant::quarot::PrefusionNorms>,
     /// Whether any active layer's FFN is `MetalFfnWeights::Moe`. Computed once at
     /// construction — layer FFN kinds never change after load (LoRA attaches to
     /// attention projections, MTP weights are separate) — so the batched-prefill
@@ -670,6 +676,7 @@ impl MetalQwen35Engine {
             mtp_weights: None,
             quarot_rotation: None,
             base_quarot_seed: None,
+            base_prefusion_norms: None,
             has_moe_layer,
         })
     }

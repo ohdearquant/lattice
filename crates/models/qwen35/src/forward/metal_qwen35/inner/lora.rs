@@ -293,14 +293,84 @@ impl MetalQwen35State {
     /// - `quarot_seed` is `Some` and disagrees with the base model's own QuaRot
     ///   rotation seed
     /// - `quarot_seed` is `Some` but the base model is not QuaRot-rotated
+    /// - A seed resolves, a module reads a pre-fusion RMSNorm (`q_proj`,
+    ///   `k_proj`, `v_proj`, the GDN input projections, `gate_proj`, `up_proj`),
+    ///   and the base recorded no pre-fusion norm weights
+    ///   ([`lattice_inference_core::InferenceError::QuarotPrefusionNormsMissing`]);
+    ///   [`Self::load_lora_adapter_with_prefusion_norms`] takes them explicitly
     pub fn load_lora_adapter(
+        &mut self,
+        layers: Vec<LoraLayerData>,
+        scale: f32,
+        quarot_seed: Option<u64>,
+    ) -> Result<(), lattice_inference_core::InferenceError> {
+        self.load_lora_adapter_resolved(layers, scale, quarot_seed, None)
+    }
+
+    /// Load a LoRA adapter onto a QuaRot-rotated base with the unconverted
+    /// checkpoint's pre-fusion RMSNorm weights given explicitly.
+    ///
+    /// The converter folds each pre-fusion norm's `(1 + weight)` scale into the
+    /// base projections and records the weights in `quantize_index.json`. An
+    /// adapter on a projection that reads such a norm must be scaled by the same
+    /// factor before it is counter-rotated, so a base converted before that
+    /// record existed refuses those adapters through
+    /// [`Self::load_lora_adapter`]. This entry point takes the weights from the
+    /// unconverted checkpoint instead; otherwise it behaves exactly as
+    /// [`Self::load_lora_adapter`].
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::load_lora_adapter`] returns, and an error if:
+    /// - the base model is not QuaRot-rotated
+    /// - `prefusion_norms` was recorded for another layer count or hidden size
+    /// - the base recorded pre-fusion norm weights that differ from `prefusion_norms`
+    pub fn load_lora_adapter_with_prefusion_norms(
+        &mut self,
+        layers: Vec<LoraLayerData>,
+        scale: f32,
+        quarot_seed: Option<u64>,
+        prefusion_norms: &lattice_quant::quarot::PrefusionNorms,
+    ) -> Result<(), lattice_inference_core::InferenceError> {
+        use lattice_inference_core::InferenceError;
+
+        if self.engine.base_quarot_seed.is_none() {
+            return Err(InferenceError::InvalidInput(
+                "load_lora_adapter_with_prefusion_norms: the base model is not QuaRot-rotated, \
+                 so pre-fusion norm weights do not apply"
+                    .into(),
+            ));
+        }
+        prefusion_norms.validate_for_model(
+            self.engine.config.num_hidden_layers,
+            self.engine.config.hidden_size,
+        )?;
+        if self
+            .engine
+            .base_prefusion_norms
+            .as_ref()
+            .is_some_and(|recorded| recorded != prefusion_norms)
+        {
+            return Err(InferenceError::InvalidInput(
+                "load_lora_adapter_with_prefusion_norms: the given pre-fusion norm weights \
+                 differ from the ones the base recorded in quantize_index.json"
+                    .into(),
+            ));
+        }
+        self.load_lora_adapter_resolved(layers, scale, quarot_seed, Some(prefusion_norms))
+    }
+
+    fn load_lora_adapter_resolved(
         &mut self,
         mut layers: Vec<LoraLayerData>,
         scale: f32,
         quarot_seed: Option<u64>,
+        prefusion_norms: Option<&lattice_quant::quarot::PrefusionNorms>,
     ) -> Result<(), lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
-        use lattice_quant::quarot::lora::{LoraLayerMut, rotate_adapter_for_quarot};
+        use lattice_quant::quarot::lora::{
+            LoraLayerMut, rotate_adapter_for_quarot, rotate_adapter_for_quarot_with_prefusion_norms,
+        };
 
         if self.lora.is_some() {
             return Err(InferenceError::Inference(
@@ -355,7 +425,12 @@ impl MetalQwen35State {
                     d_out: l.d_out,
                 })
                 .collect();
-            rotate_adapter_for_quarot(lora_muts, seed, hidden_dim, &plan)?;
+            match prefusion_norms.or(self.engine.base_prefusion_norms.as_ref()) {
+                Some(norms) => rotate_adapter_for_quarot_with_prefusion_norms(
+                    lora_muts, seed, hidden_dim, &plan, norms,
+                )?,
+                None => rotate_adapter_for_quarot(lora_muts, seed, hidden_dim, &plan)?,
+            };
         }
 
         let device = &self.engine.device;

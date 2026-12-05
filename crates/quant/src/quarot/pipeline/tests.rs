@@ -4,6 +4,8 @@ use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_weights::q4_weights::{dequantize_q4_to_f32, quantize_f64_to_q4};
 use lattice_weights::q4_weights::{q4_f16_to_f32, q4_f32_to_f16};
 
+mod adapter_composition;
+
 fn synthetic_f64(n: usize, seed: u64) -> Vec<f64> {
     let mut state = seed;
     (0..n)
