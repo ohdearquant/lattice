@@ -1051,6 +1051,21 @@ struct HfFlatRopePresenceFile {
     text_config: Option<HfFlatRopePresence>,
 }
 
+// Whether the config object spells `layer_types` at all. Qwen35Config is #[serde(default)], so
+// a parsed `layer_types` cannot tell an array the file supplied from the preset's own, and
+// `validate` replaces a wrong-length array with the computed pattern.
+#[derive(Debug, Default, serde::Deserialize)]
+struct HfLayerTypesPresence {
+    #[serde(default)]
+    layer_types: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HfLayerTypesPresenceFile {
+    #[serde(default)]
+    text_config: Option<HfLayerTypesPresence>,
+}
+
 impl Default for Qwen35Config {
     fn default() -> Self {
         Self::qwen36_35b_a3b()
@@ -1411,6 +1426,30 @@ impl Qwen35Config {
                 (cfg, true)
             }
         };
+
+        // A `layer_types` array the file supplies is the checkpoint's own per-layer pattern;
+        // one whose length disagrees with `num_hidden_layers` is refused here rather than
+        // replaced by the computed pattern in `validate`, which would load a layer mix the
+        // file never declared.
+        let (layer_types_supplied, field_prefix) = if flat_top_level {
+            let presence = serde_json::from_str::<HfLayerTypesPresence>(json)
+                .map_err(|e| InferenceError::Inference(format!("invalid Qwen config.json: {e}")))?;
+            (presence.layer_types.is_some(), "")
+        } else {
+            let presence = serde_json::from_str::<HfLayerTypesPresenceFile>(json)
+                .map_err(|e| InferenceError::Inference(format!("invalid Qwen config.json: {e}")))?
+                .text_config
+                .unwrap_or_default();
+            (presence.layer_types.is_some(), "text_config.")
+        };
+        if layer_types_supplied && cfg.layer_types.len() != cfg.num_hidden_layers {
+            return Err(InferenceError::Inference(format!(
+                "invalid Qwen config.json: {field_prefix}layer_types has {} entries but \
+                 {field_prefix}num_hidden_layers is {}",
+                cfg.layer_types.len(),
+                cfg.num_hidden_layers
+            )));
+        }
 
         if let Some(tie) = parsed.tie_word_embeddings {
             cfg.tie_word_embeddings = tie;
