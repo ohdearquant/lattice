@@ -80,9 +80,10 @@ cargo run --release -p lattice-inference --example bench_embedding --features f1
 ```
 
 One run on an Apple M4 (16 GiB), 2026-11-29, commit `ce4d91e4`: load 2265 ms; encode 4.9 ms
-for an 11-character text, 15.2 ms for 232 characters, 255.7 ms for 4,475 characters. Each
-figure is the mean of 10, 5 and 3 encodes after one warm-up (`examples/bench_embedding.rs:35-52`),
-timed at whole-millisecond resolution. The ONNX comparison needs `--features bench-ort` and was
+for an 11-character text, 15.2 ms for 232 characters, 255.7 ms for 4,475 characters. The three
+encode figures are the means of 10, 5 and 3 encodes respectively, after one warm-up
+(`examples/bench_embedding.rs:35-52`); each loop's total is timed in whole milliseconds and divided
+by its count. The ONNX comparison needs `--features bench-ort` and was
 not run.
 
 For the concise forward-pass trace (safetensors load → tokenize → prefill → decode-loop
