@@ -1946,6 +1946,65 @@ fn test_write_merged_qkvz_rejects_rank0_qkv_header_instead_of_panicking() {
 }
 
 #[test]
+fn test_write_merged_qkvz_rejects_qkv_not_ending_on_a_block_boundary() {
+    // qkv [1, 40]: 40 weights in two blocks, the second padded. Appending z
+    // after it would shift every z weight by the 24 padding slots.
+    let (qkv_p, z_p, merged_p) = merge_test_paths("unaligned_qkv");
+    // The directory name is fixed, so clear what an earlier run may have left.
+    std::fs::remove_file(&merged_p).ok();
+    std::fs::remove_file(merged_p.with_extension("q4.tmp")).ok();
+    let one = q4_f32_to_f16(1.0);
+    let zero = q4_f32_to_f16(0.0);
+    std::fs::write(&qkv_p, q4_file_bytes(&[1, 40], 40, one, zero)).unwrap();
+    std::fs::write(&z_p, q4_file_bytes(&[1, 40], 40, one, zero)).unwrap();
+
+    let err = write_merged_qkvz(&qkv_p, &z_p, &merged_p)
+        .expect_err("a qkv payload with a padded tail block must not be concatenated");
+    assert!(
+        err.contains("not a multiple"),
+        "expected a block-alignment error, got: {err}"
+    );
+    assert!(
+        !merged_p.exists(),
+        "no merged artifact may be produced from a rejected source"
+    );
+    assert!(
+        !merged_p.with_extension("q4.tmp").exists(),
+        "the refusal must come before the temp file is created"
+    );
+
+    std::fs::remove_dir_all(merged_p.parent().unwrap()).ok();
+}
+
+#[test]
+fn test_write_merged_qkvz_accepts_unaligned_z_after_aligned_qkv() {
+    // z is the last payload, so its padded tail block is the merged file's
+    // padded tail block and the merged file is well formed.
+    let (qkv_p, z_p, merged_p) = merge_test_paths("unaligned_z");
+    let one = q4_f32_to_f16(1.0);
+    let zero = q4_f32_to_f16(0.0);
+    std::fs::write(&qkv_p, q4_file_bytes(&[4, 40], 160, one, zero)).unwrap();
+    std::fs::write(&z_p, q4_file_bytes(&[1, 40], 40, one, zero)).unwrap();
+
+    write_merged_qkvz(&qkv_p, &z_p, &merged_p).unwrap();
+
+    let qkv_len = std::fs::metadata(&qkv_p).unwrap().len();
+    let z_len = std::fs::metadata(&z_p).unwrap().len();
+    let expected_size = merged_qkvz_expected_size(qkv_len, z_len).unwrap();
+    assert!(merged_qkvz_cache_is_valid(
+        &merged_p,
+        expected_size,
+        &qkv_p,
+        &z_p
+    ));
+    let (hdr, _) = read_q4_payload_bounded(&merged_p, MAX_Q4_MERGE_PAYLOAD_LEN).unwrap();
+    assert_eq!(hdr.shape, vec![5, 40]);
+    assert_eq!(hdr.original_len, 200);
+
+    std::fs::remove_dir_all(merged_p.parent().unwrap()).ok();
+}
+
+#[test]
 fn test_write_merged_qkvz_rejects_rank0_z_header_instead_of_panicking() {
     let (qkv_p, z_p, merged_p) = merge_test_paths("rank0_z");
     write_test_q4_source(&qkv_p, 4, 8, 1.0);
