@@ -24,6 +24,18 @@
 //! Their difference is the cost of re-prefilling an N-token reply. The prompt,
 //! reused and prefilled token counts of each arm are printed after the group.
 //!
+//! `cross_turn_fixed_reply` measures the slope of that cost. The previous reply
+//! is a fixed assistant message in the history, exactly N tokens long, so the
+//! length is exact and nothing is generated before the timed turn. A setup turn
+//! asks the long-answer question and decodes one token, which leaves a
+//! checkpoint at its turn start. The timed turn carries the fixed reply and a
+//! follow-up, and replays from that checkpoint as the published template
+//! requires. Arms: a 1-token reply (the base) and 256 and 1024 tokens. After the
+//! group, one `PER_TOKEN` line per long arm gives the median time of its timed
+//! calls, the base's, and their difference divided by the extra prefilled
+//! tokens. The run refuses when a reply adds other than its own tokens to the
+//! prefill.
+//!
 //! Requires a real Qwen3.5 model at `~/.lattice/models/qwen3.5-0.8b/`
 //! (config.json + safetensors + tokenizer.json). A missing or unloadable model
 //! panics: a run that measured nothing must not read as a pass.
@@ -596,6 +608,147 @@ fn bench_long_reply(
     }
 }
 
+/// The previous-reply lengths `cross_turn_fixed_reply` times beside its
+/// 1-token base.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+const FIXED_REPLY_TOKENS: [usize; 2] = [256, 1024];
+
+/// A reply of `tokens` tokens: one word repeated, one token per word. The
+/// time to prefill a token does not depend on which token it is, so the reply
+/// need not read as an answer; the prefill count checks its length.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn fixed_reply(tokens: usize) -> String {
+    let mut reply = String::from("word");
+    for _ in 1..tokens {
+        reply.push_str(" word");
+    }
+    reply
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn median_ms(times: &[Duration]) -> Option<f64> {
+    let mut ms: Vec<f64> = times.iter().map(|t| t.as_secs_f64() * 1e3).collect();
+    ms.sort_by(f64::total_cmp);
+    ms.get(ms.len() / 2).copied()
+}
+
+/// Leaves the slot holding one long-answer turn that decoded a single token,
+/// with a checkpoint at its turn start, and returns that turn start.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn warm_fixed_reply(
+    state: &mut MetalQwen35State,
+    tokenizer: &BpeTokenizer,
+    gen_cfg: &GenerateConfig,
+    slot_id: CrossTurnSlotId,
+) -> usize {
+    state.reset_state();
+    state.clear_cross_turn_prefix_cache();
+    state.set_chat_history_reasoning(ChatHistoryReasoning::Template);
+    let history = vec![
+        ChatMessage::system(SYSTEM_PROMPT),
+        ChatMessage::user(LONG_REPLY_REQUEST),
+    ];
+    let out = state
+        .chat_completion_streaming_with_prefix_cache(
+            slot_id,
+            &history,
+            tokenizer,
+            gen_cfg,
+            |_delta, _id| true,
+        )
+        .expect("fixed-reply setup turn must succeed");
+    out.cache.prompt_tokens
+}
+
+/// Times the turn after a fixed reply of each length, replayed from the
+/// previous turn start, and prints the time per reply token.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer: &BpeTokenizer) {
+    let gen_cfg = bench_gen_cfg(1);
+    let slot_id = CrossTurnSlotId::DEFAULT;
+
+    let mut group = c.benchmark_group("cross_turn_fixed_reply");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    group.sample_size(10);
+
+    let state_cell = std::cell::RefCell::new(state);
+    let mut recorded = Vec::new();
+    for reply_tokens in std::iter::once(1).chain(FIXED_REPLY_TOKENS) {
+        let label = format!("{reply_tokens}_reply_tokens");
+        let history = vec![
+            ChatMessage::system(SYSTEM_PROMPT),
+            ChatMessage::user(LONG_REPLY_REQUEST),
+            ChatMessage::assistant(fixed_reply(reply_tokens)),
+            ChatMessage::user(LONG_REPLY_FOLLOW_UP),
+        ];
+        let prefilled = std::cell::Cell::new(None::<usize>);
+        let times = std::cell::RefCell::new(Vec::new());
+        group.bench_function(BenchmarkId::new("template_replay", &label), |b| {
+            b.iter_batched(
+                || {
+                    let mut state = state_cell.borrow_mut();
+                    warm_fixed_reply(&mut state, tokenizer, &gen_cfg, slot_id)
+                },
+                |latest_turn_start| {
+                    let mut state = state_cell.borrow_mut();
+                    let started = std::time::Instant::now();
+                    let out = state
+                        .chat_completion_streaming_with_prefix_cache(
+                            slot_id,
+                            &history,
+                            tokenizer,
+                            &gen_cfg,
+                            |_delta, _id| true,
+                        )
+                        .expect("turn after the fixed reply must succeed");
+                    times.borrow_mut().push(started.elapsed());
+                    require_arm(
+                        "template_replay",
+                        out.cache.mode,
+                        PrefixReuseMode::ReplayFromCheckpoint {
+                            checkpoint_len: latest_turn_start,
+                        },
+                        out.output.completion_tokens,
+                    );
+                    prefilled.set(Some(out.cache.prefetched_tokens));
+                    out
+                },
+                BatchSize::SmallInput,
+            );
+        });
+        recorded.push((
+            reply_tokens,
+            prefilled.get(),
+            median_ms(&times.into_inner()),
+        ));
+    }
+    group.finish();
+
+    // A filtered run times only some arms; print what both sides of a line hold.
+    let Some(&(base_tokens, Some(base_prefilled), Some(base_ms))) = recorded.first() else {
+        return;
+    };
+    for &(reply_tokens, prefilled, ms) in &recorded[1..] {
+        let (Some(prefilled), Some(ms)) = (prefilled, ms) else {
+            continue;
+        };
+        let extra = reply_tokens - base_tokens;
+        assert_eq!(
+            prefilled,
+            base_prefilled + extra,
+            "cross_turn_fixed_reply: a {reply_tokens}-token reply must prefill exactly \
+             {extra} tokens more than the {base_tokens}-token base"
+        );
+        println!(
+            "PER_TOKEN cross_turn_fixed_reply/{reply_tokens}_reply_tokens prefilled={prefilled} \
+             base_prefilled={base_prefilled} median_ms={ms:.3} base_median_ms={base_ms:.3} \
+             ms_per_reply_token={:.4}",
+            (ms - base_ms) / extra as f64
+        );
+    }
+}
+
 fn bench_cross_turn_prefix_cache(c: &mut Criterion) {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
@@ -618,6 +771,7 @@ fn bench_cross_turn_prefix_cache(c: &mut Criterion) {
         bench_depth(c, &mut state, &tokenizer, 8, "8_prior_turns");
         bench_long_reply(c, &mut state, &tokenizer, 64);
         bench_long_reply(c, &mut state, &tokenizer, 256);
+        bench_fixed_reply(c, &mut state, &tokenizer);
     }
 }
 
