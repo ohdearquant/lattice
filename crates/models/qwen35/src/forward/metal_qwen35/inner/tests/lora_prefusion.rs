@@ -318,3 +318,61 @@ fn converted_base_with_rotated_input_side_adapter_matches_the_unconverted_model(
          (adapter effect {effect})"
     );
 }
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+/// A base converted before `quantize_index.json` recorded `prefusion_norms` loads with
+/// no norms. On it the plain load refuses an input-side adapter, and all-zero explicit
+/// norms load an adapter with no trained scale through the rotation alone: `(1 + 0)`
+/// leaves every column of A unchanged before the counter-rotation, and B is untouched.
+#[test]
+fn zero_prefusion_norms_load_an_adapter_on_a_base_without_recorded_norms_by_rotation_alone() {
+    let _gpu_guard = gpu_test_lock();
+    let Some(_dev) = metal::Device::system_default() else {
+        return;
+    };
+    let (cfg, weights) = tiny_metal_qwen35_fixture();
+    let mut state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
+    state.engine.base_quarot_seed = Some(SEED);
+    assert!(state.engine.base_prefusion_norms.is_none());
+
+    let err = state
+        .load_lora_adapter(adapter(&cfg, &MODULES), 1.0, None)
+        .expect_err("a base without recorded norms refuses an input-side adapter");
+    assert!(
+        matches!(
+            &err,
+            InferenceError::QuarotPrefusionNormsMissing { layer: 0, module } if module == "q_proj"
+        ),
+        "{err:?}"
+    );
+    assert!(!state.has_lora_adapter());
+
+    let zeros = vec![vec![0.0; cfg.hidden_size]; cfg.num_hidden_layers];
+    let norms = PrefusionNorms::new(cfg.hidden_size, zeros.clone(), zeros).expect("zero norms");
+    state
+        .load_lora_adapter_with_prefusion_norms(adapter(&cfg, &MODULES), 1.0, None, &norms)
+        .expect("zero norms load the adapter");
+
+    let rotation = RandomizedHadamard::new(SEED, cfg.hidden_size).expect("rotation");
+    let mut input_side = 0;
+    for (layer, module) in adapter(&cfg, &MODULES).iter().zip(MODULES) {
+        if lattice_quant::quarot::prefusion::PrefusionNormKind::for_module(module).is_none() {
+            continue;
+        }
+        input_side += 1;
+        let mut expected_a = layer.a.clone();
+        lattice_quant::quarot::lora::counter_rotate_a(&mut expected_a, RANK, layer.d_in, &rotation)
+            .expect("A rotates");
+        let (a, b) = adapter_buffers(&state, module, RANK);
+        assert_eq!(
+            bits(&a),
+            bits(&expected_a),
+            "{module}: A must be the rotation of the given A"
+        );
+        assert_eq!(bits(&b), bits(&layer.b), "{module}: B must be the given B");
+    }
+    assert_eq!(input_side, 5);
+}
