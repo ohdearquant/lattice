@@ -42,6 +42,43 @@ fn estimator_mean(logits: &[f64], k: usize, reward: impl Fn(&[usize]) -> f64) ->
     mean
 }
 
+/// At `k = 1` the score is `1[j = i] − p[j]` bit for bit, as the
+/// with-replacement form gave, even when the probabilities' f32 sum is not 1.
+#[test]
+fn topk_score_at_k1_is_the_plain_score_bit_for_bit() {
+    let fixtures: [&[f32]; 6] = [
+        &[0.3, -1.7, 2.2, 0.05, -0.4],
+        &[0.1, 0.2, 0.3],
+        &[1.3, -0.7, 0.45, 2.9],
+        &[-0.33, 0.71, 1.12, -2.4, 0.05, 0.6, -0.9],
+        &[0.017, -0.29, 0.83, 1.61, -1.07, 0.44],
+        &[2.7, 0.9, -0.15, 0.36, -1.8, 1.25, 0.08, -0.62, 0.5, 1.9],
+    ];
+    let mut off_one = 0;
+    for logits in fixtures {
+        let probs = softmax(logits);
+        if probs.iter().sum::<f32>() != 1.0 {
+            off_one += 1;
+        }
+        for picked in 0..probs.len() {
+            let score = plackett_luce_score(&[picked], &probs);
+            for (j, (&s, &p)) in score.iter().zip(&probs).enumerate() {
+                let indicator = if j == picked { 1.0_f32 } else { 0.0 };
+                let plain = indicator - p;
+                assert_eq!(
+                    s.to_bits(),
+                    plain.to_bits(),
+                    "{logits:?}, picked {picked}, output {j}: {s} against {plain}"
+                );
+            }
+        }
+    }
+    assert!(
+        off_one > 0,
+        "no fixture has an f32 probability sum other than 1, so none tests the case"
+    );
+}
+
 /// With two outputs and `k = 2` every draw selects both, so the reward does
 /// not depend on the logits and its gradient is zero. The with-replacement
 /// score `count(j) − k · p[j]` is `[−0.5, 0.5]` on every draw here.

@@ -1503,13 +1503,20 @@ pub fn router_z_loss(logits: &[f32]) -> f32 {
 fn plackett_luce_score(order: &[usize], probs: &[f32]) -> Vec<f32> {
     let mut score = vec![0.0_f32; probs.len()];
     let mut drawn = vec![false; probs.len()];
-    for &picked in order {
-        let remaining: f32 = probs
-            .iter()
-            .zip(&drawn)
-            .filter(|&(_, &was_drawn)| !was_drawn)
-            .map(|(&p, _)| p)
-            .sum();
+    for (t, &picked) in order.iter().enumerate() {
+        // Before the first draw nothing is drawn and the mass is 1 by construction.
+        // The f32 sum of a softmax is often an ulp off 1, so it is not divided by:
+        // that keeps `k = 1` equal to the plain score bit for bit.
+        let remaining: f32 = if t == 0 {
+            1.0
+        } else {
+            probs
+                .iter()
+                .zip(&drawn)
+                .filter(|&(_, &was_drawn)| !was_drawn)
+                .map(|(&p, _)| p)
+                .sum()
+        };
         if remaining > 0.0 {
             for ((s, &p), &was_drawn) in score.iter_mut().zip(probs).zip(&drawn) {
                 if !was_drawn {
