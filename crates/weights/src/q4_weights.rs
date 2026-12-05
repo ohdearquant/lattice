@@ -1631,6 +1631,19 @@ pub fn write_merged_qkvz(
         .original_len
         .checked_add(z_hdr.original_len)
         .ok_or("merged original_len overflows usize")?;
+    // The z payload is appended after the qkv payload's last block, so the
+    // merged file only describes the z weights correctly when qkv ends on a
+    // block boundary. Otherwise the qkv tail block's zero padding would be
+    // read as the first z weights and the merged payload would carry one
+    // block more than `original_len` accounts for.
+    if qkv_hdr.original_len % Q4_BLOCK_WEIGHTS != 0 {
+        return Err(format!(
+            "{}: qkv original_len {} is not a multiple of the {Q4_BLOCK_WEIGHTS}-weight Q4 \
+             block, so its payload cannot be concatenated with z",
+            qkv_path.display(),
+            qkv_hdr.original_len
+        ));
+    }
 
     // Write to a temp file then rename atomically so partial writes are never trusted.
     let tmp = out_path.with_extension("q4.tmp");
@@ -1653,6 +1666,13 @@ pub fn write_merged_qkvz(
             .map_err(|e| e.to_string())?;
         f.write_all(&qkv_payload).map_err(|e| e.to_string())?;
         f.write_all(&z_payload).map_err(|e| e.to_string())?;
+        // Dropping a `BufWriter` flushes but discards the error, so flush
+        // explicitly and sync before the rename makes the file visible.
+        let file = f
+            .into_inner()
+            .map_err(|e| format!("flush {}: {}", tmp.display(), e.error()))?;
+        file.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
         Ok(())
     })();
 
