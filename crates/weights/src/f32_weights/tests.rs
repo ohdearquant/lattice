@@ -1982,6 +1982,21 @@ fn test_cross_encoder_weights_logit_known_value() {
 }
 
 #[test]
+fn test_cross_encoder_weights_logit_is_nan_on_length_mismatch() {
+    let weights = CrossEncoderWeights {
+        classifier_weight: vec![1.0f32, 2.0, -1.0],
+        classifier_bias: 0.5,
+    };
+    // Matching length is finite.
+    assert!(weights.logit(&[2.0f32, 1.0, 3.0]).is_finite());
+    // A shorter or longer input is refused as NaN, never a dot product over the
+    // common prefix (which here would be the finite 4.5 and 1.5).
+    assert!(weights.logit(&[2.0f32, 1.0]).is_nan());
+    assert!(weights.logit(&[2.0f32, 1.0, 3.0, 4.0]).is_nan());
+    assert!(weights.logit(&[]).is_nan());
+}
+
+#[test]
 fn parse_index_rejects_oversized_index_file() {
     let root = temp_dir("lattice_index_oversized");
     let oversized = File::create(root.join("model.safetensors.index.json"))
