@@ -1092,14 +1092,10 @@ impl RlooTrainer {
             };
             let advantage = r_m - baseline;
 
-            // g[j] += -(1/M) * advantage * (count(j ∈ subset) − k · p[j])
-            for j in 0..ko {
-                let in_subset: f32 = subset_m
-                    .iter()
-                    .map(|&i| if i == j { 1.0_f32 } else { 0.0_f32 })
-                    .sum();
-                output_deltas[j] +=
-                    -(1.0 / m_samples as f32) * advantage * (in_subset - probs[j] * k as f32);
+            // g[j] += -(1/M) * advantage * ∂ln P(subset_m)/∂s_j, the subset in draw order
+            let score = plackett_luce_score(subset_m, &probs);
+            for (delta, s) in output_deltas.iter_mut().zip(&score) {
+                *delta += -(1.0 / m_samples as f32) * advantage * s;
             }
         }
 
@@ -1495,6 +1491,44 @@ pub fn router_z_loss(logits: &[f32]) -> f32 {
 }
 
 // --- Private helpers ---
+
+/// The score `∂ ln P(order) / ∂ s_j` of an ordered Gumbel-top-`k` draw.
+///
+/// Gumbel-top-`k` samples without replacement: the order it returns has the
+/// Plackett-Luce probability `Π_t p[i_t] / R_t`, where `R_t` is the mass of
+/// the outputs not yet drawn at step `t`. Its score is
+/// `1[j ∈ order] − Σ_t 1[j not drawn before t] · p[j] / R_t`. The
+/// with-replacement score `count(j) − k · p[j]` belongs to a different
+/// distribution and biases the estimator for `k > 1`; the two agree at `k = 1`.
+fn plackett_luce_score(order: &[usize], probs: &[f32]) -> Vec<f32> {
+    let mut score = vec![0.0_f32; probs.len()];
+    let mut drawn = vec![false; probs.len()];
+    for (t, &picked) in order.iter().enumerate() {
+        // Before the first draw nothing is drawn and the mass is 1 by construction.
+        // The f32 sum of a softmax is often an ulp off 1, so it is not divided by:
+        // that keeps `k = 1` equal to the plain score bit for bit.
+        let remaining: f32 = if t == 0 {
+            1.0
+        } else {
+            probs
+                .iter()
+                .zip(&drawn)
+                .filter(|&(_, &was_drawn)| !was_drawn)
+                .map(|(&p, _)| p)
+                .sum()
+        };
+        if remaining > 0.0 {
+            for ((s, &p), &was_drawn) in score.iter_mut().zip(probs).zip(&drawn) {
+                if !was_drawn {
+                    *s -= p / remaining;
+                }
+            }
+        }
+        score[picked] += 1.0;
+        drawn[picked] = true;
+    }
+    score
+}
 
 /// Numerically stable softmax: subtract max before exp to prevent overflow.
 fn softmax(logits: &[f32]) -> Vec<f32> {
