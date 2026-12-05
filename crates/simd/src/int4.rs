@@ -211,13 +211,16 @@ impl Int4Vector {
     }
 
     /// **Unstable**: INT4 cosine similarity approximation; delegates to `dot_product`.
+    ///
+    /// The dequantized dot over the original norms can exceed one in magnitude,
+    /// so the result is clamped to `[-1, 1]`.
     #[inline]
     pub fn cosine_similarity(&self, other: &Int4Vector) -> f32 {
         let denom = self.norm * other.norm;
         if denom == 0.0 || !denom.is_finite() {
             return 0.0;
         }
-        self.dot_product(other) / denom
+        (self.dot_product(other) / denom).clamp(-1.0, 1.0)
     }
 
     /// **Unstable**: complement of `cosine_similarity`; definition may evolve.
