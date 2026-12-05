@@ -1222,6 +1222,59 @@ fn test_batch_cosine_distance_prepared_tier_mismatch_returns_typed_error() {
 }
 
 #[test]
+fn test_cosine_distance_prepared_dimension_mismatch_returns_typed_error() {
+    let tiers = [
+        QuantizationTier::Full,
+        QuantizationTier::Int8,
+        QuantizationTier::Int4,
+        QuantizationTier::Binary,
+    ];
+    for tier in tiers {
+        let query = PreparedQuery::from_f32(&generate_vector(64, 7), tier);
+        let stored = QuantizedData::from_f32(&generate_vector(48, 8), tier);
+
+        let err = approximate_cosine_distance_prepared(&query, &stored).unwrap_err();
+        assert_eq!(
+            err,
+            SimdError::DimensionMismatch {
+                op: "approximate_cosine_distance_prepared",
+                expected: 48,
+                actual: 64,
+            },
+            "{tier:?}"
+        );
+
+        let mut out = vec![9.0];
+        let batch = [stored];
+        assert!(batch_approximate_cosine_distance_prepared_into(&query, &batch, &mut out).is_err());
+        assert!(out.is_empty(), "{tier:?}");
+    }
+}
+
+#[test]
+fn test_dot_product_prepared_dimension_mismatch_returns_typed_error() {
+    for tier in [
+        QuantizationTier::Full,
+        QuantizationTier::Int8,
+        QuantizationTier::Int4,
+    ] {
+        let query = PreparedQuery::from_f32(&generate_vector(64, 9), tier);
+        let stored = QuantizedData::from_f32(&generate_vector(48, 10), tier);
+
+        let err = approximate_dot_product_prepared(&query, &stored).unwrap_err();
+        assert_eq!(
+            err,
+            SimdError::DimensionMismatch {
+                op: "approximate_dot_product_prepared",
+                expected: 48,
+                actual: 64,
+            },
+            "{tier:?}"
+        );
+    }
+}
+
+#[test]
 fn test_int8_batch_prepared_wrong_tier_returns_typed_error() {
     let v = generate_vector(64, 6);
     let query = PreparedQuery::from_f32(&v, QuantizationTier::Int4); // not Int8
