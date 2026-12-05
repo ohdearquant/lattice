@@ -257,7 +257,9 @@ The timestep is per key, not global. One logical LoRA optimization round calls
 in that round to use a larger bias-correction exponent than their actual number
 of updates. With decoupled weight decay selected, the implementation first
 applies `theta -= learning_rate * weight_decay * theta`, then takes the Adam
-gradient step. Otherwise it performs standard Adam and ignores `weight_decay`.
+gradient step. Otherwise `weight_decay` is L2 regularization: the gradient
+becomes `g + weight_decay * theta` before the moments are updated, and zero
+weight decay is standard Adam.
 
 The micro trainer uses Adam with beta values `0.9` and `0.999`, epsilon `1e-8`,
 zero weight decay, and no decoupling. It cycles deterministically through the
@@ -534,10 +536,11 @@ theta -= learning_rate * m_hat / (sqrt(v_hat) + epsilon)
 ```
 
 When `decoupled` is true, the method first applies
-`theta -= learning_rate * weight_decay * theta`; otherwise `weight_decay` is
-unused and the update is ordinary Adam. A single global timestep would make
-later A/B tensors in one logical round appear older than they are and distort
-their early bias correction.
+`theta -= learning_rate * weight_decay * theta`; otherwise the gradient is
+replaced by `g + weight_decay * theta` before the moment updates (Adam with L2
+regularization), which is ordinary Adam at zero weight decay. A single global
+timestep would make later A/B tensors in one logical round appear older than
+they are and distort their early bias correction.
 
 ## blend_lora_adapters
 

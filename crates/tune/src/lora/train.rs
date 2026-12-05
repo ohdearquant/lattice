@@ -140,6 +140,17 @@ fn materialized_layer_range(first_layer: usize, top_layer: usize) -> RangeInclus
     first_layer..=top_layer
 }
 
+/// Refuse a window with nothing to train. A window of GDN layers alone trains
+/// when GDN training is on, so only a window with no slot of either kind refuses.
+fn require_a_trainable_slot(num_slots: usize, num_gdn_slots: usize) -> Result<()> {
+    if num_slots == 0 && num_gdn_slots == 0 {
+        return Err(TuneError::Validation(
+            "no GQA or GDN layers to train in the configured range".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate `train_micro_lora` inputs before model access or allocation.
 /// Returns the first [`TuneError::Validation`] failure.
 /// See [`docs/lora-core.md`](../../docs/lora-core.md#train_micro_lora) for the preflight boundary.
@@ -415,12 +426,8 @@ fn train_micro_lora_impl(
         }
     }
     let num_slots = slot_layers.len();
-    if num_slots == 0 {
-        return Err(TuneError::Validation(
-            "no GQA layers in the configured range — nothing to train".to_string(),
-        ));
-    }
     let num_gdn_slots = gdn_slot_layers.len();
+    require_a_trainable_slot(num_slots, num_gdn_slots)?;
 
     // Capture frozen-prefix state and RoPE tables after input validation.
     let mut caches: Vec<SeqCtx> = Vec::with_capacity(pairs.len());
@@ -549,7 +556,11 @@ fn train_micro_lora_impl(
             },
         );
     }
-    let mut target_modules = vec!["q_proj".to_string(), "v_proj".to_string()];
+    let mut target_modules = if num_slots > 0 {
+        vec!["q_proj".to_string(), "v_proj".to_string()]
+    } else {
+        Vec::new()
+    };
     if num_gdn_slots > 0 {
         // From the selection, never a literal: a hand-written list here would be a
         // second copy of the servable-module set and would drift from the one the

@@ -160,6 +160,29 @@ fn run_rejects_zero_log_every() {
     );
 }
 
+/// With no probed entry every array's maximum error is zero, so a gradcheck
+/// that compares nothing would print PASS.
+#[test]
+fn run_rejects_gradcheck_with_zero_probes() {
+    let mut cfg = base_config();
+    cfg.gradcheck = true;
+    cfg.probe = 0;
+    let err = expect_err(run(cfg));
+    assert!(
+        err.contains("--probe"),
+        "expected zero-probe rejection; got: {err}"
+    );
+
+    let mut cfg = base_config();
+    cfg.gradcheck = true;
+    cfg.probe = 1;
+    let err = expect_err(run(cfg));
+    assert!(
+        err.starts_with("load model:"),
+        "one probe must pass the guard and reach model loading; got: {err}"
+    );
+}
+
 /// Without the `--max-train` cap, an oversized value
 /// reaches JSONL tokenization and per-sample activation-cache work
 /// instead of being rejected up front.

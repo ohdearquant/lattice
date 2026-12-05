@@ -794,6 +794,11 @@ pub fn run(config: FullDriverConfig) -> Result<FullDriverOutcome, Box<dyn std::e
             "--save-state requires --save, so the adapter is saved beside the state".into(),
         );
     }
+    if gradcheck && probe == 0 {
+        return Err(
+            "--gradcheck needs --probe > 0: with no probed entries it compares nothing".into(),
+        );
+    }
     if gradcheck && (load_state_path.is_some() || save_state_path.is_some() || !train_scoring) {
         return Err(
             "--gradcheck runs no training steps; --load-state, --save-state and \

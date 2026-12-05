@@ -10,7 +10,22 @@
 //! One call forecasts every variate of a set of equal-length contexts, by default in a single
 //! forward pass, the configuration the reference evaluates with; block decoding with a key/value
 //! cache is available through [`Toto2Options::decode_block_size`]. Variates that share a series
-//! id attend to each other; different ids never mix.
+//! id attend to each other; different ids never mix, with one exception under block decoding.
+//!
+//! On every pass after the first, the variate attention takes its groups from the first patches
+//! of the context, not from the patches in the pass. That this matches the reference is taken
+//! from the comment at the call site and has not been checked against the reference source. A
+//! context patch with no observation is in group -1 for every series, so when two series both
+//! lack observations in context patch `j`, their states at position `j` of a later pass attend
+//! to each other, and one series' later forecast steps depend on the other's data. The default
+//! single pass is not affected: there the time and the variate attention both mask by group in
+//! every layer, so a group -1 patch reads only group -1 patches, whose inputs hold no observed
+//! value, and no patch of a series id reads a group -1 patch.
+//!
+//! Block decoding also centres each pass's xPos scales on that pass's positions while the keys
+//! cached by earlier passes keep the centre of the pass that wrote them, so attention along time
+//! differs from a single pass over the same positions; the comment on `rotary_tables` says the
+//! reference does the same, which has not been checked against the reference source.
 
 use std::path::Path;
 
@@ -502,6 +517,25 @@ fn backfill_short_patches(
     }
 }
 
+/// Replaces, per quantile, each `+∞` of a patch's steps with the largest finite value at that
+/// quantile and each `-∞` with the smallest. A quantile with no finite step has no extreme to
+/// take and is left as it is, so an overflow keeps its sign.
+fn replace_infinite_quantiles(real: &mut [[f32; 9]]) {
+    for q in 0..QUANTILES.len() {
+        let finite = || real.iter().map(|r| r[q]).filter(|v| v.is_finite());
+        let (Some(max), Some(min)) = (finite().reduce(f32::max), finite().reduce(f32::min)) else {
+            continue;
+        };
+        for r in real.iter_mut() {
+            if r[q] == f32::INFINITY {
+                r[q] = max;
+            } else if r[q] == f32::NEG_INFINITY {
+                r[q] = min;
+            }
+        }
+    }
+}
+
 /// Softmax over the allowed entries of `row`; disallowed entries become 0. At least one entry is
 /// always allowed (a position always sees itself).
 fn masked_softmax(row: &mut [f32], allowed: impl Fn(usize) -> bool) {
@@ -876,18 +910,7 @@ impl Toto2 {
                             *slot = head[base + i * nq + q].sinh() * scale[at] + loc[at];
                         }
                     }
-                    for q in 0..nq {
-                        let finite = || real.iter().map(|r| r[q]).filter(|v| v.is_finite());
-                        let max = finite().fold(f32::NEG_INFINITY, f32::max);
-                        let min = finite().fold(f32::INFINITY, f32::min);
-                        for r in real.iter_mut() {
-                            if r[q] == f32::INFINITY {
-                                r[q] = max;
-                            } else if r[q] == f32::NEG_INFINITY {
-                                r[q] = min;
-                            }
-                        }
-                    }
+                    replace_infinite_quantiles(&mut real);
                     for (i, r) in real.iter_mut().enumerate() {
                         if let Some((lo, hi)) = caps[v] {
                             for v in r.iter_mut() {
@@ -1530,6 +1553,170 @@ mod tests {
         assert_eq!(&loc[..4], &[3.0; 4]);
         assert_eq!(&scale[..4], &[2.0; 4]);
         assert_eq!(loc[4], 4.0);
+    }
+
+    #[test]
+    fn infinite_quantiles_take_the_finite_extreme_or_keep_their_sign() {
+        let mut real = [[0.0f32; 9]; 3];
+        for (i, r) in real.iter_mut().enumerate() {
+            r[1] = [f32::INFINITY, 2.0, -1.0][i];
+            r[2] = [f32::NEG_INFINITY, 2.0, -1.0][i];
+            r[3] = f32::INFINITY;
+            r[4] = f32::NEG_INFINITY;
+            r[5] = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN][i];
+        }
+        replace_infinite_quantiles(&mut real);
+        let column = |q: usize| real.iter().map(|r| r[q]).collect::<Vec<_>>();
+        assert_eq!(column(1), vec![2.0, 2.0, -1.0]);
+        assert_eq!(column(2), vec![-1.0, 2.0, -1.0]);
+        assert_eq!(column(3), vec![f32::INFINITY; 3]);
+        assert_eq!(column(4), vec![f32::NEG_INFINITY; 3]);
+        assert_eq!(column(5)[..2], [f32::INFINITY, f32::NEG_INFINITY]);
+        assert!(column(5)[2].is_nan());
+        assert_eq!(column(0), vec![0.0; 3]);
+    }
+
+    fn test_linear(out_dim: usize, in_dim: usize, seed: f32) -> Linear {
+        Linear {
+            weight: (0..out_dim * in_dim)
+                .map(|i| (seed + i as f32 * 0.37).sin() * 0.5)
+                .collect(),
+            bias: None,
+            in_dim,
+            out_dim,
+            scale: 1.0,
+        }
+    }
+
+    fn test_residual_mlp(in_dim: usize, out_dim: usize, hidden: usize, seed: f32) -> ResidualMlp {
+        ResidualMlp {
+            linear1: test_linear(hidden, in_dim, seed),
+            linear2: test_linear(out_dim, hidden, seed + 1.0),
+            skip: test_linear(out_dim, in_dim, seed + 2.0),
+        }
+    }
+
+    /// Patch size 2, width 4, one head: a time-attention layer, then a variate-attention layer.
+    fn tiny_model() -> Toto2 {
+        tiny_model_with_layers(2)
+    }
+
+    /// [`tiny_model`] with `num_layers` layers, alternating time and variate attention.
+    fn tiny_model_with_layers(num_layers: usize) -> Toto2 {
+        let config = Toto2Config {
+            patch_size: 2,
+            d_model: 4,
+            num_heads: 1,
+            num_layers,
+            layer_group_size: 2,
+            num_variate_layers_per_group: 1,
+            variate_layer_first: false,
+            norm_eps: 1e-4,
+            d_ff: 4,
+            head_dim: 4,
+            attn_bias: false,
+            mlp_bias: false,
+        };
+        let layers = (0..config.num_layers)
+            .map(|i| {
+                let s = 10.0 * (i + 1) as f32;
+                Layer {
+                    variate: config.is_variate_layer(i),
+                    in_proj: test_linear(12, 4, s),
+                    out_proj: test_linear(4, 4, s + 3.0),
+                    query_scale: vec![1.0; 4],
+                    attn_tau: 1.0,
+                    fc1: test_linear(8, 4, s + 5.0),
+                    fc2: test_linear(4, 4, s + 7.0),
+                    mlp_tau: 1.0,
+                }
+            })
+            .collect();
+        Toto2 {
+            patch_proj: test_residual_mlp(4, 4, 16, 1.0),
+            layers,
+            head: test_residual_mlp(4, 2 * QUANTILES.len(), 16, 2.0),
+            ones: vec![1.0; 4],
+            config,
+        }
+    }
+
+    #[test]
+    fn block_decoding_pairs_series_whose_contexts_share_an_unobserved_patch() {
+        let model = tiny_model();
+        let horizon = 6;
+        let forecast_b = |a: f32, decode_block_size: usize| {
+            let variates = [
+                Toto2Variate {
+                    context: vec![f32::NAN, f32::NAN, a, a + 1.0],
+                    series_id: 1,
+                },
+                Toto2Variate {
+                    context: vec![f32::NAN, f32::NAN, 1.5, 2.5],
+                    series_id: 2,
+                },
+            ];
+            let options = Toto2Options {
+                decode_block_size,
+                ..Toto2Options::default()
+            };
+            model
+                .forecast_with_options(&variates, horizon, options)
+                .unwrap()
+                .swap_remove(1)
+        };
+        let first_patch = |f: &QuantileForecast| -> Vec<f32> {
+            (0..QUANTILES.len())
+                .flat_map(|q| f.values[q * horizon..q * horizon + 2].to_vec())
+                .collect()
+        };
+
+        let (near, far) = (forecast_b(0.5, 0), forecast_b(40.0, 0));
+        assert!(near.values.iter().all(|v| v.is_finite()));
+        assert_eq!(near, far, "one pass: series 2 must not read series 1");
+
+        let (near, far) = (forecast_b(0.5, 2), forecast_b(40.0, 2));
+        assert_eq!(
+            first_patch(&near),
+            first_patch(&far),
+            "the first pass of block decoding keeps the series apart"
+        );
+        assert_ne!(
+            near, far,
+            "later passes pair the series at the patch both contexts leave unobserved, \
+             the block-decoding exception the module docs describe"
+        );
+    }
+
+    #[test]
+    fn single_pass_keeps_series_apart_at_a_later_unobserved_patch() {
+        // Time, variate, time, variate: a leak into the unobserved patch would need a later
+        // time layer to reach series 2's observed patches.
+        let model = tiny_model_with_layers(4);
+        let forecast_b = |a: f32| {
+            let variates = [
+                Toto2Variate {
+                    // `a` below or above 1.0 flips the sign of the scaled first patch.
+                    context: vec![a, 1.0, f32::NAN, f32::NAN, 2.0, 3.0],
+                    series_id: 1,
+                },
+                Toto2Variate {
+                    context: vec![1.5, 2.5, f32::NAN, f32::NAN, 3.5, 4.5],
+                    series_id: 2,
+                },
+            ];
+            model
+                .forecast_with_options(&variates, 4, Toto2Options::default())
+                .unwrap()
+                .swap_remove(1)
+        };
+
+        let (near, far) = (forecast_b(0.5), forecast_b(40.0));
+        assert!(near.values.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            near, far,
+            "an unobserved patch after an observed one must not carry series 1 into series 2"
+        );
     }
 
     #[test]
