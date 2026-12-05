@@ -793,10 +793,11 @@ pub fn load_q3_file(path: &std::path::Path) -> Result<Q3Tensor, Box<dyn std::err
 ///
 /// # Panics
 ///
-/// Panics if `K` is not a multiple of 32, or if `qweight.len()` does not equal
-/// `N * (K / 32) * Q3_BLOCK_BYTES`.
+/// Panics if `K` is not a multiple of 32, if `qweight.len()` does not equal
+/// `N * (K / 32) * Q3_BLOCK_BYTES`, or if `x.len()` does not equal `K`.
 pub fn gemv_q3_reference(x: &[f32], qweight: &[u8], n: usize, k: usize) -> Vec<f32> {
     assert_eq!(k % 32, 0, "K must be divisible by 32 for Q3 GEMV");
+    assert_eq!(x.len(), k, "x length does not match K");
     let row_bytes = (k / 32) * Q3_BLOCK_BYTES;
     assert_eq!(
         qweight.len(),

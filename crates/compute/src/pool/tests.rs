@@ -57,6 +57,22 @@ fn test_l2_normalize_zero_vector() {
 }
 
 #[test]
+fn test_l2_normalize_nan_vector_matches_scalar() {
+    // 37 lanes reach the 16-wide chunks, the 4-wide remainder and the scalar tail.
+    let mut simd_v: Vec<f32> = (0..37).map(|i| i as f32 * 0.25 + 1.0).collect();
+    simd_v[3] = f32::NAN;
+    let mut scalar_v = simd_v.clone();
+
+    l2_normalize(&mut simd_v);
+    l2_normalize_scalar(&mut scalar_v);
+
+    for (i, (a, b)) in simd_v.iter().zip(&scalar_v).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "lane {i}: {a} vs {b}");
+    }
+    assert_eq!(simd_v[0], 1.0);
+}
+
+#[test]
 fn test_l2_normalize_simd_matches_scalar() {
     // Use 384-dim vector to exercise SIMD paths.
     let mut simd_v = make_deterministic_vec(384, 0xA2B0);

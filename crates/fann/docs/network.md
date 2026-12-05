@@ -238,6 +238,10 @@ AVX2 processes eight. LeakyReLU uses vector selection instead of a per-lane
 branch. Every vector routine handles its remaining tail scalarly, and x86 code
 runs only after the required CPU feature is detected.
 
+On the CPU, ReLU of NaN is NaN on every path: `forward`, the NEON and AVX2
+batch routines including their tails, and the non-SIMD batch loops. The GPU
+ReLU kernels use WGSL `max`; their result for a NaN input has not been checked.
+
 ## Binary format
 
 `Network::to_bytes` emits compact little-endian version-1 data. It has no

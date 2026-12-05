@@ -81,7 +81,10 @@ unsafe fn simd_relu_avx2(values: &mut [f32]) {
         debug_assert!(offset + 8 <= n);
         // SAFETY: offset + 8 <= n; p is valid for n elements
         let v = _mm256_loadu_ps(p.add(offset));
-        let result = _mm256_max_ps(v, zero);
+        // MAXPS returns its second operand when either operand is NaN (and when both are
+        // zeros), so `v` goes second: a NaN lane stays NaN and -0.0 stays -0.0, as in the
+        // scalar tail below.
+        let result = _mm256_max_ps(zero, v);
         _mm256_storeu_ps(p.add(offset), result);
         offset += 8;
     }
@@ -169,6 +172,13 @@ unsafe fn simd_leaky_relu_avx2(values: &mut [f32], alpha: f32) {
     }
 }
 
+/// Scalar ReLU: a negative input becomes 0.0, while NaN and -0.0 pass through
+/// unchanged, as in the scalar tails of the SIMD paths.
+#[inline]
+fn relu_scalar(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else { x }
+}
+
 /// Numerically stable sigmoid: avoids overflow when x is large and negative.
 ///
 /// For x >= 0 uses the standard formula 1/(1+e^-x).
@@ -197,7 +207,7 @@ impl Activation {
             Activation::Linear => x,
             Activation::Sigmoid => stable_sigmoid(x),
             Activation::Tanh => x.tanh(),
-            Activation::ReLU => x.max(0.0),
+            Activation::ReLU => relu_scalar(x),
             Activation::LeakyReLU(alpha) => {
                 if x > 0.0 {
                     x
@@ -245,7 +255,7 @@ impl Activation {
                         unsafe { simd_relu_avx2(values) };
                     } else {
                         for v in values.iter_mut() {
-                            *v = v.max(0.0);
+                            *v = relu_scalar(*v);
                         }
                     }
                 }
@@ -255,7 +265,7 @@ impl Activation {
                 )))]
                 {
                     for v in values.iter_mut() {
-                        *v = v.max(0.0);
+                        *v = relu_scalar(*v);
                     }
                 }
             }

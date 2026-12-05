@@ -221,8 +221,16 @@ pub struct CrossEncoderWeights {
 
 impl CrossEncoderWeights {
     /// Compute the raw logit: `weight · pooled + bias`.
+    ///
+    /// Returns `f32::NAN` when `pooled.len()` differs from `classifier_weight.len()`,
+    /// in every build profile, rather than a dot product over the shorter of the two.
+    /// The BERT cross-encoder loader sizes the weight to `hidden_size`, so a model
+    /// loaded from a checkpoint never takes this branch; it is reached only by a head
+    /// assembled by hand with a different length.
     pub fn logit(&self, pooled: &[f32]) -> f32 {
-        debug_assert_eq!(self.classifier_weight.len(), pooled.len());
+        if self.classifier_weight.len() != pooled.len() {
+            return f32::NAN;
+        }
         self.classifier_weight
             .iter()
             .zip(pooled.iter())
