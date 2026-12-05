@@ -15,8 +15,10 @@ pub mod lm_head;
 pub mod lora;
 pub mod pipeline;
 pub mod plan;
+pub mod prefusion;
 pub mod rmsnorm_fusion;
 pub mod rotation;
 
 pub use io::{ArtifactVersion, OnlineArtifactDescriptor, QuarotTensorReader, SourceDType};
 pub use plan::{OnlineRotationSpec, OnlineTransformSite, RotationId};
+pub use prefusion::{PrefusionNormKind, PrefusionNorms};

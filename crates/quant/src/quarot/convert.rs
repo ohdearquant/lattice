@@ -45,6 +45,10 @@ use crate::quarot::lm_head::{
 };
 use crate::quarot::pipeline::{TensorEntry, absorb_rotations, fuse_rmsnorms, load_tensors_f64};
 use crate::quarot::plan::RotationTarget;
+use crate::quarot::prefusion::{
+    PrefusionNormKind, PrefusionNorms, PrefusionNormsRecord, f32_vector_file_byte_count,
+    read_f32_vector_file, write_f32_vector_file,
+};
 use crate::quarot::rmsnorm_fusion::qwen35_per_layer_fusion_plan;
 use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_arch::qwen35_tensors::{q4_tensor_stem, qwen_required_tensor_names};
@@ -114,8 +118,9 @@ impl Default for ConversionOptions {
 pub struct ConversionReport {
     /// Tensors that matched the rotation plan and were written as `.q4`.
     pub planned_quantized: usize,
-    /// Tensors written as `.f16` (norms, biases, conv1d, `A_log`,
-    /// `dt_bias`, etc.).
+    /// Tensors written unquantized: `.f16` files (norms, biases, conv1d,
+    /// `A_log`, `dt_bias`, etc.) and the `.f32` pre-fusion norm vectors
+    /// listed under `prefusion_norms` (ADR-045 Amendment 1).
     pub kept_f16: usize,
     /// Sum of on-disk byte sizes of the language-model tensors the pipeline
     /// reads from the source checkpoint.
@@ -282,6 +287,120 @@ struct QuantizeIndex {
     /// whether the gate ran" for a manifest older than the tracking itself.
     #[serde(default)]
     promotion: PromotionRecord,
+    /// Pre-fusion RMSNorm weights for adapter composition (ADR-045 Amendment 1).
+    /// Kept as raw JSON here so the seed and promotion readers neither depend on
+    /// nor reject it; [`read_prefusion_norms_from_index`] parses it strictly. An
+    /// absent field means the artifact predates the amendment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefusion_norms: Option<serde_json::Value>,
+}
+
+/// Read the pre-fusion norm weights a QuaRot checkpoint records in
+/// `quantize_index.json` (ADR-045 Amendment 1).
+///
+/// `Ok(None)` for an absent manifest, a bare-array manifest, or an object-form
+/// manifest with no `prefusion_norms` field (an artifact that predates the
+/// amendment). A present field is refused for an unknown `version`, a `scale` or
+/// `dtype` other than the ones this build writes, a `hidden_dim` that disagrees with
+/// `hidden_dim`, a layer's norm with no entry or with two, an entry past
+/// `num_layers`, a tensor that the manifest does not list exactly once as an
+/// unquantized `[hidden_dim]` entry, a tensor file of the wrong length, and any
+/// non-finite value.
+pub(crate) fn read_prefusion_norms_from_index(
+    q4_dir: &Path,
+    num_layers: usize,
+    hidden_dim: usize,
+) -> Result<Option<PrefusionNorms>, String> {
+    let path = q4_dir.join("quantize_index.json");
+    let Some(bytes) = crate::q4_manifest::read_manifest_bytes_bounded(&path)? else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{}: malformed quantize_index.json: {e}", path.display()))?;
+    if value.is_array() {
+        return Ok(None);
+    }
+    let index: QuantizeIndex = serde_json::from_value(value)
+        .map_err(|e| format!("{}: malformed quantize_index.json: {e}", path.display()))?;
+    let Some(record_value) = index.prefusion_norms.as_ref() else {
+        return Ok(None);
+    };
+    let context = |e: String| format!("{}: {e}", path.display());
+    let record = PrefusionNormsRecord::from_manifest_value(record_value).map_err(context)?;
+    let names = record
+        .tensor_names_by_layer(num_layers, hidden_dim)
+        .map_err(context)?;
+
+    let mut input_layernorm = Vec::with_capacity(num_layers);
+    let mut post_attention_layernorm = Vec::with_capacity(num_layers);
+    for (layer, pair) in names.iter().enumerate() {
+        for kind in PrefusionNormKind::ALL {
+            let tensor = match kind {
+                PrefusionNormKind::InputLayernorm => pair[0],
+                PrefusionNormKind::PostAttentionLayernorm => pair[1],
+            };
+            let mut listed = index.tensors.iter().filter(|entry| entry.name == tensor);
+            let (Some(entry), None) = (listed.next(), listed.next()) else {
+                return Err(context(format!(
+                    "prefusion_norms layer {layer} {} names tensor {tensor:?}, which the \
+                     manifest must list exactly once",
+                    kind.as_str()
+                )));
+            };
+            if entry.quantized || entry.shape != [hidden_dim] || entry.numel != hidden_dim {
+                return Err(context(format!(
+                    "prefusion_norms tensor {tensor:?} is listed with quantized={}, shape {:?}, \
+                     numel {}; expected an unquantized [{hidden_dim}] vector",
+                    entry.quantized, entry.shape, entry.numel
+                )));
+            }
+            let file_path = lattice_weights::contained_shard_path(q4_dir, &entry.file)
+                .map_err(|e| context(format!("prefusion_norms tensor {tensor:?}: {e}")))?;
+            let data = read_f32_vector_file(&file_path, hidden_dim)
+                .map_err(|e| format!("prefusion_norms tensor {tensor:?}: {e}"))?;
+            match kind {
+                PrefusionNormKind::InputLayernorm => input_layernorm.push(data),
+                PrefusionNormKind::PostAttentionLayernorm => post_attention_layernorm.push(data),
+            }
+        }
+    }
+    PrefusionNorms::new(hidden_dim, input_layernorm, post_attention_layernorm)
+        .map(Some)
+        .map_err(|e| context(e.to_string()))
+}
+
+/// Pre-fusion weights of both per-layer norms, read from the working set before
+/// [`fuse_rmsnorms`] neutralizes them.
+fn capture_prefusion_norms(
+    working_set: &std::collections::HashMap<String, TensorEntry>,
+    cfg: &Qwen35Config,
+) -> Result<PrefusionNorms, InferenceError> {
+    let mut input_layernorm = Vec::with_capacity(cfg.num_hidden_layers);
+    let mut post_attention_layernorm = Vec::with_capacity(cfg.num_hidden_layers);
+    for layer in 0..cfg.num_hidden_layers {
+        for kind in PrefusionNormKind::ALL {
+            let name = format!(
+                "model.language_model.layers.{layer}.{}.weight",
+                kind.as_str()
+            );
+            let entry = working_set
+                .get(&name)
+                .ok_or_else(|| InferenceError::MissingTensor(name.clone()))?;
+            if entry.shape != [cfg.hidden_size] {
+                return Err(InferenceError::ShapeMismatch {
+                    name,
+                    expected: vec![cfg.hidden_size],
+                    actual: entry.shape.clone(),
+                });
+            }
+            let values: Vec<f32> = entry.data.iter().map(|&v| v as f32).collect();
+            match kind {
+                PrefusionNormKind::InputLayernorm => input_layernorm.push(values),
+                PrefusionNormKind::PostAttentionLayernorm => post_attention_layernorm.push(values),
+            }
+        }
+    }
+    PrefusionNorms::new(cfg.hidden_size, input_layernorm, post_attention_layernorm)
 }
 
 /// Read the QuaRot rotation seed from `quantize_index.json` per ADR-051.
@@ -873,6 +992,7 @@ pub fn convert_quarot_qwen35(
     fusion_plan.push(qwen35_final_norm_fusion_target());
     let rotation_plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
 
+    let prefusion_norms = capture_prefusion_norms(&working_set, &cfg)?;
     fuse_rmsnorms(&mut working_set, &fusion_plan)?;
     absorb_rotations(&mut working_set, &rotation_plan, &rotation)?;
 
@@ -989,8 +1109,40 @@ pub fn convert_quarot_qwen35(
         }
     }
 
+    for layer in 0..prefusion_norms.num_layers() {
+        for kind in PrefusionNormKind::ALL {
+            let weight = prefusion_norms.weight(layer, kind).ok_or_else(|| {
+                InferenceError::Inference(format!(
+                    "convert_quarot_qwen35: pre-fusion {} weight of layer {layer} is missing",
+                    kind.as_str()
+                ))
+            })?;
+            total_bytes_out += f32_vector_file_byte_count(weight.len());
+            if !opts.dry_run {
+                let file_name = kind.file_name(layer);
+                write_f32_vector_file(&output_dir.join(&file_name), weight)?;
+                index_entries.push(IndexEntry {
+                    name: kind.tensor_name(layer),
+                    file: file_name,
+                    quantized: false,
+                    shape: vec![weight.len()],
+                    numel: weight.len(),
+                });
+            }
+            kept_f16 += 1;
+        }
+    }
+
     if !opts.dry_run {
         let index_path = output_dir.join("quantize_index.json");
+        let prefusion_record = serde_json::to_value(PrefusionNormsRecord::for_norms(
+            &prefusion_norms,
+        ))
+        .map_err(|e| {
+            InferenceError::Inference(format!(
+                "convert_quarot_qwen35: failed to serialize prefusion_norms: {e}"
+            ))
+        })?;
         let index_record = QuantizeIndex {
             quarot_seed: Some(opts.rotation_seed),
             tensors: index_entries,
@@ -1004,6 +1156,7 @@ pub fn convert_quarot_qwen35(
             // rotation correctness, not quantization quality. Only
             // `record_ppl_gate_result` can advance this state.
             promotion: PromotionRecord::unpromoted(),
+            prefusion_norms: Some(prefusion_record),
         };
         let index_json = serde_json::to_string_pretty(&index_record).map_err(|e| {
             InferenceError::Inference(format!(

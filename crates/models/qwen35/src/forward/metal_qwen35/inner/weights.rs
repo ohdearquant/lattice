@@ -1375,6 +1375,16 @@ impl MetalQwen35State {
         .map_err(|e| format!("from_q4_dir: {e}"))?;
         let quarot_seed_opt = index_seed.or(cfg.quarot_rotation_seed);
         let is_quarot = quarot_seed_opt.is_some();
+        let base_prefusion_norms = if is_quarot {
+            lattice_quant::__internal::read_prefusion_norms_from_index(
+                q4_dir,
+                cfg.num_hidden_layers,
+                cfg.hidden_size,
+            )
+            .map_err(|e| format!("from_q4_dir: {e}"))?
+        } else {
+            None
+        };
 
         // Load MTP weights (cache+activations go into session, not engine).
         let mtp_requested = lattice_model_io::env_switch_enabled("LATTICE_MTP");
@@ -1471,6 +1481,7 @@ impl MetalQwen35State {
                 mtp_weights: mtp_weights_opt,
                 quarot_rotation,
                 base_quarot_seed: quarot_seed_opt,
+                base_prefusion_norms,
                 has_moe_layer,
             },
             session: InferenceSession {
