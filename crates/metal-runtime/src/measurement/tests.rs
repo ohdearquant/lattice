@@ -295,7 +295,7 @@ fn handoff_proof_discriminates_lock_ownership() {
     run("wrong-inode", &wrong);
     drop(owner);
     run("unheld", &independent);
-    independent.try_lock().unwrap();
+    lock_after_release(&independent);
 }
 
 #[test]
@@ -430,6 +430,26 @@ impl Drop for TestChild {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// Takes `file`'s lock once the last other holder has let go. A process that another test in
+/// this binary is starting holds a copy of every descriptor open here until its exec closes
+/// them, so a lock can stay held for a few milliseconds after its owner is dropped.
+fn lock_after_release(file: &File) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "lock still held 5 s after its owner was dropped"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(std::fs::TryLockError::Error(error)) => panic!("cannot probe the lock: {error}"),
+        }
     }
 }
 
@@ -668,6 +688,6 @@ fn handoff_dispatch_uses_verified_and_native_paths() {
             );
             drop(owner.take());
         }
-        probe.try_lock().unwrap();
+        lock_after_release(&probe);
     }
 }
