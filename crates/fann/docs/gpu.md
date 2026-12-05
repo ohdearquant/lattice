@@ -239,9 +239,10 @@ Closed -- failures reach threshold --> Open
 - In `Open`, requests are denied until the recovery timeout has elapsed. The next
   `allow_request()` moves the breaker to `HalfOpen` and allows the recovery probe.
 - In `HalfOpen`, a recorded success closes the circuit and resets the failure count; a recorded
-  failure immediately reopens it. Although the state represents recovery testing, the current
-  implementation allows every `allow_request()` call while it remains half-open; it does not
-  enforce a single-probe limit.
+  failure immediately reopens it. Only the call that entered `HalfOpen` is admitted as the probe;
+  later `allow_request()` calls are refused until that probe records an outcome. If no outcome is
+  recorded for a whole recovery timeout, the probe is presumed lost and the next call becomes the
+  new probe.
 
 Lock poisoning is treated conservatively in the request path: `allow_request()` and `state()`
 fail closed, reporting or behaving as `Open`. Statistics and reset paths instead make a
@@ -415,8 +416,9 @@ memory becoming available.
 The breaker starts `Closed`. Recorded failures open it when their cumulative count reaches the
 configured threshold. Once the recovery timeout expires, the next allowed request transitions the
 breaker to `HalfOpen`; a recorded success closes it and resets failures, while a recorded failure
-opens it again. Request-path lock poisoning fails closed. Although `HalfOpen` represents a
-recovery probe, the current implementation permits every request while it remains in that state.
+opens it again. Request-path lock poisoning fails closed. `HalfOpen` admits one probe at a time:
+later requests are refused until the probe records an outcome, or until a whole recovery timeout
+passes without one, when the next request becomes the probe.
 
 ```text
 Closed -- failures reach threshold --> Open
