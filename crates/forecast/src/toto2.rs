@@ -13,8 +13,10 @@
 //! id attend to each other; different ids never mix, with one exception under block decoding.
 //!
 //! On every pass after the first, the variate attention takes its groups from the first patches
-//! of the context, not from the patches in the pass. That this matches the reference is taken
-//! from the comment at the call site and has not been checked against the reference source. A
+//! of the context, not from the patches in the pass. The reference decodes the same way: the
+//! decoding loop in `toto2/toto2/model.py` slices the group ids of every later pass from the
+//! leading columns of the ids it built over the context, so the fed-back medians take the labels
+//! of the context patches. A
 //! context patch with no observation is in group -1 for every series, so when two series both
 //! lack observations in context patch `j`, their states at position `j` of a later pass attend
 //! to each other, and one series' later forecast steps depend on the other's data. The default
@@ -388,6 +390,11 @@ pub struct Toto2Options {
     /// the horizon, forecasts in one pass. A smaller value decodes block by block, feeding each
     /// block's median back as observed data and reusing the attention keys and values of the
     /// context through a cache.
+    ///
+    /// Block decoding does not keep series fully apart: two series that both lack observations in
+    /// the same context patch attend to each other at that position in every later pass, as in
+    /// the reference (see the module docs). To keep series independent, forecast them in separate
+    /// calls or in a single pass.
     pub decode_block_size: usize,
 }
 
