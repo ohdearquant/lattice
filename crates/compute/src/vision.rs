@@ -1,4 +1,4 @@
-//! Scalar projection, normalization, activation and attention helpers shared by vision encoders.
+//! Projection, normalization, activation and attention helpers shared by vision encoders.
 
 /// Batch matrix-vector: A [rows, cols] applied to each column of X [n, cols].
 /// Output is [n, rows].
@@ -111,6 +111,16 @@ pub fn apply_rope_inplace(x: &mut [f32], cos: &[f32], sin: &[f32]) {
 /// the entire `[n, ...]` sequence is one attention segment).
 /// `qkv`: `[n, 3 * hidden]` with per-row layout `[Q(hidden) | K(hidden) | V(hidden)]`,
 /// each of Q/K/V split into `n_heads` contiguous `head_dim`-wide chunks.
+///
+/// Each head's scores (`Q K^T`) and context (`softmax(scores) V`) go through
+/// [`matmul_bt`](crate::forward::cpu::matmul_bt) and
+/// [`matmul_into`](crate::forward::cpu::matmul_into); the per-head buffers are
+/// allocated once and reused across heads.
+///
+/// # Panics
+///
+/// Panics if `n_heads * head_dim != hidden`, if `qkv` is shorter than
+/// `n * 3 * hidden`, or if `n * n` overflows `usize`.
 pub fn multihead_attention_full(
     qkv: &[f32],
     n: usize,
@@ -119,45 +129,55 @@ pub fn multihead_attention_full(
     head_dim: usize,
     scale: f32,
 ) -> Vec<f32> {
+    assert!(
+        n_heads.checked_mul(head_dim) == Some(hidden),
+        "multihead_attention_full: n_heads * head_dim must equal hidden"
+    );
+    let qkv_needed = n.checked_mul(hidden).and_then(|v| v.checked_mul(3));
+    assert!(
+        qkv_needed.is_some_and(|needed| qkv.len() >= needed),
+        "multihead_attention_full: qkv shorter than n * 3 * hidden"
+    );
+    assert!(
+        n.checked_mul(n).is_some(),
+        "multihead_attention_full: score shape overflow: n*n"
+    );
+
     let mut out = vec![0.0f32; n * hidden];
+    if n == 0 || hidden == 0 {
+        return out;
+    }
+
+    let mut q_h = vec![0.0f32; n * head_dim];
+    let mut k_h = vec![0.0f32; n * head_dim];
+    let mut v_h = vec![0.0f32; n * head_dim];
+    let mut scores = vec![0.0f32; n * n];
+    let mut context = vec![0.0f32; n * head_dim];
 
     for h in 0..n_heads {
-        let mut q_h = vec![0.0f32; n * head_dim];
-        let mut k_h = vec![0.0f32; n * head_dim];
-        let mut v_h = vec![0.0f32; n * head_dim];
+        let q_off = h * head_dim;
+        let k_off = hidden + q_off;
+        let v_off = 2 * hidden + q_off;
         for i in 0..n {
             let base = i * 3 * hidden;
-            q_h[i * head_dim..(i + 1) * head_dim]
-                .copy_from_slice(&qkv[base + h * head_dim..base + (h + 1) * head_dim]);
-            k_h[i * head_dim..(i + 1) * head_dim].copy_from_slice(
-                &qkv[base + hidden + h * head_dim..base + hidden + (h + 1) * head_dim],
-            );
-            v_h[i * head_dim..(i + 1) * head_dim].copy_from_slice(
-                &qkv[base + 2 * hidden + h * head_dim..base + 2 * hidden + (h + 1) * head_dim],
-            );
+            let row = i * head_dim..(i + 1) * head_dim;
+            q_h[row.clone()].copy_from_slice(&qkv[base + q_off..base + q_off + head_dim]);
+            k_h[row.clone()].copy_from_slice(&qkv[base + k_off..base + k_off + head_dim]);
+            v_h[row].copy_from_slice(&qkv[base + v_off..base + v_off + head_dim]);
         }
 
-        let mut scores = vec![0.0f32; n * n];
-        for i in 0..n {
-            let qi = &q_h[i * head_dim..(i + 1) * head_dim];
-            for j in 0..n {
-                let kj = &k_h[j * head_dim..(j + 1) * head_dim];
-                let dot: f32 = qi.iter().zip(kj.iter()).map(|(a, b)| a * b).sum();
-                scores[i * n + j] = dot * scale;
+        crate::forward::cpu::matmul_bt(&q_h, &k_h, &mut scores, n, head_dim, n);
+        for row in scores.chunks_exact_mut(n) {
+            for score in row.iter_mut() {
+                *score *= scale;
             }
+            softmax_inplace(row);
         }
+        crate::forward::cpu::matmul_into(&scores, &v_h, &mut context, n, n, head_dim);
+
         for i in 0..n {
-            softmax_inplace(&mut scores[i * n..(i + 1) * n]);
-        }
-        for i in 0..n {
-            let attn_row = &scores[i * n..(i + 1) * n];
-            for j in 0..head_dim {
-                let mut acc = 0.0f32;
-                for k in 0..n {
-                    acc += attn_row[k] * v_h[k * head_dim + j];
-                }
-                out[i * hidden + h * head_dim + j] = acc;
-            }
+            out[i * hidden + q_off..i * hidden + q_off + head_dim]
+                .copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
         }
     }
 
