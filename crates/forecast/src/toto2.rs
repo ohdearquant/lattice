@@ -18,8 +18,9 @@
 //! context patch with no observation is in group -1 for every series, so when two series both
 //! lack observations in context patch `j`, their states at position `j` of a later pass attend
 //! to each other, and one series' later forecast steps depend on the other's data. The default
-//! single pass is not affected: there group -1 joins only those unobserved context patches,
-//! whose inputs are identical.
+//! single pass is not affected: there the time and the variate attention both mask by group in
+//! every layer, so a group -1 patch reads only group -1 patches, whose inputs hold no observed
+//! value, and no patch of a series id reads a group -1 patch.
 //!
 //! Block decoding also centres each pass's xPos scales on that pass's positions while the keys
 //! cached by earlier passes keep the centre of the pass that wrote them, so attention along time
@@ -1597,11 +1598,16 @@ mod tests {
 
     /// Patch size 2, width 4, one head: a time-attention layer, then a variate-attention layer.
     fn tiny_model() -> Toto2 {
+        tiny_model_with_layers(2)
+    }
+
+    /// [`tiny_model`] with `num_layers` layers, alternating time and variate attention.
+    fn tiny_model_with_layers(num_layers: usize) -> Toto2 {
         let config = Toto2Config {
             patch_size: 2,
             d_model: 4,
             num_heads: 1,
-            num_layers: 2,
+            num_layers,
             layer_group_size: 2,
             num_variate_layers_per_group: 1,
             variate_layer_first: false,
@@ -1677,7 +1683,39 @@ mod tests {
         );
         assert_ne!(
             near, far,
-            "later passes pair the series at the patch both contexts leave unobserved"
+            "later passes pair the series at the patch both contexts leave unobserved, \
+             the block-decoding exception the module docs describe"
+        );
+    }
+
+    #[test]
+    fn single_pass_keeps_series_apart_at_a_later_unobserved_patch() {
+        // Time, variate, time, variate: a leak into the unobserved patch would need a later
+        // time layer to reach series 2's observed patches.
+        let model = tiny_model_with_layers(4);
+        let forecast_b = |a: f32| {
+            let variates = [
+                Toto2Variate {
+                    // `a` below or above 1.0 flips the sign of the scaled first patch.
+                    context: vec![a, 1.0, f32::NAN, f32::NAN, 2.0, 3.0],
+                    series_id: 1,
+                },
+                Toto2Variate {
+                    context: vec![1.5, 2.5, f32::NAN, f32::NAN, 3.5, 4.5],
+                    series_id: 2,
+                },
+            ];
+            model
+                .forecast_with_options(&variates, 4, Toto2Options::default())
+                .unwrap()
+                .swap_remove(1)
+        };
+
+        let (near, far) = (forecast_b(0.5), forecast_b(40.0));
+        assert!(near.values.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            near, far,
+            "an unobserved patch after an observed one must not carry series 1 into series 2"
         );
     }
 
