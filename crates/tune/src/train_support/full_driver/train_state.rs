@@ -11,7 +11,10 @@
 //! Every binding is checked on load, and a mismatch refuses rather than
 //! continuing: a state saved for different data, a different configuration or a
 //! different adapter would silently produce a run that is none of the runs it
-//! looks like.
+//! looks like. The base checkpoint is bound by its `config.json` bytes and its
+//! shard names and byte lengths, not by its weight contents, so a checkpoint
+//! whose weights changed without changing any shard's length is not detected
+//! (see `checkpoint_fingerprint`).
 
 use std::io::Write;
 use std::path::Path;
