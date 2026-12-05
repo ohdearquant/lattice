@@ -633,7 +633,8 @@ fn median_ms(times: &[Duration]) -> Option<f64> {
 }
 
 /// Leaves the slot holding one long-answer turn that decoded a single token,
-/// with a checkpoint at its turn start, and returns that turn start.
+/// with a checkpoint at its turn start, and returns that turn start: the
+/// turn's prompt length, where its reply begins.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn warm_fixed_reply(
     state: &mut MetalQwen35State,
@@ -714,7 +715,10 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
                     prefilled.set(Some(out.cache.prefetched_tokens));
                     out
                 },
-                BatchSize::SmallInput,
+                // One setup before each timed call. A batch runs every setup
+                // before its first call, so each later call in it would start
+                // from the previous timed turn's cache, not the setup's checkpoint.
+                BatchSize::PerIteration,
             );
         });
         recorded.push((
