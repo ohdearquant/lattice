@@ -522,8 +522,18 @@ variance:
 ```text
 baseline_m = (Σ R − R_m) / (M − 1)     (0 if M == 1)
 advantage_m = R_m − baseline_m
-g[j] += −(1/M) · advantage_m · (count(j ∈ subset_m) − k · p[j])
+g[j] += −(1/M) · advantage_m · score_m[j]
+score_m[j] = 1[j ∈ subset_m] − Σ_{t=1..k} 1[j ∉ {i_1 … i_{t−1}}] · p[j] / (1 − Σ_{s<t} p[i_s])
 ```
+
+where `i_1 … i_k` is `subset_m` in the order Gumbel-top-`k` drew it.
+`score_m` is the gradient of the log-probability of that ordered draw under
+the Plackett-Luce distribution Gumbel-top-`k` samples from, so the update is
+an unbiased estimate of the reward gradient; at `k = 1` it is
+`1[j = i_1] − p[j]`. The with-replacement form `count(j ∈ subset_m) − k · p[j]`
+is biased for `k > 1`: with `p = [0.75, 0.25]` and `k = 2` every draw selects
+both outputs, so the reward does not depend on the logits, yet that form moves
+them by ±0.5 on every update.
 
 This is not the default training path — it exists for the bench harness that
 compares its convergence against Phase 1. **Invariant for any future
