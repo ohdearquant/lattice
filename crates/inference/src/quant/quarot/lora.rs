@@ -9,5 +9,6 @@
 #[doc(inline)]
 pub use lattice_quant::quarot::lora::{
     LoraLayerMut, LoraRotationApplied, RotationReport, counter_rotate_a, needs_b_rotation,
-    needs_counter_rotation, rotate_adapter_for_quarot, rotate_b_output_side,
+    needs_counter_rotation, rotate_adapter_for_quarot,
+    rotate_adapter_for_quarot_with_prefusion_norms, rotate_b_output_side,
 };

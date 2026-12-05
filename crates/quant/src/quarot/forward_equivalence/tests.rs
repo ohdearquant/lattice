@@ -1119,3 +1119,158 @@ fn either_check_catches_corrupted_embed_tokens() {
         "expected refuse message to name the failing check: {msg}"
     );
 }
+
+/// `y = (W + s·B·A)·x` for row-major `W (d_out × d_in)`, `A (rank × d_in)`, `B (d_out × rank)`.
+fn lora_projection(
+    w: &[f64],
+    a: &[f32],
+    b: &[f32],
+    (d_out, d_in, rank): (usize, usize, usize),
+    scale: f64,
+    x: &[f64],
+) -> Vec<f64> {
+    let ax: Vec<f64> = (0..rank)
+        .map(|r| (0..d_in).map(|j| f64::from(a[r * d_in + j]) * x[j]).sum())
+        .collect();
+    (0..d_out)
+        .map(|i| {
+            let base: f64 = (0..d_in).map(|j| w[i * d_in + j] * x[j]).sum();
+            let delta: f64 = (0..rank).map(|r| f64::from(b[i * rank + r]) * ax[r]).sum();
+            base + scale * delta
+        })
+        .collect()
+}
+
+/// Every input-side projection of a GDN layer (layer 0: `in_proj_qkv`, `in_proj_z`,
+/// `in_proj_b`, `in_proj_a`) and a GQA layer (layer 1: `q_proj`, `k_proj`, `v_proj`),
+/// plus both MLP inputs, keeps its output through the conversion with a LoRA adapter
+/// on it: the converted base `W' = W·diag(1 + γ)·R^T` plus the adapter rotated with
+/// the pre-fusion norms, applied to `R·u`, equals the unconverted base plus the
+/// unconverted adapter applied to `(1 + γ) ⊙ u`. The norm `PrefusionNormKind::for_module`
+/// picks for each module must also be the norm the fusion plan folds into it.
+#[test]
+fn prefusion_adapter_on_every_input_side_projection_matches_the_unconverted_model() {
+    use crate::quarot::lora::{LoraLayerMut, rotate_adapter_for_quarot_with_prefusion_norms};
+    use crate::quarot::prefusion::{PrefusionNormKind, PrefusionNorms};
+
+    let cfg = tiny_test_cfg();
+    let hidden = cfg.hidden_size;
+    let (rank, scale, seed) = (2_usize, 0.5_f64, 0x5EED_u64);
+    let original = build_working_set(&cfg, 41);
+    let fusion = qwen35_per_layer_fusion_plan(&cfg).unwrap();
+    let rot_plan = crate::quarot::plan::qwen35_residual_stream_linear_layers();
+    let rotation = RandomizedHadamard::new(seed, hidden).unwrap();
+    let mut converted = original.clone();
+    fuse_rmsnorms(&mut converted, &fusion).unwrap();
+    absorb_rotations(&mut converted, &rot_plan, &rotation).unwrap();
+
+    let gammas = |kind: PrefusionNormKind| -> Vec<Vec<f32>> {
+        (0..cfg.num_hidden_layers)
+            .map(|i| {
+                let name = format!("model.language_model.layers.{i}.{}.weight", kind.as_str());
+                original[&name].data.iter().map(|&v| v as f32).collect()
+            })
+            .collect()
+    };
+    let norms = PrefusionNorms::new(
+        hidden,
+        gammas(PrefusionNormKind::InputLayernorm),
+        gammas(PrefusionNormKind::PostAttentionLayernorm),
+    )
+    .unwrap();
+
+    let cases = [
+        (0, "linear_attn", "in_proj_qkv"),
+        (0, "linear_attn", "in_proj_z"),
+        (0, "linear_attn", "in_proj_b"),
+        (0, "linear_attn", "in_proj_a"),
+        (0, "mlp", "gate_proj"),
+        (0, "mlp", "up_proj"),
+        (1, "self_attn", "q_proj"),
+        (1, "self_attn", "k_proj"),
+        (1, "self_attn", "v_proj"),
+        (1, "mlp", "gate_proj"),
+        (1, "mlp", "up_proj"),
+    ];
+    for (case, (layer, block, module)) in cases.into_iter().enumerate() {
+        assert!(
+            block == "mlp" || cfg.is_full_attention(layer) == (block == "self_attn"),
+            "case {module} sits on the wrong layer type"
+        );
+        let name = format!("model.language_model.layers.{layer}.{block}.{module}.weight");
+        let kind = PrefusionNormKind::for_module(module)
+            .unwrap_or_else(|| panic!("{module} has no pre-fusion norm"));
+        let norm_name = format!(
+            "model.language_model.layers.{layer}.{}.weight",
+            kind.as_str()
+        );
+
+        let base = &original[&name];
+        let d_out = base.shape[0];
+        assert_eq!(base.shape[1], hidden, "{name}");
+        let case_seed = 500 + 10 * case as u64;
+        let a: Vec<f32> = synthetic_f64(rank * hidden, case_seed)
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        let b: Vec<f32> = synthetic_f64(d_out * rank, case_seed + 1)
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        let (mut a_rot, mut b_rot) = (a.clone(), b.clone());
+        rotate_adapter_for_quarot_with_prefusion_norms(
+            vec![LoraLayerMut {
+                layer_idx: layer,
+                module,
+                a: a_rot.as_mut_slice(),
+                b: b_rot.as_mut_slice(),
+                rank,
+                d_in: hidden,
+                d_out,
+            }],
+            seed,
+            hidden,
+            &rot_plan,
+            &norms,
+        )
+        .unwrap();
+
+        let u = synthetic_f64(hidden, case_seed + 2);
+        let scaled: Vec<f64> = u
+            .iter()
+            .zip(&original[&norm_name].data)
+            .map(|(x, g)| x * (1.0 + g))
+            .collect();
+        let mut rotated_u = u.clone();
+        rotation.apply_f64(&mut rotated_u).unwrap();
+        let dims = (d_out, hidden, rank);
+        let expected = lora_projection(&base.data, &a, &b, dims, scale, &scaled);
+        let actual = lora_projection(
+            &converted[&name].data,
+            &a_rot,
+            &b_rot,
+            dims,
+            scale,
+            &rotated_u,
+        );
+        let diff = expected
+            .iter()
+            .zip(&actual)
+            .map(|(e, a)| (e - a).abs())
+            .fold(0.0_f64, |m, d| if d.is_nan() || d > m { d } else { m });
+        assert!(
+            diff < 1e-5,
+            "{name}: converted base plus rotated adapter differs from the unconverted \
+             model by {diff}"
+        );
+
+        let target = fusion
+            .iter()
+            .find(|t| t.downstream_weights.contains(&name))
+            .unwrap_or_else(|| panic!("no fusion target folds a norm into {name}"));
+        assert_eq!(
+            target.norm_tensor, norm_name,
+            "{module}: for_module names a norm the fusion plan does not fold into it"
+        );
+    }
+}

@@ -940,14 +940,14 @@ fn dry_run_bytes_out_matches_real_write() {
         let path = dent.unwrap().path();
         if matches!(
             path.extension().and_then(|e| e.to_str()),
-            Some("q4") | Some("f16")
+            Some("q4") | Some("f16") | Some("f32")
         ) {
             on_disk += std::fs::metadata(&path).unwrap().len();
         }
     }
     assert_eq!(
         real_report.total_bytes_out, on_disk,
-        "reported total_bytes_out ({}) must equal summed on-disk .q4/.f16 file sizes ({})",
+        "reported total_bytes_out ({}) must equal summed on-disk .q4/.f16/.f32 file sizes ({})",
         real_report.total_bytes_out, on_disk,
     );
 }
@@ -2177,6 +2177,7 @@ fn quantize_index_online_field_round_trips_through_json() {
         online: Some(descriptor.clone()),
         artifact_version: Some(crate::quarot::io::ArtifactVersion::V1Online),
         promotion: PromotionRecord::default(),
+        prefusion_norms: None,
     };
     let json = serde_json::to_string(&index).unwrap();
     let round_tripped: QuantizeIndex = serde_json::from_str(&json).unwrap();
@@ -2222,6 +2223,7 @@ fn quantize_index_v1_online_manifest_is_rejected_at_load_not_silently_accepted()
         online: Some(descriptor),
         artifact_version: Some(crate::quarot::io::ArtifactVersion::V1Online),
         promotion: PromotionRecord::default(),
+        prefusion_norms: None,
     };
     let json = serde_json::to_string(&index).unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -2289,6 +2291,7 @@ fn quantize_index_with_invalid_online_descriptor_is_rejected_at_load() {
         online: Some(invalid_descriptor),
         artifact_version: Some(crate::quarot::io::ArtifactVersion::V1Online),
         promotion: PromotionRecord::default(),
+        prefusion_norms: None,
     };
     let json = serde_json::to_string(&index).unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -2343,6 +2346,7 @@ fn quantize_index_v1_online_large_layer_scope_is_rejected_without_running_valida
         online: Some(descriptor),
         artifact_version: Some(crate::quarot::io::ArtifactVersion::V1Online),
         promotion: PromotionRecord::default(),
+        prefusion_norms: None,
     };
     let json = serde_json::to_string(&index).unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -2881,3 +2885,4 @@ fn original_final_norm_export_roundtrip_fixture() {
 }
 
 mod original_final_norm_compatibility;
+mod prefusion_norms;

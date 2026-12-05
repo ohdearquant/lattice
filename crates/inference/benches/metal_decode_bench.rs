@@ -17,9 +17,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+use lattice_inference::InferenceError;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::forward::metal_qwen35::{LoraLayerData, MetalQwen35State};
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::model::qwen35_config::Qwen35Config;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+use lattice_inference::quant::quarot::prefusion::PrefusionNorms;
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 #[derive(Debug)]
@@ -159,6 +163,43 @@ fn generate_random_lora(cfg: &Qwen35Config, rank: usize) -> Vec<LoraLayerData> {
     layers
 }
 
+/// Load the rank-8 adapter the `lora_rank8` group times. Returns the pre-fusion norms it
+/// was loaded with when the base records none, so a reload takes the same path.
+///
+/// The adapter is random, so no pre-fusion `(1 + γ)` scale is correct for it. A QuaRot
+/// base converted before `quantize_index.json` recorded `prefusion_norms` refuses an
+/// input-side adapter with `InferenceError::QuarotPrefusionNormsMissing`. On such a base
+/// the adapter loads with all-zero norms, whose `(1 + 0)` scale leaves A exactly as the
+/// rotation alone leaves it.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn load_bench_adapter(state: &mut MetalQwen35State, cfg: &Qwen35Config) -> Option<PrefusionNorms> {
+    // `None`, not a literal seed: the adapter is generated here, so it has no
+    // QuaRot rotation of its own to declare, and `load_lora_adapter` resolves
+    // `None` to the base model's own seed (rotating to match a rotated base,
+    // staying unrotated against an unrotated one). Naming any literal here
+    // refuses on every base except one rotated with exactly that value --
+    // including unrotated bases, via the (Some(seed), None) arm -- which
+    // aborted this whole target before the first group could run.
+    match state.load_lora_adapter(generate_random_lora(cfg, 8), 1.0, None) {
+        Ok(()) => None,
+        Err(InferenceError::QuarotPrefusionNormsMissing { .. }) => {
+            let zeros = vec![vec![0.0; cfg.hidden_size]; cfg.num_hidden_layers];
+            let norms = PrefusionNorms::new(cfg.hidden_size, zeros.clone(), zeros)
+                .expect("zero pre-fusion norms of the model's shape");
+            state
+                .load_lora_adapter_with_prefusion_norms(
+                    generate_random_lora(cfg, 8),
+                    1.0,
+                    None,
+                    &norms,
+                )
+                .expect("load_lora_adapter (rank 8, zero pre-fusion norms)");
+            Some(norms)
+        }
+        Err(error) => panic!("load_lora_adapter (rank 8): {error:?}"),
+    }
+}
+
 fn bench_metal_decode_q4(c: &mut Criterion) {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
@@ -215,17 +256,7 @@ fn bench_metal_decode_q4(c: &mut Criterion) {
         });
 
         state.reset_state();
-        let lora_layers = generate_random_lora(&cfg, 8);
-        // `None`, not a literal seed: the adapter is generated here, so it has no
-        // QuaRot rotation of its own to declare, and `load_lora_adapter` resolves
-        // `None` to the base model's own seed (rotating to match a rotated base,
-        // staying unrotated against an unrotated one). Naming any literal here
-        // refuses on every base except one rotated with exactly that value --
-        // including unrotated bases, via the (Some(seed), None) arm -- which
-        // aborted this whole target before the first group could run.
-        state
-            .load_lora_adapter(lora_layers, 1.0, None)
-            .expect("load_lora_adapter (rank 8)");
+        let prefusion_norms = load_bench_adapter(&mut state, &cfg);
         state.forward_prefill(&prompt_tokens);
         pos = prompt_tokens.len();
 
@@ -236,9 +267,14 @@ fn bench_metal_decode_q4(c: &mut Criterion) {
                 if pos > 500 {
                     state.reset_state();
                     state.unload_lora_adapter();
-                    state
-                        .load_lora_adapter(generate_random_lora(&cfg, 8), 1.0, None)
-                        .expect("reload lora_rank8");
+                    let layers = generate_random_lora(&cfg, 8);
+                    match &prefusion_norms {
+                        Some(norms) => {
+                            state.load_lora_adapter_with_prefusion_norms(layers, 1.0, None, norms)
+                        }
+                        None => state.load_lora_adapter(layers, 1.0, None),
+                    }
+                    .expect("reload lora_rank8");
                     state.forward_prefill(&prompt_tokens);
                     pos = prompt_tokens.len();
                 }

@@ -16,7 +16,8 @@
 //! Env:
 //!   LATTICE_MODEL_DIR      Q4 model dir (default ~/.lattice/models/_fresh616_q4)
 //!   LATTICE_TOKENIZER_DIR  tokenizer dir (default ~/.lattice/models/qwen3.5-0.8b)
-//!   GRAMPERF_RUNS          grammar-constrained generation runs (default 3)
+//!   GRAMPERF_RUNS          grammar-constrained generation runs, each followed
+//!                          by one unconstrained baseline run (default 3)
 //!   GRAMPERF_MAX_TOKENS    max_new_tokens per run (default 150)
 //!   GRAMPERF_PROBE_CAP     uncapped BFS probe ceiling (default 1024; bounded
 //!                          because probe cost scales ~linearly with states)
@@ -233,36 +234,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if i == 0 {
             grammar_token_ids = output.token_ids.clone();
         }
-    }
 
-    // Unconstrained baseline (context, not the primary measurement): same
-    // prompt, no grammar, greedy.
-    {
-        metal.reset_state();
-        let mut gen_cfg = GenerateConfig::default();
-        gen_cfg.max_new_tokens = max_tokens;
-        gen_cfg.temperature = 0.0;
-        gen_cfg.top_k = 1;
-        gen_cfg.top_p = 1.0;
-        gen_cfg.repetition_penalty = 1.0;
-        gen_cfg.seed = Some(42);
-        gen_cfg.stop_token_ids = vec![];
-        gen_cfg.enable_thinking = false;
-        gen_cfg.enable_mtp = None;
-        gen_cfg.grammar = None;
-        gen_cfg.stop_strings = vec![];
-        gen_cfg.reasoning_budget = None;
-        gen_cfg.logprobs = None;
-        let t0 = Instant::now();
-        let output = metal.generate(prompt, &tokenizer, &gen_cfg)?;
-        let wall_ns = t0.elapsed().as_nanos() as u64;
-        let steps = output.generated_tokens.max(1) as u64;
-        println!(
-            "RESULT kind=baseline_unconstrained generated_tokens={} wall_ns={wall_ns} \
-             wall_ns_per_step={}",
-            output.generated_tokens,
-            wall_ns / steps,
-        );
+        // Unconstrained baseline (context, not the primary measurement): same
+        // prompt, no grammar, greedy. One baseline run follows each grammar run,
+        // so both series have `runs` samples taken across the same stretch of
+        // the session.
+        {
+            metal.reset_state();
+            let mut gen_cfg = GenerateConfig::default();
+            gen_cfg.max_new_tokens = max_tokens;
+            gen_cfg.temperature = 0.0;
+            gen_cfg.top_k = 1;
+            gen_cfg.top_p = 1.0;
+            gen_cfg.repetition_penalty = 1.0;
+            gen_cfg.seed = Some(42);
+            gen_cfg.stop_token_ids = vec![];
+            gen_cfg.enable_thinking = false;
+            gen_cfg.enable_mtp = None;
+            gen_cfg.grammar = None;
+            gen_cfg.stop_strings = vec![];
+            gen_cfg.reasoning_budget = None;
+            gen_cfg.logprobs = None;
+            let t0 = Instant::now();
+            let output = metal.generate(prompt, &tokenizer, &gen_cfg)?;
+            let wall_ns = t0.elapsed().as_nanos() as u64;
+            let steps = output.generated_tokens.max(1) as u64;
+            println!(
+                "RESULT kind=baseline_unconstrained run={i} generated_tokens={} \
+                 wall_ns={wall_ns} wall_ns_per_step={}",
+                output.generated_tokens,
+                wall_ns / steps,
+            );
+        }
     }
 
     // (e) Multi-request cross-request state-revisit measurement. Gates the

@@ -197,7 +197,7 @@ unsafe fn mean_pool_neon(
         count += 1;
         let row_ptr = hidden_states.as_ptr().add(i * hidden_size);
 
-        // SIMD accumulation: 4 accumulators x 4 lanes = 16 elements/iter
+        // SIMD accumulation: 4x unrolled load-add-store into `out`, 16 elements/iter
         for c in 0..chunks {
             let off = c * 16;
             let a0 = vld1q_f32(out_ptr.add(off) as *const f32);
@@ -535,7 +535,8 @@ unsafe fn l2_normalize_neon(vector: &mut [f32]) {
     }
 
     let norm = norm_sq.sqrt();
-    if norm == 0.0 {
+    // Same rule as the scalar path: leave the vector unchanged unless the norm is positive.
+    if norm == 0.0 || norm.is_nan() {
         return;
     }
 
@@ -628,7 +629,8 @@ unsafe fn l2_normalize_avx2(vector: &mut [f32]) {
     }
 
     let norm = norm_sq.sqrt();
-    if norm == 0.0 {
+    // Same rule as the scalar path: leave the vector unchanged unless the norm is positive.
+    if norm == 0.0 || norm.is_nan() {
         return;
     }
 

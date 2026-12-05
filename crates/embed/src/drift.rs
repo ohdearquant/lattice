@@ -213,14 +213,33 @@ fn model_weights_path(model: EmbeddingModel) -> Result<PathBuf> {
 /// cosine" drift of 2.0, the metric's maximum) for either input's norm
 /// collapsing below the noise floor achieves that without touching the
 /// public cosine kernel's contract.
+///
+/// The sums run in `f64`. Every finite `f32` squares to a finite `f64`, so a
+/// finite vector with a norm above the noise floor compares as identical to
+/// itself however large its components are (squaring `1e20` in `f32` would
+/// overflow to infinity and read as maximum drift). A `NaN` or infinite
+/// component makes the norm non-finite and deliberately reads as maximum
+/// drift: an embedding that is not a finite vector never passes the gate.
 fn cosine_f32(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-    let norm_a = a.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let norm_b = b.iter().map(|value| value * value).sum::<f32>().sqrt();
+    let dot: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum();
+    let norm_a = a
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let norm_b = b
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
     if !norm_a.is_finite() || !norm_b.is_finite() || norm_a < 1e-12 || norm_b < 1e-12 {
         -1.0
     } else {
-        (dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
+        (dot / (norm_a * norm_b)).clamp(-1.0, 1.0) as f32
     }
 }
 
@@ -292,5 +311,30 @@ mod tests {
             }
             other => panic!("expected Checked outcome, got {other:?}"),
         }
+    }
+
+    fn drift_of(baseline: Vec<f32>, current: Vec<f32>) -> f32 {
+        match compare_embeddings(&fixture(vec![baseline]), &[current])
+            .expect("comparison must succeed")
+        {
+            ModelDriftOutcome::Checked {
+                max_one_minus_cos, ..
+            } => max_one_minus_cos,
+            other => panic!("expected Checked outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn large_finite_vectors_report_no_drift_against_themselves() {
+        for v in [vec![1e20f32], vec![3.0e38, -1.0], vec![1e19, 2e19, -3e19]] {
+            assert_eq!(drift_of(v.clone(), v.clone()), 0.0, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn non_finite_components_report_maximum_drift() {
+        assert_eq!(drift_of(vec![1.0, 0.0], vec![f32::NAN, 0.0]), 2.0);
+        assert_eq!(drift_of(vec![f32::NAN, 0.0], vec![f32::NAN, 0.0]), 2.0);
+        assert_eq!(drift_of(vec![f32::INFINITY, 0.0], vec![1.0, 0.0]), 2.0);
     }
 }

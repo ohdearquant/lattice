@@ -66,6 +66,8 @@ struct PeftKey<'a> {
     layer_idx: usize,
     /// Module name: "q_proj", "v_proj", "gate_proj", etc.
     module: String,
+    /// Block holding the module: `self_attn`, `linear_attn` or `mlp`.
+    block: &'a str,
     /// Module path with the optional PEFT wrapper prefix removed.
     module_path: &'a str,
     /// Whether this is the A or B matrix.
@@ -129,6 +131,7 @@ fn parse_peft_key_parts(key: &str) -> Option<(PeftKey<'_>, &str)> {
         PeftKey {
             layer_idx,
             module: module.to_string(),
+            block,
             module_path: key.strip_prefix("base_model.model.").unwrap_or(key),
             matrix,
             transposed,
@@ -278,7 +281,8 @@ fn bf16_to_f32(bits: u16) -> f32 {
 ///
 /// [`LoraError::Format`] when the bytes are not a safetensors file, hold no
 /// factor tensors, hold an unpaired, non-2D, rank-inconsistent, mis-sized or
-/// non-finite factor, mix PEFT and MLX key forms anywhere in the file, or
+/// non-finite factor, place the two factors of one layer and module under
+/// different blocks, mix PEFT and MLX key forms anywhere in the file, or
 /// carry an unparsable or non-finite `alpha`.
 pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError> {
     let tensors = SafeTensors::deserialize(bytes)
@@ -293,6 +297,7 @@ pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError
     let mut target_modules = BTreeSet::new();
     let mut sources: HashMap<(usize, String, LoraMatrix), &str> = HashMap::new();
     let mut dialects: HashMap<(usize, String), (bool, &str)> = HashMap::new();
+    let mut blocks: HashMap<(usize, String), (&str, &str)> = HashMap::new();
     let mut skipped = Vec::new();
     let mut has_mlx_factors = false;
     let mut peft_module_paths = BTreeSet::new();
@@ -324,6 +329,20 @@ pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError
                 Some(_) => {}
                 None => {
                     dialects.insert(key.clone(), (peft_key.transposed, name));
+                }
+            }
+            // Pairs are keyed without the block, so a factor from another block would otherwise
+            // pair with this one.
+            match blocks.get(&key) {
+                Some(&(block, first)) if block != peft_key.block => {
+                    return Err(LoraError::Format(format!(
+                        "LoRA adapter places the factors of layer {} module '{}' under different blocks: '{first}' and '{name}'",
+                        key.0, key.1
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    blocks.insert(key.clone(), (peft_key.block, name));
                 }
             }
             let (data, shape) = read_tensor_f32(&tensors, name)?;

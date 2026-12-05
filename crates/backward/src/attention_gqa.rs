@@ -62,6 +62,9 @@ pub struct AttnGrads {
 ///
 /// Returns (AttnGrads, dx: [seq_len, hidden]) where dx is the gradient
 /// flowing into this layer's input (for the residual stream).
+///
+/// The q_norm and k_norm backward use epsilon `1e-6`; for a forward run with
+/// another epsilon use [`gqa_backward_with_norm_eps`].
 #[allow(clippy::too_many_arguments)]
 pub fn gqa_backward(
     dy_out: &[f32],
@@ -81,7 +84,35 @@ pub fn gqa_backward(
 ) -> AttnGrads {
     gqa_backward_with::<Automatic>(
         dy_out, cache, w_q, w_k, w_v, w_o, q_norm_w, k_norm_w, lora_a_q, lora_b_q, lora_a_v,
-        lora_b_v, lora_rank, lora_scale,
+        lora_b_v, lora_rank, lora_scale, 1e-6,
+    )
+}
+
+/// [`gqa_backward`] for a forward pass that normed q and k with `norm_eps`.
+///
+/// The q_norm and k_norm backward must use the epsilon the forward used, so
+/// pass the `eps` given to [`gqa_forward_with_cache`].
+#[allow(clippy::too_many_arguments)]
+pub fn gqa_backward_with_norm_eps(
+    dy_out: &[f32],
+    cache: &AttnCache,
+    w_q: &[f32],
+    w_k: &[f32],
+    w_v: &[f32],
+    w_o: &[f32],
+    q_norm_w: &[f32],
+    k_norm_w: &[f32],
+    lora_a_q: Option<&[f32]>,
+    lora_b_q: Option<&[f32]>,
+    lora_a_v: Option<&[f32]>,
+    lora_b_v: Option<&[f32]>,
+    lora_rank: usize,
+    lora_scale: f32,
+    norm_eps: f32,
+) -> AttnGrads {
+    gqa_backward_with::<Automatic>(
+        dy_out, cache, w_q, w_k, w_v, w_o, q_norm_w, k_norm_w, lora_a_q, lora_b_q, lora_a_v,
+        lora_b_v, lora_rank, lora_scale, norm_eps,
     )
 }
 
@@ -100,6 +131,7 @@ pub(crate) fn gqa_backward_with<M: BackwardMath>(
     lora_b_v: Option<&[f32]>,
     lora_rank: usize,
     lora_scale: f32,
+    norm_eps: f32,
 ) -> AttnGrads {
     let AttnCache {
         x_input,
@@ -205,7 +237,7 @@ pub(crate) fn gqa_backward_with<M: BackwardMath>(
     }
 
     // ---- Phase 2: per-position rope → norm (RAW pre-norm input) → projection ----
-    let eps = 1e-6f32;
+    let eps = norm_eps;
 
     for t in 0..*seq_len {
         let x_t = &x_input[t * hidden..(t + 1) * hidden];
@@ -655,7 +687,22 @@ mod tests {
         run_gqa_lora_gradcheck(true);
     }
 
+    /// With a norm epsilon far from the default, the gradcheck passes only when the
+    /// backward uses the epsilon the forward used.
+    #[test]
+    fn gqa_lora_gradcheck_with_large_norm_eps() {
+        run_gqa_lora_gradcheck_with_eps(false, Some(0.1), 1e-2);
+    }
+
     fn run_gqa_lora_gradcheck(forced: bool) {
+        run_gqa_lora_gradcheck_with_eps(forced, None, 1e-3);
+    }
+
+    // `norm_eps: None` runs the forward at 1e-6 and checks `gqa_backward`; `Some(eps)`
+    // checks `gqa_backward_with_norm_eps` at that epsilon. A large epsilon shrinks the
+    // normed Q signal, so its central difference needs a larger step to stay above f32
+    // rounding.
+    fn run_gqa_lora_gradcheck_with_eps(forced: bool, norm_eps: Option<f32>, fd_eps: f32) {
         let seq_len = 3;
         let hidden = 8;
         let num_q_heads = 2;
@@ -665,7 +712,7 @@ mod tests {
         let lora_rank = 2;
         let lora_alpha = 4.0f32;
         let lora_scale = lora_alpha / lora_rank as f32;
-        let eps_norm = 1e-6f32;
+        let eps_norm = norm_eps.unwrap_or(1e-6);
 
         let q_dim = num_q_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
@@ -764,22 +811,41 @@ mod tests {
         );
         let _ = out;
 
-        let grads = gqa_backward(
-            &dy,
-            &cache,
-            &w_q,
-            &w_k,
-            &w_v,
-            &w_o,
-            &q_norm_w,
-            &k_norm_w,
-            Some(&lora_a_q),
-            Some(&lora_b_q),
-            Some(&lora_a_v),
-            Some(&lora_b_v),
-            lora_rank,
-            lora_scale,
-        );
+        let grads = match norm_eps {
+            None => gqa_backward(
+                &dy,
+                &cache,
+                &w_q,
+                &w_k,
+                &w_v,
+                &w_o,
+                &q_norm_w,
+                &k_norm_w,
+                Some(&lora_a_q),
+                Some(&lora_b_q),
+                Some(&lora_a_v),
+                Some(&lora_b_v),
+                lora_rank,
+                lora_scale,
+            ),
+            Some(eps) => gqa_backward_with_norm_eps(
+                &dy,
+                &cache,
+                &w_q,
+                &w_k,
+                &w_v,
+                &w_o,
+                &q_norm_w,
+                &k_norm_w,
+                Some(&lora_a_q),
+                Some(&lora_b_q),
+                Some(&lora_a_v),
+                Some(&lora_b_v),
+                lora_rank,
+                lora_scale,
+                eps,
+            ),
+        };
 
         let grads = if forced {
             use crate::dispatch::{Backend, Operation, force_scalar};
@@ -813,7 +879,6 @@ mod tests {
         } else {
             grads
         };
-        let fd_eps = 1e-3f32;
 
         // FD for grad_A_q
         let mut fd_a_q = vec![0.0f32; lora_rank * hidden];

@@ -569,6 +569,75 @@ fn test_i8_cosine_similarity_accuracy() {
 }
 
 #[test]
+fn int8_cosine_of_a_vector_with_itself_stays_within_one() {
+    let v = [1.0f32, 0.5];
+    let q = QuantizedVector::from_f32(&v);
+    let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+    let q_neg = QuantizedVector::from_f32(&neg);
+
+    let same = cosine_similarity_i8(&q, &q);
+    let opposite = cosine_similarity_i8(&q, &q_neg);
+    assert!(
+        (-1.0..=1.0).contains(&same),
+        "self cosine must lie in [-1, 1], got {same}"
+    );
+    assert!(
+        (-1.0..=1.0).contains(&opposite),
+        "opposite cosine must lie in [-1, 1], got {opposite}"
+    );
+}
+
+fn quantized_distance_inputs() -> Vec<Vec<f32>> {
+    let mut inputs = vec![vec![1.0f32, 0.5], vec![0.3f32, -0.7, 0.2]];
+    for dim in [2usize, 3, 5, 8, 17, 64, 384] {
+        for seed in 0..16u64 {
+            inputs.push(generate_random_vector_seeded(dim, 0xC051_0000 + seed));
+        }
+    }
+    inputs
+}
+
+#[test]
+fn prepared_quantized_distances_stay_within_documented_range() {
+    let mut violations = Vec::new();
+    for v in quantized_distance_inputs() {
+        let neg: Vec<f32> = v.iter().map(|x| -x).collect();
+        for tier in [QuantizationTier::Int8, QuantizationTier::Int4] {
+            let query = prepare_query(&v, tier);
+            for (label, stored_f32) in [("same", &v), ("opposite", &neg)] {
+                let stored = QuantizedData::from_f32(stored_f32, tier);
+                let single =
+                    approximate_cosine_distance_prepared(&query, &stored).expect("matching tiers");
+                let batch = match &stored {
+                    QuantizedData::Int8(s) => {
+                        approximate_int8_batch_prepared(&query, std::slice::from_ref(s))
+                    }
+                    QuantizedData::Int4(s) => {
+                        approximate_int4_batch_prepared(&query, std::slice::from_ref(s))
+                    }
+                    _ => unreachable!("only quantized tiers are prepared here"),
+                }
+                .expect("matching tiers");
+                for (path, d) in [("single", single), ("batch", batch[0])] {
+                    if !(0.0..=2.0).contains(&d) {
+                        violations.push(format!(
+                            "{tier:?} {label} {path} dim={} distance={d}",
+                            v.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "{} prepared distances outside [0, 2]; first: {:?}",
+        violations.len(),
+        &violations[..violations.len().min(6)]
+    );
+}
+
+#[test]
 fn test_i8_memory_savings() {
     let v = generate_random_vector(384);
     let q = QuantizedVector::from_f32(&v);

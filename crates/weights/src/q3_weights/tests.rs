@@ -475,6 +475,24 @@ fn gemv_reference_matches_naive_dequant_dot_product() {
 }
 
 #[test]
+#[should_panic(expected = "x length does not match K")]
+fn gemv_reference_refuses_a_short_x() {
+    let (n, k) = (3usize, 64usize);
+    let (packed, _deq) = synth_q3_weight_matrix(0x5151_0001, n, k);
+    let x = vec![0.5f32; k - 1];
+    let _ = gemv_q3_reference(&x, &packed, n, k);
+}
+
+#[test]
+#[should_panic(expected = "x length does not match K")]
+fn gemv_reference_refuses_a_long_x() {
+    let (n, k) = (3usize, 64usize);
+    let (packed, _deq) = synth_q3_weight_matrix(0x5151_0002, n, k);
+    let x = vec![0.5f32; k + 1];
+    let _ = gemv_q3_reference(&x, &packed, n, k);
+}
+
+#[test]
 fn gemm_reference_matches_gemv_reference_per_row() {
     // GEMM with M=1 must reduce to GEMV — cross-checks the two oracles
     // against each other in addition to the naive-dot check above.

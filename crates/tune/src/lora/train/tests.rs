@@ -58,6 +58,16 @@ fn default_cfg() -> MicroLoraConfig {
     }
 }
 
+/// A window of GDN layers alone has something to train; only an empty window refuses.
+#[test]
+fn trainable_slot_check_accepts_a_gdn_only_window_and_refuses_an_empty_one() {
+    require_a_trainable_slot(0, 3).unwrap();
+    require_a_trainable_slot(2, 0).unwrap();
+    require_a_trainable_slot(2, 3).unwrap();
+    let err = require_a_trainable_slot(0, 0).unwrap_err().to_string();
+    assert!(err.contains("no GQA or GDN layers"), "got: {err}");
+}
+
 /// If the `pairs.is_empty()` guard is removed, this fails.
 #[test]
 fn validation_rejects_empty_pairs() {

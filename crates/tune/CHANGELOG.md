@@ -10,6 +10,20 @@ workspace version; the workspace release notes are in
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `AdamState::step` with `decoupled = false` applies `weight_decay` as L2
+  regularization: the gradient becomes `g + weight_decay * param` before the moments are
+  updated. It used to ignore `weight_decay` in that mode. A caller that passed a non-zero
+  `weight_decay` without `decoupled` and expected plain Adam passes `0.0`.
+
+### Fixed
+
+- `train_micro_lora` trains a layer window that holds GDN layers and no GQA layer when GDN
+  training is on, where it refused the window before; only a window with neither refuses.
+- The full driver refuses `--gradcheck` with `--probe 0`, which compared no entry and
+  reported a pass.
+
 ## [0.13.0] - 2026-10-18
 
 ### Changed

@@ -37,4 +37,16 @@ pub mod __internal {
     ) -> Result<Option<u64>, String> {
         crate::quarot::convert::read_quarot_seed_from_index(q4_dir, target, legacy_seed)
     }
+
+    /// The pre-fusion norm weights a QuaRot Q4 checkpoint records in `quantize_index.json`
+    /// (ADR-045 Amendment 1), validated against the model's layer count and hidden size;
+    /// `Ok(None)` when the checkpoint has no manifest, a bare-array manifest, or no
+    /// `prefusion_norms` field.
+    pub fn read_prefusion_norms_from_index(
+        q4_dir: &Path,
+        num_layers: usize,
+        hidden_dim: usize,
+    ) -> Result<Option<crate::quarot::prefusion::PrefusionNorms>, String> {
+        crate::quarot::convert::read_prefusion_norms_from_index(q4_dir, num_layers, hidden_dim)
+    }
 }

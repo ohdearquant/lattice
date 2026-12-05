@@ -427,6 +427,7 @@ print(json.dumps(dict(reason="compiler-artifact", package_id="path+" + (root / "
         "SLOPEFIT_META kv_cache_len=1024 warmup=8 measure=32 repeats=1",
         "SLOPEFIT_META ctx=64 actual_prompt_tokens=70",
         "SLOPEFIT ctx=64 tokens=32 warmup_ms=0.0 measure_ms=96.000 rep=0",
+        "SLOPEFIT_PREFILL1 ctx=64 tokens=1 measure_ms=19.000 rep=0 order=before",
     ])
     SLOPEFIT_STDERR = "\n".join([
         "[slopefit] loading /models/qwen (Q4)",
@@ -921,7 +922,9 @@ class GpuHandoffScriptStreams(unittest.TestCase):
             "SLOPEFIT_META kv_cache_len=1024 warmup=8 measure=32 repeats=2",
             "SLOPEFIT_META ctx=64 actual_prompt_tokens=70",
             "SLOPEFIT ctx=64 tokens=32 warmup_ms=0.0 measure_ms=96.000 rep=0",
+            "SLOPEFIT_PREFILL1 ctx=64 tokens=1 measure_ms=19.000 rep=0 order=before",
             "SLOPEFIT ctx=64 tokens=32 warmup_ms=0.0 measure_ms=64.000 rep=1",
+            "SLOPEFIT_PREFILL1 ctx=64 tokens=1 measure_ms=18.000 rep=1 order=after",
         ]
         noise = [
             "fixture inside-guard CPU idle sample",
@@ -936,7 +939,7 @@ class GpuHandoffScriptStreams(unittest.TestCase):
         ]
         clean = parser.parse_stream(records)
         merged = [noise[0], noise[1], records[0], noise[2], noise[3], noise[4], records[1], noise[5],
-                  records[2], noise[6], records[3], noise[7]]
+                  records[2], records[3], noise[6], records[4], records[5], noise[7]]
         self.assertEqual(parser.parse_stream(merged), clean)
         self.assertEqual(clean[2], {64: 70})
         self.assertEqual(dict(clean[0]), {64: [3.0, 2.0]})
