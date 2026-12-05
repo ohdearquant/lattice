@@ -396,7 +396,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // running all repeats of one arm before the other, so thermal/clock drift over
     // the run lands symmetrically on both arms instead of biasing whichever arm
     // runs second. The arm that runs first alternates by repeat, so an effect of
-    // running first or second in a pair also lands on both arms. Each sweep also
+    // running first or second in a pair also lands on both arms: evenly for an
+    // even repeat count, and with an odd count the chunked arm runs first in one
+    // more pair than the serial arm (3 of 5 at the default). Each sweep also
     // reports the median of the per-repeat serial/chunked ratios, which compares
     // the two arms inside each pair. Off by default to keep today's acquisition
     // order unchanged.
