@@ -112,6 +112,70 @@ fn test_adam_step_updates_params() {
     );
 }
 
+/// Coupled weight decay is L2 regularization: the step equals a plain Adam
+/// step on `grads + weight_decay * params`. Before this held, the coupled
+/// decay was dropped and the step matched the undecayed one.
+#[test]
+fn test_adam_coupled_weight_decay_is_l2_on_the_gradient() {
+    let weight_decay = 0.5f32;
+    let start = vec![1.0f32, -2.0];
+    let grads = vec![0.01f32, 0.01];
+    let l2_grads: Vec<f32> = grads
+        .iter()
+        .zip(&start)
+        .map(|(g, p)| g + weight_decay * p)
+        .collect();
+
+    let mut coupled = start.clone();
+    let mut coupled_state = AdamState::new();
+    let mut reference = start.clone();
+    let mut reference_state = AdamState::new();
+    let mut undecayed = start.clone();
+    let mut undecayed_state = AdamState::new();
+    for _ in 0..3 {
+        coupled_state.step(
+            "w",
+            &mut coupled,
+            &grads,
+            0.01,
+            0.9,
+            0.999,
+            1e-8,
+            weight_decay,
+            false,
+        );
+        let l2: Vec<f32> = grads
+            .iter()
+            .zip(&reference)
+            .map(|(g, p)| g + weight_decay * p)
+            .collect();
+        reference_state.step("w", &mut reference, &l2, 0.01, 0.9, 0.999, 1e-8, 0.0, false);
+        undecayed_state.step(
+            "w",
+            &mut undecayed,
+            &grads,
+            0.01,
+            0.9,
+            0.999,
+            1e-8,
+            0.0,
+            false,
+        );
+    }
+    assert_eq!(coupled, reference);
+    // The second entry's L2 gradient has the opposite sign of its raw
+    // gradient, so decay pulls it up toward zero where the plain step pushes it down.
+    assert!(l2_grads[1] < 0.0 && grads[1] > 0.0);
+    assert!(
+        coupled[1] > start[1],
+        "decay must move -2 toward zero: {coupled:?}"
+    );
+    assert!(
+        undecayed[1] < start[1],
+        "plain step moves -2 away from zero: {undecayed:?}"
+    );
+}
+
 /// Verify that each key advances its own independent timestep counter.
 ///
 /// The prior shared-counter bug caused the 2nd..Nth key stepped in a single
