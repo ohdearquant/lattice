@@ -439,13 +439,14 @@ pub fn approximate_int8_batch_prepared(
             actual: query.tier(),
         });
     };
-    candidates
+    let dims = q.len();
+    if let Some(candidate) = candidates.iter().find(|c| c.len() != dims) {
+        check_batch_dims("approximate_int8_batch_prepared", dims, candidate.len())?;
+    }
+    Ok(candidates
         .iter()
-        .map(|candidate| {
-            check_batch_dims("approximate_int8_batch_prepared", q.len(), candidate.len())?;
-            Ok(1.0 - cosine_similarity_i8_trusted(candidate, q))
-        })
-        .collect()
+        .map(|candidate| 1.0 - cosine_similarity_i8_trusted(candidate, q))
+        .collect())
 }
 
 /// Writes prepared INT8 distances into a reusable buffer, clearing it on error.
@@ -466,18 +467,20 @@ pub fn approximate_int8_batch_prepared_into(
             actual: query.tier(),
         });
     };
-    out.reserve(candidates.len());
-    for candidate in candidates {
-        if let Err(e) = check_batch_dims(
+    let dims = q.len();
+    if let Some(candidate) = candidates.iter().find(|c| c.len() != dims) {
+        return check_batch_dims(
             "approximate_int8_batch_prepared_into",
-            q.len(),
+            dims,
             candidate.len(),
-        ) {
-            out.clear();
-            return Err(e);
-        }
-        out.push(1.0 - cosine_similarity_i8_trusted(candidate, q));
+        );
     }
+    out.reserve(candidates.len());
+    out.extend(
+        candidates
+            .iter()
+            .map(|candidate| 1.0 - cosine_similarity_i8_trusted(candidate, q)),
+    );
     Ok(())
 }
 
@@ -497,13 +500,13 @@ pub fn approximate_int4_batch_prepared(
             actual: query.tier(),
         });
     };
-    candidates
+    if let Some(candidate) = candidates.iter().find(|c| c.dims != q.dims) {
+        check_batch_dims("approximate_int4_batch_prepared", q.dims, candidate.dims)?;
+    }
+    Ok(candidates
         .iter()
-        .map(|candidate| {
-            check_batch_dims("approximate_int4_batch_prepared", q.dims, candidate.dims)?;
-            Ok(candidate.cosine_distance(q))
-        })
-        .collect()
+        .map(|candidate| candidate.cosine_distance(q))
+        .collect())
 }
 
 /// Writes prepared INT4 distances into a reusable buffer, clearing it on error.
@@ -524,18 +527,19 @@ pub fn approximate_int4_batch_prepared_into(
             actual: query.tier(),
         });
     };
-    out.reserve(candidates.len());
-    for candidate in candidates {
-        if let Err(e) = check_batch_dims(
+    if let Some(candidate) = candidates.iter().find(|c| c.dims != q.dims) {
+        return check_batch_dims(
             "approximate_int4_batch_prepared_into",
             q.dims,
             candidate.dims,
-        ) {
-            out.clear();
-            return Err(e);
-        }
-        out.push(candidate.cosine_distance(q));
+        );
     }
+    out.reserve(candidates.len());
+    out.extend(
+        candidates
+            .iter()
+            .map(|candidate| candidate.cosine_distance(q)),
+    );
     Ok(())
 }
 
