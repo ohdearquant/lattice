@@ -170,3 +170,88 @@ fn gelu_exact_matches_known_values() {
     // gelu_exact(-1.0) ~= -0.1586553
     assert!((gelu_exact(-1.0) + 0.158_655_3).abs() < 1e-4);
 }
+
+/// The per-head scalar loops `multihead_attention_full` used before it moved
+/// onto the matmul kernels, kept as the reference it is compared against.
+fn multihead_attention_full_reference(
+    qkv: &[f32],
+    n: usize,
+    hidden: usize,
+    n_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * hidden];
+    for h in 0..n_heads {
+        let col = |i: usize, part: usize, d: usize| {
+            qkv[i * 3 * hidden + part * hidden + h * head_dim + d]
+        };
+        let mut scores = vec![0.0f32; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let dot: f32 = (0..head_dim).map(|d| col(i, 0, d) * col(j, 1, d)).sum();
+                scores[i * n + j] = dot * scale;
+            }
+        }
+        for i in 0..n {
+            softmax_inplace(&mut scores[i * n..(i + 1) * n]);
+        }
+        for i in 0..n {
+            for d in 0..head_dim {
+                let acc: f32 = (0..n).map(|k| scores[i * n + k] * col(k, 2, d)).sum();
+                out[i * hidden + h * head_dim + d] = acc;
+            }
+        }
+    }
+    out
+}
+
+fn attention_input(n: usize, hidden: usize) -> Vec<f32> {
+    let mut state = 0x9e37_79b9_u32;
+    (0..n * 3 * hidden)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 / (1u32 << 24) as f32 * 4.0 - 2.0
+        })
+        .collect()
+}
+
+#[test]
+fn multihead_attention_full_matches_scalar_reference() {
+    for &(n, n_heads, head_dim) in &[(1, 1, 4), (7, 3, 5), (33, 4, 16), (64, 2, 72)] {
+        let hidden = n_heads * head_dim;
+        let qkv = attention_input(n, hidden);
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let got = multihead_attention_full(&qkv, n, hidden, n_heads, head_dim, scale);
+        let want = multihead_attention_full_reference(&qkv, n, hidden, n_heads, head_dim, scale);
+        assert_eq!(got.len(), want.len());
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            got.iter().all(|v| v.is_finite()) && max_diff <= 1e-5,
+            "n={n} heads={n_heads} head_dim={head_dim}: max |diff| {max_diff}"
+        );
+    }
+}
+
+#[test]
+fn multihead_attention_full_empty_sequence_is_empty() {
+    assert!(multihead_attention_full(&[], 0, 8, 2, 4, 0.5).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "n_heads * head_dim must equal hidden")]
+fn multihead_attention_full_rejects_head_shape_mismatch() {
+    let qkv = attention_input(2, 8);
+    multihead_attention_full(&qkv, 2, 8, 3, 4, 0.5);
+}
+
+#[test]
+#[should_panic(expected = "qkv shorter than n * 3 * hidden")]
+fn multihead_attention_full_rejects_short_qkv() {
+    let qkv = attention_input(2, 8);
+    multihead_attention_full(&qkv[..qkv.len() - 1], 2, 8, 2, 4, 0.5);
+}
