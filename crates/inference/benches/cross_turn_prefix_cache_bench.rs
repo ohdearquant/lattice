@@ -33,8 +33,10 @@
 //! requires. Arms: a 1-token reply (the base) and 256 and 1024 tokens. After the
 //! group, one `PER_TOKEN` line per long arm gives the median time of its timed
 //! calls, the base's, and their difference divided by the extra prefilled
-//! tokens. The run refuses when a reply adds other than its own tokens to the
-//! prefill.
+//! tokens. Only the calls of the rounds Criterion keeps as samples count, its
+//! last ten rounds or its last two under `--quick`, so warm-up calls are left
+//! out; `calls` and `base_calls` on the line give how many were counted. The
+//! run refuses when a reply adds other than its own tokens to the prefill.
 //!
 //! Requires a real Qwen3.5 model at `~/.lattice/models/qwen3.5-0.8b/`
 //! (config.json + safetensors + tokenizer.json). A missing or unloadable model
@@ -661,6 +663,12 @@ fn warm_fixed_reply(
     out.cache.prompt_tokens
 }
 
+/// Samples per arm of `cross_turn_fixed_reply`. After its warm-up rounds,
+/// Criterion runs one round of timed calls per sample, so the last this many
+/// rounds are the measured ones.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+const FIXED_REPLY_SAMPLES: usize = 10;
+
 /// Times the turn after a fixed reply of each length, replayed from the
 /// previous turn start, and prints the time per reply token.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -671,7 +679,13 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
     let mut group = c.benchmark_group("cross_turn_fixed_reply");
     group.warm_up_time(Duration::from_secs(2));
     group.measurement_time(Duration::from_secs(8));
-    group.sample_size(10);
+    group.sample_size(FIXED_REPLY_SAMPLES);
+    // `--quick` runs no warm-up and keeps only its last two rounds as samples.
+    let kept_rounds = if std::env::args().any(|arg| arg == "--quick") {
+        2
+    } else {
+        FIXED_REPLY_SAMPLES
+    };
 
     let state_cell = std::cell::RefCell::new(state);
     let mut recorded = Vec::new();
@@ -684,8 +698,9 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
             ChatMessage::user(LONG_REPLY_FOLLOW_UP),
         ];
         let prefilled = std::cell::Cell::new(None::<usize>);
-        let times = std::cell::RefCell::new(Vec::new());
+        let rounds = std::cell::RefCell::new(Vec::<Vec<Duration>>::new());
         group.bench_function(BenchmarkId::new("template_replay", &label), |b| {
+            rounds.borrow_mut().push(Vec::new());
             b.iter_batched(
                 || {
                     let mut state = state_cell.borrow_mut();
@@ -703,7 +718,10 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
                             |_delta, _id| true,
                         )
                         .expect("turn after the fixed reply must succeed");
-                    times.borrow_mut().push(started.elapsed());
+                    let elapsed = started.elapsed();
+                    if let Some(round) = rounds.borrow_mut().last_mut() {
+                        round.push(elapsed);
+                    }
                     require_arm(
                         "template_replay",
                         out.cache.mode,
@@ -721,19 +739,23 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
                 BatchSize::PerIteration,
             );
         });
+        let rounds = rounds.into_inner();
+        let measured = rounds[rounds.len().saturating_sub(kept_rounds)..].concat();
         recorded.push((
             reply_tokens,
             prefilled.get(),
-            median_ms(&times.into_inner()),
+            measured.len(),
+            median_ms(&measured),
         ));
     }
     group.finish();
 
     // A filtered run times only some arms; print what both sides of a line hold.
-    let Some(&(base_tokens, Some(base_prefilled), Some(base_ms))) = recorded.first() else {
+    let Some(&(base_tokens, Some(base_prefilled), base_calls, Some(base_ms))) = recorded.first()
+    else {
         return;
     };
-    for &(reply_tokens, prefilled, ms) in &recorded[1..] {
+    for &(reply_tokens, prefilled, calls, ms) in &recorded[1..] {
         let (Some(prefilled), Some(ms)) = (prefilled, ms) else {
             continue;
         };
@@ -746,8 +768,8 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
         );
         println!(
             "PER_TOKEN cross_turn_fixed_reply/{reply_tokens}_reply_tokens prefilled={prefilled} \
-             base_prefilled={base_prefilled} median_ms={ms:.3} base_median_ms={base_ms:.3} \
-             ms_per_reply_token={:.4}",
+             base_prefilled={base_prefilled} calls={calls} base_calls={base_calls} \
+             median_ms={ms:.3} base_median_ms={base_ms:.3} ms_per_reply_token={:.4}",
             (ms - base_ms) / extra as f64
         );
     }
