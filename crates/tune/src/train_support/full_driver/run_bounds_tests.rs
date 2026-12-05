@@ -178,7 +178,7 @@ fn run_rejects_gradcheck_with_zero_probes() {
     cfg.probe = 1;
     let err = expect_err(run(cfg));
     assert!(
-        !err.contains("--probe"),
+        err.starts_with("load model:"),
         "one probe must pass the guard and reach model loading; got: {err}"
     );
 }
