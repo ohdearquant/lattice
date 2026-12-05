@@ -9,7 +9,9 @@
 
 use lattice_inference::attention::gdn::GatedDeltaNetWeights;
 use lattice_inference::attention::gdn_backward::{GdnSaved, gdn_backward, gdn_forward_save};
-use lattice_inference::backward::attention_gqa::{AttnCache, gqa_backward, gqa_forward_with_cache};
+use lattice_inference::backward::attention_gqa::{
+    AttnCache, gqa_backward_with_norm_eps, gqa_forward_with_cache,
+};
 use lattice_inference::backward::ops::{linear_vjp, rmsnorm_backward, swiglu_backward};
 use lattice_inference::backward::tape::{rms_norm_forward, swiglu_forward_seq};
 use lattice_inference::model::qwen35_config::Qwen35Config;
@@ -1008,9 +1010,9 @@ pub fn nll_and_grads(
                         }
                         None => (None, None, None, None, 0, 0.0),
                     };
-                let g = gqa_backward(
+                let g = gqa_backward_with_norm_eps(
                     &d_h_mid, cache, lw.w_q, lw.w_k, lw.w_v, lw.w_o, lw.q_norm, lw.k_norm,
-                    lora_a_q, lora_b_q, lora_a_v, lora_b_v, eff_rank, eff_scale,
+                    lora_a_q, lora_b_q, lora_a_v, lora_b_v, eff_rank, eff_scale, d.eps,
                 );
                 if let Some(slot) = lw.lora_slot {
                     grads[slot] = Grads {

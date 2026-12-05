@@ -144,7 +144,7 @@ pub(super) fn gqa_backward(
     }
     let result = gqa_backward_with::<ScalarMath>(
         dy_out, cache, w_q, w_k, w_v, w_o, q_norm_w, k_norm_w, lora_a_q, lora_b_q, lora_a_v,
-        lora_b_v, lora_rank, lora_scale,
+        lora_b_v, lora_rank, lora_scale, 1e-6,
     );
     completion.finish(op)?;
     Ok(result)
