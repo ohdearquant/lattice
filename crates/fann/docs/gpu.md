@@ -240,9 +240,10 @@ Closed -- failures reach threshold --> Open
   `allow_request()` moves the breaker to `HalfOpen` and allows the recovery probe.
 - In `HalfOpen`, a recorded success closes the circuit and resets the failure count; a recorded
   failure immediately reopens it. Only the call that entered `HalfOpen` is admitted as the probe;
-  later `allow_request()` calls are refused until that probe records an outcome. If no outcome is
-  recorded for a whole recovery timeout, the probe is presumed lost and the next call becomes the
-  new probe.
+  later `allow_request()` calls are refused until an outcome is recorded. The breaker does not track
+  which request is the probe, so any `record_success()` or `record_failure()` ends `HalfOpen`. If no
+  outcome is recorded for a whole recovery timeout, the probe is presumed lost and the next call
+  becomes the new probe; a probe that was only slow may still be running beside it.
 
 Lock poisoning is treated conservatively in the request path: `allow_request()` and `state()`
 fail closed, reporting or behaving as `Open`. Statistics and reset paths instead make a
@@ -416,9 +417,9 @@ memory becoming available.
 The breaker starts `Closed`. Recorded failures open it when their cumulative count reaches the
 configured threshold. Once the recovery timeout expires, the next allowed request transitions the
 breaker to `HalfOpen`; a recorded success closes it and resets failures, while a recorded failure
-opens it again. Request-path lock poisoning fails closed. `HalfOpen` admits one probe at a time:
-later requests are refused until the probe records an outcome, or until a whole recovery timeout
-passes without one, when the next request becomes the probe.
+opens it again. Request-path lock poisoning fails closed. `HalfOpen` admits one probe per recovery
+timeout: later requests are refused until any outcome is recorded, or until a whole recovery timeout
+passes without one, when the next request becomes the probe while a slow first probe may still run.
 
 ```text
 Closed -- failures reach threshold --> Open

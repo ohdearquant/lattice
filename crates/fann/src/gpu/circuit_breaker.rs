@@ -79,6 +79,7 @@ pub struct CircuitBreaker {
     failure_count: AtomicU64,
     success_count: AtomicU64,
     last_failure: Mutex<Option<Instant>>,
+    /// When the state last changed, or in `HalfOpen` when the current probe was admitted.
     last_state_change: Mutex<Instant>,
 }
 
