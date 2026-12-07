@@ -573,20 +573,9 @@ fn load_model_sync_with_bert_acquisition(
         | EmbeddingModel::MultilingualE5Base
         | EmbeddingModel::AllMiniLmL6V2
         | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => {
-            let model_name = match model_config.model {
-                EmbeddingModel::BgeSmallEnV15 => "bge-small-en-v1.5",
-                EmbeddingModel::BgeBaseEnV15 => "bge-base-en-v1.5",
-                EmbeddingModel::BgeLargeEnV15 => "bge-large-en-v1.5",
-                EmbeddingModel::MultilingualE5Small => "multilingual-e5-small",
-                EmbeddingModel::MultilingualE5Base => "multilingual-e5-base",
-                EmbeddingModel::AllMiniLmL6V2 => "all-minilm-l6-v2",
-                EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => {
-                    "paraphrase-multilingual-minilm-l12-v2"
-                }
-                _ => unreachable!(),
-            };
-            info!(model = model_name, "loading native BERT embedding model");
-            let mut bert = acquire_bert(model_name)?;
+            let model_name = model_config.model.to_string();
+            info!(model = %model_name, "loading native BERT embedding model");
+            let mut bert = acquire_bert(&model_name)?;
             // Route each model family through its correct pooling strategy.
             // BGE uses CLS pooling; E5 and MiniLM use mean pooling.
             if let Some(pooling) = model_config.model.bert_pooling() {

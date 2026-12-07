@@ -199,6 +199,66 @@ pub fn upload(
     Ok(buffer)
 }
 
+/// Wrap `bytes` bytes of host memory at `ptr` in a shared buffer without copying them.
+///
+/// Metal answers nil for a region it cannot wrap, an empty one for example, and
+/// `metal::Device::new_buffer_with_bytes_no_copy` returns a non-null `Buffer`, so a nil
+/// answer there is an invalid value before any check can see it. This sends the message
+/// itself and returns an error for nil, for a length other than `bytes`, and for a buffer
+/// whose contents are not the memory at `ptr`.
+///
+/// # Safety
+///
+/// The `bytes` bytes at `ptr` must stay valid until the returned buffer and every clone
+/// of it have been released, and host writes to them must not overlap GPU work that
+/// reads or writes them.
+#[cfg(feature = "metal-gpu")]
+pub unsafe fn wrap_no_copy(
+    device: &Device,
+    ptr: *const std::ffi::c_void,
+    bytes: u64,
+    label: &str,
+) -> Result<Buffer, String> {
+    if bytes > device.max_buffer_length() {
+        return Err(format!(
+            "{label} ({bytes} bytes) exceeds the device buffer capacity"
+        ));
+    }
+    let selector =
+        objc::runtime::Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:");
+    // SAFETY: the selector takes a pointer, an NSUInteger length, resource options and a
+    // nullable block, and returns a nullable owned object; the raw return keeps nil until
+    // it is checked.
+    let raw: *mut metal::MTLBuffer = unsafe {
+        objc::Message::send_message(
+            &**device,
+            selector,
+            (
+                ptr,
+                bytes,
+                MTLResourceOptions::StorageModeShared,
+                std::ptr::null::<std::ffi::c_void>(),
+            ),
+        )
+    }
+    .map_err(|error| format!("{label} wrap message failed: {error}"))?;
+    if raw.is_null() {
+        return Err(format!(
+            "Metal refused to wrap the {bytes} bytes of {label}"
+        ));
+    }
+    // SAFETY: Metal returned a non-null owned (+1) MTLBuffer. Transferring that
+    // ownership exactly once to Buffer pairs it with metal-rs's release on drop.
+    let buffer = unsafe { <Buffer as metal::foreign_types::ForeignType>::from_ptr(raw) };
+    if buffer.length() != bytes || buffer.contents().cast_const() != ptr {
+        return Err(format!(
+            "Metal did not wrap the {bytes} bytes of {label} in place"
+        ));
+    }
+    buffer.set_label(label);
+    Ok(buffer)
+}
+
 /// Compile a Metal shader library with fast math disabled.
 #[cfg(feature = "metal-gpu")]
 pub fn compile_library(
@@ -254,5 +314,39 @@ mod tests {
             assert_eq!(ZeroLengthPolicy::Exact.allocation_length(bytes), bytes);
             assert_eq!(ZeroLengthPolicy::MinimumF32.allocation_length(bytes), bytes);
         }
+    }
+
+    /// A nil answer from Metal comes back as an error, never as a buffer. An empty region
+    /// is a request Metal answers with nil.
+    #[test]
+    fn wrap_no_copy_turns_a_nil_answer_into_an_error() {
+        let _lock = crate::measurement::gpu_test_lock();
+        let Some(device) = Device::system_default() else {
+            assert!(
+                std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+                "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device"
+            );
+            eprintln!("[METAL_TEST_SKIP] context=wrap_no_copy reason=no_device");
+            return;
+        };
+        let page = 16 * 1024;
+        let layout = std::alloc::Layout::from_size_align(page, page).expect("page layout");
+        // SAFETY: the layout has a nonzero size.
+        let memory = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!memory.is_null());
+        // SAFETY: `memory` stays allocated until both results are dropped below.
+        let (empty, wrapped) = unsafe {
+            (
+                wrap_no_copy(&device, memory.cast(), 0, "empty"),
+                wrap_no_copy(&device, memory.cast(), page as u64, "page"),
+            )
+        };
+        match empty {
+            Err(err) => assert!(err.starts_with("Metal refused to wrap"), "{err}"),
+            Ok(_) => panic!("an empty region is not a buffer"),
+        }
+        assert_eq!(wrapped.err(), None);
+        // SAFETY: allocated above with `layout`; no buffer over it is alive.
+        unsafe { std::alloc::dealloc(memory, layout) };
     }
 }

@@ -2227,6 +2227,9 @@ fn identified_full_metal_reports_actual_backend() {
     assert!(!output.is_empty());
 }
 
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod drop_order;
+
 mod cache_identity {
     use super::*;
 

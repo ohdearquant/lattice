@@ -172,3 +172,9 @@ fn every_pooling_variant_is_known_to_the_bert_model() {
     assert!(BertPooling::ALL.contains(&BertPooling::Mean));
     assert!(BertPooling::ALL.contains(&BertPooling::CLS));
 }
+
+#[test]
+fn pooling_names_are_lowercase_strategy_names() {
+    assert_eq!(BertPooling::Mean.name(), "mean");
+    assert_eq!(BertPooling::CLS.name(), "cls");
+}

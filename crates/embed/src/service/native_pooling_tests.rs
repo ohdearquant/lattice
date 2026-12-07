@@ -167,7 +167,15 @@ async fn native_pooling_minilm_matches_explicit_mean_for_single_and_batch() {
 fn native_pooling_acquisition_failure_preserves_model_name_and_error() {
     for (model, expected_name) in [
         (EmbeddingModel::BgeSmallEnV15, "bge-small-en-v1.5"),
+        (EmbeddingModel::BgeBaseEnV15, "bge-base-en-v1.5"),
+        (EmbeddingModel::BgeLargeEnV15, "bge-large-en-v1.5"),
+        (EmbeddingModel::MultilingualE5Small, "multilingual-e5-small"),
+        (EmbeddingModel::MultilingualE5Base, "multilingual-e5-base"),
         (EmbeddingModel::AllMiniLmL6V2, "all-minilm-l6-v2"),
+        (
+            EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
+            "paraphrase-multilingual-minilm-l12-v2",
+        ),
     ] {
         let mut calls = 0usize;
         let result = load_model_sync_with_bert_acquisition(
