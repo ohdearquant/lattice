@@ -829,7 +829,7 @@ impl Drop for QwenModel {
     fn drop(&mut self) {
         // The Metal pass binds the projection storage owned by `_storage` in place,
         // so it is released before that storage.
-        drop(self.metal.take());
+        self.metal = None;
         // SAFETY: `weights` holds slice references into the data owned by `_storage`.
         // We drop `weights` first to release those references, then drop `_storage`.
         // Using `ManuallyDrop` here makes this ordering explicit and independent of
