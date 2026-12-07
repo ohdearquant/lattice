@@ -102,13 +102,11 @@ pub(super) fn mmap_q4_weight(
     // buffer over the *whole* file so the pointer alignment requirement of
     // new_buffer_with_bytes_no_copy is satisfied.  The Q4 payload is then addressed
     // via enc.set_buffer(slot, ..., header.payload_offset) at dispatch time.
-    let buf = device.new_buffer_with_bytes_no_copy(
-        mmap.as_ptr().cast(),
-        mmap.len() as u64,
-        MTLResourceOptions::StorageModeShared,
-        None,
-    );
-    buf.set_label(label);
+    // SAFETY: `mmap` is read-only and moves into the returned `Q4WeightBuf`, which
+    // releases `buf` before the mapping.
+    let buf = unsafe {
+        lattice_metal_runtime::wrap_no_copy(device, mmap.as_ptr().cast(), mmap.len() as u64, label)?
+    };
 
     Ok(Q4WeightBuf::from_mmap(
         buf,
@@ -206,13 +204,11 @@ pub(super) fn mmap_q3_weight(
         .map_err(|e| format!("failed to validate Q3 payload {}: {e}", path.display()))?;
     let mmap = lattice_weights::mmap_trust::map_and_verify_trusted(&handle)?;
 
-    let buf = device.new_buffer_with_bytes_no_copy(
-        mmap.as_ptr().cast(),
-        mmap.len() as u64,
-        MTLResourceOptions::StorageModeShared,
-        None,
-    );
-    buf.set_label(label);
+    // SAFETY: `mmap` is read-only and moves into the returned `Q3WeightBuf`, which
+    // releases `buf` before the mapping.
+    let buf = unsafe {
+        lattice_metal_runtime::wrap_no_copy(device, mmap.as_ptr().cast(), mmap.len() as u64, label)?
+    };
 
     Ok(Q3WeightBuf::from_mmap(buf, header.payload_offset, mmap))
 }

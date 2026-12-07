@@ -77,7 +77,7 @@ mod gpu {
         m: u32,
         n: u32,
         k: u32,
-    ) {
+    ) -> bool {
         objc::rc::autoreleasepool(|| run_gemm_dispatch(state, pipeline, a, b, c, m, n, k))
     }
 
@@ -90,29 +90,38 @@ mod gpu {
         m: u32,
         n: u32,
         k: u32,
-    ) {
+    ) -> bool {
         let a_bytes = std::mem::size_of_val(a) as u64;
         let b_bytes = std::mem::size_of_val(b) as u64;
         let c_bytes = (m as u64) * (n as u64) * 4;
 
-        let buf_a = state.device.new_buffer_with_bytes_no_copy(
-            a.as_ptr() as *const _,
-            a_bytes,
-            MTLResourceOptions::StorageModeShared,
-            None,
-        );
-        let buf_b = state.device.new_buffer_with_bytes_no_copy(
-            b.as_ptr() as *const _,
-            b_bytes,
-            MTLResourceOptions::StorageModeShared,
-            None,
-        );
-        let buf_c = state.device.new_buffer_with_bytes_no_copy(
-            c.as_mut_ptr() as *mut _ as *const _,
-            c_bytes,
-            MTLResourceOptions::StorageModeShared,
-            None,
-        );
+        // SAFETY: the three slices outlive the command buffer, which completes before this
+        // returns, and nothing on the host touches them until then.
+        let wrapped = unsafe {
+            (
+                lattice_metal_runtime::wrap_no_copy(
+                    &state.device,
+                    a.as_ptr().cast(),
+                    a_bytes,
+                    "gemm.a",
+                ),
+                lattice_metal_runtime::wrap_no_copy(
+                    &state.device,
+                    b.as_ptr().cast(),
+                    b_bytes,
+                    "gemm.b",
+                ),
+                lattice_metal_runtime::wrap_no_copy(
+                    &state.device,
+                    c.as_mut_ptr().cast_const().cast(),
+                    c_bytes,
+                    "gemm.c",
+                ),
+            )
+        };
+        let (Ok(buf_a), Ok(buf_b), Ok(buf_c)) = wrapped else {
+            return false;
+        };
 
         let cmd = state.queue.new_command_buffer();
         let enc = cmd.new_compute_command_encoder();
@@ -137,6 +146,7 @@ mod gpu {
 
         cmd.commit();
         cmd.wait_until_completed();
+        true
     }
 
     /// **Unstable**: Metal matmul B^T; Metal pipeline and dispatch threshold may change.
@@ -171,8 +181,7 @@ mod gpu {
             m as u32,
             n as u32,
             k as u32,
-        );
-        true
+        )
     }
 
     /// Report whether Metal GPU is available and initialized.
@@ -204,8 +213,7 @@ mod gpu {
             m as u32,
             n as u32,
             k as u32,
-        );
-        true
+        )
     }
 }
 

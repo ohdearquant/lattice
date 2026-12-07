@@ -2,10 +2,16 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_weights::{
-    EmbeddingTable, QwenLayerWeights, QwenWeights, SafetensorsFile, ShardedQwenBacking,
-    ShardedSafetensors, Tensor1D, Tensor2D, TensorSource,
+    EmbeddingTable, QwenLayerWeights, QwenWeights, SafetensorsFile, ShardedSafetensors, Tensor1D,
+    Tensor2D, TensorSource,
 };
 use std::borrow::Cow;
+
+mod aligned;
+
+pub(crate) use aligned::AlignedF32;
+#[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
+pub(crate) use aligned::drop_log;
 
 /// **Unstable**: assemble Qwen3 weights borrowing from a single safetensors file.
 ///
@@ -136,7 +142,7 @@ pub fn load_weights(
 /// checkpoint. Its fields are private; assembled views cannot outlive it.
 #[derive(Debug)]
 pub struct OwnedQwenWeights {
-    backing: ShardedQwenBacking,
+    backing: QwenBacking,
     /// The token table's raw BF16 bits when the checkpoint stores it as BF16; the
     /// f32 `backing.embed_tokens` is then empty, so the table is held once, at half width.
     embed_bf16: Vec<u16>,
@@ -151,7 +157,48 @@ pub struct OwnedQwenWeights {
     embed_vocab: usize,
 }
 
+/// The owner's tensors. The four per-layer projection matrices are page-aligned
+/// so a Metal device can wrap them in place; the norm vectors and the token
+/// table are ordinary vectors.
+#[derive(Debug)]
+struct QwenBacking {
+    embed_tokens: Vec<f32>,
+    norm_weight: Vec<f32>,
+    fused_qkv: Vec<AlignedF32>,
+    o_proj: Vec<AlignedF32>,
+    q_norm: Vec<Vec<f32>>,
+    k_norm: Vec<Vec<f32>>,
+    input_ln: Vec<Vec<f32>>,
+    fused_gate_up: Vec<AlignedF32>,
+    down_proj: Vec<AlignedF32>,
+    post_ln: Vec<Vec<f32>>,
+}
+
+/// One layer's page-aligned projection storage: fused Q/K/V rows, O, fused
+/// gate/up rows and down.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub(crate) struct LayerProjections<'a> {
+    pub(crate) qkv: &'a AlignedF32,
+    pub(crate) o: &'a AlignedF32,
+    pub(crate) gate_up: &'a AlignedF32,
+    pub(crate) down: &'a AlignedF32,
+}
+
 impl OwnedQwenWeights {
+    /// Each layer's projection storage, in layer order.
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn layer_projections(&self) -> Vec<LayerProjections<'_>> {
+        let b = &self.backing;
+        (0..self.num_layers)
+            .map(|i| LayerProjections {
+                qkv: &b.fused_qkv[i],
+                o: &b.o_proj[i],
+                gate_up: &b.fused_gate_up[i],
+                down: &b.down_proj[i],
+            })
+            .collect()
+    }
+
     /// **Unstable**: borrow tensor views from the owner.
     ///
     /// The owner stores Q/K/V and gate/up once, fused; the fused fields borrow
@@ -251,8 +298,8 @@ impl OwnedQwenWeights {
         let k_end = q_len + kv_dim * hidden_size;
         let gate_len = intermediate_size * hidden_size;
         for i in 0..num_layers {
-            let qkv = b.fused_qkv[i].as_slice();
-            let gate_up = b.fused_gate_up[i].as_slice();
+            let qkv = &b.fused_qkv[i][..];
+            let gate_up = &b.fused_gate_up[i][..];
             layers.push(QwenLayerWeights {
                 q_proj_weight: Tensor2D {
                     data: &qkv[..q_len],
@@ -355,8 +402,10 @@ pub fn load_owned_weights(
 
 /// Read a Qwen3 checkpoint from any tensor source into an independent owner.
 ///
-/// Each projection's owned conversion is moved out of the source and appended
-/// to its layer's fused buffer, so Q/K/V and gate/up are held once.
+/// Each projection is copied into page-aligned storage, Q/K/V and gate/up into
+/// one fused buffer per layer, and its source allocation is released before the
+/// next tensor is read. Q/K/V and gate/up are held once, and a Metal device can
+/// wrap every projection in place.
 pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
     source: &mut S,
     num_layers: usize,
@@ -431,8 +480,15 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: qs,
             });
         }
-        let mut fused_qkv = q;
-        fused_qkv.reserve_exact(2 * kv_dim * hidden_size);
+        let q_len = q_dim * hidden_size;
+        let kv_len = kv_dim * hidden_size;
+        let mut fused_qkv = AlignedF32::zeroed(q_len + 2 * kv_len)?;
+        copy_into(
+            &mut fused_qkv[..q_len],
+            &q,
+            &format!("{p}.self_attn.q_proj.weight"),
+        )?;
+        drop(q);
 
         let (k, ks) = source.get_f32_tensor_owned(&format!("{p}.self_attn.k_proj.weight"))?;
         if ks != [kv_dim, hidden_size] {
@@ -442,7 +498,11 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: ks,
             });
         }
-        fused_qkv.extend_from_slice(&k);
+        copy_into(
+            &mut fused_qkv[q_len..q_len + kv_len],
+            &k,
+            &format!("{p}.self_attn.k_proj.weight"),
+        )?;
         drop(k);
 
         let (v, vs) = source.get_f32_tensor_owned(&format!("{p}.self_attn.v_proj.weight"))?;
@@ -453,7 +513,11 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: vs,
             });
         }
-        fused_qkv.extend_from_slice(&v);
+        copy_into(
+            &mut fused_qkv[q_len + kv_len..],
+            &v,
+            &format!("{p}.self_attn.v_proj.weight"),
+        )?;
         drop(v);
         fused_qkv_vecs.push(fused_qkv);
 
@@ -465,7 +529,7 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: os,
             });
         }
-        o_proj_vecs.push(o);
+        o_proj_vecs.push(aligned_copy(o)?);
 
         let (qn, qns) = source.get_f32_tensor_owned(&format!("{p}.self_attn.q_norm.weight"))?;
         if qns != [head_dim] {
@@ -505,8 +569,14 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: gs,
             });
         }
-        let mut fused_gate_up = g;
-        fused_gate_up.reserve_exact(intermediate_size * hidden_size);
+        let gate_len = intermediate_size * hidden_size;
+        let mut fused_gate_up = AlignedF32::zeroed(2 * gate_len)?;
+        copy_into(
+            &mut fused_gate_up[..gate_len],
+            &g,
+            &format!("{p}.mlp.gate_proj.weight"),
+        )?;
+        drop(g);
 
         let (u, us) = source.get_f32_tensor_owned(&format!("{p}.mlp.up_proj.weight"))?;
         if us != [intermediate_size, hidden_size] {
@@ -516,7 +586,11 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: us,
             });
         }
-        fused_gate_up.extend_from_slice(&u);
+        copy_into(
+            &mut fused_gate_up[gate_len..],
+            &u,
+            &format!("{p}.mlp.up_proj.weight"),
+        )?;
         drop(u);
         fused_gate_up_vecs.push(fused_gate_up);
 
@@ -528,7 +602,7 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
                 actual: ds,
             });
         }
-        down_proj_vecs.push(d);
+        down_proj_vecs.push(aligned_copy(d)?);
 
         let (pln, plns) =
             source.get_f32_tensor_owned(&format!("{p}.post_attention_layernorm.weight"))?;
@@ -542,7 +616,7 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
         post_ln_vecs.push(pln);
     }
 
-    let backing = ShardedQwenBacking {
+    let backing = QwenBacking {
         embed_tokens: embed_data,
         norm_weight: norm_data,
         fused_qkv: fused_qkv_vecs,
@@ -568,6 +642,27 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
         gate_up_out_dim,
         embed_vocab,
     })
+}
+
+/// Copy a tensor into its slot of a fused buffer; the shape check before it
+/// fixes both lengths, so a mismatch means the source broke its own shape.
+fn copy_into(dst: &mut [f32], src: &[f32], name: &str) -> Result<(), InferenceError> {
+    if dst.len() != src.len() {
+        return Err(InferenceError::InvalidSafetensors(format!(
+            "tensor {name} holds {} values where its shape gives {}",
+            src.len(),
+            dst.len()
+        )));
+    }
+    dst.copy_from_slice(src);
+    Ok(())
+}
+
+/// Move a tensor into page-aligned storage, releasing the source allocation.
+fn aligned_copy(src: Vec<f32>) -> Result<AlignedF32, InferenceError> {
+    let mut dst = AlignedF32::zeroed(src.len())?;
+    dst.copy_from_slice(&src);
+    Ok(dst)
 }
 
 fn require_shape<'a>(
