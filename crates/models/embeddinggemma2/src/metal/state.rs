@@ -458,6 +458,11 @@ fn check_view_len(buffer: &Buffer, count: usize) -> Result<(), InferenceError> {
     Ok(())
 }
 
+/// Byte offset of row `row` in a buffer of `f32` rows `width` elements wide.
+fn row_offset(row: u32, width: u64) -> u64 {
+    u64::from(row) * width * size_of::<f32>() as u64
+}
+
 /// Copies `values` to the start of a shared buffer. Callers pass a buffer allocated for at least
 /// `values.len()` elements, with no GPU work in flight on it.
 fn write_f32(buffer: &Buffer, values: &[f32]) -> Result<(), InferenceError> {
@@ -688,6 +693,7 @@ impl Pipelines {
 
     /// Stride-half RoPE on `[tokens, heads, head_dim]` with compact `[tokens, head_dim / 2]`
     /// cosine and sine tables.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn rope(
         &self,
@@ -699,8 +705,29 @@ impl Pipelines {
         heads: u32,
         head_dim: u32,
     ) {
+        self.rope_rows(enc, x, 0, cos, sin, tokens, heads, head_dim);
+    }
+
+    /// Stride-half RoPE over the `tokens` rows of `x` that start at row `first`. Positions
+    /// restart at zero there: the tables are read from their first row.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        first: u32,
+        cos: &Buffer,
+        sin: &Buffer,
+        tokens: u32,
+        heads: u32,
+        head_dim: u32,
+    ) {
         enc.set_compute_pipeline_state(&self.rope);
-        bind(enc, 0, x);
+        enc.set_buffer(
+            0,
+            Some(x),
+            row_offset(first, u64::from(heads) * u64::from(head_dim)),
+        );
         bind(enc, 1, cos);
         bind(enc, 2, sin);
         scalar(enc, 3, &tokens);
@@ -783,6 +810,26 @@ impl Pipelines {
         kv_heads: u32,
         window: Option<u32>,
     ) -> Result<(), InferenceError> {
+        self.attention_rows(enc, head_dim, q, k, v, out, 0, seq, heads, kv_heads, window)
+    }
+
+    /// [`Self::attention`] over the `seq` query, key and value rows that start at row `first`.
+    /// No row outside them is read or written.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        head_dim: usize,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        out: &Buffer,
+        first: u32,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        window: Option<u32>,
+    ) -> Result<(), InferenceError> {
         let pipeline = self
             .attention
             .iter()
@@ -797,11 +844,13 @@ impl Pipelines {
             scale: ATTENTION_SCALE,
             pad: [0; 2],
         };
+        let q_row = u64::from(heads) * head_dim as u64;
+        let kv_row = u64::from(kv_heads) * head_dim as u64;
         enc.set_compute_pipeline_state(pipeline);
-        bind(enc, 0, q);
-        bind(enc, 1, k);
-        bind(enc, 2, v);
-        bind(enc, 3, out);
+        enc.set_buffer(0, Some(q), row_offset(first, q_row));
+        enc.set_buffer(1, Some(k), row_offset(first, kv_row));
+        enc.set_buffer(2, Some(v), row_offset(first, kv_row));
+        enc.set_buffer(3, Some(out), row_offset(first, q_row));
         scalar(enc, 4, &params);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(heads), u64::from(seq).div_ceil(ATTENTION_ROWS), 1),
@@ -1169,10 +1218,26 @@ impl MetalEmbeddingGemma2State {
         embeddings: &[f32],
         seq_len: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        self.forward_segments(embeddings, &[seq_len])
+    }
+
+    /// As [`Self::forward`] over independent sequences packed back to back in `embeddings`,
+    /// with `segments` giving their token counts in order. Positions restart at zero in each
+    /// segment and attention never crosses a segment boundary, so each segment's rows match a
+    /// forward pass over that sequence alone, up to floating-point summation order.
+    pub(crate) fn forward_segments(
+        &mut self,
+        embeddings: &[f32],
+        segments: &[usize],
+    ) -> Result<Vec<f32>, InferenceError> {
         let hidden = self.cfg.hidden_size;
-        if seq_len == 0 {
+        if segments.is_empty() || segments.contains(&0) {
             return Err(invalid("cannot embed an empty token sequence"));
         }
+        let seq_len = segments
+            .iter()
+            .try_fold(0usize, |total, &len| total.checked_add(len))
+            .ok_or_else(|| invalid("packed token count overflows"))?;
         if embeddings.len() != elements("embeddings", seq_len, hidden)? {
             return Err(invalid(
                 "embeddings must have the exact [seq_len, hidden] shape",
@@ -1182,13 +1247,21 @@ impl MetalEmbeddingGemma2State {
             return Err(invalid("embeddings contain a non-finite value"));
         }
         let seq = u32::try_from(seq_len).map_err(|_| invalid("seq_len exceeds u32 indexing"))?;
+        let mut bounds = Vec::with_capacity(segments.len());
+        let mut first = 0u32;
+        for &len in segments {
+            let rows = u32::try_from(len).map_err(|_| invalid("seq_len exceeds u32 indexing"))?;
+            bounds.push((first, rows));
+            first += rows;
+        }
         self.ensure_capacity(seq_len)?;
         let Some(scratch) = self.scratch.as_ref() else {
             return Err(runtime("scratch buffers missing after allocation"));
         };
         write_f32(&scratch.hidden, embeddings)?;
         write_f32(&scratch.embeddings, embeddings)?;
-        self.ctx.run(|enc| self.encode_forward(enc, scratch, seq))?;
+        self.ctx
+            .run(|enc| self.encode_forward(enc, scratch, seq, &bounds))?;
         let count = seq_len * self.cfg.embedding_dim;
         let states = read_f32(&scratch.states, count)?;
         if states.iter().any(|v| !v.is_finite()) {
@@ -1217,12 +1290,13 @@ impl MetalEmbeddingGemma2State {
         enc: &ComputeCommandEncoderRef,
         sc: &Scratch,
         s: u32,
+        segments: &[(u32, u32)],
     ) -> Result<(), InferenceError> {
         let cfg = &self.cfg;
         let p = &self.pipelines;
         let h = cfg.hidden_size as u32;
         for l in 0..cfg.num_hidden_layers {
-            self.encode_layer(enc, sc, l, s)?;
+            self.encode_layer(enc, sc, l, s, segments)?;
         }
         p.norm(enc, &sc.hidden, &self.weights.norm, s, h, cfg.rms_norm_eps);
         p.matmul(
@@ -1239,13 +1313,15 @@ impl MetalEmbeddingGemma2State {
     }
 
     /// One encoder layer applied in place to `sc.hidden`, step for step as
-    /// `EmbeddingGemma2Model::run_layer`.
+    /// `EmbeddingGemma2Model::run_layer_segments`. `segments` holds the first row and the row
+    /// count of each packed sequence; RoPE and attention run on each one's rows alone.
     fn encode_layer(
         &self,
         enc: &ComputeCommandEncoderRef,
         sc: &Scratch,
         l: usize,
         s: u32,
+        segments: &[(u32, u32)],
     ) -> Result<(), InferenceError> {
         let cfg = &self.cfg;
         let p = &self.pipelines;
@@ -1274,24 +1350,27 @@ impl MetalEmbeddingGemma2State {
         p.norm(enc, &sc.q, &w.q_norm, s * heads, hd, eps);
         p.norm(enc, &sc.k, &w.k_norm, s * kv_heads, hd, eps);
         p.norm_noweight(enc, &sc.v, s * kv_heads, hd, eps);
-        p.rope(enc, &sc.q, cos, sin, s, heads, hd);
-        p.rope(enc, &sc.k, cos, sin, s, kv_heads, hd);
         let window = match kind {
             EmbeddingGemma2LayerKind::Sliding => Some(cfg.sliding_window as u32),
             EmbeddingGemma2LayerKind::Full => None,
         };
-        p.attention(
-            enc,
-            shape.head_dim,
-            &sc.q,
-            &sc.k,
-            &sc.v,
-            &sc.context,
-            s,
-            heads,
-            kv_heads,
-            window,
-        )?;
+        for &(first, rows) in segments {
+            p.rope_rows(enc, &sc.q, first, cos, sin, rows, heads, hd);
+            p.rope_rows(enc, &sc.k, first, cos, sin, rows, kv_heads, hd);
+            p.attention_rows(
+                enc,
+                shape.head_dim,
+                &sc.q,
+                &sc.k,
+                &sc.v,
+                &sc.context,
+                first,
+                rows,
+                heads,
+                kv_heads,
+                window,
+            )?;
+        }
         p.matmul(enc, &sc.context, &w.o, 0, &sc.branch, s, h, q_dim);
         p.norm(enc, &sc.branch, &w.post_attention_norm, s, h, eps);
         p.add(enc, &sc.branch, &sc.hidden, s * h);

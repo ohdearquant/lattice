@@ -7,7 +7,7 @@
 //!
 //! Build a state with [`MetalEmbeddingGemma2State::new`] from a loaded
 //! [`EmbeddingGemma2Model`](crate::model::EmbeddingGemma2Model) and run it with
-//! `token_states_metal` or `encode_ids_at_widths_metal` on that model.
+//! `token_states_metal`, `encode_ids_at_widths_metal` or `encode_ids_batch_metal` on that model.
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod state;
@@ -63,6 +63,14 @@ impl MetalEmbeddingGemma2State {
         &mut self,
         _embeddings: &[f32],
         _seq_len: usize,
+    ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
+        Err(unavailable())
+    }
+
+    pub(crate) fn forward_segments(
+        &mut self,
+        _embeddings: &[f32],
+        _segments: &[usize],
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         Err(unavailable())
     }
