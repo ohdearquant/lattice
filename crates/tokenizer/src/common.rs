@@ -1140,33 +1140,55 @@ fn invert_vocab_entries<'a>(
     Ok(id_to_token)
 }
 
-/// Parse `added_tokens` special-token metadata from `tokenizer.json`.
+/// One well-formed `added_tokens` entry: an object with string `content` and an `id`
+/// that fits `u32`.
+///
+/// The three added-token parsers below read entries only through `added_token_entries`,
+/// so they skip the same malformed entries. An entry with empty content is passed
+/// through, and each parser handles it as follows:
+///
+/// - `parse_added_tokens` keeps it. Every loader drops zero-length keys from its match
+///   map before matching, because an empty key matches at every position. The BPE
+///   loader builds its decode skip set before that drop, so an empty-content entry
+///   marked special still hides its id from BPE decode; the Gemma BPE loader drops the
+///   key first.
+/// - `parse_added_token_ids` drops it: an entry that maps no text must not bound the
+///   vocabulary size or satisfy a template BOS/EOS check.
+/// - `parse_rendered_added_tokens` keeps a non-special one, which decodes as empty text.
+struct AddedTokenEntry<'a> {
+    content: &'a str,
+    id: u32,
+    special: Option<&'a JsonValue>,
+}
+
+fn added_token_entries(root: &JsonValue) -> impl Iterator<Item = AddedTokenEntry<'_>> {
+    root.get("added_tokens")
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            let content = object.get("content").and_then(JsonValue::as_str)?;
+            // An id past u32::MAX is skipped rather than wrapped under `as u32` into a
+            // colliding id.
+            let id = object
+                .get("id")
+                .and_then(JsonValue::as_u64)
+                .and_then(|v| u32::try_from(v).ok())?;
+            Some(AddedTokenEntry {
+                content,
+                id,
+                special: object.get("special"),
+            })
+        })
+}
+
+/// Parse `added_tokens` special-token metadata from `tokenizer.json`, keyed by content.
+/// Malformed and empty-content entries are handled as `AddedTokenEntry` states.
 pub(crate) fn parse_added_tokens(root: &JsonValue) -> HashMap<String, u32> {
-    let mut tokens = HashMap::new();
-    let Some(array) = root.get("added_tokens").and_then(JsonValue::as_array) else {
-        return tokens;
-    };
-
-    for item in array {
-        let Some(object) = item.as_object() else {
-            continue;
-        };
-        let Some(content) = object.get("content").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        // Skip an id past u32::MAX rather than wrap it under `as u32` into a colliding
-        // id (parse_added_tokens is lenient by contract and already skips malformed entries).
-        let Some(id) = object
-            .get("id")
-            .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            continue;
-        };
-        tokens.insert(content.to_string(), id);
-    }
-
-    tokens
+    added_token_entries(root)
+        .map(|entry| (entry.content.to_string(), entry.id))
+        .collect()
 }
 
 /// Added-token IDs may be sparse; the span they may reach is bounded relative to the
@@ -1189,27 +1211,12 @@ pub(crate) const ADDED_TOKEN_SPAN_FACTOR: usize = 16;
 /// has no id that fits `u32` is skipped, as in that parser. An entry with empty content
 /// is skipped as well: the BPE constructor drops every zero-length added token from its
 /// token map, so such an entry maps no text and must not bound the vocabulary size or
-/// satisfy a template BOS/EOS check. `parse_rendered_added_tokens` is a separate path
-/// and does not apply this rule.
+/// satisfy a template BOS/EOS check. `AddedTokenEntry` lists how the other two parsers
+/// treat empty content.
 pub(crate) fn parse_added_token_ids(root: &JsonValue) -> Vec<u32> {
-    let Some(array) = root.get("added_tokens").and_then(JsonValue::as_array) else {
-        return Vec::new();
-    };
-    array
-        .iter()
-        .filter_map(JsonValue::as_object)
-        .filter(|object| {
-            object
-                .get("content")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|content| !content.is_empty())
-        })
-        .filter_map(|object| {
-            object
-                .get("id")
-                .and_then(JsonValue::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
-        })
+    added_token_entries(root)
+        .filter(|entry| !entry.content.is_empty())
+        .map(|entry| entry.id)
         .collect()
 }
 
@@ -1232,42 +1239,22 @@ pub(crate) fn parse_added_token_ids(root: &JsonValue) -> Vec<u32> {
 /// duplicate on the way. An id can render exactly one spelling, so this direction
 /// collapses nothing.
 pub(crate) fn parse_rendered_added_tokens(root: &JsonValue) -> HashMap<u32, String> {
-    let mut tokens = HashMap::new();
-    let Some(array) = root.get("added_tokens").and_then(JsonValue::as_array) else {
-        return tokens;
-    };
-
-    for item in array {
-        let Some(object) = item.as_object() else {
-            continue;
-        };
-        // Absent "special" defaults to false (matches HF AddedToken), so render it.
-        // A "special" value that parses as neither true nor false (a string, a
-        // number, ...) fails closed to special rather than reusing `false` via
-        // `unwrap_or` -- a malformed flag must never silently admit a token to
-        // literal-text rendering (#1722).
-        let is_special = match object.get("special") {
-            None => false,
-            Some(JsonValue::Bool(value)) => *value,
-            Some(_) => true,
-        };
-        if is_special {
-            continue;
-        }
-        let Some(content) = object.get("content").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        let Some(id) = object
-            .get("id")
-            .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-        else {
-            continue;
-        };
-        tokens.insert(id, content.to_string());
-    }
-
-    tokens
+    added_token_entries(root)
+        .filter(|entry| {
+            // Absent "special" defaults to false (matches HF AddedToken), so render it.
+            // A "special" value that parses as neither true nor false (a string, a
+            // number, ...) fails closed to special rather than reusing `false` via
+            // `unwrap_or` -- a malformed flag must never silently admit a token to
+            // literal-text rendering (#1722).
+            let is_special = match entry.special {
+                None => false,
+                Some(JsonValue::Bool(value)) => *value,
+                Some(_) => true,
+            };
+            !is_special
+        })
+        .map(|entry| (entry.id, entry.content.to_string()))
+        .collect()
 }
 
 pub(crate) fn known_special_id(vocab: &HashMap<String, u32>, names: &[&str]) -> Option<u32> {
