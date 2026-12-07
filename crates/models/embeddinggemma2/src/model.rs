@@ -19,6 +19,7 @@ use crate::config::{
 };
 use crate::image::{EmbeddingGemma2Rgb8Image, PreparedImage, prepare_image};
 use crate::metal::{MetalEmbeddingGemma2State, VisionTimings};
+use crate::storage::WeightStorage;
 use crate::vision::{LazyVision, VisionStages, VisionWeights};
 use lattice_arch::multimodal::placeholder_scatter::scatter_rows;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, matmul_into};
@@ -147,33 +148,37 @@ impl TextTokenizer {
 // Weights
 // ---------------------------------------------------------------------------
 
+/// One layer's weights. The matrices sit in [`WeightStorage`], which a Metal state wraps in place
+/// rather than copying; the norm vectors are plain `Vec`s.
 pub(crate) struct LayerWeights {
     pub(crate) input_layernorm: Vec<f32>,
     pub(crate) post_attention_layernorm: Vec<f32>,
     pub(crate) pre_feedforward_layernorm: Vec<f32>,
     pub(crate) post_feedforward_layernorm: Vec<f32>,
-    pub(crate) q_proj: Vec<f32>,
-    pub(crate) k_proj: Vec<f32>,
-    pub(crate) v_proj: Vec<f32>,
-    pub(crate) o_proj: Vec<f32>,
+    pub(crate) q_proj: Arc<WeightStorage>,
+    pub(crate) k_proj: Arc<WeightStorage>,
+    pub(crate) v_proj: Arc<WeightStorage>,
+    pub(crate) o_proj: Arc<WeightStorage>,
     pub(crate) q_norm: Vec<f32>,
     pub(crate) k_norm: Vec<f32>,
-    pub(crate) gate_proj: Vec<f32>,
-    pub(crate) up_proj: Vec<f32>,
-    pub(crate) down_proj: Vec<f32>,
-    pub(crate) per_layer_input_gate: Vec<f32>,
-    pub(crate) per_layer_projection: Vec<f32>,
+    pub(crate) gate_proj: Arc<WeightStorage>,
+    pub(crate) up_proj: Arc<WeightStorage>,
+    pub(crate) down_proj: Arc<WeightStorage>,
+    pub(crate) per_layer_input_gate: Arc<WeightStorage>,
+    pub(crate) per_layer_projection: Arc<WeightStorage>,
     pub(crate) post_per_layer_input_norm: Vec<f32>,
     pub(crate) layer_scalar: f32,
 }
 
+/// The text tower's weights. The token embedding table is gathered on the host only, so it stays
+/// a `Vec`; the two projections a Metal state reads sit in [`WeightStorage`].
 pub(crate) struct Weights {
     pub(crate) embed_tokens: Vec<f32>,
-    pub(crate) per_layer_model_projection: Vec<f32>,
+    pub(crate) per_layer_model_projection: Arc<WeightStorage>,
     pub(crate) per_layer_projection_norm: Vec<f32>,
     pub(crate) layers: Vec<LayerWeights>,
     pub(crate) norm: Vec<f32>,
-    pub(crate) embedding_projection: Vec<f32>,
+    pub(crate) embedding_projection: Arc<WeightStorage>,
 }
 
 fn load_tensor<T: TensorSource + ?Sized>(
@@ -243,7 +248,8 @@ fn load_weights<T: TensorSource + ?Sized>(
         source,
         &format!("{p}ple.per_layer_model_projection.weight"),
         &[cfg.num_hidden_layers * per_layer, hidden],
-    )?;
+    )
+    .and_then(WeightStorage::from_vec)?;
     let per_layer_projection_norm = load_tensor(
         source,
         &format!("{p}ple.per_layer_projection_norm.weight"),
@@ -266,23 +272,31 @@ fn load_weights<T: TensorSource + ?Sized>(
             post_attention_layernorm: get("post_attention_layernorm.weight", &[hidden])?,
             pre_feedforward_layernorm: get("pre_feedforward_layernorm.weight", &[hidden])?,
             post_feedforward_layernorm: get("post_feedforward_layernorm.weight", &[hidden])?,
-            q_proj: get("self_attn.q_proj.weight", &[q_dim, hidden])?,
-            k_proj: get("self_attn.k_proj.weight", &[kv_dim, hidden])?,
-            v_proj: get("self_attn.v_proj.weight", &[kv_dim, hidden])?,
-            o_proj: get("self_attn.o_proj.weight", &[hidden, q_dim])?,
+            q_proj: get("self_attn.q_proj.weight", &[q_dim, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            k_proj: get("self_attn.k_proj.weight", &[kv_dim, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            v_proj: get("self_attn.v_proj.weight", &[kv_dim, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            o_proj: get("self_attn.o_proj.weight", &[hidden, q_dim])
+                .and_then(WeightStorage::from_vec)?,
             q_norm: get("self_attn.q_norm.weight", &[shape.head_dim])?,
             k_norm: get("self_attn.k_norm.weight", &[shape.head_dim])?,
-            gate_proj: get("mlp.gate_proj.weight", &[ff, hidden])?,
-            up_proj: get("mlp.up_proj.weight", &[ff, hidden])?,
-            down_proj: get("mlp.down_proj.weight", &[hidden, ff])?,
+            gate_proj: get("mlp.gate_proj.weight", &[ff, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            up_proj: get("mlp.up_proj.weight", &[ff, hidden]).and_then(WeightStorage::from_vec)?,
+            down_proj: get("mlp.down_proj.weight", &[hidden, ff])
+                .and_then(WeightStorage::from_vec)?,
             per_layer_input_gate: get(
                 "ple_block.per_layer_input_gate.weight",
                 &[per_layer, hidden],
-            )?,
+            )
+            .and_then(WeightStorage::from_vec)?,
             per_layer_projection: get(
                 "ple_block.per_layer_projection.weight",
                 &[hidden, per_layer],
-            )?,
+            )
+            .and_then(WeightStorage::from_vec)?,
             post_per_layer_input_norm: get(
                 "ple_block.post_per_layer_input_norm.weight",
                 &[hidden],
@@ -296,7 +310,8 @@ fn load_weights<T: TensorSource + ?Sized>(
         source,
         &format!("{p}embedding_projection.weight"),
         &[cfg.embedding_dim, hidden],
-    )?;
+    )
+    .and_then(WeightStorage::from_vec)?;
     Ok(Weights {
         embed_tokens,
         per_layer_model_projection,
