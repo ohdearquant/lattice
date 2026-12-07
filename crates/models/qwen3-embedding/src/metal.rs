@@ -7,7 +7,8 @@
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod inner {
     use crate::QwenConfig;
-    use crate::weight_loading::{AlignedF32, OwnedQwenWeights};
+    use crate::weight_loading::OwnedQwenWeights;
+    use lattice_weights::aligned_f32::AlignedF32;
     use lattice_weights::{QwenLayerWeights, QwenWeights};
     use metal::*;
 
