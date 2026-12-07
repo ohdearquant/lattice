@@ -29,6 +29,10 @@ workspace version; the workspace release notes are in
 - The `backward_stage0` benchmark requires `train-backward,test-utils,backward-dispatch-observer`, adds matched scalar cases, and initializes fixtures only for selected cases (#1392).
 - `ForcedDispatch::mark_executed` is deprecated and always refuses manual attestation; call an arithmetic method and `verify_for` instead. A probe is single-use, and failed or repeated execution invalidates its evidence (#1392).
 
+### Fixed
+
+- The Qwen3.5 GatedDeltaNet decode step no longer produces NaN when the decay gate underflows to exactly zero while the recurrent state is large enough that its retrieval overflows: a zero gate now retrieves nothing, as in the reference step, in the f32, f16, Q8 and NEON CPU steps and the three Metal decode kernels (#3039).
+
 ## [0.13.0] - 2026-10-18
 
 ### Breaking

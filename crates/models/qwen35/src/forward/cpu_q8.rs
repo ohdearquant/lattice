@@ -201,23 +201,30 @@ fn gated_delta_net_step_fused_q8_with_scratch(
         let s_offset = h * key_dim * value_dim;
         let s = &mut state.s_matrices[s_offset..s_offset + key_dim * value_dim];
 
-        // Retrieve: kv_mem = S^T @ k (SIMD-accelerated)
-        simd_matvec_transpose(
-            s,
-            &scratch.k_head[..key_dim],
-            &mut scratch.kv_mem[..value_dim],
-            key_dim,
-            value_dim,
-        );
-
         // Delta: (v - g * kv_mem) * beta
         let beta_h = scratch.beta_proj[h];
-        for ((d, &vj), &mem) in scratch.delta[..value_dim]
-            .iter_mut()
-            .zip(&v[..value_dim])
-            .zip(&scratch.kv_mem[..value_dim])
-        {
-            *d = (vj - mem * g) * beta_h;
+        if g == 0.0 {
+            // A zero decay retrieves nothing from the decayed state. Skipping the
+            // product keeps an overflowing S^T @ k from turning 0 * inf into NaN.
+            for (d, &vj) in scratch.delta[..value_dim].iter_mut().zip(&v[..value_dim]) {
+                *d = vj * beta_h;
+            }
+        } else {
+            // Retrieve: kv_mem = S^T @ k (SIMD-accelerated)
+            simd_matvec_transpose(
+                s,
+                &scratch.k_head[..key_dim],
+                &mut scratch.kv_mem[..value_dim],
+                key_dim,
+                value_dim,
+            );
+            for ((d, &vj), &mem) in scratch.delta[..value_dim]
+                .iter_mut()
+                .zip(&v[..value_dim])
+                .zip(&scratch.kv_mem[..value_dim])
+            {
+                *d = (vj - mem * g) * beta_h;
+            }
         }
 
         // Fused decay + rank-1 update: S = g*S + outer(k, delta) (SIMD-accelerated)
@@ -1146,6 +1153,61 @@ mod tests {
                 "zero weights + zero input should produce zero output"
             );
         }
+    }
+
+    /// A decay gate that underflows to exactly zero must not multiply an
+    /// overflowing `S^T @ k`: `0 * inf` is NaN and would poison the state.
+    #[test]
+    fn test_gdn_q8_step_zero_decay_keeps_an_overflowing_state_finite() {
+        let cfg = Qwen35Config::qwen35_2b();
+        let hidden = cfg.hidden_size;
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+        let num_heads = cfg.linear_num_key_heads;
+        let kernel_size = cfg.linear_conv_kernel_dim;
+
+        let make_q8 =
+            |value: i8, rows: usize, cols: usize| -> crate::weights::q8_weights::Q8Matrix {
+                crate::weights::q8_weights::Q8Matrix {
+                    data: vec![value; rows * cols],
+                    scales: vec![1.0f32; rows],
+                    rows,
+                    cols,
+                }
+            };
+
+        // Positive projections and conv taps make every key component positive.
+        let weights = Q8GatedDeltaNetWeights {
+            in_proj_qkv: make_q8(1, qkv_dim, hidden),
+            in_proj_z: make_q8(0, output_dim, hidden),
+            in_proj_b: make_q8(0, num_heads, hidden),
+            in_proj_a: make_q8(0, num_heads, hidden),
+            a_log: vec![10.0f32; num_heads],
+            dt_bias: vec![20.0f32; num_heads],
+            conv1d_weight: vec![1.0f32; qkv_dim * kernel_size],
+            conv_dim: qkv_dim,
+            kernel_size,
+            norm_weight: vec![0.0f32; cfg.linear_value_head_dim],
+            out_proj: make_q8(0, hidden, output_dim),
+        };
+
+        let mut state = GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&cfg));
+        state.s_matrices.fill(f32::MAX);
+        let mut scratch = GatedDeltaNetFusedScratch::default();
+        let input = vec![1.0f32; hidden];
+        let mut output = vec![0.0f32; hidden];
+
+        gated_delta_net_step_fused_q8(
+            &input,
+            &mut state,
+            &weights,
+            &cfg,
+            &mut scratch,
+            &mut output,
+        );
+
+        assert!(state.s_matrices.iter().all(|v| v.is_finite()));
+        assert!(output.iter().all(|v| v.is_finite()));
     }
 
     /// Builds the tiny single-head full-attention Q8 fixture used by the

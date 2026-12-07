@@ -1358,6 +1358,28 @@ mod gdn_850_failclosed {
         in_proj_b: &[f32],
         in_proj_a: &[f32],
     ) -> (Vec<f32>, Vec<f32>) {
+        run_gdn_recurrence_fused_with_decay(
+            device, queue, pipe, kd, vd, hd, conv_out, s_init, hidden_in, in_proj_b, in_proj_a,
+            -1.0, 0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gdn_recurrence_fused_with_decay(
+        device: &Device,
+        queue: &CommandQueue,
+        pipe: &ComputePipelineState,
+        kd: u32,
+        vd: u32,
+        hd: u32,
+        conv_out: &[f32],
+        s_init: &[f32],
+        hidden_in: &[f32],
+        in_proj_b: &[f32],
+        in_proj_a: &[f32],
+        a_log: f32,
+        dt_bias: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
         let q_total = kd;
         let v_offset = q_total * 2;
         let output_dim = vd;
@@ -1377,8 +1399,8 @@ mod gdn_850_failclosed {
         let hidden_buf = f32_buf(device, hidden_in, "hidden_in");
         let inb_buf = make_buffer_f16(device, in_proj_b, "in_proj_b");
         let ina_buf = make_buffer_f16(device, in_proj_a, "in_proj_a");
-        let alog_buf = f32_buf(device, &[-1.0f32], "a_log");
-        let dtb_buf = f32_buf(device, &[0.0f32], "dt_bias");
+        let alog_buf = f32_buf(device, &[a_log], "a_log");
+        let dtb_buf = f32_buf(device, &[dt_bias], "dt_bias");
         let normw_buf = f32_buf(device, &vec![1.0f32; vd as usize], "norm_w");
         let out_buf = make_zero_buffer(device, output_dim as usize, "output");
 
@@ -1488,6 +1510,47 @@ mod gdn_850_failclosed {
                 );
             }
         }
+    }
+
+    /// A decay gate that underflows to exactly zero must not multiply an
+    /// overflowing `S @ k` or `S @ q`: `0 * inf` is NaN and would poison the
+    /// state and the output. exp(10) * softplus(20) is about 4.4e5, so the gate
+    /// is exactly 0; positive Q and K over a state of f32::MAX overflow both
+    /// retrievals to +inf in every row.
+    #[test]
+    fn gdn_recurrence_fused_zero_decay_keeps_an_overflowing_state_finite() {
+        let Some(device) = Device::system_default() else {
+            eprintln!("skipping gdn_recurrence_fused_zero_decay: no Metal device");
+            return;
+        };
+        let _gpu = gpu_test_lock();
+        let lib = compile_msl(&device);
+        let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused");
+        let queue = device.new_command_queue();
+
+        let kd = 8u32;
+        let vd = 8u32;
+        let hd = 16u32;
+        let conv_out = vec![0.5f32; (3 * kd) as usize]; // [Q(kd) | K(kd) | V(kd)]
+        let s_init = vec![f32::MAX; (kd * vd) as usize];
+        let (out, s) = run_gdn_recurrence_fused_with_decay(
+            &device,
+            &queue,
+            &pipe,
+            kd,
+            vd,
+            hd,
+            &conv_out,
+            &s_init,
+            &lcg_vec(1, hd as usize),
+            &lcg_vec(2, hd as usize),
+            &lcg_vec(3, hd as usize),
+            10.0,
+            20.0,
+        );
+
+        assert_no_nonfinite("gdn_recurrence_fused[zero-decay]", "output", &out);
+        assert_no_nonfinite("gdn_recurrence_fused[zero-decay]", "S_all", &s);
     }
 
     /// #1583, divergence 1: the Metal Q/K L2 normalisation must carry the same
