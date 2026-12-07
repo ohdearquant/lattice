@@ -102,6 +102,9 @@ impl From<crate::simd::SimdError> for EmbedError {
                 expected,
                 actual,
             },
+            crate::simd::SimdError::DimensionMismatch {
+                expected, actual, ..
+            } => Self::DimensionMismatch { expected, actual },
             crate::simd::SimdError::Internal(msg) => Self::Internal(msg),
             other => Self::Internal(other.to_string()),
         }
@@ -131,6 +134,20 @@ mod tests {
                 op: "probe",
                 expected: QuantizationTier::Int8,
                 actual: QuantizationTier::Int4,
+            }
+        ));
+
+        let err: EmbedError = SimdError::DimensionMismatch {
+            op: "probe",
+            expected: 384,
+            actual: 768,
+        }
+        .into();
+        assert!(matches!(
+            err,
+            EmbedError::DimensionMismatch {
+                expected: 384,
+                actual: 768,
             }
         ));
 

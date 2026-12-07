@@ -220,7 +220,9 @@ against a homogeneous list. The prepared and stored tiers must match:
 | `Binary` / `Binary`            | Hamming-derived approximation      | no meaningful prepared dot product |
 
 The prepared distance and dot-product APIs return `SimdError::TierMismatch`
-for a mixed tier. A prepared binary dot product returns `SimdError::Internal`;
+for a mixed tier, and `SimdError::DimensionMismatch` when the query and the
+stored value share a tier but not a dimension count. A prepared binary dot
+product returns `SimdError::Internal`;
 binary vectors provide a cosine-distance approximation instead. The legacy
 `try_approximate_*_prepared` names are aliases of the corresponding non-`try_`
 functions and return the same `Result`. `lattice_embed::EmbedError` implements
