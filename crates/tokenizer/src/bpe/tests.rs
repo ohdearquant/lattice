@@ -840,6 +840,29 @@ fn declared_padding_requires_a_mapped_id_and_token() {
 }
 
 #[test]
+fn a_declared_pad_id_pads_in_place_of_the_derived_one() {
+    let base = r#"{
+        "model":{"type":"BPE","vocab":{"a":0,"<pad>":1},"merges":[]},
+        "added_tokens":[{"id":2,"content":"<extra>","special":true}],
+        "padding":PADDING
+    }"#;
+    for (padding, pad) in [
+        ("null", 1),
+        (r#"{"strategy":"BatchLongest"}"#, 1),
+        (r#"{"pad_token":"<extra>"}"#, 1),
+        (r#"{"pad_id":2,"pad_token":"<extra>"}"#, 2),
+        (r#"{"pad_id":0,"pad_token":"a"}"#, 0),
+    ] {
+        let tokenizer = BpeTokenizer::from_tokenizer_json_str(&base.replace("PADDING", padding))
+            .unwrap()
+            .with_max_seq_len(3);
+        let input = tokenizer.tokenize("a");
+        assert_eq!(input.input_ids, vec![0, pad, pad], "{padding}");
+        assert_eq!(input.attention_mask, vec![1, 0, 0], "{padding}");
+    }
+}
+
+#[test]
 fn empty_content_added_token_neither_bounds_nor_maps_ids() {
     let json = r#"{
         "model":{"type":"BPE","vocab":{"a":0},"merges":[]},

@@ -172,13 +172,17 @@ fn has_token_mapping(inner: &BpeInner, declared_added_ids: &[u32], id: u32) -> b
 /// A `padding` section that names a pad id or pad token must name one the vocabulary or
 /// the added tokens map, the same contract as the template BOS and EOS ids. A file with
 /// no `padding` section, or a null one, loads as before.
-fn validate_declared_padding(
+///
+/// Returns the declared `pad_id`, which then pads every sequence in place of the id
+/// derived from the vocabulary's pad-like tokens. A declared `pad_token` alone leaves
+/// the derived id in place.
+fn declared_pad_id(
     inner: &BpeInner,
     declared_added_ids: &[u32],
     root: &JsonValue,
-) -> Result<(), InferenceError> {
+) -> Result<Option<u32>, InferenceError> {
     let padding = match root.get("padding") {
-        None | Some(JsonValue::Null) => return Ok(()),
+        None | Some(JsonValue::Null) => return Ok(None),
         Some(JsonValue::Object(padding)) => padding,
         Some(_) => {
             return Err(InferenceError::Tokenizer(
@@ -186,8 +190,8 @@ fn validate_declared_padding(
             ));
         }
     };
-    match padding.get("pad_id") {
-        None | Some(JsonValue::Null) => {}
+    let declared = match padding.get("pad_id") {
+        None | Some(JsonValue::Null) => None,
         Some(value) => {
             let pad_id = value
                 .as_u64()
@@ -202,13 +206,14 @@ fn validate_declared_padding(
                     "BPE padding pad_id {pad_id} has no vocabulary or added-token mapping"
                 )));
             }
+            Some(pad_id)
         }
-    }
+    };
     match padding.get("pad_token") {
-        None | Some(JsonValue::Null) => Ok(()),
+        None | Some(JsonValue::Null) => Ok(declared),
         Some(JsonValue::String(pad_token)) => {
             if inner.vocab.contains_key(pad_token) || inner.special_tokens.contains_key(pad_token) {
-                Ok(())
+                Ok(declared)
             } else {
                 Err(InferenceError::Tokenizer(format!(
                     "BPE padding pad_token {pad_token:?} has no vocabulary or added-token mapping"
@@ -355,7 +360,9 @@ impl BpeTokenizer {
                 loading_inner(&mut tokenizer)?.eos_id = Some(eos_id);
             }
         }
-        validate_declared_padding(&tokenizer.inner, &declared_added_ids, &root)?;
+        if let Some(pad_id) = declared_pad_id(&tokenizer.inner, &declared_added_ids, &root)? {
+            loading_inner(&mut tokenizer)?.pad_id = pad_id;
+        }
 
         validate_bpe_pretokenizer(&root)?;
         if let Some(mode) = declared_pretokenize_mode(&root)? {
