@@ -1787,6 +1787,24 @@ mod gdn_850_failclosed {
         in_proj_b: &[f32],
         in_proj_a: &[f32],
     ) -> (Vec<f32>, Vec<f32>) {
+        run_gdn_recurrence_fused_q36_with_decay(
+            device, queue, pipe, conv_out, s_init, hidden_in, in_proj_b, in_proj_a, -1.0, 0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_gdn_recurrence_fused_q36_with_decay(
+        device: &Device,
+        queue: &CommandQueue,
+        pipe: &ComputePipelineState,
+        conv_out: &[f32],
+        s_init: &[f32],
+        hidden_in: &[f32],
+        in_proj_b: &[f32],
+        in_proj_a: &[f32],
+        a_log: f32,
+        dt_bias: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
         const KD: u32 = 128;
         const VD: u32 = 128;
         const HD: u32 = 5120;
@@ -1799,8 +1817,8 @@ mod gdn_850_failclosed {
         let hidden_buf = f32_buf(device, hidden_in, "hidden_in");
         let inb_buf = make_buffer_f16(device, in_proj_b, "in_proj_b");
         let ina_buf = make_buffer_f16(device, in_proj_a, "in_proj_a");
-        let alog_buf = f32_buf(device, &[-1.0f32], "a_log");
-        let dtb_buf = f32_buf(device, &[0.0f32], "dt_bias");
+        let alog_buf = f32_buf(device, &[a_log], "a_log");
+        let dtb_buf = f32_buf(device, &[dt_bias], "dt_bias");
         let normw_buf = f32_buf(device, &vec![1.0f32; VD as usize], "norm_w");
         let out_buf = make_zero_buffer(device, VD as usize, "output");
 
@@ -1906,6 +1924,103 @@ mod gdn_850_failclosed {
                 );
             }
         }
+    }
+
+    /// The q36 kernel carries the same zero-decay guard as `gdn_recurrence_fused`; same
+    /// fixture shape at its fixed dimensions.
+    #[test]
+    fn gdn_recurrence_fused_q36_zero_decay_keeps_an_overflowing_state_finite() {
+        let Some(device) = Device::system_default() else {
+            eprintln!("skipping gdn_recurrence_fused_q36_zero_decay: no Metal device");
+            return;
+        };
+        let _gpu = gpu_test_lock();
+        let lib = compile_msl(&device);
+        let pipe = pipeline_for(&device, &lib, "gdn_recurrence_fused_q36");
+        let queue = device.new_command_queue();
+
+        const KD: u32 = 128;
+        const HD: u32 = 5120;
+        let conv_out = vec![0.5f32; (3 * KD) as usize]; // [Q(128) | K(128) | V(128)]
+        let s_init = vec![f32::MAX; (KD * KD) as usize];
+        let (out, s) = run_gdn_recurrence_fused_q36_with_decay(
+            &device,
+            &queue,
+            &pipe,
+            &conv_out,
+            &s_init,
+            &lcg_vec(1, HD as usize),
+            &lcg_vec(2, HD as usize),
+            &lcg_vec(3, HD as usize),
+            10.0,
+            20.0,
+        );
+
+        assert_no_nonfinite("gdn_recurrence_fused_q36[zero-decay]", "output", &out);
+        assert_no_nonfinite("gdn_recurrence_fused_q36[zero-decay]", "S_all", &s);
+    }
+
+    /// `gdn_recurrence_sharded` reads beta and the decay gate from the scratch buffer that
+    /// `gdn_precompute_keys` writes; a gate that underflowed there is exactly 0. Unit Q and K
+    /// over a state of f32::MAX overflow both retrievals to +inf in every row.
+    #[test]
+    fn gdn_recurrence_sharded_zero_decay_keeps_an_overflowing_state_finite() {
+        let Some(device) = Device::system_default() else {
+            eprintln!("skipping gdn_recurrence_sharded_zero_decay: no Metal device");
+            return;
+        };
+        let _gpu = gpu_test_lock();
+        let lib = compile_msl(&device);
+        let pipe = pipeline_for(&device, &lib, "gdn_recurrence_sharded");
+        let queue = device.new_command_queue();
+
+        const KD: u32 = 128;
+        const VD: u32 = 128;
+        let unit = 1.0 / (KD as f32).sqrt();
+        // Key row [q_norm | k_norm | k_dot_q], then the value slot [beta | g].
+        let mut key_scratch = vec![unit; (2 * KD) as usize];
+        key_scratch.extend_from_slice(&[1.0, 0.5, 0.0]);
+        let conv_out = vec![0.5f32; (3 * KD) as usize]; // [Q(128) | K(128) | V(128)]
+        let s_buf = f32_buf(&device, &vec![f32::MAX; (VD * KD) as usize], "S_all");
+        let conv_buf = f32_buf(&device, &conv_out, "conv_out");
+        let scratch_buf = f32_buf(&device, &key_scratch, "key_scratch");
+        let raw_buf = make_zero_buffer(&device, VD as usize, "raw_out");
+        let params = TestGdnRecurParams {
+            key_dim: KD,
+            value_dim: VD,
+            num_key_heads: 1,
+            num_value_heads: 1,
+            hidden_size: 5120,
+            q_total: KD,
+            v_offset: KD * 2,
+            scale: unit,
+            eps: 1e-6,
+        };
+
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pipe);
+        enc.set_buffer(0, Some(&s_buf), 0);
+        enc.set_buffer(1, Some(&conv_buf), 0);
+        enc.set_buffer(2, Some(&scratch_buf), 0);
+        enc.set_buffer(3, Some(&raw_buf), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<TestGdnRecurParams>() as u64,
+            &params as *const TestGdnRecurParams as *const _,
+        );
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(VD).div_ceil(4), 1, 1),
+            MTLSize::new(32, 4, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let raw = read_f32(&raw_buf, VD as usize);
+        let s = read_f32(&s_buf, (VD * KD) as usize);
+        assert_no_nonfinite("gdn_recurrence_sharded[zero-decay]", "raw_out", &raw);
+        assert_no_nonfinite("gdn_recurrence_sharded[zero-decay]", "S_all", &s);
     }
 
     // --------------------------------------------------------------
