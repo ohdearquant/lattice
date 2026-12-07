@@ -211,6 +211,32 @@ fn bpe_present_or_omitted_unknown_token_retains_existing_behavior() {
     }
 }
 
+#[test]
+fn bpe_refuses_declared_unknown_token_missing_from_model_vocab() {
+    let added_only = r#"{"added_tokens":[{"id":2,"content":"<missing>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"model":{"type":"BPE","vocab":{"<unk>":0,"a":1},"merges":[],"unk_token":"<missing>"}}"#;
+    let in_neither =
+        r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"a":1},"merges":[],"unk_token":"<missing>"}}"#;
+    for json in [added_only, in_neither] {
+        match BpeTokenizer::from_tokenizer_json_str(json) {
+            Err(InferenceError::Tokenizer(message)) => assert_eq!(
+                message,
+                "BPE model.unk_token declares \"<missing>\" but model.vocab has no \"<missing>\" entry"
+            ),
+            Err(other) => panic!("expected missing unknown-token refusal, got {other:?}"),
+            Ok(_) => {
+                panic!("BPE loader accepted a declared unknown token missing from model.vocab")
+            }
+        }
+    }
+}
+
+#[test]
+fn bpe_declared_unknown_token_in_model_vocab_is_emitted() {
+    let json = r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"a":1,"<other>":2},"merges":[],"unk_token":"<other>"}}"#;
+    let tokenizer = BpeTokenizer::from_tokenizer_json_str(json).unwrap();
+    assert_eq!(tokenizer.tokenize_to_ids("b"), vec![2]);
+}
+
 fn synthetic_bpe() -> BpeTokenizer {
     let mut vocab = HashMap::new();
     vocab.insert("h".to_string(), 0);

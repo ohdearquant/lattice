@@ -269,7 +269,14 @@ impl BpeTokenizer {
             Some(JsonValue::Null) => loading_inner(&mut tokenizer)?.unk_id = None,
             Some(JsonValue::String(unk_token)) => {
                 let inner = loading_inner(&mut tokenizer)?;
-                inner.unk_id = inner.vocab.get(unk_token.as_str()).copied();
+                // The reference BPE model resolves its unknown token in `model.vocab` only, so
+                // a spelling that only `added_tokens` (or nothing) carries has no id to emit.
+                let unk_id = inner.vocab.get(unk_token.as_str()).copied().ok_or_else(|| {
+                    InferenceError::Tokenizer(format!(
+                        "BPE model.unk_token declares {unk_token:?} but model.vocab has no {unk_token:?} entry"
+                    ))
+                })?;
+                inner.unk_id = Some(unk_id);
             }
             None => {}
             Some(_) => {

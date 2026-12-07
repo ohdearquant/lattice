@@ -28,6 +28,7 @@ workspace version; the workspace release notes are in
 - Reasoning-budgeted requests now close the thinking block at the first line boundary after the budget, or at most 32 tokens later, instead of at the budget itself. The decode cap and answer budget are unchanged.
 - The `backward_stage0` benchmark requires `train-backward,test-utils,backward-dispatch-observer`, adds matched scalar cases, and initializes fixtures only for selected cases (#1392).
 - `ForcedDispatch::mark_executed` is deprecated and always refuses manual attestation; call an arithmetic method and `verify_for` instead. A probe is single-use, and failed or repeated execution invalidates its evidence (#1392).
+- **Behavior change:** the generic BPE `tokenizer.json` loader (`BpeTokenizer::from_tokenizer_json_str` and the loaders built on it) refuses a `model.unk_token` string that `model.vocab` does not contain, including one that only `added_tokens` declares, with `InferenceError::Tokenizer`. Before, such a tokenizer loaded with no unknown token and dropped unknown input. `model.unk_token: null` or an omitted field load as before, and so does a declared token present in `model.vocab`. This matches the Gemma and ERNIE BPE loaders (#2816).
 
 ## [0.13.0] - 2026-10-18
 
