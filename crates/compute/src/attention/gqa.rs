@@ -104,6 +104,9 @@ pub fn apply_gqa_attention(
         0,
         "num_heads must be divisible by num_kv_heads"
     );
+    // A zero head dimension makes the `1 / sqrt(head_dim)` scale infinite and
+    // hands the strided-BLAS path a zero leading dimension.
+    assert!(cfg.head_dim > 0, "head_dim must be > 0");
     let groups = cfg.groups();
     let q_dim = cfg.q_dim();
     let kv_dim = cfg.kv_dim();

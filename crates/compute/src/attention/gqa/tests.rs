@@ -241,6 +241,26 @@ fn short_buffer_panics_before_unsafe_blas() {
 }
 
 #[test]
+#[should_panic(expected = "head_dim must be > 0")]
+fn zero_head_dim_panics() {
+    // With a zero head dimension every buffer is empty and passes the length
+    // asserts, so the entry guard is the only thing standing between the
+    // config and an infinite scale plus a zero BLAS leading dimension.
+    let cfg = GqaConfig {
+        num_heads: 2,
+        num_kv_heads: 1,
+        head_dim: 0,
+    };
+    let seq_len = 3usize;
+    let q: Vec<f32> = Vec::new();
+    let k: Vec<f32> = Vec::new();
+    let v: Vec<f32> = Vec::new();
+    let mut out: Vec<f32> = Vec::new();
+    let mut scratch = GqaScratch::default();
+    apply_gqa_attention(&q, &k, &v, &mut out, seq_len, cfg, &mut scratch);
+}
+
+#[test]
 fn fused_softmax_all_neg_inf_row_is_zero_not_nan() {
     // A query row whose every valid score is -inf (fully masked / non-finite)
     // must not propagate NaN: `max_val` stays -inf, `exp(-inf - -inf)` is NaN,

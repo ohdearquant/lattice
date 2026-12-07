@@ -43,8 +43,8 @@ fn assert_decode_no_overflow(cfg: GqaConfig, kv_seq_len: usize, score_stride: us
 /// - `scores`: at least `num_heads * score_stride`
 ///
 /// Writes scaled QK scores to `scores[h * score_stride..][..kv_seq_len]`.
-/// Panics if shapes are inconsistent or `num_heads` is not divisible by
-/// `num_kv_heads`.
+/// Panics if shapes are inconsistent, `head_dim` is zero, or `num_heads` is
+/// not divisible by `num_kv_heads`.
 pub fn decode_attention_scores(
     q_buf: &[f32],
     k_buf: &[f32],
@@ -59,6 +59,7 @@ pub fn decode_attention_scores(
         0,
         "num_heads must be divisible by num_kv_heads"
     );
+    assert!(cfg.head_dim > 0, "head_dim must be > 0");
     assert_decode_no_overflow(cfg, kv_seq_len, score_stride);
     assert_eq!(q_buf.len(), cfg.q_dim(), "q_buf length mismatch");
     assert_eq!(
@@ -96,8 +97,8 @@ pub fn decode_attention_scores(
 ///
 /// Computes scores, applies row softmax in-place to `scores`, then writes
 /// `attn_out[h, d] = sum_i softmax(scores[h, i]) * V[i, kv_h, d]`.
-/// Panics if shapes are inconsistent or `num_heads` is not divisible by
-/// `num_kv_heads`.
+/// Panics if shapes are inconsistent, `head_dim` is zero, or `num_heads` is
+/// not divisible by `num_kv_heads`.
 pub fn decode_attention(
     q_buf: &[f32],
     k_buf: &[f32],
@@ -114,6 +115,7 @@ pub fn decode_attention(
         0,
         "num_heads must be divisible by num_kv_heads"
     );
+    assert!(cfg.head_dim > 0, "head_dim must be > 0");
     assert_decode_no_overflow(cfg, kv_seq_len, score_stride);
     assert_eq!(q_buf.len(), cfg.q_dim(), "q_buf length mismatch");
     assert_eq!(attn_out.len(), cfg.q_dim(), "attn_out length mismatch");
@@ -1210,5 +1212,44 @@ mod tests {
         };
         let mut scores: Vec<f32> = Vec::new();
         decode_attention_scores(&[], &[], &mut scores, 1, cfg, 8);
+    }
+
+    /// A zero head dimension leaves every buffer length check satisfied by
+    /// empty Q/K, so without the entry guard the scores come back as
+    /// `0 * (1 / sqrt(0))` instead of being rejected.
+    #[test]
+    #[should_panic(expected = "head_dim must be > 0")]
+    fn test_decode_scores_zero_head_dim_panics() {
+        let cfg = GqaConfig {
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 0,
+        };
+        let kv_seq_len = 3;
+        let mut scores = vec![0.0f32; cfg.num_heads * kv_seq_len];
+        decode_attention_scores(&[], &[], &mut scores, kv_seq_len, cfg, kv_seq_len);
+    }
+
+    #[test]
+    #[should_panic(expected = "head_dim must be > 0")]
+    fn test_decode_attention_zero_head_dim_panics() {
+        let cfg = GqaConfig {
+            num_heads: 2,
+            num_kv_heads: 1,
+            head_dim: 0,
+        };
+        let kv_seq_len = 3;
+        let mut out: Vec<f32> = Vec::new();
+        let mut scores = vec![0.0f32; cfg.num_heads * kv_seq_len];
+        decode_attention(
+            &[],
+            &[],
+            &[],
+            &mut out,
+            &mut scores,
+            kv_seq_len,
+            cfg,
+            kv_seq_len,
+        );
     }
 }
