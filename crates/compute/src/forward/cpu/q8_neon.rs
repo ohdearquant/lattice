@@ -372,16 +372,25 @@ pub fn matmul_q8_neon(x: &[f32], weights: &[u8], n: usize, k: usize) -> Vec<f32>
 /// Quantize `x` into `x_q`, reusing its allocated capacity. Returns x_scale.
 pub fn quantize_vec_q8_into(x: &[f32], x_q: &mut Vec<i8>) -> f32 {
     let max_abs = x.iter().copied().fold(0.0f32, |m, v| m.max(v.abs()));
-    if max_abs == 0.0 {
+    let x_scale = max_abs / 127.0;
+    // Covers an all-zero input and one so small that its scale underflows to zero.
+    if x_scale == 0.0 {
         x_q.clear();
         x_q.resize(x.len(), 0);
         return 0.0;
     }
-    let x_scale = max_abs / 127.0;
     let inv = 1.0 / x_scale;
     x_q.resize(x.len(), 0);
-    for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
-        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    if inv.is_finite() {
+        for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
+            *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+    } else {
+        // Below a `max_abs` of about 3.7e-37 the reciprocal overflows to infinity and
+        // would saturate every nonzero value, so divide by the scale instead.
+        for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
+            *dst = (v / x_scale).round().clamp(-127.0, 127.0) as i8;
+        }
     }
     x_scale
 }
@@ -472,13 +481,24 @@ pub fn pack_weights_q8(weights: &[f32], n: usize, k: usize) -> Result<Vec<u8>, I
                 .iter()
                 .copied()
                 .fold(0.0f32, |m, v| m.max(v.abs()));
-            let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
-            let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+            // A zero scale (an all-zero block, or one whose scale underflows) stores zeros.
+            // Below a `max_abs` of about 3.7e-37 the reciprocal of a nonzero scale overflows
+            // to infinity and would saturate every nonzero value, so such a block divides by
+            // the scale instead.
+            let scale = max_abs / 127.0;
+            let inv = 1.0 / scale;
 
             let off = b * Q8_0_BLOCK_BYTES;
             dst[off..off + 4].copy_from_slice(&scale.to_ne_bytes());
             for i in 0..QK8_0 {
-                dst[off + 4 + i] = (block_data[i] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                let scaled = if scale == 0.0 {
+                    0.0
+                } else if inv.is_finite() {
+                    block_data[i] * inv
+                } else {
+                    block_data[i] / scale
+                };
+                dst[off + 4 + i] = scaled.round().clamp(-127.0, 127.0) as i8 as u8;
             }
         }
     }

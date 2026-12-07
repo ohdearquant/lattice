@@ -243,6 +243,57 @@ fn test_quantize_vec_into_zero_input_clears_reused_scratch() {
     assert_eq!(scratch, vec![0, 0]);
 }
 
+#[test]
+fn quantize_vec_keeps_tiny_inputs_proportional() {
+    let x = [1.0e-38f32, -5.0e-39, 0.0, 2.5e-39];
+    let (q, s) = quantize_vec_q8(&x);
+    assert_eq!(s, 1.0e-38f32 / 127.0);
+    assert!(
+        (1.0 / s).is_infinite(),
+        "the fixture must overflow the reciprocal"
+    );
+    assert_eq!(q[0], 127);
+    assert_eq!(q[2], 0);
+    assert!((-64..=-63).contains(&q[1]), "got {q:?}");
+    assert!((31..=32).contains(&q[3]), "got {q:?}");
+}
+
+#[test]
+fn quantize_vec_with_underflowing_scale_is_all_zero() {
+    let x = [1.0e-44f32, -1.0e-44, 0.0];
+    assert_eq!(
+        1.0e-44f32 / 127.0,
+        0.0,
+        "the fixture must underflow the scale"
+    );
+    let mut scratch = vec![5i8];
+    assert_eq!(quantize_vec_q8_into(&x, &mut scratch), 0.0);
+    assert_eq!(scratch, vec![0, 0, 0]);
+}
+
+#[test]
+fn pack_weights_keeps_tiny_blocks_proportional() {
+    let mut w = vec![0.0f32; QK8_0];
+    w[0] = 1.0e-38;
+    w[1] = 2.5e-39;
+    w[2] = -5.0e-39;
+    let packed = pack_weights_q8(&w, 1, QK8_0).unwrap();
+    let scale = f32::from_ne_bytes(packed[..4].try_into().unwrap());
+    assert_eq!(scale, 1.0e-38f32 / 127.0);
+    assert!(
+        (1.0 / scale).is_infinite(),
+        "the fixture must overflow the reciprocal"
+    );
+    let q: Vec<i8> = packed[4..Q8_0_BLOCK_BYTES]
+        .iter()
+        .map(|&b| b as i8)
+        .collect();
+    assert_eq!(q[0], 127);
+    assert!((31..=32).contains(&q[1]), "got {q:?}");
+    assert!((-64..=-63).contains(&q[2]), "got {q:?}");
+    assert!(q[3..].iter().all(|&v| v == 0), "got {q:?}");
+}
+
 fn raw_blocks(
     n: usize,
     k: usize,
