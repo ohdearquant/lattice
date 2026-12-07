@@ -1523,11 +1523,15 @@ jobs:
       # grammar steps' convention; the exact-count grep guards against a silently
       # zero-matching filter the same way those steps do. The gating command writes
       # its log directly (no pipe) so its exit status gates on its own.
-      # The count is 6 since the fused_attention head_dim guard: its test
-      # validate_fused_kernel_shape_rejects_head_dim_other_than_128 and
-      # the two shared RMS-norm reduction tests
+      # The count is 9: the three fail-closed regressions, the head_dim guard test
+      # validate_fused_kernel_shape_rejects_head_dim_other_than_128, the two
+      # shared RMS-norm reduction tests
       # (flash_attention_rms_norm_uses_shared_reduction_helper,
-      # rms_norm_matches_pre_854_oracle_on_finite_input) all live in this same
+      # rms_norm_matches_pre_854_oracle_on_finite_input) and the three
+      # owned-weights tests
+      # (owned_weights_pass_binds_every_projection_at_the_owner_memory,
+      # owned_weights_pass_matches_the_copying_pass_bit_for_bit,
+      # wrap_turns_a_nil_answer_into_an_error) all live in this same
       # module and match the filter. The module moved from lattice-inference's
       # `forward::metal::` to lattice-model-qwen3-embedding's `metal::`, so the step runs
       # that crate's lib tests. Adding or removing a test in that module
@@ -1544,7 +1548,7 @@ jobs:
             exit 1
           fi
           cat "$log"
-          grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       # #1263: `compact_metal_candidate_path_applies_min_p` lives in the
       # `#[cfg(all(target_os = "macos", feature = "metal-gpu"))] mod inner`
       # module of metal_qwen35.rs, so the macOS metal-gpu clippy/build legs

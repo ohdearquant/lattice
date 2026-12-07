@@ -104,11 +104,21 @@ impl BertModel {
         let (safetensors, weights) =
             SafetensorsFile::open_with_report(&model_path, "model.safetensors", mode, observe)?;
         let safetensors = Box::new(safetensors);
+        // The tokenizer's length lookup may already have read `config.json`; the
+        // model config is parsed from those same bytes, so the cap and the config
+        // cannot come from two different versions of the file.
         let config_path = dir.join("config.json");
-        let config_text = if config_path.exists() {
-            Some(std::fs::read_to_string(&config_path)?)
-        } else {
-            None
+        let tokenizer_config = tokenizer_inputs
+            .inputs
+            .iter()
+            .find(|input| input.logical_identifier == "config.json");
+        let config_text = match tokenizer_config {
+            Some(input) => Some(
+                String::from_utf8(input.bytes.clone())
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+            ),
+            None if config_path.exists() => Some(std::fs::read_to_string(&config_path)?),
+            None => None,
         };
         let config = match &config_text {
             Some(text) => BertConfig::from_json_str(text)?,

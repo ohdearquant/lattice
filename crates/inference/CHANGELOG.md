@@ -13,6 +13,7 @@ workspace version; the workspace release notes are in
 ### Added
 
 - Forced scalar execution for the eight backward Stage 0 operations under `train-backward` with `test-utils`, with operation-specific completion evidence and checked caller-buffer entry points for six primitives (#1392).
+- `BertPooling::name` (from `lattice-compute`, re-exported here as `BertPooling` and `pool::BertPooling`) returns the lowercase name of a pooling strategy, `"mean"` or `"cls"`, as recorded under `pooling` in an embedding space identity.
 
 ### Changed
 

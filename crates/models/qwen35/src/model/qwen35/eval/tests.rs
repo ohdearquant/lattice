@@ -1125,6 +1125,44 @@ fn shared_prefix_scoring_refuses_a_bad_row_like_the_serial_scorer() {
 }
 
 #[test]
+fn preparing_shared_rows_checks_every_row_before_any_prefill() {
+    let model = build_model(test_config(), 0x0A71_0C25);
+    let vocab = model.config.vocab_size as u32;
+    let calls = std::cell::Cell::new(0);
+    let mut count = || {
+        calls.set(calls.get() + 1);
+        false
+    };
+    let bad_last: [(&[u32], &[u32]); 2] = [(&[1, 2, 3, 4], &[4]), (&[1, 2, 3, vocab], &[4])];
+    assert!(matches!(
+        model.prepare_shared_scoring_prefix_with_cancel(&bad_last, &mut count),
+        Err(InferenceError::InvalidInput(_))
+    ));
+    assert_eq!(
+        calls.get(),
+        0,
+        "a bad later row is refused before the prefill"
+    );
+    let alone: [(&[u32], &[u32]); 1] = [(&[1, 2, 3, 4], &[4])];
+    assert!(matches!(
+        model.prepare_shared_scoring_prefix_with_cancel(&alone, &mut count),
+        Ok(Some(None))
+    ));
+    let shared: [(&[u32], &[u32]); 2] = [(&[1, 2, 3, 4], &[4]), (&[1, 2, 3, 5], &[4])];
+    match model.prepare_shared_scoring_prefix_with_cancel(&shared, &mut count) {
+        Ok(Some(Some(prefix))) => assert_eq!(prefix.ids(), &[1, 2, 3]),
+        other => panic!("expected the shared prefix, got {other:?}"),
+    }
+    let mut moe = build_model(test_config(), 0x0A71_0C26);
+    moe.config.num_experts = Some(1);
+    moe.config.num_experts_per_tok = Some(1);
+    assert!(matches!(
+        moe.prepare_shared_scoring_prefix_with_cancel(&shared, &mut count),
+        Ok(Some(None))
+    ));
+}
+
+#[test]
 fn a_scoring_prefix_serves_several_continuations_like_whole_prompts() {
     let model = build_model(test_config(), 0x0A71_0C31);
     let mut rng = 0x5EED_0C31_u64;
@@ -1265,6 +1303,24 @@ fn a_scoring_prefix_is_refused_for_moe_and_for_a_prefix_without_room() {
         model.prefill_scoring_prefix(&[]),
         Err(InferenceError::InvalidInput(_))
     ));
+    let vocab = model.config.vocab_size as u32;
+    for (prefix, needle) in [
+        (
+            &[][..],
+            "prefill_scoring_prefix: prefix_ids must not be empty",
+        ),
+        (&[1, vocab][..], "prefill_scoring_prefix: prefix_ids[1]="),
+    ] {
+        match model.prefill_scoring_prefix(prefix) {
+            Err(InferenceError::InvalidInput(message)) => {
+                assert!(message.starts_with(needle), "{message}");
+            }
+            other => panic!(
+                "expected a refusal naming {needle:?}, got {:?}",
+                other.is_ok()
+            ),
+        }
+    }
     let mut moe = build_model(test_config(), 0x0A71_0C34);
     moe.config.num_experts = Some(1);
     moe.config.num_experts_per_tok = Some(1);

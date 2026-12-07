@@ -115,6 +115,40 @@ pub enum EmbeddingModel {
     TextEmbedding3Small,
 }
 
+/// Declares [`EmbeddingModel::ALL`] from one list of variant names, together
+/// with a wildcard-free match over the same names. A variant left out of the
+/// list is a compile error ("non-exhaustive patterns"), and a name listed twice
+/// is an unreachable pattern.
+macro_rules! every_embedding_model {
+    ($($variant:ident),+ $(,)?) => {
+        impl EmbeddingModel {
+            /// Every variant, in the order the `FromStr` error lists their names.
+            pub(crate) const ALL: &'static [EmbeddingModel] = &[$(EmbeddingModel::$variant),+];
+        }
+
+        #[allow(dead_code)]
+        const fn every_variant_is_in_all(model: EmbeddingModel) {
+            match model {
+                $(EmbeddingModel::$variant)|+ => {}
+            }
+        }
+    };
+}
+
+every_embedding_model!(
+    BgeSmallEnV15,
+    BgeBaseEnV15,
+    BgeLargeEnV15,
+    MultilingualE5Small,
+    MultilingualE5Base,
+    AllMiniLmL6V2,
+    ParaphraseMultilingualMiniLmL12V2,
+    Qwen3Embedding0_6B,
+    Qwen3Embedding4B,
+    EmbeddingGemma2,
+    TextEmbedding3Small,
+);
+
 impl EmbeddingModel {
     /// **Stable**: get the native (full-resolution) output dimension of this model's embeddings.
     ///
@@ -396,9 +430,16 @@ impl std::str::FromStr for EmbeddingModel {
             "text-embedding-3-small" | "openai-small" | "openai" => {
                 Ok(EmbeddingModel::TextEmbedding3Small)
             }
-            _ => Err(format!(
-                "unknown embedding model: '{s}'. Valid: bge-small-en-v1.5, bge-base-en-v1.5, bge-large-en-v1.5, multilingual-e5-small, multilingual-e5-base, all-minilm-l6-v2, paraphrase-multilingual-minilm-l12-v2, qwen3-embedding-0.6b, qwen3-embedding-4b, embeddinggemma-2, text-embedding-3-small"
-            )),
+            _ => {
+                let valid: Vec<String> = EmbeddingModel::ALL
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                Err(format!(
+                    "unknown embedding model: '{s}'. Valid: {}",
+                    valid.join(", ")
+                ))
+            }
         }
     }
 }

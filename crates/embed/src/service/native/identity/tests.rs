@@ -25,16 +25,18 @@ fn every_embedding_model_has_the_expected_identity_family() {
 }
 
 #[test]
-fn every_bert_pooling_variant_has_an_identity_name() {
+fn every_bert_pooling_variant_has_a_distinct_identity_name() {
     use lattice_compute::pool::BertPooling;
-    for pooling in BertPooling::ALL {
+    for (i, pooling) in BertPooling::ALL.iter().enumerate() {
         assert!(
-            pooling_name(pooling).is_some(),
-            "unmapped pooling: {pooling:?}"
+            BertPooling::ALL[..i]
+                .iter()
+                .all(|other| other.name() != pooling.name()),
+            "{pooling:?} shares its identity name with an earlier variant"
         );
     }
-    assert_eq!(pooling_name(BertPooling::Mean), Some("mean"));
-    assert_eq!(pooling_name(BertPooling::CLS), Some("cls"));
+    assert_eq!(BertPooling::Mean.name(), "mean");
+    assert_eq!(BertPooling::CLS.name(), "cls");
 }
 
 fn hash(bytes: &[u8]) -> [u8; 32] {
