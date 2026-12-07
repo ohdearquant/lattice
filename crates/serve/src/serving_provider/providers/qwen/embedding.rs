@@ -191,10 +191,11 @@ impl EmbeddingModel {
     }
 
     /// Maximum decoder scaffold length this checkpoint can process in one
-    /// pooled prefill, mirroring the exact cap the chat serving path derives
-    /// from the same field for its RoPE table (`Qwen35Model::from_safetensors`:
-    /// `config.max_position_embeddings.min(8192)`). Used as the source of
-    /// truth for `check_item_fits_window`.
+    /// pooled prefill: `config.max_position_embeddings.min(8192)`, the same
+    /// window `lattice-embed`'s vision-language embedding model applies to its
+    /// tokenizer cap and admission checks. The chat routes size their window
+    /// separately (`--max-context`). Used as the source of truth for
+    /// `check_item_fits_window`.
     pub fn max_context(&self) -> usize {
         self.config.max_position_embeddings.min(8192)
     }

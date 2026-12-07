@@ -7,7 +7,8 @@
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod inner {
     use crate::QwenConfig;
-    use lattice_weights::QwenWeights;
+    use crate::weight_loading::{AlignedF32, OwnedQwenWeights};
+    use lattice_weights::{QwenLayerWeights, QwenWeights};
     use metal::*;
 
     // ---------------------------------------------------------------------------
@@ -28,17 +29,37 @@ mod inner {
     // ---------------------------------------------------------------------------
 
     struct MetalLayerWeights {
-        q_proj_weight: Buffer,
-        k_proj_weight: Buffer,
-        v_proj_weight: Buffer,
-        o_proj_weight: Buffer,
+        q_proj_weight: WeightView,
+        k_proj_weight: WeightView,
+        v_proj_weight: WeightView,
+        o_proj_weight: WeightView,
         q_norm_weight: Buffer,
         k_norm_weight: Buffer,
         input_layernorm_weight: Buffer,
-        gate_proj_weight: Buffer,
-        up_proj_weight: Buffer,
-        down_proj_weight: Buffer,
+        gate_proj_weight: WeightView,
+        up_proj_weight: WeightView,
+        down_proj_weight: WeightView,
         post_attention_layernorm_weight: Buffer,
+    }
+
+    /// A projection matrix bound at `offset` bytes into `buffer`.
+    struct WeightView {
+        buffer: Buffer,
+        offset: u64,
+    }
+
+    impl WeightView {
+        fn copied(device: &Device, data: &[f32], label: &str) -> Self {
+            Self {
+                buffer: make_buffer(device, data, label),
+                offset: 0,
+            }
+        }
+
+        #[cfg(test)]
+        fn address(&self) -> usize {
+            self.buffer.contents() as usize + self.offset as usize
+        }
     }
 
     /// Params for fused QK-norm + RoPE kernel.
@@ -164,6 +185,9 @@ mod inner {
         rope_sin: Buffer,
         activations: MetalActivations,
         config: Qwen3GpuConfig,
+        // Declared last, so it records only after every buffer above is released.
+        #[cfg(test)]
+        _drop_probe: crate::weight_loading::drop_log::Probe,
     }
 
     // Helper: create a Metal buffer from a float slice.
@@ -186,6 +210,115 @@ mod inner {
         buf
     }
 
+    /// Wrap `storage` in a shared buffer over the same memory, without copying it.
+    ///
+    /// # Safety
+    ///
+    /// `storage` must stay alive, and unwritten, until the returned buffer and
+    /// every clone of it have been released.
+    unsafe fn no_copy_buffer(
+        device: &Device,
+        storage: &AlignedF32,
+        label: &str,
+    ) -> Result<Buffer, String> {
+        let ptr = storage.as_ptr();
+        let bytes = storage.allocation_bytes() as u64;
+        // SAFETY: forwarded from this function's contract.
+        let buf = unsafe { wrap_no_copy(device, ptr.cast(), bytes, label)? };
+        if buf.contents().cast::<f32>().cast_const() != ptr {
+            return Err(format!("Metal did not wrap {label} in place"));
+        }
+        Ok(buf)
+    }
+
+    /// `newBufferWithBytesNoCopy:length:options:deallocator:` with no deallocator.
+    ///
+    /// Metal answers nil for memory it cannot wrap, and metal-rs's `Buffer` is
+    /// non-null, so the message is sent raw and nil becomes an error before any
+    /// `Buffer` exists.
+    ///
+    /// # Safety
+    ///
+    /// The `bytes` bytes at `ptr` must stay alive, and unwritten, until the
+    /// returned buffer and every clone of it have been released.
+    unsafe fn wrap_no_copy(
+        device: &Device,
+        ptr: *const std::ffi::c_void,
+        bytes: u64,
+        label: &str,
+    ) -> Result<Buffer, String> {
+        if bytes > device.max_buffer_length() {
+            return Err(format!(
+                "{label} ({bytes} bytes) exceeds the device buffer capacity"
+            ));
+        }
+        let selector =
+            objc::runtime::Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:");
+        // SAFETY: the selector takes a pointer, an NSUInteger length, resource
+        // options and a nullable block, and returns a nullable owned object; the
+        // raw return keeps nil until it is checked.
+        let raw: *mut MTLBuffer = unsafe {
+            objc::Message::send_message(
+                &**device,
+                selector,
+                (
+                    ptr,
+                    bytes,
+                    MTLResourceOptions::StorageModeShared,
+                    std::ptr::null::<std::ffi::c_void>(),
+                ),
+            )
+        }
+        .map_err(|error| format!("{label} wrap message failed: {error}"))?;
+        if raw.is_null() {
+            return Err(format!(
+                "Metal refused to wrap the {bytes} bytes of {label} in place"
+            ));
+        }
+        // SAFETY: Metal returned a non-null owned (+1) MTLBuffer; ownership moves
+        // to `Buffer` exactly once, paired with its release on drop.
+        let buf = unsafe { <Buffer as metal::foreign_types::ForeignType>::from_ptr(raw) };
+        if buf.length() != bytes {
+            return Err(format!(
+                "Metal did not wrap the {bytes} bytes of {label} in place"
+            ));
+        }
+        buf.set_label(label);
+        Ok(buf)
+    }
+
+    /// One layer's weights: `projections` in q, k, v, o, gate, up, down order,
+    /// and copies of the layer's norm vectors.
+    fn layer_weights(
+        device: &Device,
+        i: usize,
+        lw: &QwenLayerWeights<'_>,
+        projections: [WeightView; 7],
+    ) -> MetalLayerWeights {
+        let [q, k, v, o, gate, up, down] = projections;
+        MetalLayerWeights {
+            q_proj_weight: q,
+            k_proj_weight: k,
+            v_proj_weight: v,
+            o_proj_weight: o,
+            q_norm_weight: make_buffer(device, lw.q_norm_weight.data, &format!("L{i}.q_norm")),
+            k_norm_weight: make_buffer(device, lw.k_norm_weight.data, &format!("L{i}.k_norm")),
+            input_layernorm_weight: make_buffer(
+                device,
+                lw.input_layernorm_weight.data,
+                &format!("L{i}.in_norm"),
+            ),
+            gate_proj_weight: gate,
+            up_proj_weight: up,
+            down_proj_weight: down,
+            post_attention_layernorm_weight: make_buffer(
+                device,
+                lw.post_attention_layernorm_weight.data,
+                &format!("L{i}.post_norm"),
+            ),
+        }
+    }
+
     // Helper: ceil-divide.
     fn div_ceil(a: u64, b: u64) -> u64 {
         a.div_ceil(b)
@@ -200,11 +333,141 @@ mod inner {
                 .is_none_or(|limit| limit >= self.config.num_hidden_layers)
         }
 
-        /// Create from CPU weights. Uploads all weights to unified memory buffers.
+        /// Each layer's seven projection addresses as the GPU binds them, q to down.
+        #[cfg(test)]
+        fn projection_addresses(&self) -> Vec<[usize; 7]> {
+            self.layer_weights
+                .iter()
+                .map(|lw| {
+                    [
+                        &lw.q_proj_weight,
+                        &lw.k_proj_weight,
+                        &lw.v_proj_weight,
+                        &lw.o_proj_weight,
+                        &lw.gate_proj_weight,
+                        &lw.up_proj_weight,
+                        &lw.down_proj_weight,
+                    ]
+                    .map(WeightView::address)
+                })
+                .collect()
+        }
+
+        /// Create from CPU weights, copying every weight into unified memory buffers.
         ///
         /// `max_seq_len` caps the pre-allocated activation buffer size.
         /// For embedding workloads, 512 is typically sufficient.
         pub fn new(
+            config: &QwenConfig,
+            weights: &QwenWeights<'_>,
+            max_seq_len: usize,
+        ) -> Result<Self, String> {
+            let mut pass = Self::without_layers(config, weights, max_seq_len)?;
+            for (i, lw) in weights.layers.iter().enumerate() {
+                let device = &pass.device;
+                let projections = [
+                    WeightView::copied(device, lw.q_proj_weight.data, &format!("L{i}.q_proj")),
+                    WeightView::copied(device, lw.k_proj_weight.data, &format!("L{i}.k_proj")),
+                    WeightView::copied(device, lw.v_proj_weight.data, &format!("L{i}.v_proj")),
+                    WeightView::copied(device, lw.o_proj_weight.data, &format!("L{i}.o_proj")),
+                    WeightView::copied(device, lw.gate_proj_weight.data, &format!("L{i}.gate")),
+                    WeightView::copied(device, lw.up_proj_weight.data, &format!("L{i}.up")),
+                    WeightView::copied(device, lw.down_proj_weight.data, &format!("L{i}.down")),
+                ];
+                pass.layer_weights
+                    .push(layer_weights(device, i, lw, projections));
+            }
+            Ok(pass)
+        }
+
+        /// Create over the owner's page-aligned projection storage without copying it.
+        ///
+        /// Each layer's fused Q/K/V storage is one buffer that Q, K and V bind at
+        /// their row offsets, and fused gate/up is one buffer the same way; O and
+        /// down are one buffer each. Norm vectors and RoPE tables are copied.
+        ///
+        /// # Safety
+        ///
+        /// Every forward reads `owner`'s projection memory through the returned
+        /// pass. The caller keeps `owner` alive, and does not write its tensors,
+        /// until the pass is dropped.
+        pub(crate) unsafe fn with_owned_weights(
+            config: &QwenConfig,
+            owner: &OwnedQwenWeights,
+            max_seq_len: usize,
+        ) -> Result<Self, String> {
+            let weights = owner.assemble_borrowed_weights();
+            let projections = owner.layer_projections();
+            if projections.len() != config.num_hidden_layers {
+                return Err(format!(
+                    "weight owner holds {} layers where the config has {}",
+                    projections.len(),
+                    config.num_hidden_layers
+                ));
+            }
+            let hidden = config.hidden_size;
+            let q_len = config.q_dim() * hidden;
+            let kv_len = config.kv_dim() * hidden;
+            let ffn_len = config.intermediate_size * hidden;
+            let f32_bytes = std::mem::size_of::<f32>() as u64;
+
+            let mut pass = Self::without_layers(config, &weights, max_seq_len)?;
+            for (i, (lw, p)) in weights.layers.iter().zip(&projections).enumerate() {
+                let lengths = [p.qkv.len(), p.o.len(), p.gate_up.len(), p.down.len()];
+                let expected = [q_len + 2 * kv_len, q_len, 2 * ffn_len, ffn_len];
+                if lengths != expected {
+                    return Err(format!(
+                        "layer {i} projection lengths {lengths:?} do not match the config's {expected:?}"
+                    ));
+                }
+                let device = &pass.device;
+                // SAFETY: the caller keeps `owner` alive and unwritten until the pass is dropped.
+                let (qkv, o, gate_up, down) = unsafe {
+                    (
+                        no_copy_buffer(device, p.qkv, &format!("L{i}.qkv"))?,
+                        no_copy_buffer(device, p.o, &format!("L{i}.o_proj"))?,
+                        no_copy_buffer(device, p.gate_up, &format!("L{i}.gate_up"))?,
+                        no_copy_buffer(device, p.down, &format!("L{i}.down"))?,
+                    )
+                };
+                let projections = [
+                    WeightView {
+                        buffer: qkv.clone(),
+                        offset: 0,
+                    },
+                    WeightView {
+                        buffer: qkv.clone(),
+                        offset: q_len as u64 * f32_bytes,
+                    },
+                    WeightView {
+                        buffer: qkv,
+                        offset: (q_len + kv_len) as u64 * f32_bytes,
+                    },
+                    WeightView {
+                        buffer: o,
+                        offset: 0,
+                    },
+                    WeightView {
+                        buffer: gate_up.clone(),
+                        offset: 0,
+                    },
+                    WeightView {
+                        buffer: gate_up,
+                        offset: ffn_len as u64 * f32_bytes,
+                    },
+                    WeightView {
+                        buffer: down,
+                        offset: 0,
+                    },
+                ];
+                pass.layer_weights
+                    .push(layer_weights(device, i, lw, projections));
+            }
+            Ok(pass)
+        }
+
+        /// Everything but the per-layer weights, which the caller pushes in layer order.
+        fn without_layers(
             config: &QwenConfig,
             weights: &QwenWeights<'_>,
             max_seq_len: usize,
@@ -267,70 +530,6 @@ mod inner {
                 layer_limit,
             };
 
-            // Upload per-layer weights: norms as f32, projections as BF16.
-            let mut layer_weights_vec = Vec::with_capacity(config.num_hidden_layers);
-            for (i, lw) in weights.layers.iter().enumerate() {
-                layer_weights_vec.push(MetalLayerWeights {
-                    // f32 projection weights (fallback)
-                    q_proj_weight: make_buffer(
-                        &device,
-                        lw.q_proj_weight.data,
-                        &format!("L{i}.q_proj"),
-                    ),
-                    k_proj_weight: make_buffer(
-                        &device,
-                        lw.k_proj_weight.data,
-                        &format!("L{i}.k_proj"),
-                    ),
-                    v_proj_weight: make_buffer(
-                        &device,
-                        lw.v_proj_weight.data,
-                        &format!("L{i}.v_proj"),
-                    ),
-                    o_proj_weight: make_buffer(
-                        &device,
-                        lw.o_proj_weight.data,
-                        &format!("L{i}.o_proj"),
-                    ),
-                    gate_proj_weight: make_buffer(
-                        &device,
-                        lw.gate_proj_weight.data,
-                        &format!("L{i}.gate"),
-                    ),
-                    up_proj_weight: make_buffer(
-                        &device,
-                        lw.up_proj_weight.data,
-                        &format!("L{i}.up"),
-                    ),
-                    down_proj_weight: make_buffer(
-                        &device,
-                        lw.down_proj_weight.data,
-                        &format!("L{i}.down"),
-                    ),
-                    // Norm weights f32
-                    q_norm_weight: make_buffer(
-                        &device,
-                        lw.q_norm_weight.data,
-                        &format!("L{i}.q_norm"),
-                    ),
-                    k_norm_weight: make_buffer(
-                        &device,
-                        lw.k_norm_weight.data,
-                        &format!("L{i}.k_norm"),
-                    ),
-                    input_layernorm_weight: make_buffer(
-                        &device,
-                        lw.input_layernorm_weight.data,
-                        &format!("L{i}.in_norm"),
-                    ),
-                    post_attention_layernorm_weight: make_buffer(
-                        &device,
-                        lw.post_attention_layernorm_weight.data,
-                        &format!("L{i}.post_norm"),
-                    ),
-                });
-            }
-
             let final_norm_weight = make_buffer(&device, weights.norm_weight.data, "final_norm");
 
             // Build and upload RoPE tables.
@@ -364,12 +563,16 @@ mod inner {
                 silu_mul_pipeline,
                 copy_pipeline,
                 add_pipeline,
-                layer_weights: layer_weights_vec,
+                layer_weights: Vec::with_capacity(config.num_hidden_layers),
                 final_norm_weight,
                 rope_cos,
                 rope_sin,
                 activations,
                 config: gpu_config,
+                #[cfg(test)]
+                _drop_probe: crate::weight_loading::drop_log::Probe(
+                    crate::weight_loading::drop_log::METAL_PASS,
+                ),
             })
         }
 
@@ -636,7 +839,7 @@ mod inner {
             &self,
             enc: &ComputeCommandEncoderRef,
             a: &Buffer,
-            b: &Buffer,
+            b: &WeightView,
             c: &Buffer,
             m: u32,
             n: u32,
@@ -647,7 +850,7 @@ mod inner {
             // on Metal 4's scheduler. Use matmul_bt for all shapes.
             enc.set_compute_pipeline_state(&self.matmul_pipeline);
             enc.set_buffer(0, Some(a), 0);
-            enc.set_buffer(1, Some(b), 0);
+            enc.set_buffer(1, Some(&b.buffer), b.offset);
             enc.set_buffer(2, Some(c), 0);
             enc.set_bytes(3, 4, &m as *const u32 as *const _);
             enc.set_bytes(4, 4, &n as *const u32 as *const _);
@@ -861,11 +1064,277 @@ mod inner {
         (cos, sin)
     }
 
+    /// An owner read through the loader's own path, for tests that build a pass over it.
+    #[cfg(test)]
+    pub(crate) mod test_fixtures {
+        use crate::QwenConfig;
+        use crate::weight_loading::{OwnedQwenWeights, read_owned_weights};
+        use lattice_inference_core::InferenceError;
+        use lattice_weights::TensorSource;
+        use std::collections::HashMap;
+
+        /// Two layers at the one head_dim the fused attention kernel accepts.
+        pub(crate) fn config() -> QwenConfig {
+            QwenConfig {
+                vocab_size: 8,
+                hidden_size: 32,
+                num_hidden_layers: 2,
+                num_attention_heads: 4,
+                num_key_value_heads: 2,
+                head_dim: 128,
+                intermediate_size: 48,
+                max_position_embeddings: 32,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+            }
+        }
+
+        struct MemorySource(HashMap<String, (Vec<f32>, Vec<usize>)>);
+
+        impl TensorSource for MemorySource {
+            fn has_tensor(&mut self, name: &str) -> Result<bool, InferenceError> {
+                Ok(self.0.contains_key(name))
+            }
+
+            fn tensor_shape(&mut self, name: &str) -> Result<Option<Vec<usize>>, InferenceError> {
+                Ok(self.0.get(name).map(|(_, shape)| shape.clone()))
+            }
+
+            fn get_f32_tensor_owned(
+                &mut self,
+                name: &str,
+            ) -> Result<(Vec<f32>, Vec<usize>), InferenceError> {
+                self.0
+                    .remove(name)
+                    .ok_or_else(|| InferenceError::MissingTensor(name.to_string()))
+            }
+        }
+
+        /// Seeded values for every tensor of `config`; norm vectors are positive.
+        pub(crate) fn owned_weights(config: &QwenConfig, seed: u64) -> OwnedQwenWeights {
+            let mut state = seed;
+            let mut values = |len: usize, positive: bool| -> Vec<f32> {
+                (0..len)
+                    .map(|_| {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let x = ((state >> 32) as u32 as f32 / u32::MAX as f32 - 0.5) * 0.2;
+                        if positive { 0.5 + x.abs() } else { x }
+                    })
+                    .collect()
+            };
+            let hidden = config.hidden_size;
+            let (q_dim, kv_dim) = (config.q_dim(), config.kv_dim());
+            let ffn = config.intermediate_size;
+            let mut tensors = HashMap::new();
+            let mut put = |name: String, shape: Vec<usize>, positive: bool| {
+                let len = shape.iter().product();
+                tensors.insert(name, (values(len, positive), shape));
+            };
+            put(
+                "embed_tokens.weight".into(),
+                vec![config.vocab_size, hidden],
+                false,
+            );
+            put("norm.weight".into(), vec![hidden], true);
+            for i in 0..config.num_hidden_layers {
+                let p = format!("layers.{i}");
+                put(
+                    format!("{p}.self_attn.q_proj.weight"),
+                    vec![q_dim, hidden],
+                    false,
+                );
+                put(
+                    format!("{p}.self_attn.k_proj.weight"),
+                    vec![kv_dim, hidden],
+                    false,
+                );
+                put(
+                    format!("{p}.self_attn.v_proj.weight"),
+                    vec![kv_dim, hidden],
+                    false,
+                );
+                put(
+                    format!("{p}.self_attn.o_proj.weight"),
+                    vec![hidden, q_dim],
+                    false,
+                );
+                put(
+                    format!("{p}.self_attn.q_norm.weight"),
+                    vec![config.head_dim],
+                    true,
+                );
+                put(
+                    format!("{p}.self_attn.k_norm.weight"),
+                    vec![config.head_dim],
+                    true,
+                );
+                put(format!("{p}.input_layernorm.weight"), vec![hidden], true);
+                put(
+                    format!("{p}.mlp.gate_proj.weight"),
+                    vec![ffn, hidden],
+                    false,
+                );
+                put(format!("{p}.mlp.up_proj.weight"), vec![ffn, hidden], false);
+                put(
+                    format!("{p}.mlp.down_proj.weight"),
+                    vec![hidden, ffn],
+                    false,
+                );
+                put(
+                    format!("{p}.post_attention_layernorm.weight"),
+                    vec![hidden],
+                    true,
+                );
+            }
+            read_owned_weights(
+                &mut MemorySource(tensors),
+                config.num_hidden_layers,
+                hidden,
+                config.num_attention_heads,
+                config.num_key_value_heads,
+                config.head_dim,
+                ffn,
+            )
+            .expect("fixture tensors match the config")
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use lattice_metal_runtime::measurement::gpu_test_lock;
         use lattice_weights::{QwenLayerWeights, Tensor1D, Tensor2D};
+
+        fn pass_or_skip(
+            context: &str,
+            pass: Result<MetalForwardPass, String>,
+        ) -> Option<MetalForwardPass> {
+            match pass {
+                Ok(pass) => Some(pass),
+                Err(err) => {
+                    let enforce = std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_some();
+                    assert!(
+                        !enforce,
+                        "LATTICE_METAL_TEST_ENFORCE=1 but pass construction failed ({context}): {err}"
+                    );
+                    eprintln!(
+                        "[METAL_TEST_SKIP] context={context} reason=forward_pass_construct_failed \
+                         error={err}"
+                    );
+                    None
+                }
+            }
+        }
+
+        /// A nil answer from Metal comes back as an error, never as a buffer. An
+        /// empty region is a request Metal answers with nil.
+        #[test]
+        fn wrap_turns_a_nil_answer_into_an_error() {
+            let _lock = gpu_test_lock();
+            let Some(device) = metal_test_device("no_copy_wrap_nil") else {
+                return;
+            };
+            let storage = AlignedF32::zeroed(4096).expect("one page");
+            // SAFETY: `storage` outlives both calls; the second buffer is released
+            // before it.
+            let (empty, page) = unsafe {
+                (
+                    wrap_no_copy(&device, storage.as_ptr().cast(), 0, "empty"),
+                    wrap_no_copy(&device, storage.as_ptr().cast(), 16 * 1024, "page"),
+                )
+            };
+            match empty {
+                Err(err) => assert!(err.starts_with("Metal refused to wrap"), "{err}"),
+                Ok(_) => panic!("an empty region is not a buffer"),
+            }
+            assert_eq!(page.err(), None);
+        }
+
+        /// The owner-backed pass binds every projection at the owner's own memory;
+        /// the copying pass, the control, binds none of them there.
+        #[test]
+        fn owned_weights_pass_binds_every_projection_at_the_owner_memory() {
+            let _lock = gpu_test_lock();
+            let context = "owned_weights_no_copy_witness";
+            let Some(_device) = metal_test_device(context) else {
+                return;
+            };
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x0DDB_A11C);
+            let weights = owner.assemble_borrowed_weights();
+            let expected: Vec<[usize; 7]> = weights
+                .layers
+                .iter()
+                .map(|lw| {
+                    [
+                        lw.q_proj_weight.data,
+                        lw.k_proj_weight.data,
+                        lw.v_proj_weight.data,
+                        lw.o_proj_weight.data,
+                        lw.gate_proj_weight.data,
+                        lw.up_proj_weight.data,
+                        lw.down_proj_weight.data,
+                    ]
+                    .map(|data| data.as_ptr() as usize)
+                })
+                .collect();
+            assert_eq!(expected.len(), config.num_hidden_layers);
+
+            // SAFETY: `owner` is declared before the pass, so it is dropped after it.
+            let owned = unsafe { MetalForwardPass::with_owned_weights(&config, &owner, 8) };
+            let Some(owned) = pass_or_skip(context, owned) else {
+                return;
+            };
+            assert_eq!(owned.projection_addresses(), expected);
+
+            let Some(copied) = pass_or_skip(context, MetalForwardPass::new(&config, &weights, 8))
+            else {
+                return;
+            };
+            for (layer, addresses) in copied.projection_addresses().iter().enumerate() {
+                for (slot, address) in addresses.iter().enumerate() {
+                    assert_ne!(*address, expected[layer][slot], "layer {layer} slot {slot}");
+                }
+            }
+        }
+
+        /// Binding the owner in place computes the same bits as copying it.
+        #[test]
+        fn owned_weights_pass_matches_the_copying_pass_bit_for_bit() {
+            let _lock = gpu_test_lock();
+            let context = "owned_weights_no_copy_parity";
+            let Some(_device) = metal_test_device(context) else {
+                return;
+            };
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x5EED_0B0E);
+            let weights = owner.assemble_borrowed_weights();
+            let seq_len = 5;
+            let hidden_input: Vec<f32> = (0..seq_len * config.hidden_size)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) / 100.0)
+                .collect();
+
+            let Some(mut copied) =
+                pass_or_skip(context, MetalForwardPass::new(&config, &weights, 8))
+            else {
+                return;
+            };
+            // SAFETY: `owner` is declared before the pass, so it is dropped after it.
+            let owned = unsafe { MetalForwardPass::with_owned_weights(&config, &owner, 8) };
+            let Some(mut owned) = pass_or_skip(context, owned) else {
+                return;
+            };
+            let expected = copied
+                .forward(&hidden_input, seq_len)
+                .expect("copying pass forward");
+            let actual = owned
+                .forward(&hidden_input, seq_len)
+                .expect("owner-backed pass forward");
+            assert!(expected.iter().all(|v| v.is_finite()));
+            assert!(expected.iter().any(|v| *v != 0.0));
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&actual), bits(&expected));
+        }
 
         #[test]
         fn validate_fused_kernel_shape_rejects_head_dim_other_than_128() {
@@ -1470,6 +1939,8 @@ kernel void rms_norm_pre_854_oracle(
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub use inner::MetalForwardPass;
+#[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
+pub(crate) use inner::test_fixtures;
 
 // Stub for non-macOS or non-metal builds.
 /// **Unstable**: Metal GPU forward pass; stub on non-macOS; full impl behind metal-gpu feature.
@@ -1488,6 +1959,19 @@ impl MetalForwardPass {
     pub fn new(
         _config: &crate::QwenConfig,
         _weights: &lattice_weights::QwenWeights<'_>,
+        _max_seq_len: usize,
+    ) -> Result<Self, String> {
+        Err("Metal GPU not available (requires macOS + metal-gpu feature)".into())
+    }
+
+    /// Construct over an owner's weights; always fails without the metal-gpu feature.
+    ///
+    /// # Safety
+    ///
+    /// Nothing is required of the caller: this stub never reads `_owner`.
+    pub(crate) unsafe fn with_owned_weights(
+        _config: &crate::QwenConfig,
+        _owner: &crate::weight_loading::OwnedQwenWeights,
         _max_seq_len: usize,
     ) -> Result<Self, String> {
         Err("Metal GPU not available (requires macOS + metal-gpu feature)".into())

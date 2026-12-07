@@ -166,6 +166,55 @@ fn config_capped_tokenizer_without_config_uses_the_default_cap() {
 }
 
 #[test]
+fn config_rewritten_during_load_reports_the_bytes_the_tokenizer_read() {
+    let root = tempfile::tempdir().unwrap();
+    for managed in [false, true] {
+        let dir = root.path().join(format!("bge-small-en-v1.5-{managed}"));
+        write_model(&dir);
+        let original = std::fs::read(dir.join("config.json")).unwrap();
+        let mut config = serde_json::from_slice::<serde_json::Value>(&original).unwrap();
+        config["architectures"] = serde_json::json!(["BertModel"]);
+        let rewritten = config.to_string();
+        assert_ne!(rewritten.as_bytes(), original.as_slice());
+
+        let config_path = dir.join("config.json");
+        let mut observe = |request: lattice_weights::consumed::DigestRequest| {
+            if request.logical_identifier == "model.safetensors" {
+                std::fs::write(&config_path, &rewritten).unwrap();
+            }
+        };
+        let model = if managed {
+            BertModel::from_managed_directory_with_digest_mode(
+                &dir,
+                WeightDigestMode::Full,
+                &mut observe,
+            )
+        } else {
+            BertModel::from_directory_with_digest_mode(&dir, WeightDigestMode::Full, &mut observe)
+        }
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&config_path).unwrap(),
+            rewritten.as_bytes(),
+            "managed={managed}: the file must have changed during the load"
+        );
+
+        let report = model.load_report().unwrap();
+        let (_, tokenizer_read) = report
+            .tokenizer()
+            .iter()
+            .find(|(name, _)| name.ends_with("/config.json"))
+            .expect("the tokenizer's length lookup reads config.json");
+        assert_eq!(report.config(), tokenizer_read, "managed={managed}");
+        assert_eq!(
+            report.config().size(),
+            original.len() as u64,
+            "managed={managed}"
+        );
+    }
+}
+
+#[test]
 fn other_directories_keep_tokenizer_json_priority() {
     let root = tempfile::tempdir().unwrap();
     for name in ["local-bert", "multilingual-e5-small"] {
