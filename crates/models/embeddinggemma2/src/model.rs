@@ -1139,37 +1139,68 @@ impl EmbeddingGemma2Model {
         width: usize,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.check_widths(&[width])?;
-        let dim = self.cfg.embedding_dim;
         let mut out = Vec::with_capacity(batch.len());
-        let mut start = 0;
-        while start < batch.len() {
-            let mut end = start;
-            let mut tokens = 0usize;
-            while end < batch.len()
-                && (end == start || tokens + batch[end].len() <= PACKED_FORWARD_MAX_TOKENS)
-            {
-                tokens += batch[end].len();
-                end += 1;
-            }
-            let pack = &batch[start..end];
+        for range in packed_ranges(batch) {
+            let pack = &batch[range];
             let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
             let ids: Vec<u32> = pack.iter().flatten().copied().collect();
             let mut h = self.scaled_embeddings(&ids)?;
             let rows = h.clone();
             self.run_text_encoder_segments(&mut h, &rows, &segments, &mut || false)?;
             let states = self.project_states(&h, ids.len())?;
-            let mut row = 0;
-            for &len in &segments {
-                let mut v =
-                    self.pool_widths(&states[row * dim..(row + len) * dim], len, &[width])?;
-                out.push(v.pop().ok_or_else(|| {
-                    InferenceError::Inference("packed encode produced no embedding".to_string())
-                })?);
-                row += len;
-            }
-            start = end;
+            self.pool_segments(&states, &segments, width, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// As [`EmbeddingGemma2Model::encode_ids_batch`], with each packed forward pass on the GPU
+    /// through `state`, which must have been built from this model. Sequences are grouped into
+    /// the same packs as on the host, and each pack runs as one command buffer. Mean pooling and
+    /// normalization run on the host.
+    pub fn encode_ids_batch_metal(
+        &self,
+        state: &mut MetalEmbeddingGemma2State,
+        batch: &[Vec<u32>],
+        width: usize,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        self.check_widths(&[width])?;
+        state.check_model(self)?;
+        let mut out = Vec::with_capacity(batch.len());
+        for range in packed_ranges(batch) {
+            let pack = &batch[range];
+            let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
+            let ids: Vec<u32> = pack.iter().flatten().copied().collect();
+            let embeddings = self.scaled_embeddings(&ids)?;
+            let states = state.forward_segments(&embeddings, &segments)?;
+            self.pool_segments(&states, &segments, width, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Pools each packed sequence's rows of `states` (`[tokens, embedding_dim]`, sequences back
+    /// to back with token counts `segments`) at `width` and appends the embeddings to `out`.
+    fn pool_segments(
+        &self,
+        states: &[f32],
+        segments: &[usize],
+        width: usize,
+        out: &mut Vec<Vec<f32>>,
+    ) -> Result<(), InferenceError> {
+        let dim = self.cfg.embedding_dim;
+        let mut row = 0;
+        for &len in segments {
+            let rows = states.get(row * dim..(row + len) * dim).ok_or_else(|| {
+                InferenceError::Inference(
+                    "packed states are shorter than the packed rows".to_string(),
+                )
+            })?;
+            let mut v = self.pool_widths(rows, len, &[width])?;
+            out.push(v.pop().ok_or_else(|| {
+                InferenceError::Inference("packed encode produced no embedding".to_string())
+            })?);
+            row += len;
+        }
+        Ok(())
     }
 
     /// Builds the combined token layout from the ordered parts.
@@ -1989,6 +2020,27 @@ impl EmbeddingGemma2Model {
 
 /// Token budget of one packed forward pass in [`EmbeddingGemma2Model::encode_ids_batch`].
 pub const PACKED_FORWARD_MAX_TOKENS: usize = 1024;
+
+/// Consecutive ranges of `batch` that share one packed forward pass: each holds sequences
+/// totalling at most [`PACKED_FORWARD_MAX_TOKENS`] tokens, except that a longer sequence runs
+/// alone.
+fn packed_ranges(batch: &[Vec<u32>]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < batch.len() {
+        let mut end = start;
+        let mut tokens = 0usize;
+        while end < batch.len()
+            && (end == start || tokens + batch[end].len() <= PACKED_FORWARD_MAX_TOKENS)
+        {
+            tokens += batch[end].len();
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
 
 /// Mean over `tokens` rows of `[tokens, dim]`, accumulated in f64.
 fn mean_pool(states: &[f32], tokens: usize, dim: usize) -> Vec<f32> {

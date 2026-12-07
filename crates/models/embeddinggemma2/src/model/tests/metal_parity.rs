@@ -207,3 +207,91 @@ fn metal_refuses_a_foreign_state_and_invalid_inputs() {
         .expect("metal forward after refusals");
     assert_states_match("after refusals", &metal, &cpu);
 }
+
+#[test]
+fn metal_packed_batch_matches_one_sequence_at_a_time() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let tiny = fixture();
+    let wide = wide_fixture(31);
+    // Mixed lengths, several longer than the wide checkpoint's sliding window of 3, so a key
+    // read across a sequence boundary changes the result. Every kernel but RoPE and attention
+    // works row by row, so a packed sequence must equal its one-sequence pass bit for bit; a
+    // position that does not restart shows only there, since attention sees relative positions.
+    // The last case spans two packs: 600 + 500 tokens exceed one pack's budget.
+    for (name, fx, vocab, lengths) in [
+        ("tiny", &tiny, 32, vec![5usize, 1, 9, 2, 17]),
+        ("wide", &wide, 64, vec![7, 2, 12, 1, 23, 4]),
+        ("tiny two packs", &tiny, 32, vec![600, 500, 3]),
+    ] {
+        let batch: Vec<Vec<u32>> = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| ids_for(vocab, len, 2 * i + 3))
+            .collect();
+        let width = fx.cfg.embedding_dim;
+        let mut state = MetalEmbeddingGemma2State::new(&fx.model).expect("state builds");
+        let packed = fx
+            .model
+            .encode_ids_batch_metal(&mut state, &batch, width)
+            .expect("packed metal batch");
+        let host = fx
+            .model
+            .encode_ids_batch(&batch, width)
+            .expect("host batch");
+        assert_eq!(packed.len(), batch.len());
+        for (i, ids) in batch.iter().enumerate() {
+            let single = fx
+                .model
+                .encode_ids_at_widths_metal(&mut state, ids, &[width])
+                .expect("single metal");
+            let to_single = max_diff32(&packed[i], &single[0]);
+            let to_host = max_diff32(&packed[i], &host[i]);
+            eprintln!(
+                "{name} sequence {i}: packed vs single {to_single:e}, vs host batch {to_host:e}"
+            );
+            assert!(
+                packed[i] == single[0],
+                "{name} sequence {i}: packed differs from single by {to_single}"
+            );
+            assert!(
+                to_host <= 5e-5,
+                "{name} sequence {i}: packed differs from host by {to_host}"
+            );
+        }
+    }
+}
+
+#[test]
+fn metal_packed_batch_refuses_an_empty_sequence_and_accepts_an_empty_batch() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let fx = wide_fixture(37);
+    let mut state = MetalEmbeddingGemma2State::new(&fx.model).expect("state builds");
+    let width = fx.cfg.embedding_dim;
+    let ids = ids_for(64, 6, 5);
+    assert!(
+        fx.model
+            .encode_ids_batch_metal(&mut state, &[ids.clone(), Vec::new()], width)
+            .is_err()
+    );
+    let none = fx
+        .model
+        .encode_ids_batch_metal(&mut state, &[], width)
+        .expect("an empty batch");
+    assert!(none.is_empty());
+    // A refused call leaves the state usable.
+    let packed = fx
+        .model
+        .encode_ids_batch_metal(&mut state, std::slice::from_ref(&ids), width)
+        .expect("packed after refusal");
+    let single = fx
+        .model
+        .encode_ids_at_widths_metal(&mut state, &ids, &[width])
+        .expect("single metal");
+    assert!(max_diff32(&packed[0], &single[0]) <= 5e-5);
+}
