@@ -2095,3 +2095,52 @@ fn absent_layer_types_is_still_computed_when_the_preset_length_differs() {
         assert_eq!(cfg.layer_types, compute_layer_types(4, 4), "{form}");
     }
 }
+
+/// With `layer_types` absent and `num_hidden_layers` equal to the default preset's 40, the
+/// preset's interval-4 pattern has the right length, so only presence can tell that the file
+/// never declared it. The file's own `full_attention_interval` decides the pattern, and a zero
+/// interval is refused rather than masked by the preset's array.
+#[test]
+fn absent_layer_types_follows_the_file_interval_at_the_preset_layer_count() {
+    let preset_layers = Qwen35Config::default().num_hidden_layers;
+    assert_eq!(
+        Qwen35Config::default().layer_types,
+        compute_layer_types(preset_layers, 4),
+        "fixture assumes the default preset uses interval 4"
+    );
+    for (form, json) in [
+        (
+            "wrapped",
+            format!(
+                r#"{{"text_config": {{"num_hidden_layers": {preset_layers}, "full_attention_interval": 2}}}}"#
+            ),
+        ),
+        (
+            "flat",
+            format!(
+                r#"{{"num_hidden_layers": {preset_layers}, "hidden_size": 2048, "full_attention_interval": 2}}"#
+            ),
+        ),
+    ] {
+        let cfg = Qwen35Config::from_config_json_str(&json)
+            .unwrap_or_else(|e| panic!("{form}: interval-2 config must parse: {e}"));
+        assert_eq!(
+            cfg.layer_types,
+            compute_layer_types(preset_layers, 2),
+            "{form}: the file's interval must decide the layer pattern"
+        );
+
+        let zero = json.replace(
+            r#""full_attention_interval": 2"#,
+            r#""full_attention_interval": 0"#,
+        );
+        assert_ne!(zero, json, "{form}: fixture edit did not apply");
+        let err = Qwen35Config::from_config_json_str(&zero)
+            .expect_err("a zero interval with no layer_types must be refused")
+            .to_string();
+        assert!(
+            err.contains("full_attention_interval must be > 0"),
+            "{form}: wrong error: {err}"
+        );
+    }
+}
