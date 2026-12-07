@@ -26,9 +26,7 @@ use declared_split::DeclaredSplit;
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
 pub(crate) const DEFAULT_BPE_MAX_SEQ_LEN: usize = 4_096;
 
-// Allow sparse added-token IDs while bounding their span relative to the number
-// of base vocabulary entries plus distinct added IDs.
-const BPE_ADDED_TOKEN_SPAN_FACTOR: usize = 16;
+const BPE_ADDED_TOKEN_SPAN_FACTOR: usize = crate::common::ADDED_TOKEN_SPAN_FACTOR;
 
 /// The `Split` pattern `gpt4_regex_pretokenize` implements by hand, as Qwen2-family
 /// `tokenizer.json` files declare it.
@@ -359,6 +357,9 @@ impl BpeTokenizer {
         // the render set are exactly the ids that read as special, including a
         // non-boolean `"special"` value (`parse_rendered_added_tokens` fails that
         // closed to special). Mirrors `GemmaBpeTokenizer`'s `special_skip_ids`.
+        // The set is built before the zero-length `retain` below, so it also holds the
+        // id of an empty-content entry marked special. That id maps no text, so
+        // skipping it changes no decoded output.
         let special_skip_ids: HashSet<u32> = added_tokens
             .values()
             .copied()

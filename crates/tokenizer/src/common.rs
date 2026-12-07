@@ -66,7 +66,10 @@ pub trait Tokenizer: Send + Sync {
     /// **Stable**: tokenize a batch, padding to batch-local max.
     fn tokenize_batch(&self, texts: &[&str]) -> Vec<TokenizedInput>;
 
-    /// **Stable**: vocabulary size, used for config validation.
+    /// **Stable**: token ID span, used for config validation: one more than the
+    /// largest ID the tokenizer can emit. Sparse added-token IDs can make it larger
+    /// than the number of vocabulary entries, which the `vocab_size` key of
+    /// `embedding_settings` reports instead.
     fn vocab_size(&self) -> usize;
 
     /// **Stable**: configured maximum sequence length.
@@ -1168,9 +1171,18 @@ pub(crate) fn parse_added_tokens(root: &JsonValue) -> HashMap<String, u32> {
 
 /// Added-token IDs may be sparse; the span they may reach is bounded relative to the
 /// number of base vocabulary entries plus distinct added IDs.
+///
+/// The bound refuses an added ID far past the vocabulary table, which would otherwise
+/// become the span `Tokenizer::vocab_size` reports and callers validate a model
+/// config against. The BPE, Gemma BPE, SentencePiece and WordPiece loaders share this
+/// one factor. The BPE vocabularies lattice loads today place their added tokens
+/// directly after the base table, so their largest added ID is about one sixteenth of
+/// the bound. That leaves room for sparser added IDs while still refusing one that is
+/// out of all proportion to the table.
 pub(crate) const ADDED_TOKEN_SPAN_FACTOR: usize = 16;
 
-/// Every id `added_tokens` declares, whatever its `special` flag. Two entries may
+/// Every id `added_tokens` declares with non-empty content, whatever its `special`
+/// flag. Two entries may
 /// share content, and the content-keyed `parse_added_tokens` map keeps only the
 /// last of them, so an id a template or the token span must account for can be
 /// missing from that map. An entry that is not an object, has no string content, or
