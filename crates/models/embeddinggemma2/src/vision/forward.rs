@@ -121,7 +121,6 @@ impl VisionWeights {
     }
 
     /// One encoder layer in place at `index`; the arithmetic is identical at every index.
-    #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &self,
         index: usize,

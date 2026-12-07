@@ -755,7 +755,6 @@ fn attention_is_not_causal() {
 }
 
 /// Naive masked attention in f64 over `[seq, heads, hd]` inputs.
-#[allow(clippy::too_many_arguments)]
 fn naive_attention(
     q: &[f32],
     k: &[f32],
@@ -2077,4 +2076,46 @@ fn external_rows_reject_bad_positions_and_shapes() {
                 .is_err()
         );
     }
+}
+
+/// A layer sizes its attention scratch from the longest segment of the batch, so every
+/// shorter segment's tiling has to fit inside that extent.
+#[test]
+fn attention_tile_extent_of_the_longest_segment_covers_every_shorter_one() {
+    for window in [None, Some(0), Some(2), Some(64), Some(512)] {
+        for longest in 0..=3 * ATTN_QUERY_TILE {
+            let (tile, keys) = attention_tile_extent(longest, window);
+            for seq in [0, 1, longest / 2, longest.saturating_sub(1), longest] {
+                let (t, k) = attention_tile_extent(seq.min(longest), window);
+                assert!(
+                    t <= tile && k <= keys,
+                    "window {window:?}, longest {longest}, seq {seq}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "attention scratch is smaller than the tiling")]
+fn attention_into_refuses_scores_smaller_than_its_tiling() {
+    let (seq, heads, hd) = (4usize, 1usize, 2usize);
+    let x = vec![0.5f32; seq * heads * hd];
+    let mut out = vec![0f32; seq * heads * hd];
+    let (tile, keys) = attention_tile_extent(seq, None);
+    let mut scores = vec![0f32; tile * keys - 1];
+    let mut ctx = vec![0f32; tile * hd];
+    bidirectional_attention_into(
+        &x,
+        &x,
+        &x,
+        &mut out,
+        &mut scores,
+        &mut ctx,
+        seq,
+        heads,
+        1,
+        hd,
+        None,
+    );
 }

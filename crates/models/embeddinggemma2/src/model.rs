@@ -677,13 +677,26 @@ fn softmax_in_place(row: &mut [f32]) {
     }
 }
 
+/// The query-tile height and the most keys one tile reads, for a sequence of `seq` rows.
+///
+/// `bidirectional_attention_into` tiles every sequence this way. Both values are
+/// non-decreasing in `seq`, so buffers sized from the longest sequence of a batch cover
+/// every tile of every shorter one.
+fn attention_tile_extent(seq: usize, window: Option<usize>) -> (usize, usize) {
+    let tile = ATTN_QUERY_TILE.min(seq);
+    let max_keys = match window {
+        None => seq,
+        Some(w) => scratch_sum(&[tile, scratch_product(2, w)]).min(seq),
+    };
+    (tile, max_keys)
+}
+
 /// Bidirectional attention with scaling 1.0 over `[seq, heads, head_dim]` queries and
 /// `[seq, kv_heads, head_dim]` keys and values, returning `[seq, heads, head_dim]`.
 ///
 /// With `window = Some(w)` a query at position `i` attends to the keys `j` with
 /// `|i - j| <= w`; with `None` it attends to every key. Query heads share key/value heads
 /// in contiguous groups (`kv = head / (heads / kv_heads)`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bidirectional_attention(
     q: &[f32],
     k: &[f32],
@@ -702,11 +715,7 @@ pub(crate) fn bidirectional_attention(
     #[cfg(test)]
     scratch_record_construction();
 
-    let tile = ATTN_QUERY_TILE.min(seq);
-    let max_keys = match window {
-        None => seq,
-        Some(w) => (tile + 2 * w).min(seq),
-    };
+    let (tile, max_keys) = attention_tile_extent(seq, window);
     let mut scores = vec![0f32; tile * max_keys];
     #[cfg(test)]
     scratch_record_construction();
@@ -730,7 +739,6 @@ pub(crate) fn bidirectional_attention(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bidirectional_attention_into(
     qh: &[f32],
     kh: &[f32],
@@ -744,7 +752,11 @@ fn bidirectional_attention_into(
     head_dim: usize,
     window: Option<usize>,
 ) {
-    let tile = ATTN_QUERY_TILE.min(seq);
+    let (tile, max_keys) = attention_tile_extent(seq, window);
+    debug_assert!(
+        scores.len() >= tile * max_keys && ctx.len() >= tile * head_dim,
+        "attention scratch is smaller than the tiling of a {seq}-row sequence"
+    );
     for h in 0..heads {
         let kv = h / n_rep;
         let qs = &qh[h * seq * head_dim..(h + 1) * seq * head_dim];
@@ -1726,7 +1738,6 @@ impl EmbeddingGemma2Model {
 
     /// One encoder layer over packed sequences whose token counts are `segments`. Every
     /// block is row-wise except attention, which runs on each segment's rows alone.
-    #[allow(clippy::too_many_arguments)]
     fn run_layer_segments(
         &self,
         l: usize,
@@ -1766,11 +1777,7 @@ impl EmbeddingGemma2Model {
         let kv_len = scratch_product(t, kw);
         let qh_len = scratch_product(max_segment, qw);
         let kh_len = scratch_product(max_segment, kw);
-        let tile = ATTN_QUERY_TILE.min(max_segment);
-        let max_keys = match window {
-            None => max_segment,
-            Some(window) => scratch_sum(&[tile, scratch_product(2, window)]).min(max_segment),
-        };
+        let (tile, max_keys) = attention_tile_extent(max_segment, window);
         let scores_len = scratch_product(tile, max_keys);
         let tile_ctx_len = scratch_product(tile, hd);
         let work_len = scratch_padded(hidden_len).max(scratch_sum(&[
@@ -1803,6 +1810,11 @@ impl EmbeddingGemma2Model {
                 attention_len,
                 &[("q", q), ("k", k), ("v", v), ("context", ctx)],
             );
+            // `work` holds three values in turn, each dead before the next is written: the
+            // normed layer input `x` (last read by the q/k/v projections), then each
+            // segment's head-major copies, scores and tile context, then the projected
+            // attention output. `q`, `k`, `v` and `ctx` sit outside it because each is
+            // written in one of those phases and read in the next.
             let x = &mut work[..hidden_len];
             #[cfg(test)]
             scratch_record_placement(l, "attention-input", arena, attention_len, &[("x", x)]);
