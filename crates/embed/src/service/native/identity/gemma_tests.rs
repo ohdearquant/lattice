@@ -248,8 +248,17 @@ fn gemma_descriptor_rejects_backend_key_in_witness() {
     }
 }
 
+/// The backend a Gemma batch runs on in this build: Metal when the build has it, else the CPU.
+const GEMMA_BACKEND: EmbeddingBackend = if cfg!(all(target_os = "macos", feature = "metal-gpu")) {
+    EmbeddingBackend::Metal
+} else {
+    EmbeddingBackend::Cpu
+};
+
 #[tokio::test]
-async fn gemma_identified_batch_reports_cpu_per_vector() {
+async fn gemma_identified_batch_reports_its_backend_per_vector() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _gpu_guard = lattice_metal_runtime::measurement::gpu_test_lock();
     let dir = tempfile::tempdir().unwrap();
     fixture::write_checkpoint(dir.path());
     let model = service(dir.path(), None, IdentityMode::Full);
@@ -270,7 +279,7 @@ async fn gemma_identified_batch_reports_cpu_per_vector() {
             .flatten()
             .all(|value| value.is_finite())
     );
-    assert_eq!(output.backends, vec![Some(EmbeddingBackend::Cpu); 2]);
+    assert_eq!(output.backends, vec![Some(GEMMA_BACKEND); 2]);
     let header = service(dir.path(), None, IdentityMode::Header);
     let unavailable = embed(&header, EmbeddingRole::Generic).await;
     assert!(matches!(

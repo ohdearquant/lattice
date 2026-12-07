@@ -11,12 +11,13 @@ use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
 use async_trait::async_trait;
 use lattice_model_bert::BertModel;
+use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
 use lattice_model_embeddinggemma2::model::EmbeddingGemma2Model;
 use lattice_model_qwen3_embedding::QwenModel;
 use lattice_tokenizer::EmbeddingTokenCounts;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
 mod identity;
@@ -36,6 +37,8 @@ enum LoadedModel {
         model: Arc<EmbeddingGemma2Model>,
         output_dim: Option<usize>,
         identity: std::result::Result<EmbeddingSpaceIdentity, String>,
+        /// Metal text forward, present when this build has Metal and the state built at load.
+        metal: Option<Box<Mutex<MetalEmbeddingGemma2State>>>,
     },
 }
 
@@ -43,21 +46,39 @@ enum LoadedModel {
 
 impl LoadedModel {
     fn encode_batch(&self, texts: &[&str]) -> std::result::Result<Vec<Vec<f32>>, String> {
+        self.encode_batch_on(texts)
+            .map(|(embeddings, _)| embeddings)
+    }
+
+    /// As [`LoadedModel::encode_batch`], with the backend that ran the transformer forward
+    /// for the whole batch, or None when the model does not report it.
+    fn encode_batch_on(
+        &self,
+        texts: &[&str],
+    ) -> std::result::Result<(Vec<Vec<f32>>, Option<EmbeddingBackend>), String> {
         match self {
-            LoadedModel::Bert { model, .. } => model.encode_batch(texts).map_err(|e| e.to_string()),
+            LoadedModel::Bert { model, .. } => Ok((
+                model.encode_batch(texts).map_err(|e| e.to_string())?,
+                Some(EmbeddingBackend::Cpu),
+            )),
             // Cache-aware; on CPU the cache misses run as packed forwards.
-            LoadedModel::Qwen { model: m, .. } => m.encode_batch(texts).map_err(|e| e.to_string()),
+            LoadedModel::Qwen { model: m, .. } => {
+                Ok((m.encode_batch(texts).map_err(|e| e.to_string())?, None))
+            }
             LoadedModel::EmbeddingGemma2 {
-                model, output_dim, ..
+                model,
+                output_dim,
+                metal,
+                ..
             } => {
                 let ids = texts
                     .iter()
                     .map(|text| model.tokenize(text))
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?;
-                model
-                    .encode_ids_batch(&ids, output_dim.unwrap_or_else(|| model.dimensions()))
-                    .map_err(|e| e.to_string())
+                let width = output_dim.unwrap_or_else(|| model.dimensions());
+                let (embeddings, backend) = gemma_encode_ids(model, metal.as_deref(), &ids, width)?;
+                Ok((embeddings, Some(backend)))
             }
         }
     }
@@ -100,7 +121,10 @@ impl LoadedModel {
                 Ok((self.encode_batch(texts)?, counts))
             }
             LoadedModel::EmbeddingGemma2 {
-                model, output_dim, ..
+                model,
+                output_dim,
+                metal,
+                ..
             } => {
                 let mut batch = Vec::with_capacity(texts.len());
                 let mut counts = Vec::with_capacity(texts.len());
@@ -111,9 +135,8 @@ impl LoadedModel {
                     batch.push(ids);
                     counts.push(token_count(text_counts));
                 }
-                let embeddings = model
-                    .encode_ids_batch(&batch, output_dim.unwrap_or_else(|| model.dimensions()))
-                    .map_err(|e| e.to_string())?;
+                let width = output_dim.unwrap_or_else(|| model.dimensions());
+                let (embeddings, _) = gemma_encode_ids(model, metal.as_deref(), &batch, width)?;
                 Ok((embeddings, counts))
             }
         }
@@ -125,6 +148,54 @@ impl LoadedModel {
             _ => 0,
         }
     }
+}
+
+/// Embeds the tokenized `batch` at `width` through packed forward passes: on Metal when `metal`
+/// is present, otherwise on the CPU. A failed Metal batch is logged and the whole batch runs
+/// again on the CPU, so the returned backend names the one that produced every vector.
+fn gemma_encode_ids(
+    model: &EmbeddingGemma2Model,
+    metal: Option<&Mutex<MetalEmbeddingGemma2State>>,
+    batch: &[Vec<u32>],
+    width: usize,
+) -> std::result::Result<(Vec<Vec<f32>>, EmbeddingBackend), String> {
+    if let Some(metal) = metal {
+        let mut state = metal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match model.encode_ids_batch_metal(&mut state, batch, width) {
+            Ok(embeddings) => return Ok((embeddings, EmbeddingBackend::Metal)),
+            Err(e) => warn!("EmbeddingGemma 2 Metal batch failed, running it on the CPU: {e}"),
+        }
+    }
+    model
+        .encode_ids_batch(batch, width)
+        .map(|embeddings| (embeddings, EmbeddingBackend::Cpu))
+        .map_err(|e| e.to_string())
+}
+
+/// The Metal text state for `model`, or None when it does not build; the CPU then serves
+/// every request.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn gemma_metal_state(
+    model: &EmbeddingGemma2Model,
+) -> Option<Box<Mutex<MetalEmbeddingGemma2State>>> {
+    match MetalEmbeddingGemma2State::new(model) {
+        Ok(state) => Some(Box::new(Mutex::new(state))),
+        Err(e) => {
+            warn!("EmbeddingGemma 2 Metal state unavailable, using the CPU: {e}");
+            None
+        }
+    }
+}
+
+/// Without macOS and the `metal-gpu` feature there is no Metal state; the CPU serves every
+/// request.
+#[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+fn gemma_metal_state(
+    _model: &EmbeddingGemma2Model,
+) -> Option<Box<Mutex<MetalEmbeddingGemma2State>>> {
+    None
 }
 
 fn token_count(counts: EmbeddingTokenCounts) -> TokenCount {
@@ -636,10 +707,12 @@ fn load_embeddinggemma2_model(
     }
     .map_err(|e| e.to_string())?;
     let identity = identity::identify_gemma(&model, model_config.output_dim, mode);
+    let metal = gemma_metal_state(&model);
     Ok(LoadedModel::EmbeddingGemma2 {
         model: Arc::new(model),
         output_dim: model_config.output_dim,
         identity,
+        metal,
     })
 }
 
