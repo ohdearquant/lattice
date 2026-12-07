@@ -32,12 +32,10 @@ impl Int4Params {
     pub fn from_vector(vector: &[f32]) -> Self {
         let max_abs = max_abs_finite(vector);
 
-        // Epsilon guard: avoid division by near-zero
-        let scale = if max_abs > 1e-10 {
-            15.0 / (2.0 * max_abs)
-        } else {
-            1.0
-        };
+        // Epsilon guard: avoid division by near-zero. `7.5 / max_abs` is the quotient
+        // `15 / (2 * max_abs)` without the doubled denominator, which overflows to
+        // infinity, and so gives a zero scale, for finite inputs above `f32::MAX / 2`.
+        let scale = if max_abs > 1e-10 { 7.5 / max_abs } else { 1.0 };
 
         Self { scale, max_abs }
     }
@@ -189,6 +187,7 @@ impl Int4Vector {
             1.0
         };
 
+        let max_abs = self.params.max_abs;
         let mut result = Vec::with_capacity(self.dims);
         for i in 0..self.dims {
             let byte_idx = i / 2;
@@ -196,8 +195,14 @@ impl Int4Vector {
                 (self.data[byte_idx] >> 4) & 0x0F
             } else {
                 self.data[byte_idx] & 0x0F
-            };
-            result.push(q as f32 / scale - self.params.max_abs);
+            } as f32;
+            // `q / scale` reaches `2 * max_abs`, which overflows above `f32::MAX / 2`;
+            // there both terms are halved first and the value is kept in range.
+            result.push(if max_abs > f32::MAX / 2.0 {
+                ((q * 0.5 / scale - max_abs * 0.5) * 2.0).clamp(-max_abs, max_abs)
+            } else {
+                q / scale - max_abs
+            });
         }
         result
     }
@@ -231,6 +236,11 @@ impl Int4Vector {
 }
 
 fn quantize_int4(vector: &[f32], params: Int4Params) -> Vec<u8> {
+    // `value + max_abs` reaches `2 * max_abs`, which overflows above `f32::MAX / 2`.
+    // The SIMD kernels add the terms directly, so that range takes the scalar path.
+    if params.max_abs > f32::MAX / 2.0 {
+        return quantize_int4_scalar(vector, params);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if simd_config().avx2_enabled {
@@ -268,9 +278,12 @@ fn quantize_int4_scalar_tail(vector: &[f32], params: Int4Params, data: &mut [u8]
 #[inline]
 fn quantize_int4_value(value: f32, params: Int4Params) -> u8 {
     let finite_value = if value.is_finite() { value } else { 0.0 };
-    ((finite_value + params.max_abs) * params.scale)
-        .round()
-        .clamp(0.0, 15.0) as u8
+    let level = if params.max_abs > f32::MAX / 2.0 {
+        (finite_value * 0.5 + params.max_abs * 0.5) * (params.scale * 2.0)
+    } else {
+        (finite_value + params.max_abs) * params.scale
+    };
+    level.round().clamp(0.0, 15.0) as u8
 }
 
 #[cfg(test)]

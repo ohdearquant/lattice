@@ -322,6 +322,12 @@ q[i]    = clamp(round((v[i] + max_abs) * scale), 0, 15)
 v[i]    = q[i] / scale - max_abs
 ```
 
+The scale is computed as `7.5 / max_abs`, the same quotient, so it stays
+nonzero for finite inputs above `f32::MAX / 2`, where `2 * max_abs` overflows.
+In that range quantization and dequantization halve both terms of the sum or
+difference before scaling, and dequantized values are kept within
+`[-max_abs, max_abs]`.
+
 Two values share one byte: the even-indexed dimension is bits 7 through 4 and
 the odd-indexed dimension is bits 3 through 0. Storage is `ceil(dimensions / 2)`
 bytes. For an odd-dimensional vector, only the final byte's high nibble is a
