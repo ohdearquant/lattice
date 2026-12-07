@@ -20,6 +20,7 @@ pub unsafe fn matmul_avx2(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usiz
     }
 
     #[inline]
+    #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn dot_product_avx2(a: *const f32, b: *const f32, len: usize) -> f32 {
         use std::arch::x86_64::*;
 
@@ -89,6 +90,7 @@ pub unsafe fn matmul_avx512(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: us
     }
 
     #[inline]
+    #[target_feature(enable = "avx512f")]
     unsafe fn dot_product_avx512(a: *const f32, b: *const f32, len: usize) -> f32 {
         use std::arch::x86_64::*;
 
