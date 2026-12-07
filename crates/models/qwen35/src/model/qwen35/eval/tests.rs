@@ -1265,6 +1265,24 @@ fn a_scoring_prefix_is_refused_for_moe_and_for_a_prefix_without_room() {
         model.prefill_scoring_prefix(&[]),
         Err(InferenceError::InvalidInput(_))
     ));
+    let vocab = model.config.vocab_size as u32;
+    for (prefix, needle) in [
+        (
+            &[][..],
+            "prefill_scoring_prefix: prefix_ids must not be empty",
+        ),
+        (&[1, vocab][..], "prefill_scoring_prefix: prefix_ids[1]="),
+    ] {
+        match model.prefill_scoring_prefix(prefix) {
+            Err(InferenceError::InvalidInput(message)) => {
+                assert!(message.starts_with(needle), "{message}");
+            }
+            other => panic!(
+                "expected a refusal naming {needle:?}, got {:?}",
+                other.is_ok()
+            ),
+        }
+    }
     let mut moe = build_model(test_config(), 0x0A71_0C34);
     moe.config.num_experts = Some(1);
     moe.config.num_experts_per_tok = Some(1);

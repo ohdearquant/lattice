@@ -334,7 +334,7 @@ impl Qwen35Model {
                 self.max_context()
             )));
         }
-        self.check_prompt_ids(prefix_ids)?;
+        self.check_prompt_ids("prefill_scoring_prefix: prefix_ids", prefix_ids)?;
         let cfg = &self.config;
         let gdn_geometry = qwen35_gdn_geometry(cfg)?;
         let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
@@ -477,37 +477,34 @@ impl Qwen35Model {
         prompt_ids: &[u32],
         letter_ids: &[u32],
     ) -> Result<(), InferenceError> {
-        if prompt_ids.is_empty() {
-            return Err(InferenceError::InvalidInput(
-                "score_option_letters: prompt_ids must not be empty".into(),
-            ));
-        }
-        check_letter_ids(self.config.vocab_size, letter_ids)?;
-        self.check_prompt_ids(prompt_ids)
+        self.check_prompt_ids("score_option_letters: prompt_ids", prompt_ids)?;
+        check_letter_ids(self.config.vocab_size, letter_ids)
     }
 
-    fn check_prompt_ids(&self, prompt_ids: &[u32]) -> Result<(), InferenceError> {
+    /// Refuses an empty `ids`, one longer than the RoPE capacity, or one holding a token
+    /// outside the vocabulary. `label` names the operation and the argument, as in
+    /// `"score_option_letters: prompt_ids"`, and starts every message.
+    fn check_prompt_ids(&self, label: &str, ids: &[u32]) -> Result<(), InferenceError> {
         let vocab_size = self.config.vocab_size;
-        if prompt_ids.is_empty() {
-            return Err(InferenceError::InvalidInput(
-                "score_option_letters: prompt_ids must not be empty".into(),
-            ));
-        }
-        if prompt_ids.len() > self.max_context() {
+        if ids.is_empty() {
             return Err(InferenceError::InvalidInput(format!(
-                "score_option_letters: prompt_ids.len() ({}) exceeds RoPE capacity ({})",
-                prompt_ids.len(),
+                "{label} must not be empty"
+            )));
+        }
+        if ids.len() > self.max_context() {
+            return Err(InferenceError::InvalidInput(format!(
+                "{label}.len() ({}) exceeds RoPE capacity ({})",
+                ids.len(),
                 self.max_context()
             )));
         }
-        if let Some((index, &token_id)) = prompt_ids
+        if let Some((index, &token_id)) = ids
             .iter()
             .enumerate()
             .find(|&(_, &t)| t as usize >= vocab_size)
         {
             return Err(InferenceError::InvalidInput(format!(
-                "score_option_letters: prompt_ids[{index}]={token_id} out of range: \
-                 vocab_size is {vocab_size}"
+                "{label}[{index}]={token_id} out of range: vocab_size is {vocab_size}"
             )));
         }
         Ok(())
