@@ -800,7 +800,7 @@ pub struct QwenModel {
     /// while embedding lookup and pooling stay on CPU.
     metal: Option<Mutex<MetalForwardPass>>,
     // Both fields are `ManuallyDrop` so that `Drop for QwenModel` can enforce
-    // explicit drop order: `weights` before `_storage`. This is independent of
+    // explicit drop order: `metal`, then `weights`, then `_storage`. This is independent of
     // field declaration order — a reorder cannot cause use-after-free.
     weights: ManuallyDrop<QwenWeights<'static>>,
     _storage: ManuallyDrop<SafetensorsStorage>,
@@ -827,6 +827,9 @@ impl PreparedCpuEmbedding<'_> {
 
 impl Drop for QwenModel {
     fn drop(&mut self) {
+        // The Metal pass binds the projection storage owned by `_storage` in place,
+        // so it is released before that storage.
+        drop(self.metal.take());
         // SAFETY: `weights` holds slice references into the data owned by `_storage`.
         // We drop `weights` first to release those references, then drop `_storage`.
         // Using `ManuallyDrop` here makes this ordering explicit and independent of
@@ -1055,7 +1058,12 @@ impl QwenModel {
             tracing::info!("Metal GPU disabled by LATTICE_NO_GPU env var");
             None
         } else {
-            match MetalForwardPass::new(&config, &weights_tmp, gpu_max_seq_len) {
+            // SAFETY: the pass binds `storage`'s projection memory in place. The box
+            // moves into `_storage` below without moving that memory, nothing writes
+            // it after load, and `Drop` releases `metal` before `_storage`.
+            match unsafe {
+                MetalForwardPass::with_owned_weights(&config, &storage, gpu_max_seq_len)
+            } {
                 Ok(m) => {
                     tracing::info!(
                         max_seq_len = gpu_max_seq_len,
