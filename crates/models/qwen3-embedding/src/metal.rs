@@ -221,13 +221,63 @@ mod inner {
         storage: &AlignedF32,
         label: &str,
     ) -> Result<Buffer, String> {
+        let ptr = storage.as_ptr();
         let bytes = storage.allocation_bytes() as u64;
-        let buf = device.new_buffer_with_bytes_no_copy(
-            storage.as_ptr().cast(),
-            bytes,
-            MTLResourceOptions::StorageModeShared,
-            None,
-        );
+        // SAFETY: forwarded from this function's contract.
+        let buf = unsafe { wrap_no_copy(device, ptr.cast(), bytes, label)? };
+        if buf.contents().cast::<f32>().cast_const() != ptr {
+            return Err(format!("Metal did not wrap {label} in place"));
+        }
+        Ok(buf)
+    }
+
+    /// `newBufferWithBytesNoCopy:length:options:deallocator:` with no deallocator.
+    ///
+    /// Metal answers nil for memory it cannot wrap, and metal-rs's `Buffer` is
+    /// non-null, so the message is sent raw and nil becomes an error before any
+    /// `Buffer` exists.
+    ///
+    /// # Safety
+    ///
+    /// The `bytes` bytes at `ptr` must stay alive, and unwritten, until the
+    /// returned buffer and every clone of it have been released.
+    unsafe fn wrap_no_copy(
+        device: &Device,
+        ptr: *const std::ffi::c_void,
+        bytes: u64,
+        label: &str,
+    ) -> Result<Buffer, String> {
+        if bytes > device.max_buffer_length() {
+            return Err(format!(
+                "{label} ({bytes} bytes) exceeds the device buffer capacity"
+            ));
+        }
+        let selector =
+            objc::runtime::Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:");
+        // SAFETY: the selector takes a pointer, an NSUInteger length, resource
+        // options and a nullable block, and returns a nullable owned object; the
+        // raw return keeps nil until it is checked.
+        let raw: *mut MTLBuffer = unsafe {
+            objc::Message::send_message(
+                &**device,
+                selector,
+                (
+                    ptr,
+                    bytes,
+                    MTLResourceOptions::StorageModeShared,
+                    std::ptr::null::<std::ffi::c_void>(),
+                ),
+            )
+        }
+        .map_err(|error| format!("{label} wrap message failed: {error}"))?;
+        if raw.is_null() {
+            return Err(format!(
+                "Metal refused to wrap the {bytes} bytes of {label} in place"
+            ));
+        }
+        // SAFETY: Metal returned a non-null owned (+1) MTLBuffer; ownership moves
+        // to `Buffer` exactly once, paired with its release on drop.
+        let buf = unsafe { <Buffer as metal::foreign_types::ForeignType>::from_ptr(raw) };
         if buf.length() != bytes {
             return Err(format!(
                 "Metal did not wrap the {bytes} bytes of {label} in place"
@@ -1174,6 +1224,30 @@ mod inner {
                     None
                 }
             }
+        }
+
+        /// A nil answer from Metal comes back as an error, never as a buffer. An
+        /// empty region is a request Metal answers with nil.
+        #[test]
+        fn wrap_turns_a_nil_answer_into_an_error() {
+            let _lock = gpu_test_lock();
+            let Some(device) = metal_test_device("no_copy_wrap_nil") else {
+                return;
+            };
+            let storage = AlignedF32::zeroed(4096).expect("one page");
+            // SAFETY: `storage` outlives both calls; the second buffer is released
+            // before it.
+            let (empty, page) = unsafe {
+                (
+                    wrap_no_copy(&device, storage.as_ptr().cast(), 0, "empty"),
+                    wrap_no_copy(&device, storage.as_ptr().cast(), 16 * 1024, "page"),
+                )
+            };
+            match empty {
+                Err(err) => assert!(err.starts_with("Metal refused to wrap"), "{err}"),
+                Ok(_) => panic!("an empty region is not a buffer"),
+            }
+            assert_eq!(page.err(), None);
         }
 
         /// The owner-backed pass binds every projection at the owner's own memory;
