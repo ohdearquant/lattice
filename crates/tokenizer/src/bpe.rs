@@ -169,6 +169,58 @@ fn has_token_mapping(inner: &BpeInner, declared_added_ids: &[u32], id: u32) -> b
         || inner.special_tokens.values().any(|&mapped| mapped == id)
 }
 
+/// A `padding` section that names a pad id or pad token must name one the vocabulary or
+/// the added tokens map, the same contract as the template BOS and EOS ids. A file with
+/// no `padding` section, or a null one, loads as before.
+fn validate_declared_padding(
+    inner: &BpeInner,
+    declared_added_ids: &[u32],
+    root: &JsonValue,
+) -> Result<(), InferenceError> {
+    let padding = match root.get("padding") {
+        None | Some(JsonValue::Null) => return Ok(()),
+        Some(JsonValue::Object(padding)) => padding,
+        Some(_) => {
+            return Err(InferenceError::Tokenizer(
+                "BPE padding must be an object or null".into(),
+            ));
+        }
+    };
+    match padding.get("pad_id") {
+        None | Some(JsonValue::Null) => {}
+        Some(value) => {
+            let pad_id = value
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| {
+                    InferenceError::Tokenizer(
+                        "BPE padding.pad_id must be a token id or null".into(),
+                    )
+                })?;
+            if !has_token_mapping(inner, declared_added_ids, pad_id) {
+                return Err(InferenceError::Tokenizer(format!(
+                    "BPE padding pad_id {pad_id} has no vocabulary or added-token mapping"
+                )));
+            }
+        }
+    }
+    match padding.get("pad_token") {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(JsonValue::String(pad_token)) => {
+            if inner.vocab.contains_key(pad_token) || inner.special_tokens.contains_key(pad_token) {
+                Ok(())
+            } else {
+                Err(InferenceError::Tokenizer(format!(
+                    "BPE padding pad_token {pad_token:?} has no vocabulary or added-token mapping"
+                )))
+            }
+        }
+        Some(_) => Err(InferenceError::Tokenizer(
+            "BPE padding.pad_token must be a string or null".into(),
+        )),
+    }
+}
+
 impl BpeTokenizer {
     /// **Unstable**: load from vocab.json + merges.txt (GPT-2 format).
     pub fn from_files(vocab_path: &Path, merges_path: &Path) -> Result<Self, InferenceError> {
@@ -303,6 +355,7 @@ impl BpeTokenizer {
                 loading_inner(&mut tokenizer)?.eos_id = Some(eos_id);
             }
         }
+        validate_declared_padding(&tokenizer.inner, &declared_added_ids, &root)?;
 
         validate_bpe_pretokenizer(&root)?;
         if let Some(mode) = declared_pretokenize_mode(&root)? {

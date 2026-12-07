@@ -792,6 +792,54 @@ fn template_eos_and_padding_require_mapped_ids() {
 }
 
 #[test]
+fn declared_padding_requires_a_mapped_id_and_token() {
+    let base = r#"{
+        "model":{"type":"BPE","vocab":{"a":0,"<pad>":1},"merges":[]},
+        "added_tokens":[{"id":2,"content":"<extra>","special":true}],
+        "padding":PADDING
+    }"#;
+    for padding in [
+        "null",
+        r#"{"pad_id":1,"pad_token":"<pad>"}"#,
+        r#"{"pad_id":2,"pad_token":"<extra>"}"#,
+        r#"{"strategy":"BatchLongest"}"#,
+    ] {
+        let json = base.replace("PADDING", padding);
+        if let Err(err) = BpeTokenizer::from_tokenizer_json_str(&json) {
+            panic!("{padding} must load: {err}");
+        }
+    }
+    for (padding, expected) in [
+        (
+            r#"{"pad_id":7,"pad_token":"<pad>"}"#,
+            "BPE padding pad_id 7 has no vocabulary or added-token mapping",
+        ),
+        (
+            r#"{"pad_id":1,"pad_token":"[PAD]"}"#,
+            "BPE padding pad_token \"[PAD]\" has no vocabulary or added-token mapping",
+        ),
+        (
+            r#"{"pad_id":"1"}"#,
+            "BPE padding.pad_id must be a token id or null",
+        ),
+        (
+            r#"{"pad_token":1}"#,
+            "BPE padding.pad_token must be a string or null",
+        ),
+        (r#""right""#, "BPE padding must be an object or null"),
+    ] {
+        let json = base.replace("PADDING", padding);
+        let Err(err) = BpeTokenizer::from_tokenizer_json_str(&json) else {
+            panic!("{padding} must be refused");
+        };
+        assert!(
+            err.to_string().contains(expected),
+            "{padding}: unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
 fn empty_content_added_token_neither_bounds_nor_maps_ids() {
     let json = r#"{
         "model":{"type":"BPE","vocab":{"a":0},"merges":[]},
