@@ -16,6 +16,7 @@ use lattice_metal_runtime::{
     self as metal_runtime, BufferPolicy, ELEMENT_THREADS, UploadCopy, ZeroLengthPolicy, bind,
     element_dispatch, scalar,
 };
+use lattice_weights::half_bits::bf16_bits_to_f32;
 
 #[cfg(test)]
 mod tests;
@@ -257,7 +258,11 @@ fn fingerprint(cfg: &EmbeddingGemma2Config, w: &Weights) -> u64 {
     ] {
         mix(&mut hash, value as u64);
     }
-    sample(&mut hash, &w.embed_tokens);
+    mix(&mut hash, w.embed_tokens.len() as u64);
+    let step = (w.embed_tokens.len() / 256).max(1);
+    for &bits in w.embed_tokens.iter().step_by(step) {
+        mix(&mut hash, u64::from(bf16_bits_to_f32(bits).to_bits()));
+    }
     sample(&mut hash, &w.per_layer_model_projection);
     sample(&mut hash, &w.norm);
     sample(&mut hash, &w.embedding_projection);

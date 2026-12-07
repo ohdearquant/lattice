@@ -970,6 +970,31 @@ fn loader_rejects_a_missing_tensor_a_wrong_shape_and_a_wrong_dtype() {
     ));
 }
 
+#[test]
+fn token_table_keeps_the_checkpoint_bf16_bits() {
+    let cfg = tiny_cfg();
+    let list = synth_tensors(&cfg, PREFIX, 7);
+    let name = format!("{PREFIX}embed_tokens.weight");
+    let values = list
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, _, v)| v.clone())
+        .expect("synthetic table");
+    let mut file = SafetensorsFile::from_bytes(safetensors_bytes(&list, &[])).expect("valid");
+    let weights = load_weights(&mut file, &cfg).expect("synthetic checkpoint loads");
+    assert_eq!(weights.embed_tokens.len(), cfg.vocab_size * cfg.hidden_size);
+    for (index, (&bits, &value)) in weights.embed_tokens.iter().zip(&values).enumerate() {
+        assert_eq!(bits, (value.to_bits() >> 16) as u16, "entry {index}");
+    }
+
+    let mut file =
+        SafetensorsFile::from_bytes(safetensors_bytes(&list, &[name.as_str()])).expect("valid");
+    assert!(matches!(
+        load_weights(&mut file, &cfg),
+        Err(InferenceError::Inference(message)) if message.contains("embed_tokens.weight")
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // Task prompts
 // ---------------------------------------------------------------------------
@@ -1324,7 +1349,7 @@ fn image_rows_land_in_the_marker_slots_without_a_text_scale() {
         for (index, (&gathered, &embedding)) in delimiter.iter().zip(raw).enumerate() {
             assert_eq!(
                 gathered,
-                embedding * fx.cfg.embed_scale,
+                bf16_bits_to_f32(embedding) * fx.cfg.embed_scale,
                 "delimiter {id} lane {index}"
             );
         }
