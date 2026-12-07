@@ -406,7 +406,10 @@ cosine_distance_approx   = 2 * hamming / dimensions
 
 The cosine-distance method returns `0.0` for a zero-dimensional receiver.
 Callers must reject a mismatch sentinel before treating the approximation as a
-distance.
+distance. `approximate_cosine_distance_prepared` does so: it returns
+`SimdError::DimensionMismatch` for different dimensions and
+`SimdError::PackedLengthMismatch` for a packed buffer shorter than
+`ceil(dimensions / 8)` bytes.
 
 ## Choosing an operation
 

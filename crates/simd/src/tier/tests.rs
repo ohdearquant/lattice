@@ -1252,6 +1252,52 @@ fn test_cosine_distance_prepared_dimension_mismatch_returns_typed_error() {
 }
 
 #[test]
+fn test_cosine_distance_prepared_short_binary_buffer_returns_typed_error() {
+    let query = PreparedQuery::from_f32(&generate_vector(64, 14), QuantizationTier::Binary);
+    let PreparedQuery::Binary(full) = &query else {
+        panic!("binary tier must prepare a binary query");
+    };
+    let short = BinaryVector {
+        data: full.data[..4].to_vec(),
+        dims: 64,
+        norm: full.norm,
+    };
+    let expected = SimdError::PackedLengthMismatch {
+        op: "approximate_cosine_distance_prepared",
+        dims: 64,
+        required_bytes: 8,
+        actual_bytes: 4,
+    };
+
+    let short_stored = QuantizedData::Binary(short.clone());
+    assert_eq!(
+        approximate_cosine_distance_prepared(&query, &short_stored).unwrap_err(),
+        expected
+    );
+    let mut out = vec![9.0];
+    assert_eq!(
+        batch_approximate_cosine_distance_prepared_into(&query, &[short_stored], &mut out)
+            .unwrap_err(),
+        expected
+    );
+    assert!(out.is_empty(), "buffer must be cleared on a short buffer");
+
+    let stored = QuantizedData::from_f32(&generate_vector(64, 15), QuantizationTier::Binary);
+    let short_query = PreparedQuery::Binary(short);
+    assert_eq!(
+        approximate_cosine_distance_prepared(&short_query, &stored).unwrap_err(),
+        expected
+    );
+
+    let QuantizedData::Binary(full_stored) = &stored else {
+        panic!("binary tier must quantize to binary data");
+    };
+    let distance = approximate_cosine_distance_prepared(&query, &stored).unwrap();
+    assert_eq!(distance, full_stored.cosine_distance_approx(full));
+    assert!((0.0..=2.0).contains(&distance));
+}
+
+#[test]
 fn test_dot_product_prepared_dimension_mismatch_returns_typed_error() {
     for tier in [
         QuantizationTier::Full,

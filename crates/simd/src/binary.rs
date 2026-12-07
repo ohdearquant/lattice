@@ -89,15 +89,14 @@ impl BinaryVector {
     /// `cosine_distance_approx = 2.0 * hamming / dims`
     ///
     /// With different `dims` or a short packed buffer the Hamming distance is `u32::MAX`, so
-    /// the result is far above 2.0. The prepared API reports a dimension mismatch as
-    /// `SimdError::DimensionMismatch` instead.
+    /// the result is far above 2.0. The prepared API reports these as
+    /// `SimdError::DimensionMismatch` and `SimdError::PackedLengthMismatch` instead.
     #[inline]
     pub fn cosine_distance_approx(&self, other: &BinaryVector) -> f32 {
         if self.dims == 0 {
             return 0.0;
         }
-        let hamming = self.hamming_distance(other) as f32;
-        2.0 * hamming / self.dims as f32
+        cosine_distance_from_hamming(self.hamming_distance(other), self.dims)
     }
 
     /// **Unstable**: approximation formula may be revised; complement of `cosine_distance_approx`.
@@ -105,6 +104,14 @@ impl BinaryVector {
     pub fn cosine_similarity_approx(&self, other: &BinaryVector) -> f32 {
         1.0 - self.cosine_distance_approx(other)
     }
+}
+
+#[inline(always)]
+pub(crate) fn cosine_distance_from_hamming(hamming: u32, dims: usize) -> f32 {
+    if dims == 0 {
+        return 0.0;
+    }
+    2.0 * hamming as f32 / dims as f32
 }
 
 fn quantize_binary(vector: &[f32], threshold: f32, packed_len: usize) -> Vec<u8> {
