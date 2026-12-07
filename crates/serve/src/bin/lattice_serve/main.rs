@@ -2643,7 +2643,7 @@ mod imp {
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let args: Vec<String> = std::env::args().collect();
 
-        let model_arg = parse_arg(&args, "--model")
+        let model_arg = parse_arg(&args, "--model")?
             .or_else(|| std::env::var("LATTICE_SERVE_MODEL").ok())
             .ok_or("missing --model <name-or-path> (e.g. --model qwen3.5-0.8b)")?;
         let model_dir = resolve_model_dir(&model_arg);
@@ -2657,11 +2657,11 @@ mod imp {
             Ok(selected) => selected,
             Err(error) => return Err(error.message().into()),
         };
-        let tokenizer_path = parse_arg(&args, "--tokenizer-dir")
+        let tokenizer_path = parse_arg(&args, "--tokenizer-dir")?
             .map(|d| std::path::Path::new(&d).join("tokenizer.json"))
             .unwrap_or_else(|| model_dir.join("tokenizer.json"));
 
-        let host = parse_arg(&args, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
+        let host = parse_arg(&args, "--host")?.unwrap_or_else(|| "127.0.0.1".to_string());
         // `/metrics` (and every other route on this server) has no
         // authentication -- fine for the local-first default (`127.0.0.1`),
         // but a non-loopback `--host` exposes it to the network. Warn once
@@ -2765,7 +2765,7 @@ mod imp {
         // optional: an operator who only wants chat completions should not
         // have to point this flag at anything, and the route itself stays
         // registered either way (see `AppState::embedding`'s doc comment).
-        let embedding_state = match parse_arg(&args, "--embedding-model")
+        let embedding_state = match parse_arg(&args, "--embedding-model")?
             .or_else(|| std::env::var("LATTICE_SERVE_EMBEDDING_MODEL").ok())
         {
             None => None,
@@ -2773,7 +2773,7 @@ mod imp {
                 let embedding_model_dir = resolve_model_dir(&embedding_model_arg);
                 let plan = serving_provider::plan_text_embeddings(
                     &embedding_model_dir,
-                    parse_arg(&args, "--embedding-pooling"),
+                    parse_arg(&args, "--embedding-pooling")?,
                 )
                 .map_err(|error| error.to_string())?;
                 let service = plan.load()?;
