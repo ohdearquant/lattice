@@ -259,45 +259,31 @@ fn test_from_str_invalid() {
 }
 
 #[test]
-fn from_str_error_lists_every_variant_name() {
-    fn assert_variants_exhaustively_covered(m: &EmbeddingModel) {
-        match m {
-            EmbeddingModel::BgeSmallEnV15
-            | EmbeddingModel::BgeBaseEnV15
-            | EmbeddingModel::BgeLargeEnV15
-            | EmbeddingModel::MultilingualE5Small
-            | EmbeddingModel::MultilingualE5Base
-            | EmbeddingModel::AllMiniLmL6V2
-            | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2
-            | EmbeddingModel::Qwen3Embedding0_6B
-            | EmbeddingModel::Qwen3Embedding4B
-            | EmbeddingModel::EmbeddingGemma2
-            | EmbeddingModel::TextEmbedding3Small => {}
-        }
+fn all_lists_each_variant_once() {
+    let all = EmbeddingModel::ALL;
+    for (i, model) in all.iter().enumerate() {
+        assert!(!all[..i].contains(model), "{model:?} listed twice");
     }
+}
 
-    let variants = [
-        EmbeddingModel::BgeSmallEnV15,
-        EmbeddingModel::BgeBaseEnV15,
-        EmbeddingModel::BgeLargeEnV15,
-        EmbeddingModel::MultilingualE5Small,
-        EmbeddingModel::MultilingualE5Base,
-        EmbeddingModel::AllMiniLmL6V2,
-        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
-        EmbeddingModel::Qwen3Embedding0_6B,
-        EmbeddingModel::Qwen3Embedding4B,
-        EmbeddingModel::EmbeddingGemma2,
-        EmbeddingModel::TextEmbedding3Small,
-    ];
+#[test]
+fn from_str_error_text_is_unchanged() {
+    let message = "unknown-model".parse::<EmbeddingModel>().unwrap_err();
+    assert_eq!(
+        message,
+        "unknown embedding model: 'unknown-model'. Valid: bge-small-en-v1.5, bge-base-en-v1.5, bge-large-en-v1.5, multilingual-e5-small, multilingual-e5-base, all-minilm-l6-v2, paraphrase-multilingual-minilm-l12-v2, qwen3-embedding-0.6b, qwen3-embedding-4b, embeddinggemma-2, text-embedding-3-small"
+    );
+}
 
+#[test]
+fn from_str_error_lists_every_variant_name() {
     let message = "unknown-model".parse::<EmbeddingModel>().unwrap_err();
     let listed: Vec<&str> = message
         .split_once("Valid: ")
         .map(|(_, names)| names.split(", ").collect())
         .unwrap_or_default();
-    assert_eq!(listed.len(), variants.len(), "{message}");
-    for model in variants {
-        assert_variants_exhaustively_covered(&model);
+    assert_eq!(listed.len(), EmbeddingModel::ALL.len(), "{message}");
+    for &model in EmbeddingModel::ALL {
         let name = model.to_string();
         assert_eq!(name.parse::<EmbeddingModel>(), Ok(model), "{name}");
         assert!(
@@ -417,58 +403,17 @@ fn test_bge_and_e5_use_different_pooling() {
 /// are literally the same `lattice_compute::pool::BertPooling`, comparable
 /// with `==` directly -- no `format!("{:?}")` string workaround needed.
 ///
-/// Enumeration: `EmbeddingModel` has no `EnumIter`/`VariantArray`/
-/// `ALL_MODELS` constant (checked via `grep -n
-/// "strum\|EnumIter\|VariantArray\|ALL_MODELS" crates/embed/src/model.rs`,
-/// no hits), so `variants` below is still a hand-transcribed list of all
-/// 11 current variants. But `#[non_exhaustive]` only forces a wildcard
-/// arm in matches written *outside* the declaring crate -- this test
-/// lives inside `lattice-embed` itself, where `EmbeddingModel` is
-/// declared, so a wildcard-free match over it type-checks here. The
-/// `assert_variants_exhaustively_covered` match below has no wildcard
-/// arm; it is checked against the enum's full current variant set
-/// regardless of which values are actually passed to it, so a variant
-/// added to `EmbeddingModel` without a matching arm here is a compile
-/// error ("non-exhaustive patterns"), not a silent gap in `variants`.
+/// Enumeration: the variants come from `EmbeddingModel::ALL`, which is
+/// declared together with a wildcard-free match over the same names, so a
+/// variant added to the enum but not to that list is a compile error
+/// ("non-exhaustive patterns"), not a silent gap here.
 #[cfg(feature = "native")]
 #[test]
 fn default_bert_pooling_for_model_name_matches_embedding_model_bert_pooling_table() {
     use lattice_compute::pool::default_bert_pooling_for_model_name;
 
-    fn assert_variants_exhaustively_covered(m: &EmbeddingModel) {
-        match m {
-            EmbeddingModel::BgeSmallEnV15
-            | EmbeddingModel::BgeBaseEnV15
-            | EmbeddingModel::BgeLargeEnV15
-            | EmbeddingModel::MultilingualE5Small
-            | EmbeddingModel::MultilingualE5Base
-            | EmbeddingModel::AllMiniLmL6V2
-            | EmbeddingModel::ParaphraseMultilingualMiniLmL12V2
-            | EmbeddingModel::Qwen3Embedding0_6B
-            | EmbeddingModel::Qwen3Embedding4B
-            | EmbeddingModel::EmbeddingGemma2
-            | EmbeddingModel::TextEmbedding3Small => {}
-        }
-    }
-
-    let variants = [
-        EmbeddingModel::BgeSmallEnV15,
-        EmbeddingModel::BgeBaseEnV15,
-        EmbeddingModel::BgeLargeEnV15,
-        EmbeddingModel::MultilingualE5Small,
-        EmbeddingModel::MultilingualE5Base,
-        EmbeddingModel::AllMiniLmL6V2,
-        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
-        EmbeddingModel::Qwen3Embedding0_6B,
-        EmbeddingModel::Qwen3Embedding4B,
-        EmbeddingModel::EmbeddingGemma2,
-        EmbeddingModel::TextEmbedding3Small,
-    ];
-
     let mut bert_family_checked = 0usize;
-    for variant in variants {
-        assert_variants_exhaustively_covered(&variant);
-
+    for &variant in EmbeddingModel::ALL {
         let Some(expected) = variant.bert_pooling() else {
             continue;
         };
@@ -494,8 +439,8 @@ fn default_bert_pooling_for_model_name_matches_embedding_model_bert_pooling_tabl
     // writing. Qwen3 x2, EmbeddingGemma2 and TextEmbedding3Small return `None` and are
     // skipped above. This catches a variant's `bert_pooling()` gate
     // moving, but -- per the enumeration note above -- a wholly new
-    // variant absent from `variants` only surfaces as the compile error
-    // from `assert_variants_exhaustively_covered`, not from this count.
+    // variant absent from `EmbeddingModel::ALL` only surfaces as the
+    // compile error from the match declared with it, not from this count.
     assert_eq!(
         bert_family_checked, 7,
         "EmbeddingModel's BERT-family (Some(_) from bert_pooling()) variant count changed"
