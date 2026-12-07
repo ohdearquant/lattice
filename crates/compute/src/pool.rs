@@ -51,6 +51,16 @@ impl BertPooling {
         }
         [listed(BertPooling::Mean), listed(BertPooling::CLS)]
     };
+
+    /// The lowercase name of this strategy, as recorded under `pooling` in an embedding
+    /// space identity. The match is exhaustive, so a new variant needs a name before this
+    /// crate compiles.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BertPooling::Mean => "mean",
+            BertPooling::CLS => "cls",
+        }
+    }
 }
 
 /// Default BERT pooling for a served embedding model, keyed on its directory
