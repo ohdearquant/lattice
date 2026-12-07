@@ -211,6 +211,32 @@ fn bpe_present_or_omitted_unknown_token_retains_existing_behavior() {
     }
 }
 
+#[test]
+fn bpe_refuses_declared_unknown_token_missing_from_model_vocab() {
+    let added_only = r#"{"added_tokens":[{"id":2,"content":"<missing>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"model":{"type":"BPE","vocab":{"<unk>":0,"a":1},"merges":[],"unk_token":"<missing>"}}"#;
+    let in_neither =
+        r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"a":1},"merges":[],"unk_token":"<missing>"}}"#;
+    for json in [added_only, in_neither] {
+        match BpeTokenizer::from_tokenizer_json_str(json) {
+            Err(InferenceError::Tokenizer(message)) => assert_eq!(
+                message,
+                "BPE model.unk_token declares \"<missing>\" but model.vocab has no \"<missing>\" entry"
+            ),
+            Err(other) => panic!("expected missing unknown-token refusal, got {other:?}"),
+            Ok(_) => {
+                panic!("BPE loader accepted a declared unknown token missing from model.vocab")
+            }
+        }
+    }
+}
+
+#[test]
+fn bpe_declared_unknown_token_in_model_vocab_is_emitted() {
+    let json = r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"a":1,"<other>":2},"merges":[],"unk_token":"<other>"}}"#;
+    let tokenizer = BpeTokenizer::from_tokenizer_json_str(json).unwrap();
+    assert_eq!(tokenizer.tokenize_to_ids("b"), vec![2]);
+}
+
 fn synthetic_bpe() -> BpeTokenizer {
     let mut vocab = HashMap::new();
     vocab.insert("h".to_string(), 0);
@@ -789,6 +815,77 @@ fn template_eos_and_padding_require_mapped_ids() {
 
     let unmapped_eos = mapped.replace("\"ids\":[2]", "\"ids\":[3]");
     assert!(BpeTokenizer::from_tokenizer_json_str(&unmapped_eos).is_err());
+}
+
+#[test]
+fn declared_padding_requires_a_mapped_id_and_token() {
+    let base = r#"{
+        "model":{"type":"BPE","vocab":{"a":0,"<pad>":1},"merges":[]},
+        "added_tokens":[{"id":2,"content":"<extra>","special":true}],
+        "padding":PADDING
+    }"#;
+    for padding in [
+        "null",
+        r#"{"pad_id":1,"pad_token":"<pad>"}"#,
+        r#"{"pad_id":2,"pad_token":"<extra>"}"#,
+        r#"{"strategy":"BatchLongest"}"#,
+    ] {
+        let json = base.replace("PADDING", padding);
+        if let Err(err) = BpeTokenizer::from_tokenizer_json_str(&json) {
+            panic!("{padding} must load: {err}");
+        }
+    }
+    for (padding, expected) in [
+        (
+            r#"{"pad_id":7,"pad_token":"<pad>"}"#,
+            "BPE padding pad_id 7 has no vocabulary or added-token mapping",
+        ),
+        (
+            r#"{"pad_id":1,"pad_token":"[PAD]"}"#,
+            "BPE padding pad_token \"[PAD]\" has no vocabulary or added-token mapping",
+        ),
+        (
+            r#"{"pad_id":"1"}"#,
+            "BPE padding.pad_id must be a token id or null",
+        ),
+        (
+            r#"{"pad_token":1}"#,
+            "BPE padding.pad_token must be a string or null",
+        ),
+        (r#""right""#, "BPE padding must be an object or null"),
+    ] {
+        let json = base.replace("PADDING", padding);
+        let Err(err) = BpeTokenizer::from_tokenizer_json_str(&json) else {
+            panic!("{padding} must be refused");
+        };
+        assert!(
+            err.to_string().contains(expected),
+            "{padding}: unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_declared_pad_id_pads_in_place_of_the_derived_one() {
+    let base = r#"{
+        "model":{"type":"BPE","vocab":{"a":0,"<pad>":1},"merges":[]},
+        "added_tokens":[{"id":2,"content":"<extra>","special":true}],
+        "padding":PADDING
+    }"#;
+    for (padding, pad) in [
+        ("null", 1),
+        (r#"{"strategy":"BatchLongest"}"#, 1),
+        (r#"{"pad_token":"<extra>"}"#, 1),
+        (r#"{"pad_id":2,"pad_token":"<extra>"}"#, 2),
+        (r#"{"pad_id":0,"pad_token":"a"}"#, 0),
+    ] {
+        let tokenizer = BpeTokenizer::from_tokenizer_json_str(&base.replace("PADDING", padding))
+            .unwrap()
+            .with_max_seq_len(3);
+        let input = tokenizer.tokenize("a");
+        assert_eq!(input.input_ids, vec![0, pad, pad], "{padding}");
+        assert_eq!(input.attention_mask, vec![1, 0, 0], "{padding}");
+    }
 }
 
 #[test]

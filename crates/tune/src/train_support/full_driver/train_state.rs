@@ -11,10 +11,9 @@
 //! Every binding is checked on load, and a mismatch refuses rather than
 //! continuing: a state saved for different data, a different configuration or a
 //! different adapter would silently produce a run that is none of the runs it
-//! looks like. The base checkpoint is bound by its `config.json` bytes and its
-//! shard names and byte lengths, not by its weight contents, so a checkpoint
-//! whose weights changed without changing any shard's length is not detected
-//! (see `checkpoint_fingerprint`).
+//! looks like. The base checkpoint is bound by its `config.json` bytes and by
+//! the name, length and contents of every weight shard it loads (see
+//! `checkpoint_fingerprint`).
 
 use std::io::Write;
 use std::path::Path;
@@ -26,7 +25,7 @@ use crate::lora::train_core::{Dims, GdnLoraParams, GdnModuleSelection, LoraParam
 use crate::train_support::Sample;
 
 const MAGIC: &[u8; 8] = b"LTTRSTAT";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const DIGEST_LEN: usize = 32;
 /// Magic, version, next step, train count and three fingerprints.
 const HEADER_LEN: usize = 8 + 4 + 8 + 8 + 3 * DIGEST_LEN;
@@ -94,6 +93,15 @@ impl TrainState {
         if version == 1 {
             return Err(
                 "training state version 1 predates checkpoint binding; start a new run".into(),
+            );
+        }
+        if version == 2 {
+            // A version 2 state bound the base weights by shard length only, so
+            // there is no content digest to check it against.
+            return Err(
+                "training state version 2 does not bind the base checkpoint's \
+                 weight contents; start a new run"
+                    .into(),
             );
         }
         if version != VERSION {
@@ -185,10 +193,14 @@ impl TrainState {
     }
 }
 
-/// Bind the config bytes and the sorted shard names and lengths without reading
-/// full weights. Same-length weight changes are not detected.
+/// Bind the config bytes and, for every shard in sorted name order, its name,
+/// its length and a SHA-256 of its contents.
+///
+/// This reads every shard once, each time a run starts or resumes, never per
+/// step: the cost is one sequential pass over the base weights.
 pub(crate) fn checkpoint_fingerprint(model_dir: &Path) -> Result<[u8; DIGEST_LEN], String> {
     use lattice_inference::weights::{contained_shard_path, parse_index};
+    use std::io::Read;
 
     let config_path = model_dir.join("config.json");
     let config = std::fs::read(&config_path)
@@ -204,6 +216,7 @@ pub(crate) fn checkpoint_fingerprint(model_dir: &Path) -> Result<[u8; DIGEST_LEN
             .collect()
     };
     let mut shards = Vec::with_capacity(names.len());
+    let mut buf = vec![0u8; 1 << 20];
     for name in names {
         let path = contained_shard_path(model_dir, &name).map_err(|e| e.to_string())?;
         let metadata = std::fs::metadata(&path)
@@ -211,16 +224,33 @@ pub(crate) fn checkpoint_fingerprint(model_dir: &Path) -> Result<[u8; DIGEST_LEN
         if !metadata.is_file() {
             return Err(format!("checkpoint shard {} is not a file", path.display()));
         }
-        shards.push((name, metadata.len()));
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| format!("open checkpoint shard {}: {e}", path.display()))?;
+        let mut contents = Sha256::new();
+        let mut len = 0u64;
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(format!("read checkpoint shard {}: {e}", path.display()));
+                }
+            };
+            contents.update(&buf[..n]);
+            len += n as u64;
+        }
+        shards.push((name, len, contents.finalize()));
     }
     let mut h = Sha256::new();
-    h.update(b"lattice-train-checkpoint-v1");
+    h.update(b"lattice-train-checkpoint-v2");
     h.update(Sha256::digest(&config));
     h.update((shards.len() as u64).to_le_bytes());
-    for (name, len) in shards {
+    for (name, len, contents) in shards {
         h.update((name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
         h.update(len.to_le_bytes());
+        h.update(contents);
     }
     Ok(h.finalize().into())
 }

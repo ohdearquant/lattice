@@ -1450,6 +1450,13 @@ impl Qwen35Config {
                 cfg.num_hidden_layers
             )));
         }
+        // Without a file `layer_types` the parsed array is the default preset's pattern, which
+        // follows the file's `full_attention_interval` only when the two intervals happen to
+        // agree and the layer counts happen to match. Drop it so `validate` computes the
+        // pattern from the interval the file declares.
+        if !layer_types_supplied {
+            cfg.layer_types.clear();
+        }
 
         if let Some(tie) = parsed.tie_word_embeddings {
             cfg.tie_word_embeddings = tie;

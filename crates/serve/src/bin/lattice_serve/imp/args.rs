@@ -1,8 +1,22 @@
-pub(super) fn parse_arg(args: &[String], flag: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == flag)
+/// The position of `flag` in `args`. A flag given more than once is refused, so no
+/// occurrence is dropped without a message.
+fn flag_index(args: &[String], flag: &str) -> Result<Option<usize>, String> {
+    let mut positions = args
+        .iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == flag)
+        .map(|(index, _)| index);
+    let first = positions.next();
+    if positions.next().is_some() {
+        return Err(format!("{flag}: given more than once"));
+    }
+    Ok(first)
+}
+
+pub(super) fn parse_arg(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    Ok(flag_index(args, flag)?
         .and_then(|i| args.get(i + 1))
-        .cloned()
+        .cloned())
 }
 
 /// Presence-only boolean flag (no value): `--preload-vision`, not
@@ -12,7 +26,7 @@ pub(super) fn parse_flag(args: &[String], flag: &str) -> bool {
 }
 
 fn parse_optional_value<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, String> {
-    let Some(index) = args.iter().position(|arg| arg == flag) else {
+    let Some(index) = flag_index(args, flag)? else {
         return Ok(None);
     };
     args.get(index + 1)
@@ -64,7 +78,7 @@ pub(super) fn parse_max_context_args(args: &[String]) -> Result<Option<usize>, S
 }
 
 pub(super) fn parse_port(args: &[String], env: Option<&std::ffi::OsStr>) -> Result<u16, String> {
-    if let Some(index) = args.iter().position(|arg| arg == "--port") {
+    if let Some(index) = flag_index(args, "--port")? {
         let raw = args
             .get(index + 1)
             .ok_or_else(|| "--port: expected a port number".to_owned())?;
@@ -104,7 +118,7 @@ pub(super) fn parse_residency_limits(
 ) -> Result<lattice_serve::serve::lora::ResidencyLimits, String> {
     use lattice_serve::serve::lora::{ResidencyLimits, parse_resident_limit};
     let parse = |flag: &str, default: usize| {
-        let Some(index) = args.iter().position(|arg| arg == flag) else {
+        let Some(index) = flag_index(args, flag)? else {
             return Ok(default);
         };
         let raw = args
@@ -139,6 +153,65 @@ mod tests {
         let argv = args(&["lattice_serve", "--max-context"]);
         let error = parse_max_context_args(&argv).expect_err("present flag must require a value");
         assert!(error.contains("--max-context"), "{error}");
+    }
+
+    #[test]
+    fn every_value_flag_refuses_a_second_occurrence() {
+        let doubled = |flag: &str| args(&["lattice_serve", flag, "1", flag, "2"]);
+        let refused = |flag: &str, error: String| {
+            assert_eq!(error, format!("{flag}: given more than once"));
+        };
+        for flag in [
+            "--model",
+            "--tokenizer-dir",
+            "--host",
+            "--embedding-model",
+            "--embedding-pooling",
+        ] {
+            refused(flag, parse_arg(&doubled(flag), flag).unwrap_err());
+        }
+        for flag in [
+            "--max-tokens",
+            "--temperature",
+            "--top-k",
+            "--top-p",
+            "--repetition-penalty",
+            "--reasoning-budget",
+        ] {
+            refused(flag, parse_generation_defaults(&doubled(flag)).unwrap_err());
+        }
+        refused(
+            "--max-context",
+            parse_max_context_args(&doubled("--max-context")).unwrap_err(),
+        );
+        refused(
+            "--max-pending",
+            parse_max_pending(&doubled("--max-pending")).unwrap_err(),
+        );
+        refused("--port", parse_port(&doubled("--port"), None).unwrap_err());
+        for flag in ["--max-resident-adapters", "--max-resident-adapter-bytes"] {
+            refused(flag, parse_residency_limits(&doubled(flag)).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn a_repeated_flag_without_its_second_value_is_refused() {
+        let argv = args(&["lattice_serve", "--max-tokens", "5", "--max-tokens"]);
+        assert_eq!(
+            parse_generation_defaults(&argv).unwrap_err(),
+            "--max-tokens: given more than once"
+        );
+    }
+
+    #[test]
+    fn a_single_value_flag_still_reads_its_value() {
+        let argv = args(&["lattice_serve", "--host", "0.0.0.0", "--max-tokens", "9"]);
+        assert_eq!(
+            parse_arg(&argv, "--host").unwrap().as_deref(),
+            Some("0.0.0.0")
+        );
+        assert_eq!(parse_arg(&argv, "--model").unwrap(), None);
+        assert_eq!(parse_generation_defaults(&argv).unwrap().max_tokens, 9);
     }
 
     #[test]

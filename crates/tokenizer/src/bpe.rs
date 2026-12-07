@@ -26,9 +26,7 @@ use declared_split::DeclaredSplit;
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
 pub(crate) const DEFAULT_BPE_MAX_SEQ_LEN: usize = 4_096;
 
-// Allow sparse added-token IDs while bounding their span relative to the number
-// of base vocabulary entries plus distinct added IDs.
-const BPE_ADDED_TOKEN_SPAN_FACTOR: usize = 16;
+const BPE_ADDED_TOKEN_SPAN_FACTOR: usize = crate::common::ADDED_TOKEN_SPAN_FACTOR;
 
 /// The `Split` pattern `gpt4_regex_pretokenize` implements by hand, as Qwen2-family
 /// `tokenizer.json` files declare it.
@@ -169,6 +167,63 @@ fn has_token_mapping(inner: &BpeInner, declared_added_ids: &[u32], id: u32) -> b
         || inner.special_tokens.values().any(|&mapped| mapped == id)
 }
 
+/// A `padding` section that names a pad id or pad token must name one the vocabulary or
+/// the added tokens map, the same contract as the template BOS and EOS ids. A file with
+/// no `padding` section, or a null one, loads as before.
+///
+/// Returns the declared `pad_id`, which then pads every sequence in place of the id
+/// derived from the vocabulary's pad-like tokens. A declared `pad_token` alone leaves
+/// the derived id in place.
+fn declared_pad_id(
+    inner: &BpeInner,
+    declared_added_ids: &[u32],
+    root: &JsonValue,
+) -> Result<Option<u32>, InferenceError> {
+    let padding = match root.get("padding") {
+        None | Some(JsonValue::Null) => return Ok(None),
+        Some(JsonValue::Object(padding)) => padding,
+        Some(_) => {
+            return Err(InferenceError::Tokenizer(
+                "BPE padding must be an object or null".into(),
+            ));
+        }
+    };
+    let declared = match padding.get("pad_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => {
+            let pad_id = value
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| {
+                    InferenceError::Tokenizer(
+                        "BPE padding.pad_id must be a token id or null".into(),
+                    )
+                })?;
+            if !has_token_mapping(inner, declared_added_ids, pad_id) {
+                return Err(InferenceError::Tokenizer(format!(
+                    "BPE padding pad_id {pad_id} has no vocabulary or added-token mapping"
+                )));
+            }
+            Some(pad_id)
+        }
+    };
+    match padding.get("pad_token") {
+        None | Some(JsonValue::Null) => Ok(declared),
+        Some(JsonValue::String(pad_token)) => {
+            if inner.vocab.contains_key(pad_token) || inner.special_tokens.contains_key(pad_token) {
+                Ok(declared)
+            } else {
+                Err(InferenceError::Tokenizer(format!(
+                    "BPE padding pad_token {pad_token:?} has no vocabulary or added-token mapping"
+                )))
+            }
+        }
+        Some(_) => Err(InferenceError::Tokenizer(
+            "BPE padding.pad_token must be a string or null".into(),
+        )),
+    }
+}
+
 impl BpeTokenizer {
     /// **Unstable**: load from vocab.json + merges.txt (GPT-2 format).
     pub fn from_files(vocab_path: &Path, merges_path: &Path) -> Result<Self, InferenceError> {
@@ -269,7 +324,14 @@ impl BpeTokenizer {
             Some(JsonValue::Null) => loading_inner(&mut tokenizer)?.unk_id = None,
             Some(JsonValue::String(unk_token)) => {
                 let inner = loading_inner(&mut tokenizer)?;
-                inner.unk_id = inner.vocab.get(unk_token.as_str()).copied();
+                // The reference BPE model resolves its unknown token in `model.vocab` only, so
+                // a spelling that only `added_tokens` (or nothing) carries has no id to emit.
+                let unk_id = inner.vocab.get(unk_token.as_str()).copied().ok_or_else(|| {
+                    InferenceError::Tokenizer(format!(
+                        "BPE model.unk_token declares {unk_token:?} but model.vocab has no {unk_token:?} entry"
+                    ))
+                })?;
+                inner.unk_id = Some(unk_id);
             }
             None => {}
             Some(_) => {
@@ -302,6 +364,9 @@ impl BpeTokenizer {
                 }
                 loading_inner(&mut tokenizer)?.eos_id = Some(eos_id);
             }
+        }
+        if let Some(pad_id) = declared_pad_id(&tokenizer.inner, &declared_added_ids, &root)? {
+            loading_inner(&mut tokenizer)?.pad_id = pad_id;
         }
 
         validate_bpe_pretokenizer(&root)?;
@@ -359,6 +424,9 @@ impl BpeTokenizer {
         // the render set are exactly the ids that read as special, including a
         // non-boolean `"special"` value (`parse_rendered_added_tokens` fails that
         // closed to special). Mirrors `GemmaBpeTokenizer`'s `special_skip_ids`.
+        // The set is built before the zero-length `retain` below, so it also holds the
+        // id of an empty-content entry marked special. That id maps no text, so
+        // skipping it changes no decoded output.
         let special_skip_ids: HashSet<u32> = added_tokens
             .values()
             .copied()
