@@ -3,9 +3,8 @@ use crate::serve::route::ServedRoute;
 use crate::serving_cpu::{qwen_generate_framed_traced, qwen_generate_streaming_framed_traced};
 use crate::serving_runtime_contract::{RuntimeInput, TextGenerationEntry};
 use crate::serving_worker::{ScoreOutcome, ScoreRow};
-use lattice_inference::InferenceError;
 use lattice_inference::generation::{GenerateConfig, GenerateOutput};
-use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix, shared_scoring_prefix_len};
+use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -87,21 +86,15 @@ impl ServingRuntime for QwenCpuRuntime<'_> {
             .iter()
             .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
             .collect();
-        let shared = shared_scoring_prefix_len(&pairs);
-        let Some(first) = rows.first().filter(|_| rows.len() > 1 && shared > 0) else {
-            return Some(Ok(()));
-        };
         match self
             .model
-            .prefill_scoring_prefix_with_cancel(&first.ids[..shared], hung_up)
+            .prepare_shared_scoring_prefix_with_cancel(&pairs, hung_up)
         {
             Ok(Some(prefix)) => {
-                self.prefix = Some(prefix);
+                self.prefix = prefix;
                 Some(Ok(()))
             }
             Ok(None) => None,
-            // A model the batched prefill does not run scores each row alone.
-            Err(InferenceError::UnsupportedModel(_)) => Some(Ok(())),
             Err(error) => Some(Err(error.to_string())),
         }
     }
@@ -396,6 +389,19 @@ mod tests {
         let mut runtime = QwenCpuRuntime::new(&model);
         let out_of_vocab = rows(&[&[1, 500, 3], &[1, 500, 4]]);
         assert!(begin(&mut runtime, &out_of_vocab).is_err());
+        assert!(runtime.prefix.is_none());
+    }
+
+    #[test]
+    fn a_refused_later_row_fails_the_request_before_the_prefix_prefill() {
+        let model =
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
+        let mut runtime = QwenCpuRuntime::new(&model);
+        let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 500]]);
+        let calls = Cell::new(0);
+        let begun = runtime.begin_option_rows(&shared, &mut hang_up_on(usize::MAX, &calls));
+        assert!(matches!(begun, Some(Err(_))), "{begun:?}");
+        assert_eq!(calls.get(), 0, "no layer of the shared prefix ran");
         assert!(runtime.prefix.is_none());
     }
 

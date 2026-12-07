@@ -446,30 +446,57 @@ impl Qwen35Model {
         &self,
         rows: &[(&[u32], &[u32])],
     ) -> Result<Vec<OptionScores>, InferenceError> {
-        for (prompt_ids, letter_ids) in rows {
-            self.check_option_scoring_input(prompt_ids, letter_ids)?;
-        }
-        if self.config.is_moe() {
-            return rows
+        let prepared =
+            not_cancelled(self.prepare_shared_scoring_prefix_with_cancel(rows, &mut || false)?)?;
+        match prepared {
+            Some(prefix) => rows
+                .iter()
+                .map(|(prompt_ids, letter_ids)| {
+                    self.score_option_letters_after_prefix(&prefix, prompt_ids, letter_ids)
+                })
+                .collect(),
+            None if self.config.is_moe() => rows
                 .iter()
                 .map(|(prompt_ids, letter_ids)| self.score_option_letters(prompt_ids, letter_ids))
-                .collect();
-        }
-        let shared = shared_scoring_prefix_len(rows);
-        if rows.len() < 2 || shared == 0 {
-            return rows
+                .collect(),
+            None => rows
                 .iter()
                 .map(|(prompt_ids, letter_ids)| {
                     self.score_option_letters_batched(prompt_ids, letter_ids)
                 })
-                .collect();
+                .collect(),
         }
-        let prefix = self.prefill_scoring_prefix(&rows[0].0[..shared])?;
-        rows.iter()
-            .map(|(prompt_ids, letter_ids)| {
-                self.score_option_letters_after_prefix(&prefix, prompt_ids, letter_ids)
-            })
-            .collect()
+    }
+
+    /// **Unstable**: what [`Self::score_option_rows_shared_prefix`] does before it
+    /// scores, for a caller that scores the rows itself. Every row is checked as
+    /// [`Self::score_option_letters`] checks its input, then the prefix the rows
+    /// share is prefilled once with [`Self::prefill_scoring_prefix_with_cancel`].
+    ///
+    /// `Ok(Some(Some(prefix)))` holds that prefix, which every row continues by at
+    /// least one token. `Ok(Some(None))` means nothing is shared: a single row, rows
+    /// that share no prefix, or a mixture-of-experts config, which the batched
+    /// prefill does not run. Each row is then scored alone. `Ok(None)` means
+    /// `should_cancel` returned true during the prefill.
+    ///
+    /// # Errors
+    ///
+    /// The first refusal of a row's input, returned before any forward pass.
+    pub fn prepare_shared_scoring_prefix_with_cancel(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        for (prompt_ids, letter_ids) in rows {
+            self.check_option_scoring_input(prompt_ids, letter_ids)?;
+        }
+        let shared = shared_scoring_prefix_len(rows);
+        if self.config.is_moe() || rows.len() < 2 || shared == 0 {
+            return Ok(Some(None));
+        }
+        Ok(self
+            .prefill_scoring_prefix_with_cancel(&rows[0].0[..shared], should_cancel)?
+            .map(Some))
     }
 
     fn check_option_scoring_input(
