@@ -1226,7 +1226,7 @@ mod tests {
         let result = Chronos2Config::from_config_json(&value.to_string());
         assert!(
             matches!(result, Err(InferenceError::InvalidInput(ref message))
-                if message == "Chronos-2: max_output_patches * patch_size exceeds usize::MAX"),
+                if message == HORIZON_OVERFLOW_MESSAGE),
             "Chronos-2 must refuse an unrepresentable horizon: {result:?}"
         );
     }
