@@ -2121,6 +2121,8 @@ fn attention_tile_extent_of_the_longest_segment_covers_every_shorter_one() {
     }
 }
 
+// The refusal is a `debug_assert!`, so a release build has no message to match.
+#[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "attention scratch is smaller than the tiling")]
 fn attention_into_refuses_scores_smaller_than_its_tiling() {
