@@ -18,6 +18,7 @@ workspace version; the workspace release notes are in
 
 - Loading a BERT-family model from a managed cache directory now checks a `config.json` already in that directory against the model's pinned digest, for every managed model, and refuses the load when it does not match. The tokenizer's sequence-length cap there comes from `config.json` alone: a `tokenizer_config.json` beside it is no longer read, and without a `config.json` the cap is 512 tokens (#3064).
 - With the `metal-gpu` feature on macOS, the native embedding service runs EmbeddingGemma 2 text batches on Metal. A batch that fails on Metal is logged and runs again on the CPU as a whole, and when the Metal state does not build at load the CPU serves every batch. In the default full identity mode, `embed_identified` reports for each EmbeddingGemma 2 vector whether Metal or the CPU produced it (#3163).
+- On Apple targets, model downloads (the default `download` feature) run over the system TLS library, Security.framework through `native-tls`, instead of rustls and ring. They still trust only the Mozilla root certificates, not the system keychain. The release `embed` binary for Apple silicon is 1,041,344 bytes smaller stripped (6,373,552 to 5,332,208). Other targets keep rustls (#3189).
 
 ## [0.13.0] - 2026-10-18
 
