@@ -26,7 +26,7 @@ test-utils = []
 image = { workspace = true, optional = true }
 lattice-inference-core = { version = "0.20.2", path = "../inference-core" }
 sha2.workspace = true
-tracing = { workspace = true, features = ["default"] }
+tracing.workspace = true
 
 # `download` (ureq -> rustls -> ring) is gated to non-wasm targets. ring does not
 # build for wasm32-unknown-unknown, and its build script does not cross-compile to

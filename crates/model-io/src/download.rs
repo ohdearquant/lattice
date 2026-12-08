@@ -384,6 +384,9 @@ fn expected_checksums(model_name: &str) -> ExpectedChecksums {
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 const DOWNLOAD_INPUT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+const USER_AGENT: &str = concat!("lattice-model-io/", env!("CARGO_PKG_VERSION"));
+
 /// The client ureq 2 gave this module by default: no proxy from the
 /// environment, a 30 s connect timeout, and at most 5 redirects. ureq 3
 /// reads proxies from the environment, has no connect timeout and follows
@@ -409,7 +412,7 @@ fn download_file(url: &str, path: &Path, expected: &str) -> Result<(), Inference
         let agent = download_agent();
         let response = agent
             .get(url)
-            .header("User-Agent", "lattice-inference/0.3.3")
+            .header("User-Agent", USER_AGENT)
             .call()
             .map_err(|e| InferenceError::Download(format!("{url}: {e}")))?;
 
