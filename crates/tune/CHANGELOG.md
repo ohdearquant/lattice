@@ -16,6 +16,11 @@ workspace version; the workspace release notes are in
   regularization: the gradient becomes `g + weight_decay * param` before the moments are
   updated. It used to ignore `weight_decay` in that mode. A caller that passed a non-zero
   `weight_decay` without `decoupled` and expected plain Adam passes `0.0`.
+- **Breaking:** the full driver's training state is version 3 and binds the base checkpoint's
+  weight contents, a SHA-256 of every shard it loads, besides the shard names and lengths.
+  Resuming against a checkpoint whose weights differ, such as a fine-tune with the same shard
+  layout, is refused. A version 2 state is refused with a message to start a new run, since it
+  carries no content digest to check. The shards are read once when a run starts or resumes.
 
 ### Fixed
 

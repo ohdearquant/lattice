@@ -87,6 +87,10 @@ impl BinaryVector {
     /// The relationship between Hamming distance and angular distance:
     /// `cos_approx = 1.0 - 2.0 * hamming / dims`
     /// `cosine_distance_approx = 2.0 * hamming / dims`
+    ///
+    /// With different `dims` or a short packed buffer the Hamming distance is `u32::MAX`, so
+    /// the result is far above 2.0. The prepared API reports a dimension mismatch as
+    /// `SimdError::DimensionMismatch` instead.
     #[inline]
     pub fn cosine_distance_approx(&self, other: &BinaryVector) -> f32 {
         if self.dims == 0 {
