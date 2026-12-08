@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 mod aligned;
 
-pub(crate) use aligned::AlignedF32;
+pub(crate) use aligned::ProjectionStorage;
 #[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
 pub(crate) use aligned::drop_log;
 
@@ -164,13 +164,13 @@ pub struct OwnedQwenWeights {
 struct QwenBacking {
     embed_tokens: Vec<f32>,
     norm_weight: Vec<f32>,
-    fused_qkv: Vec<AlignedF32>,
-    o_proj: Vec<AlignedF32>,
+    fused_qkv: Vec<ProjectionStorage>,
+    o_proj: Vec<ProjectionStorage>,
     q_norm: Vec<Vec<f32>>,
     k_norm: Vec<Vec<f32>>,
     input_ln: Vec<Vec<f32>>,
-    fused_gate_up: Vec<AlignedF32>,
-    down_proj: Vec<AlignedF32>,
+    fused_gate_up: Vec<ProjectionStorage>,
+    down_proj: Vec<ProjectionStorage>,
     post_ln: Vec<Vec<f32>>,
 }
 
@@ -178,10 +178,10 @@ struct QwenBacking {
 /// gate/up rows and down.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) struct LayerProjections<'a> {
-    pub(crate) qkv: &'a AlignedF32,
-    pub(crate) o: &'a AlignedF32,
-    pub(crate) gate_up: &'a AlignedF32,
-    pub(crate) down: &'a AlignedF32,
+    pub(crate) qkv: &'a ProjectionStorage,
+    pub(crate) o: &'a ProjectionStorage,
+    pub(crate) gate_up: &'a ProjectionStorage,
+    pub(crate) down: &'a ProjectionStorage,
 }
 
 impl OwnedQwenWeights {
@@ -482,7 +482,7 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
         }
         let q_len = q_dim * hidden_size;
         let kv_len = kv_dim * hidden_size;
-        let mut fused_qkv = AlignedF32::zeroed(q_len + 2 * kv_len)?;
+        let mut fused_qkv = ProjectionStorage::zeroed(q_len + 2 * kv_len)?;
         copy_into(
             &mut fused_qkv[..q_len],
             &q,
@@ -570,7 +570,7 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
             });
         }
         let gate_len = intermediate_size * hidden_size;
-        let mut fused_gate_up = AlignedF32::zeroed(2 * gate_len)?;
+        let mut fused_gate_up = ProjectionStorage::zeroed(2 * gate_len)?;
         copy_into(
             &mut fused_gate_up[..gate_len],
             &g,
@@ -659,8 +659,8 @@ fn copy_into(dst: &mut [f32], src: &[f32], name: &str) -> Result<(), InferenceEr
 }
 
 /// Move a tensor into page-aligned storage, releasing the source allocation.
-fn aligned_copy(src: Vec<f32>) -> Result<AlignedF32, InferenceError> {
-    let mut dst = AlignedF32::zeroed(src.len())?;
+fn aligned_copy(src: Vec<f32>) -> Result<ProjectionStorage, InferenceError> {
+    let mut dst = ProjectionStorage::zeroed(src.len())?;
     dst.copy_from_slice(&src);
     Ok(dst)
 }
