@@ -25,16 +25,18 @@ fn every_embedding_model_has_the_expected_identity_family() {
 }
 
 #[test]
-fn every_bert_pooling_variant_has_an_identity_name() {
+fn every_bert_pooling_variant_has_a_distinct_identity_name() {
     use lattice_compute::pool::BertPooling;
-    for pooling in BertPooling::ALL {
+    for (i, pooling) in BertPooling::ALL.iter().enumerate() {
         assert!(
-            pooling_name(pooling).is_some(),
-            "unmapped pooling: {pooling:?}"
+            BertPooling::ALL[..i]
+                .iter()
+                .all(|other| other.name() != pooling.name()),
+            "{pooling:?} shares its identity name with an earlier variant"
         );
     }
-    assert_eq!(pooling_name(BertPooling::Mean), Some("mean"));
-    assert_eq!(pooling_name(BertPooling::CLS), Some("cls"));
+    assert_eq!(BertPooling::Mean.name(), "mean");
+    assert_eq!(BertPooling::CLS.name(), "cls");
 }
 
 fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -106,6 +108,14 @@ fn string(value: &str) -> Vec<u8> {
 }
 fn unsigned(value: u64) -> Vec<u8> {
     let mut bytes = vec![1];
+    bytes.extend_from_slice(&value.to_le_bytes());
+    bytes
+}
+fn boolean(value: bool) -> Vec<u8> {
+    vec![0, u8::from(value)]
+}
+fn float32(value: f32) -> Vec<u8> {
+    let mut bytes = vec![5];
     bytes.extend_from_slice(&value.to_le_bytes());
     bytes
 }
@@ -476,7 +486,7 @@ impl Inputs {
         ] {
             policy.push((key.into(), unsigned(value)));
         }
-        policy.push(("config.layer_norm_eps".into(), vec![5, 172, 197, 39, 55]));
+        policy.push(("config.layer_norm_eps".into(), float32(1e-5)));
         for (key, value) in [
             ("pooling", "cls"),
             ("normalization", "l2"),
@@ -566,7 +576,7 @@ impl Inputs {
         ] {
             policy.push((key.into(), unsigned(value)));
         }
-        policy.push(("config.layer_norm_eps".into(), vec![5, 172, 197, 39, 55]));
+        policy.push(("config.layer_norm_eps".into(), float32(1e-5)));
         for (key, value) in [
             ("pooling", "cls"),
             ("normalization", "l2"),
@@ -851,19 +861,30 @@ fn config_and_tokenizer_digest_requests_use_the_consumed_parse_buffers() {
     }
 }
 
+/// A SentencePiece `ModelProto` whose `pieces` (field 1) each hold
+/// `piece` (field 1), `score` (field 2, float) and `type` (field 3).
 fn sentencepiece_bytes() -> Vec<u8> {
+    const PIECES_TAG: u8 = (1 << 3) | 2;
+    const PIECE_TAG: u8 = (1 << 3) | 2;
+    const SCORE_TAG: u8 = (2 << 3) | 5;
+    const TYPE_TAG: u8 = 3 << 3;
+    const NORMAL: u8 = 1;
+    const UNKNOWN: u8 = 2;
+    const CONTROL: u8 = 3;
     let mut bytes = Vec::new();
     for (piece, kind) in [
-        ("<pad>", 3),
-        ("<unk>", 2),
-        ("<s>", 3),
-        ("</s>", 3),
-        ("▁hello", 1),
+        ("<pad>", CONTROL),
+        ("<unk>", UNKNOWN),
+        ("<s>", CONTROL),
+        ("</s>", CONTROL),
+        ("▁hello", NORMAL),
     ] {
-        let mut message = vec![10, piece.len() as u8];
+        let mut message = vec![PIECE_TAG, piece.len() as u8];
         message.extend_from_slice(piece.as_bytes());
-        message.extend_from_slice(&[21, 0, 0, 0, 0, 24, kind]);
-        bytes.extend_from_slice(&[10, message.len() as u8]);
+        message.push(SCORE_TAG);
+        message.extend_from_slice(&0.0f32.to_le_bytes());
+        message.extend_from_slice(&[TYPE_TAG, kind]);
+        bytes.extend_from_slice(&[PIECES_TAG, message.len() as u8]);
         bytes.extend(message);
     }
     bytes
@@ -1041,7 +1062,7 @@ async fn valid_header_size_config_and_tokenizer_changes_have_independent_ids() {
 fn expected_tokenizer_policy(format: &str) -> Vec<(String, Vec<u8>)> {
     let mut settings = vec![("max_seq_len".into(), unsigned(8))];
     let id = |key: &str, value: Option<u64>| {
-        let mut entries = vec![(format!("{key}.present"), vec![0, u8::from(value.is_some())])];
+        let mut entries = vec![(format!("{key}.present"), boolean(value.is_some()))];
         if let Some(value) = value {
             entries.push((format!("{key}.value"), unsigned(value)));
         }
@@ -1061,9 +1082,9 @@ fn expected_tokenizer_policy(format: &str) -> Vec<(String, Vec<u8>)> {
             unsigned(if format == "bpe-vocab-txt" { 6 } else { 5 }),
         ));
         settings.push(("program".into(), string("bpe-single-v3")));
-        settings.push(("ignore_merges".into(), vec![0, 0]));
+        settings.push(("ignore_merges".into(), boolean(false)));
         for key in ["add_bos", "add_eos"] {
-            settings.push((key.into(), vec![0, 0]));
+            settings.push((key.into(), boolean(false)));
         }
         for (key, value) in [
             ("pad", Some(0)),
@@ -1078,7 +1099,7 @@ fn expected_tokenizer_policy(format: &str) -> Vec<(String, Vec<u8>)> {
     } else {
         settings.push(("vocab_size".into(), unsigned(5)));
         settings.push(("program".into(), string("sentencepiece-single-v2")));
-        settings.push(("min_score".into(), vec![5, 0, 0, 0, 0]));
+        settings.push(("min_score".into(), float32(0.0)));
         for (key, value) in [
             ("add_bos", false),
             ("add_eos", false),
@@ -1086,7 +1107,7 @@ fn expected_tokenizer_policy(format: &str) -> Vec<(String, Vec<u8>)> {
             ("remove_extra_whitespaces", true),
             ("escape_whitespaces", true),
         ] {
-            settings.push((key.into(), vec![0, u8::from(value)]));
+            settings.push((key.into(), boolean(value)));
         }
         let native = format == "sentencepiece-model";
         for (key, value) in [
@@ -1847,7 +1868,7 @@ fn e5_expected(inputs: &Inputs, family: &str) -> String {
     ] {
         policy.push((key.into(), unsigned(value)));
     }
-    policy.push(("config.layer_norm_eps".into(), vec![5, 172, 197, 39, 55]));
+    policy.push(("config.layer_norm_eps".into(), float32(1e-5)));
     for (key, value) in [
         ("pooling", "mean"),
         ("normalization", "l2"),
@@ -1890,9 +1911,9 @@ fn e5_expected(inputs: &Inputs, family: &str) -> String {
         ("tokenizer.effective.bos.present", false),
         ("tokenizer.effective.eos.present", false),
     ] {
-        policy.push((key.into(), vec![0, u8::from(value)]));
+        policy.push((key.into(), boolean(value)));
     }
-    policy.push(("tokenizer.effective.min_score".into(), vec![5, 0, 0, 0, 0]));
+    policy.push(("tokenizer.effective.min_score".into(), float32(0.0)));
     expected_id(
         IdentityMode::Full,
         &oracle(
@@ -2240,7 +2261,7 @@ fn minilm_expected(inputs: &Inputs, family: &str, sentencepiece: bool) -> String
     ] {
         policy.push((key.into(), unsigned(value)));
     }
-    policy.push(("config.layer_norm_eps".into(), vec![5, 172, 197, 39, 55]));
+    policy.push(("config.layer_norm_eps".into(), float32(1e-5)));
     for (key, value) in [
         ("pooling", "mean"),
         ("normalization", "l2"),
@@ -2294,9 +2315,9 @@ fn minilm_expected(inputs: &Inputs, family: &str, sentencepiece: bool) -> String
             ("tokenizer.effective.bos.present", false),
             ("tokenizer.effective.eos.present", false),
         ] {
-            policy.push((key.into(), vec![0, u8::from(value)]));
+            policy.push((key.into(), boolean(value)));
         }
-        policy.push(("tokenizer.effective.min_score".into(), vec![5, 0, 0, 0, 0]));
+        policy.push(("tokenizer.effective.min_score".into(), float32(0.0)));
     } else {
         policy.extend(expected_tokenizer_policy("wordpiece-json"));
     }

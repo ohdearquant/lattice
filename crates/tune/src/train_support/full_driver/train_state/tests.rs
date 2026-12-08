@@ -35,7 +35,7 @@ fn sample(tokens: &[u32], completion_start: usize) -> Sample {
 fn state_round_trips_every_field() {
     let original = state();
     let bytes = original.to_bytes();
-    assert_eq!(&bytes[8..12], &2u32.to_le_bytes());
+    assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
     let back = TrainState::from_bytes(&bytes).unwrap();
     assert_eq!(back.next_step, 77);
     assert_eq!(back.train_count, 376);
@@ -96,13 +96,21 @@ fn state_refuses_foreign_or_inconsistent_contents_behind_a_valid_checksum() {
     );
 
     let mut version = body.clone();
-    version[8] = 3;
+    version[8] = 4;
     assert!(
         TrainState::from_bytes(&resealed(version))
             .err()
             .unwrap()
-            .contains("version 3")
+            .contains("version 4")
     );
+
+    let mut length_bound = body.clone();
+    length_bound[8] = 2;
+    let err = TrainState::from_bytes(&resealed(length_bound))
+        .err()
+        .unwrap();
+    assert!(err.contains("version 2"), "{err}");
+    assert!(err.contains("start a new run"), "{err}");
 
     let mut zero_step = body.clone();
     zero_step[12..20].copy_from_slice(&0u64.to_le_bytes());
@@ -372,7 +380,7 @@ fn write_shard_index(dir: &Path, names: &[&str]) {
 }
 
 #[test]
-fn checkpoint_fingerprint_binds_sorted_shard_names_and_lengths() {
+fn checkpoint_fingerprint_binds_sorted_shard_names_lengths_and_contents() {
     let left = tempfile::tempdir().unwrap();
     let right = tempfile::tempdir().unwrap();
     for dir in [left.path(), right.path()] {
@@ -392,8 +400,9 @@ fn checkpoint_fingerprint_binds_sorted_shard_names_and_lengths() {
     assert_eq!(base, checkpoint_fingerprint(right.path()).unwrap());
     std::fs::write(right.path().join("unused.safetensors"), b"ignored").unwrap();
     assert_eq!(base, checkpoint_fingerprint(right.path()).unwrap());
+    // Same name and length, different weights: a fine-tune of the same base.
     std::fs::write(right.path().join("nested/a.safetensors"), b"xyz").unwrap();
-    assert_eq!(base, checkpoint_fingerprint(right.path()).unwrap());
+    assert_ne!(base, checkpoint_fingerprint(right.path()).unwrap());
     std::fs::write(right.path().join("nested/a.safetensors"), b"longer").unwrap();
     assert_ne!(base, checkpoint_fingerprint(right.path()).unwrap());
     std::fs::write(right.path().join("nested/a.safetensors"), b"abc").unwrap();

@@ -794,6 +794,19 @@ fn download_agent_keeps_the_connect_timeout_and_redirect_limit_ureq_2_had() {
     assert_eq!(config.max_redirects(), 5);
 }
 
+#[cfg(all(feature = "download", target_vendor = "apple"))]
+#[test]
+fn download_agent_uses_native_tls_with_mozilla_roots_on_apple() {
+    let agent = download_agent();
+    let tls = agent.config().tls_config();
+    assert_eq!(
+        tls.provider(),
+        ureq::tls::TlsProvider::NativeTls,
+        "only native-tls is compiled in on Apple targets; the rustls default fails every HTTPS request"
+    );
+    assert!(matches!(tls.root_certs(), ureq::tls::RootCerts::WebPki));
+}
+
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn serve_loopback(response: Vec<u8>) -> u16 {
     use std::io::{Read, Write};

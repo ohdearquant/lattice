@@ -73,14 +73,14 @@ impl Workspace {
     fn new(cfg: &Qwen35Config) -> Self {
         let qkv_dim = cfg.linear_qkv_dim();
         let output_dim = cfg.linear_output_dim();
-        let key_heads_dim = cfg.linear_num_value_heads() * cfg.linear_key_head_dim;
+        let value_heads_key_dim = cfg.linear_num_value_heads() * cfg.linear_key_head_dim;
         let history = (CONV_BLOCKS + 1) * (cfg.linear_conv_kernel_dim - 1) * qkv_dim;
         Self {
             conv_token: vec![f32::NAN; qkv_dim],
             conv_history: vec![f32::NAN; history],
             conv_acc: vec![f32::NAN; CONV_BLOCKS * qkv_dim],
-            q: vec![f32::NAN; key_heads_dim],
-            k: vec![f32::NAN; key_heads_dim],
+            q: vec![f32::NAN; value_heads_key_dim],
+            k: vec![f32::NAN; value_heads_key_dim],
             kv_mem: vec![f32::NAN; output_dim],
             delta: vec![f32::NAN; output_dim],
             out_head: vec![f32::NAN; output_dim],

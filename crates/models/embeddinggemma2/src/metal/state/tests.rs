@@ -27,6 +27,27 @@ fn skip_without_device() -> bool {
     true
 }
 
+#[test]
+fn a_wrapped_weight_reads_the_host_pages_and_keeps_them() {
+    let _gpu = gpu_test_lock();
+    if skip_without_device() {
+        return;
+    }
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let storage = WeightStorage::from_vec(vec![0.5, -1.0, 2.0]).expect("storage");
+    let mut keep = Vec::new();
+    let buffer = wrap(&device, &storage, "wrap test", &mut keep).expect("wraps in place");
+    assert_eq!(
+        buffer.contents().cast::<f32>().cast_const(),
+        storage.as_ptr()
+    );
+    assert_eq!(as_f32(&buffer, 3).expect("view"), &[0.5, -1.0, 2.0]);
+    assert_eq!(keep.len(), 1);
+    assert!(Arc::ptr_eq(&keep[0], &storage));
+}
+
 struct Lcg(u64);
 
 impl Lcg {
@@ -84,7 +105,6 @@ fn assert_close(name: &str, got: &[f32], want: &[f32], abs: f32, rel: f32) {
 // Attention
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn run_attention(
     kit: &Kit,
     head_dim: usize,
@@ -279,7 +299,6 @@ fn attention_is_not_causal_in_a_window_or_over_the_whole_sequence() {
 }
 
 /// One output row in f64: attention of query `i` over every key it may see, for every head.
-#[allow(clippy::too_many_arguments)]
 fn oracle_row(
     q: &[f32],
     k: &[f32],

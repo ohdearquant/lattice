@@ -479,6 +479,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/dump_embeddinggemma2.rs"),
     (".", "examples/dump_embeddinggemma2_vision.rs"),
     (".", "examples/layer_sweep.rs"),
+    (".", "examples/load_rss.rs"),
     (".", "examples/profile_metal.rs"),
     (".", "examples/profile_metal_decode.rs"),
     (".", "examples/rss_autorelease_probe.rs"),
@@ -551,6 +552,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     (
         "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/gdn_chunked_scan.rs::decode_attention_reference_fails_closed_on_nan_q",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/gdn_chunked_scan.rs::gdn_recurrence_sharded_zero_decay_keeps_an_overflowing_state_finite",
     ),
     (
         "../models/qwen35",

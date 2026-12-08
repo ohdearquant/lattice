@@ -24,6 +24,38 @@ fn test_parse_json_round_trip_shapes() {
 }
 
 #[test]
+fn added_token_parsers_share_one_entry_policy() {
+    let json = parse_json(
+        r#"{
+                "added_tokens": [
+                    "not an object",
+                    {"id": 1},
+                    {"id": 4294967296, "content": "<big>"},
+                    {"id": 2, "content": 7},
+                    {"id": 3, "content": "", "special": true},
+                    {"id": 4, "content": "", "special": false},
+                    {"id": 5, "content": "<x>", "special": true},
+                    {"id": 6, "content": "<y>"}
+                ]
+            }"#,
+    )
+    .unwrap();
+
+    let by_content = parse_added_tokens(&json);
+    assert_eq!(by_content.len(), 3);
+    assert_eq!(by_content.get("").copied(), Some(4));
+    assert_eq!(by_content.get("<x>").copied(), Some(5));
+    assert_eq!(by_content.get("<y>").copied(), Some(6));
+
+    assert_eq!(parse_added_token_ids(&json), vec![5, 6]);
+
+    let rendered = parse_rendered_added_tokens(&json);
+    assert_eq!(rendered.len(), 2);
+    assert_eq!(rendered.get(&4).map(String::as_str), Some(""));
+    assert_eq!(rendered.get(&6).map(String::as_str), Some("<y>"));
+}
+
+#[test]
 fn test_parse_rendered_added_tokens_filters_special() {
     let json = parse_json(
         r#"{

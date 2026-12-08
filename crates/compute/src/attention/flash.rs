@@ -447,6 +447,13 @@ fn run_tiled_attention_head(
             for r in 0..q_rows {
                 let row = &mut s_tile_used[r * kv_rows..(r + 1) * kv_rows];
                 let mut local_max = f32::NEG_INFINITY;
+                // A NaN or +inf score among the unmasked keys fails the whole row
+                // closed to zeros, as the causal kernel does (ADR-080 C1). `f32::max`
+                // drops a NaN operand, so the max alone cannot see it: an all-NaN
+                // tile would read as all-masked and a later finite tile would then
+                // normalize over its own keys only. A NaN row_max marks the row as
+                // condemned across the remaining tiles.
+                let mut poisoned = row_max[r].is_nan();
                 for c in 0..kv_rows {
                     // Masked keys are excluded structurally with a -inf score so their
                     // softmax weight is exactly zero no matter how low a valid score sits.
@@ -459,7 +466,20 @@ fn run_tiled_attention_head(
                         row[c] * scale
                     };
                     row[c] = value;
+                    if value.is_nan() || value == f32::INFINITY {
+                        poisoned = true;
+                    }
                     local_max = local_max.max(value);
+                }
+
+                if poisoned {
+                    // Drop everything this row accumulated and keep it at zero weight:
+                    // a zero row_sum makes the final normalization write exact zeros.
+                    row_max_new[r] = f32::NAN;
+                    row_scale[r] = 0.0;
+                    row.fill(0.0);
+                    row_sum_new[r] = 0.0;
+                    continue;
                 }
 
                 let prev_max = row_max[r];

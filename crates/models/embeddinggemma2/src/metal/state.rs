@@ -10,12 +10,17 @@ use metal::{
 
 use crate::config::{EmbeddingGemma2Config, EmbeddingGemma2LayerKind};
 use crate::model::{EmbeddingGemma2Model, LayerWeights, Weights};
+use crate::storage::WeightStorage;
+#[cfg(test)]
+use crate::storage::drop_log;
 use lattice_compute::gemma_ops::{gemma4_rope_cos_sin, gemma4_rope_inv_freq};
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::{
     self as metal_runtime, BufferPolicy, ELEMENT_THREADS, UploadCopy, ZeroLengthPolicy, bind,
     element_dispatch, scalar,
 };
+use lattice_weights::half_bits::bf16_bits_to_f32;
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -166,7 +171,7 @@ fn validate_layer(
     let ff = cfg.intermediate_size;
     let q = cfg.num_attention_heads * shape.head_dim;
     let kv = shape.num_key_value_heads * shape.head_dim;
-    for (name, values, expected) in [
+    let tensors: [(&str, &[f32], usize); 16] = [
         ("input_layernorm", &w.input_layernorm, h),
         ("post_attention_layernorm", &w.post_attention_layernorm, h),
         ("pre_feedforward_layernorm", &w.pre_feedforward_layernorm, h),
@@ -187,7 +192,8 @@ fn validate_layer(
         ("per_layer_input_gate", &w.per_layer_input_gate, pl * h),
         ("per_layer_projection", &w.per_layer_projection, h * pl),
         ("post_per_layer_input_norm", &w.post_per_layer_input_norm, h),
-    ] {
+    ];
+    for (name, values, expected) in tensors {
         validate_values(&format!("layer {l} {name}"), values, expected)?;
     }
     if !w.layer_scalar.is_finite() {
@@ -257,7 +263,11 @@ fn fingerprint(cfg: &EmbeddingGemma2Config, w: &Weights) -> u64 {
     ] {
         mix(&mut hash, value as u64);
     }
-    sample(&mut hash, &w.embed_tokens);
+    mix(&mut hash, w.embed_tokens.len() as u64);
+    let step = (w.embed_tokens.len() / 256).max(1);
+    for &bits in w.embed_tokens.iter().step_by(step) {
+        mix(&mut hash, u64::from(bf16_bits_to_f32(bits).to_bits()));
+    }
     sample(&mut hash, &w.per_layer_model_projection);
     sample(&mut hash, &w.norm);
     sample(&mut hash, &w.embedding_projection);
@@ -425,6 +435,30 @@ fn upload(device: &Device, values: &[f32], label: &str) -> Result<Buffer, Infere
     )
 }
 
+/// Wrap the host pages of `storage` in a shared buffer without copying them, and push a clone of
+/// `storage` onto `keep`, which the caller holds for as long as it holds the buffer.
+fn wrap(
+    device: &Device,
+    storage: &Arc<WeightStorage>,
+    label: &str,
+    keep: &mut Vec<Arc<WeightStorage>>,
+) -> Result<Buffer, InferenceError> {
+    let ptr = storage.as_ptr();
+    // SAFETY: the pages stay valid while the buffer lives: on success `keep` holds a clone of
+    // `storage`, and the state declares that list after every weight buffer, so the pages are
+    // released after the buffers; every command buffer is waited for before a state call
+    // returns. The storage is never written after load, and the GPU only reads it.
+    let buffer = unsafe {
+        metal_runtime::wrap_no_copy(device, ptr.cast(), storage.allocation_bytes() as u64, label)
+    }
+    .map_err(runtime)?;
+    if buffer.contents().cast::<f32>().cast_const() != ptr {
+        return Err(runtime(format!("Metal did not wrap {label} in place")));
+    }
+    keep.push(Arc::clone(storage));
+    Ok(buffer)
+}
+
 /// A read-only `f32` view over the first `count` elements of a shared buffer, without a copy.
 ///
 /// The caller must not hold the view across a GPU submission that reads or writes the buffer,
@@ -451,6 +485,11 @@ fn check_view_len(buffer: &Buffer, count: usize) -> Result<(), InferenceError> {
         )));
     }
     Ok(())
+}
+
+/// Byte offset of row `row` in a buffer of `f32` rows `width` elements wide.
+fn row_offset(row: u32, width: u64) -> u64 {
+    u64::from(row) * width * size_of::<f32>() as u64
 }
 
 /// Copies `values` to the start of a shared buffer. Callers pass a buffer allocated for at least
@@ -584,7 +623,6 @@ impl Pipelines {
     }
 
     /// `c[m, n] = a[m, k] * b[n, k]^T`, with `b` starting `b_offset` bytes into its buffer.
-    #[allow(clippy::too_many_arguments)]
     fn matmul(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -612,7 +650,6 @@ impl Pipelines {
     /// `c[m, n] = a[m, k] * b[n, k]^T` on simdgroup matrices where the device has them, else
     /// [`Self::matmul`]. The matrix kernel stages operands as float4, so it also needs `k` to be a
     /// multiple of 4 and the weight offset to be 16-byte aligned.
-    #[allow(clippy::too_many_arguments)]
     fn matmul_matrix(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -683,7 +720,7 @@ impl Pipelines {
 
     /// Stride-half RoPE on `[tokens, heads, head_dim]` with compact `[tokens, head_dim / 2]`
     /// cosine and sine tables.
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     fn rope(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -694,8 +731,28 @@ impl Pipelines {
         heads: u32,
         head_dim: u32,
     ) {
+        self.rope_rows(enc, x, 0, cos, sin, tokens, heads, head_dim);
+    }
+
+    /// Stride-half RoPE over the `tokens` rows of `x` that start at row `first`. Positions
+    /// restart at zero there: the tables are read from their first row.
+    fn rope_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        first: u32,
+        cos: &Buffer,
+        sin: &Buffer,
+        tokens: u32,
+        heads: u32,
+        head_dim: u32,
+    ) {
         enc.set_compute_pipeline_state(&self.rope);
-        bind(enc, 0, x);
+        enc.set_buffer(
+            0,
+            Some(x),
+            row_offset(first, u64::from(heads) * u64::from(head_dim)),
+        );
         bind(enc, 1, cos);
         bind(enc, 2, sin);
         scalar(enc, 3, &tokens);
@@ -764,7 +821,6 @@ impl Pipelines {
     /// Bidirectional attention over `[seq, heads, head_dim]` queries and `[seq, kv_heads,
     /// head_dim]` keys and values. `window = Some(w)` restricts a query at `i` to keys with
     /// `|i - j| <= w`.
-    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -773,6 +829,25 @@ impl Pipelines {
         k: &Buffer,
         v: &Buffer,
         out: &Buffer,
+        seq: u32,
+        heads: u32,
+        kv_heads: u32,
+        window: Option<u32>,
+    ) -> Result<(), InferenceError> {
+        self.attention_rows(enc, head_dim, q, k, v, out, 0, seq, heads, kv_heads, window)
+    }
+
+    /// [`Self::attention`] over the `seq` query, key and value rows that start at row `first`.
+    /// No row outside them is read or written.
+    fn attention_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        head_dim: usize,
+        q: &Buffer,
+        k: &Buffer,
+        v: &Buffer,
+        out: &Buffer,
+        first: u32,
         seq: u32,
         heads: u32,
         kv_heads: u32,
@@ -792,11 +867,13 @@ impl Pipelines {
             scale: ATTENTION_SCALE,
             pad: [0; 2],
         };
+        let q_row = u64::from(heads) * head_dim as u64;
+        let kv_row = u64::from(kv_heads) * head_dim as u64;
         enc.set_compute_pipeline_state(pipeline);
-        bind(enc, 0, q);
-        bind(enc, 1, k);
-        bind(enc, 2, v);
-        bind(enc, 3, out);
+        enc.set_buffer(0, Some(q), row_offset(first, q_row));
+        enc.set_buffer(1, Some(k), row_offset(first, kv_row));
+        enc.set_buffer(2, Some(v), row_offset(first, kv_row));
+        enc.set_buffer(3, Some(out), row_offset(first, q_row));
         scalar(enc, 4, &params);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(heads), u64::from(seq).div_ceil(ATTENTION_ROWS), 1),
@@ -807,7 +884,6 @@ impl Pipelines {
 
     /// [`Self::attention`] without a window, on the simdgroup-matrix kernel when the device has it
     /// and the head width is 64; otherwise the vector kernel.
-    #[allow(clippy::too_many_arguments)]
     fn attention_matrix(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -875,24 +951,32 @@ struct GpuLayer {
 }
 
 impl GpuLayer {
-    fn new(device: &Device, l: usize, w: &LayerWeights) -> Result<Self, InferenceError> {
+    fn new(
+        device: &Device,
+        l: usize,
+        w: &LayerWeights,
+        keep: &mut Vec<Arc<WeightStorage>>,
+    ) -> Result<Self, InferenceError> {
         let up = |values: &[f32], name: &str| upload(device, values, &format!("eg2.l{l}.{name}"));
+        let mut share = |storage: &Arc<WeightStorage>, name: &str| {
+            wrap(device, storage, &format!("eg2.l{l}.{name}"), keep)
+        };
         Ok(Self {
             input_norm: up(&w.input_layernorm, "input_norm")?,
             post_attention_norm: up(&w.post_attention_layernorm, "post_attention_norm")?,
             pre_feedforward_norm: up(&w.pre_feedforward_layernorm, "pre_feedforward_norm")?,
             post_feedforward_norm: up(&w.post_feedforward_layernorm, "post_feedforward_norm")?,
-            q: up(&w.q_proj, "q_proj")?,
-            k: up(&w.k_proj, "k_proj")?,
-            v: up(&w.v_proj, "v_proj")?,
-            o: up(&w.o_proj, "o_proj")?,
+            q: share(&w.q_proj, "q_proj")?,
+            k: share(&w.k_proj, "k_proj")?,
+            v: share(&w.v_proj, "v_proj")?,
+            o: share(&w.o_proj, "o_proj")?,
             q_norm: up(&w.q_norm, "q_norm")?,
             k_norm: up(&w.k_norm, "k_norm")?,
-            gate: up(&w.gate_proj, "gate_proj")?,
-            up: up(&w.up_proj, "up_proj")?,
-            down: up(&w.down_proj, "down_proj")?,
-            ple_gate: up(&w.per_layer_input_gate, "ple_gate")?,
-            ple_projection: up(&w.per_layer_projection, "ple_projection")?,
+            gate: share(&w.gate_proj, "gate_proj")?,
+            up: share(&w.up_proj, "up_proj")?,
+            down: share(&w.down_proj, "down_proj")?,
+            ple_gate: share(&w.per_layer_input_gate, "ple_gate")?,
+            ple_projection: share(&w.per_layer_projection, "ple_projection")?,
             post_ple_norm: up(&w.post_per_layer_input_norm, "post_ple_norm")?,
             layer_scalar: w.layer_scalar,
         })
@@ -905,6 +989,9 @@ struct GpuWeights {
     per_layer_projection_norm: Buffer,
     norm: Buffer,
     embedding_projection: Buffer,
+    /// Declared last, so it records once every weight buffer above has been released.
+    #[cfg(test)]
+    _released: drop_log::Probe,
 }
 
 /// Activation and RoPE buffers sized for `capacity` tokens. Every buffer is fully overwritten on
@@ -1024,10 +1111,18 @@ pub struct MetalEmbeddingGemma2State {
     fingerprint: u64,
     scratch: Option<Scratch>,
     vision: Option<vision::MetalEmbeddingGemma2VisionState>,
+    /// The model's host storage that the weight buffers wrap. Declared after `weights`, so the
+    /// pages are released only after every buffer over them, whichever of the state and the
+    /// model is dropped first.
+    _shared: Vec<Arc<WeightStorage>>,
 }
 
 impl MetalEmbeddingGemma2State {
-    /// Upload a loaded model's text tower to the GPU as f32.
+    /// Build the GPU state for a loaded model's text tower.
+    ///
+    /// The large matrices are wrapped in place from the model's host storage, which the state
+    /// keeps alive, so they are resident once for the CPU and the GPU paths; the norm vectors are
+    /// uploaded as f32.
     ///
     /// # Errors
     /// Returns an error for unsupported geometry (a head width that is not a multiple of 4),
@@ -1044,15 +1139,17 @@ impl MetalEmbeddingGemma2State {
         layers
             .try_reserve_exact(cfg.num_hidden_layers)
             .map_err(|error| runtime(format!("layer buffer allocation failed: {error}")))?;
+        let mut shared = Vec::new();
         for (l, layer) in host.layers.iter().enumerate() {
-            layers.push(GpuLayer::new(&ctx.device, l, layer)?);
+            layers.push(GpuLayer::new(&ctx.device, l, layer, &mut shared)?);
         }
         let weights = GpuWeights {
             layers,
-            per_layer_model_projection: upload(
+            per_layer_model_projection: wrap(
                 &ctx.device,
                 &host.per_layer_model_projection,
                 "eg2.per_layer_model_projection",
+                &mut shared,
             )?,
             per_layer_projection_norm: upload(
                 &ctx.device,
@@ -1060,11 +1157,14 @@ impl MetalEmbeddingGemma2State {
                 "eg2.per_layer_projection_norm",
             )?,
             norm: upload(&ctx.device, &host.norm, "eg2.norm")?,
-            embedding_projection: upload(
+            embedding_projection: wrap(
                 &ctx.device,
                 &host.embedding_projection,
                 "eg2.embedding_projection",
+                &mut shared,
             )?,
+            #[cfg(test)]
+            _released: drop_log::Probe(drop_log::METAL_BUFFERS),
         };
         Ok(Self {
             ctx,
@@ -1074,6 +1174,7 @@ impl MetalEmbeddingGemma2State {
             fingerprint: fingerprint(cfg, host),
             scratch: None,
             vision: None,
+            _shared: shared,
         })
     }
 
@@ -1164,10 +1265,26 @@ impl MetalEmbeddingGemma2State {
         embeddings: &[f32],
         seq_len: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        self.forward_segments(embeddings, &[seq_len])
+    }
+
+    /// As [`Self::forward`] over independent sequences packed back to back in `embeddings`,
+    /// with `segments` giving their token counts in order. Positions restart at zero in each
+    /// segment and attention never crosses a segment boundary, so each segment's rows match a
+    /// forward pass over that sequence alone, up to floating-point summation order.
+    pub(crate) fn forward_segments(
+        &mut self,
+        embeddings: &[f32],
+        segments: &[usize],
+    ) -> Result<Vec<f32>, InferenceError> {
         let hidden = self.cfg.hidden_size;
-        if seq_len == 0 {
+        if segments.is_empty() || segments.contains(&0) {
             return Err(invalid("cannot embed an empty token sequence"));
         }
+        let seq_len = segments
+            .iter()
+            .try_fold(0usize, |total, &len| total.checked_add(len))
+            .ok_or_else(|| invalid("packed token count overflows"))?;
         if embeddings.len() != elements("embeddings", seq_len, hidden)? {
             return Err(invalid(
                 "embeddings must have the exact [seq_len, hidden] shape",
@@ -1177,13 +1294,21 @@ impl MetalEmbeddingGemma2State {
             return Err(invalid("embeddings contain a non-finite value"));
         }
         let seq = u32::try_from(seq_len).map_err(|_| invalid("seq_len exceeds u32 indexing"))?;
+        let mut bounds = Vec::with_capacity(segments.len());
+        let mut first = 0u32;
+        for &len in segments {
+            let rows = u32::try_from(len).map_err(|_| invalid("seq_len exceeds u32 indexing"))?;
+            bounds.push((first, rows));
+            first += rows;
+        }
         self.ensure_capacity(seq_len)?;
         let Some(scratch) = self.scratch.as_ref() else {
             return Err(runtime("scratch buffers missing after allocation"));
         };
         write_f32(&scratch.hidden, embeddings)?;
         write_f32(&scratch.embeddings, embeddings)?;
-        self.ctx.run(|enc| self.encode_forward(enc, scratch, seq))?;
+        self.ctx
+            .run(|enc| self.encode_forward(enc, scratch, seq, &bounds))?;
         let count = seq_len * self.cfg.embedding_dim;
         let states = read_f32(&scratch.states, count)?;
         if states.iter().any(|v| !v.is_finite()) {
@@ -1212,12 +1337,13 @@ impl MetalEmbeddingGemma2State {
         enc: &ComputeCommandEncoderRef,
         sc: &Scratch,
         s: u32,
+        segments: &[(u32, u32)],
     ) -> Result<(), InferenceError> {
         let cfg = &self.cfg;
         let p = &self.pipelines;
         let h = cfg.hidden_size as u32;
         for l in 0..cfg.num_hidden_layers {
-            self.encode_layer(enc, sc, l, s)?;
+            self.encode_layer(enc, sc, l, s, segments)?;
         }
         p.norm(enc, &sc.hidden, &self.weights.norm, s, h, cfg.rms_norm_eps);
         p.matmul(
@@ -1234,13 +1360,15 @@ impl MetalEmbeddingGemma2State {
     }
 
     /// One encoder layer applied in place to `sc.hidden`, step for step as
-    /// `EmbeddingGemma2Model::run_layer`.
+    /// `EmbeddingGemma2Model::run_layer_segments`. `segments` holds the first row and the row
+    /// count of each packed sequence; RoPE and attention run on each one's rows alone.
     fn encode_layer(
         &self,
         enc: &ComputeCommandEncoderRef,
         sc: &Scratch,
         l: usize,
         s: u32,
+        segments: &[(u32, u32)],
     ) -> Result<(), InferenceError> {
         let cfg = &self.cfg;
         let p = &self.pipelines;
@@ -1269,24 +1397,27 @@ impl MetalEmbeddingGemma2State {
         p.norm(enc, &sc.q, &w.q_norm, s * heads, hd, eps);
         p.norm(enc, &sc.k, &w.k_norm, s * kv_heads, hd, eps);
         p.norm_noweight(enc, &sc.v, s * kv_heads, hd, eps);
-        p.rope(enc, &sc.q, cos, sin, s, heads, hd);
-        p.rope(enc, &sc.k, cos, sin, s, kv_heads, hd);
         let window = match kind {
             EmbeddingGemma2LayerKind::Sliding => Some(cfg.sliding_window as u32),
             EmbeddingGemma2LayerKind::Full => None,
         };
-        p.attention(
-            enc,
-            shape.head_dim,
-            &sc.q,
-            &sc.k,
-            &sc.v,
-            &sc.context,
-            s,
-            heads,
-            kv_heads,
-            window,
-        )?;
+        for &(first, rows) in segments {
+            p.rope_rows(enc, &sc.q, first, cos, sin, rows, heads, hd);
+            p.rope_rows(enc, &sc.k, first, cos, sin, rows, kv_heads, hd);
+            p.attention_rows(
+                enc,
+                shape.head_dim,
+                &sc.q,
+                &sc.k,
+                &sc.v,
+                &sc.context,
+                first,
+                rows,
+                heads,
+                kv_heads,
+                window,
+            )?;
+        }
         p.matmul(enc, &sc.context, &w.o, 0, &sc.branch, s, h, q_dim);
         p.norm(enc, &sc.branch, &w.post_attention_norm, s, h, eps);
         p.add(enc, &sc.branch, &sc.hidden, s * h);

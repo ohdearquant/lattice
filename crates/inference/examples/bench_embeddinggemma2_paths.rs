@@ -9,9 +9,9 @@
 //! Each text case runs one token sequence of exactly `n` tokens (beginning and end tokens
 //! included), cut from one tokenized synthetic document. A batch case runs `--batch` such
 //! sequences, each cut at a different offset. The host arm embeds a batch the way the
-//! embedding service does, through `encode_ids_batch` (packed forwards); the Metal arm has no
-//! batched entry, so it embeds the sequences one after another through
-//! `encode_ids_at_widths_metal`. The image case runs one synthetic RGB8 image of
+//! embedding service does, through `encode_ids_batch` (packed forwards); the Metal arm embeds
+//! it through `encode_ids_batch_metal`, which packs the same sequences into the same forward
+//! passes on the GPU. The image case runs one synthetic RGB8 image of
 //! `--image-size` square pixels through `encode_parts_at_widths` and
 //! `encode_parts_at_widths_metal` (`--image-size 0` skips it); on the Metal arm only the
 //! vision tower runs on the GPU. Every call produces the 768-wide embedding and includes host
@@ -380,13 +380,7 @@ fn run(args: &Args, model: &EmbeddingGemma2Model) -> Result<(), BoxError> {
     let mut metal = |work: Work<'_>| -> Result<Vec<Vec<f32>>, BoxError> {
         match work {
             Work::Text(ids) => Ok(model.encode_ids_at_widths_metal(&mut state, ids, &[dim])?),
-            Work::Batch(batch) => {
-                let mut out = Vec::with_capacity(batch.len());
-                for ids in batch {
-                    out.extend(model.encode_ids_at_widths_metal(&mut state, ids, &[dim])?);
-                }
-                Ok(out)
-            }
+            Work::Batch(batch) => Ok(model.encode_ids_batch_metal(&mut state, batch, dim)?),
             Work::Image(parts) => Ok(model
                 .encode_parts_at_widths_metal(&mut state, parts, &[dim], &mut || false)?
                 .0

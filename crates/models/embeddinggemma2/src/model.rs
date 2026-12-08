@@ -19,6 +19,7 @@ use crate::config::{
 };
 use crate::image::{EmbeddingGemma2Rgb8Image, PreparedImage, prepare_image};
 use crate::metal::{MetalEmbeddingGemma2State, VisionTimings};
+use crate::storage::WeightStorage;
 use crate::vision::{LazyVision, VisionStages, VisionWeights};
 use lattice_arch::multimodal::placeholder_scatter::scatter_rows;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, matmul_into};
@@ -34,6 +35,7 @@ use lattice_weights::bounded_config::read_config_json_bounded;
 #[cfg(test)]
 use lattice_weights::f32_weights::SafetensorsFile;
 use lattice_weights::f32_weights::TensorSource;
+use lattice_weights::half_bits::bf16_bits_to_f32;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -147,40 +149,47 @@ impl TextTokenizer {
 // Weights
 // ---------------------------------------------------------------------------
 
+/// One layer's weights. The matrices sit in [`WeightStorage`], which a Metal state wraps in place
+/// rather than copying; the norm vectors are plain `Vec`s.
 pub(crate) struct LayerWeights {
     pub(crate) input_layernorm: Vec<f32>,
     pub(crate) post_attention_layernorm: Vec<f32>,
     pub(crate) pre_feedforward_layernorm: Vec<f32>,
     pub(crate) post_feedforward_layernorm: Vec<f32>,
-    pub(crate) q_proj: Vec<f32>,
-    pub(crate) k_proj: Vec<f32>,
-    pub(crate) v_proj: Vec<f32>,
-    pub(crate) o_proj: Vec<f32>,
+    pub(crate) q_proj: Arc<WeightStorage>,
+    pub(crate) k_proj: Arc<WeightStorage>,
+    pub(crate) v_proj: Arc<WeightStorage>,
+    pub(crate) o_proj: Arc<WeightStorage>,
     pub(crate) q_norm: Vec<f32>,
     pub(crate) k_norm: Vec<f32>,
-    pub(crate) gate_proj: Vec<f32>,
-    pub(crate) up_proj: Vec<f32>,
-    pub(crate) down_proj: Vec<f32>,
-    pub(crate) per_layer_input_gate: Vec<f32>,
-    pub(crate) per_layer_projection: Vec<f32>,
+    pub(crate) gate_proj: Arc<WeightStorage>,
+    pub(crate) up_proj: Arc<WeightStorage>,
+    pub(crate) down_proj: Arc<WeightStorage>,
+    pub(crate) per_layer_input_gate: Arc<WeightStorage>,
+    pub(crate) per_layer_projection: Arc<WeightStorage>,
     pub(crate) post_per_layer_input_norm: Vec<f32>,
     pub(crate) layer_scalar: f32,
 }
 
+/// The text tower's weights. The token embedding table is gathered on the host only, so it stays
+/// a host `Vec`; the two projections a Metal state reads sit in [`WeightStorage`].
 pub(crate) struct Weights {
-    pub(crate) embed_tokens: Vec<f32>,
-    pub(crate) per_layer_model_projection: Vec<f32>,
+    /// The token table as raw BF16 bits, row-major `[vocab_size, hidden_size]`. Only the
+    /// gathered rows are widened to f32, so the table is held at half the f32 width.
+    pub(crate) embed_tokens: Vec<u16>,
+    pub(crate) per_layer_model_projection: Arc<WeightStorage>,
     pub(crate) per_layer_projection_norm: Vec<f32>,
     pub(crate) layers: Vec<LayerWeights>,
     pub(crate) norm: Vec<f32>,
-    pub(crate) embedding_projection: Vec<f32>,
+    pub(crate) embedding_projection: Arc<WeightStorage>,
 }
 
-fn load_tensor<T: TensorSource + ?Sized>(
+/// Refuses a tensor whose declared dtype is not BF16 or whose declared shape is not `expected`.
+fn check_declared<T: TensorSource + ?Sized>(
     source: &mut T,
     name: &str,
     expected: &[usize],
-) -> Result<Vec<f32>, InferenceError> {
+) -> Result<(), InferenceError> {
     if let Some(dtype) = source.tensor_dtype(name)?
         && dtype != "BF16"
     {
@@ -197,6 +206,15 @@ fn load_tensor<T: TensorSource + ?Sized>(
             actual: declared,
         });
     }
+    Ok(())
+}
+
+fn load_tensor<T: TensorSource + ?Sized>(
+    source: &mut T,
+    name: &str,
+    expected: &[usize],
+) -> Result<Vec<f32>, InferenceError> {
+    check_declared(source, name, expected)?;
     let (data, shape) = source.get_f32_tensor_owned(name)?;
     if shape != expected {
         return Err(InferenceError::ShapeMismatch {
@@ -206,6 +224,34 @@ fn load_tensor<T: TensorSource + ?Sized>(
         });
     }
     Ok(data)
+}
+
+/// The raw BF16 bits of a tensor, checked as `load_tensor` checks the widened values.
+fn load_bf16_tensor<T: TensorSource + ?Sized>(
+    source: &mut T,
+    name: &str,
+    expected: &[usize],
+) -> Result<Vec<u16>, InferenceError> {
+    check_declared(source, name, expected)?;
+    let Some((bits, shape)) = source.get_bf16_bits_owned(name)? else {
+        return Err(InferenceError::Inference(format!(
+            "embeddinggemma2 loading: tensor {name} is not readable as BF16 bits"
+        )));
+    };
+    if shape != expected {
+        return Err(InferenceError::ShapeMismatch {
+            name: name.to_string(),
+            expected: expected.to_vec(),
+            actual: shape,
+        });
+    }
+    if expected.iter().product::<usize>() != bits.len() {
+        return Err(InferenceError::InvalidSafetensors(format!(
+            "BF16 tensor {name} has {} words for shape {expected:?}",
+            bits.len()
+        )));
+    }
+    Ok(bits)
 }
 
 /// The tensor-name prefix under which `embed_tokens.weight` has the text tower's shape.
@@ -234,7 +280,7 @@ fn load_weights<T: TensorSource + ?Sized>(
     let per_layer = cfg.hidden_size_per_layer_input;
     let heads = cfg.num_attention_heads;
 
-    let embed_tokens = load_tensor(
+    let embed_tokens = load_bf16_tensor(
         source,
         &format!("{p}embed_tokens.weight"),
         &[cfg.vocab_size, hidden],
@@ -243,7 +289,8 @@ fn load_weights<T: TensorSource + ?Sized>(
         source,
         &format!("{p}ple.per_layer_model_projection.weight"),
         &[cfg.num_hidden_layers * per_layer, hidden],
-    )?;
+    )
+    .and_then(WeightStorage::from_vec)?;
     let per_layer_projection_norm = load_tensor(
         source,
         &format!("{p}ple.per_layer_projection_norm.weight"),
@@ -266,23 +313,31 @@ fn load_weights<T: TensorSource + ?Sized>(
             post_attention_layernorm: get("post_attention_layernorm.weight", &[hidden])?,
             pre_feedforward_layernorm: get("pre_feedforward_layernorm.weight", &[hidden])?,
             post_feedforward_layernorm: get("post_feedforward_layernorm.weight", &[hidden])?,
-            q_proj: get("self_attn.q_proj.weight", &[q_dim, hidden])?,
-            k_proj: get("self_attn.k_proj.weight", &[kv_dim, hidden])?,
-            v_proj: get("self_attn.v_proj.weight", &[kv_dim, hidden])?,
-            o_proj: get("self_attn.o_proj.weight", &[hidden, q_dim])?,
+            q_proj: get("self_attn.q_proj.weight", &[q_dim, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            k_proj: get("self_attn.k_proj.weight", &[kv_dim, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            v_proj: get("self_attn.v_proj.weight", &[kv_dim, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            o_proj: get("self_attn.o_proj.weight", &[hidden, q_dim])
+                .and_then(WeightStorage::from_vec)?,
             q_norm: get("self_attn.q_norm.weight", &[shape.head_dim])?,
             k_norm: get("self_attn.k_norm.weight", &[shape.head_dim])?,
-            gate_proj: get("mlp.gate_proj.weight", &[ff, hidden])?,
-            up_proj: get("mlp.up_proj.weight", &[ff, hidden])?,
-            down_proj: get("mlp.down_proj.weight", &[hidden, ff])?,
+            gate_proj: get("mlp.gate_proj.weight", &[ff, hidden])
+                .and_then(WeightStorage::from_vec)?,
+            up_proj: get("mlp.up_proj.weight", &[ff, hidden]).and_then(WeightStorage::from_vec)?,
+            down_proj: get("mlp.down_proj.weight", &[hidden, ff])
+                .and_then(WeightStorage::from_vec)?,
             per_layer_input_gate: get(
                 "ple_block.per_layer_input_gate.weight",
                 &[per_layer, hidden],
-            )?,
+            )
+            .and_then(WeightStorage::from_vec)?,
             per_layer_projection: get(
                 "ple_block.per_layer_projection.weight",
                 &[hidden, per_layer],
-            )?,
+            )
+            .and_then(WeightStorage::from_vec)?,
             post_per_layer_input_norm: get(
                 "ple_block.post_per_layer_input_norm.weight",
                 &[hidden],
@@ -296,7 +351,8 @@ fn load_weights<T: TensorSource + ?Sized>(
         source,
         &format!("{p}embedding_projection.weight"),
         &[cfg.embedding_dim, hidden],
-    )?;
+    )
+    .and_then(WeightStorage::from_vec)?;
     Ok(Weights {
         embed_tokens,
         per_layer_model_projection,
@@ -677,13 +733,26 @@ fn softmax_in_place(row: &mut [f32]) {
     }
 }
 
+/// The query-tile height and the most keys one tile reads, for a sequence of `seq` rows.
+///
+/// `bidirectional_attention_into` tiles every sequence this way. Both values are
+/// non-decreasing in `seq`, so buffers sized from the longest sequence of a batch cover
+/// every tile of every shorter one.
+fn attention_tile_extent(seq: usize, window: Option<usize>) -> (usize, usize) {
+    let tile = ATTN_QUERY_TILE.min(seq);
+    let max_keys = match window {
+        None => seq,
+        Some(w) => scratch_sum(&[tile, scratch_product(2, w)]).min(seq),
+    };
+    (tile, max_keys)
+}
+
 /// Bidirectional attention with scaling 1.0 over `[seq, heads, head_dim]` queries and
 /// `[seq, kv_heads, head_dim]` keys and values, returning `[seq, heads, head_dim]`.
 ///
 /// With `window = Some(w)` a query at position `i` attends to the keys `j` with
 /// `|i - j| <= w`; with `None` it attends to every key. Query heads share key/value heads
 /// in contiguous groups (`kv = head / (heads / kv_heads)`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bidirectional_attention(
     q: &[f32],
     k: &[f32],
@@ -702,11 +771,7 @@ pub(crate) fn bidirectional_attention(
     #[cfg(test)]
     scratch_record_construction();
 
-    let tile = ATTN_QUERY_TILE.min(seq);
-    let max_keys = match window {
-        None => seq,
-        Some(w) => (tile + 2 * w).min(seq),
-    };
+    let (tile, max_keys) = attention_tile_extent(seq, window);
     let mut scores = vec![0f32; tile * max_keys];
     #[cfg(test)]
     scratch_record_construction();
@@ -730,7 +795,6 @@ pub(crate) fn bidirectional_attention(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bidirectional_attention_into(
     qh: &[f32],
     kh: &[f32],
@@ -744,7 +808,11 @@ fn bidirectional_attention_into(
     head_dim: usize,
     window: Option<usize>,
 ) {
-    let tile = ATTN_QUERY_TILE.min(seq);
+    let (tile, max_keys) = attention_tile_extent(seq, window);
+    debug_assert!(
+        scores.len() >= tile * max_keys && ctx.len() >= tile * head_dim,
+        "attention scratch is smaller than the tiling of a {seq}-row sequence"
+    );
     for h in 0..heads {
         let kv = h / n_rep;
         let qs = &qh[h * seq * head_dim..(h + 1) * seq * head_dim];
@@ -1139,37 +1207,68 @@ impl EmbeddingGemma2Model {
         width: usize,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.check_widths(&[width])?;
-        let dim = self.cfg.embedding_dim;
         let mut out = Vec::with_capacity(batch.len());
-        let mut start = 0;
-        while start < batch.len() {
-            let mut end = start;
-            let mut tokens = 0usize;
-            while end < batch.len()
-                && (end == start || tokens + batch[end].len() <= PACKED_FORWARD_MAX_TOKENS)
-            {
-                tokens += batch[end].len();
-                end += 1;
-            }
-            let pack = &batch[start..end];
+        for range in packed_ranges(batch) {
+            let pack = &batch[range];
             let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
             let ids: Vec<u32> = pack.iter().flatten().copied().collect();
             let mut h = self.scaled_embeddings(&ids)?;
             let rows = h.clone();
             self.run_text_encoder_segments(&mut h, &rows, &segments, &mut || false)?;
             let states = self.project_states(&h, ids.len())?;
-            let mut row = 0;
-            for &len in &segments {
-                let mut v =
-                    self.pool_widths(&states[row * dim..(row + len) * dim], len, &[width])?;
-                out.push(v.pop().ok_or_else(|| {
-                    InferenceError::Inference("packed encode produced no embedding".to_string())
-                })?);
-                row += len;
-            }
-            start = end;
+            self.pool_segments(&states, &segments, width, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// As [`EmbeddingGemma2Model::encode_ids_batch`], with each packed forward pass on the GPU
+    /// through `state`, which must have been built from this model. Sequences are grouped into
+    /// the same packs as on the host, and each pack runs as one command buffer. Mean pooling and
+    /// normalization run on the host.
+    pub fn encode_ids_batch_metal(
+        &self,
+        state: &mut MetalEmbeddingGemma2State,
+        batch: &[Vec<u32>],
+        width: usize,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        self.check_widths(&[width])?;
+        state.check_model(self)?;
+        let mut out = Vec::with_capacity(batch.len());
+        for range in packed_ranges(batch) {
+            let pack = &batch[range];
+            let segments: Vec<usize> = pack.iter().map(Vec::len).collect();
+            let ids: Vec<u32> = pack.iter().flatten().copied().collect();
+            let embeddings = self.scaled_embeddings(&ids)?;
+            let states = state.forward_segments(&embeddings, &segments)?;
+            self.pool_segments(&states, &segments, width, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Pools each packed sequence's rows of `states` (`[tokens, embedding_dim]`, sequences back
+    /// to back with token counts `segments`) at `width` and appends the embeddings to `out`.
+    fn pool_segments(
+        &self,
+        states: &[f32],
+        segments: &[usize],
+        width: usize,
+        out: &mut Vec<Vec<f32>>,
+    ) -> Result<(), InferenceError> {
+        let dim = self.cfg.embedding_dim;
+        let mut row = 0;
+        for &len in segments {
+            let rows = states.get(row * dim..(row + len) * dim).ok_or_else(|| {
+                InferenceError::Inference(
+                    "packed states are shorter than the packed rows".to_string(),
+                )
+            })?;
+            let mut v = self.pool_widths(rows, len, &[width])?;
+            out.push(v.pop().ok_or_else(|| {
+                InferenceError::Inference("packed encode produced no embedding".to_string())
+            })?);
+            row += len;
+        }
+        Ok(())
     }
 
     /// Builds the combined token layout from the ordered parts.
@@ -1654,7 +1753,7 @@ impl EmbeddingGemma2Model {
                 .iter_mut()
                 .zip(&self.weights.embed_tokens[id * hidden..(id + 1) * hidden])
             {
-                *o = e * cfg.embed_scale;
+                *o = bf16_bits_to_f32(e) * cfg.embed_scale;
             }
         }
         Ok(h)
@@ -1695,7 +1794,6 @@ impl EmbeddingGemma2Model {
 
     /// One encoder layer over packed sequences whose token counts are `segments`. Every
     /// block is row-wise except attention, which runs on each segment's rows alone.
-    #[allow(clippy::too_many_arguments)]
     fn run_layer_segments(
         &self,
         l: usize,
@@ -1735,11 +1833,7 @@ impl EmbeddingGemma2Model {
         let kv_len = scratch_product(t, kw);
         let qh_len = scratch_product(max_segment, qw);
         let kh_len = scratch_product(max_segment, kw);
-        let tile = ATTN_QUERY_TILE.min(max_segment);
-        let max_keys = match window {
-            None => max_segment,
-            Some(window) => scratch_sum(&[tile, scratch_product(2, window)]).min(max_segment),
-        };
+        let (tile, max_keys) = attention_tile_extent(max_segment, window);
         let scores_len = scratch_product(tile, max_keys);
         let tile_ctx_len = scratch_product(tile, hd);
         let work_len = scratch_padded(hidden_len).max(scratch_sum(&[
@@ -1772,6 +1866,11 @@ impl EmbeddingGemma2Model {
                 attention_len,
                 &[("q", q), ("k", k), ("v", v), ("context", ctx)],
             );
+            // `work` holds three values in turn, each dead before the next is written: the
+            // normed layer input `x` (last read by the q/k/v projections), then each
+            // segment's head-major copies, scores and tile context, then the projected
+            // attention output. `q`, `k`, `v` and `ctx` sit outside it because each is
+            // written in one of those phases and read in the next.
             let x = &mut work[..hidden_len];
             #[cfg(test)]
             scratch_record_placement(l, "attention-input", arena, attention_len, &[("x", x)]);
@@ -1989,6 +2088,27 @@ impl EmbeddingGemma2Model {
 
 /// Token budget of one packed forward pass in [`EmbeddingGemma2Model::encode_ids_batch`].
 pub const PACKED_FORWARD_MAX_TOKENS: usize = 1024;
+
+/// Consecutive ranges of `batch` that share one packed forward pass: each holds sequences
+/// totalling at most [`PACKED_FORWARD_MAX_TOKENS`] tokens, except that a longer sequence runs
+/// alone.
+fn packed_ranges(batch: &[Vec<u32>]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < batch.len() {
+        let mut end = start;
+        let mut tokens = 0usize;
+        while end < batch.len()
+            && (end == start || tokens + batch[end].len() <= PACKED_FORWARD_MAX_TOKENS)
+        {
+            tokens += batch[end].len();
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
 
 /// Mean over `tokens` rows of `[tokens, dim]`, accumulated in f64.
 fn mean_pool(states: &[f32], tokens: usize, dim: usize) -> Vec<f32> {

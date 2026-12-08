@@ -21,6 +21,34 @@ pub enum SimdError {
         /// Tier actually supplied.
         actual: QuantizationTier,
     },
+
+    /// A prepared SIMD operation received a query and stored data of the same tier with
+    /// different dimension counts.
+    #[error("dimension mismatch in {op}: expected {expected}, got {actual}")]
+    DimensionMismatch {
+        /// Name of the operation where the mismatch was detected.
+        op: &'static str,
+        /// Dimension count of the stored data.
+        expected: usize,
+        /// Dimension count of the prepared query.
+        actual: usize,
+    },
+
+    /// A prepared SIMD operation received a packed vector whose buffer is shorter than its
+    /// dimension count requires.
+    #[error(
+        "packed length mismatch in {op}: {dims} dimensions need {required_bytes} bytes, got {actual_bytes}"
+    )]
+    PackedLengthMismatch {
+        /// Name of the operation where the mismatch was detected.
+        op: &'static str,
+        /// Declared dimension count of the vector.
+        dims: usize,
+        /// Bytes the packed format needs for `dims` dimensions.
+        required_bytes: usize,
+        /// Bytes actually present in the buffer.
+        actual_bytes: usize,
+    },
 }
 
 /// **Unstable**: result type alias for prepared quantized-tier operations.

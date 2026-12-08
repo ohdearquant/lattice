@@ -65,12 +65,12 @@ f16 = ["lattice-weights/f16", "lattice-router/f16", "lattice-model-bert?/f16", "
 # lattice-fann supplies the shared LoRA descriptor/blend-validation module
 # (issue #615) that `blend_lora_layer_data` and `chat_metal` call, so it must
 # be present whenever this feature is — not just under `mixture`.
-metal-gpu = ["dep:metal", "dep:objc", "dep:lattice-fann", "dep:bytemuck", "dep:lattice-metal-runtime", "lattice-metal-runtime/metal-gpu", "lattice-model-embeddinggemma2?/metal-gpu", "lattice-model-qwen3-embedding?/metal-gpu", "lattice-model-ernie45?/metal-gpu", "lattice-model-qwen35?/metal-gpu", "lattice-router/metal-gpu"]
+metal-gpu = ["dep:metal", "dep:objc", "dep:lattice-fann", "dep:lattice-metal-runtime", "lattice-metal-runtime/metal-gpu", "lattice-model-embeddinggemma2?/metal-gpu", "lattice-model-qwen3-embedding?/metal-gpu", "lattice-model-ernie45?/metal-gpu", "lattice-model-qwen35?/metal-gpu", "lattice-router/metal-gpu"]
 # WGPU benchmark arms take the shared GPU measurement lock on macOS. This feature
 # enables only the lock module of `lattice-metal-runtime` (its `measurement`
 # feature), none of its Metal API dependencies. The `measurement` module's cfg in
 # `src/lib.rs` names both this feature and `metal-gpu`; keep the two in step.
-wgpu-gpu = ["dep:lattice-metal-runtime", "lattice-metal-runtime/measurement", "dep:bytemuck", "lattice-compute/wgpu-gpu", "dep:lattice-model-qwen3-embedding", "lattice-model-qwen3-embedding/wgpu-gpu"]
+wgpu-gpu = ["dep:lattice-metal-runtime", "lattice-metal-runtime/measurement", "lattice-compute/wgpu-gpu", "dep:lattice-model-qwen3-embedding", "lattice-model-qwen3-embedding/wgpu-gpu"]
 bench-internals = ["lattice-compute/bench-internals", "lattice-grammar/bench-internals", "lattice-model-qwen35?/bench-internals"]
 # Stock `gemm` for multi-row `matmul_bt` on Linux x86_64 (ADR-099 F1, step 1). Off by default.
 x86-gemm = ["lattice-compute/x86-gemm", "lattice-model-bert?/x86-gemm", "lattice-model-qwen3-embedding?/x86-gemm", "lattice-model-gemma4?/x86-gemm", "lattice-model-ernie45?/x86-gemm"]
@@ -110,21 +110,12 @@ lattice-model-qwen35 = { workspace = true, optional = true }
 lattice-model-bert = { workspace = true, optional = true }
 lattice-model-qwen3-embedding = { workspace = true, optional = true }
 lattice-model-gemma4 = { workspace = true, optional = true }
-half.workspace = true
-memmap2 = "0.9"
-indexmap.workspace = true
-rustc-hash.workspace = true
-rayon = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
-base64.workspace = true
-thiserror.workspace = true
-tracing = { workspace = true, features = ["default"] }
 sha2.workspace = true
 rusqlite = { workspace = true, optional = true }
 metal = { workspace = true, optional = true }
 objc = { workspace = true, optional = true }
-bytemuck = { version = "1", features = ["derive"], optional = true }
 ort = { version = "2.0.0-rc.12", optional = true }
 tokenizers = { version = "0.22", optional = true, default-features = false, features = ["progressbar", "onig"] }
 lattice-backward = { version = "0.20.2", path = "../backward", optional = true }
@@ -268,6 +259,10 @@ name = "bench_embedding"
 required-features = ["f16", "qwen3"]
 
 [[example]]
+name = "load_rss"
+required-features = ["qwen3"]
+
+[[example]]
 name = "profile_metal"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
@@ -332,6 +327,7 @@ approx = "0.5"
 criterion = { version = "0.5", features = ["html_reports"] }
 proc-macro2.workspace = true
 proptest = { workspace = true }
+rayon = { workspace = true }
 syn.workspace = true
 tempfile = { workspace = true }
 

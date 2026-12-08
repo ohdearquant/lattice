@@ -13,6 +13,7 @@ workspace version; the workspace release notes are in
 ### Added
 
 - Forced scalar execution for the eight backward Stage 0 operations under `train-backward` with `test-utils`, with operation-specific completion evidence and checked caller-buffer entry points for six primitives (#1392).
+- `BertPooling::name` (from `lattice-compute`, re-exported here as `BertPooling` and `pool::BertPooling`) returns the lowercase name of a pooling strategy, `"mean"` or `"cls"`, as recorded under `pooling` in an embedding space identity.
 
 ### Changed
 
@@ -25,9 +26,20 @@ workspace version; the workspace release notes are in
   `PrefusionNorms`.
 - **Behavior change:** the Qwen3.5 Metal chat entry points (`chat_completion`, `chat_completion_streaming`, `chat_completion_streaming_with_cancel`, `chat_completion_streaming_with_prefix_cache` and `chat_completion_streaming_with_prefix_cache_and_cancel`) encode each token the chat template writes as that token and message text with only the tokenizer's non-special added tokens matched. Message text that spells `<|im_start|>`, `<|im_end|>`, `<think>`, `</think>` or another special token is now encoded as text, where before it became that control token; messages that spell none encode to the same ids as before. The prompt is no longer cut at the tokenizer's maximum sequence length, so a prompt longer than the context is refused with the context-budget error. An inline image is still refused with `InferenceError::InvalidInput` before the prompt is rendered, and the new `serving_support::ChatPromptEncoder::encode` refuses an image piece with `InferenceError::InvalidInput`.
 - **Behavior change:** Qwen chat requests now turn thinking off when `chat_template_kwargs.enable_thinking` is omitted. A positive request `reasoning_budget` enables thinking; a server-configured `generation.reasoning_budget` alone does not. Set `enable_thinking: true` to keep the previous default.
+- **Behavior change:** a Qwen3.5 `config.json` with no `layer_types` now gets the layer pattern its own `full_attention_interval` computes. Before, when its `num_hidden_layers` equaled the default preset's 40, it kept the preset's interval-4 pattern whatever interval it declared, and a zero interval was accepted. Such a file with a zero interval is now refused. Files that spell `layer_types` load as before.
+- **Behavior change:** the generic BPE `tokenizer.json` loader refuses a `padding` section whose `pad_id` or `pad_token` neither the vocabulary nor the added tokens map, and one where `padding`, `pad_id` or `pad_token` has the wrong JSON type. A file with no `padding` section, or a null one, loads as before.
+- **Behavior change:** the generic BPE `tokenizer.json` loader pads with the `padding.pad_id` the file declares, as the reference tokenizer does, instead of the id it derives from the vocabulary's pad-like tokens. A file that declares no `pad_id` pads as before, and the attention mask is unchanged. The `pad` setting recorded in the tokenizer load report follows the declared id.
 - Reasoning-budgeted requests now close the thinking block at the first line boundary after the budget, or at most 32 tokens later, instead of at the budget itself. The decode cap and answer budget are unchanged.
 - The `backward_stage0` benchmark requires `train-backward,test-utils,backward-dispatch-observer`, adds matched scalar cases, and initializes fixtures only for selected cases (#1392).
 - `ForcedDispatch::mark_executed` is deprecated and always refuses manual attestation; call an arithmetic method and `verify_for` instead. A probe is single-use, and failed or repeated execution invalidates its evidence (#1392).
+- **Behavior change:** the generic BPE `tokenizer.json` loader (`BpeTokenizer::from_tokenizer_json_str` and the loaders built on it) refuses a `model.unk_token` string that `model.vocab` does not contain, including one that only `added_tokens` declares, with `InferenceError::Tokenizer`. Before, such a tokenizer loaded with no unknown token and dropped unknown input. `model.unk_token: null` or an omitted field load as before, and so does a declared token present in `model.vocab`. This matches the Gemma and ERNIE BPE loaders (#2816).
+- EmbeddingGemma 2 holds its token table as the checkpoint's BF16 bits and widens to f32 only the rows a sequence looks up, so the table takes half the memory of the f32 copy it held before (#3168).
+- With the `metal-gpu` feature on macOS, EmbeddingGemma 2 keeps one copy of its large text-tower matrices: the Metal state wraps the model's page-aligned weights in place instead of copying them into its own buffers. On an Apple M4 this lowered the peak memory footprint of a loaded model with its Metal state by 493 to 520 MiB, and building the Metal state took about 53 ms instead of 84 ms. The page-aligned `f32` storage this uses moved to `lattice-weights` as the unstable `aligned_f32` module.
+- `lattice-inference` no longer depends on `base64`, `half`, `indexmap`, `memmap2`, `rustc-hash`, `thiserror`, `tracing` or `bytemuck`, which none of its code used, and `rayon` is now a dev-dependency only. `lattice-inference`, `lattice-model-io` and `lattice-model-qwen3-embedding` build `tracing` without its attribute macro. Model downloads send a `User-Agent` of `lattice-model-io/<version>` instead of `lattice-inference/0.3.3` (#3188).
+
+### Fixed
+
+- The Qwen3.5 GatedDeltaNet decode step no longer produces NaN when the decay gate underflows to exactly zero while the recurrent state is large enough that its retrieval overflows: a zero gate now retrieves nothing, as in the reference step, in the f32, f16, Q8 and NEON CPU steps and the three Metal decode kernels (#3039).
 
 ## [0.13.0] - 2026-10-18
 

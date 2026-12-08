@@ -3,9 +3,8 @@ use crate::serve::route::ServedRoute;
 use crate::serving_cpu::{qwen_generate_framed_traced, qwen_generate_streaming_framed_traced};
 use crate::serving_runtime_contract::{RuntimeInput, TextGenerationEntry};
 use crate::serving_worker::{ScoreOutcome, ScoreRow};
-use lattice_inference::InferenceError;
 use lattice_inference::generation::{GenerateConfig, GenerateOutput};
-use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix, shared_scoring_prefix_len};
+use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -87,21 +86,15 @@ impl ServingRuntime for QwenCpuRuntime<'_> {
             .iter()
             .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
             .collect();
-        let shared = shared_scoring_prefix_len(&pairs);
-        let Some(first) = rows.first().filter(|_| rows.len() > 1 && shared > 0) else {
-            return Some(Ok(()));
-        };
         match self
             .model
-            .prefill_scoring_prefix_with_cancel(&first.ids[..shared], hung_up)
+            .prepare_shared_scoring_prefix_with_cancel(&pairs, hung_up)
         {
             Ok(Some(prefix)) => {
-                self.prefix = Some(prefix);
+                self.prefix = prefix;
                 Some(Ok(()))
             }
             Ok(None) => None,
-            // A model the batched prefill does not run scores each row alone.
-            Err(InferenceError::UnsupportedModel(_)) => Some(Ok(())),
             Err(error) => Some(Err(error.to_string())),
         }
     }
@@ -390,12 +383,74 @@ mod tests {
     }
 
     #[test]
+    fn rows_continuing_the_shared_prefix_score_as_each_row_alone() {
+        let model = lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
+            256,
+            0x0A71_2872,
+        );
+        // The rows share a 40-token state and their suffixes differ in length,
+        // so a row scored from the wrong state, at the wrong position or with
+        // the wrong suffix gives other logits on these non-zero weights.
+        let state: Vec<u32> = (0..40).map(|i| (i * 7 % 90 + 1) as u32).collect();
+        let suffixes: [&[u32]; 3] = [&[11], &[23, 5, 61], &[2, 89, 34, 17, 50, 8]];
+        let labels: [&[u32]; 3] = [&[33, 8, 90], &[1, 2], &[64, 65, 66, 67]];
+        let shared: Vec<ScoreRow> = suffixes
+            .iter()
+            .zip(labels)
+            .map(|(suffix, labels)| ScoreRow {
+                ids: [state.as_slice(), suffix].concat(),
+                labels: labels.to_vec(),
+            })
+            .collect();
+        let mut runtime = QwenCpuRuntime::new(&model);
+        begin(&mut runtime, &shared).expect("begins");
+        assert_eq!(
+            runtime.prefix.as_ref().map(ScoringPrefix::ids),
+            Some(state.as_slice())
+        );
+        let from_prefix = score(&mut runtime, &shared).expect("scores");
+        let alone = score(&mut QwenCpuRuntime::new(&model), &shared).expect("scores");
+        assert_eq!(from_prefix.len(), shared.len());
+        assert_eq!(alone.len(), shared.len());
+        for (index, (prefix_row, alone_row)) in from_prefix.iter().zip(&alone).enumerate() {
+            assert_eq!(prefix_row.len(), alone_row.len(), "row {index}");
+            assert!(
+                prefix_row.iter().chain(alone_row).all(|v| v.is_finite()),
+                "row {index}: {prefix_row:?} {alone_row:?}"
+            );
+            let scale = alone_row.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            assert!(scale > 0.0, "row {index}: the seeded model scores non-zero");
+            let diff = prefix_row
+                .iter()
+                .zip(alone_row)
+                .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                diff <= 1e-4 * scale,
+                "row {index}: logits differ by {diff} at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
     fn a_prefix_the_model_refuses_fails_the_request() {
         let model =
             lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
         let mut runtime = QwenCpuRuntime::new(&model);
         let out_of_vocab = rows(&[&[1, 500, 3], &[1, 500, 4]]);
         assert!(begin(&mut runtime, &out_of_vocab).is_err());
+        assert!(runtime.prefix.is_none());
+    }
+
+    #[test]
+    fn a_refused_later_row_fails_the_request_before_the_prefix_prefill() {
+        let model =
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
+        let mut runtime = QwenCpuRuntime::new(&model);
+        let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 500]]);
+        let calls = Cell::new(0);
+        let begun = runtime.begin_option_rows(&shared, &mut hang_up_on(usize::MAX, &calls));
+        assert!(matches!(begun, Some(Err(_))), "{begun:?}");
+        assert_eq!(calls.get(), 0, "no layer of the shared prefix ran");
         assert!(runtime.prefix.is_none());
     }
 

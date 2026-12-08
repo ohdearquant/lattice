@@ -482,6 +482,60 @@ fn large_values_remain_finite_and_match_reference() {
     );
 }
 
+/// A decay gate that underflows to exactly zero must not combine with an
+/// overflowing retrieval: `0 * inf` is NaN. The reference decays the state
+/// before it retrieves, so it reads zero there; the fused path must agree.
+#[test]
+fn zero_decay_with_an_overflowing_retrieval_matches_reference() {
+    let (mut weights, geometry) = make_test_weights(42);
+    // Positive projections and conv taps make every key component positive, so
+    // S^T @ k over a state filled with f32::MAX overflows to +inf in every lane.
+    weights.in_proj_qkv = vec![0.01f32; geometry.qkv_dim() * geometry.hidden_size()].into();
+    weights.conv1d_weight.fill(0.25);
+    // exp(10) * softplus(alpha + 20) is about 4.4e5, so exp(-that) is exactly 0.
+    weights.a_log.fill(10.0);
+    weights.dt_bias.fill(20.0);
+    let input = vec![1.0f32; geometry.hidden_size()];
+    let mut state_ref = GatedDeltaNetState::from_geometry(&geometry);
+    state_ref.s_matrices.fill(f32::MAX);
+    let mut state_fused = state_ref.clone();
+    let mut scratch_ref = GatedDeltaNetScratch::default();
+    let mut scratch_fused = GatedDeltaNetFusedScratch::default();
+    let mut output_ref = vec![0.0f32; geometry.hidden_size()];
+    let mut output_fused = vec![0.0f32; geometry.hidden_size()];
+
+    gated_delta_net_step(
+        &input,
+        &mut state_ref,
+        &weights,
+        &geometry,
+        &mut scratch_ref,
+        &mut output_ref,
+    );
+    gated_delta_net_step_fused(
+        &input,
+        &mut state_fused,
+        &weights,
+        &geometry,
+        &mut scratch_fused,
+        &mut output_fused,
+        &crate::lora_hook::NoopLoraHook,
+        0,
+    );
+
+    assert!(output_ref.iter().all(|v| v.is_finite()));
+    assert!(state_ref.s_matrices.iter().all(|v| v.is_finite()));
+    assert!(output_fused.iter().all(|v| v.is_finite()));
+    assert!(state_fused.s_matrices.iter().all(|v| v.is_finite()));
+    assert_close_slice(&output_ref, &output_fused, 1e-4, "zero-decay output");
+    assert_close_slice(
+        &state_ref.s_matrices,
+        &state_fused.s_matrices,
+        1e-4,
+        "zero-decay state",
+    );
+}
+
 #[test]
 fn single_head_isolation_matches_reference() {
     let mut dims = qwen35_2b_like();

@@ -509,7 +509,6 @@ impl MetalEmbeddingGemma2VisionState {
     }
 
     /// One encoder layer: the attention block, then the MLP block, one command buffer each.
-    #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &mut self,
         ctx: &Context,

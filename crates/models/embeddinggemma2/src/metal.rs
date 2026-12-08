@@ -1,13 +1,14 @@
 //! EmbeddingGemma 2 text encoder, f32 forward pass on Metal.
 //!
 //! An explicit backend: it requires macOS and the `metal-gpu` feature, and the CPU path in
-//! [`crate::model`] stays the default. Weights are uploaded once as f32 (the
-//! checkpoint is bf16 on disk and is widened when the model loads) and activations are f32
-//! throughout; f16 activations overflow on this model.
+//! [`crate::model`] stays the default. Weights are f32 (the checkpoint is bf16 on disk and is
+//! widened when the model loads): the large matrices are wrapped in place from the model's
+//! page-aligned host storage, so the CPU and GPU paths share one resident copy, and the norm
+//! vectors are uploaded. Activations are f32 throughout; f16 activations overflow on this model.
 //!
 //! Build a state with [`MetalEmbeddingGemma2State::new`] from a loaded
 //! [`EmbeddingGemma2Model`](crate::model::EmbeddingGemma2Model) and run it with
-//! `token_states_metal` or `encode_ids_at_widths_metal` on that model.
+//! `token_states_metal`, `encode_ids_at_widths_metal` or `encode_ids_batch_metal` on that model.
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod state;
@@ -63,6 +64,14 @@ impl MetalEmbeddingGemma2State {
         &mut self,
         _embeddings: &[f32],
         _seq_len: usize,
+    ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
+        Err(unavailable())
+    }
+
+    pub(crate) fn forward_segments(
+        &mut self,
+        _embeddings: &[f32],
+        _segments: &[usize],
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         Err(unavailable())
     }

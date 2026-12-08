@@ -636,6 +636,53 @@ fn all_masked_multi_tile_row_yields_zero_output_not_nan() {
 }
 
 #[test]
+fn nan_score_fails_the_whole_row_closed_in_any_kv_tile() {
+    // `f32::max` drops a NaN operand, so a KV tile whose only unmasked score is
+    // NaN used to read as all-masked, and the next tile's finite key then took
+    // the whole softmax weight (#3040). A NaN score anywhere among the unmasked
+    // keys must zero the row, wherever it falls and whatever the tile width.
+    let head_dim = 2usize;
+    let seq_len = 3usize;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let q = vec![0.5f32, -0.5, 1.0, 2.0, -1.0, 0.25];
+    let v = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mask = vec![1u32, 1u32, 1u32];
+    for nan_key in 0..seq_len {
+        let mut k = vec![0.3f32, 0.7, -0.2, 0.1, 0.9, -0.4];
+        k[nan_key * head_dim] = f32::NAN;
+        for tile_size_kv in 1..=seq_len {
+            let config = TiledAttentionConfig {
+                tile_size_q: 1,
+                tile_size_kv,
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim,
+            };
+            let mut buffers = TiledAttentionBuffers::new(seq_len, &config);
+            let mut out = vec![1.0f32; seq_len * head_dim];
+            tiled_attention_head(
+                &q,
+                &k,
+                &v,
+                &mut out,
+                &mask,
+                seq_len,
+                head_dim,
+                scale,
+                &config,
+                &mut buffers,
+            );
+            for (i, &o) in out.iter().enumerate() {
+                assert_eq!(
+                    o, 0.0,
+                    "nan_key={nan_key} tile_size_kv={tile_size_kv}: output[{i}]={o} expected 0.0"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn test_should_use_tiled_threshold() {
     let config = TiledAttentionConfig::new(12, 12, 32);
     assert!(!config.should_use_tiled(32));
