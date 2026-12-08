@@ -10,6 +10,10 @@ workspace version; the workspace release notes are in
 
 ## [Unreleased]
 
+### Fixed
+
+- `approximate_cosine_distance_prepared` returns `SimdError::PackedLengthMismatch` for a binary vector whose packed buffer is shorter than its dimension count needs, where it used to return a distance far above 2.0 as a result. `EmbedError` converts it to `InvalidInput` (#3038).
+
 ### Changed
 
 - Loading a BERT-family model from a managed cache directory now checks a `config.json` already in that directory against the model's pinned digest, for every managed model, and refuses the load when it does not match. The tokenizer's sequence-length cap there comes from `config.json` alone: a `tokenizer_config.json` beside it is no longer read, and without a `config.json` the cap is 512 tokens (#3064).
