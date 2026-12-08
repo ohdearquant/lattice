@@ -34,6 +34,7 @@ use lattice_weights::bounded_config::read_config_json_bounded;
 #[cfg(test)]
 use lattice_weights::f32_weights::SafetensorsFile;
 use lattice_weights::f32_weights::TensorSource;
+use lattice_weights::half_bits::bf16_bits_to_f32;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -168,7 +169,9 @@ pub(crate) struct LayerWeights {
 }
 
 pub(crate) struct Weights {
-    pub(crate) embed_tokens: Vec<f32>,
+    /// The token table as raw BF16 bits, row-major `[vocab_size, hidden_size]`. Only the
+    /// gathered rows are widened to f32, so the table is held at half the f32 width.
+    pub(crate) embed_tokens: Vec<u16>,
     pub(crate) per_layer_model_projection: Vec<f32>,
     pub(crate) per_layer_projection_norm: Vec<f32>,
     pub(crate) layers: Vec<LayerWeights>,
@@ -176,11 +179,12 @@ pub(crate) struct Weights {
     pub(crate) embedding_projection: Vec<f32>,
 }
 
-fn load_tensor<T: TensorSource + ?Sized>(
+/// Refuses a tensor whose declared dtype is not BF16 or whose declared shape is not `expected`.
+fn check_declared<T: TensorSource + ?Sized>(
     source: &mut T,
     name: &str,
     expected: &[usize],
-) -> Result<Vec<f32>, InferenceError> {
+) -> Result<(), InferenceError> {
     if let Some(dtype) = source.tensor_dtype(name)?
         && dtype != "BF16"
     {
@@ -197,6 +201,15 @@ fn load_tensor<T: TensorSource + ?Sized>(
             actual: declared,
         });
     }
+    Ok(())
+}
+
+fn load_tensor<T: TensorSource + ?Sized>(
+    source: &mut T,
+    name: &str,
+    expected: &[usize],
+) -> Result<Vec<f32>, InferenceError> {
+    check_declared(source, name, expected)?;
     let (data, shape) = source.get_f32_tensor_owned(name)?;
     if shape != expected {
         return Err(InferenceError::ShapeMismatch {
@@ -206,6 +219,34 @@ fn load_tensor<T: TensorSource + ?Sized>(
         });
     }
     Ok(data)
+}
+
+/// The raw BF16 bits of a tensor, checked as `load_tensor` checks the widened values.
+fn load_bf16_tensor<T: TensorSource + ?Sized>(
+    source: &mut T,
+    name: &str,
+    expected: &[usize],
+) -> Result<Vec<u16>, InferenceError> {
+    check_declared(source, name, expected)?;
+    let Some((bits, shape)) = source.get_bf16_bits_owned(name)? else {
+        return Err(InferenceError::Inference(format!(
+            "embeddinggemma2 loading: tensor {name} is not readable as BF16 bits"
+        )));
+    };
+    if shape != expected {
+        return Err(InferenceError::ShapeMismatch {
+            name: name.to_string(),
+            expected: expected.to_vec(),
+            actual: shape,
+        });
+    }
+    if expected.iter().product::<usize>() != bits.len() {
+        return Err(InferenceError::InvalidSafetensors(format!(
+            "BF16 tensor {name} has {} words for shape {expected:?}",
+            bits.len()
+        )));
+    }
+    Ok(bits)
 }
 
 /// The tensor-name prefix under which `embed_tokens.weight` has the text tower's shape.
@@ -234,7 +275,7 @@ fn load_weights<T: TensorSource + ?Sized>(
     let per_layer = cfg.hidden_size_per_layer_input;
     let heads = cfg.num_attention_heads;
 
-    let embed_tokens = load_tensor(
+    let embed_tokens = load_bf16_tensor(
         source,
         &format!("{p}embed_tokens.weight"),
         &[cfg.vocab_size, hidden],
@@ -1697,7 +1738,7 @@ impl EmbeddingGemma2Model {
                 .iter_mut()
                 .zip(&self.weights.embed_tokens[id * hidden..(id + 1) * hidden])
             {
-                *o = e * cfg.embed_scale;
+                *o = bf16_bits_to_f32(e) * cfg.embed_scale;
             }
         }
         Ok(h)
