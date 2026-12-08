@@ -10,6 +10,7 @@ pub mod family;
 pub mod image;
 pub mod metal;
 pub mod model;
+mod storage;
 mod vision;
 
 #[doc(inline)]

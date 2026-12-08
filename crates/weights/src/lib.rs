@@ -9,6 +9,8 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::needless_range_loop)]
 
+/// **Unstable**: page-aligned `f32` storage that a Metal device can wrap in place.
+pub mod aligned_f32;
 pub mod bounded_config;
 pub mod bounded_read;
 pub mod consumed;

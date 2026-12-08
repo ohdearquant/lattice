@@ -10,6 +10,9 @@ use metal::{
 
 use crate::config::{EmbeddingGemma2Config, EmbeddingGemma2LayerKind};
 use crate::model::{EmbeddingGemma2Model, LayerWeights, Weights};
+use crate::storage::WeightStorage;
+#[cfg(test)]
+use crate::storage::drop_log;
 use lattice_compute::gemma_ops::{gemma4_rope_cos_sin, gemma4_rope_inv_freq};
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::{
@@ -17,6 +20,7 @@ use lattice_metal_runtime::{
     element_dispatch, scalar,
 };
 use lattice_weights::half_bits::bf16_bits_to_f32;
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -167,7 +171,7 @@ fn validate_layer(
     let ff = cfg.intermediate_size;
     let q = cfg.num_attention_heads * shape.head_dim;
     let kv = shape.num_key_value_heads * shape.head_dim;
-    for (name, values, expected) in [
+    let tensors: [(&str, &[f32], usize); 16] = [
         ("input_layernorm", &w.input_layernorm, h),
         ("post_attention_layernorm", &w.post_attention_layernorm, h),
         ("pre_feedforward_layernorm", &w.pre_feedforward_layernorm, h),
@@ -188,7 +192,8 @@ fn validate_layer(
         ("per_layer_input_gate", &w.per_layer_input_gate, pl * h),
         ("per_layer_projection", &w.per_layer_projection, h * pl),
         ("post_per_layer_input_norm", &w.post_per_layer_input_norm, h),
-    ] {
+    ];
+    for (name, values, expected) in tensors {
         validate_values(&format!("layer {l} {name}"), values, expected)?;
     }
     if !w.layer_scalar.is_finite() {
@@ -428,6 +433,30 @@ fn upload(device: &Device, values: &[f32], label: &str) -> Result<Buffer, Infere
         BUFFER_POLICY,
         UploadCopy::Checked(write_f32),
     )
+}
+
+/// Wrap the host pages of `storage` in a shared buffer without copying them, and push a clone of
+/// `storage` onto `keep`, which the caller holds for as long as it holds the buffer.
+fn wrap(
+    device: &Device,
+    storage: &Arc<WeightStorage>,
+    label: &str,
+    keep: &mut Vec<Arc<WeightStorage>>,
+) -> Result<Buffer, InferenceError> {
+    let ptr = storage.as_ptr();
+    // SAFETY: the pages stay valid while the buffer lives: on success `keep` holds a clone of
+    // `storage`, and the state declares that list after every weight buffer, so the pages are
+    // released after the buffers; every command buffer is waited for before a state call
+    // returns. The storage is never written after load, and the GPU only reads it.
+    let buffer = unsafe {
+        metal_runtime::wrap_no_copy(device, ptr.cast(), storage.allocation_bytes() as u64, label)
+    }
+    .map_err(runtime)?;
+    if buffer.contents().cast::<f32>().cast_const() != ptr {
+        return Err(runtime(format!("Metal did not wrap {label} in place")));
+    }
+    keep.push(Arc::clone(storage));
+    Ok(buffer)
 }
 
 /// A read-only `f32` view over the first `count` elements of a shared buffer, without a copy.
@@ -922,24 +951,32 @@ struct GpuLayer {
 }
 
 impl GpuLayer {
-    fn new(device: &Device, l: usize, w: &LayerWeights) -> Result<Self, InferenceError> {
+    fn new(
+        device: &Device,
+        l: usize,
+        w: &LayerWeights,
+        keep: &mut Vec<Arc<WeightStorage>>,
+    ) -> Result<Self, InferenceError> {
         let up = |values: &[f32], name: &str| upload(device, values, &format!("eg2.l{l}.{name}"));
+        let mut share = |storage: &Arc<WeightStorage>, name: &str| {
+            wrap(device, storage, &format!("eg2.l{l}.{name}"), keep)
+        };
         Ok(Self {
             input_norm: up(&w.input_layernorm, "input_norm")?,
             post_attention_norm: up(&w.post_attention_layernorm, "post_attention_norm")?,
             pre_feedforward_norm: up(&w.pre_feedforward_layernorm, "pre_feedforward_norm")?,
             post_feedforward_norm: up(&w.post_feedforward_layernorm, "post_feedforward_norm")?,
-            q: up(&w.q_proj, "q_proj")?,
-            k: up(&w.k_proj, "k_proj")?,
-            v: up(&w.v_proj, "v_proj")?,
-            o: up(&w.o_proj, "o_proj")?,
+            q: share(&w.q_proj, "q_proj")?,
+            k: share(&w.k_proj, "k_proj")?,
+            v: share(&w.v_proj, "v_proj")?,
+            o: share(&w.o_proj, "o_proj")?,
             q_norm: up(&w.q_norm, "q_norm")?,
             k_norm: up(&w.k_norm, "k_norm")?,
-            gate: up(&w.gate_proj, "gate_proj")?,
-            up: up(&w.up_proj, "up_proj")?,
-            down: up(&w.down_proj, "down_proj")?,
-            ple_gate: up(&w.per_layer_input_gate, "ple_gate")?,
-            ple_projection: up(&w.per_layer_projection, "ple_projection")?,
+            gate: share(&w.gate_proj, "gate_proj")?,
+            up: share(&w.up_proj, "up_proj")?,
+            down: share(&w.down_proj, "down_proj")?,
+            ple_gate: share(&w.per_layer_input_gate, "ple_gate")?,
+            ple_projection: share(&w.per_layer_projection, "ple_projection")?,
             post_ple_norm: up(&w.post_per_layer_input_norm, "post_ple_norm")?,
             layer_scalar: w.layer_scalar,
         })
@@ -952,6 +989,9 @@ struct GpuWeights {
     per_layer_projection_norm: Buffer,
     norm: Buffer,
     embedding_projection: Buffer,
+    /// Declared last, so it records once every weight buffer above has been released.
+    #[cfg(test)]
+    _released: drop_log::Probe,
 }
 
 /// Activation and RoPE buffers sized for `capacity` tokens. Every buffer is fully overwritten on
@@ -1071,10 +1111,18 @@ pub struct MetalEmbeddingGemma2State {
     fingerprint: u64,
     scratch: Option<Scratch>,
     vision: Option<vision::MetalEmbeddingGemma2VisionState>,
+    /// The model's host storage that the weight buffers wrap. Declared after `weights`, so the
+    /// pages are released only after every buffer over them, whichever of the state and the
+    /// model is dropped first.
+    _shared: Vec<Arc<WeightStorage>>,
 }
 
 impl MetalEmbeddingGemma2State {
-    /// Upload a loaded model's text tower to the GPU as f32.
+    /// Build the GPU state for a loaded model's text tower.
+    ///
+    /// The large matrices are wrapped in place from the model's host storage, which the state
+    /// keeps alive, so they are resident once for the CPU and the GPU paths; the norm vectors are
+    /// uploaded as f32.
     ///
     /// # Errors
     /// Returns an error for unsupported geometry (a head width that is not a multiple of 4),
@@ -1091,15 +1139,17 @@ impl MetalEmbeddingGemma2State {
         layers
             .try_reserve_exact(cfg.num_hidden_layers)
             .map_err(|error| runtime(format!("layer buffer allocation failed: {error}")))?;
+        let mut shared = Vec::new();
         for (l, layer) in host.layers.iter().enumerate() {
-            layers.push(GpuLayer::new(&ctx.device, l, layer)?);
+            layers.push(GpuLayer::new(&ctx.device, l, layer, &mut shared)?);
         }
         let weights = GpuWeights {
             layers,
-            per_layer_model_projection: upload(
+            per_layer_model_projection: wrap(
                 &ctx.device,
                 &host.per_layer_model_projection,
                 "eg2.per_layer_model_projection",
+                &mut shared,
             )?,
             per_layer_projection_norm: upload(
                 &ctx.device,
@@ -1107,11 +1157,14 @@ impl MetalEmbeddingGemma2State {
                 "eg2.per_layer_projection_norm",
             )?,
             norm: upload(&ctx.device, &host.norm, "eg2.norm")?,
-            embedding_projection: upload(
+            embedding_projection: wrap(
                 &ctx.device,
                 &host.embedding_projection,
                 "eg2.embedding_projection",
+                &mut shared,
             )?,
+            #[cfg(test)]
+            _released: drop_log::Probe(drop_log::METAL_BUFFERS),
         };
         Ok(Self {
             ctx,
@@ -1121,6 +1174,7 @@ impl MetalEmbeddingGemma2State {
             fingerprint: fingerprint(cfg, host),
             scratch: None,
             vision: None,
+            _shared: shared,
         })
     }
 

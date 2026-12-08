@@ -1,88 +1,40 @@
-//! Page-aligned f32 storage that a Metal device can wrap without copying it.
+//! Page-aligned projection storage whose release is recorded under test.
 
 use lattice_inference_core::InferenceError;
-use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use lattice_weights::aligned_f32::AlignedF32;
 use std::ops::{Deref, DerefMut};
-use std::ptr::NonNull;
 
-/// Alignment and size granule of every allocation: the 16 KiB page of Apple
-/// silicon, which is also a whole number of the 4 KiB pages of Intel Macs.
-const PAGE_BYTES: usize = 16 * 1024;
+/// One projection matrix in page-aligned storage. Under test its release is
+/// recorded in [`drop_log`], so the recorded event is this storage's own drop,
+/// wherever the field that holds it is declared.
+#[derive(Debug)]
+pub(crate) struct ProjectionStorage(AlignedF32);
 
-/// A zero-initialised `[f32]` whose allocation starts on a page boundary and
-/// spans whole pages, the two conditions `newBufferWithBytesNoCopy` places on
-/// the memory it wraps.
-pub(crate) struct AlignedF32 {
-    ptr: NonNull<f32>,
-    len: usize,
-    layout: Layout,
-}
-
-// SAFETY: `AlignedF32` uniquely owns its allocation, as `Vec<f32>` does.
-unsafe impl Send for AlignedF32 {}
-// SAFETY: a shared reference only reads the values, through `&[f32]`.
-unsafe impl Sync for AlignedF32 {}
-
-impl AlignedF32 {
-    /// Allocate `len` zeroed values, rounded up to whole pages and at least one page.
+impl ProjectionStorage {
+    /// Allocate `len` zeroed values; see [`AlignedF32::zeroed`].
     pub(crate) fn zeroed(len: usize) -> Result<Self, InferenceError> {
-        let too_large = || {
-            InferenceError::InvalidSafetensors(format!(
-                "{len} f32 values do not fit one page-aligned allocation"
-            ))
-        };
-        let bytes = len
-            .checked_mul(std::mem::size_of::<f32>())
-            .and_then(|bytes| bytes.max(1).checked_next_multiple_of(PAGE_BYTES))
-            .ok_or_else(too_large)?;
-        let layout = Layout::from_size_align(bytes, PAGE_BYTES).map_err(|_| too_large())?;
-        // SAFETY: `layout` has a non-zero size.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw.cast::<f32>()) else {
-            handle_alloc_error(layout)
-        };
-        Ok(Self { ptr, len, layout })
-    }
-
-    /// Bytes owned: a whole number of pages, at least `len * 4`.
-    #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-    pub(crate) fn allocation_bytes(&self) -> usize {
-        self.layout.size()
+        AlignedF32::zeroed(len).map(Self)
     }
 }
 
-impl Deref for AlignedF32 {
-    type Target = [f32];
+impl Deref for ProjectionStorage {
+    type Target = AlignedF32;
 
-    fn deref(&self) -> &[f32] {
-        // SAFETY: `ptr` addresses `layout.size() >= len * 4` zero-initialised bytes
-        // owned by `self`, aligned for f32.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    fn deref(&self) -> &AlignedF32 {
+        &self.0
     }
 }
 
-impl DerefMut for AlignedF32 {
-    fn deref_mut(&mut self) -> &mut [f32] {
-        // SAFETY: as in `deref`, and `&mut self` makes the access unique.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+impl DerefMut for ProjectionStorage {
+    fn deref_mut(&mut self) -> &mut AlignedF32 {
+        &mut self.0
     }
 }
 
-impl Drop for AlignedF32 {
+#[cfg(test)]
+impl Drop for ProjectionStorage {
     fn drop(&mut self) {
-        #[cfg(test)]
         drop_log::record(drop_log::PROJECTION_STORAGE);
-        // SAFETY: `ptr` was returned by `alloc_zeroed` for this same `layout`.
-        unsafe { dealloc(self.ptr.as_ptr().cast(), self.layout) }
-    }
-}
-
-impl std::fmt::Debug for AlignedF32 {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AlignedF32")
-            .field("len", &self.len)
-            .field("allocation_bytes", &self.layout.size())
-            .finish()
     }
 }
 
@@ -91,7 +43,7 @@ impl std::fmt::Debug for AlignedF32 {
 pub(crate) mod drop_log {
     use std::cell::RefCell;
 
-    /// Recorded when an [`super::AlignedF32`] releases its allocation.
+    /// Recorded when a [`super::ProjectionStorage`] is released.
     pub(crate) const PROJECTION_STORAGE: &str = "projection storage";
     /// Recorded by [`Probe`]s labelled with this name once a Metal pass has released its buffers.
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -106,7 +58,6 @@ pub(crate) mod drop_log {
     }
 
     /// Return and clear this thread's events.
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     pub(crate) fn take() -> Vec<&'static str> {
         EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
     }
@@ -128,22 +79,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allocation_is_page_aligned_whole_pages_and_zeroed() {
-        for len in [0, 1, PAGE_BYTES / 4, PAGE_BYTES / 4 + 1, 3 * PAGE_BYTES] {
-            let storage = AlignedF32::zeroed(len).unwrap();
-            assert_eq!(storage.len(), len);
-            assert_eq!(storage.as_ptr() as usize % PAGE_BYTES, 0, "len {len}");
-            assert_eq!(storage.allocation_bytes() % PAGE_BYTES, 0, "len {len}");
-            assert!(storage.allocation_bytes() >= (len * 4).max(1), "len {len}");
-            assert!(storage.iter().all(|&v| v == 0.0), "len {len}");
-        }
-    }
-
-    #[test]
-    fn oversized_request_is_an_error() {
-        assert!(matches!(
-            AlignedF32::zeroed(usize::MAX),
-            Err(InferenceError::InvalidSafetensors(_))
-        ));
+    fn releasing_the_storage_records_its_own_event() {
+        drop_log::take();
+        let storage = ProjectionStorage::zeroed(1).unwrap();
+        assert!(drop_log::take().is_empty());
+        drop(storage);
+        assert_eq!(drop_log::take(), vec![drop_log::PROJECTION_STORAGE]);
     }
 }
