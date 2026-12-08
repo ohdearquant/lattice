@@ -660,6 +660,63 @@ fn test_gdn_step_q8_neon_zero_weights_produces_zero_output() {
     }
 }
 
+/// A decay gate that underflows to exactly zero must not multiply an
+/// overflowing `S^T @ k`: `0 * inf` is NaN and would poison the state.
+#[test]
+fn test_gdn_step_q8_neon_zero_decay_keeps_an_overflowing_state_finite() {
+    let cfg = Qwen35Config::qwen35_2b();
+    let hidden = cfg.hidden_size;
+    let qkv_dim = cfg.linear_qkv_dim();
+    let output_dim = cfg.linear_output_dim();
+    let value_heads = cfg.linear_num_value_heads();
+
+    // Positive projections and conv taps make every key component positive.
+    let weights = Q8NeonGdnWeights {
+        in_proj_qkv_packed: pack_weights_q8(&vec![1.0f32; qkv_dim * hidden], qkv_dim, hidden)
+            .unwrap(),
+        in_proj_qkv_rows: qkv_dim,
+        in_proj_qkv_cols: hidden,
+        in_proj_z_packed: zero_packed(output_dim, hidden),
+        in_proj_z_rows: output_dim,
+        in_proj_z_cols: hidden,
+        in_proj_b_packed: zero_packed(value_heads, hidden),
+        in_proj_b_rows: value_heads,
+        in_proj_b_cols: hidden,
+        in_proj_a_packed: zero_packed(value_heads, hidden),
+        in_proj_a_rows: value_heads,
+        in_proj_a_cols: hidden,
+        out_proj_packed: zero_packed(hidden, output_dim),
+        out_proj_rows: hidden,
+        out_proj_cols: output_dim,
+        a_log: vec![10.0; value_heads],
+        dt_bias: vec![20.0; value_heads],
+        conv1d_weight: vec![1.0; qkv_dim * cfg.linear_conv_kernel_dim],
+        conv_dim: qkv_dim,
+        kernel_size: cfg.linear_conv_kernel_dim,
+        norm_weight: vec![0.0; cfg.linear_value_head_dim],
+    };
+
+    let mut state = GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&cfg));
+    state.s_matrices.fill(f32::MAX);
+    let input = vec![1.0f32; hidden];
+    let mut output = vec![0.0f32; hidden];
+    let mut gdn_scratch = GatedDeltaNetFusedScratch::default();
+    let mut x_q_scratch = Vec::new();
+
+    gdn_step_q8_neon(
+        &input,
+        &mut state,
+        &weights,
+        &cfg,
+        &mut gdn_scratch,
+        &mut x_q_scratch,
+        &mut output,
+    );
+
+    assert!(state.s_matrices.iter().all(|v| v.is_finite()));
+    assert!(output.iter().all(|v| v.is_finite()));
+}
+
 #[test]
 fn test_ffn_step_q8_neon_zero_weights() {
     let cfg = Qwen35Config::qwen35_2b();

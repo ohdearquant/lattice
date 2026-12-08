@@ -554,6 +554,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/gdn_chunked_scan.rs::gdn_recurrence_sharded_zero_decay_keeps_an_overflowing_state_finite",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/q8_tensorops.rs::gemm_q8_tensorops_model_free_probe",
     ),
     (
