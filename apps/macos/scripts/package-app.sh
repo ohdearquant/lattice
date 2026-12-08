@@ -11,7 +11,7 @@
 #   --skip-cargo      Skip cargo builds (use existing Cargo target binaries)
 #   --print-version   Print the workspace-derived app version and exit
 #   --print-target-release
-#                     Print the resolved Cargo release directory and exit
+#                     Print the Cargo output directory of the dist profile and exit
 #
 # Idempotent: re-running overwrites dist/ cleanly.
 #
@@ -48,7 +48,7 @@ elif [[ "$CARGO_TARGET_DIR" != /* ]]; then
     CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"
 fi
 export CARGO_TARGET_DIR
-TARGET_RELEASE="$CARGO_TARGET_DIR/release"
+TARGET_RELEASE="$CARGO_TARGET_DIR/dist"
 
 if [ "$PRINT_TARGET_RELEASE" = true ]; then
     printf '%s\n' "$TARGET_RELEASE"
@@ -114,45 +114,45 @@ echo "    Swift binary: $(du -sh "$SWIFT_BIN" | awk '{print $1}')"
 # --- Step 2: Cargo release builds ---
 if [ "$SKIP_CARGO" = false ]; then
     echo ""
-    echo "==> [2/6] cargo build --release (10 engine binaries)"
+    echo "==> [2/6] cargo build --profile dist (10 engine binaries)"
     # lattice-inference binaries (no extra features)
-    echo "    cargo build --release -p lattice-inference --bin qwen35_generate"
-    cargo build --release -p lattice-inference --bin qwen35_generate \
+    echo "    cargo build --profile dist -p lattice-inference --bin qwen35_generate"
+    cargo build --profile dist -p lattice-inference --bin qwen35_generate \
         --manifest-path "$REPO_ROOT/Cargo.toml"
     # lattice-serve: the lattice CLI and the two quantizers (no extra features)
     for BIN in lattice quantize_q4 quantize_quarot; do
-        echo "    cargo build --release -p lattice-serve --bin $BIN"
-        cargo build --release -p lattice-serve --bin "$BIN" \
+        echo "    cargo build --profile dist -p lattice-serve --bin $BIN"
+        cargo build --profile dist -p lattice-serve --bin "$BIN" \
             --manifest-path "$REPO_ROOT/Cargo.toml"
     done
     # lattice-tune: train_grad_full needs train-backward feature
-    echo "    cargo build --release -p lattice-tune --bin train_grad_full --features train-backward"
-    cargo build --release -p lattice-tune --bin train_grad_full \
+    echo "    cargo build --profile dist -p lattice-tune --bin train_grad_full --features train-backward"
+    cargo build --profile dist -p lattice-tune --bin train_grad_full \
         --features train-backward \
         --manifest-path "$REPO_ROOT/Cargo.toml"
     # lattice-tune: generate_lora needs safetensors,inference-hook
-    echo "    cargo build --release -p lattice-tune --bin generate_lora --features safetensors,inference-hook"
-    cargo build --release -p lattice-tune --bin generate_lora \
+    echo "    cargo build --profile dist -p lattice-tune --bin generate_lora --features safetensors,inference-hook"
+    cargo build --profile dist -p lattice-tune --bin generate_lora \
         --features "safetensors,inference-hook" \
         --manifest-path "$REPO_ROOT/Cargo.toml"
     # lattice-inference: eval_perplexity needs f16,metal-gpu (CPU bf16 + Metal Q4/QuaRot PPL)
-    echo "    cargo build --release -p lattice-inference --bin eval_perplexity --features f16,metal-gpu"
-    cargo build --release -p lattice-inference --bin eval_perplexity \
+    echo "    cargo build --profile dist -p lattice-inference --bin eval_perplexity --features f16,metal-gpu"
+    cargo build --profile dist -p lattice-inference --bin eval_perplexity \
         --features "f16,metal-gpu" \
         --manifest-path "$REPO_ROOT/Cargo.toml"
     # lattice-inference: chat_metal is the GPU (Metal) generation path for Chat (bf16/Q4 + LoRA-on-Metal)
-    echo "    cargo build --release -p lattice-inference --bin chat_metal --features f16,metal-gpu"
-    cargo build --release -p lattice-inference --bin chat_metal \
+    echo "    cargo build --profile dist -p lattice-inference --bin chat_metal --features f16,metal-gpu"
+    cargo build --profile dist -p lattice-inference --bin chat_metal \
         --features "f16,metal-gpu" \
         --manifest-path "$REPO_ROOT/Cargo.toml"
     # lattice-serve: lattice_serve is the OpenAI-format HTTP daemon for the tray (bench harnesses)
-    echo "    cargo build --release -p lattice-serve --bin lattice_serve --features f16,metal-gpu"
-    cargo build --release -p lattice-serve --bin lattice_serve \
+    echo "    cargo build --profile dist -p lattice-serve --bin lattice_serve --features f16,metal-gpu"
+    cargo build --profile dist -p lattice-serve --bin lattice_serve \
         --features "f16,metal-gpu" \
         --manifest-path "$REPO_ROOT/Cargo.toml"
     # lattice-embed: embed CLI (native default features)
-    echo "    cargo build --release -p lattice-embed --bin embed"
-    cargo build --release -p lattice-embed --bin embed \
+    echo "    cargo build --profile dist -p lattice-embed --bin embed"
+    cargo build --profile dist -p lattice-embed --bin embed \
         --manifest-path "$REPO_ROOT/Cargo.toml"
 fi
 
