@@ -141,7 +141,7 @@ fn valid_pin(expected: Option<&str>) -> Result<&str, InferenceError> {
 fn fetch_config(url: &str) -> Result<Box<dyn Read>, InferenceError> {
     let response = super::download_agent()
         .get(url)
-        .header("User-Agent", "lattice-inference/0.3.3")
+        .header("User-Agent", super::USER_AGENT)
         .call()
         .map_err(|error| InferenceError::Download(format!("{url}: {error}")))?;
     Ok(Box::new(response.into_body().into_reader()))

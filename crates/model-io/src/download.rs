@@ -384,6 +384,9 @@ fn expected_checksums(model_name: &str) -> ExpectedChecksums {
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 const DOWNLOAD_INPUT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+const USER_AGENT: &str = concat!("lattice-model-io/", env!("CARGO_PKG_VERSION"));
+
 /// The client ureq 2 gave this module by default: no proxy from the
 /// environment, a 30 s connect timeout, and at most 5 redirects. ureq 3
 /// reads proxies from the environment, has no connect timeout and follows
@@ -393,13 +396,18 @@ fn download_agent() -> ureq::Agent {
     let idle_timeout = DOWNLOAD_INPUT_IDLE_TIMEOUT;
     #[cfg(test)]
     let idle_timeout = DOWNLOAD_BODY_IDLE_OVERRIDE.with(|slot| slot.get().unwrap_or(idle_timeout));
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .proxy(None)
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
         .timeout_recv_body(Some(idle_timeout))
-        .max_redirects(5)
-        .build()
-        .into()
+        .max_redirects(5);
+    #[cfg(target_vendor = "apple")]
+    let config = config.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
+    config.build().into()
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -409,7 +417,7 @@ fn download_file(url: &str, path: &Path, expected: &str) -> Result<(), Inference
         let agent = download_agent();
         let response = agent
             .get(url)
-            .header("User-Agent", "lattice-inference/0.3.3")
+            .header("User-Agent", USER_AGENT)
             .call()
             .map_err(|e| InferenceError::Download(format!("{url}: {e}")))?;
 
