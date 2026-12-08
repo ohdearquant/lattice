@@ -109,6 +109,7 @@ reason = "Direct timing/profiling examples whose basenames do not match bench*.r
 paths = [
     "crates/inference/examples/decode_profile.rs",
     "crates/inference/examples/layer_sweep.rs",
+    "crates/inference/examples/load_rss.rs",
     "crates/inference/examples/profile_metal.rs",
     "crates/inference/examples/profile_metal_decode.rs",
     "crates/inference/examples/rss_autorelease_probe.rs",

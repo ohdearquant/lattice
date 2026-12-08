@@ -40,7 +40,7 @@ struct Record {
 // not execute them. `scripts/ci.sh` runs them through `cargo test --workspace`
 // without skipped filters.
 /// Targets that remain `Status::Pending`. #1527 stays open while this is nonzero.
-const KNOWN_PENDING_TARGETS: usize = 19;
+const KNOWN_PENDING_TARGETS: usize = 20;
 
 const STANDALONE_BINARIES: &[&str] = &[
     "bench_embedding_lock_contract",
@@ -291,6 +291,14 @@ const RECORDS: &[Record] = &[
         path: "examples/layer_sweep.rs",
         standalone: None,
         status: Status::Pending("source classification requires an explicit non-measurement proof"),
+    },
+    Record {
+        package: ".",
+        path: "examples/load_rss.rs",
+        standalone: None,
+        status: Status::Pending(
+            "QwenModel load and encode run below main's live guard; no work owner selected",
+        ),
     },
     Record {
         package: ".",

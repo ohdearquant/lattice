@@ -479,6 +479,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/dump_embeddinggemma2.rs"),
     (".", "examples/dump_embeddinggemma2_vision.rs"),
     (".", "examples/layer_sweep.rs"),
+    (".", "examples/load_rss.rs"),
     (".", "examples/profile_metal.rs"),
     (".", "examples/profile_metal_decode.rs"),
     (".", "examples/rss_autorelease_probe.rs"),

@@ -268,6 +268,10 @@ name = "bench_embedding"
 required-features = ["f16", "qwen3"]
 
 [[example]]
+name = "load_rss"
+required-features = ["qwen3"]
+
+[[example]]
 name = "profile_metal"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
