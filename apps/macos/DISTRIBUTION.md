@@ -12,7 +12,8 @@ cd lattice/
 This will:
 
 1. Run `swift build -c release` to produce the Swift instrument panel.
-2. Build all 10 Rust engine binaries with `cargo build --release`: `quantize_q4`,
+2. Build all 10 Rust engine binaries with `cargo build --profile dist` (release settings
+   plus whole-program LTO, for smaller binaries): `quantize_q4`,
    `quantize_quarot`, `lattice`, `qwen35_generate`, `train_grad_full`, `generate_lora`,
    `eval_perplexity`, `embed`, `chat_metal`, and `lattice_serve`.
 3. Assemble `apps/macos/dist/Lattice.app` with the engine binaries inside
@@ -27,7 +28,7 @@ Options:
 # Skip Swift rebuild (use existing .build/release/Lattice)
 ./apps/macos/scripts/package-app.sh --skip-build
 
-# Skip Cargo rebuild (use existing target/release/ binaries)
+# Skip Cargo rebuild (use existing target/dist/ binaries)
 ./apps/macos/scripts/package-app.sh --skip-cargo
 
 # Custom output directory

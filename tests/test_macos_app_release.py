@@ -143,7 +143,7 @@ class PackageScriptContractTest(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-        self.assertEqual(result.stdout.strip(), str(target / "release"))
+        self.assertEqual(result.stdout.strip(), str(target / "dist"))
 
     def test_shell_scripts_parse(self):
         for script in (PACKAGE_SCRIPT, UPLOAD_SCRIPT):

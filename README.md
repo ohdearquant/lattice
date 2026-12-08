@@ -405,8 +405,9 @@ comparisons, multi-turn chat, and a model library manager.
 ./apps/macos/scripts/package-app.sh
 ```
 
-This builds the Swift frontend, compiles all ten Rust engine binaries in release
-mode, and assembles a self-contained `Lattice.app` bundle at `apps/macos/dist/`.
+This builds the Swift frontend, compiles all ten Rust engine binaries with the
+`dist` profile (release settings plus whole-program LTO), and assembles a
+self-contained `Lattice.app` bundle at `apps/macos/dist/`.
 `Lattice.dmg` and `Lattice.zip` are also produced. The packaged app needs no
 Rust toolchain on the recipient machine.
 

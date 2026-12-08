@@ -209,3 +209,10 @@ opt-level = 3
 
 [profile.dev.package.lattice-transport]
 opt-level = 3
+
+# Shipped binaries: `cargo build --profile dist`. One codegen unit and whole-program LTO make the
+# `lattice` CLI about a quarter smaller. Tests, benches and CI keep the faster `release` link.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

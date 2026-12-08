@@ -127,8 +127,8 @@ jobs:
           pin-cargo-path: true
           shared-key: release-binaries-${{ matrix.target }}
 
-      - name: Build lattice CLI (release)
-        run: cargo build --release -p lattice-serve --bin lattice --features ${{ matrix.features }}
+      - name: Build lattice CLI (dist profile)
+        run: cargo build --profile dist -p lattice-serve --bin lattice --features ${{ matrix.features }}
 
       - name: Package tarball and checksum
         id: package
@@ -140,7 +140,7 @@ jobs:
           VERSION="${TAG#v}"
           STAGE="lattice-${VERSION}-${TARGET}"
           mkdir -p "$STAGE"
-          cp target/release/lattice "$STAGE/"
+          cp target/dist/lattice "$STAGE/"
           strip "$STAGE/lattice" || echo "::warning::strip failed or unavailable, shipping unstripped binary"
           cp README.md LICENSE-APACHE LICENSE-MIT "$STAGE/" 2>/dev/null || true
           ARCHIVE="${STAGE}.tar.gz"
