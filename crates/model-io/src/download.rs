@@ -393,13 +393,18 @@ fn download_agent() -> ureq::Agent {
     let idle_timeout = DOWNLOAD_INPUT_IDLE_TIMEOUT;
     #[cfg(test)]
     let idle_timeout = DOWNLOAD_BODY_IDLE_OVERRIDE.with(|slot| slot.get().unwrap_or(idle_timeout));
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .proxy(None)
         .timeout_connect(Some(std::time::Duration::from_secs(30)))
         .timeout_recv_body(Some(idle_timeout))
-        .max_redirects(5)
-        .build()
-        .into()
+        .max_redirects(5);
+    #[cfg(target_vendor = "apple")]
+    let config = config.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build(),
+    );
+    config.build().into()
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]

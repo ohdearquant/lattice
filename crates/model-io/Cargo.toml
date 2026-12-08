@@ -36,8 +36,16 @@ tracing = { workspace = true, features = ["default"] }
 # resolves download-free instead of failing to compile ureq. The `download`-gated
 # code in download.rs is correspondingly `not(target_arch = "wasm32")`-gated, so on
 # wasm the "downloads unavailable" path is what compiles. See issue #1095.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+#
+# On Apple targets ureq uses native-tls (Security.framework) instead of rustls and
+# ring, with the same Mozilla root certificates (`native-tls-webpki-roots`), so a
+# binary that downloads does not carry a second TLS stack. ureq never picks
+# native-tls by itself: `download_agent` selects it.
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_vendor = "apple")))'.dependencies]
 ureq = { version = "3", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+ureq = { version = "3", optional = true, default-features = false, features = ["native-tls", "gzip"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
