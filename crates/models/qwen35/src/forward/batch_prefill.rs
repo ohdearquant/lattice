@@ -300,7 +300,7 @@ impl PrefillScratch {
             gdn_scan::CONV_BLOCKS + 1,
         )?;
         let conv_acc = checked_prefill_product(qkv_dim, gdn_scan::CONV_BLOCKS)?;
-        let key_heads_dim =
+        let value_heads_key_dim =
             checked_prefill_product(cfg.linear_num_value_heads(), cfg.linear_key_head_dim)?;
         // The tile buffers are checked and sized here, after every other shape check and before the
         // first resize below, so a refused shape leaves the whole scratch untouched.
@@ -317,8 +317,8 @@ impl PrefillScratch {
 
         resize(&mut self.gdn_conv_token, qkv_dim);
         resize(&mut self.gdn_output_heads, output_dim);
-        resize(&mut self.gdn_q_tmp, key_heads_dim);
-        resize(&mut self.gdn_k_tmp, key_heads_dim);
+        resize(&mut self.gdn_q_tmp, value_heads_key_dim);
+        resize(&mut self.gdn_k_tmp, value_heads_key_dim);
         resize(&mut self.gdn_kv_mem, output_dim);
         resize(&mut self.gdn_delta, output_dim);
         resize(&mut self.gdn_conv_history, conv_history);

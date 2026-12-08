@@ -48,7 +48,30 @@ pub fn tiny_zero_model() -> Qwen35Model {
 
 /// Same as [`tiny_zero_model`], with a caller-specified context window.
 pub fn tiny_zero_model_with_context(max_context: usize) -> Qwen35Model {
-    let mut model = tiny_zero_model();
+    with_context(tiny_zero_model(), max_context)
+}
+
+/// The shape of [`tiny_zero_model_with_context`] with every weight drawn
+/// uniformly from `[-0.02, 0.02]` by a xorshift generator started at `seed`.
+/// Its logits are non-zero and differ between tokens and positions, so a
+/// test comparing two scoring paths on it can see a wrong continuation that
+/// the zero model would score the same.
+pub fn tiny_seeded_model_with_context(max_context: usize, seed: u64) -> Qwen35Model {
+    let mut state = seed | 1;
+    let mut uniform = |len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 32) as u32 as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.02
+            })
+            .collect()
+    };
+    with_context(tiny_model(DEFAULT_TINY_TOK_JSON, &mut uniform), max_context)
+}
+
+fn with_context(mut model: Qwen35Model, max_context: usize) -> Qwen35Model {
     model.config.max_position_embeddings = max_context;
     model.rope = RopeTable::new(
         model.config.rope_dim(),
@@ -61,6 +84,12 @@ pub fn tiny_zero_model_with_context(max_context: usize) -> Qwen35Model {
 /// Same as [`tiny_zero_model`], with a caller-supplied tokenizer JSON (e.g.
 /// to add a special token like `</think>` at a known id).
 pub fn tiny_zero_model_with_tokenizer(tok_json: &str) -> Qwen35Model {
+    tiny_model(tok_json, &mut |len| vec![0.0_f32; len])
+}
+
+/// The tiny model with each weight tensor of `len` values taken from
+/// `weights(len)`, in a fixed order.
+fn tiny_model(tok_json: &str, weights: &mut dyn FnMut(usize) -> Vec<f32>) -> Qwen35Model {
     const H: usize = 64;
     const VOCAB: usize = 97;
     const I: usize = 128;
@@ -109,7 +138,7 @@ pub fn tiny_zero_model_with_tokenizer(tok_json: &str) -> Qwen35Model {
         vision_end_token_id: None,
     };
 
-    let z = |len: usize| vec![0.0_f32; len];
+    let z = weights;
     let qkv_dim = cfg.linear_qkv_dim();
     let out_dim = cfg.linear_output_dim();
     let q_dim = cfg.full_q_dim();

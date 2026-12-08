@@ -446,9 +446,6 @@ pub(super) fn scan_per_token(
                     }
 
                     // Gated RMSNorm for this head.
-                    // Note: pass norm_weight[..value_dim] to match the decode path
-                    // in gated_delta_net_step, which passes the full norm_weight
-                    // and the function only reads the first `dim` elements.
                     let z_start = h * value_dim;
                     gated_rms_norm(
                         out_head,

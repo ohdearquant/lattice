@@ -1072,15 +1072,16 @@ kernel void gdn_recurrence_fused(
     }
 
     // delta = (v - g * kv_mem) * beta
+    // A zero decay retrieves nothing: an overflowing kv_mem must not make 0 * inf = NaN.
     float v_val = (tid < vd) ? conv_out[p.v_offset + h * vd + tid] : 0.0f;
-    float delta = (v_val - g * kv_mem) * beta_val;
+    float delta = (v_val - (g == 0.0f ? 0.0f : g * kv_mem)) * beta_val;
 
     // Update S; compute output algebraically — no re-read of S needed
     float out_val = 0.0f;
     if (tid < vd) {
         device float* sr = S_h + tid * kd;
         for (uint i = 0; i < kd; i++) sr[i] = fma(k_tg[i], delta, g * sr[i]);
-        out_val = (g * old_q + delta * k_dot_q) * p.scale;
+        out_val = ((g == 0.0f ? 0.0f : g * old_q) + delta * k_dot_q) * p.scale;
     }
 
     // Gated RMS norm: out = (x / rms(x)) * gamma * silu(z)
@@ -1223,12 +1224,13 @@ kernel void gdn_recurrence_fused_q36(
         old_q  += s * q_tg[i];
     }
 
+    // A zero decay retrieves nothing: an overflowing kv_mem must not make 0 * inf = NaN.
     float v_val = conv_out[p.v_offset + h * vd + tid];
-    float delta = (v_val - g * kv_mem) * beta_val;
+    float delta = (v_val - (g == 0.0f ? 0.0f : g * kv_mem)) * beta_val;
 
     // Update S using cached values — no second device read.
     for (uint i = 0; i < kd; i++) sr[i] = fma(k_tg[i], delta, g * s_cache[i]);
-    float out_val = (g * old_q + delta * k_dot_q) * p.scale;
+    float out_val = ((g == 0.0f ? 0.0f : g * old_q) + delta * k_dot_q) * p.scale;
 
     // Gated RMS norm: out = (x / rms(x)) * gamma * silu(z)
     float osq = simd_sum(out_val * out_val);
@@ -1427,14 +1429,15 @@ kernel void gdn_recurrence_sharded(
     float g       = vs[1];
     float k_dot_q = ks[2 * kd];
     float v       = conv_out[p.v_offset + h * vd + row];
-    float delta   = (v - g * kv) * beta;
+    // A zero decay retrieves nothing: an overflowing kv must not make 0 * inf = NaN.
+    float delta   = (v - (g == 0.0f ? 0.0f : g * kv)) * beta;
 
     for (uint n = 0; n < n_vals; n++) {
         sr[i_vals[n]] = fma(ks[kd + i_vals[n]], delta, g * s_vals[n]);
     }
 
     if (tid2.x == 0) {
-        raw_out[h * vd + row] = (g * old_q + delta * k_dot_q) * p.scale;
+        raw_out[h * vd + row] = ((g == 0.0f ? 0.0f : g * old_q) + delta * k_dot_q) * p.scale;
     }
 }
 

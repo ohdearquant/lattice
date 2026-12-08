@@ -84,7 +84,6 @@ fn assert_close(name: &str, got: &[f32], want: &[f32], abs: f32, rel: f32) {
 // Attention
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn run_attention(
     kit: &Kit,
     head_dim: usize,
@@ -279,7 +278,6 @@ fn attention_is_not_causal_in_a_window_or_over_the_whole_sequence() {
 }
 
 /// One output row in f64: attention of query `i` over every key it may see, for every head.
-#[allow(clippy::too_many_arguments)]
 fn oracle_row(
     q: &[f32],
     k: &[f32],

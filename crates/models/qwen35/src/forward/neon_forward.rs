@@ -527,20 +527,27 @@ fn gdn_step_q8_neon(
         let s_off = h * key_dim * value_dim;
         let s = &mut state.s_matrices[s_off..s_off + key_dim * value_dim];
 
-        // Retrieve: kv_mem = S^T @ k
-        for j in 0..value_dim {
-            let mut dot = 0.0f32;
-            for i in 0..key_dim {
-                dot += s[i * value_dim + j] * gdn_scratch.k_head[i];
-            }
-            gdn_scratch.kv_mem[j] = dot;
-        }
-
         // Delta: (v - g * kv_mem) * beta
         let beta_h = gdn_scratch.beta_proj[h];
-        for j in 0..value_dim {
-            let v_j = gdn_scratch.conv_output[v_start + j];
-            gdn_scratch.delta[j] = (v_j - gdn_scratch.kv_mem[j] * g) * beta_h;
+        if g == 0.0 {
+            // A zero decay retrieves nothing from the decayed state. Skipping the
+            // product keeps an overflowing S^T @ k from turning 0 * inf into NaN.
+            for j in 0..value_dim {
+                gdn_scratch.delta[j] = gdn_scratch.conv_output[v_start + j] * beta_h;
+            }
+        } else {
+            // Retrieve: kv_mem = S^T @ k
+            for j in 0..value_dim {
+                let mut dot = 0.0f32;
+                for i in 0..key_dim {
+                    dot += s[i * value_dim + j] * gdn_scratch.k_head[i];
+                }
+                gdn_scratch.kv_mem[j] = dot;
+            }
+            for j in 0..value_dim {
+                let v_j = gdn_scratch.conv_output[v_start + j];
+                gdn_scratch.delta[j] = (v_j - gdn_scratch.kv_mem[j] * g) * beta_h;
+            }
         }
 
         // Update: S = g*S + outer(k, delta)

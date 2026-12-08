@@ -106,6 +106,9 @@ impl From<crate::simd::SimdError> for EmbedError {
                 expected, actual, ..
             } => Self::DimensionMismatch { expected, actual },
             crate::simd::SimdError::Internal(msg) => Self::Internal(msg),
+            other @ crate::simd::SimdError::PackedLengthMismatch { .. } => {
+                Self::InvalidInput(other.to_string())
+            }
             other => Self::Internal(other.to_string()),
         }
     }
@@ -153,6 +156,19 @@ mod tests {
 
         let err: EmbedError = SimdError::Internal("count".into()).into();
         assert!(matches!(err, EmbedError::Internal(ref msg) if msg == "count"));
+
+        let err: EmbedError = SimdError::PackedLengthMismatch {
+            op: "probe",
+            dims: 64,
+            required_bytes: 8,
+            actual_bytes: 4,
+        }
+        .into();
+        assert!(matches!(
+            err,
+            EmbedError::InvalidInput(ref msg)
+                if msg == "packed length mismatch in probe: 64 dimensions need 8 bytes, got 4"
+        ));
     }
 
     #[test]

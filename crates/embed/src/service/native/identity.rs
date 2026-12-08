@@ -200,15 +200,15 @@ impl NativeEmbeddingService {
             }
             (embeddings, backends)
         } else {
-            let embeddings = loaded
-                .encode_batch(&views)
+            let (embeddings, backend) = loaded
+                .encode_batch_on(&views)
                 .map_err(EmbedError::InferenceFailed)?;
             let backend = if matches!(&identity, EmbeddingSpaceIdentity::Known(_))
                 && matches!(
                     identity_family(model),
                     IdentityFamily::BertSmall | IdentityFamily::BertFull | IdentityFamily::Gemma
                 ) {
-                Some(EmbeddingBackend::Cpu)
+                backend
             } else {
                 None
             };

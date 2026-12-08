@@ -5,7 +5,7 @@
 //!
 //! See docs/simd.md for tier selection and dispatch semantics.
 
-use super::binary::BinaryVector;
+use super::binary::{BinaryVector, cosine_distance_from_hamming};
 use super::int4::Int4Vector;
 use super::quantized::{QuantizedVector, cosine_similarity_i8_trusted, dot_product_i8_trusted};
 use super::{cosine_similarity, dot_product};
@@ -279,8 +279,10 @@ pub fn prepare_query_with_norm(
 
 /// **Unstable**: computes prepared cosine distance in `[0, 2]` for matching tiers.
 ///
-/// Returns [`SimdError::TierMismatch`] for a different stored tier and
-/// [`SimdError::DimensionMismatch`] for a different dimension count.
+/// Returns [`SimdError::TierMismatch`] for a different stored tier,
+/// [`SimdError::DimensionMismatch`] for a different dimension count and
+/// [`SimdError::PackedLengthMismatch`] for a binary vector whose packed buffer is shorter
+/// than its dimension count requires.
 /// See [`docs/simd.md`](../docs/simd.md#prepared-queries-and-tier-matching) for the per-tier paths.
 #[inline]
 pub fn approximate_cosine_distance_prepared(
@@ -303,7 +305,12 @@ pub fn approximate_cosine_distance_prepared(
         }
         (PreparedQuery::Binary(q), QuantizedData::Binary(s)) => {
             same_dims(OP, s.dims, q.dims)?;
-            Ok(s.cosine_distance_approx(q))
+            let hamming = s.hamming_distance(q);
+            // `u32::MAX` is the short-buffer sentinel; the lengths are checked only then.
+            if hamming == u32::MAX {
+                packed_binary_lengths(OP, s, q)?;
+            }
+            Ok(cosine_distance_from_hamming(hamming, s.dims))
         }
         _ => Err(SimdError::TierMismatch {
             op: OP,
@@ -331,6 +338,27 @@ fn dimension_mismatch(op: &'static str, expected: usize, actual: usize) -> SimdE
         expected,
         actual,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn packed_binary_lengths(
+    op: &'static str,
+    stored: &BinaryVector,
+    query: &BinaryVector,
+) -> Result<()> {
+    let required_bytes = stored.dims.div_ceil(8);
+    for actual_bytes in [stored.data.len(), query.data.len()] {
+        if actual_bytes < required_bytes {
+            return Err(SimdError::PackedLengthMismatch {
+                op,
+                dims: stored.dims,
+                required_bytes,
+                actual_bytes,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Alias for [`approximate_cosine_distance_prepared`] retained for compatibility.

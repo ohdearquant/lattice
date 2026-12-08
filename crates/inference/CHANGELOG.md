@@ -33,6 +33,11 @@ workspace version; the workspace release notes are in
 - The `backward_stage0` benchmark requires `train-backward,test-utils,backward-dispatch-observer`, adds matched scalar cases, and initializes fixtures only for selected cases (#1392).
 - `ForcedDispatch::mark_executed` is deprecated and always refuses manual attestation; call an arithmetic method and `verify_for` instead. A probe is single-use, and failed or repeated execution invalidates its evidence (#1392).
 - **Behavior change:** the generic BPE `tokenizer.json` loader (`BpeTokenizer::from_tokenizer_json_str` and the loaders built on it) refuses a `model.unk_token` string that `model.vocab` does not contain, including one that only `added_tokens` declares, with `InferenceError::Tokenizer`. Before, such a tokenizer loaded with no unknown token and dropped unknown input. `model.unk_token: null` or an omitted field load as before, and so does a declared token present in `model.vocab`. This matches the Gemma and ERNIE BPE loaders (#2816).
+- EmbeddingGemma 2 holds its token table as the checkpoint's BF16 bits and widens to f32 only the rows a sequence looks up, so the table takes half the memory of the f32 copy it held before (#3168).
+
+### Fixed
+
+- The Qwen3.5 GatedDeltaNet decode step no longer produces NaN when the decay gate underflows to exactly zero while the recurrent state is large enough that its retrieval overflows: a zero gate now retrieves nothing, as in the reference step, in the f32, f16, Q8 and NEON CPU steps and the three Metal decode kernels (#3039).
 
 ## [0.13.0] - 2026-10-18
 

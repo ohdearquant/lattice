@@ -383,6 +383,55 @@ mod tests {
     }
 
     #[test]
+    fn rows_continuing_the_shared_prefix_score_as_each_row_alone() {
+        let model = lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
+            256,
+            0x0A71_2872,
+        );
+        // The rows share a 40-token state and their suffixes differ in length,
+        // so a row scored from the wrong state, at the wrong position or with
+        // the wrong suffix gives other logits on these non-zero weights.
+        let state: Vec<u32> = (0..40).map(|i| (i * 7 % 90 + 1) as u32).collect();
+        let suffixes: [&[u32]; 3] = [&[11], &[23, 5, 61], &[2, 89, 34, 17, 50, 8]];
+        let labels: [&[u32]; 3] = [&[33, 8, 90], &[1, 2], &[64, 65, 66, 67]];
+        let shared: Vec<ScoreRow> = suffixes
+            .iter()
+            .zip(labels)
+            .map(|(suffix, labels)| ScoreRow {
+                ids: [state.as_slice(), suffix].concat(),
+                labels: labels.to_vec(),
+            })
+            .collect();
+        let mut runtime = QwenCpuRuntime::new(&model);
+        begin(&mut runtime, &shared).expect("begins");
+        assert_eq!(
+            runtime.prefix.as_ref().map(ScoringPrefix::ids),
+            Some(state.as_slice())
+        );
+        let from_prefix = score(&mut runtime, &shared).expect("scores");
+        let alone = score(&mut QwenCpuRuntime::new(&model), &shared).expect("scores");
+        assert_eq!(from_prefix.len(), shared.len());
+        assert_eq!(alone.len(), shared.len());
+        for (index, (prefix_row, alone_row)) in from_prefix.iter().zip(&alone).enumerate() {
+            assert_eq!(prefix_row.len(), alone_row.len(), "row {index}");
+            assert!(
+                prefix_row.iter().chain(alone_row).all(|v| v.is_finite()),
+                "row {index}: {prefix_row:?} {alone_row:?}"
+            );
+            let scale = alone_row.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            assert!(scale > 0.0, "row {index}: the seeded model scores non-zero");
+            let diff = prefix_row
+                .iter()
+                .zip(alone_row)
+                .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                diff <= 1e-4 * scale,
+                "row {index}: logits differ by {diff} at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
     fn a_prefix_the_model_refuses_fails_the_request() {
         let model =
             lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);

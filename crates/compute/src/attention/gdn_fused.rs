@@ -521,21 +521,28 @@ pub fn gated_delta_net_step_fused(
         let s_offset = h * key_dim * value_dim;
         let s = &mut state.s_matrices[s_offset..s_offset + key_dim * value_dim];
 
-        // Retrieve: kv_mem = S^T @ k (SIMD-accelerated)
-        simd_matvec_transpose(
-            s,
-            &scratch.k_head[..key_dim],
-            &mut scratch.kv_mem[..value_dim],
-            key_dim,
-            value_dim,
-        );
-
         // Delta: (v - g * kv_mem) * beta
         // Using (v - g * kv_mem) preserves the reference semantics where
         // retrieval happens from the decayed state g * S_old.
         let beta_h = scratch.beta_proj[h];
-        for j in 0..value_dim {
-            scratch.delta[j] = (v[j] - scratch.kv_mem[j] * g) * beta_h;
+        if g == 0.0 {
+            // A zero decay retrieves nothing from the decayed state. Skipping the
+            // product keeps an overflowing S^T @ k from turning 0 * inf into NaN.
+            for j in 0..value_dim {
+                scratch.delta[j] = v[j] * beta_h;
+            }
+        } else {
+            // Retrieve: kv_mem = S^T @ k (SIMD-accelerated)
+            simd_matvec_transpose(
+                s,
+                &scratch.k_head[..key_dim],
+                &mut scratch.kv_mem[..value_dim],
+                key_dim,
+                value_dim,
+            );
+            for j in 0..value_dim {
+                scratch.delta[j] = (v[j] - scratch.kv_mem[j] * g) * beta_h;
+            }
         }
 
         // Fused decay + rank-1 update: S = g*S + outer(k, delta) (SIMD-accelerated)

@@ -16,6 +16,7 @@ use lattice_metal_runtime::{
     self as metal_runtime, BufferPolicy, ELEMENT_THREADS, UploadCopy, ZeroLengthPolicy, bind,
     element_dispatch, scalar,
 };
+use lattice_weights::half_bits::bf16_bits_to_f32;
 
 #[cfg(test)]
 mod tests;
@@ -257,7 +258,11 @@ fn fingerprint(cfg: &EmbeddingGemma2Config, w: &Weights) -> u64 {
     ] {
         mix(&mut hash, value as u64);
     }
-    sample(&mut hash, &w.embed_tokens);
+    mix(&mut hash, w.embed_tokens.len() as u64);
+    let step = (w.embed_tokens.len() / 256).max(1);
+    for &bits in w.embed_tokens.iter().step_by(step) {
+        mix(&mut hash, u64::from(bf16_bits_to_f32(bits).to_bits()));
+    }
     sample(&mut hash, &w.per_layer_model_projection);
     sample(&mut hash, &w.norm);
     sample(&mut hash, &w.embedding_projection);
@@ -589,7 +594,6 @@ impl Pipelines {
     }
 
     /// `c[m, n] = a[m, k] * b[n, k]^T`, with `b` starting `b_offset` bytes into its buffer.
-    #[allow(clippy::too_many_arguments)]
     fn matmul(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -617,7 +621,6 @@ impl Pipelines {
     /// `c[m, n] = a[m, k] * b[n, k]^T` on simdgroup matrices where the device has them, else
     /// [`Self::matmul`]. The matrix kernel stages operands as float4, so it also needs `k` to be a
     /// multiple of 4 and the weight offset to be 16-byte aligned.
-    #[allow(clippy::too_many_arguments)]
     fn matmul_matrix(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -689,7 +692,6 @@ impl Pipelines {
     /// Stride-half RoPE on `[tokens, heads, head_dim]` with compact `[tokens, head_dim / 2]`
     /// cosine and sine tables.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn rope(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -705,7 +707,6 @@ impl Pipelines {
 
     /// Stride-half RoPE over the `tokens` rows of `x` that start at row `first`. Positions
     /// restart at zero there: the tables are read from their first row.
-    #[allow(clippy::too_many_arguments)]
     fn rope_rows(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -791,7 +792,6 @@ impl Pipelines {
     /// Bidirectional attention over `[seq, heads, head_dim]` queries and `[seq, kv_heads,
     /// head_dim]` keys and values. `window = Some(w)` restricts a query at `i` to keys with
     /// `|i - j| <= w`.
-    #[allow(clippy::too_many_arguments)]
     fn attention(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -810,7 +810,6 @@ impl Pipelines {
 
     /// [`Self::attention`] over the `seq` query, key and value rows that start at row `first`.
     /// No row outside them is read or written.
-    #[allow(clippy::too_many_arguments)]
     fn attention_rows(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -856,7 +855,6 @@ impl Pipelines {
 
     /// [`Self::attention`] without a window, on the simdgroup-matrix kernel when the device has it
     /// and the head width is 64; otherwise the vector kernel.
-    #[allow(clippy::too_many_arguments)]
     fn attention_matrix(
         &self,
         enc: &ComputeCommandEncoderRef,
