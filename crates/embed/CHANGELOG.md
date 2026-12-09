@@ -10,6 +10,10 @@ workspace version; the workspace release notes are in
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** the `local` feature, a no-op that enabled nothing. A manifest that lists `features = ["local"]` for `lattice-embed` drops it (#3098).
+
 ### Fixed
 
 - `approximate_cosine_distance_prepared` returns `SimdError::PackedLengthMismatch` for a binary vector whose packed buffer is shorter than its dimension count needs, where it used to return a distance far above 2.0 as a result. `EmbedError` converts it to `InvalidInput` (#3038).
