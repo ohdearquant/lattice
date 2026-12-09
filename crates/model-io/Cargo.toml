@@ -24,7 +24,7 @@ test-utils = []
 
 [dependencies]
 image = { workspace = true, optional = true }
-lattice-inference-core = { version = "0.20.2", path = "../inference-core" }
+lattice-inference-core = { version = "0.21.0", path = "../inference-core" }
 sha2.workspace = true
 tracing.workspace = true
 
