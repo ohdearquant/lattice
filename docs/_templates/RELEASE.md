@@ -69,8 +69,17 @@ workflow notices and stops. The release can be published after the final state r
 workflow's publish edit. After a state-change or asset-verification failure, inspect the release
 state and every remote asset before retrying.
 
+Never publish the draft by hand at all: step 8 is what publishes it. The asset workflow refuses a
+release that is already published, so a release published without step 8 ships with no binaries.
+To repair that, set the release back to draft with `gh release edit v{VERSION} --draft=true`, then
+run step 8 again: the workflow uploads the assets and publishes the release. The tag does not move.
+This repairs a release that is only missing its binaries; a broken crate or a broken asset follows
+the Rollback below, with a new version.
+
 ## Post-release
 
+- [ ] Verify on GitHub: the `release-binaries` run for v{VERSION} succeeded, and the published
+      release carries the `lattice` CLI archives for every target and the macOS app
 - [ ] Verify on crates.io: all fifteen crates show v{VERSION}
 - [ ] Smoke test: `cargo add lattice-inference@{VERSION}` in a fresh project
 - [ ] Update getting-started.md if API changed
