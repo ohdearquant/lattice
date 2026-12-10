@@ -164,8 +164,11 @@ workflow's publish edit. After a state-change or asset-verification failure, ins
 state and every remote asset before retrying.
 
 Never publish the draft by hand at all: step 9 is what publishes it. The asset workflow refuses a
-release that is already published, so a release published without step 9 ships with no binaries,
-and the remedy is a new version.
+release that is already published, so a release published without step 9 ships with no binaries.
+To repair that, set the release back to draft with `gh release edit v{VERSION} --draft=true`, then
+run step 9 again: the workflow uploads the assets and publishes the release. The tag does not move.
+This repairs a release that is only missing its binaries; a broken crate or a broken asset follows
+the Bump-and-Yank Recovery below, with a new version.
 
 ## Post-release
 
