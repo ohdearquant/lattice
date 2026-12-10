@@ -492,17 +492,64 @@ run_version_checks() {
     check_version_available "$NATIVE_DIR"
 }
 
+# Run one `npm publish --dry-run` inside package directory $1 and keep what
+# npm printed. $2 is the NODE_PATH value for this call, or "-" to leave the
+# ambient NODE_PATH untouched (only the native main package's call sets it;
+# see full_dryrun_guard below).
+#
+# A dry-run that exits nonzero stops the script with npm's own exit status,
+# as a bare `( cd ... && npm publish --dry-run )` statement did under set -e.
+# The status is captured in an `if` so the log is printed before the exit.
+#
+# A dry-run that exits zero can still show that the real publish will fail.
+# In a job that holds an OIDC token (GitHub Actions with `id-token: write`),
+# npm trades that token for a publish credential, and the dry-run performs the
+# same exchange. When the registry has no trusted publisher for the package it
+# answers "OIDC token exchange error - package not found". npm logs that only
+# at the verbose level and carries on, so the dry-run passes and the real
+# publish fails with E404, possibly after earlier packages were uploaded.
+# NPM_CONFIG_LOGLEVEL=verbose is set on the call so the line is printed
+# whatever the caller's log level, and a package whose log carries it is added
+# to TRUSTED_PUBLISHER_MISSING. Outside an OIDC environment npm makes no
+# exchange and prints no such line.
+dryrun_publish_checked() {  # $1=pkgdir $2=NODE_PATH value, or "-" for the ambient one
+    dryrun_dir="$1"
+    dryrun_log=$(mktemp "${TMPDIR:-/tmp}/lattice-npm-dryrun.XXXXXX")
+    if [ "$2" = "-" ]; then
+        if ( cd "$dryrun_dir" && NPM_CONFIG_LOGLEVEL=verbose npm publish --dry-run ) >"$dryrun_log" 2>&1; then
+            dryrun_rc=0
+        else
+            dryrun_rc=$?
+        fi
+    else
+        if ( cd "$dryrun_dir" && NODE_PATH="$2" NPM_CONFIG_LOGLEVEL=verbose npm publish --dry-run ) >"$dryrun_log" 2>&1; then
+            dryrun_rc=0
+        else
+            dryrun_rc=$?
+        fi
+    fi
+    cat "$dryrun_log"
+    if [ "$dryrun_rc" -ne 0 ]; then
+        rm -f "$dryrun_log"
+        exit "$dryrun_rc"
+    fi
+    if grep -qF "OIDC token exchange error - package not found" "$dryrun_log"; then
+        dryrun_name=$(node -p "require('$dryrun_dir/package.json').name" 2>/dev/null) || dryrun_name="$dryrun_dir"
+        TRUSTED_PUBLISHER_MISSING="$TRUSTED_PUBLISHER_MISSING $dryrun_name"
+    fi
+    rm -f "$dryrun_log"
+}
+
 # Guard: dry-run the ENTIRE release before any real publish. This packs wasm
 # (prepack rebuild), every present platform subpackage, and the native main
 # package (its prepublishOnly runs the artifacts guard script, then `npm
 # test`). Any failure here aborts before a single package is published.
 #
-# No explicit `exit N` here -- this relies entirely on the script's own
-# top-level `set -e` to abort on the first nonzero `npm publish --dry-run`.
-# That still holds correctly once this is a function: each `( cd ... && npm
-# publish --dry-run )` is called as a bare statement (not inside `if`/`&&`),
-# both here and at every call site in main(), so a nonzero exit from any of
-# them triggers the same errexit abort it would have at top level.
+# Each dry-run goes through dryrun_publish_checked, which exits with npm's
+# status at the first failing dry-run and records every package whose
+# trusted-publishing exchange answered "package not found". Those packages
+# are reported together once every dry-run has run, so one run names all of
+# them, and the release stops before the first real upload.
 #
 # $1 is a PATH-style NODE_PATH value built by build_native_node_path, applied
 # to the native main package's dry-run ONLY. That call is the one that runs
@@ -510,11 +557,22 @@ run_version_checks() {
 # wasm and platform packages do not and must keep their ambient NODE_PATH.
 full_dryrun_guard() {
     native_node_path="${1:-}"
-    ( cd "$WASM_DIR" && npm publish --dry-run )
+    TRUSTED_PUBLISHER_MISSING=""
+    dryrun_publish_checked "$WASM_DIR" -
     for pkgdir in $PLATFORM_DIRS; do
-        ( cd "$pkgdir" && npm publish --dry-run )
+        dryrun_publish_checked "$pkgdir" -
     done
-    ( cd "$NATIVE_DIR" && NODE_PATH="$native_node_path" npm publish --dry-run )
+    dryrun_publish_checked "$NATIVE_DIR" "$native_node_path"
+    if [ -n "$TRUSTED_PUBLISHER_MISSING" ]; then
+        echo "ERROR: the npm registry answered \"package not found\" to the trusted-publishing" >&2
+        echo "       token exchange for:$TRUSTED_PUBLISHER_MISSING" >&2
+        echo "       npm has no trusted publisher for these packages that matches this" >&2
+        echo "       repository, workflow and environment, so a real publish would fail" >&2
+        echo "       with E404, possibly after other packages were already uploaded." >&2
+        echo "       Add the trusted publisher for each package on npmjs.com, then run the" >&2
+        echo "       release again. Nothing has been published." >&2
+        exit 1
+    fi
 }
 
 # Guard: `npm publish --dry-run` above packs the main package but never

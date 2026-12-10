@@ -1039,6 +1039,101 @@ else
 fi
 
 echo
+echo "=== publish-npm.sh trusted-publisher dry-run guard self-test ==="
+# A dry-run that exits zero can still log that the registry answered the
+# trusted-publishing (OIDC) token exchange with "package not found". The real
+# publish then fails with E404, possibly after the platform packages ahead of
+# it were uploaded. full_dryrun_guard must turn that line into a failed
+# preflight naming every such package, after all dry-runs have run. The stub
+# prints the line npm prints at the verbose level, only for the package
+# directories passed in $1, and records the NPM_CONFIG_LOGLEVEL each dry-run
+# saw, because npm prints the line only at that level.
+OSB="$SB/oidc"
+mkdir -p "$OSB/wasm" "$OSB/native" "$OSB/platform-a" "$OSB/stub-bin"
+for oidc_pkg in wasm native platform-a; do
+  printf '{"name": "@khive-ai/lattice-fixture-%s", "version": "9.9.9"}\n' "$oidc_pkg" > "$OSB/$oidc_pkg/package.json"
+done
+
+run_oidc_case() {  # $1 = space-separated package dirs whose exchange answers "package not found"
+  : > "$OSB/calls.log"
+  cat > "$OSB/stub-bin/npm" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "publish" ] && [ "\$#" -eq 2 ] && [ "\$2" = "--dry-run" ]; then
+  echo "\$PWD loglevel=\${NPM_CONFIG_LOGLEVEL:-unset}" >> "$OSB/calls.log"
+  for d in $1; do
+    if [ "\$PWD" = "\$d" ]; then
+      echo "npm verbose oidc Failed token exchange request with body message: OIDC token exchange error - package not found" >&2
+    fi
+  done
+  echo "npm notice Publishing to https://registry.npmjs.org/ with tag latest and public access (dry-run)" >&2
+  exit 0
+fi
+echo "unexpected npm invocation in trusted-publisher stub: \$*" >&2
+exit 99
+EOF
+  chmod +x "$OSB/stub-bin/npm"
+  RUNNER="$OSB/runner.sh"
+  {
+    echo 'PUBLISH_NPM_SH_LIB_ONLY=1'
+    printf '. %q\n' "$SRC"
+    printf 'WASM_DIR=%q\n' "$OSB/wasm"
+    printf 'PLATFORM_DIRS=%q\n' "$OSB/platform-a"
+    printf 'NATIVE_DIR=%q\n' "$OSB/native"
+    printf 'full_dryrun_guard\n'
+    printf 'echo FULL_DRYRUN_GUARD_PASSED\n'
+  } > "$RUNNER"
+  OUT="$(PATH="$OSB/stub-bin:$PATH" /bin/sh -c "set -e; . '$RUNNER'" 2>&1)"
+  return $?
+}
+
+oidc_call_count() { grep -c . "$OSB/calls.log" 2>/dev/null; }
+
+# (tp1) the platform package and the native package get "package not found":
+#       the guard must fail, name exactly those two, and do so only after all
+#       three dry-runs ran, so one run reports every missing trusted publisher.
+run_oidc_case "$OSB/platform-a $OSB/native"
+rc=$?
+check "(tp1) a \"package not found\" token exchange fails the dry-run preflight" 1 $rc
+if printf '%s' "$OUT" | grep -qF "FULL_DRYRUN_GUARD_PASSED"; then
+  echo "  FAIL:   -> guard reached the end of the function despite the refused exchange"; fail=$((fail+1))
+else
+  echo "  PASS:   -> guard stopped before the end of the function"; pass=$((pass+1))
+fi
+if printf '%s' "$OUT" | grep -qF "@khive-ai/lattice-fixture-platform-a" \
+  && printf '%s' "$OUT" | grep -qF "@khive-ai/lattice-fixture-native" \
+  && ! printf '%s' "$OUT" | grep -qF "@khive-ai/lattice-fixture-wasm"; then
+  echo "  PASS:   -> the error names the platform and native packages and not the wasm package"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> wrong package names in the error (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+fi
+call_count=$(oidc_call_count)
+if [ "$call_count" -eq 3 ]; then
+  echo "  PASS:   -> all three dry-runs ran before the guard failed"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> expected 3 dry-run calls before the failure, got $call_count"; fail=$((fail+1))
+fi
+
+# (tp2) must-PASS control: the same stub with no "package not found" line must
+#       reach the end of the function.
+run_oidc_case ""
+rc=$?
+check "(tp2) dry-runs with no refused exchange pass the preflight" 0 $rc
+if printf '%s' "$OUT" | grep -qF "FULL_DRYRUN_GUARD_PASSED"; then
+  echo "  PASS:   -> guard reached the end of the function"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> did not reach end of function (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+fi
+
+# (tp3) every dry-run ran at the verbose log level, the only level at which npm
+#       prints the exchange failure the guard reads.
+verbose_count=$(grep -c ' loglevel=verbose$' "$OSB/calls.log" 2>/dev/null)
+if [ "$verbose_count" -eq 3 ]; then
+  echo "  PASS: (tp3) all three dry-runs ran with NPM_CONFIG_LOGLEVEL=verbose"; pass=$((pass+1))
+else
+  echo "  FAIL: (tp3) expected 3 dry-runs at NPM_CONFIG_LOGLEVEL=verbose, got $verbose_count (log: $(tr '\n' '|' < "$OSB/calls.log"))"; fail=$((fail+1))
+fi
+
+echo
 echo "=== publish-npm.sh argv usage guard self-test ==="
 # parse_argv (G1) rejects any argv other than "" or "--dry-run" with
 # `usage: $0 [--dry-run]; exit 2`. Call it directly with an arbitrary $1 --
