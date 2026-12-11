@@ -38,6 +38,10 @@ use lattice_weights::f32_weights::TensorSource;
 use lattice_weights::half_bits::bf16_bits_to_f32;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+mod scratch_probe;
+#[cfg(test)]
+use scratch_probe::*;
 
 /// Default token limit applied by [`EmbeddingGemma2Model::tokenize`]. Longer text is truncated,
 /// never rejected. The model itself has no length limit; see
@@ -494,154 +498,6 @@ impl EmbeddingGemma2ImageStages {
 // Attention
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum ScratchTestMode {
-    #[default]
-    Normal,
-    Fresh,
-    Active,
-    TailA,
-    TailB,
-    Placement,
-}
-
-#[cfg(test)]
-struct ScratchPlacement {
-    layer: usize,
-    stage: &'static str,
-    arena: usize,
-    extent: usize,
-    leaves: Vec<(&'static str, usize, usize)>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct ScratchTestEvents {
-    constructions: usize,
-    layers: Vec<usize>,
-    active_poison: usize,
-    tail_poison: usize,
-    tail_checks: usize,
-    placements: Vec<ScratchPlacement>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct ScratchTestState {
-    mode: Option<ScratchTestMode>,
-    events: ScratchTestEvents,
-}
-
-#[cfg(test)]
-thread_local! {
-    static SCRATCH_TEST: std::cell::RefCell<ScratchTestState> =
-        const { std::cell::RefCell::new(ScratchTestState {
-            mode: None,
-            events: ScratchTestEvents {
-                constructions: 0,
-                layers: Vec::new(),
-                active_poison: 0,
-                tail_poison: 0,
-                tail_checks: 0,
-                placements: Vec::new(),
-            },
-        }) };
-}
-
-#[cfg(test)]
-fn scratch_record_construction() {
-    SCRATCH_TEST.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.mode.is_some() {
-            state.events.constructions += 1;
-        }
-    });
-}
-
-#[cfg(test)]
-fn scratch_record_layer(layer: usize) {
-    SCRATCH_TEST.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.mode.is_some() {
-            state.events.layers.push(layer);
-        }
-    });
-}
-
-#[cfg(test)]
-fn scratch_record_placement(
-    layer: usize,
-    stage: &'static str,
-    arena: usize,
-    extent: usize,
-    leaves: &[(&'static str, &[f32])],
-) {
-    SCRATCH_TEST.with(|state| {
-        let mut state = state.borrow_mut();
-        if state.mode == Some(ScratchTestMode::Placement) {
-            state.events.placements.push(ScratchPlacement {
-                layer,
-                stage,
-                arena,
-                extent,
-                leaves: leaves
-                    .iter()
-                    .map(|(name, values)| (*name, values.as_ptr() as usize, values.len()))
-                    .collect(),
-            });
-        }
-    });
-}
-
-#[cfg(test)]
-fn scratch_pattern(mode: ScratchTestMode, index: usize) -> f32 {
-    let pair = match mode {
-        ScratchTestMode::TailA => [123.25, -321.5],
-        ScratchTestMode::TailB => [-41.75, 19.5],
-        _ => [13.25, -7.75],
-    };
-    pair[index % 2]
-}
-
-#[cfg(test)]
-fn scratch_poison(storage: &mut [f32], active: usize) {
-    SCRATCH_TEST.with(|state| {
-        let mut state = state.borrow_mut();
-        let Some(mode) = state.mode else { return };
-        let target = match mode {
-            ScratchTestMode::Active => {
-                state.events.active_poison += active;
-                &mut storage[..active]
-            }
-            ScratchTestMode::TailA | ScratchTestMode::TailB => {
-                state.events.tail_poison += storage.len() - active;
-                &mut storage[active..]
-            }
-            _ => return,
-        };
-        for (index, value) in target.iter_mut().enumerate() {
-            *value = scratch_pattern(mode, index);
-        }
-        for (index, value) in target.iter().enumerate() {
-            assert_eq!(value.to_bits(), scratch_pattern(mode, index).to_bits());
-        }
-    });
-}
-
-#[cfg(test)]
-fn scratch_check_tail(storage: &[f32], active: usize) {
-    SCRATCH_TEST.with(|state| {
-        let mut state = state.borrow_mut();
-        if let Some(mode @ (ScratchTestMode::TailA | ScratchTestMode::TailB)) = state.mode {
-            for (index, value) in storage[active..].iter().enumerate() {
-                assert_eq!(value.to_bits(), scratch_pattern(mode, index).to_bits());
-                state.events.tail_checks += 1;
-            }
-        }
-    });
-}
-
 #[derive(Default)]
 struct LayerScratch {
     storage: Vec<f32>,
@@ -697,6 +553,28 @@ fn scratch_padded(len: usize) -> usize {
 fn scratch_take(storage: &mut [f32], len: usize) -> (&mut [f32], &mut [f32]) {
     let (slot, rest) = storage.split_at_mut(scratch_padded(len));
     (&mut slot[..len], rest)
+}
+
+/// Floats taken by consecutive slots of `lens`, each padded to a multiple of 16.
+///
+/// [`scratch_split`] cuts the same slots, so a region sized here and split there from one
+/// list cannot disagree about where a slot starts.
+fn scratch_extent<const N: usize>(lens: [usize; N]) -> usize {
+    scratch_sum(&lens.map(scratch_padded))
+}
+
+/// The consecutive slots of `lens` at the front of `storage`, and what follows them.
+fn scratch_split<const N: usize>(
+    storage: &mut [f32],
+    lens: [usize; N],
+) -> ([&mut [f32]; N], &mut [f32]) {
+    let mut rest = storage;
+    let slots = lens.map(|len| {
+        let (slot, tail) = scratch_take(std::mem::take(&mut rest), len);
+        rest = tail;
+        slot
+    });
+    (slots, rest)
 }
 
 /// `[seq, heads, head_dim]` to `[heads, seq, head_dim]`.
@@ -1836,28 +1714,18 @@ impl EmbeddingGemma2Model {
         let (tile, max_keys) = attention_tile_extent(max_segment, window);
         let scores_len = scratch_product(tile, max_keys);
         let tile_ctx_len = scratch_product(tile, hd);
-        let work_len = scratch_padded(hidden_len).max(scratch_sum(&[
-            scratch_padded(qh_len),
-            scratch_padded(kh_len),
-            scratch_padded(kh_len),
-            scratch_padded(scores_len),
-            scratch_padded(tile_ctx_len),
-        ]));
-        let attention_len = scratch_sum(&[
-            scratch_padded(q_len),
-            scratch_padded(kv_len),
-            scratch_padded(kv_len),
-            scratch_padded(q_len),
-            work_len,
-        ]);
+        // `q`, `k`, `v` and `ctx` lead the attention region and `work` follows them; each
+        // segment cuts its own slots from the front of `work`.
+        let attention_slots = [q_len, kv_len, kv_len, q_len];
+        let segment_slots = [qh_len, kh_len, kh_len, scores_len, tile_ctx_len];
+        let work_len = scratch_padded(hidden_len).max(scratch_extent(segment_slots));
+        let attention_len = scratch_sum(&[scratch_extent(attention_slots), work_len]);
         scratch.prepare(attention_len);
         #[cfg(test)]
         let arena = scratch.arena().as_ptr() as usize;
         {
-            let (q, rest) = scratch_take(&mut scratch.arena()[..attention_len], q_len);
-            let (k, rest) = scratch_take(rest, kv_len);
-            let (v, rest) = scratch_take(rest, kv_len);
-            let (ctx, work) = scratch_take(rest, q_len);
+            let ([q, k, v, ctx], work) =
+                scratch_split(&mut scratch.arena()[..attention_len], attention_slots);
             #[cfg(test)]
             scratch_record_placement(
                 l,
@@ -1885,11 +1753,7 @@ impl EmbeddingGemma2Model {
             let mut row = 0;
             for &len in segments {
                 let n_rep = heads / kv_heads;
-                let (qh, rest) = scratch_take(work, qh_len);
-                let (kh, rest) = scratch_take(rest, kh_len);
-                let (vh, rest) = scratch_take(rest, kh_len);
-                let (scores, rest) = scratch_take(rest, scores_len);
-                let (tile_ctx, _) = scratch_take(rest, tile_ctx_len);
+                let ([qh, kh, vh, scores, tile_ctx], _) = scratch_split(work, segment_slots);
                 #[cfg(test)]
                 scratch_record_placement(
                     l,
@@ -1983,20 +1847,14 @@ impl EmbeddingGemma2Model {
 
         // Feed-forward block.
         let intermediate_len = scratch_product(t, cfg.intermediate_size);
-        let ffn_len = scratch_sum(&[
-            scratch_padded(hidden_len),
-            scratch_padded(intermediate_len),
-            scratch_padded(intermediate_len),
-            scratch_padded(hidden_len),
-        ]);
+        let ffn_slots = [hidden_len, intermediate_len, intermediate_len, hidden_len];
+        let ffn_len = scratch_extent(ffn_slots);
         scratch.prepare(ffn_len);
         #[cfg(test)]
         let arena = scratch.arena().as_ptr() as usize;
         {
-            let (x, rest) = scratch_take(&mut scratch.arena()[..ffn_len], hidden_len);
-            let (gate_scratch, rest) = scratch_take(rest, intermediate_len);
-            let (up_scratch, rest) = scratch_take(rest, intermediate_len);
-            let (mlp_out, _) = scratch_take(rest, hidden_len);
+            let ([x, gate_scratch, up_scratch, mlp_out], _) =
+                scratch_split(&mut scratch.arena()[..ffn_len], ffn_slots);
             #[cfg(test)]
             scratch_record_placement(
                 l,
@@ -2036,18 +1894,14 @@ impl EmbeddingGemma2Model {
         let slice =
             &w.per_layer_model_projection[l * per_layer * hidden..(l + 1) * per_layer * hidden];
         let per_layer_len = scratch_product(t, per_layer);
-        let ple_len = scratch_sum(&[
-            scratch_padded(per_layer_len),
-            scratch_padded(per_layer_len),
-            scratch_padded(hidden_len),
-        ]);
+        let ple_slots = [per_layer_len, per_layer_len, hidden_len];
+        let ple_len = scratch_extent(ple_slots);
         scratch.prepare(ple_len);
         #[cfg(test)]
         let arena = scratch.arena().as_ptr() as usize;
         {
-            let (ple_input, rest) = scratch_take(&mut scratch.arena()[..ple_len], per_layer_len);
-            let (gate, rest) = scratch_take(rest, per_layer_len);
-            let (ple_out, _) = scratch_take(rest, hidden_len);
+            let ([ple_input, gate, ple_out], _) =
+                scratch_split(&mut scratch.arena()[..ple_len], ple_slots);
             #[cfg(test)]
             scratch_record_placement(
                 l,
