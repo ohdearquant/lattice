@@ -1298,6 +1298,101 @@ fn test_cosine_distance_prepared_short_binary_buffer_returns_typed_error() {
 }
 
 #[test]
+fn test_prepared_short_int4_buffer_returns_typed_error() {
+    let query = PreparedQuery::from_f32(&generate_vector(64, 16), QuantizationTier::Int4);
+    let PreparedQuery::Int4(full) = &query else {
+        panic!("int4 tier must prepare an int4 query");
+    };
+    let mut short = full.clone();
+    short.data.truncate(4);
+    let expected = |op: &'static str| SimdError::PackedLengthMismatch {
+        op,
+        dims: 64,
+        required_bytes: 32,
+        actual_bytes: 4,
+    };
+
+    let short_stored = QuantizedData::Int4(short.clone());
+    assert_eq!(
+        approximate_cosine_distance_prepared(&query, &short_stored).unwrap_err(),
+        expected("approximate_cosine_distance_prepared")
+    );
+    assert_eq!(
+        approximate_dot_product_prepared(&query, &short_stored).unwrap_err(),
+        expected("approximate_dot_product_prepared")
+    );
+    let mut out = vec![9.0];
+    assert_eq!(
+        batch_approximate_cosine_distance_prepared_into(&query, &[short_stored], &mut out)
+            .unwrap_err(),
+        expected("approximate_cosine_distance_prepared")
+    );
+    assert!(out.is_empty(), "buffer must be cleared on a short buffer");
+
+    let candidates = [full.clone(), short.clone()];
+    assert_eq!(
+        approximate_int4_batch_prepared(&query, &candidates).unwrap_err(),
+        expected("approximate_int4_batch_prepared")
+    );
+    let mut out = vec![9.0];
+    assert_eq!(
+        approximate_int4_batch_prepared_into(&query, &candidates, &mut out).unwrap_err(),
+        expected("approximate_int4_batch_prepared_into")
+    );
+    assert!(out.is_empty(), "buffer must be cleared on a short buffer");
+
+    let stored = QuantizedData::from_f32(&generate_vector(64, 17), QuantizationTier::Int4);
+    let short_query = PreparedQuery::Int4(short);
+    assert_eq!(
+        approximate_cosine_distance_prepared(&short_query, &stored).unwrap_err(),
+        expected("approximate_cosine_distance_prepared")
+    );
+    assert_eq!(
+        approximate_dot_product_prepared(&short_query, &stored).unwrap_err(),
+        expected("approximate_dot_product_prepared")
+    );
+
+    let QuantizedData::Int4(full_stored) = &stored else {
+        panic!("int4 tier must quantize to int4 data");
+    };
+    assert_eq!(
+        approximate_cosine_distance_prepared(&query, &stored).unwrap(),
+        full_stored.cosine_distance(full)
+    );
+    assert_eq!(
+        approximate_dot_product_prepared(&query, &stored).unwrap(),
+        full_stored.dot_product(full)
+    );
+    assert_eq!(
+        approximate_int4_batch_prepared(&query, std::slice::from_ref(full_stored)).unwrap(),
+        vec![full_stored.cosine_distance(full)]
+    );
+}
+
+#[test]
+fn test_prepared_int4_zero_vector_keeps_its_result() {
+    // A well-formed zero vector gives the same distance and dot product as a short buffer
+    // and must still be a result.
+    let query = PreparedQuery::from_f32(&generate_vector(64, 18), QuantizationTier::Int4);
+    let zero = QuantizedData::from_f32(&[0.0; 64], QuantizationTier::Int4);
+    assert_eq!(
+        approximate_cosine_distance_prepared(&query, &zero).unwrap(),
+        1.0
+    );
+    assert_eq!(
+        approximate_dot_product_prepared(&query, &zero).unwrap(),
+        0.0
+    );
+    let QuantizedData::Int4(zero_vector) = zero else {
+        panic!("int4 tier must quantize to int4 data");
+    };
+    assert_eq!(
+        approximate_int4_batch_prepared(&query, &[zero_vector]).unwrap(),
+        vec![1.0]
+    );
+}
+
+#[test]
 fn test_dot_product_prepared_dimension_mismatch_returns_typed_error() {
     for tier in [
         QuantizationTier::Full,
