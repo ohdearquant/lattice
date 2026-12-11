@@ -331,6 +331,14 @@ real dimension; the low nibble is padding and is ignored by dequantization and
 dot-product accumulation. Non-finite source values are treated as zero, and
 the L2 norm records the finite source values.
 
+The scale is computed as `7.5 / max_abs`, which equals the formula above and
+stays finite for every finite `max_abs`. When `max_abs` exceeds `f32::MAX / 2`,
+`v[i] + max_abs` can overflow, so quantization takes a scalar path that computes
+`(v[i] / 2 + max_abs / 2) * (2 * scale)` instead. Dequantization of such a vector
+likewise halves both terms before scaling and keeps each value within
+`[-max_abs, max_abs]`. The corrected dot product over such a vector can still
+overflow `f32` in its intermediate terms.
+
 Finite max-absolute reduction and nibble conversion use explicit AVX2 or NEON
 kernels. Both leave incomplete chunks to the scalar implementation, including
 an odd final high nibble. The source L2 norm remains scalar-ordered.

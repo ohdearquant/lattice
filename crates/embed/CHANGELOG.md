@@ -16,6 +16,7 @@ workspace version; the workspace release notes are in
 
 ### Fixed
 
+- `Int4Vector::from_f32` and `Int4Params::from_vector` keep the quantization levels of finite inputs whose largest magnitude exceeds `f32::MAX / 2`. The scale used to overflow to zero there and every value quantized to the same level. `Int4Vector::to_f32` dequantizes such a vector to finite values within `[-max_abs, max_abs]`. Inputs below that bound quantize and dequantize exactly as before (#3045).
 - `approximate_cosine_distance_prepared` returns `SimdError::PackedLengthMismatch` for a binary vector whose packed buffer is shorter than its dimension count needs, where it used to return a distance far above 2.0 as a result. `EmbedError` converts it to `InvalidInput` (#3038).
 
 ### Changed

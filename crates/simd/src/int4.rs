@@ -32,12 +32,9 @@ impl Int4Params {
     pub fn from_vector(vector: &[f32]) -> Self {
         let max_abs = max_abs_finite(vector);
 
-        // Epsilon guard: avoid division by near-zero
-        let scale = if max_abs > 1e-10 {
-            15.0 / (2.0 * max_abs)
-        } else {
-            1.0
-        };
+        // Epsilon guard: avoid division by near-zero. `7.5 / max_abs` equals
+        // `15 / (2 * max_abs)` and stays finite when `2 * max_abs` would overflow.
+        let scale = if max_abs > 1e-10 { 7.5 / max_abs } else { 1.0 };
 
         Self { scale, max_abs }
     }
@@ -188,6 +185,9 @@ impl Int4Vector {
         } else {
             1.0
         };
+        if self.params.max_abs > f32::MAX / 2.0 {
+            return self.to_f32_wide(scale);
+        }
 
         let mut result = Vec::with_capacity(self.dims);
         for i in 0..self.dims {
@@ -200,6 +200,21 @@ impl Int4Vector {
             result.push(q as f32 / scale - self.params.max_abs);
         }
         result
+    }
+
+    // Above `f32::MAX / 2`, `q / scale` reaches `2 * max_abs` and overflows. Halving both
+    // terms first keeps it finite, and the clamp keeps rounding inside `[-max_abs, max_abs]`.
+    #[cold]
+    #[inline(never)]
+    fn to_f32_wide(&self, scale: f32) -> Vec<f32> {
+        let max_abs = self.params.max_abs;
+        (0..self.dims)
+            .map(|i| {
+                let byte = self.data[i / 2];
+                let q = f32::from(if i % 2 == 0 { byte >> 4 } else { byte & 0x0F });
+                ((q * 0.5 / scale - max_abs * 0.5) * 2.0).clamp(-max_abs, max_abs)
+            })
+            .collect()
     }
 
     /// **Unstable**: INT4 dot product approximation; formula may change.
@@ -231,6 +246,9 @@ impl Int4Vector {
 }
 
 fn quantize_int4(vector: &[f32], params: Int4Params) -> Vec<u8> {
+    if params.max_abs > f32::MAX / 2.0 {
+        return quantize_int4_wide(vector, params);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if simd_config().avx2_enabled {
@@ -263,6 +281,28 @@ fn quantize_int4_scalar_tail(vector: &[f32], params: Int4Params, data: &mut [u8]
             data[i / 2] |= quantized;
         }
     }
+}
+
+// Above `f32::MAX / 2`, `value + max_abs` can overflow. Halving both terms and doubling
+// the scale keeps the sum finite and leaves the product unchanged.
+#[cold]
+#[inline(never)]
+fn quantize_int4_wide(vector: &[f32], params: Int4Params) -> Vec<u8> {
+    let half_max_abs = params.max_abs * 0.5;
+    let double_scale = params.scale * 2.0;
+    let mut data = vec![0u8; vector.len().div_ceil(2)];
+    for (i, &value) in vector.iter().enumerate() {
+        let finite_value = if value.is_finite() { value } else { 0.0 };
+        let quantized = ((finite_value * 0.5 + half_max_abs) * double_scale)
+            .round()
+            .clamp(0.0, 15.0) as u8;
+        if i % 2 == 0 {
+            data[i / 2] |= quantized << 4;
+        } else {
+            data[i / 2] |= quantized;
+        }
+    }
+    data
 }
 
 #[inline]

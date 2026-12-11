@@ -132,6 +132,66 @@ fn test_int4_max_abs_explicit_simd_matches_scalar() {
 }
 
 #[test]
+fn test_int4_extreme_finite_inputs_keep_their_levels() {
+    // With max_abs = f32::MAX, `2 * max_abs` overflows, and so does `value + max_abs` for
+    // every value from 2^103 up. Each value's exact level is at least 0.125 from a rounding
+    // boundary.
+    let m = f32::MAX;
+    let input = [
+        m,
+        -m,
+        m / 2.0,
+        -m / 2.0,
+        m * 0.75,
+        m / 4.0,
+        -m / 4.0,
+        -m * 0.75,
+    ];
+    let params = Int4Params::from_vector(&input);
+    assert_eq!(params.max_abs, m);
+    assert_eq!(params.scale, 7.5 / m);
+    assert!(params.scale > 0.0, "{params:?}");
+
+    let quantized = Int4Vector::from_f32(&input);
+    // Levels 15, 0, 11, 4, 13, 9, 6, 2.
+    assert_eq!(quantized.data, [0xf0, 0xb4, 0xd9, 0x62]);
+
+    let dequantized = quantized.to_f32();
+    assert_eq!(dequantized.len(), input.len());
+    // Rounding to the nearest of 16 levels is off by at most half a step, `max_abs / 15`.
+    let half_step = f64::from(m) / 15.0 * (1.0 + 1e-6);
+    for (i, (&original, &value)) in input.iter().zip(&dequantized).enumerate() {
+        assert!(value.is_finite(), "index {i}: {value}");
+        let error = (f64::from(original) - f64::from(value)).abs();
+        assert!(
+            error <= half_step,
+            "index {i}: {original} dequantized to {value}, error {error} over {half_step}"
+        );
+    }
+}
+
+/// `7.5 / max_abs` is the quotient `15 / (2 * max_abs)` wherever the doubled
+/// denominator is finite, so ordinary inputs keep their exact scale.
+#[test]
+fn test_int4_scale_matches_the_doubled_denominator_form() {
+    let first = 1.1e-10_f32.to_bits();
+    let last = (f32::MAX / 2.0).to_bits();
+    let mut checked = 0usize;
+    for bits in (first..=last).step_by(9_973).chain([last]) {
+        let max_abs = f32::from_bits(bits);
+        let scale = Int4Params::from_vector(&[max_abs]).scale;
+        let doubled = 15.0 / (2.0 * max_abs);
+        assert_eq!(
+            scale.to_bits(),
+            doubled.to_bits(),
+            "max_abs {max_abs}: {scale} against {doubled}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 100_000, "swept only {checked} magnitudes");
+}
+
+#[test]
 fn test_int4_roundtrip_accuracy() {
     let original = generate_vector(384, 42);
     let quantized = Int4Vector::from_f32(&original);
