@@ -17,6 +17,7 @@ workspace version; the workspace release notes are in
 ### Fixed
 
 - `approximate_cosine_distance_prepared` returns `SimdError::PackedLengthMismatch` for a binary vector whose packed buffer is shorter than its dimension count needs, where it used to return a distance far above 2.0 as a result. `EmbedError` converts it to `InvalidInput` (#3038).
+- The prepared INT4 operations (`approximate_cosine_distance_prepared`, `approximate_dot_product_prepared`, `approximate_int4_batch_prepared` and `approximate_int4_batch_prepared_into`) return `SimdError::PackedLengthMismatch` for an INT4 vector whose packed buffer is shorter than its dimension count needs, where they used to return a cosine distance of 1.0 or a dot product of 0.0 as a result (#3184).
 
 ### Changed
 

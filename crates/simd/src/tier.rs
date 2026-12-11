@@ -281,8 +281,8 @@ pub fn prepare_query_with_norm(
 ///
 /// Returns [`SimdError::TierMismatch`] for a different stored tier,
 /// [`SimdError::DimensionMismatch`] for a different dimension count and
-/// [`SimdError::PackedLengthMismatch`] for a binary vector whose packed buffer is shorter
-/// than its dimension count requires.
+/// [`SimdError::PackedLengthMismatch`] for a binary or INT4 vector whose packed buffer is
+/// shorter than its dimension count requires.
 /// See [`docs/simd.md`](../docs/simd.md#prepared-queries-and-tier-matching) for the per-tier paths.
 #[inline]
 pub fn approximate_cosine_distance_prepared(
@@ -299,10 +299,7 @@ pub fn approximate_cosine_distance_prepared(
             same_dims(OP, s.len(), q.len())?;
             Ok(1.0 - cosine_similarity_i8_trusted(s, q))
         }
-        (PreparedQuery::Int4(q), QuantizedData::Int4(s)) => {
-            same_dims(OP, s.dims, q.dims)?;
-            Ok(s.cosine_distance(q))
-        }
+        (PreparedQuery::Int4(q), QuantizedData::Int4(s)) => int4_cosine_distance(OP, q, s),
         (PreparedQuery::Binary(q), QuantizedData::Binary(s)) => {
             same_dims(OP, s.dims, q.dims)?;
             let hamming = s.hamming_distance(q);
@@ -361,6 +358,35 @@ fn packed_binary_lengths(
     Ok(())
 }
 
+// A short INT4 buffer makes the distance exactly 1.0 and the dot product exactly 0.0, so
+// the lengths are checked only for those results.
+#[inline(always)]
+fn int4_cosine_distance(op: &'static str, query: &Int4Vector, stored: &Int4Vector) -> Result<f32> {
+    same_dims(op, stored.dims, query.dims)?;
+    let distance = stored.cosine_distance(query);
+    if distance == 1.0 {
+        packed_int4_lengths(op, stored, query)?;
+    }
+    Ok(distance)
+}
+
+#[cold]
+#[inline(never)]
+fn packed_int4_lengths(op: &'static str, stored: &Int4Vector, query: &Int4Vector) -> Result<()> {
+    let required_bytes = stored.dims.div_ceil(2);
+    for actual_bytes in [stored.data.len(), query.data.len()] {
+        if actual_bytes < required_bytes {
+            return Err(SimdError::PackedLengthMismatch {
+                op,
+                dims: stored.dims,
+                required_bytes,
+                actual_bytes,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Alias for [`approximate_cosine_distance_prepared`] retained for compatibility.
 #[inline]
 pub fn try_approximate_cosine_distance_prepared(
@@ -403,7 +429,9 @@ pub fn approximate_cosine_distance_prepared_with_meta(
 /// **Unstable**: computes a prepared dot product for matching non-binary tiers.
 ///
 /// Returns [`SimdError::TierMismatch`] for different tiers, [`SimdError::DimensionMismatch`]
-/// for a different dimension count or [`SimdError::Internal`] for binary.
+/// for a different dimension count, [`SimdError::PackedLengthMismatch`] for an INT4 vector
+/// whose packed buffer is shorter than its dimension count requires or
+/// [`SimdError::Internal`] for binary.
 /// See [`docs/simd.md`](../docs/simd.md#prepared-queries-and-tier-matching) for supported paths.
 #[inline]
 pub fn approximate_dot_product_prepared(
@@ -422,7 +450,11 @@ pub fn approximate_dot_product_prepared(
         }
         (PreparedQuery::Int4(q), QuantizedData::Int4(s)) => {
             same_dims(OP, s.dims, q.dims)?;
-            Ok(s.dot_product(q))
+            let dot = s.dot_product(q);
+            if dot == 0.0 {
+                packed_int4_lengths(OP, s, q)?;
+            }
+            Ok(dot)
         }
         (PreparedQuery::Binary(q), QuantizedData::Binary(s)) => {
             same_dims(OP, s.dims, q.dims)?;
@@ -560,8 +592,10 @@ pub fn approximate_int8_batch_prepared_into(
 
 /// Computes distances from one prepared INT4 query without re-quantizing it.
 ///
-/// Returns [`SimdError::TierMismatch`] unless the query is INT4, and
-/// [`SimdError::DimensionMismatch`] for the first candidate whose dimension differs.
+/// Returns [`SimdError::TierMismatch`] unless the query is INT4, and for the first failing
+/// candidate [`SimdError::DimensionMismatch`] when its dimension differs or
+/// [`SimdError::PackedLengthMismatch`] when its packed buffer, or the query's, is shorter
+/// than the dimension count requires.
 #[inline]
 pub fn approximate_int4_batch_prepared(
     query: &PreparedQuery,
@@ -574,32 +608,31 @@ pub fn approximate_int4_batch_prepared(
             actual: query.tier(),
         });
     };
-    let mut mismatch = None;
+    let mut error = None;
     let distances = candidates
         .iter()
         .map(|candidate| {
-            if candidate.dims == q.dims {
-                candidate.cosine_distance(q)
-            } else {
-                mismatch.get_or_insert(candidate.dims);
-                f32::NAN
+            match int4_cosine_distance("approximate_int4_batch_prepared", q, candidate) {
+                Ok(distance) => distance,
+                Err(e) => {
+                    error.get_or_insert(e);
+                    f32::NAN
+                }
             }
         })
         .collect();
-    match mismatch {
+    match error {
         None => Ok(distances),
-        Some(len) => Err(dimension_mismatch(
-            "approximate_int4_batch_prepared",
-            len,
-            q.dims,
-        )),
+        Some(e) => Err(e),
     }
 }
 
 /// Writes prepared INT4 distances into a reusable buffer, clearing it on error.
 ///
-/// Returns [`SimdError::TierMismatch`] unless the query is INT4, and
-/// [`SimdError::DimensionMismatch`] for the first candidate whose dimension differs.
+/// Returns [`SimdError::TierMismatch`] unless the query is INT4, and for the first failing
+/// candidate [`SimdError::DimensionMismatch`] when its dimension differs or
+/// [`SimdError::PackedLengthMismatch`] when its packed buffer, or the query's, is shorter
+/// than the dimension count requires.
 #[inline]
 pub fn approximate_int4_batch_prepared_into(
     query: &PreparedQuery,
@@ -614,25 +647,22 @@ pub fn approximate_int4_batch_prepared_into(
             actual: query.tier(),
         });
     };
-    let mut mismatch = None;
+    let mut error = None;
     out.reserve(candidates.len());
     out.extend(candidates.iter().map(|candidate| {
-        if candidate.dims == q.dims {
-            candidate.cosine_distance(q)
-        } else {
-            mismatch.get_or_insert(candidate.dims);
-            f32::NAN
+        match int4_cosine_distance("approximate_int4_batch_prepared_into", q, candidate) {
+            Ok(distance) => distance,
+            Err(e) => {
+                error.get_or_insert(e);
+                f32::NAN
+            }
         }
     }));
-    match mismatch {
+    match error {
         None => Ok(()),
-        Some(len) => {
+        Some(e) => {
             out.clear();
-            Err(dimension_mismatch(
-                "approximate_int4_batch_prepared_into",
-                len,
-                q.dims,
-            ))
+            Err(e)
         }
     }
 }

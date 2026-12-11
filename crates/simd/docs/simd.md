@@ -369,7 +369,12 @@ The Arm kernel processes full packed bytes only, splits high and low nibbles,
 and reduces the raw and marginal sums in parallel. It leaves both the byte tail
 and an odd final high nibble to the scalar path so padding can never contribute
 as data. Dimension mismatches, invalid scales, and too-short packed buffers
-return `0.0`; malformed buffers dequantize to an empty vector.
+return `0.0`; malformed buffers dequantize to an empty vector. The prepared
+operations (`approximate_cosine_distance_prepared`,
+`approximate_dot_product_prepared` and the prepared INT4 batch operations) do
+not report that `0.0` as a result: they return
+`SimdError::PackedLengthMismatch` for a packed buffer shorter than
+`ceil(dimensions / 2)` bytes.
 
 ## Binary vectors
 
