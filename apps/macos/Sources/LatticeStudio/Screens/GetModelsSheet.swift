@@ -1,295 +1,208 @@
 import SwiftUI
 import AppKit
 
-// MARK: - Get Models sheet
-//
-// Three honest sections:
-//   1. DOWNLOAD — 7 embedding models with verified --download-only support.
-//      Shows INSTALLED when already in store.models; otherwise a real Download button.
-//      In-flight downloads show a spinner + size hint. Errors are surfaced verbatim.
-//
-//   2. GENERATIVE — import-only models (no engine downloader exists).
-//      Provides a "Copy HF URL" button per model. A clear caption explains the workflow.
-//      Shows INSTALLED when the model appears in store.models.
-//      NO Download button — that would be a dead control (honest-nil discipline).
-//
-//   3. IMPORT FROM DISK — NSOpenPanel for any model folder.
-//      Validates config.json + .safetensors before copying to the model cache.
-//      Shows import progress + errors verbatim.
-
 struct GetModelsSheet: View {
     @Bindable var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var filter = Filter.all
+
+    private enum Filter: String, CaseIterable {
+        case all = "All models", chat = "Chat", embed = "Embed", local = "On this Mac"
+    }
+
+    private func matches(_ terms: String) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).allSatisfy { terms.localizedCaseInsensitiveContains(String($0)) }
+    }
+
+    private var catalog: [CuratedModel] {
+        curatedCatalog.filter { entry in
+            (filter == .all || filter == (entry.isEmbedding ? .embed : .chat)) &&
+            matches("\(entry.repo) \(entry.title) \(entry.detail)")
+        }
+    }
+
+    private var local: [ModelInfo] {
+        store.models.filter { matches("\($0.name) \($0.format.rawValue)") }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            sheetHeader
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Model library").font(Theme.Fonts.screenTitle)
+                        Text("Choose a model from Hugging Face or import one you already have.")
+                            .foregroundStyle(Theme.Palette.inkDim)
+                    }
+                    Spacer()
+                    Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+                HStack(spacing: 20) {
+                    Picker("Show", selection: $filter) {
+                        ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("Find a model or task", text: $query)
+                            .textFieldStyle(.plain)
+                        if !query.isEmpty {
+                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 10).frame(height: 30)
+                    .background(Theme.Palette.wellSink, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(22)
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.xl) {
-                    downloadSection
-                    generativeSection
-                    importSection
-                }
-                .padding(Theme.Space.xl)
-            }
-        }
-        .background(Theme.Palette.canvas)
-    }
-
-    // MARK: Header
-
-    private var sheetHeader: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("GET MODELS")
-                    .font(Theme.Fonts.title)
-                    .foregroundStyle(Theme.Palette.ink)
-                Text("Download embedding models or import any model folder.")
-                    .font(Theme.Fonts.cell)
-                    .foregroundStyle(Theme.Palette.inkDim)
-            }
-            Spacer()
-            Button("Done") { dismiss() }
-                .buttonStyle(LatticeSecondaryButtonStyle())
-        }
-        .padding(Theme.Space.lg)
-    }
-
-    // MARK: Section 1 — Download (embedding models)
-
-    private var downloadSection: some View {
-        OpaquePanel {
-            VStack(spacing: 0) {
-                sectionHeader("DOWNLOAD — EMBEDDING MODELS",
-                              note: "checksums verified by the engine")
-
-                ForEach(curatedCatalog.filter { $0.kind == .downloadable }) { model in
-                    embeddingRow(model)
-                    Theme.Palette.hairline.frame(height: 1)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func embeddingRow(_ model: CuratedModel) -> some View {
-        let isInstalled = store.models.contains { $0.name.lowercased() == model.id.lowercased() }
-        let isDownloading = store.downloadingModels.contains(model.id)
-        let errorMsg = store.downloadErrors[model.id]
-
-        HStack(spacing: Theme.Space.md) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.name)
-                    .font(Theme.Fonts.body)
-                    .foregroundStyle(Theme.Palette.ink)
-                HStack(spacing: Theme.Space.sm) {
-                    Text(model.detail)
-                        .font(Theme.Fonts.cell)
-                        .foregroundStyle(Theme.Palette.inkDim)
-                    if let sz = model.approxSize {
-                        Text("·")
-                            .font(Theme.Fonts.cell)
-                            .foregroundStyle(Theme.Palette.inkDim)
-                        Text(sz)
-                            .font(Theme.Fonts.cell)
-                            .foregroundStyle(Theme.Palette.inkDim)
-                    }
-                }
-                if let err = errorMsg {
-                    HStack(spacing: 4) {
-                        GatePill(.fail, label: "FAILED")
-                        Text(err)
-                            .font(Theme.Fonts.cell)
-                            .foregroundStyle(Theme.Palette.inkDim)
-                            .lineLimit(2)
-                    }
-                    .padding(.top, 2)
-                }
-            }
-
-            Spacer()
-
-            // Status / action — exactly one of: INSTALLED pill, spinner, or Download button.
-            if isInstalled {
-                GatePill(.pass, label: "INSTALLED")
-            } else if isDownloading {
-                HStack(spacing: Theme.Space.sm) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .controlSize(.small)
-                    if let sz = model.approxSize {
-                        Text("Downloading… (\(sz))")
-                            .font(Theme.Fonts.cell)
-                            .foregroundStyle(Theme.Palette.inkDim)
+                LazyVStack(spacing: 0) {
+                    if filter == .local {
+                        ForEach(local) { model in
+                            row(curatedCatalog.first { $0.id == model.name }, model)
+                        }
                     } else {
-                        Text("Downloading…")
-                            .font(Theme.Fonts.cell)
-                            .foregroundStyle(Theme.Palette.inkDim)
+                        ForEach(catalog) { entry in row(entry, store.model(named: entry.id)) }
                     }
                 }
-            } else {
-                Button {
-                    store.downloadModel(canonicalName: model.id)
-                } label: {
-                    Text("Download")
-                        .font(Theme.Fonts.body)
-                }
-                .buttonStyle(LatticePrimaryButtonStyle())
+                .padding(.horizontal, 22)
             }
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .padding(.vertical, Theme.Space.sm)
-    }
-
-    // MARK: Section 2 — Generative (import-only)
-
-    private var generativeSection: some View {
-        OpaquePanel {
-            VStack(spacing: 0) {
-                sectionHeader("IMPORT-ONLY MODELS",
-                              note: "download from HuggingFace, then use Import below")
-
-                // Honest caption — these models have no in-app downloader (generative models
-                // and the Qwen embedding model, whose loader only does a local-dir lookup).
-                HStack {
-                    Text("These models have no in-app downloader. Copy the HuggingFace URL, fetch the repo with `git clone` or `huggingface-cli download`, then import the folder below.")
-                        .font(Theme.Fonts.cell)
-                        .foregroundStyle(Theme.Palette.inkDim)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                }
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.vertical, Theme.Space.sm)
-
-                Theme.Palette.hairline.frame(height: 1)
-
-                ForEach(curatedCatalog.filter { $0.kind == .importOnly }) { model in
-                    generativeRow(model)
-                    Theme.Palette.hairline.frame(height: 1)
+            .id([filter.rawValue, query])
+            .background(Theme.Palette.panel)
+            .overlay {
+                if filter == .local ? local.isEmpty : catalog.isEmpty {
+                    if query.isEmpty {
+                        ContentUnavailableView("No local models", systemImage: "externaldrive",
+                                               description: Text("Download a model from All models or import a folder below."))
+                    } else {
+                        ContentUnavailableView.search(text: query)
+                    }
                 }
             }
+            Divider()
+            footer
         }
+        .foregroundStyle(Theme.Palette.ink)
+        .background(Theme.Palette.canvas)
+        .tint(Theme.Palette.signal)
     }
 
-    @ViewBuilder
-    private func generativeRow(_ model: CuratedModel) -> some View {
-        let isInstalled = store.models.contains { $0.name.lowercased() == model.id.lowercased() }
-
-        HStack(spacing: Theme.Space.md) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.name)
-                    .font(Theme.Fonts.body)
-                    .foregroundStyle(Theme.Palette.ink)
-                Text(model.detail)
-                    .font(Theme.Fonts.cell)
-                    .foregroundStyle(Theme.Palette.inkDim)
-                if let url = model.hfURL {
-                    Text(url)
-                        .font(Theme.Fonts.cell)
+    private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
+        let id = entry?.id ?? model?.name ?? ""
+        let isEmbedding = entry?.isEmbedding ?? model?.isEmbedding ?? false
+        let image = entry?.purpose == .textAndImage
+        let color = isEmbedding ? Theme.Palette.signal : Color.teal
+        let symbol = image ? "photo.stack" : (isEmbedding ? "point.3.connected.trianglepath.dotted" : "bubble.left.and.bubble.right")
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Image(systemName: symbol)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(color)
+                    .frame(width: 38, height: 38)
+                    .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityLabel(isEmbedding ? "Embedding" : "Chat")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
+                    Text(store.downloads[id] == nil ? (entry?.detail ?? model?.format.rawValue ?? "") : "Downloading and verifying…")
+                        .font(.callout).foregroundStyle(Theme.Palette.inkDim)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 0)
+                Text(model.map { ByteCountFormatter.string(fromByteCount: $0.sizeBytes, countStyle: .file) } ?? entry?.size ?? "")
+                    .font(Theme.Fonts.mono(12)).foregroundStyle(Theme.Palette.inkDim)
+                    .help(model == nil ? "Approximate download size" : "Local file size")
+                Group {
+                    if let transfer = store.downloads[id] {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small).accessibilityLabel("Downloading and verifying \(id)")
+                            Button("Cancel") { transfer.stop() }
+                        }
+                    } else if let model {
+                        Button {
+                            store.selectSidebarModel(model)
+                            store.selection = model.isEmbedding ? .inspect : .chat
+                            dismiss()
+                        } label: {
+                            Label("Open", systemImage: "checkmark.circle.fill")
+                        }
+                    } else if let entry, entry.canDownload {
+                        Button { store.downloadModel(entry) } label: {
+                            Label(store.downloadErrors[id] == nil ? "Download" : "Retry", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(.borderless)
                         .foregroundStyle(Theme.Palette.signal)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                        .help("Download and verify \(entry.repo)")
+                    } else if let url = entry?.source {
+                        Link("Get files ↗", destination: url)
+                            .help("Open the model page on Hugging Face, then import the downloaded folder.")
+                    }
                 }
-            }
-
-            Spacer()
-
-            if isInstalled {
-                GatePill(.pass, label: "INSTALLED")
-            } else if let url = model.hfURL {
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(url, forType: .string)
-                } label: {
-                    Text("Copy HF URL")
-                        .font(Theme.Fonts.body)
-                }
-                .buttonStyle(LatticeSecondaryButtonStyle())
-                .help("Copy HuggingFace URL to clipboard")
-            }
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .padding(.vertical, Theme.Space.sm)
-    }
-
-    // MARK: Section 3 — Import from disk
-
-    private var importSection: some View {
-        OpaquePanel {
-            VStack(spacing: 0) {
-                sectionHeader("IMPORT FROM DISK",
-                              note: "works for any model: BF16, Q4, embedding")
-
-                VStack(alignment: .leading, spacing: Theme.Space.md) {
-                    Text("Choose a model folder. It must contain config.json and at least one .safetensors file. The folder is copied into the model cache (~/.lattice/models).")
-                        .font(Theme.Fonts.cell)
-                        .foregroundStyle(Theme.Palette.inkDim)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    // Progress and error feedback — always honest, never silent.
-                    if !store.importingModel.isEmpty {
-                        HStack(spacing: Theme.Space.sm) {
-                            ProgressView()
-                                .progressViewStyle(.circular)
-                                .controlSize(.small)
-                            Text("Importing \(store.importingModel)…")
-                                .font(Theme.Fonts.body)
-                                .foregroundStyle(Theme.Palette.inkDim)
+                .frame(width: 110)
+                Menu {
+                    if let url = entry?.source {
+                        Link("View on Hugging Face", destination: url)
+                        Button("Copy Hugging Face URL") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(url.absoluteString, forType: .string)
                         }
                     }
-
-                    if let err = store.importError {
-                        HStack(spacing: 4) {
-                            GatePill(.fail, label: "IMPORT FAILED")
-                            Text(err)
-                                .font(Theme.Fonts.cell)
-                                .foregroundStyle(Theme.Palette.inkDim)
-                                .lineLimit(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    if let model {
+                        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
+                        Button("Inspect model") { store.use(model, on: .inspect); dismiss() }
                     }
+                } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("More actions for \(id)")
+            }
+            .padding(.vertical, 15)
+            if let error = store.downloadErrors[id], model == nil {
+                Text(error).font(.callout).foregroundStyle(Theme.Palette.error)
+                    .textSelection(.enabled).padding(.bottom, 12)
+            }
+            Divider()
+        }
+    }
 
-                    Button {
-                        importFromDisk()
-                    } label: {
-                        Text("Import Model…")
-                            .font(Theme.Fonts.body)
-                    }
-                    .buttonStyle(LatticePrimaryButtonStyle())
-                    .disabled(!store.importingModel.isEmpty)
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let error = store.importError {
+                Text(error).foregroundStyle(Theme.Palette.error).textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                Image(systemName: "internaldrive").font(.title2).foregroundStyle(Theme.Palette.inkDim)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(store.models.count) on this Mac").font(Theme.Fonts.bodyStrong)
+                    Text((store.modelCachePath as NSString).abbreviatingWithTildeInPath)
+                        .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.inkDim)
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                 }
-                .padding(Theme.Space.lg)
+                Spacer()
+                if !store.importingModel.isEmpty {
+                    ProgressView().controlSize(.small)
+                    Text("Importing \(store.importingModel)…").lineLimit(1)
+                }
+                Button("Import folder…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.prompt = "Import"
+                    panel.message = "Copy a folder containing config.json, weights and tokenizer into your library."
+                    panel.begin { result in
+                        if result == .OK, let url = panel.url { store.importModel(from: url) }
+                    }
+                }
+                .disabled(!store.importingModel.isEmpty)
+                .controlSize(.large)
             }
         }
-    }
-
-    // MARK: Helpers
-
-    private func sectionHeader(_ title: String, note: String) -> some View {
-        HStack {
-            Text(title)
-                .instrumentLabel()
-            Spacer()
-            Text(note)
-                .font(Theme.Fonts.cell)
-                .foregroundStyle(Theme.Palette.inkDim)
-        }
-        .frame(height: Theme.Space.rowHeight)
-        .padding(.horizontal, Theme.Space.lg)
-        .overlay(alignment: .bottom) {
-            Theme.Palette.hairline.frame(height: 1)
-        }
-    }
-
-    private func importFromDisk() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.message = "Choose a model directory (must contain config.json + .safetensors)"
-        panel.prompt = "Import"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        store.importModel(from: url)
+        .padding(.horizontal, 22).padding(.vertical, 16)
     }
 }

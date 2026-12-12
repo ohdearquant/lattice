@@ -1,0 +1,92 @@
+import XCTest
+@testable import Lattice
+
+final class ModelLibraryTests: XCTestCase {
+    func testCatalogOnlyOffersEngineDownloads() {
+        let names: Set<String> = ["bge-small-en-v1.5", "bge-base-en-v1.5", "bge-large-en-v1.5",
+                                  "multilingual-e5-small", "multilingual-e5-base", "all-minilm-l6-v2",
+                                  "paraphrase-multilingual-minilm-l12-v2"]
+        XCTAssertEqual(Set(curatedCatalog.filter(\.canDownload).map(\.id)), names)
+        XCTAssertEqual(Set(curatedCatalog.map(\.id)).count, 12)
+        for entry in curatedCatalog {
+            XCTAssertEqual(entry.source?.host, "huggingface.co")
+            XCTAssertEqual(entry.source?.scheme, "https")
+        }
+    }
+
+    func testPartialEngineDownloadDoesNotLookInstalled() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = root.appendingPathComponent("bge-small-en-v1.5")
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let model = cache.appendingPathComponent("model.safetensors")
+        try Data([1]).write(to: model)
+        try Data("{}".utf8).write(to: cache.appendingPathComponent("tokenizer.json"))
+        XCTAssertNil(LatticeBridge.inspectModelDir(cache))
+        try Data("hello".utf8).write(to: cache.appendingPathComponent("vocab.txt"))
+        XCTAssertEqual(LatticeBridge.inspectModelDir(cache)?.hasTokenizer, true)
+        try Data().write(to: model)
+        XCTAssertNil(LatticeBridge.inspectModelDir(cache))
+    }
+
+    func testExitAloneCannotConfirmInstallation() {
+        let id = "all-minilm-l6-v2"
+        let config = DownloadConfig(canonicalName: id)
+        XCTAssertEqual(config.args, ["--model", id, "--download-only", "--json"])
+        let ok = LatticeEvent.DownloadDone(model: id, ok: true)
+        XCTAssertNil(config.failure(ok, exit: 0))
+        XCTAssertNotNil(config.failure(ok, exit: 1))
+        XCTAssertNotNil(config.failure(nil, exit: 0))
+        XCTAssertNotNil(config.failure(.init(model: "other", ok: true), exit: 0))
+        XCTAssertEqual(config.failure(.init(model: id, ok: false, error: "offline"), exit: 1), "offline")
+    }
+
+    @MainActor
+    func testFinalEventArrivesBeforeExitEvenWithoutNewline() async throws {
+        let handle = RunHandle()
+        let exit = expectation(description: "process completed")
+        var events: [String] = []
+        handle.onEvent = { event in
+            if case .downloadDone(let receipt) = event { events.append(receipt.model ?? "") }
+        }
+        handle.onExit = { code in
+            XCTAssertEqual(code, 0)
+            XCTAssertEqual(events, ["first", "last"])
+            exit.fulfill()
+        }
+        let lines = ["first", "last"].map { #"@@lattice {"ev":"download_done","model":"\#($0)","ok":true}"# }
+        try handle.start(.init(executable: URL(fileURLWithPath: "/usr/bin/printf"),
+                               arguments: ["%s", lines.joined(separator: "\n")], cwd: nil))
+        await fulfillment(of: [exit], timeout: 5)
+    }
+
+    func testStagedImportValidatesShardsAndNeverReplaces() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = root.appendingPathComponent("models")
+        let source = root.appendingPathComponent("Qwen3-Embedding-4B")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let dest = cache.appendingPathComponent("qwen3-embedding-4b")
+        let index = source.appendingPathComponent("model.safetensors.index.json")
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try Data(#"{"weight_map":{"x":"../a.safetensors"}}"#.utf8).write(to: index)
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        try Data(#"{"weight_map":{"x":"a.safetensors","y":"b.safetensors"}}"#.utf8).write(to: index)
+        try Data([1]).write(to: source.appendingPathComponent("a.safetensors"))
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        let part = source.appendingPathComponent("b.safetensors")
+        try Data([2]).write(to: part)
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        XCTAssertFalse(fm.fileExists(atPath: dest.path))
+        try Data("{}".utf8).write(to: source.appendingPathComponent("tokenizer.json"))
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: source))
+        try LatticeBridge.importFolder(source, into: cache)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), ["qwen3-embedding-4b"])
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dest)?.format, .embedding)
+        try Data([3]).write(to: part)
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("b.safetensors")), Data([2]))
+    }
+}

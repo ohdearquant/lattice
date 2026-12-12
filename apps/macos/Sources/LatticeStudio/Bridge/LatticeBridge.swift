@@ -151,6 +151,54 @@ enum LatticeBridge {
 
     // MARK: Model discovery — scan the cache into ModelInfo + indented adapters.
 
+    static func importFolder(_ source: URL, into cache: URL) throws {
+        let fm = FileManager.default
+        let folder = source.resolvingSymlinksInPath().standardizedFileURL
+        let root = cache.resolvingSymlinksInPath().standardizedFileURL
+        let name = source.lastPathComponent
+        let slug = curatedCatalog.first { $0.id == name.lowercased() }?.id ?? name
+        let dest = root.appendingPathComponent(slug, isDirectory: true)
+        func invalid(_ message: String) -> NSError {
+            NSError(domain: "Lattice.ModelImport", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        guard !root.pathComponents.starts(with: folder.pathComponents),
+              !slug.hasPrefix("."), !slug.isEmpty else {
+            throw invalid("Choose a model folder outside the library’s parent folders.")
+        }
+        guard !fm.fileExists(atPath: dest.path) else {
+            throw invalid("A folder named \(slug) already exists in the library.")
+        }
+        guard readConfig(folder.appendingPathComponent("config.json")) != nil,
+              hasWeights(in: folder) else {
+            throw invalid("Choose a folder with config.json and a complete safetensors model.")
+        }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        // Only this import owns its hidden staging directory. Publish on the same volume.
+        let staging = root.appendingPathComponent(".importing-\(UUID())", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: staging) }
+        let copy = staging.appendingPathComponent(slug, isDirectory: true)
+        try fm.copyItem(at: folder, to: copy)
+        guard hasWeights(in: copy), readConfig(copy.appendingPathComponent("config.json")) != nil,
+              inspectModelDir(copy) != nil else {
+            throw invalid("Check the model weights and tokenizer. Linked files may need to be copied into the folder.")
+        }
+        try fm.moveItem(at: copy, to: dest)
+    }
+
+    private static func hasWeights(in dir: URL) -> Bool {
+        func present(_ name: String) -> Bool {
+            guard !name.contains("/"), name.hasSuffix(".safetensors"),
+                  let values = try? dir.appendingPathComponent(name).resolvingSymlinksInPath()
+                    .resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]) else { return false }
+            return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+        }
+        let index = dir.appendingPathComponent("model.safetensors.index.json")
+        if !FileManager.default.fileExists(atPath: index.path) { return present("model.safetensors") }
+        guard let map = readConfig(index)?["weight_map"] as? [String: String], !map.isEmpty else { return false }
+        return Set(map.values).allSatisfy(present)
+    }
+
     static func discoverModels() -> [ModelInfo] {
         let fm = FileManager.default
         let root = modelCacheDir
@@ -177,6 +225,11 @@ enum LatticeBridge {
 
         let name = dir.lastPathComponent
         let lower = name.lowercased()
+        let curated = curatedCatalog.first { $0.id == lower }
+        let wordPiece = lower.hasPrefix("bge-") || lower == "all-minilm-l6-v2"
+        let hasTokenizer = names.contains(wordPiece ? "vocab.txt" : "tokenizer.json")
+        if !hasQ4, let curated, !hasTokenizer || !hasWeights(in: dir) ||
+            (!curated.canDownload && !names.contains("config.json")) { return nil }
         var format: ModelFormat = hasQ4 ? .q4 : .bf16
         if hasQ4 && lower.contains("quarot") { format = .quarot }
         let isEmbedding = ["minilm", "bge", "embedding", "e5", "gte"].contains { lower.contains($0) }
@@ -258,7 +311,7 @@ enum LatticeBridge {
         let adapters = (looseAdapters + subdirAdapters).sorted { $0.name < $1.name }
         return ModelInfo(
             name: name, path: dir, format: format, params: params, dtype: dtype,
-            sizeBytes: size, fileCount: files.count, hasTokenizer: names.contains("tokenizer.json"),
+            sizeBytes: size, fileCount: files.count, hasTokenizer: hasTokenizer,
             layerSummary: layerSummary, hidden: hidden, vocab: vocab, contextLength: contextLen,
             attnHeads: attnHeads, kvHeads: kvHeads, headDim: headDim,
             gdnKeyHeads: gdnKeyHeads, gdnValueHeads: gdnValueHeads,
@@ -268,7 +321,10 @@ enum LatticeBridge {
     }
 
     static func readConfig(_ url: URL) -> [String: Any]? {
-        guard let data = try? Data(contentsOf: url),
+        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        let limit = 8 * 1024 * 1024
+        guard let data = try? file.read(upToCount: limit + 1), data.count <= limit,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return obj
     }
@@ -602,6 +658,7 @@ final class RunHandle {
     private let inPipe = Pipe()
     private var buffer = Data()
     private(set) var isPaused = false
+    private(set) var stopped = false
 
     var onEvent: ((LatticeEvent) -> Void)?
     var onExit: ((Int32) -> Void)?
@@ -623,17 +680,21 @@ final class RunHandle {
         process.standardError = outPipe
         process.standardInput = inPipe
 
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            self?.ingest(data)
-        }
-        process.terminationHandler = { [weak self] proc in
-            self?.outPipe.fileHandleForReading.readabilityHandler = nil
-            let code = proc.terminationStatus
-            DispatchQueue.main.async { self?.onExit?(code) }
-        }
         try process.run()
+        // The child can exit before its last event is read. One reader orders
+        // all callbacks through EOF, even for a line without a trailing LF.
+        DispatchQueue.global(qos: .utility).async { [self] in
+            let reader = outPipe.fileHandleForReading
+            while true {
+                let data = reader.availableData
+                if data.isEmpty { break }
+                ingest(data)
+            }
+            if !buffer.isEmpty { ingest(Data([0x0A])) }
+            process.waitUntilExit()
+            let code = process.terminationStatus
+            DispatchQueue.main.async { self.onExit?(code) }
+        }
     }
 
     private func ingest(_ data: Data) {
@@ -670,6 +731,8 @@ final class RunHandle {
     }
     func stop() {
         guard process.isRunning else { return }
+        stopped = true
+        if isPaused { resume() }
         process.terminate()
     }
 }

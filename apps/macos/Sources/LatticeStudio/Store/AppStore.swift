@@ -122,8 +122,9 @@ final class AppStore {
 
     // MARK: - Get Models state
 
-    // Canonical names of models currently being downloaded.
-    var downloadingModels: Set<String> = []
+    // Downloads are independent of the active trainer and survive closing the sheet.
+    var downloads: [String: RunHandle] = [:]
+    private var discovery: Task<Void, Never>?
     // Per-model download errors; cleared when a download is retried or succeeds.
     var downloadErrors: [String: String] = [:]
     // Name of model currently being imported from disk ("" when idle).
@@ -132,15 +133,8 @@ final class AppStore {
     var importError: String? = nil
 
     private var handle: RunHandle?
-    // Dedicated handles for concurrent downloads — keyed by ObjectIdentifier so each
-    // download gets its own RunHandle and never evicts a training/eval job from `handle`.
-    var _downloadHandles: [ObjectIdentifier: RunHandle] = [:]
 
-    // Handles stopped to make way for a new run, kept alive here until their terminationHandler
-    // delivers onExit. RunHandle.terminationHandler captures [weak self], so once `launch()`
-    // reassigns `handle` the old handle would otherwise deallocate before its exit callback runs:
-    // finish() (and the run's onComplete) would never fire and an awaiting chat turn would hang
-    // .running forever. Each handle removes itself from this map inside its own onExit.
+    // Keep retiring runs alive until onExit has released any awaiting chat turn.
     private var retiringHandles: [ObjectIdentifier: RunHandle] = [:]
 
     // MARK: - Chat GPU session (persistent serve process — keeps model warm across turns)
@@ -195,7 +189,8 @@ final class AppStore {
     var serveDisplayServingModel: String? { serve?.servingModelName }
     var serveDisplayPort: Int { serve?.port ?? 11435 }
 
-    init() {
+    init(restoringSession: Bool = true) {
+        guard restoringSession else { return }
         runs = Self.loadRunArchive()
         measuredPPL = Self.loadPPLArchive()
         // Reap trainer processes orphaned by a previous app crash or force-quit.
@@ -277,7 +272,8 @@ final class AppStore {
     }
 
     func refreshModels() {
-        Task.detached {
+        discovery?.cancel()
+        discovery = Task.detached {
             let found = LatticeBridge.discoverModels()
             let foundAdapters: [AdapterInfo]
             if let root = LatticeBridge.repoRoot {
@@ -289,6 +285,7 @@ final class AppStore {
             // (selectedModel.adapters) can offer them; the global list still backs MODELS.
             let withAdapters = LatticeBridge.associateAdapters(foundAdapters, into: found)
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 self.models = withAdapters
                 self.adapters = foundAdapters
             }

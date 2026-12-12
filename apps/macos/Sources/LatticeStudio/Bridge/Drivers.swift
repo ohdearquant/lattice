@@ -279,6 +279,13 @@ struct DownloadConfig {
     var args: [String] {
         ["--model", canonicalName, "--download-only", "--json"]
     }
+
+    func failure(_ receipt: LatticeEvent.DownloadDone?, exit: Int32) -> String? {
+        guard let receipt, receipt.model == canonicalName else {
+            return "No confirmation for \(canonicalName) from the engine (exit \(exit))."
+        }
+        return receipt.ok && exit == 0 ? nil : receipt.error ?? "Download failed (exit \(exit))."
+    }
 }
 
 // MARK: - AppStore typed convenience methods
@@ -361,138 +368,48 @@ extension AppStore {
         )
     }
 
-    /// Download an embedding model via `embed --model <name> --download-only --json`.
-    ///
-    /// Spawns a dedicated RunHandle (separate from `liveRun`) so downloads do not evict
-    /// a running training/eval job. State changes (downloadingModels, downloadErrors) are
-    /// always published on the main actor. On success, calls refreshModels() so the new
-    /// model appears in the table and the "Get Models" sheet flips the row to INSTALLED.
+    /// A dedicated handle keeps each download independent of active runs.
     @MainActor
-    func downloadModel(canonicalName: String) {
-        downloadErrors.removeValue(forKey: canonicalName)
-        downloadingModels.insert(canonicalName)
-
-        guard let spec = LatticeBridge.launchSpec(.embed, args: DownloadConfig(canonicalName: canonicalName).args) else {
-            downloadingModels.remove(canonicalName)
-            downloadErrors[canonicalName] = "embed binary not found — run `make build` first"
+    func downloadModel(_ entry: CuratedModel) {
+        let id = entry.id
+        guard entry.canDownload, downloads[id] == nil, model(named: id) == nil else { return }
+        downloadErrors[id] = nil
+        let config = DownloadConfig(canonicalName: id)
+        guard let spec = LatticeBridge.launchSpec(.embed, args: config.args) else {
+            downloadErrors[id] = "The embed tool is missing. Install the complete app or build the engine."
             return
         }
-
-        let h = RunHandle()
-        let hid = ObjectIdentifier(h)
-        var sawDone = false
-
-        h.onEvent = { [weak self] ev in
-            guard let self = self else { return }
-            if case .downloadDone(let d) = ev {
-                sawDone = true
-                self.downloadingModels.remove(canonicalName)
-                if d.ok {
-                    self.refreshModels()
-                } else {
-                    self.downloadErrors[canonicalName] = d.error ?? "download failed (no error message)"
-                }
-            }
+        let transfer = RunHandle()
+        var receipt: LatticeEvent.DownloadDone?
+        transfer.onEvent = { if case .downloadDone(let done) = $0 { receipt = done } }
+        transfer.onExit = { [weak self] code in
+            guard let self, let finished = self.downloads.removeValue(forKey: id) else { return }
+            if finished.stopped { self.refreshModels(); return }
+            self.downloadErrors[id] = config.failure(receipt, exit: code)
+            if self.downloadErrors[id] == nil { self.refreshModels() }
         }
-        h.onExit = { [weak self] code in
-            guard let self = self else { return }
-            self._downloadHandles.removeValue(forKey: hid)
-            // Guard against a binary that exits without emitting download_done.
-            if !sawDone {
-                self.downloadingModels.remove(canonicalName)
-                if code != 0 {
-                    self.downloadErrors[canonicalName] = "embed exited with code \(code)"
-                } else {
-                    self.refreshModels()
-                }
-            }
-        }
-
         do {
-            try h.start(spec)
-            // Stash after successful start so the handle lives until onExit fires.
-            _downloadHandles[hid] = h
+            try transfer.start(spec)
+            downloads[id] = transfer
         } catch {
-            downloadingModels.remove(canonicalName)
-            downloadErrors[canonicalName] = "launch failed: \(error.localizedDescription)"
+            downloadErrors[id] = error.localizedDescription
         }
     }
 
-    /// Import a model folder from disk into the model cache.
-    ///
-    /// Validates that the chosen folder contains `config.json` AND at least one
-    /// `.safetensors` file before touching the cache. Copies off the main thread;
-    /// publishes state on the main actor. Calls refreshModels() on success.
     @MainActor
     func importModel(from url: URL) {
-        let folderName = url.lastPathComponent
+        guard importingModel.isEmpty else { return }
         importError = nil
-        importingModel = folderName
-
-        Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-
-            // Validate: must have config.json
-            let configURL = url.appendingPathComponent("config.json")
-            guard fm.fileExists(atPath: configURL.path) else {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "'\(folderName)' has no config.json — not a model directory"
-                }
-                return
-            }
-
-            // Validate: must have at least one .safetensors file
-            let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-            let hasSafetensors = children.contains { $0.pathExtension == "safetensors" }
-            guard hasSafetensors else {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "'\(folderName)' has no .safetensors files — not a model directory"
-                }
-                return
-            }
-
-            let dest = LatticeBridge.modelCacheDir.appendingPathComponent(folderName, isDirectory: true)
-
-            // Refuse to overwrite an existing model to prevent silent data loss.
-            if fm.fileExists(atPath: dest.path) {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "'\(folderName)' already exists in the model cache — remove it first if you want to replace it"
-                }
-                return
-            }
-
-            // Ensure the model cache directory exists.
+        importingModel = url.lastPathComponent
+        Task {
+            defer { importingModel = "" }
             do {
-                try fm.createDirectory(at: LatticeBridge.modelCacheDir, withIntermediateDirectories: true)
+                try await Task.detached(priority: .utility) {
+                    try LatticeBridge.importFolder(url, into: LatticeBridge.modelCacheDir)
+                }.value
+                refreshModels()
             } catch {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "could not create model cache directory: \(error.localizedDescription)"
-                }
-                return
-            }
-
-            // Copy to a hidden staging sibling on the same volume, then atomically rename
-            // into place. A crash mid-copy leaves only `.importing-<name>` (skipped by
-            // discoverModels via skipsHiddenFiles), never a half-written model at `dest`.
-            let staging = LatticeBridge.modelCacheDir.appendingPathComponent(".importing-\(folderName)", isDirectory: true)
-            try? fm.removeItem(at: staging)
-            do {
-                try fm.copyItem(at: url, to: staging)
-                try fm.moveItem(at: staging, to: dest)
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.refreshModels()
-                }
-            } catch {
-                try? fm.removeItem(at: staging)
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "copy failed: \(error.localizedDescription)"
-                }
+                importError = error.localizedDescription
             }
         }
     }

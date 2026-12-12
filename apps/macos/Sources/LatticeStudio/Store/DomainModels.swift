@@ -147,42 +147,44 @@ struct AdapterInfo: Identifiable, Equatable {
 
 // MARK: - Curated model catalog (Get Models sheet)
 
-// UI treatment axis: .downloadable → one-click Download (engine has a checksum-verified
-// downloader); .importOnly → "Copy HF URL" + manual Import (no in-app downloader). The
-// Qwen embedding model is import-only too — its loader has no fetch path, only a local-dir
-// lookup — so it belongs with the generative models, not in the Download section.
-enum CuratedKind { case downloadable, importOnly }
-
 struct CuratedModel: Identifiable {
-    let id: String          // canonical name used by the embed binary
-    let name: String
-    let kind: CuratedKind
-    let detail: String      // e.g. "384 dim · ~130 MB" or one-line description
-    let approxSize: String? // downloadable models only
-    let hfURL: String?      // import-only models — HuggingFace source link
+    enum Purpose { case chat, text, textAndImage }
+    let repo: String
+    let title: String
+    let detail: String
+    let size: String
+    let purpose: Purpose
+    let canDownload: Bool
+
+    var id: String { String(repo.split(separator: "/").last ?? "").lowercased() }
+    var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
+    var isEmbedding: Bool { purpose != .chat }
+
+    init(_ repo: String, _ title: String, _ detail: String, _ size: String,
+         _ purpose: Purpose = .text, download: Bool = true) {
+        self.repo = repo
+        self.title = title
+        self.detail = detail
+        self.size = size
+        self.purpose = purpose
+        self.canDownload = download
+    }
 }
 
 let curatedCatalog: [CuratedModel] = [
-    // Downloadable embeddings — `embed --model <id> --download-only --json` (checksum-verified)
-    CuratedModel(id: "bge-small-en-v1.5",    name: "bge-small-en-v1.5",    kind: .downloadable,   detail: "384 dim · English",       approxSize: "~130 MB", hfURL: nil),
-    CuratedModel(id: "bge-base-en-v1.5",     name: "bge-base-en-v1.5",     kind: .downloadable,   detail: "768 dim · English",       approxSize: "~440 MB", hfURL: nil),
-    CuratedModel(id: "bge-large-en-v1.5",    name: "bge-large-en-v1.5",    kind: .downloadable,   detail: "1024 dim · English",      approxSize: "~1.3 GB", hfURL: nil),
-    CuratedModel(id: "multilingual-e5-small", name: "multilingual-e5-small", kind: .downloadable,  detail: "384 dim · Multilingual",  approxSize: "~470 MB", hfURL: nil),
-    CuratedModel(id: "multilingual-e5-base",  name: "multilingual-e5-base",  kind: .downloadable,  detail: "768 dim · Multilingual",  approxSize: "~1.1 GB", hfURL: nil),
-    CuratedModel(id: "all-minilm-l6-v2",      name: "all-minilm-l6-v2",      kind: .downloadable,  detail: "384 dim · English",       approxSize: "~90 MB",  hfURL: nil),
-    CuratedModel(id: "paraphrase-multilingual-minilm-l12-v2", name: "paraphrase-multilingual-minilm-l12-v2", kind: .downloadable,
-                 detail: "384 dim · Multilingual", approxSize: "~470 MB", hfURL: nil),
-
-    // Import-only — no in-app downloader; fetch from HuggingFace, then use Import from Disk
-    CuratedModel(id: "qwen3.5-0.8b", name: "qwen3.5-0.8b", kind: .importOnly,
-                 detail: "0.8B generative model — lightweight, fast",
-                 approxSize: nil, hfURL: "https://huggingface.co/Qwen/Qwen3.5-0.8B"),
-    CuratedModel(id: "qwen3.5-2b",   name: "qwen3.5-2b",   kind: .importOnly,
-                 detail: "2B generative model — better quality",
-                 approxSize: nil, hfURL: "https://huggingface.co/Qwen/Qwen3.5-2B"),
-    CuratedModel(id: "qwen3-embedding-0.6b", name: "qwen3-embedding-0.6b", kind: .importOnly,
-                 detail: "0.6B embedding model — import-only (no in-app download)",
-                 approxSize: nil, hfURL: "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"),
+    .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", "130 MB"),
+    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, quantize and train a LoRA", "1.76 GB", .chat, download: false),
+    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text and image embeddings", "1.52 GB", .textAndImage, download: false),
+    .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", "90 MB"),
+    .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", "470 MB"),
+    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, quantize and train a LoRA", "4.56 GB", .chat, download: false),
+    .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", "440 MB"),
+    .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", "1.3 GB"),
+    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", "1.1 GB"),
+    .init("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+          "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", "470 MB"),
+    .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", "1.20 GB", download: false),
+    .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", "8.06 GB", download: false),
 ]
 
 // MARK: - Chat domain models (owned by AppStore; moved here from ChatScreen so the store can persist them)

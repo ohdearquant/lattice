@@ -1,5 +1,38 @@
 # Lattice Studio — Design Decision
 
+## Studio screen map
+
+The macOS app uses SwiftUI, AppKit and Foundation with zero SwiftPM dependencies.
+The CLI owns computation and all Hugging Face transfers. Keep disk work and
+subprocess I/O off the UI thread. Drain output in order before reporting exit,
+including a final line without a newline. Follow system appearance using the
+shared palette. Keep model selection, keyboard shortcuts, the command bar,
+active runs and history available across tools.
+
+The following plan extends the shipped model sidebar and five tools. Each
+control requires support from the bundled engine. Preview features are labelled.
+
+1. **Models.** Keep the library visible from the sidebar. Search by name or use,
+   see sizes, open local models, reveal them in Finder or copy a source link.
+   Show progress, cancellation and failures. Use `embed --model ID --download-only
+   --json` for the seven managed encoders. Qwen3.5 0.8B and 2B, Qwen3 Embedding
+   0.6B and 4B, and EmbeddingGemma 2 support folder import until the engine ships
+   pinned downloads for them. Offer the model page for access requirements.
+   Stage imports privately and never replace an existing directory.
+2. **Quantize.** Explain Q4 and QuaRot, validate the destination, offer a dry
+   run and show progress and actual before/after sizes. Use `quantize_q4` and
+   `quantize_quarot`.
+3. **Train.** Create a LoRA via `train_grad_full --save`. Choose data, layer
+   scope, steps and rank. Show real train, sample and held-out negative log
+   likelihood when printed, the run controls, history and saved adapter.
+4. **Embed.** Compare text and EmbeddingGemma 2 images through `embed --json`.
+   Surface pooling, similarity, dimensions, vector previews and elapsed time.
+5. **Serve.** Keep launch, logs and snippets. Discover applicable routes on the
+   local server the app launched. Inspect health, models, metrics and adapters.
+   Require explicit requests for chat, embeddings and adapter changes.
+6. **Micro-LoRA.** A Preview preset within Train uses the same driver to make a
+   small adapter. Explain its limits and compare recorded results.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).

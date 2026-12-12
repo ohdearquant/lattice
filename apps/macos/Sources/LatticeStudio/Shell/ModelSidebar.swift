@@ -22,7 +22,7 @@ struct ModelSidebar: View {
                         emptyHint
                     } else {
                         if !generative.isEmpty {
-                            section("Models", generative, showAdd: true)
+                            section("Models", generative)
                         }
                         if !embeddings.isEmpty {
                             section("Embeddings", embeddings)
@@ -33,6 +33,16 @@ struct ModelSidebar: View {
                 .padding(.top, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.md)
             }
+            Button { store.getModelsPresented = true } label: {
+                Label(store.downloads.isEmpty ? "Model library" : "Downloading · \(store.downloads.count)",
+                      systemImage: store.downloads.isEmpty ? "square.grid.2x2" : "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.Palette.signal)
+            .controlSize(.large)
+            .padding(.horizontal, Theme.Space.md)
+            .keyboardShortcut("l", modifiers: [.command, .shift])
             footer
         }
         .frame(width: 268)
@@ -44,9 +54,14 @@ struct ModelSidebar: View {
 
     // MARK: Sections
 
-    private func section(_ title: String, _ models: [ModelInfo], showAdd: Bool = false) -> some View {
+    private func section(_ title: String, _ models: [ModelInfo]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            SectionHeader(title: title, showAdd: showAdd) { store.getModelsPresented = true }
+            Text(title.uppercased())
+                .font(Theme.Fonts.sectionLabel)
+                .tracking(Theme.Space.labelTracking)
+                .foregroundStyle(Theme.Palette.textTertiary)
+                .padding(.horizontal, Theme.Space.xs)
+                .padding(.bottom, 2)
             ForEach(models) { model in
                 SidebarModelRow(store: store, model: model)
             }
@@ -100,58 +115,12 @@ struct ModelSidebar: View {
                 .textCase(.uppercase)
                 .tracking(Theme.Space.labelTracking)
                 .foregroundStyle(Theme.Palette.textTertiary)
-            if !store.binariesReady {
-                Text("Build the engine first:")
-                    .font(Theme.Fonts.caption)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                Text("make build")
-                    .font(Theme.Fonts.codeFont)
-                    .foregroundStyle(Theme.Palette.signal)
-            } else {
-                Text("Use Get Models below to download or import a model.")
-                    .font(Theme.Fonts.caption)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text("Open the model library to download your first model or import a folder.")
+                .font(Theme.Fonts.body)
+                .foregroundStyle(Theme.Palette.inkDim)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, Theme.Space.xs)
-    }
-}
-
-// MARK: - Section header (uppercase label + hover-revealed add button)
-
-private struct SectionHeader: View {
-    let title: String
-    let showAdd: Bool
-    let onAdd: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Text(title)
-                .font(Theme.Fonts.sectionLabel)
-                .textCase(.uppercase)
-                .tracking(Theme.Space.labelTracking)
-                .foregroundStyle(Theme.Palette.textTertiary)
-            Spacer()
-            if showAdd {
-                // Reveal on hover so the resting header is just the label (mockup); Get Models
-                // also stays reachable via ⌘K and the empty state.
-                Button(action: onAdd) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Get models")
-                .opacity(hovered ? 1 : 0)
-                .allowsHitTesting(hovered)
-            }
-        }
-        .padding(.horizontal, Theme.Space.xs)
-        .padding(.bottom, 2)
-        .onHover { hovered = $0 }
     }
 }
 
