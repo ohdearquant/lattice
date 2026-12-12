@@ -154,8 +154,8 @@ fn packed_encode_working_set_bytes(
     let intermediate = config.intermediate_size as u64;
     let total = total_tokens? as u64;
     let head_dim = hidden.checked_div(heads)?;
-    // Packed forward owns ten hidden buffers, one intermediate buffer, and
-    // attention scratch sized for the chunk's longest sequence.
+    // Keep the original reservation, including the three removed Q/K/V planes.
+    // Changing chunk boundaries can change the GEMM shape and rounding.
     let hidden_buffers = total.checked_mul(hidden)?.checked_mul(10)?;
     let intermediate_buffer = total.checked_mul(intermediate)?;
     let transpose = seq.checked_mul(hidden)?;
@@ -550,9 +550,8 @@ impl BertModel {
     /// index instead of a shared `batch * seq_len` padded stride. The position-wise
     /// stages (embedding lookup, Q/K/V projection, FFN, output projection) are each
     /// one `matmul_bt`/`layer_norm` call over every real row -- no wasted rows for
-    /// padding. Only the O(seq_len^2) attention score/context step loops per
-    /// sequence (see `lattice_compute::attention::standard::multi_head_attention_batched`) are run
-    /// serially, one sequence at a time, over disjoint output slices. A batch
+    /// padding. The O(seq_len^2) attention score/context step runs serially,
+    /// one sequence at a time, over disjoint output slices. A batch
     /// whose working set exceeds the cap is encoded in consecutive sub-batches;
     /// only a single sequence over the cap is refused. The implementation detail
     /// may change without API breakage.
@@ -999,9 +998,6 @@ impl BertModel {
             self.config.layer_norm_eps,
         );
 
-        let mut q = vec![0.0f32; used_hidden];
-        let mut k = vec![0.0f32; used_hidden];
-        let mut v = vec![0.0f32; used_hidden];
         let mut qkv = vec![0.0f32; used_hidden * 3];
         let mut concat = vec![0.0f32; used_hidden];
         let mut attn_out = vec![0.0f32; used_hidden];
@@ -1022,7 +1018,7 @@ impl BertModel {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
 
-            lattice_compute::__internal::multi_head_attention_batched_with_scratch(
+            lattice_compute::__internal::multi_head_attention_batched_fused_qkv(
                 &hidden,
                 &bert_attention_projections(layer),
                 &fused.weight,
@@ -1031,9 +1027,6 @@ impl BertModel {
                 hidden_size,
                 num_heads,
                 head_dim,
-                &mut q,
-                &mut k,
-                &mut v,
                 &mut qkv,
                 &mut concat,
                 &mut attn_out,

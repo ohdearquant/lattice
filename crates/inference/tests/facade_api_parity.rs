@@ -2381,6 +2381,8 @@ mod attention_standard_parity {
                 &mut [f32],
                 &mut [f32],
                 &mut [f32],
+                &mut [f32],
+                &mut [f32],
                 &dyn LoraHook,
                 usize,
             ) = facade::standard::bench_support::multi_head_attention_batched;
