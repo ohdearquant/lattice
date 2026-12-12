@@ -470,18 +470,14 @@ fn different_fractional_and_integer_values_do_not_create_overlap() {
     compile_json_schema(&schema).expect("the contradictory branch cannot overlap");
 }
 
-#[test]
-fn unsigned_range_integer_and_integral_float_compile() {
-    let mut schema: serde_json::Value = serde_json::from_str(
-        r#"{"oneOf":[{"const":9223372036854775808},{"const":9.223372036854775808e18}]}"#,
-    )
+fn assert_distinct_large_values(integer: u64, decimal: &str, parsed: f64) {
+    let mut schema: serde_json::Value = serde_json::from_str(&format!(
+        r#"{{"oneOf":[{{"const":{integer}}},{{"const":{decimal}}}]}}"#
+    ))
     .unwrap();
-    assert_eq!(
-        schema["oneOf"][0]["const"].as_u64(),
-        Some(9_223_372_036_854_775_808)
-    );
+    assert_eq!(schema["oneOf"][0]["const"].as_u64(), Some(integer));
     assert!(schema["oneOf"][1]["const"].is_f64());
-    assert_eq!(schema["oneOf"][1]["const"].as_f64(), Some(2f64.powi(63)));
+    assert_eq!(schema["oneOf"][1]["const"].as_f64(), Some(parsed));
     for _ in 0..2 {
         compile_json_schema(&schema)
             .expect("a float outside the exact range cannot prove an integer overlap");
@@ -490,105 +486,109 @@ fn unsigned_range_integer_and_integral_float_compile() {
 }
 
 #[test]
-fn unsigned_range_integer_neighbor_and_integral_float_remain_distinct() {
-    let mut schema: serde_json::Value = serde_json::from_str(
-        r#"{"oneOf":[{"const":9223372036854775809},{"const":9.223372036854775808e18}]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        schema["oneOf"][0]["const"].as_u64(),
-        Some(9_223_372_036_854_775_809)
-    );
-    assert!(schema["oneOf"][1]["const"].is_f64());
-    assert_eq!(schema["oneOf"][1]["const"].as_f64(), Some(2f64.powi(63)));
-    for _ in 0..2 {
-        compile_json_schema(&schema)
-            .expect("the exact u64 neighbor must not round into the integral float's overlap key");
-        schema["oneOf"].as_array_mut().unwrap().reverse();
-    }
+fn unsigned_range_integer_and_integral_float_compile() {
+    assert_distinct_large_values(1 << 63, "9.223372036854775808e18", 2f64.powi(63));
 }
 
 #[test]
-fn numeric_siblings_accept_equal_ref_targets() {
-    for (target_value, sibling_value, accepted) in [
-        (serde_json::json!(1), serde_json::json!(1.0), &b"1"[..]),
-        (serde_json::json!(1.0), serde_json::json!(1), &b"1.0"[..]),
-    ] {
-        for target in [
-            serde_json::json!({"const": target_value.clone()}),
-            serde_json::json!({"enum": [target_value.clone()]}),
-        ] {
-            for (keyword, sibling) in [
-                ("const", sibling_value.clone()),
-                ("enum", serde_json::json!([sibling_value.clone(), 3])),
+fn unsigned_range_integer_neighbor_and_integral_float_remain_distinct() {
+    assert_distinct_large_values((1 << 63) + 1, "9.223372036854775808e18", 2f64.powi(63));
+}
+
+fn assert_numeric_siblings(
+    integer: serde_json::Value,
+    float: serde_json::Value,
+    distinct: serde_json::Value,
+) {
+    use serde_json::json;
+    for (target, sibling) in [(&integer, &float), (&float, &integer)] {
+        for definition in [json!({"const": target}), json!({"enum": [target]})] {
+            for (keyword, value) in [
+                ("const", sibling.clone()),
+                ("enum", json!([sibling])),
+                ("enum", json!([sibling, 3])),
             ] {
-                let mut schema = serde_json::json!({
-                    "$defs": {"V": target.clone()},
-                    "$ref": "#/$defs/V"
-                });
-                schema[keyword] = sibling;
-                let grammar = compile_json_schema(&schema).unwrap_or_else(|error| {
-                    panic!("the {keyword} sibling must contain the equal target {target}: {error}")
-                });
-                assert!(full_accept(&grammar, accepted), "schema: {schema}");
-                for rejected in [b"2".as_slice(), b"3", b"null"] {
-                    assert!(!full_accept(&grammar, rejected), "schema: {schema}");
+                let mut schema = json!({"$defs": {"V": definition}, "$ref": "#/$defs/V"});
+                schema[keyword] = value;
+                let grammar =
+                    compile_json_schema(&schema).unwrap_or_else(|e| panic!("{schema}: {e}"));
+                assert!(
+                    full_accept(&grammar, target.to_string().as_bytes()),
+                    "{schema}"
+                );
+                for rejected in [sibling, &distinct, &json!(3), &json!(null)] {
+                    assert!(
+                        !full_accept(&grammar, rejected.to_string().as_bytes()),
+                        "{schema}"
+                    );
                 }
+                schema[keyword] = if keyword == "enum" {
+                    json!([distinct])
+                } else {
+                    distinct.clone()
+                };
+                let err = compile_json_schema(&schema)
+                    .expect_err("a distinct sibling narrows the target");
+                assert!(err.0.contains("sibling alongside"), "{schema}: {err}");
             }
         }
     }
 }
 
 #[test]
+fn numeric_siblings_accept_equal_ref_targets() {
+    use serde_json::json;
+    assert_numeric_siblings(json!(1), json!(1.0), json!(2));
+}
+
+#[test]
 fn nested_numeric_siblings_accept_equal_ref_targets() {
-    for (integer_value, float_value, distinct_value) in [
-        (
-            serde_json::json!([1]),
-            serde_json::json!([1.0]),
-            serde_json::json!([2]),
-        ),
-        (
-            serde_json::json!({"x": 0}),
-            serde_json::json!({"x": 0.0}),
-            serde_json::json!({"x": 1}),
-        ),
-        (
-            serde_json::json!({"outer": [{"x": 1}]}),
-            serde_json::json!({"outer": [{"x": 1.0}]}),
-            serde_json::json!({"outer": [{"x": 2}]}),
-        ),
+    use serde_json::json;
+    assert_numeric_siblings(json!([1]), json!([1.0]), json!([2]));
+    assert_numeric_siblings(json!({"x": 0}), json!({"x": 0.0}), json!({"x": 1}));
+    assert_numeric_siblings(
+        json!({"outer": [{"x": 1}]}),
+        json!({"outer": [{"x": 1.0}]}),
+        json!({"outer": [{"x": 2}]}),
+    );
+}
+
+#[test]
+fn rounded_decimals_compare_as_parsed_but_emit_the_selected_literal() {
+    use lattice_grammar::GrammarSpec;
+    use serde_json::json;
+    let GrammarSpec::JsonSchema(schema) = GrammarSpec::json_schema_str(
+        r#"{"type":"integer","const":1,"enum":[1.0000000000000001,2]}"#,
+    )
+    .unwrap() else {
+        unreachable!()
+    };
+    let rounded = &schema["enum"][0];
+    assert!(rounded.is_f64());
+    assert_eq!(rounded.as_f64(), Some(1.0));
+    let grammar = compile_json_schema(&schema).unwrap();
+    assert!(full_accept(&grammar, b"1.0"));
+    for rejected in ["1", "1.0000000000000001", "2"] {
+        assert!(!full_accept(&grammar, rejected.as_bytes()));
+    }
+    for (a, b, c) in [
+        (json!(1), rounded.clone(), json!(1.5)),
+        (json!([1]), json!([rounded]), json!([1.5])),
+        (json!({"x":[1]}), json!({"x":[rounded]}), json!({"x":[1.5]})),
     ] {
-        for (target_value, sibling_value) in [
-            (&integer_value, &float_value),
-            (&float_value, &integer_value),
-        ] {
-            for target in [
-                serde_json::json!({"const": target_value}),
-                serde_json::json!({"enum": [target_value]}),
-            ] {
-                for (keyword, sibling) in [
-                    ("const", sibling_value.clone()),
-                    ("enum", serde_json::json!([sibling_value])),
-                ] {
-                    let mut schema = serde_json::json!({
-                        "$defs": {"V": target.clone()},
-                        "$ref": "#/$defs/V"
-                    });
-                    schema[keyword] = sibling;
-                    let grammar = compile_json_schema(&schema).unwrap_or_else(|error| {
-                        panic!("nested numeric sibling must be redundant: {schema}: {error}")
-                    });
-                    assert!(
-                        full_accept(&grammar, target_value.to_string().as_bytes()),
-                        "schema: {schema}"
-                    );
-                    assert!(
-                        !full_accept(&grammar, distinct_value.to_string().as_bytes()),
-                        "schema: {schema}"
-                    );
-                    assert!(!full_accept(&grammar, b"null"), "schema: {schema}");
-                }
-            }
+        assert_numeric_siblings(a.clone(), b.clone(), c.clone());
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let overlap = json!({"oneOf":[{"const":first},{"const":second}]});
+            let err = compile_json_schema(&overlap).expect_err("rounded values overlap");
+            assert!(err.0.starts_with("oneOf branch 1 overlaps"), "{err}");
+        }
+        let disjoint = json!({"oneOf":[{"const":a},{"const":c}]});
+        let grammar = compile_json_schema(&disjoint).expect("distinct values remain disjoint");
+        for value in [a, c] {
+            assert!(
+                full_accept(&grammar, value.to_string().as_bytes()),
+                "{disjoint}"
+            );
         }
     }
 }
@@ -624,42 +624,14 @@ fn numeric_ref_siblings_preserve_containment_and_target_shape_guards() {
 
 #[test]
 fn rounded_unsigned_neighbor_does_not_prove_oneof_overlap() {
-    let mut schema: serde_json::Value = serde_json::from_str(
-        r#"{"oneOf":[{"const":9223372036854775808},{"const":9223372036854775809.0}]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        schema["oneOf"][0]["const"].as_u64(),
-        Some(9_223_372_036_854_775_808)
-    );
-    assert!(schema["oneOf"][1]["const"].is_f64());
-    assert_eq!(schema["oneOf"][1]["const"].as_f64(), Some(2f64.powi(63)));
-    for _ in 0..2 {
-        compile_json_schema(&schema)
-            .expect("the rounded float neighbor must not prove an overlap with the exact integer");
-        schema["oneOf"].as_array_mut().unwrap().reverse();
-    }
+    assert_distinct_large_values(1 << 63, "9223372036854775809.0", 2f64.powi(63));
 }
 
 #[test]
 fn rounded_exactness_boundary_does_not_prove_oneof_overlap() {
     // 2^53 is the first float that also stands for a different integer, 2^53 + 1,
     // so a float equal to 2^53 cannot show that the two literals are the same value.
-    let mut schema: serde_json::Value = serde_json::from_str(
-        r#"{"oneOf":[{"const":9007199254740992},{"const":9007199254740992.0}]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        schema["oneOf"][0]["const"].as_u64(),
-        Some(9_007_199_254_740_992)
-    );
-    assert!(schema["oneOf"][1]["const"].is_f64());
-    assert_eq!(schema["oneOf"][1]["const"].as_f64(), Some(2f64.powi(53)));
-    for _ in 0..2 {
-        compile_json_schema(&schema)
-            .expect("a float at the exactness boundary cannot prove an integer overlap");
-        schema["oneOf"].as_array_mut().unwrap().reverse();
-    }
+    assert_distinct_large_values(1 << 53, "9007199254740992.0", 2f64.powi(53));
 }
 
 #[test]
