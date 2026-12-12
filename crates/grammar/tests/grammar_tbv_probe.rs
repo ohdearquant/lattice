@@ -11,19 +11,10 @@
 //!   f7 (enum/const string escaping)            — FIXED by #321
 
 use lattice_grammar::json_schema::compile_json_schema;
-use lattice_grammar::pda::{
-    CompiledGrammar, GrammarBuilder, GrammarState, StepResult, Symbol, advance_byte,
-};
+use lattice_grammar::pda::{GrammarBuilder, Symbol};
+use support::full_accept;
 
-fn full_accept(g: &CompiledGrammar, s: &[u8]) -> bool {
-    let mut st = GrammarState::initial();
-    for &b in s {
-        if advance_byte(&mut st, g, b) != StepResult::Accepted {
-            return false;
-        }
-    }
-    st.is_complete()
-}
+mod support;
 
 #[test]
 fn f5_common_prefix_raw() {

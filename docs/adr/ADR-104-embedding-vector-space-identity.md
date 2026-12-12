@@ -4,7 +4,7 @@
 
 # ADR-104: Embedding Vector-Space Identity
 
-**Status**: Proposed
+**Status**: Accepted (2026-12-12)
 **Date**: 2026-10-27
 **Crates**: lattice-embed, lattice-arch, lattice-weights, lattice-serve
 **Depends on**: ADR-003, ADR-005, ADR-014, ADR-015, ADR-016, ADR-017, ADR-103
@@ -20,10 +20,11 @@ tokenizer, configuration, pooling, normalization, truncation or role transformat
 existing APIs and serialization remain unchanged; neither value becomes a vector-space identity
 by receiving a new label.
 
-This proposal adds a declared identity across embedding producers and transports. It introduces
-no sealed preparation, attestation or resource-budget lifecycle. Lower producer declarations,
-effective-field schemas and successful-load reports remain OPEN as specified below. The proposal
-does not claim an implementation or complete producer coverage.
+This decision defines the identity contract for embedding producers and transports. Adoption
+is staged. Acceptance covers the contract, including the generic service and nested cache
+rules below. Each producer still needs evidence for its load boundary, resolved options and
+returned vectors. The decision introduces no sealed preparation, attestation or resource-budget
+lifecycle.
 
 ## Decision
 
@@ -85,11 +86,19 @@ getter cannot label an older cached or concurrently produced vector. Native lazy
 binds the report and identity to the same successful `OnceLock` result and snapshots relevant
 environment settings once. Load failures cannot produce a known identity for an unloaded model.
 
-Nested cache wrappers forward both identity and effective model configuration. Disabled-cache,
-partial-hit and all-hit paths preserve each returned vector's producer binding; full hits must
-not attach an unrelated current identity merely because they bypass inner embedding. Persistent
-caches need an identity-bound report/key/version or identified-path invalidation or bypass.
-Unidentified cached vectors cannot acquire the current known ID by relabeling.
+A cache entry binds the vector and the identity established when it was computed. Read,
+replace, evict and clear them together in the existing cache. An ordinary insertion with no
+evidence is Unavailable. A later lookup of the producer's current identity can invalidate an
+old binding but can never supply a missing one. Persistent caches need an identity-bound
+report/key/version or identified-path invalidation or bypass.
+
+Every cache wrapper forwards the effective model configuration and role through nesting.
+A disabled cache forwards the identified operation directly. For partial hits, request only
+the misses and restore the caller's row order. A full hit needs no new embedding. A nonempty
+batch is known only when every returned row carries the same known ID and that binding is
+still valid for the selected producer and policy. Mixed, stale, unproven or missing evidence
+makes the batch Unavailable. Never attach a miss's identity to older hits. Preserve ordinary
+lookup behavior, validation, failure propagation and the vector count check before insertion.
 
 ### D4: one tagged, length-framed v1 codec
 
@@ -173,13 +182,23 @@ with the loaders, and effective option resolution with each producer. Storage do
 embedding policy, and no upward dependency is introduced.
 
 The arch codec supplies canonical bytes and known-ID formatting/parsing. Embed and serve can
-apply their existing SHA-256 support; this proposal assumes no new arch hashing dependency or
+apply their existing SHA-256 support. This requires no new arch hashing dependency or
 transitive hashing API. Weights can use its existing digest support for consumed-artifact reports.
-Exact additive report/export declarations remain OPEN.
+Resolve remaining report and export declarations at each lower load boundary.
 
-The generic embed trait exists without native support. Its unconditional surface must carry a
-standard-library opaque string/byte value, without a new mandatory arch, core or inference
-dependency. Native adapters use existing optional model/compute/core/arch/tokenizer/weights edges.
+Add an object-safe asynchronous `EmbeddingService::embed_with_identity(texts, model, role)`.
+Its result carries the ordered vectors and one batch identity, either a known opaque v1 value
+or explicit `Unavailable`. The default delegates once to the existing role-aware operation and
+returns Unavailable on success. Preserve overrides, input validation and errors. External
+implementations need no new required method. Empty results cannot establish a known match.
+
+The unconditional types use standard-library storage and require no arch, core or inference
+dependency. Reuse the canonical codec for known values. Keep the native `embed_identified`
+method and its backend metadata intact. Its adapter uses the same returned vectors and
+successful-load identity, without a second forward or a later directory scan. A producer
+that cannot confirm a cached binding must leave it Unavailable.
+
+Native adapters use existing optional model/compute/core/arch/tokenizer/weights edges.
 Serve already reaches inference and weights and can use the version-coupled facade route once an
 additive export is established. Inference reaches arch; arch reaches weights/core/grammar.
 Preserve existing feature boundaries and public constructors. If the helper/export cannot fit
@@ -211,7 +230,12 @@ following 13 groups require explicit dispositions:
 Paths abbreviated after E1 are relative to `crates/embed/src/`; serving paths after E8 are
 relative to `crates/serve/src/`.
 
-The following lower interfaces and coverage remain OPEN:
+The native text service binds BERT, Qwen3 and EmbeddingGemma 2 identities to their load
+reports. BGE-small supports Full and explicit Header. The other native families currently
+declare Full only. Qwen3 bypasses legacy persistent entries for identified Full requests.
+A producer without sufficient evidence returns Unavailable.
+
+The following checks apply to each supported route and each remaining lower interface:
 
 - Native BERT acquisition, `QwenModel::from_directory` and the EmbeddingGemma2
   `from_model_dir` boundary need successful-load reports of consumed config/tokenizer
@@ -255,12 +279,18 @@ Validation must cover native-off/default, WASM, vision/image and applicable Meta
 arms, all E1–E13 dispositions, compilation, tests, Clippy, rustdoc, formatting, repository parity
 and the relevant bench disposition. Any strict comparison gate must enumerate newly allowed
 comparisons and include must-deny controls for unequal and Unavailable identities. These are
-required future witnesses, not results established by this proposal.
+acceptance criteria. For the generic service, use a trait object with and without native
+support. Check a role override, a failing load, nested wrappers, disabled caching, full and
+partial hits, a stale all-hit batch, mixed modes, a missing binding and replacement under the
+same key. Verify the selected IDs, exact vector order, forwarded model configuration and
+inner call counts. Preserve the independent v1 goldens.
 
 ### D9: migration and completion
 
-Build the shared report/codec and successful-load binding before native/configuration/wrapper/
-cache propagation, then cover WASM, vision, direct producers, serving, HTTP, CLI and migration.
+After the shared codec and successful native load binding, implement E1 and E3 together.
+Use the existing cache and v1 identity bytes. Preserve ordinary APIs and wire formats. Then
+close the remaining D7 groups one load boundary at a time, with an explicit disposition for
+each producer. Decide the exact HTTP and CLI shapes separately before exposing new fields.
 All stages belong to the same contract. Completion requires every embedding producer and
 transport to expose its selected load-bound declared identity or explicit Unavailable, with
 effective options and cache propagation accounted for. A helper or upper-only getter does not

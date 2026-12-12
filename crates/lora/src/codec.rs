@@ -59,13 +59,24 @@ pub enum AlphaSource {
     RankDefault,
 }
 
+const PEFT_EXPORT_PREFIX: &str = "base_model.model.model.layers.";
+
+fn projection_block(module: &str) -> Option<&'static str> {
+    match module {
+        "q_proj" | "k_proj" | "v_proj" | "o_proj" => Some("self_attn"),
+        module if crate::GDN_LORA_MODULES.contains(&module) => Some("linear_attn"),
+        "gate_proj" | "up_proj" | "down_proj" => Some("mlp"),
+        _ => None,
+    }
+}
+
 /// A parsed PEFT tensor key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PeftKey<'a> {
     /// Transformer layer index (0-based).
     layer_idx: usize,
     /// Module name: "q_proj", "v_proj", "gate_proj", etc.
-    module: String,
+    module: &'a str,
     /// Block holding the module: `self_attn`, `linear_attn` or `mlp`.
     block: &'a str,
     /// Module path with the optional PEFT wrapper prefix removed.
@@ -109,7 +120,7 @@ fn parse_peft_key_parts(key: &str) -> Option<(PeftKey<'_>, &str)> {
 
     const TEXT_PREFIXES: &[&str] = &[
         "base_model.model.model.language_model.layers.",
-        "base_model.model.model.layers.",
+        PEFT_EXPORT_PREFIX,
         "model.language_model.layers.",
         "model.layers.",
     ];
@@ -130,7 +141,7 @@ fn parse_peft_key_parts(key: &str) -> Option<(PeftKey<'_>, &str)> {
     Some((
         PeftKey {
             layer_idx,
-            module: module.to_string(),
+            module,
             block,
             module_path: key.strip_prefix("base_model.model.").unwrap_or(key),
             matrix,
@@ -282,7 +293,7 @@ fn bf16_to_f32(bits: u16) -> f32 {
 /// [`LoraError::Format`] when the bytes are not a safetensors file, hold no
 /// factor tensors, hold an unpaired, non-2D, rank-inconsistent, mis-sized or
 /// non-finite factor, place the two factors of one layer and module under
-/// different blocks, mix PEFT and MLX key forms anywhere in the file, or
+/// different or unsupported blocks, mix PEFT and MLX key forms, or
 /// carry an unparsable or non-finite `alpha`.
 pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError> {
     let tensors = SafeTensors::deserialize(bytes)
@@ -295,58 +306,62 @@ pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError
     let mut a_tensors: HashMap<(usize, String), (Vec<f32>, Vec<usize>)> = HashMap::new();
     let mut b_tensors: HashMap<(usize, String), (Vec<f32>, Vec<usize>)> = HashMap::new();
     let mut target_modules = BTreeSet::new();
-    let mut sources: HashMap<(usize, String, LoraMatrix), &str> = HashMap::new();
-    let mut dialects: HashMap<(usize, String), (bool, &str)> = HashMap::new();
-    let mut blocks: HashMap<(usize, String), (&str, &str)> = HashMap::new();
+    let mut sources: HashMap<_, (&str, PeftKey<'_>)> = HashMap::new();
     let mut skipped = Vec::new();
     let mut has_mlx_factors = false;
     let mut peft_module_paths = BTreeSet::new();
 
     for name in &names {
         if let Some(peft_key) = classify_peft_key(name)? {
-            if !crate::KNOWN_LORA_TARGET_MODULES.contains(&peft_key.module.as_str()) {
+            if !crate::KNOWN_LORA_TARGET_MODULES.contains(&peft_key.module) {
                 skipped.push(name.clone());
                 continue;
             }
-            let key = (peft_key.layer_idx, peft_key.module.clone());
-            let factor = match peft_key.matrix {
-                LoraMatrix::A => "lora_A",
-                LoraMatrix::B => "lora_B",
+            let key = (peft_key.layer_idx, peft_key.module);
+            let (factor, other) = match peft_key.matrix {
+                LoraMatrix::A => ("lora_A", LoraMatrix::B),
+                LoraMatrix::B => ("lora_B", LoraMatrix::A),
             };
-            if let Some(first) = sources.insert((key.0, key.1.clone(), peft_key.matrix), name) {
+            if let Some((first, _)) = sources.insert((key, peft_key.matrix), (name, peft_key)) {
                 return Err(LoraError::Format(format!(
                     "LoRA adapter has two {factor} tensors for layer {} module '{}': '{first}' and '{name}'",
                     key.0, key.1
                 )));
             }
-            match dialects.get(&key) {
-                Some(&(mlx, first)) if mlx != peft_key.transposed => {
+            if let Some(&(first, previous)) = sources.get(&(key, other)) {
+                if previous.transposed != peft_key.transposed {
                     return Err(LoraError::Format(format!(
                         "LoRA adapter mixes PEFT and MLX key forms for layer {} module '{}': '{first}' and '{name}'",
                         key.0, key.1
                     )));
                 }
-                Some(_) => {}
-                None => {
-                    dialects.insert(key.clone(), (peft_key.transposed, name));
-                }
-            }
-            // Pairs are keyed without the block, so a factor from another block would otherwise
-            // pair with this one.
-            match blocks.get(&key) {
-                Some(&(block, first)) if block != peft_key.block => {
+                if previous.block != peft_key.block {
                     return Err(LoraError::Format(format!(
                         "LoRA adapter places the factors of layer {} module '{}' under different blocks: '{first}' and '{name}'",
                         key.0, key.1
                     )));
                 }
-                Some(_) => {}
-                None => {
-                    blocks.insert(key.clone(), (peft_key.block, name));
+                // Older Tune writers put GDN and BERT under self_attn. Only
+                // their exact PEFT spelling is a supported alternative.
+                let block = projection_block(key.1);
+                let bert = matches!(
+                    key.1,
+                    "query" | "key" | "value" | "attn_output" | "ffn_intermediate" | "ffn_output"
+                );
+                let legacy = peft_key.block == "self_attn"
+                    && (block == Some("linear_attn") || bert)
+                    && !peft_key.transposed
+                    && [first, name.as_str()]
+                        .iter()
+                        .all(|s| s.starts_with(PEFT_EXPORT_PREFIX) && s.ends_with(".weight"));
+                if block != Some(peft_key.block) && !legacy {
+                    return Err(LoraError::Format(format!(
+                        "unsupported LoRA projection block for '{first}' and '{name}'"
+                    )));
                 }
             }
             let (data, shape) = read_tensor_f32(&tensors, name)?;
-            target_modules.insert(peft_key.module.clone());
+            target_modules.insert(peft_key.module.to_owned());
             if peft_key.transposed {
                 has_mlx_factors = true;
             } else {
@@ -379,24 +394,21 @@ pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError
                 (data, shape)
             };
 
-            match peft_key.matrix {
-                LoraMatrix::A => {
-                    a_tensors.insert(key, (data, shape));
-                }
-                LoraMatrix::B => {
-                    b_tensors.insert(key, (data, shape));
-                }
-            }
+            let factors = match peft_key.matrix {
+                LoraMatrix::A => &mut a_tensors,
+                LoraMatrix::B => &mut b_tensors,
+            };
+            factors.insert((key.0, key.1.to_owned()), (data, shape));
         }
     }
 
     // A PEFT sidecar applies to the whole file or not at all, so one file must
     // use one key form even when each module is internally consistent.
     let first_of_form = |mlx: bool| {
-        dialects
+        sources
             .values()
-            .filter(|(form, _)| *form == mlx)
-            .map(|(_, name)| *name)
+            .filter(|(_, key)| key.transposed == mlx)
+            .map(|(name, _)| *name)
             .min()
     };
     if let (Some(peft), Some(mlx)) = (first_of_form(false), first_of_form(true)) {
@@ -942,21 +954,13 @@ where
             continue;
         }
 
-        let block = match module {
-            "q_proj" | "k_proj" | "v_proj" | "o_proj" => "self_attn",
-            module if crate::geometry::GDN_LORA_MODULES.contains(&module) => "linear_attn",
-            "gate_proj" | "up_proj" | "down_proj" => "mlp",
-            _ => {
-                return Err(LoraError::Format(format!(
-                    "cannot place LoRA module '{module}' in the supported PEFT text layout"
-                )));
-            }
-        };
-
-        let a_key =
-            format!("base_model.model.model.layers.{layer_idx}.{block}.{module}.lora_A.weight");
-        let b_key =
-            format!("base_model.model.model.layers.{layer_idx}.{block}.{module}.lora_B.weight");
+        let block = projection_block(module).ok_or_else(|| {
+            LoraError::Format(format!(
+                "cannot place LoRA module '{module}' in the supported PEFT text layout"
+            ))
+        })?;
+        let a_key = format!("{PEFT_EXPORT_PREFIX}{layer_idx}.{block}.{module}.lora_A.weight");
+        let b_key = format!("{PEFT_EXPORT_PREFIX}{layer_idx}.{block}.{module}.lora_B.weight");
 
         let a_bytes: Vec<u8> = layer.a.iter().flat_map(|f| f.to_le_bytes()).collect();
         let b_bytes: Vec<u8> = layer.b.iter().flat_map(|f| f.to_le_bytes()).collect();
