@@ -80,7 +80,10 @@ else:
 
 #### Current CPU Training Step
 
-`train_step_cpu` is a placeholder that returns a simulated decreasing loss: `1.0 / (1.0 + step * 0.1) + |sin(step * 0.1)| * 0.1`. The actual CPU training integration with `lattice-fann`'s `BackpropTrainer` is not yet wired (marked as placeholder in the comment). The interface contract and lifecycle are fully defined.
+`adapt_cpu` propagates `TuneError::Training` when it reaches `train_step_cpu`
+(#968). The earlier implementation simulated decreasing loss. The current
+step returns no loss and changes no weights. Use `train_grad_full` for LoRA
+fine-tuning.
 
 ### Alternatives Considered
 
@@ -102,7 +105,7 @@ else:
 
 ### Negative
 
-- CPU training step is a placeholder — the actual `BackpropTrainer` integration is not wired. The CPU path currently returns synthetic loss and does not modify any weights.
+- CPU adaptation still needs a training step backed by a model.
 - `JitStrategy::LowRank` defines the concept but the layer-level LoRA matrix management is not implemented (no in-memory delta matrices are created; `freeze` just marks all layers as frozen). Full LowRank JIT requires creating and training `(A, B)` delta pairs in memory.
 - `adapt_cpu` and `adapt_gpu` duplicate the timeout + patience loop structure. A shared inner loop helper would reduce this duplication.
 

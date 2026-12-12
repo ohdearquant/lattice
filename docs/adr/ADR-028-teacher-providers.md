@@ -135,16 +135,15 @@ pub trait Teacher {
 provider set. If provider count exceeds 6-8, this alternative should be revisited. The
 `Custom(String)` variant provides escape hatch for unforeseen providers.
 
-## Implementation status (2026-06-24)
+## Implementation status (2026-12-12)
 
-`TeacherConfig`, `TeacherProvider`, and `EndpointSecurity` are implemented at
-`crates/tune/src/distill/teacher/config.rs` and `security.rs`. However, actual HTTP API calls
-to teacher providers are placeholders. `crates/tune/src/distill/pipeline/distill.rs:12` states:
-"This is a placeholder implementation. The actual API calls would need to be implemented with a
-proper HTTP client like `reqwest`." No `reqwest` or HTTP client dependency is wired. The
-`DistillationPipeline::label_single` and `label_batch` methods do not make real network calls.
+`DistillationPipeline::label_single` returns `TuneError::TeacherApi` because no
+live provider transport is configured. `label_batch` records a failed result
+for each input. Neither calls a provider. The optional `simulated-teacher`
+feature exposes separate, explicitly simulated methods.
 
 ## References
 
-- TeacherConfig: `crates/tune/src/distill/teacher.rs`
-- EndpointSecurity: `crates/tune/src/distill/teacher.rs`
+- `TeacherConfig` and `TeacherProvider` in `crates/tune/src/distill/teacher/config.rs` and `mod.rs`
+- `EndpointSecurity` in `crates/tune/src/distill/teacher/security.rs`
+- Labeling methods in `crates/tune/src/distill/pipeline/distill.rs`
