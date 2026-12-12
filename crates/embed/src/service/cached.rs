@@ -4,7 +4,8 @@
 //! retrieval. See `docs/service.md` for the lookup and fill algorithm.
 
 use super::{
-    EmbeddingRole, EmbeddingService, EmbeddingsWithReport, TokenCount, ValidatedTextBatch,
+    BatchIdentity, EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity, EmbeddingsWithReport,
+    TokenCount, ValidatedTextBatch, VectorSpaceId,
 };
 use crate::error::Result;
 use crate::model::EmbeddingModel;
@@ -39,10 +40,7 @@ impl<S: EmbeddingService> CachedEmbeddingService<S> {
 
     /// **Unstable**: constructor signature may change when cache config becomes a struct.
     pub fn with_default_cache(inner: Arc<S>) -> Self {
-        Self {
-            inner,
-            cache: crate::cache::EmbeddingCache::with_default_capacity(),
-        }
+        Self::new(inner, crate::cache::DEFAULT_CACHE_CAPACITY)
     }
 
     /// **Unstable**: returns internal `CacheStats` type which is itself Unstable.
@@ -61,8 +59,10 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
     async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
         // Generic has its own role tag — see docs/service.md.
         let texts = ValidatedTextBatch::new(texts)?;
-        self.cache_and_embed(texts, model, EmbeddingRole::Generic)
-            .await
+        Ok(self
+            .cache_and_embed(texts, model, EmbeddingRole::Generic, false)
+            .await?
+            .embeddings)
     }
 
     /// Override: cache under the role key rather than prefixing here.
@@ -75,8 +75,10 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
         model: EmbeddingModel,
         role: EmbeddingRole,
     ) -> Result<Vec<Vec<f32>>> {
-        let texts = ValidatedTextBatch::new(texts)?;
-        self.cache_and_embed(texts, model, role).await
+        Ok(self
+            .cache_and_embed(ValidatedTextBatch::new(texts)?, model, role, false)
+            .await?
+            .embeddings)
     }
 
     async fn embed_with_role_prevalidated(
@@ -85,7 +87,38 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
         model: EmbeddingModel,
         role: EmbeddingRole,
     ) -> Result<Vec<Vec<f32>>> {
-        self.cache_and_embed(texts, model, role).await
+        Ok(self
+            .cache_and_embed(texts, model, role, false)
+            .await?
+            .embeddings)
+    }
+
+    async fn embed_with_identity(
+        &self,
+        texts: &[String],
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        self.cache_and_embed(ValidatedTextBatch::new(texts)?, model, role, true)
+            .await
+    }
+
+    async fn embed_with_identity_prevalidated(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        self.cache_and_embed(texts, model, role, true).await
+    }
+
+    fn confirms_identity(
+        &self,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+        id: &VectorSpaceId,
+    ) -> bool {
+        self.inner.confirms_identity(model, role, id)
     }
 
     /// Forwarded to the wrapped service: token counts do not depend on the vector cache.
@@ -147,79 +180,101 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
         texts: ValidatedTextBatch<'_>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<Vec<f32>>> {
+        identified: bool,
+    ) -> Result<EmbeddingsWithIdentity> {
         use crate::error::EmbedError;
 
         // Fast path: bypass cache entirely when disabled (no key computation, no locking)
         if !self.cache.is_enabled() {
-            return self
-                .inner
-                .embed_with_role_prevalidated(texts, model, role)
-                .await;
+            return self.delegate(texts, model, role, identified).await;
         }
 
         // Compute cache keys — include the active dimension (for MRL models) and role.
         let model_config = self.inner.model_config(model);
-        let keys: Vec<_> = (0..texts.len())
-            .map(|index| self.cache.compute_key(texts.get(index), model_config, role))
-            .collect();
+        let mut misses = Vec::new();
+        let mut embeddings = Vec::with_capacity(texts.len());
+        let mut binding: Option<BatchIdentity> = None;
+        let mut include = |evidence: BatchIdentity| match &binding {
+            None => binding = Some(evidence),
+            Some(prior) if prior.known_match(&evidence) => {}
+            _ => binding = Some(BatchIdentity::Unavailable),
+        };
 
-        // Check cache for all texts — returns Arc<[f32]> refs (O(1) per hit)
-        let cached = self.cache.get_many(&keys);
-
-        let mut to_embed = Vec::new();
-        let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-
-        for (i, cached_emb) in cached.into_iter().enumerate() {
-            if let Some(arc) = cached_emb {
-                results[i] = Some(arc.to_vec());
+        for index in 0..texts.len() {
+            let key = self.cache.compute_key(texts.get(index), model_config, role);
+            if let Some((vector, evidence)) = self.cache.get_entry(&key) {
+                embeddings.push(vector.to_vec());
+                if identified {
+                    include(evidence);
+                }
             } else {
-                to_embed.push(i);
+                misses.push((index, key));
+                embeddings.push(Vec::new());
             }
         }
 
-        // If all cached, return immediately
-        if to_embed.is_empty() {
-            debug!("all {} texts found in cache", texts.len());
-            // SAFETY: All slots are Some because we only reach here when to_embed is empty,
-            // meaning every text was found in cache and had results[i] = Some(...) assigned.
-            return Ok(results.into_iter().flatten().collect());
+        let hits = texts.len() - misses.len();
+        if !misses.is_empty() {
+            debug!("{} texts cached, {} need embedding", hits, misses.len());
+            // Embed missing texts; the wrapped service applies the role instruction.
+            let subset: Vec<_> = misses.iter().map(|&(i, _)| texts.get(i)).collect();
+            let fresh = self
+                .delegate(texts.borrowed_subset(&subset), model, role, identified)
+                .await?;
+
+            // FP-035: validate count before zipping — a count mismatch would silently
+            // drop slots via zip() and return fewer embeddings than requested.
+            if fresh.embeddings.len() != misses.len() {
+                return Err(EmbedError::InferenceFailed(format!(
+                    "embedding service returned {} vectors for {} inputs",
+                    fresh.embeddings.len(),
+                    misses.len()
+                )));
+            }
+            for ((index, key), row) in misses.into_iter().zip(fresh.embeddings) {
+                self.cache
+                    .put_entry(key, row.as_slice(), fresh.identity.clone());
+                embeddings[index] = row;
+            }
+            include(fresh.identity);
+        } else {
+            debug!("all {} texts found in cache", hits);
         }
 
-        debug!(
-            "{} texts cached, {} need embedding",
-            texts.len() - to_embed.len(),
-            to_embed.len()
-        );
-
-        // Embed missing texts; the wrapped service applies the role instruction.
-        let texts_to_embed: Vec<&str> = to_embed.iter().map(|&index| texts.get(index)).collect();
-        let new_embeddings = self
-            .inner
-            .embed_with_role_prevalidated(texts.borrowed_subset(&texts_to_embed), model, role)
-            .await?;
-
-        // FP-035: validate count before zipping — a count mismatch would silently
-        // drop slots via zip() and return fewer embeddings than requested.
-        if new_embeddings.len() != to_embed.len() {
-            return Err(EmbedError::InferenceFailed(format!(
-                "embedding service returned {} vectors for {} inputs",
-                new_embeddings.len(),
-                to_embed.len()
-            )));
+        // Recheck after any await. Only the producing call can supply missing evidence.
+        let mut identity = binding.unwrap_or_default();
+        if hits > 0
+            && let BatchIdentity::Known(id) = &identity
+            && !self.inner.confirms_identity(model, role, id)
+        {
+            identity = BatchIdentity::Unavailable;
         }
+        Ok(EmbeddingsWithIdentity {
+            embeddings,
+            identity,
+        })
+    }
 
-        let mut cache_entries = Vec::with_capacity(to_embed.len());
-        for (i, embedding) in to_embed.into_iter().zip(new_embeddings.into_iter()) {
-            cache_entries.push((keys[i], embedding.clone()));
-            results[i] = Some(embedding);
+    async fn delegate(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+        identified: bool,
+    ) -> Result<EmbeddingsWithIdentity> {
+        if identified {
+            return self
+                .inner
+                .embed_with_identity_prevalidated(texts, model, role)
+                .await;
         }
-        self.cache.put_many(cache_entries);
-
-        // SAFETY: All slots are guaranteed to be Some at this point:
-        // - Cached items were assigned via results[i] = Some(arc.to_vec())
-        // - Non-cached items were assigned via results[i] = Some(embedding) in the loop above
-        Ok(results.into_iter().flatten().collect())
+        Ok(EmbeddingsWithIdentity {
+            embeddings: self
+                .inner
+                .embed_with_role_prevalidated(texts, model, role)
+                .await?,
+            identity: BatchIdentity::Unavailable,
+        })
     }
 }
 

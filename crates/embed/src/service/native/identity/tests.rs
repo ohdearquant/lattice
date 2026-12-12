@@ -341,6 +341,68 @@ impl Inputs {
     }
 }
 
+#[tokio::test]
+async fn native_identity_survives_nested_hits_after_file_replacement() {
+    use crate::service::{
+        BatchIdentity, CachedEmbeddingService, reset_validate_texts_calls, validate_texts_calls,
+    };
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let missing = NativeEmbeddingService::with_bge_small_directory(dir.path());
+    let failed: &dyn EmbeddingService = &missing;
+    assert!(matches!(
+        failed
+            .embed_with_identity(
+                &["raw".into()],
+                EmbeddingModel::BgeSmallEnV15,
+                EmbeddingRole::Generic
+            )
+            .await,
+        Err(EmbedError::ModelInitialization(_))
+    ));
+    let original = Inputs::new(false, 0);
+    original.write(dir.path());
+    let model = EmbeddingModel::BgeSmallEnV15;
+    let role = EmbeddingRole::Query;
+    let texts = ["hello".into()];
+    for mode in [IdentityMode::Full, IdentityMode::Header] {
+        let native = Arc::new(
+            NativeEmbeddingService::with_bge_small_directory(dir.path())
+                .with_identity_mode(mode)
+                .unwrap(),
+        );
+        let direct = result(&native, role).await;
+        let inner = Arc::new(CachedEmbeddingService::new(native.clone(), 64));
+        let outer = CachedEmbeddingService::new(inner, 64);
+        let file = dir.path().join("model.safetensors");
+        let replace = |bytes: &[u8]| {
+            let replacement = dir.path().join("new");
+            std::fs::write(&replacement, bytes).unwrap();
+            std::fs::rename(replacement, &file).unwrap();
+        };
+        let service: &dyn EmbeddingService = &outer;
+        for hit in 0..=1 {
+            if hit == 1 {
+                replace(&Inputs::new(true, 0).weights);
+            }
+            reset_validate_texts_calls();
+            let batch = service
+                .embed_with_identity(&texts, model, role)
+                .await
+                .unwrap();
+            assert_eq!(validate_texts_calls(), 1);
+            assert_eq!(batch.embeddings, direct.embeddings);
+            let BatchIdentity::Known(id) = batch.identity else {
+                panic!("missing evidence")
+            };
+            assert_eq!(id.as_str(), known(&direct.identity));
+            assert!(!service.confirms_identity(EmbeddingModel::BgeBaseEnV15, role, &id));
+            assert_eq!(outer.cache_stats().hits, hit);
+        }
+        replace(&original.weights);
+    }
+}
+
 async fn result(service: &NativeEmbeddingService, role: EmbeddingRole) -> IdentifiedEmbeddings {
     service
         .embed_identified(&["hello".into()], EmbeddingModel::BgeSmallEnV15, role)

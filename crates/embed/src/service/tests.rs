@@ -19,6 +19,53 @@ fn test_max_text_chars_deprecated_alias_matches() {
     assert_eq!(MAX_TEXT_CHARS, MAX_TEXT_BYTES);
 }
 
+#[tokio::test]
+async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects() {
+    struct Override(std::sync::atomic::AtomicUsize);
+    use std::sync::atomic::Ordering::Relaxed;
+    #[async_trait]
+    impl EmbeddingService for Override {
+        async fn embed(&self, _: &[String], _: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
+            panic!("role override was bypassed")
+        }
+        async fn embed_with_role(
+            &self,
+            texts: &[String],
+            model: EmbeddingModel,
+            role: EmbeddingRole,
+        ) -> Result<Vec<Vec<f32>>> {
+            self.0.fetch_add(1, Relaxed);
+            assert_eq!(role, EmbeddingRole::Query);
+            assert_eq!(model, EmbeddingModel::MultilingualE5Small);
+            validate_texts(texts)?;
+            assert_eq!(texts, ["raw"]);
+            Ok(vec![vec![3.]])
+        }
+        fn supports_model(&self, _: EmbeddingModel) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "role override"
+        }
+    }
+    let probe = Override(Default::default());
+    let service: &dyn EmbeddingService = &probe;
+    let model = EmbeddingModel::MultilingualE5Small;
+    let query = EmbeddingRole::Query;
+    let batch = service
+        .embed_with_identity(&["raw".into()], model, query)
+        .await
+        .unwrap();
+    assert_eq!(batch.embeddings, [vec![3.]]);
+    assert!(matches!(batch.identity, BatchIdentity::Unavailable));
+    assert!(!batch.identity.known_match(&batch.identity));
+    assert!(matches!(
+        service.embed_with_identity(&[], model, query).await,
+        Err(EmbedError::InvalidInput(_))
+    ));
+    assert_eq!(probe.0.load(Relaxed), 2);
+}
+
 /// An implementor that overrides only the required methods.
 struct PlainService;
 
