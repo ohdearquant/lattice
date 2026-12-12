@@ -56,6 +56,7 @@ fn validate_q8_args(
 /// Quantize an f32 vector to int8 with a single global scale.
 ///
 /// Returns `(quantized_vector, scale)` where `x[i] ≈ quantized[i] * scale`.
+/// Tiny inputs use a representable scale large enough to cover the peak.
 pub fn quantize_vec_q8(x: &[f32]) -> (Vec<i8>, f32) {
     let mut x_q = Vec::with_capacity(x.len());
     let x_scale = quantize_vec_q8_into(x, &mut x_q);
@@ -371,19 +372,35 @@ pub fn matmul_q8_neon(x: &[f32], weights: &[u8], n: usize, k: usize) -> Vec<f32>
 ///
 /// Quantize `x` into `x_q`, reusing its allocated capacity. Returns x_scale.
 pub fn quantize_vec_q8_into(x: &[f32], x_q: &mut Vec<i8>) -> f32 {
-    let max_abs = x.iter().copied().fold(0.0f32, |m, v| m.max(v.abs()));
-    if max_abs == 0.0 {
-        x_q.clear();
-        x_q.resize(x.len(), 0);
+    x_q.resize(x.len(), 0);
+    quantize_q8(x, x_q, |q| q)
+}
+
+fn quantize_q8<T: Copy>(input: &[f32], codes: &mut [T], encode: impl Fn(i8) -> T) -> f32 {
+    let peak = input.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    if peak == 0.0 {
+        codes.fill(encode(0));
         return 0.0;
     }
-    let x_scale = max_abs / 127.0;
-    let inv = 1.0 / x_scale;
-    x_q.resize(x.len(), 0);
-    for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
-        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+    let mut scale = peak / 127.0;
+    let inv = scale.recip();
+    let quantize = |v: f32| encode(v.round().clamp(-127.0, 127.0) as i8);
+    let pairs = codes.iter_mut().zip(input);
+    if inv.is_infinite() {
+        // The nearest scale can round down to zero or leave the peak out
+        // of range. Compare exactly before moving up one subnormal step.
+        if f64::from(scale) * 127.0 < f64::from(peak) {
+            scale = scale.next_up();
+        }
+        for (q, &v) in pairs {
+            *q = quantize(v / scale);
+        }
+    } else {
+        for (q, &v) in pairs {
+            *q = quantize(v * inv);
+        }
     }
-    x_scale
+    scale
 }
 
 /// **Unstable**: allocation-free Q8_0 matmul; dispatch logic may change.
@@ -468,18 +485,10 @@ pub fn pack_weights_q8(weights: &[f32], n: usize, k: usize) -> Result<Vec<u8>, I
                     )));
                 }
             }
-            let max_abs = block_data
-                .iter()
-                .copied()
-                .fold(0.0f32, |m, v| m.max(v.abs()));
-            let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
-            let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-
             let off = b * Q8_0_BLOCK_BYTES;
-            dst[off..off + 4].copy_from_slice(&scale.to_ne_bytes());
-            for i in 0..QK8_0 {
-                dst[off + 4 + i] = (block_data[i] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
-            }
+            let (scale_bytes, codes) = dst[off..off + Q8_0_BLOCK_BYTES].split_at_mut(4);
+            let scale = quantize_q8(block_data, codes, |q| q as u8);
+            scale_bytes.copy_from_slice(&scale.to_ne_bytes());
         }
     }
 
