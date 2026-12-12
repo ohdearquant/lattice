@@ -6,6 +6,7 @@
 use super::super::engine::{MOE_ROUTE_MAX_EXPERTS, MOE_ROUTE_MAX_TOP_K, moe_device_route_buffer};
 use super::super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
+use crate::forward::signpost::Scope;
 use crate::model::qwen35::{MoeLayerWeights, MoeRouter, RoutedExperts, SharedExpert};
 
 const HIDDEN: usize = 512;
@@ -186,7 +187,7 @@ fn expected_choice(gamma: f32) -> usize {
     if 1.0 + gamma > 0.0 { 0 } else { 1 }
 }
 
-fn run_routing_freshness(mask: &[bool], gammas: &[f32]) {
+fn run_routing_freshness(mask: &[bool], gammas: &[f32], host_layer: Option<usize>) {
     let layers: Vec<_> = gammas
         .iter()
         .map(|gamma| EagerLayer {
@@ -215,6 +216,12 @@ fn run_routing_freshness(mask: &[bool], gammas: &[f32]) {
     let mut state = MetalQwen35State::new(&weights, &cfg, 16).expect("Eager MoE fixture");
     assert_eq!(state.engine.layer_weights.len(), gammas.len());
     assert_every_layer_has_a_device_route(&state);
+    if let Some(index) = host_layer {
+        let MetalFfnWeights::Moe(moe) = &mut state.engine.layer_weights[index].1.ffn else {
+            panic!("expected an MoE layer");
+        };
+        moe.device_route = None;
+    }
 
     arm_moe_routing_trace();
     let tokens = [0u32, 1, 2];
@@ -224,11 +231,14 @@ fn run_routing_freshness(mask: &[bool], gammas: &[f32]) {
         assert!(logits.iter().all(|value| value.is_finite()));
     }
     let trace = take_moe_routing_trace();
-    let runs = take_moe_router_runs_for_test();
+    let host_runs = if host_layer.is_some() {
+        tokens.len()
+    } else {
+        0
+    };
     assert_eq!(
-        runs,
-        (0, tokens.len() * gammas.len()),
-        "every MoE layer of every token must take the device route"
+        take_moe_router_runs_for_test(),
+        (host_runs, tokens.len() * gammas.len() - host_runs)
     );
     assert_eq!(trace.len(), tokens.len() * gammas.len());
     for (index, record) in trace.iter().enumerate() {
@@ -251,12 +261,19 @@ fn run_routing_freshness(mask: &[bool], gammas: &[f32]) {
 
 #[test]
 fn device_route_reads_completed_current_layer_norm() {
-    run_routing_freshness(&[true, true], &[0.0, -2.0]);
+    run_routing_freshness(&[true, true], &[0.0, -2.0], None);
 }
 
 #[test]
 fn device_route_trace_names_original_layer_indices_under_a_mask() {
-    run_routing_freshness(&[true, false, true], &[0.0, -2.0]);
+    run_routing_freshness(&[true, false, true], &[0.0, -2.0], None);
+}
+
+#[test]
+fn device_route_publication_preserves_order_across_a_host_router() {
+    // The CPU record is appended as soon as its norm is visible. The first
+    // device record must already be in the trace when that happens.
+    run_routing_freshness(&[true; 3], &[0.0, -2.0, 0.0], Some(1));
 }
 
 #[test]
@@ -278,9 +295,22 @@ fn device_route_trace_is_empty_when_disarmed() {
     let logits = state.forward_step(0, 0);
     assert!(logits.iter().all(|value| value.is_finite()));
     assert_eq!(take_moe_router_runs_for_test(), (0, 1));
-    MOE_DEVICE_ROUTE_PENDING.with(|pending| {
-        assert!(
-            pending.borrow().is_empty(),
+    let MetalFfnWeights::Moe(moe) = &state.engine.layer_weights[0].1.ffn else {
+        panic!("expected an MoE layer");
+    };
+    let route = moe.device_route.as_ref().unwrap();
+    StepCommand::run(&state.engine.queue, Scope::NotDecode, false, |command| {
+        let (_, actual) = command.device_route(
+            &state.engine.device,
+            route,
+            0,
+            0,
+            MoeRouteLayout::new(moe.top_k),
+        );
+        assert_eq!(actual.contents(), route.contents());
+        assert_eq!(
+            command.pending_routes().len(),
+            0,
             "a disarmed trace must not retain route buffers"
         );
     });
@@ -906,14 +936,15 @@ fn device_route_routed_gemv_uses_each_rank_and_projection() {
 
 // Synthetic repeated-layer scheduling: this does not claim that production
 // currently encodes several MoE tokens in one command buffer.
-fn encode_route_witness_token<'a>(
+fn encode_route_witness_token(
     state: &mut MetalQwen35State,
-    enc: &'a ComputeCommandEncoderRef,
+    command: &mut StepCommand<'_>,
     input: &Buffer,
     zeros: &Buffer,
     position: usize,
     cfg: &Qwen35Config,
-) -> &'a ComputeCommandEncoderRef {
+) {
+    let enc = command.encoder();
     // The copies run on the GPU in encoder order; changing shared memory from
     // the CPU before submission would make both router calls see the last input.
     state.dispatch_copy(
@@ -929,12 +960,16 @@ fn encode_route_witness_token<'a>(
         HIDDEN as u32,
     );
     let mut profile = StepProfile::default();
-    state.encode_mlp_block(enc, 0, 0, position, cfg, &mut profile, false, |_| {
-        panic!("route witness must not fall back to the host router")
-    })
+    state.encode_mlp_block(command, 0, 0, position, cfg, &mut profile, false);
 }
 
-fn run_route_publication_witness(two_tokens_in_one_command: bool) {
+enum Schedule {
+    Separate,
+    Together,
+    Split,
+}
+
+fn run_route_publication_witness(schedule: Schedule) {
     let scale = 1.0 / HIDDEN as f32;
     let layers = [EagerLayer {
         gamma: 0.0,
@@ -985,34 +1020,41 @@ fn run_route_publication_witness(two_tokens_in_one_command: bool) {
     let queue = state.engine.queue.clone();
     arm_moe_routing_trace();
 
-    if two_tokens_in_one_command {
-        let cmd = queue.new_command_buffer();
-        let mut enc = cmd.new_compute_command_encoder();
-        for (position, input) in input_buffers.iter().enumerate() {
-            enc = encode_route_witness_token(&mut state, enc, input, &zeros, position, &cfg);
+    let published = || MOE_ROUTING_TRACE.with(|t| t.borrow().as_ref().unwrap().len());
+    let mut encode = |command: &mut StepCommand<'_>, pos| {
+        encode_route_witness_token(&mut state, command, &input_buffers[pos], &zeros, pos, &cfg);
+    };
+    match schedule {
+        Schedule::Separate => {
+            for position in 0..2 {
+                StepCommand::run(&queue, Scope::NotDecode, false, |command| {
+                    encode(command, position);
+                    assert_eq!(published(), position);
+                    assert_eq!(command.pending_routes().len(), 1);
+                });
+                assert_eq!(published(), position + 1);
+            }
         }
-        enc.end_encoding();
-        MOE_DEVICE_ROUTE_PENDING.with(|pending| {
-            let pending = pending.borrow();
-            assert_eq!(pending.len(), 2);
-            assert_ne!(pending[0].3.contents(), pending[1].3.contents());
-        });
-        cmd.commit();
-        cmd.wait_until_completed();
-        assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
-        // SAFETY: the command buffer containing both route writes completed.
-        unsafe { publish_moe_device_routes() };
-    } else {
-        for (position, input) in input_buffers.iter().enumerate() {
-            let cmd = queue.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
-            let enc = encode_route_witness_token(&mut state, enc, input, &zeros, position, &cfg);
-            enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-            assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
-            // SAFETY: this token's route write completed before publication.
-            unsafe { publish_moe_device_routes() };
+        Schedule::Together => {
+            StepCommand::run(&queue, Scope::NotDecode, false, |command| {
+                encode(command, 0);
+                encode(command, 1);
+                assert_eq!(published(), 0);
+                let pending: Vec<_> = command.pending_routes().collect();
+                assert_eq!(pending.len(), 2);
+                assert_ne!(pending[0].contents(), pending[1].contents());
+            });
+        }
+        Schedule::Split => {
+            StepCommand::run(&queue, Scope::NotDecode, true, |command| {
+                encode(command, 0);
+                assert_eq!(published(), 0);
+                command.split();
+                assert_eq!(command.pending_routes().len(), 0);
+                assert_eq!(published(), 1);
+                encode(command, 1);
+                assert_eq!(published(), 1);
+            });
         }
     }
     assert_eq!(
@@ -1041,10 +1083,15 @@ fn run_route_publication_witness(two_tokens_in_one_command: bool) {
 
 #[test]
 fn device_route_publication_per_command_control() {
-    run_route_publication_witness(false);
+    run_route_publication_witness(Schedule::Separate);
 }
 
 #[test]
 fn device_route_publication_two_tokens_one_command_witness() {
-    run_route_publication_witness(true);
+    run_route_publication_witness(Schedule::Together);
+}
+
+#[test]
+fn device_route_publication_flushes_only_the_completed_group() {
+    run_route_publication_witness(Schedule::Split);
 }

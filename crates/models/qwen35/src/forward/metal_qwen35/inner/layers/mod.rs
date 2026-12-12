@@ -122,8 +122,8 @@ impl MetalQwen35State {
     /// Dispatches: fused residual-add-norm → gate_up_proj GEMV → LoRA(gate/up) →
     /// silu_mul → down_proj GEMV → LoRA(down) → residual-add-copy.
     ///
-    /// The caller completes the encoded norm before returning a fresh encoder
-    /// from `complete_norm`; only MoE layers invoke that boundary.
+    /// Only a host-routed MoE layer needs to split the command before
+    /// reading the encoded norm on the CPU.
     ///
     /// # Preconditions
     /// - `self.session.activations.residual` holds the post-attention residual.
@@ -132,23 +132,22 @@ impl MetalQwen35State {
     ///
     /// # Postconditions
     /// - `self.session.activations.residual` and `.hidden` hold the post-FFN state.
-    pub(super) fn encode_mlp_block<'a>(
+    pub(super) fn encode_mlp_block(
         &mut self,
-        mut enc: &'a ComputeCommandEncoderRef,
+        command: &mut StepCommand<'_>,
         compact_idx: usize,
         layer_idx: usize,
         position: usize,
         cfg: &Qwen35Config,
         prof: &mut StepProfile,
         profiling: bool,
-        complete_norm: impl FnOnce(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
-    ) -> &'a ComputeCommandEncoderRef {
+    ) {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let (_, common_w) = &self.engine.layer_weights[compact_idx];
         let mlp_t0 = profiling.then(std::time::Instant::now);
         self.dispatch_fused_residual_add_norm(
-            enc,
+            command.encoder(),
             &self.session.activations.residual,
             &self.session.activations.attn_out,
             &self.session.activations.residual,
@@ -165,8 +164,9 @@ impl MetalQwen35State {
             MetalFfnWeights::Dense { .. } => false,
         };
         if matches!(&common_w.ffn, MetalFfnWeights::Moe(_)) && !device_route {
-            enc = complete_norm(enc);
+            prof.gpu_mlp_us += command.split();
         }
+        let enc = command.encoder();
         // SAFETY: FFN weight buffers are live for the command buffer lifetime.
         match &common_w.ffn {
             MetalFfnWeights::Dense {
@@ -230,12 +230,12 @@ impl MetalQwen35State {
                 let moe_ptr = moe_bufs.as_ref() as *const MoeMetalBuffers;
                 // SAFETY: layer_weights owns moe_bufs for the command buffer's lifetime.
                 unsafe {
-                    self.encode_moe_ffn_device(enc, &*moe_ptr, layer_idx, position);
+                    self.encode_moe_ffn_device(command, &*moe_ptr, layer_idx, position);
                 }
             }
             MetalFfnWeights::Moe(moe_bufs) => {
                 let moe_ptr = moe_bufs.as_ref() as *const MoeMetalBuffers;
-                // SAFETY: layer_weights owns moe_bufs; complete_norm waited for
+                // SAFETY: layer_weights owns moe_bufs; the command split waited for
                 // this layer's norm before the CPU reads the shared hidden buffer.
                 unsafe {
                     self.encode_moe_ffn(enc, &*moe_ptr, cfg, layer_idx, position);
@@ -243,7 +243,7 @@ impl MetalQwen35State {
             }
         }
         self.dispatch_add_and_copy(
-            enc,
+            command.encoder(),
             &self.session.activations.ffn_out,
             &self.session.activations.residual,
             &self.session.activations.hidden,
@@ -252,7 +252,6 @@ impl MetalQwen35State {
         if let Some(t0) = mlp_t0 {
             prof.mlp_us += t0.elapsed().as_micros();
         }
-        enc
     }
 
     /// Encode a MoE FFN step into an already-open compute command encoder.

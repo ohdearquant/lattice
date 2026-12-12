@@ -3,7 +3,6 @@ use super::super::{
     GdnStateCopyKind, GdnStateTrafficCounters, GdnStateTrafficReport, GdnStateTrafficScope,
 };
 use super::MetalQwen35State;
-use super::layers::moe_device_route::MoeRouteLayout;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Dispatch/readback-site counters for the Metal path-proof probe.
@@ -287,7 +286,7 @@ pub struct MoeRoutingTraceRecord {
 
 thread_local! {
     /// Optional per-token routing-divergence trace collector for
-    /// `encode_moe_ffn`'s CPU top-k selection (#682 Stage 4 instrumentation
+    /// CPU and device top-k selections (#682 Stage 4 instrumentation
     /// seam). Same arm/drain-via-free-function shape as
     /// `FORCED_MOE_EXPERTS_FOR_TEST` above, but NOT `#[cfg(test)]`-gated:
     /// production harnesses (e.g. `eval_perplexity`) arm it outside of
@@ -300,7 +299,7 @@ thread_local! {
 }
 
 /// Arm the routing-trace collector on this thread: every subsequent
-/// `encode_moe_ffn` call appends one [`MoeRoutingTraceRecord`], until
+/// MoE selection appends one [`MoeRoutingTraceRecord`], until
 /// [`take_moe_routing_trace`] disarms it. Re-arming an already-armed
 /// collector discards any records buffered since the previous arm.
 pub fn arm_moe_routing_trace() {
@@ -310,53 +309,7 @@ pub fn arm_moe_routing_trace() {
 /// Disarm the collector and return every record buffered since the last
 /// [`arm_moe_routing_trace`] call (empty if it was never armed).
 pub fn take_moe_routing_trace() -> Vec<MoeRoutingTraceRecord> {
-    MOE_DEVICE_ROUTE_PENDING.with(|c| c.borrow_mut().clear());
     MOE_ROUTING_TRACE.with(|c| c.borrow_mut().take().unwrap_or_default())
-}
-
-thread_local! {
-    /// Device-route buffers (ADR-053 D3') the armed trace still has to publish,
-    /// as `(layer_idx, token_idx, top_k, route)` in encode order. Each traced
-    /// route owns a distinct buffer, written inside the token's command buffer
-    /// and read only by [`publish_moe_device_routes`] after it completes.
-    pub(super) static MOE_DEVICE_ROUTE_PENDING:
-        std::cell::RefCell<Vec<(usize, usize, usize, metal::Buffer)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Move every pending device route into the armed routing trace, with its
-/// original layer index, token position, rank order and normalized weights.
-///
-/// # Safety
-/// The command buffers that wrote the pending route buffers have completed.
-pub(super) unsafe fn publish_moe_device_routes() {
-    let pending = MOE_DEVICE_ROUTE_PENDING.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    if pending.is_empty() {
-        return;
-    }
-    MOE_ROUTING_TRACE.with(|c| {
-        let mut armed = c.borrow_mut();
-        let Some(trace) = armed.as_mut() else {
-            return;
-        };
-        for (layer_idx, token_idx, top_k, route) in pending {
-            let layout = MoeRouteLayout::new(top_k);
-            // SAFETY: the route buffer is StorageModeShared and holds the full
-            // layout; its writer completed (caller contract).
-            let words = unsafe {
-                std::slice::from_raw_parts(route.contents() as *const u32, layout.weights().end)
-            };
-            trace.push(MoeRoutingTraceRecord {
-                layer_idx,
-                token_idx,
-                selected_ids: words[layout.ids()].iter().map(|&id| id as usize).collect(),
-                gate_weights: words[layout.weights()]
-                    .iter()
-                    .map(|&w| f32::from_bits(w))
-                    .collect(),
-            });
-        }
-    });
 }
 
 #[cfg(test)]

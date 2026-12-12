@@ -95,6 +95,8 @@ const OWNERS: &[OwnerSpec] = &[
     state("gqa", "encode_gqa_layer"),
     state("lora", "dispatch_lora_if_active"),
     state("mlp", "encode_mlp_block"),
+    state("device_route", "encode_moe_ffn_device"),
+    state("gdn_step", "forward_step_gdn_only_dispatch"),
     state("generate", "generate"),
     state(
         "prefix",
@@ -726,7 +728,13 @@ fn retired_closed_call_chains_stay_deleted() {
     );
     count(&population, "gqa", "lora", 4);
     count(&population, "gqa", "mlp", 0);
-    count(&population, "injected", "mlp", 2);
+    population
+        .require_calls(&[
+            call("injected", "mlp", 1),
+            call("gdn_step", "mlp", 1),
+            call("mlp", "device_route", 1),
+        ])
+        .expect("all MoE device encodes must pass through the shared step command");
     let block = body(&population, "gqa");
     let projections = calls(&block)
         .methods

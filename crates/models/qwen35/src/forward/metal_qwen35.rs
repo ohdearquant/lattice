@@ -771,6 +771,7 @@ mod inner {
     mod spec_types;
     mod speculative;
     mod step;
+    mod step_command;
     mod verify;
     mod weights;
 
@@ -802,10 +803,9 @@ mod inner {
         PathProofSnapshot, arm_moe_routing_trace, dump_moe_routing_trace_jsonl,
         take_moe_routing_trace,
     };
-    use diagnostics::{
-        MOE_DEVICE_ROUTE_PENDING, MOE_ROUTING_TRACE, StepProfile, publish_moe_device_routes,
-    };
+    use diagnostics::{MOE_ROUTING_TRACE, StepProfile};
     use gdn_state::{MetalGdnState, MetalGdnStatePrecision, active_gdn_layer_indices};
+    use step_command::StepCommand;
     // Chat message types + the shared ChatML renderer (#668) live at the file
     // top level (module-scope, above `mod inner`) so CPU-only builds can
     // render through the same `format_chat_template` this Metal path uses,
