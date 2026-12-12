@@ -14,6 +14,71 @@
 > to main while this branch was in flight. This document therefore uses the next free number,
 > **ADR-067**. The content is unchanged by the renumber.
 
+## Amendment 3 (2026-12-12) · Observed Metal work per decode token
+
+This amendment defines the two count fields in #168. Amendment 2 still applies.
+The earlier reference to #168 as closed does not establish a complete measurement.
+The existing slope-fit harness currently leaves both counts null.
+
+### Observation boundary
+
+Use the existing opt-in `bench-internals` feature and the existing Metal
+measurement lock. A benchmark explicitly opens an observer on the submitting
+thread before starting the timer around each measured generation call. Read
+elapsed time before closing the observer. Exclude reset, warmup, reporting and
+the observer setup and teardown. Count prefill and decode separately inside
+that boundary. Ordinary builds have no observation code. In an instrumented
+build the observer is inactive by default. Use no new dependency.
+
+Count each successfully committed command buffer once, including a blit-only
+buffer. Count each direct compute dispatch encoded into a committed buffer
+once, independent of grid size. Multiple encoders can share a buffer. An empty
+encoder contributes zero dispatches. A discarded buffer contributes neither
+count. The completion record for each submitted buffer must show success.
+Record a failure if any work cannot be accounted for. In particular, reject
+overlapping observers, unassigned or late submissions, foreign work, overflow,
+failed or missing completions and indirect work without an exact executed count.
+
+Before implementation inventory the reachable submission, dispatch and completion
+sites, including each conditional route. Map each site to an observed event or
+an explicit refusal. Compare a short replay against an independent Metal trace
+or a validated submission ledger. A queue count, layer count, route marker or
+periodic sample alone does not establish coverage.
+
+### Paired observations
+
+Version the records. Keep requested context, actual prompt tokens, prompt and
+model identity, repeat, arm, actual generated tokens, decode steps and the raw
+prefill, decode and total counts for both metrics. Record the context grid,
+estimator, experiment revision and feature state on both sides. Require like
+protocols. For every context and repeat require one full call and one one-token
+call, identical prefill and prefill counts, zero one-token decode steps, and
+exactly `generated_tokens - 1` full-call decode steps. Require at least two
+generated tokens in the full call.
+
+For each metric divide the difference of the full and one-token totals by the
+observed full-call decode steps. Require that the numerator equals the
+independent decode count. Refuse partial, mixed or duplicated records,
+inconsistent identities, invalid arithmetic and incomplete coverage. A legacy
+pair without either counter keeps both nulls.
+
+Report each context's mean of paired ratios alongside the scalar fields
+`decode/dispatches_per_token` and `decode/command_buffers_per_token`. Each scalar
+is the maximum context mean for that metric. Resample the paired repeats within
+each context, keeping both counts together. Recompute every context mean and
+reselect each maximum inside every draw. Use the harness's 2,000 resamples
+and one-sided 95% bounds. Preserve the gate keys and the existing thresholds.
+The combined row still reports `INCOMPLETE` if either TTFT value on either
+side is missing.
+
+### Verification
+
+Controls. A two-buffer replay with two compute encoders, three dispatches and a blit-only second buffer must give (3,2). Omit one dispatch, count encoders, add one reset, include a discarded buffer and swap the arms separately. Each must fail. An eight-token fixture with equal prefill and deltas (21,7) must emit (3,1). Check including missing TTFT remains INCOMPLETE, then synthetic complete rows for +10 dispatch and >2 submits. On the mini, compare identical outputs and observed queues to an independent trace. Pair observer-off against observer-on for timing overhead. If the overhead is material under the existing measurement rules, keep elapsed results from the uninstrumented build and require an independently matched count replay.
+
+Forced token generation, EOS policy, process-level repeats, baseline reproduction
+or replacement, TTFT instrumentation and baseline storage remain separate work.
+No hosted runner or required check is added.
+
 ## Amendment 2 (2026-11-07)
 
 The self-hosted M2 Max runner this ADR is built around will not be provisioned. The maintainer
