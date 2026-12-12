@@ -14,7 +14,8 @@ name: integration-ci
 on:
   pull_request:
     branches: ['integration/**']
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts already run the same Linux check on each head.
+    types: [opened, synchronize, reopened]
 
 concurrency:
   group: integration-ci-${{ github.event.pull_request.number }}
@@ -57,3 +58,32 @@ jobs:
       - run: ./scripts/ci-scoped.sh HEAD^1
         env:
           LATTICE_REQUIRE_DENO: '1'
+
+  # Keep member check names distinct even when a train reuses this head SHA.
+  summary:
+    name: integration summary
+    needs: linux
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Report member coverage
+        env:
+          RESULT: ${{ needs.linux.result }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Integration member
+
+          The train runs the full checks selected by its diff against main.
+
+          | Main check | This member | Deferred to the train |
+          | --- | --- | --- |
+          | ci-gate | Scoped Linux checks ($RESULT) | Full CI, feature-matrix including macOS, msrv (Metal), ios-cross |
+          | parity-gate | Deferred | Linux parity, macOS e2e parity, Metal ratchet, layer-23 golden bridge, PaddleOCR Metal, Q4 and macOS vision |
+          | app-binaries-gate | Deferred | App-shipped binaries and macOS Studio Swift release |
+          | cargo-audit-gate | Deferred | Both dependency audits |
+          | cargo-deny | Deferred | Dependency policy |
+          | typos | Deferred | Spelling |
+          | actionlint | Deferred | Workflow checks |
+          EOF
+          test "$RESULT" = success
