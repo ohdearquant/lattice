@@ -257,6 +257,7 @@ enum LatticeBridge {
         var gdnKeyHeads: Int? = nil
         var gdnValueHeads: Int? = nil
         var intermediateSize: Int? = nil
+        var canTrain = false
         var dtype = format == .bf16 ? "BF16" : "Q4_0"
         if let rawCfg = readConfig(dir.appendingPathComponent("config.json")) {
             // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
@@ -267,6 +268,10 @@ enum LatticeBridge {
             } else {
                 cfg = rawCfg
             }
+            let type = (cfg["model_type"] ?? rawCfg["model_type"]) as? String
+            // train_grad_full stops at layer 23, even for a deeper model.
+            canTrain = format == .bf16 && hasTokenizer && (type == "qwen3_5" || type == "qwen3_5_text")
+                && (cfg["num_hidden_layers"] as? Int) == 24
             hidden = cfg["hidden_size"] as? Int
             vocab = cfg["vocab_size"] as? Int
             // Real max context (HF `max_position_embeddings`). `cfg` is the nested
@@ -323,7 +328,7 @@ enum LatticeBridge {
             attnHeads: attnHeads, kvHeads: kvHeads, headDim: headDim,
             gdnKeyHeads: gdnKeyHeads, gdnValueHeads: gdnValueHeads,
             intermediateSize: intermediateSize,
-            isEmbedding: isEmbedding, adapters: adapters
+            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain
         )
     }
 
@@ -370,7 +375,11 @@ enum LatticeBridge {
     /// never touched, so this is safe even for multi-hundred-MB adapter files.
     ///
     /// Returns nil on any failure (truncated file, bad JSON, missing key, N out of bounds).
-    static func readSafetensorsMetadata(_ url: URL) -> [String: String]? {
+    static func readSafetensorsMetadata(_ url: URL, checkPayload: Bool = false) -> [String: String]? {
+        if checkPayload {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        }
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
 
@@ -388,6 +397,12 @@ enum LatticeBridge {
               let meta = obj["__metadata__"] as? [String: String]
         else { return nil }
 
+        if checkPayload {
+            let end = obj.values.compactMap { ($0 as? [String: Any])?["data_offsets"] as? [UInt64] }
+                .compactMap { $0.count == 2 ? $0.last : nil }.max()
+            guard let end, end > 0, let size = try? handle.seekToEnd(), size >= n + 8,
+                  size - n - 8 == end else { return nil }
+        }
         return meta
     }
 
@@ -611,6 +626,15 @@ enum LatticeBridge {
         }
     }
 
+    static func trainedAdapters(model: String, support: URL) -> [AdapterInfo] {
+        let dir = support.appendingPathComponent("Adapters").appendingPathComponent(model)
+        return discoverAdapters(in: dir).map { adapter in
+            var tagged = adapter
+            tagged.baseModel = model
+            return tagged
+        }
+    }
+
     /// Scan a directory of `.safetensors` adapter files into AdapterInfo.
     /// Excludes sharded model weights (model*.safetensors, model-*-of-*.safetensors,
     /// model.safetensors-*-of-*.safetensors) which are base model files, not adapters.
@@ -730,13 +754,11 @@ final class RunHandle {
 
     func pause() {
         guard process.isRunning else { return }
-        kill(process.processIdentifier, SIGSTOP)
-        isPaused = true
+        if kill(process.processIdentifier, SIGSTOP) == 0 { isPaused = true }
     }
     func resume() {
         guard process.isRunning else { return }
-        kill(process.processIdentifier, SIGCONT)
-        isPaused = false
+        if kill(process.processIdentifier, SIGCONT) == 0 { isPaused = false }
     }
     func stop() {
         guard process.isRunning else { return }

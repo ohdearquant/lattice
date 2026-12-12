@@ -36,6 +36,25 @@ control requires support from the bundled engine. Preview features are labelled.
 6. **Micro-LoRA.** A Preview preset within Train uses the same driver to make a
    small adapter. Explain its limits and compare recorded results.
 
+### Creating an adapter
+
+Pick a full-precision Qwen3.5 model and a folder with `train.jsonl`. Show a
+prompt and completion example, the optional `valid.jsonl` file and the sample
+limits. Start small. Configure steps, rank, first layer, learning rate, alpha,
+context and sample caps. Use the served projections and the trainer's memory
+guard. Turn validation off when there is no validation set. Offer sample
+scoring as the cheaper alternative to scoring the entire training set.
+
+Use `train_grad_full --save` with a fresh path per run. Read the trainer’s
+plain text, including step zero, progress, held-out scores and the saved path.
+Distinguish training mean, per-sample loss and held-out loss. A lower negative
+log likelihood means the trainer predicts the supplied answers more closely.
+Display only observed values. Keep pause, resume, stop, failures, history and
+Finder access together. Publish a saved adapter only after a successful exit,
+a matching receipt and a weight file. Keep adapters separate from model
+folders in Studio’s Application Support directory, indexed by base model.
+Preserve discovery of existing adapters.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).

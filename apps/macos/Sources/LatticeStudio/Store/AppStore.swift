@@ -31,6 +31,9 @@ final class AppStore {
     var runs: [RunRecord] = []
     var liveRun: LiveRun?
     var lastQuant: LiveRun?
+    var lastTrain: LiveRun?
+    var training = TrainConfig()
+    private let saveSession: Bool
     var quantMethod: QuantMethod = .q4
     var quantSeed = String(0xC0FFEE)
     // The RUN CONTROLS / Decode inspector starts OPEN: the approved chat mockup docks it as a
@@ -193,6 +196,7 @@ final class AppStore {
     var serveDisplayPort: Int { serve?.port ?? 11435 }
 
     init(restoringSession: Bool = true) {
+        saveSession = restoringSession
         guard restoringSession else { return }
         runs = Self.loadRunArchive()
         measuredPPL = Self.loadPPLArchive()
@@ -278,11 +282,15 @@ final class AppStore {
         discovery?.cancel()
         discovery = Task.detached {
             let found = LatticeBridge.discoverModels()
-            let foundAdapters: [AdapterInfo]
+            let packages: [AdapterInfo]
             if let root = LatticeBridge.repoRoot {
-                foundAdapters = LatticeBridge.discoverAdapterPackages(in: root.appendingPathComponent("adapters", isDirectory: true))
+                packages = LatticeBridge.discoverAdapterPackages(in: root.appendingPathComponent("adapters", isDirectory: true))
             } else {
-                foundAdapters = []
+                packages = []
+            }
+            let support = AppStore.appSupportDir
+            let foundAdapters = packages + found.filter(\.canTrain).flatMap { model in
+                support.map { LatticeBridge.trainedAdapters(model: model.name, support: $0) } ?? []
             }
             // Attach compatible adapters to each model so the Chat A/B picker
             // (selectedModel.adapters) can offer them; the global list still backs MODELS.
@@ -290,6 +298,9 @@ final class AppStore {
             await MainActor.run {
                 guard !Task.isCancelled else { return }
                 self.models = withAdapters
+                if let id = self.workingModel?.id {
+                    self.workingModel = withAdapters.first { $0.id == id }
+                }
                 self.adapters = foundAdapters
             }
         }
@@ -436,26 +447,33 @@ final class AppStore {
         return run
     }
 
-    private func consume(_ event: LatticeEvent, into run: LiveRun) {
+    func consume(_ event: LatticeEvent, into run: LiveRun) {
         switch event {
         case .trainStep(let s):
-            // Step 0 carries the pre-training NLL, which equals train_done.base_nll
-            // (verified byte-identical against the binary). Capture it on the first event
-            // so "Δ FROM BASE" reads live from step 0 instead of "—" until the run ends.
+            // A baseline can contain only held-out NLL when full training scoring is off.
+            let point = TrainPoint(step: s.step, loss: s.loss, sample: s.sample, valLoss: s.val_loss,
+                                   gradNorm: s.grad_norm, lr: s.lr, tokS: s.tok_s)
+            if let last = run.points.last {
+                guard s.step >= last.step else { return }
+                if s.step == last.step { run.points.removeLast() }
+            }
+            // Step 0 carries the pre-training NLL when the trainer scores the training set.
+            // Capture it before completion so the base score is visible during training.
             // BEST VAL is deliberately NOT tracked here: the trainer computes its final
             // held-out NLL once at completion (eval_valid on the saved final weights, not a
             // best checkpoint), so any running minimum would diverge from the saved adapter
             // and jump at trainDone. The live per-step held-out NLL is already shown in the
             // HELD-OUT well; BEST VAL stays honest-nil until trainDone reports it.
             if s.step == 0 { run.baseNLL = s.loss }
-            run.points.append(TrainPoint(step: s.step, loss: s.loss, valLoss: s.val_loss,
-                                         gradNorm: s.grad_norm, lr: s.lr, tokS: s.tok_s))
+            run.points.append(point)
+            if run.points.count > 512 { run.points.removeFirst() }
         case .trainEval(let e):
             run.bestVal = e.best_val ?? min(run.bestVal ?? e.val_loss, e.val_loss)
         case .trainDone(let d):
-            run.baseNLL = d.base_nll
-            run.bestVal = d.best_val ?? run.bestVal
-            run.savedAdapterPath = d.saved
+            run.baseNLL = d.base_nll ?? run.baseNLL
+            // The human-readable summary reports the final held-out value, not a best checkpoint.
+            run.bestVal = d.best_val ?? run.bestVal ?? run.points.last?.valLoss
+            if let saved = d.saved { run.adapterReceipt = saved }
         case .quantLayer(let q): run.tensor = q
         case .quantDone(let q): run.quantResult = q
         case .genToken(let g):
@@ -504,14 +522,20 @@ final class AppStore {
     }
 
     func finish(_ run: LiveRun, code: Int32) {
-        guard let config = run.quant else { record(run, code: code); return }
+        guard run.quant != nil || run.trainFile != nil else { record(run, code: code); return }
         run.finalizing = true
         run.status = .running
         let success = code == 0 && !run.cancelled
         Task {
             do {
-                run.outputBytes = try await Task.detached { try config.finish(success: success) }.value
-                if run.outputBytes != nil { refreshModels() }
+                if let config = run.quant {
+                    run.outputBytes = try await Task.detached { try config.finish(success: success) }.value
+                } else if let config = run.train, let file = run.trainFile {
+                    let receipt = run.adapterReceipt
+                    run.savedAdapterPath = try await Task.detached {
+                        try config.finish(file, success: success, receipt: receipt)
+                    }.value
+                }
             } catch {
                 run.failureReason = error.localizedDescription
             }
@@ -532,16 +556,18 @@ final class AppStore {
             })
         }
         let rec = RunRecord(
-            id: "\(run.kind.rawValue)-\(Int(run.startedAt.timeIntervalSince1970))",
+            id: UUID().uuidString,
             kind: run.kind, model: run.modelName, status: run.status, startedAt: run.startedAt,
             lastLoss: run.currentLoss, bestVal: run.bestVal,
             durationS: Date().timeIntervalSince(run.startedAt),
-            configSummary: run.quant.map { $0.dryRun ? "Dry run" : $0.outputDir.lastPathComponent }, adapterPath: run.savedAdapterPath
+            configSummary: run.train?.summary ?? run.quant.map { $0.dryRun ? "Dry run" : $0.outputDir.lastPathComponent }, adapterPath: run.savedAdapterPath
         )
         runs.insert(rec, at: 0)
         // Persist the archive immediately after appending the finished record.
-        persistRunArchive()
-        if run.savedAdapterPath != nil { refreshModels() }
+        if saveSession {
+            persistRunArchive()
+            if run.savedAdapterPath != nil || run.outputBytes != nil { refreshModels() }
+        }
         // Fire the completion hook last — status, record, and disk state are all finalised.
         // Used by screens to chain A/B follow-up runs (e.g. base eval → adapter eval).
         run.onComplete?(run)
@@ -709,8 +735,17 @@ final class AppStore {
         return true
     }
 
-    func pauseRun() { handle?.pause(); liveRun?.status = .paused }
-    func resumeRun() { handle?.resume(); liveRun?.status = .running }
+    func pauseRun() {
+        guard let handle, handle.isRunning else { return }
+        handle.pause()
+        if handle.isPaused { liveRun?.status = .paused }
+    }
+
+    func resumeRun() {
+        guard let handle, handle.isRunning else { return }
+        handle.resume()
+        if !handle.isPaused { liveRun?.status = .running }
+    }
     func stopJob() {
         guard let run = liveRun, run.isActive, !run.finalizing else { return }
         run.cancelled = true

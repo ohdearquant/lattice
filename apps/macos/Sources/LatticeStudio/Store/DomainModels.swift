@@ -74,6 +74,7 @@ struct ModelInfo: Identifiable, Equatable {
     var intermediateSize: Int?  // intermediate_size — FFN/MLP inner width (3584 for qwen3.5)
     var isEmbedding: Bool = false
     var adapters: [AdapterInfo] = []
+    var canTrain = false
 }
 
 struct AdapterInfo: Identifiable, Equatable {
@@ -339,7 +340,8 @@ struct RunRecord: Identifiable, Equatable, Codable {
 struct TrainPoint: Identifiable, Equatable {
     var id: Int { step }
     var step: Int
-    var loss: Double
+    var loss: Double?
+    var sample: Int?
     var valLoss: Double?
     var gradNorm: Double?
     var lr: Double?
@@ -355,6 +357,9 @@ final class LiveRun {
     var totalSteps: Int?
 
     // Train
+    var train: TrainConfig?
+    var trainFile: URL?
+    var adapterReceipt: String?
     var points: [TrainPoint] = []
     var bestVal: Double?
     var baseNLL: Double?

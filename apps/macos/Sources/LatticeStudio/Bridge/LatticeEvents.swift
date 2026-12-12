@@ -3,8 +3,8 @@ import Foundation
 // MARK: - The `@@lattice {json}` event protocol
 //
 // CONTRACT shared between the Swift app and the Rust binaries' `--json` mode.
-// The Rust trainer/quantizer prints one line per event, prefixed with the sentinel
-// so it is unambiguous even amid other stdout:
+// train_grad_full emits human-readable lines, including its save receipt.
+// Keep decoding the structured training events for compatibility.
 //
 //   @@lattice {"ev":"train_step","step":420,"loss":0.6121,"lr":1.81e-4,"grad_norm":0.93,"tok_s":1820.0}
 //
@@ -31,7 +31,8 @@ enum LatticeEvent: Equatable {
 
     struct TrainStep: Codable, Equatable {
         var step: Int
-        var loss: Double
+        var loss: Double?
+        var sample: Int?
         var lr: Double?
         var grad_norm: Double?
         var tok_s: Double?
@@ -191,7 +192,11 @@ enum LatticeEventParser {
         guard let tag = try? decoder.decode(EventTag.self, from: data) else { return .unknown(jsonText) }
 
         switch tag.ev {
-        case "train_step":  return (try? decoder.decode(LatticeEvent.TrainStep.self, from: data)).map(LatticeEvent.trainStep) ?? .unknown(jsonText)
+        case "train_step":
+            guard let step = try? decoder.decode(LatticeEvent.TrainStep.self, from: data), step.loss != nil else {
+                return .unknown(jsonText)
+            }
+            return .trainStep(step)
         case "train_eval":  return (try? decoder.decode(LatticeEvent.TrainEval.self, from: data)).map(LatticeEvent.trainEval) ?? .unknown(jsonText)
         case "train_done":  return (try? decoder.decode(LatticeEvent.TrainDone.self, from: data)).map(LatticeEvent.trainDone) ?? .unknown(jsonText)
         case "quant_layer": return (try? decoder.decode(LatticeEvent.QuantLayer.self, from: data)).map(LatticeEvent.quantLayer) ?? .unknown(jsonText)
@@ -288,39 +293,28 @@ enum HumanLineParser {
     // Without validation:
     //   "  step    0  train NLL: 4.1234"
     //   "  step   10  train NLL: 3.80  (delta from base: -0.32)"
-    static let reTrainStepFull = try? NSRegularExpression(
-        pattern: #"^\s*step\s+(\d+)\s+train NLL:\s*([0-9]+(?:\.[0-9]+)?)\s+held-out NLL:\s*([0-9]+(?:\.[0-9]+)?)"#
+    static let reTrainStep = try? NSRegularExpression(
+        pattern: #"^\s*step\s+([0-9]+)\s+(?:train|sample ([0-9]+)) NLL:\s*([0-9]+(?:\.[0-9]+)?)(?:\s+held-out NLL:\s*([0-9]+(?:\.[0-9]+)?))?(?:\s+\([^)]+\))?$"#
     )
-    static let reTrainStepNoVal = try? NSRegularExpression(
-        pattern: #"^\s*step\s+(\d+)\s+train NLL:\s*([0-9]+(?:\.[0-9]+)?)"#
+    static let reTrainBaseline = try? NSRegularExpression(
+        pattern: #"^\s*step\s+([0-9]+)\s+(?:held-out NLL:\s*([0-9]+(?:\.[0-9]+)?)\s+)?\(train scoring off\)$"#
     )
 
     private static func parseTrainStep(_ line: String) -> LatticeEvent? {
-        // Full variant first (with held-out NLL).
-        if let m = reTrainStepFull?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
-            guard let stepR  = Range(m.range(at: 1), in: line),
-                  let lossR  = Range(m.range(at: 2), in: line),
-                  let valR   = Range(m.range(at: 3), in: line),
-                  let step   = Int(line[stepR]),
-                  let loss   = Double(line[lossR]),
-                  let valLoss = Double(line[valR]) else { return nil }
-            return .trainStep(LatticeEvent.TrainStep(
-                step: step, loss: loss, lr: nil, grad_norm: nil, tok_s: nil,
-                val_loss: valLoss, eta_s: nil
-            ))
+        guard line.hasPrefix("step") else { return nil }
+        let baseline = line.hasSuffix("(train scoring off)")
+        let pattern = baseline ? reTrainBaseline : reTrainStep
+        guard let match = pattern?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return nil }
+        func field(_ i: Int) -> Substring? {
+            Range(match.range(at: i), in: line).map { line[$0] }
         }
-        // No-val variant.
-        if let m = reTrainStepNoVal?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
-            guard let stepR = Range(m.range(at: 1), in: line),
-                  let lossR = Range(m.range(at: 2), in: line),
-                  let step  = Int(line[stepR]),
-                  let loss  = Double(line[lossR]) else { return nil }
-            return .trainStep(LatticeEvent.TrainStep(
-                step: step, loss: loss, lr: nil, grad_norm: nil, tok_s: nil,
-                val_loss: nil, eta_s: nil
-            ))
-        }
-        return nil
+        guard let step = field(1).flatMap({ Int($0) }) else { return nil }
+        let sample = baseline ? nil : field(2).flatMap { Int($0) }
+        let loss = baseline ? nil : field(3).flatMap { Double($0) }
+        let held = field(baseline ? 2 : 4).flatMap { Double($0) }
+        guard baseline || field(2) == nil || sample != nil,
+              loss?.isFinite != false, held?.isFinite != false else { return nil }
+        return .trainStep(.init(step: step, loss: loss, sample: sample, val_loss: held))
     }
 
     // MARK: - train_grad_full done lines
@@ -338,6 +332,9 @@ enum HumanLineParser {
     )
 
     private static func parseTrainDone(_ line: String) -> LatticeEvent? {
+        if line.hasPrefix("saved adapter ("), let end = line.range(of: ") → ") {
+            return .trainDone(.init(saved: String(line[end.upperBound...])))
+        }
         guard line.hasPrefix("===") && line.contains("done:") else { return nil }
 
         if let m = reDoneFull?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
@@ -477,10 +474,10 @@ func _latticeParserSelfTest() -> Bool {
     var ok = true
 
     let r1 = LatticeEventParser.parse(line: "  step    5  train NLL: 3.9876  held-out NLL: 4.4321  (train d -0.1358)")
-    if case .trainStep(let s) = r1, s.step == 5, abs(s.loss - 3.9876) < 1e-9, s.val_loss == 4.4321 {} else { ok = false }
+    if case .trainStep(let s) = r1, s.step == 5, abs((s.loss ?? .nan) - 3.9876) < 1e-9, s.val_loss == 4.4321 {} else { ok = false }
 
     let r2 = LatticeEventParser.parse(line: "  step    0  train NLL: 4.1234")
-    if case .trainStep(let s) = r2, s.step == 0, abs(s.loss - 4.1234) < 1e-9, s.val_loss == nil {} else { ok = false }
+    if case .trainStep(let s) = r2, s.step == 0, abs((s.loss ?? .nan) - 4.1234) < 1e-9, s.val_loss == nil {} else { ok = false }
 
     let r3 = LatticeEventParser.parse(line: "=== done: train 4.1234\u{2192}3.1234 (-1.0000)  |  held-out 4.5678\u{2192}4.1000 (-0.4678)  in 12.3s ===")
     if case .trainDone(let d) = r3, let b = d.base_nll, abs(b - 4.1234) < 1e-9,

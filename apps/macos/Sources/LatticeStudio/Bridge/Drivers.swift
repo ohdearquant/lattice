@@ -11,56 +11,102 @@ import Foundation
 // MARK: - TrainConfig
 
 /// Configuration for `train_grad_full` (multi-layer exact-gradient LoRA trainer).
-///
-/// All defaults match the binary's own defaults so omitting a field is equivalent
-/// to not passing the flag. `--json` is always appended to activate the structured
-/// `@@lattice` event protocol (verified emitted by `train_grad_full --json`, 2026-06-21).
+/// The driver defaults to scoring every fifth step and the last one.
 struct TrainConfig {
-    /// Full path to the BF16 model directory (must contain `model.safetensors` / index).
-    var modelDir: URL
     /// Directory containing `train.jsonl` and optionally `valid.jsonl`.
-    var dataDir: URL
+    var dataDir: URL?
+    var hasValidation = false
     /// First materialised (trained) layer index. Default 19 (last 5 of 24 for Qwen3.5-0.8B).
-    var firstLayer: Int = 19
+    var firstLayer = 19
     /// Adam optimizer steps. Default 25.
-    var steps: Int = 25
+    var steps = 25
     /// Learning rate. Default 1e-3.
-    var lr: Double = 1e-3
+    var lr = 1e-3
     /// LoRA rank. Default 8.
-    var rank: Int = 8
+    var rank = 8
     /// LoRA alpha; effective scale = alpha/rank. Default 16.
-    var alpha: Double = 16.0
+    var alpha = 16.0
     /// Max tokens per sample. Default 64.
-    var seqLen: Int = 64
+    var seqLen = 64
     /// Training sample cap. Default 3.
-    var maxTrain: Int = 3
+    var maxTrain = "3"
     /// Held-out validation samples (0 = disabled). Default 16.
-    var maxValid: Int = 16
+    var maxValid = "16"
     /// Print NLL every N steps. Default 5.
-    var logEvery: Int = 5
-    /// When non-nil, the `--save <path>` flag is passed (Rust side in progress).
-    var savePath: URL? = nil
+    var logEvery = "5"
+    var scoreAll = true
 
-    /// The exact argument array passed to the subprocess.
-    var args: [String] {
-        var a: [String] = [
-            "--model-dir", modelDir.path,
-            "--data-dir",  dataDir.path,
-            "--first-layer", String(firstLayer),
-            "--steps",       String(steps),
-            "--lr",          String(lr),
-            "--rank",        String(rank),
-            "--alpha",       String(alpha),
-            "--seq-len",     String(seqLen),
-            "--max-train",   String(maxTrain),
-            "--max-valid",   String(maxValid),
-            "--log-every",   String(logEvery),
-            "--json",         // structured @@lattice event protocol (verified train_grad_full)
-        ]
-        if let save = savePath {
-            a += ["--save", save.path]
+    var settingsError: String? {
+        if !(1...100_000).contains(Int(maxTrain) ?? -1) { return "Enter 1 to 100,000 training examples." }
+        if hasValidation && !(0...100_000).contains(Int(maxValid) ?? -1) { return "Enter 0 to 100,000 held-out examples." }
+        if !(1...1_000).contains(Int(logEvery) ?? -1) { return "Report every 1 to 1,000 steps." }
+        return nil
+    }
+
+    var summary: String {
+        "Rank \(rank) · layers \(firstLayer)–23 · \(steps) steps · \(scoreAll ? "train" : "sample") NLL"
+    }
+
+    private func invalid(_ description: String) -> NSError {
+        NSError(domain: "Lattice.Train", code: 1, userInfo: [NSLocalizedDescriptionKey: description])
+    }
+
+    static func hasData(_ folder: URL, _ name: String) -> Bool {
+        let path = folder.appendingPathComponent(name)
+        guard let file = try? path.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]) else { return false }
+        return file.isRegularFile == true && file.isReadable == true && (file.fileSize ?? 0) > 0
+    }
+
+    /// - Parameter model: Full path to the BF16 model directory (must contain `model.safetensors` / index).
+    func prepare(model: URL, support: URL?) throws -> (file: URL, args: [String]) {
+        guard let dataDir, Self.hasData(dataDir, "train.jsonl") else {
+            throw invalid("Choose a folder with a readable, nonempty train.jsonl file.")
         }
-        return a
+        if let settingsError { throw invalid(settingsError) }
+        if hasValidation && Int(maxValid) != 0 && !Self.hasData(dataDir, "valid.jsonl") {
+            throw invalid("The validation file changed. Choose the folder again or set held-out examples to zero.")
+        }
+        guard let support, LatticeBridge.inspectModelDir(model)?.canTrain == true,
+              LatticeBridge.weightBytes(in: model) != nil else {
+            throw invalid("Check the Qwen3.5 model, tokenizer and Application Support folder.")
+        }
+        let folder = support.appendingPathComponent("Adapters", isDirectory: true)
+            .appendingPathComponent(model.lastPathComponent, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let id = UUID().uuidString
+        let staging = folder.appendingPathComponent(".training-\(id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        let file = staging.appendingPathComponent("LoRA-r\(rank)-\(id.prefix(8)).safetensors")
+        // The exact argument array passed to the subprocess.
+        let args = [
+            "--model-dir", model.path, "--data-dir", dataDir.path,
+            "--first-layer", String(firstLayer), "--steps", String(steps),
+            "--lr", String(lr), "--rank", String(rank), "--alpha", String(alpha),
+            "--seq-len", String(seqLen), "--max-train", maxTrain,
+            "--max-valid", hasValidation ? maxValid : "0", "--log-every", logEvery,
+            "--gdn-modules", "served", "--save", file.path
+        ]
+        return (file, scoreAll ? args : args + ["--no-train-score"])
+    }
+
+    func finish(_ file: URL, success: Bool, receipt: String?) throws -> String? {
+        let staging = file.deletingLastPathComponent()
+        guard staging.lastPathComponent.hasPrefix(".training-") else { throw invalid("Unexpected adapter folder.") }
+        defer {
+            unlink(file.path)
+            rmdir(staging.path)
+        }
+        guard success else { return nil }
+        let output = staging.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent)
+        guard receipt == file.path,
+              let meta = LatticeBridge.readSafetensorsMetadata(file, checkPayload: true),
+              meta["rank"] == String(rank), meta["alpha"].flatMap(Float.init) == Float(alpha) else {
+            throw invalid("The trainer didn’t confirm a complete adapter. Check the run log.")
+        }
+        guard renamex_np(file.path, output.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw invalid("Can’t save the adapter. Check the destination and available space.")
+        }
+        return output.resolvingSymlinksInPath().path
     }
 }
 
@@ -350,20 +396,14 @@ struct DownloadConfig {
 extension AppStore {
 
     /// Launch `train_grad_full` with the given config.
-    ///
-    /// The returned `LiveRun` is already wired into `self.liveRun` and will receive
-    /// events via `consume(_:into:)`.
-    @discardableResult
     @MainActor
-    func startTrain(_ config: TrainConfig) -> LiveRun {
-        let modelName = config.modelDir.lastPathComponent
-        return launch(
-            .trainGradFull,
-            args: config.args,
-            kind: .train,
-            model: modelName,
-            totalSteps: config.steps
-        )
+    func startTrain(_ model: ModelInfo) {
+        let run = LiveRun(kind: .train, modelName: model.name)
+        guard model.canTrain, begin(run) else { return }
+        run.train = training
+        run.totalSteps = training.steps
+        lastTrain = run
+        startPrepared(run, model: model.path)
     }
 
     /// Launch `quantize_q4` or `quantize_quarot` depending on `config.method`.
@@ -374,18 +414,36 @@ extension AppStore {
         guard begin(run) else { return }
         run.quant = config
         lastQuant = run
+        startPrepared(run, model: config.modelDir)
+    }
+
+    @MainActor
+    private func startPrepared(_ run: LiveRun, model: URL) {
         Task {
             do {
-                run.inputBytes = try await Task.detached { try config.prepare() }.value
+                let binary: LatticeBinary
+                let args: [String]
+                if let config = run.train {
+                    let prepared = try await Task.detached {
+                        try config.prepare(model: model, support: AppStore.appSupportDir)
+                    }.value
+                    run.trainFile = prepared.file
+                    binary = .trainGradFull
+                    args = prepared.args
+                } else if let config = run.quant {
+                    run.inputBytes = try await Task.detached { try config.prepare() }.value
+                    binary = config.binary
+                    args = config.args
+                } else { return }
                 if !run.cancelled {
-                    launch(config.binary, args: config.args, kind: kind, model: run.modelName, prepared: run)
+                    launch(binary, args: args, kind: run.kind, model: run.modelName,
+                           totalSteps: run.totalSteps, prepared: run)
                     if run.status != .failed { return }
                 }
-                finish(run, code: 1)
             } catch {
                 run.failureReason = error.localizedDescription
-                run.status = .failed
             }
+            finish(run, code: 1)
         }
     }
 
