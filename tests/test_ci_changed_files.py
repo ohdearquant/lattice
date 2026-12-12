@@ -933,6 +933,26 @@ class ChangedFilesTests(unittest.TestCase):
 
 
 class MergeQueueWorkflowTests(unittest.TestCase):
+    def test_integration_checks_cannot_satisfy_main_on_the_same_head(self) -> None:
+        path = ".github/workflows/integration-ci.yml"
+        document = _parse_workflow((_ROOT / path).read_text(encoding="utf-8"), path)
+        self.assertEqual(set(document["on"]), {"pull_request"})
+        self.assertEqual(document["on"]["pull_request"]["branches"], ["integration/**"])
+        jobs = document["jobs"]
+        self.assertEqual(set(jobs), {"linux", "summary"})
+        protected = (
+            "ci-gate", "parity-gate", "app-binaries-gate", "cargo-audit-gate",
+            "cargo-deny", "typos", "actionlint",
+        )
+        for job_id, job in jobs.items():
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+            name = job.get("name", job_id)
+            self.assertNotIn("${{", name)
+            for context in protected:
+                self.assertNotIn(context, name.casefold())
+        self.assertEqual(jobs["summary"]["needs"], "linux")
+        self.assertEqual(jobs["summary"]["if"], "always()")
+
     def test_every_required_workflow_listens_for_merge_group_checks(self) -> None:
         trigger = (
             "  merge_group:\n"
