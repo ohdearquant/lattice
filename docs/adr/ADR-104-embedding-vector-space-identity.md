@@ -4,7 +4,7 @@
 
 # ADR-104: Embedding Vector-Space Identity
 
-**Status**: Accepted
+**Status**: Accepted (2026-12-12)
 **Date**: 2026-10-27
 **Crates**: lattice-embed, lattice-arch, lattice-weights, lattice-serve
 **Depends on**: ADR-003, ADR-005, ADR-014, ADR-015, ADR-016, ADR-017, ADR-103
