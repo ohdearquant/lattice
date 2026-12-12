@@ -1,15 +1,7 @@
 use lattice_grammar::json_schema::compile_json_schema;
-use lattice_grammar::pda::{CompiledGrammar, GrammarState, StepResult, advance_byte};
+use support::full_accept;
 
-fn full_accept(grammar: &CompiledGrammar, input: &[u8]) -> bool {
-    let mut state = GrammarState::initial();
-    for &byte in input {
-        if advance_byte(&mut state, grammar, byte) != StepResult::Accepted {
-            return false;
-        }
-    }
-    state.is_complete()
-}
+mod support;
 
 fn assert_integer_literal_outcomes(value: serde_json::Value, expected: bool) {
     for target in [

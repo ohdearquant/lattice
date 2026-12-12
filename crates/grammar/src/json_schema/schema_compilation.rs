@@ -1,7 +1,7 @@
 use super::{
     Alt, GrammarBuilder, HashSet, MAX_ANYOF_BRANCHES, MAX_SCHEMA_DEPTH, MAX_STRING_LITERAL_BYTES,
     MAX_STRING_LITERALS, MAX_TRIE_DEPTH, REF_IGNORED_SIBLING_KEYS, REF_TARGET_ANNOTATION_KEYS,
-    SchemaError, Symbol, Value, literal_array_type_names,
+    SchemaError, Symbol, Value, literal_array_type_names, ref_target_keys_are_modeled,
 };
 
 // ---------------------------------------------------------------------------
@@ -569,7 +569,7 @@ pub(super) enum StrClass {
 /// string member) returns `Literals(vec![])` so it contributes nothing — it
 /// must NOT fall through to `None`, which would let the standalone path widen it
 /// to any string.
-pub(super) fn string_class_of(sub: &Value) -> Result<Option<StrClass>, SchemaError> {
+pub(super) fn string_class_of(sub: &Value, keyword: &str) -> Result<Option<StrClass>, SchemaError> {
     let Some(obj) = sub.as_object() else {
         return Ok(None);
     };
@@ -591,99 +591,51 @@ pub(super) fn string_class_of(sub: &Value) -> Result<Option<StrClass>, SchemaErr
         Some(Value::String(s)) if s == "string" => true,
         _ => return Ok(None),
     };
-    let const_val = obj.get("const");
-    let enum_arr = obj.get("enum").and_then(Value::as_array);
-    // DoS bound (issue #474): reject by raw JSON cardinality before either match
-    // arm below can reach a step sized by this array — the const-narrowing
-    // `.any()` scan in the `(Some(c), _)` arm, or the filter_map/to_string
-    // deep-copy in the `(None, Some(arr))` arm. A sibling `const` narrows which
-    // VALUES survive but never shrinks the RAW array itself, so checking
-    // `arr.len()` here, ahead of the match, bounds both arms uniformly.
-    if let Some(arr) = enum_arr
-        && arr.len() > MAX_STRING_LITERALS
-    {
-        return Err(SchemaError(format!(
-            "anyOf string literal count ({}) exceeds the supported limit ({MAX_STRING_LITERALS})",
-            arr.len()
-        )));
-    }
-    match (const_val, enum_arr) {
-        (Some(c), enum_opt) => {
-            // `const` is a single-value enum. The language is the intersection of
-            // {const}, the `enum` (when present), and the type.
-            let Some(cs) = c.as_str() else {
-                // Non-string const: with `type:"string"` nothing satisfies both
-                // (dead branch); with no type the branch accepts that non-string
-                // value, which this string fold cannot represent.
-                return Ok(if type_is_string {
-                    Some(StrClass::Literals(Vec::new()))
-                } else {
-                    None
-                });
-            };
-            // String const: fold it only if a present `enum` also contains it; a
-            // conflicting `enum` makes the intersection empty (dead branch).
-            Ok(match enum_opt {
-                Some(arr) if !arr.iter().any(|v| v == c) => Some(StrClass::Literals(Vec::new())),
-                _ => {
-                    guard_literal_bytes(cs)?;
-                    Some(StrClass::Literals(vec![cs.to_string()]))
-                }
-            })
+    if !type_is_string {
+        // Untyped mixed or empty enum: non-string members stay reachable
+        // as an "other" branch (folding would drop those acceptances).
+        if let Some(arr) = obj.get("enum").and_then(Value::as_array) {
+            guard_union_literal_count(arr.len(), keyword)?;
         }
-        (None, Some(arr)) => {
-            if type_is_string {
-                // `type:"string"` kills every non-string member; the language is
-                // exactly the string members (possibly empty = dead branch).
-                let mut lits = Vec::new();
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        guard_literal_bytes(s)?;
-                        lits.push(s.to_string());
-                    }
-                }
-                Ok(Some(StrClass::Literals(lits)))
-            } else if !arr.is_empty() && arr.iter().all(Value::is_string) {
-                // Untyped all-string enum: a pure literal set.
-                let mut lits = Vec::new();
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        guard_literal_bytes(s)?;
-                        lits.push(s.to_string());
-                    }
-                }
-                Ok(Some(StrClass::Literals(lits)))
-            } else {
-                // Untyped mixed or empty enum: non-string members stay reachable
-                // as an "other" branch (folding would drop those acceptances).
-                Ok(None)
-            }
+        if !ref_sub_forces_string(sub) {
+            return Ok(None);
         }
-        (None, None) => Ok(if type_is_string {
-            Some(StrClass::Broad)
-        } else {
-            None
-        }),
     }
+    string_bound(sub, keyword).map(Some)
+}
+
+fn string_bound(sub: &Value, keyword: &str) -> Result<StrClass, SchemaError> {
+    Ok(node_string_narrowing(sub, keyword)?.map_or(StrClass::Broad, StrClass::Literals))
+}
+
+pub(super) fn ref_type_array_permits_string(types: &[Value]) -> Result<bool, SchemaError> {
+    Ok(literal_array_type_names(types)?.contains(&"string"))
 }
 
 /// Recover a terminal's string bound only inside a string-forcing reference chain.
-/// The caller must intersect it with every chain node's const/enum narrowing,
-/// including the terminal's; Broad alone does not preserve a finite terminal.
+/// A finite terminal carries its own literals so a caller cannot hoist it as broad.
 pub(super) fn ref_terminal_string_class_of(
     sub: &Value,
     allow_recovery: bool,
+    keyword: &str,
 ) -> Result<Option<StrClass>, SchemaError> {
-    let class = string_class_of(sub)?;
-    if class.is_some() || !allow_recovery {
-        return Ok(class);
+    // The raw bound applies even when this target cannot be hoisted.
+    if let Some(arr) = sub.get("enum").and_then(Value::as_array) {
+        guard_union_literal_count(arr.len(), keyword)?;
     }
+    if allow_recovery && ref_terminal_permits_string(sub)? {
+        return string_bound(sub, keyword).map(Some);
+    }
+    string_class_of(sub, keyword)
+}
+
+fn ref_terminal_permits_string(sub: &Value) -> Result<bool, SchemaError> {
     let Some(obj) = sub.as_object() else {
-        return Ok(None);
+        return Ok(false);
     };
     let type_value = obj.get("type");
     let permits_string = match type_value {
-        Some(Value::Array(types)) => literal_array_type_names(types)?.contains(&"string"),
+        Some(Value::Array(types)) => ref_type_array_permits_string(types)?,
         None => {
             obj.keys()
                 .all(|key| REF_TARGET_ANNOTATION_KEYS.contains(&key.as_str()))
@@ -691,19 +643,10 @@ pub(super) fn ref_terminal_string_class_of(
         }
         _ => false,
     };
-    if obj.keys().any(|key| {
-        let key = key.as_str();
-        // The scalar string compiler does not enforce these keywords.
-        let ignored_string_keyword = matches!(type_value, Some(Value::Array(_)))
-            && matches!(key, "pattern" | "minLength" | "maxLength" | "format");
-        !matches!(key, "type" | "const" | "enum")
-            && !REF_TARGET_ANNOTATION_KEYS.contains(&key)
-            && !ignored_string_keyword
-    }) || obj.get("enum").is_some_and(|value| !value.is_array())
-    {
-        return Ok(None);
-    }
-    Ok(permits_string.then_some(StrClass::Broad))
+    // The scalar string compiler does not enforce these keywords.
+    Ok(permits_string
+        && ref_target_keys_are_modeled(obj, matches!(type_value, Some(Value::Array(_))))
+        && obj.get("enum").is_none_or(Value::is_array))
 }
 
 /// The string-language contribution of a `$ref`-bearing `anyOf` branch, as
@@ -731,7 +674,7 @@ pub(super) enum RefStr {
 }
 
 /// Combine a terminal's string bound with the `const`/`enum` narrowing collected
-/// along a `$ref` chain, including the terminal itself. Intersection can only
+/// along a `$ref` chain, with the terminal itself already narrowed. Intersection can only
 /// shrink that bound (issue #473). `chain_forces_string` is true
 /// when any node along the chain constrains the value to a string; conjoined
 /// with a non-string terminal that is the empty language (`Dead`).
@@ -747,10 +690,12 @@ pub(super) fn combine_ref_str(
             None => RefStr::Broad,
             Some(set) => RefStr::Literals(set),
         },
-        Some(StrClass::Literals(term_lits)) => match narrowing {
-            None => RefStr::Literals(term_lits),
-            Some(set) => RefStr::Literals(intersect_string_sets(&term_lits, &set)),
-        },
+        Some(StrClass::Literals(mut values)) => {
+            if let Some(set) = narrowing {
+                values.retain(|s| set.contains(s));
+            }
+            RefStr::Literals(values)
+        }
     }
 }
 
@@ -761,21 +706,30 @@ pub(super) fn combine_ref_str(
 /// the `const`/`enum`); an EMPTY `set` means the node admits no string at all (a
 /// non-string `const`, a `const`/`enum` conflict, or an enum with no string
 /// member), which makes the whole chain a dead string branch.
-pub(super) fn node_string_narrowing(node: &Value) -> Result<Option<Vec<String>>, SchemaError> {
+pub(super) fn node_string_narrowing(
+    node: &Value,
+    keyword: &str,
+) -> Result<Option<Vec<String>>, SchemaError> {
     let Some(obj) = node.as_object() else {
         return Ok(None);
     };
     let const_val = obj.get("const");
     let enum_arr = obj.get("enum").and_then(Value::as_array);
-    // DoS bound (issue #474), mirroring `string_class_of`: reject by raw enum
-    // cardinality before the per-element scan/collect below can be sized by it.
-    if let Some(arr) = enum_arr
-        && arr.len() > MAX_STRING_LITERALS
+    // DoS bound (issue #474): reject by raw JSON cardinality before either match
+    // arm below can reach a step sized by this array — the const-narrowing
+    // membership scan in the `(Some(c), _)` arm, or the filter_map/to_string
+    // deep-copy in the `(None, Some(arr))` arm. A sibling `const` narrows which
+    // VALUES survive but never shrinks the RAW array itself, so checking
+    // `arr.len()` here, ahead of the match, bounds both arms uniformly.
+    if let Some(arr) = enum_arr {
+        guard_union_literal_count(arr.len(), keyword)?;
+    }
+    for text in const_val
+        .into_iter()
+        .chain(enum_arr.into_iter().flatten())
+        .filter_map(Value::as_str)
     {
-        return Err(SchemaError(format!(
-            "anyOf string literal count ({}) exceeds the supported limit ({MAX_STRING_LITERALS})",
-            arr.len()
-        )));
+        guard_literal_bytes(text)?;
     }
     let set: Vec<String> = match (const_val, enum_arr) {
         (Some(c), enum_opt) => match c.as_str() {
@@ -783,7 +737,7 @@ pub(super) fn node_string_narrowing(node: &Value) -> Result<Option<Vec<String>>,
             None => Vec::new(),
             // String const: kept only if a present enum also contains it.
             Some(cs) => match enum_opt {
-                Some(arr) if !arr.iter().any(|v| v == c) => Vec::new(),
+                Some(arr) if !literal_list_contains(arr, c) => Vec::new(),
                 _ => vec![cs.to_string()],
             },
         },
@@ -795,9 +749,6 @@ pub(super) fn node_string_narrowing(node: &Value) -> Result<Option<Vec<String>>,
         // No `const` and no `enum`: this node imposes no string narrowing.
         (None, None) => return Ok(None),
     };
-    for s in &set {
-        guard_literal_bytes(s)?;
-    }
     Ok(Some(set))
 }
 
@@ -812,11 +763,6 @@ pub(super) fn intersect_narrowing(acc: &mut Option<Vec<String>>, new: Option<Vec
         None => *acc = Some(new_set),
         Some(cur) => cur.retain(|s| new_set.contains(s)),
     }
-}
-
-/// The intersection of two string sets, preserving `a`'s order.
-fn intersect_string_sets(a: &[String], b: &[String]) -> Vec<String> {
-    a.iter().filter(|s| b.contains(s)).cloned().collect()
 }
 
 /// Does this node's OWN keywords force the value to be a string?
@@ -1054,17 +1000,7 @@ pub(super) fn value_matches_type(v: &Value, t: &str) -> bool {
 pub(super) fn schema_type_names(value: &Value) -> Result<Vec<&str>, SchemaError> {
     match value {
         Value::String(name) => Ok(vec![name]),
-        Value::Array(names) if !names.is_empty() => names
-            .iter()
-            .map(|name| {
-                name.as_str().ok_or_else(|| {
-                    SchemaError(
-                        "unsupported schema: `type` alongside `$ref` must contain only type names"
-                            .to_string(),
-                    )
-                })
-            })
-            .collect(),
+        Value::Array(names) if !names.is_empty() => literal_array_type_names(names),
         _ => Err(unrepresentable_ref_narrowing("type")),
     }
 }
@@ -1183,17 +1119,14 @@ pub(super) fn fold_literals_into(
     literals: &mut Vec<String>,
     byte_total: &mut usize,
     values: Vec<String>,
+    keyword: &str,
 ) -> Result<(), SchemaError> {
     // DoS bound (issue #478): reject before the extend so that many small
     // foldable sources cannot accumulate `literals` past the cap via repeated
     // `Vec::extend` growth before the post-loop backstop in `compile_any_of`
     // ever runs.
     let total = literals.len() + values.len();
-    if total > MAX_STRING_LITERALS {
-        return Err(SchemaError(format!(
-            "anyOf string literal count ({total}) exceeds the supported limit ({MAX_STRING_LITERALS})"
-        )));
-    }
+    guard_union_literal_count(total, keyword)?;
     // DoS bound (issue #474, finding 4): accumulate the byte budget
     // incrementally as each source's literals are folded in, not only after
     // the loop ends. saturating_add prevents an overflow in the running sum
@@ -1227,7 +1160,7 @@ pub(super) fn fold_literals_into(
 /// `string_class_of(sub)` already returned `None` for this same `sub` (which
 /// already excludes all three), so this function is correct standalone too,
 /// not just under that precondition.
-pub(super) fn fold_string_members(sub: &Value) -> Result<Vec<String>, SchemaError> {
+pub(super) fn fold_string_members(sub: &Value, keyword: &str) -> Result<Vec<String>, SchemaError> {
     let Some(obj) = sub.as_object() else {
         return Ok(Vec::new());
     };
@@ -1243,12 +1176,7 @@ pub(super) fn fold_string_members(sub: &Value) -> Result<Vec<String>, SchemaErro
     // calls `string_class_of(sub)` on this same `sub` first, which already
     // enforces this identical bound on the same array before `None` can be
     // returned), kept in case this function is ever called from elsewhere.
-    if arr.len() > MAX_STRING_LITERALS {
-        return Err(SchemaError(format!(
-            "anyOf string literal count ({}) exceeds the supported limit ({MAX_STRING_LITERALS})",
-            arr.len()
-        )));
-    }
+    guard_union_literal_count(arr.len(), keyword)?;
     let has_string = arr.iter().any(Value::is_string);
     let has_non_string = arr.iter().any(|v| !v.is_string());
     if !(has_string && has_non_string) {
@@ -1256,14 +1184,16 @@ pub(super) fn fold_string_members(sub: &Value) -> Result<Vec<String>, SchemaErro
         // all-non-string (nothing to fold) — not this function's shape.
         return Ok(Vec::new());
     }
-    let mut lits = Vec::new();
-    for v in arr {
-        if let Some(s) = v.as_str() {
-            guard_literal_bytes(s)?;
-            lits.push(s.to_string());
-        }
+    Ok(node_string_narrowing(sub, keyword)?.unwrap_or_default())
+}
+
+fn guard_union_literal_count(count: usize, keyword: &str) -> Result<(), SchemaError> {
+    if count > MAX_STRING_LITERALS {
+        return Err(SchemaError(format!(
+            "{keyword} string literal count ({count}) exceeds the supported limit ({MAX_STRING_LITERALS})"
+        )));
     }
-    Ok(lits)
+    Ok(())
 }
 
 /// Reject a single JSON literal whose byte length exceeds the per-literal cap
