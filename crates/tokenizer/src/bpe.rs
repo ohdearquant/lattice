@@ -266,10 +266,21 @@ impl BpeTokenizer {
 
     /// **Unstable**: load from Hugging Face tokenizer.json file.
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, InferenceError> {
+        Self::from_tokenizer_json_recording(path, &mut |_| {})
+    }
+
+    /// Observe the input that yielded the tokenizer without reopening its path.
+    #[doc(hidden)]
+    pub fn from_tokenizer_json_recording(
+        path: &Path,
+        observe: &mut dyn FnMut(&[u8]),
+    ) -> Result<Self, InferenceError> {
         let text = fs::read_to_string(path).map_err(|e| {
             InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
         })?;
-        Self::from_tokenizer_json_str(&text)
+        let tokenizer = Self::from_tokenizer_json_str(&text)?;
+        observe(text.as_bytes());
+        Ok(tokenizer)
     }
 
     /// **Unstable**: load from a Hugging Face tokenizer.json string.

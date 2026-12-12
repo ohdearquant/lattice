@@ -2679,6 +2679,21 @@ fn qwen35_grid_keeps_neutral_identity() {
 
 #[cfg(feature = "qwen35")]
 #[test]
+fn pooled_embedding_observers_retain_their_parser_signatures() {
+    use lattice_arch::qwen35_config::Qwen35Config;
+    use lattice_weights::f32_weights::{SafetensorsIndex, ShardedFullReport};
+    use std::path::Path;
+
+    type Observer<T> = fn(&Path, &mut dyn FnMut(&[u8])) -> Result<T, FacadeInferenceError>;
+    let _: Observer<Qwen35Config> =
+        lattice_inference::model::qwen35_config::Qwen35Config::from_model_dir_recording;
+    let _: Observer<BpeTokenizer> = FacadeBpeTokenizer::from_tokenizer_json_recording;
+    let _: fn(&Path) -> Result<(SafetensorsIndex, ShardedFullReport), FacadeInferenceError> =
+        lattice_weights::f32_weights::parse_index_with_report;
+}
+
+#[cfg(feature = "qwen35")]
+#[test]
 fn qwen35_cpu_items_keep_family_identity() {
     use lattice_inference::vision::{
         checkpoint as facade_weights, qwen35_merger as facade_merger, qwen35_vit as facade_vit,
