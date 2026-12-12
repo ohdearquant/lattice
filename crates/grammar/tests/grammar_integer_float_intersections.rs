@@ -319,16 +319,43 @@ fn typed_literal_union_drop_uses_dispatch_result() {
 }
 
 #[test]
-fn typed_literal_nested_and_reference_failures_remain_fatal() {
+fn typed_literal_nested_unions_drop_only_proven_impossible_branches() {
     let dead = serde_json::json!({"type": "boolean", "enum": [1]});
-    let mut branches = vec![
+    for branch in [
         serde_json::json!({
             "type": "object", "properties": {"a": dead}, "required": ["a"]
         }),
         serde_json::json!({"anyOf": [dead], "description": "not a flattened union"}),
         serde_json::json!({"oneOf": [dead]}),
-        serde_json::json!({"$ref": "#/$defs/Dead"}),
-    ];
+    ] {
+        for union in ["anyOf", "oneOf"] {
+            for alternatives in [
+                serde_json::json!([branch, {"const":7}]),
+                serde_json::json!([{"const":7}, branch]),
+            ] {
+                let mut schema = serde_json::json!({});
+                schema[union] = alternatives;
+                let grammar = compile_json_schema(&schema).unwrap();
+                assert!(full_accept(&grammar, b"7"), "{schema}");
+                for input in [
+                    b"".as_slice(),
+                    b"{}",
+                    br#"{"a":1}"#,
+                    br#"{"a":true}"#,
+                    b"1",
+                    b"false",
+                ] {
+                    assert!(!full_accept(&grammar, input), "{schema}: {input:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_literal_reference_failures_remain_fatal() {
+    let dead = serde_json::json!({"type":"boolean","enum":[1]});
+    let mut branches = vec![serde_json::json!({"$ref": "#/$defs/Dead"})];
     for malformed_ref in [
         serde_json::Value::Null,
         serde_json::json!(false),
@@ -344,8 +371,8 @@ fn typed_literal_nested_and_reference_failures_remain_fatal() {
         for union in ["anyOf", "oneOf"] {
             let mut schema = serde_json::json!({"$defs": {"Dead": dead}});
             schema[union] = serde_json::json!([branch, {"const": 7}]);
-            let error = compile_json_schema(&schema)
-                .expect_err("only a direct typed-literal failure may be discarded");
+            let error =
+                compile_json_schema(&schema).expect_err("references retain their diagnostics");
             assert_eq!(
                 error,
                 lattice_grammar::json_schema::SchemaError(

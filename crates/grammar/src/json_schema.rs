@@ -38,12 +38,12 @@ mod schema_compilation;
 
 use schema_compilation::{
     RefStr, StrClass, build_trie_node, check_one_of_exclusivity, combine_ref_str, compile_const,
-    compile_enum, empty_object_as_alt_with_ws, extract_ref_name, flatten_any_of_branches,
-    fold_literals_into, fold_string_members, guard_literal_bytes, guard_schema_string_bytes,
-    intersect_narrowing, intersect_property_schemas, json_string_literal, literal_list_contains,
-    literal_values_equal, node_string_narrowing, ref_sub_forces_string,
-    ref_terminal_string_class_of, ref_type_array_permits_string, register_builtins,
-    schema_type_names, string_class_of, unrepresentable_ref_narrowing, value_matches_type,
+    compile_enum, empty_container, extract_ref_name, flatten_any_of_branches, fold_literals_into,
+    fold_string_members, guard_literal_bytes, guard_schema_string_bytes, intersect_narrowing,
+    intersect_property_schemas, json_string_literal, literal_list_contains, literal_values_equal,
+    node_string_narrowing, ref_sub_forces_string, ref_terminal_string_class_of,
+    ref_type_array_permits_string, register_builtins, schema_type_names, string_class_of,
+    unrepresentable_ref_narrowing, value_matches_type,
 };
 
 /// Maximum array cardinality (`minItems` / `maxItems`) the compiler will
@@ -176,7 +176,7 @@ pub struct SchemaError(pub String);
 const UNSATISFIABLE_TYPED_LITERAL: &str = "unsatisfiable typed non-string literal intersection";
 
 enum CompileError {
-    DirectLiteralUnsatisfiable,
+    EmptyLiteralIntersection,
     Schema(SchemaError),
 }
 
@@ -189,9 +189,7 @@ impl From<SchemaError> for CompileError {
 impl From<CompileError> for SchemaError {
     fn from(error: CompileError) -> Self {
         match error {
-            CompileError::DirectLiteralUnsatisfiable => {
-                Self(UNSATISFIABLE_TYPED_LITERAL.to_string())
-            }
+            CompileError::EmptyLiteralIntersection => Self(UNSATISFIABLE_TYPED_LITERAL.to_string()),
             CompileError::Schema(error) => error,
         }
     }
@@ -234,7 +232,7 @@ pub fn compile_json_schema(schema: &Value) -> Result<CompiledGrammar, SchemaErro
     // Reserve "root" — may not be at index 0 because register_builtins() runs
     // first in CompileCtx::new().
     let root_id = ctx.builder.reserve("root");
-    let root_alts = ctx.compile_schema(schema, &[])?;
+    let root_alts = ctx.compile_schema(schema)?;
     ctx.builder.set_alts(root_id, root_alts)?;
     // Ensure all deferred rules have been resolved.
     ctx.resolve_pending()?;
@@ -288,7 +286,7 @@ fn compile_typed_non_string_enum(
         .map(|(_, alt)| alt)
         .collect();
     if surviving.is_empty() {
-        return Err(CompileError::DirectLiteralUnsatisfiable);
+        return Err(CompileError::EmptyLiteralIntersection);
     }
     Ok(surviving)
 }
@@ -299,13 +297,13 @@ fn compile_literal_const(value: &Value, schema: &Value) -> Result<Vec<Alt>, Comp
     if let Some(type_name) = non_string_literal_type(schema) {
         ensure_representable_integer_literal(value, type_name)?;
         if !value_matches_type(value, type_name) {
-            return Err(CompileError::DirectLiteralUnsatisfiable);
+            return Err(CompileError::EmptyLiteralIntersection);
         }
     }
     if schema.get("type").and_then(Value::as_str) == Some("string")
         && !value_matches_type(value, "string")
     {
-        return Err(CompileError::DirectLiteralUnsatisfiable);
+        return Err(CompileError::EmptyLiteralIntersection);
     }
     if let Some(types) = schema.get("type").and_then(Value::as_array) {
         let type_names = literal_array_type_names(types)?;
@@ -316,7 +314,7 @@ fn compile_literal_const(value: &Value, schema: &Value) -> Result<Vec<Alt>, Comp
             .iter()
             .any(|name| value_matches_type(value, name))
         {
-            return Err(CompileError::DirectLiteralUnsatisfiable);
+            return Err(CompileError::EmptyLiteralIntersection);
         }
     }
     Ok(alts)
@@ -444,11 +442,7 @@ impl<'a> CompileCtx<'a> {
     /// Thin recursion-depth wrapper around [`Self::compile_schema_inner`]: every
     /// recursive descent (refs, properties, items, `anyOf`) re-enters here, so a
     /// single depth cap bounds all compile-time recursion (issue #343).
-    fn compile_schema(
-        &mut self,
-        schema: &'a Value,
-        path: &[&str],
-    ) -> Result<Vec<Alt>, CompileError> {
+    fn compile_schema(&mut self, schema: &'a Value) -> Result<Vec<Alt>, CompileError> {
         self.depth += 1;
         if self.depth > MAX_SCHEMA_DEPTH {
             self.depth -= 1;
@@ -457,14 +451,32 @@ impl<'a> CompileCtx<'a> {
             ))
             .into());
         }
-        let result = self.compile_schema_inner(schema, path);
+        let result = self.compile_schema_inner(schema);
         self.depth -= 1;
-        // Even a malformed $ref key prevents treating this as a direct literal branch.
+        // Even a malformed $ref key prevents treating this as a proven empty literal.
         if schema.get("$ref").is_some() {
             result.map_err(|error| CompileError::Schema(error.into()))
         } else {
             result
         }
+    }
+    fn compile_member(
+        &mut self,
+        name: &str,
+        schema: Option<&'a Value>,
+    ) -> Result<Option<usize>, SchemaError> {
+        let id = self.builder.reserve(name);
+        // Omit an impossible member before building the tail. Still compile
+        // every sibling. Zero alternatives and one epsilon alternative differ.
+        let alts = match schema.map(|sub| self.compile_schema(sub)) {
+            Some(Ok(alts)) => Some(alts),
+            Some(Err(CompileError::EmptyLiteralIntersection)) => None,
+            Some(Err(CompileError::Schema(error))) => return Err(error),
+            None => Some(self.any_value_alts()),
+        };
+        let member = alts.as_ref().map(|_| id);
+        self.builder.set_alts(id, alts.unwrap_or_default())?;
+        Ok(member)
     }
 
     /// Lower an `anyOf` / `oneOf` to a list of alternatives.
@@ -538,9 +550,8 @@ impl<'a> CompileCtx<'a> {
     fn compile_any_of(
         &mut self,
         any_of: &'a [Value],
-        path: &[&str],
         keyword: &str,
-    ) -> Result<Vec<Alt>, SchemaError> {
+    ) -> Result<Vec<Alt>, CompileError> {
         // DoS bound (issue #474 finding 2; extended by issue #473 shape 2):
         // reject by FLATTENED branch count before the classification loop
         // below can push an unbounded number of entries into `other_subs`
@@ -642,7 +653,8 @@ impl<'a> CompileCtx<'a> {
                 return Err(SchemaError(format!(
                     "string literal count ({}) exceeds the supported limit ({MAX_STRING_LITERALS})",
                     literals.len()
-                )));
+                ))
+                .into());
             }
             // Distinct JSON strings are prefix-free once the closing `"` is
             // part of each leaf, so every literal diverges within the trie.
@@ -669,16 +681,16 @@ impl<'a> CompileCtx<'a> {
         }
         let mut dropped_unsatisfiable = false;
         for sub in other_subs {
-            match self.compile_schema(sub, path) {
+            match self.compile_schema(sub) {
                 Ok(alts) => merged.extend(alts),
-                Err(CompileError::DirectLiteralUnsatisfiable) => {
+                Err(CompileError::EmptyLiteralIntersection) => {
                     dropped_unsatisfiable = true;
                 }
-                Err(CompileError::Schema(error)) => return Err(error),
+                Err(error) => return Err(error),
             }
         }
         if merged.is_empty() && dropped_unsatisfiable {
-            return Err(SchemaError(UNSATISFIABLE_TYPED_LITERAL.to_string()));
+            return Err(CompileError::EmptyLiteralIntersection);
         }
         Ok(merged)
     }
@@ -718,16 +730,12 @@ impl<'a> CompileCtx<'a> {
             surviving = strings;
         }
         if surviving.is_empty() {
-            return Err(CompileError::DirectLiteralUnsatisfiable);
+            return Err(CompileError::EmptyLiteralIntersection);
         }
         Ok(surviving)
     }
 
-    fn compile_schema_inner(
-        &mut self,
-        schema: &'a Value,
-        _path: &[&str],
-    ) -> Result<Vec<Alt>, CompileError> {
+    fn compile_schema_inner(&mut self, schema: &'a Value) -> Result<Vec<Alt>, CompileError> {
         // Handle `$ref` siblings before keyword dispatch: object-field
         // conjunctions are merged, while unrepresentable supported narrowing
         // keywords fail closed instead of widening the schema.
@@ -772,9 +780,7 @@ impl<'a> CompileCtx<'a> {
         // the anyOf locals in here regressed that headroom (a 2000-link chain
         // overflowed instead of returning the depth error).
         if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array) {
-            return self
-                .compile_any_of(any_of, _path, "anyOf")
-                .map_err(CompileError::Schema);
+            return self.compile_any_of(any_of, "anyOf");
         }
         if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
             // `oneOf` requires mutual exclusivity (exactly one branch matches);
@@ -788,15 +794,13 @@ impl<'a> CompileCtx<'a> {
             // compile time: branches that reduce to a closed literal value set
             // (`const`/`enum`). See `check_one_of_exclusivity`.
             check_one_of_exclusivity(one_of)?;
-            return self
-                .compile_any_of(one_of, _path, "oneOf")
-                .map_err(CompileError::Schema);
+            return self.compile_any_of(one_of, "oneOf");
         }
 
         // Dispatch on `type`
         match schema.get("type").and_then(Value::as_str) {
-            Some("object") => self.compile_object(schema).map_err(CompileError::Schema),
-            Some("array") => self.compile_array(schema).map_err(CompileError::Schema),
+            Some("object") => self.compile_object(schema),
+            Some("array") => self.compile_array(schema),
             Some("string") => self
                 .compile_string_type(schema)
                 .map_err(CompileError::Schema),
@@ -1203,6 +1207,7 @@ impl<'a> CompileCtx<'a> {
         }
 
         self.compile_object_fields(properties, required)
+            .map_err(Into::into)
     }
 
     /// Resolve `ref_str` through any chain of pure `$ref` indirections to the
@@ -1275,7 +1280,7 @@ impl<'a> CompileCtx<'a> {
         // Reserve the rule (handles recursive references).
         let id = self.builder.reserve(&rule_name);
         // Compile the target and set alts.
-        let alts = self.compile_schema(target, &[])?;
+        let alts = self.compile_schema(target)?;
         self.builder.set_alts(id, alts)?;
         Ok(vec![vec![Symbol::NonTerminal(id)]])
     }
@@ -1364,7 +1369,7 @@ impl<'a> CompileCtx<'a> {
     }
 
     /// Compile an `object` schema.
-    fn compile_object(&mut self, schema: &'a Value) -> Result<Vec<Alt>, SchemaError> {
+    fn compile_object(&mut self, schema: &'a Value) -> Result<Vec<Alt>, CompileError> {
         let properties_map = schema.get("properties").and_then(Value::as_object);
         // issue #343 analogue / issue #478: cap property cardinality on the raw
         // map BEFORE `.iter().collect::<Vec<_>>()` below, which otherwise
@@ -1379,7 +1384,8 @@ impl<'a> CompileCtx<'a> {
             return Err(SchemaError(format!(
                 "object property count ({}) exceeds the supported limit ({MAX_OBJECT_PROPERTIES})",
                 m.len()
-            )));
+            ))
+            .into());
         }
         let properties = properties_map.map(|m| m.iter().collect::<Vec<_>>());
 
@@ -1394,7 +1400,8 @@ impl<'a> CompileCtx<'a> {
             return Err(SchemaError(format!(
                 "object required count ({}) exceeds the supported limit ({MAX_OBJECT_PROPERTIES})",
                 a.len()
-            )));
+            ))
+            .into());
         }
         let required: Vec<&str> = required_arr
             .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
@@ -1413,7 +1420,7 @@ impl<'a> CompileCtx<'a> {
         &mut self,
         properties: Option<Vec<(&'a String, &'a Value)>>,
         required: Vec<&'a str>,
-    ) -> Result<Vec<Alt>, SchemaError> {
+    ) -> Result<Vec<Alt>, CompileError> {
         #[expect(
             clippy::unwrap_used,
             reason = "the ws rule is reserved when the builder is constructed"
@@ -1422,7 +1429,7 @@ impl<'a> CompileCtx<'a> {
         match properties {
             None if required.is_empty() => {
                 // No properties: empty object `{}`, tolerating interior ws (`{ }`).
-                Ok(vec![empty_object_as_alt_with_ws(ws_id)])
+                Ok(vec![empty_container(ws_id, *b"{}")])
             }
             properties => {
                 let mut props: Vec<(&'a str, Option<&'a Value>)> = properties
@@ -1437,7 +1444,7 @@ impl<'a> CompileCtx<'a> {
                             return Err(SchemaError(format!(
                                 "object effective property count ({}) exceeds the supported limit ({MAX_OBJECT_PROPERTIES})",
                                 props.len() + 1
-                            )));
+                            )).into());
                         }
                         props.push((name, None));
                     }
@@ -1462,11 +1469,12 @@ impl<'a> CompileCtx<'a> {
                 // Each key is individually capped by `guard_literal_bytes` below,
                 // and `MAX_OBJECT_PROPERTIES` bounds the count, but the product
                 // (up to the count cap of near-cap keys) still feeds the per-byte
-                // `json_string_literal` Symbol expansion and the retained
+                // property-key Symbol expansion and the retained
                 // `key_bytes` vectors. Bound the cumulative key bytes too,
                 // mirroring the enum/anyOf cumulative guards (issue #474).
                 // saturating_add keeps the running sum from wrapping past the cap.
                 let mut key_bytes_total: usize = 0;
+                let mut missing_required = false;
                 for (key_str, val_schema) in &props {
                     let key_str = *key_str;
                     let is_req = required.contains(&key_str);
@@ -1476,7 +1484,7 @@ impl<'a> CompileCtx<'a> {
                     if key_bytes_total > MAX_STRING_LITERAL_BYTES {
                         return Err(SchemaError(format!(
                             "object property key cumulative byte length exceeds the supported limit ({MAX_STRING_LITERAL_BYTES})"
-                        )));
+                        )).into());
                     }
                     // key_bytes: raw bytes of the JSON-encoded key string.
                     // Used to inline the key as terminals in started=true tail
@@ -1485,40 +1493,29 @@ impl<'a> CompileCtx<'a> {
                     // trailing-optional case is closed by the #353 per-frame
                     // byte-consumption guard in pda::try_next_alt. See
                     // build_object_tail for the exact boundary.
-                    let key_bytes = serde_json::to_string(key_str)
-                        .map_err(|e| SchemaError(format!("cannot JSON-encode property key: {e}")))?
-                        .into_bytes();
+                    let key_bytes = json_string_literal(key_str)?;
 
                     // Compile the value schema into a named rule.
                     let val_rule_name = format!("prop_val_{obj_idx}_{key_str}");
-                    let val_id = if let Some(id) = self.builder.rule_id(&val_rule_name) {
-                        id
-                    } else {
-                        let id = self.builder.reserve(&val_rule_name);
-                        let val_alts = match val_schema {
-                            Some(schema) => self.compile_schema(schema, &[])?,
-                            None => self.any_value_alts(),
-                        };
-                        self.builder.set_alts(id, val_alts)?;
-                        id
+                    let Some(val_id) = self.compile_member(&val_rule_name, *val_schema)? else {
+                        missing_required |= is_req;
+                        continue;
                     };
 
                     // Build: `"key" ws ":" ws value`
                     let pair_rule_name = format!("pair_{obj_idx}_{key_str}");
-                    let pair_id = if let Some(id) = self.builder.rule_id(&pair_rule_name) {
-                        id
-                    } else {
-                        let id = self.builder.reserve(&pair_rule_name);
-                        let mut pair_alt = json_string_literal(key_str)?;
-                        pair_alt.push(Symbol::NonTerminal(ws_id));
-                        pair_alt.push(Symbol::Terminal(b':'));
-                        pair_alt.push(Symbol::NonTerminal(ws_id));
-                        pair_alt.push(Symbol::NonTerminal(val_id));
-                        self.builder.set_alts(id, vec![pair_alt])?;
-                        id
-                    };
+                    let mut pair_alt = schema_compilation::bytes_to_alt(&key_bytes);
+                    pair_alt.push(Symbol::NonTerminal(ws_id));
+                    pair_alt.push(Symbol::Terminal(b':'));
+                    pair_alt.push(Symbol::NonTerminal(ws_id));
+                    pair_alt.push(Symbol::NonTerminal(val_id));
+                    let pair_id = self.builder.add_rule(&pair_rule_name, vec![pair_alt]);
 
                     props_info.push((pair_id, val_id, key_bytes, is_req));
+                }
+
+                if missing_required {
+                    return Err(CompileError::EmptyLiteralIntersection);
                 }
 
                 // Reorder: required properties first, optional properties after.
@@ -1740,7 +1737,7 @@ impl<'a> CompileCtx<'a> {
     }
 
     /// Compile an `array` schema.
-    fn compile_array(&mut self, schema: &'a Value) -> Result<Vec<Alt>, SchemaError> {
+    fn compile_array(&mut self, schema: &'a Value) -> Result<Vec<Alt>, CompileError> {
         #[expect(
             clippy::unwrap_used,
             reason = "the ws rule is reserved when the builder is constructed"
@@ -1760,14 +1757,14 @@ impl<'a> CompileCtx<'a> {
         if min_items > MAX_ARRAY_CARDINALITY {
             return Err(SchemaError(format!(
                 "array schema minItems ({min_items}) exceeds the supported limit ({MAX_ARRAY_CARDINALITY})"
-            )));
+            )).into());
         }
         if let Some(max) = max_items
             && max > MAX_ARRAY_CARDINALITY
         {
             return Err(SchemaError(format!(
                 "array schema maxItems ({max}) exceeds the supported limit ({MAX_ARRAY_CARDINALITY})"
-            )));
+            )).into());
         }
 
         // issue #310 finding #2: validate cardinality constraints up front.
@@ -1776,7 +1773,8 @@ impl<'a> CompileCtx<'a> {
         {
             return Err(SchemaError(format!(
                 "array schema maxItems ({max}) < minItems ({min_items})"
-            )));
+            ))
+            .into());
         }
 
         // issue #310 finding #3: handle prefixItems (tuple arrays).
@@ -1807,7 +1805,8 @@ impl<'a> CompileCtx<'a> {
                 if p > MAX_PREFIX_ITEMS {
                     return Err(SchemaError(format!(
                         "prefixItems length ({p}) exceeds the supported limit ({MAX_PREFIX_ITEMS})"
-                    )));
+                    ))
+                    .into());
                 }
 
                 // Cardinality validation against the fixed prefix length.
@@ -1816,22 +1815,20 @@ impl<'a> CompileCtx<'a> {
                 {
                     return Err(SchemaError(format!(
                         "array maxItems ({m}) < prefixItems length ({p})"
-                    )));
+                    ))
+                    .into());
                 }
                 if min_items > p {
                     return Err(SchemaError(format!(
                         "array minItems ({min_items}) > prefixItems length ({p}) is not supported with prefixItems"
-                    )));
+                    )).into());
                 }
 
                 // Compile each positional item schema into a named rule.
                 let mut pos_ids: Vec<usize> = Vec::with_capacity(p);
                 for (i, pos_schema) in prefix_schemas.iter().enumerate() {
                     let pos_rule = format!("arr_{n}_prefix_{i}");
-                    let pos_id = self.builder.reserve(&pos_rule);
-                    let pos_alts = self.compile_schema(pos_schema, &[])?;
-                    self.builder.set_alts(pos_id, pos_alts)?;
-                    pos_ids.push(pos_id);
+                    pos_ids.extend(self.compile_member(&pos_rule, Some(pos_schema))?);
                 }
 
                 // Build: `[` ws p0 ws `,` ws p1 ws `,` ... ws
@@ -1850,15 +1847,18 @@ impl<'a> CompileCtx<'a> {
                 // p prefix items already emitted; max >= p validated above.
                 // slack = None → unbounded; slack = Some(0) → epsilon (no extra items).
                 if let Some(items_schema) = schema.get("items") {
-                    let item_rule = format!("arr_{n}_item");
-                    let item_id = self.builder.reserve(&item_rule);
-                    let item_alts = self.compile_schema(items_schema, &[])?;
-                    self.builder.set_alts(item_id, item_alts)?;
-
-                    // depth=1: leading-comma continuation after the fixed prefix.
-                    let slack = max_items.map(|m| m - p);
-                    let tail_id = self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
-                    alt.push(Symbol::NonTerminal(tail_id));
+                    let item = self.compile_member(&format!("arr_{n}_item"), Some(items_schema))?;
+                    if let Some(item_id) = item
+                        && pos_ids.len() == p
+                    {
+                        // depth=1: leading-comma continuation after the fixed prefix.
+                        let slack = max_items.map(|m| m - p);
+                        let tail_id = self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
+                        alt.push(Symbol::NonTerminal(tail_id));
+                    }
+                }
+                if pos_ids.len() != p {
+                    return Err(CompileError::EmptyLiteralIntersection);
                 }
 
                 alt.push(Symbol::Terminal(b']'));
@@ -1875,9 +1875,12 @@ impl<'a> CompileCtx<'a> {
             self.array_counter += 1;
 
             let item_rule = format!("arr_{n}_item");
-            let item_id = self.builder.reserve(&item_rule);
-            let item_alts = self.compile_schema(items_schema, &[])?;
-            self.builder.set_alts(item_id, item_alts)?;
+            let Some(item_id) = self.compile_member(&item_rule, Some(items_schema))? else {
+                if min_items == 0 {
+                    return Ok(vec![empty_container(ws_id, *b"[]")]);
+                }
+                return Err(CompileError::EmptyLiteralIntersection);
+            };
 
             let alt = self.build_cardinality_array_alt(n, item_id, ws_id, min_items, max_items)?;
             return Ok(vec![alt]);
@@ -1888,10 +1891,8 @@ impl<'a> CompileCtx<'a> {
         let any_id = if let Some(id) = self.builder.rule_id(any_val_rule) {
             id
         } else {
-            let id = self.builder.reserve(any_val_rule);
             let any_alts = self.any_value_alts();
-            self.builder.set_alts(id, any_alts)?;
-            id
+            self.builder.add_rule(any_val_rule, any_alts)
         };
 
         // issue #310 #2: honor cardinality even with no `items` schema.
@@ -1918,7 +1919,9 @@ impl<'a> CompileCtx<'a> {
                 ],
                 vec![],
             ];
-            self.builder.set_alts(id, tail_alts)?;
+            self.builder
+                .set_alts(id, tail_alts)
+                .map_err(SchemaError::from)?;
             id
         };
 
@@ -1926,23 +1929,22 @@ impl<'a> CompileCtx<'a> {
         let body_id = if let Some(id) = self.builder.rule_id(body_name) {
             id
         } else {
-            let id = self.builder.reserve(body_name);
-            self.builder.set_alts(
-                id,
+            self.builder.add_rule(
+                body_name,
                 vec![
                     vec![Symbol::NonTerminal(any_id), Symbol::NonTerminal(tail_id)],
                     vec![],
                 ],
-            )?;
-            id
+            )
         };
 
-        let mut alt: Alt = vec![Symbol::Terminal(b'[')];
-        alt.push(Symbol::NonTerminal(ws_id));
-        alt.push(Symbol::NonTerminal(body_id));
-        alt.push(Symbol::NonTerminal(ws_id));
-        alt.push(Symbol::Terminal(b']'));
-        Ok(vec![alt])
+        Ok(vec![vec![
+            Symbol::Terminal(b'['),
+            Symbol::NonTerminal(ws_id),
+            Symbol::NonTerminal(body_id),
+            Symbol::NonTerminal(ws_id),
+            Symbol::Terminal(b']'),
+        ]])
     }
 
     /// Build the full `[ ... ]` alternative for an array whose items all use
@@ -2214,26 +2216,14 @@ impl<'a> CompileCtx<'a> {
         let Some(ws_id) = self.builder.rule_id("ws") else {
             return vec![];
         };
-        let mut alts = Vec::new();
-        if let Some(id) = self.builder.rule_id("json_string") {
-            alts.push(vec![Symbol::NonTerminal(id)]);
-        }
-        if let Some(id) = self.builder.rule_id("json_number") {
-            alts.push(vec![Symbol::NonTerminal(id)]);
-        }
-        if let Some(id) = self.builder.rule_id("json_boolean") {
-            alts.push(vec![Symbol::NonTerminal(id)]);
-        }
-        if let Some(id) = self.builder.rule_id("json_null") {
-            alts.push(vec![Symbol::NonTerminal(id)]);
-        }
+        let mut alts: Vec<Alt> = ["json_string", "json_number", "json_boolean", "json_null"]
+            .iter()
+            .filter_map(|name| self.builder.rule_id(name))
+            .map(|id| vec![Symbol::NonTerminal(id)])
+            .collect();
         // Inline empty object and empty array for v0.
-        alts.push(empty_object_as_alt_with_ws(ws_id));
-        alts.push(vec![
-            Symbol::Terminal(b'['),
-            Symbol::NonTerminal(ws_id),
-            Symbol::Terminal(b']'),
-        ]);
+        alts.push(empty_container(ws_id, *b"{}"));
+        alts.push(empty_container(ws_id, *b"[]"));
         alts
     }
 
