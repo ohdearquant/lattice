@@ -22,6 +22,17 @@ pub struct GqaConfig {
 }
 
 impl GqaConfig {
+    #[inline]
+    pub(super) fn assert_valid_head_layout(self) {
+        assert!(self.num_kv_heads > 0, "num_kv_heads must be > 0");
+        assert_eq!(
+            self.num_heads % self.num_kv_heads,
+            0,
+            "num_heads must be divisible by num_kv_heads"
+        );
+        assert!(self.head_dim > 0, "head_dim must be > 0");
+    }
+
     /// **Unstable**: number of query heads per KV head.
     #[inline]
     pub fn groups(self) -> usize {
@@ -60,8 +71,12 @@ pub struct GqaScratch {
 
 impl GqaScratch {
     /// **Unstable**: resize scratch buffers to hold a given sequence length and config.
+    ///
+    /// # Panics
+    /// Panics for a zero head width, zero KV head count, or non-divisible head counts.
     #[inline]
     pub fn reserve_for(&mut self, seq_len: usize, cfg: GqaConfig) {
+        cfg.assert_valid_head_layout();
         let groups = cfg.groups();
         let head_dim = cfg.head_dim;
         self.q_batch.resize(groups * seq_len * head_dim, 0.0);
@@ -83,6 +98,10 @@ impl GqaScratch {
 /// - `attn_out`: `[seq_len, q_dim]`, same layout as `q_buf`
 ///
 /// Q and K must already have RoPE applied.
+///
+/// # Panics
+/// Panics if the head width or KV head count is zero, or the query heads
+/// cannot be divided evenly among KV heads.
 #[inline]
 pub fn apply_gqa_attention(
     q_buf: &[f32],
@@ -93,28 +112,14 @@ pub fn apply_gqa_attention(
     cfg: GqaConfig,
     scratch: &mut GqaScratch,
 ) {
-    // Hard divisibility guard, matching `decode_attention_scores` and the flash
-    // paths. `GqaConfig::groups()` only `debug_assert`s this invariant, which is
-    // stripped in release; a non-divisible config would then truncate `groups`,
-    // skip the high query heads, and leave them stale in `attn_out` (never zeroed)
-    // while the unsafe strided-BLAS path below assumes a validated head layout.
-    assert!(cfg.num_kv_heads > 0, "num_kv_heads must be > 0");
-    assert_eq!(
-        cfg.num_heads % cfg.num_kv_heads,
-        0,
-        "num_heads must be divisible by num_kv_heads"
-    );
+    cfg.assert_valid_head_layout();
     let groups = cfg.groups();
     let q_dim = cfg.q_dim();
     let kv_dim = cfg.kv_dim();
     let head_dim = cfg.head_dim;
 
-    // Release-active length guards, matching the divisibility asserts above and
-    // `decode_attention_scores`. These must hold before the macOS unsafe strided-BLAS
-    // path below dereferences `k_buf`/`q_buf` pointers; a too-short buffer would
-    // otherwise read out of bounds inside Accelerate FFI in release builds, where
-    // `debug_assert_eq!` is stripped. This is a safe public API, so the precondition
-    // is enforced here rather than left to the caller.
+    // Accelerate reads strided rows through raw pointers, so these length
+    // checks must run in release builds before the first BLAS call.
     assert_eq!(q_buf.len(), seq_len * q_dim, "q_buf length mismatch");
     assert_eq!(k_buf.len(), seq_len * kv_dim, "k_buf length mismatch");
     assert_eq!(v_buf.len(), seq_len * kv_dim, "v_buf length mismatch");

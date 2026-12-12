@@ -1,4 +1,43 @@
 use super::*;
+use crate::attention::decode::{decode_attention, decode_attention_scores};
+
+const ZERO_WIDTH: GqaConfig = GqaConfig {
+    num_heads: 2,
+    num_kv_heads: 1,
+    head_dim: 0,
+};
+
+#[test]
+#[should_panic(expected = "head_dim must be > 0")]
+fn zero_head_width_is_rejected_by_prefill() {
+    apply_gqa_attention(
+        &[],
+        &[],
+        &[],
+        &mut [],
+        0,
+        ZERO_WIDTH,
+        &mut GqaScratch::default(),
+    );
+}
+
+#[test]
+#[should_panic(expected = "head_dim must be > 0")]
+fn zero_head_width_is_rejected_by_scratch_reservation() {
+    GqaScratch::default().reserve_for(1, ZERO_WIDTH);
+}
+
+#[test]
+#[should_panic(expected = "head_dim must be > 0")]
+fn zero_head_width_is_rejected_by_decode_scores() {
+    decode_attention_scores(&[], &[], &mut [0.0; 2], 1, ZERO_WIDTH, 1);
+}
+
+#[test]
+#[should_panic(expected = "head_dim must be > 0")]
+fn zero_head_width_is_rejected_by_decode() {
+    decode_attention(&[], &[], &[], &mut [], &mut [], 0, ZERO_WIDTH, 0);
+}
 
 fn deterministic_data(len: usize) -> Vec<f32> {
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -196,13 +235,7 @@ fn fused_softmax_matches_reference() {
 #[test]
 #[should_panic(expected = "num_heads must be divisible by num_kv_heads")]
 fn non_divisible_head_config_panics() {
-    // A non-divisible head topology (num_heads % num_kv_heads != 0) must fail
-    // fast at the kernel entry rather than silently process only the first
-    // `num_kv_heads * floor(groups)` query heads and leave the remainder stale.
-    // The hard assert fires in release too (unlike the prior `debug_assert` in
-    // `groups()`), matching `decode_attention_scores`. RED before the entry
-    // guard: `groups()`'s debug_assert panics with the default message, which
-    // does not contain this expected substring.
+    // Truncating the group count would leave the last query heads stale.
     let cfg = GqaConfig {
         num_heads: 3,
         num_kv_heads: 2,
