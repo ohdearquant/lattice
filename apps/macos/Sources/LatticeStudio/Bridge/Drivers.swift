@@ -240,8 +240,8 @@ struct GenConfig {
     /// When set, `--tokenizer-dir` is appended to the arg array.
     /// Ignored by `generate_lora` (unknown flag, silently dropped).
     var tokenizerDir: URL? = nil
-    /// Path to a `.safetensors` LoRA adapter file. Nil = run base model only.
-    var adapterPath: URL? = nil
+    /// Selected LoRA file and base at send time. Nil = run base model only.
+    var adapter: AdapterInfo?
     /// Text prompt fed to the model.
     var prompt: String
     /// Maximum tokens to generate. Default 64.
@@ -266,8 +266,30 @@ struct GenConfig {
     /// Setting this to true on a non-bf16 model is valid: chat_metal auto-detects Q4.
     var useGPU: Bool = false
 
-    /// The exact argument array passed to the subprocess.
-    var args: [String] {
+    var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
+
+    func adapterError(in models: [ModelInfo]) -> String? {
+        guard let adapter else { return nil }
+        let name = adapter.weightFile?.lastPathComponent ?? adapter.name
+        guard let base = models.first(where: { $0.path == modelDir }),
+              base.chatAdapters.contains(adapter), let file = adapter.weightFile else {
+            return "Can’t use \(name) with \(modelDir?.lastPathComponent ?? "this model"). Select a matching adapter or Base."
+        }
+        let fm = FileManager.default
+        guard file.pathExtension == "safetensors", fm.isReadableFile(atPath: file.path),
+              let info = try? fm.attributesOfItem(atPath: file.path),
+              info[.type] as? FileAttributeType == .typeRegular,
+              (info[.size] as? NSNumber)?.intValue ?? 0 > 0 else {
+            return "Can’t read \(name). Restore the file or choose different weights."
+        }
+        if adapter.path != file {
+            let declared = LatticeBridge.readMlxAdapterConfig(dir: adapter.path)?.baseModel
+            guard declared == adapter.baseModel else { return "Check the base model declared for \(name)." }
+        }
+        return nil
+    }
+
+    var modelArgs: [String] {
         var a: [String] = []
         if let dir = modelDir {
             a += ["--model-dir", dir.path]
@@ -277,9 +299,13 @@ struct GenConfig {
         if let tokDir = tokenizerDir {
             a += ["--tokenizer-dir", tokDir.path]
         }
-        if let adapter = adapterPath {
-            a += ["--lora", adapter.path]
-        }
+        if let adapter { a += ["--lora", (adapter.weightFile ?? adapter.path).path] }
+        return a
+    }
+
+    /// The exact argument array passed to the subprocess.
+    var args: [String] {
+        var a = modelArgs
         a += [
             "--prompt",      prompt,
             "--max-tokens",  String(maxTokens),
@@ -613,6 +639,12 @@ extension AppStore {
         } else {
             let prefix = config.prompt.prefix(24)
             modelName = prefix.isEmpty ? "generate_lora" : "\(prefix)…"
+        }
+        if let error = config.adapterError(in: models) {
+            let run = LiveRun(kind: .chat, modelName: modelName)
+            run.status = .failed
+            run.failureReason = error
+            return run
         }
         let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
         return launch(

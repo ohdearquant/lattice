@@ -219,6 +219,14 @@ struct TrainTab: View {
                         Label(URL(fileURLWithPath: path).lastPathComponent, systemImage: "checkmark.circle")
                             .lineLimit(1).truncationMode(.middle).help(path)
                         Spacer()
+                        if let base = store.model(named: run.modelName),
+                           let adapter = base.savedAdapter(at: path) {
+                            Button("Try in Chat") {
+                                store.selectSidebarModel(base)
+                                store.chatAdapter = adapter
+                                store.selection = .chat
+                            }
+                        }
                         reveal(path)
                     }
                 } else if run.cancelled {

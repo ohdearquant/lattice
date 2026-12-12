@@ -77,6 +77,20 @@ struct ModelInfo: Identifiable, Equatable {
     var adapters: [AdapterInfo] = []
     var canTrain = false
     var imageAlignment: Int?
+    var chatAdapters: [AdapterInfo] {
+        guard !isEmbedding else { return [] }
+        return adapters.filter { adapter in
+            guard let base = adapter.baseModel?.split(separator: "/").last,
+                  adapter.weightFile != nil else { return false }
+            return base.lowercased() == name.lowercased()
+        }
+    }
+
+    func savedAdapter(at path: String) -> AdapterInfo? {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        return chatAdapters.first { $0.weightFile?.standardizedFileURL == url }
+    }
+
     var canEmbedText: Bool {
         format == .embedding && isEmbedding && hasTokenizer && curatedCatalog.contains { $0.isEmbedding && $0.id == name.lowercased() }
     }
@@ -225,7 +239,7 @@ struct ChatTurn: Identifiable {
     /// Shown instead of "(no output)" so the user knows WHY the engine produced nothing.
     var errorMessage: String? = nil
     /// The GenConfig used to produce this turn — stored so Retry can re-launch the identical run.
-    var retryConfig: ChatGenConfig? = nil
+    var retryConfig: GenConfig? = nil
     /// Honest hardware label, snapshotted at send time: "GPU Metal bf16", "CPU bf16", etc.
     /// Never updated after the run starts — what launched is what ran.
     var inferenceLabel: String? = nil
@@ -236,24 +250,6 @@ struct ChatTurn: Identifiable {
     /// thinkingText and leaves responseText empty so the unfinished turn is skipped from history.
     /// Snapshotted at send time (Retry mutates the turn in place and keeps this flag).
     var prefilledOpenThink: Bool = false
-}
-
-/// The generation parameters needed to retry a failed/empty turn.
-/// Mirrors fields of GenConfig but uses serialisation-friendly plain types so it can live on ChatTurn.
-struct ChatGenConfig: Equatable {
-    var modelDirPath: String?
-    var model: String?
-    var tokenizerDirPath: String?
-    var adapterFilePath: String?
-    var prompt: String
-    var maxTokens: Int
-    var seed: UInt64?
-    var temperature: Double
-    var topK: Int = 50
-    var topP: Double = 0.9
-    var repetitionPenalty: Double = 1.1
-    /// Whether this config targets the GPU Metal path (chat_metal) or CPU (generate_lora).
-    var useGPU: Bool = false
 }
 
 /// One A/B experiment pair (base column vs adapter column).

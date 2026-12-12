@@ -56,6 +56,16 @@ a matching receipt and a weight file. Keep adapters separate from model
 folders in Studio’s Application Support directory, indexed by base model.
 Preserve discovery of existing adapters.
 
+### Using an adapter in Chat
+
+Start with base weights. Offer adapters with a known association to the selected
+model, including Studio training outputs. Check the base and weight file before
+launch. Keep the selected name visible on failure and let the user explicitly
+choose the base again. Show the weights on each turn and retry the saved request
+with that same choice. Pass `--lora FILE` to `generate_lora` or to the persistent
+`chat_metal --serve` process. Changing weights reloads the model. Reuse only a
+session with matching model, tokenizer and adapter. Ignore retired processes.
+
 ### Comparing embeddings
 
 Open Embed with ⌘6 or from the command bar. Compare up to eight text examples

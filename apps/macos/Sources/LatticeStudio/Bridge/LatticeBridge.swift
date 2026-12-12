@@ -424,9 +424,7 @@ enum LatticeBridge {
     /// that were produced outside of lattice (e.g. imported from Hugging Face).
     private static func readPeftAdapterConfig(sibling url: URL) -> (rank: Int?, alpha: Double?, targetModules: String?)? {
         let configURL = url.deletingLastPathComponent().appendingPathComponent("adapter_config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
+        guard let obj = readConfig(configURL) else { return nil }
 
         let rank = obj["r"] as? Int
         let alpha: Double?
@@ -460,9 +458,7 @@ enum LatticeBridge {
     /// All individual fields can be independently nil (honest-nil policy).
     static func readMlxAdapterConfig(dir: URL) -> (rank: Int?, scale: Double?, dropout: Double?, baseModel: String?, numLayers: Int?)? {
         let configURL = dir.appendingPathComponent("adapter_config.json")
-        guard let data = try? Data(contentsOf: configURL),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
+        guard let obj = readConfig(configURL) else { return nil }
 
         var rank: Int? = nil
         var scale: Double? = nil
@@ -482,7 +478,8 @@ enum LatticeBridge {
             }
         }
 
-        let baseModel = obj["model"] as? String
+        let declared = Set(["model", "base_model_name_or_path"].compactMap { obj[$0] as? String })
+        let baseModel = declared.count == 1 ? declared.first : nil
         let numLayers = obj["num_layers"] as? Int
 
         return (rank: rank, scale: scale, dropout: dropout, baseModel: baseModel, numLayers: numLayers)
@@ -754,9 +751,8 @@ final class RunHandle {
     }
 
     /// Write a line to the child's stdin (for `lattice chat` / `chat_metal`).
-    func send(line text: String) {
-        guard let data = (text + "\n").data(using: .utf8) else { return }
-        inPipe.fileHandleForWriting.write(data)
+    func send(line text: String) throws {
+        try inPipe.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8))
     }
 
     func closeInput() {

@@ -33,6 +33,7 @@ struct MainColumn: View {
     private var cliCommand: String? {
         switch store.selection {
         case .chat:
+            if store.chatAdapter != nil { return nil }
             let model = store.chatSelectedModelName.isEmpty
                 ? (store.targetModel?.name ?? "model")
                 : store.chatSelectedModelName
@@ -72,7 +73,13 @@ struct MainColumn: View {
 
     // MARK: Header — working model + residency
 
-    private var displayedModel: ModelInfo? { store.selection == .embed ? store.embedModel : store.targetModel }
+    private var displayedModel: ModelInfo? {
+        switch store.selection {
+        case .embed: store.embedModel
+        case .chat: store.model(named: store.chatSelectedModelName) ?? store.targetModel
+        default: store.targetModel
+        }
+    }
 
     private var header: some View {
         HStack(alignment: .center, spacing: Theme.Space.md) {
@@ -106,9 +113,10 @@ struct MainColumn: View {
 
     @ViewBuilder
     private var residency: some View {
-        let resident = store.residentModel?.id == store.targetModel?.id && store.targetModel != nil
+        let resident = store.selection == .chat ? store.loadedForChat(displayedModel)
+            : store.residentModel?.id == displayedModel?.id && displayedModel != nil && !store.isChatModelLoading
         let loading = store.isChatModelLoading
-            && store.chatSelectedModelName == store.targetModel?.name
+            && store.chatWarmModelName == displayedModel?.name
         HStack(spacing: 6) {
             Circle()
                 .fill(resident ? Theme.Palette.success
