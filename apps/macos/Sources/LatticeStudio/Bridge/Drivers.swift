@@ -79,8 +79,6 @@ enum QuantMethod {
 struct QuantConfig {
     /// Full path to the BF16 input model directory.
     var modelDir: URL
-    /// Output directory (created by the binary if absent).
-    var outputDir: URL
     /// Which quantization method to run.
     var method: QuantMethod
     /// RNG seed for the Hadamard rotation (quarot only).
@@ -89,6 +87,65 @@ struct QuantConfig {
     var seed: UInt64? = nil
     /// Skip disk writes (full pipeline still runs).
     var dryRun: Bool = false
+
+    private let token = UUID()
+    private var parent: URL { modelDir.deletingLastPathComponent() }
+    var outputDir: URL {
+        parent.appendingPathComponent(modelDir.lastPathComponent + (method == .q4 ? "-q4" : "-q4-quarot"), isDirectory: true)
+    }
+    var staging: URL { parent.appendingPathComponent(".quantizing-\(token)", isDirectory: true) }
+
+    private func invalid(_ message: String) -> NSError {
+        NSError(domain: "Lattice.Quantize", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    func prepare() throws -> Int64 {
+        guard LatticeBridge.readConfig(modelDir.appendingPathComponent("config.json")) != nil,
+              let bytes = LatticeBridge.weightBytes(in: modelDir) else {
+            throw invalid("The source needs config.json and all safetensors weights. Check the model folder.")
+        }
+        if !dryRun {
+            var info = stat()
+            guard lstat(outputDir.path, &info) != 0, errno == ENOENT else {
+                throw invalid("Can’t create \(outputDir.lastPathComponent). Check permissions or move the existing item in Finder.")
+            }
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        }
+        return bytes
+    }
+
+    func finish(success: Bool) throws -> Int64? {
+        guard !dryRun else { return nil }
+        let fm = FileManager.default
+        var published = false
+        defer { if !published { try? fm.removeItem(at: staging) } }
+        guard success else { return nil }
+        let index = staging.appendingPathComponent("quantize_index.json")
+        let manifest = LatticeBridge.readJSON(index)
+        let object = manifest as? [String: Any]
+        let entries = (method == .quarot ? object?["tensors"] : manifest) as? [[String: Any]]
+        guard LatticeBridge.readConfig(staging.appendingPathComponent("config.json")) != nil,
+              method == .q4 || object?["quarot_seed"] as? UInt64 == (seed ?? 0xC0FFEE),
+              let entries, !entries.isEmpty else { throw invalid("The output has an incomplete model index or configuration.") }
+        var files = Set<String>()
+        var bytes: Int64 = 0
+        for entry in entries {
+            guard let name = entry["file"] as? String, !name.contains("/"), !name.contains("\0"),
+                  name.hasSuffix(".q4") || name.hasSuffix(".f16") || name.hasSuffix(".f32"), files.insert(name).inserted,
+                  let file = try? staging.appendingPathComponent(name).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  file.isRegularFile == true, let size = file.fileSize, size > 0, size <= Int64.max - bytes else {
+                throw invalid("The output contains an invalid or missing weight file.")
+            }
+            bytes += Int64(size)
+        }
+        guard files.contains(where: { $0.hasSuffix(".q4") }) else { throw invalid("No 4-bit weights were produced.") }
+        // Refuse even an empty folder or dangling link created during conversion.
+        guard renamex_np(staging.path, outputDir.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw invalid("Can’t publish \(outputDir.lastPathComponent). Check the destination in Finder.")
+        }
+        published = true
+        return bytes
+    }
 
     /// The LatticeBinary enum case to use for this config.
     var binary: LatticeBinary {
@@ -102,7 +159,7 @@ struct QuantConfig {
     var args: [String] {
         var a: [String] = [
             "--model-dir",  modelDir.path,
-            "--output-dir", outputDir.path,
+            "--output-dir", (dryRun ? outputDir : staging).path,
         ]
         if method == .quarot {
             let s = seed ?? 0xC0FFEE
@@ -310,19 +367,26 @@ extension AppStore {
     }
 
     /// Launch `quantize_q4` or `quantize_quarot` depending on `config.method`.
-    @discardableResult
     @MainActor
-    func startQuantize(_ config: QuantConfig) -> LiveRun {
-        resetQuantAccumulator()
-        let modelName = config.modelDir.lastPathComponent
+    func startQuantize(_ config: QuantConfig) {
         let kind: RunKind = config.method == .q4 ? .quantizeQ4 : .quantizeQuaRot
-        return launch(
-            config.binary,
-            args: config.args,
-            kind: kind,
-            model: modelName,
-            totalSteps: nil
-        )
+        let run = LiveRun(kind: kind, modelName: config.modelDir.lastPathComponent)
+        guard begin(run) else { return }
+        run.quant = config
+        lastQuant = run
+        Task {
+            do {
+                run.inputBytes = try await Task.detached { try config.prepare() }.value
+                if !run.cancelled {
+                    launch(config.binary, args: config.args, kind: kind, model: run.modelName, prepared: run)
+                    if run.status != .failed { return }
+                }
+                finish(run, code: 1)
+            } catch {
+                run.failureReason = error.localizedDescription
+                run.status = .failed
+            }
+        }
     }
 
     /// Launch `eval_perplexity` with the given config.

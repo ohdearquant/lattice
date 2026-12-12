@@ -1,0 +1,134 @@
+import XCTest
+@testable import Lattice
+
+final class QuantizationTests: XCTestCase {
+    private let fm = FileManager.default
+
+    private func source() throws -> URL {
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let input = root.appendingPathComponent("tiny model", isDirectory: true)
+        try fm.createDirectory(at: input, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        try Data("{}".utf8).write(to: input.appendingPathComponent("config.json"))
+        try Data([1, 2, 3]).write(to: input.appendingPathComponent("model.safetensors"))
+        return input
+    }
+
+    private func write(_ config: QuantConfig, manifest: String) throws {
+        for (name, text) in [("quantize_index.json", manifest), ("config.json", "{}"), ("w.q4", "q"), ("n.f32", "norm")] {
+            try Data(text.utf8).write(to: config.staging.appendingPathComponent(name))
+        }
+    }
+
+    func testDryRunAndRotationSeed() throws {
+        let dir = try source()
+        let plan = QuantConfig(modelDir: dir, method: .quarot, seed: UInt64.max, dryRun: true)
+        XCTAssertEqual(plan.binary.crate, "lattice-serve")
+        XCTAssertEqual(plan.outputDir.lastPathComponent, "tiny model-q4-quarot")
+        XCTAssertEqual(plan.args, ["--model-dir", dir.path, "--output-dir", plan.outputDir.path,
+                                   "--seed", String(UInt64.max), "--dry-run"])
+        XCTAssertEqual(try plan.prepare(), 3)
+        XCTAssertNil(try plan.finish(success: true))
+        XCTAssertFalse(fm.fileExists(atPath: plan.outputDir.path))
+        XCTAssertFalse(fm.fileExists(atPath: plan.staging.path))
+    }
+
+    func testPublishBothIndexFormatsAndMeasureOnlyIndexedFiles() throws {
+        let input = try source()
+        for method in [QuantMethod.q4, .quarot] {
+            let config = QuantConfig(modelDir: input, method: method, seed: 7)
+            XCTAssertEqual(config.binary.crate, "lattice-serve")
+            XCTAssertEqual(try config.prepare(), 3)
+            XCTAssertTrue(config.args.contains(config.staging.path))
+            XCTAssertFalse(config.args.contains(config.outputDir.path))
+            XCTAssertEqual(config.args.contains("--seed"), method == .quarot)
+            try write(config, manifest: method == .q4 ? #"[{"file":"w.q4"}]"# :
+                      #"{"quarot_seed":7,"tensors":[{"file":"w.q4"},{"file":"n.f32"}]}"#)
+            XCTAssertEqual(try config.finish(success: true), method == .q4 ? 1 : 5)
+            XCTAssertEqual(LatticeBridge.weightBytes(in: input), 3)
+            XCTAssertThrowsError(try config.prepare())
+            XCTAssertFalse(fm.fileExists(atPath: config.staging.path))
+        }
+    }
+
+    func testRefuseRaceDanglingLinkAndIncompleteOutput() throws {
+        let config = QuantConfig(modelDir: try source(), method: .q4)
+        let dest = config.outputDir
+        try fm.createSymbolicLink(atPath: dest.path, withDestinationPath: "missing")
+        XCTAssertThrowsError(try config.prepare())
+        try fm.removeItem(at: dest)
+        for manifest in ["[]", #"[{"file":"missing.q4"}]"#, #"[{"file":"../bad.q4"}]"#, #"[{"file":"w.q4"},{"file":"w.q4"}]"#] {
+            _ = try config.prepare()
+            try write(config, manifest: manifest)
+            XCTAssertThrowsError(try config.finish(success: true))
+            XCTAssertFalse(fm.fileExists(atPath: dest.path))
+        }
+        _ = try config.prepare()
+        try write(config, manifest: #"[{"file":"w.q4"}]"#)
+        try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try config.finish(success: true))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: dest.path), [])
+        XCTAssertFalse(fm.fileExists(atPath: config.staging.path))
+    }
+
+    func testCancelOrWrongSeedDiscardsOnlyThisRun() throws {
+        let config = QuantConfig(modelDir: try source(), method: .quarot, seed: 31)
+        for success in [false, true] {
+            _ = try config.prepare()
+            try write(config, manifest: #"{"quarot_seed":30,"tensors":[{"file":"w.q4"}]}"#)
+            if success { XCTAssertThrowsError(try config.finish(success: true)) }
+            else { XCTAssertNil(try config.finish(success: false)) }
+            XCTAssertEqual(LatticeBridge.weightBytes(in: config.modelDir), 3)
+            XCTAssertFalse(fm.fileExists(atPath: config.staging.path))
+            XCTAssertFalse(fm.fileExists(atPath: config.outputDir.path))
+        }
+    }
+
+    func testShardsCountOnceAndMissingInputsStopBeforeStaging() throws {
+        let dir = try source()
+        let index = dir.appendingPathComponent("model.safetensors.index.json")
+        try Data(#"{"weight_map":{"a":"model.safetensors","b":"model.safetensors","c":"part.safetensors"}}"#.utf8).write(to: index)
+        let plan = QuantConfig(modelDir: dir, method: .q4)
+        XCTAssertThrowsError(try plan.prepare())
+        XCTAssertFalse(fm.fileExists(atPath: plan.staging.path))
+        try Data([0]).write(to: dir.appendingPathComponent("part.safetensors"))
+        XCTAssertEqual(LatticeBridge.weightBytes(in: dir), 4)
+    }
+
+    func testSummariesAreIsolatedAndRotationDryRunHasNoRatio() throws {
+        let a = QuantAccumulator(), b = QuantAccumulator()
+        func parse(_ line: String, _ job: QuantAccumulator) -> LatticeEvent? {
+            LatticeEventParser.parse(line: line, quant: job)
+        }
+        _ = parse("Input bytes: 1.25 GB", a)
+        _ = parse("Input size: 4.00 GB", b)
+        _ = parse("Output bytes: 0.00 GB", a)
+        _ = parse("Output size: 1.00 GB", b)
+        _ = parse("Compression: N/A (dry run — no bytes written)", a)
+        guard case .quantDone(let q4) = parse("Ratio: 4.00x (25.0%)", b),
+              case .quantDone(let rot) = parse("Forward-equiv: max_abs=1.032e-12, mean_abs=0 (tol=1e-5, probes=[1])", a)
+        else { return XCTFail("missing quantization summary") }
+        XCTAssertEqual(q4.before_mb, 4096)
+        XCTAssertEqual(q4.ratio, 4)
+        XCTAssertEqual(rot.before_mb, 1280)
+        XCTAssertNil(rot.ratio)
+        XCTAssertEqual(rot.verdict, "PASS")
+        XCTAssertEqual(rot.max_abs, 1.032e-12)
+    }
+
+    @MainActor
+    func testPausedOrFinalizingJobCannotBeDisplaced() {
+        let store = AppStore(restoringSession: false)
+        let active = LiveRun(kind: .train, modelName: "first")
+        active.status = .paused
+        XCTAssertTrue(store.begin(active))
+        store.startQuantize(QuantConfig(modelDir: fm.temporaryDirectory, method: .q4))
+        XCTAssertNil(store.lastQuant)
+        active.status = .running
+        active.finalizing = true
+        XCTAssertFalse(store.begin(LiveRun(kind: .chat, modelName: "other")))
+        XCTAssertTrue(store.liveRun === active)
+        active.status = .done
+        XCTAssertTrue(store.begin(LiveRun(kind: .quantizeQ4, modelName: "second")))
+    }
+}

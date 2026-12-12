@@ -361,16 +361,16 @@ final class LiveRun {
     var savedAdapterPath: String?
 
     // Quantize
-    var quantBeforeMB: Double?
-    var quantAfterMB: Double?
-    var quantRatio: Double?
-    var quantLayerIndex: Int = 0
-    var quantLayerCount: Int = 0
-    var verdict: String?
-    var quantMaxAbs: Double?     // QuaRot forward-equivalence max abs error
-    var quantScheme: String?     // dominant quantization scheme seen in quant_layer events
+    var quant: QuantConfig?
+    var tensor: LatticeEvent.QuantLayer?
+    var quantResult: LatticeEvent.QuantDone?
+    var inputBytes: Int64?
+    var outputBytes: Int64?
+    var cancelled = false
+    var finalizing = false
+    var isActive: Bool { status == .running || status == .paused }
 
-    // Generation streaming (chat / generate_lora --json mode)
+    // Chat
     var genText: String = ""       // accumulated incremental token deltas from gen_token events
     var genTokS: Double? = nil     // final tokens/sec from the done event (tok_s field)
     var genDone: Bool = false      // set true when the gen_token done event arrives

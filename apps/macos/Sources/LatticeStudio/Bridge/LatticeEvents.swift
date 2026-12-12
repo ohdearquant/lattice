@@ -167,7 +167,7 @@ enum LatticeEventParser {
     ///   1. `@@lattice {json}` sentinel — structured JSON protocol (future --json mode).
     ///   2. Human-readable stdout patterns emitted by today's binaries (fallback).
     ///   3. Anything else → `.status(line)` so the UI can display it as a log line.
-    static func parse(line rawLine: String) -> LatticeEvent? {
+    static func parse(line rawLine: String, quant: QuantAccumulator = QuantAccumulator()) -> LatticeEvent? {
         let line = stripANSI(rawLine.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !line.isEmpty else { return nil }
 
@@ -177,7 +177,7 @@ enum LatticeEventParser {
         }
 
         // --- Path 2: human-readable fallback ---
-        if let ev = HumanLineParser.parse(line) { return ev }
+        if let ev = HumanLineParser.parse(line, quant: quant) { return ev }
 
         // --- Path 3: raw status ---
         return .status(line)
@@ -267,29 +267,16 @@ final class QuantAccumulator {
             verdict: self.verdict, max_abs: self.maxAbs, est_ppl_delta: nil
         ))
     }
-
-    func reset() {
-        beforeMB = nil; afterMB = nil; ratio = nil; maxAbs = nil; verdict = nil
-    }
 }
-
-/// Shared per-process accumulator.  RunHandle is one-process-per-instance, so we
-/// keep a single thread-local-style global here; the main-thread delivery in RunHandle
-/// means there is no data race.
-private var _quantAccumulator = QuantAccumulator()
-
-/// Reset the shared quant accumulator at the start of every quantization run.
-/// Called by the Store layer before launching a new quant subprocess.
-func resetQuantAccumulator() { _quantAccumulator.reset() }
 
 enum HumanLineParser {
     // MARK: Entry point
 
-    static func parse(_ line: String) -> LatticeEvent? {
+    static func parse(_ line: String, quant: QuantAccumulator = QuantAccumulator()) -> LatticeEvent? {
         if let ev = parseTrainStep(line)   { return ev }
         if let ev = parseTrainDone(line)   { return ev }
         if let ev = parseQuantLayer(line)  { return ev }
-        if let ev = parseQuantSummary(line){ return ev }
+        if let ev = parseQuantSummary(line, quant) { return ev }
         return nil
     }
 
@@ -444,7 +431,7 @@ enum HumanLineParser {
     static let reRatio      = try? NSRegularExpression(pattern: #"(?:Ratio|Compression):\s*([0-9]+(?:\.[0-9]+)?)x"#)
     static let reForwardEquiv = try? NSRegularExpression(pattern: #"Forward-equiv:.*max_abs=([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)(?:.*tol=([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?))?"#)
 
-    private static func parseQuantSummary(_ line: String) -> LatticeEvent? {
+    private static func parseQuantSummary(_ line: String, _ quant: QuantAccumulator) -> LatticeEvent? {
         let ns = NSRange(line.startIndex..., in: line)
 
         if let m = reInputSize?.firstMatch(in: line, range: ns),
@@ -452,19 +439,19 @@ enum HumanLineParser {
            let uR = Range(m.range(at: 2), in: line),
            let v  = Double(line[vR]) {
             let mb = String(line[uR]) == "GB" ? v * 1024.0 : v
-            return _quantAccumulator.update(beforeMB: mb)
+            return quant.update(beforeMB: mb)
         }
         if let m = reOutputSize?.firstMatch(in: line, range: ns),
            let vR = Range(m.range(at: 1), in: line),
            let uR = Range(m.range(at: 2), in: line),
            let v  = Double(line[vR]) {
             let mb = String(line[uR]) == "GB" ? v * 1024.0 : v
-            return _quantAccumulator.update(afterMB: mb)
+            return quant.update(afterMB: mb)
         }
         if let m = reRatio?.firstMatch(in: line, range: ns),
            let vR = Range(m.range(at: 1), in: line),
            let v  = Double(line[vR]) {
-            return _quantAccumulator.update(ratio: v)
+            return quant.update(ratio: v)
         }
         if let m = reForwardEquiv?.firstMatch(in: line, range: ns),
            let vR = Range(m.range(at: 1), in: line),
@@ -475,7 +462,7 @@ enum HumanLineParser {
                let tol  = Double(line[tolR]) {
                 derived = v <= tol ? "PASS" : "FAIL"
             }
-            return _quantAccumulator.update(maxAbs: v, verdict: derived)
+            return quant.update(maxAbs: v, verdict: derived)
         }
         return nil
     }

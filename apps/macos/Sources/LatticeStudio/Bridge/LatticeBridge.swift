@@ -8,15 +8,15 @@ import Foundation
 
 enum LatticeBinary {
     case trainGradFull        // lattice-tune, features: train-backward
-    case quantizeQ4           // lattice-inference
-    case quantizeQuaRot       // lattice-inference
+    case quantizeQ4           // lattice-serve
+    case quantizeQuaRot       // lattice-serve
     case generateLora         // lattice-tune, features: safetensors,inference-hook
     case chatMetal            // lattice-inference, features: f16,metal-gpu — GPU Metal inference
-    case lattice              // lattice-inference — `chat` / `serve` subcommands
+    case lattice              // lattice-serve — `chat` / `serve` subcommands
     case qwen35Generate       // lattice-inference
     case evalPerplexity       // lattice-inference — strided sliding-window perplexity (ADR-044)
     case embed                // lattice-embed   — batch text embedding with cosine report
-    case latticeServe         // lattice-inference, features: f16,metal-gpu — OpenAI-format HTTP daemon
+    case latticeServe         // lattice-serve, features: f16,metal-gpu — OpenAI-format HTTP daemon
 
     var binName: String {
         switch self {
@@ -36,6 +36,7 @@ enum LatticeBinary {
         switch self {
         case .trainGradFull, .generateLora: "lattice-tune"
         case .embed:                        "lattice-embed"
+        case .lattice, .latticeServe, .quantizeQ4, .quantizeQuaRot: "lattice-serve"
         default:                            "lattice-inference"
         }
     }
@@ -169,7 +170,7 @@ enum LatticeBridge {
             throw invalid("A folder named \(slug) already exists in the library.")
         }
         guard readConfig(folder.appendingPathComponent("config.json")) != nil,
-              hasWeights(in: folder) else {
+              weightBytes(in: folder) != nil else {
             throw invalid("Choose a folder with config.json and a complete safetensors model.")
         }
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -179,24 +180,30 @@ enum LatticeBridge {
         defer { try? fm.removeItem(at: staging) }
         let copy = staging.appendingPathComponent(slug, isDirectory: true)
         try fm.copyItem(at: folder, to: copy)
-        guard hasWeights(in: copy), readConfig(copy.appendingPathComponent("config.json")) != nil,
+        guard weightBytes(in: copy) != nil, readConfig(copy.appendingPathComponent("config.json")) != nil,
               inspectModelDir(copy) != nil else {
             throw invalid("Check the model weights and tokenizer. Linked files may need to be copied into the folder.")
         }
         try fm.moveItem(at: copy, to: dest)
     }
 
-    private static func hasWeights(in dir: URL) -> Bool {
-        func present(_ name: String) -> Bool {
-            guard !name.contains("/"), name.hasSuffix(".safetensors"),
-                  let values = try? dir.appendingPathComponent(name).resolvingSymlinksInPath()
-                    .resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]) else { return false }
-            return values.isRegularFile == true && (values.fileSize ?? 0) > 0
-        }
+    static func weightBytes(in dir: URL) -> Int64? {
         let index = dir.appendingPathComponent("model.safetensors.index.json")
-        if !FileManager.default.fileExists(atPath: index.path) { return present("model.safetensors") }
-        guard let map = readConfig(index)?["weight_map"] as? [String: String], !map.isEmpty else { return false }
-        return Set(map.values).allSatisfy(present)
+        var names: Set<String> = ["model.safetensors"]
+        if FileManager.default.fileExists(atPath: index.path) {
+            guard let map = readConfig(index)?["weight_map"] as? [String: String], !map.isEmpty else { return nil }
+            names = Set(map.values)
+        }
+        var total: Int64 = 0
+        for name in names {
+            guard !name.contains("/"), name.hasSuffix(".safetensors"),
+                  let file = try? dir.appendingPathComponent(name).resolvingSymlinksInPath()
+                    .resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  file.isRegularFile == true, let size = file.fileSize, size > 0,
+                  size <= Int64.max - total else { return nil }
+            total += Int64(size)
+        }
+        return total
     }
 
     static func discoverModels() -> [ModelInfo] {
@@ -228,7 +235,7 @@ enum LatticeBridge {
         let curated = curatedCatalog.first { $0.id == lower }
         let wordPiece = lower.hasPrefix("bge-") || lower == "all-minilm-l6-v2"
         let hasTokenizer = names.contains(wordPiece ? "vocab.txt" : "tokenizer.json")
-        if !hasQ4, let curated, !hasTokenizer || !hasWeights(in: dir) ||
+        if !hasQ4, let curated, !hasTokenizer || weightBytes(in: dir) == nil ||
             (!curated.canDownload && !names.contains("config.json")) { return nil }
         var format: ModelFormat = hasQ4 ? .q4 : .bf16
         if hasQ4 && lower.contains("quarot") { format = .quarot }
@@ -320,13 +327,14 @@ enum LatticeBridge {
         )
     }
 
-    static func readConfig(_ url: URL) -> [String: Any]? {
+    static func readConfig(_ url: URL) -> [String: Any]? { readJSON(url) as? [String: Any] }
+
+    static func readJSON(_ url: URL) -> Any? {
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
         let limit = 8 * 1024 * 1024
-        guard let data = try? file.read(upToCount: limit + 1), data.count <= limit,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        return obj
+        guard let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
     }
 
     /// "qwen3.5-0.8b" -> "0.8B". Catches B/M suffix with optional decimal.
@@ -657,6 +665,7 @@ final class RunHandle {
     private let outPipe = Pipe()
     private let inPipe = Pipe()
     private var buffer = Data()
+    private let quant = QuantAccumulator()
     private(set) var isPaused = false
     private(set) var stopped = false
 
@@ -704,7 +713,7 @@ final class RunHandle {
             let lineData = buffer.subdata(in: buffer.startIndex..<nl)
             buffer.removeSubrange(buffer.startIndex...nl)
             guard let text = String(data: lineData, encoding: .utf8),
-                  let event = LatticeEventParser.parse(line: text) else { continue }
+                  let event = LatticeEventParser.parse(line: text, quant: quant) else { continue }
             DispatchQueue.main.async { [weak self] in self?.onEvent?(event) }
         }
     }

@@ -30,6 +30,9 @@ final class AppStore {
     var adapters: [AdapterInfo] = []
     var runs: [RunRecord] = []
     var liveRun: LiveRun?
+    var lastQuant: LiveRun?
+    var quantMethod: QuantMethod = .q4
+    var quantSeed = String(0xC0FFEE)
     // The RUN CONTROLS / Decode inspector starts OPEN: the approved chat mockup docks it as a
     // permanent right column (Think toggle, token budget, sampling), so a new session sees the
     // exact knobs the engine will receive. The header gear (and ⌘\) collapse it to a full-width
@@ -362,18 +365,26 @@ final class AppStore {
 
     /// Whether a job is currently running (drives the sidebar "Jobs" footer). The engine runs
     /// one job at a time through `liveRun`, so this is 0 or 1.
-    var jobsRunning: Int {
-        guard let run = liveRun else { return 0 }
-        return (run.status == .running || run.status == .paused) ? 1 : 0
+    var jobsRunning: Int { liveRun?.isActive == true ? 1 : 0 }
+
+    func begin(_ run: LiveRun) -> Bool {
+        if let active = liveRun, active.isActive, active !== run, active.kind != .chat || run.kind != .chat {
+            run.status = .failed
+            run.failureReason = "Finish or stop \(active.kind.rawValue) before starting another job."
+            return false
+        }
+        liveRun = run
+        return true
     }
 
     // MARK: Launch / lifecycle (the generic primitive screens build typed configs on top of)
 
     @discardableResult
-    func launch(_ bin: LatticeBinary, args: [String], kind: RunKind, model: String, totalSteps: Int? = nil) -> LiveRun {
-        let run = LiveRun(kind: kind, modelName: model)
+    func launch(_ bin: LatticeBinary, args: [String], kind: RunKind, model: String, totalSteps: Int? = nil,
+                prepared: LiveRun? = nil) -> LiveRun {
+        let run = prepared ?? LiveRun(kind: kind, modelName: model)
+        guard begin(run) else { return run }
         run.totalSteps = totalSteps
-        liveRun = run
 
         guard let spec = LatticeBridge.launchSpec(bin, args: args) else {
             run.status = .failed
@@ -445,20 +456,8 @@ final class AppStore {
             run.baseNLL = d.base_nll
             run.bestVal = d.best_val ?? run.bestVal
             run.savedAdapterPath = d.saved
-        case .quantLayer(let q):
-            run.quantLayerIndex = q.i
-            run.quantLayerCount = q.n
-            // Track the dominant quantized scheme (first non-passthrough scheme wins).
-            // F16 layers are kept as-is; the quantized scheme is what gives the after-bits.
-            if run.quantScheme == nil, q.scheme != "F16", q.scheme != "BF16" {
-                run.quantScheme = q.scheme
-            }
-        case .quantDone(let q):
-            run.quantBeforeMB = q.before_mb
-            run.quantAfterMB = q.after_mb
-            run.quantRatio = q.ratio
-            run.verdict = q.verdict
-            run.quantMaxAbs = q.max_abs
+        case .quantLayer(let q): run.tensor = q
+        case .quantDone(let q): run.quantResult = q
         case .genToken(let g):
             // Accumulate streamed text; do NOT write token deltas to the generic log
             // so the log stays clean for loader status lines and error messages.
@@ -504,13 +503,30 @@ final class AppStore {
         }
     }
 
-    private func finish(_ run: LiveRun, code: Int32) {
+    func finish(_ run: LiveRun, code: Int32) {
+        guard let config = run.quant else { record(run, code: code); return }
+        run.finalizing = true
+        run.status = .running
+        let success = code == 0 && !run.cancelled
+        Task {
+            do {
+                run.outputBytes = try await Task.detached { try config.finish(success: success) }.value
+                if run.outputBytes != nil { refreshModels() }
+            } catch {
+                run.failureReason = error.localizedDescription
+            }
+            run.finalizing = false
+            record(run, code: success && run.failureReason == nil ? 0 : 1)
+        }
+    }
+
+    private func record(_ run: LiveRun, code: Int32) {
         run.status = (code == 0) ? .done : .failed
         // Capture the failure reason from the log when the process exits non-zero.
         // Look for the last non-empty log line that isn't a banner (===) or launch echo ($).
         // This surfaces the actual engine error (e.g. "Error: load model: Model not found…")
         // without fabricating anything — honest-nil when no such line exists.
-        if code != 0 {
+        if code != 0 && run.failureReason == nil {
             run.failureReason = run.log.last(where: { line in
                 !line.isEmpty && !line.hasPrefix("$") && !line.hasPrefix("===")
             })
@@ -520,7 +536,7 @@ final class AppStore {
             kind: run.kind, model: run.modelName, status: run.status, startedAt: run.startedAt,
             lastLoss: run.currentLoss, bestVal: run.bestVal,
             durationS: Date().timeIntervalSince(run.startedAt),
-            configSummary: nil, adapterPath: run.savedAdapterPath
+            configSummary: run.quant.map { $0.dryRun ? "Dry run" : $0.outputDir.lastPathComponent }, adapterPath: run.savedAdapterPath
         )
         runs.insert(rec, at: 0)
         // Persist the archive immediately after appending the finished record.
@@ -554,7 +570,7 @@ final class AppStore {
         }
 
         let run = LiveRun(kind: .chat, modelName: modelName)
-        liveRun = run
+        guard begin(run) else { return run }
 
         // A spawn means the weights load now; surface that as model-loading so the UI shows
         // the same LOADING state whether the user pressed Load first or sent a cold message.
@@ -695,8 +711,14 @@ final class AppStore {
 
     func pauseRun() { handle?.pause(); liveRun?.status = .paused }
     func resumeRun() { handle?.resume(); liveRun?.status = .running }
-    func stopRun() {
+    func stopJob() {
+        guard let run = liveRun, run.isActive, !run.finalizing else { return }
+        run.cancelled = true
         handle?.stop()
+    }
+
+    func stopRun() {
+        stopJob()
         // Stop the chat GPU session so the model unloads from GPU memory.
         // The next GPU chat send will respawn it — one reload per explicit Stop only.
         chatSessionHandle?.stop()
