@@ -2,7 +2,9 @@
 //!
 //! The forward pass reports scratch growth, layer completion and slot placement here, and
 //! fills or checks scratch regions with known patterns, all under the mode a test sets in
-//! [`SCRATCH_TEST`]. With no mode set every probe does nothing.
+//! [`SCRATCH_TEST`]. With no mode set every probe does nothing. Builds without `cfg(test)`
+//! compile `scratch_probe_off.rs` in its place, whose probes are empty functions, so the
+//! forward pass calls them without `cfg` attributes of its own.
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ScratchTestMode {
@@ -52,6 +54,10 @@ thread_local! {
                 placements: Vec::new(),
             },
         }) };
+}
+
+pub(super) fn scratch_fresh_requested() -> bool {
+    SCRATCH_TEST.with(|state| state.borrow().mode == Some(ScratchTestMode::Fresh))
 }
 
 pub(super) fn scratch_record_construction() {

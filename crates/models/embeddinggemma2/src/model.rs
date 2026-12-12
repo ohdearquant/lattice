@@ -40,7 +40,9 @@ use std::path::Path;
 use std::sync::Arc;
 #[cfg(test)]
 mod scratch_probe;
-#[cfg(test)]
+#[cfg(not(test))]
+#[path = "model/scratch_probe_off.rs"]
+mod scratch_probe;
 use scratch_probe::*;
 
 /// Default token limit applied by [`EmbeddingGemma2Model::tokenize`]. Longer text is truncated,
@@ -498,23 +500,37 @@ impl EmbeddingGemma2ImageStages {
 // Attention
 // ---------------------------------------------------------------------------
 
+/// CPU scratch shared by every layer of one encoder pass.
+///
+/// `floor` is the largest region any layer of the pass asks for, so the first
+/// [`LayerScratch::prepare`] sizes the storage for the whole pass and later layers never
+/// reallocate.
 #[derive(Default)]
 struct LayerScratch {
     storage: Vec<f32>,
     start: usize,
+    floor: usize,
 }
 
 impl LayerScratch {
+    /// Scratch for a pass whose largest region holds `floor` floats. Nothing is allocated
+    /// before the first [`LayerScratch::prepare`].
+    fn with_floor(floor: usize) -> Self {
+        Self {
+            floor,
+            ..Self::default()
+        }
+    }
+
     fn arena(&mut self) -> &mut [f32] {
         &mut self.storage[self.start..]
     }
 
     fn prepare(&mut self, needed: usize) {
-        let backing_needed = scratch_sum(&[needed, 15]);
+        let backing_needed = scratch_sum(&[needed.max(self.floor), 15]);
         if backing_needed > self.storage.capacity() {
             self.storage
                 .reserve_exact(backing_needed - self.storage.len());
-            #[cfg(test)]
             scratch_record_construction();
         }
         if backing_needed > self.storage.len() {
@@ -522,11 +538,31 @@ impl LayerScratch {
         }
         let remainder = self.storage.as_ptr() as usize % 64;
         self.start = ((64 - remainder) % 64) / std::mem::size_of::<f32>();
-        #[cfg(test)]
-        {
-            scratch_poison(self.arena(), needed);
-            scratch_check_tail(self.arena(), needed);
-        }
+        scratch_poison(self.arena(), needed);
+        scratch_check_tail(self.arena(), needed);
+    }
+}
+
+/// Slot lengths, in floats, of one layer's three scratch regions, with the shape values
+/// the layer cuts them by.
+struct LayerScratchPlan {
+    window: Option<usize>,
+    qw: usize,
+    kw: usize,
+    hidden_len: usize,
+    attention_slots: [usize; 4],
+    segment_slots: [usize; 5],
+    attention_len: usize,
+    ffn_slots: [usize; 4],
+    ffn_len: usize,
+    ple_slots: [usize; 3],
+    ple_len: usize,
+}
+
+impl LayerScratchPlan {
+    /// The largest of the layer's three regions.
+    fn extent(&self) -> usize {
+        self.attention_len.max(self.ffn_len).max(self.ple_len)
     }
 }
 
@@ -580,9 +616,7 @@ fn scratch_split<const N: usize>(
 /// `[seq, heads, head_dim]` to `[heads, seq, head_dim]`.
 fn to_head_major(x: &[f32], seq: usize, heads: usize, head_dim: usize) -> Vec<f32> {
     let mut out = vec![0f32; x.len()];
-    #[cfg(test)]
     scratch_record_construction();
-    #[cfg(test)]
     scratch_poison(&mut out, x.len());
     to_head_major_into(x, &mut out, seq, heads, head_dim);
     out
@@ -646,15 +680,12 @@ pub(crate) fn bidirectional_attention(
     let kh = to_head_major(k, seq, kv_heads, head_dim);
     let vh = to_head_major(v, seq, kv_heads, head_dim);
     let mut out = vec![0f32; seq * heads * head_dim];
-    #[cfg(test)]
     scratch_record_construction();
 
     let (tile, max_keys) = attention_tile_extent(seq, window);
     let mut scores = vec![0f32; tile * max_keys];
-    #[cfg(test)]
     scratch_record_construction();
     let mut ctx = vec![0f32; tile * head_dim];
-    #[cfg(test)]
     scratch_record_construction();
 
     bidirectional_attention_into(
@@ -705,11 +736,8 @@ fn bidirectional_attention_into(
                 Some(w) => (q0.saturating_sub(w), (q1 + w).min(seq)),
             };
             let keys = hi - lo;
-            #[cfg(test)]
-            {
-                scratch_poison(scores, rows * keys);
-                scratch_check_tail(scores, rows * keys);
-            }
+            scratch_poison(scores, rows * keys);
+            scratch_check_tail(scores, rows * keys);
             matmul_bt(
                 &qs[q0 * head_dim..q1 * head_dim],
                 &ks[lo * head_dim..hi * head_dim],
@@ -718,7 +746,6 @@ fn bidirectional_attention_into(
                 head_dim,
                 keys,
             );
-            #[cfg(test)]
             scratch_check_tail(scores, rows * keys);
             for r in 0..rows {
                 let qi = q0 + r;
@@ -731,11 +758,8 @@ fn bidirectional_attention_into(
                 row[..a].fill(0.0);
                 row[b..].fill(0.0);
             }
-            #[cfg(test)]
-            {
-                scratch_poison(ctx, rows * head_dim);
-                scratch_check_tail(ctx, rows * head_dim);
-            }
+            scratch_poison(ctx, rows * head_dim);
+            scratch_check_tail(ctx, rows * head_dim);
             matmul_into(
                 &scores[..rows * keys],
                 &vs[lo * head_dim..hi * head_dim],
@@ -744,7 +768,6 @@ fn bidirectional_attention_into(
                 keys,
                 head_dim,
             );
-            #[cfg(test)]
             scratch_check_tail(ctx, rows * head_dim);
             for r in 0..rows {
                 let dst = ((q0 + r) * heads + h) * head_dim;
@@ -1532,7 +1555,11 @@ impl EmbeddingGemma2Model {
             ));
         }
         let mut rope: [Option<(Vec<f32>, Vec<f32>)>; 2] = [None, None];
-        let mut scratch = LayerScratch::default();
+        let floor = (0..cfg.num_hidden_layers)
+            .map(|l| self.layer_scratch_plan(l, tokens, segments).extent())
+            .max()
+            .unwrap_or(0);
+        let mut scratch = LayerScratch::with_floor(floor);
         for l in 0..cfg.num_hidden_layers {
             if should_cancel() {
                 return Err(InferenceError::Inference(format!(
@@ -1670,6 +1697,53 @@ impl EmbeddingGemma2Model {
         self.run_layer_segments(l, h, embeddings, cos, sin, &[t], &mut scratch);
     }
 
+    /// The scratch regions of layer `l` over `t` packed rows whose token counts are
+    /// `segments`. [`EmbeddingGemma2Model::run_layer_segments`] cuts its slots from these
+    /// lengths, and the encoder sizes its scratch from the largest layer's
+    /// [`LayerScratchPlan::extent`], so the two cannot disagree.
+    fn layer_scratch_plan(&self, l: usize, t: usize, segments: &[usize]) -> LayerScratchPlan {
+        let cfg = &self.cfg;
+        let shape = cfg.layer_shapes[l];
+        let window = match cfg.layer_types[l] {
+            EmbeddingGemma2LayerKind::Sliding => Some(cfg.sliding_window),
+            EmbeddingGemma2LayerKind::Full => None,
+        };
+        let max_segment = segments.iter().copied().max().unwrap_or(0);
+        let qw = scratch_product(cfg.num_attention_heads, shape.head_dim);
+        let kw = scratch_product(shape.num_key_value_heads, shape.head_dim);
+        let hidden_len = scratch_product(t, cfg.hidden_size);
+        let q_len = scratch_product(t, qw);
+        let kv_len = scratch_product(t, kw);
+        let qh_len = scratch_product(max_segment, qw);
+        let kh_len = scratch_product(max_segment, kw);
+        let (tile, max_keys) = attention_tile_extent(max_segment, window);
+        let scores_len = scratch_product(tile, max_keys);
+        let tile_ctx_len = scratch_product(tile, shape.head_dim);
+        // `q`, `k`, `v` and `ctx` lead the attention region and `work` follows them; each
+        // segment cuts its own slots from the front of `work`.
+        let attention_slots = [q_len, kv_len, kv_len, q_len];
+        let segment_slots = [qh_len, kh_len, kh_len, scores_len, tile_ctx_len];
+        let work_len = scratch_padded(hidden_len).max(scratch_extent(segment_slots));
+        let attention_len = scratch_sum(&[scratch_extent(attention_slots), work_len]);
+        let intermediate_len = scratch_product(t, cfg.intermediate_size);
+        let ffn_slots = [hidden_len, intermediate_len, intermediate_len, hidden_len];
+        let per_layer_len = scratch_product(t, cfg.hidden_size_per_layer_input);
+        let ple_slots = [per_layer_len, per_layer_len, hidden_len];
+        LayerScratchPlan {
+            window,
+            qw,
+            kw,
+            hidden_len,
+            attention_slots,
+            segment_slots,
+            attention_len,
+            ffn_slots,
+            ffn_len: scratch_extent(ffn_slots),
+            ple_slots,
+            ple_len: scratch_extent(ple_slots),
+        }
+    }
+
     /// One encoder layer over packed sequences whose token counts are `segments`. Every
     /// block is row-wise except attention, which runs on each segment's rows alone.
     fn run_layer_segments(
@@ -1693,40 +1767,30 @@ impl EmbeddingGemma2Model {
         let shape = cfg.layer_shapes[l];
         let (hd, kv_heads) = (shape.head_dim, shape.num_key_value_heads);
 
-        #[cfg(test)]
-        if SCRATCH_TEST.with(|state| state.borrow().mode == Some(ScratchTestMode::Fresh)) {
+        let LayerScratchPlan {
+            window,
+            qw,
+            kw,
+            hidden_len,
+            attention_slots,
+            segment_slots,
+            attention_len,
+            ffn_slots,
+            ffn_len,
+            ple_slots,
+            ple_len,
+        } = self.layer_scratch_plan(l, t, segments);
+
+        if scratch_fresh_requested() {
             *scratch = LayerScratch::default();
         }
 
         // Attention block.
-        let window = match cfg.layer_types[l] {
-            EmbeddingGemma2LayerKind::Sliding => Some(cfg.sliding_window),
-            EmbeddingGemma2LayerKind::Full => None,
-        };
-        let max_segment = segments.iter().copied().max().unwrap_or(0);
-        let qw = scratch_product(heads, hd);
-        let kw = scratch_product(kv_heads, hd);
-        let hidden_len = scratch_product(t, hidden);
-        let q_len = scratch_product(t, qw);
-        let kv_len = scratch_product(t, kw);
-        let qh_len = scratch_product(max_segment, qw);
-        let kh_len = scratch_product(max_segment, kw);
-        let (tile, max_keys) = attention_tile_extent(max_segment, window);
-        let scores_len = scratch_product(tile, max_keys);
-        let tile_ctx_len = scratch_product(tile, hd);
-        // `q`, `k`, `v` and `ctx` lead the attention region and `work` follows them; each
-        // segment cuts its own slots from the front of `work`.
-        let attention_slots = [q_len, kv_len, kv_len, q_len];
-        let segment_slots = [qh_len, kh_len, kh_len, scores_len, tile_ctx_len];
-        let work_len = scratch_padded(hidden_len).max(scratch_extent(segment_slots));
-        let attention_len = scratch_sum(&[scratch_extent(attention_slots), work_len]);
         scratch.prepare(attention_len);
-        #[cfg(test)]
         let arena = scratch.arena().as_ptr() as usize;
         {
             let ([q, k, v, ctx], work) =
                 scratch_split(&mut scratch.arena()[..attention_len], attention_slots);
-            #[cfg(test)]
             scratch_record_placement(
                 l,
                 "attention",
@@ -1740,7 +1804,6 @@ impl EmbeddingGemma2Model {
             // attention output. `q`, `k`, `v` and `ctx` sit outside it because each is
             // written in one of those phases and read in the next.
             let x = &mut work[..hidden_len];
-            #[cfg(test)]
             scratch_record_placement(l, "attention-input", arena, attention_len, &[("x", x)]);
             x.copy_from_slice(h);
             gemma4_rms_norm(x, &lw.input_layernorm, hidden, eps);
@@ -1754,7 +1817,6 @@ impl EmbeddingGemma2Model {
             for &len in segments {
                 let n_rep = heads / kv_heads;
                 let ([qh, kh, vh, scores, tile_ctx], _) = scratch_split(work, segment_slots);
-                #[cfg(test)]
                 scratch_record_placement(
                     l,
                     "attention-work",
@@ -1768,12 +1830,9 @@ impl EmbeddingGemma2Model {
                         ("tile-context", tile_ctx),
                     ],
                 );
-                #[cfg(test)]
-                {
-                    scratch_poison(qh, len * qw);
-                    scratch_poison(kh, len * kw);
-                    scratch_poison(vh, len * kw);
-                }
+                scratch_poison(qh, len * qw);
+                scratch_poison(kh, len * kw);
+                scratch_poison(vh, len * kw);
                 to_head_major_into(
                     &q[row * qw..(row + len) * qw],
                     &mut qh[..len * qw],
@@ -1795,12 +1854,9 @@ impl EmbeddingGemma2Model {
                     kv_heads,
                     hd,
                 );
-                #[cfg(test)]
-                {
-                    scratch_check_tail(qh, len * qw);
-                    scratch_check_tail(kh, len * kw);
-                    scratch_check_tail(vh, len * kw);
-                }
+                scratch_check_tail(qh, len * qw);
+                scratch_check_tail(kh, len * kw);
+                scratch_check_tail(vh, len * kw);
                 bidirectional_attention_into(
                     &qh[..len * qw],
                     &kh[..len * kw],
@@ -1814,21 +1870,14 @@ impl EmbeddingGemma2Model {
                     hd,
                     window,
                 );
-                #[cfg(test)]
-                {
-                    scratch_check_tail(qh, len * qw);
-                    scratch_check_tail(kh, len * kw);
-                    scratch_check_tail(vh, len * kw);
-                }
+                scratch_check_tail(qh, len * qw);
+                scratch_check_tail(kh, len * kw);
+                scratch_check_tail(vh, len * kw);
                 row += len;
             }
-            #[cfg(test)]
-            {
-                scratch_poison(work, hidden_len);
-                scratch_check_tail(work, hidden_len);
-            }
+            scratch_poison(work, hidden_len);
+            scratch_check_tail(work, hidden_len);
             let attn_out = &mut work[..hidden_len];
-            #[cfg(test)]
             scratch_record_placement(
                 l,
                 "attention-output",
@@ -1839,23 +1888,16 @@ impl EmbeddingGemma2Model {
             matmul_bt(ctx, &lw.o_proj, attn_out, t, heads * hd, hidden);
             gemma4_rms_norm(attn_out, &lw.post_attention_layernorm, hidden, eps);
             add_in_place(h, attn_out);
-            #[cfg(test)]
             scratch_check_tail(work, hidden_len);
         }
-        #[cfg(test)]
         scratch_check_tail(scratch.arena(), attention_len);
 
         // Feed-forward block.
-        let intermediate_len = scratch_product(t, cfg.intermediate_size);
-        let ffn_slots = [hidden_len, intermediate_len, intermediate_len, hidden_len];
-        let ffn_len = scratch_extent(ffn_slots);
         scratch.prepare(ffn_len);
-        #[cfg(test)]
         let arena = scratch.arena().as_ptr() as usize;
         {
             let ([x, gate_scratch, up_scratch, mlp_out], _) =
                 scratch_split(&mut scratch.arena()[..ffn_len], ffn_slots);
-            #[cfg(test)]
             scratch_record_placement(
                 l,
                 "ffn",
@@ -1885,7 +1927,6 @@ impl EmbeddingGemma2Model {
             gemma4_rms_norm(mlp_out, &lw.post_feedforward_layernorm, hidden, eps);
             add_in_place(h, mlp_out);
         }
-        #[cfg(test)]
         scratch_check_tail(scratch.arena(), ffn_len);
 
         // Per-layer input block. This layer's slice of the projection-only per-layer signal is
@@ -1893,16 +1934,11 @@ impl EmbeddingGemma2Model {
         let ple_scale = (hidden as f64).powf(-0.5) as f32;
         let slice =
             &w.per_layer_model_projection[l * per_layer * hidden..(l + 1) * per_layer * hidden];
-        let per_layer_len = scratch_product(t, per_layer);
-        let ple_slots = [per_layer_len, per_layer_len, hidden_len];
-        let ple_len = scratch_extent(ple_slots);
         scratch.prepare(ple_len);
-        #[cfg(test)]
         let arena = scratch.arena().as_ptr() as usize;
         {
             let ([ple_input, gate, ple_out], _) =
                 scratch_split(&mut scratch.arena()[..ple_len], ple_slots);
-            #[cfg(test)]
             scratch_record_placement(
                 l,
                 "ple",
@@ -1929,13 +1965,11 @@ impl EmbeddingGemma2Model {
             gemma4_rms_norm(ple_out, &lw.post_per_layer_input_norm, hidden, eps);
             add_in_place(h, ple_out);
         }
-        #[cfg(test)]
         scratch_check_tail(scratch.arena(), ple_len);
 
         for v in h.iter_mut() {
             *v *= lw.layer_scalar;
         }
-        #[cfg(test)]
         scratch_record_layer(l);
     }
 }
