@@ -1006,9 +1006,13 @@ including generative models. Studio calls that command. Only `lattice-model-io` 
    domains, `huggingface.co` and `hf.co`. A host falls under a domain when it equals that domain or
    ends in `.` followed by it. The list is one named constant in `lattice-model-io`, so a CDN hostname
    change inside those domains does not break downloads. Any other hop, any `http` hop and any hop to
-   an IP address literal is refused before its request is sent. No credentials, arbitrary repositories
-   or caller-provided URLs. Tests cover an off-list hop, an `http` downgrade, a loopback literal, a
-   private-range literal and one on-list cross-host hop that succeeds. The existing redirect policy
+   an IP address literal is refused before its request is sent. A hop whose resolved address is
+   loopback, private, link-local, multicast or unspecified is refused before the request is sent,
+   checked against the address actually connected rather than a separate lookup, so a second
+   resolution cannot differ from the first. No credentials, arbitrary repositories or
+   caller-provided URLs. Tests cover an off-list hop, an `http` downgrade, a loopback literal, a
+   private-range literal, a permitted name that resolves to a private address and one on-list
+   cross-host hop that succeeds. The existing redirect policy
    does not enforce this; enforcement lands with the source that implements this amendment.
    Enforce the byte bound during streaming, checking for excess without writing it. Reject a short or
    long body before digest verification. Share the existing staging, locking and checksum machinery.
