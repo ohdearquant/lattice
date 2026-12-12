@@ -14,6 +14,20 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testLibraryOrderAndOfflineSwitch() {
+        XCTAssertEqual(curatedCatalog.prefix(2).map(\.id), ["qwen3.5-0.8b", "qwen3.5-2b"])
+        XCTAssertTrue(curatedCatalog.dropFirst(2).allSatisfy(\.isEmbedding))
+        let sizes = curatedCatalog.dropFirst(2).map(\.megabytes)
+        XCTAssertEqual(sizes, sizes.sorted())
+        XCTAssertFalse(GetModelsSheet.offlineMode(nil))
+        for value in ["", "  0", " No ", "FALSE", "Off\n"] {
+            XCTAssertFalse(GetModelsSheet.offlineMode(value))
+        }
+        XCTAssertTrue(GetModelsSheet.offlineMode("1"))
+        XCTAssertTrue(GetModelsSheet.offlineMode("enabled"))
+    }
+
     func testPartialEngineDownloadDoesNotLookInstalled() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

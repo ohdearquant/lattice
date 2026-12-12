@@ -18,6 +18,9 @@ control requires support from the bundled engine. Preview features are labelled.
    --json` for the seven managed encoders. Qwen3.5 0.8B and 2B, Qwen3 Embedding
    0.6B and 4B, and EmbeddingGemma 2 support folder import until the engine ships
    pinned downloads for them. Offer the model page for access requirements.
+   Show local models first. Within local and available models, group by task
+   (Chat, then Embed), then order by increasing size. Keep a transfer failure in
+   the affected row. Show offline mode once above the list, with import available.
    Stage imports privately and never replace an existing directory.
 2. **Quantize.** Explain Q4 and QuaRot, validate the destination, offer a dry
    run and show progress and actual before/after sizes. Use `quantize_q4` and

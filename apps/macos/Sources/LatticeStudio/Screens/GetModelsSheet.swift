@@ -15,15 +15,34 @@ struct GetModelsSheet: View {
         query.split(whereSeparator: \.isWhitespace).allSatisfy { terms.localizedCaseInsensitiveContains(String($0)) }
     }
 
+    var offline = offlineMode(ProcessInfo.processInfo.environment["LATTICE_OFFLINE"])
+
+    static func offlineMode(_ value: String?) -> Bool {
+        let flag = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return !["", "0", "off", "false", "no"].contains(flag)
+    }
+
+    private func includes(_ embedding: Bool) -> Bool {
+        filter == .all || filter == .local || filter == (embedding ? .embed : .chat)
+    }
+
     private var catalog: [CuratedModel] {
-        curatedCatalog.filter { entry in
-            (filter == .all || filter == (entry.isEmbedding ? .embed : .chat)) &&
-            matches("\(entry.repo) \(entry.title) \(entry.detail)")
+        guard filter != .local else { return [] }
+        let present = Set(store.models.map(\.name))
+        return curatedCatalog.filter {
+            !present.contains($0.id) && includes($0.isEmbedding) && matches("\($0.repo) \($0.title) \($0.detail)")
         }
     }
 
     private var local: [ModelInfo] {
-        store.models.filter { matches("\($0.name) \($0.format.rawValue)") }
+        store.models.filter { model in
+            let entry = curatedCatalog.first { $0.id == model.name }
+            return includes(model.isEmbedding) &&
+                matches("\(model.name) \(model.format.rawValue) \(entry?.title ?? "") \(entry?.detail ?? "")")
+        }.sorted {
+            if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
+            return ($0.sizeBytes, $0.name) < ($1.sizeBytes, $1.name)
+        }
     }
 
     var body: some View {
@@ -60,23 +79,26 @@ struct GetModelsSheet: View {
                 }
             }
             .padding(22)
+            if offline {
+                Label("Offline mode is on. Open a local model or import a folder.", systemImage: "wifi.slash")
+                    .foregroundStyle(Theme.Palette.inkDim)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 22).padding(.bottom, 14)
+            }
             Divider()
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    if filter == .local {
-                        ForEach(local) { model in
-                            row(curatedCatalog.first { $0.id == model.name }, model)
-                        }
-                    } else {
-                        ForEach(catalog) { entry in row(entry, store.model(named: entry.id)) }
+                    ForEach(local) { model in
+                        row(curatedCatalog.first { $0.id == model.name }, model)
                     }
+                    ForEach(catalog) { entry in row(entry, nil) }
                 }
                 .padding(.horizontal, 22)
             }
             .id([filter.rawValue, query])
             .background(Theme.Palette.panel)
             .overlay {
-                if filter == .local ? local.isEmpty : catalog.isEmpty {
+                if local.isEmpty && catalog.isEmpty {
                     if query.isEmpty {
                         ContentUnavailableView("No local models", systemImage: "externaldrive",
                                                description: Text("Download a model from All models or import a folder below."))
@@ -111,10 +133,14 @@ struct GetModelsSheet: View {
                     Text(entry?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
                     Text(store.downloads[id] == nil ? (entry?.detail ?? model?.format.rawValue ?? "") : "Downloading and verifying…")
                         .font(.callout).foregroundStyle(Theme.Palette.inkDim)
+                    if model == nil, let error = store.downloadErrors[id] {
+                        Text(error).font(.callout).foregroundStyle(Theme.Palette.error)
+                            .lineLimit(3).help(error).textSelection(.enabled)
+                    }
                 }
                 .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(model.map { ByteCountFormatter.string(fromByteCount: $0.sizeBytes, countStyle: .file) } ?? entry?.size ?? "")
+                Text(ByteCountFormatter.string(fromByteCount: model?.sizeBytes ?? Int64(entry?.megabytes ?? 0) * 1_000_000, countStyle: .file))
                     .font(Theme.Fonts.mono(12)).foregroundStyle(Theme.Palette.inkDim)
                     .help(model == nil ? "Approximate download size" : "Local file size")
                 Group {
@@ -136,17 +162,19 @@ struct GetModelsSheet: View {
                             Label(store.downloadErrors[id] == nil ? "Download" : "Retry", systemImage: "arrow.down.circle")
                         }
                         .buttonStyle(.borderless)
-                        .foregroundStyle(Theme.Palette.signal)
+                        .foregroundStyle(offline ? Theme.Palette.inkDim : Theme.Palette.signal)
+                        .disabled(offline)
                         .help("Download and verify \(entry.repo)")
                     } else if let url = entry?.source {
                         Link("Get files ↗", destination: url)
+                            .disabled(offline)
                             .help("Open the model page on Hugging Face, then import the downloaded folder.")
                     }
                 }
                 .frame(width: 110)
                 Menu {
                     if let url = entry?.source {
-                        Link("View on Hugging Face", destination: url)
+                        Link("View on Hugging Face", destination: url).disabled(offline)
                         Button("Copy Hugging Face URL") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(url.absoluteString, forType: .string)
@@ -163,10 +191,6 @@ struct GetModelsSheet: View {
                 .accessibilityLabel("More actions for \(id)")
             }
             .padding(.vertical, 15)
-            if let error = store.downloadErrors[id], model == nil {
-                Text(error).font(.callout).foregroundStyle(Theme.Palette.error)
-                    .textSelection(.enabled).padding(.bottom, 12)
-            }
             Divider()
         }
     }

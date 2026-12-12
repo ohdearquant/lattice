@@ -152,7 +152,7 @@ struct CuratedModel: Identifiable {
     let repo: String
     let title: String
     let detail: String
-    let size: String
+    let megabytes: Int
     let purpose: Purpose
     let canDownload: Bool
 
@@ -160,32 +160,35 @@ struct CuratedModel: Identifiable {
     var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
     var isEmbedding: Bool { purpose != .chat }
 
-    init(_ repo: String, _ title: String, _ detail: String, _ size: String,
+    init(_ repo: String, _ title: String, _ detail: String, _ megabytes: Int,
          _ purpose: Purpose = .text, download: Bool = true) {
         self.repo = repo
         self.title = title
         self.detail = detail
-        self.size = size
+        self.megabytes = megabytes
         self.purpose = purpose
         self.canDownload = download
     }
 }
 
 let curatedCatalog: [CuratedModel] = [
-    .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", "130 MB"),
-    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, quantize and train a LoRA", "1.76 GB", .chat, download: false),
-    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text and image embeddings", "1.52 GB", .textAndImage, download: false),
-    .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", "90 MB"),
-    .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", "470 MB"),
-    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, quantize and train a LoRA", "4.56 GB", .chat, download: false),
-    .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", "440 MB"),
-    .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", "1.3 GB"),
-    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", "1.1 GB"),
+    .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130),
+    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, quantize and train a LoRA", 1760, .chat, download: false),
+    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text and image embeddings", 1520, .textAndImage, download: false),
+    .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90),
+    .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 470),
+    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, quantize and train a LoRA", 4560, .chat, download: false),
+    .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440),
+    .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1300),
+    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1100),
     .init("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-          "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", "470 MB"),
-    .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", "1.20 GB", download: false),
-    .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", "8.06 GB", download: false),
-]
+          "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", 470),
+    .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", 1200, download: false),
+    .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", 8060, download: false),
+].sorted {
+    if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
+    return ($0.megabytes, $0.id) < ($1.megabytes, $1.id)
+}
 
 // MARK: - Chat domain models (owned by AppStore; moved here from ChatScreen so the store can persist them)
 
