@@ -345,14 +345,28 @@ mod native_tests {
         assert!(msg.contains("32846"), "got: {msg}");
     }
 
+    fn isolated_model() -> (tempfile::TempDir, NativeEmbeddingService) {
+        let dir = tempfile::tempdir().unwrap();
+        let service = NativeEmbeddingService::with_bge_small_directory(dir.path());
+        (dir, service)
+    }
+
+    #[track_caller]
+    fn reached_loader<T: std::fmt::Debug>(result: Result<T>, dir: &tempfile::TempDir) {
+        let err = result.unwrap_err();
+        let path = dir.path().to_string_lossy();
+        assert!(
+            matches!(&err, EmbedError::ModelInitialization(m) if m.contains(path.as_ref())),
+            "{err}"
+        );
+    }
+
     /// #1104: the published cap covers caller text, so text sitting exactly at
     /// the cap must clear validation on a role path even though the model's
     /// query instruction makes the prepared string longer than the cap.
     ///
-    /// Model weights are not present in every environment, so this asserts the
-    /// request got PAST length validation rather than asserting success. That is
-    /// the precise thing that regressed: validating prepared text returned
-    /// `TextTooLong` here and never reached model loading.
+    /// The empty fixture must fail at load time. Rejecting the prepared
+    /// text would return TextTooLong before the loader saw that directory.
     #[tokio::test]
     async fn test_role_path_validates_caller_text_not_prepared_text() {
         let model = EmbeddingModel::BgeSmallEnV15;
@@ -364,13 +378,8 @@ mod native_tests {
         let text = "a".repeat(MAX_TEXT_BYTES);
         assert_eq!(text.len(), MAX_TEXT_BYTES);
 
-        let service = NativeEmbeddingService::default();
-        if let Err(e) = service.embed_query(&[text], model).await {
-            assert!(
-                !matches!(e, crate::error::EmbedError::TextTooLong { .. }),
-                "caller text at exactly the cap must not be rejected for length: {e}"
-            );
-        }
+        let (dir, service) = isolated_model();
+        reached_loader(service.embed_query(&[text], model).await, &dir);
     }
 
     /// #1104 companion: the cap is still enforced, and the error still reports
@@ -397,18 +406,10 @@ mod native_tests {
         use std::sync::Arc;
 
         let text = "a".repeat(MAX_TEXT_BYTES);
-        let service =
-            CachedEmbeddingService::with_default_cache(Arc::new(NativeEmbeddingService::default()));
-
-        if let Err(e) = service
-            .embed_query(&[text], EmbeddingModel::BgeSmallEnV15)
-            .await
-        {
-            assert!(
-                !matches!(e, crate::error::EmbedError::TextTooLong { .. }),
-                "caller text at exactly the cap must not be rejected for length: {e}"
-            );
-        }
+        let (dir, inner) = isolated_model();
+        let service = CachedEmbeddingService::with_default_cache(Arc::new(inner));
+        let model = EmbeddingModel::BgeSmallEnV15;
+        reached_loader(service.embed_query(&[text], model).await, &dir);
     }
 
     /// The count and report paths reject a request exactly as `embed_with_role` does, before
@@ -453,19 +454,10 @@ mod native_tests {
         let model = EmbeddingModel::BgeSmallEnV15;
         assert!(model.max_instruction_bytes() > 0);
         let texts = vec!["a".repeat(MAX_TEXT_BYTES)];
-        let service = NativeEmbeddingService::default();
-        if let Err(e) = service
-            .count_tokens(&texts, model, EmbeddingRole::Query)
-            .await
-        {
-            assert!(!matches!(e, EmbedError::TextTooLong { .. }), "got: {e}");
-        }
-        if let Err(e) = service
-            .embed_with_report(&texts, model, EmbeddingRole::Query)
-            .await
-        {
-            assert!(!matches!(e, EmbedError::TextTooLong { .. }), "got: {e}");
-        }
+        let (dir, service) = isolated_model();
+        let role = EmbeddingRole::Query;
+        reached_loader(service.count_tokens(&texts, model, role).await, &dir);
+        reached_loader(service.embed_with_report(&texts, model, role).await, &dir);
     }
 }
 
