@@ -238,9 +238,7 @@ impl SentencePieceTokenizer {
     ///
     /// Load from a Hugging Face `tokenizer.json` file.
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, InferenceError> {
-        let text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let text = crate::common::read_text_file(path)?;
         Self::from_tokenizer_json_str(&text)
     }
 
@@ -852,22 +850,13 @@ impl SentencePieceTokenizer {
 
 impl Tokenizer for SentencePieceTokenizer {
     fn embedding_settings(&self) -> Option<Vec<(String, crate::common::TokenizerPolicyValue)>> {
-        use crate::common::{TokenizerPolicyValue as V, report_id, report_tokens};
-        let mut settings = vec![
-            (
-                "max_seq_len".into(),
-                V::Unsigned(self.inner.max_seq_len as u64),
-            ),
-            (
-                "vocab_size".into(),
-                V::Unsigned(self.inner.id_to_piece.len() as u64),
-            ),
-            (
-                "program".into(),
-                V::String("sentencepiece-single-v2".into()),
-            ),
-            ("min_score".into(), V::F32(self.inner.min_score)),
-        ];
+        use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
+        let mut settings = base_settings(
+            self.inner.max_seq_len,
+            self.inner.id_to_piece.len(),
+            "sentencepiece-single-v2",
+        );
+        settings.push(("min_score".into(), V::F32(self.inner.min_score)));
         for (key, value) in [
             ("add_bos", self.inner.add_bos),
             ("add_eos", self.inner.add_eos),

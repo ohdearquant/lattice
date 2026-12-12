@@ -5,7 +5,7 @@
 //! used for dependency-free `tokenizer.json` loading, a thread-safe LRU cache,
 //! and tokenizer auto-detection helpers.
 
-use crate::bpe::BpeTokenizer;
+use crate::bpe::{BpeTokenizer, VocabFormat};
 use crate::sentencepiece::SentencePieceTokenizer;
 use crate::wordpiece::WordPieceTokenizer;
 use lattice_inference_core::InferenceError;
@@ -320,6 +320,19 @@ pub enum TokenizerPolicyValue {
     F32(f32),
 }
 
+pub(crate) fn base_settings(
+    max_seq_len: usize,
+    entries: usize,
+    program: &str,
+) -> Vec<(String, TokenizerPolicyValue)> {
+    use TokenizerPolicyValue as V;
+    vec![
+        ("max_seq_len".into(), V::Unsigned(max_seq_len as u64)),
+        ("vocab_size".into(), V::Unsigned(entries as u64)),
+        ("program".into(), V::String(program.into())),
+    ]
+}
+
 pub(crate) fn report_id(
     settings: &mut Vec<(String, TokenizerPolicyValue)>,
     key: &str,
@@ -384,6 +397,31 @@ pub fn load_tokenizer_capped_by_config_with_report(
     load_with_report(model_dir, wordpiece_vocab_only, &CONFIG_LENGTH_FILE)
 }
 
+enum TokenizerFormat {
+    WordPieceVocab,
+    WordPieceJson,
+    BpeJson,
+    BpeVocab(VocabFormat),
+    SentencePieceJson,
+    SentencePieceModel,
+}
+
+impl TokenizerFormat {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::WordPieceVocab => "wordpiece-vocab-txt",
+            Self::WordPieceJson => "wordpiece-json",
+            Self::BpeJson => "bpe-json",
+            Self::BpeVocab(VocabFormat::Json) => "bpe-vocab-json",
+            Self::BpeVocab(VocabFormat::Text) => "bpe-vocab-txt",
+            Self::SentencePieceJson => "sentencepiece-json",
+            Self::SentencePieceModel => "sentencepiece-model",
+        }
+    }
+}
+
+type LoadedTokenizer = (Box<dyn Tokenizer>, TokenizerFormat);
+
 fn load_with_report(
     model_dir: &Path,
     wordpiece_vocab_only: bool,
@@ -408,7 +446,7 @@ fn load_with_report(
         tokenizer,
         TokenizerLoadReport {
             inputs,
-            format,
+            format: format.name(),
             settings,
         },
     ))
@@ -458,32 +496,25 @@ pub fn load_tokenizer_capped_by_config(
     .map(|(tokenizer, _)| tokenizer)
 }
 
+pub(crate) fn read_text_file(path: &Path) -> Result<String, InferenceError> {
+    fs::read_to_string(path)
+        .map_err(|e| InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display())))
+}
+
 fn load_tokenizer_recording(
     model_dir: &Path,
     wordpiece_vocab_only: bool,
     length_files: &[&str],
     observe: &mut dyn FnMut(&str, &[u8]),
-) -> Result<(Box<dyn Tokenizer>, &'static str), InferenceError> {
+) -> Result<LoadedTokenizer, InferenceError> {
     let read_text =
         |name: &str, observe: &mut dyn FnMut(&str, &[u8])| -> Result<String, InferenceError> {
-            let path = model_dir.join(name);
-            let text = fs::read_to_string(&path).map_err(|e| {
-                InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-            })?;
+            let text = read_text_file(&model_dir.join(name))?;
             observe(name, text.as_bytes());
             Ok(text)
         };
-    if wordpiece_vocab_only {
-        let max_seq_len =
-            infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
-        let vocab = read_text("vocab.txt", observe)?;
-        return Ok((
-            Box::new(WordPieceTokenizer::from_str(&vocab)?.with_max_seq_len(max_seq_len)),
-            "wordpiece-vocab-txt",
-        ));
-    }
     let tokenizer_json = model_dir.join("tokenizer.json");
-    if tokenizer_json.exists() {
+    if !wordpiece_vocab_only && tokenizer_json.exists() {
         let text = read_text("tokenizer.json", observe)?;
         let root = parse_json(&text)?;
         let model_type = json_path(&root, &["model", "type"])
@@ -492,84 +523,45 @@ fn load_tokenizer_recording(
         let max_seq_len =
             infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
-        match model_type {
-            "WordPiece" => {
-                return Ok((
-                    Box::new(
-                        WordPieceTokenizer::from_tokenizer_json_str(&text)?
-                            .with_max_seq_len(max_seq_len),
-                    ),
-                    "wordpiece-json",
-                ));
-            }
-            "BPE" => {
-                return Ok((
-                    Box::new(
-                        BpeTokenizer::from_tokenizer_json_str(&text)?.with_max_seq_len(max_seq_len),
-                    ),
-                    "bpe-json",
-                ));
-            }
-            "Unigram" | "SentencePieceUnigram" => {
-                return Ok((
-                    Box::new(
-                        SentencePieceTokenizer::from_tokenizer_json_str(&text)?
-                            .with_max_seq_len(max_seq_len),
-                    ),
-                    "sentencepiece-json",
-                ));
-            }
-            other if !other.is_empty() => {
-                return Err(InferenceError::UnsupportedModel(format!(
-                    "unsupported tokenizer model type {other:?} in {}",
-                    tokenizer_json.display()
-                )));
-            }
-            _ => {
-                // Fall through to file-based probing when tokenizer.json is missing a model type.
-            }
+        if let Some(loaded) = json_tokenizer(model_type, &text, max_seq_len)? {
+            return Ok(loaded);
         }
+        if !model_type.is_empty() {
+            return Err(InferenceError::UnsupportedModel(format!(
+                "unsupported tokenizer model type {model_type:?} in {}",
+                tokenizer_json.display()
+            )));
+        }
+        // Fall through to file-based probing when tokenizer.json is missing a model type.
     }
 
     let max_seq_len = infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
-    let vocab_json = model_dir.join("vocab.json");
-    let vocab_txt = model_dir.join("vocab.txt");
-    let merges_txt = model_dir.join("merges.txt");
-    let tokenizer_model = model_dir.join("tokenizer.model");
-
-    if merges_txt.exists() && vocab_json.exists() {
-        let vocab = read_text("vocab.json", observe)?;
-        let merges = read_text("merges.txt", observe)?;
-        return Ok((
-            Box::new(
-                BpeTokenizer::from_vocab_texts(&vocab, &merges, true)?
-                    .with_max_seq_len(max_seq_len),
-            ),
-            "bpe-vocab-json",
-        ));
+    if !wordpiece_vocab_only && model_dir.join("merges.txt").exists() {
+        for (name, format) in [
+            ("vocab.json", VocabFormat::Json),
+            ("vocab.txt", VocabFormat::Text),
+        ] {
+            if model_dir.join(name).exists() {
+                let vocab = read_text(name, observe)?;
+                let merges = read_text("merges.txt", observe)?;
+                let tokenizer = BpeTokenizer::from_vocab_texts(&vocab, &merges, format)?;
+                return Ok((
+                    Box::new(tokenizer.with_max_seq_len(max_seq_len)),
+                    TokenizerFormat::BpeVocab(format),
+                ));
+            }
+        }
     }
-
-    if merges_txt.exists() && vocab_txt.exists() {
-        let vocab = read_text("vocab.txt", observe)?;
-        let merges = read_text("merges.txt", observe)?;
-        return Ok((
-            Box::new(
-                BpeTokenizer::from_vocab_texts(&vocab, &merges, false)?
-                    .with_max_seq_len(max_seq_len),
-            ),
-            "bpe-vocab-txt",
-        ));
-    }
-
-    if vocab_txt.exists() {
+    if wordpiece_vocab_only || model_dir.join("vocab.txt").exists() {
         let vocab = read_text("vocab.txt", observe)?;
         return Ok((
             Box::new(WordPieceTokenizer::from_str(&vocab)?.with_max_seq_len(max_seq_len)),
-            "wordpiece-vocab-txt",
+            TokenizerFormat::WordPieceVocab,
         ));
     }
 
+    let tokenizer_model = model_dir.join("tokenizer.model");
     if tokenizer_model.exists() {
         let bytes = fs::read(&tokenizer_model).map_err(|e| {
             InferenceError::Tokenizer(format!("failed to read {}: {e}", tokenizer_model.display()))
@@ -579,7 +571,7 @@ fn load_tokenizer_recording(
             Box::new(
                 SentencePieceTokenizer::from_model_bytes(&bytes)?.with_max_seq_len(max_seq_len),
             ),
-            "sentencepiece-model",
+            TokenizerFormat::SentencePieceModel,
         ));
     }
 
@@ -614,22 +606,41 @@ pub fn tokenizer_from_json_str(
         .and_then(JsonValue::as_str)
         .unwrap_or("");
 
-    match model_type {
-        "WordPiece" => Ok(Box::new(
-            WordPieceTokenizer::from_tokenizer_json_str(tokenizer_json)?
-                .with_max_seq_len(max_seq_len),
-        )),
-        "BPE" => Ok(Box::new(
-            BpeTokenizer::from_tokenizer_json_str(tokenizer_json)?.with_max_seq_len(max_seq_len),
-        )),
-        "Unigram" | "SentencePieceUnigram" => Ok(Box::new(
-            SentencePieceTokenizer::from_tokenizer_json_str(tokenizer_json)?
-                .with_max_seq_len(max_seq_len),
-        )),
-        other => Err(InferenceError::UnsupportedModel(format!(
-            "unsupported or missing tokenizer model type {other:?} in tokenizer.json"
-        ))),
-    }
+    json_tokenizer(model_type, tokenizer_json, max_seq_len)?
+        .map(|(tokenizer, _)| tokenizer)
+        .ok_or_else(|| {
+            InferenceError::UnsupportedModel(format!(
+                "unsupported or missing tokenizer model type {model_type:?} in tokenizer.json"
+            ))
+        })
+}
+
+fn json_tokenizer(
+    model_type: &str,
+    text: &str,
+    max_seq_len: usize,
+) -> Result<Option<LoadedTokenizer>, InferenceError> {
+    let loaded: LoadedTokenizer = match model_type {
+        "WordPiece" => (
+            Box::new(
+                WordPieceTokenizer::from_tokenizer_json_str(text)?.with_max_seq_len(max_seq_len),
+            ),
+            TokenizerFormat::WordPieceJson,
+        ),
+        "BPE" => (
+            Box::new(BpeTokenizer::from_tokenizer_json_str(text)?.with_max_seq_len(max_seq_len)),
+            TokenizerFormat::BpeJson,
+        ),
+        "Unigram" | "SentencePieceUnigram" => (
+            Box::new(
+                SentencePieceTokenizer::from_tokenizer_json_str(text)?
+                    .with_max_seq_len(max_seq_len),
+            ),
+            TokenizerFormat::SentencePieceJson,
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(loaded))
 }
 
 /// **Unstable**: internal JSON representation for tokenizer metadata parsing;
