@@ -240,7 +240,7 @@ required-features = ["train-backward", "f16", "qwen35"]
 
 [[example]]
 name = "bench_metal"
-required-features = ["f16", "metal-gpu", "qwen3"]
+required-features = ["f16", "metal-gpu", "qwen3", "test-utils"]
 
 [[example]]
 name = "bench_decode_streaming"
