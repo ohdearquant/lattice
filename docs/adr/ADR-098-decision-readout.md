@@ -163,6 +163,32 @@ Metal prefill problem, and the public benchmark measures exactly that.
    for the path is `bench_systemone_scoring` (an example in lattice-serve), which times the CPU host's scoring calls
    and not the Metal worker's.
 
+## Amendment on installing decider-0.8b (2026-12-12)
+
+**Proposed extension to decision 6 and the ADR-103 pinned directory snapshots catalog (#2895).**
+Land the five-entry installer first. Then extend its private manifest with a sixth, download-only slug,
+`decider-0.8b`. Reuse the same `ensure_pinned_snapshot` implementation and `download_done` receipt.
+
+1. Pin [Mapika/decider-0.8b](https://huggingface.co/Mapika/decider-0.8b/tree/a0a01d6f8135298f400a8c856b355793012ae971)
+   at the exact revision in decision 7. Require `config.json`, `tokenizer.json`, `model.safetensors` and
+   `decider_config.json` from that revision, each with its own length and SHA-256. The last file selects
+   the prompt and scoring rules. A missing or altered file fails verification, including on offline hits.
+   Keep the five-entry installer's origin, redirect, lock, staging and publication rules unchanged.
+2. Document these commands in the serve README. Here `LATTICE_MODEL_CACHE` names the cache root for both steps.
+
+   ```sh
+   export LATTICE_MODEL_CACHE="$HOME/.lattice/models"
+   embed --model decider-0.8b --download-only --json &&
+     lattice serve --model "$LATTICE_MODEL_CACHE/decider-0.8b"
+   ```
+
+3. Only installation contacts Hugging Face. The server opens the local directory through its existing
+   decider loader, validates the version and the letter table, and serves `/v1/systemone`. Keep the
+   ordinary embedding catalog, server arguments, scoring contracts and request error statuses unchanged.
+4. Prove the sixth entry with the other five installers' network metadata checks, a corrupted decider
+   config in an offline fixture and an install-to-serve check from a fresh cache. Confirm that a repeat
+   offline install succeeds and that the served model and token usage agree with the local checkpoint.
+
 ## Alternatives considered
 
 - **Amend ADR-097 instead of a new record.** Not chosen: ADR-097 is a library scorer with a deliberately narrow
