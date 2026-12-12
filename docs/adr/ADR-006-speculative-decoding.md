@@ -36,14 +36,14 @@ Metal n-gram generation instead uses the additive inherent method
 
 After a successful non-zero-budget call, the live KV/GDN state represents
 `prompt_tokens.len() + generated.len()` tokens. EOS is neither returned nor
-forwarded. The method inherits the existing Metal prefill boundary used by
-`generate` and `generate_streaming`: multi-token MoE prompts are unsupported by
-the batched prefill path; no speculative-only sequential MoE path is introduced.
-The boundary is reported differently on this method than on the two it inherits
-from. It prefills through the fallible entry point, so an unsupported prompt
-comes back as `InferenceError::UnsupportedModel` before any GPU work. `generate`
-and `generate_streaming` prefill through the unwrapping wrapper and still abort
-on the same input.
+forwarded. The three Metal entry points `generate`, `generate_streaming` and
+`generate_with_speculation` share fallible prompt prefill. For multi-token MoE
+prompts they step through the tokens in order. The batched kernel remains
+dense-only. Speculation uses the same prefill result as ordinary generation.
+
+On 2026-07-29 only the speculative entry point returned a typed error for this
+unsupported batch. #1452 (for #1448) made rejection fallible across all three,
+and #2207 added shared token-by-token MoE prefill.
 
 This amendment does not replace the free closure API and does not change the
 native Metal MTP or GDN self-speculative routes.
