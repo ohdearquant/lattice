@@ -1,6 +1,6 @@
 name: e2e-parity
-# Replaces bench-regression (ADR-058 revision): live HF-vs-lattice parity on
-# the same runner. Reference runs first (warms the machine), lattice second.
+# Replaces bench-regression (ADR-058 revision). Schedule and manual runs use
+# live HF before lattice. PR, merge group and push use the frozen reference.
 # Gates on greedy token agreement, reports speed informationally.
 #
 # Required-check shape: the workflow ALWAYS triggers (no `paths:` filter on the
@@ -284,12 +284,15 @@ jobs:
     needs: changes
     if: needs.changes.outputs.engine == 'true' && github.event.pull_request.draft != true
     runs-on: macos-latest
-    # 25 min, not 15: typical runtime is ~12.5 min but shared-runner speed
+    # Budget 25 min per backend, not 15: typical runtime is ~12.5 min but shared-runner speed
     # variance exceeds the old ~17% headroom — two consecutive timeout
     # cancellations mid-prompt-4 on 2026-07-01 (issue #532). Now that the
     # gate fails closed, a timeout is a hard red, so the budget must cover
     # the slow tail of the runner pool.
-    timeout-minutes: 25
+    timeout-minutes: 50
+    outputs:
+      cpu: ${{ steps.cpu.outcome }}
+      metal: ${{ steps.metal.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -338,24 +341,85 @@ jobs:
 
       # Step 4: build lattice
       - uses: ./.github/actions/rust-setup
+        id: rust
         with:
           shared-key: e2e-parity
 
       - name: Build lattice generate binary
         run: cargo build --release --bin qwen35_generate -p lattice-inference --features f16
 
-      # Step 5: run parity check (HF first = warm machine, then lattice)
+      # Even the frozen reference checks all four installed package versions.
       # The offline flags are belt to the script's local_files_only braces: any
       # transformers path that still tries to resolve against the Hub fails
       # loudly here instead of quietly fetching a reference nobody verified.
       - name: Run e2e parity check
+        id: cpu
         run: python3 scripts/e2e_parity_check.py
         env:
           E2E_REPORT_PATH: parity-report.md
           HF_HUB_OFFLINE: '1'
           TRANSFORMERS_OFFLINE: '1'
 
-      # Step 6: post results as PR comment
+      # REQUIRED Metal parity RATCHET leg (issue #239, promoted per ADR-066 F2
+      # after a 2-week clean streak: 89/89 executed main-branch runs green,
+      # 2026-07-04 through 2026-07-15, zero reds of any kind).
+      #
+      # RATCHET, not full-parity certification: scripts/e2e_parity_check.py
+      # carries a deliberate, content-anchored waiver (METAL_EXPECTED_DIVERGENCE)
+      # for the long-prefill prompt, where Metal deterministically diverges from
+      # HF at the first token (open issue #535). What this required step certifies
+      # is therefore: Metal dispatch path-proof, binary health, and greedy token
+      # parity on every prompt EXCEPT the #535-waived one. Any divergence on any
+      # NON-WAIVED prompt fails closed; the waiver is keyed by prompt content, so
+      # the entire waived prompt — including a different or new divergence on it —
+      # stays green while the entry exists. The waiver self-reports: if the waived
+      # prompt starts passing, the run prints XPASS and instructs a maintainer to
+      # delete the entry (advisory — nothing removes it automatically; see the
+      # METAL_EXPECTED_DIVERGENCE comment in the script). Do not read this gate
+      # as full Metal parity until #535 is fixed and the waiver removed.
+      #
+      # The CPU (qwen35_generate) path above cannot establish dispatch. This step exists
+      # to prove the Metal attention/KV dispatch helpers actually ran, not just
+      # that a Metal device was present.
+      #
+      # Gotcha (do not "fix" by adding an Apple7 family check): GitHub's
+      # macos-latest runner exposes a PARAVIRTUAL Metal device. Apple7-gated
+      # kernels silently no-op there, so a naive "did it run" check can go green
+      # without exercising anything. The audited attention/KV pipelines this step
+      # targets are NOT Apple7-gated (only the optional tiled-GEMM path is), so
+      # `runs-on: macos-latest` is expected to genuinely execute them — but the
+      # gate does not trust that assumption. scripts/e2e_parity_check.py
+      # --backend metal requires the runtime LATTICE_METAL_PATH_PROOF marker
+      # (dispatch-site counters emitted by chat_metal) and FAILS CLOSED — never
+      # skip-as-green — if the marker is missing or any required counter is zero.
+      # If a future CI run proves the hosted runner cannot execute the required
+      # kernels despite this, the Metal leg moves off GitHub Actions to
+      # maintainer hardware; it never moves to a self-hosted runner.
+      #
+      # Wired into parity-gate.needs below: on engine-change PR runs the gate
+      # fails unless this step succeeded. It remains skipped on merge-group events
+      # so the macOS leg cannot delay the required queue jobs — the PR run is its
+      # enforcement point, and the gate explicitly accepts skipped-on-merge-group
+      # (and only that) as non-failing.
+      # Preserve independent Metal evidence on CPU failure, but require shared setup.
+      - name: Build lattice Metal binary
+        id: build-metal
+        if: ${{ !cancelled() && github.event_name != 'merge_group' && steps.rust.outcome == 'success' }}
+        run: cargo build --release --bin chat_metal -p lattice-inference --features "f16,metal-gpu"
+
+      - name: Run Metal attention/KV parity check
+        id: metal
+        if: ${{ !cancelled() && steps.build-metal.outcome == 'success' }}
+        run: python3 scripts/e2e_parity_check.py --backend metal
+        env:
+          LATTICE_BIN: target/release/chat_metal
+          LATTICE_METAL_PATH_PROOF: '1'
+          E2E_MAX_TOKENS: '4'
+          E2E_REPORT_PATH: metal-parity-report.md
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+
+      # Post both reports after verification.
       - name: Post parity report
         if: github.event_name == 'pull_request' && always()
         # The API call's failed outcome and log remain visible, but reporting
@@ -366,109 +430,8 @@ jobs:
           header: e2e-parity
           path: parity-report.md
 
-  # REQUIRED Metal parity RATCHET leg (issue #239, promoted per ADR-066 F2
-  # after a 2-week clean streak: 89/89 executed main-branch runs green,
-  # 2026-07-04 through 2026-07-15, zero reds of any kind).
-  #
-  # RATCHET, not full-parity certification: scripts/e2e_parity_check.py
-  # carries a deliberate, content-anchored waiver (METAL_EXPECTED_DIVERGENCE)
-  # for the long-prefill prompt, where Metal deterministically diverges from
-  # HF at the first token (open issue #535). What this required job certifies
-  # is therefore: Metal dispatch path-proof, binary health, and greedy token
-  # parity on every prompt EXCEPT the #535-waived one. Any divergence on any
-  # NON-WAIVED prompt fails closed; the waiver is keyed by prompt content, so
-  # the entire waived prompt — including a different or new divergence on it —
-  # stays green while the entry exists. The waiver self-reports: if the waived
-  # prompt starts passing, the run prints XPASS and instructs a maintainer to
-  # delete the entry (advisory — nothing removes it automatically; see the
-  # METAL_EXPECTED_DIVERGENCE comment in the script). Do not read this gate
-  # as full Metal parity until #535 is fixed and the waiver removed.
-  #
-  # e2e-parity
-  # only ever exercised the CPU (qwen35_generate) path above; this job exists
-  # to prove the Metal attention/KV dispatch helpers actually ran, not just
-  # that a Metal device was present.
-  #
-  # Gotcha (do not "fix" by adding an Apple7 family check): GitHub's
-  # macos-latest runner exposes a PARAVIRTUAL Metal device. Apple7-gated
-  # kernels silently no-op there, so a naive "did it run" check can go green
-  # without exercising anything. The audited attention/KV pipelines this job
-  # targets are NOT Apple7-gated (only the optional tiled-GEMM path is), so
-  # `runs-on: macos-latest` is expected to genuinely execute them — but the
-  # gate does not trust that assumption. scripts/e2e_parity_check.py
-  # --backend metal requires the runtime LATTICE_METAL_PATH_PROOF marker
-  # (dispatch-site counters emitted by chat_metal) and FAILS CLOSED — never
-  # skip-as-green — if the marker is missing or any required counter is zero.
-  # If a future CI run proves the hosted runner cannot execute the required
-  # kernels despite this, the Metal leg moves off GitHub Actions to
-  # maintainer hardware; it never moves to a self-hosted runner.
-  #
-  # Wired into parity-gate.needs below: on engine-change PR runs the gate
-  # fails unless this job succeeded. It remains skipped on merge-group events
-  # so the macOS leg cannot delay the required queue jobs — the PR run is its
-  # enforcement point, and the gate explicitly accepts skipped-on-merge-group
-  # (and only that) as non-failing.
-  metal-parity:
-    name: metal parity ratchet (#535 waived)
-    needs: changes
-    if: (needs.changes.outputs.engine == 'true' && github.event_name != 'merge_group' && github.event.pull_request.draft != true) || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.11'
-
-      - name: Cache Python packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/Library/Caches/pip
-          key: e2e-pip-${{ runner.os }}-py311-v1
-
-      - name: Cache HF model weights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B
-          # Derived from the provisioning action so the cache cannot outlive the
-          # thing it caches: bump the pinned revision or the expected digests and
-          # this key changes with them. A hand-bumped key is a step someone
-          # forgets, and a stale snapshot restored under a still-matching key is
-          # exactly what the exact-set check would then report as tampering.
-          key: hf-qwen35-0.8b-${{ hashFiles('.github/actions/provision-qwen35-0-8b/action.yml') }}
-
-      - name: Install Python deps
-        run: pip install "torch==2.12.1" "transformers==5.12.1" "tokenizers==0.22.2" "huggingface_hub==1.20.1"
-
-      - name: Provision Qwen3.5-0.8B
-        id: provision
-        uses: ./.github/actions/provision-qwen35-0-8b
-
-      - name: Setup lattice model dir
-        run: |
-          mkdir -p ~/.lattice/models
-          ln -sf "${{ steps.provision.outputs.model-dir }}" ~/.lattice/models/qwen3.5-0.8b
-
-      - uses: ./.github/actions/rust-setup
-        with:
-          shared-key: e2e-metal-parity
-
-      - name: Build lattice Metal binary
-        run: cargo build --release --bin chat_metal -p lattice-inference --features "f16,metal-gpu"
-
-      - name: Run Metal attention/KV parity check
-        run: python3 scripts/e2e_parity_check.py --backend metal
-        env:
-          LATTICE_BIN: target/release/chat_metal
-          LATTICE_METAL_PATH_PROOF: '1'
-          E2E_MAX_TOKENS: '4'
-          E2E_REPORT_PATH: metal-parity-report.md
-          HF_HUB_OFFLINE: '1'
-          TRANSFORMERS_OFFLINE: '1'
-
       - name: Ensure Metal report exists
-        if: always()
+        if: always() && github.event_name != 'merge_group'
         run: |
           test -s metal-parity-report.md || {
             printf '## Metal Attention/KV Parity Report\n\nNo report was produced. Check job logs.\n' > metal-parity-report.md
@@ -1438,7 +1401,6 @@ jobs:
         quarot-artifact,
         q4-vision-gates,
         ppl-gate-selftest,
-        metal-parity,
         layer23-golden,
       ]
     if: always()
@@ -1462,14 +1424,15 @@ jobs:
           # gate remain steps of one macOS job and report one result.
           Q4VISION_RESULT="${{ needs.q4-vision-gates.result }}"
           PPL_SELFTEST_RESULT="${{ needs.ppl-gate-selftest.result }}"
-          METAL_RESULT="${{ needs.metal-parity.result }}"
+          CPU_RESULT="${{ needs.parity.outputs.cpu }}"
+          METAL_RESULT="${{ needs.parity.outputs.metal }}"
           LAYER23_RESULT="${{ needs.layer23-golden.result }}"
           EVENT_NAME="${{ github.event_name }}"
           # Empty on every non-pull_request event, which is what we want: the
           # draft branch below must never fire on merge_group, push, schedule,
           # or workflow_dispatch.
           DRAFT="${{ github.event.pull_request.draft }}"
-          echo "changes=$CHANGES_RESULT engine=$ENGINE tune=$TUNE parity=$PARITY_RESULT embed-drift=$DRIFT_RESULT embed-drift-x86=$DRIFT_X86_RESULT wasm-parity=$WASM_RESULT wasm-simd128-parity=$WASM_SIMD128_RESULT vision-cpu-gates=$VISION_CPU_RESULT paddleocr-decoder-gate=$POCR_DECODER_RESULT paddleocr-metal-gate=$POCR_METAL_RESULT quarot-artifact=$QUAROT_ARTIFACT_RESULT q4-vision-gates=$Q4VISION_RESULT ppl-gate-selftest=$PPL_SELFTEST_RESULT metal-parity=$METAL_RESULT layer23-golden=$LAYER23_RESULT event=$EVENT_NAME"
+          echo "changes=$CHANGES_RESULT engine=$ENGINE tune=$TUNE parity=$PARITY_RESULT cpu=$CPU_RESULT embed-drift=$DRIFT_RESULT embed-drift-x86=$DRIFT_X86_RESULT wasm-parity=$WASM_RESULT wasm-simd128-parity=$WASM_SIMD128_RESULT vision-cpu-gates=$VISION_CPU_RESULT paddleocr-decoder-gate=$POCR_DECODER_RESULT paddleocr-metal-gate=$POCR_METAL_RESULT quarot-artifact=$QUAROT_ARTIFACT_RESULT q4-vision-gates=$Q4VISION_RESULT ppl-gate-selftest=$PPL_SELFTEST_RESULT metal-parity=$METAL_RESULT layer23-golden=$LAYER23_RESULT event=$EVENT_NAME"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::change-detection did not succeed — failing closed."
             exit 1
@@ -1500,8 +1463,8 @@ jobs:
             echo "No engine change — parity not required. PASS."
             exit 0
           fi
-          if [ "$PARITY_RESULT" != "success" ]; then
-            echo "::error::Engine changed and parity did not succeed (result=$PARITY_RESULT)."
+          if [ "$PARITY_RESULT" != "success" ] || [ "$CPU_RESULT" != "success" ]; then
+            echo "::error::Engine changed and parity did not succeed (job=$PARITY_RESULT cpu=$CPU_RESULT metal=$METAL_RESULT)."
             exit 1
           fi
           if [ "$DRIFT_RESULT" != "success" ]; then
@@ -1552,5 +1515,5 @@ jobs:
               exit 1
             fi
           fi
-          echo "Engine changed; parity, embed-drift, embed-drift-x86, wasm-parity, wasm-simd128-parity, vision-cpu-gates, paddleocr-decoder-gate, paddleocr-metal-gate, quarot-artifact, q4-vision-gates, ppl-gate-selftest, and metal-parity all PASSED."
+          echo "Engine changed; parity, embed-drift, embed-drift-x86, wasm-parity, wasm-simd128-parity, vision-cpu-gates, paddleocr-decoder-gate, paddleocr-metal-gate, quarot-artifact, q4-vision-gates, ppl-gate-selftest and required Metal checks PASSED."
           exit 0
