@@ -796,6 +796,43 @@ the family crates names a model; items 2 and 6 say how and in which release that
    decode and prefill A/B. This amendment records the target and its obligations; it does not assert a measurement
    result.
 
+## Amendment on EmbeddingGemma 2 image input (2026-12-12)
+
+**Proposed extension to Amendment 21, items 1 and 6.** The `embed` binary in `lattice-embed` already depends
+on the family. Expose its CPU image encoder through the existing image command. The family owns preprocessing,
+the input layout and projection. No new library API, dependency, feature or inference facade path is needed.
+
+1. In image mode, `--model embeddinggemma-2` selects this family explicitly. Require `--vision-model-dir DIR`
+   and one or more `--image PATH` arguments. Reject an explicit `--pooling` (even `mean_visual`) or `--metal`
+   before loading. Preserve the Qwen3.5 default, including its pooling and backend options. Keep text and
+   download mode separate.
+2. Load `EmbeddingGemma2Model::from_model_dir` once per invocation. For each image in argument order, refuse a
+   file larger than 64 MiB (67,108,864 bytes) before decoding it. The read goes through a reader limited to one byte
+   past that cap, so a file that grows after the size check is still refused. Then decode the bytes with
+   `EmbeddingGemma2Rgb8Image::from_encoded`, whose bounds are those of
+   `lattice_model_io::image::decode_image_bounded` (`crates/model-io/src/image.rs`):
+   - PNG or JPEG only, detected from the content; empty input is refused.
+   - The header's declared width and height must both be nonzero and their product at most 67,108,864 pixels
+     (8192 x 8192), checked before any pixel is decoded. There is no per-side cap.
+   - Decoder allocations, including the output buffer reserved before decoding, are limited to 512 MiB. This is
+     the `image` crate's limit and is best-effort.
+   - The decoded color type must be RGB8, RGBA8 (alpha discarded) or grayscale8; higher bit depths are refused.
+
+   Every refusal, the file-size cap included, is `InferenceError::InvalidInput` naming the reason, and returns no
+   image, so no partially decoded pixels reach the encoder. Changing any of these numbers is a change to this
+   amendment.
+
+   Pass a nonempty `--prompt` as one literal `Text` part before that single `Image` part. Omit empty text. Call `encode_parts_at_widths`
+   once per input at the loaded model's `dimensions()`. Retain only its vector for comparison. A failure
+   exits unsuccessfully without a partial success event or a retry through a different family or backend.
+3. Share cosine and preview formatting. Image JSON keeps the single `embed_done` event with `model` set to
+   the directory, `dims`, `count`, `images`, `cosine`, `preview` and `ms`. Compare rows only within that call.
+   No cross-family equivalence follows from matching dimensions.
+4. Offline fixtures must match direct family calls with and without a prompt, preserve order, and exercise
+   both option refusals, invalid input, a file over the size cap, a header declaring more than the pixel limit, a
+   checkpoint without image support and the default Qwen3.5 path.
+   Studio offers this family for images only when its packaged binary supports the command.
+
 ## Amendment 22 (2026-10-26)
 
 Amendment 3 item 3 kept the GPU test lock in `lattice-inference`, because moving it inside an extraction would have
