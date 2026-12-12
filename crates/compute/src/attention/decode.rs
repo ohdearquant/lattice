@@ -7,7 +7,15 @@ use crate::attention::gqa::GqaConfig;
 #[cfg(target_arch = "aarch64")]
 use crate::forward::cpu::simd_config;
 
-/// A wrapped product could pass length checks before an unsafe NEON offset.
+/// Release-active shape guard for the decode entries: validates the head
+/// layout, then rejects overflow in the decode shape products.
+///
+/// Every product below feeds either a length assertion or an unsafe NEON
+/// pointer offset in the decode kernels. A wrapping `usize` product (e.g. an
+/// absurd `num_heads` near `usize::MAX / head_dim`) would make the length
+/// checks accept impossible buffers and let the SIMD path read out of bounds.
+/// Reject overflow before any unsafe dispatch, matching the FlatKVCache
+/// checked-arithmetic precedent.
 #[inline]
 fn assert_decode_shape(cfg: GqaConfig, kv_seq_len: usize, score_stride: usize) {
     cfg.assert_valid_head_layout();

@@ -235,7 +235,13 @@ fn fused_softmax_matches_reference() {
 #[test]
 #[should_panic(expected = "num_heads must be divisible by num_kv_heads")]
 fn non_divisible_head_config_panics() {
-    // Truncating the group count would leave the last query heads stale.
+    // A non-divisible head topology (num_heads % num_kv_heads != 0) must fail
+    // fast at the kernel entry rather than silently process only the first
+    // `num_kv_heads * floor(groups)` query heads and leave the remainder stale.
+    // The hard assert fires in release too (unlike the prior `debug_assert` in
+    // `groups()`), matching `decode_attention_scores`. RED before the entry
+    // guard: `groups()`'s debug_assert panics with the default message, which
+    // does not contain this expected substring.
     let cfg = GqaConfig {
         num_heads: 3,
         num_kv_heads: 2,

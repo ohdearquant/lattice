@@ -22,6 +22,12 @@ pub struct GqaConfig {
 }
 
 impl GqaConfig {
+    /// Hard head-layout guard for the prefill, scratch and decode entries.
+    ///
+    /// `GqaConfig::groups()` only `debug_assert`s divisibility, which is
+    /// stripped in release; a non-divisible config would then truncate `groups`,
+    /// skip the high query heads, and leave them stale in `attn_out` (never
+    /// zeroed) while the unsafe strided-BLAS path assumes a validated head layout.
     #[inline]
     pub(super) fn assert_valid_head_layout(self) {
         assert!(self.num_kv_heads > 0, "num_kv_heads must be > 0");
@@ -118,8 +124,12 @@ pub fn apply_gqa_attention(
     let kv_dim = cfg.kv_dim();
     let head_dim = cfg.head_dim;
 
-    // Accelerate reads strided rows through raw pointers, so these length
-    // checks must run in release builds before the first BLAS call.
+    // Release-active length guards, matching the head-layout check above and
+    // `decode_attention_scores`. These must hold before the macOS unsafe strided-BLAS
+    // path below dereferences `k_buf`/`q_buf` pointers; a too-short buffer would
+    // otherwise read out of bounds inside Accelerate FFI in release builds, where
+    // `debug_assert_eq!` is stripped. This is a safe public API, so the precondition
+    // is enforced here rather than left to the caller.
     assert_eq!(q_buf.len(), seq_len * q_dim, "q_buf length mismatch");
     assert_eq!(k_buf.len(), seq_len * kv_dim, "k_buf length mismatch");
     assert_eq!(v_buf.len(), seq_len * kv_dim, "v_buf length mismatch");
