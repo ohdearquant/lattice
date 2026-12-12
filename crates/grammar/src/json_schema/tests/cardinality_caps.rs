@@ -105,20 +105,17 @@ fn prefix_items_small_tuple_compiles() {
 /// assertion below fails.
 #[test]
 fn anyof_string_literal_count_cap_early_guard_fires_before_alloc() {
-    let branch_count = (MAX_STRING_LITERALS / 2) + 2;
-    let branches: String = (0..branch_count)
-        .map(|i| format!("{{\"enum\":[\"c{i}a\",\"c{i}b\"]}}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let schema_json = format!("{{\"anyOf\":[{branches}]}}");
-    let v: Value = serde_json::from_str(&schema_json).unwrap();
-    let err =
-        compile(&v).expect_err("anyOf branches summing past the literal cap must be rejected");
-    assert!(
-        err.0.contains("anyOf string literal count"),
-        "early per-extend guard must fire with 'anyOf string literal count', got: {}",
-        err.0
-    );
+    let branches: Vec<_> = (0..MAX_STRING_LITERALS / 2 + 2)
+        .map(|i| serde_json::json!({"enum": [format!("c{i}a"), format!("c{i}b")]}))
+        .collect();
+    for keyword in ["anyOf", "oneOf"] {
+        let schema = serde_json::json!({(keyword): branches});
+        let err = compile(&schema).expect_err("branches summing past the literal cap must fail");
+        assert!(
+            err.0.contains(&format!("{keyword} string literal count")),
+            "{err}"
+        );
+    }
 }
 
 /// Early anyOf string-literal count guard, single-oversized-branch path
@@ -170,20 +167,36 @@ fn anyof_single_branch_string_enum_count_cap_rejects() {
 /// in the call chain re-checks the raw enum cardinality of one branch.
 #[test]
 fn anyof_single_branch_raw_cardinality_bypasses_filtered_count_guard() {
-    let over = MAX_STRING_LITERALS + 1;
-    let mut members: Vec<String> = (0..over).map(|i| i.to_string()).collect();
-    members.push("\"only-string\"".to_string());
-    let values = members.join(",");
-    let schema_json = format!("{{\"anyOf\":[{{\"type\":\"string\",\"enum\":[{values}]}}]}}");
-    let v: Value = serde_json::from_str(&schema_json).unwrap();
-    let err = compile(&v).expect_err(
-        "oversized raw enum cardinality must be rejected even with only 1 surviving string",
-    );
-    assert!(
-        err.0.contains("anyOf string literal count"),
-        "expected the anyOf string-literal cap error, got: {}",
-        err.0
-    );
+    let mut members: Vec<_> = (0..=MAX_STRING_LITERALS).map(Value::from).collect();
+    members.push(Value::from("only-string"));
+    for keyword in ["anyOf", "oneOf"] {
+        let schema = serde_json::json!({(keyword): [{"type": "string", "enum": members}]});
+        let err = compile(&schema).expect_err(
+            "oversized raw enum cardinality must be rejected even with only 1 surviving string",
+        );
+        assert!(
+            err.0.contains(&format!("{keyword} string literal count")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn string_node_checks_raw_bytes_before_intersection() {
+    let long = "x".repeat(MAX_STRING_LITERAL_BYTES + 1);
+    for schema in [
+        serde_json::json!({"const": "keep", "enum": ["keep", long]}),
+        serde_json::json!({"const": long, "enum": ["keep"]}),
+    ] {
+        // Call the node checks directly so the document guard cannot mask a failure.
+        for error in [
+            node_string_narrowing(&schema, "anyOf").err(),
+            string_class_of(&schema, "anyOf").err(),
+        ] {
+            let error = error.expect("a filtered literal must still meet the byte cap");
+            assert!(error.0.contains("string literal byte length"), "{error}");
+        }
+    }
 }
 
 /// Early object-property count guard (issue #478): an object schema with
