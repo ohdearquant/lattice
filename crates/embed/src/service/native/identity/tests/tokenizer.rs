@@ -17,14 +17,21 @@ fn competing_vocabularies_report_only_the_selected_inputs_in_order() {
     )
     .unwrap();
     std::fs::write(path.join("merges.txt"), "#version: 0.2\n").unwrap();
+    let length = "tokenizer_config.json";
+    std::fs::write(path.join(length), r#"{"model_max_length":8}"#).unwrap();
     let (_, bpe) = load_tokenizer_with_report(path).unwrap();
     std::fs::write(path.join("tokenizer.json"), Inputs::new(false, 0).tokenizer).unwrap();
     let (_, auto) = load_tokenizer_with_report(path).unwrap();
-    let (_, pinned) = load_wordpiece_vocab_with_report(path).unwrap();
+    let (tokenizer, pinned) = load_wordpiece_vocab_with_report(path).unwrap();
+    assert_eq!(tokenizer.max_seq_len(), 8);
     for (report, format, files) in [
-        (bpe, "bpe-vocab-json", &["vocab.json", "merges.txt"][..]),
-        (auto, "wordpiece-json", &["tokenizer.json"][..]),
-        (pinned, "wordpiece-vocab-txt", &["vocab.txt"][..]),
+        (
+            bpe,
+            "bpe-vocab-json",
+            &[length, "vocab.json", "merges.txt"][..],
+        ),
+        (auto, "wordpiece-json", &["tokenizer.json", length][..]),
+        (pinned, "wordpiece-vocab-txt", &[length, "vocab.txt"][..]),
     ] {
         assert_eq!(report.format, format);
         let names: Vec<_> = report
