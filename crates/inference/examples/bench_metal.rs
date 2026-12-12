@@ -1,10 +1,10 @@
-//! Benchmark: Direct Metal forward pass for Qwen3-Embedding-0.6B vs CPU.
+//! Benchmark: Uncached end-to-end Metal embeddings for Qwen3-Embedding-0.6B vs CPU.
 //!
 //! Usage:
-//!   cargo run --release -p lattice-inference --example bench_metal --features "f16,metal-gpu"
+//!   cargo run --locked --release -p lattice-inference --example bench_metal --features "f16,metal-gpu,qwen3,test-utils"
 
-use std::path::Path;
-use std::time::Instant;
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+use lattice_model_qwen3_embedding::QwenEmbeddingBackend as Backend;
 
 fn main() {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
@@ -19,9 +19,9 @@ fn main() {
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run_bench() {
-    use lattice_compute::pool::{l2_normalize, last_token_pool};
     use lattice_model_qwen3_embedding::QwenModel;
-    use lattice_model_qwen3_embedding::metal::MetalForwardPass;
+    use std::path::Path;
+    use std::time::Instant;
 
     let _gpu_guard = lattice_inference::measurement::gpu_test_lock();
     let home = std::env::var("HOME").unwrap();
@@ -36,55 +36,25 @@ fn run_bench() {
         std::process::exit(1);
     }
 
-    println!("=== Qwen3-Embedding-0.6B Metal Forward Pass Benchmark ===\n");
+    println!("=== Qwen3-Embedding-0.6B CPU and Metal Embeddings ===\n");
 
     // Load CPU model.
     println!("Loading CPU model...");
     let t0 = Instant::now();
-    let cpu_model = QwenModel::from_directory(dir).unwrap();
+    let cpu_model = QwenModel::load_cpu_fixture(dir).unwrap();
     let cpu_load_ms = t0.elapsed().as_millis();
-    println!(
-        "  CPU model loaded in {cpu_load_ms}ms (GPU: {})\n",
-        if cpu_model.has_gpu() {
-            "Metal"
-        } else {
-            "CPU-only"
-        }
+    let t0 = Instant::now();
+    let metal = QwenModel::from_directory(dir).unwrap();
+    let metal_load_ms = t0.elapsed().as_millis();
+    let cpu_has_gpu = cpu_model.has_gpu();
+    let metal_available = metal.has_gpu();
+    let dim = cpu_model.dimensions();
+    let metal_dim = metal.dimensions();
+    assert!(
+        !cpu_has_gpu && metal_available && dim == metal_dim,
+        "require CPU-only and Metal models with matching output widths"
     );
-
-    let cpu_cfg = cpu_model.config();
-    let hidden_size = cpu_cfg.hidden_size;
-
-    // Load weights from safetensors for Metal upload.
-    println!("Loading weights for Metal upload...");
-    let t0 = Instant::now();
-    let safetensors =
-        lattice_weights::SafetensorsFile::open(&dir.join("model.safetensors")).unwrap();
-    let mmap_weights = lattice_model_qwen3_embedding::weight_loading::load_weights(
-        &safetensors,
-        cpu_cfg.num_hidden_layers,
-        cpu_cfg.hidden_size,
-        cpu_cfg.num_attention_heads,
-        cpu_cfg.num_key_value_heads,
-        cpu_cfg.head_dim,
-        cpu_cfg.intermediate_size,
-    )
-    .unwrap();
-    let weight_load_ms = t0.elapsed().as_millis();
-    println!("  Weights loaded in {weight_load_ms}ms\n");
-
-    // Create Metal forward pass (uploads weights to unified memory).
-    println!("Initializing Metal forward pass...");
-    let t0 = Instant::now();
-    let mut metal = match MetalForwardPass::new(cpu_cfg, &mmap_weights, 2048) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("Failed to initialize Metal: {e}");
-            std::process::exit(1);
-        }
-    };
-    let metal_init_ms = t0.elapsed().as_millis();
-    println!("  Metal initialized in {metal_init_ms}ms\n");
+    println!("Model load in ms (excluded)  CPU {cpu_load_ms}  Metal {metal_load_ms}");
 
     // Test texts.
     let short = "hello world";
@@ -101,136 +71,109 @@ fn run_bench() {
                      It supports Matryoshka output dimension truncation and last-token pooling. "
         .repeat(10);
 
-    // Warmup CPU.
-    let _ = cpu_model.encode("warmup").unwrap();
-
-    println!("--- Comparison: CPU encode() vs Metal forward() ---\n");
-    println!(
-        "{:>10}  {:>8}  {:>12}  {:>12}  {:>10}  {:>10}",
-        "Text", "Tokens", "CPU (ms)", "Metal (ms)", "Speedup", "CosSim"
-    );
-    println!("{:-<74}", "");
-
-    for (label, text) in [
-        ("short", short),
-        ("medium", medium),
-        ("long", long_text.as_str()),
-        ("very_long", very_long.as_str()),
-    ] {
-        // Tokenize for Metal path.
-        let input = cpu_model.tokenizer().tokenize(text);
-        let seq_len = input.real_length;
-        let input_ids = &input.input_ids[..seq_len];
-
-        // CPU embedding gather buffer for Metal path.
-        let mut hidden_input = vec![0.0f32; seq_len * hidden_size];
-
-        // CPU benchmark (full encode: tokenize + forward + pool + normalize).
-        let n_cpu = match label {
-            "short" => 10,
-            "medium" => 5,
-            _ => 3,
-        };
-        cpu_model.cache_clear();
-        let t = Instant::now();
-        let mut cpu_emb = Vec::new();
-        for _ in 0..n_cpu {
-            cpu_model.cache_clear();
-            cpu_emb = cpu_model.encode(text).unwrap();
-        }
-        let cpu_ms = t.elapsed().as_millis() as f64 / n_cpu as f64;
-
-        // For Metal: do embedding gather on CPU, then Metal forward, then CPU pool+norm.
-        // We need the raw embedding table. Get it from the mmap weights.
-        for (i, &tok_id) in input_ids.iter().enumerate() {
-            let tok_id = tok_id as usize;
-            mmap_weights.embed_tokens.copy_row_into(
-                tok_id,
-                &mut hidden_input[i * hidden_size..(i + 1) * hidden_size],
-            );
-        }
-
-        // Metal warmup.
-        let _ = metal.forward(&hidden_input, seq_len).unwrap();
-
-        // Metal benchmark.
-        let n_metal = match label {
-            "short" => 20,
-            "medium" => 10,
-            _ => 5,
-        };
-        let t = Instant::now();
-        let mut metal_hidden = Vec::new();
-        for _ in 0..n_metal {
-            metal_hidden = metal.forward(&hidden_input, seq_len).unwrap();
-        }
-        let metal_ms = t.elapsed().as_millis() as f64 / n_metal as f64;
-
-        // Pool + normalize the Metal output.
-        let metal_pooled = last_token_pool(
-            &metal_hidden,
-            &input.attention_mask[..seq_len],
-            seq_len,
-            hidden_size,
-        );
-        let mut metal_emb = metal_pooled;
-        l2_normalize(&mut metal_emb);
-
-        // Cosine similarity.
-        let cos_sim = cosine_similarity(&cpu_emb, &metal_emb);
-
-        let speedup = if metal_ms > 0.0 {
-            cpu_ms / metal_ms
-        } else {
-            f64::INFINITY
-        };
-
-        println!(
-            "{label:>10}  {seq_len:>8}  {cpu_ms:>10.1}ms  {metal_ms:>10.1}ms  {speedup:>9.2}x  {cos_sim:>9.4}"
-        );
-    }
-
-    // --- Batch throughput benchmark ---
-    println!("\n--- Batch Throughput ---\n");
-
-    let batch_texts: Vec<String> = vec![
-        "hello world".into(),
-        "The quick brown fox jumps over the lazy dog".into(),
-        "Machine learning enables computers to learn from data and make predictions".into(),
-        "Rust programming language provides memory safety without garbage collection".into(),
-        "Neural network transformer architecture with multi-head attention mechanism".into(),
-        "Database indexing and query optimization for high-performance data retrieval".into(),
-        "Cloud computing provides scalable on-demand infrastructure and platform services".into(),
-        "Version control systems like git enable distributed collaborative software development"
-            .into(),
-        "RESTful API design principles for building robust and maintainable web services".into(),
-        "Container orchestration with kubernetes enables automated deployment and scaling".into(),
+    let batch_refs = [
+        "hello world",
+        "The quick brown fox jumps over the lazy dog",
+        "Machine learning enables computers to learn from data and make predictions",
+        "Rust programming language provides memory safety without garbage collection",
+        "Neural network transformer architecture with multi-head attention mechanism",
+        "Database indexing and query optimization for high-performance data retrieval",
+        "Cloud computing provides scalable on-demand infrastructure and platform services",
+        "Version control systems like git enable distributed collaborative software development",
+        "RESTful API design principles for building robust and maintainable web services",
+        "Container orchestration with kubernetes enables automated deployment and scaling",
     ];
-    let batch_refs: Vec<&str> = batch_texts
-        .iter()
-        .map(std::string::String::as_str)
-        .collect();
 
-    // Batch encode (sequential GPU forwards)
-    cpu_model.cache_clear();
-    let rounds = 10;
-    let t = Instant::now();
-    for _ in 0..rounds {
-        cpu_model.cache_clear();
-        let _ = cpu_model.encode_batch(&batch_refs).unwrap();
+    let mut rows = Vec::new();
+    let mut group_ms = 0.;
+    for (label, texts, rounds) in [
+        ("short", [short].as_slice(), 10),
+        ("medium", &[medium], 5),
+        ("long", &[long_text.as_str()], 3),
+        ("very_long", &[very_long.as_str()], 3),
+        ("group", &batch_refs, 10),
+    ] {
+        let mut totals = Vec::with_capacity(texts.len());
+        for &text in texts {
+            // The effective ID sequences include the model's EOS policy.
+            let left = cpu_model.prepare_cpu_embedding(text).unwrap();
+            let right = metal.prepare_cpu_embedding(text).unwrap();
+            assert_eq!(
+                left.token_ids(),
+                right.token_ids(),
+                "different effective inputs"
+            );
+            totals.push((left.token_ids().len(), 0., 0., 1_f64));
+        }
+        for round in 0..=rounds {
+            for (i, &text) in texts.iter().enumerate() {
+                let start = Instant::now();
+                let (cpu, a) = cpu_model.encode_identified_uncached(text).unwrap();
+                let cpu_ms = start.elapsed().as_secs_f64() * 1e3;
+                let start = Instant::now();
+                let (gpu, b) = metal.encode_identified_uncached(text).unwrap();
+                let metal_ms = start.elapsed().as_secs_f64() * 1e3;
+
+                let Some(cosine) = checked_cosine(&cpu, &gpu, dim, a, b) else {
+                    panic!(
+                        "Invalid {label}[{i}] round {round}, observed {a:?} and {b:?}. Check fallback, METAL_LAYERS and vector values."
+                    );
+                };
+                if round == 0 {
+                    continue;
+                }
+                let (tokens, x, y, worst) = &mut totals[i];
+                *x += cpu_ms;
+                *y += metal_ms;
+                *worst = worst.min(cosine);
+                if round == rounds {
+                    let left_ms = *x / f64::from(rounds);
+                    let right_ms = *y / f64::from(rounds);
+                    assert!(left_ms > 0. && right_ms > 0., "timer resolution");
+                    let ratio = left_ms / right_ms;
+                    rows.push(format!("{label}[{i}]  {tokens} tokens  {rounds} runs  {a:?} {left_ms:.3} ms  {b:?} {right_ms:.3} ms  {ratio:.2}x  min cosine {worst:.6}"));
+                    if texts.len() == batch_refs.len() {
+                        group_ms += right_ms;
+                    }
+                }
+            }
+        }
     }
-    let batch_ms = t.elapsed().as_millis() as f64 / rounds as f64;
-    let per_text = batch_ms / batch_texts.len() as f64;
+    let cpu_entries = cpu_model.cache_size();
+    let metal_entries = metal.cache_size();
+    assert_eq!((cpu_entries, metal_entries), (0, 0), "result cache used");
+    println!(
+        "\nUncached tokenize, gather, all layers, pool and normalize. One warmup per input excluded."
+    );
+    for row in rows {
+        println!("{row}");
+    }
+
+    let per_text = group_ms / batch_refs.len() as f64;
     let throughput = 1000.0 / per_text;
     println!(
-        "Batch of {}: {batch_ms:.0}ms total, {per_text:.1}ms/text",
-        batch_texts.len()
+        "Sequential Metal group of {}  {group_ms:.1} ms total  {per_text:.1} ms/text  {throughput:.1} texts/s",
+        batch_refs.len()
     );
-    println!("Throughput: {throughput:.0} texts/sec");
     println!(
-        "Migration estimate (13K atoms): {:.0}s ({:.1}min)",
+        "Migration estimate (13K atoms)  {:.1}s ({:.1}min)",
         13000.0 / throughput,
         13000.0 / throughput / 60.0
+    );
+
+    // Auxiliary batch and cache costs are outside the comparison.
+    let mut total = 0.;
+    for _ in 0..10 {
+        cpu_model.cache_clear();
+        let start = Instant::now();
+        let batch = cpu_model.encode_batch(&batch_refs).unwrap();
+        total += start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(batch.len(), batch_refs.len());
+    }
+    println!(
+        "\nAuxiliary CPU encode_batch, empty cache, {} texts  {:.2}ms",
+        batch_refs.len(),
+        total / 10.
     );
 
     // Cache hit speed
@@ -239,22 +182,38 @@ fn run_bench() {
     for _ in 0..1000 {
         let _ = cpu_model.encode("cached text").unwrap();
     }
-    let cached_us = t.elapsed().as_micros() as f64 / 1000.0;
-    println!("\nCache hit: {cached_us:.1}us");
+    let cached_us = t.elapsed().as_secs_f64() * 1e6 / 1000.0;
+    println!("\nAuxiliary CPU cache hit  {cached_us:.1}us");
 
     println!("\nDone.");
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    let min_len = a.len().min(b.len());
-    let mut dot = 0.0f64;
-    let mut norm_a = 0.0f64;
-    let mut norm_b = 0.0f64;
-    for i in 0..min_len {
-        dot += a[i] as f64 * b[i] as f64;
-        norm_a += (a[i] as f64) * (a[i] as f64);
-        norm_b += (b[i] as f64) * (b[i] as f64);
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn checked_cosine(a: &[f32], b: &[f32], dim: usize, left: Backend, right: Backend) -> Option<f64> {
+    if (left, right) != (Backend::Cpu, Backend::Metal) || a.len() != dim || b.len() != dim {
+        return None;
     }
-    let denom = norm_a.sqrt() * norm_b.sqrt();
-    if denom > 0.0 { dot / denom } else { 0.0 }
+    let (mut dot, mut aa, mut bb) = (0., 0., 0.);
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        dot += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    let cos = dot / (aa * bb).sqrt();
+    cos.is_finite().then_some(cos)
+}
+
+#[test]
+fn comparison_needs_actual_backends_and_complete_finite_vectors() {
+    let (c, m) = (Backend::Cpu, Backend::Metal);
+    let row = &[1., 0.];
+    assert_eq!(checked_cosine(row, row, 2, c, m), Some(1.));
+    for (left, right) in [(c, c), (m, m), (m, c)] {
+        assert_eq!(checked_cosine(row, row, 2, left, right), None);
+    }
+    for bad in [&[0.][..], &[0., 0.], &[f32::NAN, 1.], &[f32::INFINITY, 0.]] {
+        assert_eq!(checked_cosine(row, bad, 2, c, m), None);
+        assert_eq!(checked_cosine(bad, row, 2, c, m), None);
+    }
 }

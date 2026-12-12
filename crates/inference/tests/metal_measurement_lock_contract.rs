@@ -95,7 +95,7 @@ const ADDITIONAL_GUARDED_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
     (
         ".",
         "examples/bench_metal.rs",
-        CallSelector::Path(&["MetalForwardPass", "new"]),
+        CallSelector::Path(&["QwenModel", "from_directory"]),
     ),
 ];
 /// Methods that drive Metal GPU work directly on an already-constructed
