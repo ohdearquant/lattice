@@ -2,7 +2,7 @@
 //! chunks, then a sampled token and one forward pass per accepted token.
 
 use lattice_arch::__internal::{
-    check_prompt_not_empty, compute_step_logprobs, initial_rng_state, sample_full_logits,
+    check_prompt_not_empty, compute_step_logprobs, initial_rng_state, sample_configured_logits,
 };
 use lattice_arch::decoder::{
     AcceptedToken, Cancellation, DecoderSession, ExecutionCapabilities, FinishDisposition,
@@ -210,13 +210,11 @@ impl DecoderSession for Inkling2CpuSession<'_> {
                 "grammar-constrained selection is not supported by the Inkling 2 session".into(),
             ));
         }
-        let candidate = sample_full_logits(
+        let candidate = sample_configured_logits(
             &self.logits,
             request.config,
             request.history,
             &mut self.rng_state,
-            request.config.min_p,
-            0.0,
         );
         let prediction = self.ledger.open()?;
         Ok(SelectOutcome::Candidate(SelectionCandidate::new(

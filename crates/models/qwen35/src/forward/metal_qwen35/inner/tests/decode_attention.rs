@@ -903,6 +903,33 @@ fn compact_sampling_config(top_k: usize) -> GenerateConfig {
     config
 }
 
+#[test]
+fn top_n_sigma_forces_full_logits_only_for_sampling() {
+    let mut env = compact_sampling_environment();
+    env.approximate_top_p = true;
+    for k in [8, 50] {
+        let mut cfg = compact_sampling_config(k);
+        for sigma in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+            cfg.top_n_sigma = sigma;
+            assert!(plan_sampling_route(&cfg, false, env).use_compact);
+        }
+        cfg.top_n_sigma = 1.5;
+        for empty in [true, false] {
+            let plan = plan_sampling_route(&cfg, empty, env);
+            assert_eq!(plan.compact_route, GpuTopkRoute::CpuFallback);
+            assert!(!plan.use_compact);
+            assert_eq!(plan.compact_topk, 0);
+        }
+        for t in [0.0, f32::NAN, f32::from_bits(1)] {
+            cfg.temperature = t;
+            assert!(plan_sampling_route(&cfg, true, env).use_compact);
+        }
+    }
+    let mut greedy = compact_sampling_config(1);
+    greedy.top_n_sigma = 0.5;
+    assert!(plan_sampling_route(&greedy, false, env).use_compact);
+}
+
 fn compact_sampling_environment() -> SamplingRouteEnvironment {
     SamplingRouteEnvironment {
         compact: true,

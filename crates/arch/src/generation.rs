@@ -42,6 +42,9 @@ pub struct GenerateConfig {
     /// values clamp to `[0.0, 1.0]`. See `crate::sampling::SamplingConfig::min_p`
     /// and `crate::sampling::Sampler::with_min_p` for the shared semantics.
     pub min_p: f32,
+    /// Logit floor in population standard deviations below the adjusted maximum.
+    /// Nonpositive or nonfinite disables it. Active sampling needs full logits.
+    pub top_n_sigma: f32,
     pub repetition_penalty: f32,
     /// Random seed for sampling. `None` = seed from system time.
     pub seed: Option<u64>,
@@ -89,6 +92,7 @@ impl std::fmt::Debug for GenerateConfig {
             .field("top_k", &self.top_k)
             .field("top_p", &self.top_p)
             .field("min_p", &self.min_p)
+            .field("top_n_sigma", &self.top_n_sigma)
             .field("repetition_penalty", &self.repetition_penalty)
             .field("seed", &self.seed)
             .field("stop_token_ids", &self.stop_token_ids)
@@ -111,6 +115,7 @@ impl Default for GenerateConfig {
             top_k: 50,
             top_p: 0.9,
             min_p: 0.0,
+            top_n_sigma: 0.0,
             repetition_penalty: 1.1,
             seed: None,
             stop_token_ids: vec![QWEN_CHAT_IM_END_TOKEN_ID],

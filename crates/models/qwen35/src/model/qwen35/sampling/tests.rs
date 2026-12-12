@@ -451,6 +451,8 @@ fn top_n_sigma_is_active_and_identical_across_cpu_sampling_paths() {
     let top_n_sigma = 1.5;
     let cfg = {
         let mut config = GenerateConfig::default();
+        config.top_n_sigma = top_n_sigma;
+        config.min_p = min_p;
         config.temperature = 2.0;
         config.top_k = 6;
         config.top_p = 0.67;
@@ -459,7 +461,8 @@ fn top_n_sigma_is_active_and_identical_across_cpu_sampling_paths() {
     };
     let sampler_cfg = {
         let mut config = SamplingConfig::default();
-        config.min_p = 0.0;
+        config.min_p = min_p;
+        config.top_n_sigma = top_n_sigma;
         config.temperature = cfg.temperature;
         config.top_k = cfg.top_k;
         config.top_p = cfg.top_p;
@@ -473,20 +476,10 @@ fn top_n_sigma_is_active_and_identical_across_cpu_sampling_paths() {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
 
-        let mut sampler = Sampler::new(sampler_cfg.clone())
-            .with_seed(seed)
-            .with_min_p(min_p)
-            .with_top_n_sigma(top_n_sigma);
+        let mut sampler = Sampler::new(sampler_cfg.clone()).with_seed(seed);
         sampler.seed_history(&[0]);
         let sampler_token = sampler.sample(&logits);
 
-        // `sample_token` now reads `min_p` straight from `GenerateConfig`,
-        // but `top_n_sigma` still has no `GenerateConfig` field (see
-        // `crate::sampling::Sampler::with_top_n_sigma`) and no production
-        // entry point sets it. This test continues to exercise the shared
-        // engine directly with both values passed explicitly, decoupled
-        // from `cfg`, so it can compare all three pipelines under one
-        // shared value.
         let mut optimized_rng = seed;
         let optimized_token = crate::sampling::sample_full_logits(
             &logits,
@@ -496,6 +489,21 @@ fn top_n_sigma_is_active_and_identical_across_cpu_sampling_paths() {
             min_p,
             top_n_sigma,
         );
+        let mut production_rng = seed;
+        let actual = sample_token(&logits, &cfg, &[0, 0], &mut production_rng);
+        assert_eq!((actual, production_rng), (optimized_token, optimized_rng));
+        #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+        {
+            let mut metal_rng = seed;
+            let metal = crate::forward::metal_qwen35::sample_decode_traced(
+                None,
+                &logits,
+                &cfg,
+                &[0, 0],
+                &mut metal_rng,
+            );
+            assert_eq!((metal, metal_rng), (actual, production_rng));
+        }
         let mut reference_rng = seed;
         let reference_token =
             sample_token_reference(&logits, &cfg, &[0], &mut reference_rng, min_p, top_n_sigma);

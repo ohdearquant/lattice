@@ -1,11 +1,12 @@
 //! Qwen3.5 token sampling, repetition penalty, greedy fallback, top-n-sigma
 //! filtering, softmax probability build, min-p/top-p filtering, distribution
 //! draw, and RNG helper.
+#[cfg(test)]
 use crate::generation::GenerateConfig;
 
-/// Sample a token from logits using temperature, top-k, min-p, top-p, and repetition penalty.
+/// Sample a token from logits using repetition penalty, top-n-sigma, temperature, top-k, min-p and top-p.
 ///
-/// Delegates to `crate::sampling::sample_full_logits`, the shared engine also
+/// Delegates to `lattice_arch::__internal::sample_full_logits`, the shared engine also
 /// used by the Metal CPU fallback (the crate-private `sample_token` in
 /// `forward/metal_qwen35/inner/sampling.rs`). See that function's doc comment for the three
 /// optimization levers (context-id-set repetition penalty, partial-select
@@ -13,18 +14,7 @@ use crate::generation::GenerateConfig;
 /// across decode steps) applied here relative to the old per-call allocating
 /// implementation, preserved below as `sample_token_reference` for the
 /// mutation-sensitive parity tests.
-pub(crate) fn sample_token(
-    logits: &[f32],
-    cfg: &GenerateConfig,
-    previous_ids: &[u32],
-    rng_state: &mut u64,
-) -> u32 {
-    // `min_p` is read from `GenerateConfig` (0.0 = disabled, its default, when
-    // no caller sets it). `top_n_sigma` has no `GenerateConfig` field yet --
-    // see `crate::sampling::Sampler::with_top_n_sigma` -- and no production
-    // entry point sets it, so that path stays disabled here.
-    crate::sampling::sample_full_logits(logits, cfg, previous_ids, rng_state, cfg.min_p, 0.0)
-}
+pub(crate) use lattice_arch::__internal::sample_configured_logits as sample_token;
 
 /// Reference oracle: the original allocating layout of `sample_token`,
 /// with the current positive-support fallback, so a fixed-seed stream can be checked

@@ -17,13 +17,13 @@
 //!
 //! **Prediction ledger**: one per session, same rationale as `QwenCpuSession`.
 //!
-//! **RNG / sampling**: reuses [`lattice_arch::__internal::sample_full_logits`] with the
-//! original wrapper's min-p and disabled top-n-sigma filtering, plus
+//! **RNG / sampling**: reuses [`lattice_arch::__internal::sample_configured_logits`] with the
+//! configured min-p and top-n-sigma filtering, plus
 //! [`lattice_arch::__internal::initial_rng_state`] -- neither reads anything Qwen-specific: both
 //! take `&GenerateConfig`, raw logit/id slices, or a bare RNG state.
 //!
 //! **Capabilities**: all four `false`. This row implements full
-//! sampling-policy selection (temperature/top-k/top-p/min-p/seed) but no
+//! sampling-policy selection (temperature/top-k/top-p/min-p/top-n-sigma/seed) but no
 //! grammar masking, no per-token logprobs, no `stop_strings`, and no
 //! reasoning-budget forcing. `metadata` below is a real, working
 //! implementation (reused from `QwenCpuSession::metadata`'s exact approach)
@@ -37,7 +37,7 @@ use crate::gemma4_cache::Gemma4KvCache;
 use crate::gemma4_model::{Gemma4Model, Gemma4Scratch};
 use lattice_arch::__internal::compute_step_logprobs;
 use lattice_arch::__internal::has_finite_logit;
-use lattice_arch::__internal::{initial_rng_state, sample_full_logits};
+use lattice_arch::__internal::{initial_rng_state, sample_configured_logits};
 use lattice_arch::decoder::{
     AcceptedToken, Cancellation, DecoderSession, ExecutionCapabilities, FinishDisposition,
     MetadataRequest, PredictionError, PredictionId, PredictionLedger, SelectOutcome,
@@ -186,8 +186,8 @@ impl<'model> DecoderSession for GemmaCpuSession<'model> {
     /// before this method is ever called -- kept as a real, working branch
     /// rather than an `unreachable!()` so a future row that flips the
     /// capability does not have to rewrite this method), then samples via
-    /// [`sample_full_logits`] (the crate's existing sampling path:
-    /// temperature/top-k/top-p/min-p/repetition-penalty/seed, all read from
+    /// [`sample_configured_logits`] (the crate's existing sampling path:
+    /// temperature/top-k/top-p/min-p/top-n-sigma/repetition-penalty/seed, all read from
     /// `request.config`/`self.rng_state`), and opens a new ledger prediction
     /// for the sampled candidate. Mirrors `QwenCpuSession::select` exactly.
     fn select(&mut self, request: &SelectionRequest<'_>) -> Result<SelectOutcome, InferenceError> {
@@ -200,13 +200,11 @@ impl<'model> DecoderSession for GemmaCpuSession<'model> {
             }
         }
 
-        let candidate_id = sample_full_logits(
+        let candidate_id = sample_configured_logits(
             &self.scratch.logits[..vocab_size],
             request.config,
             request.history,
             &mut self.rng_state,
-            request.config.min_p,
-            0.0,
         );
         let prediction = self.ledger.open()?;
 
@@ -274,6 +272,32 @@ mod tests {
 
     fn cancel_true() -> impl Fn() -> bool {
         || true
+    }
+
+    #[test]
+    fn top_n_sigma_reaches_session_selection() {
+        let model = tiny_zero_model();
+        let prompt = [2, 3];
+        let mut config = GenerateConfig::default();
+        config.seed = Some(0x1234_5678_9abc_def0);
+        config.temperature = 1.0;
+        config.top_k = 2;
+        config.top_p = 1.0;
+        for (sigma, expected) in [(0.0, 1), (0.1, 0)] {
+            config.top_n_sigma = sigma;
+            let mut session =
+                GemmaCpuSession::new(&model, prompt.to_vec(), config.temperature, config.seed, 16)
+                    .unwrap();
+            session.prefill(&cancel_false()).unwrap();
+            session.scratch.logits[..2].copy_from_slice(&[2., 1.]);
+            let outcome = session
+                .select(&SelectionRequest::new(&config, &prompt))
+                .unwrap();
+            let SelectOutcome::Candidate(choice) = outcome else {
+                panic!("expected a candidate")
+            };
+            assert_eq!(choice.candidate_id, expected);
+        }
     }
 
     #[test]

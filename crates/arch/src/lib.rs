@@ -71,6 +71,23 @@ pub mod __internal {
     };
     pub use crate::stop_strings::{StopStringMatcher, earliest_stop_match};
 
+    /// Apply both configured logit filters through the canonical generation engine.
+    pub fn sample_configured_logits(
+        logits: &[f32],
+        cfg: &crate::generation::GenerateConfig,
+        history: &[u32],
+        rng_state: &mut u64,
+    ) -> u32 {
+        sample_full_logits(logits, cfg, history, rng_state, cfg.min_p, cfg.top_n_sigma)
+    }
+
+    /// Compact top-k candidates cannot recover the vocabulary's population variance.
+    pub fn sigma_needs_full_logits(cfg: &crate::generation::GenerateConfig) -> bool {
+        crate::sampling::top_n_sigma_active(cfg.top_n_sigma)
+            && cfg.top_k != 1
+            && !temperature_degenerate(cfg.temperature)
+    }
+
     /// Shared generation seed mapping, including the nonzero clock fallback.
     pub fn initial_rng_state(seed: Option<u64>) -> u64 {
         match seed {

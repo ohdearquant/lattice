@@ -1,5 +1,16 @@
 use super::*;
 
+fn unfiltered() -> SamplingConfig {
+    SamplingConfig {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        top_n_sigma: 0.0,
+        repetition_penalty: 1.0,
+    }
+}
+
 #[test]
 fn test_greedy_picks_argmax() {
     let config = SamplingConfig::greedy();
@@ -28,11 +39,9 @@ fn test_nonfinite_temperature_falls_back_to_argmax() {
     let logits = vec![0.0, 100.0, 99.0];
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let config = SamplingConfig {
-            min_p: 0.0,
             temperature: bad,
             top_k: 2,
-            top_p: 1.0,
-            repetition_penalty: 1.0,
+            ..unfiltered()
         };
         let mut sampler = Sampler::new(config).with_seed(7);
         assert_eq!(
@@ -45,13 +54,7 @@ fn test_nonfinite_temperature_falls_back_to_argmax() {
 
 #[test]
 fn test_sampler_nan_fails_closed_to_argmax() {
-    let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 1.0,
-        top_k: 0,
-        top_p: 1.0,
-        repetition_penalty: 1.0,
-    };
+    let config = unfiltered();
     let mut sampler = Sampler::new(config).with_seed(0x5eed_f00d_1234_5678);
     let logits = [0.0, f32::NAN, 0.0];
 
@@ -72,11 +75,9 @@ fn test_tiny_temperature_falls_back_to_argmax() {
     let logits = vec![10.0, 11.0, 9.0];
     for tiny in [1e-45_f32, 1e-40, 1e-39] {
         let config = SamplingConfig {
-            min_p: 0.0,
             temperature: tiny,
             top_k: 2,
-            top_p: 1.0,
-            repetition_penalty: 1.0,
+            ..unfiltered()
         };
         let mut sampler = Sampler::new(config).with_seed(7);
         assert_eq!(
@@ -132,11 +133,9 @@ fn test_residual_band_temperature_falls_back_to_argmax() {
     let logits = vec![10.0, 11.0, 9.0];
     for band in [f32::MIN_POSITIVE, 1e-37_f32, 1e-36] {
         let config = SamplingConfig {
-            min_p: 0.0,
             temperature: band,
             top_k: 2,
-            top_p: 1.0,
-            repetition_penalty: 1.0,
+            ..unfiltered()
         };
         let mut sampler = Sampler::new(config).with_seed(7);
         assert_eq!(
@@ -206,11 +205,8 @@ fn apply_temperature_tiny_temp_is_hard_greedy_for_close_logits() {
 #[test]
 fn test_top_k_limits_candidates() {
     let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 1.0,
         top_k: 2,
-        top_p: 1.0,
-        repetition_penalty: 1.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(123);
     // With top_k=2, only the two highest logits (idx 1 and 3) should be sampled
@@ -231,11 +227,9 @@ fn test_top_k_limits_candidates() {
 #[test]
 fn test_repetition_penalty_reduces_probability() {
     let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 0.0, // greedy
-        top_k: 0,
-        top_p: 1.0,
+        temperature: 0.0,          // greedy
         repetition_penalty: 100.0, // very strong penalty
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config);
     let logits = vec![0.0, 5.0, 4.9]; // token 1 is best
@@ -256,11 +250,9 @@ fn test_repetition_penalty_reduces_probability() {
 #[test]
 fn test_greedy_sub_one_penalty_boosts_recent_token() {
     let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 0.0, // greedy fast path
-        top_k: 0,
-        top_p: 1.0,
+        temperature: 0.0,        // greedy fast path
         repetition_penalty: 0.5, // < 1.0 boosts recent tokens
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config);
 
@@ -280,11 +272,9 @@ fn test_greedy_sub_one_penalty_boosts_recent_token() {
 #[test]
 fn test_greedy_sub_one_penalty_recent_argmax_unchanged() {
     let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 0.0, // greedy fast path
-        top_k: 0,
-        top_p: 1.0,
+        temperature: 0.0,        // greedy fast path
         repetition_penalty: 0.5, // < 1.0 boosts recent tokens
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config);
 
@@ -299,11 +289,8 @@ fn test_greedy_sub_one_penalty_recent_argmax_unchanged() {
 #[test]
 fn test_top_p_nucleus_sampling() {
     let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 1.0,
-        top_k: 0,
         top_p: 0.5,
-        repetition_penalty: 1.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(456);
     // Token 0 has much higher logit, should dominate with top_p=0.5
@@ -339,6 +326,9 @@ fn top_n_sigma_keeps_logits_equal_to_the_threshold() {
 #[test]
 fn top_n_sigma_defaults_disabled() {
     assert!(!top_n_sigma_active(0.0));
+    assert_eq!(SamplingConfig::default().top_n_sigma, 0.0);
+    assert_eq!(SamplingConfig::greedy().top_n_sigma, 0.0);
+    assert_eq!(GenerateConfig::default().top_n_sigma, 0.0);
 
     let logits = [4.0_f32, 3.0, 2.0, 1.0];
     let mut unset = Sampler::new(SamplingConfig::default()).with_seed(7);
@@ -376,13 +366,7 @@ fn top_n_sigma_invalid_values_are_disabled_noops() {
 
 #[test]
 fn top_n_sigma_preserves_poisoned_distribution_fallbacks() {
-    let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 1.0,
-        top_k: 0,
-        top_p: 1.0,
-        repetition_penalty: 1.0,
-    };
+    let config = unfiltered();
 
     let mut nan_sampler = Sampler::new(config.clone())
         .with_seed(7)
@@ -402,11 +386,12 @@ fn top_n_sigma_preserves_poisoned_distribution_fallbacks() {
 fn top_n_sigma_interacts_with_the_existing_sampling_pipeline() {
     let logits = [10.0_f32, 9.5, 9.0, 8.0, 7.0, 2.0, 1.0, 0.0];
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: 2.0,
         top_k: 6,
         top_p: 0.67,
         repetition_penalty: 2.0,
+        top_n_sigma: 1.5,
+        ..unfiltered()
     };
     let mut active_seen = [false; 8];
     let mut disabled_seen = [false; 8];
@@ -417,8 +402,7 @@ fn top_n_sigma_interacts_with_the_existing_sampling_pipeline() {
             .wrapping_add(1_442_695_040_888_963_407);
         let mut active_sampler = Sampler::new(config.clone())
             .with_seed(seed)
-            .with_min_p(0.02)
-            .with_top_n_sigma(1.5);
+            .with_min_p(0.02);
         active_sampler.seed_history(&[0]);
         active_seen[active_sampler.sample(&logits) as usize] = true;
 
@@ -445,11 +429,8 @@ fn top_n_sigma_interacts_with_the_existing_sampling_pipeline() {
 #[test]
 fn top_n_sigma_runs_after_repetition_penalty() {
     let mut sampler = Sampler::new(SamplingConfig {
-        min_p: 0.0,
-        temperature: 1.0,
-        top_k: 0,
-        top_p: 1.0,
         repetition_penalty: 2.0,
+        ..unfiltered()
     })
     .with_seed(7)
     .with_top_n_sigma(1.0);
@@ -626,11 +607,11 @@ fn min_p_interacts_with_penalty_temperature_and_top_k() {
     // and excludes token 2 (0.0) regardless of min-p.
     for seed in [0x1234_5678_9abc_def0, 0x9e37_79b9_7f4a_7c15] {
         let mut sampler = Sampler::new(SamplingConfig {
-            min_p: 0.0,
             temperature: 2.0,
             top_k: 2,
             top_p: 0.9,
             repetition_penalty: 4.0,
+            ..unfiltered()
         })
         .with_seed(seed)
         .with_min_p(0.7);
@@ -661,11 +642,11 @@ fn min_p_interacts_with_penalty_temperature_and_top_k() {
 fn min_p_interacts_with_penalty_temperature_top_k_and_top_p() {
     let logits = [8.0, 3.0, 0.0];
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: 2.0,
         top_k: 2,
         top_p: 0.9,
         repetition_penalty: 4.0,
+        ..unfiltered()
     };
 
     for seed in [0x1234_5678_9abc_def0, 0x9e37_79b9_7f4a_7c15] {
@@ -1674,11 +1655,9 @@ fn sampler_centers_huge_finite_logits_before_scaling() {
     // which never scales. After centering the smaller logit's weight is exp(-2e38),
     // exactly 0.0, so every seed must draw token 1.
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: 0.5,
         top_k: 2,
-        top_p: 1.0,
-        repetition_penalty: 1.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(7);
     assert_eq!(sampler.sample(&HUGE_FINITE_LOGITS), 1);
@@ -1778,11 +1757,9 @@ fn sampler_sample_scales_without_centering_when_inv_le_one() {
     // restores after sampling (this test module is nested inside the same
     // module, so the field is visible here).
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: f32::MAX,
         top_k: 2,
-        top_p: 1.0,
-        repetition_penalty: 1.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(7);
     sampler.sample(&HUGE_LOGITS_BOTH_SIGNS);
@@ -1854,11 +1831,9 @@ fn test_top_k_zero_is_no_filtering_not_token_zero() {
     // Regression: top_k=0 used to make select_top_k return empty, so the sampler
     // could only ever emit token 0. With it disabled it must sample across the vocab.
     let config = SamplingConfig {
-        min_p: 0.0,
-        temperature: 1.0,
         top_k: 0,   // disabled
         top_p: 1.0, // disabled
-        repetition_penalty: 1.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(42);
     let logits = vec![1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
@@ -1985,11 +1960,10 @@ fn test_repetition_penalty_applied_once_per_token() {
     // penalty per occurrence compounds it (penalty^N) and silently over-suppresses
     // common tokens as a sequence grows.
     let mut s = Sampler::new(SamplingConfig {
-        min_p: 0.0,
         temperature: 0.0,
         top_k: 1,
-        top_p: 1.0,
         repetition_penalty: 2.0,
+        ..unfiltered()
     })
     .with_seed(1);
     // Step 1: token 1 is the clear argmax; recent_tokens -> [1].
@@ -2040,11 +2014,10 @@ fn uniform_f32_from_u64_is_always_in_unit_interval() {
 #[test]
 fn test_seed_history_penalizes_prompt_token_on_first_sample() {
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: 0.0, // greedy
         top_k: 1,
-        top_p: 1.0,
         repetition_penalty: 2.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(1);
     // Seed token 1 as a prompt token.
@@ -2067,11 +2040,10 @@ fn test_seed_history_penalizes_prompt_token_on_first_sample() {
 #[test]
 fn test_uncapped_history_penalizes_tokens_beyond_64() {
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: 0.0, // greedy
         top_k: 1,
-        top_p: 1.0,
         repetition_penalty: 2.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(1);
     // Build a 65-token history THROUGH push_token, the path the removed 64-cap
@@ -2102,11 +2074,10 @@ fn test_uncapped_history_penalizes_tokens_beyond_64() {
 #[test]
 fn test_penalty_applied_exactly_once_for_repeated_history_token() {
     let config = SamplingConfig {
-        min_p: 0.0,
         temperature: 0.0, // greedy
         top_k: 1,
-        top_p: 1.0,
         repetition_penalty: 2.0,
+        ..unfiltered()
     };
     let mut sampler = Sampler::new(config).with_seed(1);
     // Token 1 repeated 4 times in history.
@@ -2476,11 +2447,11 @@ fn microbench_sample_full_logits_default_issue_config() {
     let previous_ids: Vec<u32> = (0..64u32).map(|i| (i * 4099) % VOCAB_SIZE as u32).collect();
 
     let cfg = SamplingConfig {
-        min_p: 0.0,
         temperature: 0.7,
         top_k: 40,
         top_p: 0.9,
         repetition_penalty: 1.1,
+        ..unfiltered()
     };
     let gen_cfg = GenerateConfig {
         temperature: cfg.temperature,
@@ -2617,13 +2588,7 @@ mod positive_support {
     #[test]
     fn seeded_sampler_excludes_zero_weight_tail() {
         assert_first_draw();
-        let config = SamplingConfig {
-            temperature: 1.0,
-            top_k: 0,
-            top_p: 1.0,
-            min_p: 0.0,
-            repetition_penalty: 1.0,
-        };
+        let config = unfiltered();
         let mut sampler = Sampler::new(config).with_seed(SEED);
         let actual = sampler.sample(&logits(1));
         assert_eq!(sampler.rng.state, u64::MAX, "TAIL_SUPPORT_SAMPLER_ONE_DRAW");

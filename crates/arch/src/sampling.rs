@@ -61,6 +61,10 @@ pub struct SamplingConfig {
     /// `[0.0, 1.0]`. Read by [`Sampler::new`], which seeds its own out-of-band
     /// state from this field; [`Sampler::with_min_p`] overrides it afterward.
     pub min_p: f32,
+    /// After repetition penalty, keep logits within this many population
+    /// standard deviations of the maximum. Nonpositive or nonfinite disables
+    /// the filter. [`Sampler::with_top_n_sigma`] overrides this value.
+    pub top_n_sigma: f32,
     /// Repetition penalty multiplier. 1.0 = no penalty.
     pub repetition_penalty: f32,
 }
@@ -72,6 +76,7 @@ impl Default for SamplingConfig {
             top_k: 50,
             top_p: 0.9,
             min_p: 0.0,
+            top_n_sigma: 0.0,
             repetition_penalty: 1.1,
         }
     }
@@ -85,6 +90,7 @@ impl SamplingConfig {
             top_k: 1,
             top_p: 1.0,
             min_p: 0.0,
+            top_n_sigma: 0.0,
             repetition_penalty: 1.0,
         }
     }
@@ -525,12 +531,6 @@ pub struct Sampler {
     /// `self.config.min_p` at every `sample` call) so `with_min_p` can diverge
     /// from the config without mutating it.
     min_p: f32,
-    /// Top-n-sigma: mask logits below `max_logit - top_n_sigma *
-    /// population_stddev` before candidate selection. 0.0, negative, or
-    /// non-finite = disabled. Unlike `min_p`, `SamplingConfig`/`GenerateConfig`
-    /// have no `top_n_sigma` field yet, so this stays carried out-of-band; set
-    /// via [`with_top_n_sigma`](Self::with_top_n_sigma).
-    top_n_sigma: f32,
     rng: Rng,
     /// Token IDs seen since the last `reset`: prompt tokens (from `seed_history`)
     /// followed by all generated tokens.  Full history is retained for repetition penalty.
@@ -560,7 +560,6 @@ impl Sampler {
         Self {
             config,
             min_p,
-            top_n_sigma: 0.0,
             rng: Rng::new(seed),
             recent_tokens: Vec::new(),
             penalty_seen: std::collections::HashSet::new(),
@@ -584,7 +583,7 @@ impl Sampler {
 
     /// **Unstable**: set top-n-sigma (stddev-relative logit floor). 0.0 = disabled.
     pub fn with_top_n_sigma(mut self, top_n_sigma: f32) -> Self {
-        self.top_n_sigma = top_n_sigma;
+        self.config.top_n_sigma = top_n_sigma;
         self
     }
 
@@ -658,9 +657,9 @@ impl Sampler {
         // greedy fast path above returns before this point: masking strictly
         // below the max cannot change an argmax, so the filter would be a
         // no-op there at the cost of two full-vocabulary passes.
-        let top_n_sigma_enabled = top_n_sigma_active(self.top_n_sigma);
+        let top_n_sigma_enabled = top_n_sigma_active(self.config.top_n_sigma);
         if top_n_sigma_enabled {
-            apply_top_n_sigma(&mut self.logit_scratch, self.top_n_sigma);
+            apply_top_n_sigma(&mut self.logit_scratch, self.config.top_n_sigma);
         }
 
         let (has_nan, max_logit) = scan_nan_or_nonfinite_max(&self.logit_scratch);

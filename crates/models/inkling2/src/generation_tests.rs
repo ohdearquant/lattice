@@ -170,6 +170,27 @@ fn the_end_of_sequence_id_and_a_stop_id_end_generation_before_the_cap() {
 }
 
 #[test]
+fn top_n_sigma_reaches_session_selection() {
+    let m = model(3, 0.2);
+    let mut config = greedy(1);
+    config.seed = Some(0x1234_5678_9abc_def0);
+    config.temperature = 100.;
+    config.top_k = 2;
+    config.top_p = 1.;
+    for sigma in [0., f32::MIN_POSITIVE] {
+        config.top_n_sigma = sigma;
+        let mut session =
+            Inkling2CpuSession::new(&m, PROMPT.to_vec(), config.temperature, config.seed).unwrap();
+        session.prefill(&|| false).unwrap();
+        let best = argmax(session.logits());
+        let outcome = session
+            .select(&SelectionRequest::new(&config, &PROMPT))
+            .unwrap();
+        assert_eq!(candidate(outcome).candidate_id == best, sigma > 0.);
+    }
+}
+
+#[test]
 fn a_prompt_prefilled_in_chunks_leaves_the_logits_of_one_forward_call() {
     let m = model(3, 0.2);
     let whole = m.forward(&PROMPT, &mut m.new_cache()).expect("one call");

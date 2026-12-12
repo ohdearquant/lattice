@@ -125,6 +125,7 @@ pub(crate) fn plan_sampling_route(
     let logprobs_eligible = gen_cfg.logprobs.is_none();
     let use_compact = route != GpuTopkRoute::CpuFallback
         && (gen_cfg.repetition_penalty == 1.0 || history_is_empty)
+        && !lattice_arch::__internal::sigma_needs_full_logits(gen_cfg)
         && gen_cfg.grammar.is_none()
         && logprobs_eligible;
 
@@ -282,9 +283,9 @@ fn xorshift64(state: &mut u64) -> u64 {
     x
 }
 
-/// Full-logit sampling fallback (used when top_k == 0 or top_k > MAX_TOP_K).
+/// Full-logit fallback, including top-n-sigma when sampling needs vocabulary-wide statistics.
 ///
-/// Delegates to `crate::sampling::sample_full_logits`, the shared engine
+/// Delegates to `lattice_arch::__internal::sample_full_logits`, the shared engine
 /// also used by the Qwen CPU decode loops
 /// (`model/qwen35/sampling.rs::sample_token`). See that function's doc
 /// comment for the three optimization levers applied here relative to the
@@ -295,17 +296,7 @@ fn xorshift64(state: &mut u64) -> u64 {
 /// only ever runs over the surviving k candidates), and thread-local scratch
 /// buffers reused across decode steps instead of a fresh vocab-sized
 /// `CandidateSet` per token.
-pub(crate) fn sample_token(
-    logits: &[f32],
-    cfg: &GenerateConfig,
-    previous_ids: &[u32],
-    rng_state: &mut u64,
-) -> u32 {
-    // `min_p` is read from `GenerateConfig` (0.0 = disabled, its default,
-    // when no caller sets it). `top_n_sigma` has no `GenerateConfig` field
-    // yet and no production entry point sets it, so it stays disabled.
-    crate::sampling::sample_full_logits(logits, cfg, previous_ids, rng_state, cfg.min_p, 0.0)
-}
+pub(crate) use lattice_arch::__internal::sample_configured_logits as sample_token;
 
 /// Signpost-traced sampling shared by every autoregressive decode loop's
 /// per-step token pick: opens the `decode.sample` interval, then routes
