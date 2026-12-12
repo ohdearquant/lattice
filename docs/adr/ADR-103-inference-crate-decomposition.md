@@ -796,6 +796,28 @@ the family crates names a model; items 2 and 6 say how and in which release that
    decode and prefill A/B. This amendment records the target and its obligations; it does not assert a measurement
    result.
 
+## Amendment on EmbeddingGemma 2 image input (2026-12-12)
+
+**Proposed extension to Amendment 21, items 1 and 6.** The `embed` binary in `lattice-embed` already depends
+on the family. Expose its CPU image encoder through the existing image command. The family owns preprocessing,
+the input layout and projection. No new library API, dependency, feature or inference facade path is needed.
+
+1. In image mode, `--model embeddinggemma-2` selects this family explicitly. Require `--vision-model-dir DIR`
+   and one or more `--image PATH` arguments. Reject an explicit `--pooling` (even `mean_visual`) or `--metal`
+   before loading. Preserve the Qwen3.5 default, including its pooling and backend options. Keep text and
+   download mode separate.
+2. Load `EmbeddingGemma2Model::from_model_dir` once per invocation. For each image in argument order, use
+   `EmbeddingGemma2Rgb8Image::from_encoded` for bounded PNG or JPEG decoding. Pass a nonempty `--prompt` as
+   one literal `Text` part before that single `Image` part. Omit empty text. Call `encode_parts_at_widths`
+   once per input at the loaded model's `dimensions()`. Retain only its vector for comparison. A failure
+   exits unsuccessfully without a partial success event or a retry through a different family or backend.
+3. Share cosine and preview formatting. Image JSON keeps the single `embed_done` event with `model` set to
+   the directory, `dims`, `count`, `images`, `cosine`, `preview` and `ms`. Compare rows only within that call.
+   No cross-family equivalence follows from matching dimensions.
+4. Offline fixtures must match direct family calls with and without a prompt, preserve order, and exercise
+   both option refusals, invalid input, a checkpoint without image support and the default Qwen3.5 path.
+   Studio offers this family for images only when its packaged binary supports the command.
+
 ## Amendment 22 (2026-10-26)
 
 Amendment 3 item 3 kept the GPU test lock in `lattice-inference`, because moving it inside an extraction would have
