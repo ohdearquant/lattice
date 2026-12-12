@@ -981,6 +981,42 @@ decoder driver receives an admitted request. Amendment 21's accepted text and th
    non-exhaustive `GenerateConfig` through `Default` and public field assignments, and the PR includes migration
    guidance and the measured legacy-adapter setup costs.
 
+## Amendment on pinned directory snapshots (2026-12-12)
+
+**Scope.** Extend Amendment 20 D8.1 and the download catalog exception in Amendment 21 item 1.
+`embed --model SLUG --download-only --json` is the download command for every pinned snapshot,
+including generative models. Studio calls that command. Only `lattice-model-io` contacts Hugging Face.
+
+1. **Boundary (D4, D5).** The native feature of `lattice-embed` enables a direct optional dependency
+   on `lattice-model-io` with default features off. Its download feature forwards `lattice-model-io/download`.
+   No external package or version changes. Beside `hf_source` in `lattice_model_io::download`, add the
+   documented, doc-hidden bridge
+   `pub fn ensure_pinned_snapshot(slug: &str) -> Result<PathBuf, InferenceError>`.
+   It accepts only the five canonical slugs below. The existing seven encoder entries keep their
+   checksum pins, cache behavior and `ensure_loaded` path. No model-family dependency enters model I/O.
+2. **Catalog.** The private manifest in the repository fixes the upstream ID, full revision, literal
+   filenames, byte lengths and SHA-256 digests for every file, including every shard in an index.
+   The five slugs are `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3-embedding-0.6b`, `qwen3-embedding-4b` and
+   `embeddinggemma-2`. Review verifies upstream file metadata at the pinned revision and recomputes
+   each small JSON file's length and SHA-256, verified by a network-enabled check whose command and
+   output are in the pull request. A revision and its file pins change together.
+3. **Transfer.** Construct only `https://huggingface.co/{id}/resolve/{revision}/{filename}` from that
+   manifest. Reuse the existing HTTP agent and its redirect policy, including at most five redirects
+   which may reach a different host. No credentials, arbitrary repositories or caller-provided URLs.
+   Following a redirect to another host is safe here because the request carries no credential and no
+   file becomes visible before its length and digest match the manifest.
+   Enforce the byte bound during streaming, checking for excess without writing it. Reject a short or
+   long body before digest verification. Share the existing staging, locking and checksum machinery.
+4. **Publication.** Honor the by-value `LATTICE_OFFLINE` switch and `default_cache_dir()`, including
+   `LATTICE_MODEL_CACHE`. Verify every file on cache hits, including offline hits. Preserve existing
+   directories on mismatch. Publish a fresh directory only after every file passes in hidden staging
+   on the same volume. Interrupted or failed requests leave no visible partial model. Tests include a
+   one-byte excess, a one-byte shortage and a wrong digest on an otherwise complete fixture.
+5. **CLI.** Accept the two Qwen3.5 slugs only in download mode and never load them as encoders.
+   Emit `download_done` with the slug and outcome, with a nonzero exit on failure. A successful
+   snapshot receipt confirms file integrity. Normal embedding retains its explicit directory
+   overrides ahead of the cache. Installation never writes through an override.
+
 ## Direction
 
 The project maintainer's direction, 2026-10-18, quoted as given:
