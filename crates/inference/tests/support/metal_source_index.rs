@@ -106,7 +106,7 @@ pub(super) struct Function {
     pub body: Range<usize>,
     pub signature: String,
     pub public: bool,
-    pub inputs: syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>,
+    pub input_bindings: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -492,6 +492,12 @@ impl Index {
         cfg: CfgFormula,
     ) -> Result<(), String> {
         let signature_range = span_range(source, sig.span())?;
+        let mut input_bindings = BTreeSet::new();
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(argument) = input {
+                super::collect_patterns(&argument.pat, &mut input_bindings);
+            }
+        }
         self.functions.push(Function {
             module: module.to_string(),
             file: file.to_string(),
@@ -503,7 +509,7 @@ impl Index {
             body: span_range(source, body.span())?,
             signature: source[signature_range].to_string(),
             public: !matches!(vis, syn::Visibility::Inherited),
-            inputs: sig.inputs.clone(),
+            input_bindings,
         });
         Ok(())
     }

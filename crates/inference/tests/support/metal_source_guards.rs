@@ -8,6 +8,7 @@ mod view;
 use crate::metal_qwen35_population::{classify_production_items, derive_population};
 use crate::source_graph::{CfgFormula, module_source_population_closure, path_label};
 use index::{Function, Index, intersects, span_range};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
@@ -259,14 +260,11 @@ impl GuardPopulation {
             .map(|(path, source)| (path.as_str(), source.as_str()))
     }
 
-    pub(crate) fn calls_to(&self, callee_id: &str) -> Result<Vec<ResolvedCall>, String> {
-        self.calls_in(callee_id, None)
-    }
-
     fn calls_in(
         &self,
         callee_id: &str,
         only_caller: Option<&str>,
+        blocks: &mut BTreeMap<usize, syn::Block>,
     ) -> Result<Vec<ResolvedCall>, String> {
         let callee = self.owner(callee_id)?;
         let spec = self
@@ -274,7 +272,7 @@ impl GuardPopulation {
             .get(callee_id)
             .ok_or_else(|| format!("undeclared callee {callee_id}"))?;
         let mut calls = Vec::new();
-        for function in &self.index.functions {
+        for (id, function) in self.index.functions.iter().enumerate() {
             let Some(source) = self.sources.get(&function.file) else {
                 continue;
             };
@@ -293,8 +291,13 @@ impl GuardPopulation {
             if body.trim().is_empty() {
                 continue;
             }
-            let block = syn::parse_str::<syn::Block>(body)
-                .map_err(|error| format!("{}: classified body: {error}", function.file))?;
+            let block = match blocks.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(
+                    syn::parse_str(body)
+                        .map_err(|error| format!("{}: classified body: {error}", function.file))?,
+                ),
+            };
             let mut collector = Calls {
                 index: &self.index,
                 function,
@@ -303,17 +306,12 @@ impl GuardPopulation {
                 body,
                 found: Vec::new(),
                 error: None,
-                shadows: BTreeSet::new(),
+                shadows: function.input_bindings.clone(),
                 local_aliases: BTreeMap::new(),
                 local_globs: Vec::new(),
                 global_census: only_caller.is_none(),
             };
-            for input in &function.inputs {
-                if let syn::FnArg::Typed(argument) = input {
-                    collect_patterns(&argument.pat, &mut collector.shadows);
-                }
-            }
-            collector.visit_block(&block);
+            collector.visit_block(block);
             if let Some(error) = collector.error {
                 return Err(format!("callee {callee_id}: {error}"));
             }
@@ -346,7 +344,7 @@ impl GuardPopulation {
         callee_id: &str,
     ) -> Result<Vec<ResolvedCall>, String> {
         let caller = &self.owner(caller_id)?.semantic_identity;
-        self.calls_in(callee_id, Some(caller))
+        self.calls_in(callee_id, Some(caller), &mut BTreeMap::new())
     }
 
     pub(crate) fn require_calls(&self, expected: &[CallSpec]) -> Result<(), String> {
@@ -366,9 +364,11 @@ impl GuardPopulation {
                 ));
             }
         }
+        // Only parsing is shared. Each callee still gets its own scope and visitor.
+        let mut blocks = BTreeMap::new();
         for (callee, expected) in expected_by_callee {
             let mut actual = BTreeMap::new();
-            for call in self.calls_to(callee)? {
+            for call in self.calls_in(callee, None, &mut blocks)? {
                 *actual.entry(call.caller).or_insert(0usize) += 1;
             }
             let expected = expected

@@ -940,6 +940,34 @@ fn module_name_resolution_follows_the_binding_and_glob_rules() {
 }
 
 #[test]
+fn each_callee_sees_the_same_body_and_a_fresh_load_sees_edits() {
+    let fixture = Fixture::new();
+    let obligations = [
+        CallSpec {
+            caller: "sampler",
+            callee: "caller",
+            count: 0,
+        },
+        CallSpec {
+            caller: "caller",
+            callee: "sampler",
+            count: 1,
+        },
+    ];
+    let clean = fixture.load();
+    clean.require_calls(&obligations).expect("both callees");
+    fixture.write(ROOT, "pub fn sample() {}\npub fn generate() {}\n");
+    let error = fixture.load().require_calls(&obligations).unwrap_err();
+    assert!(
+        error.contains("callee sampler caller manifest differs"),
+        "{error}"
+    );
+    clean
+        .require_calls(&obligations)
+        .expect("original snapshot");
+}
+
+#[test]
 fn call_site_shapes_are_counted_or_refused_by_rule() {
     check_rows(
         &[
@@ -1042,6 +1070,22 @@ fn call_site_shapes_are_counted_or_refused_by_rule() {
                     "pub fn sample() {}\npub fn generate() {\nfn sample() {}\nsample();\n}\n",
                 )],
                 expect: Expect::Refused(&["local binding shadows guarded call"]),
+            },
+            Row {
+                name: "a raw identifier in a tuple parameter shadows the guarded name",
+                files: &[(
+                    ROOT,
+                    "pub fn sample() {}\npub fn generate((r#sample, _): (fn(), u8)) { sample(); }\n",
+                )],
+                expect: Expect::Refused(&["local binding shadows guarded call"]),
+            },
+            Row {
+                name: "a different tuple parameter leaves the guarded call visible",
+                files: &[(
+                    ROOT,
+                    "pub fn sample() {}\npub fn generate((other, _): (fn(), u8)) { sample(); }\n",
+                )],
+                expect: Expect::Owner(ROOT),
             },
             Row {
                 name: "a method call named like the guarded function refuses",
