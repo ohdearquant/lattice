@@ -1001,10 +1001,15 @@ including generative models. Studio calls that command. Only `lattice-model-io` 
    each small JSON file's length and SHA-256, verified by a network-enabled check whose command and
    output are in the pull request. A revision and its file pins change together.
 3. **Transfer.** Construct only `https://huggingface.co/{id}/resolve/{revision}/{filename}` from that
-   manifest. Reuse the existing HTTP agent and its redirect policy, including at most five redirects
-   which may reach a different host. No credentials, arbitrary repositories or caller-provided URLs.
-   Following a redirect to another host is safe here because the request carries no credential and no
-   file becomes visible before its length and digest match the manifest.
+   manifest. Reuse the existing HTTP agent and keep its limit of at most five redirects. Every redirect
+   hop must use `https`, and its host must be the snapshot host or fall under the provider's download
+   domains, `huggingface.co` and `hf.co`. A host falls under a domain when it equals that domain or
+   ends in `.` followed by it. The list is one named constant in `lattice-model-io`, so a CDN hostname
+   change inside those domains does not break downloads. Any other hop, any `http` hop and any hop to
+   an IP address literal is refused before its request is sent. No credentials, arbitrary repositories
+   or caller-provided URLs. Tests cover an off-list hop, an `http` downgrade, a loopback literal, a
+   private-range literal and one on-list cross-host hop that succeeds. The existing redirect policy
+   does not enforce this; enforcement lands with the source that implements this amendment.
    Enforce the byte bound during streaming, checking for excess without writing it. Reject a short or
    long body before digest verification. Share the existing staging, locking and checksum machinery.
 4. **Publication.** Honor the by-value `LATTICE_OFFLINE` switch and `default_cache_dir()`, including
