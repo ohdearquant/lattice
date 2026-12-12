@@ -42,8 +42,8 @@ use schema_compilation::{
     fold_literals_into, fold_string_members, guard_literal_bytes, guard_schema_string_bytes,
     intersect_narrowing, intersect_property_schemas, json_string_literal, literal_list_contains,
     literal_values_equal, node_string_narrowing, ref_sub_forces_string,
-    ref_terminal_string_class_of, register_builtins, schema_type_names, string_class_of,
-    unrepresentable_ref_narrowing, value_matches_type,
+    ref_terminal_string_class_of, ref_type_array_permits_string, register_builtins,
+    schema_type_names, string_class_of, unrepresentable_ref_narrowing, value_matches_type,
 };
 
 /// Maximum array cardinality (`minItems` / `maxItems`) the compiler will
@@ -154,6 +154,20 @@ const REF_TARGET_ANNOTATION_KEYS: &[&str] = &[
     "readOnly",
     "writeOnly",
 ];
+
+/// A new assertion must make target-shape proofs unavailable by default.
+fn ref_target_keys_are_modeled(
+    object: &serde_json::Map<String, Value>,
+    allow_ignored_string_keywords: bool,
+) -> bool {
+    object.keys().all(|key| {
+        let key = key.as_str();
+        REF_NARROWING_SIBLING_KEYS.contains(&key)
+            || REF_TARGET_ANNOTATION_KEYS.contains(&key)
+            || (allow_ignored_string_keywords
+                && matches!(key, "pattern" | "minLength" | "maxLength" | "format"))
+    })
+}
 
 /// Error returned by the JSON Schema compiler.
 #[derive(Debug, Clone, PartialEq)]
@@ -308,7 +322,7 @@ fn compile_literal_const(value: &Value, schema: &Value) -> Result<Vec<Alt>, Comp
     Ok(alts)
 }
 
-fn literal_array_type_names(types: &[Value]) -> Result<Vec<&str>, CompileError> {
+fn literal_array_type_names(types: &[Value]) -> Result<Vec<&str>, SchemaError> {
     let mut type_names = Vec::with_capacity(7);
     for value in types {
         let name = value.as_str().ok_or_else(|| {
@@ -318,14 +332,16 @@ fn literal_array_type_names(types: &[Value]) -> Result<Vec<&str>, CompileError> 
             name,
             "string" | "number" | "integer" | "boolean" | "null" | "array" | "object"
         ) {
-            return Err(SchemaError(format!("unsupported type: {name}")).into());
+            return Err(SchemaError(format!("unsupported type: {name}")));
         }
         if !type_names.contains(&name) {
             type_names.push(name);
         }
     }
     if type_names.is_empty() {
-        return Err(SchemaError("unsupported schema: type array must not be empty".into()).into());
+        return Err(SchemaError(
+            "unsupported schema: type array must not be empty".into(),
+        ));
     }
     Ok(type_names)
 }
@@ -523,6 +539,7 @@ impl<'a> CompileCtx<'a> {
         &mut self,
         any_of: &'a [Value],
         path: &[&str],
+        keyword: &str,
     ) -> Result<Vec<Alt>, SchemaError> {
         // DoS bound (issue #474 finding 2; extended by issue #473 shape 2):
         // reject by FLATTENED branch count before the classification loop
@@ -540,10 +557,10 @@ impl<'a> CompileCtx<'a> {
         let mut byte_total: usize = 0;
         let mut other_subs: Vec<&'a Value> = Vec::new();
         for sub in flat_subs.iter().copied() {
-            match string_class_of(sub)? {
+            match string_class_of(sub, keyword)? {
                 Some(StrClass::Broad) => broad_string = true,
                 Some(StrClass::Literals(values)) => {
-                    fold_literals_into(&mut literals, &mut byte_total, values)?;
+                    fold_literals_into(&mut literals, &mut byte_total, values, keyword)?;
                 }
                 None => {
                     if sub.get("$ref").is_some() {
@@ -552,7 +569,7 @@ impl<'a> CompileCtx<'a> {
                         // intersections rather than widening them.
                         // `ref_string_contribution` handles the string subset here
                         // before that path: terminal string class ∩ chain narrowing.
-                        match self.ref_string_contribution(sub)? {
+                        match self.ref_string_contribution(sub, keyword)? {
                             RefStr::Broad => broad_string = true,
                             RefStr::Literals(values) => {
                                 // A string terminal has no non-string language, so the
@@ -562,7 +579,12 @@ impl<'a> CompileCtx<'a> {
                                 // intersection. An empty set is a dead branch (empty
                                 // intersection) that hoists nothing.
                                 if !values.is_empty() {
-                                    fold_literals_into(&mut literals, &mut byte_total, values)?;
+                                    fold_literals_into(
+                                        &mut literals,
+                                        &mut byte_total,
+                                        values,
+                                        keyword,
+                                    )?;
                                 }
                             }
                             RefStr::Dead => {
@@ -594,9 +616,9 @@ impl<'a> CompileCtx<'a> {
                         // non-string members reachable too — folding can only ADD an
                         // acceptance path here, so the now-redundant string alternative
                         // left in `sub` is harmless (shadowed by the hoisted entry).
-                        let folded = fold_string_members(sub)?;
+                        let folded = fold_string_members(sub, keyword)?;
                         if !folded.is_empty() {
-                            fold_literals_into(&mut literals, &mut byte_total, folded)?;
+                            fold_literals_into(&mut literals, &mut byte_total, folded, keyword)?;
                         }
                         other_subs.push(sub);
                     }
@@ -751,7 +773,7 @@ impl<'a> CompileCtx<'a> {
         // overflowed instead of returning the depth error).
         if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array) {
             return self
-                .compile_any_of(any_of, _path)
+                .compile_any_of(any_of, _path, "anyOf")
                 .map_err(CompileError::Schema);
         }
         if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
@@ -767,7 +789,7 @@ impl<'a> CompileCtx<'a> {
             // (`const`/`enum`). See `check_one_of_exclusivity`.
             check_one_of_exclusivity(one_of)?;
             return self
-                .compile_any_of(one_of, _path)
+                .compile_any_of(one_of, _path, "oneOf")
                 .map_err(CompileError::Schema);
         }
 
@@ -918,10 +940,7 @@ impl<'a> CompileCtx<'a> {
         let target = self.resolve_ref_chain_target(ref_str)?;
         let target_shape_is_modeled = target.as_object().is_some_and(|object| {
             !object.is_empty()
-                && object.keys().all(|key| {
-                    matches!(key.as_str(), "const" | "enum" | "type")
-                        || REF_TARGET_ANNOTATION_KEYS.contains(&key.as_str())
-                })
+                && ref_target_keys_are_modeled(object, false)
                 && !(object.contains_key("const") && object.contains_key("enum"))
                 && object.get("enum").is_none_or(Value::is_array)
                 && object.get("type").is_none_or(Value::is_string)
@@ -1292,24 +1311,30 @@ impl<'a> CompileCtx<'a> {
     /// A string terminal may be hoisted only when every reference node's type
     /// permits strings; otherwise the generic reference validator must retain
     /// responsibility for the unsupported intersection and its diagnostic.
-    fn ref_string_contribution(&self, sub: &'a Value) -> Result<RefStr, SchemaError> {
-        let mut narrowing: Option<Vec<String>> = None;
-        let mut chain_forces_string = ref_sub_forces_string(sub);
+    fn ref_string_contribution(
+        &self,
+        sub: &'a Value,
+        keyword: &str,
+    ) -> Result<RefStr, SchemaError> {
+        let mut narrowing = None;
+        let mut chain_forces_string = false;
         let mut chain_type_allows_string = true;
         let mut chain_allows_recovery = true;
-        intersect_narrowing(&mut narrowing, node_string_narrowing(sub)?);
         let mut current = sub;
         for _ in 0..=MAX_SCHEMA_DEPTH {
+            chain_forces_string |= ref_sub_forces_string(current);
             let Some(ref_str) = current.get("$ref").and_then(Value::as_str) else {
                 let terminal = ref_terminal_string_class_of(
                     current,
                     chain_forces_string && chain_type_allows_string && chain_allows_recovery,
+                    keyword,
                 )?;
                 if terminal.is_some() && !chain_type_allows_string {
                     return Ok(RefStr::NotString);
                 }
                 return Ok(combine_ref_str(terminal, narrowing, chain_forces_string));
             };
+            intersect_narrowing(&mut narrowing, node_string_narrowing(current, keyword)?);
             // Recovering a terminal must not bypass assertions on a reference node.
             chain_allows_recovery = chain_allows_recovery
                 && current.as_object().is_some_and(|obj| {
@@ -1318,18 +1343,13 @@ impl<'a> CompileCtx<'a> {
                         REF_NARROWING_SIBLING_KEYS.contains(&key)
                             || REF_IGNORED_SIBLING_KEYS.contains(&key)
                     }) && obj.get("enum").is_none_or(Value::is_array)
-                        && obj
-                            .get("type")
-                            .and_then(Value::as_array)
-                            .is_none_or(|types| literal_array_type_names(types).is_ok())
                 });
             chain_type_allows_string &= match current.get("type") {
                 None => true,
                 Some(Value::String(name)) => name == "string",
-                Some(Value::Array(names)) => {
-                    names.iter().all(Value::is_string)
-                        && names.iter().any(|name| name.as_str() == Some("string"))
-                }
+                // A malformed array cannot prove a string intersection. Leave
+                // live branches to the general validator and preserve dead ones.
+                Some(Value::Array(names)) => ref_type_array_permits_string(names).unwrap_or(false),
                 Some(_) => false,
             };
             let Ok(name) = extract_ref_name(ref_str) else {
@@ -1339,8 +1359,6 @@ impl<'a> CompileCtx<'a> {
                 return Ok(RefStr::NotString);
             };
             current = next;
-            chain_forces_string |= ref_sub_forces_string(current);
-            intersect_narrowing(&mut narrowing, node_string_narrowing(current)?);
         }
         Ok(RefStr::NotString)
     }

@@ -1,18 +1,9 @@
 //! Regression tests for grammar JSON-schema compiler fixes (issue #310, findings #4 and #6).
 
 use lattice_grammar::json_schema::compile_json_schema;
-use lattice_grammar::pda::{CompiledGrammar, GrammarState, StepResult, advance_byte};
+use support::full_accept;
 
-/// True iff `g` accepts every byte of `s` and ends in a complete (accepting) state.
-fn full_accept(g: &CompiledGrammar, s: &[u8]) -> bool {
-    let mut st = GrammarState::initial();
-    for &b in s {
-        if advance_byte(&mut st, g, b) != StepResult::Accepted {
-            return false;
-        }
-    }
-    st.is_complete()
-}
+mod support;
 
 // Finding #6: number integer part must reject leading zeros, keep valid forms.
 #[test]
