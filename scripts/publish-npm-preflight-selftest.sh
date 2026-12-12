@@ -1887,13 +1887,15 @@ expect_repository_refusal rp4 "$rc" "rp4/wasm"
 # (rp5) platform_repository_stamp writes the repository, with the platform
 #       package's own directory, into a platform package.json that has none,
 #       and keeps its other fields; the guard then passes.
-d="$RSB/rp5"
-write_repo_pkg "$d/wasm" "fixture-wasm" "$REPO_GOOD"
-build_native_fixture "$d/native" "darwin-arm64:1.2.3"
-add_valid_platform "$d/native" "darwin-arm64" "1.2.3"
-run_repository_runner "$d" stamp; rc=$?
+# add_valid_platform assigns the global d, so these two arms keep their
+# fixture root in rd.
+rd="$RSB/rp5"
+write_repo_pkg "$rd/wasm" "fixture-wasm" "$REPO_GOOD"
+build_native_fixture "$rd/native" "darwin-arm64:1.2.3"
+add_valid_platform "$rd/native" "darwin-arm64" "1.2.3"
+run_repository_runner "$rd" stamp; rc=$?
 check "(rp5) a stamped platform package passes the guard" 0 $rc
-stamped="$(node -p "const p = require('$d/native/npm/darwin-arm64/package.json'); [p.version, p.main, p.repository.type, p.repository.url, p.repository.directory].join(' ')" 2>&1)"
+stamped="$(node -p "const p = require('$rd/native/npm/darwin-arm64/package.json'); [p.version, p.main, p.repository.type, p.repository.url, p.repository.directory].join(' ')" 2>&1)"
 if [ "$stamped" = "1.2.3 lattice-embed-native.darwin-arm64.node git https://github.com/ohdearquant/lattice npm/lattice-embed-native/npm/darwin-arm64" ]; then
   echo "  PASS:   -> stamped repository carries the platform directory, other fields kept"; pass=$((pass+1))
 else
@@ -1902,11 +1904,11 @@ fi
 
 # (rp6) the same fixture without the stamp is refused, so (rp5) passes because
 #       of the stamp and not because the fixture already named the repository.
-d="$RSB/rp6"
-write_repo_pkg "$d/wasm" "fixture-wasm" "$REPO_GOOD"
-build_native_fixture "$d/native" "darwin-arm64:1.2.3"
-add_valid_platform "$d/native" "darwin-arm64" "1.2.3"
-run_repository_runner "$d" ""; rc=$?
+rd="$RSB/rp6"
+write_repo_pkg "$rd/wasm" "fixture-wasm" "$REPO_GOOD"
+build_native_fixture "$rd/native" "darwin-arm64:1.2.3"
+add_valid_platform "$rd/native" "darwin-arm64" "1.2.3"
+run_repository_runner "$rd" ""; rc=$?
 expect_repository_refusal rp6 "$rc" "npm/darwin-arm64"
 
 echo
