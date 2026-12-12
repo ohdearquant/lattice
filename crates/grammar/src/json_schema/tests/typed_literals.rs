@@ -496,6 +496,48 @@ fn ref_string_sibling_type_rejects_reported_complete_value() {
 }
 
 #[test]
+fn ref_union_rejects_unknown_type_array_member_on_reference_node() {
+    for union in ["anyOf", "oneOf"] {
+        for intermediate in [false, true] {
+            let mut schema = serde_json::json!({"$defs": {"target": {"type": "string"}}});
+            let reference =
+                serde_json::json!({"$ref": "#/$defs/target", "type": ["string", "null"]});
+            let branch = if intermediate {
+                schema["$defs"]["middle"] = reference;
+                serde_json::json!({"$ref": "#/$defs/middle"})
+            } else {
+                reference
+            };
+            schema[union] = serde_json::json!([branch, {"const": true}]);
+            let grammar = compile(&schema).expect("a valid reference type array permits strings");
+            assert!(accepts(&grammar, b"\"kept\""));
+            assert!(accepts(&grammar, b"true"));
+            assert!(rejects(&grammar, b"null"));
+
+            let reference = if intermediate {
+                &mut schema["$defs"]["middle"]
+            } else {
+                &mut schema[union][0]
+            };
+            reference["type"][1] = serde_json::json!("bogus");
+            let error = compile(&schema).expect_err("an unknown type name cannot be hoisted");
+            assert_eq!(error.0, "unsupported type: bogus", "{schema}");
+        }
+    }
+}
+
+#[test]
+fn ref_sibling_redundancy_rejects_unknown_type_array_member() {
+    let schema = serde_json::json!({
+        "$defs": {"target": {"type": "string"}},
+        "$ref": "#/$defs/target",
+        "type": ["string", "bogus"],
+    });
+    let error = compile(&schema).expect_err("the redundancy proof needs valid type names");
+    assert_eq!(error.0, "unsupported type: bogus");
+}
+
+#[test]
 fn ref_string_sibling_type_excluding_string_fails_closed() {
     for union in ["anyOf", "oneOf"] {
         for target in [
