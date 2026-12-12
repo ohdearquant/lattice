@@ -25,8 +25,8 @@ pub(super) const FORMAT_CHARACTER_RANGES: &[(char, char)] = &[
     ('\u{E0020}', '\u{E007F}'),
 ];
 
-/// Whether a report diagnostic prints `character` escaped: control characters (Cc), format
-/// characters (Cf), the line separator U+2028 (Zl) and the paragraph separator U+2029 (Zp).
+/// Report diagnostics escape backslashes, controls (Cc), format characters (Cf),
+/// the line separator U+2028 (Zl) and the paragraph separator U+2029 (Zp).
 /// Backslashes are escaped so literal text cannot be mistaken for an escape sequence.
 /// Non-ASCII space separators and Hangul fillers are escaped so blank glyphs cannot hide
 /// path or label contents. This bounded set is Unicode 15.1 Zs excluding U+0020, plus
