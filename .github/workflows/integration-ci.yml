@@ -30,6 +30,8 @@ env:
 jobs:
   linux:
     name: integration-ci (ubuntu-latest)
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     runs-on: ubuntu-latest
     steps:
       # Depth 2 holds the merge commit and its first parent (the integration
@@ -41,7 +43,7 @@ jobs:
         with:
           components: rustfmt, clippy
           pin-cargo-path: true
-          cache-on-failure: true
+          shared-key: ci
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
