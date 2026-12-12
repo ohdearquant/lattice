@@ -646,6 +646,8 @@ def _run_required_gate(
     gate_id: str,
     selector_values: dict[str, str],
     result_values: dict[str, str] | None = None,
+    *,
+    event_name: str = "pull_request",
 ) -> subprocess.CompletedProcess[str]:
     contents = workflow.read_text(encoding="utf-8")
     step = _workflow_step(_workflow_job(contents, gate_id), "Resolve gate")
@@ -661,13 +663,15 @@ def _run_required_gate(
             return "success"
         if expression.startswith(selector_prefix):
             return selector_values.get(expression.removeprefix(selector_prefix), "")
+        if expression in ("needs.parity.outputs.cpu", "needs.parity.outputs.metal"):
+            return (result_values or {}).get(expression.rsplit(".", 1)[1], "success")
         if expression.startswith("needs.") and expression.endswith(".result"):
             job = expression.removeprefix("needs.").removesuffix(".result")
             return (result_values or {}).get(job, "success")
         if expression == "github.event.pull_request.draft":
             return "false"
         if expression == "github.event_name":
-            return "pull_request"
+            return event_name
         raise AssertionError(f"unhandled gate expression: {expression}")
 
     script = re.sub(r"\$\{\{\s*([^}]+?)\s*\}\}", expression_value, script)
@@ -2121,7 +2125,7 @@ class E2eReporterWorkflowTests(unittest.TestCase):
             "python3 scripts/e2e_parity_check.py",
         ),
         (
-            "metal-parity",
+            "parity",
             "Post Metal parity report",
             "e2e-metal-parity",
             "Run Metal attention/KV parity check",
@@ -2183,6 +2187,34 @@ class E2eReporterWorkflowTests(unittest.TestCase):
         self,
     ) -> None:
         self._assert_reporting_contract(self.workflow)
+
+    def test_parity_requires_both_backends_after_shared_setup(self) -> None:
+        job = _parse_workflow(self.workflow, "e2e-parity")["jobs"]["parity"]
+        steps = {s["id"]: s for s in job["steps"] if "id" in s}
+        self.assertEqual(steps["rust"]["uses"], "./.github/actions/rust-setup")
+        # Both Metal steps must still run after a CPU error, never after failed setup.
+        self.assertEqual(
+            steps["build-metal"]["if"],
+            "${{ !cancelled() && github.event_name != 'merge_group' && steps.rust.outcome == 'success' }}",
+        )
+        self.assertEqual(
+            steps["metal"]["if"],
+            "${{ !cancelled() && steps.build-metal.outcome == 'success' }}",
+        )
+        for backend in ("cpu", "metal"):
+            self.assertIn("scripts/e2e_parity_check.py", steps[backend]["run"])
+            self.assertEqual(job["outputs"][backend], "${{ steps." + backend + ".outcome }}")
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch", "merge_group"):
+            for key in ("parity", "cpu", "metal"):
+                for result in ("failure", "cancelled", "skipped", ""):
+                    with self.subTest(event=event, key=key, result=result):
+                        gate = _run_required_gate(
+                            _E2E_PARITY_WORKFLOW, "parity-gate",
+                            {"engine": "true", "tune": "false"}, {key: result},
+                            event_name=event,
+                        )
+                        allowed = (event, key, result) == ("merge_group", "metal", "skipped")
+                        self.assertEqual(gate.returncode, 0 if allowed else 1, gate.stdout)
 
     def test_contract_rejects_reporter_and_gate_mutations(self) -> None:
         mutations = {}
