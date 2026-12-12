@@ -33,6 +33,30 @@ final class AppStore {
     var lastQuant: LiveRun?
     var lastTrain: LiveRun?
     var training = TrainConfig()
+    var lastEmbed: LiveRun?
+    var embedText = ""
+    var embedImages: [URL] = []
+    var embedImageMode = false
+    var embedPrompt = ""
+    var embedLastToken = false
+
+    var embedModels: [ModelInfo] {
+        models.filter { embedImageMode ? $0.imageAlignment != nil : $0.canEmbedText }
+    }
+
+    var embedModel: ModelInfo? {
+        let choices = embedModels
+        return choices.first { $0.id == targetModel?.id } ?? choices.first
+    }
+
+    var embedRequest: EmbedConfig? {
+        guard let model = embedModel else { return nil }
+        let texts = embedImageMode ? [] : embedText.split(whereSeparator: \.isNewline)
+            .map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return EmbedConfig(model: model.name.lowercased(), texts: texts, folder: model.path,
+                           images: embedImageMode ? embedImages : [], alignment: embedImageMode ? model.imageAlignment : nil,
+                           prompt: embedImageMode ? embedPrompt : "", lastToken: embedImageMode && embedLastToken)
+    }
     private let saveSession: Bool
     var quantMethod: QuantMethod = .q4
     var quantSeed = String(0xC0FFEE)
@@ -335,6 +359,7 @@ final class AppStore {
         workingModel = model
         // Embedding models aren't chat targets; keep the last valid chat model so switching to
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
+        if model.imageAlignment != nil || model.canEmbedText { embedImageMode = model.imageAlignment != nil }
         if !model.isEmbedding { chatSelectedModelName = model.name }
     }
 
@@ -402,7 +427,8 @@ final class AppStore {
             run.appendLog("error: could not resolve `\(bin.binName)` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR.")
             return run
         }
-        run.appendLog("$ \(spec.executable.lastPathComponent) \(args.joined(separator: " "))")
+        let arguments = kind == .embed ? "[\(run.embedConfig?.labels.count ?? 0) local items]" : args.joined(separator: " ")
+        run.appendLog("$ \(spec.executable.lastPathComponent) \(arguments)")
 
         if let prior = handle, prior.isRunning {
             // Retain the superseded handle until its onExit fires (see retiringHandles). The
@@ -415,7 +441,7 @@ final class AppStore {
         let h = RunHandle()
         h.onEvent = { [weak self] ev in self?.consume(ev, into: run) }
         do {
-            try h.start(spec)
+            try h.start(spec, env: run.embedConfig?.environment)
             // Register AFTER a successful start so we never record a pid that never launched.
             let pid = h.pid
             RunRegistry.register(
@@ -500,7 +526,8 @@ final class AppStore {
             // Append — a run may emit several rows (bf16/q4/quarot/adapter).
             run.perplexities.append(p)
         case .embedDone(let e):
-            // Replace — exactly one embed_done event per batch run.
+            guard run.kind == .embed, run.isActive else { return }
+            if run.embed != nil { run.failureReason = "The engine returned two results for one batch." }
             run.embed = e
         case .downloadDone:
             // download_done events are handled by downloadModel's dedicated RunHandle;
@@ -522,6 +549,16 @@ final class AppStore {
     }
 
     func finish(_ run: LiveRun, code: Int32) {
+        if run.kind == .embed {
+            if run.cancelled {
+                run.failureReason = "Comparison stopped."
+            } else if code == 0, run.embed.flatMap({ run.embedConfig?.accepts($0) }) != true {
+                run.failureReason = "The engine returned an incomplete or mismatched result. Check the model and try again."
+            }
+            if code != 0 || run.failureReason != nil { run.embed = nil }
+            record(run, code: run.embed == nil ? 1 : 0)
+            return
+        }
         guard run.quant != nil || run.trainFile != nil else { record(run, code: code); return }
         run.finalizing = true
         run.status = .running

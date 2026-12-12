@@ -187,12 +187,13 @@ enum LatticeBridge {
         try fm.moveItem(at: copy, to: dest)
     }
 
-    static func weightBytes(in dir: URL) -> Int64? {
+    static func weightBytes(in dir: URL, single: Bool = false) -> Int64? {
         let index = dir.appendingPathComponent("model.safetensors.index.json")
         var names: Set<String> = ["model.safetensors"]
         if FileManager.default.fileExists(atPath: index.path) {
             guard let map = readConfig(index)?["weight_map"] as? [String: String], !map.isEmpty else { return nil }
             names = Set(map.values)
+            if single && names.count != 1 { return nil }
         }
         var total: Int64 = 0
         for name in names {
@@ -240,7 +241,7 @@ enum LatticeBridge {
         var format: ModelFormat = hasQ4 ? .q4 : .bf16
         if hasQ4 && lower.contains("quarot") { format = .quarot }
         let isEmbedding = ["minilm", "bge", "embedding", "e5", "gte"].contains { lower.contains($0) }
-        if isEmbedding { format = .embedding }
+        if isEmbedding && !hasQ4 { format = .embedding }
 
         var size: Int64 = 0
         for f in files {
@@ -258,6 +259,7 @@ enum LatticeBridge {
         var gdnValueHeads: Int? = nil
         var intermediateSize: Int? = nil
         var canTrain = false
+        var alignment: Int?
         var dtype = format == .bf16 ? "BF16" : "Q4_0"
         if let rawCfg = readConfig(dir.appendingPathComponent("config.json")) {
             // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
@@ -270,8 +272,17 @@ enum LatticeBridge {
             }
             let type = (cfg["model_type"] ?? rawCfg["model_type"]) as? String
             // train_grad_full stops at layer 23, even for a deeper model.
-            canTrain = format == .bf16 && hasTokenizer && (type == "qwen3_5" || type == "qwen3_5_text")
-                && (cfg["num_hidden_layers"] as? Int) == 24
+            if format == .bf16 && hasTokenizer && (type == "qwen3_5" || type == "qwen3_5_text") {
+                canTrain = (cfg["num_hidden_layers"] as? Int) == 24
+                if let vision = rawCfg["vision_config"] as? [String: Any],
+                   let patch = vision["patch_size"] as? Int, let merge = vision["spatial_merge_size"] as? Int,
+                   patch > 0, merge > 0, patch <= Int.max / merge,
+                   rawCfg["image_token_id"] is Int, rawCfg["vision_start_token_id"] is Int,
+                   rawCfg["vision_end_token_id"] is Int, !names.contains("quantize_index.json"),
+                   weightBytes(in: dir, single: true) != nil {
+                    alignment = patch * merge
+                }
+            }
             hidden = cfg["hidden_size"] as? Int
             vocab = cfg["vocab_size"] as? Int
             // Real max context (HF `max_position_embeddings`). `cfg` is the nested
@@ -328,7 +339,7 @@ enum LatticeBridge {
             attnHeads: attnHeads, kvHeads: kvHeads, headDim: headDim,
             gdnKeyHeads: gdnKeyHeads, gdnValueHeads: gdnValueHeads,
             intermediateSize: intermediateSize,
-            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain
+            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageAlignment: alignment
         )
     }
 

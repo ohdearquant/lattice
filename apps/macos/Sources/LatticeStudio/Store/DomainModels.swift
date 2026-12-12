@@ -5,18 +5,18 @@ import SwiftUI
 /// The verb tabs in the main column. The app is model-centric: a model is selected in the
 /// sidebar, then acted on through one of these verbs. Chat is home.
 enum Screen: String, CaseIterable, Identifiable, Hashable {
-    case chat, serve, quantize, train, inspect
+    case chat, serve, quantize, train, inspect, embed
     var id: String { rawValue }
 
     var index: String {
         switch self {
-        case .chat: "01"; case .serve: "02"; case .quantize: "03"; case .train: "04"; case .inspect: "05"
+        case .chat: "01"; case .serve: "02"; case .quantize: "03"; case .train: "04"; case .inspect: "05"; case .embed: "06"
         }
     }
     var title: String {
         switch self {
         case .chat: "Chat"; case .serve: "Serve"; case .quantize: "Quantize"
-        case .train: "Train"; case .inspect: "Inspect"
+        case .train: "Train"; case .inspect: "Inspect"; case .embed: "Embed"
         }
     }
     var symbol: String {
@@ -26,11 +26,12 @@ enum Screen: String, CaseIterable, Identifiable, Hashable {
         case .quantize: "rectangle.compress.vertical"
         case .train:    "dial.high"
         case .inspect:  "cube.transparent"
+        case .embed:    "point.3.connected.trianglepath.dotted"
         }
     }
     var shortcut: KeyEquivalent {
         switch self {
-        case .chat: "1"; case .serve: "2"; case .quantize: "3"; case .train: "4"; case .inspect: "5"
+        case .chat: "1"; case .serve: "2"; case .quantize: "3"; case .train: "4"; case .inspect: "5"; case .embed: "6"
         }
     }
 
@@ -75,6 +76,10 @@ struct ModelInfo: Identifiable, Equatable {
     var isEmbedding: Bool = false
     var adapters: [AdapterInfo] = []
     var canTrain = false
+    var imageAlignment: Int?
+    var canEmbedText: Bool {
+        format == .embedding && isEmbedding && hasTokenizer && curatedCatalog.contains { $0.isEmbedding && $0.id == name.lowercased() }
+    }
 }
 
 struct AdapterInfo: Identifiable, Equatable {
@@ -149,7 +154,7 @@ struct AdapterInfo: Identifiable, Equatable {
 // MARK: - Curated model catalog (Get Models sheet)
 
 struct CuratedModel: Identifiable {
-    enum Purpose { case chat, text, textAndImage }
+    enum Purpose { case chat, text }
     let repo: String
     let title: String
     let detail: String
@@ -174,11 +179,11 @@ struct CuratedModel: Identifiable {
 
 let curatedCatalog: [CuratedModel] = [
     .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130),
-    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, quantize and train a LoRA", 1760, .chat, download: false),
-    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text and image embeddings", 1520, .textAndImage, download: false),
+    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, Q4, LoRA and image embeddings", 1760, .chat, download: false),
+    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text embeddings · 768 dimensions", 1520, download: false),
     .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90),
     .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 470),
-    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, quantize and train a LoRA", 4560, .chat, download: false),
+    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, Q4, LoRA and image embeddings", 4560, .chat, download: false),
     .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440),
     .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1300),
     .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1100),
@@ -393,6 +398,7 @@ final class LiveRun {
 
     // Embed (embed --json mode)
     // Exactly one embed_done event is expected per run (batch mode: all texts in one call).
+    var embedConfig: EmbedConfig?
     var embed: LatticeEvent.EmbedDone? = nil
 
     // Completion hook — fired by AppStore.finish() after status and RunRecord are set.

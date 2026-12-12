@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - Main column
 //
 // The right two-thirds of the shell: a header naming the working model and its residency, a verb
-// tab bar (Chat · Serve · Quantize · Train · Inspect), and the active verb's surface beneath. The
+// tab bar (Chat · Serve · Quantize · Train · Inspect · Embed), and the active verb's surface beneath. The
 // working model is chosen in the sidebar; every tab here acts on that one model, so the header
 // stays put as the user moves between verbs.
 
@@ -56,7 +56,7 @@ struct MainColumn: View {
             let port = store.serve?.port ?? 11435
             return "lattice_serve --model \(modelPath) --port \(port)"
 
-        case .quantize, .train, .inspect:
+        case .quantize, .train, .inspect, .embed:
             return nil
         }
     }
@@ -72,12 +72,14 @@ struct MainColumn: View {
 
     // MARK: Header — working model + residency
 
+    private var displayedModel: ModelInfo? { store.selection == .embed ? store.embedModel : store.targetModel }
+
     private var header: some View {
         HStack(alignment: .center, spacing: Theme.Space.md) {
             // Title + spec on one baseline (mockup), not stacked: the muted metadata sits inline
             // to the right of the model name.
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                Text(store.targetModel?.name ?? "No model")
+                Text(displayedModel?.name ?? "No model")
                     .font(Theme.Fonts.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
@@ -89,7 +91,7 @@ struct MainColumn: View {
                 }
             }
             Spacer(minLength: Theme.Space.md)
-            residency
+            if store.selection != .embed { residency }
             // New-chat + settings reveal on header hover so the resting corner matches the mockup's
             // clean "● Resident"; both stay reachable on hover (and via ⌘\ / the inspector).
             headerControls
@@ -144,7 +146,7 @@ struct MainColumn: View {
     }
 
     private var metaLine: String? {
-        guard let model = store.targetModel else { return nil }
+        guard let model = displayedModel else { return nil }
         var parts: [String] = []
         if let params = model.params { parts.append(params) }
         parts.append(formatLabel(model.format))
@@ -193,6 +195,7 @@ struct MainColumn: View {
         case .quantize: QuantizeTab(store: store)
         case .train:    TrainTab(store: store)
         case .inspect:  InspectTab(store: store)
+        case .embed:    EmbedTab(store: store)
         }
     }
 }

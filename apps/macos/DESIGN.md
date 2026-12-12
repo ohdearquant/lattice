@@ -9,7 +9,7 @@ including a final line without a newline. Follow system appearance using the
 shared palette. Keep model selection, keyboard shortcuts, the command bar,
 active runs and history available across tools.
 
-The following plan extends the shipped model sidebar and five tools. Each
+The following plan extends the shipped model sidebar and six tools. Each
 control requires support from the bundled engine. Preview features are labelled.
 
 1. **Models.** Keep the library visible from the sidebar. Search by name or use,
@@ -28,8 +28,9 @@ control requires support from the bundled engine. Preview features are labelled.
 3. **Train.** Create a LoRA via `train_grad_full --save`. Choose data, layer
    scope, steps and rank. Show real train, sample and held-out negative log
    likelihood when printed, the run controls, history and saved adapter.
-4. **Embed.** Compare text and EmbeddingGemma 2 images through `embed --json`.
-   Surface pooling, similarity, dimensions, vector previews and elapsed time.
+4. **Embed.** Compare text through the ten supported local encoders, including
+   EmbeddingGemma 2. Use original Qwen3.5 vision models for images. Show cosine
+   similarity, dimensions, vector previews and elapsed time from `embed --json`.
 5. **Serve.** Keep launch, logs and snippets. Discover applicable routes on the
    local server the app launched. Inspect health, models, metrics and adapters.
    Require explicit requests for chat, embeddings and adapter changes.
@@ -54,6 +55,21 @@ Finder access together. Publish a saved adapter only after a successful exit,
 a matching receipt and a weight file. Keep adapters separate from model
 folders in Studio’s Application Support directory, indexed by base model.
 Preserve discovery of existing adapters.
+
+### Comparing embeddings
+
+Open Embed with ⌘6 or from the command bar. Compare up to eight text examples
+or PNG and JPEG images per run. Keep the inputs when switching tools. The
+library advertises the capabilities of the bundled CLI. For images, show the
+required size alignment and offer a shared prompt and mean visual or last
+token pooling. The CPU CLI owns preprocessing, model execution and similarity.
+A score describes a pair in that batch. It gives no probability of a match.
+
+Run `embed --model ID --text … --json` or `embed --vision-model-dir DIR
+--image … --prompt … --pooling … --json`. Pass the chosen local directory
+through the engine’s model overrides where needed. No automatic transfer on
+Compare. Display only a complete matching result after successful exit.
+Support cancellation and show an actionable reason when the run fails.
 
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.

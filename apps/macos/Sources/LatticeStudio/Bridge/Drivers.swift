@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 // MARK: - Typed driver configs and AppStore convenience methods.
 //
@@ -347,26 +348,76 @@ struct EvalConfig {
 
 // MARK: - EmbedConfig
 
-/// Configuration for `embed` (batch text embedding with cosine similarity report).
+/// Configuration for `embed` (batch text or image embedding with cosine similarity report).
 ///
 /// The binary accepts a model identifier and one or more `--text` values.
 /// `--json` is always appended to emit the structured `@@lattice embed_done` event.
 ///
-/// `model` is the only positional parameter; texts are each preceded by `--text`.
-struct EmbedConfig {
+/// Image mode takes the original model directory instead of a model identifier.
+struct EmbedConfig: Equatable {
     /// Model identifier — a short name resolvable by the embed binary (e.g. "bge-small-en-v1.5").
     var model: String
     /// Texts to embed. Each becomes one `--text <value>` flag pair.
     var texts: [String]
+    var folder: URL
+    var images: [URL] = []
+    var alignment: Int?
+    var prompt = ""
+    var lastToken = false
+
+    var labels: [String] { alignment == nil ? texts : images.map(\.lastPathComponent) }
+    var inputError: String? {
+        guard !labels.isEmpty else { return alignment == nil ? "Add text to get started." : "Choose at least one image." }
+        guard labels.count <= 8 else { return "Compare up to eight items at once." }
+        guard (alignment == nil ? images.isEmpty : texts.isEmpty) else { return "Compare one kind of input at a time." }
+        guard (texts + [prompt]).allSatisfy({ !$0.utf8.contains(0) && $0.utf8.count <= 16_384 }) else {
+            return "Use up to 16 KB of plain text per entry, without null characters."
+        }
+        return nil
+    }
+
+    var environment: [String: String] {
+        var env = ["LATTICE_OFFLINE": "1", "LATTICE_MODEL_CACHE": folder.deletingLastPathComponent().path]
+        if model.hasPrefix("qwen3-embedding-") { env["LATTICE_QWEN_MODEL_DIR"] = folder.path }
+        if model == "embeddinggemma-2" { env["LATTICE_EMBEDDINGGEMMA2_MODEL_DIR"] = folder.path }
+        return env
+    }
 
     /// The exact argument array passed to the subprocess.
     var args: [String] {
-        var a: [String] = ["--model", model]
-        for text in texts {
-            a += ["--text", text]
+        if alignment != nil {
+            return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
+                    "--prompt", prompt] + images.flatMap { ["--image", $0.path] } + ["--json"]
         }
-        a.append("--json")       // structured @@lattice embed_done event protocol
-        return a
+        return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json"]
+    }
+
+    func imageError() -> String? {
+        guard let alignment else { return nil }
+        for url in images {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let w = meta[kCGImagePropertyPixelWidth] as? Int,
+                  let h = meta[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else {
+                return "Can’t read \(url.lastPathComponent). Choose a PNG or JPEG."
+            }
+            guard alignment > 0, w.isMultiple(of: alignment), h.isMultiple(of: alignment) else {
+                return "\(url.lastPathComponent) is \(w) × \(h). Choose a copy with both sides divisible by \(alignment)."
+            }
+        }
+        return nil
+    }
+
+    func accepts(_ result: LatticeEvent.EmbedDone) -> Bool {
+        let count = labels.count
+        guard inputError == nil, result.count == count, result.dims > 0,
+              result.model == (alignment == nil ? model : folder.path),
+              result.images == (alignment == nil ? nil : count),
+              let ms = result.ms, ms.isFinite, ms >= 0,
+              let matrix = result.cosine, matrix.count == count,
+              let preview = result.preview, preview.count == count else { return false }
+        return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
+            && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
     }
 }
 
@@ -481,13 +532,22 @@ extension AppStore {
     @discardableResult
     @MainActor
     func runEmbed(_ config: EmbedConfig) -> LiveRun {
-        return launch(
-            .embed,
-            args: config.args,
-            kind: .embed,
-            model: config.model,
-            totalSteps: nil
-        )
+        let run = LiveRun(kind: .embed, modelName: config.model)
+        guard begin(run) else { return run }
+        lastEmbed = run
+        run.embedConfig = config
+        Task {
+            if let error = config.inputError {
+                run.failureReason = error
+            } else if let error = await Task.detached(operation: { config.imageError() }).value {
+                run.failureReason = error
+            } else if !run.cancelled {
+                launch(.embed, args: config.args, kind: .embed, model: config.model, prepared: run)
+                if run.status != .failed { return }
+            }
+            finish(run, code: 1)
+        }
+        return run
     }
 
     /// A dedicated handle keeps each download independent of active runs.

@@ -118,6 +118,7 @@ enum LatticeEvent: Equatable {
         var dims: Int
         /// Number of embeddings produced in this batch (required).
         var count: Int
+        var images: Int?
         /// Pairwise cosine-similarity matrix [count × count]. Absent for large batches.
         var cosine: [[Double]]?
         /// Preview vectors — first 8 floats of each embedding. Absent for large batches.

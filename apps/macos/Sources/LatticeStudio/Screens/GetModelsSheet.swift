@@ -118,9 +118,8 @@ struct GetModelsSheet: View {
     private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
         let id = entry?.id ?? model?.name ?? ""
         let isEmbedding = entry?.isEmbedding ?? model?.isEmbedding ?? false
-        let image = entry?.purpose == .textAndImage
         let color = isEmbedding ? Theme.Palette.signal : Color.teal
-        let symbol = image ? "photo.stack" : (isEmbedding ? "point.3.connected.trianglepath.dotted" : "bubble.left.and.bubble.right")
+        let symbol = isEmbedding ? "point.3.connected.trianglepath.dotted" : "bubble.left.and.bubble.right"
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 Image(systemName: symbol)
@@ -152,7 +151,7 @@ struct GetModelsSheet: View {
                     } else if let model {
                         Button {
                             store.selectSidebarModel(model)
-                            store.selection = model.isEmbedding ? .inspect : .chat
+                            store.selection = model.canEmbedText ? .embed : model.isEmbedding ? .inspect : .chat
                             dismiss()
                         } label: {
                             Label("Open", systemImage: "checkmark.circle.fill")
@@ -182,6 +181,13 @@ struct GetModelsSheet: View {
                     }
                     if let model {
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
+                        if model.imageAlignment != nil {
+                            Button("Compare images") {
+                                store.selectSidebarModel(model)
+                                store.selection = .embed
+                                dismiss()
+                            }
+                        }
                         Button("Inspect model") { store.use(model, on: .inspect); dismiss() }
                     }
                 } label: { Image(systemName: "ellipsis") }
