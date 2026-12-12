@@ -24,6 +24,8 @@ std::thread_local! {
 // Re-exports
 #[cfg(feature = "native")]
 pub use cached::CachedEmbeddingService;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub(crate) use native::identify_bytes;
 #[cfg(feature = "native")]
 pub use native::{
     EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode,

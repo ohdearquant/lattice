@@ -328,6 +328,7 @@ impl BertModel {
         tokenizer_json: &str,
     ) -> Result<Self, InferenceError> {
         Self::from_bytes_capped(weights_bytes, config_json, tokenizer_json, None)
+            .map(|(model, _)| model)
     }
 
     /// **Unstable**: [`from_bytes`](Self::from_bytes) with the input length cap
@@ -358,6 +359,7 @@ impl BertModel {
             )));
         }
         Self::from_bytes_capped(weights_bytes, config_json, tokenizer_json, Some(max_tokens))
+            .map(|(model, _)| model)
     }
 
     fn from_bytes_capped(
@@ -365,7 +367,7 @@ impl BertModel {
         config_json: &str,
         tokenizer_json: &str,
         max_tokens: Option<usize>,
-    ) -> Result<Self, InferenceError> {
+    ) -> Result<(Self, &'static str), InferenceError> {
         let safetensors = Box::new(SafetensorsFile::from_bytes(weights_bytes)?);
         let config = BertConfig::from_json_str(config_json)?;
         // The tokenizer's own sequence-length cap has no `tokenizer_config.json`
@@ -374,9 +376,11 @@ impl BertModel {
         // 2048 embedding-workload cap.
         let config_cap = config.max_positions().min(2048);
         let max_seq_len = max_tokens.map_or(config_cap, |cap| cap.min(config_cap));
-        let tokenizer = lattice_tokenizer::tokenizer_from_json_str(tokenizer_json, max_seq_len)?;
-
-        Self::assemble(config, tokenizer, safetensors)
+        let (tokenizer, format) = lattice_tokenizer::common::tokenizer_from_json_str_with_format(
+            tokenizer_json,
+            max_seq_len,
+        )?;
+        Ok((Self::assemble(config, tokenizer, safetensors)?, format))
     }
 
     /// Shared tail of [`from_directory`](Self::from_directory) and
@@ -482,6 +486,13 @@ impl BertModel {
                     "the loaded tokenizer cannot change its sequence limit".into(),
                 )
             })?;
+        if let Some(report) = &mut self.load_report {
+            report.tokenizer_settings = capped.embedding_settings().ok_or_else(|| {
+                InferenceError::Tokenizer(
+                    "capped tokenizer has no effective-setting declaration".into(),
+                )
+            })?;
+        }
         self.tokenizer = capped;
         Ok(())
     }

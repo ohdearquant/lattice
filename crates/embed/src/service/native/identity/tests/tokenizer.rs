@@ -165,6 +165,26 @@ async fn every_selected_tokenizer_route_reports_its_exact_consumed_bytes() {
         };
         assert_eq!(model.load_report().unwrap().tokenizer_format(), format);
         assert_report(model, &inputs, IdentityMode::Full, &reads);
+        if let [("tokenizer.json", json)] = files.as_slice() {
+            let bytes = Inputs {
+                tokenizer: json.clone(),
+                ..inputs
+            };
+            let model = byte_model(&bytes, &mut Vec::new());
+            let consumed = &reads[..1];
+            assert_report(&model, &bytes, IdentityMode::Full, consumed);
+            assert_eq!(
+                known(&identify_bytes(&model).unwrap()),
+                bytes.expected_for_family(
+                    IdentityMode::Full,
+                    format,
+                    consumed,
+                    expected_tokenizer_policy(format),
+                    ExpectedFamily::Bytes,
+                ),
+                "{format} from bytes"
+            );
+        }
     }
 }
 

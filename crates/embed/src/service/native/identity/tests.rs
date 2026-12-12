@@ -129,6 +129,7 @@ enum ExpectedFamily<'a> {
     Bge(&'a str),
     E5(&'a str),
     MiniLm(&'a str),
+    Bytes,
 }
 
 #[derive(Clone)]
@@ -250,7 +251,13 @@ impl Inputs {
         settings: Vec<(String, Vec<u8>)>,
         family: ExpectedFamily<'_>,
     ) -> String {
+        let compatibility = if matches!(family, ExpectedFamily::Bytes) {
+            "generic-unprefixed;text-only"
+        } else {
+            "paired-query-passage;generic-unprefixed;text-only"
+        };
         let (family, pooling, query, passage) = match family {
+            ExpectedFamily::Bytes => ("bert-bytes-generic-v1", "mean", "", ""),
             ExpectedFamily::Bge(name) => (
                 name,
                 "cls",
@@ -317,10 +324,7 @@ impl Inputs {
             ("role.generic", ""),
             ("role.query", query),
             ("role.passage", passage),
-            (
-                "role.compatibility",
-                "paired-query-passage;generic-unprefixed;text-only",
-            ),
+            ("role.compatibility", compatibility),
             ("precision", "f32"),
             ("adapter", "none"),
             ("vision", "unsupported"),
@@ -537,4 +541,139 @@ fn all_minilm_truncation_limit_is_pinned_to_its_identity_version() {
     // Chunks longer than the truncation limit would lose their tail without notice.
     let limit = super::super::reference_input_limit(model).unwrap();
     assert!(model.max_input_tokens() <= limit);
+}
+
+fn byte_model(input: &Inputs, requests: &mut Vec<DigestRequest>) -> BertModel {
+    BertModel::from_bytes_with_report(
+        input.weights.clone(),
+        std::str::from_utf8(&input.config).unwrap(),
+        std::str::from_utf8(&input.tokenizer).unwrap(),
+        &mut |request| requests.push(request),
+    )
+    .unwrap()
+}
+
+#[test]
+fn bytes_bind_the_consumed_inputs_and_current_policy() {
+    use lattice_compute::pool::BertPooling;
+    let input = Inputs::new(false, 0);
+    let ordinary = BertModel::from_bytes(
+        input.weights.clone(),
+        std::str::from_utf8(&input.config).unwrap(),
+        std::str::from_utf8(&input.tokenizer).unwrap(),
+    )
+    .unwrap();
+    assert!(ordinary.load_report().is_none());
+    assert!(matches!(
+        identify_bytes(&ordinary).unwrap(),
+        EmbeddingSpaceIdentity::Unavailable
+    ));
+    let mut requests = Vec::new();
+    let mut model = byte_model(&input, &mut requests);
+    assert_report(
+        &model,
+        &input,
+        IdentityMode::Full,
+        &[("tokenizer.json".into(), input.tokenizer.clone())],
+    );
+    assert_eq!(requests.len(), 4);
+    for (id, kind, bytes) in [
+        ("config.json", DigestKind::ExactBytes, input.config.len()),
+        (
+            "read.0/tokenizer.json",
+            DigestKind::ExactBytes,
+            input.tokenizer.len(),
+        ),
+        (
+            "model.safetensors",
+            DigestKind::SafetensorsContent,
+            input.weights.len(),
+        ),
+        (
+            "model.safetensors",
+            DigestKind::SafetensorsRecipe,
+            8 + input.header.len() + 32,
+        ),
+    ] {
+        assert!(requests.contains(&DigestRequest {
+            logical_identifier: id.into(),
+            kind,
+            bytes: bytes as u64
+        }));
+    }
+    let id = |m: &BertModel| known(&identify_bytes(m).unwrap());
+    let golden = |hex: &str| format!("lattice-embedding-space:v1:full:sha256:{hex}");
+    let mean = id(&model);
+    assert_eq!(
+        mean,
+        golden("c2c47f4b17b49319dbc02f8c83a3586af001dd64e73d8516046e2b82e160f6f1")
+    );
+    assert_eq!(
+        model.encode("hello").unwrap(),
+        ordinary.encode("hello").unwrap()
+    );
+    assert_eq!(id(&model), mean);
+    assert!(model.limit_input_tokens(1).is_err());
+    model.limit_input_tokens(99).unwrap();
+    assert_eq!(id(&model), mean);
+    model.set_pooling(BertPooling::CLS);
+    let cls = id(&model);
+    assert_ne!(cls, mean);
+    assert_eq!(
+        cls,
+        golden("f167c1b6b48b28c1233669de6cf395be0651674a0a0655f8698a8a4f0bc0c13a")
+    );
+    model.set_pooling(BertPooling::CLS);
+    assert_eq!(id(&model), cls);
+    model.limit_input_tokens(4).unwrap();
+    let capped = id(&model);
+    assert_ne!(capped, cls);
+    assert_eq!(
+        capped,
+        golden("a164e507e108c9b948598b9f414c91c821ed2341ed14247635b24bd559fe33c5")
+    );
+    model.limit_input_tokens(8).unwrap();
+    assert_eq!(id(&model), capped);
+    model.set_pooling(BertPooling::Mean);
+    assert_eq!(
+        id(&model),
+        golden("06c4f970f9d7ebe0f4125c8dfa50bac2ad353c64f52219e87294dc9cacf3bef9")
+    );
+}
+
+#[test]
+fn bytes_identify_valid_changes_and_reject_bad_inputs_before_hashing() {
+    let base = Inputs::new(false, 0);
+    let identity = |i: &Inputs| known(&identify_bytes(&byte_model(i, &mut Vec::new())).unwrap());
+    let mut config = base.clone();
+    config.config.push(b' ');
+    let mut tokenizer = base.clone();
+    tokenizer.tokenizer.push(b' ');
+    let different_data = Inputs::new(true, 0);
+    assert_eq!(different_data.header, base.header);
+    let ids = [
+        base,
+        config,
+        tokenizer,
+        different_data,
+        Inputs::new(false, 1),
+    ]
+    .each_ref()
+    .map(identity);
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        ids.len()
+    );
+    let mut requests = Vec::new();
+    let good = Inputs::new(false, 0);
+    assert!(
+        BertModel::from_bytes_with_report(
+            good.weights,
+            std::str::from_utf8(&good.config).unwrap(),
+            "{}",
+            &mut |request| requests.push(request)
+        )
+        .is_err()
+    );
+    assert!(requests.is_empty());
 }

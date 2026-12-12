@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
 mod identity;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub(crate) use identity::identify_bytes;
 pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
 
 /// Loaded model: BERT-family (encoder), Qwen (decoder) or EmbeddingGemma 2 (bidirectional Gemma encoder).

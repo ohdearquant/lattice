@@ -237,6 +237,20 @@ impl NativeEmbeddingService {
 }
 
 fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDescriptor> {
+    bert_descriptor(
+        model,
+        mode,
+        "bge-small-native-v1",
+        Some(EmbeddingModel::BgeSmallEnV15),
+    )
+}
+
+fn bert_descriptor(
+    model: &BertModel,
+    mode: IdentityMode,
+    family: &str,
+    roles: Option<EmbeddingModel>,
+) -> Option<EmbeddingSpaceDescriptor> {
     let report = model.load_report()?;
     if report.weights().mode() != weight_mode(mode) {
         return None;
@@ -311,19 +325,23 @@ fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDes
         ("role.generic", ""),
         (
             "role.query",
-            EmbeddingModel::BgeSmallEnV15
-                .query_instruction()
+            roles
+                .and_then(|family| family.query_instruction())
                 .unwrap_or(""),
         ),
         (
             "role.passage",
-            EmbeddingModel::BgeSmallEnV15
-                .document_instruction()
+            roles
+                .and_then(|family| family.document_instruction())
                 .unwrap_or(""),
         ),
         (
             "role.compatibility",
-            "paired-query-passage;generic-unprefixed;text-only",
+            if roles.is_some() {
+                "paired-query-passage;generic-unprefixed;text-only"
+            } else {
+                "generic-unprefixed;text-only"
+            },
         ),
         ("precision", "f32"),
         ("adapter", "none"),
@@ -344,7 +362,7 @@ fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDes
     Some(EmbeddingSpaceDescriptor {
         mode,
         output_revision: OUTPUT_REVISION.into(),
-        producer_family: "bge-small-native-v1".into(),
+        producer_family: family.into(),
         artifacts,
         policy,
     })
@@ -354,14 +372,32 @@ pub(super) fn identify(
     model: &BertModel,
     mode: IdentityMode,
 ) -> std::result::Result<EmbeddingSpaceIdentity, String> {
-    let Some(descriptor) = descriptor(model, mode) else {
+    digest_descriptor(descriptor(model, mode))
+}
+
+#[cfg(any(test, all(feature = "wasm", target_arch = "wasm32")))]
+pub(crate) fn identify_bytes(
+    model: &BertModel,
+) -> std::result::Result<EmbeddingSpaceIdentity, String> {
+    digest_descriptor(bert_descriptor(
+        model,
+        IdentityMode::Full,
+        "bert-bytes-generic-v1",
+        None,
+    ))
+}
+
+fn digest_descriptor(
+    descriptor: Option<EmbeddingSpaceDescriptor>,
+) -> std::result::Result<EmbeddingSpaceIdentity, String> {
+    let Some(descriptor) = descriptor else {
         return Ok(EmbeddingSpaceIdentity::Unavailable);
     };
     let canonical = descriptor
         .canonical_bytes()
         .map_err(|error| error.to_string())?;
     Ok(EmbeddingSpaceIdentity::Known(
-        KnownEmbeddingSpaceId::from_digest(mode, Sha256::digest(canonical).into()),
+        KnownEmbeddingSpaceId::from_digest(descriptor.mode, Sha256::digest(canonical).into()),
     ))
 }
 
@@ -401,15 +437,7 @@ fn identity_from_descriptor(
     if mode != IdentityMode::Full {
         return Ok(EmbeddingSpaceIdentity::Unavailable);
     }
-    let Some(descriptor) = build()? else {
-        return Ok(EmbeddingSpaceIdentity::Unavailable);
-    };
-    let canonical = descriptor
-        .canonical_bytes()
-        .map_err(|error| error.to_string())?;
-    Ok(EmbeddingSpaceIdentity::Known(
-        KnownEmbeddingSpaceId::from_digest(mode, Sha256::digest(canonical).into()),
-    ))
+    digest_descriptor(build()?)
 }
 
 pub(super) fn identify_bge_variant(

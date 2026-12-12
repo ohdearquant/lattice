@@ -601,13 +601,22 @@ pub fn tokenizer_from_json_str(
     tokenizer_json: &str,
     max_seq_len: usize,
 ) -> Result<Box<dyn Tokenizer>, InferenceError> {
+    tokenizer_from_json_str_with_format(tokenizer_json, max_seq_len).map(|(tokenizer, _)| tokenizer)
+}
+
+/// Return the format selected by this parse along with the loaded tokenizer.
+#[doc(hidden)]
+pub fn tokenizer_from_json_str_with_format(
+    tokenizer_json: &str,
+    max_seq_len: usize,
+) -> Result<(Box<dyn Tokenizer>, &'static str), InferenceError> {
     let root = parse_json(tokenizer_json)?;
     let model_type = json_path(&root, &["model", "type"])
         .and_then(JsonValue::as_str)
         .unwrap_or("");
 
     json_tokenizer(model_type, tokenizer_json, max_seq_len)?
-        .map(|(tokenizer, _)| tokenizer)
+        .map(|(tokenizer, format)| (tokenizer, format.name()))
         .ok_or_else(|| {
             InferenceError::UnsupportedModel(format!(
                 "unsupported or missing tokenizer model type {model_type:?} in tokenizer.json"
