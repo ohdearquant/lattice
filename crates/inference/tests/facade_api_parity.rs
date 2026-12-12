@@ -2697,31 +2697,46 @@ fn pooled_embedding_observers_retain_their_parser_signatures() {
 fn qwen35_cpu_items_keep_family_identity() {
     use lattice_inference::vision as facade;
     use lattice_model_qwen35::vision as family;
-
-    macro_rules! same_vision_items {
-        (types: $($module:ident::$ty:ident),+; functions: $($part:ident::$item:ident),+ $(,)?) => {
-            $(same_qwen35_item(None::<facade::$module::$ty>, None::<family::$module::$ty>);)+
-            $(same_qwen35_item(facade::$part::$item, family::$part::$item);)+
-        };
-    }
-    same_vision_items! {
-        types:
-            checkpoint::Qwen35VisionWeights,
-            checkpoint::VisualBlockWeights,
-            checkpoint::VisualMergerWeights,
-            qwen35_vit::GridThw;
-        functions:
-            checkpoint::load_qwen35_vision_weights,
-            checkpoint::load_qwen35_vision_weights_from_safetensors,
-            checkpoint::validate_qwen35_vision_weight_inventory,
-            checkpoint::resolve_qwen35_single_decoder_safetensors,
-            checkpoint::open_qwen35_single_decoder_safetensors,
-            qwen35_vit::preprocess_qwen35_image,
-            qwen35_vit::preprocess_qwen35_image_for_serve,
-            qwen35_vit::preprocess_qwen35_image_for_embedding_serve,
-            qwen35_vit::qwen35_vit_forward,
-            qwen35_merger::qwen35_merger_forward,
-    }
+    same_qwen35_item(
+        (
+            None::<facade::checkpoint::Qwen35VisionWeights>,
+            None::<facade::checkpoint::VisualBlockWeights>,
+            None::<facade::checkpoint::VisualMergerWeights>,
+            None::<facade::qwen35_vit::GridThw>,
+        ),
+        (
+            None::<family::checkpoint::Qwen35VisionWeights>,
+            None::<family::checkpoint::VisualBlockWeights>,
+            None::<family::checkpoint::VisualMergerWeights>,
+            None::<family::qwen35_vit::GridThw>,
+        ),
+    );
+    same_qwen35_item(
+        (
+            facade::checkpoint::load_qwen35_vision_weights,
+            facade::checkpoint::load_qwen35_vision_weights_from_safetensors,
+            facade::checkpoint::validate_qwen35_vision_weight_inventory,
+            facade::checkpoint::resolve_qwen35_single_decoder_safetensors,
+            facade::checkpoint::open_qwen35_single_decoder_safetensors,
+            facade::qwen35_vit::preprocess_qwen35_image,
+            facade::qwen35_vit::preprocess_qwen35_image_for_serve,
+            facade::qwen35_vit::preprocess_qwen35_image_for_embedding_serve,
+            facade::qwen35_vit::qwen35_vit_forward,
+            facade::qwen35_merger::qwen35_merger_forward,
+        ),
+        (
+            family::checkpoint::load_qwen35_vision_weights,
+            family::checkpoint::load_qwen35_vision_weights_from_safetensors,
+            family::checkpoint::validate_qwen35_vision_weight_inventory,
+            family::checkpoint::resolve_qwen35_single_decoder_safetensors,
+            family::checkpoint::open_qwen35_single_decoder_safetensors,
+            family::qwen35_vit::preprocess_qwen35_image,
+            family::qwen35_vit::preprocess_qwen35_image_for_serve,
+            family::qwen35_vit::preprocess_qwen35_image_for_embedding_serve,
+            family::qwen35_vit::qwen35_vit_forward,
+            family::qwen35_merger::qwen35_merger_forward,
+        ),
+    );
 }
 
 #[cfg(feature = "qwen35")]
