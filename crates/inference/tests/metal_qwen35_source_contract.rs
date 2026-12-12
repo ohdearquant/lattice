@@ -150,7 +150,16 @@ const OWNERS: &[OwnerSpec] = &[
     state("live_cursor", "check_live_cursor"),
     state("raw_fresh", "check_raw_prefill_fresh_session"),
     state("hidden_fresh", "check_hidden_prefill_fresh_session"),
-    state("reject_moe", "reject_moe_batched"),
+    state("prefill_range", "prefill_range"),
+    state("prefill_impl", "forward_prefill_impl"),
+    state("range_capacity", "check_forward_range_capacity"),
+    state(
+        "score_after",
+        "score_option_letters_after_scoring_prefix_with_cancel",
+    ),
+    state("ids", "check_forward_token_ids"),
+    state("suffix", "check_prefill_suffix"),
+    state("prefix_plan", "plan_prefix_request"),
     state("rollback_state", "rollback_speculative_state_to"),
     trait_method(
         "verify",
@@ -231,7 +240,21 @@ const PREFLIGHT_CALLS: &[CallSpec] = &[
     call("score_prefix", "raw_fresh", 1),
     call("hidden_prefill", "hidden_fresh", 1),
     call("all_logits", "raw_fresh", 1),
-    call("prefill_from", "reject_moe", 1),
+    call("try_prefill", "prefill_impl", 1),
+    call("all_logits", "prefill_impl", 1),
+    call("hidden_prefill", "prefill_impl", 1),
+    call("score_prefix", "prefill_impl", 1),
+    call("score_cancel", "prefill_impl", 1),
+    call("prefill_impl", "prefill_range", 1),
+    call("prefix_plan", "suffix", 1),
+    call("prefill_from", "suffix", 1),
+    call("suffix", "ids", 1),
+    call("suffix", "range_capacity", 1),
+    call("prefill_from", "live_cursor", 1),
+    call("prefill_from", "prefill_range", 1),
+    call("score_after", "range_capacity", 1),
+    call("score_after", "ids", 1),
+    call("score_after", "prefill_range", 1),
     call("generate_prepared", "handoff", 1),
     call("stream_prepared", "session_new", 1),
     call("prefix", "restored", 1),
@@ -442,13 +465,15 @@ fn mtp_verify_phase_selector_goes_through_adapter_guard() {
     assert!(
         calls(&block).functions.iter().any(|guard| {
             path_ends(&guard.func, "use_batch_gemm_verifier")
+                && guard.args.last().and_then(field_chain).as_deref()
+                    == Some("self::engine::has_moe_layer")
                 && guard.args.iter().any(|arg| {
                     matches!(arg, Expr::Call(read)
                 if path_ends(&read.func, "env_switch_enabled")
                     && read.args.first().and_then(string).as_deref() == Some("LATTICE_MTP_BATCH"))
                 })
         }),
-        "the switch read must be an argument of the adapter-aware verifier guard"
+        "the verifier guard must receive the batch switch and the active model's MoE flag"
     );
 }
 
@@ -1093,6 +1118,7 @@ fn every_public_stateful_scheduling_entry_point_has_preflight() {
     let sinks = [
         "forward_step_inner",
         "forward_prefill_impl",
+        "prefill_range",
         "forward_prefill_batched_chunk",
         "forward_prefill_chunk_gdn_isolated",
         "verify_tokens_batched",
@@ -1134,6 +1160,7 @@ fn every_public_stateful_scheduling_entry_point_has_preflight() {
         "prefill_scoring_prefix_with_cancel",
         "prepare_hidden_for_bench",
         "rollback_cache_to",
+        "score_option_letters_after_scoring_prefix_with_cancel",
         "score_option_letters_with_cancel",
         "try_forward_prefill",
         "try_forward_step",

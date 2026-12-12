@@ -126,10 +126,15 @@ pub(crate) fn self_spec_route_active(
 /// per-token verifier steps through the layer encoders that do. With an
 /// adapter loaded (`adapter_loaded`) the switch is therefore ignored, so the
 /// verified tokens and the state the verifier writes stay adapter-consistent
-/// with plain decode.
+/// with plain decode. MoE also needs the sequential verifier because
+/// the batch-GEMM verifier only implements dense feed-forward layers.
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-pub(crate) fn use_batch_gemm_verifier(batch_switch_on: bool, adapter_loaded: bool) -> bool {
-    batch_switch_on && !adapter_loaded
+pub(crate) fn use_batch_gemm_verifier(
+    batch_switch_on: bool,
+    adapter_loaded: bool,
+    has_moe_layer: bool,
+) -> bool {
+    batch_switch_on && !adapter_loaded && !has_moe_layer
 }
 
 #[cfg(test)]

@@ -559,7 +559,7 @@ impl MetalQwen35State {
     /// prompt: for each position `p` in `1..prompt_ids.len()`, it pairs
     /// `prompt_ids[p]` with the target's captured hidden state at position
     /// `p - 1`, stored in `self.session.mtp_prefill_hidden` by
-    /// `forward_prefill_batched_chunk`. Each append then brings the captured
+    /// the dense chunk or the MoE token step. Each append then brings the captured
     /// hidden to the head's input per [`MtpHiddenTap`], exactly as the live
     /// draft does.
     /// Position 0 has no predecessor hidden state (nothing came before the first
@@ -570,9 +570,8 @@ impl MetalQwen35State {
     ///
     /// No-op when the session has no MTP head, when the prompt is too short to
     /// yield a pair, or when `mtp_prefill_hidden` was not populated for this
-    /// exact prompt (e.g. the LoRA-active prefill path, which forwards token by
-    /// token via `forward_step` and does not feed the accumulator) — captured
-    /// length is asserted against `prompt_ids.len() * hidden_size` and anything
+    /// exact prompt. The captured length is checked against
+    /// `prompt_ids.len() * hidden_size` and anything
     /// else is treated as "nothing to prefill" rather than misinterpreted.
     pub(super) fn mtp_prefill(&mut self, prompt_ids: &[u32]) {
         let captured = std::mem::take(&mut self.session.mtp_prefill_hidden);

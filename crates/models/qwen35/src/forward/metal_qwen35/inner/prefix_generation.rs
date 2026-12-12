@@ -34,12 +34,8 @@ impl MetalQwen35State {
     ///
     /// Returns the shared context-budget error before cache restore or eviction
     /// when the prompt plus effective decode cap exceeds [`Self::max_context`].
-    /// Returns `InferenceError::UnsupportedModel` when a model with MoE
-    /// layers reaches a batched prefill — a multi-token suffix (or full
-    /// fallback prefill) with no active LoRA adapter. Single-token
-    /// suffixes and LoRA-active prefills of an MoE model run per-token
-    /// forward steps, which support MoE (see `Self::reject_moe_batched` and the gated
-    /// `Self::check_prefill_moe_batched_unsupported`).
+    /// MoE models step through the suffix from its restored position, with
+    /// or without an adapter. A full refill starts from position zero.
     pub fn generate_streaming_with_prefix_cache<F>(
         &mut self,
         slot_id: lattice_compute::kv_cache::CrossTurnSlotId,

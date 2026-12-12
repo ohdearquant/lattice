@@ -966,9 +966,8 @@ fn f32_bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
-/// Single full-attention MoE layer — batched prefill does not support MoE
-/// (`assert_batched_prefill_dense_only`), so this is the minimal fixture for
-/// exercising the up-front rejection path before any state mutation.
+/// Single full-attention MoE layer for prompt stepping and the low-level
+/// batched kernel's up-front guard (`assert_batched_prefill_dense_only`).
 fn tiny_moe_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::model::qwen35::{MoeLayerWeights, MoeRouter, RoutedExperts, SharedExpert};
 

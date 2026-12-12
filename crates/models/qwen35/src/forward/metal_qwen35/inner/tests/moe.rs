@@ -369,12 +369,8 @@ fn from_q4_dir_loads_and_generates_on_synthetic_moe_checkpoint() {
         }
     }
 
-    // ADR-053 v1's MoE dispatch is decode-mode only (batched multi-token
-    // prefill GEMM panics on `MetalFfnWeights::Moe` — see
-    // `forward_prefill`'s "MoE layers are not supported in batch
-    // prefill" guard); drive this checkpoint through `forward_step`
-    // (the M=1 GEMV decode path `encode_moe_ffn` implements) token by
-    // token instead, exactly like a real `chat_metal` decode loop.
+    // ADR-053 uses one GEMV step per token. Compare native Q4 prefill
+    // and its first decode step against the explicit steps below.
     let tokens: Vec<u32> = vec![1, 2, 3, 4];
     let mut logits = Vec::new();
     for (position, &token) in tokens.iter().enumerate() {
@@ -395,6 +391,9 @@ fn from_q4_dir_loads_and_generates_on_synthetic_moe_checkpoint() {
         logits2.iter().all(|v| v.is_finite()),
         "MoE decode step produced non-finite logits: {logits2:?}"
     );
+    state.reset_state();
+    assert_eq!(state.try_forward_prefill(&tokens).unwrap(), logits);
+    assert_eq!(state.forward_step(next, tokens.len()), logits2);
 }
 
 #[test]
@@ -625,7 +624,7 @@ fn from_q4_dir_moe_forced_eviction_matches_zero_eviction_baseline() {
     };
     // #899: the paravirtual CI GPU diverges deterministically here, but
     // this fixture cannot exercise the Apple7-gated Q4 GEMM selection:
-    // MoE batch prefill is rejected and every projection below runs at
+    // MoE prompt steps and every projection below run at
     // M=1, which dispatches GEMV before either GEMM branch. Keep the
     // device exception explicit while the zero-dispatch assertion below
     // prevents the paravirtual discrepancy from being misattributed to
@@ -1531,6 +1530,56 @@ fn synthetic_moe_test_config_throughput() -> Qwen35Config {
     cfg.num_experts = Some(16);
     cfg.num_experts_per_tok = Some(8);
     cfg
+}
+
+/// Compare the same warm synthetic native-Q4 prompt on both paths. Alternate
+/// order to avoid giving one of them all the first runs.
+#[test]
+#[ignore = "manual Metal MoE prefill measurement"]
+fn moe_prefill_latency() {
+    let _guard = gpu_test_lock();
+    if !super::mtp_verify::metal_device_or_skip("MoE prefill timing") {
+        return;
+    }
+    let cfg = synthetic_moe_test_config_throughput();
+    let tmp = tempfile::tempdir().unwrap();
+    write_synthetic_moe_checkpoint(
+        tmp.path(),
+        &cfg,
+        moe_fixture_gate_const,
+        moe_fixture_up_const,
+        moe_fixture_down_const,
+    );
+    let mut state =
+        MetalQwen35State::from_q4_dir(tmp.path(), std::path::Path::new("/dev/null"), &cfg, 64)
+            .unwrap();
+    let tokens: Vec<u32> = (0..64).map(|i| i % 8).collect();
+    let mut measure = |steps| {
+        state.reset_state();
+        let start = std::time::Instant::now();
+        let logits = if steps {
+            let mut last = Vec::new();
+            for (pos, &token) in tokens.iter().enumerate() {
+                last = state.try_forward_step(token, pos).unwrap();
+            }
+            last
+        } else {
+            state.try_forward_prefill(&tokens).unwrap()
+        };
+        (start.elapsed(), logits)
+    };
+    let expected = measure(true).1;
+    assert_eq!(measure(false).1, expected);
+    for i in 0..6 {
+        for steps in [i % 2 == 0, i % 2 != 0] {
+            let (elapsed, row) = measure(steps);
+            assert_eq!(row, expected);
+            eprintln!(
+                "native Q4 synthetic MoE, {} tokens, pair {i}, explicit_steps={steps}, {elapsed:?}",
+                tokens.len()
+            );
+        }
+    }
 }
 
 /// Latency-focused measurement from PLAN.md's Stage 2 test

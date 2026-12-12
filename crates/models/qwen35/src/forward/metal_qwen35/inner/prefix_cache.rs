@@ -320,40 +320,39 @@ impl MetalQwen35State {
     /// Mirrors `forward_prefill_from`'s own checks byte-for-byte — same
     /// `InferenceError` variant and message shape — so this is
     /// observationally a pure timing fix, not a new error taxonomy.
-    /// `forward_prefill_from`'s checks are left in place unchanged
-    /// (defense in depth for its other, non-prefix-cache callers).
+    /// The shared checks also run when `forward_prefill_from` is called
+    /// directly, after which it can check the restored cursor.
     pub(super) fn plan_prefix_request(
         &self,
         prompt_ids: &[u32],
         plan: &lattice_compute::kv_cache::PrefixRestorePlan,
     ) -> Result<(), lattice_inference_core::InferenceError> {
+        self.check_prefill_suffix(&prompt_ids[plan.suffix_start..], plan.suffix_start)
+    }
+
+    fn check_prefill_suffix(
+        &self,
+        token_ids: &[u32],
+        start_pos: usize,
+    ) -> Result<(), lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
 
-        let vocab = self.engine.config.vocab_size;
-        let suffix = &prompt_ids[plan.suffix_start..];
-        for (t, &id) in suffix.iter().enumerate() {
-            if (id as usize) >= vocab {
-                return Err(InferenceError::InvalidInput(format!(
-                    "forward_prefill_from: token_ids[{t}]={id} out of range: vocab_size is {vocab}"
-                )));
-            }
-        }
-        if suffix.is_empty() {
+        self.check_forward_token_ids("forward_prefill_from", token_ids)?;
+        if token_ids.is_empty() {
             return Err(InferenceError::PrefixCache(
                 "forward_prefill_from: cannot prefill an empty suffix without a saved \
                      logits source"
                     .into(),
             ));
         }
-        if plan.suffix_start + suffix.len() > self.session.kv_cache.max_cache_len {
-            return Err(InferenceError::InvalidInput(format!(
-                "forward_prefill_from: start_pos {} + len {} exceeds max_cache_len {}",
-                plan.suffix_start,
-                suffix.len(),
-                self.session.kv_cache.max_cache_len
-            )));
-        }
-        Ok(())
+        self.check_forward_range_capacity(start_pos, token_ids.len(), false)
+            .map_err(|_| {
+                InferenceError::InvalidInput(format!(
+                    "forward_prefill_from: start_pos {start_pos} + len {} exceeds max_cache_len {}",
+                    token_ids.len(),
+                    self.session.kv_cache.max_cache_len
+                ))
+            })
     }
 
     /// Restore live state to the plan's reusable boundary.
@@ -449,80 +448,27 @@ impl MetalQwen35State {
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
 
-        let vocab = self.engine.config.vocab_size;
-        for (t, &id) in token_ids.iter().enumerate() {
-            if (id as usize) >= vocab {
-                return Err(InferenceError::InvalidInput(format!(
-                    "forward_prefill_from: token_ids[{t}]={id} out of range: vocab_size is {vocab}"
-                )));
-            }
-        }
-        if token_ids.is_empty() {
+        self.check_prefill_suffix(token_ids, start_pos)?;
+        self.check_live_cursor("forward_prefill_from", start_pos)?;
+        if token_ids.len() > 1 && all_positions && self.lora.is_some() {
             return Err(InferenceError::PrefixCache(
-                "forward_prefill_from: cannot prefill an empty suffix without a saved \
-                     logits source"
+                "forward_prefill_from: all-position output is not supported with an \
+                     active LoRA adapter"
                     .into(),
             ));
         }
-        if token_ids.len() == 1 {
-            return self.try_forward_step(token_ids[0], start_pos);
-        }
-        self.check_forward_range_capacity(start_pos, token_ids.len(), false)?;
-        if self.lora.is_some() {
-            if all_positions {
-                return Err(InferenceError::PrefixCache(
-                    "forward_prefill_from: all-position output is not supported with an \
-                         active LoRA adapter"
-                        .into(),
-                ));
-            }
-            if self.engine.has_moe_layer {
-                // The batched schedulers have no MoE schedule; per-token steps do.
-                let mut last_logits = Vec::new();
-                for (i, &id) in token_ids.iter().enumerate() {
-                    last_logits = self.forward_step(id, start_pos + i);
-                }
-                return Ok(last_logits);
-            }
-        }
-        // Every branch below is batched (the single-token and LoRA-on-MoE fast paths
-        // returned above via per-token forward steps, which support MoE), so the
-        // MoE rejection applies unconditionally from here (#1448).
-        self.reject_moe_batched("forward_prefill_from")?;
-        let max_prefill = self.session.max_prefill;
-        if token_ids.len() <= max_prefill {
-            // Only/last chunk — its logits are always the caller's answer.
-            return Ok(self.forward_prefill_batched_chunk(
-                token_ids,
-                start_pos,
-                all_positions,
-                true,
-                false,
-            ));
-        }
-        if all_positions {
-            let mut all_logits = Vec::with_capacity(token_ids.len() * vocab);
-            let mut pos = start_pos;
-            for chunk in token_ids.chunks(max_prefill) {
-                // Perplexity needs every chunk's per-position logits.
-                all_logits
-                    .extend(self.forward_prefill_batched_chunk(chunk, pos, true, true, false));
-                pos += chunk.len();
-            }
-            Ok(all_logits)
+        self.cross_turn_prefix_cache.clear();
+        let output = if all_positions {
+            prefill::PrefillOutput::All
         } else {
-            let total = token_ids.len();
-            let mut last_logits = Vec::new();
-            let mut pos = start_pos;
-            for chunk in token_ids.chunks(max_prefill) {
-                // Only the LAST chunk's tail is ever kept — see
-                // forward_prefill_batched_chunk's doc comment (Experiment B).
-                let is_last = pos + chunk.len() == start_pos + total;
-                last_logits = self.forward_prefill_batched_chunk(chunk, pos, false, is_last, false);
-                pos += chunk.len();
-            }
-            Ok(last_logits)
-        }
+            prefill::PrefillOutput::Last
+        };
+        crate::forward::batch_prefill::not_cancelled(self.prefill_range(
+            token_ids,
+            start_pos,
+            output,
+            &mut || false,
+        ))
     }
 
     /// Save `represented_token_ids` as the new cross-turn entry for

@@ -996,70 +996,6 @@ impl MetalQwen35State {
         Ok(())
     }
 
-    /// Batched prefill has no MoE schedule: `assert_batched_prefill_dense_only`
-    /// panics on it. Reported here as a typed error so a caller sees a rejection
-    /// instead of the process aborting; the assert stays as the internal
-    /// invariant for direct callers of the batched chunk schedulers.
-    ///
-    /// This is the unconditional form: it rejects whenever the model has an MoE
-    /// layer, for call sites every remaining branch of which is batched.
-    /// [`Self::forward_prefill_from`] calls it after its single-token and
-    /// LoRA-on-MoE fast paths have already returned via per-token forward steps
-    /// (which support MoE). Entry points whose per-token routing is expressible as a
-    /// predicate on the input use
-    /// [`Self::check_prefill_moe_batched_unsupported`], which applies the
-    /// token-count/LoRA gate before delegating here.
-    pub(super) fn reject_moe_batched(
-        &self,
-        entry_point: &str,
-    ) -> Result<(), lattice_inference_core::InferenceError> {
-        if self.engine.has_moe_layer {
-            return Err(lattice_inference_core::InferenceError::UnsupportedModel(
-                format!(
-                    "{entry_point}: batched prefill (GEMM path) does not support MoE \
-                     layers. Decode one token at a time via forward_step for MoE \
-                     models."
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Gated form of [`Self::reject_moe_batched`] for entry points that route a
-    /// single-token or LoRA-active input to the per-token path, where MoE is
-    /// supported (a LoRA-active dense model takes the batched schedulers, which
-    /// apply the adapter; this gate only matters when an MoE layer exists): only
-    /// a multi-token, no-LoRA input reaches the batched
-    /// schedulers, so only that shape is rejected.
-    ///
-    /// Wired into the public entry points that can reach the batched schedulers
-    /// through `forward_prefill_impl` or the with-hidden chunk loop:
-    /// [`Self::try_forward_prefill`], [`Self::forward_prefill_with_hidden`], and
-    /// [`Self::forward_prefill_all_logits`]. The suffix primitive
-    /// [`Self::forward_prefill_from`] — reached by the prefix-cache generation
-    /// path — uses the unconditional form above. Every request-facing caller
-    /// prefills through one of the four: `generate`,
-    /// `generate_with_speculation`, `generate_streaming`,
-    /// `generate_streaming_with_cancel`, and `embed_tokens` through the
-    /// first, `compute_token_nlls` through the third,
-    /// `generate_streaming_with_prefix_cache*` through the fourth — so an
-    /// MoE model reports this input instead of aborting the process.
-    ///
-    /// [`Self::forward_prefill`] is the exception, by construction: it unwraps
-    /// [`Self::try_forward_prefill`]'s result, so it still aborts. Its remaining
-    /// callers are this module's tests, the bench and profiling examples, and any
-    /// external consumer that wants the panicking form.
-    pub(super) fn check_prefill_moe_batched_unsupported(
-        &self,
-        entry_point: &str,
-        token_count: usize,
-    ) -> Result<(), lattice_inference_core::InferenceError> {
-        if token_count <= 1 || self.lora.is_some() {
-            return Ok(());
-        }
-        self.reject_moe_batched(entry_point)
-    }
-
     /// Pure capacity precondition for a Metal dispatch spanning `token_count` positions
     /// starting at `start_pos` — every position `start_pos..start_pos + token_count` must
     /// land inside the RoPE table / KV cache, and (when `gdn_pool_capacity` is `Some`)
@@ -1315,8 +1251,7 @@ impl MetalQwen35State {
     /// live entry saved while it is still generating.
     pub fn forward_step(&mut self, token_id: u32, position: usize) -> Vec<f32> {
         // General-purpose raw entry point: reused for prompt prefill (a
-        // token-at-a-time loop, e.g. `forward_prefill_impl`,
-        // `forward_prefill_from`, multimodal prefill) as well as by
+        // token-at-a-time loop, e.g. multimodal prefill) as well as by
         // external library consumers calling it directly, so it cannot
         // assume decode scope. The production autoregressive decode
         // loops call `forward_step_decode` instead (below), which is

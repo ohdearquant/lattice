@@ -322,7 +322,7 @@ impl ServingRuntime for QwenMetalRuntime {
 /// token. After such a prefix the state scores every row bit for bit as it scores the
 /// whole row. On the batched prefill a prefix ending off the model's chunk grid, or a
 /// one-token continuation, can change the scores by rounding; a model that steps every
-/// token, one with MoE layers and an active adapter, scores the same either way.
+/// token, such as a model with MoE layers, scores the same either way.
 fn kept_scoring_prefix_len(shared: usize, alignment: usize, row_lens: &[usize]) -> usize {
     let mut kept = shared - shared % alignment;
     while kept > 0 && row_lens.contains(&(kept + 1)) {

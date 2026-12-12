@@ -16,9 +16,9 @@ impl MetalQwen35State {
     ///
     /// The default (sequential) verifier runs through the shared speculative driver,
     /// which applies the shared decode policy to the verified, committed tokens only.
-    /// The batch-GEMM verifier (`LATTICE_MTP_BATCH` on, no adapter loaded) is a legacy
-    /// experimental route that keeps its own loop: it is selected exactly as before,
-    /// never falls back to the sequential verifier, and records
+    /// The batch-GEMM verifier (`LATTICE_MTP_BATCH` on, dense model, no adapter)
+    /// keeps its own experimental loop. Once selected, it never falls back
+    /// to the sequential verifier and records
     /// [`SpeculativeRoute::MtpBatchGemmLegacy`] so a request on it is distinguishable
     /// from shared-route coverage.
     pub(super) fn generate_greedy_mtp(
@@ -31,6 +31,7 @@ impl MetalQwen35State {
         let use_batch = super::use_batch_gemm_verifier(
             lattice_model_io::env_switch_enabled("LATTICE_MTP_BATCH"),
             self.lora.is_some(),
+            self.engine.has_moe_layer,
         );
         if use_batch {
             return Ok(self.generate_greedy_mtp_batch_gemm_legacy(
@@ -590,11 +591,11 @@ impl MetalQwen35State {
         }
     }
 
-    /// The legacy batch-GEMM MTP loop (`LATTICE_MTP_BATCH` on, no adapter loaded).
+    /// The legacy batch-GEMM MTP loop (`LATTICE_MTP_BATCH` on, dense model, no adapter).
     ///
     /// Kept as its own loop: the batch-GEMM verifier is an experimental route that
     /// is not part of the shared decode policy, and it never falls back to the
-    /// sequential verifier. Its MoE panic is the verifier's own and is left alone.
+    /// sequential verifier. The selector excludes MoE before dispatch.
     pub(super) fn generate_greedy_mtp_batch_gemm_legacy(
         &mut self,
         prefill_logits: &[f32],
@@ -898,20 +899,9 @@ impl MetalQwen35State {
     /// prompt once per attempted length, so an unbounded value would let a
     /// caller spend arbitrary CPU before the first token.
     ///
-    /// Returns [`lattice_inference_core::InferenceError::UnsupportedModel`] for a
-    /// multi-token prompt on a model with MoE layers and no active LoRA
-    /// adapter: that prompt would take the Metal batched prefill path, which
-    /// has no MoE schedule. The rejection happens before GPU dispatch, in
-    /// place of the process abort this entry point produced previously.
-    /// Dense models, with or without a LoRA adapter, and LoRA-active MoE models
-    /// (which prefill per token) are unaffected.
-    ///
-    /// [`Self::generate`], [`Self::generate_streaming`],
-    /// [`Self::generate_streaming_with_cancel`], and
-    /// [`Self::generate_with_speculation`] reach the same check through
-    /// [`Self::try_forward_prefill`] and return the rejection as `Err`.
-    /// [`Self::forward_prefill`] is the one remaining unwrapping wrapper,
-    /// so callers using it still abort on this case.
+    /// As in [`Self::generate`] and [`Self::generate_streaming`], the fallible
+    /// [`Self::try_forward_prefill`] validates the entire prompt. Models
+    /// with MoE layers prefill it one token at a time.
     pub fn generate_with_speculation(
         &mut self,
         prompt_tokens: &[u32],
@@ -936,10 +926,7 @@ impl MetalQwen35State {
         )?;
 
         self.reset_state();
-        // Prefill through the fallible entry point, not the unwrapping
-        // wrapper: the batched path has no MoE schedule, so an ordinary
-        // multi-token prompt on an MoE model must come back as
-        // `UnsupportedModel` rather than aborting this request-facing call.
+        // Keep the same fallible prefill contract as ordinary generation.
         let prefill_logits = self.try_forward_prefill(prompt_tokens)?;
         crate::speculative::generate_with_speculation_from_prefill(
             prompt_tokens,

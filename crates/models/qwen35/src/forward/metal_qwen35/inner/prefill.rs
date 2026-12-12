@@ -5,6 +5,13 @@ use super::{
 };
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefillOutput {
+    Last,
+    WithHidden,
+    All,
+}
+
 impl MetalQwen35State {
     /// **Unstable**: fallible batch prompt prefill; kernel strategy may change.
     ///
@@ -25,10 +32,8 @@ impl MetalQwen35State {
     ///
     /// Returns [`lattice_inference_core::InferenceError::InvalidInput`] before GPU
     /// dispatch for a non-fresh session, an out-of-vocabulary token, or a token
-    /// range beyond the session capacity, and
-    /// [`lattice_inference_core::InferenceError::UnsupportedModel`] for a multi-token
-    /// prompt on an MoE model with no active LoRA adapter. Rejection leaves
-    /// session state unchanged.
+    /// range beyond the session capacity. Rejection leaves session state unchanged.
+    /// Models with MoE layers process the prompt one token at a time.
     pub fn try_forward_prefill(
         &mut self,
         token_ids: &[u32],
@@ -36,27 +41,25 @@ impl MetalQwen35State {
         self.check_raw_prefill_fresh_session("try_forward_prefill")?;
         self.check_forward_token_ids("try_forward_prefill", token_ids)?;
         self.check_forward_range_capacity(0, token_ids.len(), false)?;
-        self.check_prefill_moe_batched_unsupported("try_forward_prefill", token_ids.len())?;
         self.cross_turn_prefix_cache.clear();
         crate::forward::batch_prefill::not_cancelled(self.forward_prefill_impl(
             token_ids,
-            false,
+            PrefillOutput::Last,
             &mut || false,
         ))
     }
 
     /// **Unstable**: batch prompt prefill; prefill kernel and fallback threshold may change.
     ///
-    /// Batch prefill: process all prompt tokens at once using GEMM.
+    /// Prefill a prompt using batched GEMM on dense models or single-token steps on MoE.
     ///
     /// Returns logits for the LAST token. Updates KV cache and GDN state.
-    /// Uses batch GEMM (M=prompt_len) for projections instead of per-token GEMV,
+    /// Dense models use batch GEMM (M=prompt_len) for projections instead of per-token GEMV,
     /// giving ~10-20x speedup on prefill for typical prompt lengths.
     ///
     /// Prompts longer than max_prefill are processed in max_prefill-sized batched
-    /// chunks. A loaded LoRA adapter is applied inside the batched chunks; only a
-    /// LoRA-active model with MoE layers stays on the per-token forward_step
-    /// fallback.
+    /// chunks on dense models, including when an adapter is loaded. Models
+    /// with MoE layers use per-token forward steps with or without an adapter.
     ///
     /// # Fresh-prompt semantics
     ///
@@ -101,7 +104,7 @@ impl MetalQwen35State {
     ///
     /// The scorer never loads or unloads an adapter: whichever adapter the state holds is the
     /// one in effect. On a dense model an active adapter is applied inside the batched prefill;
-    /// on a model with MoE layers it keeps the per-token path. Because the call
+    /// a model with MoE layers always uses per-token steps. Because the call
     /// resets the state first, any session that was in progress is discarded, and the state is
     /// left advanced by the prompt, so the next call resets again.
     ///
@@ -111,8 +114,7 @@ impl MetalQwen35State {
     /// dispatch for an empty `prompt_ids`, a prompt token outside the vocabulary, a prompt
     /// longer than the session capacity, an empty `letter_ids`, a letter id outside the
     /// vocabulary or a repeated letter id; a rejected call leaves the session untouched.
-    /// Returns [`lattice_inference_core::InferenceError::UnsupportedModel`] for a multi-token prompt on
-    /// an MoE model with no active adapter, and [`lattice_inference_core::InferenceError::Inference`]
+    /// Returns [`lattice_inference_core::InferenceError::Inference`]
     /// when the logits contain a non-finite value.
     pub fn score_option_letters(
         &mut self,
@@ -131,8 +133,8 @@ impl MetalQwen35State {
     ///
     /// `should_cancel` is asked before each `max_prefill`-sized chunk, and with an MTP head also
     /// between a chunk's layer buffer and the buffer that computes the chunk's logits. On the
-    /// per-token path an MoE model with an active adapter takes, it is asked before each token;
-    /// one token's step can itself span several command buffers, and it is not asked between
+    /// per-token path an MoE model takes, it is asked before each token.
+    /// One token's step can itself span several command buffers, and it is not asked between
     /// those. When it returns `true` nothing more is dispatched, the state is reset, and the call
     /// returns `Ok(None)`. A check that never fires gives the same scores as
     /// [`Self::score_option_letters`].
@@ -160,11 +162,12 @@ impl MetalQwen35State {
         )?;
         self.check_forward_token_ids("score_option_letters", prompt_ids)?;
         self.check_forward_range_capacity(0, prompt_ids.len(), false)?;
-        self.check_prefill_moe_batched_unsupported("score_option_letters", prompt_ids.len())?;
         self.reset_state();
         self.check_raw_prefill_fresh_session("score_option_letters")?;
         self.cross_turn_prefix_cache.clear();
-        let Some(logits) = self.forward_prefill_impl(prompt_ids, false, should_cancel) else {
+        let Some(logits) =
+            self.forward_prefill_impl(prompt_ids, PrefillOutput::Last, should_cancel)
+        else {
             self.reset_state();
             return Ok(None);
         };
@@ -187,9 +190,7 @@ impl MetalQwen35State {
     ///
     /// Returns [`lattice_inference_core::InferenceError::InvalidInput`] before any state reset or
     /// GPU dispatch for an empty prefix, a token outside the vocabulary, or a prefix that leaves
-    /// no position for a continuation within the session capacity, and
-    /// [`lattice_inference_core::InferenceError::UnsupportedModel`] for a multi-token prefix on
-    /// an MoE model with no active adapter.
+    /// no position for a continuation within the session capacity.
     pub fn prefill_scoring_prefix_with_cancel(
         &mut self,
         prefix_ids: &[u32],
@@ -202,11 +203,10 @@ impl MetalQwen35State {
         }
         self.check_forward_token_ids("prefill_scoring_prefix", prefix_ids)?;
         self.check_forward_range_capacity(0, prefix_ids.len() + 1, false)?;
-        self.check_prefill_moe_batched_unsupported("prefill_scoring_prefix", prefix_ids.len())?;
         self.reset_state();
         self.check_raw_prefill_fresh_session("prefill_scoring_prefix")?;
         if self
-            .forward_prefill_impl(prefix_ids, false, should_cancel)
+            .forward_prefill_impl(prefix_ids, PrefillOutput::Last, should_cancel)
             .is_none()
         {
             self.reset_state();
@@ -238,7 +238,7 @@ impl MetalQwen35State {
     /// moves them, and the continuation's scores can then differ from the whole prompt's by
     /// rounding. A continuation of exactly one token can also differ by rounding wherever the
     /// prefix ends, because one token runs the single-row kernels instead of the batched ones.
-    /// A model with MoE layers and an active adapter steps every token through the single-row
+    /// A model with MoE layers steps every token through the single-row
     /// kernels on both paths, so there the scores agree wherever the prefix ends.
     pub fn scoring_prefix_alignment(&self) -> usize {
         GDN_CHUNK_SIZE
@@ -294,7 +294,6 @@ impl MetalQwen35State {
                 ),
             ));
         }
-        self.check_prefill_moe_batched_unsupported(NAME, prompt_ids.len())?;
         let suffix = &prompt_ids[prefix_len..];
         // Taken while the suffix runs, so the raw forward calls below cannot
         // clear it; it is put back once they are done.
@@ -308,7 +307,8 @@ impl MetalQwen35State {
             return Err(error);
         }
         self.session.set_position(prefix_len);
-        let logits = self.forward_prefill_suffix(suffix, prefix_len, should_cancel);
+        self.session.mtp_prefill_hidden.clear();
+        let logits = self.prefill_range(suffix, prefix_len, PrefillOutput::Last, should_cancel);
         // The suffix wrote only KV rows at and above `prefix_len`, and the
         // snapshot is unchanged, so the prefix still describes the state.
         self.cross_turn_prefix_cache.scoring = Some(prefix);
@@ -318,60 +318,11 @@ impl MetalQwen35State {
         lattice_compute::option_scoring::option_scores_from_logits(&logits, letter_ids).map(Some)
     }
 
-    /// Prefill `token_ids` from `start_pos` for their last position's logits, asking
-    /// `should_cancel` before each chunk or token and, with an MTP head, before a chunk's logit
-    /// buffer; `None` when it fired. The caller has set the cursor to `start_pos` and checked the
-    /// tokens, the capacity and the MoE rule.
-    fn forward_prefill_suffix(
-        &mut self,
-        token_ids: &[u32],
-        start_pos: usize,
-        should_cancel: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<f32>> {
-        self.session.mtp_prefill_hidden.clear();
-        if token_ids.len() == 1 || (self.lora.is_some() && self.engine.has_moe_layer) {
-            let mut last_logits = Vec::new();
-            for (offset, &id) in token_ids.iter().enumerate() {
-                if should_cancel() {
-                    return None;
-                }
-                last_logits = self
-                    .forward_step_inner(
-                        id,
-                        start_pos + offset,
-                        false,
-                        crate::forward::signpost::Scope::NotDecode,
-                    )
-                    .logits;
-            }
-            return Some(last_logits);
-        }
-        let end = start_pos + token_ids.len();
-        let mut last_logits = Vec::new();
-        let mut pos = start_pos;
-        for chunk in token_ids.chunks(self.session.max_prefill) {
-            if should_cancel() {
-                return None;
-            }
-            let is_last = pos + chunk.len() == end;
-            last_logits = self.forward_prefill_batched_chunk_with_cancel(
-                chunk,
-                pos,
-                false,
-                is_last,
-                false,
-                should_cancel,
-            )?;
-            pos += chunk.len();
-        }
-        Some(last_logits)
-    }
-
     /// **Unstable**: fallible prompt prefill with explicit hidden readback.
     ///
     /// Returns `(last_token_logits, pre_final_hidden)`. The hidden row is
     /// captured for the prompt's last token before final RMSNorm. Batched,
-    /// chunked, one-token, and MoE-with-LoRA fallback paths advance KV/GDN state by
+    /// chunked, one-token, and MoE fallback paths advance KV/GDN state by
     /// exactly the same token range as [`Self::forward_prefill`].
     ///
     /// # Fresh-prompt semantics
@@ -391,12 +342,8 @@ impl MetalQwen35State {
     /// Returns [`lattice_inference_core::InferenceError::InvalidInput`] before GPU
     /// dispatch for an empty prompt, an out-of-vocabulary token, a prompt
     /// whose token range exceeds the session capacity, or a session that is
-    /// not fresh (see above). Returns
-    /// [`lattice_inference_core::InferenceError::UnsupportedModel`] for a multi-token
-    /// prompt against a model with MoE layers and no active LoRA adapter: that
-    /// input takes the batched schedulers, which have no MoE schedule. On
-    /// rejection, session state (KV cache, GDN state, hidden-readback counters)
-    /// is left unchanged.
+    /// not fresh (see above). On rejection, session state (KV cache, GDN state,
+    /// hidden-readback counters) is left unchanged.
     pub fn forward_prefill_with_hidden(
         &mut self,
         token_ids: &[u32],
@@ -411,36 +358,14 @@ impl MetalQwen35State {
         self.check_forward_token_ids("forward_prefill_with_hidden", token_ids)?;
         self.check_hidden_prefill_fresh_session()?;
         self.check_forward_range_capacity(0, token_ids.len(), false)?;
-        self.check_prefill_moe_batched_unsupported("forward_prefill_with_hidden", token_ids.len())?;
         self.cross_turn_prefix_cache.clear();
 
-        if token_ids.len() == 1 {
-            return self.forward_step_with_hidden(token_ids[0], 0);
-        }
-        if self.lora.is_some() && self.engine.has_moe_layer {
-            // The batched schedulers have no MoE schedule; per-token steps do.
-            let last_index = token_ids.len() - 1;
-            for (position, &token_id) in token_ids[..last_index].iter().enumerate() {
-                self.try_forward_step(token_id, position)?;
-            }
-            return self.forward_step_with_hidden(token_ids[last_index], last_index);
-        }
-
-        let max_prefill = self.session.max_prefill;
-        if token_ids.len() <= max_prefill {
-            let logits = self.forward_prefill_batched_chunk(token_ids, 0, false, true, true);
-            return Ok((logits, self.session.last_pre_final_hidden.clone()));
-        }
-
-        let mut start_pos = 0usize;
-        let mut last_logits = Vec::new();
-        for chunk in token_ids.chunks(max_prefill) {
-            let is_last = start_pos + chunk.len() == token_ids.len();
-            last_logits =
-                self.forward_prefill_batched_chunk(chunk, start_pos, false, is_last, is_last);
-            start_pos += chunk.len();
-        }
-        Ok((last_logits, self.session.last_pre_final_hidden.clone()))
+        let logits = crate::forward::batch_prefill::not_cancelled(self.forward_prefill_impl(
+            token_ids,
+            PrefillOutput::WithHidden,
+            &mut || false,
+        ))?;
+        Ok((logits, self.session.last_pre_final_hidden.clone()))
     }
 
     /// **Unstable**: prefill that returns logits for ALL `n` positions, not
@@ -459,20 +384,13 @@ impl MetalQwen35State {
     /// and does not append to an existing prefix. Call [`Self::reset_state`]
     /// before reusing a session for a new prompt.
     ///
-    /// # Panics
-    ///
-    /// Panics if any `token_ids[i] >= vocab_size`. See [`Self::forward_prefill`] for details.
-    ///
     /// # Errors
     ///
     /// Returns [`lattice_inference_core::InferenceError::InvalidInput`] before GPU
-    /// dispatch when the session is not fresh (see above). Returns an error
-    /// when more than one position is requested while a LoRA adapter is active,
-    /// because the batched all-position path does not apply LoRA projections.
-    /// Returns [`lattice_inference_core::InferenceError::UnsupportedModel`] for a
-    /// multi-token prompt against a model with MoE layers: the all-position
-    /// path is batched by construction and the batched schedulers have no MoE
-    /// schedule.
+    /// dispatch if the session is not fresh, a token is outside the vocabulary
+    /// or the prompt exceeds capacity. Multiple positions with an active LoRA
+    /// adapter remain unsupported. Without an adapter, MoE models return the
+    /// full vocabulary row from every step in prompt order.
     ///
     /// # Cross-turn cache invalidation (#516)
     ///
@@ -490,129 +408,108 @@ impl MetalQwen35State {
                     .into(),
             ));
         }
-        self.check_prefill_moe_batched_unsupported("forward_prefill_all_logits", token_ids.len())?;
+        self.check_forward_token_ids("forward_prefill_all_logits", token_ids)?;
+        self.check_forward_range_capacity(0, token_ids.len(), false)?;
         self.cross_turn_prefix_cache.clear();
         crate::forward::batch_prefill::not_cancelled(self.forward_prefill_impl(
             token_ids,
-            true,
+            PrefillOutput::All,
             &mut || false,
         ))
     }
 
     /// Asks `should_cancel` before each chunk or token and, with an MTP head, before a chunk's
-    /// logit buffer, and returns `None` when it fires; the state is then left partly advanced.
+    /// logit buffer, and returns `None` when it fires. The state is then left partly advanced.
     fn forward_prefill_impl(
         &mut self,
         token_ids: &[u32],
-        all_positions: bool,
+        output: PrefillOutput,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Option<Vec<f32>> {
         // Start of a fresh prompt pass: drop any hidden states captured by a
         // previous prefill so `mtp_prefill` never pairs this prompt's tokens
         // with a stale prior prompt's hidden states (#1340).
         self.session.mtp_prefill_hidden.clear();
-        let n = token_ids.len();
-        let vocab = self.engine.config.vocab_size;
-        // Validate all ids once at the entry point (O(seq_len)) before any GPU work.
-        // Do NOT duplicate this inside the hot embedding loop; the inner chunk code
-        // relies on this pre-scan and omits the per-token guard.
-        for (t, &id) in token_ids.iter().enumerate() {
-            assert!(
-                (id as usize) < vocab,
-                "forward_prefill: token_ids[{t}]={id} out of range: vocab_size is {vocab}",
-            );
-        }
-        if n == 0 {
-            return Some(if all_positions {
+        if token_ids.is_empty() {
+            return Some(if output == PrefillOutput::All {
                 vec![]
             } else {
-                vec![0.0; vocab]
+                vec![0.0; self.engine.config.vocab_size]
             });
         }
-        if n == 1 {
-            if should_cancel() {
-                return None;
-            }
-            return Some(self.forward_step(token_ids[0], 0));
+        self.prefill_range(token_ids, 0, output, should_cancel)
+    }
+
+    /// The caller validates every id in the nonempty range before any embedding copy or GPU
+    /// work, so a bad id in a later chunk cannot partially advance the live cursor at `start_pos`.
+    /// Each chunk advances the same KV and GDN state, including across a restored prefix.
+    pub(super) fn prefill_range(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        output: PrefillOutput,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Option<Vec<f32>> {
+        // The batched schedulers have no MoE schedule. A full step completes
+        // routing and expert work for one token before the next token starts.
+        let step = self.engine.has_moe_layer || token_ids.len() == 1;
+        let keep_mtp_rows =
+            step && start_pos == 0 && token_ids.len() > 1 && self.session.mtp.is_some();
+        if keep_mtp_rows {
+            self.session
+                .mtp_prefill_hidden
+                .reserve(token_ids.len() * self.engine.config.hidden_size);
         }
-        if self.lora.is_some() && self.engine.has_moe_layer {
-            // The batched schedulers have no MoE schedule; per-token steps do.
-            let mut last_logits = Vec::new();
-            for (pos, &id) in token_ids.iter().enumerate() {
-                if should_cancel() {
-                    return None;
-                }
-                last_logits = self.forward_step(id, pos);
-            }
-            return Some(last_logits);
-        }
-        assert!(
-            n <= self.session.kv_cache.max_cache_len,
-            "prefill length {} exceeds max_cache_len {}",
-            n,
-            self.session.kv_cache.max_cache_len
-        );
-        let max_prefill = self.session.max_prefill;
-        if n <= max_prefill {
-            if should_cancel() {
-                return None;
-            }
-            // Only/last chunk — its logits are always the caller's answer.
-            return self.forward_prefill_batched_chunk_with_cancel(
-                token_ids,
-                0,
-                all_positions,
-                true,
-                false,
-                should_cancel,
-            );
-        }
-        // Chunked batched prefill: each chunk is one command buffer (preserving the
-        // n≤512 fast path within each chunk). GDN recurrent state threads across
-        // boundaries automatically — session GPU buffers are mutated in place and
-        // never reset between chunks within a single request.
-        if all_positions {
-            let mut all_logits = Vec::with_capacity(n * vocab);
-            let mut start_pos = 0usize;
-            for chunk in token_ids.chunks(max_prefill) {
-                if should_cancel() {
-                    return None;
-                }
-                // Perplexity needs every chunk's per-position logits.
-                all_logits.extend(self.forward_prefill_batched_chunk_with_cancel(
-                    chunk,
-                    start_pos,
-                    true,
-                    true,
-                    false,
-                    should_cancel,
-                )?);
-                start_pos += chunk.len();
-            }
-            Some(all_logits)
+        let width = if step { 1 } else { self.session.max_prefill };
+        let all_positions = output == PrefillOutput::All;
+        let collect = all_positions && token_ids.len() > width;
+        let mut logits = if collect {
+            Vec::with_capacity(token_ids.len() * self.engine.config.vocab_size)
         } else {
-            let mut last_logits = Vec::new();
-            let mut start_pos = 0usize;
-            for chunk in token_ids.chunks(max_prefill) {
-                if should_cancel() {
-                    return None;
-                }
-                // Only the LAST chunk's tail (RMSNorm+lm_head+MTP+top-k) is ever kept —
-                // intermediate chunks still commit their layer work and advance
-                // set_position, they just skip the terminal tail (Experiment B).
-                let is_last = start_pos + chunk.len() == n;
-                last_logits = self.forward_prefill_batched_chunk_with_cancel(
-                    chunk,
-                    start_pos,
-                    false,
-                    is_last,
-                    false,
-                    should_cancel,
-                )?;
-                start_pos += chunk.len();
+            Vec::new()
+        };
+        let end = start_pos + token_ids.len();
+        let mut pos = start_pos;
+        for chunk in token_ids.chunks(width) {
+            if should_cancel() {
+                return None;
             }
-            Some(last_logits)
+            let last = pos + chunk.len() == end;
+            let capture_hidden = last && output == PrefillOutput::WithHidden;
+            let rows = if step {
+                let row = self.forward_step_inner(
+                    chunk[0],
+                    pos,
+                    capture_hidden,
+                    crate::forward::signpost::Scope::NotDecode,
+                );
+                if keep_mtp_rows {
+                    // The MTP head already triggers a pre-norm readback in each step.
+                    self.session.mtp_prefill_hidden.extend(row.pre_final_hidden);
+                }
+                row.logits
+            } else {
+                // Only the LAST chunk's tail (RMSNorm+lm_head+MTP+top-k) is ever kept
+                // for last-position output. Intermediate chunks still commit their layer
+                // work and advance set_position, skipping the terminal tail (Experiment B).
+                self.forward_prefill_batched_chunk_with_cancel(
+                    chunk,
+                    pos,
+                    all_positions,
+                    all_positions || last,
+                    capture_hidden,
+                    should_cancel,
+                )?
+            };
+            if collect {
+                // Perplexity needs every chunk's per-position logits.
+                logits.extend(rows);
+            } else if last {
+                return Some(rows);
+            }
+            pos += chunk.len();
         }
+        Some(logits)
     }
 
     pub(super) fn copy_prefill_embeddings(&self, token_ids: &[u32], hidden: usize) {

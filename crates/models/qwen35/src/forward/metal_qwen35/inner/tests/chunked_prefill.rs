@@ -226,7 +226,7 @@ fn metal_qwen35_chunked_prefill_length_1_final_chunk_matches_step_loop() {
 /// `forward_prefill_all_logits` run (which emits every chunk's tail and so is
 /// unaffected by the emit_logits gate), and the session cursor must still have
 /// advanced through every chunk — including the ones whose tail was skipped.
-/// Mutation-sensitive: if `is_last` in `forward_prefill_impl`'s `!all_positions`
+/// Mutation-sensitive: if `last` in `prefill_range`'s `!all_positions`
 /// loop is computed wrong (e.g. always `false`), `forward_prefill` returns an
 /// empty `Vec` and the length assertion below fails; if `set_position` were
 /// dropped from the `!emit_logits` branch, the position assertion fails.

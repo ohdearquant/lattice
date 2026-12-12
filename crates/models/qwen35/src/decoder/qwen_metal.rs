@@ -443,10 +443,9 @@ impl DecoderSession for QwenMetalSession<'_> {
         &self.capabilities
     }
 
-    /// Batched prefill through `try_forward_prefill`, the fallible entry the
-    /// direct and streaming loops call: it refuses before any state mutation (a
-    /// non-fresh session, an out-of-vocabulary id, a range beyond capacity, a
-    /// multi-token prompt on an MoE model without LoRA), so an error here
+    /// Prefill through `try_forward_prefill`, the fallible entry the direct
+    /// and streaming loops call. A non-fresh session, an out-of-vocabulary
+    /// id or a range beyond capacity fails before state mutation, so an error here
     /// leaves nothing to undo except the route, which `Drop` tears down. The
     /// prefix-cache profile prefills its suffix through `forward_prefill_from`
     /// at the restored boundary, as the prefix-cache loop does, because

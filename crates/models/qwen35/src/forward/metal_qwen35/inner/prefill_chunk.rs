@@ -40,6 +40,7 @@ impl MetalQwen35State {
         );
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn forward_prefill_batched_chunk(
         &mut self,
         token_ids: &[u32],
@@ -60,7 +61,7 @@ impl MetalQwen35State {
         .unwrap_or_default()
     }
 
-    /// [`Self::forward_prefill_batched_chunk`] for a caller that can stop between command
+    /// A batched prefill chunk for a caller that can stop between command
     /// buffers. With an MTP head, a chunk that emits logits commits its layer command buffer
     /// and then opens a second one for the logits; `should_cancel` is asked between the two.
     /// When it returns `true` the second buffer is not dispatched, the cursor is left past the

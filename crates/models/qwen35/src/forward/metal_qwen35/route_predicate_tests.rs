@@ -250,12 +250,12 @@ fn self_spec_route_blocked_by_set_logprobs() {
     );
 }
 
-/// Baseline: with the batch switch on and no adapter loaded, the
+/// Baseline: for a dense model with the batch switch on and no adapter loaded, the
 /// batch-GEMM verifier is selected. Establishes the contrast the next
 /// test depends on, so an always-false predicate cannot pass it.
 #[test]
 fn batch_gemm_verifier_selected_when_switch_on_and_no_adapter() {
-    assert!(use_batch_gemm_verifier(true, false));
+    assert!(use_batch_gemm_verifier(true, false, false));
 }
 
 /// A loaded adapter must keep the per-token verifier even with the batch
@@ -266,7 +266,7 @@ fn batch_gemm_verifier_selected_when_switch_on_and_no_adapter() {
 #[test]
 fn batch_gemm_verifier_not_selected_when_adapter_loaded() {
     assert!(
-        !use_batch_gemm_verifier(true, true),
+        !use_batch_gemm_verifier(true, true, false),
         "the batch-GEMM verifier applies no LoRA adapter, so it must not \
          be selected while one is loaded"
     );
@@ -274,6 +274,13 @@ fn batch_gemm_verifier_not_selected_when_adapter_loaded() {
 
 #[test]
 fn batch_gemm_verifier_not_selected_when_switch_off() {
-    assert!(!use_batch_gemm_verifier(false, false));
-    assert!(!use_batch_gemm_verifier(false, true));
+    assert!(!use_batch_gemm_verifier(false, false, false));
+    assert!(!use_batch_gemm_verifier(false, true, false));
+}
+
+#[test]
+fn moe_prefill_keeps_the_sequential_verifier_even_with_batch_enabled() {
+    for adapter in [false, true] {
+        assert!(!use_batch_gemm_verifier(true, adapter, true));
+    }
 }

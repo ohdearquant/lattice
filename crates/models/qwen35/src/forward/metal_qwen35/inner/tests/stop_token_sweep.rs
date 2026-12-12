@@ -384,211 +384,136 @@ fn generate_greedy_self_spec_output_token_count_within_budget() {
     );
 }
 
-/// Shared assertion for the #1448 entry-point sweep. Every public prefill
-/// route that can reach the batched schedulers must REPORT an unsupported
-/// (MoE) multi-token prefill as `UnsupportedModel`, never abort the process.
-///
-/// Each caller does its own `catch_unwind` around its own entry point and
-/// hands the outcome here, because a panic is the exact failure under guard:
-/// it has to be observed as a caught unwind, not allowed to propagate. The
-/// variant is asserted rather than just "an error", and "did not panic" is
-/// deliberately not the assertion — a test that only checks for the absence
-/// of a crash passes against a route that rejects for some unrelated reason,
-/// and so would pass without the guard under test ever running.
-fn assert_moe_prefill_rejected<T: std::fmt::Debug>(
-    outcome: std::thread::Result<Result<T, lattice_inference_core::InferenceError>>,
-    entry_point: &str,
-) {
-    let Ok(returned) = outcome else {
-        panic!(
-            "{entry_point}: an unsupported-MoE prefill must come back as Err; it \
-                     unwound as a panic instead, which in a release build is the process \
-                     abort this guard exists to remove"
-        )
+/// Exercise a mixed model whose GDN and KV contents both depend on the prompt.
+/// A last-row comparison alone misses an incorrect suffix start or an omitted step.
+#[test]
+fn moe_prefill_matches_steps_for_every_row_hidden_and_cache() {
+    let _guard = gpu_test_lock();
+    if !super::mtp_verify::metal_device_or_skip("MoE prefill") {
+        return;
+    }
+    let (mut cfg, mut weights) = super::mtp_verify::post_final_fixture();
+    let (moe, mut expert_weights) = tiny_moe_prefill_fixture();
+    cfg.num_experts = moe.num_experts;
+    cfg.num_experts_per_tok = moe.num_experts_per_tok;
+    cfg.moe_intermediate_size = moe.moe_intermediate_size;
+    cfg.shared_expert_intermediate_size = moe.shared_expert_intermediate_size;
+    weights.layers.last_mut().unwrap().1.ffn = expert_weights.layers.pop().unwrap().1.ffn;
+
+    let mut state = MetalQwen35State::new(&weights, &cfg, 16).unwrap();
+    let tokens = [1u32, 2, 3, 4];
+    let mut rows = Vec::new();
+    let mut hidden = Vec::new();
+    for (pos, &token) in tokens.iter().enumerate() {
+        let (row, h) = state.forward_step_with_hidden(token, pos).unwrap();
+        rows.extend(row);
+        hidden = h;
+    }
+    let vocab = cfg.vocab_size;
+    let last = &rows[(tokens.len() - 1) * vocab..];
+    assert_eq!(last.len(), vocab);
+    assert_ne!(&rows[..vocab], last);
+    let kv = snapshot_kv_bytes(&state);
+    let gdn = snapshot_gdn_bytes(&state);
+    assert!(kv.iter().flatten().any(|&b| b != 0));
+    assert!(gdn.iter().flatten().any(|&b| b != 0));
+    let check_state = |state: &MetalQwen35State| {
+        assert_eq!(state.session.position(), tokens.len());
+        assert_eq!(state.session.kv_cache.seq_len, tokens.len());
+        assert_eq!(snapshot_kv_bytes(state), kv);
+        assert_eq!(snapshot_gdn_bytes(state), gdn);
     };
-    let error = match returned {
-        Err(error) => error,
-        Ok(value) => {
-            panic!("{entry_point}: an unsupported-MoE prefill must not succeed; got {value:?}")
+
+    state.reset_state();
+    assert_eq!(state.try_forward_prefill(&tokens).unwrap(), last);
+    check_state(&state);
+    state.reset_state();
+    let (actual, h) = state.forward_prefill_with_hidden(&tokens).unwrap();
+    assert_eq!(actual, last);
+    assert_eq!(h, hidden);
+    check_state(&state);
+    state.reset_state();
+    assert_eq!(state.forward_prefill_all_logits(&tokens).unwrap(), rows);
+    check_state(&state);
+    let expected: Vec<_> = rows
+        .chunks_exact(vocab)
+        .zip(&tokens[1..])
+        .map(|(row, &target)| crate::model::qwen35::log_softmax_nll(row, target as usize))
+        .collect();
+    assert_eq!(state.compute_token_nlls(&tokens).unwrap(), expected);
+    check_state(&state);
+
+    for start in [1, tokens.len() - 1] {
+        for all in [false, true] {
+            state.reset_state();
+            state.try_forward_prefill(&tokens[..start]).unwrap();
+            let suffix = state
+                .forward_prefill_from(&tokens[start..], start, all)
+                .unwrap();
+            assert_eq!(suffix, if all { &rows[start * vocab..] } else { last });
+            check_state(&state);
         }
-    };
-    let message = match &error {
-        lattice_inference_core::InferenceError::UnsupportedModel(message) => message.clone(),
-        other => panic!(
-            "{entry_point}: the documented contract is \
-                     InferenceError::UnsupportedModel; got {other:?}. Any other variant \
-                     means a different rejection fired first and this test would pass \
-                     without the guard under test having run at all"
-        ),
-    };
-    assert!(
-        message.contains("MoE"),
-        "{entry_point}: the rejection must name the MoE batched-prefill \
-                 limitation so a caller can act on it; got {message:?}"
-    );
+    }
 }
 
-/// Regression (#1448): `forward_prefill_with_hidden` takes the batched
-/// schedulers for a multi-token prompt with no active LoRA adapter, and those
-/// have no MoE schedule. Until the check was wired in here it aborted on that
-/// input. Three tokens, one more than the two-token minimum, so the assertion
-/// is not resting on the smallest possible batch.
 #[test]
-fn forward_prefill_with_hidden_reports_moe_prefill_rejection() {
-    with_moe_prefill_state(16, |_cfg, state| {
-        let position_before = state.session.position();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.forward_prefill_with_hidden(&[1u32, 3, 5])
-        }));
-        assert_moe_prefill_rejected(outcome, "forward_prefill_with_hidden");
-        assert_eq!(
-            state.session.position(),
-            position_before,
-            "the rejection runs before any dispatch, so session position must \
-                     be untouched"
-        );
+fn moe_prefill_rejects_an_invalid_range_before_any_step() {
+    use lattice_inference_core::InferenceError::InvalidInput;
+    with_moe_prefill_state(4, |cfg, state| {
+        let bad = [1, 2, cfg.vocab_size as u32];
+        let kv = snapshot_kv_bytes(state);
+        assert!(matches!(
+            state.forward_prefill_all_logits(&bad),
+            Err(InvalidInput(_))
+        ));
+        assert!(matches!(
+            state.try_forward_prefill(&[1; 5]),
+            Err(InvalidInput(_))
+        ));
+        assert_eq!(state.session.position(), 0);
+        assert_eq!(snapshot_kv_bytes(state), kv);
+        state.try_forward_step(3, 0).unwrap();
+        let kv = snapshot_kv_bytes(state);
+        for (suffix, pos) in [(&bad[..], 1), (&[1; 4][..], 1), (&[1, 2][..], 0)] {
+            assert!(matches!(
+                state.forward_prefill_from(suffix, pos, false),
+                Err(InvalidInput(_))
+            ));
+            assert_eq!(state.session.position(), 1);
+            assert_eq!(snapshot_kv_bytes(state), kv);
+        }
     });
 }
 
-/// Regression (#1448): `forward_prefill_all_logits` is batched by
-/// construction — it has no per-token fallback at all — so an MoE checkpoint
-/// reached it and aborted. Its production caller is perplexity evaluation,
-/// which now gets an error it can report.
 #[test]
-fn forward_prefill_all_logits_reports_moe_prefill_rejection() {
-    with_moe_prefill_state(16, |_cfg, state| {
-        let position_before = state.session.position();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.forward_prefill_all_logits(&[1u32, 3, 5])
-        }));
-        assert_moe_prefill_rejected(outcome, "forward_prefill_all_logits");
-        assert_eq!(
-            state.session.position(),
-            position_before,
-            "the rejection runs before any dispatch, so session position must \
-                     be untouched"
-        );
-    });
-}
-
-/// Regression (#1448): `generate` prefilled through the panicking
-/// `forward_prefill` wrapper, so the typed rejection that already existed one
-/// level down was turned straight back into an abort on the request-facing
-/// path. This is the one that matters for a server: an ordinary valid prompt
-/// against an MoE checkpoint took the host down.
-#[test]
-fn generate_reports_moe_prefill_rejection_without_panicking() {
-    with_moe_prefill_state(32, |_cfg, state| {
-        use lattice_tokenizer::common::Tokenizer;
-
+fn moe_prefill_generates_and_streams_a_multi_token_prompt_without_an_adapter() {
+    use crate::forward::metal_qwen35::ChatMessage;
+    use lattice_compute::kv_cache::CrossTurnSlotId;
+    with_moe_prefill_state(64, |_, state| {
         let tokenizer = single_char_vocab_tokenizer();
-        let prompt = "abc";
-        let tokenized = tokenizer.tokenize(prompt);
-        assert!(
-            tokenized.real_length > 1,
-            "test construction: the prompt must tokenize to more than one \
-                     token (got {}), or prefill never reaches the batched path under \
-                     guard",
-            tokenized.real_length
-        );
-        let gen_cfg = moe_rejection_gen_cfg();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.generate(prompt, &tokenizer, &gen_cfg)
-        }));
-        assert_moe_prefill_rejected(outcome, "generate");
-    });
-}
-
-/// Regression (#1448): `generate_streaming` shares
-/// `generate_streaming_with_cancel`'s one implementation, which prefilled
-/// through the same panicking wrapper `generate` did. Covered separately
-/// rather than assumed from `generate`, because the two build their prefill
-/// call independently — the sibling-invocation-path case this fix's own
-/// review has to answer for.
-#[test]
-fn generate_streaming_reports_moe_prefill_rejection_without_panicking() {
-    with_moe_prefill_state(32, |_cfg, state| {
-        use lattice_tokenizer::common::Tokenizer;
-
-        let tokenizer = single_char_vocab_tokenizer();
-        let prompt = "abc";
-        let tokenized = tokenizer.tokenize(prompt);
-        assert!(
-            tokenized.real_length > 1,
-            "test construction: the prompt must tokenize to more than one \
-                     token (got {}), or prefill never reaches the batched path under \
-                     guard",
-            tokenized.real_length
-        );
-        let gen_cfg = moe_rejection_gen_cfg();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.generate_streaming(prompt, &tokenizer, &gen_cfg, |_, _| true)
-        }));
-        assert_moe_prefill_rejected(outcome, "generate_streaming");
-    });
-}
-
-/// Regression (#1448 follow-up): the prefix-cache generation path reaches the
-/// batched schedulers through `forward_prefill_from`, not through
-/// `try_forward_prefill`, so the first fix left it able to abort — the
-/// exact sibling-invocation-path miss the original test comment warned about,
-/// found by the review rather than by the grep. The serve worker calls this
-/// entry point directly, so this abort was remotely reachable.
-#[test]
-fn generate_streaming_with_prefix_cache_reports_moe_prefill_rejection() {
-    with_moe_prefill_state(32, |_cfg, state| {
-        use lattice_tokenizer::common::Tokenizer;
-
-        let tokenizer = single_char_vocab_tokenizer();
-        let prompt = "abc";
-        let tokenized = tokenizer.tokenize(prompt);
-        assert!(
-            tokenized.real_length > 1,
-            "test construction: the prompt must tokenize to more than one \
-                     token (got {}), or the suffix prefill never spans multiple \
-                     tokens",
-            tokenized.real_length
-        );
-        let gen_cfg = moe_rejection_gen_cfg();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state
-                .generate_streaming_with_prefix_cache(
-                    lattice_compute::kv_cache::CrossTurnSlotId::DEFAULT,
-                    prompt,
-                    &tokenizer,
-                    &gen_cfg,
-                    |_, _| true,
-                )
-                .map(|cached| cached.output)
-        }));
-        assert_moe_prefill_rejected(outcome, "generate_streaming_with_prefix_cache");
-    });
-}
-
-/// Rule-separating pair for `forward_prefill_from` on an MoE model (#1448
-/// follow-up): a single-token suffix takes the per-token `try_forward_step`
-/// fast path, which supports MoE, and must SUCCEED with full-vocabulary
-/// logits; a multi-token suffix has only batched branches left and must be
-/// rejected as `UnsupportedModel`. Asserting both on one fixture is what
-/// pins the rejection to the batched routing rather than to the model kind —
-/// a rejection keyed on "is MoE" alone would fail the first arm.
-#[test]
-fn forward_prefill_from_separates_single_token_success_from_batched_rejection() {
-    with_moe_prefill_state(16, |cfg, state| {
-        let logits = state
-            .forward_prefill_from(&[2u32], 0, false)
-            .expect("a single-token suffix takes the per-token path, which supports MoE");
-        assert_eq!(
-            logits.len(),
-            cfg.vocab_size,
-            "the single-token fast path must return full-vocabulary logits"
-        );
-
-        state.reset_state();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.forward_prefill_from(&[1u32, 3, 5], 0, false)
-        }));
-        assert_moe_prefill_rejected(outcome, "forward_prefill_from");
+        let cfg = super::speculative_route::greedy_cfg(4, &[], false);
+        let generated = state.generate("abc", &tokenizer, &cfg).unwrap();
+        assert!(generated.prompt_tokens > 1);
+        assert!(!generated.token_ids.is_empty());
+        let streamed = state
+            .generate_streaming("abc", &tokenizer, &cfg, |_, _| true)
+            .unwrap();
+        assert_eq!(streamed.token_ids, generated.token_ids);
+        let cached = state
+            .generate_streaming_with_prefix_cache(
+                CrossTurnSlotId::DEFAULT,
+                "abc",
+                &tokenizer,
+                &cfg,
+                |_, _| true,
+            )
+            .unwrap();
+        assert_eq!(cached.output.token_ids, generated.token_ids);
+        let chat = state
+            .chat_completion(&[ChatMessage::user("abc")], &tokenizer, &cfg)
+            .unwrap();
+        assert!(chat.prompt_tokens > 1);
+        assert!(chat.completion_tokens > 0);
     });
 }
 
@@ -631,56 +556,64 @@ fn failed_prefill_compact_cleanup_restores_full_vocab_forward_step() {
     });
 }
 
-/// Regression (#1448): `embed_tokens` is the third caller of the panicking
-/// wrapper and is not named in the issue — found by grepping the wrapper's
-/// call sites rather than by working the reported list. It is request-facing
-/// (it backs Metal embedding), so it had the same abort. It also sets
-/// `capture_final_hidden` around the prefill, so the rejection has to restore
-/// that flag on the way out; the second assertion is what makes the early
-/// return distinguishable from one that leaks session state.
 #[test]
-fn embed_tokens_reports_moe_prefill_rejection_without_panicking() {
-    with_moe_prefill_state(16, |_cfg, state| {
-        let capture_before = state.session.capture_final_hidden;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.embed_tokens(
-                &[1u32, 3, 5],
-                crate::model::qwen35::HiddenPooling::LastToken,
-            )
-        }));
-        assert_moe_prefill_rejected(outcome, "embed_tokens");
-        assert_eq!(
-            state.session.capture_final_hidden, capture_before,
-            "a rejected embed must restore capture_final_hidden; leaving it \
-                     set would make the next unrelated forward pass capture a hidden \
-                     row it was never asked for"
+fn moe_prefill_embeds_the_last_token_and_restores_hidden_capture() {
+    use crate::model::qwen35::HiddenPooling::LastToken;
+    with_moe_prefill_state(16, |cfg, state| {
+        let before = state.session.capture_final_hidden;
+        let row = state.embed_tokens(&[1, 2, 4], LastToken).unwrap();
+        assert_eq!(state.session.capture_final_hidden, before);
+        assert_eq!(state.session.position(), 3);
+        assert_eq!(row.len(), cfg.hidden_size);
+        assert!(row.iter().all(|x| x.is_finite()));
+        // With zero projections, this fixture's residual is the last embedding.
+        assert_eq!(row, state.embed_tokens(&[4], LastToken).unwrap());
+        assert_ne!(row, state.embed_tokens(&[1], LastToken).unwrap());
+        assert!(
+            state
+                .embed_tokens(&[1, cfg.vocab_size as u32], LastToken)
+                .is_err()
         );
+        assert_eq!(state.session.capture_final_hidden, before);
     });
 }
 
-/// Minimal decode config for the #1448 rejection tests. Every field is set
-/// so that nothing but the MoE prefill can reject: no grammar, no logprobs,
-/// no MTP, no stop tokens, and a decode budget the tiny fixture's context
-/// comfortably admits. If one of those guards fired first,
-/// `assert_moe_prefill_rejected` would see the wrong error variant and fail
-/// rather than pass on the wrong evidence.
-fn moe_rejection_gen_cfg() -> crate::generation::GenerateConfig {
-    let mut config = crate::generation::GenerateConfig::default();
-    config.min_p = 0.0;
-    config.max_new_tokens = 4;
-    config.temperature = 0.0;
-    config.top_k = 1;
-    config.top_p = 1.0;
-    config.repetition_penalty = 1.0;
-    config.seed = Some(42);
-    config.stop_token_ids = vec![];
-    config.enable_thinking = false;
-    config.enable_mtp = Some(false);
-    config.grammar = None;
-    config.stop_strings = vec![];
-    config.reasoning_budget = None;
-    config.logprobs = None;
-    config
+#[test]
+fn moe_prefill_rebuilds_the_mtp_cache_from_each_pre_norm_row() {
+    let _guard = gpu_test_lock();
+    if !super::mtp_verify::metal_device_or_skip("MoE MTP prefill") {
+        return;
+    }
+    let (mut cfg, weights) = tiny_moe_prefill_fixture();
+    cfg.mtp_num_hidden_layers = 1;
+    let mut state = metal_state_with_constant_zero_draft_mtp_for_test(&weights, &cfg);
+    let prompt = [1, 2, 3];
+    let mut expected = Vec::new();
+    for (pos, &token) in prompt.iter().enumerate() {
+        expected.extend(state.forward_step_with_hidden(token, pos).unwrap().1);
+    }
+    state.reset_state();
+    let logits = state.try_forward_prefill(&prompt).unwrap();
+    assert_eq!(state.session.mtp_prefill_hidden, expected);
+    state.mtp_prefill(&prompt);
+    assert_eq!(
+        state.session.mtp.as_ref().unwrap().cache.seq_len,
+        prompt.len() - 1
+    );
+    let request = super::speculative_route::greedy_cfg(4, &[], true);
+    let output = state
+        .generate_greedy_mtp(
+            &logits,
+            prompt.len(),
+            &single_char_vocab_tokenizer(),
+            &request,
+        )
+        .unwrap();
+    assert!(!output.token_ids.is_empty());
+    assert_eq!(
+        state.session.speculative_route.unwrap().route,
+        SpeculativeRoute::MtpShared
+    );
 }
 
 /// A vocab with two multibyte (CJK) single-token entries plus the same

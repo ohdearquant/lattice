@@ -13,7 +13,7 @@ const POST_FINAL_TOL: f32 = 1e-4;
 /// non-trivial in many channels, differ across tokens and positions, the final norm
 /// visibly changes them, and the recurrent state is nonzero after a forward, so a
 /// GDN snapshot comparison can tell two histories apart.
-fn post_final_fixture() -> (Qwen35Config, ModelWeights) {
+pub(super) fn post_final_fixture() -> (Qwen35Config, ModelWeights) {
     let (cfg, mut weights) = option_scoring_fixture();
     let hidden = cfg.hidden_size;
     let patterned = |n: usize, seed: usize, amp: f32| -> Vec<f32> {
@@ -54,7 +54,7 @@ fn post_final_state(cfg: &Qwen35Config, weights: &ModelWeights) -> MetalQwen35St
 
 /// `false` (after printing the skip marker) when this host has no Metal device.
 /// Callers hold `gpu_test_lock()`.
-fn metal_device_or_skip(context: &str) -> bool {
+pub(super) fn metal_device_or_skip(context: &str) -> bool {
     let enforce = std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_some();
     if Device::system_default().is_some() {
         return true;

@@ -775,99 +775,69 @@ fn scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_chang
     }
 }
 
-/// Regression test: `generate_with_speculation` must REPORT an unsupported
-/// (MoE) multi-token prefill as an error, not abort the process. It is a
-/// request-facing entry point, so reaching the batched path's MoE rejection
-/// through the panicking `forward_prefill` wrapper turns an ordinary valid
-/// prompt into a host crash. Two tokens is the smallest prompt that takes
-/// the batched (M>1) path.
 #[test]
-fn generate_with_speculation_reports_moe_prefill_rejection_without_panicking() {
-    let enforce = std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_some();
-    let Some(_) = metal::Device::system_default() else {
-        assert!(
-            !enforce,
-            "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device present"
-        );
-        return;
-    };
-    let _guard = gpu_test_lock();
-    let (cfg, weights) = tiny_moe_prefill_fixture();
-    let mut state =
-        MetalQwen35State::new(&weights, &cfg, 16).expect("moe prefill fixture must construct");
-
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        state.generate_with_speculation(&[1u32, 3, 5], 4, 0, 2, 2)
-    }));
-
-    let returned =
-        outcome.expect("unsupported-MoE prefill must be returned as Err, never unwound as a panic");
-    let error = returned.expect_err("unsupported-MoE prefill must not produce tokens");
-    let message = match &error {
-        lattice_inference_core::InferenceError::UnsupportedModel(message) => message.clone(),
-        other => panic!(
-            "the documented contract for an unsupported-MoE prefill is \
-                     InferenceError::UnsupportedModel; got {other:?}. Any other variant \
-                     means a different rejection fired and this test would pass without \
-                     the guard under test having run at all"
-        ),
-    };
-    assert!(
-        message.contains("MoE"),
-        "the rejection must name the MoE batched-prefill limitation so a caller \
-                 can act on it; got {message:?}"
-    );
+fn moe_prefill_accepts_multi_token_speculative_prompts() {
+    with_moe_prefill_state(16, |cfg, state| {
+        let tokens = state
+            .generate_with_speculation(&[1, 2, 3], 4, cfg.eos_token_id, 2, 2)
+            .unwrap();
+        assert!(!tokens.is_empty());
+        assert!(tokens.iter().all(|&t| (t as usize) < cfg.vocab_size));
+    });
 }
 
-/// A kept one-token prefix does not let a two-token prompt score on an MoE model with no
-/// adapter: the MoE rule counts the whole prompt, as [`MetalQwen35State::score_option_letters`]
-/// does, and the refusal changes nothing.
+/// A cancelled suffix can be retried from the kept prefix. The MoE path checks
+/// cancellation before every token, even inside a single dense-model chunk.
 #[test]
-fn scoring_after_the_prefix_applies_the_moe_rule_to_the_whole_prompt() {
-    let enforce = std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_some();
-    let Some(_) = metal::Device::system_default() else {
-        assert!(
-            !enforce,
-            "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device present"
-        );
-        return;
-    };
-    let _guard = gpu_test_lock();
-    let (cfg, weights) = tiny_moe_prefill_fixture();
-    let mut state =
-        MetalQwen35State::new(&weights, &cfg, 16).expect("moe prefill fixture must construct");
-    let prompt = [1_u32, 3];
-    let letters = [2_u32, 4];
-    let whole = state.score_option_letters(&prompt, &letters);
-    assert!(
-        matches!(
-            whole,
-            Err(lattice_inference_core::InferenceError::UnsupportedModel(_))
-        ),
-        "{whole:?}"
-    );
-    assert!(
-        state
-            .prefill_scoring_prefix_with_cancel(&prompt[..1], &mut || false)
-            .expect("a one-token prefix steps")
-    );
-    let position = state.session.position();
-    let mut calls = 0_usize;
-    let after =
-        state.score_option_letters_after_scoring_prefix_with_cancel(&prompt, &letters, &mut || {
-            calls += 1;
-            false
-        });
-    assert!(
-        matches!(
-            after,
-            Err(lattice_inference_core::InferenceError::UnsupportedModel(_))
-        ),
-        "{after:?}"
-    );
-    assert_eq!(calls, 0, "refused before any dispatch");
-    assert_eq!(state.scoring_prefix_ids(), Some(&prompt[..1]));
-    assert_eq!(state.session.position(), position);
+fn moe_prefill_scoring_prefix_survives_cancellation_and_matches_whole_prompt() {
+    with_moe_prefill_state(16, |_, state| {
+        let prompt = [1, 2, 3, 4];
+        let letters = [2, 3];
+        let whole = state.score_option_letters(&prompt, &letters).unwrap();
+        let mut polls = 0;
+        let cancelled = state
+            .score_option_letters_with_cancel(&prompt, &letters, &mut || {
+                polls += 1;
+                polls == 2
+            })
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(polls, 2);
+        assert_eq!(state.session.position(), 0);
+        for len in 1..prompt.len() {
+            let prefix = &prompt[..len];
+            assert!(
+                state
+                    .prefill_scoring_prefix_with_cancel(prefix, &mut || false)
+                    .unwrap()
+            );
+            let mut polls = 0;
+            let cancelled = state
+                .score_option_letters_after_scoring_prefix_with_cancel(
+                    &prompt,
+                    &letters,
+                    &mut || {
+                        polls += 1;
+                        polls == prompt.len() - len
+                    },
+                )
+                .unwrap();
+            assert!(cancelled.is_none());
+            assert_eq!(polls, prompt.len() - len);
+            assert_eq!(state.scoring_prefix_ids(), Some(prefix));
+            let after = state
+                .score_option_letters_after_scoring_prefix_with_cancel(
+                    &prompt,
+                    &letters,
+                    &mut || false,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(after, whole);
+            assert_eq!(state.session.position(), prompt.len());
+            assert_eq!(state.scoring_prefix_ids(), Some(prefix));
+        }
+    });
 }
 
 /// Regression test: batched prefill on an unsupported (MoE) config must

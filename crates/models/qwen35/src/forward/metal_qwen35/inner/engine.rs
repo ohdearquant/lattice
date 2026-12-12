@@ -153,7 +153,7 @@ pub struct InferenceSession {
     /// restore clear it. Only `MtpTargetVerifier::last_hidden` reads it.
     pub(crate) last_hidden_cursor: Option<usize>,
     /// Raw (pre-final-RMSNorm) target hidden states captured by
-    /// `forward_prefill_batched_chunk` for every prompt position in the most
+    /// dense prefill chunks or MoE steps for every position in the most
     /// recent `forward_prefill`/`forward_prefill_all_logits` call, laid out as
     /// `n * hidden_size` f32 values in prompt order (#1340). Cleared at the top
     /// of `forward_prefill_impl` and drained by `mtp_prefill`, which rebuilds

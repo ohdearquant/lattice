@@ -121,7 +121,7 @@ fn mtp_state(
     }
 }
 
-fn greedy_cfg(max_new_tokens: usize, stop: &[u32], mtp: bool) -> GenerateConfig {
+pub(super) fn greedy_cfg(max_new_tokens: usize, stop: &[u32], mtp: bool) -> GenerateConfig {
     let mut config = GenerateConfig::default();
     config.min_p = 0.0;
     config.max_new_tokens = max_new_tokens;
@@ -425,15 +425,16 @@ fn speculative_route_forced_candidates_characterization() {
 // Asserting tests for the shared speculative route (ADR-090 D6).
 // -----------------------------------------------------------------------------
 
-/// The route the MTP selector picks for a request with no adapter loaded, read from the
-/// process environment exactly as the entry reads it.
 /// A forced-candidate scenario: pending token, stop ids, token budget, expected ids and
 /// whether the request is expected to end on a stop.
 type ForcedRow = (usize, &'static [u32], usize, &'static [u32], bool);
 
+/// The route the MTP selector picks for a dense model with no adapter loaded,
+/// read from the process environment exactly as the entry reads it.
 fn expected_mtp_route() -> SpeculativeRoute {
     if crate::forward::metal_qwen35::use_batch_gemm_verifier(
         lattice_model_io::env_switch_enabled("LATTICE_MTP_BATCH"),
+        false,
         false,
     ) {
         SpeculativeRoute::MtpBatchGemmLegacy
