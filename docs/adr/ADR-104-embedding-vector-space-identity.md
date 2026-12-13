@@ -249,6 +249,30 @@ per result, including CPU fallback. The decoder runs on CPU. Configuration
 bytes bind the other architecture settings. Review the output revision
 when defaults, preprocessing or arithmetic change beyond these fields.
 
+#### CLI result identity (E6)
+
+The `embed` command accepts `--identity` with `--json` when producing embeddings. Reject it without
+`--json` or with `--download-only` before opening a model. Keep ordinary invocations, including
+`--json` by itself, on their existing paths. A successful request with both flags adds just one
+`space` field to the single `embed_done` event.
+
+- A known batch carries `{"status":"known","id":"<canonical Full v1 ID>"}`. Use D2's exact
+  Full form. Do not expose a Header selector. Full verification can read whole weight files.
+- A successful batch without sufficient evidence carries `{"status":"unavailable"}`, with no ID.
+  Only matching, verified known IDs establish a shared declared policy. Do not save or compare a
+  placeholder. Omitting `space` means the producer made no assertion.
+
+Text uses the native identified call with the same Generic role as ordinary text. This includes
+the identified Qwen3 path that bypasses legacy persistent vectors. For Qwen3.5 images, use one
+identified directory load and the identified CPU or Metal image call with the resolved pooling.
+Preserve input order, path and prompt handling. Return a known batch only when all rows from that
+load share one known Full ID. EmbeddingGemma 2 image output remains explicitly unavailable until
+its own image recipe and load evidence are defined. A text ID cannot identify an image.
+
+Do not retry, forward twice or inspect the directory after producing the vectors. Propagate a load,
+encoding, count or evidence error without emitting a partial success. Keep all other result fields,
+the human-readable report, the download receipt and the HTTP contract unchanged.
+
 ### D6: separate canonical encoding from loading and family policy
 
 Use one canonical descriptor/encoder in existing `lattice-arch`, below embed and serve. Keep
