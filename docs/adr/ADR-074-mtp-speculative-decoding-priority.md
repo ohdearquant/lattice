@@ -311,3 +311,35 @@ separately. Record the forced draft at n for agreement checks only. Never advanc
 target past the last generated ID. The forced top-1 decision uses only 1 through n−1.
 If a rate this gate requires is undefined, for example no round was drafted, this
 gate yields no decision.
+
+## E1 evidence on plain Q4, 2026-12-13
+
+**The batch verifier lost on both prompts.** On one Mac mini with the plain
+`qwen3.5-0.8b-q4` E2 export and the post-final normalization tap, neither verifier beat
+target-only generation in any paired block. MTP stays opt-in. This result does not open
+the E3 or dynamic-depth gate.
+
+One release libtest at `5b723cc0983c4a4c4ac38157a7dbc91ed77394d2` used test-only clocks,
+the exclusive benchmark window and the GPU test lock. A disabled MTP, B enabled sequential
+MTP and C enabled batch GEMM. Disabled switches used `0`. All 150 calls agreed on the 160
+greedy output IDs for each respective prompt. Both prompts hit the cap. After six audits
+and 36 warmups, six counterbalanced blocks each measured three calls per arm per prompt.
+Generation starts after target prefill and counts draft activation. The largest block-rate
+CV was 0.613%.
+
+| Prompt                  | A tok/s | B tok/s | C tok/s |            B/A [95%] |            C/A [95%] |
+| ----------------------- | ------: | ------: | ------: | -------------------: | -------------------: |
+| Free response           |  131.40 |   79.00 |   26.25 | 0.601 [0.599, 0.603] | 0.200 [0.198, 0.201] |
+| Structured JSON request |  130.95 |   88.88 |   30.40 | 0.679 [0.677, 0.681] | 0.232 [0.231, 0.234] |
+
+Rates pool tokens and seconds. Ratios are geometric means with paired two-sided Student
+intervals on log ratios. The predeclared C/A rule gave two chances for a positive with
+no multiplicity correction. A negative required both workloads to lose, each with at least
+five losses in six and an upper bound below one. Whole-call comparisons also lost throughout.
+There was no cooldown, AC power, thermal, HID-idle or in-phase sampling. The measurement
+does not cover BF16, rotated weights, other prompts or other executables.
+
+For #1832 the raw log SHA-256 is
+`ab2084b4f0f038b09aa16d307c306914ec4514e66ac518730709453fcb1d7b0b`.
+The verified report SHA-256 is
+`04dfd31c3bfe03a82df5e03b8b878cb8ff2cc2ab65b0381718a64aa9d856923a`.

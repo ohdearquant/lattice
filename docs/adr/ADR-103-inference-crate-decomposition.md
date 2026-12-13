@@ -14,9 +14,8 @@ that did not match the repository. Changed:
 1. D4: "Public" no longer applies to members of a type the facade re-exports, because making one public adds it to
    the facade and breaks D6.2's identical listing. Such members take "Internal", and the example moved there. Items
    already public through the facade keep their path through a public export of the new crate, never `__internal`.
-2. D6.2 now states how an extraction change clears the required semver job: it merges only while `main` carries an
-   unreleased minor version, where the job runs zero checks and says so, and its own listing instruments are the
-   surface gate. The Consequences line that said the job "stops seeing" moved items is corrected.
+2. D6.2 originally relied on the unreleased-minor window, when the 0.x semver job executed zero checks.
+   Amendment 29 replaces that clearance rule and retains the facade evidence.
 3. D5's reason for removing consumer-feature gates, D6.3 (the CI rustdoc job does not block, so the change runs the
    command itself), D6.4 and D7 (the rules they point at are in `CLAUDE.md`, not a contribution guide), D6.5 (bench
    and binary lists that name a target's crate), D8.3 (name ownership re-checked before the first publish), the
@@ -1018,6 +1017,194 @@ decoder driver receives an admitted request. Amendment 21's accepted text and th
    non-exhaustive `GenerateConfig` through `Default` and public field assignments, and the PR includes migration
    guidance and the measured legacy-adapter setup costs.
 
+## Amendment 29 (2026-12-12)
+
+**Status:** Accepted.
+
+CI does not yet enforce the semver gate (#2241), and publishing does not yet enforce the owner preflight (#2069).
+
+This amendment covers #2241 and #2069. It replaces Amendment 1 item 2 and
+updates D4.3, D6.2, D6.4, D6.5, D8.3, and D8.4. The required semver gate now has
+an explicit acceptance rule for the unreleased-minor window.
+
+### D4.3. Internal associated items
+
+For a crate-private associated constant or associated type of a re-exported
+type that takes disposition 3, the owning crate supplies a module-level alias
+in `#[doc(hidden)] pub mod __internal`. A constant refers to the original
+definition:
+
+```rust,ignore
+pub const NAME: T = Type::NAME;
+```
+
+For an associated type, the public alias names its concrete type and a private
+assertion checks identity in both directions. The assertion takes references,
+so it also holds for an associated type declared `?Sized`. A public alias that
+projects through a private trait exposes the private trait in its interface.
+
+```rust,ignore
+pub type Name = <concrete>;
+const _: (fn(&<Type as Trait>::Assoc) -> &Name, fn(&Name) -> &<Type as Trait>::Assoc) = (|x| x, |x| x);
+```
+
+Keep the original member crate-private. The facade uses the alias by its
+full `__internal` path without re-exporting it. D4.3's free-function and
+extension-trait routes continue to serve callable members.
+
+### D6.2. Semver and the facade
+
+The required semver job checks every published workspace crate against that
+crate's latest published crates.io version. It explicitly selects release
+type `minor` and checks the crate's default features. Confirmed absence of
+a first published baseline defers that crate under D8.4. A failed baseline
+lookup, missing or unreadable result, or zero executed checks fails the
+gate. A tool error other than a fully reported breaking lint also fails
+the gate.
+
+`docs/releases/v<workspace version>.md` may contain at most one fenced code
+block tagged `semver-breaks`. Each nonblank line contains one entry in the
+form `<crate> <lint> <full item path>`. After stripping surrounding ASCII
+whitespace, read the first two ASCII-whitespace-delimited fields as the exact
+crate and lint names. Consume the separator after the second field, then use
+the rest of the line as the complete item path, preserving its internal
+spaces and any reported member of an enclosing type.
+
+Construct the full item path by joining the report's nonempty `path` array
+with `::`. For a member lint, append `::` and the reported member. The
+following table defines the supported lint output shapes.
+
+| Lint                                | Member appended to the joined path            |
+| ----------------------------------- | --------------------------------------------- |
+| `function_missing`                  | None. The path already includes the function. |
+| `enum_variant_missing`              | `variant_name`                                |
+| `inherent_method_missing`           | `method_name`                                 |
+| `trait_method_missing`              | `method_name`                                 |
+| `struct_pub_field_missing`          | `field_name`                                  |
+| `trait_removed_associated_constant` | `associated_constant`                         |
+| `trait_removed_associated_type`     | `associated_type`                             |
+
+For example, the field and variant reports identify
+`release_probe::api::Record::field` and `release_probe::api::Choice::No`.
+A breaking lint outside the table, a malformed path, or a missing or invalid
+member field fails the gate. Extend the table with verified report shapes
+before admitting exceptions for additional lints.
+
+A missing or empty block allows zero breaking reports. A malformed entry or
+block, or a second `semver-breaks` block, fails the gate. Every reported
+breaking lint and affected item must match an entry for its crate, exact lint
+name, and full item path. Every item in a multi-item report needs its own
+match. An unmatched item fails the gate. The human-readable release notes
+explain actual API breaks and how callers migrate.
+
+An extraction merges after the release-bump change puts `main` on the
+unreleased workspace minor above the latest published release and before
+that release is published. The semver gate runs throughout this window,
+which Amendment 27 also applies to step (7). Each extraction supplies
+the D6.2 same-item integration probes and the resolved facade listing.
+When semver-checks reports a preserved re-export as missing, record that
+item under the same lint-match rule and supply the two D6.2 instruments as
+compatibility evidence. Amendment 27's path maps and other requirements for
+actual breaks still apply. The semver workflow, its crate selection and
+lint settings change separately from extractions, as does the workspace
+version.
+
+### D6.4. Measurement population and paired evidence
+
+At base and head, run `cargo metadata --locked --no-deps --format-version 1`.
+Inventory every workspace package's bench, binary, and example targets,
+including auto-discovered targets. Use the union of the two inventories and
+identify before-and-after counterparts when a target moves. Compare each
+package's resolved dependency and enabled-feature graph at the two revisions
+using `cargo tree --locked -e features -p <package>` at each revision. Record the
+platform and feature configuration used for each graph comparison.
+
+The minimum paired measurement set includes both of the following:
+
+1. Every timed region that reaches moved code on either side, directly or
+   through the facade.
+2. Every target in a package whose resolved dependency or feature graph
+   differs between base and head.
+
+Either condition is sufficient. An excluded row documents both the missing
+reachability and the identical package graph. A graph change still requires
+a pair for the target when its timed code has no path to the moved module.
+
+Use paired before-and-after measurements under the execution rules in
+`CLAUDE.md`. For a target outside `bench-compare`'s two packages
+(`lattice-inference` and `lattice-embed`) or without a Criterion baseline,
+collect the paired comparison by hand under the same guidance.
+
+### D6.5. Measurement target ownership
+
+A CPU-only measurement target may live in the crate that owns the measured
+code when its source path is classified in `scripts/bench-measurements.toml`.
+Update the target declaration, inventory and affected CI paths together.
+The existing D6.5 handoff rules apply to a GPU-driving target. It stays in
+`lattice-inference` unless a separate decision and harness change admit its
+new location.
+
+### D8.3. Registry ownership before upload
+
+A release with a first-time package states how its publish was rehearsed.
+The approved owner set is checked into the repository as `(kind, login)`
+entries, with kind `user` or `team`. The account holder alone supplies
+those entries.
+The owner set is independent of any reference crate, and an initially
+unfilled placeholder fails closed.
+
+On every release, `scripts/publish.sh` runs the ownership preflight over
+the complete publish list before its first upload. Use an identifying
+`User-Agent` and successfully read metadata for a known-good crate as a
+registry control in the same pass. For each release name, read the crates.io
+`/api/v1/crates/<name>` metadata and, for a present name, its
+`/api/v1/crates/<name>/owners` endpoint in that pass.
+
+Resolve the prior published tag from the Lattice project remote's tags,
+cross-checked against the published version of the facade crate
+`lattice-inference` on crates.io. Use the remote release tag corresponding
+to that registry version. If the tag, version, or their agreement cannot
+be verified, stop before uploading. A clone's local tag list alone cannot
+establish this baseline.
+
+Classify names using the publish list committed at that tag. Trusted release
+history consists of the project remote's release tags and their committed
+publish lists. For a name absent from the latest list, consult those older
+lists and any rename or removal records committed with them. A name that shipped
+in an earlier release remains previously released after a rename, removal,
+or skipped publication. Treat a name as new only when the release evidence
+supports that classification. Missing or unreadable trusted release
+evidence needed to classify a name halts the release.
+
+- A previously released Lattice name requires a successful metadata read
+  and an observed owner set exactly equal to the approved set. HTTP 404
+  for a previously released name halts the release.
+- A new name requires either a confirmed metadata HTTP 404 with a
+  successful same-pass control or a present name with an observed owner
+  set exactly equal to the approved set.
+- A set with multiple owners or team owners passes when the full set is
+  an exact match. An empty set on a present name, a malformed or refused
+  response, a timeout, an extra or missing owner, an invalid approved
+  set, or a failed control halts the release before any upload.
+
+The publisher emits the preflight receipt before uploads. Include the control
+row and, for each checked crate, each request's HTTP status, the observed
+owners or confirmed absence, and the verdict. Record transport failures
+explicitly when they produce no HTTP status.
+
+After `make publish`, include the saved receipt in the tagged GitHub release
+draft's body before dispatching its asset workflow. Append the same receipt
+to `docs/releases/v<version>.md` in the first post-publish change. A missed
+receipt leaves that release's checklist item outstanding until the record is
+reconciled. Preserve the original preflight evidence and use the release-note
+process to reconcile the record without uploading the published version again.
+
+### D8.4. Joining the semver gate
+
+A workspace crate joins the required D6.2 gate once its first published
+baseline exists. Select the baseline separately for each crate, including
+when a workspace version was skipped on crates.io.
+
 ## Amendment on pinned directory snapshots (2026-12-12)
 
 **Scope.** Extend Amendment 20 D8.1 and the download catalog exception in Amendment 21 item 1.
@@ -1048,20 +1235,25 @@ including generative models. Studio calls that command. Only `lattice-model-io` 
    every block the IANA IPv4 and IPv6 special-purpose address registries mark not globally
    reachable, including 100.64.0.0/10, unique-local fc00::/7 and the loopback, private, link-local,
    multicast, unspecified, documentation and benchmarking ranges. An IPv4-mapped or IPv4-compatible
-   IPv6 address is judged by its IPv4 form. A NAT64 address under 64:ff9b::/96 or 64:ff9b:1::/48 and
-   a 6to4 address under 2002::/16 are judged by the IPv4 address they embed. The check uses the
-   address actually connected rather than a separate lookup, so a second resolution cannot differ
+   IPv6 address is judged by its IPv4 form. A NAT64 address under the well-known prefix 64:ff9b::/96
+   and a 6to4 address under 2002::/16 are judged by the IPv4 address they embed. The local-use
+   translation block 64:ff9b:1::/48 is refused in full, because the address does not identify its
+   translation prefix length. Transfers use a direct connection: proxy settings from the environment
+   are not applied, so the connected address checked here is the destination's own. The check uses
+   the address actually connected rather than a separate lookup, so a second resolution cannot differ
    from the first. No credentials, arbitrary repositories or caller-provided URLs. Tests cover an
    off-list hop, an `http` downgrade, a loopback literal, a private-range literal, a permitted name
    that resolves to a private address, a permitted name that resolves to each of 100.64.0.1,
    ::ffff:127.0.0.1, 64:ff9b::7f00:1 and fc00::1, a permitted name that resolves to a global address
-   and is accepted, and one on-list cross-host hop that succeeds. The existing redirect policy
-   does not enforce this; enforcement lands with the source that implements this amendment.
+   and is accepted, and one on-list cross-host hop that succeeds. The pinned snapshot resolver enforces
+   this policy before handing addresses to the connector.
    Enforce the byte bound during streaming, checking for excess without writing it. Reject a short or
    long body before digest verification. Share the existing staging, locking and checksum machinery.
 4. **Publication.** Honor the by-value `LATTICE_OFFLINE` switch and `default_cache_dir()`, including
    `LATTICE_MODEL_CACHE`. Verify every file on cache hits, including offline hits. Preserve existing
-   directories on mismatch. Publish a fresh directory only after every file passes in hidden staging
+   directories on mismatch. The only unpinned entries allowed at the top level are a regular
+   `.DS_Store` file and a `.cache` directory. Leave both untouched and never inspect their contents.
+   Publish a fresh directory only after every file passes in hidden staging
    on the same volume. Interrupted or failed requests leave no visible partial model. Tests include a
    one-byte excess, a one-byte shortage and a wrong digest on an otherwise complete fixture.
 5. **CLI.** Accept the two Qwen3.5 slugs only in download mode and never load them as encoders.
@@ -1134,8 +1326,8 @@ that moves a struct, a function and an error enum out of a crate and re-exports 
   whether the facade re-exports them by name with `#[doc(inline)]` or by glob. Controls in the same run behaved
   correctly: identical code passed, and a really removed function failed. Re-exports from another crate are not
   followed, so the facade check can neither pass on an extraction nor see moved items afterwards.
-- The repository's semver job checks default features on Linux only, and under 0.x a workspace minor bump makes it
-  skip every check (this is already disclosed by the job itself).
+- The earlier Linux job checked default features. Under 0.x a workspace minor bump made it skip every check.
+  Its disclosure step reported the skip. Amendment 29 requires checks even during that interval.
 
 ## Decisions
 
@@ -1204,10 +1396,11 @@ of three dispositions, in this order of preference:
    method, an associated item, a field) fails that test: members travel with their type, so making one public adds
    it at the facade path and breaks the identical listing D6.2 requires. In an extraction change such a member takes
    disposition 3; making it public is a separate API change after the move.
-3. **Internal**: a free function or extension trait inside `#[doc(hidden)] pub mod __internal` of the new crate,
+3. **Internal**: for callable members, use a free function or extension trait in `#[doc(hidden)] pub mod __internal`,
    called by the facade's code by its full path and never re-exported by the facade. This is for engine-specific glue,
    and for members of re-exported types that other modules still call (for example
    `BpeTokenizer::token_ids_for_content` becomes a free function in `__internal` that calls the crate-private method).
+   For associated constants and associated types, follow the alias rule in Amendment 29 D4.3.
 
 An internal item is never an inherent method of a type the facade re-exports: methods travel with their type, so a
 hidden inherent method would be callable through the facade path. No item is widened without a listed disposition.
@@ -1243,9 +1436,8 @@ New crates add no default features of their own; the facade's defaults are uncha
    `lattice-inference` before the move equals the union over `lattice-inference` and the new crate after it, apart from
    the crate prefix of moved tests. Test targets declared `test = false` or `harness = false` do not answer `--list`, and are accounted for by name.
    The counts are stated in the change, and every CI feature-matrix job passes.
-2. **Same public surface.** Because `cargo semver-checks` does not follow re-exports from another crate (Context),
-   the repository's semver job reports the moved items as missing on an extraction change. The change states this and
-   carries two instruments instead:
+2. **Same public surface.** Follow Amendment 29 D6.2 for the semver gate. Because the checker can report
+   preserved re-exports as missing (Context), each extraction supplies two additional instruments:
    - an integration test in `lattice-inference` that names every moved public item through both its facade path and
      its new crate path and proves they are the same item (for types, by assigning one to the other; for traits and
      functions, by use), together with the trait bounds callers rely on (`Send`, `Sync`, `std::error::Error`, `From`
@@ -1253,22 +1445,14 @@ New crates add no default features of their own; the facade's defaults are uncha
    - a listing of the facade's public items that resolves re-exports across the workspace's rustdoc JSON, identical
      before and after the move.
 
-   Clearing the semver job. The job is part of the required gate, and against a published release of the same
-   version it fails on an extraction change, because it reports the moved items as missing. An extraction change
-   therefore merges only while `main`'s workspace version is an unreleased minor above the latest published release,
-   that is, after the release-bump change for the release that will publish the new crates and before that release is
-   published. In that state the job runs zero checks under 0.x versioning, and its disclosure step reports that
-   (Context). The two instruments above are then that change's public-surface gate, and their outputs are pasted in the
-   change. An extraction change never edits the semver job, its package list or its lint levels, and never bumps the
-   workspace version itself.
+   The before-and-after listing comparison is a review-time artifact attached to the extraction PR.
+   Include the integration test result with that evidence. Amendment 29 D6.2 governs the merge window
+   and the separate changes to the workflow and workspace version.
 3. **Clippy and docs.** `cargo clippy` with `-D warnings` on the CI feature sets, and the CI rustdoc command with its
    broken-link lints over the whole workspace, so links in the new crate are checked too. The CI rustdoc job does not
    block merges, so the change runs that command itself and states that it passed.
-4. **Measurement.** The bench-compare disposition follows the reachability rules in `CLAUDE.md` ("Keep the Machine
-   Quiet During A/B Runs"). A moved module that a declared measurement target reaches gets a before/after comparison of that target. A
-   move also changes build inputs (manifests, crate boundaries). Under `CLAUDE.md` the structural waiver applies only
-   when build inputs are identical, so reachability cannot waive a build-input change: a declared target that the
-   changed build inputs can affect is measured before and after.
+4. **Measurement.** Use Amendment 29 D6.4 to inventory, select and pair targets. Record both reasons
+   for each exclusion and map moved targets between revisions. An unmatched required pair remains outstanding.
 5. **CI reach.** Workflow path filters that select work by source path (for example the end-to-end parity gate,
    which watches `crates/inference/src/**` and `crates/embed/src/**`) are extended to the new crate's paths in the same
    change, so moved code keeps triggering the gates it triggered before. The same holds for checked-in lists that
@@ -1281,6 +1465,7 @@ New crates add no default features of their own; the facade's defaults are uncha
    the same change. The measurement harness admits targets of `lattice-inference` only, so moving a GPU-driving
    target into another crate also needs a harness change, which is itself a build input; that move waits for its own
    decision rather than riding an extraction.
+   Amendment 29 D6.5 specifies where CPU-only targets may live.
 6. **Pure move.** No logic, signature or name changes in the same change beyond what D3 to D5 require. Renames and API
    redesigns are separate changes after the move lands.
 
@@ -1301,16 +1486,9 @@ narrower crate in their own changes. A CI check over `cargo metadata` fails if a
    tokenizer the order becomes: `lattice-fann`, `lattice-transport`, `lattice-inference-core`; then
    `lattice-tokenizer`; then `lattice-inference`; then `lattice-embed`, `lattice-tune`, with an index wait between
    tiers.
-3. A crate that has never been published cannot be resolved from the registry, so a registry-backed dry run of its
-   dependents fails until it exists. The first release with a new crate states how its publish was rehearsed.
-   Because a dry run also passes when someone else already owns the name, that release re-checks on crates.io,
-   immediately before the first upload, that each new name is still unowned or owned by the account that publishes
-   the existing lattice crates. The check reads `https://crates.io/api/v1/crates/<name>` and its `owners` endpoint
-   with an identifying `User-Agent`, in the same pass as a control read of a crate that is known to exist. Only a
-   404 for the name, with the control read succeeding, counts as unowned. A refused, unreadable or timed-out answer,
-   a failed control read, or an owner other than that account stops the release before anything is uploaded.
-4. A new crate joins the semver job's package list in the first change after its first release, when a baseline
-   exists. From then on the extracted crate is checked directly, which is where its API is now defined.
+3. Apply Amendment 29 D8.3 to every release. A first-time package cannot resolve from the registry until
+   it is published. Record the rehearsal and the preflight receipt as specified there.
+4. Apply Amendment 29 D8.4 to select and check each crate's own baseline.
 
 ### D9. Order
 
@@ -1348,7 +1526,6 @@ first.
 - Review scope for tokenizer, grammar and format work shrinks to the crate that owns it, and so does compile scope
   for a consumer that depends on the narrow crate directly. Inside the workspace an edit to an extracted crate still
   rebuilds the facade and everything that depends on it, because the facade depends on every extracted crate (D1).
-- The semver job on `lattice-inference` reports moved items as missing and cannot check them through the facade
-  (Context); extraction changes clear it by the rule in D6.2. Those items are checked on their
-  own crates after first release (D8.4), and the facade's surface by the D6.2 instruments.
+- An extraction follows D6.2 as amended by Amendment 29. The facade probes and resolved listing supplement
+  semver checks, which also cover each extracted crate once it has a published baseline (D8.4).
 - Internal glue modules (D4.3) are a cost that should fall over time as consumers move.

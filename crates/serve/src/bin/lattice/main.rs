@@ -63,6 +63,14 @@ With -p, the prompt is used literally and stdin is not read."#)]
         /// Maximum tokens to generate per response
         #[arg(long, default_value = "256")]
         max_tokens: usize,
+        /// Limit thinking tokens in addition to --max-tokens. Zero keeps the default.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            allow_negative_numbers = true
+        )]
+        reasoning_budget: usize,
         /// Sampling temperature
         #[arg(long, default_value = "0.7")]
         temperature: f32,
@@ -111,6 +119,14 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// Maximum tokens to generate per request (default when request omits max_tokens)
         #[arg(long, default_value = "256")]
         max_tokens: usize,
+        /// Default thinking token budget when thinking is enabled. Zero leaves it unset.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            allow_negative_numbers = true
+        )]
+        reasoning_budget: usize,
         /// Model identifier echoed in responses (defaults to the model path basename)
         #[arg(long)]
         model_id: Option<String>,
@@ -478,12 +494,14 @@ async fn main() {
             model,
             prompt,
             max_tokens,
+            reasoning_budget,
             temperature,
             tokenizer_dir,
         } => {
             chat::run_chat(
                 &model,
                 max_tokens,
+                reasoning_budget,
                 temperature,
                 tokenizer_dir.as_deref(),
                 prompt.as_deref(),
@@ -500,6 +518,7 @@ async fn main() {
             host,
             port,
             max_tokens,
+            reasoning_budget,
             model_id,
             tokenizer_dir,
             max_pending,
@@ -543,10 +562,13 @@ async fn main() {
             let selected = match lattice_serve::serving_provider::select(
                 evidence,
                 lattice_serve::serving_provider::ServingEntry::Lattice,
-            ) {
+            )
+            .map_err(|error| error.message())
+            .and_then(|selected| selected.with_lattice_reasoning_budget(reasoning_budget))
+            {
                 Ok(selected) => selected,
                 Err(error) => {
-                    eprint!("{}", error_diagnostic(&error.message()));
+                    eprint!("{}", error_diagnostic(&error));
                     std::process::exit(1);
                 }
             };
@@ -974,6 +996,7 @@ mod chat_prompt_cli_tests {
             model,
             prompt,
             max_tokens,
+            reasoning_budget,
             temperature,
             tokenizer_dir,
         } = parse_chat(&[]).unwrap()
@@ -983,6 +1006,7 @@ mod chat_prompt_cli_tests {
         assert_eq!(model, "/models/example");
         assert!(prompt.is_none());
         assert_eq!(max_tokens, 256);
+        assert_eq!(reasoning_budget, 0);
         assert_eq!(temperature, 0.7);
         assert!(tokenizer_dir.is_none());
     }
@@ -1034,6 +1058,42 @@ mod chat_prompt_cli_tests {
                 parse_chat(&[flag]).is_err(),
                 "{flag} accepted without a prompt"
             );
+        }
+    }
+
+    #[test]
+    fn reasoning_budget_is_an_unsigned_chat_and_serve_option_only() {
+        use clap::CommandFactory;
+        for sub in Cli::command().get_subcommands() {
+            assert_eq!(
+                sub.get_arguments()
+                    .any(|a| a.get_long() == Some("reasoning-budget")),
+                matches!(sub.get_name(), "chat" | "serve")
+            );
+        }
+        for name in ["chat", "serve"] {
+            let parse = |args: &[&str]| {
+                let mut argv = vec!["lattice", name, "--model", "unused"];
+                argv.extend_from_slice(args);
+                Cli::try_parse_from(argv).map(|cli| match cli.command {
+                    Command::Chat {
+                        reasoning_budget, ..
+                    }
+                    | Command::Serve {
+                        reasoning_budget, ..
+                    } => reasoning_budget,
+                    _ => panic!("unexpected command"),
+                })
+            };
+            assert_eq!(parse(&[]).unwrap(), 0);
+            for n in [0, 17, usize::MAX] {
+                assert_eq!(parse(&["--reasoning-budget", &n.to_string()]).unwrap(), n);
+            }
+            for invalid in ["-1", "bad", "1.5", "", &format!("{}0", usize::MAX)] {
+                let error = parse(&["--reasoning-budget", invalid]).unwrap_err();
+                assert!(error.to_string().contains("--reasoning-budget"), "{error}");
+            }
+            assert!(parse(&["--reasoning-budget"]).is_err());
         }
     }
 
