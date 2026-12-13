@@ -424,10 +424,7 @@ const SNAPSHOTS: &[Snapshot] = &[
 /// directory overrides are never installation targets.
 #[doc(hidden)]
 pub fn ensure_pinned_snapshot(slug: &str) -> Result<PathBuf, InferenceError> {
-    let snapshot = SNAPSHOTS
-        .iter()
-        .find(|s| s.slug == slug)
-        .ok_or_else(|| InferenceError::UnsupportedModel(slug.to_owned()))?;
+    let snapshot = pinned_snapshot(slug)?;
     let cache = crate::default_cache_dir()?;
     let offline = crate::env_switch_enabled("LATTICE_OFFLINE");
     let dir = cache.join(slug);
@@ -447,6 +444,23 @@ pub fn ensure_pinned_snapshot(slug: &str) -> Result<PathBuf, InferenceError> {
         snapshot.install(&cache, |url| download_body(&agent, url))?;
         Ok(dir)
     }
+}
+
+fn pinned_snapshot(slug: &str) -> Result<&'static Snapshot, InferenceError> {
+    SNAPSHOTS
+        .iter()
+        .find(|s| s.slug == slug)
+        .ok_or_else(|| InferenceError::UnsupportedModel(slug.to_owned()))
+}
+
+/// Verify a pinned snapshot in the local cache without downloading or installing it.
+/// Only an absent directory for a known slug returns `None`. Unknown slugs and
+/// entries that fail verification return errors.
+#[doc(hidden)]
+pub fn cached_pinned_snapshot(slug: &str) -> Result<Option<PathBuf>, InferenceError> {
+    let snapshot = pinned_snapshot(slug)?;
+    let dir = crate::default_cache_dir()?.join(slug);
+    Ok(snapshot.cached(&dir, false)?.then_some(dir))
 }
 
 impl Snapshot {

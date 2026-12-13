@@ -1902,6 +1902,10 @@ fn snapshot_catalog_is_closed() {
             ensure_pinned_snapshot(slug),
             Err(InferenceError::UnsupportedModel(_))
         ));
+        assert!(matches!(
+            cached_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
     }
     let mut slugs = std::collections::HashSet::new();
     for model in SNAPSHOTS {
@@ -1966,6 +1970,7 @@ fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
     std::fs::write(&model, MODEL_FIXTURE).unwrap();
     assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
     std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
     assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
 
     let finder = dir.join(".DS_Store");
