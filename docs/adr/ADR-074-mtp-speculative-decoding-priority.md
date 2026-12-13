@@ -234,3 +234,71 @@ throughput. The MoE panic remains in the method, and selector presence rather th
 value `1` activates it. [ADR-090](ADR-090-shared-decoder-generation.md) proposes retaining this
 route as an explicit legacy exclusion pending its separate validation/disposition. The original
 throughput and weight-basis caveats here remain in force; no new runtime result is reported.
+
+## Amendment 1 (2026-12-12) · Paired hidden-state study for #1832
+
+The following protocol was frozen before measurement on 2026-12-12 at 22:10 UTC.
+It covers the acceptance question in E2 and the taps in ADR-051 amendments 2 and 3.
+The throughput decision in E1 remains separate. This amendment contains no result.
+
+### Inputs
+
+The [prompt file](../bench_results/mtp-taps-prompts.jsonl) is UTF-8 with LF endings
+and a final LF. Its SHA-256 is
+`c2fbb3d96d3b5c6a7ed4999548c12396e50667a12cbdc963326746de1b6da5ef`.
+Use all 24 authored prompts, six per group (explain, narrative, code, structured).
+The two additional diagnostic prompts are excluded from the decision. The issue
+abbreviates the A sequence, so these are named proxies using sixteen space-separated
+As and counting 1–8. Preserve the exact bytes.
+
+Render every prompt three ways with the same tokenizer and no system text. Archive
+the prompt bytes and token IDs before measurement. Escaped newlines denote LF.
+
+1. Built-in nonthinking user turn.
+2. `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n`
+3. The same as (2) ending at `<think>\n`.
+
+If (1) coincides with another rendering on token IDs, score it once and report
+the alias. Keep every prompt.
+
+### Procedure
+
+Use the M4 mini under the Metal measurement lock. Record the hardware, environment,
+source revision and the hashes of any disposable patches, tokenizer, configuration,
+projection, weights and rotation sidecar. Check the E2 weight basis on each actual
+artifact first. Pair plain Q4 and QuaRot Q4 separately. The latter needs the f16 FC
+projection and original final norm scale. A BF16 leg requires a loader that actually
+admits the head. Report unavailability explicitly. Report legacy rotated checks
+separately.
+
+Compare the production post-final tap to an instrument-only pre-final tap on the same
+loaded tensors. Keep the checkpoint and target fixed. Add no public switch. Disable
+self-speculation and batch verification. Use sequential greedy K=1, temperature zero,
+top-k 1, top-p 1, no penalties, seed 42. Stop at 30 generated IDs or normal EOS.
+Reset state for every arm and input. Alternate arm order by row and reverse on a
+second pass. Repeat disagreement, fallback, missing tap or weights, any mismatch in
+generated IDs or stop reason against MTP-off greedy, or a missing score invalidates
+a positive finding. Preserve the first differing round and raw failures.
+
+For each target-only trajectory `x1..xn`, compare both draft argmaxes at identical
+prefixes `x1..xi` against `x(i+1)` for `i=1..n−1` using forced one-token advances.
+Report top-1 match, token 198 and copy-last frequencies. Exclude EOS after termination
+and bonus tokens. Separately report live accepted and drafted rounds, skipped
+opportunities and fallbacks, with exact target equality for both live paths. Align
+by prefix. Every live draft must match its forced draft at the same prefix. Isolate
+and explain any discrepancy before use. Flag a row with fewer than eight eligible
+positions or fewer than four distinct target IDs as low diversity. This keeps the result
+exploratory. Do not replace the row. Release all rows including diagnostics.
+
+### Decision
+
+Decision is descriptive for this set only. For each checkpoint, average post minus
+pre match rates equally over unique renders within prompt, then prompts within group,
+then groups. Report raw counts, prompt wins/ties/losses, each group and rendering,
+and live-rate deltas weighted the same way. Label general improvement on the Q4 pair
+only if both give >=2 percentage points overall, more prompt wins than losses, no
+group or rendering loses >2 points, and the aggregate live acceptance change on each
+is nonnegative. Otherwise report mixed, null or regression per format. No change of
+tap by this experiment, no throughput conclusion, no #1832 closure or BF16 claim by
+implication. Separate ADR-074 E1 throughput and any instrument patch require review
+first.

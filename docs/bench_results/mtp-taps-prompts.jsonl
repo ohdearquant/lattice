@@ -1,0 +1,26 @@
+{"id":"explain-1","prompt":"Explain how a bicycle shifts gears to a curious ten-year-old. Use three sentences."}
+{"id":"explain-2","prompt":"Describe what makes bread rise, from mixing to baking, in one short paragraph."}
+{"id":"explain-3","prompt":"Why does the Moon appear to change shape over a month? Give two reasons a common guess might be wrong."}
+{"id":"explain-4","prompt":"Compare a subway map and a street map for a traveler who is new in town."}
+{"id":"explain-5","prompt":"Explain why a metal spoon feels colder than a wooden one in the same room."}
+{"id":"explain-6","prompt":"Describe how a rain gauge works and what could make its reading inaccurate."}
+{"id":"narrative-1","prompt":"Write the opening paragraph of a story set inside a quiet clock shop during a thunderstorm."}
+{"id":"narrative-2","prompt":"Write a postcard from a mountain train. Mention the view, the conductor, and a delay."}
+{"id":"narrative-3","prompt":"A gardener finds a key under a tomato plant. Tell what happens next in four sentences."}
+{"id":"narrative-4","prompt":"Write a short conversation between a lighthouse keeper and a sailor lost in fog."}
+{"id":"narrative-5","prompt":"Describe a busy bakery in the hour before opening, using sounds and smells."}
+{"id":"narrative-6","prompt":"Draft a brief invitation to our neighborhood picnic with a weather backup plan."}
+{"id":"code-1","prompt":"Write a Rust function that returns the second largest distinct number in a slice of i32. Include an example."}
+{"id":"code-2","prompt":"Write a Python function that groups books by author, preserving input order. Include a sample call."}
+{"id":"code-3","prompt":"Write a SQL query returning each department and its average salary for departments with at least three employees. Explain the joins."}
+{"id":"code-4","prompt":"Write a Swift function that formats seconds as hours, minutes, and seconds. Include tests for zero and one hour."}
+{"id":"code-5","prompt":"Write JavaScript that merges two sorted integer arrays without mutating either input. Include an example."}
+{"id":"code-6","prompt":"Write a small HTML table of three cities with population and country. Include column headings."}
+{"id":"structured-1","prompt":"Return a JSON array of four planets with name, order from the sun, and whether each has rings. No prose."}
+{"id":"structured-2","prompt":"Create a CSV with columns city,country,continent,language for seven different cities. Include the header."}
+{"id":"structured-3","prompt":"List the squares of the integers from 11 through 23, one equation per line."}
+{"id":"structured-4","prompt":"Define five common musical terms using a Markdown table with two columns."}
+{"id":"structured-5","prompt":"Return a JSON object with keys Monday through Sunday and two different vegetarian meals per day."}
+{"id":"structured-6","prompt":"Give an ordered list of eight steps for folding a paper airplane, with a short verb phrase for each step."}
+{"id":"diag-repeat","prompt":"Continue this exact pattern with no other text: A A A A A A A A A A A A A A A A"}
+{"id":"diag-count","prompt":"Continue this exact pattern with no other text: 1 2 3 4 5 6 7 8"}
