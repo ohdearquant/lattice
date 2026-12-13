@@ -77,6 +77,19 @@ struct ModelInfo: Identifiable, Equatable {
     var adapters: [AdapterInfo] = []
     var canTrain = false
     var imageAlignment: Int?
+
+    func supportsChat(useGPU: Bool) -> Bool {
+        !isEmbedding && (format == .bf16 || (useGPU && format.isQuantized))
+    }
+
+    // Honest hardware label, snapshotted at send time, never changes after dispatch.
+    func chatTurn(prompt: String, config: GenConfig, thinking: Bool) -> ChatTurn {
+        let formatName = format == .quarot ? "Q4 rotated" : format.rawValue.lowercased()
+        let backend = config.useGPU ? "GPU Metal" : "CPU"
+        return ChatTurn(prompt: prompt, modelName: name, retryConfig: config,
+                        inferenceLabel: "\(backend) \(formatName)", prefilledOpenThink: thinking)
+    }
+
     var chatAdapters: [AdapterInfo] {
         guard !isEmbedding else { return [] }
         return adapters.filter { adapter in

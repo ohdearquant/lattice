@@ -84,19 +84,22 @@ struct ChatScreen: View {
     // MARK: Store-backed derived helpers
 
     // CPU mode (generate_lora): bf16 only — generate_lora loads from_safetensors.
-    // GPU mode (chat_metal): bf16 + q4 — Metal path supports both formats.
+    // GPU mode (chat_metal): bf16, plain Q4 and rotated Q4.
     // Embedding models are never generative; excluded in both modes.
-    private var chatModels: [ModelInfo] {
-        if store.chatUseGPU {
-            store.models.filter { $0.format == .bf16 || $0.format == .q4 }
-        } else {
-            store.models.filter { $0.format == .bf16 }
-        }
+    var chatModels: [ModelInfo] { store.models.filter { $0.supportsChat(useGPU: store.chatUseGPU) } }
+
+    var selectedModel: ModelInfo? {
+        guard let model = store.model(named: store.chatSelectedModelName),
+              model.supportsChat(useGPU: store.chatUseGPU) else { return nil }
+        return model
     }
 
-    private var selectedModel: ModelInfo? {
-        if let m = chatModels.first(where: { $0.name == store.chatSelectedModelName }) { return m }
-        return chatModels.first
+    var metalChoice: ModelInfo? {
+        guard !store.chatUseGPU else { return nil }
+        let name = store.chatSelectedModelName
+        let choice = name.isEmpty ? store.targetModel : store.model(named: name)
+        guard let model = choice, !model.isEmbedding, model.format.isQuantized else { return nil }
+        return model
     }
 
     // isRunning: true while a single-mode run is in-flight.
@@ -159,7 +162,7 @@ struct ChatScreen: View {
         }
         .onAppear { applyDefaults() }
         .onChange(of: store.models) { _, _ in applyDefaults() }
-        .onChange(of: store.chatSelectedModelName) { _, _ in
+        .onChange(of: selectedModel?.id) { _, _ in
             // Picking a different model resets the sampling knobs to that model's recommended
             // defaults (from its generation_config.json). Manual edits hold until the next switch.
             if let model = selectedModel { applySamplingDefaults(for: model) }
@@ -314,15 +317,16 @@ struct ChatScreen: View {
 
                 VStack(spacing: 0) {
                     // Model picker — menu (may have many options; segmented would overflow)
+                    let names = chatModels.map(\.name)
                     ParamRowMenu(
                         label: "Model",
-                        options: chatModels.map(\.name),
+                        options: names,
                         selection: Binding(
                             get: { store.chatSelectedModelName },
                             set: { store.chatSelectedModelName = $0 }
                         )
                     )
-                    .disabled(chatModels.count <= 1)
+                    .disabled(names.isEmpty || (names.count == 1 && names.first == store.chatSelectedModelName))
 
                     // Backend — segmented CPU/GPU (two options; segmented is correct)
                     ParamRowPicker(
@@ -640,7 +644,7 @@ struct ChatScreen: View {
                 .foregroundStyle(Theme.Palette.signal)
 
             VStack(spacing: 6) {
-                Text(selectedModel?.name ?? "No model loaded")
+                Text(selectedModel?.name ?? metalChoice?.name ?? "No model loaded")
                     .font(Theme.Fonts.display(22, .bold))
                     .foregroundStyle(Theme.Palette.ink)
                     .multilineTextAlignment(.center)
@@ -650,7 +654,7 @@ struct ChatScreen: View {
                     .multilineTextAlignment(.center)
             }
 
-            if selectedModel != nil {
+            if selectedModel != nil || metalChoice != nil {
                 exampleChips
             } else {
                 Button("Get a model") { store.getModelsPresented = true }
@@ -665,6 +669,7 @@ struct ChatScreen: View {
 
     // Subline under the model name: params · size · "private and offline" — honest, no theater.
     private var heroSubline: String {
+        if metalChoice != nil { return "Select GPU below to chat with this Q4 copy." }
         guard let m = selectedModel else {
             return "Add a model to start chatting locally. Private and offline, no account."
         }
@@ -887,8 +892,8 @@ struct ChatScreen: View {
                     .foregroundStyle(Theme.Palette.error)
             }
 
-            // Hardware label while generating, before tok/s is known.
-            if turn.tokensPerSecond == nil, let label = turn.inferenceLabel, turn.status == .running {
+            // Keep the label when a run has no rate to report.
+            if turn.tokensPerSecond == nil, let label = turn.inferenceLabel {
                 Text(label)
                     .font(Theme.Fonts.caption)
                     .foregroundStyle(Theme.Palette.textTertiary)
@@ -905,24 +910,25 @@ struct ChatScreen: View {
     @ViewBuilder
     private func metricsRow(_ turn: ChatTurn) -> some View {
         if let tps = turn.tokensPerSecond {
-            HStack(spacing: 6) {
-                if let label = turn.inferenceLabel {
-                    metricPill(hardwareTag(label), highlighted: false)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if let label = turn.inferenceLabel {
+                        metricPill(label, highlighted: false)
+                    }
+                    metricPill(tpsText(tps), highlighted: true)
+                    if let pt = turn.promptTokens {
+                        metricPill("\(pt.formatted()) prompt", highlighted: false)
+                    }
+                    if let rt = turn.reasoningTokens, rt > 0 {
+                        metricPill("\(rt.formatted()) reasoning", highlighted: false)
+                    }
+                    if let rp = turn.responseTokens {
+                        metricPill("\(rp.formatted()) reply", highlighted: false)
+                    }
+                    if let ms = turn.totalMs {
+                        metricPill(String(format: "%.1f s", ms / 1000.0), highlighted: false)
+                    }
                 }
-                metricPill(tpsText(tps), highlighted: true)
-                if let pt = turn.promptTokens {
-                    metricPill("\(pt.formatted()) prompt", highlighted: false)
-                }
-                if let rt = turn.reasoningTokens, rt > 0 {
-                    metricPill("\(rt.formatted()) reasoning", highlighted: false)
-                }
-                if let rp = turn.responseTokens {
-                    metricPill("\(rp.formatted()) reply", highlighted: false)
-                }
-                if let ms = turn.totalMs {
-                    metricPill(String(format: "%.1f s", ms / 1000.0), highlighted: false)
-                }
-                Spacer(minLength: 0)
             }
             .padding(.top, 2)
         }
@@ -991,12 +997,6 @@ struct ChatScreen: View {
         }
         .buttonStyle(LatticeSecondaryButtonStyle())
         .disabled(store.jobsRunning > 0)
-    }
-
-    private func hardwareTag(_ label: String) -> String {
-        if label.hasPrefix("GPU") { return "GPU" }
-        if label.hasPrefix("CPU") { return "CPU" }
-        return label
     }
 
     private func tpsText(_ tps: Double) -> String {
@@ -1096,7 +1096,7 @@ struct ChatScreen: View {
 
     private var composerPlaceholder: String {
         if let name = selectedModel?.name { return "Message \(name)…" }
-        return "Message…"
+        return metalChoice == nil ? "Message…" : "Select GPU to use this Q4 copy…"
     }
 
     // Reasoning on/off — when off, a closed <think></think> is injected so the model answers
@@ -1226,15 +1226,11 @@ struct ChatScreen: View {
     // MARK: - Actions
 
     private func applyDefaults() {
-        if store.chatSelectedModelName.isEmpty ||
-           chatModels.first(where: { $0.name == store.chatSelectedModelName }) == nil {
-            let target = store.targetModel
-            if let t = target, t.format == .bf16 {
-                store.chatSelectedModelName = t.name
-            } else {
-                store.chatSelectedModelName = chatModels.first?.name ?? ""
-            }
-        }
+        guard selectedModel == nil else { return }
+        let choices = chatModels
+        let target = store.targetModel?.id
+        let preferred = choices.first { $0.id == target }
+        store.chatSelectedModelName = (preferred ?? choices.first)?.name ?? ""
     }
 
     /// Load a model's recommended sampling defaults from its `generation_config.json` whenever
@@ -1340,7 +1336,6 @@ struct ChatScreen: View {
             return n > 0 ? n : nil
         }()
         let chatMLPrompt = renderChatML(newUserText: rawUserText, enableThinking: store.chatEnableThinking)
-        let useGPU = store.chatUseGPU
 
         var cfg = store.chatConfig(for: model)
         cfg.prompt = chatMLPrompt
@@ -1352,18 +1347,10 @@ struct ChatScreen: View {
         cfg.repetitionPenalty = repetitionPenalty
         cfg.reasoningBudget = reasoningBudget
 
-        // Honest hardware label — snapshotted at send time, never changes after dispatch.
-        // "GPU Metal q4" / "GPU Metal bf16" / "CPU bf16"
-        let inferenceLabel = useGPU ? (model.format == .q4 ? "GPU Metal q4" : "GPU Metal bf16") : "CPU bf16"
-
-        var turn = ChatTurn(prompt: rawUserText)
-        turn.modelName = model.name
-        turn.retryConfig = cfg
-        turn.inferenceLabel = inferenceLabel
         // Thinking-on prefills an open <think> into the prompt (renderChatML), so a truncated
         // reasoning stream is tagless. Snapshot the mode so finalization treats such a stream
         // as unfinished reasoning rather than the answer (prevents history poisoning).
-        turn.prefilledOpenThink = store.chatEnableThinking
+        let turn = model.chatTurn(prompt: rawUserText, config: cfg, thinking: store.chatEnableThinking)
         let turnID = turn.id
         store.chatTurns.append(turn)
         store.chatAwaitingTurnID = turnID

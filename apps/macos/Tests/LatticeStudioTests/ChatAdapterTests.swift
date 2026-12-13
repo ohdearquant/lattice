@@ -87,6 +87,46 @@ import XCTest
         XCTAssertNil(copy.generationSettings)
     }
 
+    func testMetalTargetAndTurnKeepTheSelectedCopy() throws {
+        let (store, base, _, _) = try fixture()
+        let screen = ChatScreen(store: store)
+        var copy = base
+        copy.name += "-q4-quarot"
+        copy.path = base.path.deletingLastPathComponent().appendingPathComponent(copy.name)
+        copy.format = .quarot
+        var plain = base
+        plain.name += "-q4"
+        plain.path = base.path.deletingLastPathComponent().appendingPathComponent(plain.name)
+        plain.format = .q4
+        var encoder = base
+        encoder.name = "encoder"
+        encoder.path = base.path.deletingLastPathComponent().appendingPathComponent(encoder.name)
+        encoder.isEmbedding = true
+        store.models = [base, plain, copy, encoder]
+        let cpu = base.chatTurn(prompt: "Hi", config: store.chatConfig(for: base), thinking: false)
+        XCTAssertEqual(cpu.inferenceLabel, "CPU bf16")
+        store.selectSidebarModel(copy)
+        XCTAssertEqual(screen.chatModels.map(\.name), [base.name])
+        XCTAssertNil(screen.selectedModel)
+        XCTAssertEqual(screen.metalChoice?.name, copy.name)
+        store.chatUseGPU = true
+        XCTAssertNil(screen.metalChoice)
+        XCTAssertEqual(screen.chatModels.map(\.name), [base.name, plain.name, copy.name])
+        for (model, label) in [(copy, "GPU Metal Q4 rotated"), (plain, "GPU Metal q4"), (base, "GPU Metal bf16")] {
+            store.selectSidebarModel(model)
+            let visible = try XCTUnwrap(screen.selectedModel)
+            let turn = visible.chatTurn(prompt: "Hi", config: store.chatConfig(for: visible), thinking: true)
+            XCTAssertEqual(turn.modelName, store.chatSelectedModelName)
+            XCTAssertEqual(turn.retryConfig?.modelDir, model.path)
+            XCTAssertEqual(turn.inferenceLabel, label)
+            XCTAssertTrue(turn.prefilledOpenThink)
+        }
+        for name in ["missing", encoder.name] {
+            store.chatSelectedModelName = name
+            XCTAssertNil(screen.selectedModel)
+        }
+    }
+
     func testBaseIsDefaultAndRetryKeepsExactChoiceAndBudget() throws {
         let (store, model, adapter, file) = try fixture()
         let base = store.chatConfig(for: model)
