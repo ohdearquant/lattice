@@ -645,9 +645,17 @@ fn step_output_is_pinned_on_a_fixture_that_can_see_the_aux_term() {
         .map(|v| v.to_bits())
         .collect();
 
+    // Scalar accumulation starts at the bias. The SIMD paths add it after the dot product.
+    let expected: [u32; 4] = if cfg!(all(
+        feature = "simd",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )) {
+        [1035781587, 1001842595, 3181957232, 3167838379]
+    } else {
+        [1035781585, 1001842594, 3181957231, 3167838377]
+    };
     assert_eq!(
-        bits,
-        vec![1035781587, 1001842595, 3181957232, 3167838379],
+        bits, expected,
         "step() must be bit-identical to its pre-refactor form on a \
              fixture with non-uniform route frequencies"
     );
