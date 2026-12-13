@@ -36,6 +36,9 @@ design studies in the historical record.
    skips the sibling lookup, while Serve ignores that variable. Look for
    generation settings in the selected folder first. Recognize both QuaRot
    naming orders. Remove a conversion suffix only at the end of a folder name.
+   On Metal, Chat offers both plain and rotated Q4 copies and keeps the selected
+   copy as its target. Label the active format on each turn. Conversion alone
+   does not establish the model’s quality.
 3. **Train.** Create a LoRA via `train_grad_full --save`. Choose data, layer
    scope, steps and rank. Show real train, sample and held-out negative log
    likelihood when printed, the run controls, history and saved adapter.
