@@ -121,6 +121,26 @@ through the engine’s model overrides where needed. No automatic transfer on
 Compare. Display only a complete matching result after successful exit.
 Support cancellation and show an actionable reason when the run fails.
 
+### Trying local endpoints
+
+Use the standalone `lattice_serve` already launched by Studio. Offer a local
+BERT encoder with `--embedding-model` at startup. Show connection state,
+endpoint examples and the request log. Read `/health` as plain text,
+`/v1/models` and `/v1/lora` as JSON and `/metrics` as Prometheus text.
+Provide explicit non-streaming POST examples for `/v1/chat/completions`
+and `/v1/embeddings` and explicit adapter load by path and unload by ID.
+Only offer adapters from the running base model’s library.
+
+Show status, response, elapsed time, and what to do on errors. No automatic
+writes. Scope all actions to the current ready child on loopback. Refuse
+redirects. Limit response size and cancellation lifetime to that launch.
+Refresh adapter state after acknowledged changes. Use local fixtures for tests.
+Offer a non-streaming text example for `POST /v1/messages` with a
+positive token limit and no thinking.
+Show when the embedding model comes from
+`LATTICE_SERVE_EMBEDDING_MODEL` and let an explicit local choice
+take precedence.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).

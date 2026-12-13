@@ -134,8 +134,13 @@ struct ModelInfo: Identifiable, Equatable {
         (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
     }
 
-    var canEmbedText: Bool {
-        format == .embedding && isEmbedding && hasTokenizer && curatedCatalog.contains { $0.isEmbedding && $0.id == name.lowercased() }
+    var canServe: Bool { supportsChat(useGPU: true) }
+    var canEmbedText: Bool { encoder != nil }
+    var canServeEmbeddings: Bool { encoder?.purpose == .bert }
+
+    private var encoder: CuratedModel? {
+        guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
+        return curatedCatalog.first { $0.isEmbedding && $0.id == name.lowercased() }
     }
 }
 
@@ -211,7 +216,7 @@ struct AdapterInfo: Identifiable, Equatable {
 // MARK: - Curated model catalog (Get Models sheet)
 
 struct CuratedModel: Identifiable {
-    enum Purpose { case chat, text }
+    enum Purpose { case chat, bert, text }
     let repo: String
     let title: String
     let detail: String
@@ -235,17 +240,17 @@ struct CuratedModel: Identifiable {
 }
 
 let curatedCatalog: [CuratedModel] = [
-    .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130),
+    .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130, .bert),
     .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, Q4, LoRA and image embeddings", 1760, .chat, requiresConfig: true),
     .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text embeddings · 768 dimensions", 1520, requiresConfig: true),
-    .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90),
-    .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 470),
+    .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90, .bert),
+    .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 470, .bert),
     .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, Q4, LoRA and image embeddings", 4560, .chat, requiresConfig: true),
-    .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440),
-    .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1300),
-    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1100, requiresConfig: true),
+    .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440, .bert),
+    .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1300, .bert),
+    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1100, .bert, requiresConfig: true),
     .init("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
-          "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", 470),
+          "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", 470, .bert),
     .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", 1200, requiresConfig: true),
     .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", 8060, requiresConfig: true),
 ].sorted {

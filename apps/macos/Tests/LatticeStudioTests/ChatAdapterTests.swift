@@ -45,7 +45,7 @@ import XCTest
         copy.format = .q4
         copy.hasTokenizer = false
         let chat = ["--model-dir", copy.path.path]
-        let daemon = ["--model", copy.path.path, "--port", "11435"]
+        let daemon = ["--model", copy.path.path, "--host", "127.0.0.1", "--port", "11435"]
         let flag = ["--tokenizer-dir", model.path.path]
         let tokenEnv = ["LATTICE_TOKENIZER_DIR": "/test/my tokenizer"]
         store.chatUseGPU = true

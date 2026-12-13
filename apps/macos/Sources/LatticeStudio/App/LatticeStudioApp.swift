@@ -92,10 +92,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem?.button?.toolTip = serve.isRunning ? "Lattice · API on :\(serve.port)" : "Lattice"
     }
 
-    /// The model the tray will serve: whatever Chat has selected, else the first discovered model.
+    /// The model the tray will serve: the selected chat model or the first compatible model.
     private func serveTargetModel() -> ModelInfo? {
         guard let store else { return nil }
-        return store.models.first { $0.name == store.chatSelectedModelName } ?? store.models.first
+        let choices = store.models.filter(\.canServe)
+        return choices.first { $0.name == store.chatSelectedModelName } ?? choices.first
     }
 
     // NSMenuDelegate: rebuild the menu each time it opens so server state is always current.
