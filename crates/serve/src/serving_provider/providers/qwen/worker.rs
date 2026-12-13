@@ -119,9 +119,14 @@ pub(crate) fn vocabulary_after_ready(
 fn serving_parts(
     tokenizer: BpeTokenizer,
     metadata: &WorkerMetadata,
+    restore_empty_reasoning: bool,
 ) -> (Arc<BpeTokenizer>, PreparationHandle) {
     let tokenizer = Arc::new(serving_tokenizer(tokenizer, metadata.model_max_context));
-    let preparation = PreparationHandle::qwen(Arc::clone(&tokenizer), metadata.model_max_context);
+    let preparation = PreparationHandle::qwen_with_history(
+        Arc::clone(&tokenizer),
+        metadata.model_max_context,
+        restore_empty_reasoning,
+    );
     (tokenizer, preparation)
 }
 
@@ -158,7 +163,7 @@ impl RuntimeFactory for QwenFactory {
             restore_empty_reasoning,
         } = *self;
         let (state, tokenizer, metadata) = loader()?;
-        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata);
+        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata, restore_empty_reasoning);
         let runtime = QwenMetalRuntime::new(
             state,
             tokenizer,
@@ -200,7 +205,8 @@ mod tests {
             Vec::new(),
         )
         .expect("tiny tokenizer must construct");
-        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata);
+        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata, true);
+        assert_eq!(preparation.provider().messages_history(), Some(true));
 
         // The tokenizer cap only ever rises to the window, so prompts are
         // counted whole before admission.

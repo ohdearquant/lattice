@@ -392,6 +392,20 @@ impl ServingHandle {
         R: FnMut(&str) -> bool + Send + 'static,
         G: FnOnce(Result<GenerateOutput, ApiError>) + Send + 'static,
     {
+        self.start_lattice(request, cancel, true, on_delta, on_reasoning, finish)
+            .await
+    }
+
+    // JSON Messages needs the same disconnect polling as SSE, with the actual HTTP mode.
+    pub(crate) async fn start_lattice(
+        &self,
+        request: LatticeExecutionRequest,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        http_stream: bool,
+        on_delta: impl FnMut(&str) -> bool + Send + 'static,
+        on_reasoning: impl FnMut(&str) -> bool + Send + 'static,
+        finish: impl FnOnce(Result<GenerateOutput, ApiError>) + Send + 'static,
+    ) -> Result<(), ApiError> {
         match &self.host {
             ExecutionHost::SharedCpu { cpu, cpu_admission } => {
                 let permit = acquire_cpu_request_slot(cpu_admission)?;
@@ -425,7 +439,7 @@ impl ServingHandle {
                     request.config,
                     cancel,
                     request.selection,
-                    true,
+                    http_stream,
                     request.explicitly_thinking,
                 )?;
                 let first = if !has_selection {

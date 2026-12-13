@@ -106,11 +106,14 @@ pub(crate) mod lora_registry;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub mod metal_worker;
 
+mod messages;
 /// In-process Prometheus text-format metrics registry (issue #583), shared
 /// by any binary that calls [`metrics::ServeMetrics`]'s recording methods
 /// from its own request-completion hook (currently `lattice_serve.rs`'s
 /// `emit_serve_event`).
 pub mod metrics;
+#[doc(hidden)]
+pub use messages::messages;
 /// Chat-request preparation shared by the serving binaries.
 pub mod prepare;
 /// Per-family chat prompt adapters used by request preparation.
