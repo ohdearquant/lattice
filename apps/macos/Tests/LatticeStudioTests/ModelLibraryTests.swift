@@ -130,6 +130,58 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
+    private func assertRefusedLink(_ source: URL, to target: URL, cache: URL, name: String = "model.safetensors") throws {
+        let fm = FileManager.default
+        try Data([1]).write(to: target)
+        let link = source.appendingPathComponent(name)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+        defer { try? fm.removeItem(at: link) }
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("regular files"))
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), [])
+    }
+
+    func testImportRejectsExternalLinksAndFalseSnapshotPaths() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let cache = root.appendingPathComponent("library")
+        let source = root.appendingPathComponent("other/rev")
+        let blob = root.appendingPathComponent("blobs/file")
+        let alias = root.appendingPathComponent("snapshots/alias")
+        for dir in [source, blob.deletingLastPathComponent(), alias.deletingLastPathComponent()] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try assertRefusedLink(source, to: root.appendingPathComponent("outside"), cache: cache)
+        try assertRefusedLink(source, to: blob, cache: cache)
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: source.path)
+        try assertRefusedLink(alias, to: blob, cache: cache)
+        try Data([1]).write(to: source.appendingPathComponent("model.safetensors"))
+        try assertRefusedLink(source, to: root.appendingPathComponent("notes"), cache: cache, name: ".sidecar")
+    }
+
+    func testImportRejectsSnapshotLinksBeyondTheBlobStore() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let cache = root.appendingPathComponent("library")
+        let source = root.appendingPathComponent("snapshots/rev")
+        let blobs = root.appendingPathComponent("blobs")
+        let lookalike = root.appendingPathComponent("blobs-evil")
+        let other = root.appendingPathComponent("other")
+        for dir in [source, blobs, lookalike, other] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try assertRefusedLink(source, to: other.appendingPathComponent("file"), cache: cache)
+        try assertRefusedLink(source, to: lookalike.appendingPathComponent("file"), cache: cache)
+        try fm.moveItem(at: blobs, to: root.appendingPathComponent("original"))
+        try fm.createSymbolicLink(atPath: blobs.path, withDestinationPath: lookalike.path)
+        try assertRefusedLink(source, to: blobs.appendingPathComponent("file"), cache: cache)
+    }
+
     func testStagedImportValidatesShardsAndNeverReplaces() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

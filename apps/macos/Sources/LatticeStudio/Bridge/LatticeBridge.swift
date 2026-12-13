@@ -178,19 +178,29 @@ enum LatticeBridge {
         func kind(_ url: URL) throws -> FileAttributeType? {
             try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
         }
+        let snapshots = folder.deletingLastPathComponent()
+        var roots = [folder.pathComponents]
+        if snapshots.lastPathComponent == "snapshots" {
+            let blobs = snapshots.deletingLastPathComponent().appendingPathComponent("blobs", isDirectory: true)
+            let resolved = blobs.resolvingSymlinksInPath().standardizedFileURL
+            // A symlink at blobs itself must not authorize an unrelated directory.
+            if resolved.pathComponents == blobs.pathComponents, (try? kind(resolved)) == .typeDirectory {
+                roots.append(resolved.pathComponents)
+            }
+        }
         // Hub snapshots link to sibling blobs. Resolve them before the relative paths change.
         var files: [(URL, URL)] = []
         func plan(_ dir: URL, into target: URL) throws {
             try fm.createDirectory(at: target, withIntermediateDirectories: false)
             for item in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
                 let output = target.appendingPathComponent(item.lastPathComponent)
-                let type = try kind(item)
-                if type == .typeDirectory {
+                if try kind(item) == .typeDirectory {
                     try plan(item, into: output)
                 } else {
-                    let file = type == .typeSymbolicLink ? item.resolvingSymlinksInPath() : item
-                    guard (try? kind(file)) == .typeRegular else {
-                        throw invalid("Cannot import \(item.lastPathComponent). Links must point to regular files.")
+                    let file = item.resolvingSymlinksInPath().standardizedFileURL
+                    guard roots.contains(where: { file.pathComponents.starts(with: $0) }),
+                          (try? kind(file)) == .typeRegular else {
+                        throw invalid("Cannot import \(item.lastPathComponent). Links must point to regular files in the model or its Hugging Face blobs folder.")
                     }
                     files.append((file, output))
                 }
