@@ -754,15 +754,18 @@ and the D6 tables. They follow ADR-080 C2 and C3.
    generated tokens in `message_delta`. Check both against the completed generation.
    JSON and streaming agree on text, usage and termination. Return admission
    errors before starting SSE. After streaming starts, end failures with a typed
-   error and no success event. Cancel on disconnect. Every error returned before
-   streaming starts, and every error in JSON mode, uses the Messages error envelope
-   (`type` `error` and an `error` object with `type` and `message`) with the status
-   codes listed above D6. The message carries no engine text, prompt content or
-   metadata value.
+   error and no success event. Cancel on disconnect. Every error on this route,
+   the typed stream error included, uses the Messages error envelope (`type`
+   `error` and an `error` object with `type` and `message`). Errors returned before
+   streaming starts, and every error in JSON mode, carry the status codes listed
+   above D6. No error message carries engine text, prompt content or a metadata
+   value.
 6. For custom stops, replay the retained token IDs through the existing incremental
    detokenizer. Check for the earliest match **before** flushing incomplete UTF-8.
    Only if none matched, flush and check again. Break equal offsets by request order.
-   Require the resulting visible prefix to equal the engine text. Report
+   Require the replayed text before the matched stop, or all of it when none
+   matched, to equal the text the engine returned, which `StopStringMatcher`
+   already ends before the matched stop. Report
    `stop_sequence` and the matched string even for a match on the final flush.
    Otherwise use `end_turn` for EOS or a stop token and `max_tokens` for budget
    exhaustion, with a null sequence. Treat inconsistent output and unexpected exits
