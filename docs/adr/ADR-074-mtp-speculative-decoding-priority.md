@@ -309,5 +309,5 @@ final draft at prefix n if present. Report the terminal numerator and denominato
 skipped eligible prefixes and acceptance restricted to prefixes 1 through n−1
 separately. Record the forced draft at n for agreement checks only. Never advance the
 target past the last generated ID. The forced top-1 decision uses only 1 through n−1.
-If a rate this gate requires is undefined, for example no round was drafted, B yields
-no decision.
+If a rate this gate requires is undefined, for example no round was drafted, this
+gate yields no decision.
