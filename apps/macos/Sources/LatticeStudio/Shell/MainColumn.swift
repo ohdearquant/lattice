@@ -198,7 +198,7 @@ struct MainColumn: View {
     @ViewBuilder
     private var tabBody: some View {
         switch store.selection {
-        case .chat:     ChatScreen(store: store, embedded: true)
+        case .chat:     ChatScreen(store: store)
         case .serve:    ServeTab(store: store)
         case .quantize: QuantizeTab(store: store)
         case .train:    TrainTab(store: store)
