@@ -3,7 +3,7 @@ import SwiftUI
 // MARK: - Main column
 //
 // The right two-thirds of the shell: a header naming the working model and its residency, a verb
-// tab bar (Chat · Serve · Quantize · Train · Inspect), and the active verb's surface beneath. The
+// tab bar (Chat · Serve · Quantize · Train · Inspect · Embed), and the active verb's surface beneath. The
 // working model is chosen in the sidebar; every tab here acts on that one model, so the header
 // stays put as the user moves between verbs.
 
@@ -33,6 +33,7 @@ struct MainColumn: View {
     private var cliCommand: String? {
         switch store.selection {
         case .chat:
+            if store.chatAdapter != nil { return nil }
             let model = store.chatSelectedModelName.isEmpty
                 ? (store.targetModel?.name ?? "model")
                 : store.chatSelectedModelName
@@ -56,7 +57,7 @@ struct MainColumn: View {
             let port = store.serve?.port ?? 11435
             return "lattice_serve --model \(modelPath) --port \(port)"
 
-        case .quantize, .train, .inspect:
+        case .quantize, .train, .inspect, .embed:
             return nil
         }
     }
@@ -72,12 +73,20 @@ struct MainColumn: View {
 
     // MARK: Header — working model + residency
 
+    private var displayedModel: ModelInfo? {
+        switch store.selection {
+        case .embed: store.embedModel
+        case .chat: store.model(named: store.chatSelectedModelName) ?? store.targetModel
+        default: store.targetModel
+        }
+    }
+
     private var header: some View {
         HStack(alignment: .center, spacing: Theme.Space.md) {
             // Title + spec on one baseline (mockup), not stacked: the muted metadata sits inline
             // to the right of the model name.
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                Text(store.targetModel?.name ?? "No model")
+                Text(displayedModel?.name ?? "No model")
                     .font(Theme.Fonts.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
@@ -89,7 +98,7 @@ struct MainColumn: View {
                 }
             }
             Spacer(minLength: Theme.Space.md)
-            residency
+            if store.selection != .embed { residency }
             // New-chat + settings reveal on header hover so the resting corner matches the mockup's
             // clean "● Resident"; both stay reachable on hover (and via ⌘\ / the inspector).
             headerControls
@@ -104,9 +113,10 @@ struct MainColumn: View {
 
     @ViewBuilder
     private var residency: some View {
-        let resident = store.residentModel?.id == store.targetModel?.id && store.targetModel != nil
+        let resident = store.selection == .chat ? store.loadedForChat(displayedModel)
+            : store.residentModel?.id == displayedModel?.id && displayedModel != nil && !store.isChatModelLoading
         let loading = store.isChatModelLoading
-            && store.chatSelectedModelName == store.targetModel?.name
+            && store.chatWarmModelName == displayedModel?.name
         HStack(spacing: 6) {
             Circle()
                 .fill(resident ? Theme.Palette.success
@@ -144,7 +154,7 @@ struct MainColumn: View {
     }
 
     private var metaLine: String? {
-        guard let model = store.targetModel else { return nil }
+        guard let model = displayedModel else { return nil }
         var parts: [String] = []
         if let params = model.params { parts.append(params) }
         parts.append(formatLabel(model.format))
@@ -193,6 +203,7 @@ struct MainColumn: View {
         case .quantize: QuantizeTab(store: store)
         case .train:    TrainTab(store: store)
         case .inspect:  InspectTab(store: store)
+        case .embed:    EmbedTab(store: store)
         }
     }
 }
@@ -226,3 +237,37 @@ private struct VerbTab: View {
         .animation(.easeOut(duration: Theme.Motion.hover), value: active)
     }
 }
+
+#if DEBUG && canImport(PreviewsMacros)
+@MainActor
+private func studioPreviewStore() -> AppStore {
+    let store = AppStore(restoringSession: false)
+    let root = URL(fileURLWithPath: "/Fixture", isDirectory: true)
+    store.models = [
+        ModelInfo(name: "qwen3.5-0.8b", path: root.appendingPathComponent("qwen3.5-0.8b", isDirectory: true),
+                  format: .bf16, dtype: "BF16", sizeBytes: 1_743_512_576, fileCount: 4, hasTokenizer: true,
+                  layerSummary: "18 GDN · 6 GQA", hidden: 1024, vocab: 248320, contextLength: 262144, canTrain: true),
+        ModelInfo(name: "all-minilm-l6-v2", path: root.appendingPathComponent("all-minilm-l6-v2", isDirectory: true),
+                  format: .embedding, dtype: "Unknown", sizeBytes: 90_871_712, fileCount: 3, hasTokenizer: true,
+                  layerSummary: "6 layers", hidden: 384, isEmbedding: true)
+    ]
+    store.embedText = "A boat enters the harbor.\nA sailboat arrives in port.\nFresh bread from the oven."
+    return store
+}
+
+#Preview("Model sidebar") {
+    ModelSidebar(store: studioPreviewStore()).frame(width: 256, height: 620).disabled(true)
+}
+
+#Preview("Inspect") {
+    InspectTab(store: studioPreviewStore()).frame(width: 720, height: 620).disabled(true)
+}
+
+#Preview("Train") {
+    TrainTab(store: studioPreviewStore()).frame(width: 720, height: 760).disabled(true)
+}
+
+#Preview("Compare embeddings") {
+    EmbedTab(store: studioPreviewStore()).frame(width: 720, height: 620).disabled(true)
+}
+#endif

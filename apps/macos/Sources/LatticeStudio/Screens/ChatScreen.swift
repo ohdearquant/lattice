@@ -5,7 +5,7 @@ import SwiftUI
 //
 // Single-mode chat interface.
 //
-// Layout (inside ScreenScaffold):
+// Layout within the Chat tab
 //   • TRANSCRIPT — scrollable column of ChatTurn bubbles, max-width 920pt.
 //   • COMPOSER   — rounded TextEditor with Send/Stop as a 30×30 in-composer button.
 //
@@ -105,13 +105,14 @@ struct ChatScreen: View {
     }
 
     private var canSend: Bool {
-        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isRunning
+        guard let model = selectedModel, store.jobsRunning == 0 else { return false }
+        if let adapter = store.chatAdapter, !model.chatAdapters.contains(adapter) { return false }
+        return !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: Body
 
-    var body: some View {
+    private var conversation: some View {
         VStack(spacing: 0) {
             if !embedded {
                 chatModelBar
@@ -126,7 +127,7 @@ struct ChatScreen: View {
                         .textCase(.uppercase)
                         .tracking(Theme.Space.labelTracking)
                         .foregroundStyle(Theme.Palette.textTertiary)
-                    Text("Resident session")
+                    Text(store.chatUseGPU ? "Metal · resident session" : "CPU · local generation")
                         .font(Theme.Fonts.caption)
                         .foregroundStyle(Theme.Palette.textTertiary)
                 }
@@ -135,19 +136,26 @@ struct ChatScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Theme.Palette.hairline.frame(height: 1)
             }
-            transcriptArea
+            transcriptArea.frame(minHeight: 0, maxHeight: .infinity).clipped()
             composerBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.Palette.canvas)
-        .inspector(isPresented: $store.inspectorPresented) {
-            settingsInspector
-                // Fixed width, not a resizable range. The inspector holds greedy full-width
-                // content (status pills with Spacers, the Load button); auto-sizing to that
-                // content within a min/ideal/max range has no single stable width, so the
-                // column oscillated every time layout re-ran (the 1 Hz memory tick re-triggered
-                // it). A fixed column cannot resize itself.
-                .inspectorColumnWidth(320)
+    }
+
+    var body: some View {
+        // Constrain the native split view to the space below the tools, even for an empty chat.
+        GeometryReader { space in
+            conversation.frame(height: space.size.height)
+                .inspector(isPresented: $store.inspectorPresented) {
+                    settingsInspector
+                        // Fixed width, not a resizable range. The inspector holds greedy full-width
+                        // content (status pills with Spacers, the Load button); auto-sizing to that
+                        // content within a min/ideal/max range has no single stable width, so the
+                        // column oscillated every time layout re-ran (the 1 Hz memory tick re-triggered
+                        // it). A fixed column cannot resize itself.
+                        .inspectorColumnWidth(320)
+                }
         }
         .onAppear { applyDefaults() }
         .onChange(of: store.models) { _, _ in applyDefaults() }
@@ -254,7 +262,7 @@ struct ChatScreen: View {
     // Residency color for the model-bar dot.
     private var statusColor: Color {
         if isRunning { return Theme.Palette.signal }
-        if store.chatUseGPU && store.isChatSessionWarm { return Theme.Palette.success }
+        if store.chatUseGPU && store.loadedForChat(selectedModel) { return Theme.Palette.success }
         return Theme.Palette.idle
     }
 
@@ -265,7 +273,7 @@ struct ChatScreen: View {
         parts.append(chatByteFormatter.string(fromByteCount: model.sizeBytes))
         if !FileManager.default.fileExists(atPath: model.path.path) {
             parts.append("not found")
-        } else if store.chatUseGPU && store.isChatSessionWarm && store.chatWarmModelName == model.name {
+        } else if store.chatUseGPU && store.loadedForChat(model) {
             parts.append("loaded")
         }
         return parts.joined(separator: " · ")
@@ -335,7 +343,7 @@ struct ChatScreen: View {
                         // the weights finish loading. Gate the resident state on the loading flag so
                         // "LOADED" never shows while the model is still streaming off disk.
                         let modelLoading = store.isChatModelLoading
-                        let selectedLoaded = (warmName == model.name) && !modelLoading
+                        let selectedLoaded = store.loadedForChat(model)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 GatePill(exists ? .pass : .fail, label: exists ? "ON DISK" : "NOT FOUND")
@@ -365,7 +373,7 @@ struct ChatScreen: View {
                                     Text("IN MEMORY")
                                         .font(Theme.Fonts.cell)
                                         .foregroundStyle(Theme.Palette.inkDim)
-                                    Text(warmName)
+                                    Text(warmName + " · " + store.residentWeights).lineLimit(1)
                                         .font(Theme.Fonts.readout)
                                         .foregroundStyle(selectedLoaded ? Theme.Palette.signal : Theme.Palette.ink)
                                     Spacer()
@@ -383,9 +391,9 @@ struct ChatScreen: View {
                         // doesn't pay the multi-second cold model load. GPU mode only; the CPU path
                         // is a one-shot subprocess with no persistent session to warm.
                         if store.chatUseGPU {
-                            let canLoad = !modelLoading && !selectedLoaded && !isRunning
+                            let canLoad = !modelLoading && !selectedLoaded && store.jobsRunning == 0
                             Button {
-                                if let cfg = warmGenConfig() { store.warmChatSession(cfg) }
+                                store.warmChatSession(store.chatConfig(for: model))
                             } label: {
                                 HStack(spacing: 6) {
                                     if modelLoading {
@@ -626,42 +634,33 @@ struct ChatScreen: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-                .frame(maxHeight: .infinity)
-                .layoutPriority(-1)
+        VStack(spacing: Theme.Space.lg) {
+            Image(systemName: "circle.hexagongrid.fill")
+                .font(.system(size: 32, weight: .regular))
+                .foregroundStyle(Theme.Palette.signal)
 
-            VStack(spacing: Theme.Space.lg) {
-                Image(systemName: "circle.hexagongrid.fill")
-                    .font(.system(size: 32, weight: .regular))
-                    .foregroundStyle(Theme.Palette.signal)
-
-                VStack(spacing: 6) {
-                    Text(selectedModel?.name ?? "No model loaded")
-                        .font(Theme.Fonts.display(22, .bold))
-                        .foregroundStyle(Theme.Palette.ink)
-                        .multilineTextAlignment(.center)
-                    Text(heroSubline)
-                        .font(Theme.Fonts.body)
-                        .foregroundStyle(Theme.Palette.textSecondary)
-                        .multilineTextAlignment(.center)
-                }
-
-                if selectedModel != nil {
-                    exampleChips
-                } else {
-                    Button("Get a model") { store.getModelsPresented = true }
-                        .buttonStyle(LatticePrimaryButtonStyle())
-                        .padding(.top, Theme.Space.xs)
-                }
+            VStack(spacing: 6) {
+                Text(selectedModel?.name ?? "No model loaded")
+                    .font(Theme.Fonts.display(22, .bold))
+                    .foregroundStyle(Theme.Palette.ink)
+                    .multilineTextAlignment(.center)
+                Text(heroSubline)
+                    .font(Theme.Fonts.body)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .multilineTextAlignment(.center)
             }
-            .frame(maxWidth: 480)
-            .padding(.horizontal, Theme.Space.xl)
 
-            Spacer(minLength: 0)
-                .frame(maxHeight: .infinity)
+            if selectedModel != nil {
+                exampleChips
+            } else {
+                Button("Get a model") { store.getModelsPresented = true }
+                    .buttonStyle(LatticePrimaryButtonStyle())
+                    .padding(.top, Theme.Space.xs)
+            }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: 480)
+        .padding(.horizontal, Theme.Space.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // Subline under the model name: params · size · "private and offline" — honest, no theater.
@@ -773,6 +772,9 @@ struct ChatScreen: View {
                     .font(Theme.Fonts.sectionLabel)
                     .tracking(Theme.Space.labelTracking)
                     .foregroundStyle(Theme.Palette.textSecondary)
+                Text(turn.retryConfig?.weightsLabel ?? "Base")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.inkDim)
+                    .lineLimit(1).truncationMode(.middle).help(turn.retryConfig?.adapter?.weightFile?.path ?? "Base weights")
             }
 
             if !turn.thinkingText.isEmpty {
@@ -958,7 +960,7 @@ struct ChatScreen: View {
                                      help: "Regenerate") {
                     retryTurn(turn: turn, config: cfg)
                 }
-                .disabled(isRunning)
+                .disabled(store.jobsRunning > 0)
             }
             Spacer(minLength: 0)
         }
@@ -982,13 +984,13 @@ struct ChatScreen: View {
         .help(help)
     }
 
-    private func retryButton(_ turn: ChatTurn, _ cfg: ChatGenConfig) -> some View {
+    private func retryButton(_ turn: ChatTurn, _ cfg: GenConfig) -> some View {
         Button { retryTurn(turn: turn, config: cfg) } label: {
             Label("Retry", systemImage: "arrow.clockwise")
                 .font(Theme.Fonts.caption)
         }
         .buttonStyle(LatticeSecondaryButtonStyle())
-        .disabled(isRunning)
+        .disabled(store.jobsRunning > 0)
     }
 
     private func hardwareTag(_ label: String) -> String {
@@ -1005,6 +1007,7 @@ struct ChatScreen: View {
 
     private var composerBar: some View {
         VStack(spacing: 8) {
+            weightsPicker
             composerField
             composerFooter
         }
@@ -1013,6 +1016,39 @@ struct ChatScreen: View {
         .padding(.horizontal, Theme.Space.lg)
         .padding(.vertical, Theme.Space.md)
         .background(Theme.Palette.canvas)
+    }
+
+    @ViewBuilder private var weightsPicker: some View {
+        let choices = selectedModel?.chatAdapters ?? []
+        if !choices.isEmpty || store.chatAdapter != nil {
+            HStack(spacing: 12) {
+                Menu {
+                    Button("Base weights") { store.chatAdapter = nil }
+                    Divider()
+                    ForEach(choices) { adapter in
+                        Button { store.chatAdapter = adapter } label: {
+                            Label(adapter.name, systemImage: adapter == store.chatAdapter ? "checkmark" : "square.stack")
+                        }
+                    }
+                } label: {
+                    Label(store.chatAdapter?.name ?? "Base weights", systemImage: "square.stack.3d.up")
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .frame(maxWidth: 220, alignment: .leading).disabled(store.jobsRunning > 0)
+                .help(store.chatAdapter?.weightFile?.path ?? "Choose a LoRA for this model")
+                .accessibilityLabel("Chat weights")
+                Text("Changing weights reloads the model on the next message.")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.inkDim)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+        }
+        if let selected = store.chatAdapter, !choices.contains(selected) {
+            Text("“\(selected.name)” is unavailable for this model. Choose a compatible adapter or Base weights.")
+                .foregroundStyle(Theme.Palette.error).fixedSize(horizontal: false, vertical: true)
+        } else if let error = store.chatLoadError {
+            Text(error).foregroundStyle(Theme.Palette.error).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     // The field holds the text area plus an inline control cluster — reasoning toggle, CPU/GPU
@@ -1232,36 +1268,6 @@ struct ChatScreen: View {
         if let p = json["top_p"] as? Double { store.chatTopPText = trimNumber(p) }
     }
 
-    /// Build a prompt-less GenConfig for the selected GPU model, used to warm the serve session
-    /// from the Load button. Mirrors `send()`'s model + tokenizer resolution (Q4 tokenizer lives
-    /// in the bf16 sibling). Returns nil when GPU mode is off or no model is selected.
-    private func warmGenConfig() -> GenConfig? {
-        guard store.chatUseGPU, let model = selectedModel else { return nil }
-        let tokenizerDirURL: URL? = {
-            guard model.format == .q4 else { return nil }
-            let baseName = model.name
-                .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-            let siblingURL = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-            let tokenizerJSON = siblingURL.appendingPathComponent("tokenizer.json")
-            return FileManager.default.fileExists(atPath: tokenizerJSON.path) ? siblingURL : nil
-        }()
-        return GenConfig(
-            modelDir: model.path,
-            model: nil,
-            tokenizerDir: tokenizerDirURL,
-            adapterPath: nil,
-            prompt: "",
-            maxTokens: 1,
-            seed: nil,
-            temperature: 0.7,
-            topK: 50,
-            topP: 0.9,
-            repetitionPenalty: 1.0,
-            useGPU: true
-        )
-    }
-
     /// Format a sampling value without float noise: 1.0 -> "1.0", 0.95 -> "0.95", 0.7 -> "0.7".
     private func trimNumber(_ v: Double) -> String {
         var s = String(format: "%.4f", v)
@@ -1334,7 +1340,7 @@ struct ChatScreen: View {
 
     private func send() {
         let rawUserText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawUserText.isEmpty, !isRunning else { return }
+        guard canSend, let model = selectedModel else { return }
 
         let temperature = Double(store.chatTempText) ?? 0.7
         let maxTokens = Int(store.chatMaxTokensText) ?? 256
@@ -1353,48 +1359,23 @@ struct ChatScreen: View {
         // For Q4 models on the GPU path: the tokenizer lives in the bf16 sibling directory.
         // The GPU binary (chat_metal) requires --tokenizer-dir when the model dir has no
         // tokenizer.json. CPU path (generate_lora) ignores this flag.
-        let tokenizerDirURL: URL? = {
-            guard useGPU, let model = selectedModel, model.format == .q4 else { return nil }
-            // The bf16 sibling is the same name without a "-q4" / "-quarot" suffix.
-            let modelName = model.name
-            let baseName = modelName
-                .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-            let siblingURL = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-            let tokenizerJSON = siblingURL.appendingPathComponent("tokenizer.json")
-            return FileManager.default.fileExists(atPath: tokenizerJSON.path) ? siblingURL : nil
-        }()
+        var cfg = store.chatConfig(for: model)
+        cfg.prompt = chatMLPrompt
+        cfg.maxTokens = maxTokens
+        cfg.seed = seed
+        cfg.temperature = temperature
+        cfg.topK = topK
+        cfg.topP = topP
+        cfg.repetitionPenalty = repetitionPenalty
+        cfg.reasoningBudget = reasoningBudget
 
         // Honest hardware label — snapshotted at send time, never changes after dispatch.
         // "GPU Metal q4" / "GPU Metal bf16" / "CPU bf16"
-        let inferenceLabel: String = {
-            if useGPU {
-                let fmtTag = (selectedModel?.format == .q4) ? "q4" : "bf16"
-                return "GPU Metal \(fmtTag)"
-            } else {
-                return "CPU bf16"
-            }
-        }()
-
-        // Snapshot GenConfig for Retry (plain types; no URL reference needed)
-        let retryCfg = ChatGenConfig(
-            modelDirPath: selectedModel?.path.path,
-            model: selectedModel == nil ? (store.chatSelectedModelName.isEmpty ? nil : store.chatSelectedModelName) : nil,
-            tokenizerDirPath: tokenizerDirURL?.path,
-            adapterFilePath: nil,
-            prompt: chatMLPrompt,
-            maxTokens: maxTokens,
-            seed: seed,
-            temperature: temperature,
-            topK: topK,
-            topP: topP,
-            repetitionPenalty: repetitionPenalty,
-            useGPU: useGPU
-        )
+        let inferenceLabel = useGPU ? (model.format == .q4 ? "GPU Metal q4" : "GPU Metal bf16") : "CPU bf16"
 
         var turn = ChatTurn(prompt: rawUserText)
-        turn.modelName = selectedModel?.name
-        turn.retryConfig = retryCfg
+        turn.modelName = model.name
+        turn.retryConfig = cfg
         turn.inferenceLabel = inferenceLabel
         // Thinking-on prefills an open <think> into the prompt (renderChatML), so a truncated
         // reasoning stream is tagless. Snapshot the mode so finalization treats such a stream
@@ -1406,25 +1387,13 @@ struct ChatScreen: View {
 
         composerText = ""
 
-        let cfg = GenConfig(
-            modelDir: selectedModel?.path,
-            model: selectedModel == nil ? (store.chatSelectedModelName.isEmpty ? nil : store.chatSelectedModelName) : nil,
-            tokenizerDir: tokenizerDirURL,
-            adapterPath: nil,
-            prompt: chatMLPrompt,
-            maxTokens: maxTokens,
-            seed: seed,
-            temperature: temperature,
-            topK: topK,
-            topP: topP,
-            repetitionPenalty: repetitionPenalty,
-            reasoningBudget: reasoningBudget,
-            useGPU: useGPU
-        )
+        launchTurn(turnID, cfg)
+    }
 
+    private func launchTurn(_ turnID: UUID, _ cfg: GenConfig) {
         // GPU Metal path: use the persistent serve session (model stays warm between turns).
         // CPU path: keep using the one-shot generate_lora subprocess (unchanged).
-        let run = useGPU ? store.runChatGPU(cfg) : store.runGenerate(cfg)
+        let run = cfg.useGPU ? store.runChatGPU(cfg) : store.runGenerate(cfg)
 
         // Resolve via the run's own completion hook so the turn lands even if the user navigates
         // away from Chat before generation finishes (the .onChange handlers only fire while
@@ -1442,44 +1411,19 @@ struct ChatScreen: View {
     }
 
     /// Retry a failed/empty turn with its original GenConfig.
-    private func retryTurn(turn: ChatTurn, config: ChatGenConfig) {
-        guard !isRunning else { return }
+    private func retryTurn(turn: ChatTurn, config: GenConfig) {
+        guard store.jobsRunning == 0 else { return }
         guard let idx = store.chatTurns.firstIndex(where: { $0.id == turn.id }) else { return }
 
         // Reset in-place to running state
         store.chatTurns[idx].responseText = ""
+        store.chatTurns[idx].thinkingText = ""
         store.chatTurns[idx].status = .running
         store.chatTurns[idx].errorMessage = nil
         store.chatTurns[idx].tokensPerSecond = nil
         store.chatAwaitingTurnID = turn.id
 
-        let modelDir: URL? = config.modelDirPath.flatMap { URL(fileURLWithPath: $0) }
-        let tokenizerDir: URL? = config.tokenizerDirPath.flatMap { URL(fileURLWithPath: $0) }
-        let adapterPath: URL? = config.adapterFilePath.flatMap { URL(fileURLWithPath: $0) }
-        let cfg = GenConfig(
-            modelDir: modelDir,
-            model: config.model,
-            tokenizerDir: tokenizerDir,
-            adapterPath: adapterPath,
-            prompt: config.prompt,
-            maxTokens: config.maxTokens,
-            seed: config.seed,
-            temperature: config.temperature,
-            topK: config.topK,
-            topP: config.topP,
-            repetitionPenalty: config.repetitionPenalty,
-            useGPU: config.useGPU
-        )
-
-        // GPU Metal path: use the persistent serve session (model stays warm between turns).
-        // CPU path: keep using the one-shot generate_lora subprocess (unchanged).
-        let run = config.useGPU ? store.runChatGPU(cfg) : store.runGenerate(cfg)
-        run.onComplete = { [turnID = turn.id] completed in
-            self.resolveTurn(id: turnID, from: completed, status: completed.status)
-        }
-        if run.status == .failed {
-            resolveTurn(id: turn.id, from: run, status: .failed)
-        }
+        launchTurn(turn.id, config)
     }
 
     private func resolveTurn(id turnID: UUID, from run: LiveRun, status: RunStatus) {
@@ -1503,6 +1447,9 @@ struct ChatScreen: View {
                                                    prefilledOpenThink: store.chatTurns[idx].prefilledOpenThink)
             thinkingText = parsed.thinking
             responseText = parsed.response
+        } else if status == .failed {
+            thinkingText = ""
+            responseText = wasUserStopped ? "Stopped." : ""
         } else {
             thinkingText = ""
             let cleaned = run.log
@@ -1510,11 +1457,7 @@ struct ChatScreen: View {
                 .joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            if cleaned.isEmpty && status == .failed {
-                responseText = wasUserStopped ? "Stopped." : ""
-            } else {
-                responseText = cleaned
-            }
+            responseText = cleaned
         }
 
         store.chatTurns[idx].responseText = responseText
@@ -1527,8 +1470,8 @@ struct ChatScreen: View {
         }
 
         // Surface engine error for failed turns with no output.
-        if store.chatTurns[idx].status == .failed && responseText.isEmpty {
-            let errorLine = run.log
+        if store.chatTurns[idx].status == .failed {
+            let errorLine = run.failureReason ?? run.log
                 .filter { !$0.hasPrefix("$ ") }
                 .last { line in
                     let lo = line.lowercased()
@@ -1538,7 +1481,8 @@ struct ChatScreen: View {
                 }
                 ?? run.log.filter { !$0.hasPrefix("$ ") }.last
                 ?? "Generation failed to start."
-            store.chatTurns[idx].errorMessage = errorLine
+            let file = store.chatTurns[idx].retryConfig?.adapter?.weightFile?.lastPathComponent
+            store.chatTurns[idx].errorMessage = file.map { errorLine.contains($0) ? errorLine : $0 + " · " + errorLine } ?? errorLine
         }
 
         if status == .done || wasUserStopped {

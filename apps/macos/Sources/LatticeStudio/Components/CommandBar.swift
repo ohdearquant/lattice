@@ -365,6 +365,7 @@ extension CommandSpec {
         CommandSpec(title: "quantize", args: ["<model>"], description: "Quantize a model to Q4"),
         CommandSpec(title: "train", args: ["<model>"], description: "Fine-tune with LoRA"),
         CommandSpec(title: "inspect", args: ["<model>"], description: "Inspect model architecture"),
+        CommandSpec(title: "embed", args: ["<model>"], description: "Compare text or image embeddings"),
         CommandSpec(title: "get models", args: [], description: "Download or import a model"),
         CommandSpec(title: "stop", args: [], description: "Stop the current run"),
     ]

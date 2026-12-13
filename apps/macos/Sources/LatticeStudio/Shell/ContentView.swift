@@ -58,13 +58,14 @@ struct ContentView: View {
         case "quantize":   retarget(); store.selection = .quantize
         case "train":      retarget(); store.selection = .train
         case "inspect":    retarget(); store.selection = .inspect
+        case "embed":      retarget(); store.selection = .embed
         case "get models": store.getModelsPresented = true
         case "stop":       store.stopRun()
         default:           break
         }
     }
 
-    // Hidden buttons carry the global keyboard map (⌘1–5, ⌘K, ⌘\).
+    // Hidden buttons carry the global keyboard map (⌘1–6, ⌘K, ⌘\).
     private var shortcuts: some View {
         ZStack {
             ForEach(Screen.allCases) { s in

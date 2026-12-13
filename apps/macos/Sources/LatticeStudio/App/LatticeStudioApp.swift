@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         serve.stop()
         store?.stopRun()
+        store?.downloads.values.forEach { $0.stop() }
     }
 
     // Closing the last window must NOT quit: the app lives in the menu bar and the OpenAI
@@ -180,10 +181,6 @@ struct LatticeStudioApp: App {
         WindowGroup("Lattice", id: "main") {
             ContentView(store: store)
                 .frame(minWidth: 1120, minHeight: 720)
-                // The studio is a dark instrument panel by identity — lock the canvas to dark
-                // rather than tracking system appearance, so the surface, accent, and telemetry
-                // read as designed regardless of the host's light/dark setting.
-                .preferredColorScheme(.dark)
                 .background(WindowAccessor { window in appDelegate.attach(window: window) })
                 .onAppear {
                     store.onAppear()
