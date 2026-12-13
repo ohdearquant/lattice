@@ -102,9 +102,12 @@ the general pull flags and registry design below for these commands.
    `--model PATH`. Verify NAME through decision 2 before loading. On a missing or invalid snapshot,
    stop with the existing error diagnostic and a separate line showing `lattice pull NAME`. Leave
    invalid files intact. For invalid files, ask the user to repair the cache before running pull.
-   The full verifier runs on every `lattice chat NAME` start, which re-reads and hashes the whole
-   snapshot (several GB for qwen3.5-2b, a few seconds), and that is the stated price of loading
-   only the pinned bytes. `--model PATH` skips it. No size-only shortcut.
+   The full verifier runs on every `lattice chat NAME` start. It re-reads and hashes the whole
+   snapshot (several GB for qwen3.5-2b, a few seconds), and that is the stated price of starting
+   only from a verified snapshot. The cache is trusted to its owner: the check rejects incomplete,
+   corrupted or substituted downloads, and it does not defend against another process of the same
+   user rewriting files between the check and the load. `--model PATH` skips the verifier. No
+   size-only shortcut.
    Keep `--model PATH` local and retain all existing chat options. Neither
    chat form starts a transfer. No HTTP behavior changes.
 
