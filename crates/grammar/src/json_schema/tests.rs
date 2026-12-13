@@ -2766,23 +2766,78 @@ fn empty_non_string_typed_members_keep_sibling_errors() {
         }
     }
     let object = json!({"type":"object","properties":{"d":dead},"required":["d"]});
-    for target in [
-        object,
-        json!({"type":"array","items":dead,"minItems":1}),
-        json!({"type":"array","minItems":1,"prefixItems":[dead]}),
+    for (target, path) in [
+        (object, r#"properties["d"]"#),
+        (json!({"type":"array","items":dead,"minItems":1}), "items"),
+        (
+            json!({"type":"array","minItems":1,"prefixItems":[dead]}),
+            "prefixItems[0]",
+        ),
     ] {
         for branches in [
             json!([{"$ref":"#/$defs/D"},{"const":7}]),
             json!([{"const":7},{"$ref":"#/$defs/D"}]),
         ] {
             let schema = json!({"$defs":{"D":target},"anyOf":branches});
-            assert_eq!(compile(&schema).unwrap_err().0, UNSATISFIABLE_TYPED_LITERAL);
+            assert_eq!(
+                compile(&schema).unwrap_err().0,
+                format!("unsatisfiable schema: member {path} accepts no value")
+            );
         }
     }
     let key = "\n".repeat(MAX_STRING_LITERAL_BYTES / 2);
     let schema = json!({"type":"object","properties":{key:dead}});
     let error = compile(&schema).unwrap_err();
     assert!(error.0.contains("string literal byte length"), "{error}");
+}
+
+#[test]
+fn scalar_ref_under_a_property_remains_fatal() {
+    use serde_json::json;
+    let defs = json!({"D":{"type":"integer","const":"x"},"alias":{"$ref":"#/$defs/D"}});
+    let child = json!({"$ref":"#/$defs/alias"});
+    let root = json!({"$defs":defs,"$ref":"#/$defs/alias"});
+    assert_eq!(compile(&root).unwrap_err().0, UNSATISFIABLE_TYPED_LITERAL);
+    for required in [json!([]), json!(["id"])] {
+        let object = json!({"type":"object","properties":{"id":child},"required":required});
+        let schema = json!({"$defs":defs,"anyOf":[object,{"const":7}]});
+        assert_eq!(
+            compile(&schema).unwrap_err().0,
+            r#"unsatisfiable schema: member properties["id"] accepts no value"#
+        );
+    }
+    let nested = json!({
+        "$defs":{"D":{"type":"array","items":{"type":"integer","const":"x"},"minItems":1}},
+        "type":"array","prefixItems":[{"$ref":"#/$defs/D"}]
+    });
+    assert_eq!(
+        compile(&nested).unwrap_err().0,
+        "unsatisfiable schema: member prefixItems[0].items accepts no value"
+    );
+}
+
+#[test]
+fn empty_member_reports_first_required_path() {
+    use serde_json::json;
+    let dead = json!({"type":"integer","const":"private value"});
+    let tuple =
+        json!({"type":"array","minItems":2,"prefixItems":[{"const":7},dead,dead],"items":dead});
+    let lines = json!({"type":"array","minItems":1,"items":tuple});
+    let key = "b.\"\\\n\u{7f}\u{85}\u{2028}";
+    let object =
+        json!({"type":"object","properties":{"a":dead,key:lines,"z":dead},"required":[key,"z"]});
+    for schema in [
+        object.clone(),
+        json!({"anyOf":[object,dead]}),
+        json!({"anyOf":[dead,object]}),
+    ] {
+        assert_eq!(
+            compile(&schema).unwrap_err().0,
+            r#"unsatisfiable schema: member properties["b.\"\\\n\u007f\u0085\u2028"].items.prefixItems[1] accepts no value"#
+        );
+    }
+    let optional = json!({"type":"object","properties":{"child":lines}});
+    assert!(accepts(&compile(&optional).unwrap(), b"{}"));
 }
 
 #[test]
