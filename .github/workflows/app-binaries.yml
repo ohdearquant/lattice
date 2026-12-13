@@ -194,6 +194,8 @@ jobs:
             macos-swift-${{ runner.os }}-
       - name: Compile macOS Studio Swift release
         run: swift build -c release --package-path apps/macos
+      - name: Test macOS Studio Swift release
+        run: swift test -c release --package-path apps/macos --disable-automatic-resolution
 
   # Required status context (ADR-066 F-1). Fails closed on change-detection
   # failure, passes when nothing relevant changed, otherwise mirrors the build.
