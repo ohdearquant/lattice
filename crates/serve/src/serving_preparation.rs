@@ -29,6 +29,11 @@ pub(crate) trait RequestPreparation: Send + Sync {
 
     fn tokenizer(&self) -> Option<&BpeTokenizer>;
 
+    /// Opt into text Messages with the loaded worker's history setting.
+    fn messages_history(&self) -> Option<bool> {
+        None
+    }
+
     fn prepare_cpu(
         &self,
         req: &ChatRequest,
@@ -132,6 +137,45 @@ impl std::fmt::Debug for PreparationHandle {
 }
 
 impl PreparationHandle {
+    pub(crate) fn messages_stop<'s>(
+        &self,
+        output: &lattice_inference::generation::GenerateOutput,
+        stops: &'s [String],
+    ) -> Result<Option<&'s str>, ApiError> {
+        use lattice_arch::__internal::earliest_stop_match;
+        use lattice_tokenizer::__internal::{
+            incremental_detokenizer_finish, incremental_detokenizer_new,
+            incremental_detokenizer_push_into,
+        };
+
+        if stops.is_empty() {
+            return Ok(None);
+        }
+        let mismatch = || ApiError::Internal {
+            message: "inconsistent stop replay".into(),
+        };
+        let tokenizer = self.tokenizer().ok_or_else(mismatch)?;
+        let mut detok = incremental_detokenizer_new();
+        let mut text = String::with_capacity(output.text.len());
+        for &id in &output.token_ids {
+            incremental_detokenizer_push_into(&mut detok, tokenizer, id, &mut text);
+        }
+        // Flushing an unfinished character can introduce a different earlier stop (ADR-063).
+        let hit = earliest_stop_match(&text, stops).or_else(|| {
+            text.push_str(&incremental_detokenizer_finish(&mut detok));
+            earliest_stop_match(&text, stops)
+        });
+        if text[..hit.unwrap_or(text.len())] != output.text {
+            return Err(mismatch());
+        }
+        Ok(hit.and_then(|offset| {
+            stops
+                .iter()
+                .find(|s| text[offset..].starts_with(s.as_str()))
+                .map(String::as_str)
+        }))
+    }
+
     pub(crate) fn new(inner: Arc<dyn RequestPreparation>) -> Self {
         Self { inner }
     }

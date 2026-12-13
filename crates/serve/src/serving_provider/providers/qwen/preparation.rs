@@ -9,8 +9,10 @@ use crate::serve::contract::{
 use crate::serve::into_engine_chat_messages;
 use crate::serve::prepare::PreparedChatRequest;
 use crate::serve::prompt_adapter::PromptAdapter;
+use crate::serving_host::LatticeExecutionRequest;
+use crate::serving_preparation::PreparationHandle;
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-use crate::serving_preparation::{PreparationHandle, RequestPreparation};
+use crate::serving_preparation::RequestPreparation;
 use crate::serving_provider::providers::framed_prompt::refuse_reserved_characters;
 use lattice_inference::generation::GenerateConfig;
 use lattice_inference::model::qwen35_config::QWEN_CHAT_IM_END_TOKEN_ID;
@@ -225,6 +227,7 @@ impl QwenChatDefaults {
 struct QwenPreparation {
     tokenizer: Arc<BpeTokenizer>,
     model_max_context: usize,
+    restore_empty_reasoning: bool,
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
@@ -239,6 +242,10 @@ impl RequestPreparation for QwenPreparation {
 
     fn tokenizer(&self) -> Option<&BpeTokenizer> {
         Some(&self.tokenizer)
+    }
+
+    fn messages_history(&self) -> Option<bool> {
+        Some(self.restore_empty_reasoning)
     }
 
     fn prepare_lattice_with_thinking(
@@ -328,11 +335,66 @@ impl RequestPreparation for QwenPreparation {
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 impl PreparationHandle {
+    #[cfg(test)]
     pub(crate) fn qwen(tokenizer: Arc<BpeTokenizer>, model_max_context: usize) -> Self {
+        Self::qwen_with_history(tokenizer, model_max_context, false)
+    }
+
+    pub(crate) fn qwen_with_history(
+        tokenizer: Arc<BpeTokenizer>,
+        model_max_context: usize,
+        restore_empty_reasoning: bool,
+    ) -> Self {
         Self::new(Arc::new(QwenPreparation {
             tokenizer,
             model_max_context,
+            restore_empty_reasoning,
         }))
+    }
+}
+
+impl PreparationHandle {
+    pub(crate) fn prepare_messages(
+        &self,
+        req: &ChatRequest,
+        model_id: &str,
+        max_tokens_cap: usize,
+        top_k: Option<usize>,
+    ) -> Result<(LatticeExecutionRequest, usize), ApiError> {
+        let restore = self
+            .provider()
+            .messages_history()
+            .ok_or_else(|| ApiError::BadRequest {
+                code: "unsupported_provider",
+                message: "provider does not support Messages".into(),
+            })?;
+        let mut count = 0;
+        let (prepared, thinking) = prepare_chat_with_history(
+            req,
+            GenerationDefaults::standard(max_tokens_cap),
+            ServeProfile::lattice(model_id, max_tokens_cap),
+            restore,
+            |prompt| {
+                count = self.tokenize_len(prompt);
+                count
+            },
+            || self.max_context(),
+        )?;
+        let chat = self.provider().configure_lattice(prepared, thinking);
+        let mut config = chat.config;
+        if let Some(k) = top_k {
+            config.top_k = k;
+        }
+        Ok((
+            LatticeExecutionRequest {
+                prompt: chat.prepared.prompt,
+                config,
+                messages: Some(chat.prepared.messages),
+                selection: Vec::new(),
+                explicitly_thinking: false,
+            },
+            count,
+        ))
     }
 }
 

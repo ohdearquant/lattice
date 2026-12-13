@@ -2074,6 +2074,8 @@ mod v0_schema;
 mod characterization;
 
 #[cfg(all(feature = "metal-gpu", feature = "test-utils"))]
+mod messages;
+#[cfg(all(feature = "metal-gpu", feature = "test-utils"))]
 mod stream_usage;
 
 #[cfg(all(feature = "metal-gpu", feature = "test-utils"))]
