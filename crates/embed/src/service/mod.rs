@@ -24,6 +24,8 @@ std::thread_local! {
 // Re-exports
 #[cfg(feature = "native")]
 pub use cached::CachedEmbeddingService;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub(crate) use native::identify_bytes;
 #[cfg(feature = "native")]
 pub use native::{
     EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode,
@@ -203,6 +205,43 @@ impl EmbeddingsWithReport {
     }
 }
 
+/// A canonical v1 vector-space ID. Header mode misses header-preserving weight edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorSpaceId(std::sync::Arc<str>);
+
+impl VectorSpaceId {
+    /// Opaque ID including the evidence mode. Full is the default.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Evidence bound to the returned vectors and their effective output policy.
+#[derive(Clone, Debug, Default)]
+pub enum BatchIdentity {
+    /// All rows share this known recipe. Header IDs omit weight-data digests.
+    Known(VectorSpaceId),
+    /// At least one row lacks evidence or the bindings disagree.
+    #[default]
+    Unavailable,
+}
+
+impl BatchIdentity {
+    /// Two missing identities never establish compatibility.
+    pub fn known_match(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Known(a), Self::Known(b)) if a == b)
+    }
+}
+
+/// One role-aware batch and the identity established for those exact rows.
+#[derive(Clone, Debug)]
+pub struct EmbeddingsWithIdentity {
+    /// Vectors in input order.
+    pub embeddings: Vec<Vec<f32>>,
+    /// Empty batches and unproven producers have no known identity.
+    pub identity: BatchIdentity,
+}
+
 enum ValidatedTextBatchInner<'a> {
     // Only native services construct these; the public delegation hook retains their readers.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
@@ -253,10 +292,12 @@ impl<'a> ValidatedTextBatch<'a> {
         }
     }
 
-    fn contiguous(&self) -> Option<&'a [String]> {
+    fn strings(&self) -> std::borrow::Cow<'a, [String]> {
         match self.inner {
-            ValidatedTextBatchInner::Contiguous(texts) => Some(texts),
-            ValidatedTextBatchInner::Borrowed(_) => None,
+            ValidatedTextBatchInner::Contiguous(texts) => std::borrow::Cow::Borrowed(texts),
+            ValidatedTextBatchInner::Borrowed(_) => {
+                std::borrow::Cow::Owned(self.to_owned_with_prefix(None))
+            }
         }
     }
 
@@ -336,6 +377,45 @@ pub trait EmbeddingService: Send + Sync {
         self.embed(&prepared, model).await
     }
 
+    /// Embed with the identity of this batch. Existing role overrides run once
+    /// and require no identity support. Full is the native default. Explicit
+    /// Header mode cannot detect header-preserving weight changes.
+    async fn embed_with_identity(
+        &self,
+        texts: &[String],
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        Ok(EmbeddingsWithIdentity {
+            embeddings: self.embed_with_role(texts, model, role).await?,
+            identity: BatchIdentity::Unavailable,
+        })
+    }
+
+    /// Delegate a validated subset without requiring a second caller-text scan.
+    #[doc(hidden)]
+    async fn embed_with_identity_prevalidated(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        self.embed_with_identity(&texts.strings(), model, role)
+            .await
+    }
+
+    /// Reject cached evidence unless this producer can confirm the same policy.
+    /// Never use a current identity to label an earlier, unproven embedding.
+    #[doc(hidden)]
+    fn confirms_identity(
+        &self,
+        _model: EmbeddingModel,
+        _role: EmbeddingRole,
+        _id: &VectorSpaceId,
+    ) -> bool {
+        false
+    }
+
     /// Internal delegation hook for caller text already checked against the public bounds.
     ///
     /// External callers cannot construct [`ValidatedTextBatch`]. The default
@@ -348,11 +428,7 @@ pub trait EmbeddingService: Send + Sync {
         model: EmbeddingModel,
         role: EmbeddingRole,
     ) -> Result<Vec<Vec<f32>>> {
-        if let Some(contiguous) = texts.contiguous() {
-            return self.embed_with_role(contiguous, model, role).await;
-        }
-        let owned = texts.to_owned_with_prefix(None);
-        self.embed_with_role(&owned, model, role).await
+        self.embed_with_role(&texts.strings(), model, role).await
     }
 
     /// **Stable**: count the tokens each text occupies in `model`, without embedding it.

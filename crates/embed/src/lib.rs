@@ -37,8 +37,8 @@ pub use model::{EmbeddingModel, MIN_MRL_OUTPUT_DIM, ModelConfig, ModelProvenance
 #[allow(deprecated)]
 pub use service::MAX_TEXT_CHARS;
 pub use service::{
-    DEFAULT_MAX_BATCH_SIZE, EmbeddingRole, EmbeddingService, EmbeddingsWithReport, MAX_TEXT_BYTES,
-    TokenCount,
+    BatchIdentity, DEFAULT_MAX_BATCH_SIZE, EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity,
+    EmbeddingsWithReport, MAX_TEXT_BYTES, TokenCount, VectorSpaceId,
 };
 pub use simd::{SimdConfig, simd_config};
 
