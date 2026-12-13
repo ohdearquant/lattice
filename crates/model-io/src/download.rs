@@ -11,25 +11,33 @@ use test_support::{
     DOWNLOAD_BODY_IDLE_OVERRIDE, create_download_target, download_lock_path, write_download_body,
 };
 
-/// Whether a directory has the files required for a model cache hit.
+/// Whether a known model directory has its required cache files.
 ///
-/// The directory's lexical basename must be a canonical supported model name.
-/// Unknown or non-UTF8 basenames return false. The required tokenizer filename
-/// comes from that model's checksum entry; another tokenizer file is insufficient.
-/// This checks file presence only; it does not verify checksums or model validity.
-/// Marker symlinks are followed, without resolving the directory's model name
-/// through its symlink target.
+/// Encoders require `model.safetensors` and their checksum entry's tokenizer.
+/// Pinned snapshots require every file in the snapshot catalog, including shards.
+/// This checks presence only. It follows marker symlinks and ignores extra files,
+/// sizes and contents. Unknown or non-UTF8 directory basenames return false.
+/// The name comes from the directory path itself, never a symlink target.
 pub fn has_cached_model_files(model_dir: &Path) -> bool {
     let Some(tokenizer) = pinned_tokenizer_filename(model_dir) else {
-        return false;
+        let Some(slug) = model_dir.file_name() else {
+            return false;
+        };
+        return SNAPSHOTS.iter().any(|snapshot| {
+            slug == snapshot.slug
+                && snapshot
+                    .files
+                    .iter()
+                    .all(|&(file, _, _)| model_dir.join(file).is_file())
+        });
     };
     model_dir.join("model.safetensors").exists() && model_dir.join(tokenizer).exists()
 }
 
 /// **Unstable**: the tokenizer file that a managed model's checksum entry pins.
 ///
-/// As for [`has_cached_model_files`], the directory's lexical basename must be a
-/// canonical supported model name; unknown or non-UTF8 basenames return `None`.
+/// Only canonical encoder basenames have a checksum entry here.
+/// Pinned snapshots, unknown names and non-UTF8 basenames return `None`.
 /// This is the only tokenizer file whose checksum the managed download path
 /// verifies, so a loader for a managed directory reads it and no other.
 pub fn pinned_tokenizer_filename(model_dir: &Path) -> Option<&'static str> {
