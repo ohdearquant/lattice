@@ -75,6 +75,61 @@ final class ModelLibraryTests: XCTestCase {
         await fulfillment(of: [exit], timeout: 5)
     }
 
+    func testImportMaterializesEverySnapshotFileBeforePublish() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let hub = root.appendingPathComponent("hub")
+        let source = hub.appendingPathComponent("snapshots/qwen3-embedding-4b", isDirectory: true)
+        let cache = root.appendingPathComponent("models")
+        let dest = cache.appendingPathComponent(source.lastPathComponent)
+        try fm.createDirectory(at: source.appendingPathComponent(".nested"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let blobs = hub.appendingPathComponent("blobs")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let index = #"{"weight_map":{"x":"shard.safetensors","y":"head.safetensors"}}"#
+        let files = [
+            ("config.json", "../../blobs/config", "{}"),
+            ("model.safetensors.index.json", blobs.appendingPathComponent("index").path, index),
+            ("shard.safetensors", "../../blobs/weights", "weights"),
+            ("head.safetensors", blobs.appendingPathComponent("head").path, "head"),
+            ("tokenizer.json", "actual.json", "{}"),
+            (".nested/extra", blobs.appendingPathComponent("extra").path, "extra")
+        ]
+        for (name, path, value) in files {
+            try Data(value.utf8).write(to: URL(fileURLWithPath: path, relativeTo: source))
+            try fm.createSymbolicLink(atPath: source.appendingPathComponent(name).path, withDestinationPath: path)
+        }
+        try LatticeBridge.importFolder(source, into: cache)
+        try fm.removeItem(at: hub)
+        for (name, _, value) in files {
+            let file = dest.appendingPathComponent(name)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType, .typeRegular)
+            XCTAssertEqual(try Data(contentsOf: file), Data(value.utf8))
+        }
+        XCTAssertEqual(LatticeBridge.weightBytes(in: dest), 11)
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dest)?.format, .embedding)
+    }
+
+    func testImportRefusesDirectoryBrokenAndCyclicLinksWithoutPublishing() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = root.appendingPathComponent("models")
+        let source = root.appendingPathComponent("snapshot")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try Data([1]).write(to: source.appendingPathComponent("model.safetensors"))
+        let link = source.appendingPathComponent("extra")
+        for target in [".", "missing", "extra"] {
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+            XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("regular files"))
+            }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), [])
+            try fm.removeItem(at: link)
+        }
+    }
+
     func testStagedImportValidatesShardsAndNeverReplaces() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

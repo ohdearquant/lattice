@@ -169,20 +169,47 @@ enum LatticeBridge {
         guard !fm.fileExists(atPath: dest.path) else {
             throw invalid("A folder named \(slug) already exists in the library.")
         }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        // Only this import owns its hidden staging directory. Publish on the same volume.
+        let staging = root.appendingPathComponent(".importing-\(UUID())", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: staging) }
+        let copy = staging.appendingPathComponent(slug, isDirectory: true)
+        func kind(_ url: URL) throws -> FileAttributeType? {
+            try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+        }
+        // Hub snapshots link to sibling blobs. Resolve them before the relative paths change.
+        var files: [(URL, URL)] = []
+        func plan(_ dir: URL, into target: URL) throws {
+            try fm.createDirectory(at: target, withIntermediateDirectories: false)
+            for item in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                let output = target.appendingPathComponent(item.lastPathComponent)
+                let type = try kind(item)
+                if type == .typeDirectory {
+                    try plan(item, into: output)
+                } else {
+                    let file = type == .typeSymbolicLink ? item.resolvingSymlinksInPath() : item
+                    guard (try? kind(file)) == .typeRegular else {
+                        throw invalid("Cannot import \(item.lastPathComponent). Links must point to regular files.")
+                    }
+                    files.append((file, output))
+                }
+            }
+        }
+        try plan(folder, into: copy)
         guard readConfig(folder.appendingPathComponent("config.json")) != nil,
               weightBytes(in: folder) != nil else {
             throw invalid("Choose a folder with config.json and a complete safetensors model.")
         }
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        // Only this import owns its hidden staging directory. Publish on the same volume.
-        let staging = root.appendingPathComponent(".importing-\(UUID())", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-        defer { try? fm.removeItem(at: staging) }
-        let copy = staging.appendingPathComponent(slug, isDirectory: true)
-        try fm.copyItem(at: folder, to: copy)
+        for (file, output) in files {
+            try fm.copyItem(at: file, to: output)
+            guard try kind(output) == .typeRegular else {
+                throw invalid("The model folder changed during import. Try again.")
+            }
+        }
         guard weightBytes(in: copy) != nil, readConfig(copy.appendingPathComponent("config.json")) != nil,
               inspectModelDir(copy) != nil else {
-            throw invalid("Check the model weights and tokenizer. Linked files may need to be copied into the folder.")
+            throw invalid("Check the model weights and tokenizer.")
         }
         try fm.moveItem(at: copy, to: dest)
     }
