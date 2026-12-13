@@ -82,6 +82,32 @@ Ship a product surface before adding another model feature. The seed-demo bar is
 
 A single `lattice` binary with subcommands replaces the 9 standalone binaries.
 
+#### Amendment to D1 and D2 for pinned snapshots
+
+These decisions govern #91 alongside ADR-103's pinned directory snapshots. They take precedence over
+the general pull flags and registry design below for these commands.
+
+1. `lattice pull SLUG` explicitly requests a download. Accept the five canonical snapshot names in
+   ADR-103. Pass the exact slug to `lattice_model_io::download::ensure_pinned_snapshot`. Print the
+   verified directory on one line to stdout. Report errors on stderr and exit unsuccessfully.
+   Keep the catalog, byte and digest checks, offline behavior and staging in model I/O. Accept no
+   repository IDs, local paths, revisions or tokens. Keep Studio's `embed --download-only --json`
+   receipt, the seven encoder entries and the presence-only meaning of `lattice list` unchanged.
+2. Add one documented, doc-hidden bridge beside that function in `lattice-model-io`,
+   `pub fn cached_pinned_snapshot(slug: &str) -> Result<Option<PathBuf>, InferenceError>`.
+   Share the catalog lookup and the existing directory verifier. Return `None` only for a known
+   snapshot whose directory is absent. Reject unknown names and invalid entries. This lookup never
+   installs files, opens a connection or changes an environment variable.
+3. `lattice chat NAME` accepts `qwen3.5-0.8b` and `qwen3.5-2b` only. Require exactly one of NAME and
+   `--model PATH`. Verify NAME through decision 2 before loading. On a missing or invalid snapshot,
+   stop with the existing error diagnostic and a separate line showing `lattice pull NAME`. Leave
+   invalid files intact. For invalid files, ask the user to repair the cache before running pull.
+   The full verifier runs on every `lattice chat NAME` start, which re-reads and hashes the whole
+   snapshot (several GB for qwen3.5-2b, a few seconds), and that is the stated price of loading
+   only the pinned bytes. `--model PATH` skips it. No size-only shortcut.
+   Keep `--model PATH` local and retain all existing chat options. Neither
+   chat form starts a transfer. No HTTP behavior changes.
+
 #### Command tree
 
 ```text
