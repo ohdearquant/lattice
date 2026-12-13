@@ -186,3 +186,50 @@ fn oversized_entry_with_available_slot_stays_uncached() {
     assert_eq!(cache.retained, fixed);
     assert!(cache.retained <= cache.budget);
 }
+
+fn check_word_mask(words: &[u64], size: usize) {
+    let bits = [
+        0, 0x80000000, 0x7fc12345, 1, 0xff800000, 0x7f800000, 0x3f800000,
+    ];
+    let mut row: Vec<_> = bits
+        .iter()
+        .copied()
+        .cycle()
+        .take(size + 65)
+        .map(f32::from_bits)
+        .collect();
+    let expected: Vec<_> = row
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            if i < size && (words[i / 64] >> (i % 64)) & 1 == 0 {
+                f32::NEG_INFINITY.to_bits()
+            } else {
+                value.to_bits()
+            }
+        })
+        .collect();
+    apply_allowed_mask(words, size, &mut row);
+    assert_eq!(
+        row.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn word_mask_edges() {
+    for n in [0usize, 1, 2, 7, 63, 64, 65, 127, 128, 129, 192] {
+        for mask in [0, 1, 1 << 63, u64::MAX, u64::MAX / 3, u64::MAX - 1] {
+            check_word_mask(&vec![mask; n.div_ceil(64)], n);
+        }
+    }
+    check_word_mask(&[0, u64::MAX, 0x5a], 137);
+    apply_allowed_mask(&[], 0, &mut []);
+}
+
+proptest::proptest! {
+    #[test]
+    fn word_mask_random(words in proptest::collection::vec(proptest::prelude::any::<u64>(), 1..=24), trim in 0usize..64) {
+        check_word_mask(&words, words.len()*64 - trim);
+    }
+}

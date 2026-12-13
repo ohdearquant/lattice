@@ -55,33 +55,22 @@
 //! `vocab_bytes`). `GrammarEngine::new` builds it once, uses it to build the
 //! `VocabPartition`, and keeps it for every over-cap `mask_logits` call on
 //! that engine. Masking DFS-walks the trie
-//! carrying a live `GrammarState`, calling `advance_byte` once per trie
-//! edge:
+//! borrowing the parent stacks and calling `step_stacks` once per edge.
 //!
 //! - A rejected edge prunes the whole subtree below it (no recursion).
 //! - An accepted edge whose destination node has terminal token ids marks
 //!   those tokens allowed (the path from root to that node — and therefore
 //!   every byte of that token — was accepted).
 //!
-//! `GrammarState` clones are O(stack depth) (pda.rs), typically 2-8 frames,
-//! but a naive "clone before every child" DFS would pay that cost at every
-//! trie edge, including long straight-line runs (nodes with exactly one
-//! child) where no other branch needs the pre-advance state. The DFS here
-//! clones only when a node has more than one child (clone for every child
-//! but the last; the last child reuses the caller's owned state by move),
-//! so straight-line chains — the common case for byte-level BPE tokens
-//! after the first few branching bytes — advance in place with zero clones.
-//!
-//! That O(stack depth) bound depends on the walk's states carrying an empty
-//! `partial_token_bytes`. `advance_byte` unconditionally appends to that
-//! field, and the live state passed into `mask` has one entry per byte
-//! generated so far in the whole decode — cloning it as the walk root would
-//! make every DFS clone O(stack depth + bytes generated so far) instead, so
-//! `walk_root_state` starts the walk with it empty. The classification walk
-//! additionally clears it after every accepted byte, so its clones never copy
-//! the trie-prefix bytes either; `mark_allowed` only trims the root.
+//! Masking needs only byte reachability. It neither appends prefix bytes
+//! nor checks completion, since neither affects the next transition.
+//! Classification still uses `advance_byte` and clears the history to keep
+//! clones proportional to stack depth.
 
-use crate::pda::{CompiledGrammar, GrammarState, StackLimitError, StepResult, advance_byte};
+use crate::pda::{
+    CompiledGrammar, GrammarState, StackFrame, StackLimitError, StepResult, advance_byte,
+    step_stacks,
+};
 
 // Reused across every `ByteTrie::mask` call on this thread so the hot
 // over-cap path doesn't heap-allocate a fresh `vocab_size / 64`-word bitvec
@@ -183,16 +172,20 @@ impl ByteTrie {
             let mut allowed = scratch.borrow_mut();
             allowed.clear();
             allowed.resize(mask_stride, 0u64);
-            mark_allowed(
-                &self.nodes,
-                0,
-                walk_root_state(state),
-                grammar,
-                &mut allowed,
-            )?;
+            self.mark_allowed(state, grammar, &mut allowed)?;
             apply_allowed_mask(&allowed, vocab_size, logits);
             Ok(())
         })
+    }
+
+    /// One zeroed bit per vocabulary ID. Discard partial marks on error.
+    pub(crate) fn mark_allowed(
+        &self,
+        state: &GrammarState,
+        grammar: &CompiledGrammar,
+        allowed: &mut [u64],
+    ) -> Result<(), StackLimitError> {
+        mark_allowed(&self.nodes, 0, &state.stacks, grammar, allowed)
     }
 
     /// Classify every non-empty vocabulary token against `state` in one walk,
@@ -230,7 +223,7 @@ impl ByteTrie {
     }
 }
 
-/// Build the DFS walk's root state from the live decode-step `state`.
+/// Build the classification walk's root state from the live decode-step `state`.
 ///
 /// Carries a clone of `stacks` and `complete` (the only fields `advance_byte`
 /// and `is_accepting` ever read) but starts `partial_token_bytes` empty
@@ -239,7 +232,7 @@ impl ByteTrie {
 /// matching ever reads it — it exists only for external context-dependent
 /// inspection of a state returned to a caller, which the trie walk's
 /// throwaway internal states are not. Cloning the live field here would
-/// make every non-last-child DFS clone (`mark_allowed`) pay for the entire
+/// make every non-last-child classification clone pay for the entire
 /// generated-so-far byte history instead of O(stack depth), since
 /// `partial_token_bytes` grows once per accepted byte for the whole
 /// decode, not just within one trie walk.
@@ -251,13 +244,13 @@ fn walk_root_state(state: &GrammarState) -> GrammarState {
     }
 }
 
-/// DFS from `node_idx` carrying an owned live `state`. Marks every
+/// DFS from `node_idx` borrowing the parent stacks. Marks every
 /// terminal token reachable via an all-accepted byte path as allowed in
 /// `allowed`. Fails if any byte step exceeds the matcher's stack limits.
 fn mark_allowed(
     nodes: &[TrieNode],
     node_idx: u32,
-    state: GrammarState,
+    stacks: &[Vec<StackFrame>],
     grammar: &CompiledGrammar,
     allowed: &mut [u64],
 ) -> Result<(), StackLimitError> {
@@ -267,34 +260,13 @@ fn mark_allowed(
         allowed[idx / 64] |= 1u64 << (idx % 64);
     }
 
-    let children = &node.children;
-    let Some((&last, rest)) = children.split_last() else {
-        return Ok(());
-    };
-
-    // Every non-last child needs its own state: cloning here (rather than
-    // unconditionally on every recursive call) is what keeps straight-line
-    // single-child runs — the common case past the first few bytes of a
-    // token — clone-free.
-    for &(byte, child_idx) in rest {
-        let mut child_state = state.clone();
-        match advance_byte(&mut child_state, grammar, byte) {
-            StepResult::Accepted => {
-                mark_allowed(nodes, child_idx, child_state, grammar, allowed)?;
-            }
-            StepResult::Rejected => {}
-            StepResult::StackLimitExceeded => return Err(StackLimitError),
+    for &(byte, child_idx) in &node.children {
+        let next = step_stacks(stacks, grammar, byte)?;
+        if !next.is_empty() {
+            mark_allowed(nodes, child_idx, &next, grammar, allowed)?;
         }
     }
-
-    // Last child reuses (moves) the caller's owned state — no clone.
-    let (byte, child_idx) = last;
-    let mut last_state = state;
-    match advance_byte(&mut last_state, grammar, byte) {
-        StepResult::Accepted => mark_allowed(nodes, child_idx, last_state, grammar, allowed),
-        StepResult::Rejected => Ok(()),
-        StepResult::StackLimitExceeded => Err(StackLimitError),
-    }
+    Ok(())
 }
 
 /// DFS from `root_idx` carrying an owned live `root_state`, classifying tokens
@@ -333,7 +305,7 @@ fn classify_node(
         };
         let below_root = node_idx != 0;
 
-        // Same clone-avoidance as `mark_allowed`: only non-last children clone.
+        // Only non-last children clone.
         for &(byte, child_idx) in rest {
             let mut child_state = state.clone();
             match advance_byte(&mut child_state, grammar, byte) {
@@ -384,7 +356,7 @@ fn collect_subtree_terminals(nodes: &[TrieNode], node_idx: u32, out: &mut Vec<us
 /// bit is unset. Word-scanning structure mirrors
 /// `VocabPartition::apply_mask` (skip all-allowed words, fast-fill
 /// all-blocked words).
-fn apply_allowed_mask(allowed: &[u64], vocab_size: usize, logits: &mut [f32]) {
+pub(crate) fn apply_allowed_mask(allowed: &[u64], vocab_size: usize, logits: &mut [f32]) {
     let mask_stride = allowed.len();
     for word_idx in 0..mask_stride {
         let word = allowed[word_idx];
