@@ -66,6 +66,29 @@ with that same choice. Pass `--lora FILE` to `generate_lora` or to the persisten
 `chat_metal --serve` process. Changing weights reloads the model. Reuse only a
 session with matching model, tokenizer and adapter. Ignore retired processes.
 
+### Understanding a model
+
+In Inspect, show what the selected model can do in this Studio build and why.
+Link to the appropriate available tools and explain unknowns.
+
+Keep storage format separate from the numeric type declared in the configuration.
+Show the declared type for text weights when present and mark missing or
+contradictory fields as unknown. A configuration cannot verify the stored
+tensor types.
+
+When `config.json` declares top-level `model_type` `inkling2_loop`, label a
+local model as Inkling 2 instead of assuming BF16. For a readable `text_config`,
+show a compact prelude, repeated core and coda using the declared boundaries,
+the pass count, stored layers and layer applications per token. Explain that
+weights repeat while each application has separate state. Show unknown for
+missing, invalid or overflowing geometry. Make clear that this is config
+inspection, not proof the checkpoint loads.
+
+Text generation for this family uses the separate `lattice serve` CPU command.
+Do not offer the standalone `lattice_serve` child, Chat, quantization, LoRA
+training, image input or embeddings for a recognized Inkling checkpoint. Keep
+other supported flows unchanged. No new downloads, client or architecture path.
+
 ### Comparing embeddings
 
 Open Embed with ⌘6 or from the command bar. Compare up to eight text examples
