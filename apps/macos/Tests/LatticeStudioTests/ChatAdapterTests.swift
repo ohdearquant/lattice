@@ -19,6 +19,74 @@ import XCTest
         return (store, model, adapter, file)
     }
 
+    func testQuantizedFolderKeepsItsParentAndOnlyLosesOneConversionSuffix() throws {
+        let (_, model, _, _) = try fixture()
+        let root = model.path.deletingLastPathComponent()
+        var copy = model
+        copy.format = .quarot
+        for (folder, base) in [("Lab-Q4-quarot", "Lab"), ("Lab-QuaRot-Q4", "Lab"), ("lab-quarot", "lab"),
+                               ("lab-q4-run-Q4", "lab-q4-run"), ("a-QuaRot-b-q4-quarot", "a-QuaRot-b"),
+                               ("base-q4-q4", "base-q4")] {
+            copy.path = root.appendingPathComponent(folder)
+            XCTAssertEqual(copy.originalDirectory?.path, root.appendingPathComponent(base).path, folder)
+        }
+        for folder in ["lab", "lab-q4-run", "-q4", "-quarot-q4", ".-q4", "..-q4"] {
+            copy.path = root.appendingPathComponent(folder)
+            XCTAssertNil(copy.originalDirectory, folder)
+        }
+    }
+
+    func testQuantizedChatAndServeArgumentsAndSamplingPrecedence() throws {
+        let (store, model, _, _) = try fixture()
+        let serve = ServeController()
+        let fm = FileManager.default
+        var copy = model
+        copy.path = model.path.deletingLastPathComponent().appendingPathComponent(model.name + "-Q4")
+        copy.format = .q4
+        copy.hasTokenizer = false
+        let chat = ["--model-dir", copy.path.path]
+        let daemon = ["--model", copy.path.path, "--port", "11435"]
+        let flag = ["--tokenizer-dir", model.path.path]
+        let tokenEnv = ["LATTICE_TOKENIZER_DIR": "/test/my tokenizer"]
+        store.chatUseGPU = true
+        XCTAssertEqual(store.chatConfig(for: copy, environment: [:]).modelArgs, chat)
+        XCTAssertEqual(serve.arguments(for: copy, environment: tokenEnv), daemon)
+        XCTAssertNil(copy.generationSettings)
+        try fm.createDirectory(at: model.path, withIntermediateDirectories: true)
+        try fm.createDirectory(at: copy.path, withIntermediateDirectories: true)
+        let tokenizer = model.path.appendingPathComponent("tokenizer.json")
+        try fm.createDirectory(at: tokenizer, withIntermediateDirectories: false)
+        XCTAssertEqual(serve.arguments(for: copy, environment: [:]), daemon)
+        try fm.removeItem(at: tokenizer)
+        try Data("{}".utf8).write(to: tokenizer)
+        let name = "generation_config.json"
+        try Data(#"{"top_k":20}"#.utf8).write(to: model.path.appendingPathComponent(name))
+        XCTAssertEqual(copy.generationSettings?["top_k"] as? Int, 20)
+        for env: [String: String] in [[:], ["LATTICE_TOKENIZER_DIR": ""]] {
+            XCTAssertEqual(store.chatConfig(for: copy, environment: env).modelArgs, chat + flag)
+            XCTAssertEqual(serve.arguments(for: copy, environment: env), daemon + flag)
+        }
+        XCTAssertEqual(store.chatConfig(for: copy, environment: tokenEnv).modelArgs, chat)
+        XCTAssertEqual(serve.arguments(for: copy, environment: tokenEnv), daemon + flag)
+        store.chatUseGPU = false
+        XCTAssertEqual(store.chatConfig(for: copy, environment: [:]).modelArgs, chat)
+        store.chatUseGPU = true
+        copy.format = .bf16
+        XCTAssertEqual(store.chatConfig(for: copy, environment: [:]).modelArgs, chat)
+        XCTAssertEqual(serve.arguments(for: copy, environment: [:]), daemon)
+        XCTAssertNil(copy.generationSettings)
+        copy.format = .q4
+        try fm.copyItem(at: tokenizer, to: copy.path.appendingPathComponent("tokenizer.json"))
+        copy.hasTokenizer = true
+        XCTAssertEqual(store.chatConfig(for: copy, environment: [:]).modelArgs, chat)
+        XCTAssertEqual(serve.arguments(for: copy, environment: tokenEnv), daemon)
+        let local = copy.path.appendingPathComponent(name)
+        try Data(#"{"top_k":7}"#.utf8).write(to: local)
+        XCTAssertEqual(copy.generationSettings?["top_k"] as? Int, 7)
+        try Data("bad".utf8).write(to: local)
+        XCTAssertNil(copy.generationSettings)
+    }
+
     func testBaseIsDefaultAndRetryKeepsExactChoiceAndBudget() throws {
         let (store, model, adapter, file) = try fixture()
         let base = store.chatConfig(for: model)

@@ -62,10 +62,7 @@ final class ServeController {
     @discardableResult
     func start(model: ModelInfo) -> Bool {
         stop()
-        var args = ["--model", model.path.path, "--port", "\(port)"]
-        if let tok = Self.resolveTokenizerDir(for: model) {
-            args += ["--tokenizer-dir", tok.path]
-        }
+        let args = arguments(for: model)
         guard let spec = LatticeBridge.launchSpec(.latticeServe, args: args) else {
             lastError = "lattice_serve binary not found (build it or package the app)"
             onChange?()
@@ -135,18 +132,11 @@ final class ServeController {
         onChange?()
     }
 
-    /// Q4 models often ship without their own `tokenizer.json` (it lives in the bf16 sibling
-    /// directory). Mirror ChatScreen.warmGenConfig: for a quantized model that lacks its own
-    /// tokenizer, point the daemon at the de-suffixed sibling when that sibling has one.
-    /// A quantized dir that DOES carry its own tokenizer (e.g. qwen3.6-27b-q4) needs no override
-    /// — the daemon falls back to the model dir's `tokenizer.json`.
-    static func resolveTokenizerDir(for model: ModelInfo) -> URL? {
-        guard model.format.isQuantized, !model.hasTokenizer else { return nil }
-        let baseName = model.name
-            .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-        let sibling = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-        let tok = sibling.appendingPathComponent("tokenizer.json")
-        return FileManager.default.fileExists(atPath: tok.path) ? sibling : nil
+    func arguments(for model: ModelInfo, environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+        var args = ["--model", model.path.path, "--port", "\(port)"]
+        if let tok = model.tokenizerSibling(for: .latticeServe, environment: environment) {
+            args += ["--tokenizer-dir", tok.path]
+        }
+        return args
     }
 }
