@@ -245,13 +245,13 @@ impl RequestPreparation for QwenPreparation {
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
         vision_supported: bool,
     ) -> Result<(PreparedChatRequest, bool), ApiError> {
         prepare_chat_request_with_profile(
             req,
-            default_max_tokens,
+            defaults,
             ServeProfile::lattice(model_id, max_tokens_cap)
                 .with_vision_support(vision_supported)
                 .with_logprobs_support(false),
@@ -339,7 +339,7 @@ impl PreparationHandle {
 pub(crate) fn prepare_chat_request(
     req: &ChatRequest,
     model_id: &str,
-    default_max_tokens: usize,
+    defaults: GenerationDefaults,
     max_tokens_cap: usize,
     vision_supported: bool,
     tokenize_len: impl FnOnce(&str) -> usize,
@@ -347,7 +347,7 @@ pub(crate) fn prepare_chat_request(
 ) -> Result<(PreparedChatRequest, bool), ApiError> {
     prepare_chat_request_with_profile(
         req,
-        default_max_tokens,
+        defaults,
         ServeProfile::lattice(model_id, max_tokens_cap).with_vision_support(vision_supported),
         tokenize_len,
         max_context,
@@ -356,14 +356,14 @@ pub(crate) fn prepare_chat_request(
 
 fn prepare_chat_request_with_profile(
     req: &ChatRequest,
-    default_max_tokens: usize,
+    defaults: GenerationDefaults,
     profile: ServeProfile<'_>,
     tokenize_len: impl FnOnce(&str) -> usize,
     max_context: impl FnOnce() -> usize,
 ) -> Result<(PreparedChatRequest, bool), ApiError> {
     let (validated, prompt, enable_thinking) = normalize_request_with_context_and_thinking(
         req,
-        GenerationDefaults::standard(default_max_tokens),
+        defaults,
         profile,
         |messages, max_tokens, reasoning_budget, enable_thinking, total_cap| {
             refuse_reserved_characters(messages)?;

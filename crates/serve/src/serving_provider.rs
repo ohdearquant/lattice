@@ -207,6 +207,9 @@ pub struct ImplicitPooledEmbeddingPlan {
 }
 
 pub(crate) trait LatticeRoutePlan {
+    fn supports_reasoning_budget(&self) -> bool {
+        false
+    }
     fn selection_marker(&self) -> String;
     fn implicit_embeddings(&self, model: &str) -> ImplicitPooledEmbeddingPlan;
     fn open(
@@ -438,10 +441,31 @@ pub struct SelectedProvider<'a> {
     provider: &'a dyn ServingProvider,
     evidence: CheckpointEvidence,
     entry: ServingEntry,
+    lattice_reasoning_budget: Option<usize>,
     lattice_plan: Option<Box<dyn LatticeRoutePlan>>,
 }
 
 impl SelectedProvider<'_> {
+    /// Set a default for requests that use thinking, before opening the selected model.
+    ///
+    /// # Errors
+    /// Returns an error when this route cannot enforce a positive budget.
+    #[doc(hidden)]
+    pub fn with_lattice_reasoning_budget(mut self, tokens: usize) -> Result<Self, String> {
+        if tokens > 0
+            && !self
+                .lattice_plan
+                .as_ref()
+                .is_some_and(|plan| plan.supports_reasoning_budget())
+        {
+            return Err(
+                "unsupported_feature: --reasoning-budget is not supported for this model".into(),
+            );
+        }
+        self.lattice_reasoning_budget = (tokens > 0).then_some(tokens);
+        Ok(self)
+    }
+
     /// The route exposed by the selected provider's historical interface.
     pub fn legacy_route(&self) -> Option<ServedRoute> {
         self.provider
@@ -507,7 +531,9 @@ impl SelectedProvider<'_> {
                 &self.evidence.directory,
             ));
         };
-        plan.open(options, cpu_admission)
+        let mut host = plan.open(options, cpu_admission)?;
+        host.default_reasoning_budget = self.lattice_reasoning_budget;
+        Ok(host)
     }
 
     /// Validate standalone flag presence through the selected provider.
@@ -693,6 +719,7 @@ pub(crate) fn select_with_registry<'a>(
         evidence,
         entry,
         lattice_plan,
+        lattice_reasoning_budget: None,
     })
 }
 

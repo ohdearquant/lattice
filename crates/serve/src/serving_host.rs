@@ -80,6 +80,7 @@ enum ExecutionHost {
 #[derive(Clone)]
 pub struct ServingHandle {
     host: ExecutionHost,
+    pub(crate) default_reasoning_budget: Option<usize>,
     #[cfg(feature = "metal-gpu")]
     cli_fallback: Option<CliPreparationFallbackRef>,
 }
@@ -95,6 +96,7 @@ impl ServingHandle {
     /// Wrap the shared CPU host and its existing HTTP admission semaphore.
     pub fn shared_cpu(cpu: SharedCpuHandle, cpu_admission: Arc<Semaphore>) -> Self {
         Self {
+            default_reasoning_budget: None,
             host: ExecutionHost::SharedCpu { cpu, cpu_admission },
             #[cfg(feature = "metal-gpu")]
             cli_fallback: None,
@@ -136,6 +138,7 @@ impl ServingHandle {
         max_context: usize,
     ) -> Self {
         Self {
+            default_reasoning_budget: None,
             host: ExecutionHost::Affine { client },
             cli_fallback: Some(CliPreparationFallbackRef {
                 tokenizer,
@@ -147,6 +150,7 @@ impl ServingHandle {
     /// Wrap the affine worker for the standalone server.
     pub fn affine_standalone(client: WorkerClient) -> Self {
         Self {
+            default_reasoning_budget: None,
             host: ExecutionHost::Affine { client },
             #[cfg(feature = "metal-gpu")]
             cli_fallback: None,
@@ -161,52 +165,49 @@ impl ServingHandle {
         default_max_tokens: usize,
         max_tokens_cap: usize,
     ) -> Result<(PreparedChatRequest, GenerateConfig), ApiError> {
-        match &self.host {
+        let defaults = GenerationDefaults {
+            reasoning_budget: self.default_reasoning_budget,
+            ..GenerationDefaults::standard(default_max_tokens)
+        };
+        let prepared = match &self.host {
             ExecutionHost::SharedCpu { cpu, .. } => {
-                let prepared = cpu.prepare(req, model_id, default_max_tokens, max_tokens_cap)?;
-                Ok((prepared.prepared, prepared.config))
+                cpu.preparation()
+                    .provider()
+                    .prepare_cpu(req, model_id, defaults, max_tokens_cap)
             }
             ExecutionHost::Affine { client } => {
                 let vision_supported = client.supports_vision();
                 if let Some(preparation) = client.preparation() {
-                    return preparation
-                        .prepare_lattice_with_config(
-                            req,
-                            model_id,
-                            default_max_tokens,
-                            max_tokens_cap,
-                            vision_supported,
-                        )
-                        .map(|prepared| (prepared.prepared, prepared.config));
-                }
-
-                #[cfg(feature = "metal-gpu")]
-                {
-                    let fallback =
-                        self.cli_fallback
-                            .as_ref()
-                            .ok_or_else(|| ApiError::Internal {
-                                message: "inference worker unavailable".to_string(),
-                            })?;
-                    crate::serve::prepare::prepare_chat_request_with_config(
+                    preparation.provider().prepare_lattice_with_config(
                         req,
                         model_id,
-                        default_max_tokens,
+                        defaults,
                         max_tokens_cap,
                         vision_supported,
-                        |prompt| fallback.tokenizer.tokenize(prompt).pre_truncation_len,
-                        || fallback.max_context,
                     )
-                    .map(|prepared| (prepared.prepared, prepared.config))
-                }
-                #[cfg(not(feature = "metal-gpu"))]
-                {
-                    Err(ApiError::Internal {
+                } else {
+                    let unavailable = || ApiError::Internal {
                         message: "inference worker unavailable".to_string(),
-                    })
+                    };
+                    #[cfg(feature = "metal-gpu")]
+                    {
+                        let fallback = self.cli_fallback.as_ref().ok_or_else(unavailable)?;
+                        crate::serve::prepare::prepare_chat_request_with_defaults(
+                            req,
+                            model_id,
+                            defaults,
+                            max_tokens_cap,
+                            vision_supported,
+                            |prompt| fallback.tokenizer.tokenize(prompt).pre_truncation_len,
+                            || fallback.max_context,
+                        )
+                    }
+                    #[cfg(not(feature = "metal-gpu"))]
+                    Err(unavailable())
                 }
             }
-        }
+        }?;
+        Ok((prepared.prepared, prepared.config))
     }
 
     /// Prepare one standalone request using its existing profile and context fallback.
