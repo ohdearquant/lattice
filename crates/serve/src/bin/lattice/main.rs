@@ -15,6 +15,7 @@
 use clap::{Parser, Subcommand};
 
 use self::diagnostics::{diagnostic, error_diagnostic};
+use lattice_model_io::download::{cached_pinned_snapshot, ensure_pinned_snapshot};
 
 mod chat;
 mod diagnostics;
@@ -38,31 +39,54 @@ enum Command {
     /// List cached model directories and their sizes
     #[command(
         after_help = r#"Lists immediate directories in the model cache without loading models.
-Complete means the loader's required model and tokenizer files are present;
-it does not verify their contents. BYTES sums regular-file lengths recursively.
-Symlinks are counted but not traversed, and top-level links are listed separately.
+Complete means the encoder weights and tokenizer or all pinned snapshot files
+are present. STATUS follows file links and skips size and checksum checks.
+BYTES sums regular-file lengths recursively, skipping symlinks. LINKS counts
+skipped symlinks. Top-level links get their own rows.
 PARTS counts regular files ending in .part; those files do not change STATUS."#
     )]
     List,
+    /// Download a pinned Hugging Face snapshot or verify the cached copy
+    Pull {
+        /// Snapshot to install. Set LATTICE_OFFLINE=1 to require an existing copy.
+        #[arg(value_parser = ["qwen3.5-0.8b", "qwen3.5-2b", "embeddinggemma-2", "qwen3-embedding-0.6b", "qwen3-embedding-4b"])]
+        slug: String,
+    },
     /// Chat interactively or generate one response to --prompt
-    #[command(after_help = r#"Examples:
+    #[command(group = clap::ArgGroup::new("source").required(true).args(["name", "model"]),
+        after_help = r#"Examples:
+  lattice pull qwen3.5-0.8b
+  lattice chat qwen3.5-0.8b
   lattice chat --model /models/qwen3.5-0.8b
   lattice chat --model /models/qwen3.5-0.8b -p "Hello" --max-tokens 32 --temperature 0
 
-Use an existing local Qwen checkpoint directory. Native Q4 checkpoints require
-a macOS Metal build. Add --tokenizer-dir when the Q4 directory lacks tokenizer.json.
+Chat never downloads a model. NAME verifies every file on each start, which can
+take a few seconds. Use --model PATH for your own local Qwen checkpoint directory.
+Native Q4 checkpoints require a macOS Metal build. Add --tokenizer-dir when the
+Q4 directory lacks tokenizer.json.
 With -p, the prompt is used literally and stdin is not read."#)]
     Chat {
+        /// Verify and open a previously downloaded snapshot
+        #[arg(value_parser = ["qwen3.5-0.8b", "qwen3.5-2b"])]
+        name: Option<String>,
         /// Path to model directory (SafeTensors, or a native Q4 quantized
         /// directory produced by `quantize_q4`)
-        #[arg(long)]
-        model: String,
+        #[arg(long, value_name = "PATH")]
+        model: Option<String>,
         /// Generate one response to this literal prompt and exit without reading stdin
         #[arg(short = 'p', long)]
         prompt: Option<String>,
         /// Maximum tokens to generate per response
         #[arg(long, default_value = "256")]
         max_tokens: usize,
+        /// Limit thinking tokens in addition to --max-tokens. Zero keeps the default.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            allow_negative_numbers = true
+        )]
+        reasoning_budget: usize,
         /// Sampling temperature
         #[arg(long, default_value = "0.7")]
         temperature: f32,
@@ -111,6 +135,14 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// Maximum tokens to generate per request (default when request omits max_tokens)
         #[arg(long, default_value = "256")]
         max_tokens: usize,
+        /// Default thinking token budget when thinking is enabled. Zero leaves it unset.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 0,
+            allow_negative_numbers = true
+        )]
+        reasoning_budget: usize,
         /// Model identifier echoed in responses (defaults to the model path basename)
         #[arg(long)]
         model_id: Option<String>,
@@ -463,43 +495,62 @@ fn systemone_time_limit(secs: u64) -> Option<std::time::Duration> {
 // main
 // ---------------------------------------------------------------------------
 
+fn fail(text: &str) -> ! {
+    eprint!("{}", error_diagnostic(text));
+    std::process::exit(1)
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::List => {
-            if let Err(error) = list::run() {
-                eprint!("{}", error_diagnostic(&error.to_string()));
-                std::process::exit(1);
-            }
-        }
+        Command::List => list::run().unwrap_or_else(|error| fail(&error.to_string())),
+        Command::Pull { slug } => match ensure_pinned_snapshot(&slug) {
+            Ok(dir) => print!("{}", diagnostic("", &dir.to_string_lossy())),
+            Err(e) => fail(&e.to_string()),
+        },
         Command::Chat {
+            name,
             model,
             prompt,
             max_tokens,
+            reasoning_budget,
             temperature,
             tokenizer_dir,
         } => {
+            let model = match (model, name) {
+                (Some(path), None) => path,
+                (None, Some(name)) => {
+                    let missing = |reason: &str, hint: &str| -> ! {
+                        eprint!("{}", error_diagnostic(reason));
+                        eprintln!("{hint} lattice pull {name}");
+                        std::process::exit(1)
+                    };
+                    match cached_pinned_snapshot(&name) {
+                        Ok(Some(dir)) => dir.to_string_lossy().into_owned(),
+                        Ok(None) => missing(&format!("{name} is not installed"), "Run"),
+                        Err(e) => missing(&e.to_string(), "Repair the cache before running"),
+                    }
+                }
+                _ => fail("choose either NAME or --model PATH"),
+            };
             chat::run_chat(
                 &model,
                 max_tokens,
+                reasoning_budget,
                 temperature,
                 tokenizer_dir.as_deref(),
                 prompt.as_deref(),
             );
         }
-        Command::Embed { args } => {
-            if let Err(e) = embed::run(&args) {
-                eprint!("{}", error_diagnostic(&e.to_string()));
-                std::process::exit(1);
-            }
-        }
+        Command::Embed { args } => embed::run(&args).unwrap_or_else(|e| fail(&e)),
         Command::Serve {
             model,
             host,
             port,
             max_tokens,
+            reasoning_budget,
             model_id,
             tokenizer_dir,
             max_pending,
@@ -543,19 +594,15 @@ async fn main() {
             let selected = match lattice_serve::serving_provider::select(
                 evidence,
                 lattice_serve::serving_provider::ServingEntry::Lattice,
-            ) {
+            )
+            .map_err(|error| error.message())
+            .and_then(|selected| selected.with_lattice_reasoning_budget(reasoning_budget))
+            {
                 Ok(selected) => selected,
-                Err(error) => {
-                    eprint!("{}", error_diagnostic(&error.message()));
-                    std::process::exit(1);
-                }
+                Err(error) => fail(&error),
             };
             let Some(marker) = selected.lattice_selection_marker() else {
-                eprint!(
-                    "{}",
-                    error_diagnostic(&backend::unloadable_format_message(model_path))
-                );
-                std::process::exit(1);
+                fail(&backend::unloadable_format_message(model_path));
             };
             eprintln!("{marker}");
             let implicit_embedding_plan = selected.implicit_embeddings(&model);
@@ -573,10 +620,7 @@ async fn main() {
                                 .with_time_limit(systemone_time_limit(systemone_time_limit_secs)),
                         )
                     }),
-                    Err(error) => {
-                        eprint!("{}", error_diagnostic(&error.to_string()));
-                        std::process::exit(1);
-                    }
+                    Err(error) => fail(&error.to_string()),
                 };
             let cpu_admission = Arc::new(Semaphore::new(max_cpu_requests));
             let serving_model = match selected.open_lattice(
@@ -594,22 +638,15 @@ async fn main() {
                 Arc::clone(&cpu_admission),
             ) {
                 Ok(model) => model,
-                Err(error) => {
-                    eprint!("{}", error_diagnostic(&error.to_string()));
-                    std::process::exit(1);
-                }
+                Err(error) => fail(&error.to_string()),
             };
             let serving_model = match cpu_threads {
                 Some(threads) => match serving_model.with_cpu_threads(threads) {
                     Ok(model) => model,
                     Err(error) => {
-                        eprint!(
-                            "{}",
-                            error_diagnostic(&format!(
-                                "--cpu-threads {threads}: the thread pool did not start: {error}"
-                            ))
-                        );
-                        std::process::exit(1);
+                        fail(&format!(
+                            "--cpu-threads {threads}: the thread pool did not start: {error}"
+                        ));
                     }
                 },
                 None => serving_model,
@@ -669,13 +706,9 @@ async fn main() {
                     }
                     Err(err) => {
                         if explicit_embedding_source.is_some() {
-                            eprint!(
-                                "{}",
-                                error_diagnostic(&format!(
-                                    "--embedding-model {embedding_source} cannot serve as an embedding model: {err}"
-                                ))
-                            );
-                            std::process::exit(1);
+                            fail(&format!(
+                                "--embedding-model {embedding_source} cannot serve as an embedding model: {err}"
+                            ));
                         }
                         // Implicit case: warn and continue, the same policy as
                         // `--preload-vision` failing. A checkpoint that is not
@@ -709,15 +742,11 @@ async fn main() {
             // nothing.
             #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
             if router_state.is_some() || router_pin.is_some() || router_learn {
-                eprint!(
-                    "{}",
-                    error_diagnostic(
-                        "--router-state, --router-pin and --router-learn require a macOS Metal \
+                fail(
+                    "--router-state, --router-pin and --router-learn require a macOS Metal \
                      build; adapter routing selects resident adapters, which this build cannot \
-                     load."
-                    )
+                     load.",
                 );
-                std::process::exit(1);
             }
 
             // --embedding-model-id names the embedder identity the gate is
@@ -729,14 +758,10 @@ async fn main() {
             // decides whether the server starts.
             #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
             if embedding_model_id.is_some() {
-                eprint!(
-                    "{}",
-                    error_diagnostic(
-                        "--embedding-model-id requires a macOS Metal build; it names the \
-                     embedder the routing gate is checked against, and this build cannot route."
-                    )
+                fail(
+                    "--embedding-model-id requires a macOS Metal build; it names the \
+                     embedder the routing gate is checked against, and this build cannot route.",
                 );
-                std::process::exit(1);
             }
 
             #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -749,10 +774,7 @@ async fn main() {
                 // other startup refusal below.
                 let parsed_pin = match router_pin.as_deref().map(RouterPin::parse).transpose() {
                     Ok(pin) => pin,
-                    Err(e) => {
-                        eprint!("{}", error_diagnostic(&e.to_string()));
-                        std::process::exit(1);
-                    }
+                    Err(e) => fail(&e.to_string()),
                 };
                 match resolve_startup(router_state.as_deref().map(Path::new), parsed_pin.as_ref()) {
                     Ok(StartupDisposition::NoRouter) => None,
@@ -768,25 +790,17 @@ async fn main() {
                         // from the chat model is what made the old check pass
                         // by co-location rather than by agreement.
                         let Some(embedder_dir) = embedding_model_dir.as_deref() else {
-                            eprint!(
-                                "{}",
-                                error_diagnostic(
-                                    "--router-state requires --embedding-model <dir>. Routing needs a context vector, and the served checkpoint cannot supply one: applying adapters needs the Metal backend, which needs a Q4 directory, and the embeddings loader reads an f16 decoder and refuses a Q4 directory. Point --embedding-model at an f16 Qwen3.5 checkpoint."
-                                )
+                            fail(
+                                "--router-state requires --embedding-model <dir>. Routing needs a context vector, and the served checkpoint cannot supply one: applying adapters needs the Metal backend, which needs a Q4 directory, and the embeddings loader reads an f16 decoder and refuses a Q4 directory. Point --embedding-model at an f16 Qwen3.5 checkpoint.",
                             );
-                            std::process::exit(1);
                         };
                         // Unreachable rather than merely unlikely: an
                         // explicitly named --embedding-model that fails to
                         // load exits above. It says so instead of unwrapping.
                         let Some(embedder) = embedding_model.as_ref() else {
-                            eprint!(
-                                "{}",
-                                error_diagnostic(
-                                    "--embedding-model was given but no embedding model is loaded; this is a bug in the startup ordering."
-                                )
+                            fail(
+                                "--embedding-model was given but no embedding model is loaded; this is a bug in the startup ordering.",
                             );
-                            std::process::exit(1);
                         };
                         let representation = embedder.representation();
                         // The identity RECORDED for the embedder, and it is
@@ -822,16 +836,10 @@ async fn main() {
                                 );
                                 Some(Arc::new(served))
                             }
-                            Err(err) => {
-                                eprint!("{}", error_diagnostic(err.message()));
-                                std::process::exit(1);
-                            }
+                            Err(err) => fail(err.message()),
                         }
                     }
-                    Err(e) => {
-                        eprint!("{}", error_diagnostic(&e.to_string()));
-                        std::process::exit(1);
-                    }
+                    Err(e) => fail(&e.to_string()),
                 }
             };
 
@@ -872,11 +880,7 @@ async fn main() {
                 Ok(l) => l,
                 Err(e) => {
                     drop(app);
-                    eprint!(
-                        "{}",
-                        error_diagnostic(&format!("failed to bind to {addr}: {e}"))
-                    );
-                    std::process::exit(1);
+                    fail(&format!("failed to bind to {addr}: {e}"));
                 }
             };
             eprintln!(
@@ -917,10 +921,7 @@ async fn main() {
                         std::process::exit(1);
                     }
                 }
-                Err(e) => {
-                    eprint!("{}", error_diagnostic(&e));
-                    std::process::exit(1);
-                }
+                Err(e) => fail(&e),
             }
         }
         Command::Router { command } => match command {
@@ -930,19 +931,11 @@ async fn main() {
                 }
             }
         },
-        Command::Forecast { args } => {
-            if let Err(e) = forecast::run(&args) {
-                eprint!("{}", error_diagnostic(&e.to_string()));
-                std::process::exit(1);
-            }
-        }
+        Command::Forecast { args } => forecast::run(&args).unwrap_or_else(|e| fail(&e)),
         Command::PruneScore { args } => match prune_score::run(&args) {
             Ok(true) => {}
             Ok(false) => std::process::exit(1),
-            Err(e) => {
-                eprint!("{}", error_diagnostic(&e.to_string()));
-                std::process::exit(1);
-            }
+            Err(e) => fail(&e.to_string()),
         },
     }
 }
@@ -969,20 +962,90 @@ mod chat_prompt_cli_tests {
     }
 
     #[test]
+    fn pinned_names_and_local_paths_are_distinct_sources() {
+        for slug in [
+            "qwen3.5-0.8b",
+            "qwen3.5-2b",
+            "embeddinggemma-2",
+            "qwen3-embedding-0.6b",
+            "qwen3-embedding-4b",
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(["lattice", "pull", slug]).unwrap().command,
+                Command::Pull { slug: parsed } if parsed == slug
+            ));
+            let chat = Cli::try_parse_from(["lattice", "chat", slug, "-p", "hello"]);
+            if slug.starts_with("qwen3.5-") {
+                assert!(matches!(
+                    chat.unwrap().command,
+                    Command::Chat { name: Some(n), model: None, prompt: Some(p), .. } if n == slug && p == "hello"
+                ));
+            } else {
+                assert!(chat.is_err());
+            }
+        }
+        for bad in [
+            "decider-0.8b",
+            "bge-small-en-v1.5",
+            "Qwen/Qwen3.5-0.8B",
+            "./qwen3.5-2b",
+            "qwen3.5-2b@main",
+        ] {
+            for command in ["pull", "chat"] {
+                assert!(
+                    Cli::try_parse_from(["lattice", command, bad]).is_err(),
+                    "{command} {bad}"
+                );
+            }
+        }
+        assert!(Cli::try_parse_from(["lattice", "chat"]).is_err());
+        assert!(Cli::try_parse_from(["lattice", "pull"]).is_err());
+        assert!(parse_chat(&["qwen3.5-2b"]).is_err());
+        assert!(
+            Cli::try_parse_from(["lattice", "chat", "qwen3.5-2b", "--model", "local"]).is_err()
+        );
+        for flag in ["--token", "--revision", "--model"] {
+            assert!(Cli::try_parse_from(["lattice", "pull", "qwen3.5-2b", flag, "x"]).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_help_explains_download_and_startup() {
+        for (command, text) in [
+            ("pull", "LATTICE_OFFLINE"),
+            ("chat", "Chat never downloads"),
+        ] {
+            let Err(help) = Cli::try_parse_from(["lattice", command, "--help"]) else {
+                panic!("expected help for {command}");
+            };
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            let help = help.to_string();
+            assert!(
+                help.contains(text) && help.contains("qwen3.5-0.8b"),
+                "{help}"
+            );
+        }
+    }
+
+    #[test]
     fn omitted_prompt_keeps_interactive_defaults() {
         let Command::Chat {
+            name,
             model,
             prompt,
             max_tokens,
+            reasoning_budget,
             temperature,
             tokenizer_dir,
         } = parse_chat(&[]).unwrap()
         else {
             panic!("expected chat command");
         };
-        assert_eq!(model, "/models/example");
+        assert!(name.is_none());
+        assert_eq!(model.as_deref(), Some("/models/example"));
         assert!(prompt.is_none());
         assert_eq!(max_tokens, 256);
+        assert_eq!(reasoning_budget, 0);
         assert_eq!(temperature, 0.7);
         assert!(tokenizer_dir.is_none());
     }
@@ -1034,6 +1097,42 @@ mod chat_prompt_cli_tests {
                 parse_chat(&[flag]).is_err(),
                 "{flag} accepted without a prompt"
             );
+        }
+    }
+
+    #[test]
+    fn reasoning_budget_is_an_unsigned_chat_and_serve_option_only() {
+        use clap::CommandFactory;
+        for sub in Cli::command().get_subcommands() {
+            assert_eq!(
+                sub.get_arguments()
+                    .any(|a| a.get_long() == Some("reasoning-budget")),
+                matches!(sub.get_name(), "chat" | "serve")
+            );
+        }
+        for name in ["chat", "serve"] {
+            let parse = |args: &[&str]| {
+                let mut argv = vec!["lattice", name, "--model", "unused"];
+                argv.extend_from_slice(args);
+                Cli::try_parse_from(argv).map(|cli| match cli.command {
+                    Command::Chat {
+                        reasoning_budget, ..
+                    }
+                    | Command::Serve {
+                        reasoning_budget, ..
+                    } => reasoning_budget,
+                    _ => panic!("unexpected command"),
+                })
+            };
+            assert_eq!(parse(&[]).unwrap(), 0);
+            for n in [0, 17, usize::MAX] {
+                assert_eq!(parse(&["--reasoning-budget", &n.to_string()]).unwrap(), n);
+            }
+            for invalid in ["-1", "bad", "1.5", "", &format!("{}0", usize::MAX)] {
+                let error = parse(&["--reasoning-budget", invalid]).unwrap_err();
+                assert!(error.to_string().contains("--reasoning-budget"), "{error}");
+            }
+            assert!(parse(&["--reasoning-budget"]).is_err());
         }
     }
 

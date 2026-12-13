@@ -851,6 +851,7 @@ fn implicit_pooled_plan_preserves_qwen_directory_and_gemma_message() {
         },
         entry: ServingEntry::Lattice,
         lattice_plan: None,
+        lattice_reasoning_budget: None,
     };
     assert_eq!(
         qwen.implicit_pooled_embeddings("qwen display"),
@@ -869,6 +870,7 @@ fn implicit_pooled_plan_preserves_qwen_directory_and_gemma_message() {
         },
         entry: ServingEntry::Lattice,
         lattice_plan: None,
+        lattice_reasoning_budget: None,
     };
     assert_eq!(
         gemma.implicit_pooled_embeddings("gemma display"),
@@ -901,7 +903,9 @@ fn lattice_plan_opens_without_a_legacy_route_projection() {
             legacy_generation: &providers::QWEN_PROVIDER,
         },
     )
-    .expect("the plan-only provider admits its checkpoint");
+    .expect("the plan-only provider admits its checkpoint")
+    .with_lattice_reasoning_budget(7)
+    .unwrap();
 
     assert_eq!(selected.legacy_route(), None);
     assert_eq!(
@@ -922,7 +926,7 @@ fn lattice_plan_opens_without_a_legacy_route_projection() {
         },
         Arc::new(Semaphore::new(1)),
     );
-    assert!(opened_route.is_ok());
+    assert_eq!(opened_route.unwrap().default_reasoning_budget, Some(7));
     assert!(opened.load(Ordering::SeqCst));
 }
 
@@ -936,6 +940,10 @@ struct PlanOnlyLatticeRoutePlan {
 }
 
 impl LatticeRoutePlan for PlanOnlyLatticeRoutePlan {
+    fn supports_reasoning_budget(&self) -> bool {
+        true
+    }
+
     fn selection_marker(&self) -> String {
         "[route] selected family=fixture backend=cpu format=safetensors".to_owned()
     }

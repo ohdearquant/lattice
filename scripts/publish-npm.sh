@@ -618,6 +618,63 @@ main_packlist_guard() {
     fi
 }
 
+# The repository every published package names. The npm registry checks a
+# package's repository.url against the repository its provenance statement was
+# signed for, and refuses the upload (HTTP 422) when the field is empty,
+# missing or names another repository.
+REPOSITORY_URL="https://github.com/ohdearquant/lattice"
+
+# Write repository (type, url, and the package's own directory) into every
+# platform package.json present under $NATIVE_DIR/npm/. CI generates those
+# files with "napi create-npm-dirs", so the field cannot be relied on to be
+# there; the native main package and the wasm package declare it in their
+# committed package.json instead. A platform whose directory is absent is
+# reported by platform_matrix_guard.
+platform_repository_stamp() {
+    for pkgjson in "$NATIVE_DIR"/npm/*/package.json; do
+        if [ ! -f "$pkgjson" ]; then
+            continue
+        fi
+        platform=$(basename "$(dirname "$pkgjson")")
+        node -e '
+            const fs = require("fs")
+            const [file, url, directory] = process.argv.slice(1)
+            const pkg = JSON.parse(fs.readFileSync(file, "utf8"))
+            pkg.repository = { type: "git", url, directory }
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n")
+        ' "$pkgjson" "$REPOSITORY_URL" "npm/lattice-embed-native/npm/$platform"
+    done
+}
+
+# Guard: every package about to be published (the wasm package, every
+# validated platform package and the native main package) must name
+# $REPOSITORY_URL as its repository.url. npm rewrites the url to the
+# git+https://...git form when it normalizes package.json, so that prefix and
+# suffix are accepted. An empty, missing or different url is refused here,
+# before any registry call, rather than by the registry after earlier packages
+# in the release were already uploaded. Reads WASM_DIR, PLATFORM_DIRS and
+# NATIVE_DIR as globals, like run_version_checks.
+repository_url_guard() {
+    for pkgdir in "$WASM_DIR" $PLATFORM_DIRS "$NATIVE_DIR"; do
+        pkgjson="${pkgdir%/}/package.json"
+        if ! repo_url=$(node -e '
+            const pkg = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))
+            const r = pkg.repository
+            const url = r && typeof r === "object" && typeof r.url === "string" ? r.url : ""
+            process.stdout.write(url.replace(/^git\+/, "").replace(/\.git$/, ""))
+        ' "$pkgjson"); then
+            echo "ERROR: could not read repository.url from $pkgjson" >&2
+            exit 1
+        fi
+        if [ "$repo_url" != "$REPOSITORY_URL" ]; then
+            echo "ERROR: $pkgjson has repository.url '$repo_url', expected '$REPOSITORY_URL'." >&2
+            echo "       The npm registry refuses a provenance-signed upload whose" >&2
+            echo "       repository.url is empty, missing or names another repository." >&2
+            exit 1
+        fi
+    done
+}
+
 main() {
     parse_argv "$1"
 
@@ -657,7 +714,9 @@ main() {
         ( cd "$NATIVE_DIR" && npm run artifacts )
     fi
 
+    platform_repository_stamp
     platform_matrix_guard
+    repository_url_guard
 
     # Now that PLATFORM_DIRS is validated, build the NODE_PATH root the native
     # package's prepublishOnly test needs. Done for BOTH modes: the dry-run

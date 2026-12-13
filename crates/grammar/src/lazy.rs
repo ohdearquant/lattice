@@ -10,7 +10,7 @@ use crate::pda::{
     CompiledGrammar, GrammarState, StackFrame, StepResult, advance_byte, initial_grammar_state,
 };
 use crate::spec::GrammarSpec;
-use crate::trie::ByteTrie;
+use crate::trie::{ByteTrie, apply_allowed_mask};
 
 const MAX_ENTRIES: usize = 256;
 
@@ -191,23 +191,16 @@ impl LazyGrammarEngine {
             if let Some(entry) = cache.entries.iter().find(|entry| entry.key.matches(state)) {
                 #[cfg(test)]
                 self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                apply_mask(&entry.allowed, logits, vocab_size);
+                apply_allowed_mask(&entry.allowed, vocab_size, logits);
                 return Ok(());
             }
         }
         #[cfg(test)]
         self.misses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut classified = vec![0.0; vocab_size];
-        self.trie
-            .mask(state, &self.grammar, vocab_size, &mut classified)?;
         let mut allowed = vec![0u64; vocab_size.div_ceil(64)];
-        for (id, value) in classified.into_iter().enumerate() {
-            if value != f32::NEG_INFINITY {
-                allowed[id / 64] |= 1 << (id % 64);
-            }
-        }
-        apply_mask(&allowed, logits, vocab_size);
+        self.trie.mark_allowed(state, &self.grammar, &mut allowed)?;
+        apply_allowed_mask(&allowed, vocab_size, logits);
         self.cache
             .lock()
             .map_err(|_| GrammarError("lazy mask cache poisoned".into()))?
@@ -242,14 +235,6 @@ impl LazyGrammarEngine {
             }
         }
         Ok(true)
-    }
-}
-
-fn apply_mask(allowed: &[u64], logits: &mut [f32], vocab_size: usize) {
-    for (id, logit) in logits[..vocab_size].iter_mut().enumerate() {
-        if allowed[id / 64] & (1 << (id % 64)) == 0 {
-            *logit = f32::NEG_INFINITY;
-        }
     }
 }
 

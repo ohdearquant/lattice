@@ -826,6 +826,40 @@ supported. The portable `lattice serve` CPU configuration must also execute it w
 factory must not require Metal for a CPU route. Unsupported platform/backend cells must retain their
 established refusal and must not count as successful execution evidence.
 
+#### Amendment, 2026-12-12: the serving surface moved to lattice-serve
+
+The serving code D10 names moved out of `lattice-inference` into the `lattice-serve` crate. From this
+amendment on, the serving surface is `crates/serve/src/serve/` and the serving binaries are
+`crates/serve/src/bin/lattice/` and `crates/serve/src/bin/lattice_serve/`. Every D10 path naming
+`crates/inference/src/serve/` or the serving binaries under `crates/inference/src/bin/` reads as these
+paths, including the extension-diff check's frozen set. `crates/inference/src/bin/` now holds
+benchmark and diagnostic binaries and is no longer part of the serving surface. A binary that serves
+requests lives in `lattice-serve`, and one added under `crates/inference/src/bin/` is refused at
+review. The tripwire's control moves with the model code to `crates/models/qwen35/src/`.
+
+Measured at `001e85384125a7e853eb4b8865d0528c6be3cee6` with the D10 pattern: the serving surface is
+40 files with 10 occurrences, 7 of them in test files, and the serving binaries are 52 files with 23.
+The control matches 853 lines. The tripwire stays red, as it should until the execution arm lands.
+The command with the new scope and control:
+
+```zsh
+pat='MetalQwen35State|Qwen35Model|QwenModel|Gemma4Model|Ernie45[A-Za-z]*|PaddleOcr[A-Za-z]*'
+serve=('crates/serve/src/serve/*.rs' 'crates/serve/src/bin/lattice/*.rs' 'crates/serve/src/bin/lattice_serve/*.rs')
+
+files=$(git grep -l '' -- $serve | wc -l | tr -d ' ')
+ctl=$(git grep -w -E "$pat" -- 'crates/models/qwen35/src/*.rs' | wc -l | tr -d ' ')
+hits=$(git grep -nw -E "$pat" -- $serve | wc -l | tr -d ' ')
+
+if   (( files == 0 )); then print -r -- "FAIL population empty: the search had nothing to read"
+elif (( ctl   == 0 )); then print -r -- "FAIL control dead: the pattern matched nothing where it must match"
+elif (( hits  > 0  )); then print -r -- "FAIL $hits concrete-type occurrences on the serving surface"
+else                        print -r -- "PASS ($files files searched, control $ctl)"
+fi
+```
+
+Run at `001e85384125a7e853eb4b8865d0528c6be3cee6` it reads population 92, control 853, and prints
+`FAIL 33 concrete-type occurrences on the serving surface`.
+
 ## Alternatives considered
 
 | Alternative                                      | Rejection / retained use                                                                                                                             |

@@ -9,8 +9,10 @@ use crate::serve::contract::{
 use crate::serve::into_engine_chat_messages;
 use crate::serve::prepare::PreparedChatRequest;
 use crate::serve::prompt_adapter::PromptAdapter;
+use crate::serving_host::LatticeExecutionRequest;
+use crate::serving_preparation::PreparationHandle;
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-use crate::serving_preparation::{PreparationHandle, RequestPreparation};
+use crate::serving_preparation::RequestPreparation;
 use crate::serving_provider::providers::framed_prompt::refuse_reserved_characters;
 use lattice_inference::generation::GenerateConfig;
 use lattice_inference::model::qwen35_config::QWEN_CHAT_IM_END_TOKEN_ID;
@@ -225,6 +227,7 @@ impl QwenChatDefaults {
 struct QwenPreparation {
     tokenizer: Arc<BpeTokenizer>,
     model_max_context: usize,
+    restore_empty_reasoning: bool,
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
@@ -241,17 +244,21 @@ impl RequestPreparation for QwenPreparation {
         Some(&self.tokenizer)
     }
 
+    fn messages_history(&self) -> Option<bool> {
+        Some(self.restore_empty_reasoning)
+    }
+
     fn prepare_lattice_with_thinking(
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
         vision_supported: bool,
     ) -> Result<(PreparedChatRequest, bool), ApiError> {
         prepare_chat_request_with_profile(
             req,
-            default_max_tokens,
+            defaults,
             ServeProfile::lattice(model_id, max_tokens_cap)
                 .with_vision_support(vision_supported)
                 .with_logprobs_support(false),
@@ -328,18 +335,73 @@ impl RequestPreparation for QwenPreparation {
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 impl PreparationHandle {
+    #[cfg(test)]
     pub(crate) fn qwen(tokenizer: Arc<BpeTokenizer>, model_max_context: usize) -> Self {
+        Self::qwen_with_history(tokenizer, model_max_context, false)
+    }
+
+    pub(crate) fn qwen_with_history(
+        tokenizer: Arc<BpeTokenizer>,
+        model_max_context: usize,
+        restore_empty_reasoning: bool,
+    ) -> Self {
         Self::new(Arc::new(QwenPreparation {
             tokenizer,
             model_max_context,
+            restore_empty_reasoning,
         }))
+    }
+}
+
+impl PreparationHandle {
+    pub(crate) fn prepare_messages(
+        &self,
+        req: &ChatRequest,
+        model_id: &str,
+        max_tokens_cap: usize,
+        top_k: Option<usize>,
+    ) -> Result<(LatticeExecutionRequest, usize), ApiError> {
+        let restore = self
+            .provider()
+            .messages_history()
+            .ok_or_else(|| ApiError::BadRequest {
+                code: "unsupported_provider",
+                message: "provider does not support Messages".into(),
+            })?;
+        let mut count = 0;
+        let (prepared, thinking) = prepare_chat_with_history(
+            req,
+            GenerationDefaults::standard(max_tokens_cap),
+            ServeProfile::lattice(model_id, max_tokens_cap),
+            restore,
+            |prompt| {
+                count = self.tokenize_len(prompt);
+                count
+            },
+            || self.max_context(),
+        )?;
+        let chat = self.provider().configure_lattice(prepared, thinking);
+        let mut config = chat.config;
+        if let Some(k) = top_k {
+            config.top_k = k;
+        }
+        Ok((
+            LatticeExecutionRequest {
+                prompt: chat.prepared.prompt,
+                config,
+                messages: Some(chat.prepared.messages),
+                selection: Vec::new(),
+                explicitly_thinking: false,
+            },
+            count,
+        ))
     }
 }
 
 pub(crate) fn prepare_chat_request(
     req: &ChatRequest,
     model_id: &str,
-    default_max_tokens: usize,
+    defaults: GenerationDefaults,
     max_tokens_cap: usize,
     vision_supported: bool,
     tokenize_len: impl FnOnce(&str) -> usize,
@@ -347,7 +409,7 @@ pub(crate) fn prepare_chat_request(
 ) -> Result<(PreparedChatRequest, bool), ApiError> {
     prepare_chat_request_with_profile(
         req,
-        default_max_tokens,
+        defaults,
         ServeProfile::lattice(model_id, max_tokens_cap).with_vision_support(vision_supported),
         tokenize_len,
         max_context,
@@ -356,18 +418,39 @@ pub(crate) fn prepare_chat_request(
 
 fn prepare_chat_request_with_profile(
     req: &ChatRequest,
-    default_max_tokens: usize,
+    defaults: GenerationDefaults,
     profile: ServeProfile<'_>,
+    tokenize_len: impl FnOnce(&str) -> usize,
+    max_context: impl FnOnce() -> usize,
+) -> Result<(PreparedChatRequest, bool), ApiError> {
+    prepare_chat_with_history(req, defaults, profile, false, tokenize_len, max_context)
+}
+
+fn prepare_chat_with_history(
+    req: &ChatRequest,
+    defaults: GenerationDefaults,
+    profile: ServeProfile<'_>,
+    restore_empty_reasoning: bool,
     tokenize_len: impl FnOnce(&str) -> usize,
     max_context: impl FnOnce() -> usize,
 ) -> Result<(PreparedChatRequest, bool), ApiError> {
     let (validated, prompt, enable_thinking) = normalize_request_with_context_and_thinking(
         req,
-        GenerationDefaults::standard(default_max_tokens),
+        defaults,
         profile,
         |messages, max_tokens, reasoning_budget, enable_thinking, total_cap| {
             refuse_reserved_characters(messages)?;
-            let prompt = QwenPromptAdapter.render_with_thinking(messages, enable_thinking)?;
+            let prompt = if restore_empty_reasoning {
+                super::framed::render_framed_with_thinking_and_history(
+                    messages
+                        .iter()
+                        .map(|m| (m.role.as_str(), m.content.as_str())),
+                    enable_thinking,
+                    true,
+                )
+            } else {
+                QwenPromptAdapter.render_with_thinking(messages, enable_thinking)
+            }?;
             let prompt_token_count = tokenize_len(&prompt);
             crate::serve::contract::validate_context_window_with_total_cap(
                 prompt_token_count,

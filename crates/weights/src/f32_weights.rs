@@ -309,13 +309,7 @@ impl SafetensorsFile {
         observe: &mut dyn FnMut(crate::consumed::DigestRequest),
     ) -> Result<(Self, crate::consumed::ConsumedSafetensors), InferenceError> {
         let parsed = Self::open(path)?;
-        let report = crate::consumed::ConsumedSafetensors::capture(
-            parsed.data.as_slice(),
-            parsed.data_offset,
-            mode,
-            logical_identifier,
-            observe,
-        );
+        let report = parsed.consumed_report(logical_identifier, mode, observe);
         Ok((parsed, report))
     }
 
@@ -336,6 +330,23 @@ impl SafetensorsFile {
         Self::from_backing(SafetensorsBacking::Mapped(mmap), display_path)
     }
 
+    /// Capture the validated header and selected digest from this parsed backing.
+    #[doc(hidden)]
+    pub fn consumed_report(
+        &self,
+        logical_identifier: &str,
+        mode: crate::consumed::WeightDigestMode,
+        observe: &mut dyn FnMut(crate::consumed::DigestRequest),
+    ) -> crate::consumed::ConsumedSafetensors {
+        crate::consumed::ConsumedSafetensors::capture(
+            self.data.as_slice(),
+            self.data_offset,
+            mode,
+            logical_identifier,
+            observe,
+        )
+    }
+
     pub(crate) fn from_open_file_with_full_report(
         file: File,
         path: &Path,
@@ -343,11 +354,9 @@ impl SafetensorsFile {
         observe: &mut dyn FnMut(crate::consumed::DigestRequest),
     ) -> Result<(Self, crate::consumed::ConsumedSafetensors), InferenceError> {
         let parsed = Self::from_open_file(file, path)?;
-        let report = crate::consumed::ConsumedSafetensors::capture(
-            parsed.data.as_slice(),
-            parsed.data_offset,
-            crate::consumed::WeightDigestMode::Full,
+        let report = parsed.consumed_report(
             logical_identifier,
+            crate::consumed::WeightDigestMode::Full,
             observe,
         );
         Ok((parsed, report))
@@ -1287,6 +1296,19 @@ pub fn parse_index(model_dir: &Path) -> Result<SafetensorsIndex, InferenceError>
     parse_index_recording(model_dir, None)
 }
 
+/// Capture the bounded bytes consumed by a single-shard index parse.
+#[doc(hidden)]
+pub fn parse_index_with_report(
+    model_dir: &Path,
+) -> Result<(SafetensorsIndex, ShardedFullReport), InferenceError> {
+    let mut report = None;
+    let index = parse_index_recording(model_dir, Some(&mut report))?;
+    let report = report.ok_or_else(|| {
+        InferenceError::InvalidSafetensors("index parser returned no load report".into())
+    })?;
+    Ok((index, report))
+}
+
 fn parse_index_recording(
     model_dir: &Path,
     report: Option<&mut Option<ShardedFullReport>>,
@@ -1474,13 +1496,12 @@ impl ShardedSafetensors {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let mut report = None;
-        let index = parse_index_recording(&root, Some(&mut report))?;
+        let (index, report) = parse_index_with_report(&root)?;
         Ok(Self {
             root,
             index,
             shards: HashMap::new(),
-            full_report: report,
+            full_report: Some(report),
         })
     }
 

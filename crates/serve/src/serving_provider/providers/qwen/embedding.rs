@@ -1,57 +1,26 @@
 //! Pooled Qwen vision-language embedding model, served through the
 //! `lattice` binary's `/v1/embeddings` route.
 //!
-//! [`EmbeddingModel`] loads the same way
-//! `lattice-embed`'s `VisionEmbeddingModel` does -- an f16-packed decoder plus
-//! vision-encoder weights from one safetensors checkpoint -- but is defined
-//! in this crate rather than reused from `lattice-embed`, because
-//! `lattice-embed` depends on `lattice-inference` (not the other way around):
-//! a serving binary in this crate cannot name `lattice-embed`'s type without
-//! a dependency cycle. This loader calls the same public
-//! [`lattice_inference::vision::checkpoint`] / [`lattice_inference::weights::f16_weights`] functions
-//! `VisionEmbeddingModel::from_directory` wraps; no pooling or checkpoint
-//! math is duplicated, only the small amount of loading glue.
+//! The shared Qwen3.5 loader binds the decoder and visual weights to one
+//! checkpoint for this provider and the embed library. The provider keeps
+//! the serving limits, error contract and best-effort Metal dispatch.
 
 use std::path::Path;
 
+use lattice_arch::embedding_space::EmbeddingSpaceIdentity;
+use lattice_arch::family::Backend;
 use lattice_inference::error::InferenceError;
-use lattice_inference::forward::cpu_f16::{PoolingStrategy, embed_text_vlm_f16};
+use lattice_inference::forward::cpu_f16::PoolingStrategy;
 use lattice_inference::model::qwen35_config::Qwen35Config;
-use lattice_inference::vision::checkpoint::{
-    Qwen35VisionWeights, load_qwen35_vision_weights_from_safetensors,
-    open_qwen35_single_decoder_safetensors,
-};
+use lattice_inference::vision::checkpoint::Qwen35VisionWeights;
 use lattice_inference::vision::qwen35_vit::{
     preprocess_qwen35_image, preprocess_qwen35_image_for_embedding_serve,
 };
-use lattice_inference::vision::{embed_image_from_bytes_f16, embed_image_from_bytes_f16_metal};
-use lattice_inference::weights::f16_weights::load_f16_weights;
+use lattice_model_qwen35::vision::pooled_embed::LoadedPooledModel;
 use lattice_tokenizer::BpeTokenizer;
 use lattice_tokenizer::Tokenizer as _;
 use lattice_weights::f16_weights::F16ModelWeights;
-
-/// Raises `tokenizer`'s own truncation cap to `max_context` when it sits
-/// below it, otherwise returns `tokenizer` unchanged.
-///
-/// This is the shared enforcement point for the invariant that no constructed
-/// [`EmbeddingModel`] may have a tokenizer cap
-/// below its own [`EmbeddingModel::max_context`]. If it did,
-/// the pre-truncation-count admission check (see
-/// [`crate::serve::embeddings::embed_items`]) would still admit an over-window item -- its
-/// pre-truncation count is compared against `max_context`, which the
-/// tokenizer cap sits below -- but the tokenizer would then silently
-/// truncate it before the forward pass, embedding a truncated prefix
-/// instead of rejecting the input. Only ever raises the cap, never lowers
-/// it: a caller-supplied tokenizer already capped at or above
-/// `max_context` (e.g. a fixture deliberately testing a *narrower* cap
-/// than its own window) is left untouched.
-fn capped_tokenizer(tokenizer: BpeTokenizer, max_context: usize) -> BpeTokenizer {
-    if tokenizer.max_seq_len() < max_context {
-        tokenizer.with_max_seq_len(max_context)
-    } else {
-        tokenizer
-    }
-}
+use sha2::{Digest, Sha256};
 
 /// How a loader reads a checkpoint, recorded in a router artifact's
 /// representation so a gate cannot be served by a loader it was not trained
@@ -65,14 +34,9 @@ fn capped_tokenizer(tokenizer: BpeTokenizer, max_context: usize) -> BpeTokenizer
 /// router gate.
 pub const QWEN35_F16_DECODER_LOADER: &str = "qwen35-f16-decoder";
 
-/// A loaded Qwen3.5 vision-language checkpoint used to serve pooled text and
-/// image embeddings. See the module doc comment for why this loader lives
-/// in this crate instead of reusing `lattice-embed::vision::VisionEmbeddingModel`.
+/// A loaded Qwen3.5 vision-language model for pooled text and image embeddings.
 pub struct EmbeddingModel {
-    weights: F16ModelWeights,
-    config: Qwen35Config,
-    vision_weights: Qwen35VisionWeights,
-    tokenizer: BpeTokenizer,
+    loaded: LoadedPooledModel,
 }
 
 impl EmbeddingModel {
@@ -81,8 +45,7 @@ impl EmbeddingModel {
     /// model instance.
     ///
     /// Raises `tokenizer`'s own truncation cap to this checkpoint's
-    /// [`Self::max_context`] window when it sits below it (see
-    /// `capped_tokenizer`), so this constructor gives the same guarantee
+    /// [`Self::max_context`] window when it sits below it, giving the same guarantee
     /// [`Self::from_directory`] does: no `EmbeddingModel`, however
     /// constructed, can have a tokenizer cap below its own `max_context()`.
     /// Without this, a caller passing a default `BpeTokenizer` (whose
@@ -95,13 +58,8 @@ impl EmbeddingModel {
         vision_weights: Qwen35VisionWeights,
         tokenizer: BpeTokenizer,
     ) -> Self {
-        let max_context = config.max_position_embeddings.min(8192);
-        let tokenizer = capped_tokenizer(tokenizer, max_context);
         Self {
-            weights,
-            config,
-            vision_weights,
-            tokenizer,
+            loaded: LoadedPooledModel::new(weights, config, vision_weights, tokenizer),
         }
     }
 
@@ -112,6 +70,15 @@ impl EmbeddingModel {
     /// safetensors shard, and a `quantize_index.json` (native Q4) checkpoint
     /// is rejected -- this loader only understands the f16 decoder format.
     pub fn from_directory(dir: &Path) -> Result<Self, String> {
+        Self::load(dir, false)
+    }
+
+    /// Capture Full evidence for identified calls, including all weight bytes.
+    pub fn from_directory_identified(dir: &Path) -> Result<Self, String> {
+        Self::load(dir, true)
+    }
+
+    fn load(dir: &Path, identified: bool) -> Result<Self, String> {
         let quantized_index = dir.join("quantize_index.json");
         if quantized_index.exists() {
             return Err(format!(
@@ -121,42 +88,13 @@ impl EmbeddingModel {
             ));
         }
 
-        let config = Qwen35Config::from_model_dir(dir).map_err(|e| format!("config.json: {e}"))?;
-        let vision_cfg = config.vision_config.clone().ok_or_else(|| {
-            format!(
-                "{} has no vision_config; not a vision-language checkpoint",
-                dir.display()
-            )
-        })?;
-
-        let tokenizer_path = dir.join("tokenizer.json");
-        let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)
-            .map_err(|e| format!("{}: {e}", tokenizer_path.display()))?;
-
-        let (mut sf, shard_path) = open_qwen35_single_decoder_safetensors(dir)
-            .map_err(|e| format!("decoder checkpoint: {e}"))?;
-        let vision_weights =
-            load_qwen35_vision_weights_from_safetensors(&mut sf, &shard_path, &vision_cfg)
-                .map_err(|e| format!("vision weights: {e}"))?;
-        let weights =
-            load_f16_weights(&sf, &config).map_err(|e| format!("decoder weights: {e}"))?;
-
-        // Routed through `Self::new` (not a bare struct literal) so the
-        // tokenizer's truncation cap is raised to this checkpoint's context
-        // window exactly as any other construction path would be -- see
-        // `Self::new`'s and `capped_tokenizer`'s docs for why: otherwise,
-        // whenever `max_position_embeddings.min(8192)` exceeds
-        // `BpeTokenizer`'s `DEFAULT_BPE_MAX_SEQ_LEN` (4096), the tokenizer
-        // can silently truncate an input to 4096 tokens while
-        // `check_item_fits_window` admits it (its pre-truncation count is
-        // still under the wider window), embedding a truncated prefix
-        // instead of rejecting it.
-        Ok(Self::new(weights, config, vision_weights, tokenizer))
+        let loaded = LoadedPooledModel::from_directory(dir, identified, || {})?;
+        Ok(Self { loaded })
     }
 
     /// Output embedding dimension (the checkpoint's decoder hidden size).
     pub fn dimensions(&self) -> usize {
-        self.config.hidden_size
+        self.loaded.config().hidden_size
     }
 
     /// Real (possibly truncated) tokenized length of `text`, used for
@@ -164,7 +102,7 @@ impl EmbeddingModel {
     /// pass actually consumes, not what the caller sent. Never use this for
     /// a context-window admission check: see `Self::tokenize_lengths`.
     pub fn tokenize_len(&self, text: &str) -> usize {
-        self.tokenizer.tokenize(text).real_length
+        self.loaded.tokenizer().tokenize(text).real_length
     }
 
     /// Tokenizes `text` once, returning `(pre_truncation_len, real_length)`
@@ -186,7 +124,7 @@ impl EmbeddingModel {
     /// `TokenizedInput::pre_truncation_len`'s doc for the same reasoning
     /// applied to the sibling `lattice_serve` text-embeddings route.
     fn tokenize_lengths(&self, text: &str) -> (usize, usize) {
-        let tokenized = self.tokenizer.tokenize(text);
+        let tokenized = self.loaded.tokenizer().tokenize(text);
         (tokenized.pre_truncation_len, tokenized.real_length)
     }
 
@@ -197,7 +135,7 @@ impl EmbeddingModel {
     /// separately (`--max-context`). Used as the source of truth for
     /// `check_item_fits_window`.
     pub fn max_context(&self) -> usize {
-        self.config.max_position_embeddings.min(8192)
+        self.loaded.max_context()
     }
 
     /// Real scaffold token count an image item consumes: one
@@ -243,7 +181,7 @@ impl EmbeddingModel {
         prompt: &str,
         serve_budget: bool,
     ) -> Result<usize, InferenceError> {
-        let vision_cfg = self.config.vision_config.as_ref().ok_or_else(|| {
+        let vision_cfg = self.loaded.config().vision_config.as_ref().ok_or_else(|| {
             InferenceError::InvalidInput(
                 "checkpoint has no vision_config; cannot count image scaffold tokens".to_string(),
             )
@@ -268,20 +206,13 @@ impl EmbeddingModel {
     }
 
     /// Pool a text-only prompt through the same decoder + pooling path used
-    /// for images, landing in the same vector space (see
-    /// [`embed_text_vlm_f16`]).
+    /// for images. The declared text and image recipes remain distinct.
     pub fn embed_text(
         &self,
         prompt: &str,
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
-        embed_text_vlm_f16(
-            &self.weights,
-            &self.config,
-            &self.tokenizer,
-            prompt,
-            pooling,
-        )
+        self.loaded.embed_text(prompt, pooling)
     }
 
     /// Pool an image into a single L2-normalized embedding vector, running
@@ -292,15 +223,8 @@ impl EmbeddingModel {
         prompt: &str,
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
-        embed_image_from_bytes_f16(
-            &self.weights,
-            &self.config,
-            &self.vision_weights,
-            &self.tokenizer,
-            image_bytes,
-            prompt,
-            pooling,
-        )
+        self.loaded
+            .embed_image(image_bytes, prompt, pooling, Backend::Cpu)
     }
 
     /// Metal-dispatching sibling of [`Self::embed_image`]: runs the ViT
@@ -315,15 +239,8 @@ impl EmbeddingModel {
         prompt: &str,
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
-        embed_image_from_bytes_f16_metal(
-            &self.weights,
-            &self.config,
-            &self.vision_weights,
-            &self.tokenizer,
-            image_bytes,
-            prompt,
-            pooling,
-        )
+        self.loaded
+            .embed_image(image_bytes, prompt, pooling, Backend::Metal)
     }
 
     /// Serving policy for image items: try the Metal ViT dispatch first,
@@ -337,12 +254,61 @@ impl EmbeddingModel {
         prompt: &str,
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
-        match self.embed_image_metal(image_bytes, prompt, pooling) {
-            Err(InferenceError::UnsupportedModel(_)) => {
-                self.embed_image(image_bytes, prompt, pooling)
-            }
-            other => other,
+        self.image_with_backend(image_bytes, prompt, pooling)
+            .map(|(vector, _)| vector)
+    }
+
+    fn image_with_backend(
+        &self,
+        bytes: &[u8],
+        prompt: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<(Vec<f32>, Backend), InferenceError> {
+        match self.embed_image_metal(bytes, prompt, pooling) {
+            Err(InferenceError::UnsupportedModel(_)) => self
+                .embed_image(bytes, prompt, pooling)
+                .map(|v| (v, Backend::Cpu)),
+            other => other.map(|v| (v, Backend::Metal)),
         }
+    }
+
+    /// Reject overflow before token truncation and report the text space.
+    pub fn embed_text_identified(
+        &self,
+        prompt: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<(Vec<f32>, EmbeddingSpaceIdentity, Backend), InferenceError> {
+        self.admit(self.tokenize_lengths(prompt).0)?;
+        let vector = self.embed_text(prompt, pooling)?;
+        let identity = self
+            .loaded
+            .identity(false, pooling, |bytes| Sha256::digest(bytes).into())?;
+        Ok((vector, identity, Backend::Cpu))
+    }
+
+    /// Admit one image under the serving pixel and context limits, with the
+    /// route's empty prompt. Report the ViT backend used after any CPU retry.
+    pub fn embed_image_best_effort_identified(
+        &self,
+        bytes: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<(Vec<f32>, EmbeddingSpaceIdentity, Backend), InferenceError> {
+        self.admit(self.scaffold_token_count_with(bytes, "", true)?)?;
+        let (vector, backend) = self.image_with_backend(bytes, "", pooling)?;
+        let identity = self
+            .loaded
+            .identity(true, pooling, |bytes| Sha256::digest(bytes).into())?;
+        Ok((vector, identity, backend))
+    }
+
+    fn admit(&self, tokens: usize) -> Result<(), InferenceError> {
+        let limit = self.max_context();
+        if tokens > limit {
+            return Err(InferenceError::InvalidInput(format!(
+                "input requires {tokens} tokens before truncation, exceeding the model's context window of {limit} tokens"
+            )));
+        }
+        Ok(())
     }
 }
 

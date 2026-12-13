@@ -1641,6 +1641,7 @@ dependencies = [
  "lattice-metal-runtime",
  "lattice-model-bert",
  "lattice-model-embeddinggemma2",
+ "lattice-model-io",
  "lattice-model-qwen3-embedding",
  "lattice-model-qwen35",
  "lattice-simd",

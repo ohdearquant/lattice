@@ -55,6 +55,8 @@ const MAX_ENCODED_IMAGE_BYTES: usize = 4 * MAX_DECODED_IMAGE_BYTES.div_ceil(3);
 /// marker) while closing that amplification.
 pub const MAX_STOP_STRING_BYTES: usize = 4096;
 
+pub(super) const MAX_STOPS: usize = 4;
+
 /// Maximum summed byte length across all stop strings in one request,
 /// enforced at the same point as [`MAX_STOP_STRING_BYTES`]. Deliberately set
 /// below `4 * MAX_STOP_STRING_BYTES` (the max the 4-element array-length cap
@@ -1014,9 +1016,15 @@ fn deserialize_bounded_messages<'de, D>(deserializer: D) -> Result<Vec<Message>,
 where
     D: serde::Deserializer<'de>,
 {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Vec<Message>;
+    bounded::<_, _, MAX_MESSAGE_COUNT>(deserializer)
+}
+
+pub(super) fn bounded<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Visitor<T, const N: usize>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>, const N: usize> serde::de::Visitor<'de> for Visitor<T, N> {
+        type Value = Vec<T>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("an array of messages")
@@ -1027,16 +1035,16 @@ where
             A: serde::de::SeqAccess<'de>,
         {
             let mut messages = Vec::new();
-            while let Some(message) = seq.next_element::<Message>()? {
+            while let Some(message) = seq.next_element::<T>()? {
                 messages.push(message);
-                if messages.len() > MAX_MESSAGE_COUNT {
+                if messages.len() > N {
                     return Err(serde::de::Error::custom(MESSAGE_FLOOD_SENTINEL));
                 }
             }
             Ok(messages)
         }
     }
-    deserializer.deserialize_seq(Visitor)
+    deserializer.deserialize_seq(Visitor::<T, LIMIT>(std::marker::PhantomData))
 }
 
 /// True when a `ChatRequest` deserialization failure was raised by
@@ -1597,7 +1605,7 @@ pub fn parse_stop_strings(stop: &Option<Value>) -> Result<Vec<String>, ApiError>
             message: "stop array must not be empty".to_string(),
             code: "invalid_stop",
         }),
-        Some(Value::Array(values)) if values.len() > 4 => Err(ApiError::BadRequest {
+        Some(Value::Array(values)) if values.len() > MAX_STOPS => Err(ApiError::BadRequest {
             message: format!("stop array has {} elements; maximum is 4", values.len()),
             code: "invalid_stop",
         }),

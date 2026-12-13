@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use lattice_arch::embedding_space::{Artifact, ArtifactRole};
 use lattice_arch::qwen35_config::VisionModelConfig;
 use lattice_inference_core::InferenceError;
 use lattice_quant::q4_manifest;
@@ -309,7 +310,7 @@ pub fn validate_qwen35_vision_weight_inventory(
 pub fn resolve_qwen35_single_decoder_safetensors(
     model_dir: &Path,
 ) -> Result<PathBuf, InferenceError> {
-    Ok(resolve_qwen35_single_checkpoint_file_set(model_dir)?.path)
+    Ok(resolve_qwen35_single_checkpoint_file_set(model_dir, None)?.path)
 }
 
 /// **Unstable**: checkpoint-layout opening may evolve before 1.0.
@@ -330,8 +331,38 @@ pub fn resolve_qwen35_single_decoder_safetensors(
 pub fn open_qwen35_single_decoder_safetensors(
     model_dir: &Path,
 ) -> Result<(SafetensorsFile, PathBuf), InferenceError> {
-    let resolved = resolve_qwen35_single_checkpoint_file_set(model_dir)?;
-    let reader = SafetensorsFile::open(&resolved.path)?;
+    open_single_decoder_recording(model_dir, None)
+}
+
+pub(super) fn open_single_decoder_recording(
+    model_dir: &Path,
+    mut artifacts: Option<&mut Vec<Artifact>>,
+) -> Result<(SafetensorsFile, PathBuf), InferenceError> {
+    use lattice_weights::consumed::WeightDigestMode;
+
+    let resolved = resolve_qwen35_single_checkpoint_file_set(model_dir, artifacts.as_deref_mut())?;
+    let reader = if let Some(out) = artifacts {
+        let logical = resolved
+            .indexed_weight_map
+            .as_ref()
+            .and_then(|map| map.values().next())
+            .map_or("model.safetensors", String::as_str);
+        let (reader, report) = SafetensorsFile::open_with_report(
+            &resolved.path,
+            logical,
+            WeightDigestMode::Full,
+            &mut |_| {},
+        )?;
+        out.push(Artifact {
+            role: ArtifactRole::Safetensors,
+            logical_identifier: logical.into(),
+            file_size: report.file_size(),
+            recipe_digest: report.recipe_digest(),
+        });
+        reader
+    } else {
+        SafetensorsFile::open(&resolved.path)?
+    };
     if let Some(indexed_weight_map) = &resolved.indexed_weight_map {
         validate_indexed_single_shard_inventory(&reader, &resolved.path, indexed_weight_map)?;
     }
@@ -345,11 +376,23 @@ struct ResolvedQwen35SingleCheckpoint {
 
 fn resolve_qwen35_single_checkpoint_file_set(
     model_dir: &Path,
+    artifacts: Option<&mut Vec<Artifact>>,
 ) -> Result<ResolvedQwen35SingleCheckpoint, InferenceError> {
     let index_path = model_dir.join("model.safetensors.index.json");
     if checkpoint_entry_present(&index_path)? {
-        let index = parse_index(model_dir)?;
-        let mut shards: Vec<String> = index.weight_map.values().cloned().collect();
+        let index = if let Some(out) = artifacts {
+            let (index, report) = lattice_weights::f32_weights::parse_index_with_report(model_dir)?;
+            out.push(Artifact {
+                role: ArtifactRole::SafetensorsIndex,
+                logical_identifier: "model.safetensors.index.json".into(),
+                file_size: report.index.size(),
+                recipe_digest: report.index.digest(),
+            });
+            index
+        } else {
+            parse_index(model_dir)?
+        };
+        let mut shards: Vec<&str> = index.weight_map.values().map(String::as_str).collect();
         shards.sort_unstable();
         shards.dedup();
         return match shards.as_slice() {

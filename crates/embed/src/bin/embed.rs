@@ -33,6 +33,7 @@ mod cli {
 
     const USAGE: &str = "\
 usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json]
+       embed --model <NAME> --download-only [--json]
        embed --image <PATH> [--image <PATH> ...] --vision-model-dir <DIR>
              [--prompt <TEXT>] [--pooling mean_visual|last_token] [--metal] [--json]
 
@@ -43,10 +44,12 @@ text options:
   --model <NAME>   Embedding model to use. Default: bge-small-en-v1.5
                    Accepted: bge-small-en-v1.5, bge-base-en-v1.5, bge-large-en-v1.5,
                    multilingual-e5-small, multilingual-e5-base, all-minilm-l6-v2,
-                   paraphrase-multilingual-minilm-l12-v2
+                   paraphrase-multilingual-minilm-l12-v2, qwen3-embedding-0.6b,
+                   qwen3-embedding-4b, embeddinggemma-2
                    Also accepts HuggingFace IDs like BAAI/bge-small-en-v1.5.
   --text <TEXT>    Text to embed. Repeat for multiple texts.
-  --download-only  Ensure the model is downloaded and loadable, then exit (no --text needed).
+  --download-only  Install or verify cached files. Also accepts qwen3.5-0.8b, qwen3.5-2b
+                   and decider-0.8b. Snapshot verification does not load a model.
                    Emits @@lattice {\"ev\":\"download_done\",\"ok\":bool} with --json.
 
 image options:
@@ -141,6 +144,12 @@ common options:
             i += 1;
         }
 
+        if !images.is_empty()
+            && (download_only
+                || matches!(model_name.as_deref(), Some("qwen3.5-0.8b" | "qwen3.5-2b")))
+        {
+            return usage("--image cannot be combined with a download or a chat model slug");
+        }
         if !images.is_empty() && !texts.is_empty() {
             return usage("--image and --text are mutually exclusive");
         }
@@ -175,57 +184,61 @@ common options:
             return usage("at least one --text argument is required");
         }
 
-        let model = match model_name {
-            Some(ref name) => match EmbeddingModel::from_str(name) {
-                Ok(m) => m,
-                Err(_) => {
-                    return usage(&format!(
-                        "--model '{name}' is not a recognised embedding model"
-                    ));
+        let model = model_name
+            .as_deref()
+            .map_or_else(|| Ok(EmbeddingModel::default()), EmbeddingModel::from_str);
+        if download_only {
+            let (slug, result) = match model {
+                Ok(encoder) if encoder.bert_pooling().is_some() => (
+                    encoder.to_string(),
+                    NativeEmbeddingService::with_model(encoder)
+                        .ensure_loaded()
+                        .await
+                        .map_err(|e| e.to_string()),
+                ),
+                parsed => {
+                    let slug =
+                        parsed.map_or_else(|_| model_name.unwrap_or_default(), |m| m.to_string());
+                    let verified = lattice_model_io::download::ensure_pinned_snapshot(&slug)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    (slug, verified)
                 }
-            },
-            None => EmbeddingModel::default(),
+            };
+            let mut receipt = serde_json::json!({
+                "ev": "download_done", "model": slug, "ok": result.is_ok(),
+            });
+            let status = match result {
+                Ok(()) => {
+                    eprintln!("Verified model files for {slug}.");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("ERROR: model download/load failed: {error}");
+                    receipt["error"] = error.into();
+                    ExitCode::FAILURE
+                }
+            };
+            if emit_json {
+                println!("@@lattice {receipt}");
+            }
+            return status;
+        }
+
+        let Ok(model) = model else {
+            return usage(&format!(
+                "--model '{}' is not a recognised embedding model",
+                model_name.unwrap_or_default()
+            ));
         };
 
         eprintln!("Model:      {model}");
         eprintln!("Dimensions: {}", model.dimensions());
         eprintln!("Texts:      {}", texts.len());
         eprintln!();
-        eprintln!("Generating embeddings (model loads on first call, may download ~130 MB)...");
+        eprintln!("Generating embeddings (model loads on first call)...");
 
         let service = NativeEmbeddingService::with_model(model);
-
-        // --download-only: ensure the model is present (downloading + checksum-verifying if
-        // needed) and loadable, then exit without running any encode pass.
-        if download_only {
-            match service.ensure_loaded().await {
-                Ok(()) => {
-                    eprintln!("Model {model} is downloaded and ready.");
-                    if emit_json {
-                        let obj = serde_json::json!({
-                            "ev": "download_done",
-                            "model": model.to_string(),
-                            "ok": true,
-                        });
-                        println!("@@lattice {obj}");
-                    }
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    eprintln!("ERROR: model download/load failed: {err}");
-                    if emit_json {
-                        let obj = serde_json::json!({
-                            "ev": "download_done",
-                            "model": model.to_string(),
-                            "ok": false,
-                            "error": err.to_string(),
-                        });
-                        println!("@@lattice {obj}");
-                    }
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
 
         let t0 = Instant::now();
         let embeddings = match service.embed(&texts, model).await {

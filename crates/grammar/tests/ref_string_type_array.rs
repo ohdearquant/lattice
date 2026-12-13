@@ -1,39 +1,10 @@
 use lattice_grammar::json_schema::compile_json_schema;
-use lattice_grammar::pda::{CompiledGrammar, GrammarState, StepResult, advance_byte};
 use serde_json::{Value, json};
+use union_language::assert_language;
 
-fn full_accept(grammar: &CompiledGrammar, value: &str) -> bool {
-    let mut state = GrammarState::initial();
-    for byte in value.bytes() {
-        if advance_byte(&mut state, grammar, byte) != StepResult::Accepted {
-            return false;
-        }
-    }
-    state.is_complete()
-}
-
-fn assert_language(schema: Value, strings: &[&str], rejected: &[&str]) {
-    let grammar = compile_json_schema(&schema)
-        .unwrap_or_else(|error| panic!("union must compile: {error}; schema={schema}"));
-    for value in ["true", "false"] {
-        assert!(
-            full_accept(&grammar, value),
-            "boolean peer lost {value:?}; schema={schema}"
-        );
-    }
-    for value in strings {
-        assert!(
-            full_accept(&grammar, value),
-            "missing complete string {value:?}; schema={schema}"
-        );
-    }
-    for value in rejected {
-        assert!(
-            !full_accept(&grammar, value),
-            "unexpected complete value {value:?}; schema={schema}"
-        );
-    }
-}
+mod support;
+#[path = "support/union_language.rs"]
+mod union_language;
 
 fn with_bare_target(union: &str, types: &[&str], branch: Value) -> Value {
     let mut schema = json!({"$defs": {"target": {"type": types}}});

@@ -7,7 +7,8 @@ use crate::attention::gqa::GqaConfig;
 #[cfg(target_arch = "aarch64")]
 use crate::forward::cpu::simd_config;
 
-/// Release-active overflow guard for the decode shape products.
+/// Release-active shape guard for the decode entries: validates the head
+/// layout, then rejects overflow in the decode shape products.
 ///
 /// Every product below feeds either a length assertion or an unsafe NEON
 /// pointer offset in the decode kernels. A wrapping `usize` product (e.g. an
@@ -16,7 +17,8 @@ use crate::forward::cpu::simd_config;
 /// Reject overflow before any unsafe dispatch, matching the FlatKVCache
 /// checked-arithmetic precedent.
 #[inline]
-fn assert_decode_no_overflow(cfg: GqaConfig, kv_seq_len: usize, score_stride: usize) {
+fn assert_decode_shape(cfg: GqaConfig, kv_seq_len: usize, score_stride: usize) {
+    cfg.assert_valid_head_layout();
     assert!(
         cfg.num_heads.checked_mul(cfg.head_dim).is_some(),
         "decode shape overflow: num_heads * head_dim"
@@ -43,8 +45,8 @@ fn assert_decode_no_overflow(cfg: GqaConfig, kv_seq_len: usize, score_stride: us
 /// - `scores`: at least `num_heads * score_stride`
 ///
 /// Writes scaled QK scores to `scores[h * score_stride..][..kv_seq_len]`.
-/// Panics if shapes are inconsistent or `num_heads` is not divisible by
-/// `num_kv_heads`.
+/// Panics for inconsistent buffer shapes, a zero head width, a zero KV head count,
+/// or head counts that are not evenly divisible.
 pub fn decode_attention_scores(
     q_buf: &[f32],
     k_buf: &[f32],
@@ -53,13 +55,7 @@ pub fn decode_attention_scores(
     cfg: GqaConfig,
     score_stride: usize,
 ) {
-    assert!(cfg.num_kv_heads > 0, "num_kv_heads must be > 0");
-    assert_eq!(
-        cfg.num_heads % cfg.num_kv_heads,
-        0,
-        "num_heads must be divisible by num_kv_heads"
-    );
-    assert_decode_no_overflow(cfg, kv_seq_len, score_stride);
+    assert_decode_shape(cfg, kv_seq_len, score_stride);
     assert_eq!(q_buf.len(), cfg.q_dim(), "q_buf length mismatch");
     assert_eq!(
         k_buf.len(),
@@ -96,8 +92,8 @@ pub fn decode_attention_scores(
 ///
 /// Computes scores, applies row softmax in-place to `scores`, then writes
 /// `attn_out[h, d] = sum_i softmax(scores[h, i]) * V[i, kv_h, d]`.
-/// Panics if shapes are inconsistent or `num_heads` is not divisible by
-/// `num_kv_heads`.
+/// Panics for inconsistent buffer shapes, a zero head width, a zero KV head count,
+/// or head counts that are not evenly divisible.
 pub fn decode_attention(
     q_buf: &[f32],
     k_buf: &[f32],
@@ -108,13 +104,7 @@ pub fn decode_attention(
     cfg: GqaConfig,
     score_stride: usize,
 ) {
-    assert!(cfg.num_kv_heads > 0, "num_kv_heads must be > 0");
-    assert_eq!(
-        cfg.num_heads % cfg.num_kv_heads,
-        0,
-        "num_heads must be divisible by num_kv_heads"
-    );
-    assert_decode_no_overflow(cfg, kv_seq_len, score_stride);
+    assert_decode_shape(cfg, kv_seq_len, score_stride);
     assert_eq!(q_buf.len(), cfg.q_dim(), "q_buf length mismatch");
     assert_eq!(attn_out.len(), cfg.q_dim(), "attn_out length mismatch");
     assert!(

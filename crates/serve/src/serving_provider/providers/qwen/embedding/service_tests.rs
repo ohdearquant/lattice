@@ -18,7 +18,7 @@ fn pooled_handle_matches_legacy_model_operations() {
     let actual_embedding = handle.embed_text(text, pooling).expect("service embedding");
     assert_eq!(actual_embedding, expected_embedding);
 
-    let tokenized = model.tokenizer.tokenize(text);
+    let tokenized = model.loaded.tokenizer().tokenize(text);
     assert_eq!(
         handle.text_counts(text),
         crate::serving_embeddings::TokenCounts {
