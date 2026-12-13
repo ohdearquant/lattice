@@ -281,56 +281,49 @@ for a few versions ([#633](https://github.com/ohdearquant/lattice/issues/633)).
 git clone https://github.com/ohdearquant/lattice
 cd lattice
 
-# CLI binary (chat + serve). BF16/F16 safetensors load in every feature
-# set; the f16 feature adds F8_E4M3/F8_E5M2 tensor loading and no dependencies.
+# BF16/F16 work by default. The f16 feature also loads F8_E4M3/F8_E5M2.
 cargo build --release -p lattice-serve --bin lattice --features f16
-
-# Interactive chat
-./target/release/lattice chat --model ~/.lattice/models/qwen3.5-0.8b
-
-# Generate one response and exit
-./target/release/lattice chat --model ~/.lattice/models/qwen3.5-0.8b -p "Hello"
-
-# OpenAI-compatible HTTP server
-./target/release/lattice serve --model ~/.lattice/models/qwen3.5-0.8b --port 8080
-```
-
-`chat -p` (or `--prompt`) uses the supplied text literally, including whitespace
-and newlines, and never reads stdin. It writes the response to stdout; loading
-messages and errors go to stderr. Generation or output errors return a nonzero
-exit status. Omit the flag for the interactive loop.
-
-With Metal GPU (macOS only):
-
-```bash
-cargo build --release -p lattice-serve --bin lattice --features metal-gpu,f16
+# For Metal on macOS, use --features metal-gpu,f16 instead.
 ```
 
 ### Get a model
 
-The seven BERT-family embedding models above download automatically on first
-use; Qwen3-Embedding and EmbeddingGemma 2 load from a local directory. Generation
-checkpoints for `lattice chat` and `lattice serve` are not auto-fetched yet, so
-download one into the model cache before your first chat:
+In the source checkout, `pull` downloads and verifies a pinned Hugging Face
+snapshot in `~/.lattice/models`. Set `LATTICE_MODEL_CACHE` first to use a
+different directory.
 
 ```bash
-pip install -U "huggingface_hub[cli]"
-huggingface-cli download Qwen/Qwen3.5-0.8B --local-dir ~/.lattice/models/qwen3.5-0.8b
+./target/release/lattice pull qwen3.5-0.8b &&
+./target/release/lattice chat qwen3.5-0.8b -p "Hello"
 ```
 
-`huggingface_hub` is only the download transport — it is not a runtime
-dependency, and the engine itself runs no Python. Then point `--model` at that
-directory:
+Omit `-p` for interactive chat. With `-p` or `--prompt`, the CLI uses the prompt
+literally, ignores stdin and writes one response to stdout. Diagnostics go to
+stderr. Generation or output errors return a nonzero status.
+
+Inspect the cache and start the local HTTP server on port 8080.
 
 ```bash
-lattice chat --model ~/.lattice/models/qwen3.5-0.8b
+./target/release/lattice list
+cache=${LATTICE_MODEL_CACHE-$HOME/.lattice/models}
+./target/release/lattice info qwen3.5-0.8b &&
+./target/release/lattice serve --model "${cache:-.}/qwen3.5-0.8b" --port 8080
 ```
 
-Beyond the unified `lattice` binary, several standalone tools live in
-`crates/inference/src/bin/` for quantization, direct Metal-GPU chat, perplexity
-scoring, and LoRA-mixture benchmarking — see
-[`docs/cli-tools.md`](docs/cli-tools.md) for verified command sequences and flag
-references.
+`list` checks file presence and reports sizes. `info` shows the architecture,
+tensor and element counts, and dtypes. Both `info` and chat by name verify
+every file locally on each start. Hashing can take a few seconds. Set
+`LATTICE_OFFLINE=1` to make `pull` verify the cache without downloading.
+
+[ADR-063, decisions 1–4](docs/adr/ADR-063-serving-architecture.md#amendment-to-d1-and-d2-for-pinned-snapshots)
+covers named chat with `qwen3.5-0.8b` and `qwen3.5-2b`. Both `pull` and `info`
+also accept `qwen3-embedding-0.6b`, `qwen3-embedding-4b` and `embeddinggemma-2`.
+The seven BERT encoders download on first use.
+
+For a release without `pull`, [download the model files](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17)
+to one folder. `lattice chat --model /path/to/model` opens a local checkpoint
+without snapshot verification.
+See [CLI tools](docs/cli-tools.md) for standalone commands.
 
 ### Raspberry Pi / ARM Linux (aarch64)
 
@@ -344,23 +337,14 @@ Requirements and tips:
 - **64-bit OS required.** Raspberry Pi OS (64-bit) or Ubuntu Server for Pi.
   Check with `uname -m` — it must say `aarch64`, not `armv7l`.
 - **Rust via rustup** (1.93+): `curl https://sh.rustup.rs -sSf | sh`, then build
-  with `--features f16` exactly as above — without it, BF16/F16 checkpoints fail
-  at load time. Leave `metal-gpu` off — it is macOS-only.
+  with the CPU command above. Leave `metal-gpu` off on Linux.
 - **Memory: 8 GB strongly recommended for chat models.** The CPU path converts
   bf16 weights to f32 in RAM, so Qwen3.5-0.8B occupies roughly 3.2 GB
   steady-state plus KV cache and activations — and the load-time peak is higher
   still, because the mapped bf16 source and converted f32 tensors coexist during
   conversion. On a 4 GB board this will swap-thrash or be OOM-killed. Embedding
   models are much smaller (bge-small is ~130 MB) and run comfortably on 4 GB.
-- **Get a chat model** the same way as on macOS — download from HuggingFace and
-  point `--model` at the directory:
-
-  ```bash
-  pip install -U "huggingface_hub[cli]"
-  huggingface-cli download Qwen/Qwen3.5-0.8B --local-dir ~/.lattice/models/qwen3.5-0.8b
-  ./target/release/lattice chat --model ~/.lattice/models/qwen3.5-0.8b
-  ```
-
+- **First chat** uses the [same steps](#get-a-model) on the Pi.
 - **Compile time:** a release build takes a while on a Pi (expect tens of
   minutes on a Pi 5). Cross-compiling from a faster machine with target
   `aarch64-unknown-linux-gnu` works too.
