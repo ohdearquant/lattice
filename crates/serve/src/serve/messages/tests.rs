@@ -272,6 +272,15 @@ async fn invalid_inputs() {
             bad.push(r);
         }
     }
+    for stream in [false, true] {
+        let mut r = req.clone();
+        r["stream"] = json!(stream);
+        r["messages"] = json!([
+            {"role":"user","content":"hello"},
+            {"role":"assistant","content":"hi"}
+        ]);
+        bad.push(r);
+    }
     for key in ["model", "messages", "max_tokens"] {
         let mut r = req.clone();
         r.as_object_mut().unwrap().remove(key);
