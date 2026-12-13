@@ -140,6 +140,43 @@ def compare(reference_raw: Any, candidate_raw: Any) -> dict[str, Any]:
             "first_divergence_histogram": histogram, "prefix_matches": summary}
 
 
+def _label(value: str) -> str:
+    # A code span alone cannot contain a literal backtick or a table delimiter.
+    safe = json.dumps(value).translate({ord(c): f"\\u{ord(c):04x}" for c in "`|<>&"})
+    return f"`{safe}`"
+
+
+def _markdown(report: dict[str, Any], reference: dict, candidate: dict) -> str:
+    lines = ["# Greedy generation comparison", "",
+             f"Reference {_label(report['reference'])} vs candidate {_label(report['candidate'])}. "
+             "Report only. Positions start at zero.", "",
+             "| First tokens | Matched | Eligible | Insufficient | Match rate |",
+             "| ---: | ---: | ---: | ---: | ---: |"]
+    for n, counts in report["prefix_matches"].items():
+        rate = "n/a" if counts["rate"] is None else f"{counts['rate']:.2%}"
+        lines.append(f"| {n} | {counts['matched']} | {counts['eligible']} | {counts['insufficient']} | {rate} |")
+    lines.extend(["", "| First divergence | Cases |", "| --- | ---: |"])
+    histogram = report["first_divergence_histogram"]
+    for key in sorted(histogram, key=lambda k: float("inf") if k == "identical" else int(k)):
+        lines.append(f"| {key} | {histogram[key]} |")
+
+    mismatches = [c for c in report["cases"] if c["first_divergence"] is not None]
+    if mismatches:
+        lines.extend(["", "## Earliest differences (up to 10)", "",
+                      "| Case | Position | Difference | Reference | Candidate |",
+                      "| --- | ---: | --- | --- | --- |"])
+        left, right = ({c["id"]: c["generated_ids"] for c in dump["cases"]} for dump in (reference, candidate))
+        for case in sorted(mismatches, key=lambda c: (c["first_divergence"], c["id"]))[:10]:
+            key, pos, kind = case["id"], case["first_divergence"], case["divergence_kind"]
+            if kind == "token":
+                a, b = f"ID {left[key][pos]}", f"ID {right[key][pos]}"
+            else:
+                a = f"{case['reference_length']} tokens ({case['reference_stop_reason']})"
+                b = f"{case['candidate_length']} tokens ({case['candidate_stop_reason']})"
+            lines.append(f"| {_label(key)} | {pos} | {kind} | {a} | {b} |")
+    return "\n".join(lines)
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -157,6 +194,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--markdown", action="store_true", help="print a prompt-free Markdown report")
     args = parser.parse_args()
     try:
         with args.reference.open(encoding="utf-8") as handle:
@@ -167,7 +205,7 @@ def main() -> int:
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError, DumpError) as error:
         print(f"quality comparison refused: {error}", file=sys.stderr)
         return 2
-    print(json.dumps(result, indent=2, allow_nan=False))
+    print(_markdown(result, reference, candidate) if args.markdown else json.dumps(result, indent=2, allow_nan=False))
     return 0
 
 

@@ -1332,8 +1332,17 @@ impl Qwen35Config {
 
     /// Parse a HF config.json (which may wrap fields inside `text_config`).
     pub fn from_config_json(path: &Path) -> Result<Self, InferenceError> {
+        Self::from_config_json_recording(path, &mut |_| {})
+    }
+
+    fn from_config_json_recording(
+        path: &Path,
+        observe: &mut dyn FnMut(&[u8]),
+    ) -> Result<Self, InferenceError> {
         let json = read_config_json_bounded(path, "config.json")?;
-        Self::from_config_json_str(&json)
+        let config = Self::from_config_json_str(&json)?;
+        observe(json.as_bytes());
+        Ok(config)
     }
 
     /// Parse a HF config.json into a validated [`ValidatedQwen35Config`]. See
@@ -1362,6 +1371,15 @@ impl Qwen35Config {
     /// different error type (e.g. the CLI binaries' `String` errors) should
     /// wrap this with `.map_err(...)`, not reimplement the existence check.
     pub fn from_model_dir(dir: &Path) -> Result<Self, InferenceError> {
+        Self::from_model_dir_recording(dir, &mut |_| {})
+    }
+
+    /// Observe the same bounded input that yielded the configuration.
+    #[doc(hidden)]
+    pub fn from_model_dir_recording(
+        dir: &Path,
+        observe: &mut dyn FnMut(&[u8]),
+    ) -> Result<Self, InferenceError> {
         let config_path = dir.join("config.json");
         if !config_path.exists() {
             return Err(InferenceError::ModelNotFound(format!(
@@ -1370,7 +1388,7 @@ impl Qwen35Config {
                 dir.display()
             )));
         }
-        Self::from_config_json(&config_path)
+        Self::from_config_json_recording(&config_path, observe)
     }
 
     /// [`Self::from_model_dir`]'s validated sibling; see [`Self::from_config_json_validated`].

@@ -18,14 +18,14 @@ A `GpuNetwork` struct wrapping a `Network` (the CPU network is kept as-is for fa
 
 #### CPU/GPU Decision Heuristics
 
-All thresholds are constants in `gpu::thresholds`:
+The GPU size checks use constants in `gpu::thresholds`.
 
-| Operation     | Threshold        | Rationale                                |
-| ------------- | ---------------- | ---------------------------------------- |
-| Matrix-vector | >10,000 elements | GPU launch overhead dominates below this |
-| Batch matmul  | batch_size > 100 | Amortize kernel launch cost              |
-| Activation    | >1,000 elements  | Element-wise is memory-bound             |
-| Max dispatch  | 100,000 elements | Static heuristic for CPU fallback        |
+| Check                               | Current behavior                                                   |
+| ----------------------------------- | ------------------------------------------------------------------ |
+| `should_use_gpu`, batch size 0 or 1 | `elements >= 10_000`                                               |
+| `should_use_gpu`, larger batch      | `elements * batch_size >= 10_000`                                  |
+| Activation                          | `ACTIVATION_MIN_ELEMENTS` is 1,000. The selector does not read it. |
+| Layer in `forward_gpu`              | Above 100,000 elements, fall back to CPU.                          |
 
 `GpuNetwork::new` evaluates `should_use_gpu(total_params, 1)` at construction time. If the network is too small, `use_gpu = false` and all `forward()` calls delegate to the CPU network immediately, incurring no GPU overhead.
 

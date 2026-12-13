@@ -82,3 +82,5 @@ runs:
       with:
         shared-key: ${{ inputs.shared-key }}
         cache-on-failure: ${{ inputs.cache-on-failure }}
+        # PR merge-ref caches compete with main for space and cannot warm sibling PRs.
+        save-if: ${{ github.ref == 'refs/heads/main' }}

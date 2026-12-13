@@ -347,15 +347,15 @@ pub(super) fn register_builtins(b: &mut GrammarBuilder) -> Result<(), SchemaErro
     Ok(())
 }
 
-fn bytes_to_alt(bytes: &[u8]) -> Alt {
+pub(super) fn bytes_to_alt(bytes: &[u8]) -> Alt {
     bytes.iter().map(|&b| Symbol::Terminal(b)).collect()
 }
 
-pub(super) fn empty_object_as_alt_with_ws(ws_id: usize) -> Alt {
+pub(super) fn empty_container(ws_id: usize, [open, close]: [u8; 2]) -> Alt {
     vec![
-        Symbol::Terminal(b'{'),
+        Symbol::Terminal(open),
         Symbol::NonTerminal(ws_id),
-        Symbol::Terminal(b'}'),
+        Symbol::Terminal(close),
     ]
 }
 
@@ -1243,16 +1243,15 @@ fn json_value_to_alt(v: &Value) -> Result<Alt, SchemaError> {
     Ok(json_str.bytes().map(Symbol::Terminal).collect())
 }
 
-/// Build a grammar alternative for the JSON literal string `key` (with quotes).
+/// Encode the JSON literal string `key` once, including its quotes.
 ///
 /// issue #310 finding #7: JSON-encode the key so that characters like `"` and
 /// `\` are properly escaped in the grammar, matching valid JSON output.
-pub(super) fn json_string_literal(key: &str) -> Result<Alt, SchemaError> {
+pub(super) fn json_string_literal(key: &str) -> Result<Vec<u8>, SchemaError> {
     let json_repr = serde_json::to_string(key)
         .map_err(|e| SchemaError(format!("cannot JSON-encode property key: {e}")))?;
     guard_literal_bytes(&json_repr)?;
-    // json_repr includes surrounding `"` quotes; emit them as terminals directly.
-    Ok(json_repr.bytes().map(Symbol::Terminal).collect())
+    Ok(json_repr.into_bytes())
 }
 
 /// Extract the definition name from a `$ref` string like `#/$defs/Foo`.

@@ -652,3 +652,133 @@ fn check_gate(
     check_matrix(&gate.forget, hidden, rank, what)?;
     check_matrix(&gate.gain, hidden, rank, what)
 }
+
+// The schedule and message arithmetic follow ADR-106a for the small fixture. The
+// layer kernels are shared, so this does not establish published-weight parity.
+#[cfg(test)]
+#[test]
+fn synthetic_loop_schedule_matches_all_logits_and_cache_slots() {
+    use crate::Inkling2Checkpoint;
+    use crate::loader_tests::{checkpoint_tensors, safetensors};
+    use crate::tests::{PROMPT, assert_close, config};
+    use lattice_weights::consumed::ConsumedBytes;
+    use lattice_weights::f32_weights::SafetensorsFile;
+
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        ConsumedBytes::capture(bytes, "synthetic-loop", &mut |_| {}).digest()
+    }
+
+    fn mixture(a: &[f32], b: &[f32], q: &[f32]) -> Vec<f32> {
+        let width = q.len();
+        let normalize = |row: &[f32]| {
+            let mean = row.iter().map(|x| x * x).sum::<f32>() / width as f32;
+            let factor = (mean + 1e-6).sqrt().recip();
+            row.iter().map(|x| x * factor).collect::<Vec<_>>()
+        };
+        let score = |row: &[f32]| {
+            row.iter().zip(q).map(|(x, y)| x * y).sum::<f32>() * (width as f32).sqrt().recip()
+        };
+        let mut out = Vec::with_capacity(a.len());
+        for (left, right) in a.chunks_exact(width).zip(b.chunks_exact(width)) {
+            let (x, y) = (normalize(left), normalize(right));
+            let (l, r) = (score(&x), score(&y));
+            let m = l.max(r);
+            let (u, v) = ((l - m).exp(), (r - m).exp());
+            let (wx, wy) = (u / (u + v), v / (u + v));
+            out.extend(x.iter().zip(y).map(|(a, b)| wx * a + wy * b));
+        }
+        out
+    }
+
+    let bytes = safetensors(&checkpoint_tensors(7));
+    assert_eq!(
+        digest(&bytes),
+        [
+            170, 198, 219, 159, 104, 112, 70, 246, 139, 138, 170, 68, 192, 16, 126, 103, 102, 123,
+            237, 23, 234, 137, 178, 238, 240, 5, 93, 213, 255, 45, 143, 155
+        ]
+    );
+    let file = SafetensorsFile::from_bytes(bytes).unwrap();
+    let checkpoint = Inkling2Checkpoint::from_files(vec![file]).unwrap();
+    let c = config(3);
+    let weights = Inkling2Weights::load(&checkpoint, &c).unwrap();
+    let model = Inkling2Model::new(c, weights).unwrap();
+    let mut slots = model.new_cache();
+    let mut x = model.embed(&PROMPT);
+    let mut blocks: Vec<Vec<f32>> = Vec::new();
+    let mut prior = [Vec::new(), Vec::new()];
+    // Stored layers 4..8 run three times. The two revisits read the old
+    // input to layer 6 and output of layer 7, then restart at the input to 4.
+    for slot in [
+        0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 8, 9, 10, 11,
+    ] {
+        if matches!(slot, 12 | 16) {
+            prior = [blocks[3].clone(), x];
+            x = blocks[2].clone();
+            blocks.truncate(2);
+        }
+        let layer = match slot {
+            12..=15 => slot - 8,
+            16..=19 => slot - 12,
+            _ => slot,
+        };
+        let messages = (slot >= 12).then(|| {
+            std::array::from_fn(|i| {
+                let q = &model.weights.message_queries[(layer - 4) * 4 + i];
+                mixture(&prior[0], &prior[1], q)
+            })
+        });
+        let y = model
+            .layer_forward(layer, slot, &x, &blocks, messages.as_ref(), &mut slots)
+            .unwrap();
+        if layer.is_multiple_of(2) {
+            blocks.push(x);
+        }
+        x = y;
+    }
+    let expected = model.head(&x, &blocks, true);
+    assert_eq!(expected.len(), 37 * PROMPT.len());
+    let golden = include_str!("../tests/fixtures/inkling2_synthetic_logits.txt");
+    assert_eq!(
+        digest(golden.as_bytes()),
+        [
+            249, 53, 126, 183, 54, 148, 137, 1, 136, 70, 221, 62, 253, 255, 187, 209, 6, 234, 141,
+            65, 230, 94, 16, 244, 111, 214, 186, 42, 84, 204, 85, 238
+        ]
+    );
+    let frozen: Vec<_> = golden
+        .split_ascii_whitespace()
+        .map(|s| f32::from_bits(u32::from_str_radix(s, 16).unwrap()))
+        .collect();
+    assert_close(&expected, &frozen, 1e-5);
+    for width in [1, 4, PROMPT.len()] {
+        let mut cache = model.new_cache();
+        let mut logits = Vec::new();
+        for part in PROMPT.chunks(width) {
+            logits.extend(model.forward_all(part, &mut cache).unwrap());
+        }
+        assert_close(&logits, &expected, 1e-5);
+        assert_close(&logits, &frozen, 1e-5);
+        assert_eq!(cache.position, PROMPT.len());
+        assert_eq!(cache.slots.len(), 20);
+        for (actual, reference) in cache.slots.iter().zip(&slots.slots) {
+            assert_eq!(actual.first_position, reference.first_position);
+            for (a, b) in [
+                (&actual.keys[..], &reference.keys[..]),
+                (&actual.values, &reference.values),
+                (actual.key_history.values(), reference.key_history.values()),
+                (
+                    actual.value_history.values(),
+                    reference.value_history.values(),
+                ),
+                (
+                    actual.attention_history.values(),
+                    reference.attention_history.values(),
+                ),
+                (actual.mlp_history.values(), reference.mlp_history.values()),
+            ] {
+                assert_close(a, b, 1e-5);
+            }
+        }
+    }
+}

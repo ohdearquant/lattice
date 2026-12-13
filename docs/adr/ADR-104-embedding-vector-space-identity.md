@@ -174,6 +174,81 @@ Maintain an explicit Lattice output-revision token for output-affecting changes 
 distinguished by the recipe. Every such change needs a bump/no-bump disposition. Changing the
 token changes known IDs; descriptor tests alone cannot ensure future changes update it.
 
+#### Qwen3.5 pooled embeddings (E5 and E9)
+
+The shared loader in `lattice_model_qwen35::vision::pooled_embed` owns the
+decoder, vision weights, resolved BPE and load report. Only
+`from_directory_identified` requests Full evidence. Ordinary loads and
+caller-supplied components give Unavailable. Neither path adds a Header
+mode. The new family is `qwen35-vlm-f16` with output revision
+`qwen35-pooled-v1`. Existing revisions stay unchanged.
+
+Record `config.json` (0) and `tokenizer.json` (1) from their parsers' exact
+input bytes. The loader reads both sets of tensors from the same open
+file (2), named `model.safetensors` or the sole index-declared shard name.
+An authoritative `model.safetensors.index.json` (3) contributes the bytes
+actually parsed, with exact tensor inventory required. All four roles
+follow D4. A missing required file or contradictory index fails the load.
+
+These are the complete D5 fields. Tags use D4. Comma-separated keys
+expand to separate entries in the stated order.
+
+| Key                     | Tag | Effective value                                                                                                                                                                                                              |
+| ----------------------- | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `input.modality`        | 3   | `text` or `image`                                                                                                                                                                                                            |
+| `input.max_tokens`      | 1   | Smaller of the model position limit and 8192                                                                                                                                                                                 |
+| `input.truncation_side` | 3   | `none`                                                                                                                                                                                                                       |
+| `input.overflow`        | 3   | `reject-before-truncation`                                                                                                                                                                                                   |
+| `input.program`         | 3   | `bare-bpe-v1` for text, `start-image-pads-end-then-bpe-v1` for an image                                                                                                                                                      |
+| `role.generic`          | 3   | Empty string                                                                                                                                                                                                                 |
+| `role.compatibility`    | 3   | `generic-only-separate-modalities-v1`                                                                                                                                                                                        |
+| `tokenizer.format`      | 3   | `bpe`                                                                                                                                                                                                                        |
+| `tokenizer.program`     | 3   | `lattice-tokenizer-v2`                                                                                                                                                                                                       |
+| `pooling`               | 3   | `last-token` when selected, otherwise `mean-all-tokens` for text or `mean-image-pads` for images. A prompt that tokenizes to `image_token_id` is refused before pooling, so the image mean covers exactly the scaffold pads. |
+| `normalization`         | 3   | `l2-f32-positive-finite-v1`                                                                                                                                                                                                  |
+| `output.dimension`      | 1   | Decoder hidden width without truncation                                                                                                                                                                                      |
+| `precision`             | 3   | `f16-decoder-f32-output`                                                                                                                                                                                                     |
+| `adapter`               | 3   | `none`                                                                                                                                                                                                                       |
+
+Prefix each BPE suffix below with `tokenizer.effective.`. Use the actual
+`Tokenizer::embedding_settings` after the loader has raised the cap.
+`k` ranges over `pad`, `unk`, `bos`, `eos`. Group `g` is `special` and also
+`normalized_added` when nonempty. Index `i` is zero-based decimal in
+UTF-8 spelling order.
+
+| Suffix                                | Tag | Effective value                                              |
+| ------------------------------------- | --- | ------------------------------------------------------------ |
+| `max_seq_len`, `vocab_size`           | 1   | Actual tokenizer cap after raising, ID-to-token table length |
+| `program`, `pretokenizer`             | 3   | `bpe-single-v3`, resolved split description                  |
+| `ignore_merges`, `add_bos`, `add_eos` | 0   | Active flags                                                 |
+| `k.present`                           | 0   | Token ID present                                             |
+| `k.value`                             | 1   | ID only when present                                         |
+| `normalizer`                          | 3   | `nfc` only when enabled                                      |
+| `g.count`                             | 1   | Group size                                                   |
+| `g.i.text`                            | 3   | Token spelling                                               |
+| `g.i.id`                              | 1   | Corresponding token ID                                       |
+
+For images only, prefix each suffix below with `vision.`.
+
+| Suffix                                                                   | Tag | Effective value                                     |
+| ------------------------------------------------------------------------ | --- | --------------------------------------------------- |
+| `image_token_id`, `vision_start_token_id`, `vision_end_token_id`         | 1   | Corresponding model token IDs                       |
+| `patch_size`, `spatial_merge_size`, `temporal_patch_size`, `in_channels` | 1   | Corresponding vision configuration values           |
+| `weights`                                                                | 3   | `f32`                                               |
+| `pixels`                                                                 | 3   | `rgb8-no-resize-aligned-v1`                         |
+| `layout`                                                                 | 3   | `single-frame-merge-block-row-major-cthw-repeat-v1` |
+| `divisor`, `mean`, `std`                                                 | 5   | 255.0, 0.5, 0.5, shared across channels             |
+
+The identified calls admit the full BPE input before truncation. Images
+reserve the start and end IDs and one pad per merged patch. The real BPE
+prompt IDs follow the end token. There is no Query or Passage transform.
+Text and image recipes are separate. Prompt bytes, image content and
+dimensions, derived pad count, aliases, paths and refusal-only resource
+limits are excluded. Report the actual CPU or Metal vision execution
+per result, including CPU fallback. The decoder runs on CPU. Configuration
+bytes bind the other architecture settings. Review the output revision
+when defaults, preprocessing or arithmetic change beyond these fields.
+
 ### D6: separate canonical encoding from loading and family policy
 
 Use one canonical descriptor/encoder in existing `lattice-arch`, below embed and serve. Keep

@@ -95,7 +95,7 @@ const ADDITIONAL_GUARDED_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
     (
         ".",
         "examples/bench_metal.rs",
-        CallSelector::Path(&["MetalForwardPass", "new"]),
+        CallSelector::Path(&["QwenModel", "from_directory"]),
     ),
 ];
 /// Methods that drive Metal GPU work directly on an already-constructed
@@ -235,6 +235,7 @@ impl BenchHarness {
     }
 }
 
+const MTP_LOAD: CallSelector = CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]);
 // These are finite, reviewed caller chains, not Rust name resolution. The
 // syntax check below rejects aliases, deferred calls, and other spellings of
 // these names rather than silently losing the ownership proof.
@@ -350,16 +351,7 @@ const BENCH_HARNESSES: &[BenchHarness] = &[
                 guarded: true,
             },
         ],
-        constructions: &[
-            (
-                "bench_baseline",
-                CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
-            ),
-            (
-                "bench_mtp",
-                CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
-            ),
-        ],
+        constructions: &[("bench_baseline", MTP_LOAD), ("bench_mtp", MTP_LOAD)],
     },
     BenchHarness {
         package: ".",
@@ -2828,10 +2820,21 @@ fn validate_bench_harness_sources(
     sources: &[ParsedModuleSource],
     contract: &BenchHarness,
 ) -> Result<(), String> {
-    if sources.len() != 1
-        || sources[0].package != contract.package
-        || sources[0].relative != contract.path
-    {
+    let admitted = match sources {
+        [_] => true,
+        [bench, input]
+            if bench.key() == ".:benches/mtp_decode.rs"
+                && input.key() == ".:benches/support/mtp_input.rs" =>
+        {
+            let p = &input.parsed;
+            let mut selectors = STATE_WORK_SELECTORS.iter().chain([&LOCAL_LOCK_SELECTOR]);
+            !p.has_top_level_metal_marker()?
+                && p.construction_sites(0..p.tokens.len())?.is_empty()
+                && selectors.all(|s| p.tokens.iter().all(|t| t.ident() != Some(s.final_name())))
+        }
+        _ => false,
+    };
+    if !admitted || sources[0].package != contract.package || sources[0].relative != contract.path {
         return Err(
             "reviewed state harness module closure changed; classify its new source paths".into(),
         );

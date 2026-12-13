@@ -29,10 +29,284 @@ use super::qwen35_vit::{GridThw, preprocess_qwen35_image, qwen35_vit_forward};
 use super::qwen35_vit_metal::qwen35_vit_forward_metal;
 use crate::forward::cpu_f16::{PoolingStrategy, embed_image_f16};
 use crate::weights::f16_weights::F16ModelWeights;
+use lattice_arch::embedding_space::{
+    Artifact, ArtifactRole, EmbeddingSpaceDescriptor, EmbeddingSpaceIdentity, IdentityMode,
+    KnownEmbeddingSpaceId, PolicyEntry, PolicyValue,
+};
+use lattice_arch::family::Backend;
 use lattice_arch::qwen35_config::{Qwen35Config, VisionModelConfig};
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::bpe::BpeTokenizer;
 use lattice_tokenizer::common::Tokenizer;
+use lattice_weights::consumed::ConsumedBytes;
+use std::path::Path;
+
+/// Internal shared checkpoint for the two pooled embedding consumers.
+#[doc(hidden)]
+pub struct LoadedPooledModel {
+    weights: F16ModelWeights,
+    config: Qwen35Config,
+    vision_weights: Qwen35VisionWeights,
+    tokenizer: BpeTokenizer,
+    artifacts: Option<Vec<Artifact>>,
+}
+
+impl LoadedPooledModel {
+    /// Raise a tokenizer cap below the decoder window (#1408). Otherwise a
+    /// 4097-token prompt can pass admission and lose its last token to the
+    /// default 4096-token cap. Preserve a larger caller-supplied cap.
+    pub fn new(
+        weights: F16ModelWeights,
+        config: Qwen35Config,
+        vision_weights: Qwen35VisionWeights,
+        tokenizer: BpeTokenizer,
+    ) -> Self {
+        let mut model = Self {
+            weights,
+            config,
+            vision_weights,
+            tokenizer,
+            artifacts: None,
+        };
+        let window = model.max_context();
+        if model.tokenizer.max_seq_len() < window {
+            model.tokenizer = model.tokenizer.with_max_seq_len(window);
+        }
+        model
+    }
+
+    /// Capture Full evidence only when requested, from the exact inputs consumed.
+    pub fn from_directory(
+        dir: &Path,
+        identified: bool,
+        after_visual_load: impl FnOnce(),
+    ) -> Result<Self, String> {
+        let mut artifacts = identified.then(|| Vec::with_capacity(4));
+        let mut capture = |role, name: &str, bytes: &[u8]| {
+            if let Some(entries) = &mut artifacts {
+                let report = ConsumedBytes::capture(bytes, name, &mut |_| {});
+                entries.push(Artifact {
+                    role,
+                    logical_identifier: name.into(),
+                    file_size: report.size(),
+                    recipe_digest: report.digest(),
+                });
+            }
+        };
+        let config = Qwen35Config::from_model_dir_recording(dir, &mut |bytes| {
+            capture(ArtifactRole::Config, "config.json", bytes);
+        })
+        .map_err(|e| format!("config.json: {e}"))?;
+        let vision_cfg = config.vision_config.as_ref().ok_or_else(|| {
+            format!(
+                "{} has no vision_config; not a vision-language checkpoint",
+                dir.display()
+            )
+        })?;
+
+        // Tokenizer parsing is independent of tensor payloads, so reject a
+        // missing or malformed tokenizer before materializing multi-GB model
+        // weights. The checkpoint itself is still opened only once below so
+        // visual and decoder tensors stay bound to one file descriptor.
+        let tokenizer_path = dir.join("tokenizer.json");
+        let tokenizer =
+            BpeTokenizer::from_tokenizer_json_recording(&tokenizer_path, &mut |bytes| {
+                capture(ArtifactRole::Tokenizer, "tokenizer.json", bytes);
+            })
+            .map_err(|e| format!("{}: {e}", tokenizer_path.display()))?;
+
+        let (mut sf, path) =
+            super::checkpoint::open_single_decoder_recording(dir, artifacts.as_mut())
+                .map_err(|e| format!("decoder checkpoint: {e}"))?;
+        let vision_weights = super::checkpoint::load_qwen35_vision_weights_from_safetensors(
+            &mut sf, &path, vision_cfg,
+        )
+        .map_err(|e| format!("vision weights: {e}"))?;
+        after_visual_load();
+        let weights = crate::weights::f16_weights::load_f16_weights(&sf, &config)
+            .map_err(|e| format!("decoder weights: {e}"))?;
+        let mut model = Self::new(weights, config, vision_weights, tokenizer);
+        model.artifacts = artifacts;
+        Ok(model)
+    }
+
+    pub fn config(&self) -> &Qwen35Config {
+        &self.config
+    }
+    pub fn tokenizer(&self) -> &BpeTokenizer {
+        &self.tokenizer
+    }
+    pub fn max_context(&self) -> usize {
+        self.config.max_position_embeddings.min(8192)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn weights(&self) -> &F16ModelWeights {
+        &self.weights
+    }
+    #[cfg(feature = "test-utils")]
+    pub fn vision_weights(&self) -> &Qwen35VisionWeights {
+        &self.vision_weights
+    }
+    #[cfg(feature = "test-utils")]
+    pub fn with_test_tokenizer(mut self, tokenizer: BpeTokenizer) -> Self {
+        self.tokenizer = tokenizer;
+        self.artifacts = None;
+        self
+    }
+
+    pub fn embed_text(
+        &self,
+        prompt: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<Vec<f32>, InferenceError> {
+        crate::forward::cpu_f16::embed_text_vlm_f16(
+            &self.weights,
+            &self.config,
+            &self.tokenizer,
+            prompt,
+            pooling,
+        )
+    }
+
+    pub fn embed_image(
+        &self,
+        bytes: &[u8],
+        prompt: &str,
+        pooling: PoolingStrategy,
+        backend: Backend,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let encode = match backend {
+            Backend::Cpu => embed_image_from_bytes_f16,
+            Backend::Metal => embed_image_from_bytes_f16_metal,
+            _ => {
+                return Err(InferenceError::UnsupportedModel(
+                    "unsupported pooled vision backend".into(),
+                ));
+            }
+        };
+        encode(
+            &self.weights,
+            &self.config,
+            &self.vision_weights,
+            &self.tokenizer,
+            bytes,
+            prompt,
+            pooling,
+        )
+    }
+
+    /// Bind the load evidence to an admitted call. The consumer owns SHA-256.
+    pub fn identity(
+        &self,
+        image: bool,
+        pooling: PoolingStrategy,
+        sha256: fn(&[u8]) -> [u8; 32],
+    ) -> Result<EmbeddingSpaceIdentity, InferenceError> {
+        let Some(artifacts) = &self.artifacts else {
+            return Ok(EmbeddingSpaceIdentity::Unavailable);
+        };
+        let descriptor = EmbeddingSpaceDescriptor {
+            mode: IdentityMode::Full,
+            output_revision: "qwen35-pooled-v1".into(),
+            producer_family: "qwen35-vlm-f16".into(),
+            artifacts: artifacts.clone(),
+            policy: self.policy(image, pooling)?,
+        };
+        let bytes = descriptor
+            .canonical_bytes()
+            .map_err(|e| InferenceError::Inference(e.to_string()))?;
+        Ok(EmbeddingSpaceIdentity::Known(
+            KnownEmbeddingSpaceId::from_digest(descriptor.mode, sha256(&bytes)),
+        ))
+    }
+
+    fn policy(
+        &self,
+        image: bool,
+        pooling: PoolingStrategy,
+    ) -> Result<Vec<PolicyEntry>, InferenceError> {
+        use super::qwen35_vit::{QWEN35_IMAGE_DIVISOR, QWEN35_IMAGE_MEAN, QWEN35_IMAGE_STD};
+        use PolicyValue::{F32, Unsigned};
+        use lattice_tokenizer::common::TokenizerPolicyValue as Token;
+
+        let (modality, program) = if image {
+            ("image", "start-image-pads-end-then-bpe-v1")
+        } else {
+            ("text", "bare-bpe-v1")
+        };
+        let pooling = match pooling {
+            PoolingStrategy::LastToken => "last-token",
+            PoolingStrategy::MeanVisualTokens if image => "mean-image-pads",
+            PoolingStrategy::MeanVisualTokens => "mean-all-tokens",
+        };
+        let text = |v: &str| PolicyValue::String(v.into());
+        let mut policy = Vec::new();
+        let mut put = |key: &str, value| {
+            policy.push(PolicyEntry {
+                key: key.into(),
+                value,
+            })
+        };
+        put("input.modality", text(modality));
+        put("input.max_tokens", Unsigned(self.max_context() as u64));
+        put("input.truncation_side", text("none"));
+        put("input.overflow", text("reject-before-truncation"));
+        put("input.program", text(program));
+        put("role.generic", text(""));
+        put(
+            "role.compatibility",
+            text("generic-only-separate-modalities-v1"),
+        );
+        put("tokenizer.format", text("bpe"));
+        put("tokenizer.program", text("lattice-tokenizer-v2"));
+        put("pooling", text(pooling));
+        put("normalization", text("l2-f32-positive-finite-v1"));
+        put("output.dimension", Unsigned(self.config.hidden_size as u64));
+        put("precision", text("f16-decoder-f32-output"));
+        put("adapter", text("none"));
+        if image {
+            let (v, pad, start, end) = require_vision_ids(&self.config)?;
+            put("vision.image_token_id", Unsigned(pad.into()));
+            put("vision.vision_start_token_id", Unsigned(start.into()));
+            put("vision.vision_end_token_id", Unsigned(end.into()));
+            put("vision.patch_size", Unsigned(v.patch_size as u64));
+            put(
+                "vision.spatial_merge_size",
+                Unsigned(v.spatial_merge_size as u64),
+            );
+            put(
+                "vision.temporal_patch_size",
+                Unsigned(v.temporal_patch_size as u64),
+            );
+            put("vision.in_channels", Unsigned(v.in_channels as u64));
+            put("vision.weights", text("f32"));
+            put("vision.pixels", text("rgb8-no-resize-aligned-v1"));
+            put(
+                "vision.layout",
+                text("single-frame-merge-block-row-major-cthw-repeat-v1"),
+            );
+            put("vision.divisor", F32(QWEN35_IMAGE_DIVISOR));
+            put("vision.mean", F32(QWEN35_IMAGE_MEAN));
+            put("vision.std", F32(QWEN35_IMAGE_STD));
+        }
+        let settings = self.tokenizer.embedding_settings().ok_or_else(|| {
+            InferenceError::Inference("BPE tokenizer did not report its effective settings".into())
+        })?;
+        for (key, value) in settings {
+            policy.push(PolicyEntry {
+                key: format!("tokenizer.effective.{key}"),
+                value: match value {
+                    Token::Boolean(v) => PolicyValue::Boolean(v),
+                    Token::Unsigned(v) => Unsigned(v),
+                    Token::String(v) => PolicyValue::String(v),
+                    Token::F32(v) => F32(v),
+                },
+            });
+        }
+        Ok(policy)
+    }
+}
 
 /// **Unstable**: the pooled-embedding prompt scaffold and pooling contract
 /// may evolve before 1.0.

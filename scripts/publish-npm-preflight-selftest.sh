@@ -207,6 +207,19 @@ triple_for_platform() {  # $1=platform suffix (e.g. darwin-arm64)
   esac
 }
 
+# Write the repository every published package must name (repository_url_guard
+# in publish-npm.sh) into fixture package.json $1, in the git+https...git form
+# npm writes when it normalizes package.json.
+add_fixture_repository() {  # $1=package.json
+  node -e '
+    const fs = require("fs")
+    const file = process.argv[1]
+    const pkg = JSON.parse(fs.readFileSync(file, "utf8"))
+    pkg.repository = { type: "git", url: "git+https://github.com/ohdearquant/lattice.git" }
+    fs.writeFileSync(file, JSON.stringify(pkg) + "\n")
+  ' "$1"
+}
+
 # Build a fixture NATIVE_DIR ($1) whose optionalDependencies AND napi.targets
 # match the platform/version pairs given as "$2..." (each "platform:version")
 # -- the two fields agree by construction, so this fixture is the must-PASS
@@ -233,6 +246,7 @@ build_native_fixture() {
   cat > "$native/package.json" <<EOF
 {"name": "@khive-ai/lattice-embed", "version": "1.2.3", "napi": {"targets": [$targets]}, "optionalDependencies": {$deps}}
 EOF
+  add_fixture_repository "$native/package.json"
 }
 
 # Write a well-formed platform subpackage: correct name, correct main-named
@@ -1224,6 +1238,7 @@ chmod +x "$EFIX/repo/scripts/publish-npm.sh"
 cat > "$EFIX/repo/npm/lattice-embed-wasm/package.json" <<'EOF'
 {"name": "@khive-ai/lattice-fixture-wasm", "version": "1.2.3"}
 EOF
+add_fixture_repository "$EFIX/repo/npm/lattice-embed-wasm/package.json"
 
 NATIVE="$EFIX/repo/npm/lattice-embed-native"
 build_native_fixture "$NATIVE" "darwin-arm64:1.2.3"
@@ -1307,6 +1322,27 @@ else
   echo "  FAIL:   -> missing matrix-guard diagnostic (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
 fi
 
+# (gg3) must-fail control for the repository.url guard's wiring: the (gg)
+# fixture with a wasm package that names no repository. If main() stopped
+# calling repository_url_guard, this run would reach "Dry run complete" like
+# (gg) does.
+EFIX3="$SB/e2e-repository"
+mkdir -p "$EFIX3/repo/scripts" "$EFIX3/repo/npm/lattice-embed-wasm"
+cp "$SRC" "$EFIX3/repo/scripts/publish-npm.sh"
+chmod +x "$EFIX3/repo/scripts/publish-npm.sh"
+printf '%s\n' '{"name": "fixture-wasm-without-repository", "version": "1.2.3"}' > "$EFIX3/repo/npm/lattice-embed-wasm/package.json"
+NATIVE4="$EFIX3/repo/npm/lattice-embed-native"
+build_native_fixture "$NATIVE4" "darwin-arm64:1.2.3"
+add_valid_platform "$NATIVE4" "darwin-arm64" "1.2.3"
+OUT="$(cd "$EFIX3/repo" && PATH="$EGENSTUB:$PATH" NPM_CONFIG_CACHE="$SB/npm-cache-e2e-repository" /bin/sh scripts/publish-npm.sh --dry-run 2>&1)"
+rc=$?
+check "(gg3) full script dry-run fails closed on a missing repository.url" 1 $rc
+if printf '%s' "$OUT" | grep -qF "lattice-embed-wasm/package.json has repository.url ''"; then
+  echo "  PASS:   -> repository guard diagnostic propagated through the unsourced top-level path"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> missing repository guard diagnostic (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+fi
+
 echo
 echo "=== publish-npm.sh full-script dry-run call-set wiring self-test ==="
 # (gg) and (gg2) prove the unsourced path reaches completion and fails closed
@@ -1329,6 +1365,7 @@ chmod +x "$HSB/repo/scripts/publish-npm.sh"
 cat > "$HSB/repo/npm/lattice-embed-wasm/package.json" <<'EOF'
 {"name": "@khive-ai/lattice-fixture-wasm", "version": "1.2.3"}
 EOF
+add_fixture_repository "$HSB/repo/npm/lattice-embed-wasm/package.json"
 NATIVE3="$HSB/repo/npm/lattice-embed-native"
 build_native_fixture "$NATIVE3" "darwin-arm64:1.2.3"
 add_valid_platform "$NATIVE3" "darwin-arm64" "1.2.3"
@@ -1545,6 +1582,7 @@ chmod +x "$NPCS/repo/scripts/publish-npm.sh"
 cat > "$NPCS/repo/npm/lattice-embed-wasm/package.json" <<'EOF'
 {"name": "@khive-ai/lattice-fixture-wasm", "version": "1.2.3"}
 EOF
+add_fixture_repository "$NPCS/repo/npm/lattice-embed-wasm/package.json"
 NPC_NATIVE="$NPCS/repo/npm/lattice-embed-native"
 build_native_fixture "$NPC_NATIVE" "darwin-arm64:1.2.3"
 add_valid_platform "$NPC_NATIVE" "darwin-arm64" "1.2.3"
@@ -1766,6 +1804,112 @@ if [ "$rb2_views" -eq 4 ]; then
 else
   echo "  FAIL:   -> expected 4 reads of $platform_ref, got $rb2_views"; fail=$((fail+1))
 fi
+
+echo
+echo "=== publish-npm.sh repository.url guard self-test ==="
+# The npm registry refuses a provenance-signed upload whose package.json has
+# an empty, missing or different repository.url (HTTP 422), and by then any
+# package published earlier in the same release has already gone out. These
+# arms call repository_url_guard and platform_repository_stamp directly;
+# (gg3) above proves main() reaches the guard. The guard reads only the
+# repository field, so these fixtures use short placeholder names.
+RSB="$SB/repository"
+mkdir -p "$RSB"
+REPO_GOOD='{"type": "git", "url": "https://github.com/ohdearquant/lattice"}'
+REPO_NORMALIZED='{"type": "git", "url": "git+https://github.com/ohdearquant/lattice.git"}'
+
+write_repo_pkg() {  # $1=dir $2=name $3=repository JSON value, or "" for no field
+  mkdir -p "$1"
+  if [ -n "$3" ]; then
+    printf '{"name": "%s", "version": "1.2.3", "repository": %s}\n' "$2" "$3" > "$1/package.json"
+  else
+    printf '{"name": "%s", "version": "1.2.3"}\n' "$2" > "$1/package.json"
+  fi
+}
+
+run_repository_runner() {  # $1=fixture dir $2="stamp" to stamp before the guard
+  RUNNER="$RSB/runner.sh"
+  {
+    echo 'PUBLISH_NPM_SH_LIB_ONLY=1'
+    printf '. %q\n' "$SRC"
+    printf 'WASM_DIR=%q\n' "$1/wasm"
+    printf 'NATIVE_DIR=%q\n' "$1/native"
+    printf 'PLATFORM_DIRS=%q\n' "$1/native/npm/darwin-arm64/"
+    if [ "$2" = "stamp" ]; then
+      printf 'platform_repository_stamp\n'
+    fi
+    printf 'repository_url_guard\n'
+    printf 'echo REPOSITORY_GUARD_PASSED\n'
+  } > "$RUNNER"
+  OUT="$(/bin/sh -c "set -e; . '$RUNNER'" 2>&1)"
+  return $?
+}
+
+run_repository_case() {  # $1=label $2=wasm repository $3=platform repository $4=native repository
+  d="$RSB/$1"
+  write_repo_pkg "$d/wasm" "fixture-wasm" "$2"
+  write_repo_pkg "$d/native/npm/darwin-arm64" "fixture-platform" "$3"
+  write_repo_pkg "$d/native" "fixture-native" "$4"
+  run_repository_runner "$d" ""
+}
+
+expect_repository_refusal() {  # $1=label $2=rc $3=package.json path suffix
+  check "($1) the guard refuses the package" 1 "$2"
+  if printf '%s' "$OUT" | grep -qF "$3/package.json has repository.url"; then
+    echo "  PASS:   -> the refusal names $3/package.json"; pass=$((pass+1))
+  else
+    echo "  FAIL:   -> no refusal naming $3/package.json (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+  fi
+}
+
+# (rp1) control: every package names the repository; the wasm package uses
+#       the git+https://...git form npm writes when it normalizes package.json.
+run_repository_case rp1 "$REPO_NORMALIZED" "$REPO_GOOD" "$REPO_GOOD"; rc=$?
+check "(rp1) a matching repository.url on every package passes" 0 $rc
+if printf '%s' "$OUT" | grep -qF "REPOSITORY_GUARD_PASSED"; then
+  echo "  PASS:   -> guard reached the end of repository_url_guard"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> did not reach end of function (got: $(printf '%s' "$OUT" | tr '\n' '|'))"; fail=$((fail+1))
+fi
+
+# (rp2) an empty url on a platform package, the shape the registry refused.
+run_repository_case rp2 "$REPO_GOOD" '{"type": "git", "url": ""}' "$REPO_GOOD"; rc=$?
+expect_repository_refusal rp2 "$rc" "npm/darwin-arm64"
+
+# (rp3) no repository field on the native main package.
+run_repository_case rp3 "$REPO_GOOD" "$REPO_GOOD" ""; rc=$?
+expect_repository_refusal rp3 "$rc" "rp3/native"
+
+# (rp4) a different repository on the wasm package.
+run_repository_case rp4 '{"type": "git", "url": "https://github.com/example/lattice"}' "$REPO_GOOD" "$REPO_GOOD"; rc=$?
+expect_repository_refusal rp4 "$rc" "rp4/wasm"
+
+# (rp5) platform_repository_stamp writes the repository, with the platform
+#       package's own directory, into a platform package.json that has none,
+#       and keeps its other fields; the guard then passes.
+# add_valid_platform assigns the global d, so these two arms keep their
+# fixture root in rd.
+rd="$RSB/rp5"
+write_repo_pkg "$rd/wasm" "fixture-wasm" "$REPO_GOOD"
+build_native_fixture "$rd/native" "darwin-arm64:1.2.3"
+add_valid_platform "$rd/native" "darwin-arm64" "1.2.3"
+run_repository_runner "$rd" stamp; rc=$?
+check "(rp5) a stamped platform package passes the guard" 0 $rc
+stamped="$(node -p "const p = require('$rd/native/npm/darwin-arm64/package.json'); [p.version, p.main, p.repository.type, p.repository.url, p.repository.directory].join(' ')" 2>&1)"
+if [ "$stamped" = "1.2.3 lattice-embed-native.darwin-arm64.node git https://github.com/ohdearquant/lattice npm/lattice-embed-native/npm/darwin-arm64" ]; then
+  echo "  PASS:   -> stamped repository carries the platform directory, other fields kept"; pass=$((pass+1))
+else
+  echo "  FAIL:   -> stamped package.json read back as: $stamped"; fail=$((fail+1))
+fi
+
+# (rp6) the same fixture without the stamp is refused, so (rp5) passes because
+#       of the stamp and not because the fixture already named the repository.
+rd="$RSB/rp6"
+write_repo_pkg "$rd/wasm" "fixture-wasm" "$REPO_GOOD"
+build_native_fixture "$rd/native" "darwin-arm64:1.2.3"
+add_valid_platform "$rd/native" "darwin-arm64" "1.2.3"
+run_repository_runner "$rd" ""; rc=$?
+expect_repository_refusal rp6 "$rc" "npm/darwin-arm64"
 
 echo
 echo "=== marker-extraction mechanism removal self-test ==="

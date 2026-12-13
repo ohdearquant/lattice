@@ -216,7 +216,8 @@ async fn systemone(State(state): State<RouteState>, body: Bytes) -> Response {
     let logits = match receiver.await {
         Ok(Ok(logits)) => logits,
         Ok(Err(ScoreError::Failed(message))) => {
-            return internal(format!("scoring failed: {message}"));
+            eprintln!("[systemone] scoring failed: {message}");
+            return internal("scoring failed");
         }
         Ok(Err(ScoreError::TimeLimit(limit))) => {
             return ApiError::ServiceUnavailable {

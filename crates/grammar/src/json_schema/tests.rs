@@ -2674,17 +2674,50 @@ fn empty_non_string_typed_ref_errors() {
 }
 
 #[test]
-fn empty_non_string_typed_optional_property_errors() {
-    assert_unsatisfiable_typed_schema(
-        r#"{"type":"object","properties":{"a":{"type":"integer","const":"x"}}}"#,
-    );
-}
-
-#[test]
-fn empty_non_string_typed_zero_item_array_errors() {
-    assert_unsatisfiable_typed_schema(
-        r#"{"type":"array","maxItems":0,"items":{"type":"integer","const":"x"}}"#,
-    );
+fn empty_non_string_typed_members_leave_only_complete_values() {
+    use serde_json::json;
+    let dead = json!({"type":"integer","const":"x"});
+    let live = json!({"const":7});
+    for (schema, good, bad) in [
+        (
+            json!({"type":"object","properties":{"a":dead}}),
+            &["{}", "{ }"][..],
+            &[r#"{"a":1}"#, r#"{"a":"x"}"#][..],
+        ),
+        (
+            json!({"type":"object","properties":{"a":dead,"k":live,"z":live},"required":["k"]}),
+            &[r#"{"k":7}"#, r#"{"k":7,"z":7}"#],
+            &[r#"{"z":7}"#, r#"{"a":1,"k":7}"#, r#"{"k":7,}"#],
+        ),
+        (
+            json!({"type":"array","maxItems":0,"items":dead}),
+            &["[]", "[ ]"],
+            &["[1]", "[,]"],
+        ),
+        (
+            json!({"type":"array","items":dead}),
+            &["[]", "[ ]"],
+            &["[1]", r#"["x"]"#],
+        ),
+        (
+            json!({"type":"array","prefixItems":[live,live],"items":dead}),
+            &["[7,7]"],
+            &["[7]", "[7,7,]", "[7,7,7]"],
+        ),
+        (
+            json!({"anyOf":[{"type":"object","properties":{"a":dead},"required":["a"]},live]}),
+            &["7"],
+            &["{}", r#"{"a":1}"#],
+        ),
+    ] {
+        let grammar = compile(&schema).unwrap();
+        for value in good {
+            assert!(accepts(&grammar, value.as_bytes()), "{schema}: {value}");
+        }
+        for value in bad.iter().chain([&""]) {
+            assert!(rejects(&grammar, value.as_bytes()), "{schema}: {value}");
+        }
+    }
 }
 
 #[test]
@@ -2718,19 +2751,55 @@ fn empty_non_string_typed_oneof_all_dead_errors() {
 }
 
 #[test]
-fn empty_non_string_typed_nested_anyof_errors() {
-    assert_unsatisfiable_typed_schema(
-        r#"{"anyOf":[{"type":"object","properties":{"a":{"type":"integer","const":"x"}},"required":["a"]},{"const":7}]}"#,
-    );
+fn empty_non_string_typed_members_keep_sibling_errors() {
+    use serde_json::json;
+    let dead = json!({"type":"integer","const":"x"});
+    let invalid = json!({"$ref":"#/$defs/missing"});
+    for (a, z) in [(&dead, &invalid), (&invalid, &dead)] {
+        for branch in [
+            json!({"type":"object","properties":{"a":a,"z":z},"required":["a"]}),
+            json!({"type":"array","prefixItems":[a,z]}),
+            json!({"type":"array","prefixItems":[a],"items":z,"maxItems":1}),
+        ] {
+            let error = compile(&json!({"anyOf":[branch,{"const":7}]})).unwrap_err();
+            assert_eq!(error.0, "$ref not found: #/$defs/missing");
+        }
+    }
+    let object = json!({"type":"object","properties":{"d":dead},"required":["d"]});
+    for target in [
+        object,
+        json!({"type":"array","items":dead,"minItems":1}),
+        json!({"type":"array","prefixItems":[dead]}),
+    ] {
+        for branches in [
+            json!([{"$ref":"#/$defs/D"},{"const":7}]),
+            json!([{"const":7},{"$ref":"#/$defs/D"}]),
+        ] {
+            let schema = json!({"$defs":{"D":target},"anyOf":branches});
+            assert_eq!(compile(&schema).unwrap_err().0, UNSATISFIABLE_TYPED_LITERAL);
+        }
+    }
+    let key = "\n".repeat(MAX_STRING_LITERAL_BYTES / 2);
+    let schema = json!({"type":"object","properties":{key:dead}});
+    let error = compile(&schema).unwrap_err();
+    assert!(error.0.contains("string literal byte length"), "{error}");
 }
 
 #[test]
-fn empty_non_string_typed_nested_anyof_with_missing_ref_errors() {
-    let schema: Value = serde_json::from_str(r##"{"anyOf":[{"type":"object","properties":{"a":{"type":"integer","const":"x"},"z":{"$ref":"#/$defs/missing"}},"required":["a"]},{"const":7}]}"##).unwrap();
-    assert!(
-        compile(&schema).is_err(),
-        "nested failure must not be dropped"
-    );
+fn impossible_array_dies_only_when_an_item_is_required() {
+    use serde_json::json;
+    let dead = json!({"type":["integer","null"],"enum":["x"]});
+    for array in [
+        json!({"type":"array","items":dead,"minItems":1}),
+        json!({"type":"array","prefixItems":[{"const":7},dead]}),
+    ] {
+        assert!(compile(&array).unwrap_err().0.contains("unsatisfiable"));
+        let grammar = compile(&json!({"oneOf":[array,{"const":7}]})).unwrap();
+        assert!(accepts(&grammar, b"7"));
+        for input in [b"".as_slice(), b"[]", b"[7]", b"[7,1]", b"[null]"] {
+            assert!(rejects(&grammar, input));
+        }
+    }
 }
 
 #[test]

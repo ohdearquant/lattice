@@ -937,6 +937,65 @@ class ChangedFilesTests(unittest.TestCase):
 
 
 class MergeQueueWorkflowTests(unittest.TestCase):
+    _PROTECTED = {
+        "ci-gate", "parity-gate", "app-binaries-gate", "cargo-audit-gate",
+        "cargo-deny", "typos", "actionlint",
+    }
+
+    def _check_protected_triggers(self, document: dict, path: str) -> set[str]:
+        names = {
+            job.get("name", job_id).strip().casefold()
+            for job_id, job in document["jobs"].items()
+        }
+        protected = names & self._PROTECTED
+        if protected:
+            events = _require_mapping(document.get("on"), path)
+            pr = _require_mapping(events.get("pull_request"), path)
+            self.assertEqual(pr.get("branches"), ["main"], path)
+            self.assertNotIn("branches-ignore", pr, path)
+        return protected
+
+    def test_protected_checks_only_run_on_pulls_into_main(self) -> None:
+        found = set()
+        for path in (_ROOT / ".github/workflows").iterdir():
+            if path.suffix in (".yml", ".yaml"):
+                document = _parse_workflow(path.read_text(encoding="utf-8"), path.name)
+                found.update(self._check_protected_triggers(document, path.name))
+        self.assertEqual(found, self._PROTECTED)
+
+    def test_rejects_protected_check_on_an_integration_base(self) -> None:
+        for selector in (
+            "branches: ['integration/**']",
+            "branches: ['**']",
+            "branches: [main, 'integration/**']",
+            "branches: [main], branches-ignore: [release]",
+            "branches-ignore: [release]",
+            "",
+        ):
+            workflow = (
+                f"on: {{pull_request: {{{selector}}}}}\n"
+                "jobs: {build: {name: ci-gate, runs-on: ubuntu-latest}}\n"
+            )
+            document = _parse_workflow(workflow, "fixture.yml")
+            with self.subTest(selector=selector), self.assertRaises(AssertionError):
+                self._check_protected_triggers(document, "fixture.yml")
+
+    def test_integration_checks_cannot_satisfy_main_on_the_same_head(self) -> None:
+        path = ".github/workflows/integration-ci.yml"
+        document = _parse_workflow((_ROOT / path).read_text(encoding="utf-8"), path)
+        self.assertEqual(set(document["on"]), {"pull_request"})
+        self.assertEqual(document["on"]["pull_request"]["branches"], ["integration/**"])
+        jobs = document["jobs"]
+        self.assertEqual(set(jobs), {"linux", "summary"})
+        for job_id, job in jobs.items():
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+            name = job.get("name", job_id)
+            self.assertNotIn("${{", name)
+            for context in self._PROTECTED:
+                self.assertNotIn(context, name.casefold())
+        self.assertEqual(jobs["summary"]["needs"], "linux")
+        self.assertEqual(jobs["summary"]["if"], "always()")
+
     def test_every_required_workflow_listens_for_merge_group_checks(self) -> None:
         trigger = (
             "  merge_group:\n"

@@ -1287,6 +1287,19 @@ pub fn parse_index(model_dir: &Path) -> Result<SafetensorsIndex, InferenceError>
     parse_index_recording(model_dir, None)
 }
 
+/// Capture the bounded bytes consumed by a single-shard index parse.
+#[doc(hidden)]
+pub fn parse_index_with_report(
+    model_dir: &Path,
+) -> Result<(SafetensorsIndex, ShardedFullReport), InferenceError> {
+    let mut report = None;
+    let index = parse_index_recording(model_dir, Some(&mut report))?;
+    let report = report.ok_or_else(|| {
+        InferenceError::InvalidSafetensors("index parser returned no load report".into())
+    })?;
+    Ok((index, report))
+}
+
 fn parse_index_recording(
     model_dir: &Path,
     report: Option<&mut Option<ShardedFullReport>>,
@@ -1474,13 +1487,12 @@ impl ShardedSafetensors {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let mut report = None;
-        let index = parse_index_recording(&root, Some(&mut report))?;
+        let (index, report) = parse_index_with_report(&root)?;
         Ok(Self {
             root,
             index,
             shards: HashMap::new(),
-            full_report: report,
+            full_report: Some(report),
         })
     }
 

@@ -158,7 +158,7 @@ fn type_array_enum_preserves_other_literal_kinds() {
 }
 
 #[test]
-fn type_array_enum_preserves_direct_unsatisfiable_union_policy() {
+fn type_array_enum_drops_only_impossible_union_members() {
     let schema = serde_json::json!({"anyOf": [
         {"type": ["integer", "null"], "enum": ["x"]}, {"const": true}
     ]});
@@ -172,9 +172,10 @@ fn type_array_enum_preserves_direct_unsatisfiable_union_policy() {
         {"type": "object", "properties": {"v": {"type": ["integer", "null"], "enum": ["x"]}}, "required": ["v"]},
         {"const": true}
     ]});
-    let error =
-        compile(&nested).expect_err("nested unsatisfiable literal must not be silently dropped");
-    assert!(error.0.contains("unsatisfiable"), "{error}");
+    let grammar = compile(&nested).unwrap();
+    assert!(accepts(&grammar, b"true"));
+    assert!(rejects(&grammar, br#"{"v":"x"}"#));
+    assert!(rejects(&grammar, b"{}"));
 }
 
 #[test]
@@ -457,11 +458,10 @@ fn standalone_const_type_array_preserves_direct_and_nested_policy() {
         {"type": "object", "properties": {"v": {"type": ["string", "null"], "const": 7}}, "required": ["v"]},
         {"const": true}
     ]});
-    let error = compile(&nested).expect_err("nested incompatible const must propagate");
-    assert_eq!(
-        error.0,
-        "unsatisfiable typed non-string literal intersection"
-    );
+    let grammar = compile(&nested).unwrap();
+    assert!(accepts(&grammar, b"true"));
+    assert!(rejects(&grammar, br#"{"v":7}"#));
+    assert!(rejects(&grammar, b"{}"));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Source contract for direct and wrapped Qwen Metal work in bench_metal.
+//! Source contract for uncached CPU and Qwen Metal work in bench_metal.
 
 #[path = "support/lock_contract.rs"]
 mod lock_contract;
@@ -35,35 +35,25 @@ fn binding(stmt: &Stmt, metal: bool) -> bool {
     {
         return false;
     }
-    if metal {
-        let Expr::Match(choose) = init.expr.as_ref() else {
-            return false;
-        };
-        let Expr::Call(call) = choose.expr.as_ref() else {
-            return false;
-        };
-        binding.ident == "metal"
-            && binding.mutability.is_some()
-            && choose.attrs.is_empty()
-            && call.attrs.is_empty()
-            && call.args.len() == 3
-            && path_is(&call.func, &["MetalForwardPass", "new"])
+    let Expr::MethodCall(unwrap) = init.expr.as_ref() else {
+        return false;
+    };
+    let Expr::Call(call) = unwrap.receiver.as_ref() else {
+        return false;
+    };
+    let (name, loader) = if metal {
+        ("metal", "from_directory")
     } else {
-        let Expr::MethodCall(unwrap) = init.expr.as_ref() else {
-            return false;
-        };
-        let Expr::Call(call) = unwrap.receiver.as_ref() else {
-            return false;
-        };
-        binding.ident == "cpu_model"
-            && binding.mutability.is_none()
-            && unwrap.attrs.is_empty()
-            && unwrap.method == "unwrap"
-            && unwrap.args.is_empty()
-            && call.attrs.is_empty()
-            && call.args.len() == 1
-            && path_is(&call.func, &["QwenModel", "from_directory"])
-    }
+        ("cpu_model", "load_cpu_fixture")
+    };
+    binding.ident == name
+        && binding.mutability.is_none()
+        && unwrap.attrs.is_empty()
+        && unwrap.method == "unwrap"
+        && unwrap.args.is_empty()
+        && call.attrs.is_empty()
+        && call.args.len() == 1
+        && path_is(&call.func, &["QwenModel", loader])
 }
 
 fn sensitive(tokens: proc_macro2::TokenStream) -> bool {
@@ -76,6 +66,8 @@ fn sensitive(tokens: proc_macro2::TokenStream) -> bool {
             "gpu_test_lock",
             "encode",
             "encode_batch",
+            "prepare_cpu_embedding",
+            "encode_identified_uncached",
             "forward",
         ],
         &["cpu_model", "metal", "_gpu_guard"],
@@ -89,8 +81,10 @@ struct MetalPolicy {
     cpu_model_paths: usize,
     metal_paths: usize,
     has_gpu_calls: usize,
-    config_calls: usize,
-    tokenizer_calls: usize,
+    dimension_calls: usize,
+    prepare_calls: usize,
+    cache_size_calls: usize,
+    cpu_forward_calls: usize,
     cache_clear_calls: usize,
     encode_calls: usize,
     encode_batch_calls: usize,
@@ -168,27 +162,35 @@ impl lock_contract::WorkPolicy for MetalPolicy {
             &["lattice_inference", "measurement", "gpu_test_lock"],
         ));
         self.cpu_model_constructors +=
+            usize::from(path_is(&call.func, &["QwenModel", "load_cpu_fixture"]));
+        self.metal_constructors +=
             usize::from(path_is(&call.func, &["QwenModel", "from_directory"]));
-        self.metal_constructors += usize::from(path_is(&call.func, &["MetalForwardPass", "new"]));
+        self.bad |= path_is(&call.func, &["MetalForwardPass", "new"]);
     }
     fn expr_method_call(&mut self, call: &syn::ExprMethodCall) {
-        if path_is(&call.receiver, &["cpu_model"]) {
+        let cpu = path_is(&call.receiver, &["cpu_model"]);
+        let method = call.method.to_string();
+        if cpu || path_is(&call.receiver, &["metal"]) {
             self.bad |= self.deferred > 0 || !call.attrs.is_empty();
-            match call.method.to_string().as_str() {
+            match method.as_str() {
                 "has_gpu" => self.has_gpu_calls += 1,
-                "config" => self.config_calls += 1,
-                "tokenizer" => self.tokenizer_calls += 1,
-                "cache_clear" => self.cache_clear_calls += 1,
-                "encode" => self.encode_calls += 1,
-                "encode_batch" => self.encode_batch_calls += 1,
+                "dimensions" => self.dimension_calls += 1,
+                "prepare_cpu_embedding" => self.prepare_calls += 1,
+                "cache_size" => self.cache_size_calls += 1,
+                "cache_clear" if cpu => self.cache_clear_calls += 1,
+                "encode" if cpu => self.encode_calls += 1,
+                "encode_batch" if cpu => self.encode_batch_calls += 1,
+                "encode_identified_uncached" if cpu => self.cpu_forward_calls += 1,
+                "encode_identified_uncached" => self.metal_forward_calls += 1,
                 _ => self.bad = true,
             }
-        } else if path_is(&call.receiver, &["metal"]) {
-            self.bad |= self.deferred > 0 || !call.attrs.is_empty() || call.method != "forward";
-            self.metal_forward_calls += 1;
         } else if matches!(
-            call.method.to_string().as_str(),
-            "encode" | "encode_batch" | "forward"
+            method.as_str(),
+            "encode"
+                | "encode_batch"
+                | "forward"
+                | "prepare_cpu_embedding"
+                | "encode_identified_uncached"
         ) {
             self.bad = true;
         }
@@ -297,15 +299,17 @@ fn check(source: &str) -> Result<(), String> {
         ("guard_calls", all.guard_calls, 1),
         ("cpu_model_bindings", all.cpu_model_bindings, 1),
         ("metal_bindings", all.metal_bindings, 1),
-        ("cpu_model_paths", all.cpu_model_paths, 12),
-        ("metal_paths", all.metal_paths, 2),
-        ("has_gpu_calls", all.has_gpu_calls, 1),
-        ("config_calls", all.config_calls, 1),
-        ("tokenizer_calls", all.tokenizer_calls, 1),
-        ("cache_clear_calls", all.cache_clear_calls, 4),
-        ("encode_calls", all.encode_calls, 4),
+        ("cpu_model_paths", all.cpu_model_paths, 9),
+        ("metal_paths", all.metal_paths, 5),
+        ("has_gpu_calls", all.has_gpu_calls, 2),
+        ("dimension_calls", all.dimension_calls, 2),
+        ("prepare_calls", all.prepare_calls, 2),
+        ("cache_size_calls", all.cache_size_calls, 2),
+        ("cache_clear_calls", all.cache_clear_calls, 1),
+        ("encode_calls", all.encode_calls, 2),
         ("encode_batch_calls", all.encode_batch_calls, 1),
-        ("metal_forward_calls", all.metal_forward_calls, 2),
+        ("cpu_forward_calls", all.cpu_forward_calls, 1),
+        ("metal_forward_calls", all.metal_forward_calls, 1),
         ("cpu_model_constructors", all.cpu_model_constructors, 1),
         ("metal_constructors", all.metal_constructors, 1),
         ("before.cpu_model_paths", before.cpu_model_paths, 0),
@@ -336,7 +340,7 @@ fn unknown_cpu_model_method_is_rejected_without_counting_as_has_gpu() {
 }
 
 #[test]
-fn metal_benchmark_keeps_direct_and_qwen_work_under_guard() {
+fn metal_benchmark_keeps_both_qwen_models_under_guard() {
     assert_eq!(check(SOURCE), Ok(()));
 }
 
@@ -419,11 +423,13 @@ fn metal_benchmark_rejects_a_fake_guard_namespace() {
 #[test]
 fn metal_benchmark_contract_rejects_real_source_mutations() {
     let guard = "    let _gpu_guard = lattice_inference::measurement::gpu_test_lock();\n";
-    let direct = "        let _ = metal.forward(&hidden_input, seq_len).unwrap();";
-    let encode = "    let _ = cpu_model.encode(\"warmup\").unwrap();";
-    let batch = "        let _ = cpu_model.encode_batch(&batch_refs).unwrap();";
+    let constructor = "let metal = QwenModel::from_directory(dir).unwrap();";
+    let direct = "let (gpu, b) = metal.encode_identified_uncached(text).unwrap();";
+    let encode = "let (cpu, a) = cpu_model.encode_identified_uncached(text).unwrap();";
+    let batch = "let batch = cpu_model.encode_batch(&batch_refs).unwrap();";
     for (name, anchor) in [
         ("guard", guard),
+        ("constructor", constructor),
         ("direct forward", direct),
         ("encode", encode),
         ("batch", batch),
@@ -474,10 +480,35 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
             "opaque or shadowed macro",
         ),
         (
+            "CPU model can initialize Metal",
+            SOURCE.replacen("QwenModel::load_cpu_fixture(dir)", "QwenModel::from_directory(dir)", 1),
+            "guard or constructor changed",
+        ),
+        (
+            "injected direct constructor",
+            SOURCE.replacen(direct, "let _ = MetalForwardPass::new(config, weights, 1);", 1),
+            "unreviewed GPU-capable work",
+        ),
+        (
+            "cacheable CPU timing",
+            SOURCE.replacen(encode, "let _ = cpu_model.encode(text).unwrap();", 1),
+            "encode_calls: observed 3, expected 2",
+        ),
+        (
+            "cacheable Metal timing",
+            SOURCE.replacen(direct, "let _ = metal.encode(text).unwrap();", 1),
+            "unreviewed GPU-capable work",
+        ),
+        (
+            "missing token identity",
+            SOURCE.replacen("let right = metal.prepare_cpu_embedding(text).unwrap();", "let right = left;", 1),
+            "metal_paths: observed 4, expected 5",
+        ),
+        (
             "other forward receiver",
             SOURCE.replacen(
                 direct,
-                "        let _ = other.forward(&hidden_input, seq_len).unwrap();",
+                "        let _ = other.encode_identified_uncached(text).unwrap();",
                 1,
             ),
             "unreviewed GPU-capable work",
@@ -486,7 +517,7 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
             "deferred forward",
             SOURCE.replacen(
                 direct,
-                "        let _ = || metal.forward(&hidden_input, seq_len);",
+                "        let _ = || metal.encode_identified_uncached(text);",
                 1,
             ),
             "unreviewed GPU-capable work",
@@ -494,12 +525,12 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
         (
             "removed forward",
             SOURCE.replacen(direct, "", 1),
-            "metal_paths: observed 1, expected 2",
+            "metal_paths: observed 4, expected 5",
         ),
         (
             "duplicated forward",
             SOURCE.replacen(direct, &format!("{direct}\n{direct}"), 1),
-            "metal_paths: observed 3, expected 2",
+            "metal_paths: observed 6, expected 5",
         ),
         (
             "conditional forward",
@@ -514,7 +545,7 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
         (
             "removed batch",
             SOURCE.replacen(batch, "", 1),
-            "cpu_model_paths: observed 11, expected 12",
+            "cpu_model_paths: observed 8, expected 9",
         ),
         (
             "captured cpu model",
@@ -529,7 +560,7 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
             "late guard",
             SOURCE
                 .replacen(guard, "", 1)
-                .replacen(encode, &format!("{encode}\n{guard}"), 1),
+                .replacen(constructor, &format!("{constructor}\n{guard}"), 1),
             "guard must precede constructors",
         ),
         (
@@ -558,7 +589,7 @@ fn shared_guard_mutations_are_rejected() {
         ],
         lock_contract::GuardVector {
             expression: "QwenModel::from_directory(Path::new(\"x\"))",
-            expected: "cpu_model_constructors: observed 2, expected 1",
+            expected: "metal_constructors: observed 2, expected 1",
         },
         check,
     );

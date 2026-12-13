@@ -28,7 +28,7 @@ This is NOT a general-purpose ML training library. It handles the specific
 workflow: teacher generates → student learns → adapter saved → adapter loaded
 at inference time. The neural network primitives live in `lattice-fann`.
 
-### Current implementation status (amended 2026-07-14)
+### Current implementation status (amended 2026-12-12)
 
 The three capabilities above define the accepted subsystem boundaries; they do
 not imply that every stage is implemented end to end. In the shipped code:
@@ -40,10 +40,11 @@ not imply that every stage is implemented end to end. In the shipped code:
   `simulated-teacher` feature; its results are marked with `LabelSource::Simulated`
   and `to_training_examples` rejects them rather than attributing them to the
   configured teacher.
-- The CPU `TrainingLoop` validates configuration, batches data, invokes
-  callbacks, records metrics, and emits in-memory checkpoint records. Its loss
-  and accuracy are simulated, and it neither forwards through nor updates a
-  `lattice-fann` network.
+- The CPU `TrainingLoop` returns `TuneError::Training` when it reaches
+  `train_batch` (#968). It makes no weight update. The former simulated batch
+  metrics are gone. The validation helper still scales epoch metrics without
+  running the validation data through a model. LoRA training uses the separate
+  `train_grad_full` path.
 
 The provider configurations and training-loop types therefore describe
 integration contracts for a future live teacher client and student-training
