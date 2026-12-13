@@ -56,6 +56,25 @@ struct LaunchSpec {
     var executable: URL
     var arguments: [String]
     var cwd: URL?
+
+    func command(samplePrompt: Bool = false) -> String? {
+        var args = arguments
+        let slots = args.indices.filter { args[$0] == "--prompt" }
+        guard slots.count == (samplePrompt ? 1 : 0), !args.contains(where: { $0.hasPrefix("--prompt=") }) else { return nil }
+        if let slot = slots.first {
+            guard slot + 1 < args.count else { return nil }
+            args[slot + 1] = "Hello, Lattice!"
+        }
+
+        let plain = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+:,./-")
+        func quote(_ value: String) -> String {
+            if !value.isEmpty, value.unicodeScalars.allSatisfy(plain.contains) { return value }
+            return "'" + value.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
+        }
+        let launch = ([executable.path] + args).map(quote).joined(separator: " ")
+        let line = cwd.map { "(cd -- " + quote($0.path) + " && " + launch + ")" } ?? launch
+        return line.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil ? line : nil
+    }
 }
 
 enum LatticeBridge {
@@ -750,11 +769,13 @@ final class RunHandle {
     var onEvent: ((LatticeEvent) -> Void)?
     var onExit: ((Int32) -> Void)?
 
+    private var command: String?
+    var liveCommand: String? { isRunning && !stopped ? command : nil }
     var isRunning: Bool { process.isRunning }
     /// The OS-assigned process identifier. Valid after `start(_:)` returns without throwing.
     var pid: Int32 { process.processIdentifier }
 
-    func start(_ spec: LaunchSpec, env: [String: String]? = nil) throws {
+    func start(_ spec: LaunchSpec, env: [String: String]? = nil, recordLaunch: Bool = false) throws {
         process.executableURL = spec.executable
         process.arguments = spec.arguments
         if let cwd = spec.cwd { process.currentDirectoryURL = cwd }
@@ -768,6 +789,7 @@ final class RunHandle {
         process.standardInput = inPipe
 
         try process.run()
+        if recordLaunch { command = spec.command() }
         // The child can exit before its last event is read. One reader orders
         // all callbacks through EOF, even for a line without a trailing LF.
         DispatchQueue.global(qos: .utility).async { [self] in

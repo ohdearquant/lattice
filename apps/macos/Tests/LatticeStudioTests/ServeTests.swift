@@ -85,6 +85,9 @@ private class LocalProtocol: URLProtocol {
         XCTAssertFalse(serve.start(model: base, embedding: embedding))
         XCTAssertEqual(calls, [["--model", base.path.path, "--host", "127.0.0.1", "--port", "11435",
                                 "--embedding-model", embedding.path.path]])
+        guard let args = calls.first else { return XCTFail("missing daemon launch") }
+        let spec = LaunchSpec(executable: URL(fileURLWithPath: "/bin/lattice_serve"), arguments: args)
+        XCTAssertEqual(spec.command(), "/bin/lattice_serve --model /tmp/qwen --host 127.0.0.1 --port 11435 --embedding-model /tmp/bge-small-en-v1.5")
     }
 
     func testExplicitEncoderOverridesTheEnvironmentForOneLaunch() throws {
@@ -173,21 +176,28 @@ private class LocalProtocol: URLProtocol {
         let first = RunHandle(), next = RunHandle()
         var handles = [first, next]
         let serve = ServeController(configuration: configuration) { _ in
-            (handles.removeFirst(), LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+            let child = handles.removeFirst()
+            return (child, LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"),
+                                      arguments: child === first ? [] : ["-u"]))
         }
         defer { serve.stop() }
         XCTAssertTrue(serve.start(model: base))
         first.onEvent?(.ready)
+        XCTAssertEqual(serve.launchCommand, "/bin/cat")
         XCTAssertTrue(serve.isReady)
         XCTAssertTrue(serve.start(model: base))
         first.onEvent?(.ready)
         first.onExit?(9)
+        XCTAssertEqual(serve.launchCommand, "/bin/cat -u")
+        XCTAssertNil(first.liveCommand)
         XCTAssertFalse(serve.isReady)
         serve.send(.health)
         XCTAssertNil(serve.pending)
         next.onEvent?(.ready)
         XCTAssertTrue(serve.isReady)
         XCTAssertNil(serve.pending)
+        serve.stop()
+        XCTAssertNil(serve.launchCommand)
     }
 
     func testLoopbackRepliesAcknowledgmentRefreshAndCancellation() async throws {
