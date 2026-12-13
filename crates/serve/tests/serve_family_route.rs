@@ -53,9 +53,14 @@ fn checkpoint_dir(config: &[u8], weights_file: &str) -> tempfile::TempDir {
 /// Run `lattice serve` on `dir` and wait for it to exit. A server that starts
 /// listening instead is killed at the deadline and fails the test.
 fn serve(dir: &Path) -> Run {
+    serve_with(dir, &[])
+}
+
+fn serve_with(dir: &Path, args: &[&str]) -> Run {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lattice"))
         .args(["serve", "--host", "127.0.0.1", "--port", "0", "--model"])
         .arg(dir)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -87,6 +92,32 @@ fn serve(dir: &Path) -> Run {
         run.stderr.trim_end()
     );
     run
+}
+
+#[test]
+fn reasoning_budget_is_rejected_before_loading_unsupported_models() {
+    for family in ["gemma4", "inkling2_loop", "qwen3_5", "qwen3_5_moe"] {
+        let config = serde_json::json!({"model_type": family}).to_string();
+        let dir = checkpoint_dir(config.as_bytes(), "model.safetensors");
+        for n in ["0", "7"] {
+            let run = serve_with(dir.path(), &["--reasoning-budget", n]);
+            let unsupported = n == "7" && matches!(family, "gemma4" | "inkling2_loop");
+            assert_eq!(run.code, Some(1), "{family}: {}", run.stderr);
+            assert_eq!(
+                run.stderr
+                    .contains("unsupported_feature: --reasoning-budget"),
+                unsupported,
+                "{family}: {}",
+                run.stderr
+            );
+            assert_eq!(
+                run.stderr.contains("[route] selected"),
+                !unsupported,
+                "{family}: {}",
+                run.stderr
+            );
+        }
+    }
 }
 
 #[test]

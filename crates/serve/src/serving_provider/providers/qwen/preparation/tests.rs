@@ -91,7 +91,7 @@ fn metal_logprobs_refusal_precedes_prompt_and_context_work() {
         let req = request(json!({"model": model, "logprobs": true}));
         let error = prepare_chat_request_with_profile(
             &req,
-            64,
+            GenerationDefaults::standard(64),
             ServeProfile::lattice("served-model", 4096).with_logprobs_support(false),
             |_| panic!("unsupported logprobs must not tokenize"),
             || panic!("unsupported logprobs must not inspect context"),
@@ -148,6 +148,118 @@ fn standalone_preparation_preserves_min_p_and_unified_ignores_it() {
         )
         .unwrap();
         assert_eq!(lattice.config.min_p, 0.0);
+    }
+}
+
+#[test]
+fn lattice_reasoning_budget_follows_request_precedence_and_total_cap() {
+    let source = super::super::cpu::from_model(
+        lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(4096),
+    );
+    let mut host = crate::serving_host::ServingHandle::shared_cpu(
+        source,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+    );
+    let affine = metal_preparation();
+    let defaults = GenerationDefaults {
+        reasoning_budget: Some(9),
+        ..GenerationDefaults::standard(64)
+    };
+    host.default_reasoning_budget = defaults.reasoning_budget;
+    let on = json!({"enable_thinking":true});
+    let off = json!({"enable_thinking":false});
+    for (params, expected) in [
+        (json!({}), None),
+        (json!({"reasoning_budget":0}), None),
+        (json!({"reasoning_budget":3}), Some(3)),
+        (json!({"chat_template_kwargs":on}), Some(9)),
+        (
+            json!({"chat_template_kwargs":on,"reasoning_budget":0}),
+            Some(9),
+        ),
+        (
+            json!({"chat_template_kwargs":on,"reasoning_budget":2}),
+            Some(2),
+        ),
+        (
+            json!({"chat_template_kwargs":off,"reasoning_budget":3}),
+            None,
+        ),
+        (
+            json!({"chat_template_kwargs":on,"max_completion_tokens":5}),
+            Some(9),
+        ),
+    ] {
+        let req = request(params);
+        let normalized =
+            normalize_request(&req, defaults, ServeProfile::lattice("served-model", 4096)).unwrap();
+        assert_eq!(normalized.reasoning_budget, expected);
+        let old = affine
+            .prepare_lattice(&req, "served-model", 64, 4096, false)
+            .unwrap();
+        let fallback = crate::serve::prepare::prepare_chat_request_with_defaults(
+            &req,
+            "served-model",
+            defaults,
+            4096,
+            false,
+            str::len,
+            || 4096,
+        )
+        .unwrap();
+        let metal = affine
+            .provider()
+            .prepare_lattice_with_config(&req, "served-model", defaults, 4096, false)
+            .unwrap();
+        for (prepared, config) in [
+            host.prepare_lattice_chat_request(&req, "served-model", 64, 4096)
+                .unwrap(),
+            (metal.prepared, metal.config),
+            (fallback.prepared, fallback.config),
+        ] {
+            assert_eq!(prepared.prompt, old.prompt);
+            assert_eq!(prepared.reasoning_budget, expected);
+            assert_eq!(config.enable_thinking, expected.is_some());
+            assert_eq!(config.effective_reasoning_budget(), expected);
+            assert_eq!(config.max_new_tokens, 5);
+            assert_eq!(config.total_token_cap, req.max_completion_tokens);
+            assert_eq!(
+                config.effective_decode_cap(),
+                req.max_completion_tokens
+                    .unwrap_or(expected.map_or(5, |n| n + 6))
+            );
+        }
+    }
+}
+
+#[test]
+fn lattice_reasoning_budget_fits_exact_context_and_rejects_overflow() {
+    let req = request(json!({"chat_template_kwargs":{"enable_thinking":true}}));
+    for (budget, fits) in [(9, true), (10, false), (usize::MAX, false)] {
+        let defaults = GenerationDefaults {
+            reasoning_budget: Some(budget),
+            ..GenerationDefaults::standard(64)
+        };
+        let result = crate::serve::prepare::prepare_chat_request_with_defaults(
+            &req,
+            "served-model",
+            defaults,
+            4096,
+            false,
+            |_| 17,
+            || 32,
+        );
+        if fits {
+            assert_eq!(result.unwrap().config.reasoning_budget, Some(9));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ApiError::BadRequest {
+                    code: "context_length_exceeded",
+                    ..
+                })
+            ));
+        }
     }
 }
 
