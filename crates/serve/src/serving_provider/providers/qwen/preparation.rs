@@ -361,13 +361,34 @@ fn prepare_chat_request_with_profile(
     tokenize_len: impl FnOnce(&str) -> usize,
     max_context: impl FnOnce() -> usize,
 ) -> Result<(PreparedChatRequest, bool), ApiError> {
+    prepare_chat_with_history(req, defaults, profile, false, tokenize_len, max_context)
+}
+
+fn prepare_chat_with_history(
+    req: &ChatRequest,
+    defaults: GenerationDefaults,
+    profile: ServeProfile<'_>,
+    restore_empty_reasoning: bool,
+    tokenize_len: impl FnOnce(&str) -> usize,
+    max_context: impl FnOnce() -> usize,
+) -> Result<(PreparedChatRequest, bool), ApiError> {
     let (validated, prompt, enable_thinking) = normalize_request_with_context_and_thinking(
         req,
         defaults,
         profile,
         |messages, max_tokens, reasoning_budget, enable_thinking, total_cap| {
             refuse_reserved_characters(messages)?;
-            let prompt = QwenPromptAdapter.render_with_thinking(messages, enable_thinking)?;
+            let prompt = if restore_empty_reasoning {
+                super::framed::render_framed_with_thinking_and_history(
+                    messages
+                        .iter()
+                        .map(|m| (m.role.as_str(), m.content.as_str())),
+                    enable_thinking,
+                    true,
+                )
+            } else {
+                QwenPromptAdapter.render_with_thinking(messages, enable_thinking)
+            }?;
             let prompt_token_count = tokenize_len(&prompt);
             crate::serve::contract::validate_context_window_with_total_cap(
                 prompt_token_count,

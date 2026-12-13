@@ -56,13 +56,21 @@ pub(crate) trait RequestPreparation: Send + Sync {
         max_tokens_cap: usize,
         vision_supported: bool,
     ) -> Result<PreparedCpuChat, ApiError> {
-        let (mut prepared, enable_thinking) = self.prepare_lattice_with_thinking(
+        let (prepared, enable_thinking) = self.prepare_lattice_with_thinking(
             req,
             model_id,
             defaults,
             max_tokens_cap,
             vision_supported,
         )?;
+        Ok(self.configure_lattice(prepared, enable_thinking))
+    }
+
+    fn configure_lattice(
+        &self,
+        mut prepared: PreparedChatRequest,
+        enable_thinking: bool,
+    ) -> PreparedCpuChat {
         let stop_strings = std::mem::take(&mut prepared.stop_strings);
         let mut config = self.lattice_generate_config(
             prepared.max_tokens,
@@ -75,7 +83,7 @@ pub(crate) trait RequestPreparation: Send + Sync {
             enable_thinking,
         );
         config.total_token_cap = prepared.total_token_cap;
-        Ok(PreparedCpuChat { prepared, config })
+        PreparedCpuChat { prepared, config }
     }
 
     fn normalize_standalone(
