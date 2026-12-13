@@ -59,10 +59,7 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
     async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
         // Generic has its own role tag — see docs/service.md.
         let texts = ValidatedTextBatch::new(texts)?;
-        Ok(self
-            .cache_and_embed(texts, model, EmbeddingRole::Generic, false)
-            .await?
-            .embeddings)
+        self.vectors(texts, model, EmbeddingRole::Generic).await
     }
 
     /// Override: cache under the role key rather than prefixing here.
@@ -75,10 +72,8 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
         model: EmbeddingModel,
         role: EmbeddingRole,
     ) -> Result<Vec<Vec<f32>>> {
-        Ok(self
-            .cache_and_embed(ValidatedTextBatch::new(texts)?, model, role, false)
-            .await?
-            .embeddings)
+        self.vectors(ValidatedTextBatch::new(texts)?, model, role)
+            .await
     }
 
     async fn embed_with_role_prevalidated(
@@ -87,10 +82,7 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
         model: EmbeddingModel,
         role: EmbeddingRole,
     ) -> Result<Vec<Vec<f32>>> {
-        Ok(self
-            .cache_and_embed(texts, model, role, false)
-            .await?
-            .embeddings)
+        self.vectors(texts, model, role).await
     }
 
     async fn embed_with_identity(
@@ -166,6 +158,24 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
 }
 
 impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
+    async fn vectors(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<Vec<Vec<f32>>> {
+        if !self.cache.is_enabled() {
+            return self
+                .inner
+                .embed_with_role_prevalidated(texts, model, role)
+                .await;
+        }
+        Ok(self
+            .cache_and_embed(texts, model, role, false)
+            .await?
+            .embeddings)
+    }
+
     /// Core cache-and-embed implementation shared by every entry point.
     ///
     /// `texts` is caller text. The retrieval instruction is applied by the wrapped
@@ -185,8 +195,8 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
         use crate::error::EmbedError;
 
         // Fast path: bypass cache entirely when disabled (no key computation, no locking)
-        if !self.cache.is_enabled() {
-            return self.delegate(texts, model, role, identified).await;
+        if identified && !self.cache.is_enabled() {
+            return self.delegate(texts, model, role, true).await;
         }
 
         // Compute cache keys — include the active dimension (for MRL models) and role.
