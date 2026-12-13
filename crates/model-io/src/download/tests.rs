@@ -1968,6 +1968,9 @@ fn snapshot_catalog_is_closed() {
         for &(name, bytes, digest) in model.files {
             assert!(files.insert(name));
             assert_eq!(Path::new(name).file_name().unwrap(), name);
+            if name.ends_with(".safetensors") {
+                assert!(!name.contains(['/', '\\']), "{name}");
+            }
             assert!(bytes > 0);
             assert_eq!(digest.len(), 64);
             assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));

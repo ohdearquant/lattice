@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -5,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use lattice_model_io::default_cache_dir;
 use lattice_model_io::download::{has_cached_model_files, is_partial_download_file};
+use lattice_weights::SafetensorsFile;
+use lattice_weights::bounded_config::read_config_json_bounded;
+
+use super::diagnostic;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Status {
@@ -144,10 +149,157 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn add_elements(total: usize, shape: &[usize]) -> Option<usize> {
+    total.checked_add(shape.iter().copied().try_fold(1, usize::checked_mul)?)
+}
+
+#[derive(Default)]
+struct TensorTotals {
+    elements: usize,
+    count: usize,
+    dtypes: BTreeSet<&'static str>,
+}
+
+impl TensorTotals {
+    fn record(&mut self, file: &SafetensorsFile) -> Result<(), &'static str> {
+        for name in file.tensor_names_iter() {
+            let shape = file.tensor_shape(name).ok_or("missing tensor shape")?;
+            let dtype = file.tensor_dtype(name).ok_or("missing tensor dtype")?;
+            self.elements = add_elements(self.elements, shape).ok_or("tensor size overflow")?;
+            self.count = self.count.checked_add(1).ok_or("tensor count overflow")?;
+            self.dtypes.insert(dtype);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn info(name: &str, dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let config = read_config_json_bounded(&dir.join("config.json"), "config.json")?;
+    let config: serde_json::Value = serde_json::from_str(&config)?;
+    let architecture = config["architectures"][0]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("config.json requires a non-empty string at architectures[0]")?;
+
+    // cached_pinned_snapshot rejects extra entries, so these are exactly the catalog's weights.
+    let mut shards = Vec::new();
+    for entry in dir.read_dir()? {
+        let name = entry?.file_name();
+        if name.as_encoded_bytes().ends_with(b".safetensors") {
+            shards.push(dir.join(name));
+        }
+    }
+    shards.sort_unstable();
+    let mut totals = TensorTotals::default();
+    for path in shards {
+        totals.record(&SafetensorsFile::open(&path)?)?;
+    }
+    if totals.count == 0 {
+        return Err("snapshot contains no stored tensors".into());
+    }
+
+    let dtypes = totals.dtypes.into_iter().collect::<Vec<_>>().join(", ");
+    Ok(format!(
+        "{}{}Stored tensor elements: {}\nTensor count: {}\nDtypes: {dtypes}\n",
+        diagnostic("Name: ", name),
+        diagnostic("Declared architecture: ", architecture),
+        totals.elements,
+        totals.count
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    const CONFIG: &str = r#"{"architectures":["FixtureEncoder","Second"],"model_type":"unrelated","text_config":{"architectures":["Wrong"]}}"#;
+    const A: &str = r#"{"aux":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"body":{"dtype":"BF16","shape":[2,3],"data_offsets":[4,16]}}"#;
+    const B: &str = r#"{"tail":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}}"#;
+
+    fn shard(path: &Path, header: &str, bytes: usize) {
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.resize(file.len() + bytes, 1);
+        fs::write(path, file).unwrap();
+    }
+
+    #[test]
+    fn info_counts_each_stored_tensor_without_converting_payloads() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::write(dir.join("config.json"), CONFIG).unwrap();
+        let a = dir.join("A.safetensors");
+        shard(&a, A, 16);
+        assert_eq!(
+            info("embeddinggemma-2", dir).unwrap(),
+            "Name: embeddinggemma-2\nDeclared architecture: FixtureEncoder\nStored tensor elements: 7\nTensor count: 2\nDtypes: BF16, F32\n"
+        );
+        let file = SafetensorsFile::open(&a).unwrap();
+        TensorTotals::default().record(&file).unwrap();
+        assert_eq!(
+            lattice_weights::__internal::safetensors_cached_f32_tensor_count(&file),
+            0
+        );
+
+        let other = tempfile::tempdir().unwrap();
+        let dir = other.path();
+        fs::write(dir.join("config.json"), CONFIG).unwrap();
+        shard(&dir.join("B.safetensors"), B, 8);
+        shard(&dir.join("A.safetensors"), A, 16);
+        assert_eq!(
+            info("qwen3-embedding-4b", dir).unwrap(),
+            "Name: qwen3-embedding-4b\nDeclared architecture: FixtureEncoder\nStored tensor elements: 11\nTensor count: 3\nDtypes: BF16, F32\n"
+        );
+    }
+
+    #[test]
+    fn info_requires_the_first_architecture_and_escapes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let config = dir.join("config.json");
+        let read = || info("embeddinggemma-2", dir);
+        shard(&dir.join("model.safetensors"), B, 8);
+        assert!(read().is_err());
+        for value in [
+            "null",
+            r#"{"0":"wrong"}"#,
+            r#""wrong""#,
+            "[]",
+            r#"[42,"Later"]"#,
+            r#"["","Later"]"#,
+        ] {
+            fs::write(&config, format!(r#"{{"architectures":{value}}}"#)).unwrap();
+            assert!(read().is_err(), "{value}");
+        }
+        fs::write(&config, r#"{"text_config":{"architectures":["Wrong"]}}"#).unwrap();
+        assert!(read().is_err());
+        fs::write(config, r#"{"architectures":["a\nb\u202ec"]}"#).unwrap();
+        let report = read().unwrap();
+        assert_eq!(report.lines().count(), 5);
+        assert!(report.contains(r"Declared architecture: a\nb\u{202e}c"));
+    }
+
+    #[test]
+    fn info_rejects_empty_or_corrupt_shards_and_overflow() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let read = || info("qwen3-embedding-4b", dir);
+        fs::write(dir.join("config.json"), CONFIG).unwrap();
+        assert!(read().is_err());
+        let a = dir.join("A.safetensors");
+        shard(&a, "{}", 0);
+        assert!(read().is_err());
+        fs::write(&a, 123u64.to_le_bytes()).unwrap();
+        assert!(read().is_err());
+        shard(&a, A, 16);
+        shard(&dir.join("B.safetensors"), B, 7);
+        assert!(read().is_err());
+        assert_eq!(add_elements(0, &[]), Some(1));
+        assert_eq!(add_elements(7, &[2, 0, 3]), Some(7));
+        assert_eq!(add_elements(0, &[usize::MAX, 2]), None);
+        assert_eq!(add_elements(usize::MAX, &[]), None);
+    }
 
     #[test]
     fn missing_cache_prints_only_its_location() {
