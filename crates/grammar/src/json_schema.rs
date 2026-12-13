@@ -100,7 +100,7 @@ const MAX_STRING_LITERAL_BYTES: usize = 1024 * 1024;
 
 /// Upper bound on `prefixItems` (tuple) positional schemas a single array node
 /// may declare, bounding compile work and grammar rule count against adversarial
-/// schemas. `compile_array` emits one named rule and one `compile_schema`
+/// schemas. `compile_array` emits up to two rules and one `compile_schema`
 /// recursive call per positional item, so an unguarded `prefixItems` array with
 /// no `maxItems` check drives unbounded allocation and recursion from untrusted
 /// schema input (issue #474). Matches `MAX_ARRAY_CARDINALITY` so all per-item
@@ -1797,10 +1797,10 @@ impl<'a> CompileCtx<'a> {
                 let p = prefix_schemas.len();
 
                 // DoS bound (issue #474): an unbounded `prefixItems` array with no
-                // `maxItems` check drives one `compile_schema` call and one named
-                // rule per positional entry, making allocation and recursion work
+                // `maxItems` check drives one `compile_schema` call and up to two named
+                // rules per positional entry, making allocation and recursion work
                 // proportional to the attacker-controlled array length. Reject
-                // before Vec::with_capacity so no per-item allocation occurs for
+                // before compiling the members so no per-item allocation occurs for
                 // over-cap inputs.
                 if p > MAX_PREFIX_ITEMS {
                     return Err(SchemaError(format!(
@@ -1824,23 +1824,30 @@ impl<'a> CompileCtx<'a> {
                     )).into());
                 }
 
+                // Build: `[` ws p0 ws `,` ws p1 ws `,` ... ws
+                let mut alt = vec![Symbol::Terminal(b'['), Symbol::NonTerminal(ws_id)];
+                let mut optional = Vec::new();
+                let mut emitted = 0;
                 // Compile each positional item schema into a named rule.
-                let mut pos_ids: Vec<usize> = Vec::with_capacity(p);
                 for (i, pos_schema) in prefix_schemas.iter().enumerate() {
                     let pos_rule = format!("arr_{n}_prefix_{i}");
-                    pos_ids.extend(self.compile_member(&pos_rule, Some(pos_schema))?);
-                }
-
-                // Build: `[` ws p0 ws `,` ws p1 ws `,` ... ws
-                let mut alt: Alt = vec![Symbol::Terminal(b'[')];
-                alt.push(Symbol::NonTerminal(ws_id));
-                for (i, &pid) in pos_ids.iter().enumerate() {
+                    let Some(pid) = self.compile_member(&pos_rule, Some(pos_schema))? else {
+                        continue;
+                    };
+                    // A gap blocks all later positions, but their errors still matter.
+                    if i != emitted {
+                        continue;
+                    }
+                    if i >= min_items {
+                        optional.push(alt.len());
+                    }
                     if i > 0 {
                         alt.push(Symbol::Terminal(b','));
                         alt.push(Symbol::NonTerminal(ws_id));
                     }
                     alt.push(Symbol::NonTerminal(pid));
                     alt.push(Symbol::NonTerminal(ws_id));
+                    emitted += 1;
                 }
 
                 // If `items` is also present, append a bounded uniform tail.
@@ -1849,7 +1856,7 @@ impl<'a> CompileCtx<'a> {
                 if let Some(items_schema) = schema.get("items") {
                     let item = self.compile_member(&format!("arr_{n}_item"), Some(items_schema))?;
                     if let Some(item_id) = item
-                        && pos_ids.len() == p
+                        && emitted == p
                     {
                         // depth=1: leading-comma continuation after the fixed prefix.
                         let slack = max_items.map(|m| m - p);
@@ -1857,8 +1864,18 @@ impl<'a> CompileCtx<'a> {
                         alt.push(Symbol::NonTerminal(tail_id));
                     }
                 }
-                if pos_ids.len() != p {
+                if emitted < min_items {
                     return Err(CompileError::EmptyLiteralIntersection);
+                }
+
+                // Each continuation owns its separator and the entire remaining suffix.
+                // Fold from the end to keep both compile work and rule count linear.
+                for start in optional.into_iter().rev() {
+                    let id = self.builder.add_rule(
+                        &format!("arr_{n}_suffix_{start}"),
+                        vec![alt.split_off(start), vec![]],
+                    );
+                    alt.push(Symbol::NonTerminal(id));
                 }
 
                 alt.push(Symbol::Terminal(b']'));

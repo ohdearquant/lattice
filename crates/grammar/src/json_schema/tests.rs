@@ -2700,7 +2700,7 @@ fn empty_non_string_typed_members_leave_only_complete_values() {
             &["[1]", r#"["x"]"#],
         ),
         (
-            json!({"type":"array","prefixItems":[live,live],"items":dead}),
+            json!({"type":"array","prefixItems":[live,live],"minItems":2,"items":dead}),
             &["[7,7]"],
             &["[7]", "[7,7,]", "[7,7,7]"],
         ),
@@ -2769,7 +2769,7 @@ fn empty_non_string_typed_members_keep_sibling_errors() {
     for target in [
         object,
         json!({"type":"array","items":dead,"minItems":1}),
-        json!({"type":"array","prefixItems":[dead]}),
+        json!({"type":"array","minItems":1,"prefixItems":[dead]}),
     ] {
         for branches in [
             json!([{"$ref":"#/$defs/D"},{"const":7}]),
@@ -2791,7 +2791,7 @@ fn impossible_array_dies_only_when_an_item_is_required() {
     let dead = json!({"type":["integer","null"],"enum":["x"]});
     for array in [
         json!({"type":"array","items":dead,"minItems":1}),
-        json!({"type":"array","prefixItems":[{"const":7},dead]}),
+        json!({"type":"array","minItems":2,"prefixItems":[{"const":7},dead]}),
     ] {
         assert!(compile(&array).unwrap_err().0.contains("unsatisfiable"));
         let grammar = compile(&json!({"oneOf":[array,{"const":7}]})).unwrap();
