@@ -46,7 +46,7 @@ sit on Qwen3.5 backbones lattice already runs. The decider reference server's `i
 packs every question into one prompt with one `Answer k: (` slot per question; that is the multi-slot form
 decisions 1 and 2 serve, and lattice's request layer refuses it until it has a reference golden.
 
-Lattice today (read at `80d45e0184f48f24b630f0e06471085cd5268529`):
+When this proposal was written, at `80d45e0184f48f24b630f0e06471085cd5268529`:
 
 - ADR-097 already provides the one-question case: `score_option_letters(prompt_ids, letter_ids)` on the CPU
   (`model/qwen35/eval.rs:161`) and on Metal (`forward/metal_qwen35.rs:7892`) resets the state, runs one prefill and
@@ -91,9 +91,13 @@ Metal prefill problem, and the public benchmark measures exactly that.
    As shipped, the `/v1/systemone` route does not call `prefill_readout`. The decider-0.8b prompt layout gives each
    question its own prompt (the state followed by that question), so the route submits one option-scoring row per
    question and reads the last position of each. On the CPU host a row is scored by `score_option_letters_batched`,
-   or by `score_option_letters_after_prefix` from the state prefilled once when the request's rows share it; on the
-   Metal worker each row is `score_option_letters` from a reset state. Each row reads only its own question's letter
-   rows. The acceptance runs of decision 7 scored lattice through this route.
+   or by `score_option_letters_after_prefix` from the state prefilled once when the request's rows share it.
+   On the Metal worker the first row supplies the common prefix. The worker rounds it down to the model's scoring
+   alignment and shortens it until no suffix is one token long. With more than one row and a nonempty kept prefix it
+   prefills once, retains the recurrent state and KV rows, and scores each continuing suffix from that state. If there
+   is no usable prefix, or the prefill reports an unsupported model, it scores whole rows. Scoring restores the base
+   model before the request. Each row reads only its own question's letter rows. The acceptance runs of decision 7
+   used the route as it stood at the time of the run.
    `prefill_readout` is the primitive for a layout with several slots in one sequence and for a decision head
    (decision 4); no served route uses it yet.
 
@@ -108,8 +112,8 @@ Metal prefill problem, and the public benchmark measures exactly that.
    computation that is no longer repeated. On every path, four runs of the same request gave bit-identical logits; the
    shared path differed from per-row scoring by at most 6.7e-6 and changed no row's highest-scoring option. Load from
    other processes stayed at or below 2% while the arms ran, apart from one end-of-run sample that counted the
-   finishing benchmark's own last seconds. The Metal worker, which scores each row from a reset state, was not
-   measured.
+   finishing benchmark's own last seconds. At the time of the run, the Metal worker scored each row from a reset
+   state. The measurement covered only the CPU host.
 3. **The letter table extends ADR-097's resolution rule, it does not relax it.** A checkpoint's table (decider: `A`-`Z`,
    then the two-letter strings `AA`, `AB`, ... that encode to one token, in that order, until the table holds 255
    entries; on the decider-0.8b tokenizer that is 26 single letters and 229 two-letter tokens, the last `JT`) is
