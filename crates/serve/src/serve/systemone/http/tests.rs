@@ -183,11 +183,44 @@ async fn a_malformed_request_is_refused_with_422_and_a_detail() {
     assert!(body["detail"].is_string(), "{body}");
 }
 
+const DIAGNOSTIC: &str = "prefill_scoring_prefix: id 19 outside vocabulary";
+
+#[test]
+fn a_scorer_failure_reports_the_diagnostic_on_stderr() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "serve::systemone::http::tests::a_scorer_failure_is_a_server_error_without_the_worker_diagnostic",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let expected = format!("[systemone] scoring failed: {DIAGNOSTIC}");
+    assert_eq!(
+        stderr.lines().filter(|line| *line == expected).count(),
+        1,
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
-async fn a_scorer_failure_is_a_server_error() {
-    let (app, _worker) = served(4, |_| Err("gpu lost".to_string()));
+async fn a_scorer_failure_is_a_server_error_without_the_worker_diagnostic() {
+    let (app, _worker) = served(4, |_| Err(DIAGNOSTIC.into()));
     let (status, body) = post_body(app, ONE_CHOICE).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": {
+                "message": "scoring failed",
+                "type": "server_error",
+                "code": "internal_error",
+                "param": null
+            }
+        })
+    );
 }
 
 #[tokio::test]

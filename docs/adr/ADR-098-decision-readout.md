@@ -88,6 +88,9 @@ Metal prefill problem, and the public benchmark measures exactly that.
    the decider layout, the first n entries of the letter table for an n-option question), so a single question has at
    most 255 options and a request with many questions still reads at most 255 rows.
 
+   A worker scoring failure answers 500 with code `internal_error` and message `scoring failed`. The response omits
+   the worker's diagnostic. The server writes the diagnostic to standard error.
+
    As shipped, the `/v1/systemone` route does not call `prefill_readout`. The decider-0.8b prompt layout gives each
    question its own prompt (the state followed by that question), so the route submits one option-scoring row per
    question and reads the last position of each. On the CPU host a row is scored by `score_option_letters_batched`,
