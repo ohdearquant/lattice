@@ -646,6 +646,8 @@ def _run_required_gate(
     gate_id: str,
     selector_values: dict[str, str],
     result_values: dict[str, str] | None = None,
+    *,
+    event_name: str = "pull_request",
 ) -> subprocess.CompletedProcess[str]:
     contents = workflow.read_text(encoding="utf-8")
     step = _workflow_step(_workflow_job(contents, gate_id), "Resolve gate")
@@ -661,13 +663,15 @@ def _run_required_gate(
             return "success"
         if expression.startswith(selector_prefix):
             return selector_values.get(expression.removeprefix(selector_prefix), "")
+        if expression in ("needs.parity.outputs.cpu", "needs.parity.outputs.metal"):
+            return (result_values or {}).get(expression.rsplit(".", 1)[1], "success")
         if expression.startswith("needs.") and expression.endswith(".result"):
             job = expression.removeprefix("needs.").removesuffix(".result")
             return (result_values or {}).get(job, "success")
         if expression == "github.event.pull_request.draft":
             return "false"
         if expression == "github.event_name":
-            return "pull_request"
+            return event_name
         raise AssertionError(f"unhandled gate expression: {expression}")
 
     script = re.sub(r"\$\{\{\s*([^}]+?)\s*\}\}", expression_value, script)
@@ -933,6 +937,65 @@ class ChangedFilesTests(unittest.TestCase):
 
 
 class MergeQueueWorkflowTests(unittest.TestCase):
+    _PROTECTED = {
+        "ci-gate", "parity-gate", "app-binaries-gate", "cargo-audit-gate",
+        "cargo-deny", "typos", "actionlint",
+    }
+
+    def _check_protected_triggers(self, document: dict, path: str) -> set[str]:
+        names = {
+            job.get("name", job_id).strip().casefold()
+            for job_id, job in document["jobs"].items()
+        }
+        protected = names & self._PROTECTED
+        if protected:
+            events = _require_mapping(document.get("on"), path)
+            pr = _require_mapping(events.get("pull_request"), path)
+            self.assertEqual(pr.get("branches"), ["main"], path)
+            self.assertNotIn("branches-ignore", pr, path)
+        return protected
+
+    def test_protected_checks_only_run_on_pulls_into_main(self) -> None:
+        found = set()
+        for path in (_ROOT / ".github/workflows").iterdir():
+            if path.suffix in (".yml", ".yaml"):
+                document = _parse_workflow(path.read_text(encoding="utf-8"), path.name)
+                found.update(self._check_protected_triggers(document, path.name))
+        self.assertEqual(found, self._PROTECTED)
+
+    def test_rejects_protected_check_on_an_integration_base(self) -> None:
+        for selector in (
+            "branches: ['integration/**']",
+            "branches: ['**']",
+            "branches: [main, 'integration/**']",
+            "branches: [main], branches-ignore: [release]",
+            "branches-ignore: [release]",
+            "",
+        ):
+            workflow = (
+                f"on: {{pull_request: {{{selector}}}}}\n"
+                "jobs: {build: {name: ci-gate, runs-on: ubuntu-latest}}\n"
+            )
+            document = _parse_workflow(workflow, "fixture.yml")
+            with self.subTest(selector=selector), self.assertRaises(AssertionError):
+                self._check_protected_triggers(document, "fixture.yml")
+
+    def test_integration_checks_cannot_satisfy_main_on_the_same_head(self) -> None:
+        path = ".github/workflows/integration-ci.yml"
+        document = _parse_workflow((_ROOT / path).read_text(encoding="utf-8"), path)
+        self.assertEqual(set(document["on"]), {"pull_request"})
+        self.assertEqual(document["on"]["pull_request"]["branches"], ["integration/**"])
+        jobs = document["jobs"]
+        self.assertEqual(set(jobs), {"linux", "summary"})
+        for job_id, job in jobs.items():
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+            name = job.get("name", job_id)
+            self.assertNotIn("${{", name)
+            for context in self._PROTECTED:
+                self.assertNotIn(context, name.casefold())
+        self.assertEqual(jobs["summary"]["needs"], "linux")
+        self.assertEqual(jobs["summary"]["if"], "always()")
+
     def test_every_required_workflow_listens_for_merge_group_checks(self) -> None:
         trigger = (
             "  merge_group:\n"
@@ -1131,6 +1194,29 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
 
     def test_app_binaries_observes_detector_failure_status(self) -> None:
         self._assert_detector_failure_is_observed(_APP_BINARIES_WORKFLOW)
+
+    def test_parity_checks_each_local_action_it_executes(self) -> None:
+        workflow = _E2E_PARITY_WORKFLOW
+        doc = _parse_workflow(workflow.read_text(encoding="utf-8"), workflow.name)
+        actions: dict[str, set[str]] = {}
+        for job, config in doc["jobs"].items():
+            for step in config.get("steps", []):
+                path = step.get("uses", "")
+                if path.startswith("./.github/actions/"):
+                    actions.setdefault(path[2:], set()).add(job)
+        self.assertIn(".github/actions/rust-setup", actions)
+        head = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text(encoding="utf-8"))
+        for action, jobs in actions.items():
+            for leaf in ("action.yml", "scripts/verify.sh"):
+                path = f"{action}/{leaf}"
+                base, head = head, self._commit(path, "changed\n")
+                with self.subTest(path=path):
+                    result, output = self._run_filter(workflow, base, head, event="pull_request")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    tune = "true" if "layer23-golden" in jobs else "false"
+                    self.assertCountEqual(output.splitlines(), ["engine=true", f"tune={tune}"])
+            with self.subTest(push=action):
+                self.assertIn(f"{action}/**", doc["on"]["push"]["paths"])
 
     def test_e2e_parity_runs_the_base_detector_and_classifies_its_change(
         self,
@@ -2017,41 +2103,6 @@ class TestRunnerContractTests(unittest.TestCase):
             _require_tests_collected(unittest.TestSuite())
 
 
-class E2eParityChangeFilterTests(unittest.TestCase):
-    def test_future_rust_setup_action_changes_trigger_engine_parity(self) -> None:
-        workflow = (
-            _ROOT / ".github/workflows/e2e-parity.yml"
-        ).read_text(encoding="utf-8")
-        filters = [
-            line.strip()
-            for line in workflow.splitlines()
-            if line.strip().startswith("if grep -E ")
-        ]
-        self.assertGreaterEqual(len(filters), 1)
-        engine_filter = filters[0]
-
-        self.assertIn(
-            r"^\.github/actions/rust-setup/",
-            engine_filter,
-        )
-        pattern_match = re.search(r"grep -E '([^']+)'", engine_filter)
-        self.assertIsNotNone(pattern_match)
-        pattern = pattern_match.group(1)
-
-        for changed_path in (
-            ".github/actions/rust-setup/action.yml",
-            ".github/actions/rust-setup/scripts/verify.sh",
-        ):
-            with self.subTest(changed_path=changed_path):
-                result = subprocess.run(
-                    ["grep", "-E", pattern],
-                    input=f"{changed_path}\n",
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0)
-
-
 class E2eReporterWorkflowTests(unittest.TestCase):
     _REPORTING_CONTRACTS = (
         (
@@ -2062,7 +2113,7 @@ class E2eReporterWorkflowTests(unittest.TestCase):
             "python3 scripts/e2e_parity_check.py",
         ),
         (
-            "metal-parity",
+            "parity",
             "Post Metal parity report",
             "e2e-metal-parity",
             "Run Metal attention/KV parity check",
@@ -2124,6 +2175,34 @@ class E2eReporterWorkflowTests(unittest.TestCase):
         self,
     ) -> None:
         self._assert_reporting_contract(self.workflow)
+
+    def test_parity_requires_both_backends_after_shared_setup(self) -> None:
+        job = _parse_workflow(self.workflow, "e2e-parity")["jobs"]["parity"]
+        steps = {s["id"]: s for s in job["steps"] if "id" in s}
+        self.assertEqual(steps["rust"]["uses"], "./.github/actions/rust-setup")
+        # Both Metal steps must still run after a CPU error, never after failed setup.
+        self.assertEqual(
+            steps["build-metal"]["if"],
+            "${{ !cancelled() && github.event_name != 'merge_group' && steps.rust.outcome == 'success' }}",
+        )
+        self.assertEqual(
+            steps["metal"]["if"],
+            "${{ !cancelled() && steps.build-metal.outcome == 'success' }}",
+        )
+        for backend in ("cpu", "metal"):
+            self.assertIn("scripts/e2e_parity_check.py", steps[backend]["run"])
+            self.assertEqual(job["outputs"][backend], "${{ steps." + backend + ".outcome }}")
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch", "merge_group"):
+            for key in ("parity", "cpu", "metal"):
+                for result in ("failure", "cancelled", "skipped", ""):
+                    with self.subTest(event=event, key=key, result=result):
+                        gate = _run_required_gate(
+                            _E2E_PARITY_WORKFLOW, "parity-gate",
+                            {"engine": "true", "tune": "false"}, {key: result},
+                            event_name=event,
+                        )
+                        allowed = (event, key, result) == ("merge_group", "metal", "skipped")
+                        self.assertEqual(gate.returncode, 0 if allowed else 1, gate.stdout)
 
     def test_contract_rejects_reporter_and_gate_mutations(self) -> None:
         mutations = {}

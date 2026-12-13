@@ -74,6 +74,24 @@ Implement **four attention variants** (MHA, GQA, CPU flash/tiled, GatedDeltaNet)
 
 ---
 
+### Packed BERT projection storage (2026-12-12)
+
+For packed BERT batches, standard MHA gathers each head directly from the
+token-major fused projection. Each token stores Q, K and V consecutively.
+Apply LoRA to the corresponding contiguous slices in projection order before
+gathering. Keep the existing conservative batch budget and chunk boundaries
+so the matrix shapes and accumulation order stay the same.
+
+Use one packed kernel for BERT and the attention benchmark. Retire the hidden
+separate-plane entry points and their three full-size scratch arguments.
+The benchmark supplies the same fused QKV, concatenation, output and per-head
+scratch as the model. Under `bench-internals`, the two facade paths and
+the compute path for `bench_support::multi_head_attention_batched` remain
+as recorded in ADR-103 amendment 19. Their scratch arguments change to
+fused QKV, concatenation, output, head Q, head K, transposed V, head scores
+and head context. The non-batched `AttentionBuffers` contract is unchanged.
+The model still selects the attention algorithm at the call site under choice 1.
+
 ## Alternatives Considered
 
 | Alternative                                      | Pros                          | Cons                                                                                      | Why Not                                                                 |

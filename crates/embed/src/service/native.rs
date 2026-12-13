@@ -4,8 +4,8 @@
 //! loading and batching paths. See `docs/service.md` for lifecycle and persistence details.
 
 use super::{
-    EmbeddingRole, EmbeddingService, EmbeddingsWithReport, MAX_TEXT_BYTES, TokenCount,
-    ValidatedTextBatch,
+    EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity, EmbeddingsWithReport, MAX_TEXT_BYTES,
+    TokenCount, ValidatedTextBatch, VectorSpaceId,
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
 mod identity;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub(crate) use identity::identify_bytes;
 pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
 
 /// Loaded model: BERT-family (encoder), Qwen (decoder) or EmbeddingGemma 2 (bidirectional Gemma encoder).
@@ -258,20 +260,18 @@ fn model_config_from_env(model: EmbeddingModel) -> Result<ModelConfig> {
 impl NativeEmbeddingService {
     /// **Unstable**: constructor signature may change; use `EmbeddingService` trait for stable API.
     pub fn new() -> Self {
-        Self {
-            model: Arc::new(OnceLock::new()),
-            model_config: ModelConfig::new(EmbeddingModel::default()),
-            identity_mode: IdentityMode::Full,
-            initialization_started: AtomicBool::new(false),
-            model_directory: None,
-        }
+        Self::with_model(EmbeddingModel::default())
     }
 
     /// **Unstable**: constructor signature may change; use `EmbeddingService` trait for stable API.
     pub fn with_model(model_type: EmbeddingModel) -> Self {
+        Self::from_config(ModelConfig::new(model_type))
+    }
+
+    fn from_config(model_config: ModelConfig) -> Self {
         Self {
             model: Arc::new(OnceLock::new()),
-            model_config: ModelConfig::new(model_type),
+            model_config,
             identity_mode: IdentityMode::Full,
             initialization_started: AtomicBool::new(false),
             model_directory: None,
@@ -281,25 +281,12 @@ impl NativeEmbeddingService {
     /// **Unstable**: create with explicit model config (model + optional MRL truncation dim).
     pub fn with_model_config(model_config: ModelConfig) -> Result<Self> {
         model_config.validate()?;
-        Ok(Self {
-            model: Arc::new(OnceLock::new()),
-            model_config,
-            identity_mode: IdentityMode::Full,
-            initialization_started: AtomicBool::new(false),
-            model_directory: None,
-        })
+        Ok(Self::from_config(model_config))
     }
 
     /// **Unstable**: create with model config read from `LATTICE_EMBED_DIM` env var.
     pub fn with_model_from_env(model_type: EmbeddingModel) -> Result<Self> {
-        let config = model_config_from_env(model_type)?;
-        Ok(Self {
-            model: Arc::new(OnceLock::new()),
-            model_config: config,
-            identity_mode: IdentityMode::Full,
-            initialization_started: AtomicBool::new(false),
-            model_directory: None,
-        })
+        model_config_from_env(model_type).map(Self::from_config)
     }
 
     /// **Unstable**: persistence API may be moved to a separate manager type.
@@ -396,16 +383,7 @@ impl NativeEmbeddingService {
         texts: &[&str],
         model: EmbeddingModel,
     ) -> Result<Vec<Vec<f32>>> {
-        if model != self.model_config.model {
-            return Err(EmbedError::InvalidInput(format!(
-                "requested model {:?} but this service is loaded with {:?}",
-                model, self.model_config.model
-            )));
-        }
-        super::validate_texts_bounded(
-            texts,
-            MAX_TEXT_BYTES.saturating_add(model.max_instruction_bytes()),
-        )?;
+        self.check_prepared(texts, model)?;
 
         let loaded = self.ensure_model().await?;
         loaded
@@ -428,39 +406,19 @@ impl NativeEmbeddingService {
         )
     }
 
-    async fn count_prevalidated_with_role(
+    async fn with_prepared<T>(
         &self,
         texts: ValidatedTextBatch<'_>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<TokenCount>> {
+        run: impl FnOnce(&LoadedModel, &[&str]) -> Result<T>,
+    ) -> Result<T> {
         let prefixed = role
             .instruction(model)
             .map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
         let views = prepared_views(&texts, prefixed.as_deref());
         self.check_prepared(&views, model)?;
-        let loaded = self.ensure_model().await?;
-        loaded
-            .count_batch(&views)
-            .map_err(EmbedError::InferenceFailed)
-    }
-
-    async fn report_prevalidated_with_role(
-        &self,
-        texts: ValidatedTextBatch<'_>,
-        model: EmbeddingModel,
-        role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithReport> {
-        let prefixed = role
-            .instruction(model)
-            .map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
-        let views = prepared_views(&texts, prefixed.as_deref());
-        self.check_prepared(&views, model)?;
-        let loaded = self.ensure_model().await?;
-        let (embeddings, token_counts) = loaded
-            .encode_batch_with_report(&views)
-            .map_err(EmbedError::InferenceFailed)?;
-        Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+        run(self.ensure_model().await?, &views)
     }
 
     async fn encode_prevalidated_with_role(
@@ -476,16 +434,9 @@ impl NativeEmbeddingService {
             return self.encode_prepared(borrowed, model).await;
         }
 
-        if prefix.is_none() {
-            let borrowed = (0..texts.len())
-                .map(|index| texts.get(index))
-                .collect::<Vec<_>>();
-            return self.encode_prepared(&borrowed, model).await;
-        }
-
-        let prepared = texts.to_owned_with_prefix(prefix);
-        let borrowed = prepared.iter().map(String::as_str).collect::<Vec<_>>();
-        self.encode_prepared(&borrowed, model).await
+        let prepared = prefix.map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
+        self.encode_prepared(&prepared_views(&texts, prepared.as_deref()), model)
+            .await
     }
 }
 
@@ -628,7 +579,7 @@ fn load_qwen_model(
     );
     let (model_dir, env_override) = match directory {
         Some(directory) => (directory.to_path_buf(), false),
-        None => qwen_model_dir(model_type).map_err(|e| e.to_string())?,
+        None => snapshot_model_dir(model_type)?,
     };
     let mut model = if mode == IdentityMode::Full {
         QwenModel::from_directory_with_full_report(&model_dir)
@@ -687,7 +638,7 @@ fn load_embeddinggemma2_model(
     );
     let model_dir = match directory {
         Some(directory) => directory.to_path_buf(),
-        None => embeddinggemma2_model_dir().map_err(|e| e.to_string())?,
+        None => snapshot_model_dir(EmbeddingModel::EmbeddingGemma2)?.0,
     };
     let model = if mode == IdentityMode::Full {
         EmbeddingGemma2Model::from_model_dir_with_full_report(&model_dir, &mut |_| {})
@@ -705,26 +656,40 @@ fn load_embeddinggemma2_model(
     })
 }
 
-/// Locate the EmbeddingGemma 2 model directory: `LATTICE_EMBEDDINGGEMMA2_MODEL_DIR`, else
-/// `~/.lattice/models/embeddinggemma-2`.
-fn embeddinggemma2_model_dir() -> Result<std::path::PathBuf> {
-    if let Ok(dir) = std::env::var("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR") {
-        return Ok(std::path::PathBuf::from(dir));
+/// Locate an encoder without installing through a user override. A custom
+/// root must not inherit the revisionless embedding cache in HOME.
+fn snapshot_model_dir(
+    model: EmbeddingModel,
+) -> std::result::Result<(std::path::PathBuf, bool), String> {
+    let key = match model {
+        EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B => {
+            "LATTICE_QWEN_MODEL_DIR"
+        }
+        EmbeddingModel::EmbeddingGemma2 => "LATTICE_EMBEDDINGGEMMA2_MODEL_DIR",
+        _ => return Err(format!("no snapshot directory for {model}")),
+    };
+    if let Ok(directory) = std::env::var(key) {
+        return Ok((directory.into(), true));
     }
-    let home = std::env::var("HOME")
-        .map_err(|_| EmbedError::ModelInitialization("HOME not set".into()))?;
-    let dir = std::path::PathBuf::from(home)
-        .join(".lattice")
-        .join("models")
-        .join("embeddinggemma-2");
-    if dir.join("model.safetensors").exists() {
-        Ok(dir)
+
+    let (root, custom) = match std::env::var("LATTICE_MODEL_CACHE") {
+        Ok(path) => (path.into(), true),
+        Err(reason) => (
+            lattice_model_io::default_cache_dir().map_err(|e| e.to_string())?,
+            matches!(reason, std::env::VarError::NotUnicode(_)),
+        ),
+    };
+    let dir = root.join(model.to_string());
+    if dir.join("model.safetensors").exists()
+        || (model != EmbeddingModel::EmbeddingGemma2
+            && dir.join("model.safetensors.index.json").exists())
+    {
+        Ok((dir, custom))
     } else {
-        Err(EmbedError::ModelInitialization(format!(
-            "EmbeddingGemma 2 model not found at {dir}. Download it with:\n  huggingface-cli download {repo} --local-dir {dir}",
-            dir = dir.display(),
-            repo = EmbeddingModel::EmbeddingGemma2.model_id()
-        )))
+        Err(format!(
+            "{model} not found at {}. Download it with:\n  embed --model {model} --download-only",
+            dir.display(),
+        ))
     }
 }
 
@@ -799,42 +764,6 @@ where
     Ok((count, path.to_path_buf()))
 }
 
-/// Locate Qwen3-Embedding model directory for the given model variant, and
-/// report whether `LATTICE_QWEN_MODEL_DIR` chose it.
-fn qwen_model_dir(model_type: EmbeddingModel) -> Result<(std::path::PathBuf, bool)> {
-    // Check env override first — applies to whichever Qwen model is loaded.
-    if let Ok(dir) = std::env::var("LATTICE_QWEN_MODEL_DIR") {
-        return Ok((std::path::PathBuf::from(dir), true));
-    }
-
-    let slug = match model_type {
-        EmbeddingModel::Qwen3Embedding0_6B => "qwen3-embedding-0.6b",
-        EmbeddingModel::Qwen3Embedding4B => "qwen3-embedding-4b",
-        other => {
-            return Err(EmbedError::ModelInitialization(format!(
-                "not a Qwen model: {other}"
-            )));
-        }
-    };
-
-    let home = std::env::var("HOME")
-        .map_err(|_| EmbedError::ModelInitialization("HOME not set".into()))?;
-    let dir = std::path::PathBuf::from(home)
-        .join(".lattice")
-        .join("models")
-        .join(slug);
-
-    if dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists() {
-        Ok((dir, false))
-    } else {
-        Err(EmbedError::ModelInitialization(format!(
-            "Qwen3 model not found at {dir}. Download it with:\n  huggingface-cli download {repo} --local-dir {dir}",
-            dir = dir.display(),
-            repo = model_type.model_id()
-        )))
-    }
-}
-
 #[async_trait]
 impl EmbeddingService for NativeEmbeddingService {
     async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
@@ -862,6 +791,45 @@ impl EmbeddingService for NativeEmbeddingService {
         self.encode_prevalidated_with_role(texts, model, role).await
     }
 
+    async fn embed_with_identity(
+        &self,
+        texts: &[String],
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        self.embed_with_identity_prevalidated(ValidatedTextBatch::new(texts)?, model, role)
+            .await
+    }
+
+    async fn embed_with_identity_prevalidated(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        let batch = self.identified_batch(texts, model, role).await?;
+        Ok(EmbeddingsWithIdentity {
+            embeddings: batch.embeddings,
+            identity: batch.identity.into(),
+        })
+    }
+
+    fn confirms_identity(
+        &self,
+        model: EmbeddingModel,
+        _role: EmbeddingRole,
+        id: &VectorSpaceId,
+    ) -> bool {
+        // The immutable load owns one recipe covering all three roles.
+        if self.supports_model(model)
+            && let Some(Ok(loaded)) = self.model.get()
+            && let Ok(EmbeddingSpaceIdentity::Known(known)) = loaded.space_identity(model)
+        {
+            return id.as_str().parse().ok() == Some(known);
+        }
+        false
+    }
+
     async fn count_tokens(
         &self,
         texts: &[String],
@@ -869,7 +837,12 @@ impl EmbeddingService for NativeEmbeddingService {
         role: EmbeddingRole,
     ) -> Result<Vec<TokenCount>> {
         let texts = ValidatedTextBatch::new(texts)?;
-        self.count_prevalidated_with_role(texts, model, role).await
+        self.with_prepared(texts, model, role, |loaded, views| {
+            loaded
+                .count_batch(views)
+                .map_err(EmbedError::InferenceFailed)
+        })
+        .await
     }
 
     async fn embed_with_report(
@@ -879,7 +852,13 @@ impl EmbeddingService for NativeEmbeddingService {
         role: EmbeddingRole,
     ) -> Result<EmbeddingsWithReport> {
         let texts = ValidatedTextBatch::new(texts)?;
-        self.report_prevalidated_with_role(texts, model, role).await
+        self.with_prepared(texts, model, role, |loaded, views| {
+            let (embeddings, token_counts) = loaded
+                .encode_batch_with_report(views)
+                .map_err(EmbedError::InferenceFailed)?;
+            Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+        })
+        .await
     }
 
     fn model_config(&self, model: EmbeddingModel) -> ModelConfig {
@@ -906,6 +885,72 @@ mod pooling_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_paths_prefer_explicit_directories_over_the_cache() {
+        const CHILD: &str = "LATTICE_SNAPSHOT_PATH_TEST";
+        let Some(mode) = std::env::var_os(CHILD) else {
+            for mode in ["decoy", "cache", "zero", "override"] {
+                let root = tempfile::tempdir().unwrap();
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.arg("snapshot_paths_prefer_explicit_directories_over_the_cache")
+                    .env(CHILD, mode)
+                    .env_remove("HOME")
+                    .env("LATTICE_MODEL_CACHE", root.path())
+                    .env_remove("LATTICE_QWEN_MODEL_DIR")
+                    .env_remove("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR");
+                if mode == "decoy" {
+                    cmd.env("HOME", root.path().join("decoy"));
+                } else if mode == "zero" {
+                    cmd.current_dir(root.path()).env("LATTICE_MODEL_CACHE", "0");
+                } else if mode == "override" {
+                    cmd.env("LATTICE_QWEN_MODEL_DIR", "custom-qwen")
+                        .env("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR", "custom-gemma");
+                }
+                let result = cmd.output().unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                    "{result:?}"
+                );
+            }
+            return;
+        };
+        for (model, custom, file) in [
+            (
+                EmbeddingModel::Qwen3Embedding0_6B,
+                "custom-qwen",
+                "model.safetensors",
+            ),
+            (
+                EmbeddingModel::Qwen3Embedding4B,
+                "custom-qwen",
+                "model.safetensors.index.json",
+            ),
+            (
+                EmbeddingModel::EmbeddingGemma2,
+                "custom-gemma",
+                "model.safetensors",
+            ),
+        ] {
+            let expected = if mode == "override" {
+                std::path::PathBuf::from(custom)
+            } else {
+                let populate = |root: std::path::PathBuf| {
+                    let dir = root.join(model.to_string());
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(file), []).unwrap();
+                    dir
+                };
+                if mode == "decoy" {
+                    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                    populate(home.join(".lattice/models"));
+                }
+                populate(std::env::var_os("LATTICE_MODEL_CACHE").unwrap().into())
+            };
+            assert_eq!(snapshot_model_dir(model).unwrap(), (expected, true));
+        }
+    }
 
     #[test]
     fn test_cache_path_contains_dim_in_filename() {

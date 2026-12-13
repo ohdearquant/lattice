@@ -52,6 +52,10 @@ struct QwenLatticeRoutePlan {
 }
 
 impl LatticeRoutePlan for QwenLatticeRoutePlan {
+    fn supports_reasoning_budget(&self) -> bool {
+        true
+    }
+
     fn selection_marker(&self) -> String {
         let backend = if self.evidence.format == ModelFormat::Q4 {
             "metal"

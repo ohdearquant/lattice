@@ -1078,6 +1078,22 @@ mod imp {
         chat_completions_with_serving_host(State(s.into_serving_host()), headers, body).await
     }
 
+    async fn messages<H: IntoServingHost>(
+        State(s): State<AppState<H>>,
+        request: axum::extract::Request,
+    ) -> Response {
+        let s = s.into_serving_host();
+        lattice_serve::serve::messages(
+            request,
+            &s.jobs,
+            &s.model_id,
+            s.model_max_context,
+            false,
+            Some(s.metrics),
+        )
+        .await
+    }
+
     async fn chat_completions_with_serving_host(
         State(s): State<AppState<lattice_serve::serving_host::ServingHandle>>,
         headers: HeaderMap,
@@ -2418,6 +2434,7 @@ mod imp {
             .route("/health", get(health::<H>))
             .route("/v1/models", get(list_models::<H>))
             .route("/v1/chat/completions", post(chat_completions::<H>))
+            .route("/v1/messages", post(messages::<H>))
             .route("/v1/embeddings", post(embeddings::<H>))
             .route("/v1/lora", get(lora_list::<H>))
             .route("/v1/lora/load", post(lora_load::<H>))

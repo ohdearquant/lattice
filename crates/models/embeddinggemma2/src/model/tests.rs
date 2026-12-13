@@ -1836,10 +1836,9 @@ mod layer_scratch_tests {
             events.constructions > 0,
             "normal CPU encode did not record storage"
         );
-        assert!(
-            events.constructions <= 2,
-            "repeated construction/growth events: {}",
-            events.constructions
+        assert_eq!(
+            events.constructions, 1,
+            "the encoder sizes its layer scratch once, to the largest layer"
         );
         println!("GEMMA_SCRATCH_REUSE_COMPLETE");
     }

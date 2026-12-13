@@ -224,7 +224,23 @@ fn download_paths_are_not_group_writable_under_a_group_writable_umask() {
         let (stage, file) = create_download_target(&model_dir.join("model.safetensors"))
             .expect("create download target");
         drop(file);
-        for path in [root.join("cache"), model_dir.clone(), stage.path.clone()] {
+        let snapshot = root.join(FIXTURE_SNAPSHOT.slug);
+        FIXTURE_SNAPSHOT
+            .install(&root, |url| {
+                Ok(if url.ends_with("/tokenizer.json") {
+                    TOKENIZER_FIXTURE
+                } else {
+                    MODEL_FIXTURE
+                })
+            })
+            .unwrap();
+        for path in [
+            root.join("cache"),
+            model_dir.clone(),
+            stage.path.clone(),
+            snapshot.join("model.safetensors"),
+            snapshot,
+        ] {
             let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
             assert_eq!(
                 mode & 0o022,
@@ -1851,4 +1867,472 @@ mod transport_idle {
         assert_eq!(std::fs::read(&path).unwrap(), BODY);
         assert_download_entries(temp.path(), &[download_lock_path(&path).unwrap(), path]);
     }
+}
+
+const FIXTURE_SNAPSHOT: Snapshot = Snapshot {
+    slug: "test-1.0",
+    repo: "fixture/snapshot",
+    revision: "revision",
+    files: &[
+        (
+            "tokenizer.json",
+            TOKENIZER_FIXTURE.len() as u64,
+            TOKENIZER_FIXTURE_SHA256,
+        ),
+        (
+            "model.safetensors",
+            MODEL_FIXTURE.len() as u64,
+            MODEL_FIXTURE_SHA256,
+        ),
+    ],
+};
+
+#[test]
+fn snapshot_presence_requires_every_pinned_file() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    for snapshot in SNAPSHOTS {
+        let slug = snapshot.slug;
+        let dir = root.path().join(slug);
+        fs::create_dir(&dir).unwrap();
+        for &(name, _, _) in snapshot.files {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(has_cached_model_files(&dir), "{slug}");
+        assert_eq!(pinned_tokenizer_filename(&dir), None);
+        assert!(canonical_model_name(slug).is_err());
+        let extra = dir.join("extra.part");
+        fs::write(&extra, []).unwrap();
+        assert!(has_cached_model_files(&dir), "{slug} with extra file");
+        for &(name, _, _) in snapshot.files {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} missing {name}");
+            fs::create_dir(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} directory {name}");
+            fs::remove_dir(&path).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let marker = dir.join("config.json");
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink("extra.part", marker).unwrap();
+            assert!(has_cached_model_files(&dir), "{slug} file link");
+            fs::remove_file(&extra).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} broken link");
+            fs::write(extra, []).unwrap();
+        }
+        let copy = root.path().join(format!("{slug}-copy"));
+        fs::rename(&dir, &copy).unwrap();
+        assert!(!has_cached_model_files(&copy));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = slug.as_bytes().to_vec();
+            name.push(0xff);
+            let path = root.path().join(std::ffi::OsString::from_vec(name));
+            fs::rename(copy, &path).unwrap();
+            assert!(!has_cached_model_files(&path));
+        }
+    }
+}
+
+#[test]
+fn snapshot_catalog_is_closed() {
+    for slug in [
+        "",
+        "qwen3.5-0.8b/..",
+        "Qwen/Qwen3.5-0.8B",
+        "decider-0.8B",
+        "Mapika/decider-0.8b",
+        "bge-small-en-v1.5",
+        "https://hf.co",
+    ] {
+        assert!(matches!(
+            ensure_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
+        assert!(matches!(
+            cached_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
+    }
+    let mut slugs = std::collections::HashSet::new();
+    for model in SNAPSHOTS {
+        assert!(slugs.insert(model.slug));
+        assert_eq!(model.revision.len(), 40);
+        assert!(model.revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut files = std::collections::HashSet::new();
+        for &(name, bytes, digest) in model.files {
+            assert!(files.insert(name));
+            assert_eq!(Path::new(name).file_name().unwrap(), name);
+            assert!(bytes > 0);
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(files.contains("config.json") && files.contains("tokenizer.json"));
+        assert_ne!(
+            files.contains("model.safetensors"),
+            files.contains("model.safetensors.index.json")
+        );
+    }
+    assert_eq!(slugs.len(), 6);
+}
+
+#[test]
+fn decider_snapshot_requires_its_config_offline() {
+    const SIZE: u64 = MODEL_FIXTURE.len() as u64;
+    let decider = SNAPSHOTS.iter().find(|s| s.slug == "decider-0.8b").unwrap();
+    assert_eq!(decider.repo, "Mapika/decider-0.8b");
+    assert_eq!(decider.revision, "a0a01d6f8135298f400a8c856b355793012ae971");
+    assert_eq!(decider.files.len(), 4);
+    assert!(decider.files.iter().any(|f| f.0 == "model.safetensors"));
+    assert!(decider.files.contains(&(
+        "decider_config.json",
+        341,
+        "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+    )));
+
+    let fixture = Snapshot {
+        files: &[("decider_config.json", SIZE, MODEL_FIXTURE_SHA256)],
+        ..*decider
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decider_config.json");
+    assert!(fixture.cached(dir.path(), true).is_err());
+    std::fs::write(&path, MODEL_FIXTURE).unwrap();
+    assert!(fixture.cached(dir.path(), true).unwrap());
+    let altered = b"Model fixture";
+    std::fs::write(&path, altered).unwrap();
+    assert!(fixture.cached(dir.path(), true).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), altered);
+}
+
+#[test]
+fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    assert!(!FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
+    assert!(!dir.exists());
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("model.safetensors");
+    std::fs::write(&model, MODEL_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+
+    let finder = dir.join(".DS_Store");
+    let meta = dir.join(".cache");
+    std::fs::write(&finder, b"finder").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+    std::fs::create_dir(&meta).unwrap();
+    std::fs::write(meta.join("state"), b"cache").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+    let extra = dir.join("model.safetensors.index.json");
+    std::fs::write(&extra, b"shadow").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).is_err());
+    assert_eq!(std::fs::read(&extra).unwrap(), b"shadow");
+    std::fs::remove_file(extra).unwrap();
+    for bad in [b"truncated".as_slice(), b"Model fixture"] {
+        std::fs::write(&model, bad).unwrap();
+        for offline in [false, true] {
+            assert!(FIXTURE_SNAPSHOT.cached(&dir, offline).is_err());
+            assert_eq!(std::fs::read(&model).unwrap(), bad);
+        }
+    }
+    assert_eq!(std::fs::read(finder).unwrap(), b"finder");
+    assert_eq!(std::fs::read(meta.join("state")).unwrap(), b"cache");
+}
+
+#[test]
+fn snapshot_metadata_exceptions_require_the_expected_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    std::fs::write(dir.join("model.safetensors"), MODEL_FIXTURE).unwrap();
+    std::fs::create_dir(dir.join(".DS_Store")).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+    std::fs::remove_dir(dir.join(".DS_Store")).unwrap();
+    std::fs::write(dir.join(".cache"), b"").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(dir.join(".cache")).unwrap();
+        std::os::unix::fs::symlink(".", dir.join(".cache")).unwrap();
+        assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+        std::fs::remove_file(dir.join(".cache")).unwrap();
+        let link = dir.join("model.safetensors");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("tokenizer.json", link).unwrap();
+        assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+    }
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn snapshot_limits_before_checksum_and_publishes_only_complete_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    let legacy = dir.with_extension("part");
+    std::fs::write(&legacy, b"unrelated").unwrap();
+    for (bad, mismatch) in [
+        (b"model fixtur".as_slice(), false),
+        (b"model fixture!".as_slice(), false),
+        (b"Model fixture".as_slice(), true),
+    ] {
+        let err = FIXTURE_SNAPSHOT
+            .install(root.path(), |url| {
+                assert!(!dir.exists());
+                Ok(if url.ends_with("/tokenizer.json") {
+                    TOKENIZER_FIXTURE
+                } else {
+                    bad
+                })
+            })
+            .unwrap_err();
+        match err {
+            InferenceError::ChecksumMismatch { .. } => assert!(mismatch),
+            InferenceError::Download(message) => {
+                assert!(!mismatch && message.contains("expected exactly"))
+            }
+            other => panic!("{other}"),
+        }
+        assert!(!dir.exists());
+        assert!(!root.path().read_dir().unwrap().any(|e| {
+            let name = e.unwrap().file_name();
+            name != legacy.file_name().unwrap() && is_partial_download_file(&name)
+        }));
+    }
+    let mut sink = Vec::new();
+    let mut body = b"123456".as_slice();
+    assert!(copy_exact(&mut body, &mut sink, 3, "test").is_err());
+    assert_eq!(sink, b"123");
+    assert_eq!(body, b"56");
+
+    let mut requests = Vec::new();
+    FIXTURE_SNAPSHOT
+        .install(root.path(), |url| {
+            assert!(!dir.exists());
+            requests.push(url.to_owned());
+            Ok(if url.ends_with("/tokenizer.json") {
+                TOKENIZER_FIXTURE
+            } else {
+                MODEL_FIXTURE
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        requests,
+        [
+            "https://huggingface.co/fixture/snapshot/resolve/revision/tokenizer.json",
+            "https://huggingface.co/fixture/snapshot/resolve/revision/model.safetensors"
+        ]
+    );
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+    FIXTURE_SNAPSHOT
+        .install::<&[u8]>(root.path(), |_| panic!("refetched"))
+        .unwrap();
+    assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn snapshot_interruption_and_late_destination_leave_no_visible_download() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    for raced in [false, true] {
+        let err = FIXTURE_SNAPSHOT
+            .install(root.path(), |url| {
+                if url.ends_with("/tokenizer.json") {
+                    return Ok(TOKENIZER_FIXTURE);
+                }
+                if !raced {
+                    return Err(InferenceError::Download("connection lost".into()));
+                }
+                std::fs::create_dir(&dir).unwrap();
+                Ok(MODEL_FIXTURE)
+            })
+            .unwrap_err();
+        assert!(matches!(err, InferenceError::Download(_)));
+        assert_eq!(dir.exists(), raced);
+        assert!(!dir.join("tokenizer.json").exists());
+        assert!(
+            !root
+                .path()
+                .read_dir()
+                .unwrap()
+                .any(|e| is_partial_download_file(&e.unwrap().file_name()))
+        );
+    }
+    assert!(dir.read_dir().unwrap().next().is_none());
+    assert!(
+        FIXTURE_SNAPSHOT
+            .install::<&[u8]>(root.path(), |_| panic!("overwrote"))
+            .is_err()
+    );
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn snapshot_redirects_are_checked_before_connecting() {
+    use std::io::Read;
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
+    };
+
+    #[derive(Debug)]
+    struct Answers(&'static str);
+    impl Resolver for Answers {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            let ips = if uri.path() == "/start" {
+                "1.1.1.1"
+            } else {
+                assert_ne!(self.0, "never", "resolved an untrusted URL {uri}");
+                self.0
+            };
+            for ip in ips.split_whitespace() {
+                addrs.push(std::net::SocketAddr::new(ip.parse().unwrap(), 443));
+            }
+            Ok(addrs)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Hop(&'static str, bool);
+    #[derive(Debug)]
+    struct Reply(LazyBuffers, String);
+
+    impl Connector for Hop {
+        type Out = Reply;
+        fn connect(
+            &self,
+            details: &ConnectionDetails<'_>,
+            _: Option<()>,
+        ) -> Result<Option<Reply>, ureq::Error> {
+            assert!(details.config.proxy().is_none());
+            let response = if details.uri.path() == "/start" {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    self.0
+                )
+            } else {
+                assert!(self.1, "connected to {}", details.uri);
+                assert_eq!(details.addrs.len(), 1);
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            };
+            Ok(Some(Reply(LazyBuffers::new(4096, 4096), response)))
+        }
+    }
+    impl Transport for Reply {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.0
+        }
+        fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            let request = String::from_utf8_lossy(&self.0.output()[..amount]);
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            Ok(())
+        }
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            let bytes = self.1.as_bytes();
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            self.0.input_append_buf()[..bytes.len()].copy_from_slice(bytes);
+            self.0.input_appended(bytes.len());
+            self.1.clear();
+            Ok(true)
+        }
+        fn is_open(&mut self) -> bool {
+            !self.1.is_empty()
+        }
+        fn is_tls(&self) -> bool {
+            true
+        }
+    }
+
+    let run = |url, addresses, success| {
+        let agent = snapshot_agent(Hop(url, success), Answers(addresses));
+        assert_eq!(agent.config().max_redirects(), 5);
+        let response = download_body(&agent, "https://huggingface.co/start");
+        if success {
+            let mut text = String::new();
+            response.unwrap().read_to_string(&mut text).unwrap();
+            assert_eq!(text, "ok");
+        } else {
+            assert!(response.is_err(), "{url} {addresses}");
+        }
+    };
+    for url in [
+        "http://hf.co/file",
+        "https://hf.co.invalid/file",
+        "https://fakehf.co/file",
+        "https://127.0.0.1/file",
+        "https://10.0.0.1/file",
+        "https://[::1]/file",
+        "https://user@hf.co/file",
+        "https://hf.co:8080/file",
+        "https://a..hf.co/file",
+    ] {
+        run(url, "never", false);
+    }
+    let cdn = "https://us.aws.cdn.hf.co/file";
+    for ip in [
+        "10.0.0.1",
+        "100.64.0.1",
+        "172.31.255.255",
+        "::ffff:127.0.0.1",
+        "::127.0.0.1",
+        "64:ff9b::7f00:1",
+        "64:ff9b:1:101::1",
+        "64:ff9b:1::808:808",
+        "2002:a00:1::",
+        "fc00::1",
+        "::",
+        "::1",
+        "ff02::1",
+        "fe80::1",
+        "192.0.0.8",
+        "192.0.2.1",
+        "192.88.99.2",
+        "169.254.0.1",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "0.0.0.0",
+        "2001:db8::1",
+        "2001:1::4",
+        "2001:2::1",
+        "3fff:fff::1",
+        "8.8.8.8 127.0.0.1",
+    ] {
+        run(cdn, ip, false);
+    }
+    for ip in [
+        "1.1.1.1",
+        "::ffff:8.8.8.8",
+        "::8.8.8.8",
+        "2002:808:808::",
+        "64:ff9b::808:808",
+        "192.0.0.9",
+        "2606:4700:4700::1111",
+        "2001:3::1",
+        "2001:20::1",
+        "2001:3f::1",
+    ] {
+        run(cdn, ip, true);
+    }
+    run("https://HF.CO:443/file", "8.8.8.8", true);
+    run("https://cdn.huggingface.co/file", "1.1.1.1", true);
 }

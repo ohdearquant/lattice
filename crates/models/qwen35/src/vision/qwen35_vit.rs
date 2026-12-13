@@ -41,10 +41,9 @@ use std::io::Cursor;
 /// `preprocessor_config.json` via the differential script referenced above.
 /// NOT the ImageNet statistics `preprocess.rs` uses for the unrelated
 /// ADR-049 7B scaffold.
-#[cfg(feature = "image")]
-const QWEN35_IMAGE_MEAN: f32 = 0.5;
-#[cfg(feature = "image")]
-const QWEN35_IMAGE_STD: f32 = 0.5;
+pub(super) const QWEN35_IMAGE_MEAN: f32 = 0.5;
+pub(super) const QWEN35_IMAGE_STD: f32 = 0.5;
+pub(super) const QWEN35_IMAGE_DIVISOR: f32 = 255.0;
 #[cfg(feature = "image")]
 const MAX_IMAGE_DIMENSION_PIXELS: u32 = 2048;
 #[cfg(feature = "image")]
@@ -352,7 +351,7 @@ fn preprocess_qwen35_image_inner(
                             for dy in 0..patch_size {
                                 for dx in 0..patch_size {
                                     let pixel = rgb.get_pixel((px + dx) as u32, (py + dy) as u32);
-                                    let raw = pixel[c] as f32 / 255.0;
+                                    let raw = pixel[c] as f32 / QWEN35_IMAGE_DIVISOR;
                                     row[k] = (raw - QWEN35_IMAGE_MEAN) / QWEN35_IMAGE_STD;
                                     k += 1;
                                 }

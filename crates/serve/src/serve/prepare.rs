@@ -19,10 +19,8 @@
 //! [`prepare_gemma_chat_request`]: crate::serve::prepare::prepare_gemma_chat_request
 
 use crate::serve::ApiError;
-#[cfg(test)]
-use crate::serve::contract::GenerationDefaults;
 use crate::serve::contract::{
-    ChatRequest as ChatCompletionRequest, ServeProfile,
+    ChatRequest as ChatCompletionRequest, GenerationDefaults, ServeProfile,
     ValidatedChatRequest as ContractValidatedChatRequest,
 };
 use lattice_inference::forward::metal_qwen35::ChatMessage;
@@ -86,7 +84,7 @@ pub fn prepare_chat_request(
     crate::serving_provider::providers::qwen::prepare_chat_request(
         req,
         model_id,
-        default_max_tokens,
+        GenerationDefaults::standard(default_max_tokens),
         max_tokens_cap,
         vision_supported,
         tokenize_len,
@@ -106,11 +104,31 @@ pub fn prepare_chat_request_with_config(
     tokenize_len: impl FnOnce(&str) -> usize,
     max_context: impl FnOnce() -> usize,
 ) -> Result<PreparedCpuChat, ApiError> {
+    prepare_chat_request_with_defaults(
+        req,
+        model_id,
+        GenerationDefaults::standard(default_max_tokens),
+        max_tokens_cap,
+        vision_supported,
+        tokenize_len,
+        max_context,
+    )
+}
+
+pub(crate) fn prepare_chat_request_with_defaults(
+    req: &ChatCompletionRequest,
+    model_id: &str,
+    defaults: GenerationDefaults,
+    max_tokens_cap: usize,
+    vision_supported: bool,
+    tokenize_len: impl FnOnce(&str) -> usize,
+    max_context: impl FnOnce() -> usize,
+) -> Result<PreparedCpuChat, ApiError> {
     let (prepared, enable_thinking) =
         crate::serving_provider::providers::qwen::prepare_chat_request(
             req,
             model_id,
-            default_max_tokens,
+            defaults,
             max_tokens_cap,
             vision_supported,
             tokenize_len,

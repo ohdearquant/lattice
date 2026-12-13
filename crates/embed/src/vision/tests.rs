@@ -1,8 +1,13 @@
 use super::*;
 use lattice_arch::qwen35_config::{LayerType, RopeParams, VisionModelConfig};
+use lattice_model_qwen35::test_support::write_tiny_tokenizer_json;
+#[cfg(unix)]
+use lattice_model_qwen35::test_support::write_tiny_vlm_weights;
 use lattice_model_qwen35::vision::checkpoint::{
     VisualBlockWeights, VisualMergerWeights, resolve_qwen35_single_decoder_safetensors,
 };
+#[cfg(feature = "image")]
+use lattice_model_qwen35::vision::pooled_embed::embed_image_from_bytes_f16;
 use lattice_weights::f16_weights::{
     F16AttentionWeights, F16CommonLayerWeights, F16FeedForwardWeights,
     F16FullAttentionLayerWeights, f32_to_f16_slice,
@@ -218,232 +223,8 @@ fn single_char_tokenizer() -> BpeTokenizer {
     BpeTokenizer::from_vocab_and_merges(vocab_map, vec![]).expect("tokenizer constructs")
 }
 
-fn tiny_vlm_checkpoint_shapes() -> Vec<(String, Vec<usize>)> {
-    let hidden = 8usize;
-    let mut shapes = vec![
-        (
-            "model.language_model.embed_tokens.weight".to_string(),
-            vec![16, hidden],
-        ),
-        ("model.language_model.norm.weight".to_string(), vec![hidden]),
-        (
-            "model.language_model.layers.0.input_layernorm.weight".to_string(),
-            vec![hidden],
-        ),
-        (
-            "model.language_model.layers.0.post_attention_layernorm.weight".to_string(),
-            vec![hidden],
-        ),
-        (
-            "model.language_model.layers.0.mlp.gate_proj.weight".to_string(),
-            vec![4, hidden],
-        ),
-        (
-            "model.language_model.layers.0.mlp.up_proj.weight".to_string(),
-            vec![4, hidden],
-        ),
-        (
-            "model.language_model.layers.0.mlp.down_proj.weight".to_string(),
-            vec![hidden, 4],
-        ),
-        (
-            "model.language_model.layers.0.self_attn.q_proj.weight".to_string(),
-            vec![16, hidden],
-        ),
-        (
-            "model.language_model.layers.0.self_attn.k_proj.weight".to_string(),
-            vec![hidden, hidden],
-        ),
-        (
-            "model.language_model.layers.0.self_attn.v_proj.weight".to_string(),
-            vec![hidden, hidden],
-        ),
-        (
-            "model.language_model.layers.0.self_attn.o_proj.weight".to_string(),
-            vec![hidden, hidden],
-        ),
-        (
-            "model.language_model.layers.0.self_attn.q_norm.weight".to_string(),
-            vec![hidden],
-        ),
-        (
-            "model.language_model.layers.0.self_attn.k_norm.weight".to_string(),
-            vec![hidden],
-        ),
-        (
-            "model.visual.patch_embed.proj.weight".to_string(),
-            vec![hidden, 3, 1, 2, 2],
-        ),
-        (
-            "model.visual.patch_embed.proj.bias".to_string(),
-            vec![hidden],
-        ),
-        (
-            "model.visual.pos_embed.weight".to_string(),
-            vec![16, hidden],
-        ),
-        (
-            "model.visual.merger.linear_fc1.weight".to_string(),
-            vec![32, 32],
-        ),
-        ("model.visual.merger.linear_fc1.bias".to_string(), vec![32]),
-        (
-            "model.visual.merger.linear_fc2.weight".to_string(),
-            vec![hidden, 32],
-        ),
-        (
-            "model.visual.merger.linear_fc2.bias".to_string(),
-            vec![hidden],
-        ),
-        ("model.visual.merger.norm.weight".to_string(), vec![hidden]),
-        ("model.visual.merger.norm.bias".to_string(), vec![hidden]),
-    ];
-    for (suffix, shape) in [
-        ("attn.qkv.weight", vec![24, hidden]),
-        ("attn.qkv.bias", vec![24]),
-        ("attn.proj.weight", vec![hidden, hidden]),
-        ("attn.proj.bias", vec![hidden]),
-        ("mlp.linear_fc1.weight", vec![32, hidden]),
-        ("mlp.linear_fc1.bias", vec![32]),
-        ("mlp.linear_fc2.weight", vec![hidden, 32]),
-        ("mlp.linear_fc2.bias", vec![hidden]),
-        ("norm1.weight", vec![hidden]),
-        ("norm1.bias", vec![hidden]),
-        ("norm2.weight", vec![hidden]),
-        ("norm2.bias", vec![hidden]),
-    ] {
-        shapes.push((format!("model.visual.blocks.0.{suffix}"), shape));
-    }
-    shapes
-}
-
-fn write_f32_safetensors(path: &Path, shapes: &[(String, Vec<usize>)]) {
-    write_f32_safetensors_with_offset(path, shapes, 0.0);
-}
-
-fn write_f32_safetensors_with_offset(path: &Path, shapes: &[(String, Vec<usize>)], offset: f32) {
-    let mut header_parts = Vec::with_capacity(shapes.len());
-    let mut data = Vec::new();
-    for (i, (name, shape)) in shapes.iter().enumerate() {
-        let start = data.len();
-        let numel: usize = shape.iter().product();
-        for _ in 0..numel {
-            data.extend_from_slice(&(offset + (i + 1) as f32 / 100.0).to_le_bytes());
-        }
-        let end = data.len();
-        let shape = shape
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        header_parts.push(format!(
-            r#""{name}":{{"dtype":"F32","shape":[{shape}],"data_offsets":[{start},{end}]}}"#
-        ));
-    }
-    let header = format!("{{{}}}", header_parts.join(","));
-    let mut bytes = Vec::with_capacity(8 + header.len() + data.len());
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&data);
-    std::fs::write(path, bytes).expect("write safetensors fixture");
-}
-
-fn write_tiny_tokenizer_json(dir: &Path) {
-    let tokenizer = r#"{
-            "model": {
-                "type": "BPE",
-                "vocab": {
-                    "a": 0, "b": 1, "c": 2, "d": 3,
-                    "e": 4, "f": 5, "g": 6, "h": 7,
-                    "i": 8, "j": 9, "k": 10, "l": 11,
-                    "m": 12, "n": 13, "o": 14, "p": 15
-                },
-                "merges": []
-            }
-        }"#;
-    std::fs::write(dir.join("tokenizer.json"), tokenizer).expect("write tokenizer.json");
-}
-
 fn write_tiny_vlm_checkpoint(dir: &Path, indexed: bool) {
-    write_tiny_vlm_checkpoint_with_max_position_embeddings(dir, indexed, 512);
-}
-
-fn write_tiny_vlm_checkpoint_with_max_position_embeddings(
-    dir: &Path,
-    indexed: bool,
-    max_position_embeddings: usize,
-) {
-    let config = format!(
-        r#"{{
-            "text_config": {{
-                "hidden_size": 8,
-                "num_hidden_layers": 1,
-                "vocab_size": 16,
-                "intermediate_size": 4,
-                "rms_norm_eps": 0.000001,
-                "num_attention_heads": 1,
-                "num_key_value_heads": 1,
-                "head_dim": 8,
-                "rope_theta": 10000000.0,
-                "partial_rotary_factor": 1.0,
-                "rope_parameters": {{
-                    "rope_theta": 10000000.0,
-                    "partial_rotary_factor": 1.0,
-                    "mrope_section": [2, 1, 1],
-                    "mrope_interleaved": true
-                }},
-                "linear_num_key_heads": 2,
-                "linear_num_value_heads": 2,
-                "linear_key_head_dim": 32,
-                "linear_value_head_dim": 32,
-                "linear_conv_kernel_dim": 4,
-                "tie_word_embeddings": true,
-                "full_attention_interval": 1,
-                "layer_types": ["full_attention"],
-                "layer_mask": [true],
-                "eos_token_id": 15,
-                "max_position_embeddings": {max_position_embeddings}
-            }},
-            "vision_config": {{
-                "depth": 1,
-                "hidden_size": 8,
-                "num_heads": 2,
-                "patch_size": 2,
-                "spatial_merge_size": 2,
-                "out_hidden_size": 8,
-                "temporal_patch_size": 1,
-                "num_position_embeddings": 16,
-                "in_channels": 3,
-                "deepstack_visual_indexes": []
-            }},
-            "image_token_id": 9,
-            "vision_start_token_id": 10,
-            "vision_end_token_id": 11,
-            "tie_word_embeddings": true
-        }}"#
-    );
-    std::fs::write(dir.join("config.json"), &config).expect("write config.json");
-    write_tiny_tokenizer_json(dir);
-
-    let shapes = tiny_vlm_checkpoint_shapes();
-    let shard_name = if indexed {
-        "model-00001-of-00001.safetensors"
-    } else {
-        "model.safetensors"
-    };
-    write_f32_safetensors(&dir.join(shard_name), &shapes);
-    if indexed {
-        let weight_map = shapes
-            .iter()
-            .map(|(name, _)| format!(r#""{name}":"{shard_name}""#))
-            .collect::<Vec<_>>()
-            .join(",");
-        std::fs::write(
-            dir.join("model.safetensors.index.json"),
-            format!(r#"{{"weight_map":{{{weight_map}}}}}"#),
-        )
-        .expect("write one-shard index");
-    }
+    lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(dir, indexed, 512).unwrap();
 }
 
 /// The embed-crate wrapper must return the exact same vector as calling
@@ -736,7 +517,7 @@ fn embed_text_matches_raw_inference_primitive() {
 /// Issue #1408 (library-path admission guard, `embed_text`): a prompt
 /// whose PRE-truncation token count exceeds the checkpoint's context
 /// window must be rejected as caller input, before the forward pass ever
-/// runs. This fixture's tokenizer cap (4096, `capped_tokenizer` never
+/// runs. This fixture's tokenizer cap (4096, `LoadedPooledModel::new` never
 /// lowers it) sits well above the 1-token window, so before this guard
 /// existed "abc" tokenized to its full 3 real ids and only failed
 /// downstream, as `EmbedError::InferenceFailed`, once the assembled
@@ -744,7 +525,7 @@ fn embed_text_matches_raw_inference_primitive() {
 /// inside the forward pass -- a caller-input problem misreported as a
 /// runtime one. A checkpoint whose window instead sits between the
 /// tokenizer's default and a wider `max_position_embeddings` (the
-/// scenario `capped_tokenizer` exists for) would raise the tokenizer's
+/// scenario `LoadedPooledModel::new` exists for) would raise the tokenizer's
 /// own cap to match, so the same over-window prompt would truncate
 /// silently there and never reach any error at all. Reverting the
 /// `check_prompt_admission` call in `embed_text` reddens this.
@@ -823,7 +604,7 @@ fn from_directory_without_checkpoint_reports_actionable_error() {
         "/../inference/tests/fixtures/qwen35_0_8b_config.json"
     ));
     std::fs::write(tmp.path().join("config.json"), config_json).expect("write config.json");
-    write_tiny_tokenizer_json(tmp.path());
+    write_tiny_tokenizer_json(tmp.path()).unwrap();
 
     let Err(err) = VisionEmbeddingModel::from_directory(tmp.path()) else {
         panic!("a directory with no checkpoint must be rejected")
@@ -890,22 +671,22 @@ fn from_directory_loads_single_model_safetensors_without_index() {
 /// constructor default (4096, `DEFAULT_BPE_MAX_SEQ_LEN` in
 /// `lattice_inference::tokenizer::bpe`). A checkpoint whose
 /// `max_position_embeddings` sits above that default (here 5000, still
-/// under the 8192 ceiling `capped_tokenizer` applies) must come out of
+/// under the 8192 ceiling `LoadedPooledModel::new` applies) must come out of
 /// `from_directory` with its tokenizer cap raised to match -- otherwise
 /// prompts between 4097 and 5000 tokens are silently truncated before
 /// the forward pass ever sees them, even though the checkpoint can
 /// process them. Reverting `VisionEmbeddingModel::new`'s call to
-/// `capped_tokenizer` reddens this (cap stays at the tokenizer's own
+/// `LoadedPooledModel::new` reddens this (cap stays at the tokenizer's own
 /// default, 4096, strictly below `max_position_embeddings`, 5000).
 #[test]
 fn from_directory_raises_tokenizer_cap_to_context_window_above_tokenizer_default() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    write_tiny_vlm_checkpoint_with_max_position_embeddings(tmp.path(), false, 5000);
+    lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(tmp.path(), false, 5000).unwrap();
 
     let model = VisionEmbeddingModel::from_directory(tmp.path())
         .expect("VLM checkpoint with a wide context window must load");
     assert_eq!(
-        model.tokenizer.max_seq_len(),
+        model.loaded.tokenizer().max_seq_len(),
         5000,
         "tokenizer cap must be raised to max_position_embeddings, not left at the \
              tokenizer's own 4096 default"
@@ -965,7 +746,7 @@ fn from_directory_binds_visual_and_decoder_weights_across_path_replacement() {
     write_tiny_vlm_checkpoint(tmp.path(), false);
     let checkpoint_path = tmp.path().join("model.safetensors");
     let replacement = tmp.path().join("replacement-checkpoint");
-    write_f32_safetensors_with_offset(&replacement, &tiny_vlm_checkpoint_shapes(), 10.0);
+    write_tiny_vlm_weights(&replacement, 10.0).unwrap();
 
     let model = with_after_visual_load_hook(
         move || {
@@ -979,13 +760,15 @@ fn from_directory_binds_visual_and_decoder_weights_across_path_replacement() {
     );
 
     assert_eq!(
-        model.vision_weights.patch_embed_weight[0], 0.14,
+        model.loaded.vision_weights().patch_embed_weight[0],
+        0.14,
         "visual weights must remain bound to checkpoint A"
     );
     let mut expected_embed = [0u16];
     f32_to_f16_slice(&[0.01], &mut expected_embed);
     assert_eq!(
-        model.weights.embed_tokens[0], expected_embed[0],
+        model.loaded.weights().embed_tokens[0],
+        expected_embed[0],
         "decoder weights must remain bound to checkpoint A"
     );
 }
@@ -1020,4 +803,201 @@ fn resolve_single_shard_rejects_index_entry_escaping_model_directory() {
         err.to_string().contains("escapes the model directory"),
         "got: {err}"
     );
+}
+
+fn known_space(batch: &crate::service::IdentifiedEmbeddings) -> String {
+    let crate::service::EmbeddingSpaceIdentity::Known(id) = &batch.identity else {
+        panic!("reported fixture must have a known space");
+    };
+    id.to_string()
+}
+
+#[test]
+fn identified_text_binds_index_window_and_effective_pooling() {
+    // ADR-104 v1, encoded independently from the fixture bytes and D5 table.
+    for (indexed, window, mean, last) in [
+        (
+            false,
+            512,
+            "d492133406de175c1a90a70e7e45e3963ed3734a40ea7b1dca7fd73ca94b9f6c",
+            "7c8d5334c87ef8319ac8b36d14af3f646a1bac48176275a060faff212e597a0f",
+        ),
+        (
+            true,
+            512,
+            "930139d01a43a93e82670302098500e83e472823b30ad277780974696aa77413",
+            "ef04bf20cfb2fab1347013cd6726f8bfd2a709e091b620aa8b77100e0f2899de",
+        ),
+        (
+            false,
+            5000,
+            "658d03a08a5a8076fc9413d08a8e991e97d266491813961b4c9a12df0dffba01",
+            "7f47fdf29ac2a12042b7f9cd50d865743c4b7362364218326e0c8bde067046a2",
+        ),
+        (
+            false,
+            9000,
+            "bc1265077648a2431c126e7a8ba8be6a7bad1369ab5737660bc031f00dae0a80",
+            "32030df646f3fa474edcb9b497d5e85c3efb7bc4c7cd1ecff1cb29824cc88df6",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(tmp.path(), indexed, window)
+            .unwrap();
+        let plain = VisionEmbeddingModel::from_directory(tmp.path()).unwrap();
+        let model = VisionEmbeddingModel::from_directory_identified(tmp.path()).unwrap();
+        for (pooling, digest) in [
+            (PoolingStrategy::MeanVisualTokens, mean),
+            (PoolingStrategy::LastToken, last),
+        ] {
+            let batch = model.embed_text_identified("abcd", pooling).unwrap();
+            assert_eq!(
+                batch.embeddings,
+                [plain.embed_text("abcd", pooling).unwrap()]
+            );
+            assert_eq!(batch.backends, [Some(EmbeddingBackend::Cpu)]);
+            assert_eq!(
+                known_space(&batch),
+                format!("lattice-embedding-space:v1:full:sha256:{digest}")
+            );
+            assert!(
+                batch.identity.known_match(
+                    &model
+                        .embed_text_identified("mnop", pooling)
+                        .unwrap()
+                        .identity
+                )
+            );
+            assert!(matches!(
+                plain
+                    .embed_text_identified("abcd", pooling)
+                    .unwrap()
+                    .identity,
+                crate::service::EmbeddingSpaceIdentity::Unavailable
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "image")]
+#[test]
+fn identified_images_bind_the_scaffold_and_exclude_request_data() {
+    let pool = PoolingStrategy::MeanVisualTokens;
+    for (indexed, mean, last) in [
+        (
+            false,
+            "115abdc01dd3bab468b9f04e94e4d236a305b8cf8cfd5157126308aea0cb7cb6",
+            "098e3f3d3daf63f850ab57a1294597a9a4ac56da2d240f78c7fc9770091a56b0",
+        ),
+        (
+            true,
+            "7511d4e0fcbdac6c12b9df73a506bb71f6e857a5fa23520e082d616f185bbd6a",
+            "1f220c6f43cd6244163052e3e5e1ce80ffb7a91068c59fe40e0e0a424c9e1608",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        write_tiny_vlm_checkpoint(tmp.path(), indexed);
+        let model = VisionEmbeddingModel::from_directory_identified(tmp.path()).unwrap();
+        let image = make_test_png(8, 8, 11);
+        for (pooling, digest) in [(pool, mean), (PoolingStrategy::LastToken, last)] {
+            let batch = model.embed_image_identified(&image, "a", pooling).unwrap();
+            assert_eq!(
+                known_space(&batch),
+                format!("lattice-embedding-space:v1:full:sha256:{digest}")
+            );
+            assert_eq!(
+                batch.embeddings,
+                [model.embed_image(&image, "a", pooling).unwrap()]
+            );
+            assert_eq!(batch.backends, [Some(EmbeddingBackend::Cpu)]);
+            let other = model
+                .embed_image_identified(&make_test_png(4, 4, 4), "", pooling)
+                .unwrap();
+            assert!(batch.identity.known_match(&other.identity));
+        }
+        // "j" is the image pad in this vocabulary. The prompt would create a second pad run.
+        let err = model.embed_image_identified(&image, "j", pool).unwrap_err();
+        assert!(err.to_string().contains("image_grids length"), "{err}");
+        for result in [
+            model.embed_text_identified(&"a".repeat(4097), pool),
+            model.embed_image_identified(&image, &"a".repeat(507), pool),
+        ] {
+            assert!(
+                matches!(result,Err(EmbedError::InvalidInput(msg)) if msg.contains("before truncation"))
+            );
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+        assert!(
+            model
+                .embed_image_metal_identified(&image, "", pool)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn identified_load_binds_each_consumed_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    write_tiny_vlm_checkpoint(path, true);
+    let load = || VisionEmbeddingModel::from_directory_identified(path).unwrap();
+    let id = |model: &VisionEmbeddingModel| {
+        model
+            .embed_text_identified("a", PoolingStrategy::LastToken)
+            .unwrap()
+            .identity
+    };
+    let original = load();
+    let expected = id(&original);
+    let shard = "model-00001-of-00001.safetensors";
+    for file in [
+        "config.json",
+        "tokenizer.json",
+        "model.safetensors.index.json",
+        shard,
+    ] {
+        let file_path = path.join(file);
+        let bytes = std::fs::read(&file_path).unwrap();
+        let mut changed = bytes.clone();
+        if file == shard {
+            // Change one low bit in the tensor body, preserving size, name and header.
+            *changed.last_mut().unwrap() ^= 1;
+        } else {
+            changed.push(b' ');
+        }
+        std::fs::write(&file_path, changed).unwrap();
+        assert!(expected.known_match(&id(&original)), "{file}");
+        assert!(!expected.known_match(&id(&load())), "{file}");
+        std::fs::write(file_path, bytes).unwrap();
+    }
+    assert!(expected.known_match(&id(&load())));
+    let index = path.join("model.safetensors.index.json");
+    std::fs::write(&index, format!(r#"{{"weight_map":{{"fake":"{shard}"}}}}"#)).unwrap();
+    assert!(VisionEmbeddingModel::from_directory_identified(path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn identified_evidence_survives_replacement_during_materialization() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path();
+    write_tiny_vlm_checkpoint(path, false);
+    let swap = path.join("replacement");
+    write_tiny_vlm_weights(&swap, 10.0).unwrap();
+    let destination = path.join("model.safetensors");
+    let model = with_after_visual_load_hook(
+        move || std::fs::rename(swap, destination).unwrap(),
+        || VisionEmbeddingModel::from_directory_identified(path).unwrap(),
+    );
+    let result = model
+        .embed_text_identified("b", PoolingStrategy::LastToken)
+        .unwrap();
+    assert_eq!(
+        known_space(&result),
+        "lattice-embedding-space:v1:full:sha256:7c8d5334c87ef8319ac8b36d14af3f646a1bac48176275a060faff212e597a0f"
+    );
+    assert_eq!(model.loaded.vision_weights().patch_embed_weight[0], 0.14);
+    let mut expected = [0u16];
+    f32_to_f16_slice(&[0.01], &mut expected);
+    assert_eq!(model.loaded.weights().embed_tokens[0], expected[0]);
 }

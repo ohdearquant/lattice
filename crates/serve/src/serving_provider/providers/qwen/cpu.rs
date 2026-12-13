@@ -32,18 +32,22 @@ impl RequestPreparation for QwenCpuPreparation {
         Some(self.model.tokenizer())
     }
 
+    fn messages_history(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn prepare_lattice_with_thinking(
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
         _vision_supported: bool,
     ) -> Result<(PreparedChatRequest, bool), ApiError> {
         prepare_chat_request(
             req,
             model_id,
-            default_max_tokens,
+            defaults,
             max_tokens_cap,
             false,
             |prompt| self.tokenize_len(prompt),

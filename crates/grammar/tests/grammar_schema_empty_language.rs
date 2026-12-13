@@ -74,7 +74,9 @@ fn required_impossible_values_fail_compilation() {
     for min_items in [1, 2] {
         assert_empty(&json!({"type": "array", "items": impossible(), "minItems": min_items}));
     }
-    assert_empty(&json!({"type": "array", "prefixItems": [{"const": true}, impossible()]}));
+    assert_empty(
+        &json!({"type": "array", "minItems": 2, "prefixItems": [{"const": true}, impossible()]}),
+    );
 }
 
 #[test]
@@ -116,11 +118,88 @@ fn impossible_items_preserve_only_empty_arrays() {
 }
 
 #[test]
-fn impossible_tuple_tail_preserves_fixed_prefix() {
+fn tuple_continuations_respect_both_bounds_and_position() {
+    let forms = ["[]", "[1]", "[1,2]", "[1,2,3]", "[1,2,3,4]", "[1,2,3,4,4]"];
+    for min in 0..=3 {
+        for max in [Some(3), Some(4), None] {
+            let mut schema = json!({
+                "type":"array", "minItems":min,
+                "prefixItems":[{"const":1},{"const":2},{"const":3}], "items":{"const":4}
+            });
+            if let Some(bound) = max {
+                schema["maxItems"] = json!(bound);
+            }
+            let grammar = compile(&schema);
+            for (len, input) in forms.iter().enumerate() {
+                let valid = len >= min && max.is_none_or(|bound| len <= bound);
+                assert_eq!(accepts(&grammar, input), valid, "{schema}: {input}");
+            }
+            for input in [
+                "[,1]", "[1,]", "[1,,2]", "[1,3]", "[2]", "[1,2,4]", "[1,2,3,]",
+            ] {
+                assert!(!accepts(&grammar, input), "{schema}: {input}");
+            }
+        }
+    }
+}
+
+#[test]
+fn impossible_position_ends_a_tuple_without_skipping_to_a_later_item() {
+    for dead in [
+        impossible(),
+        json!({"$ref":"#/$defs/Dead"}),
+        json!({"type":"integer","const":"x"}),
+    ] {
+        let mut schema = json!({
+            "$defs":{"Dead":impossible()}, "type":"array",
+            "prefixItems":[{"const":1}, dead, {"const":3}], "items":{"const":4}
+        });
+        let grammar = compile(&schema);
+        for input in ["[]", "[ 1 ]"] {
+            assert!(accepts(&grammar, input), "{schema}: {input}");
+        }
+        for input in ["[1,]", "[1,3]", "[1,4]", "[1,2,3]"] {
+            assert!(!accepts(&grammar, input), "{schema}: {input}");
+        }
+        schema["minItems"] = json!(1);
+        let grammar = compile(&schema);
+        assert!(accepts(&grammar, "[1]"));
+        assert!(!accepts(&grammar, "[]"));
+        schema["minItems"] = json!(2);
+        assert_empty(&schema);
+    }
+}
+
+#[test]
+fn tuple_continuations_start_at_zero_and_nest_independently() {
+    let empty = compile(&json!({
+        "type":"array", "prefixItems":[{"type":"integer","const":"x"},{"const":1}], "items":{"const":2}
+    }));
+    assert!(accepts(&empty, "[]"));
+    for input in ["[1]", "[2]", "[,1]", "[1,2]"] {
+        assert!(!accepts(&empty, input));
+    }
+    let nested = compile(&json!({
+        "type":"array", "prefixItems":[
+            {"type":"array", "prefixItems":[{"const":1}]},
+            {"type":"array", "prefixItems":[{"const":2}]}
+        ]
+    }));
+    for input in ["[]", "[[]]", "[[1]]", "[[], [2]]", "[[1], []]"] {
+        assert!(accepts(&nested, input), "{input}");
+    }
+    for input in ["[[2]]", "[[1], [1]]", "[[],]", "[[1], 2]"] {
+        assert!(!accepts(&nested, input), "{input}");
+    }
+}
+
+#[test]
+fn impossible_tuple_tail_preserves_shorter_tuples() {
     let grammar = compile(&json!({
         "type": "array", "prefixItems": [{"const": true}],
         "items": impossible(), "maxItems": 3
     }));
+    assert!(accepts(&grammar, "[ ]"));
     assert!(accepts(&grammar, "[true]"));
     for input in ["[true,]", "[true, ,]", "[true,null]"] {
         assert!(!accepts(&grammar, input), "{input}");
@@ -241,6 +320,8 @@ fn repeated_reference_occurrences_remain_productive() {
         "$defs": {"Word": {"enum": ["x"]}}, "type": "array",
         "prefixItems": [{"$ref": "#/$defs/Word"}, {"$ref": "#/$defs/Word"}]
     }));
+    assert!(accepts(&grammar, "[]"));
+    assert!(accepts(&grammar, r#"["x"]"#));
     assert!(accepts(&grammar, r#"["x","x"]"#));
     assert!(accepts(&grammar, r#"[ "x" , "x" ]"#));
     assert!(!accepts(&grammar, r#"["x",]"#));

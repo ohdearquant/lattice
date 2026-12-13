@@ -6,6 +6,225 @@ use crate::service::{
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[derive(Default)]
+struct IdentityProbe {
+    version: AtomicUsize,
+    requests: Mutex<Vec<(EmbeddingRole, Vec<String>)>>,
+    short: AtomicBool,
+}
+
+impl IdentityProbe {
+    fn current(&self) -> BatchIdentity {
+        use lattice_arch::embedding_space::{IdentityMode, KnownEmbeddingSpaceId};
+        let byte = self.version.load(Ordering::SeqCst) as u8;
+        BatchIdentity::from(super::super::EmbeddingSpaceIdentity::Known(
+            KnownEmbeddingSpaceId::from_digest(IdentityMode::Full, [byte; 32]),
+        ))
+    }
+}
+
+#[async_trait]
+impl EmbeddingService for IdentityProbe {
+    async fn embed(&self, texts: &[String], _: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|_| vec![-1.]).collect())
+    }
+    async fn embed_with_identity(
+        &self,
+        texts: &[String],
+        _: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        self.requests.lock().unwrap().push((role, texts.to_vec()));
+        if texts.iter().any(|t| t == "fail") {
+            return Err(EmbedError::Unsupported("failure".into()));
+        }
+        let mut embeddings: Vec<_> = texts.iter().map(|t| vec![t.len() as f32]).collect();
+        if self.short.load(Ordering::SeqCst) {
+            embeddings.pop();
+        }
+        Ok(EmbeddingsWithIdentity {
+            embeddings,
+            identity: self.current(),
+        })
+    }
+    fn confirms_identity(
+        &self,
+        _: EmbeddingModel,
+        role: EmbeddingRole,
+        id: &VectorSpaceId,
+    ) -> bool {
+        role != EmbeddingRole::Generic
+            && self
+                .current()
+                .known_match(&BatchIdentity::Known(id.clone()))
+    }
+    fn name(&self) -> &'static str {
+        "identified"
+    }
+    fn supports_model(&self, _: EmbeddingModel) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn identity_cache_forwards_misses_and_never_relabels_hits() {
+    let probe = Arc::new(IdentityProbe::default());
+    let inner = Arc::new(CachedEmbeddingService::new(probe.clone(), 128));
+    let outer = CachedEmbeddingService::new(inner.clone(), 128);
+    let model = EmbeddingModel::MultilingualE5Small;
+    let query = EmbeddingRole::Query;
+    let a = ["a".into()];
+    let batch = ["bb".into(), "a".into(), "ccc".into(), "a".into()];
+    let first = inner.embed_with_identity(&a, model, query).await.unwrap();
+    let initial = probe.current();
+    assert!(initial.known_match(&first.identity));
+    for _ in 0..2 {
+        let output = outer
+            .embed_with_identity(&batch, model, query)
+            .await
+            .unwrap();
+        assert!(initial.known_match(&output.identity));
+        assert_eq!(output.embeddings, [vec![2.], vec![1.], vec![3.], vec![1.]]);
+    }
+    assert_eq!(
+        *probe.requests.lock().unwrap(),
+        [
+            (query, a.to_vec()),
+            (query, vec!["bb".into(), "ccc".into()])
+        ]
+    );
+    probe.version.store(1, Ordering::SeqCst);
+    let stale = outer.embed_with_identity(&a, model, query).await.unwrap();
+    assert!(matches!(stale.identity, BatchIdentity::Unavailable));
+    assert_eq!(probe.requests.lock().unwrap().len(), 2);
+    let mixed = ["a".into(), "new".into()];
+    let output = outer
+        .embed_with_identity(&mixed, model, query)
+        .await
+        .unwrap();
+    assert!(matches!(output.identity, BatchIdentity::Unavailable));
+    assert_eq!(output.embeddings, [vec![1.], vec![3.]]);
+    let fresh = outer
+        .embed_with_identity(&mixed[1..], model, query)
+        .await
+        .unwrap();
+    assert!(fresh.identity.known_match(&probe.current()));
+    probe.version.store(0, Ordering::SeqCst);
+    let conflict = outer
+        .embed_with_identity(&mixed, model, query)
+        .await
+        .unwrap();
+    assert!(matches!(conflict.identity, BatchIdentity::Unavailable));
+    let passage = outer
+        .embed_with_identity(&a, model, EmbeddingRole::Passage)
+        .await
+        .unwrap();
+    assert!(passage.identity.known_match(&initial));
+    assert_eq!(
+        probe.requests.lock().unwrap().last().unwrap().0,
+        EmbeddingRole::Passage
+    );
+}
+
+#[tokio::test]
+async fn identity_cache_preserves_ordinary_rows_errors_and_disabled_behavior() {
+    let probe = Arc::new(IdentityProbe::default());
+    let cache = CachedEmbeddingService::new(probe.clone(), 64);
+    let model = EmbeddingModel::MultilingualE5Small;
+    let role = EmbeddingRole::Query;
+    let texts = ["old".into(), "same".into()];
+    cache
+        .embed_with_role(&texts[..1], model, role)
+        .await
+        .unwrap();
+    let output = cache
+        .embed_with_identity(&texts, model, role)
+        .await
+        .unwrap();
+    assert_eq!(output.embeddings, [vec![-1.], vec![4.]]);
+    assert!(matches!(output.identity, BatchIdentity::Unavailable));
+    assert!(matches!(
+        cache
+            .embed_with_identity(&texts[..1], model, role)
+            .await
+            .unwrap()
+            .identity,
+        BatchIdentity::Unavailable
+    ));
+    assert_eq!(probe.requests.lock().unwrap().len(), 1);
+    assert!(cache.embed_with_identity(&[], model, role).await.is_err());
+    assert!(matches!(
+        cache
+            .embed_with_identity(&["fail".into()], model, role)
+            .await,
+        Err(EmbedError::Unsupported(_))
+    ));
+    probe.short.store(true, Ordering::SeqCst);
+    let mixed = ["same".into(), "b".into(), "c".into()];
+    assert!(matches!(
+        cache.embed_with_identity(&mixed, model, role).await,
+        Err(EmbedError::InferenceFailed(_))
+    ));
+    assert_eq!(cache.cache_stats().size, 2);
+    probe.short.store(false, Ordering::SeqCst);
+    cache.clear_cache();
+    assert!(
+        cache
+            .embed_with_identity(&texts, model, role)
+            .await
+            .unwrap()
+            .identity
+            .known_match(&probe.current())
+    );
+    let disabled = CachedEmbeddingService::new(probe.clone(), 0);
+    for _ in 0..2 {
+        let output = disabled
+            .embed_with_identity(&texts, model, role)
+            .await
+            .unwrap();
+        assert!(output.identity.known_match(&probe.current()));
+        assert_eq!(output.embeddings, [vec![3.], vec![4.]]);
+    }
+    assert_eq!(disabled.cache_stats().size, 0);
+    assert_eq!(probe.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn identity_cache_replacement_and_modes_share_the_vector_lifetime() {
+    use lattice_arch::embedding_space::{IdentityMode, KnownEmbeddingSpaceId};
+    let probe = Arc::new(IdentityProbe::default());
+    let wrapper = CachedEmbeddingService::new(probe.clone(), 64);
+    let cache = &wrapper.cache;
+    let model = EmbeddingModel::MultilingualE5Small;
+    let role = EmbeddingRole::Query;
+    let texts = ["first".into(), "second".into()];
+    let key = |text| cache.compute_key(text, probe.model_config(model), role);
+    let first = key("first");
+    let second = key("second");
+    let header = BatchIdentity::from(super::super::EmbeddingSpaceIdentity::Known(
+        KnownEmbeddingSpaceId::from_digest(IdentityMode::Header, [0; 32]),
+    ));
+    assert!(!header.known_match(&probe.current()));
+    cache.put_entry(first, vec![1.], probe.current());
+    cache.put_entry(second, vec![2.], header);
+    let read = || wrapper.embed_with_identity(&texts, model, role);
+    let mixed = read().await.unwrap();
+    assert_eq!(mixed.embeddings, [vec![1.], vec![2.]]);
+    assert!(matches!(mixed.identity, BatchIdentity::Unavailable));
+    cache.put_entry(second, vec![3.], probe.current());
+    assert!(read().await.unwrap().identity.known_match(&probe.current()));
+    cache.put(first, vec![4.]);
+    let replaced = read().await.unwrap();
+    assert_eq!(replaced.embeddings, [vec![4.], vec![3.]]);
+    assert!(matches!(replaced.identity, BatchIdentity::Unavailable));
+    cache.put_entry(first, vec![5.], probe.current());
+    cache.put_many(vec![(second, vec![6.])]);
+    let replaced = read().await.unwrap();
+    assert_eq!(replaced.embeddings, [vec![5.], vec![6.]]);
+    assert!(matches!(replaced.identity, BatchIdentity::Unavailable));
+    assert!(probe.requests.lock().unwrap().is_empty());
+}
+
 struct DynamicDimensionProbe {
     dim: AtomicUsize,
     calls: AtomicUsize,
@@ -56,6 +275,16 @@ async fn nested_caches_follow_changes_to_effective_config() {
     inner.dim.store(512, Ordering::Relaxed);
     assert_eq!(nested.embed(&texts, model).await.unwrap()[0].len(), 512);
     assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+    for dim in [512, 256, 128] {
+        inner.dim.store(dim, Ordering::Relaxed);
+        let output = nested
+            .embed_with_identity(&texts, model, EmbeddingRole::Generic)
+            .await
+            .unwrap();
+        assert_eq!(output.embeddings[0].len(), dim);
+        assert!(matches!(output.identity, BatchIdentity::Unavailable));
+    }
+    assert_eq!(inner.calls.load(Ordering::Relaxed), 3);
 }
 
 #[derive(Default)]

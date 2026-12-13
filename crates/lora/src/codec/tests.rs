@@ -508,6 +508,50 @@ fn a_pair_mixing_peft_and_mlx_key_forms_is_refused() {
 }
 
 #[test]
+fn factor_blocks_must_match_the_projection_and_legacy_writer() {
+    let pair = |stem: &str, a: &str, b: &str| {
+        let a_key = format!("{stem}.lora_{a}");
+        let b_key = format!("{stem}.lora_{b}");
+        adapter_bytes(&[(&a_key, &[1.0], &[1, 1]), (&b_key, &[2.0], &[1, 1])])
+    };
+    let legacy = "base_model.model.model.layers.0.self_attn";
+    for (stem, a, b) in [
+        ("model.layers.0.mlp.q_proj", "A.weight", "B.weight"),
+        ("model.layers.0.self_attn.gate_proj", "a", "b"),
+        ("model.layers.0.mlp.out_proj", "A", "B"),
+        ("model.layers.0.linear_attn.query", "A", "B"),
+        ("model.layers.0.self_attn.in_proj_z", "A.weight", "B.weight"),
+        (&format!("{legacy}.gate_proj"), "A.weight", "B.weight"),
+        (&format!("{legacy}.in_proj_z"), "a.weight", "b.weight"),
+        (&format!("{legacy}.query"), "A", "B.weight"),
+        (&format!("{legacy}.query"), "A.weight", "B"),
+    ] {
+        let err = decode_peft_safetensors(&pair(stem, a, b)).unwrap_err();
+        assert!(matches!(err, LoraError::Format(_)));
+        assert!(err.message().contains(stem), "{err}");
+    }
+    for module in [
+        "query",
+        "key",
+        "value",
+        "attn_output",
+        "ffn_intermediate",
+        "ffn_output",
+    ]
+    .into_iter()
+    .chain(crate::GDN_LORA_MODULES)
+    {
+        let bytes = pair(&format!("{legacy}.{module}"), "A.weight", "B.weight");
+        let decoded = decode_peft_safetensors(&bytes).unwrap();
+        assert_eq!(
+            decoded.peft_module_paths,
+            [format!("model.layers.0.self_attn.{module}")]
+        );
+        assert_eq!(decoded.layers[&(0, module.to_string())].b, [2.0]);
+    }
+}
+
+#[test]
 fn a_pair_split_across_blocks_is_refused() {
     let a_key = format!("{Q_PREFIX}.lora_A.weight");
     let b_key = "base_model.model.model.layers.0.mlp.q_proj.lora_B.weight";
