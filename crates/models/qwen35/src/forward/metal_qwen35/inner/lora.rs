@@ -58,11 +58,7 @@ pub(crate) const MAX_BLEND_RANK_TOTAL: usize = lattice_fann::lora::MAX_BLEND_RAN
 /// An empty inner slice passes an outer `inputs.is_empty()` check (the
 /// outer slice itself is non-empty) but contributes nothing to a
 /// group-by-`(layer_idx, module)` pass, silently producing an empty
-/// result instead of an admission error. Split out from
-/// [`blend_lora_layer_data`] so callers that mutate state before
-/// blending (e.g. [`MetalQwen35State::generate_with_lora_mixture`], which
-/// unloads the currently loaded adapter first) can run this check first
-/// and reject the request before that mutation, not after.
+/// result instead of an admission error.
 fn reject_empty_inner_layers(
     inputs: &[(&[LoraLayerData], f32)],
 ) -> Result<(), lattice_inference_core::InferenceError> {
@@ -119,10 +115,7 @@ pub fn blend_lora_layer_data(
     // An empty inner layer slice passes the outer `inputs.is_empty()`
     // guard above (the outer slice itself is non-empty) but contributes
     // nothing to `grouped` below, silently producing `Ok(Vec::new())`
-    // instead of an admission error. Callers that unload the currently
-    // loaded adapter before blending (e.g. `generate_with_lora_mixture`)
-    // must reject this before that mutation, not after — see
-    // `reject_empty_inner_layers` and its call site there.
+    // instead of an admission error.
     reject_empty_inner_layers(inputs)?;
 
     for (idx, (_, w)) in inputs.iter().enumerate() {
@@ -726,20 +719,13 @@ impl MetalQwen35State {
             GenerationPreparation::Ready(_) => {}
         }
 
-        // Reject an empty inner layer slice here, before the adapter unload
-        // below — `blend_lora_layer_data` also runs this check, but only
-        // after the unload has already destroyed the previously loaded
-        // adapter. Admission errors must be returned before any existing
-        // adapter or prefix cache is changed (see this method's doc comment).
-        reject_empty_inner_layers(adapter_weights)?;
-
-        // Unload any previously loaded adapter so the slot is free.
-        self.unload_lora_adapter();
-
         // Blend on the CPU. The per-adapter scale (alpha/rank) and mixture weight
         // are folded into the B column blocks; the resulting blended adapter uses
         // an effective scale of 1.0.
         let blended = blend_lora_layer_data(adapter_weights)?;
+
+        // Unload any previously loaded adapter so the slot is free.
+        self.unload_lora_adapter();
 
         // The blended adapter has weights-already-scaled; pass scale=1.0.
         self.load_lora_adapter(blended, 1.0, None)?;

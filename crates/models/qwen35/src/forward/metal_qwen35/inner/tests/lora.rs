@@ -13,53 +13,67 @@ use super::*;
 // -----------------------------------------------------------------
 #[test]
 fn generate_with_lora_mixture_rejects_empty_inner_slice_without_unloading() {
-    let Some(_dev) = metal::Device::system_default() else {
-        return;
-    };
+    assert_mixture_refused(&[(&[], 1.0)], "empty layer slice");
+}
+
+#[test]
+fn generate_with_lora_mixture_rejects_mismatched_dimensions_without_unloading() {
+    let a = [make_valid_layer(512, 1)];
+    let b = [make_valid_layer(256, 1)];
+    assert_mixture_refused(&[(&a, 1.0), (&b, 1.0)], "mismatched dimensions");
+}
+
+#[test]
+fn generate_with_lora_mixture_rejects_non_finite_weight_without_unloading() {
+    let layers = [make_valid_layer(512, 1)];
+    assert_mixture_refused(&[(&layers, f32::NAN)], "weight at index 0 is not finite");
+}
+
+#[test]
+fn generate_with_lora_mixture_rejects_overflow_without_unloading() {
+    let mut layer = make_valid_layer(512, 1);
+    layer.b[0] = 2.0;
+    assert_mixture_refused(&[(&[layer], f32::MAX)], "non-finite weighted B");
+}
+
+fn assert_mixture_refused(inputs: &[(&[LoraLayerData], f32)], reason: &str) {
     let _gpu_guard = gpu_test_lock();
-    use crate::generation::GenerateConfig;
-
+    if !lora_batched_test_device("assert_mixture_refused") {
+        return;
+    }
     let tokenizer = single_char_vocab_tokenizer();
-    let (cfg, weights) = tiny_metal_qwen35_fixture();
-    let mut state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
+    let (mut cfg, weights) = tiny_hybrid_fixture();
+    cfg.eos_token_id = u32::MAX;
+    let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
+    let mut layer = make_valid_layer(cfg.hidden_size, 2);
+    layer.layer_idx = 3;
+    state.load_lora_adapter(vec![layer], 1.0, None).unwrap();
 
+    let slot = lattice_compute::kv_cache::CrossTurnSlotId::DEFAULT;
+    let gen_cfg = cross_turn_test_gen_cfg(9, 2);
     state
-        .load_lora_adapter(vec![make_valid_layer(cfg.hidden_size, 1)], 1.0, None)
-        .expect("valid LoRA adapter loads");
-    assert!(
-        state.has_lora_adapter(),
-        "precondition: an adapter must be loaded before the rejected call"
-    );
+        .generate_streaming_with_prefix_cache(slot, "ab", &tokenizer, &gen_cfg, |_, _| true)
+        .unwrap();
+    let entry = state.cross_turn_prefix_cache.get(slot).unwrap();
+    let prefix = entry.generic.clone();
+    assert!(prefix.represented_len > 0);
+    // Keep this allocation alive so a replacement cannot reuse its address.
+    let scratch = state.lora.as_ref().unwrap().intermediate.clone();
 
-    let gen_cfg = {
-        let mut config = GenerateConfig::default();
-        config.min_p = 0.0;
-        config.max_new_tokens = 4;
-        config.temperature = 0.0;
-        config.top_k = 1;
-        config.top_p = 1.0;
-        config.repetition_penalty = 1.0;
-        config.seed = Some(42);
-        config.stop_token_ids = (0..cfg.vocab_size as u32).collect();
-        config.enable_thinking = false;
-        config.enable_mtp = Some(false);
-        config.grammar = None;
-        config.stop_strings = vec![];
-        config.reasoning_budget = None;
-        config.logprobs = None;
-        config
-    };
-
-    let empty: &[LoraLayerData] = &[];
-    let result = state.generate_with_lora_mixture(&[(empty, 1.0)], "a", &tokenizer, &gen_cfg);
+    let err = state
+        .generate_with_lora_mixture(inputs, "a", &tokenizer, &gen_cfg)
+        .unwrap_err();
     assert!(
-        result.is_err(),
-        "an empty inner layer slice must be rejected"
+        matches!(&err, lattice_inference_core::InferenceError::InvalidInput(msg) if msg.contains(reason)),
+        "unexpected rejection: {err}"
     );
-    assert!(
-        state.has_lora_adapter(),
-        "the previously loaded adapter must survive a rejected request, \
-                 not be destroyed by the unconditional unload before blending"
+    assert_eq!(
+        (
+            state.lora.as_ref().map(|a| a.intermediate.contents()),
+            state.cross_turn_prefix_cache.get(slot).map(|e| &e.generic)
+        ),
+        (Some(scratch.contents()), Some(&prefix)),
+        "adapter and prefix must survive {reason}"
     );
 }
 
