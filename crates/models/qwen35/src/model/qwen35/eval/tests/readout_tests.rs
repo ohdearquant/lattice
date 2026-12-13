@@ -573,23 +573,24 @@ fn readout_rejects_nonfinite_returned_logits() {
     }
 }
 
+fn readout_step_state(model: &Qwen35Model) -> (Vec<GatedDeltaNetState>, KvCache, ForwardScratch) {
+    let geometry = require_qwen35_gdn_geometry(&model.config);
+    let states = (0..model.config.num_linear_attention_layers())
+        .map(|_| GatedDeltaNetState::from_geometry(&geometry))
+        .collect();
+    let cache = KvCache::new(model.config.num_full_attention_layers());
+    (states, cache, ForwardScratch::new())
+}
+
 #[test]
 fn readout_hidden_sibling_matches_original_post_norm_at_every_position() {
     let model = build_model(test_config(), 0x0A71_0C01);
     let prompt = [11, 42, 7, 7, 63, 5, 20];
     let h = model.config.hidden_size;
-    let mut original_states: Vec<GatedDeltaNetState> =
-        (0..model.config.num_linear_attention_layers())
-            .map(|_| GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&model.config)))
-            .collect();
-    let mut hidden_states: Vec<GatedDeltaNetState> =
-        (0..model.config.num_linear_attention_layers())
-            .map(|_| GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&model.config)))
-            .collect();
-    let mut original_kv = KvCache::new(model.config.num_full_attention_layers());
-    let mut hidden_kv = KvCache::new(model.config.num_full_attention_layers());
-    let mut original_scratch = ForwardScratch::new();
-    let mut hidden_scratch = ForwardScratch::new();
+    let captured = model.final_hidden_states(&prompt).unwrap();
+    assert_eq!(captured.len(), prompt.len());
+    let (mut original_states, mut original_kv, mut original_scratch) = readout_step_state(&model);
+    let (mut hidden_states, mut hidden_kv, mut hidden_scratch) = readout_step_state(&model);
     for (position, &token) in prompt.iter().enumerate() {
         model.forward_step(
             token,
@@ -610,6 +611,11 @@ fn readout_hidden_sibling_matches_original_post_norm_at_every_position() {
             &original_scratch.hidden[..h],
             &format!("post-norm hidden position={position}"),
         );
+        readout_assert_exact(
+            &captured[position],
+            &original_scratch.hidden[..h],
+            &format!("final_hidden_states position={position}"),
+        );
         if position + 1 < prompt.len() {
             original_kv.seq_len += 1;
             hidden_kv.seq_len += 1;
@@ -621,38 +627,20 @@ fn readout_hidden_sibling_matches_original_post_norm_at_every_position() {
 fn readout_hidden_sibling_does_not_access_untied_head() {
     let model = build_model(test_config(), 0x0A71_0C01);
     let h = model.config.hidden_size;
-    let mut states: Vec<GatedDeltaNetState> = (0..model.config.num_linear_attention_layers())
-        .map(|_| GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&model.config)))
-        .collect();
-    let mut cache = KvCache::new(model.config.num_full_attention_layers());
-    let mut scratch = ForwardScratch::new();
+    let (mut states, mut cache, mut scratch) = readout_step_state(&model);
     model.forward_step(11, 0, &mut states, &mut cache, &mut scratch);
     let expected = scratch.hidden[..h].to_vec();
 
     let mut head_trap_model = build_model(test_config(), 0x0A71_0C01);
     head_trap_model.config.tie_word_embeddings = false;
     head_trap_model.weights.lm_head = Some(Vec::<f32>::new().into());
-    let mut states: Vec<GatedDeltaNetState> = (0..head_trap_model
-        .config
-        .num_linear_attention_layers())
-        .map(|_| {
-            GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&head_trap_model.config))
-        })
-        .collect();
-    let mut cache = KvCache::new(head_trap_model.config.num_full_attention_layers());
-    let mut scratch = ForwardScratch::new();
+    let (mut states, mut cache, mut scratch) = readout_step_state(&head_trap_model);
     head_trap_model.forward_hidden_step(11, 0, &mut states, &mut cache, &mut scratch);
     readout_assert_exact(&scratch.hidden[..h], &expected, "hidden-only ignores head");
+    let captured = head_trap_model.final_hidden_states(&[11, 42]).unwrap();
+    readout_assert_exact(&captured[0], &expected, "final_hidden_states ignores head");
 
-    let mut states: Vec<GatedDeltaNetState> = (0..head_trap_model
-        .config
-        .num_linear_attention_layers())
-        .map(|_| {
-            GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&head_trap_model.config))
-        })
-        .collect();
-    let mut cache = KvCache::new(head_trap_model.config.num_full_attention_layers());
-    let mut scratch = ForwardScratch::new();
+    let (mut states, mut cache, mut scratch) = readout_step_state(&head_trap_model);
     let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         head_trap_model.forward_step(11, 0, &mut states, &mut cache, &mut scratch);
     }));

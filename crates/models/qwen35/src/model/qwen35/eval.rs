@@ -719,7 +719,7 @@ impl Qwen35Model {
 
         let mut hiddens = Vec::with_capacity(tokens.len());
         for (pos, &token_id) in tokens.iter().enumerate() {
-            self.forward_step(token_id, pos, &mut gdn_states, &mut kv_cache, &mut scratch);
+            self.forward_hidden_step(token_id, pos, &mut gdn_states, &mut kv_cache, &mut scratch);
             hiddens.push(scratch.hidden[..hidden].to_vec());
             if pos < tokens.len() - 1 {
                 kv_cache.seq_len += 1;
