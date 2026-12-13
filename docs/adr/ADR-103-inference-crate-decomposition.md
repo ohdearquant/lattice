@@ -1039,12 +1039,13 @@ pub const NAME: T = Type::NAME;
 ```
 
 For an associated type, the public alias names its concrete type and a private
-assertion checks identity in both directions. A public alias that projects
-through a private trait exposes the private trait in its interface.
+assertion checks identity in both directions. The assertion takes references,
+so it also holds for an associated type declared `?Sized`. A public alias that
+projects through a private trait exposes the private trait in its interface.
 
 ```rust,ignore
 pub type Name = <concrete>;
-const _: (fn(<Type as Trait>::Assoc) -> Name, fn(Name) -> <Type as Trait>::Assoc) = (|x| x, |x| x);
+const _: (fn(&<Type as Trait>::Assoc) -> &Name, fn(&Name) -> &<Type as Trait>::Assoc) = (|x| x, |x| x);
 ```
 
 Keep the original member crate-private. The facade uses the alias by its
