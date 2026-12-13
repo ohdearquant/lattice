@@ -47,9 +47,10 @@ enum Command {
     /// List cached model directories and their sizes
     #[command(
         after_help = r#"Lists immediate directories in the model cache without loading models.
-Complete means the loader's required model and tokenizer files are present;
-it does not verify their contents. BYTES sums regular-file lengths recursively.
-Symlinks are counted but not traversed, and top-level links are listed separately.
+Complete means the encoder weights and tokenizer or all pinned snapshot files
+are present. STATUS follows file links and skips size and checksum checks.
+BYTES sums regular-file lengths recursively, skipping symlinks. LINKS counts
+skipped symlinks. Top-level links get their own rows.
 PARTS counts regular files ending in .part; those files do not change STATUS."#
     )]
     List,

@@ -15,7 +15,6 @@ use lattice_inference_core::InferenceError;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
@@ -264,9 +263,7 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a vocab.txt file.
     pub fn from_file(path: &Path) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let vocab_text = crate::common::read_text_file(path)?;
         Self::from_str(&vocab_text)
     }
 
@@ -282,9 +279,7 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a `tokenizer.json` payload.
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, InferenceError> {
-        let text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let text = crate::common::read_text_file(path)?;
         Self::from_tokenizer_json_str(&text)
     }
 
@@ -352,9 +347,7 @@ impl WordPieceTokenizer {
         path: &Path,
         cache_capacity: usize,
     ) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let vocab_text = crate::common::read_text_file(path)?;
         Self::from_str_with_cache_capacity(&vocab_text, cache_capacity)
     }
 
@@ -750,22 +743,20 @@ impl WordPieceTokenizer {
 
 impl Tokenizer for WordPieceTokenizer {
     fn embedding_settings(&self) -> Option<Vec<(String, crate::common::TokenizerPolicyValue)>> {
-        use crate::common::{TokenizerPolicyValue as V, report_id, report_tokens};
-        let mut settings = vec![
-            (
-                "max_seq_len".into(),
-                V::Unsigned(self.inner.max_seq_len as u64),
-            ),
+        use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
+        let mut settings = base_settings(
+            self.inner.max_seq_len,
+            self.inner.id_to_token.len(),
+            "wordpiece-single-v4",
+        );
+        // Preserve the reported order as well as the sorted identity bytes.
+        settings.insert(
+            1,
             (
                 "max_input_chars_per_word".into(),
                 V::Unsigned(self.inner.max_input_chars_per_word as u64),
             ),
-            (
-                "vocab_size".into(),
-                V::Unsigned(self.inner.id_to_token.len() as u64),
-            ),
-            ("program".into(), V::String("wordpiece-single-v4".into())),
-        ];
+        );
         if self.inner.continuing_subword_prefix != "##" {
             settings.push((
                 "continuing_subword_prefix".into(),

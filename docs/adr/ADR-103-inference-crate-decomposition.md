@@ -631,6 +631,18 @@ Standard and tiled attention and the attention variant taxonomy join `lattice-co
    changed build inputs on the BERT hot path, so a measured A/B of those targets is required before merge. This
    amendment records the extraction and its validation obligation; it does not assert a measurement result or a
    structural waiver.
+7. **Packed BERT scratch (#2755, ADR-010).** Under `bench-internals`,
+   `multi_head_attention_batched` remains available in
+   `lattice_inference::attention::standard::bench_support`,
+   `lattice_inference::attention::bench_support` and
+   `lattice_compute::attention::standard::bench_support`. Both facade paths
+   take BERT layer weights. Compute takes attention projections. After
+   `head_dim` and before `lora` and `layer_idx`, pass eight caller-owned
+   `&mut [f32]` slices in order: `qkv`, `concat`, `output`, `q_head`,
+   `k_head`, `v_all_t`, `scores_head`, `context_head`. The fused buffer
+   and explicit head scratch let the benchmark use the encoder kernel.
+   This changes the benchmark signature only. Production APIs are unchanged.
+   `facade_api_parity` pins the signature and the two facade paths.
 
 ## Amendment 20 (2026-10-26)
 

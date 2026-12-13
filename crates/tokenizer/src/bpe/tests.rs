@@ -22,6 +22,49 @@ fn bpe_ignore_merges_prefers_exact_pretoken() {
 }
 
 #[test]
+fn recording_observes_exact_file_bytes_only_after_a_successful_parse() {
+    use std::io::Write as _;
+
+    let path = std::env::temp_dir().join(format!("lattice-bpe-record-{}.json", std::process::id()));
+    let load = |contents: Option<&[u8]>| {
+        if let Some(bytes) = contents {
+            std::fs::File::create_new(&path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        }
+        let mut seen = Vec::new();
+        let recorded = BpeTokenizer::from_tokenizer_json_recording(&path, &mut |bytes| {
+            seen.push(bytes.to_vec());
+        });
+        let plain = BpeTokenizer::from_tokenizer_json(&path);
+        if contents.is_some() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        (recorded, plain, seen)
+    };
+
+    let json = concat!(
+        r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[],"ignore_merges":true}}"#,
+        "\n"
+    );
+    let (recorded, plain, seen) = load(Some(json.as_bytes()));
+    assert_eq!(seen, [json.as_bytes().to_vec()]);
+    let ids = recorded.unwrap().tokenize_to_ids("ab");
+    assert_eq!(ids, [2]);
+    assert_eq!(ids, plain.unwrap().tokenize_to_ids("ab"));
+
+    for (case, input) in [("malformed", Some(b"{".as_slice())), ("missing", None)] {
+        let (recorded, plain, seen) = load(input);
+        assert!(seen.is_empty(), "{case} input was observed");
+        assert_eq!(
+            recorded.unwrap_err().to_string(),
+            plain.unwrap_err().to_string()
+        );
+    }
+}
+
+#[test]
 fn bpe_ignore_merges_false_and_default_use_merges() {
     for json in [
         r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[],"ignore_merges":false}}"#,

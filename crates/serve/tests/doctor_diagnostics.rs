@@ -132,6 +132,44 @@ fn doctor_cli_distinguishes_literal_escapes_from_control_characters() {
 }
 
 #[test]
+fn list_checks_presence_while_pull_and_chat_verify_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let slug = "qwen3.5-0.8b";
+    let dir = root.path().join(slug);
+    std::fs::create_dir(&dir).unwrap();
+    for name in [
+        "config.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+        "tokenizer.json",
+        "model.safetensors-00001-of-00001.safetensors",
+    ] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    let list = |status: &str, bytes: u64| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+            .arg("list")
+            .env("LATTICE_MODEL_CACHE", root.path())
+            .env("LATTICE_OFFLINE", "1")
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let row = format!("{slug:?}\t{status}\t{bytes}\t0\t0\t-\n");
+        assert!(text.ends_with(&row), "{text}");
+    };
+    list("incomplete", 0);
+    std::fs::write(dir.join("preprocessor_config.json"), [0; 390]).unwrap();
+    list("complete", 390);
+    for command in ["pull", "chat"] {
+        let error = snapshot_error(root.path(), command, slug);
+        assert!(error.starts_with("Error: Checksum mismatch"), "{error}");
+    }
+    list("complete", 390);
+}
+
+#[test]
 fn chat_and_serve_escape_model_path_errors() {
     let root = tempfile::tempdir().unwrap();
     let model = root.path().join("missing\nname\u{1b}\u{202e}é中");
