@@ -1247,21 +1247,7 @@ struct ChatScreen: View {
 
         // Resolve generation_config.json: the model dir first, then the bf16 sibling for Q4
         // models that don't ship the file alongside the weights.
-        let base = model.name
-            .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-        var dirs = [model.path]
-        if base != model.name {
-            dirs.append(LatticeBridge.modelCacheDir.appendingPathComponent(base, isDirectory: true))
-        }
-        let configURL = dirs
-            .map { $0.appendingPathComponent("generation_config.json") }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
-
-        guard let url = configURL,
-              let data = try? Data(contentsOf: url),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return }
+        guard let json = model.generationSettings else { return }
 
         if let t = json["temperature"] as? Double { store.chatTempText = trimNumber(t) }
         if let k = json["top_k"] as? Int { store.chatTopKText = String(k) }
@@ -1356,9 +1342,6 @@ struct ChatScreen: View {
         let chatMLPrompt = renderChatML(newUserText: rawUserText, enableThinking: store.chatEnableThinking)
         let useGPU = store.chatUseGPU
 
-        // For Q4 models on the GPU path: the tokenizer lives in the bf16 sibling directory.
-        // The GPU binary (chat_metal) requires --tokenizer-dir when the model dir has no
-        // tokenizer.json. CPU path (generate_lora) ignores this flag.
         var cfg = store.chatConfig(for: model)
         cfg.prompt = chatMLPrompt
         cfg.maxTokens = maxTokens

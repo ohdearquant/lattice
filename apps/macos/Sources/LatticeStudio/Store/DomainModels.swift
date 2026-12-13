@@ -91,6 +91,36 @@ struct ModelInfo: Identifiable, Equatable {
         return chatAdapters.first { $0.weightFile?.standardizedFileURL == url }
     }
 
+    var originalDirectory: URL? {
+        let folder = path.lastPathComponent
+        let lower = folder.lowercased()
+        guard format.isQuantized, let suffix = ["-q4-quarot", "-quarot-q4", "-quarot", "-q4"]
+            .first(where: { lower.hasSuffix($0) }) else { return nil }
+        let base = String(folder.dropLast(suffix.count))
+        guard !["", ".", ".."].contains(base) else { return nil }
+        return path.deletingLastPathComponent().appendingPathComponent(base, isDirectory: true)
+    }
+
+    func tokenizerSibling(for binary: LatticeBinary, environment: [String: String]) -> URL? {
+        guard !hasTokenizer,
+              binary == .latticeServe || (binary == .chatMetal && environment["LATTICE_TOKENIZER_DIR", default: ""].isEmpty),
+              let original = originalDirectory, isFile(original.appendingPathComponent("tokenizer.json"))
+        else { return nil }
+        return original
+    }
+
+    var generationSettings: [String: Any]? {
+        let name = "generation_config.json"
+        let local = path.appendingPathComponent(name)
+        let file = FileManager.default.fileExists(atPath: local.path) ? local : originalDirectory?.appendingPathComponent(name)
+        guard let file, isFile(file) else { return nil }
+        return LatticeBridge.readConfig(file)
+    }
+
+    private func isFile(_ url: URL) -> Bool {
+        (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+    }
+
     var canEmbedText: Bool {
         format == .embedding && isEmbedding && hasTokenizer && curatedCatalog.contains { $0.isEmbedding && $0.id == name.lowercased() }
     }

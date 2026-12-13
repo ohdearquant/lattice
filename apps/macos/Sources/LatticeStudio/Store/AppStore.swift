@@ -372,19 +372,6 @@ final class AppStore {
         if !model.isEmbedding { chatSelectedModelName = model.name }
     }
 
-    /// Resolve the tokenizer directory a quantized model needs: a `-q4`/`-quarot` checkpoint
-    /// ships weights only, so its tokenizer lives in the bf16 sibling directory. Mirrors
-    /// `chatConfig(for:)`. nil for a model that carries its own tokenizer.
-    func tokenizerSiblingDir(for model: ModelInfo) -> URL? {
-        guard model.format.isQuantized else { return nil }
-        let baseName = model.name
-            .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-        let siblingURL = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-        let tokenizerJSON = siblingURL.appendingPathComponent("tokenizer.json")
-        return FileManager.default.fileExists(atPath: tokenizerJSON.path) ? siblingURL : nil
-    }
-
     /// Hold `model` resident in GPU memory without sending a prompt — backs the sidebar "Load"
     /// pill. Forces GPU + flips the Chat target so the runtime pill, sidebar dot, and Chat all
     /// reflect the newly-resident model. No-op if a session for this exact model is already warm.
@@ -395,9 +382,10 @@ final class AppStore {
         warmChatSession(chatConfig(for: model))
     }
 
-    func chatConfig(for model: ModelInfo) -> GenConfig {
-        GenConfig(modelDir: model.path, tokenizerDir: chatUseGPU ? tokenizerSiblingDir(for: model) : nil,
-                  adapter: chatAdapter, prompt: "", maxTokens: 1, useGPU: chatUseGPU)
+    func chatConfig(for model: ModelInfo, environment: [String: String] = ProcessInfo.processInfo.environment) -> GenConfig {
+        let binary: LatticeBinary = chatUseGPU ? .chatMetal : .generateLora
+        return GenConfig(modelDir: model.path, tokenizerDir: model.tokenizerSibling(for: binary, environment: environment),
+                         adapter: chatAdapter, prompt: "", maxTokens: 1, useGPU: chatUseGPU)
     }
 
     /// Whether a job is currently running (drives the sidebar "Jobs" footer). The engine runs

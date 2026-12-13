@@ -30,6 +30,12 @@ design studies in the historical record.
 2. **Quantize.** Explain Q4 and QuaRot, validate the destination, offer a dry
    run and show progress and actual before/after sizes. Use `quantize_q4` and
    `quantize_quarot`.
+   For a quantized model, use a local tokenizer when present. Otherwise Chat
+   and Serve look for the tokenizer in the original folder next to the copy.
+   Chat leaves a nonempty `LATTICE_TOKENIZER_DIR` override to `chat_metal` and
+   skips the sibling lookup, while Serve ignores that variable. Look for
+   generation settings in the selected folder first. Recognize both QuaRot
+   naming orders. Remove a conversion suffix only at the end of a folder name.
 3. **Train.** Create a LoRA via `train_grad_full --save`. Choose data, layer
    scope, steps and rank. Show real train, sample and held-out negative log
    likelihood when printed, the run controls, history and saved adapter.
