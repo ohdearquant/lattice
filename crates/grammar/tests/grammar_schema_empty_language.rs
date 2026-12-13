@@ -51,6 +51,106 @@ fn assert_empty(schema: &Value) {
 }
 
 #[test]
+fn boolean_schemas_preserve_literals_and_member_paths() {
+    let bad = |schema: Value| compile_json_schema(&schema).unwrap_err().0;
+    assert_eq!(
+        bad(json!(false)),
+        "unsatisfiable schema: false accepts no value"
+    );
+    assert!(accepts(&compile(&json!(true)), "1"));
+    for literal in [json!({"const":false}), json!({"enum":[false]})] {
+        let g = compile(&literal);
+        assert!(accepts(&g, "false") && !accepts(&g, "true"));
+    }
+    let g = compile(&json!({"type":"boolean","default":false}));
+    assert!(accepts(&g, "false") && accepts(&g, "true"));
+
+    for live in [false, true] {
+        let mut schema = json!({"type":"object","properties":{"x":live}});
+        let g = compile(&schema);
+        assert!(accepts(&g, "{}"));
+        assert_eq!(accepts(&g, r#"{"x":1}"#), live);
+        schema["required"] = json!(["x"]);
+        let required = compile_json_schema(&schema);
+        assert_eq!(
+            required.as_ref().is_ok_and(|g| accepts(g, r#"{"x":1}"#)),
+            live
+        );
+        assert!(!required.as_ref().is_ok_and(|g| accepts(g, "{}")));
+        if !live {
+            assert_eq!(
+                required.unwrap_err().0,
+                r#"unsatisfiable schema: member properties["x"] accepts no value"#
+            );
+        }
+    }
+    let closed =
+        compile(&json!({"type":"object","properties":{"x":true},"additionalProperties":false}));
+    assert!(accepts(&closed, r#"{"x":false}"#) && !accepts(&closed, r#"{"y":1}"#));
+    let nested = json!({"type":"array","items":false,"minItems":1});
+    assert_eq!(
+        bad(json!({"anyOf":[false, nested, false]})),
+        "unsatisfiable schema: member items accepts no value"
+    );
+    assert!(bad(json!({"anyOf":[false,{"$ref":"#/$defs/missing"}]})).contains("$ref"));
+}
+
+#[test]
+fn boolean_items_bound_arrays_and_stop_at_gaps() {
+    for live in [false, true] {
+        let g = compile(&json!({"type":"array","items":live}));
+        assert!(accepts(&g, "[]"));
+        assert_eq!(accepts(&g, "[1]"), live);
+        let mut tuple =
+            json!({"type":"array","prefixItems":[{"const":1},live,{"const":3}],"maxItems":4});
+        let omitted = compile(&tuple);
+        tuple["items"] = json!(false);
+        let capped = compile(&tuple);
+        assert_eq!(capped.rules.len(), omitted.rules.len());
+        for (a, b) in capped.rules.iter().zip(&omitted.rules) {
+            assert_eq!((&a.name, &a.alts), (&b.name, &b.alts));
+        }
+        assert!(accepts(&capped, "[1]"));
+        assert_eq!(accepts(&capped, "[1,2,3]"), live);
+        assert!(!accepts(&capped, "[1,2,3,4]"));
+        tuple["minItems"] = json!(2);
+        if live {
+            assert!(accepts(&compile(&tuple), "[1,2]"));
+        } else {
+            assert_eq!(
+                compile_json_schema(&tuple).unwrap_err().0,
+                "unsatisfiable schema: member prefixItems[1] accepts no value"
+            );
+        }
+    }
+}
+
+#[test]
+fn boolean_branches_drop_but_false_references_still_fail() {
+    for key in ["anyOf", "oneOf"] {
+        let g = compile(&json!({key:[false, {"type":"integer"}]}));
+        assert!(accepts(&g, "1") && !accepts(&g, r#""a""#));
+        assert_empty(&json!({key:[false,false]}));
+        assert!(accepts(&compile(&json!({key:[false,true]})), r#""a""#));
+        for live in [false, true] {
+            let schema =
+                json!({"$defs":{"x":live},key:[{"$ref":"#/$defs/x","type":"string"},{"const":4}]});
+            assert_eq!(compile_json_schema(&schema).is_ok(), live, "{schema}");
+        }
+    }
+    for live in [false, true] {
+        let defs = json!({"x":live, "alias":{"$ref":"#/$defs/x"}});
+        let field = json!({"$ref":"#/$defs/alias"});
+        for schema in [
+            json!({"$defs":defs,"anyOf":[field,{"const":4}]}),
+            json!({"$defs":defs,"type":"object","properties":{"x":field}}),
+        ] {
+            assert_eq!(compile_json_schema(&schema).is_ok(), live, "{schema}");
+        }
+    }
+}
+
+#[test]
 fn impossible_roots_fail_compilation() {
     for schema in [
         impossible(),

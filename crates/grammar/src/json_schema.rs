@@ -176,14 +176,25 @@ pub struct SchemaError(pub String);
 const UNSATISFIABLE_TYPED_LITERAL: &str = "unsatisfiable typed non-string literal intersection";
 
 enum CompileError {
-    EmptyLiteralIntersection { path: Vec<String>, fatal: bool },
+    Empty {
+        path: Vec<String>,
+        fatal: bool,
+        reason: &'static str,
+    },
     Schema(SchemaError),
 }
 
-const EMPTY_LITERAL: CompileError = CompileError::EmptyLiteralIntersection {
-    path: Vec::new(),
-    fatal: false,
-};
+const EMPTY_LITERAL: CompileError = CompileError::empty(UNSATISFIABLE_TYPED_LITERAL);
+
+impl CompileError {
+    const fn empty(reason: &'static str) -> Self {
+        Self::Empty {
+            path: Vec::new(),
+            fatal: false,
+            reason,
+        }
+    }
+}
 
 impl From<SchemaError> for CompileError {
     fn from(error: SchemaError) -> Self {
@@ -194,9 +205,11 @@ impl From<SchemaError> for CompileError {
 impl From<CompileError> for SchemaError {
     fn from(error: CompileError) -> Self {
         match error {
-            CompileError::EmptyLiteralIntersection { mut path, .. } => {
+            CompileError::Empty {
+                mut path, reason, ..
+            } => {
                 if path.is_empty() {
-                    return Self(UNSATISFIABLE_TYPED_LITERAL.to_string());
+                    return Self(reason.into());
                 }
                 path.reverse();
                 Self(format!(
@@ -482,9 +495,9 @@ impl<'a> CompileCtx<'a> {
         }
         let mut result = self.compile_schema_inner(schema);
         self.depth -= 1;
-        // Even a malformed $ref key prevents treating this as a proven empty literal.
+        // Even a malformed $ref key prevents treating this as a proven empty branch.
         if schema.get("$ref").is_some()
-            && let Err(CompileError::EmptyLiteralIntersection { fatal, .. }) = &mut result
+            && let Err(CompileError::Empty { fatal, .. }) = &mut result
         {
             *fatal = true;
         }
@@ -504,18 +517,19 @@ impl<'a> CompileCtx<'a> {
         // every sibling. Zero alternatives and one epsilon alternative differ.
         let alts = match schema.map(|sub| self.compile_schema(sub)) {
             Some(Ok(alts)) => Some(alts),
-            Some(Err(CompileError::EmptyLiteralIntersection { mut path, fatal })) => {
-                if fatal || (required && missing.is_none()) {
+            Some(Err(mut error)) => {
+                let CompileError::Empty { path, fatal, .. } = &mut error else {
+                    return Err(error);
+                };
+                if *fatal || (required && missing.is_none()) {
                     path.push(location());
-                    let error = CompileError::EmptyLiteralIntersection { path, fatal };
-                    if fatal {
+                    if *fatal {
                         return Err(error);
                     }
                     *missing = Some(error);
                 }
                 None
             }
-            Some(Err(error)) => return Err(error),
             None => Some(self.any_value_alts()),
         };
         let member = alts.as_ref().map(|_| id);
@@ -729,18 +743,21 @@ impl<'a> CompileCtx<'a> {
         for sub in other_subs {
             match self.compile_schema(sub) {
                 Ok(alts) => merged.extend(alts),
-                Err(CompileError::EmptyLiteralIntersection { path, fatal: false }) => {
-                    if dropped.as_ref().is_none_or(Vec::is_empty) {
-                        dropped = Some(path);
+                Err(error @ CompileError::Empty { fatal: false, .. }) => {
+                    if let Some(CompileError::Empty { path, .. }) = &dropped
+                        && !path.is_empty()
+                    {
+                        continue;
                     }
+                    dropped = Some(error);
                 }
                 Err(error) => return Err(error),
             }
         }
         if merged.is_empty()
-            && let Some(path) = dropped
+            && let Some(error) = dropped
         {
-            return Err(CompileError::EmptyLiteralIntersection { path, fatal: false });
+            return Err(error);
         }
         Ok(merged)
     }
@@ -786,6 +803,11 @@ impl<'a> CompileCtx<'a> {
     }
 
     fn compile_schema_inner(&mut self, schema: &'a Value) -> Result<Vec<Alt>, CompileError> {
+        if matches!(schema, Value::Bool(false)) {
+            return Err(CompileError::empty(
+                "unsatisfiable schema: false accepts no value",
+            ));
+        }
         // Handle `$ref` siblings before keyword dispatch: object-field
         // conjunctions are merged, while unrepresentable supported narrowing
         // keywords fail closed instead of widening the schema.
@@ -1378,6 +1400,11 @@ impl<'a> CompileCtx<'a> {
         for _ in 0..=MAX_SCHEMA_DEPTH {
             chain_forces_string |= ref_sub_forces_string(current);
             let Some(ref_str) = current.get("$ref").and_then(Value::as_str) else {
+                // A string-forcing sibling must not turn a reference to false
+                // into a silently dropped non-string branch.
+                if matches!(current, Value::Bool(false)) {
+                    return Ok(RefStr::NotString);
+                }
                 let terminal = ref_terminal_string_class_of(
                     current,
                     chain_forces_string && chain_type_allows_string && chain_allows_recovery,
