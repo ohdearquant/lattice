@@ -66,7 +66,7 @@ impl MetalChatBackend {
         gen_cfg: &lattice_inference::GenerateConfig,
     ) -> Result<lattice_inference::GenerateOutput, lattice_inference::error::InferenceError> {
         let Self { state, tokenizer } = self;
-        generate_checked(tokenizer, state.max_context(), prompt, || {
+        generate_checked(tokenizer, state.max_context(), prompt, gen_cfg, || {
             state.generate(prompt, tokenizer, gen_cfg)
         })
     }
@@ -98,11 +98,13 @@ impl Backend {
         gen_cfg: &lattice_inference::GenerateConfig,
     ) -> Result<lattice_inference::GenerateOutput, lattice_inference::InferenceError> {
         match self {
-            Self::Cpu(model) => {
-                generate_checked(model.tokenizer(), model.max_context(), prompt, || {
-                    model.generate(prompt, gen_cfg)
-                })
-            }
+            Self::Cpu(model) => generate_checked(
+                model.tokenizer(),
+                model.max_context(),
+                prompt,
+                gen_cfg,
+                || model.generate(prompt, gen_cfg),
+            ),
             #[cfg(feature = "metal-gpu")]
             Self::Metal(model) => model.generate(prompt, gen_cfg),
         }
@@ -113,6 +115,7 @@ fn generate_checked(
     tokenizer: &lattice_inference::BpeTokenizer,
     limit: usize,
     prompt: &str,
+    gen_cfg: &lattice_inference::GenerateConfig,
     generate: impl FnOnce() -> Result<
         lattice_inference::GenerateOutput,
         lattice_inference::InferenceError,
@@ -126,13 +129,37 @@ fn generate_checked(
             "prompt ({prompt_tokens} tokens) exceeds model context window ({limit})"
         )));
     }
+    if let Some(budget) = gen_cfg.effective_reasoning_budget().filter(|&v| v > 0) {
+        lattice_serve::serve::contract::validate_context_window_with_budget(
+            prompt_tokens,
+            gen_cfg.max_new_tokens,
+            Some(budget),
+            limit,
+        )
+        .map_err(|error| {
+            lattice_inference::InferenceError::InvalidInput(error.message().to_owned())
+        })?;
+    }
     generate()
 }
 
 #[allow(clippy::field_reassign_with_default)]
+fn chat_config(
+    max_tokens: usize,
+    temperature: f32,
+    reasoning_budget: usize,
+) -> lattice_inference::GenerateConfig {
+    let mut cfg = lattice_inference::GenerateConfig::default();
+    cfg.max_new_tokens = max_tokens;
+    cfg.temperature = temperature;
+    cfg.reasoning_budget = (reasoning_budget > 0).then_some(reasoning_budget);
+    cfg
+}
+
 pub(crate) fn run_chat(
     model_path: &str,
     max_tokens: usize,
+    reasoning_budget: usize,
     temperature: f32,
     tokenizer_dir: Option<&str>,
     prompt: Option<&str>,
@@ -207,9 +234,7 @@ pub(crate) fn run_chat(
             std::process::exit(1);
         }
     };
-    let mut gen_cfg = lattice_inference::GenerateConfig::default();
-    gen_cfg.max_new_tokens = max_tokens;
-    gen_cfg.temperature = temperature;
+    let gen_cfg = chat_config(max_tokens, temperature, reasoning_budget);
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -358,6 +383,39 @@ mod tests {
     }
 
     #[test]
+    fn chat_reasoning_budget_checks_the_full_prompt_before_decode() {
+        let model = tiny_zero_model_with_context(64);
+        let disabled = chat_config(8, 0.25, 0);
+        assert_eq!(disabled.reasoning_budget, None);
+        let cfg = chat_config(8, 0.25, 6);
+        assert_eq!(cfg.effective_reasoning_budget(), Some(6));
+        assert_eq!(cfg.max_new_tokens, 8);
+        assert_eq!(cfg.temperature, 0.25);
+        assert_eq!(cfg.effective_decode_cap(), 15);
+        let tokenizer = model.tokenizer();
+        for (n, config) in [
+            (50, cfg),
+            (1, chat_config(8, 0.25, usize::MAX)),
+            (1, chat_config(usize::MAX, 0.25, 1)),
+        ] {
+            let result = generate_checked(tokenizer, 64, &"a".repeat(n), &config, || {
+                panic!("over budget")
+            });
+            assert!(
+                matches!(result, Err(InferenceError::InvalidInput(s)) if s.contains("reasoning_budget"))
+            );
+        }
+        for (n, config) in [(64, disabled), (49, chat_config(8, 0.25, 6))] {
+            let prompt = "a".repeat(n);
+            let output = generate_checked(tokenizer, 64, &prompt, &config, || {
+                model.generate(&prompt, &count_only())
+            })
+            .unwrap();
+            assert_eq!(output.prompt_tokens, n);
+        }
+    }
+
+    #[test]
     fn chat_guard_refuses_before_generation_with_metal_tokenizer_cap() {
         let model = tiny_zero_model_with_context(8192);
         let tokenizer = model.tokenizer();
@@ -366,7 +424,7 @@ mod tests {
         for n in [limit + 1, limit + 137] {
             let prompt = "a".repeat(n);
             let mut called = false;
-            let result = generate_checked(tokenizer, limit, &prompt, || {
+            let result = generate_checked(tokenizer, limit, &prompt, &count_only(), || {
                 called = true;
                 model.generate(&prompt, &count_only())
             });
@@ -376,7 +434,7 @@ mod tests {
         }
         for n in [1, limit] {
             let prompt = "a".repeat(n);
-            let output = generate_checked(tokenizer, limit, &prompt, || {
+            let output = generate_checked(tokenizer, limit, &prompt, &count_only(), || {
                 model.generate(&prompt, &count_only())
             })
             .unwrap();
@@ -392,7 +450,9 @@ mod tests {
             .split("enum Backend {")
             .next()
             .unwrap();
-        assert!(source.contains("generate_checked(tokenizer, state.max_context(), prompt, ||"));
+        assert!(
+            source.contains("generate_checked(tokenizer, state.max_context(), prompt, gen_cfg, ||")
+        );
         assert!(source.contains("state.generate(prompt, tokenizer, gen_cfg)"));
         assert_eq!(MetalChatBackend::MAX_CACHE_LEN, 4096);
     }

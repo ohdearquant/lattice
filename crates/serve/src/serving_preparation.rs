@@ -33,36 +33,17 @@ pub(crate) trait RequestPreparation: Send + Sync {
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
     ) -> Result<PreparedCpuChat, ApiError> {
-        let (mut prepared, enable_thinking) = self.prepare_lattice_with_thinking(
-            req,
-            model_id,
-            default_max_tokens,
-            max_tokens_cap,
-            false,
-        )?;
-        let stop_strings = std::mem::take(&mut prepared.stop_strings);
-        let mut config = self.lattice_generate_config(
-            prepared.max_tokens,
-            prepared.temperature,
-            prepared.top_p,
-            prepared.seed,
-            stop_strings,
-            prepared.reasoning_budget,
-            prepared.logprobs,
-            enable_thinking,
-        );
-        config.total_token_cap = prepared.total_token_cap;
-        Ok(PreparedCpuChat { prepared, config })
+        self.prepare_lattice_with_config(req, model_id, defaults, max_tokens_cap, false)
     }
 
     fn prepare_lattice_with_thinking(
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
         vision_supported: bool,
     ) -> Result<(PreparedChatRequest, bool), ApiError>;
@@ -71,14 +52,14 @@ pub(crate) trait RequestPreparation: Send + Sync {
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
         vision_supported: bool,
     ) -> Result<PreparedCpuChat, ApiError> {
         let (mut prepared, enable_thinking) = self.prepare_lattice_with_thinking(
             req,
             model_id,
-            default_max_tokens,
+            defaults,
             max_tokens_cap,
             vision_supported,
         )?;
@@ -147,6 +128,10 @@ impl PreparationHandle {
         Self { inner }
     }
 
+    pub(crate) fn provider(&self) -> &dyn RequestPreparation {
+        self.inner.as_ref()
+    }
+
     /// Tokenize with the same tokenizer used by worker execution.
     pub fn tokenize_len(&self, prompt: &str) -> usize {
         self.inner.tokenize_len(prompt)
@@ -170,8 +155,12 @@ impl PreparationHandle {
         default_max_tokens: usize,
         max_tokens_cap: usize,
     ) -> Result<PreparedCpuChat, ApiError> {
-        self.inner
-            .prepare_cpu(req, model_id, default_max_tokens, max_tokens_cap)
+        self.inner.prepare_cpu(
+            req,
+            model_id,
+            GenerationDefaults::standard(default_max_tokens),
+            max_tokens_cap,
+        )
     }
 
     /// Run the CLI's render, tokenize and context check before stop parsing.
@@ -187,7 +176,7 @@ impl PreparationHandle {
             .prepare_lattice_with_thinking(
                 req,
                 model_id,
-                default_max_tokens,
+                GenerationDefaults::standard(default_max_tokens),
                 max_tokens_cap,
                 vision_supported,
             )
@@ -207,7 +196,7 @@ impl PreparationHandle {
         self.inner.prepare_lattice_with_config(
             req,
             model_id,
-            default_max_tokens,
+            GenerationDefaults::standard(default_max_tokens),
             max_tokens_cap,
             vision_supported,
         )
