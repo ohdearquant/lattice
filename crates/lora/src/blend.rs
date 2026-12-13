@@ -16,8 +16,9 @@ use crate::{
 /// # Errors
 ///
 /// Returns a validation error for rank overflow, rank-cap violations,
-/// disagreement with `rank_total`, invalid source lengths, or allocation
-/// size overflow. The caller retains its own grouping and dimension checks.
+/// disagreement with `rank_total`, invalid source lengths, allocation size
+/// overflow or a non-finite weighted B entry. The caller retains its own
+/// grouping and dimension checks.
 pub fn blend_effective_weights<'a, I>(
     ctx: &str,
     entries: I,
@@ -38,7 +39,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns a validation error when rank, buffer lengths or output sizes are invalid.
+/// Returns a validation error for the same conditions as [`blend_effective_weights`].
 pub fn blend_layer_effective_weights(
     ctx: &str,
     entries: &[(&LoraLayer, f32)],
@@ -56,7 +57,7 @@ pub fn blend_layer_effective_weights(
 ///
 /// # Errors
 ///
-/// Returns a validation error when rank, buffer lengths or output sizes are invalid.
+/// Returns a validation error for the same conditions as [`blend_effective_weights`].
 pub fn blend_layer_data_effective_weights(
     ctx: &str,
     entries: &[(&LoraLayerData, f32)],
@@ -131,18 +132,25 @@ fn blend_slice<T: Factor>(
 
     let mut b_blend = vec![0.0f32; b_buf_len];
     let mut col_offset = 0usize;
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let (_, b, r_e, eff_weight) = entry.parts();
         if r_e != 0 {
             // Validated lengths give exactly d_out rows on both sides; the
             // checked rank sum bounds each destination column slice.
+            let mut finite = true;
             for (dst, src) in b_blend
                 .chunks_exact_mut(rank_total)
                 .zip(b.chunks_exact(r_e))
             {
                 for (output, value) in dst[col_offset..col_offset + r_e].iter_mut().zip(src) {
                     *output = eff_weight * *value;
+                    finite &= output.is_finite();
                 }
+            }
+            if !finite {
+                return Err(LoraError::Validation(format!(
+                    "{ctx}: entry {idx} has a non-finite weighted B value"
+                )));
             }
         }
         col_offset += r_e;
