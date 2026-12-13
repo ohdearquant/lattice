@@ -721,14 +721,19 @@ fn snapshot_model_dir(
         return Ok((directory.into(), true));
     }
 
-    let dir = lattice_model_io::default_cache_dir()
-        .map_err(|e| e.to_string())?
-        .join(model.to_string());
+    let (root, custom) = match std::env::var("LATTICE_MODEL_CACHE") {
+        Ok(path) => (path.into(), true),
+        Err(reason) => (
+            lattice_model_io::default_cache_dir().map_err(|e| e.to_string())?,
+            matches!(reason, std::env::VarError::NotUnicode(_)),
+        ),
+    };
+    let dir = root.join(model.to_string());
     if dir.join("model.safetensors").exists()
         || (model != EmbeddingModel::EmbeddingGemma2
             && dir.join("model.safetensors.index.json").exists())
     {
-        Ok((dir, std::env::var_os("LATTICE_MODEL_CACHE").is_some()))
+        Ok((dir, custom))
     } else {
         Err(format!(
             "{model} not found at {}. Download it with:\n  embed --model {model} --download-only",
@@ -884,7 +889,7 @@ mod tests {
     fn snapshot_paths_prefer_explicit_directories_over_the_cache() {
         const CHILD: &str = "LATTICE_SNAPSHOT_PATH_TEST";
         let Some(mode) = std::env::var_os(CHILD) else {
-            for mode in ["decoy", "cache", "override"] {
+            for mode in ["decoy", "cache", "zero", "override"] {
                 let root = tempfile::tempdir().unwrap();
                 let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
                 cmd.arg("snapshot_paths_prefer_explicit_directories_over_the_cache")
@@ -895,6 +900,8 @@ mod tests {
                     .env_remove("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR");
                 if mode == "decoy" {
                     cmd.env("HOME", root.path().join("decoy"));
+                } else if mode == "zero" {
+                    cmd.current_dir(root.path()).env("LATTICE_MODEL_CACHE", "0");
                 } else if mode == "override" {
                     cmd.env("LATTICE_QWEN_MODEL_DIR", "custom-qwen")
                         .env("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR", "custom-gemma");
