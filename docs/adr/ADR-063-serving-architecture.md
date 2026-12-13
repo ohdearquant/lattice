@@ -716,6 +716,67 @@ HTTP status codes: `400` for bad requests, `401` for auth failures, `404` for un
 
 ### D6: Anthropic Messages API (`POST /v1/messages`)
 
+#### Amendment to D1, D3 and D6 for text Messages
+
+For #94 (P6), the following rules take precedence over the flag in D1, the D3 sketches
+and the D6 tables. They follow ADR-080 C2 and C3.
+
+1. Register `POST /v1/messages` beside `/v1/chat/completions` on both `lattice serve`
+   and `lattice_serve`, without a flag. Support the Qwen3.5 text provider first. Refuse
+   unsupported providers and automatic routing explicitly before submitting work.
+   Never silently fall back to a base model. Leave OpenAI behavior unchanged.
+   The route has the same bind address and the same access rule as
+   `/v1/chat/completions` on that listener and adds none of its own. The `x-api-key`
+   and `anthropic-version` request headers are accepted and not interpreted today.
+   When key authentication lands, `x-api-key` is checked by the same rule as the
+   Bearer token.
+2. Put the adapter in one private `messages` module inside `lattice_serve::serve`,
+   with one documented, doc-hidden entry point for the binaries. Use the existing
+   preparation and serving handle for one generation. Share the provider template,
+   model and context checks, admission, cancellation and metrics. Keep the current
+   dependencies and public chat and generation types.
+3. Require JSON, the served model name, positive integer `max_tokens` and a nonempty
+   list of user and assistant turns ending in a user turn. Accept strings and arrays
+   of text blocks. Prepend the optional top-level `system` exactly once. Bound the
+   body and arrays before materializing content and count the system turn toward
+   message and byte limits. Reject misplaced system turns, tools, images, duplicate
+   and unknown fields. For `metadata.user_id` record only presence. Never log its value.
+4. Disable thinking and enforce `max_tokens` as the total output cap. Accept a
+   `thinking` field that is absent or has `type` `disabled`. Refuse any other
+   `thinking` value by name with HTTP 400, never ignore it. Missing
+   `max_tokens` returns HTTP 400. Default `temperature` to 1.0. Validate it and `top_p`.
+   Forward a supplied positive `top_k` explicitly to the generation config.
+   The unified OpenAI profile ignores it. Apply the shared limits to nonempty
+   `stop_sequences`. An empty list requests no custom stops.
+5. Default to JSON. For `stream: true`, use the D3 event order with one text
+   block, zero or more text deltas and no `[DONE]`. Count the rendered prompt
+   with the provider tokenizer. Send that count in `message_start` and cumulative
+   generated tokens in `message_delta`. Check both against the completed generation.
+   JSON and streaming agree on text, usage and termination. Return admission
+   errors before starting SSE. After streaming starts, end failures with a typed
+   error and no success event. Cancel on disconnect. Every error returned before
+   streaming starts, and every error in JSON mode, uses the Messages error envelope
+   (`type` `error` and an `error` object with `type` and `message`) with the status
+   codes listed above D6. The message carries no engine text, prompt content or
+   metadata value.
+6. For custom stops, replay the retained token IDs through the existing incremental
+   detokenizer. Check for the earliest match **before** flushing incomplete UTF-8.
+   Only if none matched, flush and check again. Break equal offsets by request order.
+   Require the resulting visible prefix to equal the engine text. Report
+   `stop_sequence` and the matched string even for a match on the final flush.
+   Otherwise use `end_turn` for EOS or a stop token and `max_tokens` for budget
+   exhaustion, with a null sequence. Treat inconsistent output and unexpected exits
+   as errors. Skip replay when no custom stops were requested.
+
+One token containing bytes `61 c3` with stops `["a\uFFFD", "a"]` matches `"a"` before the
+unfinished character is flushed. Flushing first changes the answer. In the #94
+synthetic sweep (18 token pieces, lengths zero through three, 25 stop lists),
+flushing first disagreed with stepwise decoding in 759 of 154,375 cases. Checking
+before the flush and then on the tail agreed throughout. Require engine tests for
+both boundaries. Run ordinary and streaming Python SDK calls against both
+listeners with only the base URL changed, and again with a key set in the client.
+All of them succeed today.
+
 #### Supported request fields (v1)
 
 | Field            | v1 behavior                                                 |
