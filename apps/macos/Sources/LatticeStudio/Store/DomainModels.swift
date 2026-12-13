@@ -421,6 +421,7 @@ final class LiveRun {
     var inputBytes: Int64?
     var outputBytes: Int64?
     var cancelled = false
+    var chatExample: (modelArgs: [String], command: String)?
     var finalizing = false
     var isActive: Bool { status == .running || status == .paused }
 

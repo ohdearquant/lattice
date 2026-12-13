@@ -193,6 +193,17 @@ final class AppStore {
         return !isChatModelLoading && residentModel?.id == model.id && residentAdapter == chatAdapter
     }
 
+    var chatCommand: String? {
+        guard let model = model(named: chatSelectedModelName), model.supportsChat(useGPU: chatUseGPU) else { return nil }
+        if chatUseGPU {
+            guard loadedForChat(model), chatSessionModelPath == model.path.path else { return nil }
+            return chatSessionHandle?.liveCommand
+        }
+        guard let run = liveRun(matching: [.chat]), run.status == .done, !run.cancelled,
+              let example = run.chatExample, example.modelArgs == chatConfig(for: model).modelArgs else { return nil }
+        return example.command
+    }
+
     var residentWeights: String { residentAdapter?.name ?? "Base" }
 
     /// True when a warm chat_metal serve process is resident and holding the model in GPU memory.
@@ -416,7 +427,11 @@ final class AppStore {
             run.appendLog("error: could not resolve `\(bin.binName)` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR.")
             return run
         }
-        let arguments = kind == .embed ? "[\(run.embedConfig?.labels.count ?? 0) local items]" : args.joined(separator: " ")
+        let arguments = switch kind {
+        case .chat: "[private prompt]"
+        case .embed: "[\(run.embedConfig?.labels.count ?? 0) local items]"
+        default: args.joined(separator: " ")
+        }
         run.appendLog("$ \(spec.executable.lastPathComponent) \(arguments)")
 
         if let prior = handle, prior.isRunning {
@@ -431,6 +446,9 @@ final class AppStore {
         h.onEvent = { [weak self] ev in self?.consume(ev, into: run) }
         do {
             try h.start(spec, env: run.embedConfig?.environment)
+            if case .generateLora = bin, kind == .chat, let command = spec.command(samplePrompt: true) {
+                run.chatExample = (Array(args.prefix { $0 != "--prompt" }), command)
+            }
             // Register AFTER a successful start so we never record a pid that never launched.
             let pid = h.pid
             RunRegistry.register(
@@ -683,7 +701,7 @@ final class AppStore {
 
         let h = RunHandle()
         do {
-            try h.start(spec)
+            try h.start(spec, recordLaunch: true)
         } catch {
             chatLoadError = "launch failed: \(error.localizedDescription)"
             return false

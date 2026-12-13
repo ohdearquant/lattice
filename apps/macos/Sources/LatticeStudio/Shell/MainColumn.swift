@@ -17,57 +17,16 @@ struct MainColumn: View {
             verbTabBar
             Rectangle().fill(Theme.Palette.hairline).frame(height: 1)
             tabBody
-            if let cmd = cliCommand {
-                CLIFooter(command: cmd, caption: cliCaption)
-            }
+            footer
         }
         .background(Theme.Palette.canvas)
     }
 
-    // MARK: CLI footer helpers
-    //
-    // Derive the `lattice ...` command that mirrors the current GUI configuration so the footer
-    // can show exactly what the engine would receive. Honest-nil for tabs with no CLI equivalent.
-
-    /// The `lattice` CLI command string for the active tab, or nil when the tab has no equivalent.
-    private var cliCommand: String? {
-        switch store.selection {
-        case .chat:
-            if store.chatAdapter != nil { return nil }
-            let model = store.chatSelectedModelName.isEmpty
-                ? (store.targetModel?.name ?? "model")
-                : store.chatSelectedModelName
-            let thinkFlag = store.chatEnableThinking ? "--think " : ""
-            let budget = store.chatReasoningBudgetText
-            let temp   = store.chatTempText
-            let topk   = store.chatTopKText
-            let topp   = store.chatTopPText
-            // Build the command; coalesce any accidental doubled spaces from an empty thinkFlag.
-            let raw = "lattice chat \(model) \(thinkFlag)--reasoning-budget \(budget) --temperature \(temp) --top-k \(topk) --top-p \(topp)"
-            return raw.replacingOccurrences(of: "  ", with: " ")
-
-        case .serve:
-            // Mirrors ServeController.start(): it launches the standalone `lattice_serve`
-            // binary with `--model <path> --port <port>` (no `--host` — the daemon always
-            // binds 127.0.0.1), so the footer must match that shape, not the `lattice`
-            // CLI's unrelated `serve` subcommand.
-            let modelPath = store.serve?.servingModelPath?.path
-                ?? store.targetModel?.path.path
-                ?? "<model-path>"
-            let port = store.serve?.port ?? 11435
-            return "lattice_serve --model \(modelPath) --port \(port)"
-
-        case .quantize, .train, .inspect, .embed:
-            return nil
-        }
-    }
-
-    /// Short caption shown trailing-right of the footer strip.
-    private var cliCaption: String? {
-        switch store.selection {
-        case .chat:   return "streaming from local subprocess"
-        case .serve:  return store.serve?.endpoint ?? "http://127.0.0.1:11435/v1"
-        default:      return nil
+    @ViewBuilder private var footer: some View {
+        if store.selection == .chat, let command = store.chatCommand {
+            CLIFooter(command: command, caption: store.chatUseGPU ? "Start a Metal session" : "Last CPU run · sample prompt")
+        } else if store.selection == .serve, let server = store.serve, let command = server.launchCommand {
+            CLIFooter(command: command, caption: server.endpoint)
         }
     }
 

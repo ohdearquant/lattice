@@ -141,6 +141,12 @@ Show when the embedding model comes from
 `LATTICE_SERVE_EMBEDDING_MODEL` and let an explicit local choice
 take precedence.
 
+### Copy Command
+
+Copy the local process launch from the bridge. Distinguish a session launch
+from a turn. A one-shot example substitutes a sample prompt. Never put a
+conversation in this footer.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).

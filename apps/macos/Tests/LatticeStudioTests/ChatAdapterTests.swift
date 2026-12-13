@@ -258,4 +258,72 @@ import XCTest
         XCTAssertEqual(turn.status, .failed)
         XCTAssertFalse(store.isChatModelLoading)
     }
+
+    func testLaunchFooterOnlyTracksReadyMatchingMetalWeights() throws {
+        let (store, model, adapter, _) = try fixture()
+        store.chatSelectedModelName = model.name
+        store.chatUseGPU = true
+        let handle = RunHandle()
+        try handle.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []), recordLaunch: true)
+        store.installChatSession(handle, for: store.chatConfig(for: model), turn: nil)
+        XCTAssertNil(store.chatCommand)
+        handle.onEvent?(.ready)
+        XCTAssertEqual(store.chatCommand, "/bin/cat")
+        store.chatAdapter = adapter
+        XCTAssertNil(store.chatCommand)
+        store.chatAdapter = nil
+        XCTAssertEqual(store.chatCommand, "/bin/cat")
+        handle.stop()
+        XCTAssertNil(store.chatCommand)
+    }
+
+    func testCommandPreservesLaunchAndRedactsPromptBeforeQuoting() throws {
+        var spec = LaunchSpec(executable: URL(fileURLWithPath: "/tmp/O'Neil/bin/cargo"),
+                              arguments: ["run", "--bin", "generate_lora", "--", "--model-dir", "/tmp/Blue $x; *",
+                                          "--prompt", "private\nconversation", "--max-tokens", "8", "--json"],
+                              cwd: URL(fileURLWithPath: "/tmp/Blue sky"))
+        XCTAssertNil(spec.command())
+        let command = try XCTUnwrap(spec.command(samplePrompt: true))
+        XCTAssertEqual(command, #"(cd -- '/tmp/Blue sky' && '/tmp/O'\''Neil/bin/cargo' run --bin generate_lora -- --model-dir '/tmp/Blue $x; *' --prompt 'Hello, Lattice!' --max-tokens 8 --json)"#)
+        spec.arguments = ["--json", "--serve", "--tokenizer-dir", "/tmp/x", "--lora", "/tmp/one two.safetensors"]
+        XCTAssertTrue(try XCTUnwrap(spec.command()).hasSuffix("--json --serve --tokenizer-dir /tmp/x --lora '/tmp/one two.safetensors')"))
+        spec.cwd = nil
+        spec.arguments = ["--model-dir", "=foo", "--lora", "/a/$(sample) & [].safetensors"]
+        XCTAssertTrue(try XCTUnwrap(spec.command()).hasSuffix("--model-dir '=foo' --lora '/a/$(sample) & [].safetensors'"))
+        for args in [["--prompt"], ["--prompt=private"], ["--prompt", "--prompt"], ["--model-dir", "a\nb"],
+                     ["--model-dir", "a\u{202E}b"]] {
+            spec.arguments = args
+            XCTAssertNil(spec.command())
+            XCTAssertNil(spec.command(samplePrompt: true))
+        }
+    }
+
+    func testOneShotExampleRequiresSuccessfulMatchingModelAndWeights() throws {
+        let (store, model, adapter, _) = try fixture()
+        store.chatSelectedModelName = model.name
+        let run = LiveRun(kind: .chat, modelName: model.name)
+        XCTAssertTrue(store.begin(run))
+        var config = store.chatConfig(for: model)
+        config.prompt = "private text with --prompt and 'quotes'"
+        let launch = LaunchSpec(executable: URL(fileURLWithPath: "/bin/generate_lora"), arguments: config.args)
+        let example = try XCTUnwrap(launch.command(samplePrompt: true))
+        XCTAssertTrue(example.contains("--prompt 'Hello, Lattice!'"))
+        XCTAssertFalse(example.contains("private"))
+        XCTAssertTrue(launch.arguments.contains(config.prompt))
+        run.chatExample = (config.modelArgs, example)
+        XCTAssertNil(store.chatCommand)
+        run.status = .done
+        XCTAssertEqual(store.chatCommand, example)
+        store.chatAdapter = adapter
+        XCTAssertNil(store.chatCommand)
+        store.chatAdapter = nil
+        store.chatSelectedModelName = "other"
+        XCTAssertNil(store.chatCommand)
+        store.chatSelectedModelName = model.name
+        store.chatUseGPU = true
+        XCTAssertNil(store.chatCommand)
+        store.chatUseGPU = false
+        run.cancelled = true
+        XCTAssertNil(store.chatCommand)
+    }
 }

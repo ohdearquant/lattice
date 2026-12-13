@@ -138,6 +138,7 @@ final class ServeController {
         return f
     }()
 
+    var launchCommand: String? { handle?.liveCommand }
     var isRunning: Bool { handle?.isRunning == true }
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
@@ -197,7 +198,7 @@ final class ServeController {
             }
         }
         do {
-            try h.start(spec)
+            try h.start(spec, recordLaunch: true)
             handle = h
             servingModelName = model.name
             servingModelPath = model.path

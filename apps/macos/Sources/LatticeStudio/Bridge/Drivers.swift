@@ -630,29 +630,14 @@ extension AppStore {
     @discardableResult
     @MainActor
     func runGenerate(_ config: GenConfig) -> LiveRun {
-        // Derive a display name: prefer the explicit dir/model name, fall back to prompt prefix.
-        let modelName: String
-        if let dir = config.modelDir {
-            modelName = dir.lastPathComponent
-        } else if let name = config.model {
-            modelName = name
-        } else {
-            let prefix = config.prompt.prefix(24)
-            modelName = prefix.isEmpty ? "generate_lora" : "\(prefix)…"
-        }
+        let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
+        let modelName = config.modelDir?.lastPathComponent ?? config.model ?? binary.binName
         if let error = config.adapterError(in: models) {
             let run = LiveRun(kind: .chat, modelName: modelName)
             run.status = .failed
             run.failureReason = error
             return run
         }
-        let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
-        return launch(
-            binary,
-            args: config.args,
-            kind: .chat,
-            model: modelName,
-            totalSteps: nil
-        )
+        return launch(binary, args: config.args, kind: .chat, model: modelName)
     }
 }
