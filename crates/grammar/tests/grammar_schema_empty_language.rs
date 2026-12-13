@@ -119,15 +119,27 @@ fn impossible_items_preserve_only_empty_arrays() {
 
 #[test]
 fn tuple_continuations_respect_both_bounds_and_position() {
-    let forms = ["[]", "[1]", "[1,2]", "[1,2,3]", "[1,2,3,4]", "[1,2,3,4,4]"];
-    for min in 0..=3 {
-        for max in [Some(3), Some(4), None] {
+    let forms = [
+        "[]",
+        "[1]",
+        "[1,2]",
+        "[1,2,3]",
+        "[1,2,3,4]",
+        "[1,2,3,4,4]",
+        "[1,2,3,4,4,4]",
+    ];
+    for min in 0..=5 {
+        for max in [Some(3), Some(4), Some(5), None] {
             let mut schema = json!({
                 "type":"array", "minItems":min,
                 "prefixItems":[{"const":1},{"const":2},{"const":3}], "items":{"const":4}
             });
             if let Some(bound) = max {
                 schema["maxItems"] = json!(bound);
+                if bound < min {
+                    assert!(compile_json_schema(&schema).is_err(), "{schema}");
+                    continue;
+                }
             }
             let grammar = compile(&schema);
             for (len, input) in forms.iter().enumerate() {
@@ -135,12 +147,55 @@ fn tuple_continuations_respect_both_bounds_and_position() {
                 assert_eq!(accepts(&grammar, input), valid, "{schema}: {input}");
             }
             for input in [
-                "[,1]", "[1,]", "[1,,2]", "[1,3]", "[2]", "[1,2,4]", "[1,2,3,]",
+                "[,1]",
+                "[1,]",
+                "[1,,2]",
+                "[1,3]",
+                "[2]",
+                "[1,2,4]",
+                "[1,2,3,]",
+                "[1,2,3,3]",
+                "[1,2,3,4,3]",
+                "[1,2,3,4,]",
+                "[1,2,3,,4]",
+                "[1,2,34,4]",
             ] {
                 assert!(!accepts(&grammar, input), "{schema}: {input}");
             }
         }
     }
+}
+
+#[test]
+fn required_tuple_tail_uses_the_items_schema() {
+    let mut schema = json!({"type":"array","prefixItems":[{"const":1}],"minItems":2});
+    assert!(compile_json_schema(&schema).is_err());
+    for invalid in [json!(false), Value::Null, json!({"$ref":"#/$defs/missing"})] {
+        schema["items"] = invalid;
+        assert!(compile_json_schema(&schema).is_err(), "{schema}");
+    }
+    schema["items"] = impossible();
+    assert_empty(&schema);
+    schema["items"] = json!({"type":"integer","const":"x"});
+    let error = compile_json_schema(&schema).unwrap_err();
+    assert!(error.0.contains("member items accepts no value"), "{error}");
+    schema["items"] = json!({"const":2});
+    let grammar = compile(&schema);
+    for valid in ["[1,2]", "[1,2,2]", "[ 1 \t,\r2 \n, 2 ]"] {
+        assert!(accepts(&grammar, valid), "{valid}");
+    }
+    for invalid in ["[1]", "[1,1]", "[1,2,1]", "[1 2]", "[1,2,]"] {
+        assert!(!accepts(&grammar, invalid), "{invalid}");
+    }
+    schema["items"] = json!(true);
+    assert!(accepts(&compile(&schema), "[1,null]"));
+    schema["minItems"] = json!(4097);
+    assert!(
+        compile_json_schema(&schema)
+            .unwrap_err()
+            .0
+            .contains("limit")
+    );
 }
 
 #[test]
@@ -195,14 +250,16 @@ fn tuple_continuations_start_at_zero_and_nest_independently() {
 
 #[test]
 fn impossible_tuple_tail_preserves_shorter_tuples() {
-    let grammar = compile(&json!({
-        "type": "array", "prefixItems": [{"const": true}],
-        "items": impossible(), "maxItems": 3
-    }));
-    assert!(accepts(&grammar, "[ ]"));
-    assert!(accepts(&grammar, "[true]"));
-    for input in ["[true,]", "[true, ,]", "[true,null]"] {
-        assert!(!accepts(&grammar, input), "{input}");
+    for tail in [impossible(), json!(false)] {
+        let grammar = compile(&json!({
+            "type": "array", "prefixItems": [{"const": true}],
+            "items": tail, "maxItems": 3
+        }));
+        assert!(accepts(&grammar, "[ ]"));
+        assert!(accepts(&grammar, "[true]"));
+        for input in ["[true,]", "[true, ,]", "[true,null]"] {
+            assert!(!accepts(&grammar, input), "{input}");
+        }
     }
 }
 

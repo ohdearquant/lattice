@@ -49,9 +49,9 @@ use schema_compilation::{
 /// Maximum array cardinality (`minItems` / `maxItems`) the compiler will
 /// materialize.
 ///
-/// `build_cardinality_array_alt` emits one grammar rule (or symbol) per
-/// required/optional item, and `build_bounded_tail` recurses once per unit of
-/// `maxItems - minItems` slack. A parseable schema with `maxItems` or
+/// `compile_array` emits symbols for each required item. For a bounded
+/// tail, `build_bounded_tail` recurses once per optional item.
+/// A parseable schema with `maxItems` or
 /// `minItems` near `u64::MAX` (e.g. `18446744073709551615`) therefore overflows
 /// the stack or exhausts memory at compile time — reachable from untrusted
 /// schema input at `GrammarEngine::new` (issue #343). Constrained decoding has
@@ -1838,164 +1838,147 @@ impl<'a> CompileCtx<'a> {
         let prefix_items = schema
             .get("prefixItems")
             .and_then(Value::as_array)
-            .map(Vec::as_slice);
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let p = prefix_items.len();
 
-        if let Some(prefix_schemas) = prefix_items {
-            // Only process non-empty prefixItems here; empty prefixItems falls
-            // through to the items / no-items handling below (JSON-Schema 2020-12:
-            // empty prefixItems ≡ no prefixItems).
-            if !prefix_schemas.is_empty() {
-                // Assign a unique counter for this array node (only when we will
-                // actually emit array helper rules).
-                let n = self.array_counter;
-                self.array_counter += 1;
-
-                let p = prefix_schemas.len();
-
-                // DoS bound (issue #474): an unbounded `prefixItems` array with no
-                // `maxItems` check drives one `compile_schema` call and up to two named
-                // rules per positional entry, making allocation and recursion work
-                // proportional to the attacker-controlled array length. Reject
-                // before compiling the members so no per-item allocation occurs for
-                // over-cap inputs.
-                if p > MAX_PREFIX_ITEMS {
-                    return Err(SchemaError(format!(
-                        "prefixItems length ({p}) exceeds the supported limit ({MAX_PREFIX_ITEMS})"
-                    ))
-                    .into());
-                }
-
-                // Cardinality validation against the fixed prefix length.
-                if let Some(m) = max_items
-                    && m < p
-                {
-                    return Err(SchemaError(format!(
-                        "array maxItems ({m}) < prefixItems length ({p})"
-                    ))
-                    .into());
-                }
-                if min_items > p {
-                    return Err(SchemaError(format!(
-                        "array minItems ({min_items}) > prefixItems length ({p}) is not supported with prefixItems"
-                    )).into());
-                }
-
-                // Build: `[` ws p0 ws `,` ws p1 ws `,` ... ws
-                let mut alt = vec![Symbol::Terminal(b'['), Symbol::NonTerminal(ws_id)];
-                let mut optional = Vec::new();
-                let mut emitted = 0;
-                // Compile each positional item schema into a named rule.
-                for (i, pos_schema) in prefix_schemas.iter().enumerate() {
-                    let pos_rule = format!("arr_{n}_prefix_{i}");
-                    let Some(pid) = self.compile_member(
-                        &pos_rule,
-                        Some(pos_schema),
-                        &mut missing,
-                        i < min_items,
-                        || format!("prefixItems[{i}]"),
-                    )?
-                    else {
-                        continue;
-                    };
-                    // A gap blocks all later positions, but their errors still matter.
-                    if i != emitted {
-                        continue;
-                    }
-                    if i >= min_items {
-                        optional.push(alt.len());
-                    }
-                    if i > 0 {
-                        alt.push(Symbol::Terminal(b','));
-                        alt.push(Symbol::NonTerminal(ws_id));
-                    }
-                    alt.push(Symbol::NonTerminal(pid));
-                    alt.push(Symbol::NonTerminal(ws_id));
-                    emitted += 1;
-                }
-
-                // If `items` is also present, append a bounded uniform tail.
-                // p prefix items already emitted; max >= p validated above.
-                // slack = None → unbounded; slack = Some(0) → epsilon (no extra items).
-                if let Some(items_schema) = schema.get("items") {
-                    let item = self.compile_member(
-                        &format!("arr_{n}_item"),
-                        Some(items_schema),
-                        &mut missing,
-                        false,
-                        || "items".into(),
-                    )?;
-                    if let Some(item_id) = item
-                        && emitted == p
-                    {
-                        // depth=1: leading-comma continuation after the fixed prefix.
-                        let slack = max_items.map(|m| m - p);
-                        let tail_id = self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
-                        alt.push(Symbol::NonTerminal(tail_id));
-                    }
-                }
-                if let Some(error) = missing {
-                    return Err(error);
-                }
-
-                // Each continuation owns its separator and the entire remaining suffix.
-                // Fold from the end to keep both compile work and rule count linear.
-                for start in optional.into_iter().rev() {
-                    let id = self.builder.add_rule(
-                        &format!("arr_{n}_suffix_{start}"),
-                        vec![alt.split_off(start), vec![]],
-                    );
-                    alt.push(Symbol::NonTerminal(id));
-                }
-
-                alt.push(Symbol::Terminal(b']'));
-                return Ok(vec![alt]);
-            }
-            // else: empty prefixItems — fall through to items / no-items handling.
+        // DoS bound (issue #474): an unbounded `prefixItems` array with no
+        // `maxItems` check drives one `compile_schema` call and up to two named
+        // rules per positional entry, making allocation and recursion work
+        // proportional to the attacker-controlled array length. Reject
+        // before compiling the members so no per-item allocation occurs for
+        // over-cap inputs.
+        if p > MAX_PREFIX_ITEMS {
+            return Err(SchemaError(format!(
+                "prefixItems length ({p}) exceeds the supported limit ({MAX_PREFIX_ITEMS})"
+            ))
+            .into());
         }
 
-        if let Some(items_schema) = schema.get("items") {
-            // Uniform array: all items share the same schema.
-            // issue #310 finding #2: use per-array unique rule names to prevent
-            // collision when multiple array schemas appear in one document.
-            let n = self.array_counter;
-            self.array_counter += 1;
+        // Cardinality validation against the fixed prefix length.
+        if let Some(m) = max_items
+            && m < p
+        {
+            return Err(
+                SchemaError(format!("array maxItems ({m}) < prefixItems length ({p})")).into(),
+            );
+        }
+        let items = schema.get("items");
+        if p > 0 && min_items > p && !matches!(items, Some(Value::Object(_) | Value::Bool(true))) {
+            return Err(SchemaError(format!(
+                "array minItems ({min_items}) > prefixItems length ({p}) requires an items schema that permits a tail"
+            )).into());
+        }
 
-            let item_rule = format!("arr_{n}_item");
-            let Some(item_id) = self.compile_member(
-                &item_rule,
-                Some(items_schema),
-                &mut missing,
-                min_items > 0,
-                || "items".into(),
-            )?
-            else {
-                return match missing {
-                    Some(error) => Err(error),
-                    None => Ok(vec![empty_container(ws_id, *b"[]")]),
-                };
+        // Empty prefixItems has the same meaning as no prefixItems (issue #310).
+        let mut item = None;
+        if p == 0 && items.is_none() {
+            // No items schema and no prefixItems: any array `[]` or `[v, ...]`.
+            let any_val_rule = "any_json_value";
+            let any_id = if let Some(id) = self.builder.rule_id(any_val_rule) {
+                id
+            } else {
+                let any_alts = self.any_value_alts();
+                self.builder.add_rule(any_val_rule, any_alts)
             };
 
-            let alt = self.build_cardinality_array_alt(n, item_id, ws_id, min_items, max_items)?;
-            return Ok(vec![alt]);
+            if min_items == 0 && max_items.is_none() {
+                return self.unconstrained_array(any_id, ws_id);
+            }
+            item = Some(any_id);
         }
 
-        // No items schema and no prefixItems: any array `[]` or `[v, ...]`.
-        let any_val_rule = "any_json_value";
-        let any_id = if let Some(id) = self.builder.rule_id(any_val_rule) {
-            id
-        } else {
-            let any_alts = self.any_value_alts();
-            self.builder.add_rule(any_val_rule, any_alts)
+        // issue #310 finding #2: use per-array unique rule names to prevent
+        // collision when multiple array schemas appear in one document.
+        let n = self.array_counter;
+        self.array_counter += 1;
+        // Build: `[` ws p0 ws `,` ws p1 ws `,` ... ws
+        let mut alt = vec![Symbol::Terminal(b'['), Symbol::NonTerminal(ws_id)];
+        let mut optional = Vec::new();
+        let mut emitted = 0;
+        let emit = |alt: &mut Alt, index, id| {
+            if index > 0 {
+                alt.push(Symbol::Terminal(b','));
+                alt.push(Symbol::NonTerminal(ws_id));
+            }
+            alt.push(Symbol::NonTerminal(id));
+            alt.push(Symbol::NonTerminal(ws_id));
         };
 
-        // issue #310 #2: honor cardinality even with no `items` schema.
-        if min_items > 0 || max_items.is_some() {
-            let n = self.array_counter;
-            self.array_counter += 1;
-            let alt = self.build_cardinality_array_alt(n, any_id, ws_id, min_items, max_items)?;
-            return Ok(vec![alt]);
+        // Compile each positional item schema into a named rule.
+        for (i, pos_schema) in prefix_items.iter().enumerate() {
+            let pos_rule = format!("arr_{n}_prefix_{i}");
+            let Some(pid) = self.compile_member(
+                &pos_rule,
+                Some(pos_schema),
+                &mut missing,
+                i < min_items,
+                || format!("prefixItems[{i}]"),
+            )?
+            else {
+                continue;
+            };
+            // A gap blocks all later positions, but their errors still matter.
+            if i != emitted {
+                continue;
+            }
+            if i >= min_items {
+                optional.push(alt.len());
+            }
+            emit(&mut alt, i, pid);
+            emitted += 1;
         }
 
+        if let Some(tail) = items
+            && (p == 0 || tail.as_bool() != Some(false))
+        {
+            item = self.compile_member(
+                &format!("arr_{n}_item"),
+                Some(tail),
+                &mut missing,
+                min_items > p,
+                || "items".into(),
+            )?;
+        }
+        if let Some(error) = missing {
+            return Err(error);
+        }
+
+        // A shorter prefix cannot jump over the gap to reach the tail.
+        if let Some(item_id) = item
+            && emitted == p
+        {
+            for i in p..min_items {
+                emit(&mut alt, i, item_id);
+            }
+            let count = p.max(min_items);
+            let slack = max_items.map(|m| m - count);
+            if slack != Some(0) {
+                let depth = usize::from(count != 0);
+                let tail = self.build_bounded_tail(n, depth, slack, item_id, ws_id)?;
+                alt.push(Symbol::NonTerminal(tail));
+            }
+        }
+
+        // Each continuation owns its separator and the entire remaining suffix.
+        // Fold from the end to keep both compile work and rule count linear.
+        for start in optional.into_iter().rev() {
+            let id = self.builder.add_rule(
+                &format!("arr_{n}_suffix_{start}"),
+                vec![alt.split_off(start), vec![]],
+            );
+            alt.push(Symbol::NonTerminal(id));
+        }
+
+        alt.push(Symbol::Terminal(b']'));
+        Ok(vec![alt])
+    }
+
+    fn unconstrained_array(
+        &mut self,
+        any_id: usize,
+        ws_id: usize,
+    ) -> Result<Vec<Alt>, CompileError> {
         // Unconstrained any-array: cache the shared rules.
         let tail_name = "any_arr_tail";
         let tail_id = if let Some(id) = self.builder.rule_id(tail_name) {
@@ -2038,62 +2021,6 @@ impl<'a> CompileCtx<'a> {
             Symbol::NonTerminal(ws_id),
             Symbol::Terminal(b']'),
         ]])
-    }
-
-    /// Build the full `[ ... ]` alternative for an array whose items all use
-    /// `item_id`, honoring [min_items, max_items] cardinality.
-    ///
-    /// Precondition: max_items >= min_items (validated by the caller / global guard).
-    fn build_cardinality_array_alt(
-        &mut self,
-        n: usize,
-        item_id: usize,
-        ws_id: usize,
-        min_items: usize,
-        max_items: Option<usize>,
-    ) -> Result<Alt, SchemaError> {
-        let mut alt: Alt = vec![Symbol::Terminal(b'[')];
-        alt.push(Symbol::NonTerminal(ws_id));
-
-        let slack = max_items.map(|m| m - min_items); // None = unbounded
-
-        match (min_items, max_items) {
-            (0, Some(0)) => {
-                // Only `[]` is valid; no items at all.
-            }
-            (0, _) => {
-                // All items are optional.  Build an optional head + optional tail.
-                // slack == Some(0) means max == 0 which is handled above;
-                // this arm is only reached when slack > 0 or slack is None.
-                if slack != Some(0) {
-                    // Build optional body: first item is optional, subsequent
-                    // items each carry a leading comma.
-                    let body_id = self.build_bounded_tail(n, 0, slack, item_id, ws_id)?;
-                    alt.push(Symbol::NonTerminal(body_id));
-                }
-            }
-            (min, _) => {
-                // Emit exactly `min` required items (first without leading comma,
-                // remaining with leading comma).
-                alt.push(Symbol::NonTerminal(item_id));
-                alt.push(Symbol::NonTerminal(ws_id));
-                for _ in 1..min {
-                    alt.push(Symbol::Terminal(b','));
-                    alt.push(Symbol::NonTerminal(ws_id));
-                    alt.push(Symbol::NonTerminal(item_id));
-                    alt.push(Symbol::NonTerminal(ws_id));
-                }
-
-                // Append optional tail for additional items (up to slack more).
-                if slack != Some(0) {
-                    let tail_id = self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
-                    alt.push(Symbol::NonTerminal(tail_id));
-                }
-            }
-        }
-
-        alt.push(Symbol::Terminal(b']'));
-        Ok(alt)
     }
 
     /// Build a rule representing "zero or more additional items (with leading commas),
