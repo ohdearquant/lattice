@@ -237,3 +237,37 @@ private struct VerbTab: View {
         .animation(.easeOut(duration: Theme.Motion.hover), value: active)
     }
 }
+
+#if DEBUG && canImport(PreviewsMacros)
+@MainActor
+private func studioPreviewStore() -> AppStore {
+    let store = AppStore(restoringSession: false)
+    let root = URL(fileURLWithPath: "/Fixture", isDirectory: true)
+    store.models = [
+        ModelInfo(name: "qwen3.5-0.8b", path: root.appendingPathComponent("qwen3.5-0.8b", isDirectory: true),
+                  format: .bf16, dtype: "BF16", sizeBytes: 1_743_512_576, fileCount: 4, hasTokenizer: true,
+                  layerSummary: "18 GDN · 6 GQA", hidden: 1024, vocab: 248320, contextLength: 262144, canTrain: true),
+        ModelInfo(name: "all-minilm-l6-v2", path: root.appendingPathComponent("all-minilm-l6-v2", isDirectory: true),
+                  format: .embedding, dtype: "Unknown", sizeBytes: 90_871_712, fileCount: 3, hasTokenizer: true,
+                  layerSummary: "6 layers", hidden: 384, isEmbedding: true)
+    ]
+    store.embedText = "A boat enters the harbor.\nA sailboat arrives in port.\nFresh bread from the oven."
+    return store
+}
+
+#Preview("Model sidebar") {
+    ModelSidebar(store: studioPreviewStore()).frame(width: 256, height: 620).disabled(true)
+}
+
+#Preview("Inspect") {
+    InspectTab(store: studioPreviewStore()).frame(width: 720, height: 620).disabled(true)
+}
+
+#Preview("Train") {
+    TrainTab(store: studioPreviewStore()).frame(width: 720, height: 760).disabled(true)
+}
+
+#Preview("Compare embeddings") {
+    EmbedTab(store: studioPreviewStore()).frame(width: 720, height: 620).disabled(true)
+}
+#endif

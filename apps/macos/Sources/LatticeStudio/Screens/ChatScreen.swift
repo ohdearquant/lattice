@@ -5,7 +5,7 @@ import SwiftUI
 //
 // Single-mode chat interface.
 //
-// Layout (inside ScreenScaffold):
+// Layout within the Chat tab
 //   • TRANSCRIPT — scrollable column of ChatTurn bubbles, max-width 920pt.
 //   • COMPOSER   — rounded TextEditor with Send/Stop as a 30×30 in-composer button.
 //

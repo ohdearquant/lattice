@@ -12,6 +12,9 @@ active runs and history available across tools.
 The following plan extends the shipped model sidebar and six tools. Each
 control requires support from the bundled engine. Preview features are labelled.
 
+Use actual Studio screens with isolated sample data for Xcode previews. Keep
+design studies in the historical record.
+
 1. **Models.** Keep the library visible from the sidebar. Search by name or use,
    see sizes, open local models, reveal them in Finder or copy a source link.
    Show progress, cancellation and failures. Use `embed --model ID --download-only
