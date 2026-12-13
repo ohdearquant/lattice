@@ -1,4 +1,4 @@
-//! Successful-load evidence for directory-backed BERT models.
+//! Successful-load evidence for directory-backed and in-memory BERT models.
 
 use super::{BertConfig, BertModel, infer_config_from_safetensors};
 use lattice_inference_core::InferenceError;
@@ -18,7 +18,7 @@ pub struct BertLoadReport {
     tokenizer: Vec<(String, ConsumedBytes)>,
     tokenizer_format: &'static str,
     weights: ConsumedSafetensors,
-    tokenizer_settings: Vec<(String, lattice_tokenizer::common::TokenizerPolicyValue)>,
+    pub(super) tokenizer_settings: Vec<(String, lattice_tokenizer::common::TokenizerPolicyValue)>,
 }
 
 impl BertLoadReport {
@@ -47,6 +47,39 @@ impl BertLoadReport {
 }
 
 impl BertModel {
+    /// Load in-memory BERT inputs with Full evidence for the exact bytes consumed.
+    /// The observer sees only digest requests. No file is opened or inferred.
+    pub fn from_bytes_with_report(
+        weights_bytes: Vec<u8>,
+        config_json: &str,
+        tokenizer_json: &str,
+        observe: &mut dyn FnMut(DigestRequest),
+    ) -> Result<Self, InferenceError> {
+        let (mut model, tokenizer_format) =
+            Self::from_bytes_capped(weights_bytes, config_json, tokenizer_json, None)?;
+        let tokenizer_settings = model.tokenizer.embedding_settings().ok_or_else(|| {
+            InferenceError::Tokenizer(
+                "loaded tokenizer has no effective-setting declaration".into(),
+            )
+        })?;
+        let name = "read.0/tokenizer.json";
+        model.load_report = Some(BertLoadReport {
+            config: ConsumedBytes::capture(config_json.as_bytes(), "config.json", observe),
+            tokenizer: vec![(
+                name.into(),
+                ConsumedBytes::capture(tokenizer_json.as_bytes(), name, observe),
+            )],
+            tokenizer_format,
+            tokenizer_settings,
+            weights: model._safetensors.consumed_report(
+                "model.safetensors",
+                WeightDigestMode::Full,
+                observe,
+            ),
+        });
+        Ok(model)
+    }
+
     /// Load with Full consumed-weight evidence by default.
     pub fn from_directory_with_report(dir: &Path) -> Result<Self, InferenceError> {
         Self::from_directory_with_digest_mode(dir, WeightDigestMode::Full, &mut |_| {})

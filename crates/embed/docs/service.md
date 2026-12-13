@@ -68,6 +68,20 @@ request, and `name` provides a static implementation label. `model_config` defau
 native-size configuration for a model. An implementation with a configured output dimension can
 override it so cache keys use the actual vector space.
 
+### Identified embeddings
+
+`embed_with_identity(texts, model, role)` returns the ordered vectors and one `BatchIdentity`.
+The default calls `embed_with_role` once and reports `Unavailable`. Use `known_match` before
+mixing batches. Only equal known IDs establish a match. The opaque v1 string is available
+through `VectorSpaceId::as_str`. Full covers weight contents by default. Explicit Header
+mode misses weight edits that preserve the header and file size.
+
+The native adapter uses the same loaded model and role policy as `embed_identified`, which
+also reports per-vector backends. Cached services keep each binding with its vector and
+delegate only misses. An ordinary fill has no evidence. A mixed, stale or unconfirmed hit
+makes the batch Unavailable, even if the misses have known IDs. Disabled caches delegate
+the entire identified request. A full hit needs no forward pass.
+
 ### Retrieval roles and prompts
 
 `embed_query` and `embed_passage` are default trait methods. Each gets the corresponding prefix

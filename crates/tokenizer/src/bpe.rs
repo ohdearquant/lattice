@@ -13,7 +13,6 @@ use crate::common::{
 use lattice_inference_core::InferenceError;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
@@ -224,28 +223,36 @@ fn declared_pad_id(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VocabFormat {
+    Json,
+    Text,
+}
+
 impl BpeTokenizer {
     /// **Unstable**: load from vocab.json + merges.txt (GPT-2 format).
     pub fn from_files(vocab_path: &Path, merges_path: &Path) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(vocab_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", vocab_path.display()))
-        })?;
-        let merges_text = fs::read_to_string(merges_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", merges_path.display()))
-        })?;
-        Self::from_vocab_texts(&vocab_text, &merges_text, true)
+        Self::from_vocab_files(vocab_path, merges_path, VocabFormat::Json)
+    }
+
+    fn from_vocab_files(
+        vocab_path: &Path,
+        merges_path: &Path,
+        format: VocabFormat,
+    ) -> Result<Self, InferenceError> {
+        let vocab_text = crate::common::read_text_file(vocab_path)?;
+        let merges_text = crate::common::read_text_file(merges_path)?;
+        Self::from_vocab_texts(&vocab_text, &merges_text, format)
     }
 
     pub(crate) fn from_vocab_texts(
         vocab_text: &str,
         merges_text: &str,
-        json: bool,
+        format: VocabFormat,
     ) -> Result<Self, InferenceError> {
-        let vocab = if json {
-            let vocab_json = parse_json(vocab_text)?;
-            json_object_to_vocab(&vocab_json)?
-        } else {
-            vocab_txt_to_map(vocab_text)
+        let vocab = match format {
+            VocabFormat::Json => json_object_to_vocab(&parse_json(vocab_text)?)?,
+            VocabFormat::Text => vocab_txt_to_map(vocab_text),
         };
         Self::from_vocab_and_merges(vocab, parse_merges_txt(merges_text))
     }
@@ -255,13 +262,7 @@ impl BpeTokenizer {
         vocab_txt_path: &Path,
         merges_path: &Path,
     ) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(vocab_txt_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", vocab_txt_path.display()))
-        })?;
-        let merges_text = fs::read_to_string(merges_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", merges_path.display()))
-        })?;
-        Self::from_vocab_texts(&vocab_text, &merges_text, false)
+        Self::from_vocab_files(vocab_txt_path, merges_path, VocabFormat::Text)
     }
 
     /// **Unstable**: load from Hugging Face tokenizer.json file.
@@ -275,9 +276,7 @@ impl BpeTokenizer {
         path: &Path,
         observe: &mut dyn FnMut(&[u8]),
     ) -> Result<Self, InferenceError> {
-        let text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let text = crate::common::read_text_file(path)?;
         let tokenizer = Self::from_tokenizer_json_str(&text)?;
         observe(text.as_bytes());
         Ok(tokenizer)
@@ -1329,21 +1328,17 @@ impl BpeTokenizer {
 
 impl Tokenizer for BpeTokenizer {
     fn embedding_settings(&self) -> Option<Vec<(String, crate::common::TokenizerPolicyValue)>> {
-        use crate::common::{TokenizerPolicyValue as V, report_id, report_tokens};
-        let mut settings = vec![
-            (
-                "max_seq_len".into(),
-                V::Unsigned(self.inner.max_seq_len as u64),
-            ),
-            (
-                "vocab_size".into(),
-                V::Unsigned(self.inner.id_to_token.len() as u64),
-            ),
-            ("program".into(), V::String("bpe-single-v3".into())),
+        use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
+        let mut settings = base_settings(
+            self.inner.max_seq_len,
+            self.inner.id_to_token.len(),
+            "bpe-single-v3",
+        );
+        settings.extend([
             ("ignore_merges".into(), V::Boolean(self.inner.ignore_merges)),
             ("add_bos".into(), V::Boolean(self.inner.add_bos)),
             ("add_eos".into(), V::Boolean(self.inner.add_eos)),
-        ];
+        ]);
         for (key, id) in [
             ("pad", Some(self.inner.pad_id)),
             ("unk", self.inner.unk_id),

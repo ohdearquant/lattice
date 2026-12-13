@@ -1,9 +1,4 @@
 //! Allocation counts for warmed, small native BERT batches on the calling thread.
-#![cfg(all(
-    target_arch = "x86_64",
-    not(target_os = "macos"),
-    not(feature = "x86-gemm")
-))]
 
 use lattice_model_bert::BertModel;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -18,6 +13,7 @@ struct AllocationCounts {
     alloc: u64,
     zeroed: u64,
     realloc: u64,
+    matching_zeroed: u64,
 }
 
 impl AllocationCounts {
@@ -25,8 +21,14 @@ impl AllocationCounts {
         alloc: 0,
         zeroed: 0,
         realloc: 0,
+        matching_zeroed: 0,
     };
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(target_os = "macos"),
+        not(feature = "x86-gemm")
+    ))]
     fn total(self) -> u64 {
         assert!(self.alloc < u64::MAX && self.zeroed < u64::MAX && self.realloc < u64::MAX);
         self.alloc
@@ -38,6 +40,7 @@ impl AllocationCounts {
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ZEROED_BYTES: Cell<usize> = const { Cell::new(0) };
     static COUNTS: Cell<AllocationCounts> = const { Cell::new(AllocationCounts::ZERO) };
 }
 
@@ -68,7 +71,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(|counts| counts.zeroed = counts.zeroed.saturating_add(1));
+        record(|counts| {
+            counts.zeroed = counts.zeroed.saturating_add(1);
+            if layout.align() == align_of::<f32>()
+                && ZEROED_BYTES.try_with(Cell::get) == Ok(layout.size())
+            {
+                counts.matching_zeroed = counts.matching_zeroed.saturating_add(1);
+            }
+        });
         // SAFETY: System receives the caller's unchanged layout and supplies zeroed memory.
         unsafe { System.alloc_zeroed(layout) }
     }
@@ -93,9 +103,10 @@ impl Drop for CountingScope {
     }
 }
 
-fn count_allocations<T>(run: impl FnOnce() -> T) -> (T, AllocationCounts) {
+fn count_allocations<T>(zeroed_bytes: usize, run: impl FnOnce() -> T) -> (T, AllocationCounts) {
     COUNTING.with(|active| assert!(!active.get(), "allocation scopes must not nest"));
     COUNTS.with(|slot| slot.set(AllocationCounts::ZERO));
+    ZEROED_BYTES.with(|slot| slot.set(zeroed_bytes));
     COUNTING.with(|active| active.set(true));
     let scope = CountingScope;
     let result = run();
@@ -103,6 +114,11 @@ fn count_allocations<T>(run: impl FnOnce() -> T) -> (T, AllocationCounts) {
     (result, COUNTS.with(Cell::get))
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_os = "macos"),
+    not(feature = "x86-gemm")
+))]
 fn assert_layer_independent_allocations(batch: usize) {
     let one_layer = checkpoint_support::tiny_bert_checkpoint(1, 2);
     let three_layers = checkpoint_support::tiny_bert_checkpoint(3, 2);
@@ -131,7 +147,7 @@ fn assert_layer_independent_allocations(batch: usize) {
     for sample in &mut samples {
         for (slot, model) in sample.iter_mut().zip(&models) {
             let (result, counts) =
-                count_allocations(|| black_box(model.encode_batch(black_box(texts))));
+                count_allocations(0, || black_box(model.encode_batch(black_box(texts))));
             let outputs = result.unwrap();
             assert_eq!(outputs.len(), batch);
             assert!(outputs.iter().all(|values| values.len() == 4
@@ -169,17 +185,72 @@ fn assert_layer_independent_allocations(batch: usize) {
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_os = "macos"),
+    not(feature = "x86-gemm")
+))]
 #[test]
 fn single_batch_has_layer_independent_allocations() {
     assert_layer_independent_allocations(1);
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_os = "macos"),
+    not(feature = "x86-gemm")
+))]
 #[test]
 fn packed_batch3_has_layer_independent_allocations() {
     assert_layer_independent_allocations(3);
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(target_os = "macos"),
+    not(feature = "x86-gemm")
+))]
 #[test]
 fn packed_batch17_has_layer_independent_allocations() {
     assert_layer_independent_allocations(17);
+}
+
+#[test]
+fn packed_batch_allocates_no_separate_query_key_value_buffers() {
+    let checkpoint = checkpoint_support::tiny_bert_checkpoint(3, 2);
+    let model = BertModel::from_directory(checkpoint.path()).unwrap();
+    let texts = &checkpoint_support::MIXED_INPUTS[..3];
+    let lengths: Vec<_> = model
+        .tokenizer()
+        .tokenize_batch(texts)
+        .iter()
+        .map(|input| input.real_length)
+        .collect();
+    assert_eq!(lengths, [18, 3, 4]);
+    assert_eq!(model.config().hidden_size, model.config().intermediate_size);
+    let packed_hidden_bytes =
+        lengths.iter().sum::<usize>() * model.config().hidden_size * size_of::<f32>();
+    for _ in 0..2 {
+        drop(black_box(model.encode_batch(texts).unwrap()));
+    }
+    for _ in 0..3 {
+        let (result, counts) = count_allocations(packed_hidden_bytes, || {
+            black_box(model.encode_batch(black_box(texts)))
+        });
+        let embeddings = result.unwrap();
+        assert_eq!(embeddings.len(), texts.len());
+        assert!(embeddings.iter().all(|row| {
+            row.len() == model.config().hidden_size && row.iter().all(|value| value.is_finite())
+        }));
+        assert!(
+            embeddings.windows(2).all(|pair| pair[0] != pair[1]),
+            "fixture must distinguish packed sequences"
+        );
+        // Hidden, concatenation, attention output, intermediate, and temporary
+        // buffers each have this size. Fused QKV occupies one allocation at 3x.
+        assert_eq!(
+            counts.matching_zeroed, 5,
+            "packed batch allocated an unexpected number of {packed_hidden_bytes}-byte zeroed buffers"
+        );
+    }
 }
