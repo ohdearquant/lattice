@@ -1,4 +1,4 @@
-//! Argument-validation tests for `embed`'s `--image` mode.
+//! Argument-validation tests for `embed` image and download modes.
 //!
 //! Drives the compiled binary directly (no model loading, no network) so
 //! these cover the hand-rolled arg loop's validation branches without
@@ -123,4 +123,67 @@ fn help_still_works_with_no_arguments_related_to_image_mode() {
     assert!(stderr.contains("--image"), "stderr: {stderr}");
     assert!(stderr.contains("--vision-model-dir"), "stderr: {stderr}");
     assert!(stderr.contains("--metal"), "stderr: {stderr}");
+}
+
+#[test]
+fn snapshot_download_offline_reports_the_canonical_slug_and_ignores_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    let custom = root.path().join("custom");
+    for (name, slug) in [
+        ("qwen3.5-0.8b", "qwen3.5-0.8b"),
+        ("qwen3.5-2b", "qwen3.5-2b"),
+        ("qwen3-embedding-0.6b", "qwen3-embedding-0.6b"),
+        ("qwen3-embedding-4b", "qwen3-embedding-4b"),
+        ("embeddinggemma-2", "embeddinggemma-2"),
+        ("google/embeddinggemma-2", "embeddinggemma-2"),
+        ("Qwen/Qwen3-Embedding-4B", "qwen3-embedding-4b"),
+    ] {
+        let output = embed_cmd()
+            .env_remove("HOME")
+            .env("LATTICE_MODEL_CACHE", &cache)
+            .env("LATTICE_QWEN_MODEL_DIR", &custom)
+            .env("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR", &custom)
+            .env("LATTICE_OFFLINE", "yes")
+            .args(["--model", name, "--download-only", "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(stdout.trim().strip_prefix("@@lattice ").unwrap()).unwrap();
+        assert_eq!(value["ev"], "download_done");
+        assert_eq!(value["model"], slug);
+        assert_eq!(value["ok"], false);
+        let error = value["error"].as_str().unwrap();
+        assert!(
+            error.contains("LATTICE_OFFLINE")
+                && error.contains(cache.join(slug).to_string_lossy().as_ref()),
+            "{error}"
+        );
+        assert!(!custom.exists() && !cache.exists());
+    }
+}
+
+#[test]
+fn chat_download_names_do_not_become_encoders() {
+    for name in ["qwen3.5-0.8b", "qwen3.5-2b"] {
+        let output = embed_cmd()
+            .env("LATTICE_OFFLINE", "1")
+            .args(["--model", name, "--text", "hello", "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("not a recognised embedding model")
+        );
+        assert!(output.stdout.is_empty());
+    }
+    let output = embed_cmd()
+        .args(["--download-only", "--image", "x", "--vision-model-dir", "."])
+        .env("LATTICE_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--image cannot be combined"));
 }
