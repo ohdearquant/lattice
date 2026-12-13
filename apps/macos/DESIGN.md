@@ -18,9 +18,11 @@ design studies in the historical record.
 1. **Models.** Keep the library visible from the sidebar. Search by name or use,
    see sizes, open local models, reveal them in Finder or copy a source link.
    Show progress, cancellation and failures. Use `embed --model ID --download-only
-   --json` for the seven managed encoders. Qwen3.5 0.8B and 2B, Qwen3 Embedding
-   0.6B and 4B, and EmbeddingGemma 2 support folder import until the engine ships
-   pinned downloads for them. Offer the model page for access requirements.
+   --json` for all twelve catalog models. The CLI verifies seven encoder downloads
+   and five pinned snapshots (Qwen3.5 0.8B and 2B, Qwen3 Embedding 0.6B and 4B,
+   and EmbeddingGemma 2). Download starts on request. Keep folder import and the
+   model page available. The five snapshots and Multilingual E5 Base require a
+   config for discovery. Local file discovery alone does not prove integrity.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.

@@ -2,16 +2,13 @@ import XCTest
 @testable import Lattice
 
 final class ModelLibraryTests: XCTestCase {
-    func testCatalogOnlyOffersEngineDownloads() {
-        let names: Set<String> = ["bge-small-en-v1.5", "bge-base-en-v1.5", "bge-large-en-v1.5",
-                                  "multilingual-e5-small", "multilingual-e5-base", "all-minilm-l6-v2",
-                                  "paraphrase-multilingual-minilm-l12-v2"]
-        XCTAssertEqual(Set(curatedCatalog.filter(\.canDownload).map(\.id)), names)
+    func testEveryCatalogDownloadHasAUniqueIDAndExpectedConfigRequirements() {
+        XCTAssertEqual(curatedCatalog.filter(\.requiresConfig).map(\.id).sorted(), [
+            "embeddinggemma-2", "multilingual-e5-base", "qwen3-embedding-0.6b",
+            "qwen3-embedding-4b", "qwen3.5-0.8b", "qwen3.5-2b"
+        ])
+        XCTAssertEqual(curatedCatalog.count, 12)
         XCTAssertEqual(Set(curatedCatalog.map(\.id)).count, 12)
-        for entry in curatedCatalog {
-            XCTAssertEqual(entry.source?.host, "huggingface.co")
-            XCTAssertEqual(entry.source?.scheme, "https")
-        }
     }
 
     @MainActor
@@ -31,19 +28,40 @@ final class ModelLibraryTests: XCTestCase {
     func testPartialEngineDownloadDoesNotLookInstalled() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let cache = root.appendingPathComponent("bge-small-en-v1.5")
-        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
-        let model = cache.appendingPathComponent("model.safetensors")
-        try Data([1]).write(to: model)
-        try Data("{}".utf8).write(to: cache.appendingPathComponent("tokenizer.json"))
-        XCTAssertNil(LatticeBridge.inspectModelDir(cache))
-        try Data("hello".utf8).write(to: cache.appendingPathComponent("vocab.txt"))
-        XCTAssertEqual(LatticeBridge.inspectModelDir(cache)?.hasTokenizer, true)
-        try Data(#"{"torch_dtype":"float32"}"#.utf8).write(to: cache.appendingPathComponent("config.json"))
-        XCTAssertEqual(LatticeBridge.inspectModelDir(cache)?.dtype, "F32")
-        try Data().write(to: model)
-        XCTAssertNil(LatticeBridge.inspectModelDir(cache))
+        for entry in curatedCatalog {
+            let id = entry.id
+            let dir = root.appendingPathComponent(id)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let wordPiece = id.hasPrefix("bge-") || id == "all-minilm-l6-v2"
+            let weights: [String: String] = switch id {
+            case "qwen3-embedding-4b": ["a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"]
+            case "qwen3.5-0.8b", "qwen3.5-2b": ["a": "model.safetensors-00001-of-00001.safetensors"]
+            default: ["a": "model.safetensors"]
+            }
+            let model = dir.appendingPathComponent(try XCTUnwrap(weights["a"]))
+            if model.lastPathComponent != "model.safetensors" {
+                let index = try JSONSerialization.data(withJSONObject: ["weight_map": weights])
+                try index.write(to: dir.appendingPathComponent("model.safetensors.index.json"))
+            }
+            for file in weights.values { try Data([1]).write(to: dir.appendingPathComponent(file)) }
+            let config = dir.appendingPathComponent("config.json")
+            try Data(#"{"torch_dtype":"float32"}"#.utf8).write(to: config)
+            try Data("{}".utf8).write(to: dir.appendingPathComponent(wordPiece ? "tokenizer.json" : "vocab.txt"))
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+            try Data("{}".utf8).write(to: dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json"))
+            let installed = try XCTUnwrap(LatticeBridge.inspectModelDir(dir), id)
+            XCTAssertTrue(installed.hasTokenizer, id)
+            XCTAssertEqual(installed.dtype, "F32", id)
+            XCTAssertEqual(installed.canEmbedText, entry.isEmbedding, id)
+            try fm.removeItem(at: config)
+            XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, entry.requiresConfig, id)
+            try Data("{}".utf8).write(to: config)
+            try Data().write(to: model)
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+            try fm.removeItem(at: model)
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+        }
     }
 
     func testInspectSeparatesFormatFromConfiguredTextDtype() throws {
@@ -79,15 +97,21 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     func testExitAloneCannotConfirmInstallation() {
-        let id = "all-minilm-l6-v2"
-        let config = DownloadConfig(canonicalName: id)
-        XCTAssertEqual(config.args, ["--model", id, "--download-only", "--json"])
-        let ok = LatticeEvent.DownloadDone(model: id, ok: true)
-        XCTAssertNil(config.failure(ok, exit: 0))
-        XCTAssertNotNil(config.failure(ok, exit: 1))
-        XCTAssertNotNil(config.failure(nil, exit: 0))
-        XCTAssertNotNil(config.failure(.init(model: "other", ok: true), exit: 0))
-        XCTAssertEqual(config.failure(.init(model: id, ok: false, error: "offline"), exit: 1), "offline")
+        for entry in curatedCatalog {
+            let id = entry.id
+            XCTAssertEqual(entry.source?.absoluteString, "https://huggingface.co/\(entry.repo)")
+            let config = DownloadConfig(canonicalName: id)
+            XCTAssertEqual(config.args, ["--model", id, "--download-only", "--json"])
+            let line = #"@@lattice {"ev":"download_done","model":"\#(id)","ok":true}"#
+            guard case .downloadDone(let ok) = LatticeEventParser.parse(line: line) else { return XCTFail(line) }
+            XCTAssertNil(config.failure(ok, exit: 0), id)
+            XCTAssertNotNil(config.failure(ok, exit: 1), id)
+            XCTAssertNotNil(config.failure(nil, exit: 0), id)
+            XCTAssertNotNil(config.failure(.init(model: "other", ok: true), exit: 0), id)
+            let failed = LatticeEvent.DownloadDone(model: id, ok: false, error: "offline")
+            XCTAssertEqual(config.failure(failed, exit: 1), "offline", id)
+            XCTAssertEqual(config.failure(failed, exit: 0), "offline", id)
+        }
     }
 
     @MainActor

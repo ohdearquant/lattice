@@ -156,7 +156,7 @@ struct GetModelsSheet: View {
                         } label: {
                             Label("Open", systemImage: "checkmark.circle.fill")
                         }
-                    } else if let entry, entry.canDownload {
+                    } else if let entry {
                         Button { store.downloadModel(entry) } label: {
                             Label(store.downloadErrors[id] == nil ? "Download" : "Retry", systemImage: "arrow.down.circle")
                         }
@@ -164,10 +164,6 @@ struct GetModelsSheet: View {
                         .foregroundStyle(offline ? Theme.Palette.inkDim : Theme.Palette.signal)
                         .disabled(offline)
                         .help("Download and verify \(entry.repo)")
-                    } else if let url = entry?.source {
-                        Link("Get files ↗", destination: url)
-                            .disabled(offline)
-                            .help("Open the model page on Hugging Face, then import the downloaded folder.")
                     }
                 }
                 .frame(width: 110)

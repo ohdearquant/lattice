@@ -174,37 +174,37 @@ struct CuratedModel: Identifiable {
     let detail: String
     let megabytes: Int
     let purpose: Purpose
-    let canDownload: Bool
+    let requiresConfig: Bool
 
     var id: String { String(repo.split(separator: "/").last ?? "").lowercased() }
     var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
     var isEmbedding: Bool { purpose != .chat }
 
     init(_ repo: String, _ title: String, _ detail: String, _ megabytes: Int,
-         _ purpose: Purpose = .text, download: Bool = true) {
+         _ purpose: Purpose = .text, requiresConfig: Bool = false) {
         self.repo = repo
         self.title = title
         self.detail = detail
         self.megabytes = megabytes
         self.purpose = purpose
-        self.canDownload = download
+        self.requiresConfig = requiresConfig
     }
 }
 
 let curatedCatalog: [CuratedModel] = [
     .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130),
-    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, Q4, LoRA and image embeddings", 1760, .chat, download: false),
-    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text embeddings · 768 dimensions", 1520, download: false),
+    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, Q4, LoRA and image embeddings", 1760, .chat, requiresConfig: true),
+    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text embeddings · 768 dimensions", 1520, requiresConfig: true),
     .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90),
     .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 470),
-    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, Q4, LoRA and image embeddings", 4560, .chat, download: false),
+    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, Q4, LoRA and image embeddings", 4560, .chat, requiresConfig: true),
     .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440),
     .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1300),
-    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1100),
+    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1100, requiresConfig: true),
     .init("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
           "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", 470),
-    .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", 1200, download: false),
-    .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", 8060, download: false),
+    .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", 1200, requiresConfig: true),
+    .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", 8060, requiresConfig: true),
 ].sorted {
     if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
     return ($0.megabytes, $0.id) < ($1.megabytes, $1.id)
