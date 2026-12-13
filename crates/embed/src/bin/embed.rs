@@ -48,8 +48,8 @@ text options:
                    qwen3-embedding-4b, embeddinggemma-2
                    Also accepts HuggingFace IDs like BAAI/bge-small-en-v1.5.
   --text <TEXT>    Text to embed. Repeat for multiple texts.
-  --download-only  Install or verify files in the model cache. Also accepts qwen3.5-0.8b
-                   and qwen3.5-2b. A snapshot receipt verifies files without loading weights.
+  --download-only  Install or verify cached files. Also accepts qwen3.5-0.8b, qwen3.5-2b
+                   and decider-0.8b. Snapshot verification does not load a model.
                    Emits @@lattice {\"ev\":\"download_done\",\"ok\":bool} with --json.
 
 image options:

@@ -388,6 +388,33 @@ const SNAPSHOTS: &[Snapshot] = &[
             ),
         ],
     },
+    Snapshot {
+        slug: "decider-0.8b",
+        repo: "Mapika/decider-0.8b",
+        revision: "a0a01d6f8135298f400a8c856b355793012ae971",
+        files: &[
+            (
+                "config.json",
+                1_790,
+                "3f56b6210db3c52e0bafb50da005eb52b6d340ab4ad980091879b397743675fc",
+            ),
+            (
+                "decider_config.json",
+                341,
+                "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+            ),
+            (
+                "model.safetensors",
+                1_504_827_608,
+                "6926f82ef7e9ea408ad881555204daa6bb694ca82509c4d1514b7be2e713563d",
+            ),
+            (
+                "tokenizer.json",
+                19_989_325,
+                "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+            ),
+        ],
+    },
 ];
 
 /// Verify or install a complete directory from the pinned Hugging Face catalog.
