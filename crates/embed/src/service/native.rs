@@ -4,8 +4,8 @@
 //! loading and batching paths. See `docs/service.md` for lifecycle and persistence details.
 
 use super::{
-    EmbeddingRole, EmbeddingService, EmbeddingsWithReport, MAX_TEXT_BYTES, TokenCount,
-    ValidatedTextBatch,
+    EmbeddingRole, EmbeddingService, EmbeddingsWithIdentity, EmbeddingsWithReport, MAX_TEXT_BYTES,
+    TokenCount, ValidatedTextBatch, VectorSpaceId,
 };
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{info, warn};
 
 mod identity;
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub(crate) use identity::identify_bytes;
 pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
 
 /// Loaded model: BERT-family (encoder), Qwen (decoder) or EmbeddingGemma 2 (bidirectional Gemma encoder).
@@ -258,20 +260,18 @@ fn model_config_from_env(model: EmbeddingModel) -> Result<ModelConfig> {
 impl NativeEmbeddingService {
     /// **Unstable**: constructor signature may change; use `EmbeddingService` trait for stable API.
     pub fn new() -> Self {
-        Self {
-            model: Arc::new(OnceLock::new()),
-            model_config: ModelConfig::new(EmbeddingModel::default()),
-            identity_mode: IdentityMode::Full,
-            initialization_started: AtomicBool::new(false),
-            model_directory: None,
-        }
+        Self::with_model(EmbeddingModel::default())
     }
 
     /// **Unstable**: constructor signature may change; use `EmbeddingService` trait for stable API.
     pub fn with_model(model_type: EmbeddingModel) -> Self {
+        Self::from_config(ModelConfig::new(model_type))
+    }
+
+    fn from_config(model_config: ModelConfig) -> Self {
         Self {
             model: Arc::new(OnceLock::new()),
-            model_config: ModelConfig::new(model_type),
+            model_config,
             identity_mode: IdentityMode::Full,
             initialization_started: AtomicBool::new(false),
             model_directory: None,
@@ -281,25 +281,12 @@ impl NativeEmbeddingService {
     /// **Unstable**: create with explicit model config (model + optional MRL truncation dim).
     pub fn with_model_config(model_config: ModelConfig) -> Result<Self> {
         model_config.validate()?;
-        Ok(Self {
-            model: Arc::new(OnceLock::new()),
-            model_config,
-            identity_mode: IdentityMode::Full,
-            initialization_started: AtomicBool::new(false),
-            model_directory: None,
-        })
+        Ok(Self::from_config(model_config))
     }
 
     /// **Unstable**: create with model config read from `LATTICE_EMBED_DIM` env var.
     pub fn with_model_from_env(model_type: EmbeddingModel) -> Result<Self> {
-        let config = model_config_from_env(model_type)?;
-        Ok(Self {
-            model: Arc::new(OnceLock::new()),
-            model_config: config,
-            identity_mode: IdentityMode::Full,
-            initialization_started: AtomicBool::new(false),
-            model_directory: None,
-        })
+        model_config_from_env(model_type).map(Self::from_config)
     }
 
     /// **Unstable**: persistence API may be moved to a separate manager type.
@@ -396,16 +383,7 @@ impl NativeEmbeddingService {
         texts: &[&str],
         model: EmbeddingModel,
     ) -> Result<Vec<Vec<f32>>> {
-        if model != self.model_config.model {
-            return Err(EmbedError::InvalidInput(format!(
-                "requested model {:?} but this service is loaded with {:?}",
-                model, self.model_config.model
-            )));
-        }
-        super::validate_texts_bounded(
-            texts,
-            MAX_TEXT_BYTES.saturating_add(model.max_instruction_bytes()),
-        )?;
+        self.check_prepared(texts, model)?;
 
         let loaded = self.ensure_model().await?;
         loaded
@@ -428,39 +406,19 @@ impl NativeEmbeddingService {
         )
     }
 
-    async fn count_prevalidated_with_role(
+    async fn with_prepared<T>(
         &self,
         texts: ValidatedTextBatch<'_>,
         model: EmbeddingModel,
         role: EmbeddingRole,
-    ) -> Result<Vec<TokenCount>> {
+        run: impl FnOnce(&LoadedModel, &[&str]) -> Result<T>,
+    ) -> Result<T> {
         let prefixed = role
             .instruction(model)
             .map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
         let views = prepared_views(&texts, prefixed.as_deref());
         self.check_prepared(&views, model)?;
-        let loaded = self.ensure_model().await?;
-        loaded
-            .count_batch(&views)
-            .map_err(EmbedError::InferenceFailed)
-    }
-
-    async fn report_prevalidated_with_role(
-        &self,
-        texts: ValidatedTextBatch<'_>,
-        model: EmbeddingModel,
-        role: EmbeddingRole,
-    ) -> Result<EmbeddingsWithReport> {
-        let prefixed = role
-            .instruction(model)
-            .map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
-        let views = prepared_views(&texts, prefixed.as_deref());
-        self.check_prepared(&views, model)?;
-        let loaded = self.ensure_model().await?;
-        let (embeddings, token_counts) = loaded
-            .encode_batch_with_report(&views)
-            .map_err(EmbedError::InferenceFailed)?;
-        Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+        run(self.ensure_model().await?, &views)
     }
 
     async fn encode_prevalidated_with_role(
@@ -476,16 +434,9 @@ impl NativeEmbeddingService {
             return self.encode_prepared(borrowed, model).await;
         }
 
-        if prefix.is_none() {
-            let borrowed = (0..texts.len())
-                .map(|index| texts.get(index))
-                .collect::<Vec<_>>();
-            return self.encode_prepared(&borrowed, model).await;
-        }
-
-        let prepared = texts.to_owned_with_prefix(prefix);
-        let borrowed = prepared.iter().map(String::as_str).collect::<Vec<_>>();
-        self.encode_prepared(&borrowed, model).await
+        let prepared = prefix.map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
+        self.encode_prepared(&prepared_views(&texts, prepared.as_deref()), model)
+            .await
     }
 }
 
@@ -840,6 +791,45 @@ impl EmbeddingService for NativeEmbeddingService {
         self.encode_prevalidated_with_role(texts, model, role).await
     }
 
+    async fn embed_with_identity(
+        &self,
+        texts: &[String],
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        self.embed_with_identity_prevalidated(ValidatedTextBatch::new(texts)?, model, role)
+            .await
+    }
+
+    async fn embed_with_identity_prevalidated(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<EmbeddingsWithIdentity> {
+        let batch = self.identified_batch(texts, model, role).await?;
+        Ok(EmbeddingsWithIdentity {
+            embeddings: batch.embeddings,
+            identity: batch.identity.into(),
+        })
+    }
+
+    fn confirms_identity(
+        &self,
+        model: EmbeddingModel,
+        _role: EmbeddingRole,
+        id: &VectorSpaceId,
+    ) -> bool {
+        // The immutable load owns one recipe covering all three roles.
+        if self.supports_model(model)
+            && let Some(Ok(loaded)) = self.model.get()
+            && let Ok(EmbeddingSpaceIdentity::Known(known)) = loaded.space_identity(model)
+        {
+            return id.as_str().parse().ok() == Some(known);
+        }
+        false
+    }
+
     async fn count_tokens(
         &self,
         texts: &[String],
@@ -847,7 +837,12 @@ impl EmbeddingService for NativeEmbeddingService {
         role: EmbeddingRole,
     ) -> Result<Vec<TokenCount>> {
         let texts = ValidatedTextBatch::new(texts)?;
-        self.count_prevalidated_with_role(texts, model, role).await
+        self.with_prepared(texts, model, role, |loaded, views| {
+            loaded
+                .count_batch(views)
+                .map_err(EmbedError::InferenceFailed)
+        })
+        .await
     }
 
     async fn embed_with_report(
@@ -857,7 +852,13 @@ impl EmbeddingService for NativeEmbeddingService {
         role: EmbeddingRole,
     ) -> Result<EmbeddingsWithReport> {
         let texts = ValidatedTextBatch::new(texts)?;
-        self.report_prevalidated_with_role(texts, model, role).await
+        self.with_prepared(texts, model, role, |loaded, views| {
+            let (embeddings, token_counts) = loaded
+                .encode_batch_with_report(views)
+                .map_err(EmbedError::InferenceFailed)?;
+            Ok(EmbeddingsWithReport::new(embeddings, token_counts))
+        })
+        .await
     }
 
     fn model_config(&self, model: EmbeddingModel) -> ModelConfig {
