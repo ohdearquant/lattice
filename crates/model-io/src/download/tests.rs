@@ -1893,6 +1893,8 @@ fn snapshot_catalog_is_closed() {
         "",
         "qwen3.5-0.8b/..",
         "Qwen/Qwen3.5-0.8B",
+        "decider-0.8B",
+        "Mapika/decider-0.8b",
         "bge-small-en-v1.5",
         "https://hf.co",
     ] {
@@ -1924,7 +1926,36 @@ fn snapshot_catalog_is_closed() {
             files.contains("model.safetensors.index.json")
         );
     }
-    assert_eq!(slugs.len(), 5);
+    assert_eq!(slugs.len(), 6);
+}
+
+#[test]
+fn decider_snapshot_requires_its_config_offline() {
+    const SIZE: u64 = MODEL_FIXTURE.len() as u64;
+    let decider = SNAPSHOTS.iter().find(|s| s.slug == "decider-0.8b").unwrap();
+    assert_eq!(decider.repo, "Mapika/decider-0.8b");
+    assert_eq!(decider.revision, "a0a01d6f8135298f400a8c856b355793012ae971");
+    assert_eq!(decider.files.len(), 4);
+    assert!(decider.files.iter().any(|f| f.0 == "model.safetensors"));
+    assert!(decider.files.contains(&(
+        "decider_config.json",
+        341,
+        "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+    )));
+
+    let fixture = Snapshot {
+        files: &[("decider_config.json", SIZE, MODEL_FIXTURE_SHA256)],
+        ..*decider
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decider_config.json");
+    assert!(fixture.cached(dir.path(), true).is_err());
+    std::fs::write(&path, MODEL_FIXTURE).unwrap();
+    assert!(fixture.cached(dir.path(), true).unwrap());
+    let altered = b"Model fixture";
+    std::fs::write(&path, altered).unwrap();
+    assert!(fixture.cached(dir.path(), true).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), altered);
 }
 
 #[test]
