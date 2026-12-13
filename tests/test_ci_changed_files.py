@@ -807,6 +807,102 @@ class ChangedFilesTests(unittest.TestCase):
             ["crates/fann/src/change.rs", "docs/followup.md"],
         )
 
+    def test_studio_member_scope_and_retired_api_scan(self) -> None:
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        (scripts / "affected_packages.py").write_bytes((_ROOT / "scripts/affected_packages.py").read_bytes())
+        for name in ("lint-rust-fmt-coverage.sh", "lint-docs.sh"):
+            tool = scripts / name
+            tool.write_text('#!/bin/sh\necho "${0##*/}${*:+ $*}"\n', encoding="utf-8")
+            tool.chmod(0o755)
+        scan = "test -p lattice-inference --test legacy_generate_removed"
+        retired = "lattice_inference" + "::generate"
+        cargo = scripts / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  metadata\\ *) echo \'{"workspace_root":".","workspace_members":["serve"],'
+            '"packages":[{"id":"serve","name":"serve","dependencies":[],'
+            '"manifest_path":"crates/serve/Cargo.toml"}]}\' ;;\n'
+            '  fmt\\ *) echo "$*" ;;\n'
+            '  clippy\\ *) echo "$*"; exit 19 ;;\n'
+            f'  "{scan}") echo "$*"; if git grep -Fq "{retired}" -- apps/macos/scripts; then exit 7; fi ;;\n'
+            '  *) exit 23 ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+
+        def check(base, head, scope, ref="integration/studio", event="pull_request", code=0):
+            with self.subTest(base=base, head=head, ref=ref, event=event, code=code):
+                result = subprocess.run(
+                    ["sh", str(_ROOT / "scripts/ci-scoped.sh"), base, head],
+                    cwd=self.repo,
+                    env={
+                        **os.environ,
+                        "PATH": f"{scripts}:{os.environ['PATH']}",
+                        "GITHUB_EVENT_NAME": event,
+                        "GITHUB_BASE_REF": ref,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 19 if scope == "--workspace" else code, result)
+                self.assertIn(f"scope: {scope}\n", result.stdout)
+                lines = result.stdout.splitlines()
+                self.assertIn("fmt --all -- --check", lines)
+                self.assertIn("lint-rust-fmt-coverage.sh --selftest", lines)
+                self.assertIn("lint-rust-fmt-coverage.sh", lines)
+                self.assertIn("lint-docs.sh", lines)
+                self.assertEqual(lines.count(scan), int(scope == "STUDIO"))
+                self.assertEqual("Scoped CI Passed" in result.stdout, scope != "--workspace" and code == 0)
+                self.assertEqual("clippy --workspace -- -D warnings" in result.stdout, scope == "--workspace")
+
+        base = self._commit("README.md", "base")
+        source = "apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift"
+        app = self._commit(source, "chat")
+        self._commit("apps/macos/Tests/LatticeStudioTests/ChatAdapterTests.swift", "test")
+        self._commit("apps/macos/DESIGN.md", "design")
+        docs = self._commit("apps/macos/INSTALL.md", "install")
+        check(base, app, "STUDIO")
+        check(base, docs, "STUDIO")
+        check(app, app, "NONE")
+        for ref in ("main", "integration/other", "integration/studio-extra", ""):
+            check(base, app, "--workspace", ref=ref)
+        check(base, app, "--workspace", event="push")
+        readme = self._commit("README.md", "update")
+        check(app, readme, "--workspace")
+        self._commit(source, "chat again")
+        rust = self._commit("crates/serve/src/lib.rs", "rust")
+        check(readme, rust, "--workspace")
+        self._commit(source, "edited")
+        package = self._commit("apps/macos/Package.swift", "manifest")
+        check(rust, package, "--workspace")
+        self._git("config", "diff.renames", "true")
+        self._git("mv", source, "outside.swift")
+        self._git("commit", "-q", "-m", "move out")
+        renamed = self._git("rev-parse", "HEAD")
+        check(package, renamed, "--workspace")
+        check(renamed, package, "--workspace")
+        before = renamed
+        for extra in (
+            "Sources/LatticeStudio/Package.swift",
+            "Sources/LatticeStudio/Info.plist",
+            "scripts/build.swift",
+            "Tests/OtherTests/Test.swift",
+            "Resources/logo.png",
+        ):
+            after = self._commit("apps/macos/" + extra, extra)
+            check(before, after, "--workspace")
+            before = after
+        icon = self._commit("apps/macos/scripts/generate-icon.py", "# icon")
+        check(before, icon, "STUDIO")
+        script = "apps/macos/scripts/package-app.sh"
+        clean = self._commit(script, "# package")
+        check(icon, clean, "STUDIO")
+        bad = self._commit(script, "# " + retired)
+        check(clean, bad, "STUDIO", code=7)
+
     def test_rename_reports_the_relevant_source_and_destination(self) -> None:
         base = self._commit("crates/embed/src/moved.rs", "code\n")
         (self.repo / "docs").mkdir()

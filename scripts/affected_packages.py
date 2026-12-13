@@ -10,6 +10,7 @@ Prints one line:
   "--workspace"    when a changed file sits outside every package and is not on the
                    no-build list below (a manifest, the lockfile, the toolchain file,
                    root tests/ fixtures, ...);
+  "STUDIO"         for an integration/studio PR limited to Studio sources, tests, scripts and guides;
   "NONE"           when every changed file is on the no-build list.
 
 With --contract-tests it prints instead the `--test <name>` arguments for the
@@ -42,9 +43,28 @@ NO_BUILD_FILES = {
 }
 
 
+def studio_pr() -> bool:
+    return (
+        os.getenv("GITHUB_EVENT_NAME") == "pull_request"
+        and os.getenv("GITHUB_BASE_REF") == "integration/studio"
+    )
+
+
+def studio_input(path: str) -> bool:
+    if path.startswith("apps/macos/scripts/"):
+        return path.endswith((".sh", ".py"))
+    return path in ("apps/macos/DESIGN.md", "apps/macos/INSTALL.md") or (
+        path.startswith(("apps/macos/Sources/LatticeStudio/", "apps/macos/Tests/LatticeStudioTests/"))
+        and path.endswith(".swift")
+        and not path.endswith("/Package.swift")
+    )
+
+
 def changed_files(base: str, head: str) -> list[str]:
+    # Both paths must be Studio inputs, including when Git recognizes a rename.
+    flags = ["--no-renames"] if studio_pr() else []
     out = subprocess.run(
-        ["git", "diff", "--name-only", base, head], check=True, capture_output=True, text=True
+        ["git", "diff", "--name-only", *flags, base, head], check=True, capture_output=True, text=True
     ).stdout
     return [line for line in out.splitlines() if line]
 
@@ -89,6 +109,8 @@ def scope(files: list[str], dirs: dict[str, str], dependents: dict[str, set[str]
         elif not (path.startswith(NO_BUILD_DIRS) or path in NO_BUILD_FILES):
             wide.append(path)
     if wide:
+        if studio_pr() and all(map(studio_input, files)):
+            return "STUDIO"
         print("scope is the workspace because of: " + " ".join(wide[:5]), file=sys.stderr)
         return "--workspace"
     seen, todo = set(owners), list(owners)
