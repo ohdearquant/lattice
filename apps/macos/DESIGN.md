@@ -147,6 +147,12 @@ Copy the local process launch from the bridge. Distinguish a session launch
 from a turn. A one-shot example substitutes a sample prompt. Never put a
 conversation in this footer.
 
+### Streaming answers
+
+Keep live and completed answers on the same parser. Count a closing reasoning
+tag once even when it crosses token boundaries. An unfinished reasoning block
+stays out of the next prompt.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).
