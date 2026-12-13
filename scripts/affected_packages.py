@@ -51,6 +51,8 @@ def studio_pr() -> bool:
 
 
 def studio_input(path: str) -> bool:
+    if path.rpartition("/")[0] == "apps/macos/Tests/arms":
+        return path.endswith(".tsv")
     if path.startswith("apps/macos/scripts/"):
         return path.endswith((".sh", ".py"))
     return path in ("apps/macos/DESIGN.md", "apps/macos/INSTALL.md") or (
