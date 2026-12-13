@@ -133,6 +133,7 @@ fn snapshot_download_offline_reports_the_canonical_slug_and_ignores_overrides() 
     for (name, slug) in [
         ("qwen3.5-0.8b", "qwen3.5-0.8b"),
         ("qwen3.5-2b", "qwen3.5-2b"),
+        ("decider-0.8b", "decider-0.8b"),
         ("qwen3-embedding-0.6b", "qwen3-embedding-0.6b"),
         ("qwen3-embedding-4b", "qwen3-embedding-4b"),
         ("embeddinggemma-2", "embeddinggemma-2"),
@@ -167,7 +168,7 @@ fn snapshot_download_offline_reports_the_canonical_slug_and_ignores_overrides() 
 
 #[test]
 fn chat_download_names_do_not_become_encoders() {
-    for name in ["qwen3.5-0.8b", "qwen3.5-2b"] {
+    for name in ["qwen3.5-0.8b", "qwen3.5-2b", "decider-0.8b"] {
         let output = embed_cmd()
             .env("LATTICE_OFFLINE", "1")
             .args(["--model", name, "--text", "hello", "--json"])

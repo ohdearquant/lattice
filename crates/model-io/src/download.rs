@@ -11,25 +11,33 @@ use test_support::{
     DOWNLOAD_BODY_IDLE_OVERRIDE, create_download_target, download_lock_path, write_download_body,
 };
 
-/// Whether a directory has the files required for a model cache hit.
+/// Whether a known model directory has its required cache files.
 ///
-/// The directory's lexical basename must be a canonical supported model name.
-/// Unknown or non-UTF8 basenames return false. The required tokenizer filename
-/// comes from that model's checksum entry; another tokenizer file is insufficient.
-/// This checks file presence only; it does not verify checksums or model validity.
-/// Marker symlinks are followed, without resolving the directory's model name
-/// through its symlink target.
+/// Encoders require `model.safetensors` and their checksum entry's tokenizer.
+/// Pinned snapshots require every file in the snapshot catalog, including shards.
+/// This checks presence only. It follows marker symlinks and ignores extra files,
+/// sizes and contents. Unknown or non-UTF8 directory basenames return false.
+/// The name comes from the directory path itself, never a symlink target.
 pub fn has_cached_model_files(model_dir: &Path) -> bool {
     let Some(tokenizer) = pinned_tokenizer_filename(model_dir) else {
-        return false;
+        let Some(slug) = model_dir.file_name() else {
+            return false;
+        };
+        return SNAPSHOTS.iter().any(|snapshot| {
+            slug == snapshot.slug
+                && snapshot
+                    .files
+                    .iter()
+                    .all(|&(file, _, _)| model_dir.join(file).is_file())
+        });
     };
     model_dir.join("model.safetensors").exists() && model_dir.join(tokenizer).exists()
 }
 
 /// **Unstable**: the tokenizer file that a managed model's checksum entry pins.
 ///
-/// As for [`has_cached_model_files`], the directory's lexical basename must be a
-/// canonical supported model name; unknown or non-UTF8 basenames return `None`.
+/// Only canonical encoder basenames have a checksum entry here.
+/// Pinned snapshots, unknown names and non-UTF8 basenames return `None`.
 /// This is the only tokenizer file whose checksum the managed download path
 /// verifies, so a loader for a managed directory reads it and no other.
 pub fn pinned_tokenizer_filename(model_dir: &Path) -> Option<&'static str> {
@@ -388,6 +396,33 @@ const SNAPSHOTS: &[Snapshot] = &[
             ),
         ],
     },
+    Snapshot {
+        slug: "decider-0.8b",
+        repo: "Mapika/decider-0.8b",
+        revision: "a0a01d6f8135298f400a8c856b355793012ae971",
+        files: &[
+            (
+                "config.json",
+                1_790,
+                "3f56b6210db3c52e0bafb50da005eb52b6d340ab4ad980091879b397743675fc",
+            ),
+            (
+                "decider_config.json",
+                341,
+                "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+            ),
+            (
+                "model.safetensors",
+                1_504_827_608,
+                "6926f82ef7e9ea408ad881555204daa6bb694ca82509c4d1514b7be2e713563d",
+            ),
+            (
+                "tokenizer.json",
+                19_989_325,
+                "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+            ),
+        ],
+    },
 ];
 
 /// Verify or install a complete directory from the pinned Hugging Face catalog.
@@ -397,10 +432,7 @@ const SNAPSHOTS: &[Snapshot] = &[
 /// directory overrides are never installation targets.
 #[doc(hidden)]
 pub fn ensure_pinned_snapshot(slug: &str) -> Result<PathBuf, InferenceError> {
-    let snapshot = SNAPSHOTS
-        .iter()
-        .find(|s| s.slug == slug)
-        .ok_or_else(|| InferenceError::UnsupportedModel(slug.to_owned()))?;
+    let snapshot = pinned_snapshot(slug)?;
     let cache = crate::default_cache_dir()?;
     let offline = crate::env_switch_enabled("LATTICE_OFFLINE");
     let dir = cache.join(slug);
@@ -420,6 +452,23 @@ pub fn ensure_pinned_snapshot(slug: &str) -> Result<PathBuf, InferenceError> {
         snapshot.install(&cache, |url| download_body(&agent, url))?;
         Ok(dir)
     }
+}
+
+fn pinned_snapshot(slug: &str) -> Result<&'static Snapshot, InferenceError> {
+    SNAPSHOTS
+        .iter()
+        .find(|s| s.slug == slug)
+        .ok_or_else(|| InferenceError::UnsupportedModel(slug.to_owned()))
+}
+
+/// Verify a pinned snapshot in the local cache without downloading or installing it.
+/// Only an absent directory for a known slug returns `None`. Unknown slugs and
+/// entries that fail verification return errors.
+#[doc(hidden)]
+pub fn cached_pinned_snapshot(slug: &str) -> Result<Option<PathBuf>, InferenceError> {
+    let snapshot = pinned_snapshot(slug)?;
+    let dir = crate::default_cache_dir()?.join(slug);
+    Ok(snapshot.cached(&dir, false)?.then_some(dir))
 }
 
 impl Snapshot {

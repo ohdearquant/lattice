@@ -1888,16 +1888,74 @@ const FIXTURE_SNAPSHOT: Snapshot = Snapshot {
 };
 
 #[test]
+fn snapshot_presence_requires_every_pinned_file() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    for snapshot in SNAPSHOTS {
+        let slug = snapshot.slug;
+        let dir = root.path().join(slug);
+        fs::create_dir(&dir).unwrap();
+        for &(name, _, _) in snapshot.files {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(has_cached_model_files(&dir), "{slug}");
+        assert_eq!(pinned_tokenizer_filename(&dir), None);
+        assert!(canonical_model_name(slug).is_err());
+        let extra = dir.join("extra.part");
+        fs::write(&extra, []).unwrap();
+        assert!(has_cached_model_files(&dir), "{slug} with extra file");
+        for &(name, _, _) in snapshot.files {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} missing {name}");
+            fs::create_dir(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} directory {name}");
+            fs::remove_dir(&path).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let marker = dir.join("config.json");
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink("extra.part", marker).unwrap();
+            assert!(has_cached_model_files(&dir), "{slug} file link");
+            fs::remove_file(&extra).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} broken link");
+            fs::write(extra, []).unwrap();
+        }
+        let copy = root.path().join(format!("{slug}-copy"));
+        fs::rename(&dir, &copy).unwrap();
+        assert!(!has_cached_model_files(&copy));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = slug.as_bytes().to_vec();
+            name.push(0xff);
+            let path = root.path().join(std::ffi::OsString::from_vec(name));
+            fs::rename(copy, &path).unwrap();
+            assert!(!has_cached_model_files(&path));
+        }
+    }
+}
+
+#[test]
 fn snapshot_catalog_is_closed() {
     for slug in [
         "",
         "qwen3.5-0.8b/..",
         "Qwen/Qwen3.5-0.8B",
+        "decider-0.8B",
+        "Mapika/decider-0.8b",
         "bge-small-en-v1.5",
         "https://hf.co",
     ] {
         assert!(matches!(
             ensure_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
+        assert!(matches!(
+            cached_pinned_snapshot(slug),
             Err(InferenceError::UnsupportedModel(_))
         ));
     }
@@ -1920,7 +1978,36 @@ fn snapshot_catalog_is_closed() {
             files.contains("model.safetensors.index.json")
         );
     }
-    assert_eq!(slugs.len(), 5);
+    assert_eq!(slugs.len(), 6);
+}
+
+#[test]
+fn decider_snapshot_requires_its_config_offline() {
+    const SIZE: u64 = MODEL_FIXTURE.len() as u64;
+    let decider = SNAPSHOTS.iter().find(|s| s.slug == "decider-0.8b").unwrap();
+    assert_eq!(decider.repo, "Mapika/decider-0.8b");
+    assert_eq!(decider.revision, "a0a01d6f8135298f400a8c856b355793012ae971");
+    assert_eq!(decider.files.len(), 4);
+    assert!(decider.files.iter().any(|f| f.0 == "model.safetensors"));
+    assert!(decider.files.contains(&(
+        "decider_config.json",
+        341,
+        "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+    )));
+
+    let fixture = Snapshot {
+        files: &[("decider_config.json", SIZE, MODEL_FIXTURE_SHA256)],
+        ..*decider
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decider_config.json");
+    assert!(fixture.cached(dir.path(), true).is_err());
+    std::fs::write(&path, MODEL_FIXTURE).unwrap();
+    assert!(fixture.cached(dir.path(), true).unwrap());
+    let altered = b"Model fixture";
+    std::fs::write(&path, altered).unwrap();
+    assert!(fixture.cached(dir.path(), true).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), altered);
 }
 
 #[test]
@@ -1935,6 +2022,7 @@ fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
     std::fs::write(&model, MODEL_FIXTURE).unwrap();
     assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
     std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
     assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
 
     let finder = dir.join(".DS_Store");
@@ -2224,6 +2312,7 @@ fn snapshot_redirects_are_checked_before_connecting() {
         "224.0.0.1",
         "0.0.0.0",
         "2001:db8::1",
+        "2001:1::4",
         "2001:2::1",
         "3fff:fff::1",
         "8.8.8.8 127.0.0.1",
@@ -2239,6 +2328,8 @@ fn snapshot_redirects_are_checked_before_connecting() {
         "192.0.0.9",
         "2606:4700:4700::1111",
         "2001:3::1",
+        "2001:20::1",
+        "2001:3f::1",
     ] {
         run(cdn, ip, true);
     }

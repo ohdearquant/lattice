@@ -541,6 +541,9 @@ jobs:
       # tests, which moved here from lattice-tune with the module.
       - name: fann — online-router (build + run tests)
         run: cargo test -p lattice-fann --features online-router --lib
+      - name: fann — scalar online-router tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked -p lattice-fann --lib --no-default-features --features online-router
       # lattice-inference's OWN `mixture` feature is a different feature from the
       # lattice-tune one two steps above, and nothing here used to enable it, so
       # crates/router/src/mixture.rs (the AdapterRouter gate) was compiled by

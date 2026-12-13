@@ -14,6 +14,56 @@ fn model_command_error(command: &str, model: &Path) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
+fn snapshot_error(cache: &Path, command: &str, name: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([command, name])
+        .env("LATTICE_MODEL_CACHE", cache)
+        .env("LATTICE_OFFLINE", "1")
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn offline_pull_and_named_chat_leave_an_absent_cache_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("empty");
+    let slug = "qwen3.5-2b";
+    let error = snapshot_error(&cache, "pull", slug);
+    assert!(
+        error.starts_with("Error: ") && error.contains("LATTICE_OFFLINE"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot_error(&cache, "chat", slug),
+        format!("Error: {slug} is not installed\nRun lattice pull {slug}\n")
+    );
+    assert!(!cache.exists());
+}
+
+#[test]
+fn a_corrupt_snapshot_requires_repair_before_named_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let slug = "qwen3.5-0.8b";
+    let path = dir.path().join(slug);
+    std::fs::create_dir(&path).unwrap();
+    let first_pin = path.join("preprocessor_config.json");
+    std::fs::write(&first_pin, [0; 390]).unwrap();
+    let error = snapshot_error(dir.path(), "pull", slug);
+    assert!(error.starts_with("Error: Checksum mismatch"), "{error}");
+    assert_eq!(error.lines().count(), 1);
+    assert_eq!(
+        snapshot_error(dir.path(), "chat", slug),
+        format!("{error}Repair the cache before running lattice pull {slug}\n")
+    );
+    assert_eq!(std::fs::read(first_pin).unwrap(), [0; 390]);
+    assert_eq!(path.read_dir().unwrap().count(), 1);
+}
+
 #[test]
 fn doctor_cli_escapes_failed_report_diagnostics() {
     let root = tempfile::tempdir().unwrap();
@@ -51,6 +101,44 @@ fn doctor_cli_distinguishes_literal_escapes_from_control_characters() {
     assert!(literal.contains(r"missing\\u{1b}end"), "{literal:?}");
     assert!(control.contains(r"missing\u{1b}end"), "{control:?}");
     assert!(!control.contains('\u{1b}'));
+}
+
+#[test]
+fn list_checks_presence_while_pull_and_chat_verify_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let slug = "qwen3.5-0.8b";
+    let dir = root.path().join(slug);
+    std::fs::create_dir(&dir).unwrap();
+    for name in [
+        "config.json",
+        "tokenizer_config.json",
+        "model.safetensors.index.json",
+        "tokenizer.json",
+        "model.safetensors-00001-of-00001.safetensors",
+    ] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    let list = |status: &str, bytes: u64| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+            .arg("list")
+            .env("LATTICE_MODEL_CACHE", root.path())
+            .env("LATTICE_OFFLINE", "1")
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let row = format!("{slug:?}\t{status}\t{bytes}\t0\t0\t-\n");
+        assert!(text.ends_with(&row), "{text}");
+    };
+    list("incomplete", 0);
+    std::fs::write(dir.join("preprocessor_config.json"), [0; 390]).unwrap();
+    list("complete", 390);
+    for command in ["pull", "chat"] {
+        let error = snapshot_error(root.path(), command, slug);
+        assert!(error.starts_with("Error: Checksum mismatch"), "{error}");
+    }
+    list("complete", 390);
 }
 
 #[test]
