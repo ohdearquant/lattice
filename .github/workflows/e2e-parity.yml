@@ -530,19 +530,23 @@ jobs:
           output=$(timeout -k 10s 4m cargo test --locked --release --offline -p lattice-embed \
             --test embed_parity_vs_hf --test token_report --test embed_drift_baseline \
             -- --exact --color never --show-output "${tests[@]}" 2>&1) || status=$?
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
           printf '%s\n' "$output"
+          echo "::$token::"
 
           check_results() {
             local name state
             reason=complete
             rows=()
             for name in "${tests[@]}"; do
-              state=missing
-              if grep -Fq "test $name ... ignored" <<<"$output"; then
-                state=ignored
-              elif [[ $(grep -Fxc "test $name ... ok" <<<"$output") == 1 ]]; then
-                state=ok
-              fi
+              case "$(grep -F "test $name ... " <<<"$output")" in
+                "test $name ... ok") state=ok ;;
+                *"test $name ... FAILED"*) state=failed ;;
+                *"test $name ... ignored"*) state=ignored ;;
+                '') state=missing ;;
+                *) state=unexpected ;;
+              esac
               rows+=("test=$name status=$state")
               [[ $state == ok ]] || reason=$state
             done
