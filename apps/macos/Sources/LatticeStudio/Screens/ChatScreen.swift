@@ -89,11 +89,15 @@ struct ChatScreen: View {
     }
 
     var metalChoice: ModelInfo? {
-        guard !store.chatUseGPU else { return nil }
-        let name = store.chatSelectedModelName
-        let choice = name.isEmpty ? store.targetModel : store.model(named: name)
-        guard let model = choice, !model.isEmbedding, model.format.isQuantized else { return nil }
+        guard !store.chatUseGPU, let model = store.model(named: store.chatSelectedModelName),
+              !model.isEmbedding, model.format.isQuantized else { return nil }
         return model
+    }
+
+    var pickerNames: [String] {
+        var names = chatModels.map(\.name)
+        if let metalChoice { names.append(metalChoice.name) }
+        return names
     }
 
     // isRunning: true while a single-mode run is in-flight.
@@ -154,8 +158,7 @@ struct ChatScreen: View {
             if let model = selectedModel { applySamplingDefaults(for: model) }
         }
         .onChange(of: store.chatUseGPU) { _, _ in
-            // Backend toggle changes the eligible model set (CPU drops Q4) — re-validate
-            // the selection so the picker never shows a model that isn't in chatModels.
+            // A Q4 copy stays selectable on CPU so switching back to GPU restores the same target.
             applyDefaults()
         }
         .onChange(of: store.liveRun?.genText) { _, newText in
@@ -209,7 +212,7 @@ struct ChatScreen: View {
 
                 VStack(spacing: 0) {
                     // Model picker — menu (may have many options; segmented would overflow)
-                    let names = chatModels.map(\.name)
+                    let names = pickerNames
                     ParamRowMenu(
                         label: "Model",
                         options: names,
@@ -1117,9 +1120,11 @@ struct ChatScreen: View {
 
     // MARK: - Actions
 
-    private func applyDefaults() {
+    func applyDefaults() {
         guard selectedModel == nil else { return }
-        let choices = chatModels
+        if metalChoice != nil { return }
+        var choices = chatModels
+        if choices.isEmpty { choices = store.models.filter { $0.supportsChat(useGPU: true) } }
         let target = store.targetModel?.id
         let preferred = choices.first { $0.id == target }
         store.chatSelectedModelName = (preferred ?? choices.first)?.name ?? ""
