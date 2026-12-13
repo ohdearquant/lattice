@@ -34,6 +34,14 @@ struct Cli {
     command: Command,
 }
 
+const SNAPSHOT_NAMES: [&str; 5] = [
+    "qwen3.5-0.8b",
+    "qwen3.5-2b",
+    "embeddinggemma-2",
+    "qwen3-embedding-0.6b",
+    "qwen3-embedding-4b",
+];
+
 #[derive(Subcommand)]
 enum Command {
     /// List cached model directories and their sizes
@@ -48,8 +56,14 @@ PARTS counts regular files ending in .part; those files do not change STATUS."#
     /// Download a pinned Hugging Face snapshot or verify the cached copy
     Pull {
         /// Snapshot to install. Set LATTICE_OFFLINE=1 to require an existing copy.
-        #[arg(value_parser = ["qwen3.5-0.8b", "qwen3.5-2b", "embeddinggemma-2", "qwen3-embedding-0.6b", "qwen3-embedding-4b"])]
+        #[arg(value_parser = SNAPSHOT_NAMES)]
         slug: String,
+    },
+    /// Verify a cached snapshot and report its architecture and stored tensors
+    Info {
+        /// Snapshot to inspect. Reads and hashes every file and never downloads.
+        #[arg(value_parser = SNAPSHOT_NAMES)]
+        name: String,
     },
     /// Chat interactively or generate one response to --prompt
     #[command(group = clap::ArgGroup::new("source").required(true).args(["name", "model"]),
@@ -499,12 +513,30 @@ fn fail(text: &str) -> ! {
     std::process::exit(1)
 }
 
+fn verified_snapshot(name: &str) -> std::path::PathBuf {
+    let missing = |reason: &str, hint: &str| -> ! {
+        eprint!("{}", error_diagnostic(reason));
+        eprintln!("{hint} lattice pull {name}");
+        std::process::exit(1)
+    };
+    match cached_pinned_snapshot(name) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => missing(&format!("{name} is not installed"), "Run"),
+        Err(e) => missing(&e.to_string(), "Repair the cache before running"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
         Command::List => list::run().unwrap_or_else(|error| fail(&error.to_string())),
+        Command::Info { name } => {
+            let report = list::info(&name, &verified_snapshot(&name))
+                .unwrap_or_else(|error| fail(&error.to_string()));
+            print!("{report}");
+        }
         Command::Pull { slug } => match ensure_pinned_snapshot(&slug) {
             Ok(dir) => print!("{}", diagnostic("", &dir.to_string_lossy())),
             Err(e) => fail(&e.to_string()),
@@ -520,18 +552,7 @@ async fn main() {
         } => {
             let model = match (model, name) {
                 (Some(path), None) => path,
-                (None, Some(name)) => {
-                    let missing = |reason: &str, hint: &str| -> ! {
-                        eprint!("{}", error_diagnostic(reason));
-                        eprintln!("{hint} lattice pull {name}");
-                        std::process::exit(1)
-                    };
-                    match cached_pinned_snapshot(&name) {
-                        Ok(Some(dir)) => dir.to_string_lossy().into_owned(),
-                        Ok(None) => missing(&format!("{name} is not installed"), "Run"),
-                        Err(e) => missing(&e.to_string(), "Repair the cache before running"),
-                    }
-                }
+                (None, Some(name)) => verified_snapshot(&name).to_string_lossy().into_owned(),
                 _ => fail("choose either NAME or --model PATH"),
             };
             chat::run_chat(
@@ -973,6 +994,10 @@ mod chat_prompt_cli_tests {
                 Cli::try_parse_from(["lattice", "pull", slug]).unwrap().command,
                 Command::Pull { slug: parsed } if parsed == slug
             ));
+            assert!(matches!(
+                Cli::try_parse_from(["lattice", "info", slug]).unwrap().command,
+                Command::Info { name } if name == slug
+            ));
             let chat = Cli::try_parse_from(["lattice", "chat", slug, "-p", "hello"]);
             if slug.starts_with("qwen3.5-") {
                 assert!(matches!(
@@ -990,28 +1015,34 @@ mod chat_prompt_cli_tests {
             "./qwen3.5-2b",
             "qwen3.5-2b@main",
         ] {
-            for command in ["pull", "chat"] {
-                assert!(
-                    Cli::try_parse_from(["lattice", command, bad]).is_err(),
-                    "{command} {bad}"
-                );
+            for command in ["pull", "info", "chat"] {
+                let Err(error) = Cli::try_parse_from(["lattice", command, bad]) else {
+                    panic!("accepted {command} {bad}");
+                };
+                assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
             }
         }
         assert!(Cli::try_parse_from(["lattice", "chat"]).is_err());
-        assert!(Cli::try_parse_from(["lattice", "pull"]).is_err());
+        for command in ["pull", "info"] {
+            assert!(Cli::try_parse_from(["lattice", command]).is_err());
+            assert!(Cli::try_parse_from(["lattice", command, "qwen3.5-2b", "extra"]).is_err());
+            for flag in ["--token", "--revision", "--model"] {
+                assert!(
+                    Cli::try_parse_from(["lattice", command, "qwen3.5-2b", flag, "x"]).is_err()
+                );
+            }
+        }
         assert!(parse_chat(&["qwen3.5-2b"]).is_err());
         assert!(
             Cli::try_parse_from(["lattice", "chat", "qwen3.5-2b", "--model", "local"]).is_err()
         );
-        for flag in ["--token", "--revision", "--model"] {
-            assert!(Cli::try_parse_from(["lattice", "pull", "qwen3.5-2b", flag, "x"]).is_err());
-        }
     }
 
     #[test]
     fn snapshot_help_explains_download_and_startup() {
         for (command, text) in [
             ("pull", "LATTICE_OFFLINE"),
+            ("info", "never downloads"),
             ("chat", "Chat never downloads"),
         ] {
             let Err(help) = Cli::try_parse_from(["lattice", command, "--help"]) else {
