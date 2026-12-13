@@ -1,5 +1,5 @@
 import XCTest
-@testable import LatticeStudio
+@testable import Lattice
 
 final class LatticeEventsTests: XCTestCase {
 
