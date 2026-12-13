@@ -353,6 +353,82 @@ The following checks apply to each supported route and each remaining lower inte
 - Arch/weights declarations and the serving facade need an exact additive export path on
   existing feature edges. Available dependencies alone do not prove the needed API exists.
 
+### E4 in-memory BERT text embeddings
+
+`LatticeEmbedder.withIdentity(model, config, tokenizer)` accepts the same byte slices and
+interpretation as the ordinary WASM constructor. It opts into a Full report bound to one
+successful `BertModel` load. The ordinary constructor keeps its existing cost. On either
+instance `embedWithIdentity(text)` returns one result with a read-only `embedding` vector
+and `identity`, the canonical ID string or JavaScript `undefined` for Unavailable. Preserve
+`embed` and all existing errors. Header mode is unavailable on this surface.
+
+Use D4 with producer family `bert-bytes-generic-v1` and the shared BERT output revision
+`bert-native-output-v2`. The three logical artifact labels `config.json`,
+`read.0/tokenizer.json` and `model.safetensors` describe the supplied buffers. They imply
+no directory or additional reads. Cover both exact JSON buffers and the parsed weight
+backing with its complete header, size and Full digest.
+
+Reuse the native BERT configuration fields, conditional position offset, special-token
+program, tokenizer format, program and effective settings. Read current tokenizer settings
+and the resolved input cap after any successful `limitInputTokens`. Truncate on the right.
+Report the current pooling (mean by default, CLS after `useClsPooling`), hidden dimension,
+L2 normalization, f32 precision, no adapter and no vision. Set `role.generic`, `role.query`
+and `role.passage` to empty strings and `role.compatibility` to
+`generic-unprefixed;text-only`. This producer accepts only raw Generic text and establishes
+no compatibility with a registry model or a paired retrieval policy.
+
+Use the same immutable model borrow for the vector and its policy. A changed effective
+pool or cap changes the ID. A repeated selection, ignored cap raise or rejected change
+leaves it intact. Missing load evidence yields Unavailable. Backend and input text stay
+outside the ID. Existing native IDs and output revisions are unchanged.
+
+In Rust, `BertModel::from_bytes_with_report` captures the three inputs only after
+assembly succeeds. The shared parser reports the selected JSON format through
+`tokenizer_from_json_str_with_format`. The original weight backing supplies
+`SafetensorsFile::consumed_report`. The JavaScript result class is
+`IdentifiedEmbedding`. Free it after reading its two properties. A vector read
+copies the data so callers cannot mutate the stored result through a view.
+
+#### Effective fields for bert-bytes-generic-v1
+
+Tags follow D4. Braces expand one key per listed name. Indices start at zero.
+The first table lists the top-level keys. Artifact roles, lengths, exact input
+digests and the output revision are encoded separately under D4.
+
+| Key                                                                                                                               | Tag | Effective source                                                       |
+| --------------------------------------------------------------------------------------------------------------------------------- | --- | ---------------------------------------------------------------------- |
+| `config.{vocab_size,hidden_size,num_hidden_layers,num_attention_heads,intermediate_size,max_position_embeddings,type_vocab_size}` | 1   | Corresponding field on the assembled BERT configuration                |
+| `config.position_offset`                                                                                                          | 1   | Resolved position offset, present only when nonzero                    |
+| `config.layer_norm_eps`                                                                                                           | 5   | Resolved BERT layer norm epsilon                                       |
+| `input.max_tokens`                                                                                                                | 1   | Lesser of the active tokenizer cap and usable model positions          |
+| `input.truncation_side`, `input.program`                                                                                          | 3   | `right`, `single-sequence-special-tokens-v1`                           |
+| `output.dimension`                                                                                                                | 1   | Model output width                                                     |
+| `pooling`, `normalization`, `precision`                                                                                           | 3   | Current pool name, `l2`, `f32`                                         |
+| `role.{generic,query,passage}`, `role.compatibility`                                                                              | 3   | Empty prefixes and `generic-unprefixed;text-only`                      |
+| `adapter`, `vision`                                                                                                               | 3   | `none`, `unsupported`                                                  |
+| `tokenizer.format`                                                                                                                | 3   | Selected parser's `wordpiece-json`, `bpe-json` or `sentencepiece-json` |
+| `tokenizer.program`                                                                                                               | 3   | `lattice-tokenizer-v2`                                                 |
+
+Prefix each key below with `tokenizer.effective.`. Take values from the
+loaded tokenizer's `embedding_settings()`, refreshed after a cap change.
+
+| Key                                                                            | Tag     | Effective source                                                                                                                                                     |
+| ------------------------------------------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `max_seq_len`, `vocab_size`                                                    | 1       | Current sequence limit and length of the ID table                                                                                                                    |
+| `program`                                                                      | 3       | `wordpiece-single-v4`, `bpe-single-v3` or `sentencepiece-single-v2`                                                                                                  |
+| `S.present`, `S.value`                                                         | 0, 1    | Special ID availability and ID when present. S is `cls,sep,pad,unk,mask` for WordPiece and `pad,unk,bos,eos` otherwise                                               |
+| `T.count`, `T.i.text`, `T.i.id`                                                | 1, 3, 1 | Count, spelling and ID in UTF-8 byte order. T is `added` for WordPiece and Unigram, `special` for BPE, also `normalized_added` for nonempty BPE normalized spellings |
+| `max_input_chars_per_word`                                                     | 1       | WordPiece per-word cutoff                                                                                                                                            |
+| `continuing_subword_prefix`                                                    | 3       | WordPiece continuation prefix when different from `##`                                                                                                               |
+| `add_bos`, `add_eos`                                                           | 0       | BPE or Unigram insertion flags                                                                                                                                       |
+| `ignore_merges`                                                                | 0       | BPE merge switch                                                                                                                                                     |
+| `pretokenizer`, `normalizer`                                                   | 3       | BPE split program (`gpt4-regex` or `regex:` and the pattern), plus `nfc` only when active                                                                            |
+| `min_score`                                                                    | 5       | Unigram minimum score                                                                                                                                                |
+| `dummy_prefix`, `remove_extra_whitespaces`, `escape_whitespaces`               | 0       | Unigram preprocessing flags                                                                                                                                          |
+| `byte_fallback.count`, `byte_fallback.i.byte`, `byte_fallback.i.id`            | 1       | Unigram byte fallback count and populated byte-to-ID pairs in byte order                                                                                             |
+| `normalizer.kind`, `normalizer.i.kind`                                         | 3       | When a Unigram normalizer exists, `precompiled-sequence-v1` and each ordered step's `precompiled`, `replace-string` or `replace-regex`                               |
+| `normalizer.i.charsmap_sha256`, `normalizer.i.pattern`, `normalizer.i.content` | 3       | Unigram precompiled map digest or the replacement step's pattern and replacement text                                                                                |
+
 ### D8: independent codec controls and successful-load controls
 
 Implementation validation must distinguish these witnesses:

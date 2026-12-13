@@ -1846,6 +1846,25 @@ fn lora_list_with_backend<B>(
 // Router
 // -----------------------------------------------------------------------
 
+async fn messages(
+    State(state): State<AppState<lattice_serve::serving_host::ServingHandle>>,
+    request: axum::extract::Request,
+) -> Response {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let automatic = state.router_state.is_some();
+    #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+    let automatic = false;
+    lattice_serve::serve::messages(
+        request,
+        &state.model,
+        &state.model_id,
+        state.max_tokens_cap,
+        automatic,
+        None,
+    )
+    .await
+}
+
 pub(super) fn router<M: IntoServingHandle>(state: AppState<M>) -> Router {
     let state = state.into_serving_handle();
     Router::new()
@@ -1853,6 +1872,7 @@ pub(super) fn router<M: IntoServingHandle>(state: AppState<M>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/lora", get(lora_list::<ServingHandle>))
         .route("/v1/lora/load", post(lora_load))

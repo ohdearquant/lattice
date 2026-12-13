@@ -32,6 +32,10 @@ impl RequestPreparation for QwenCpuPreparation {
         Some(self.model.tokenizer())
     }
 
+    fn messages_history(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn prepare_lattice_with_thinking(
         &self,
         req: &ChatRequest,

@@ -1888,6 +1888,58 @@ const FIXTURE_SNAPSHOT: Snapshot = Snapshot {
 };
 
 #[test]
+fn snapshot_presence_requires_every_pinned_file() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    for snapshot in SNAPSHOTS {
+        let slug = snapshot.slug;
+        let dir = root.path().join(slug);
+        fs::create_dir(&dir).unwrap();
+        for &(name, _, _) in snapshot.files {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(has_cached_model_files(&dir), "{slug}");
+        assert_eq!(pinned_tokenizer_filename(&dir), None);
+        assert!(canonical_model_name(slug).is_err());
+        let extra = dir.join("extra.part");
+        fs::write(&extra, []).unwrap();
+        assert!(has_cached_model_files(&dir), "{slug} with extra file");
+        for &(name, _, _) in snapshot.files {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} missing {name}");
+            fs::create_dir(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} directory {name}");
+            fs::remove_dir(&path).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let marker = dir.join("config.json");
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink("extra.part", marker).unwrap();
+            assert!(has_cached_model_files(&dir), "{slug} file link");
+            fs::remove_file(&extra).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} broken link");
+            fs::write(extra, []).unwrap();
+        }
+        let copy = root.path().join(format!("{slug}-copy"));
+        fs::rename(&dir, &copy).unwrap();
+        assert!(!has_cached_model_files(&copy));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = slug.as_bytes().to_vec();
+            name.push(0xff);
+            let path = root.path().join(std::ffi::OsString::from_vec(name));
+            fs::rename(copy, &path).unwrap();
+            assert!(!has_cached_model_files(&path));
+        }
+    }
+}
+
+#[test]
 fn snapshot_catalog_is_closed() {
     for slug in [
         "",

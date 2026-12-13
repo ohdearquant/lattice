@@ -730,6 +730,8 @@ and the D6 tables. They follow ADR-080 C2 and C3.
    and `anthropic-version` request headers are accepted and not interpreted today.
    When key authentication lands, `x-api-key` is checked by the same rule as the
    Bearer token.
+   An SDK client that requires a key may pass any placeholder value; the route does not read
+   it until key authentication lands.
 2. Put the adapter in one private `messages` module inside `lattice_serve::serve`,
    with one documented, doc-hidden entry point for the binaries. Use the existing
    preparation and serving handle for one generation. Share the provider template,

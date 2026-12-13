@@ -6,7 +6,7 @@ mod qwen;
 pub(super) use gemma::identify_gemma;
 pub(super) use qwen::identify_qwen;
 
-use super::{LoadedModel, NativeEmbeddingService, prepared_views};
+use super::{LoadedModel, NativeEmbeddingService};
 use crate::error::{EmbedError, Result};
 use crate::model::EmbeddingModel;
 use crate::service::{EmbeddingRole, ValidatedTextBatch};
@@ -103,6 +103,31 @@ const _: () = {
     ));
 };
 
+impl From<EmbeddingSpaceIdentity> for crate::service::BatchIdentity {
+    fn from(identity: EmbeddingSpaceIdentity) -> Self {
+        match identity {
+            EmbeddingSpaceIdentity::Known(id) => {
+                Self::Known(crate::service::VectorSpaceId(id.to_string().into()))
+            }
+            EmbeddingSpaceIdentity::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl LoadedModel {
+    pub(super) fn space_identity(&self, model: EmbeddingModel) -> Result<EmbeddingSpaceIdentity> {
+        use IdentityFamily::*;
+        match (self, identity_family(model)) {
+            (Self::Bert { identity, .. }, BertSmall | BertFull)
+            | (Self::Qwen { identity, .. }, Qwen)
+            | (Self::EmbeddingGemma2 { identity, .. }, Gemma) => {
+                identity.clone().map_err(EmbedError::InferenceFailed)
+            }
+            _ => Ok(EmbeddingSpaceIdentity::Unavailable),
+        }
+    }
+}
+
 impl NativeEmbeddingService {
     /// Select evidence before any lazy load is attempted.
     ///
@@ -151,79 +176,81 @@ impl NativeEmbeddingService {
         model: EmbeddingModel,
         role: EmbeddingRole,
     ) -> Result<IdentifiedEmbeddings> {
-        let texts = ValidatedTextBatch::new(texts)?;
-        let prefixed = role
-            .instruction(model)
-            .map(|prefix| texts.to_owned_with_prefix(Some(prefix)));
-        let views = prepared_views(&texts, prefixed.as_deref());
-        self.check_prepared(&views, model)?;
-        let loaded = self.ensure_model().await?;
-        let identity = match loaded {
-            LoadedModel::Bert { identity, .. }
-                if matches!(
-                    identity_family(model),
-                    IdentityFamily::BertSmall | IdentityFamily::BertFull
-                ) =>
+        self.identified_batch(ValidatedTextBatch::new(texts)?, model, role)
+            .await
+    }
+
+    pub(super) async fn identified_batch(
+        &self,
+        texts: ValidatedTextBatch<'_>,
+        model: EmbeddingModel,
+        role: EmbeddingRole,
+    ) -> Result<IdentifiedEmbeddings> {
+        self.with_prepared(texts, model, role, |loaded, views| {
+            let identity = loaded.space_identity(model)?;
+            let (embeddings, backends) = if let LoadedModel::Qwen { model, .. } = loaded
+                && self.identity_mode == IdentityMode::Full
             {
-                identity.clone().map_err(EmbedError::InferenceFailed)?
-            }
-            LoadedModel::Qwen { identity, .. }
-                if identity_family(model) == IdentityFamily::Qwen =>
-            {
-                identity.clone().map_err(EmbedError::InferenceFailed)?
-            }
-            LoadedModel::EmbeddingGemma2 { identity, .. }
-                if identity_family(model) == IdentityFamily::Gemma =>
-            {
-                identity.clone().map_err(EmbedError::InferenceFailed)?
-            }
-            _ => EmbeddingSpaceIdentity::Unavailable,
-        };
-        let (embeddings, backends) = if let LoadedModel::Qwen { model, .. } = loaded
-            && self.identity_mode == IdentityMode::Full
-        {
-            let mut embeddings = Vec::with_capacity(views.len());
-            let mut backends = Vec::with_capacity(views.len());
-            for text in &views {
-                let (vector, backend) = model
-                    .encode_identified_uncached(text)
-                    .map_err(|e| EmbedError::InferenceFailed(e.to_string()))?;
-                embeddings.push(vector);
-                backends.push(Some(match backend {
-                    lattice_model_qwen3_embedding::QwenEmbeddingBackend::Cpu => {
-                        EmbeddingBackend::Cpu
-                    }
-                    lattice_model_qwen3_embedding::QwenEmbeddingBackend::Metal => {
-                        EmbeddingBackend::Metal
-                    }
-                }));
-            }
-            (embeddings, backends)
-        } else {
-            let (embeddings, backend) = loaded
-                .encode_batch_on(&views)
-                .map_err(EmbedError::InferenceFailed)?;
-            let backend = if matches!(&identity, EmbeddingSpaceIdentity::Known(_))
-                && matches!(
-                    identity_family(model),
-                    IdentityFamily::BertSmall | IdentityFamily::BertFull | IdentityFamily::Gemma
-                ) {
-                backend
+                let mut embeddings = Vec::with_capacity(views.len());
+                let mut backends = Vec::with_capacity(views.len());
+                for text in views {
+                    let (vector, backend) = model
+                        .encode_identified_uncached(text)
+                        .map_err(|e| EmbedError::InferenceFailed(e.to_string()))?;
+                    embeddings.push(vector);
+                    backends.push(Some(match backend {
+                        lattice_model_qwen3_embedding::QwenEmbeddingBackend::Cpu => {
+                            EmbeddingBackend::Cpu
+                        }
+                        lattice_model_qwen3_embedding::QwenEmbeddingBackend::Metal => {
+                            EmbeddingBackend::Metal
+                        }
+                    }));
+                }
+                (embeddings, backends)
             } else {
-                None
+                let (embeddings, backend) = loaded
+                    .encode_batch_on(views)
+                    .map_err(EmbedError::InferenceFailed)?;
+                let backend = if matches!(&identity, EmbeddingSpaceIdentity::Known(_))
+                    && matches!(
+                        identity_family(model),
+                        IdentityFamily::BertSmall
+                            | IdentityFamily::BertFull
+                            | IdentityFamily::Gemma
+                    ) {
+                    backend
+                } else {
+                    None
+                };
+                let backends = vec![backend; embeddings.len()];
+                (embeddings, backends)
             };
-            let backends = vec![backend; embeddings.len()];
-            (embeddings, backends)
-        };
-        Ok(IdentifiedEmbeddings {
-            embeddings,
-            identity,
-            backends,
+            Ok(IdentifiedEmbeddings {
+                embeddings,
+                identity,
+                backends,
+            })
         })
+        .await
     }
 }
 
 fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDescriptor> {
+    bert_descriptor(
+        model,
+        mode,
+        "bge-small-native-v1",
+        Some(EmbeddingModel::BgeSmallEnV15),
+    )
+}
+
+fn bert_descriptor(
+    model: &BertModel,
+    mode: IdentityMode,
+    family: &str,
+    roles: Option<EmbeddingModel>,
+) -> Option<EmbeddingSpaceDescriptor> {
     let report = model.load_report()?;
     if report.weights().mode() != weight_mode(mode) {
         return None;
@@ -298,19 +325,23 @@ fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDes
         ("role.generic", ""),
         (
             "role.query",
-            EmbeddingModel::BgeSmallEnV15
-                .query_instruction()
+            roles
+                .and_then(|family| family.query_instruction())
                 .unwrap_or(""),
         ),
         (
             "role.passage",
-            EmbeddingModel::BgeSmallEnV15
-                .document_instruction()
+            roles
+                .and_then(|family| family.document_instruction())
                 .unwrap_or(""),
         ),
         (
             "role.compatibility",
-            "paired-query-passage;generic-unprefixed;text-only",
+            if roles.is_some() {
+                "paired-query-passage;generic-unprefixed;text-only"
+            } else {
+                "generic-unprefixed;text-only"
+            },
         ),
         ("precision", "f32"),
         ("adapter", "none"),
@@ -331,7 +362,7 @@ fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDes
     Some(EmbeddingSpaceDescriptor {
         mode,
         output_revision: OUTPUT_REVISION.into(),
-        producer_family: "bge-small-native-v1".into(),
+        producer_family: family.into(),
         artifacts,
         policy,
     })
@@ -341,14 +372,32 @@ pub(super) fn identify(
     model: &BertModel,
     mode: IdentityMode,
 ) -> std::result::Result<EmbeddingSpaceIdentity, String> {
-    let Some(descriptor) = descriptor(model, mode) else {
+    digest_descriptor(descriptor(model, mode))
+}
+
+#[cfg(any(test, all(feature = "wasm", target_arch = "wasm32")))]
+pub(crate) fn identify_bytes(
+    model: &BertModel,
+) -> std::result::Result<EmbeddingSpaceIdentity, String> {
+    digest_descriptor(bert_descriptor(
+        model,
+        IdentityMode::Full,
+        "bert-bytes-generic-v1",
+        None,
+    ))
+}
+
+fn digest_descriptor(
+    descriptor: Option<EmbeddingSpaceDescriptor>,
+) -> std::result::Result<EmbeddingSpaceIdentity, String> {
+    let Some(descriptor) = descriptor else {
         return Ok(EmbeddingSpaceIdentity::Unavailable);
     };
     let canonical = descriptor
         .canonical_bytes()
         .map_err(|error| error.to_string())?;
     Ok(EmbeddingSpaceIdentity::Known(
-        KnownEmbeddingSpaceId::from_digest(mode, Sha256::digest(canonical).into()),
+        KnownEmbeddingSpaceId::from_digest(descriptor.mode, Sha256::digest(canonical).into()),
     ))
 }
 
@@ -388,15 +437,7 @@ fn identity_from_descriptor(
     if mode != IdentityMode::Full {
         return Ok(EmbeddingSpaceIdentity::Unavailable);
     }
-    let Some(descriptor) = build()? else {
-        return Ok(EmbeddingSpaceIdentity::Unavailable);
-    };
-    let canonical = descriptor
-        .canonical_bytes()
-        .map_err(|error| error.to_string())?;
-    Ok(EmbeddingSpaceIdentity::Known(
-        KnownEmbeddingSpaceId::from_digest(mode, Sha256::digest(canonical).into()),
-    ))
+    digest_descriptor(build()?)
 }
 
 pub(super) fn identify_bge_variant(
