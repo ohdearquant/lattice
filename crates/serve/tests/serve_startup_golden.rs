@@ -503,12 +503,27 @@ fn lattice_gemma_flag_is_ignored(extra: &[&str]) {
 }
 
 #[test]
-fn lattice_reasoning_budget_flag_is_rejected_by_clap_before_startup() {
+fn lattice_reasoning_budget_checks_the_value_then_the_selected_family() {
     let dir = stub_model(&gemma_config(), Some("model.safetensors"));
     let result = run(
         Binary::Lattice,
         Some(dir.path()),
         &["--reasoning-budget", "1"],
+    );
+    assert_startup(
+        &result,
+        Some(dir.path()),
+        Some(1),
+        "Error: unsupported_feature: --reasoning-budget is not supported for this model",
+        &["Loading model from <TEMP>..."],
+    );
+    lattice_gemma_flag_is_ignored(&["--reasoning-budget", "0"]);
+    lattice_router_or_embedding_flag_loses_to_qwen_load(&["--reasoning-budget", "1"]);
+
+    let result = run(
+        Binary::Lattice,
+        Some(dir.path()),
+        &["--reasoning-budget", "invalid"],
     );
     assert_startup(
         &result,
@@ -521,7 +536,8 @@ fn lattice_reasoning_budget_flag_is_rejected_by_clap_before_startup() {
         result
             .stderr
             .lines()
-            .any(|line| line == "error: unexpected argument '--reasoning-budget' found"),
+            .any(|line| line
+                .starts_with("error: invalid value 'invalid' for '--reasoning-budget <N>':")),
         "clap usage error line was not pinned; stderr:\n{}",
         result.stderr
     );

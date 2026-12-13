@@ -251,6 +251,24 @@ fn qwen_image_preparation_carries_thinking_mode_and_inert_budget() {
             body["reasoning_budget"] = serde_json::json!(4096);
         }
         let req = serde_json::from_value(body).expect("image request");
+        let defaults = GenerationDefaults {
+            reasoning_budget: Some(7),
+            ..GenerationDefaults::standard(64)
+        };
+        let budgeted = super::prepare_chat_request_with_defaults(
+            &req,
+            "served-model",
+            defaults,
+            4096,
+            true,
+            str::len,
+            || 4096,
+        );
+        if enabled == Some(true) {
+            assert!(matches!(budgeted, Err(ref e) if e.message().contains("reasoning_budget")));
+        } else {
+            assert_eq!(budgeted.unwrap().config.reasoning_budget, None);
+        }
         let prepared = prepare_chat_request_with_config(
             &req,
             "served-model",

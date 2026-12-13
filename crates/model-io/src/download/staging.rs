@@ -33,40 +33,40 @@ impl Drop for StagingFile {
 
 impl TargetLock {
     pub(super) fn create_stage(self) -> std::io::Result<(StagingFile, std::fs::File)> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
-        }
-        self.create_stage_with(|stage| options.open(stage))
+        self.create_stage_with(create_file)
     }
 
     fn create_stage_with(
         self,
-        mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+        open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
     ) -> std::io::Result<(StagingFile, std::fs::File)> {
+        sweep_stages(&self.target, target_filename(&self.target)?)?;
+        let (path, file) = self.reserve(open)?;
+        Ok((StagingFile { path, _lock: self }, file))
+    }
+
+    #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+    pub(super) fn stage_directory(&self) -> std::io::Result<PathBuf> {
+        // File-only legacy sweeping would match unrelated names sharing a dotted slug.
+        self.reserve(|path| super::model_dir_builder().create(path))
+            .map(|(path, ())| path)
+    }
+
+    fn reserve<T>(
+        &self,
+        mut open: impl FnMut(&Path) -> std::io::Result<T>,
+    ) -> std::io::Result<(PathBuf, T)> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
         let path = &self.target;
         let filename = target_filename(path)?;
-        sweep_stages(path, filename)?;
         for _ in 0..TEMP_ATTEMPTS {
             let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
             let suffix = format!("{STAGE_SUFFIX}-{}-{sequence}", std::process::id());
             let stage = path.with_file_name(sidecar_name(filename, &suffix));
             match open(&stage) {
-                Ok(file) => {
-                    return Ok((
-                        StagingFile {
-                            path: stage,
-                            _lock: self,
-                        },
-                        file,
-                    ));
-                }
+                Ok(file) => return Ok((stage, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -79,6 +79,17 @@ impl TargetLock {
             ),
         ))
     }
+}
+
+pub(super) fn create_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    options.open(path)
 }
 
 fn target_filename(path: &Path) -> std::io::Result<&OsStr> {

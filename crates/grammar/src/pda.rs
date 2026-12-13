@@ -419,7 +419,7 @@ pub fn advance_byte(state: &mut GrammarState, grammar: &CompiledGrammar, b: u8) 
 /// stacks are alive at once (checked as each sibling is created), when the
 /// step takes more than `MAX_EXPANSION_STEPS` structural expansion steps (one
 /// per `open_top` call), or when a stack grows deeper than `MAX_PDA_DEPTH`.
-fn step_stacks(
+pub(crate) fn step_stacks(
     stacks: &[Stack],
     grammar: &CompiledGrammar,
     b: u8,

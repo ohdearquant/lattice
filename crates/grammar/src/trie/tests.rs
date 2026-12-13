@@ -47,15 +47,10 @@ fn trie_mask_empty_token_blocked() {
     assert_eq!(logits[1], f32::NEG_INFINITY, "empty token always blocked");
 }
 
-/// Regression test for the over-cap trie-mask hot path (issue #734
-/// follow-up): `mark_allowed`'s DFS clones must never carry the live
-/// decode state's `partial_token_bytes` history. `advance_byte`
-/// (pda.rs) appends to that field on every accepted byte for the
-/// *whole* decode, and nothing in PDA matching (`try_advance_stack`,
-/// `is_accepting`) ever reads it back. If the walk root cloned it,
-/// every non-last-child DFS clone in `mark_allowed` would copy the
-/// entire generated-so-far history instead of paying only for the
-/// stack.
+/// The classification walk (#734) clones states on branches. Copying
+/// `partial_token_bytes` into its root would copy the full decode history
+/// at each fork. `advance_byte` appends bytes that matching never reads.
+/// The mask walk now borrows only stacks.
 ///
 /// Mutation-sensitive: reverting `walk_root_state` to `state.clone()`
 /// makes this fail immediately, since `root.partial_token_bytes` would
@@ -87,10 +82,7 @@ fn trie_walk_root_state_drops_partial_token_bytes() {
     );
 }
 
-/// End-to-end companion to the unit test above: the mask output must
-/// not depend on how much byte history the live state carries in
-/// `partial_token_bytes`, since the trie walk never reads that field
-/// through a cloned live state.
+/// A long byte history must leave the runtime mask unchanged.
 #[test]
 fn trie_mask_byte_identical_regardless_of_partial_token_bytes_history() {
     let vocab = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
