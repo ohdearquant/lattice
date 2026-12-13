@@ -1048,20 +1048,25 @@ including generative models. Studio calls that command. Only `lattice-model-io` 
    every block the IANA IPv4 and IPv6 special-purpose address registries mark not globally
    reachable, including 100.64.0.0/10, unique-local fc00::/7 and the loopback, private, link-local,
    multicast, unspecified, documentation and benchmarking ranges. An IPv4-mapped or IPv4-compatible
-   IPv6 address is judged by its IPv4 form. A NAT64 address under 64:ff9b::/96 or 64:ff9b:1::/48 and
-   a 6to4 address under 2002::/16 are judged by the IPv4 address they embed. The check uses the
-   address actually connected rather than a separate lookup, so a second resolution cannot differ
+   IPv6 address is judged by its IPv4 form. A NAT64 address under the well-known prefix 64:ff9b::/96
+   and a 6to4 address under 2002::/16 are judged by the IPv4 address they embed. The local-use
+   translation block 64:ff9b:1::/48 is refused in full, because the address does not identify its
+   translation prefix length. Transfers use a direct connection: proxy settings from the environment
+   are not applied, so the connected address checked here is the destination's own. The check uses
+   the address actually connected rather than a separate lookup, so a second resolution cannot differ
    from the first. No credentials, arbitrary repositories or caller-provided URLs. Tests cover an
    off-list hop, an `http` downgrade, a loopback literal, a private-range literal, a permitted name
    that resolves to a private address, a permitted name that resolves to each of 100.64.0.1,
    ::ffff:127.0.0.1, 64:ff9b::7f00:1 and fc00::1, a permitted name that resolves to a global address
-   and is accepted, and one on-list cross-host hop that succeeds. The existing redirect policy
-   does not enforce this; enforcement lands with the source that implements this amendment.
+   and is accepted, and one on-list cross-host hop that succeeds. The pinned snapshot resolver enforces
+   this policy before handing addresses to the connector.
    Enforce the byte bound during streaming, checking for excess without writing it. Reject a short or
    long body before digest verification. Share the existing staging, locking and checksum machinery.
 4. **Publication.** Honor the by-value `LATTICE_OFFLINE` switch and `default_cache_dir()`, including
    `LATTICE_MODEL_CACHE`. Verify every file on cache hits, including offline hits. Preserve existing
-   directories on mismatch. Publish a fresh directory only after every file passes in hidden staging
+   directories on mismatch. The only unpinned entries allowed at the top level are a regular
+   `.DS_Store` file and a `.cache` directory. Leave both untouched and never inspect their contents.
+   Publish a fresh directory only after every file passes in hidden staging
    on the same volume. Interrupted or failed requests leave no visible partial model. Tests include a
    one-byte excess, a one-byte shortage and a wrong digest on an otherwise complete fixture.
 5. **CLI.** Accept the two Qwen3.5 slugs only in download mode and never load them as encoders.

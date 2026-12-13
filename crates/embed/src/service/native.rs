@@ -628,7 +628,7 @@ fn load_qwen_model(
     );
     let (model_dir, env_override) = match directory {
         Some(directory) => (directory.to_path_buf(), false),
-        None => qwen_model_dir(model_type).map_err(|e| e.to_string())?,
+        None => snapshot_model_dir(model_type)?,
     };
     let mut model = if mode == IdentityMode::Full {
         QwenModel::from_directory_with_full_report(&model_dir)
@@ -687,7 +687,7 @@ fn load_embeddinggemma2_model(
     );
     let model_dir = match directory {
         Some(directory) => directory.to_path_buf(),
-        None => embeddinggemma2_model_dir().map_err(|e| e.to_string())?,
+        None => snapshot_model_dir(EmbeddingModel::EmbeddingGemma2)?.0,
     };
     let model = if mode == IdentityMode::Full {
         EmbeddingGemma2Model::from_model_dir_with_full_report(&model_dir, &mut |_| {})
@@ -705,26 +705,35 @@ fn load_embeddinggemma2_model(
     })
 }
 
-/// Locate the EmbeddingGemma 2 model directory: `LATTICE_EMBEDDINGGEMMA2_MODEL_DIR`, else
-/// `~/.lattice/models/embeddinggemma-2`.
-fn embeddinggemma2_model_dir() -> Result<std::path::PathBuf> {
-    if let Ok(dir) = std::env::var("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR") {
-        return Ok(std::path::PathBuf::from(dir));
+/// Locate an encoder without installing through a user override. A custom
+/// root must not inherit the revisionless embedding cache in HOME.
+fn snapshot_model_dir(
+    model: EmbeddingModel,
+) -> std::result::Result<(std::path::PathBuf, bool), String> {
+    let key = match model {
+        EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B => {
+            "LATTICE_QWEN_MODEL_DIR"
+        }
+        EmbeddingModel::EmbeddingGemma2 => "LATTICE_EMBEDDINGGEMMA2_MODEL_DIR",
+        _ => return Err(format!("no snapshot directory for {model}")),
+    };
+    if let Ok(directory) = std::env::var(key) {
+        return Ok((directory.into(), true));
     }
-    let home = std::env::var("HOME")
-        .map_err(|_| EmbedError::ModelInitialization("HOME not set".into()))?;
-    let dir = std::path::PathBuf::from(home)
-        .join(".lattice")
-        .join("models")
-        .join("embeddinggemma-2");
-    if dir.join("model.safetensors").exists() {
-        Ok(dir)
+
+    let dir = lattice_model_io::default_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join(model.to_string());
+    if dir.join("model.safetensors").exists()
+        || (model != EmbeddingModel::EmbeddingGemma2
+            && dir.join("model.safetensors.index.json").exists())
+    {
+        Ok((dir, std::env::var_os("LATTICE_MODEL_CACHE").is_some()))
     } else {
-        Err(EmbedError::ModelInitialization(format!(
-            "EmbeddingGemma 2 model not found at {dir}. Download it with:\n  huggingface-cli download {repo} --local-dir {dir}",
-            dir = dir.display(),
-            repo = EmbeddingModel::EmbeddingGemma2.model_id()
-        )))
+        Err(format!(
+            "{model} not found at {}. Download it with:\n  embed --model {model} --download-only",
+            dir.display(),
+        ))
     }
 }
 
@@ -799,42 +808,6 @@ where
     Ok((count, path.to_path_buf()))
 }
 
-/// Locate Qwen3-Embedding model directory for the given model variant, and
-/// report whether `LATTICE_QWEN_MODEL_DIR` chose it.
-fn qwen_model_dir(model_type: EmbeddingModel) -> Result<(std::path::PathBuf, bool)> {
-    // Check env override first — applies to whichever Qwen model is loaded.
-    if let Ok(dir) = std::env::var("LATTICE_QWEN_MODEL_DIR") {
-        return Ok((std::path::PathBuf::from(dir), true));
-    }
-
-    let slug = match model_type {
-        EmbeddingModel::Qwen3Embedding0_6B => "qwen3-embedding-0.6b",
-        EmbeddingModel::Qwen3Embedding4B => "qwen3-embedding-4b",
-        other => {
-            return Err(EmbedError::ModelInitialization(format!(
-                "not a Qwen model: {other}"
-            )));
-        }
-    };
-
-    let home = std::env::var("HOME")
-        .map_err(|_| EmbedError::ModelInitialization("HOME not set".into()))?;
-    let dir = std::path::PathBuf::from(home)
-        .join(".lattice")
-        .join("models")
-        .join(slug);
-
-    if dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists() {
-        Ok((dir, false))
-    } else {
-        Err(EmbedError::ModelInitialization(format!(
-            "Qwen3 model not found at {dir}. Download it with:\n  huggingface-cli download {repo} --local-dir {dir}",
-            dir = dir.display(),
-            repo = model_type.model_id()
-        )))
-    }
-}
-
 #[async_trait]
 impl EmbeddingService for NativeEmbeddingService {
     async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
@@ -906,6 +879,70 @@ mod pooling_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_paths_prefer_explicit_directories_over_the_cache() {
+        const CHILD: &str = "LATTICE_SNAPSHOT_PATH_TEST";
+        let Some(mode) = std::env::var_os(CHILD) else {
+            for mode in ["decoy", "cache", "override"] {
+                let root = tempfile::tempdir().unwrap();
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.arg("snapshot_paths_prefer_explicit_directories_over_the_cache")
+                    .env(CHILD, mode)
+                    .env_remove("HOME")
+                    .env("LATTICE_MODEL_CACHE", root.path())
+                    .env_remove("LATTICE_QWEN_MODEL_DIR")
+                    .env_remove("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR");
+                if mode == "decoy" {
+                    cmd.env("HOME", root.path().join("decoy"));
+                } else if mode == "override" {
+                    cmd.env("LATTICE_QWEN_MODEL_DIR", "custom-qwen")
+                        .env("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR", "custom-gemma");
+                }
+                let result = cmd.output().unwrap();
+                assert!(
+                    result.status.success()
+                        && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                    "{result:?}"
+                );
+            }
+            return;
+        };
+        for (model, custom, file) in [
+            (
+                EmbeddingModel::Qwen3Embedding0_6B,
+                "custom-qwen",
+                "model.safetensors",
+            ),
+            (
+                EmbeddingModel::Qwen3Embedding4B,
+                "custom-qwen",
+                "model.safetensors.index.json",
+            ),
+            (
+                EmbeddingModel::EmbeddingGemma2,
+                "custom-gemma",
+                "model.safetensors",
+            ),
+        ] {
+            let expected = if mode == "override" {
+                std::path::PathBuf::from(custom)
+            } else {
+                let populate = |root: std::path::PathBuf| {
+                    let dir = root.join(model.to_string());
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(file), []).unwrap();
+                    dir
+                };
+                if mode == "decoy" {
+                    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                    populate(home.join(".lattice/models"));
+                }
+                populate(std::env::var_os("LATTICE_MODEL_CACHE").unwrap().into())
+            };
+            assert_eq!(snapshot_model_dir(model).unwrap(), (expected, true));
+        }
+    }
 
     #[test]
     fn test_cache_path_contains_dim_in_filename() {

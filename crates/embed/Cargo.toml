@@ -61,6 +61,7 @@ tracing = { workspace = true }
 # ureq/download stack to non-wasm targets, so a plain `--features wasm` build stays
 # download-free; edge/cross builds drop it with `--no-default-features --features
 # native`. See issue #1095.
+lattice-model-io = { workspace = true, optional = true }
 lattice-model-bert = { workspace = true, optional = true, features = ["std", "f16"] }
 lattice-model-qwen3-embedding = { workspace = true, optional = true }
 lattice-model-qwen35 = { workspace = true, optional = true, features = ["f16"] }
@@ -131,6 +132,7 @@ native = [
     "dep:lattice-model-embeddinggemma2",
     "dep:lattice-compute",
     "dep:lattice-inference-core",
+    "dep:lattice-model-io",
     "dep:lattice-arch",
     "dep:lattice-tokenizer",
     "dep:lattice-weights",
@@ -149,14 +151,19 @@ native = [
 image = ["native", "lattice-model-qwen35/image", "lattice-model-embeddinggemma2/image"]
 # First-use model downloads for the native `embed` binary (its `--download-only`
 # flag and the implicit fetch inside `BertModel::from_pretrained`). Implies
-# `native` (downloads need the model crates) and forwards the BERT and Qwen3 crates'
+# `native` (downloads need the model crates) and forwards model I/O, BERT and Qwen3
 # `download`. In `default`, so a plain native
 # `cargo run -p lattice-embed --bin embed` keeps downloading models. It is safe on
 # wasm even when `default` is active: `lattice-model-io` gates its ureq/download stack
 # to non-wasm targets, so a plain `--features wasm` build resolves download-free.
 # Edge/cross builds still drop it with `--no-default-features --features native`
 # (ring does not cross-compile to aarch64 under zig). See #1095.
-download = ["native", "lattice-model-bert/download", "lattice-model-qwen3-embedding/download"]
+download = [
+    "native",
+    "lattice-model-io/download",
+    "lattice-model-bert/download",
+    "lattice-model-qwen3-embedding/download",
+]
 # wasm-bindgen JS bindings (`LatticeEmbedder`) for building a browser-loadable
 # `.wasm` module. Only meaningful together with `native` (it wraps
 # `lattice_model_bert::BertModel`); the `wasm-bindgen`/`console_error_panic_hook`
