@@ -119,7 +119,7 @@ multiplex through a higher-level router.
 ### Risks
 
 - The `LATTICE_EMBED_DIM` env var is read once at construction. Changes after construction have no effect. If the env var is set to an invalid value (non-numeric, out of range, or set for a non-MRL model), `with_model_from_env()` returns `Err` and the service fails to construct — there is no fallback to the native dimension.
-- Sequential per-item encoding for Qwen3 (vs batch encoding for BERT) means that large batches to Qwen3 take O(N) calls to the model instead of O(1). For the current workload (individual semantic queries), this is acceptable. High-throughput bulk embedding with Qwen3 would require batching at the model level.
+- Sequential per-item encoding for Qwen3 (vs batch encoding for BERT) means that large batches to Qwen3 take O(N) calls to the model instead of O(1). For the current workload (individual semantic queries), this is acceptable. High-throughput bulk embedding with Qwen3 would require batching at the model level. A packed CPU forward that keeps every output bit-identical to per-input encoding, by issuing each projection with its own input's row count, measured 1.19x on short batches and 1.05x on mixed-length batches on an Apple silicon machine, below the 1.20x threshold fixed before the run, so per-input encoding stays the CPU path.
 
 ## References
 
