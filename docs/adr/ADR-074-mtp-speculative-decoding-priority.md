@@ -302,3 +302,10 @@ is nonnegative. Otherwise report mixed, null or regression per format. No change
 tap by this experiment, no throughput conclusion, no #1832 closure or BF16 claim by
 implication. Separate ADR-074 E1 throughput and any instrument patch require review
 first.
+
+Clarification added on 2026-12-13. For the nonnegative live-change gate use
+accepted_extra_tokens / mtp_forwards over all rounds actually drafted, including a
+final draft at prefix n if present. Report the terminal numerator and denominator,
+skipped eligible prefixes and acceptance restricted to prefixes 1 through n−1
+separately. Record the forced draft at n for agreement checks only. Never advance the
+target past the last generated ID. The forced top-1 decision uses only 1 through n−1.
