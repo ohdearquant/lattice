@@ -2224,6 +2224,7 @@ fn snapshot_redirects_are_checked_before_connecting() {
         "224.0.0.1",
         "0.0.0.0",
         "2001:db8::1",
+        "2001:1::4",
         "2001:2::1",
         "3fff:fff::1",
         "8.8.8.8 127.0.0.1",
@@ -2239,6 +2240,8 @@ fn snapshot_redirects_are_checked_before_connecting() {
         "192.0.0.9",
         "2606:4700:4700::1111",
         "2001:3::1",
+        "2001:20::1",
+        "2001:3f::1",
     ] {
         run(cdn, ip, true);
     }
