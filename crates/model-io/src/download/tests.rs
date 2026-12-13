@@ -59,6 +59,29 @@ fn cache_presence_requires_each_models_tokenizer() {
             has_cached_model_files(&directory),
             "{name}: correct tokenizer alone"
         );
+        for file in ["model.safetensors", required] {
+            let marker = directory.join(file);
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir(&marker).unwrap();
+            assert!(
+                !has_cached_model_files(&directory),
+                "{name}: {file} is a directory"
+            );
+            assert!(matches!(
+                ensure_model_files_inner(name, root.path(), true),
+                Err(InferenceError::ModelNotFound(_))
+            ));
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::write(&marker, []).unwrap();
+            assert!(has_cached_model_files(&directory), "{name}: empty {file}");
+            #[cfg(unix)]
+            {
+                let target = marker.with_extension("target");
+                std::fs::rename(&marker, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &marker).unwrap();
+                assert!(has_cached_model_files(&directory), "{name}: linked {file}");
+            }
+        }
         std::fs::remove_file(directory.join("model.safetensors")).unwrap();
         assert!(
             !has_cached_model_files(&directory),
@@ -682,6 +705,34 @@ fn partial_cache_rejects_corrupt_model_before_tokenizer_fetch() {
     assert!(!model_path.exists());
     assert!(!model_dir.join("vocab.txt").exists());
     assert_download_entries(&model_dir, &[download_lock_path(&model_path).unwrap()]);
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn partial_cache_rejects_non_files_before_repair() {
+    let name = "all-minilm-l6-v2";
+    for (invalid, other) in [
+        ("vocab.txt", "model.safetensors"),
+        ("model.safetensors", "vocab.txt"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(name);
+        let marker = dir.join(invalid);
+        let peer = dir.join(other);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(&peer, b"corrupt").unwrap();
+        let before = sha256_hex(&peer).unwrap();
+        let mut called = false;
+        let result = ensure_partial_cache_with(name, &dir, fixture_checksums(), |_, _, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called, "repair started with a directory at {invalid}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&marker.display().to_string()), "{error}");
+        assert!(marker.is_dir());
+        assert_eq!(sha256_hex(&peer).unwrap(), before);
+    }
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
