@@ -297,7 +297,7 @@ enum LatticeBridge {
         var intermediateSize: Int? = nil
         var canTrain = false
         var alignment: Int?
-        var dtype = format == .bf16 ? "BF16" : "Q4_0"
+        var dtype = "Unknown"
         if let rawCfg = readConfig(dir.appendingPathComponent("config.json")) {
             // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
             // Prefer the nested dict when present; fall back to top-level.
@@ -359,7 +359,16 @@ enum LatticeBridge {
                 layerSummary = "\(nl) layers"
             }
             // (If neither field is present, layerSummary stays nil and renders "—".)
-            if let dt = rawCfg["torch_dtype"] as? String { dtype = dt.uppercased() }
+            let source = cfg["dtype"] == nil && cfg["torch_dtype"] == nil ? rawCfg : cfg
+            let declared = ["dtype", "torch_dtype"].compactMap { source[$0] }.map { value -> String in
+                switch (value as? String)?.lowercased() {
+                case "bfloat16", "bf16", "torch.bfloat16": "BF16"
+                case "float16", "fp16", "f16", "torch.float16": "F16"
+                case "float32", "fp32", "f32", "torch.float32": "F32"
+                default: "Unknown"
+                }
+            }
+            if let first = declared.first, declared.allSatisfy({ $0 == first }) { dtype = first }
         }
 
         let params = parseParamCount(from: name)

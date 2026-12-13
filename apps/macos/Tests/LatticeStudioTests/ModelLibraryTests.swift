@@ -40,8 +40,42 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertNil(LatticeBridge.inspectModelDir(cache))
         try Data("hello".utf8).write(to: cache.appendingPathComponent("vocab.txt"))
         XCTAssertEqual(LatticeBridge.inspectModelDir(cache)?.hasTokenizer, true)
+        try Data(#"{"torch_dtype":"float32"}"#.utf8).write(to: cache.appendingPathComponent("config.json"))
+        XCTAssertEqual(LatticeBridge.inspectModelDir(cache)?.dtype, "F32")
         try Data().write(to: model)
         XCTAssertNil(LatticeBridge.inspectModelDir(cache))
+    }
+
+    func testInspectSeparatesFormatFromConfiguredTextDtype() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("all-minilm-l6-v2")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["model.safetensors", "vocab.txt"] {
+            try Data([1]).write(to: dir.appendingPathComponent(name))
+        }
+        let file = dir.appendingPathComponent("config.json")
+        for (json, expected) in [
+            ("{}", "Unknown"),
+            (#"{"dtype":"invalid"}"#, "Unknown"),
+            (#"{"torch_dtype":"float16","dtype":"fp16"}"#, "F16"),
+            (#"{"dtype":"bf16","torch_dtype":"float32"}"#, "Unknown"),
+            (#"{"dtype":null,"torch_dtype":"float32"}"#, "Unknown"),
+            (#"{"dtype":"fp32","text_config":{"dtype":false}}"#, "Unknown"),
+            (#"{"dtype":"f32","text_config":{}}"#, "F32"),
+            (#"{"dtype":"f32","text_config":{"dtype":"torch.bfloat16"}}"#, "BF16"),
+        ] {
+            try Data(json.utf8).write(to: file)
+            let model = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+            XCTAssertEqual(model.dtype, expected, json)
+            XCTAssertEqual(model.format, .embedding)
+        }
+        try Data([1]).write(to: root.appendingPathComponent("layer.q4"))
+        try Data(#"{"torch_dtype":"bfloat16"}"#.utf8).write(to: root.appendingPathComponent("config.json"))
+        let quantized = try XCTUnwrap(LatticeBridge.inspectModelDir(root))
+        XCTAssertEqual(quantized.format, .q4)
+        XCTAssertEqual(quantized.dtype, "BF16")
     }
 
     func testExitAloneCannotConfirmInstallation() {
