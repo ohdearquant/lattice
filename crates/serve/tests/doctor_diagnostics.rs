@@ -14,6 +14,56 @@ fn model_command_error(command: &str, model: &Path) -> String {
     String::from_utf8(output.stderr).unwrap()
 }
 
+fn snapshot_error(cache: &Path, command: &str, name: &str) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args([command, name])
+        .env("LATTICE_MODEL_CACHE", cache)
+        .env("LATTICE_OFFLINE", "1")
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn offline_pull_and_named_chat_leave_an_absent_cache_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("empty");
+    let slug = "qwen3.5-2b";
+    let error = snapshot_error(&cache, "pull", slug);
+    assert!(
+        error.starts_with("Error: ") && error.contains("LATTICE_OFFLINE"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot_error(&cache, "chat", slug),
+        format!("Error: {slug} is not installed\nRun lattice pull {slug}\n")
+    );
+    assert!(!cache.exists());
+}
+
+#[test]
+fn a_corrupt_snapshot_requires_repair_before_named_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let slug = "qwen3.5-0.8b";
+    let path = dir.path().join(slug);
+    std::fs::create_dir(&path).unwrap();
+    let first_pin = path.join("preprocessor_config.json");
+    std::fs::write(&first_pin, [0; 390]).unwrap();
+    let error = snapshot_error(dir.path(), "pull", slug);
+    assert!(error.starts_with("Error: Checksum mismatch"), "{error}");
+    assert_eq!(error.lines().count(), 1);
+    assert_eq!(
+        snapshot_error(dir.path(), "chat", slug),
+        format!("{error}Repair the cache before running lattice pull {slug}\n")
+    );
+    assert_eq!(std::fs::read(first_pin).unwrap(), [0; 390]);
+    assert_eq!(path.read_dir().unwrap().count(), 1);
+}
+
 #[test]
 fn doctor_cli_escapes_failed_report_diagnostics() {
     let root = tempfile::tempdir().unwrap();
