@@ -29,6 +29,21 @@ fn snapshot_error(cache: &Path, command: &str, name: &str) -> String {
 }
 
 #[test]
+fn info_needs_a_name_and_prints_usage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .arg("info")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("Usage: lattice info <NAME>")
+    );
+}
+
+#[test]
 fn offline_pull_and_named_chat_leave_an_absent_cache_absent() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("empty");
@@ -38,10 +53,12 @@ fn offline_pull_and_named_chat_leave_an_absent_cache_absent() {
         error.starts_with("Error: ") && error.contains("LATTICE_OFFLINE"),
         "{error}"
     );
-    assert_eq!(
-        snapshot_error(&cache, "chat", slug),
-        format!("Error: {slug} is not installed\nRun lattice pull {slug}\n")
-    );
+    for command in ["chat", "info"] {
+        assert_eq!(
+            snapshot_error(&cache, command, slug),
+            format!("Error: {slug} is not installed\nRun lattice pull {slug}\n")
+        );
+    }
     assert!(!cache.exists());
 }
 
@@ -56,12 +73,23 @@ fn a_corrupt_snapshot_requires_repair_before_named_chat() {
     let error = snapshot_error(dir.path(), "pull", slug);
     assert!(error.starts_with("Error: Checksum mismatch"), "{error}");
     assert_eq!(error.lines().count(), 1);
-    assert_eq!(
-        snapshot_error(dir.path(), "chat", slug),
-        format!("{error}Repair the cache before running lattice pull {slug}\n")
-    );
+    for command in ["chat", "info"] {
+        assert_eq!(
+            snapshot_error(dir.path(), command, slug),
+            format!("{error}Repair the cache before running lattice pull {slug}\n")
+        );
+    }
     assert_eq!(std::fs::read(first_pin).unwrap(), [0; 390]);
     assert_eq!(path.read_dir().unwrap().count(), 1);
+
+    let extra = path.join("extra.safetensors");
+    std::fs::write(&extra, b"invalid header").unwrap();
+    let error = snapshot_error(dir.path(), "info", slug);
+    assert!(
+        error.contains("unexpected snapshot entry") && error.contains("extra.safetensors"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(extra).unwrap(), b"invalid header");
 }
 
 #[test]

@@ -110,6 +110,21 @@ the general pull flags and registry design below for these commands.
    size-only shortcut.
    Keep `--model PATH` local and retain all existing chat options. Neither
    chat form starts a transfer. No HTTP behavior changes.
+4. `lattice info NAME` requires NAME and accepts the same five canonical names as `lattice pull SLUG`.
+   This decision takes precedence over “Show system/model/backend information” in the command tree.
+   Without NAME, print usage and exit unsuccessfully. Print no system or backend report. Accept no
+   path, revision or `decider-0.8b`. Verify NAME through decision 2. Every lookup re-reads and hashes
+   the whole snapshot, with the same cost and trust assumptions as decision 3. Use the same missing
+   and invalid cache diagnostics. Never start a transfer or change the cache.
+   Read the declared architecture from the first element of the top-level `architectures` array
+   in the bounded `config.json` reader. Require a non-empty string there. A missing or wrong-typed
+   value is invalid metadata. For tensor metadata use only the headers of the `.safetensors` files
+   listed in the snapshot's pinned catalog. Print the name, declared architecture, stored tensor
+   elements, tensor count and sorted distinct dtypes to stdout in that order, one field per line.
+   Count every stored tensor, including auxiliary tensors, using checked shape products and sums.
+   This gives no active parameter count or device or backend compatibility verdict. On invalid
+   metadata, an empty snapshot or overflow, report the error on stderr and exit unsuccessfully
+   without partial output.
 
 #### Command tree
 
