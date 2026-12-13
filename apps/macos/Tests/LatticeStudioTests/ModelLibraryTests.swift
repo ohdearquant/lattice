@@ -130,6 +130,22 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
+    func testImportThroughLinkedModelFolderUsesItsResolvedRoot() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let stored = root.appendingPathComponent("volume/model")
+        let selected = root.appendingPathComponent("chosen")
+        let cache = root.appendingPathComponent("library")
+        try fm.createDirectory(at: stored, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: stored.appendingPathComponent("config.json"))
+        try Data([1]).write(to: stored.appendingPathComponent("model.safetensors"))
+        try fm.createSymbolicLink(atPath: selected.path, withDestinationPath: stored.path)
+        try LatticeBridge.importFolder(selected, into: cache)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), ["chosen"])
+        XCTAssertEqual(LatticeBridge.weightBytes(in: cache.appendingPathComponent("chosen")), 1)
+    }
+
     private func assertRefusedLink(_ source: URL, to target: URL, cache: URL, name: String = "model.safetensors") throws {
         let fm = FileManager.default
         try Data([1]).write(to: target)

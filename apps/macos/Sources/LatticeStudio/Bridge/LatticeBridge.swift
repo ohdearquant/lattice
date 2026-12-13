@@ -154,7 +154,7 @@ enum LatticeBridge {
 
     static func importFolder(_ source: URL, into cache: URL) throws {
         let fm = FileManager.default
-        let folder = source.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedFolder = source.resolvingSymlinksInPath().standardizedFileURL
         let root = cache.resolvingSymlinksInPath().standardizedFileURL
         let name = source.lastPathComponent
         let slug = curatedCatalog.first { $0.id == name.lowercased() }?.id ?? name
@@ -162,7 +162,7 @@ enum LatticeBridge {
         func invalid(_ message: String) -> NSError {
             NSError(domain: "Lattice.ModelImport", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }
-        guard !root.pathComponents.starts(with: folder.pathComponents),
+        guard !root.pathComponents.starts(with: resolvedFolder.pathComponents),
               !slug.hasPrefix("."), !slug.isEmpty else {
             throw invalid("Choose a model folder outside the library’s parent folders.")
         }
@@ -178,8 +178,8 @@ enum LatticeBridge {
         func kind(_ url: URL) throws -> FileAttributeType? {
             try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
         }
-        let snapshots = folder.deletingLastPathComponent()
-        var roots = [folder.pathComponents]
+        let snapshots = resolvedFolder.deletingLastPathComponent()
+        var roots = [resolvedFolder.pathComponents]
         if snapshots.lastPathComponent == "snapshots" {
             let blobs = snapshots.deletingLastPathComponent().appendingPathComponent("blobs", isDirectory: true)
             let resolved = blobs.resolvingSymlinksInPath().standardizedFileURL
@@ -206,9 +206,9 @@ enum LatticeBridge {
                 }
             }
         }
-        try plan(folder, into: copy)
-        guard readConfig(folder.appendingPathComponent("config.json")) != nil,
-              weightBytes(in: folder) != nil else {
+        try plan(resolvedFolder, into: copy)
+        guard readConfig(resolvedFolder.appendingPathComponent("config.json")) != nil,
+              weightBytes(in: resolvedFolder) != nil else {
             throw invalid("Choose a folder with config.json and a complete safetensors model.")
         }
         for (file, output) in files {
