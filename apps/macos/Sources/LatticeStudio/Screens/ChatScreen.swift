@@ -51,7 +51,7 @@ private struct TypingDots: View {
     }
 }
 
-// File-scoped byte formatter for the model-bar meta + hero subline (GB-scale model sizes).
+// File-scoped byte formatter for the hero subline (GB-scale model sizes).
 private let chatByteFormatter: ByteCountFormatter = {
     let f = ByteCountFormatter()
     f.allowedUnits = [.useMB, .useGB]
@@ -63,12 +63,6 @@ private let chatByteFormatter: ByteCountFormatter = {
 
 struct ChatScreen: View {
     @Bindable var store: AppStore
-
-    /// When embedded in the MainColumn (the redesigned shell), the column already supplies the
-    /// model header + residency + new-chat/settings affordances, so the in-screen `chatModelBar`
-    /// is suppressed to avoid a duplicate model strip. The settings inspector stays reachable from
-    /// the column header's gear. Defaults to the standalone layout (own model bar).
-    var embedded: Bool = false
 
     // MARK: Local state (ephemeral; does NOT need to survive navigation)
 
@@ -117,28 +111,20 @@ struct ChatScreen: View {
 
     private var conversation: some View {
         VStack(spacing: 0) {
-            if !embedded {
-                chatModelBar
-                Rectangle()
-                    .fill(Theme.Palette.hairline)
-                    .frame(height: 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("CHAT STREAM")
+                    .font(Theme.Fonts.sectionLabel)
+                    .textCase(.uppercase)
+                    .tracking(Theme.Space.labelTracking)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+                Text(store.chatUseGPU ? "Metal · resident session" : "CPU · local generation")
+                    .font(Theme.Fonts.caption)
+                    .foregroundStyle(Theme.Palette.textTertiary)
             }
-            if embedded {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("CHAT STREAM")
-                        .font(Theme.Fonts.sectionLabel)
-                        .textCase(.uppercase)
-                        .tracking(Theme.Space.labelTracking)
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                    Text(store.chatUseGPU ? "Metal · resident session" : "CPU · local generation")
-                        .font(Theme.Fonts.caption)
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                }
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.vertical, Theme.Space.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Theme.Palette.hairline.frame(height: 1)
-            }
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.vertical, Theme.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Theme.Palette.hairline.frame(height: 1)
             transcriptArea.frame(minHeight: 0, maxHeight: .infinity).clipped()
             composerBar
         }
@@ -186,100 +172,6 @@ struct ChatScreen: View {
             store.chatTurns[idx].thinkingText = parsed.thinking
             store.chatTurns[idx].responseText = parsed.response
         }
-    }
-
-    // MARK: - Model bar  (always-visible "what am I talking to, and is it fast")
-
-    private var chatModelBar: some View {
-        HStack(spacing: Theme.Space.md) {
-            // Residency dot: generating (accent) · loaded in GPU memory (green) · ready (idle)
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-
-            // Model picker — borderless menu so it reads as a title, not a boxed control
-            Menu {
-                ForEach(chatModels) { m in
-                    Button {
-                        store.chatSelectedModelName = m.name
-                    } label: {
-                        if m.name == selectedModel?.name {
-                            Label(m.name, systemImage: "checkmark")
-                        } else {
-                            Text(m.name)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(selectedModel?.name ?? "No model")
-                        .font(Theme.Fonts.bodyStrong)
-                        .foregroundStyle(Theme.Palette.ink)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(chatModels.count <= 1)
-
-            // Quiet meta: params · size · residency — the fit + local story, inline
-            if let m = selectedModel {
-                Text(metaLine(m))
-                    .font(Theme.Fonts.caption)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-            }
-
-            Spacer(minLength: Theme.Space.md)
-
-            // Backend — compact CPU/GPU. Full sampling/generation knobs live in the inspector.
-            Picker("", selection: Binding(
-                get: { store.chatUseGPU ? "GPU" : "CPU" },
-                set: { store.chatUseGPU = ($0 == "GPU") }
-            )) {
-                Text("CPU").tag("CPU")
-                Text("GPU").tag("GPU")
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .fixedSize()
-            .help("CPU bf16 or GPU Metal")
-
-            // New conversation
-            Button { newConversation() } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.Palette.textSecondary)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.chatTurns.isEmpty)
-            .help("New conversation")
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .frame(height: 48)
-        .background(Theme.Palette.canvas)
-    }
-
-    // Residency color for the model-bar dot.
-    private var statusColor: Color {
-        if isRunning { return Theme.Palette.signal }
-        if store.chatUseGPU && store.loadedForChat(selectedModel) { return Theme.Palette.success }
-        return Theme.Palette.idle
-    }
-
-    // params · size · residency — honest, compact. "loaded" only when this exact model is warm.
-    private func metaLine(_ model: ModelInfo) -> String {
-        var parts: [String] = []
-        if let p = model.params { parts.append(p) }
-        parts.append(chatByteFormatter.string(fromByteCount: model.sizeBytes))
-        if !FileManager.default.fileExists(atPath: model.path.path) {
-            parts.append("not found")
-        } else if store.chatUseGPU && store.loadedForChat(model) {
-            parts.append("loaded")
-        }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: - Settings inspector (inline; binds directly to store)
@@ -1276,21 +1168,6 @@ struct ChatScreen: View {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if copiedTurnID == turnID { copiedTurnID = nil }
         }
-    }
-
-    /// Compose the per-turn metrics readout. Returns nil until the turn is finalized (tok/s known),
-    /// so a half-empty line never flashes mid-stream. "cached" is always 0: there is no cross-turn
-    /// prefix cache — the serve loop resets KV state every request — and that is shown honestly.
-    private func statsLine(_ turn: ChatTurn) -> String? {
-        guard let tps = turn.tokensPerSecond else { return nil }
-        var parts: [String] = [String(format: "%.1f tok/s", tps)]
-        if let pt = turn.promptTokens { parts.append("\(pt) in") }
-        parts.append("\(turn.cachedInputTokens) cached")
-        if let rt = turn.reasoningTokens, rt > 0 { parts.append("\(rt) reasoning") }
-        if let rp = turn.responseTokens { parts.append("\(rp) reply") }
-        if let ms = turn.totalMs { parts.append(String(format: "%.1fs total", ms / 1000.0)) }
-        if let label = turn.inferenceLabel { parts.append(label) }
-        return parts.joined(separator: "  ·  ")
     }
 
     /// Build ChatML from completed turns (single-mode history as context).

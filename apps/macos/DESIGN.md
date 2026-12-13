@@ -72,6 +72,9 @@ Preserve discovery of existing adapters.
 
 ### Using an adapter in Chat
 
+Keep one Chat header in the main column. The inspector and sidebar choose the
+model. The composer and inspector choose the backend.
+
 Start with base weights. Offer adapters with a known association to the selected
 model, including Studio training outputs. Check the base and weight file before
 launch. Keep the selected name visible on failure and let the user explicitly
