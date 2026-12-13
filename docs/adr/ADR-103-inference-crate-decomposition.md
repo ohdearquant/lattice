@@ -1390,7 +1390,7 @@ of three dispositions, in this order of preference:
    method, an associated item, a field) fails that test: members travel with their type, so making one public adds
    it at the facade path and breaks the identical listing D6.2 requires. In an extraction change such a member takes
    disposition 3; making it public is a separate API change after the move.
-3. **Internal**: use a free function or extension trait in `#[doc(hidden)] pub mod __internal` for callable members,
+3. **Internal**: for callable members, use a free function or extension trait in `#[doc(hidden)] pub mod __internal`,
    called by the facade's code by its full path and never re-exported by the facade. This is for engine-specific glue,
    and for members of re-exported types that other modules still call (for example
    `BpeTokenizer::token_ids_for_content` becomes a free function in `__internal` that calls the crate-private method).
