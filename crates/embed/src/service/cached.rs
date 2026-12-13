@@ -170,8 +170,7 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
                 .embed_with_role_prevalidated(texts, model, role)
                 .await;
         }
-        Ok(self
-            .cache_and_embed(texts, model, role, false)
+        Ok(Box::pin(self.cache_and_embed(texts, model, role, false))
             .await?
             .embeddings)
     }
