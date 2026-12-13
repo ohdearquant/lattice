@@ -1195,6 +1195,29 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
     def test_app_binaries_observes_detector_failure_status(self) -> None:
         self._assert_detector_failure_is_observed(_APP_BINARIES_WORKFLOW)
 
+    def test_parity_checks_each_local_action_it_executes(self) -> None:
+        workflow = _E2E_PARITY_WORKFLOW
+        doc = _parse_workflow(workflow.read_text(encoding="utf-8"), workflow.name)
+        actions: dict[str, set[str]] = {}
+        for job, config in doc["jobs"].items():
+            for step in config.get("steps", []):
+                path = step.get("uses", "")
+                if path.startswith("./.github/actions/"):
+                    actions.setdefault(path[2:], set()).add(job)
+        self.assertIn(".github/actions/rust-setup", actions)
+        head = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text(encoding="utf-8"))
+        for action, jobs in actions.items():
+            for leaf in ("action.yml", "scripts/verify.sh"):
+                path = f"{action}/{leaf}"
+                base, head = head, self._commit(path, "changed\n")
+                with self.subTest(path=path):
+                    result, output = self._run_filter(workflow, base, head, event="pull_request")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    tune = "true" if "layer23-golden" in jobs else "false"
+                    self.assertCountEqual(output.splitlines(), ["engine=true", f"tune={tune}"])
+            with self.subTest(push=action):
+                self.assertIn(f"{action}/**", doc["on"]["push"]["paths"])
+
     def test_e2e_parity_runs_the_base_detector_and_classifies_its_change(
         self,
     ) -> None:
@@ -2078,41 +2101,6 @@ class TestRunnerContractTests(unittest.TestCase):
     def test_empty_collection_fails_closed(self) -> None:
         with self.assertRaisesRegex(SystemExit, "no tests collected"):
             _require_tests_collected(unittest.TestSuite())
-
-
-class E2eParityChangeFilterTests(unittest.TestCase):
-    def test_future_rust_setup_action_changes_trigger_engine_parity(self) -> None:
-        workflow = (
-            _ROOT / ".github/workflows/e2e-parity.yml"
-        ).read_text(encoding="utf-8")
-        filters = [
-            line.strip()
-            for line in workflow.splitlines()
-            if line.strip().startswith("if grep -E ")
-        ]
-        self.assertGreaterEqual(len(filters), 1)
-        engine_filter = filters[0]
-
-        self.assertIn(
-            r"^\.github/actions/rust-setup/",
-            engine_filter,
-        )
-        pattern_match = re.search(r"grep -E '([^']+)'", engine_filter)
-        self.assertIsNotNone(pattern_match)
-        pattern = pattern_match.group(1)
-
-        for changed_path in (
-            ".github/actions/rust-setup/action.yml",
-            ".github/actions/rust-setup/scripts/verify.sh",
-        ):
-            with self.subTest(changed_path=changed_path):
-                result = subprocess.run(
-                    ["grep", "-E", pattern],
-                    input=f"{changed_path}\n",
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0)
 
 
 class E2eReporterWorkflowTests(unittest.TestCase):
