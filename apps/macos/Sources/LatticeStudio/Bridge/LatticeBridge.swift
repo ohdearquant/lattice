@@ -198,8 +198,7 @@ enum LatticeBridge {
                     try plan(item, into: output)
                 } else {
                     let file = item.resolvingSymlinksInPath().standardizedFileURL
-                    guard roots.contains(where: { file.pathComponents.starts(with: $0) }),
-                          (try? kind(file)) == .typeRegular else {
+                    guard (try? kind(file)) == .typeRegular else {
                         throw invalid("Cannot import \(item.lastPathComponent). Links must point to regular files in the model or its Hugging Face blobs folder.")
                     }
                     files.append((file, output))
