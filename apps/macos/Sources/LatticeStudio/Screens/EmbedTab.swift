@@ -31,8 +31,8 @@ struct EmbedTab: View {
                         Label(photos ? "Choose a vision model" : "Add a text encoder",
                               systemImage: photos ? "photo.stack" : "text.viewfinder")
                     } description: {
-                        Text(photos ? "Import an original Qwen3.5 vision model with a single weight file and its tokenizer."
-                             : "Start with MiniLM for a small download or import EmbeddingGemma 2 from a local folder.")
+                        Text(photos ? "Get Qwen3.5 · 0.8B from the model library, then choose Compare images from its menu."
+                             : "Start with MiniLM L6 (about 90 MB) or try EmbeddingGemma 2 for 768 dimensions.")
                     } actions: {
                         Button("Open model library") { store.getModelsPresented = true }
                     }

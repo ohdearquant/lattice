@@ -580,7 +580,7 @@ extension AppStore {
     @MainActor
     func downloadModel(_ entry: CuratedModel) {
         let id = entry.id
-        guard entry.canDownload, downloads[id] == nil, model(named: id) == nil else { return }
+        guard downloads[id] == nil, model(named: id) == nil else { return }
         downloadErrors[id] = nil
         let config = DownloadConfig(canonicalName: id)
         guard let spec = LatticeBridge.launchSpec(.embed, args: config.args) else {

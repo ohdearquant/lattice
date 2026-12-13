@@ -274,7 +274,7 @@ enum LatticeBridge {
         let wordPiece = lower.hasPrefix("bge-") || lower == "all-minilm-l6-v2"
         let hasTokenizer = names.contains(wordPiece ? "vocab.txt" : "tokenizer.json")
         if !hasQ4, let curated, !hasTokenizer || weightBytes(in: dir) == nil ||
-            (!curated.canDownload && !names.contains("config.json")) { return nil }
+            (curated.requiresConfig && !names.contains("config.json")) { return nil }
         var format: ModelFormat = hasQ4 ? .q4 : .bf16
         if hasQ4 && lower.contains("quarot") { format = .quarot }
         let isEmbedding = ["minilm", "bge", "embedding", "e5", "gte"].contains { lower.contains($0) }
