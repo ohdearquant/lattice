@@ -377,7 +377,7 @@ pub(crate) fn write_f32_vector_file(path: &Path, data: &[f32]) -> Result<u64, In
     for value in data {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    let mut file = fs::File::create(path).map_err(|e| {
+    let mut file = fs::File::create_new(path).map_err(|e| {
         InferenceError::Inference(format!(
             "write_f32_vector_file: failed to create {}: {e}",
             path.display()
