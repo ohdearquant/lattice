@@ -127,6 +127,10 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     private func inspect(_ name: String, _ config: String?, tokenizer: String = "tokenizer.json") throws -> ModelInfo {
+        try XCTUnwrap(scan(name, config, tokenizer: tokenizer), name)
+    }
+
+    private func scan(_ name: String, _ config: String?, tokenizer: String) throws -> ModelInfo? {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let dir = root.appendingPathComponent(name)
@@ -136,7 +140,7 @@ final class ModelLibraryTests: XCTestCase {
             try Data([1]).write(to: dir.appendingPathComponent(file))
         }
         if let config { try Data(config.utf8).write(to: dir.appendingPathComponent("config.json")) }
-        return try XCTUnwrap(LatticeBridge.inspectModelDir(dir), name)
+        return LatticeBridge.inspectModelDir(dir)
     }
 
     private let qwen3 = #"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}"#
@@ -165,11 +169,30 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     func testBGENameKeepsTheRightTokenizer() throws {
-        let chat = try inspect("bge-export", #"{"model_type":"qwen3_5","num_hidden_layers":24}"#)
+        let chat = try inspect("bge-export", #"{"text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#)
         XCTAssertTrue(chat.hasTokenizer)
         XCTAssertTrue(chat.canTrain)
-        XCTAssertTrue(try inspect("bge-small-en-v1.5", nil, tokenizer: "vocab.txt").canEmbedText)
-        XCTAssertTrue(try inspect("bge-base-en-v1.5", #"{"model_type":"gemma4"}"#, tokenizer: "vocab.txt").hasTokenizer)
+        XCTAssertTrue(try inspect("BGE-small-en-v1.5", nil, tokenizer: "vocab.txt").canEmbedText)
+    }
+
+    func testChatInMiniLMFolderUsesTokenizerJSON() throws {
+        let name = "all-MiniLM-L6-v2"
+        let config = #"{"model_type":"bert","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let chat = try inspect(name, config)
+        XCTAssertTrue(chat.supportsChat(useGPU: false))
+        XCTAssertTrue(chat.canTrain)
+        XCTAssertFalse(chat.canEmbedText)
+        XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"))
+    }
+
+    func testChatInBGEFolderUsesTokenizerJSON() throws {
+        let config = #"{"model_type":"gemma4"}"#
+        for name in ["bge-base-en-v1.5", "bge-small-en-v1.5", "bge-large-en-v1.5"] {
+            let chat = try inspect(name, config)
+            XCTAssertTrue(chat.supportsChat(useGPU: false), name)
+            XCTAssertFalse(chat.canEmbedText, name)
+            XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"), name)
+        }
     }
 
     func testTextFamilyOverridesFolderWithoutAddingEncoders() throws {
