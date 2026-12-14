@@ -264,7 +264,19 @@ fn opt_in_gpu_call(stmt: &Stmt) -> bool {
     let Expr::Let(condition) = branch.cond.as_ref() else {
         return false;
     };
-    let Expr::Call(env) = condition.expr.as_ref() else {
+    let Pat::TupleStruct(some) = condition.pat.as_ref() else {
+        return false;
+    };
+    let Some(Pat::Tuple(files)) = some.elems.first() else {
+        return false;
+    };
+    let Expr::Try(checked) = condition.expr.as_ref() else {
+        return false;
+    };
+    let Expr::Call(validate) = checked.expr.as_ref() else {
+        return false;
+    };
+    let Some(Expr::Call(env)) = validate.args.first() else {
         return false;
     };
     let Some(Expr::Lit(value)) = env.args.first() else {
@@ -276,12 +288,29 @@ fn opt_in_gpu_call(stmt: &Stmt) -> bool {
     let Expr::Call(call) = try_expr.expr.as_ref() else {
         return false;
     };
-    tuple_pattern(&condition.pat, "Ok")
-        && path_is(&env.func, &["std", "env", "var"])
+    let binding = |pat: &Pat, name: &str| {
+        matches!(pat, Pat::Ident(id) if id.ident == name && id.by_ref.is_none()
+            && id.mutability.is_none() && id.subpat.is_none())
+    };
+    let borrowed = |expr: &Expr, name: &str| matches!(expr, Expr::Reference(arg) if arg.mutability.is_none() && path_is(&arg.expr, &[name]));
+    some.path.is_ident("Some")
+        && some.elems.len() == 1
+        && files.elems.len() == 2
+        && binding(&files.elems[0], "dir")
+        && binding(&files.elems[1], "tokenizer")
+        && path_is(&validate.func, &["gpu_files"])
+        && validate.args.len() == 1
+        && path_is(&env.func, &["std", "env", "var_os"])
         && env.args.len() == 1
         && matches!(&value.lit, syn::Lit::Str(text) if text.value() == "LATTICE_MODEL_DIR")
         && path_is(&call.func, &["run_gpu_decode_bench"])
-        && call.args.len() == 5
+        && call.args.len() == 6
+        && borrowed(&call.args[0], "dir")
+        && borrowed(&call.args[1], "tokenizer")
+        && borrowed(&call.args[2], "gen_cfg")
+        && path_is(&call.args[3], &["warmup"])
+        && path_is(&call.args[4], &["iters"])
+        && borrowed(&call.args[5], "ranks")
         && branch.else_branch.is_some()
 }
 
@@ -387,10 +416,10 @@ fn lora_mixture_metal_work_keeps_the_guard() {
 fn lora_mixture_contract_rejects_source_mutations() {
     let lock = "    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n";
     let constructor =
-        "    let mut metal = MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, 512)";
+        "    let mut metal = MetalQwen35State::from_q4_dir(dir, tokenizer_path, &cfg, 512)";
     assert_eq!(SOURCE.matches(lock).count(), 1);
     assert_eq!(SOURCE.matches(constructor).count(), 1);
-    let late_anchor = "    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;";
+    let late_anchor = "    let tokenizer = BpeTokenizer::from_tokenizer_json(tokenizer_path)?;";
     assert_eq!(SOURCE.matches(late_anchor).count(), 1);
     let late = SOURCE
         .replacen(lock, "", 1)
@@ -404,8 +433,33 @@ fn lora_mixture_contract_rejects_source_mutations() {
             "Metal entry",
         ),
         (
-            "std::env::var(\"LATTICE_MODEL_DIR\")",
-            "std::env::var(\"OTHER_MODEL_DIR\")",
+            "std::env::var_os(\"LATTICE_MODEL_DIR\")",
+            "std::env::var_os(\"OTHER_MODEL_DIR\")",
+            "optional GPU call",
+        ),
+        (
+            "gpu_files(std::env::var_os(\"LATTICE_MODEL_DIR\"))?",
+            "gpu_files(std::env::var_os(\"LATTICE_MODEL_DIR\")).ok().flatten()",
+            "optional GPU call",
+        ),
+        (
+            "gpu_files(std::env::var_os(",
+            "other_files(std::env::var_os(",
+            "optional GPU call",
+        ),
+        (
+            "Some((dir, tokenizer)) =",
+            "Some((tokenizer, dir)) =",
+            "optional GPU call",
+        ),
+        (
+            "run_gpu_decode_bench(&dir, &tokenizer,",
+            "run_gpu_decode_bench(&tokenizer, &dir,",
+            "optional GPU call",
+        ),
+        (
+            "&gen_cfg, warmup, iters, &ranks",
+            "&lattice_inference::GenerateConfig::default(), warmup, iters, &ranks",
             "optional GPU call",
         ),
         (lock, "", "function guard"),
@@ -426,7 +480,7 @@ fn lora_mixture_contract_rejects_source_mutations() {
         ),
         (
             constructor,
-            "    let mut metal = OtherState::from_q4_dir(dir, &tokenizer_path, &cfg, 512)",
+            "    let mut metal = OtherState::from_q4_dir(dir, tokenizer_path, &cfg, 512)",
             "state constructor",
         ),
         (
@@ -435,8 +489,8 @@ fn lora_mixture_contract_rejects_source_mutations() {
             "guarded work changed",
         ),
         (
-            ".generate_with_lora_mixture(&refs, prompt, &tokenizer, &gen_cfg)",
-            ".other_generate(&refs, prompt, &tokenizer, &gen_cfg)",
+            ".generate_with_lora_mixture(&refs, prompt, &tokenizer, gen_cfg)",
+            ".other_generate(&refs, prompt, &tokenizer, gen_cfg)",
             "guarded work changed",
         ),
         (
@@ -491,7 +545,7 @@ fn lora_mixture_rejects_constructor_function_value_before_guard() {
         "let _gpu_lock = lattice_inference::measurement::gpu_test_lock();",
         r#"
     let build = MetalQwen35State::from_q4_dir;
-    let extra_dir = std::path::Path::new(model_dir_str);
+    let extra_dir = dir;
     let extra_cfg = Qwen35Config::from_model_dir(extra_dir)?;
     let _ = build(extra_dir, &extra_dir.join("tokenizer.json"), &extra_cfg, 512);
 "#,
@@ -525,7 +579,7 @@ fn lora_mixture_rejects_type_aliased_constructor_before_guard() {
 #[test]
 fn lora_mixture_rejects_unused_constructor_value_after_guard() {
     let mutant = insert_before(
-        "let dir = std::path::Path::new(model_dir_str);",
+        "let cfg = Qwen35Config::from_model_dir(dir)",
         "let _build = MetalQwen35State::from_q4_dir;",
     );
     assert_eq!(check(&mutant), Err("guarded work changed"));
