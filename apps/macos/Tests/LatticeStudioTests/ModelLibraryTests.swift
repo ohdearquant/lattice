@@ -268,6 +268,29 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(quantized.dtype, "BF16")
     }
 
+    @MainActor
+    func testDownloadUsesTheLibraryPathFromAnotherWorkingDirectory() async throws {
+        let store = AppStore(restoringSession: false)
+        let entry = try XCTUnwrap(curatedCatalog.first)
+        let fm = FileManager.default
+        let cwd = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: cwd, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: cwd) }
+
+        store.downloadModel(entry) { _, _ in
+            let check = #"test . -ef "$1" && test "$LATTICE_MODEL_CACHE" = "$2""#
+            return LaunchSpec(executable: URL(fileURLWithPath: "/bin/sh"),
+                              arguments: ["-c", check, "download", cwd.path, store.modelCachePath], cwd: cwd)
+        }
+        let transfer = try XCTUnwrap(store.downloads[entry.id])
+        let exit = expectation(description: "checked the download environment")
+        transfer.onExit = { code in
+            XCTAssertEqual(code, 0)
+            exit.fulfill()
+        }
+        await fulfillment(of: [exit], timeout: 5)
+    }
+
     func testExitAloneCannotConfirmInstallation() {
         for entry in curatedCatalog {
             let id = entry.id
