@@ -28,6 +28,8 @@ private class LocalProtocol: URLProtocol {
                                            headerFields: ["Location": location])!
             client.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: location)!),
                                redirectResponse: redirect)
+            client.urlProtocol(self, didReceive: redirect, cacheStoragePolicy: .notAllowed)
+            client.urlProtocolDidFinishLoading(self)
             return
         case "/unexpected": XCTFail("A redirect reached a second handler"); return
         case "/v1/lora/load" where self is AdapterChat:
@@ -364,8 +366,9 @@ private class LocalProtocol: URLProtocol {
         child.onEvent?(.ready)
         serve.send(.models)
         await serve.pending?.value
-        XCTAssertNotNil(serve.requestError)
-        XCTAssertNotEqual(serve.response?.success, true)
+        XCTAssertEqual(serve.response?.status, 302)
+        XCTAssertEqual(serve.response?.success, false)
+        XCTAssertEqual(serve.requestError, "Redirect refused. Check the local server.")
         serve.send(.metrics)
         await serve.pending?.value
         XCTAssertTrue(serve.requestError?.contains("512 KiB") == true)
