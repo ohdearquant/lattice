@@ -275,11 +275,8 @@ struct GenConfig {
               base.chatAdapters.contains(adapter), let file = adapter.weightFile else {
             return "Can’t use \(name) with \(modelDir?.lastPathComponent ?? "this model"). Select a matching adapter or Base."
         }
-        let fm = FileManager.default
-        guard file.pathExtension == "safetensors", fm.isReadableFile(atPath: file.path),
-              let info = try? fm.attributesOfItem(atPath: file.path),
-              info[.type] as? FileAttributeType == .typeRegular,
-              (info[.size] as? NSNumber)?.intValue ?? 0 > 0 else {
+        guard file.pathExtension == "safetensors", FileManager.default.isReadableFile(atPath: file.path),
+              AdapterInfo.weightSize(file) != nil else {
             return "Can’t read \(name). Restore the file or choose different weights."
         }
         if adapter.path != file {
