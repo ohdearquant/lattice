@@ -232,6 +232,81 @@ import XCTest
         XCTAssertTrue(store.runs.isEmpty)
     }
 
+    func testLinkedWeightsAreCheckedAtDiscoveryAndLaunch() throws {
+        let (store, model, adapter, _) = try fixture()
+        let file = try XCTUnwrap(adapter.weightFile)
+        let fm = FileManager.default
+        let dir = file.deletingLastPathComponent()
+        let target = dir.appendingPathComponent("weights")
+        try fm.moveItem(at: file, to: target)
+        try fm.createSymbolicLink(at: file, withDestinationURL: target)
+        let linked = try XCTUnwrap(LatticeBridge.discoverAdapters(in: dir).first)
+        XCTAssertEqual(linked.weightFile?.path, file.path)
+        XCTAssertEqual(linked.sizeBytes, 1)
+        XCTAssertEqual(AdapterInfo.resolveWeightFile(at: file), file)
+        store.chatAdapter = adapter
+        let snapshot = store.chatConfig(for: model)
+        XCTAssertNil(snapshot.adapterError(in: store.models))
+        XCTAssertEqual(snapshot.modelArgs.suffix(2), ["--lora", file.path])
+
+        try Data().write(to: target)
+        XCTAssertNotNil(snapshot.adapterError(in: store.models))
+        try fm.removeItem(at: target)
+        XCTAssertNotNil(snapshot.adapterError(in: store.models))
+
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        defer { try? reader.close() }
+        let prefix = Data(repeating: 0, count: 8)
+        try pipe.fileHandleForWriting.write(contentsOf: prefix)
+        try pipe.fileHandleForWriting.close()
+        let input = URL(fileURLWithPath: "/dev/fd/\(reader.fileDescriptor)")
+        try fm.createSymbolicLink(at: target, withDestinationURL: input)
+        XCTAssertNotNil(snapshot.adapterError(in: store.models))
+        XCTAssertNil(AdapterInfo.resolveWeightFile(at: file))
+        XCTAssertTrue(LatticeBridge.discoverAdapters(in: dir).isEmpty)
+        XCTAssertEqual(try reader.readToEnd(), prefix)
+    }
+
+    func testEmptyWeightsAreSkippedAtDiscovery() throws {
+        let (_, _, _, file) = try fixture()
+        let dir = file.deletingLastPathComponent()
+        let first = dir.appendingPathComponent("adapters.safetensors")
+        let next = dir.appendingPathComponent("adapter.safetensors")
+        try Data().write(to: first)
+        let link = dir.appendingPathComponent("link.safetensors")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first)
+        try Data().write(to: file)
+        XCTAssertTrue(LatticeBridge.discoverAdapters(in: dir).isEmpty)
+        XCTAssertNil(AdapterInfo.resolveWeightFile(at: file))
+        try Data([1]).write(to: next)
+        XCTAssertEqual(AdapterInfo.resolveWeightFile(at: dir), next)
+    }
+
+    func testPackageSkipsNonFilesInPriorityOrder() throws {
+        let (_, _, _, file) = try fixture()
+        let fm = FileManager.default
+        let dir = file.deletingLastPathComponent()
+        func add(_ name: String) throws {
+            try fm.createSymbolicLink(at: dir.appendingPathComponent(name), withDestinationURL: file)
+        }
+        func chosen() -> String? { AdapterInfo.resolveWeightFile(at: dir)?.lastPathComponent }
+        try fm.createDirectory(at: dir.appendingPathComponent("11_adapters.safetensors"), withIntermediateDirectories: false)
+        try add("10_adapters.safetensors")
+        try add("010_adapters.safetensors")
+        try add("9_adapters.safetensors")
+        XCTAssertEqual(chosen(), "10_adapters.safetensors")
+        try add("adapter_model.safetensors")
+        XCTAssertEqual(chosen(), "adapter_model.safetensors")
+        try add("adapter.safetensors")
+        let first = dir.appendingPathComponent("adapters.safetensors")
+        try fm.createDirectory(at: first, withIntermediateDirectories: false)
+        XCTAssertEqual(chosen(), "adapter.safetensors")
+        try fm.removeItem(at: first)
+        try add("adapters.safetensors")
+        XCTAssertEqual(chosen(), "adapters.safetensors")
+    }
+
     func testPackageBaseIsCheckedAgainBeforeLaunch() throws {
         let (store, original, _, file) = try fixture()
         let dir = file.deletingLastPathComponent()

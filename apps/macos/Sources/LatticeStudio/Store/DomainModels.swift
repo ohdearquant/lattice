@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 
 // MARK: - Navigation
@@ -157,12 +158,19 @@ struct AdapterInfo: Identifiable, Equatable {
     /// package has no usable weight file.
     ///
     /// Resolved ONCE at discovery (`LatticeBridge.discoverAdapterPackages` /
-    /// `discoverAdapters`) via `resolveWeightFile`, NOT recomputed per access — the Chat
+    /// `discoverAdapters`) using `weightSize`, NOT recomputed per access — the Chat
     /// picker filters non-runnable adapters (`weightFile == nil`) on every re-render, so this
     /// must be a cheap stored read, never per-frame file I/O. `nil` is honest: the picker
     /// hides the adapter and callers omit `--lora` rather than pass a path the engine cannot
     /// read (it would otherwise silently run the base model under the adapter's label).
     var weightFile: URL? = nil
+
+    /// Only nonempty regular files qualify, following links to their target.
+    static func weightSize(_ url: URL) -> Int64? {
+        var info = stat()
+        guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+        return info.st_size
+    }
 
     /// Resolve the primary `.safetensors` weight file for an adapter package.
     ///
@@ -174,21 +182,18 @@ struct AdapterInfo: Identifiable, Equatable {
     ///   3. `adapter_model.safetensors` — PEFT
     ///   4. highest-numbered `*_adapters.safetensors` — MLX checkpoint (training stopped
     ///      before consolidation; pick the latest step)
-    /// Returns `path` unchanged when it already points at a file (loose-file adapters), or
-    /// `nil` when no weight file exists.
+    /// Returns `path` unchanged for a usable loose file, or
+    /// `nil` when no usable weight file exists.
     static func resolveWeightFile(at path: URL) -> URL? {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path.path, isDirectory: &isDir) else { return nil }
-        if !isDir.boolValue { return path }
+        if !isDir.boolValue { return weightSize(path) == nil ? nil : path }
 
-        func candidate(_ name: String) -> URL? {
-            let u = path.appendingPathComponent(name)
-            return fm.fileExists(atPath: u.path) ? u : nil
+        for name in ["adapters.safetensors", "adapter.safetensors", "adapter_model.safetensors"] {
+            let file = path.appendingPathComponent(name)
+            if weightSize(file) != nil { return file }
         }
-        if let f = candidate("adapters.safetensors") { return f }
-        if let f = candidate("adapter.safetensors") { return f }
-        if let f = candidate("adapter_model.safetensors") { return f }
 
         guard let children = try? fm.contentsOfDirectory(
             at: path, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
@@ -200,7 +205,7 @@ struct AdapterInfo: Identifiable, Equatable {
             Int(url.lastPathComponent.prefix { $0.isNumber }) ?? -1
         }
         return children
-            .filter { $0.lastPathComponent.hasSuffix("_adapters.safetensors") }
+            .filter { $0.lastPathComponent.hasSuffix("_adapters.safetensors") && weightSize($0) != nil }
             .max { a, b in
                 let sa = step(a), sb = step(b)
                 return sa != sb ? sa < sb : a.lastPathComponent < b.lastPathComponent

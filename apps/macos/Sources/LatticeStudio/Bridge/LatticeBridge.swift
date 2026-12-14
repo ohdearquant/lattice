@@ -729,14 +729,13 @@ enum LatticeBridge {
     ///      (for externally-imported adapters only).
     ///   3. All three fields stay nil when neither source is present (honest result).
     static func discoverAdapters(in dir: URL) -> [AdapterInfo] {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
-            return []
-        }
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return [] }
         return files
             .filter { $0.pathExtension == "safetensors" && !isModelWeight($0.lastPathComponent) }
-            .map { f in
-                let size = Int64((try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            .compactMap { f -> AdapterInfo? in
+                guard let size = AdapterInfo.weightSize(f) else { return nil }
 
                 // --- Metadata resolution: safetensors __metadata__ first ---
                 var rank: Int? = nil
@@ -758,10 +757,9 @@ enum LatticeBridge {
                     targetModules = peft.targetModules
                 }
 
-                var info = AdapterInfo(name: f.deletingPathExtension().lastPathComponent, path: f,
-                                       rank: rank, alpha: alpha, targetModules: targetModules, sizeBytes: size)
-                info.weightFile = AdapterInfo.resolveWeightFile(at: f)
-                return info
+                return AdapterInfo(name: f.deletingPathExtension().lastPathComponent, path: f,
+                                   rank: rank, alpha: alpha, targetModules: targetModules,
+                                   sizeBytes: size, weightFile: f)
             }.sorted { $0.name < $1.name }
     }
 }
