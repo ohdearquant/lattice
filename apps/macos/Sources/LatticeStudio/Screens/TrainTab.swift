@@ -182,10 +182,15 @@ struct TrainTab: View {
 
     // MARK: Live progress
 
+    static func selection(_ scrub: Int?, in points: [TrainPoint]) -> (scrub: Int?, point: TrainPoint?) {
+        let selected = scrub.flatMap { step in points.first { $0.step == step } }
+        return (selected?.step, selected ?? points.last)
+    }
+
     private func progress(_ run: LiveRun, _ config: TrainConfig) -> some View {
         let status = run.cancelled ? (run.isActive ? "Stopping" : "Stopped") : run.status == .failed ? "Failed" :
             run.status == .paused ? "Paused" : run.finalizing ? "Saving" : run.isActive ? "Training" : "Saved"
-        let point = run.points.first { $0.step == scrub } ?? run.points.last
+        let (selected, point) = Self.selection(scrub, in: run.points)
         return OpaquePanel {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -219,7 +224,7 @@ struct TrainTab: View {
                     HStack {
                         Text("Loss at step \(point.step)").font(Theme.Fonts.bodyStrong)
                         Spacer()
-                        if scrub != nil { Button("Latest") { scrub = nil }.buttonStyle(.link) }
+                        if selected != nil { Button("Latest") { scrub = nil }.buttonStyle(.link) }
                     }
                     HStack {
                         if let loss = point.loss {
@@ -233,7 +238,8 @@ struct TrainTab: View {
                         }
                     }
                     if run.points.lazy.filter({ $0.loss != nil || $0.valLoss != nil }).prefix(2).count == 2 {
-                        StripChart(points: run.points, scrubStep: $scrub).frame(height: 145)
+                        let cursor = Binding<Int?>(get: { point.step }, set: { scrub = $0 })
+                        StripChart(points: run.points, scrubStep: cursor).frame(height: 145)
                     }
                     Text("Lower negative log likelihood (NLL) means better predictions on the supplied answers. " +
                          (point.valLoss == nil ? "" : "The dashed line tracks held-out examples. ") +
@@ -278,6 +284,9 @@ struct TrainTab: View {
                     Button("Set up another run") { store.lastTrain = nil }.buttonStyle(LatticeSecondaryButtonStyle())
                 }
             }.padding(Theme.Space.lg)
+        }
+        .onChange(of: selected != scrub, initial: true) { _, expired in
+            if expired { scrub = nil }
         }
     }
 
