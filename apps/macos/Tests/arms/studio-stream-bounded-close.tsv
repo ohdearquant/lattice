@@ -1,0 +1,4 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	marker.count - 1	marker.count - 2	ChatFinalizationTests/testEveryUTF8SplitCountsTheClosingTokenOnce
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	run.genDone ? run.genText[...] : 		ChatFinalizationTests/testLongPrefixAndLateTokenAfterDone
+apps/macos/Sources/LatticeStudio/Screens/ChatFinalization.swift	prefilledOpenThink || 		ChatFinalizationTests/testEveryUTF8SplitCountsTheClosingTokenOnce
