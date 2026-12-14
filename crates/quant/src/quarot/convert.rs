@@ -7,7 +7,7 @@
 //! writes the converted model to `output_dir`:
 //!
 //! - Planned (rotated) tensors → `<stem>.q4` via
-//!   [`save_q4_file`].
+//!   [`save_new_q4_file`].
 //! - Other required weights (norms, `A_log`, `dt_bias`, `conv1d.weight`,
 //!   etc.) → `<stem>.f16` with a `KHF1` header matching
 //!   `bin/quantize_q4`'s convention.
@@ -54,7 +54,7 @@ use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_arch::qwen35_tensors::{q4_tensor_stem, qwen_required_tensor_names};
 use lattice_weights::ingress::DecodedTensorValidator;
 use lattice_weights::q4_weights::q4_f32_to_finite_f16;
-use lattice_weights::q4_weights::{quantize_f64_to_q4, save_q4_file};
+use lattice_weights::q4_weights::{quantize_f64_to_q4, save_new_q4_file};
 
 /// Upper bound on `hidden_size` accepted by [`convert_quarot_qwen35`], well above any
 /// real Qwen3.5 checkpoint, guarding `RandomizedHadamard::new`'s config-sized allocation
@@ -852,7 +852,14 @@ pub fn convert_quarot_qwen35(
     if !opts.dry_run {
         validate_output_dir_layout(input_dir, output_dir)?;
     }
+    convert_after_layout_check(input_dir, output_dir, opts)
+}
 
+fn convert_after_layout_check(
+    input_dir: &Path,
+    output_dir: &Path,
+    opts: &ConversionOptions,
+) -> Result<ConversionReport, InferenceError> {
     let config_path = input_dir.join("config.json");
     let config_json = fs::read_to_string(&config_path).map_err(|e| {
         InferenceError::Inference(format!(
@@ -1048,7 +1055,7 @@ pub fn convert_quarot_qwen35(
                 let q4 = quantize_f64_to_q4(&entry.data, &entry.shape)?;
                 let file_name = format!("{stem}.q4");
                 let out_path = output_dir.join(&file_name);
-                save_q4_file(&out_path, &q4).map_err(|e| {
+                save_new_q4_file(&out_path, &q4).map_err(|e| {
                     InferenceError::Inference(format!(
                         "convert_quarot_qwen35: failed to write {}: {e}",
                         out_path.display()
@@ -1141,7 +1148,6 @@ pub fn convert_quarot_qwen35(
     }
 
     if !opts.dry_run {
-        let index_path = output_dir.join("quantize_index.json");
         let prefusion_record = serde_json::to_value(PrefusionNormsRecord::for_norms(
             &prefusion_norms,
         ))
@@ -1170,22 +1176,21 @@ pub fn convert_quarot_qwen35(
                 "convert_quarot_qwen35: failed to serialize quantize_index.json: {e}"
             ))
         })?;
-        fs::write(&index_path, index_json).map_err(|e| {
-            InferenceError::Inference(format!(
-                "convert_quarot_qwen35: failed to write {}: {e}",
-                index_path.display()
-            ))
-        })?;
+        let write_json = |path: &Path, json: &str| {
+            fs::File::create_new(path)
+                .and_then(|mut file| file.write_all(json.as_bytes()))
+                .map_err(|e| {
+                    InferenceError::Inference(format!(
+                        "convert_quarot_qwen35: failed to write {}: {e}",
+                        path.display()
+                    ))
+                })
+        };
+        write_json(&output_dir.join("quantize_index.json"), &index_json)?;
 
         let mut output_config_json = untie_word_embeddings_in_config_json(&config_json)?;
         output_config_json = inject_quarot_seed(&output_config_json, opts.rotation_seed)?;
-        let out_config_path = output_dir.join("config.json");
-        fs::write(&out_config_path, &output_config_json).map_err(|e| {
-            InferenceError::Inference(format!(
-                "convert_quarot_qwen35: failed to write {}: {e}",
-                out_config_path.display()
-            ))
-        })?;
+        write_json(&output_dir.join("config.json"), &output_config_json)?;
     }
 
     Ok(ConversionReport {
@@ -1298,7 +1303,7 @@ fn write_f16_file(
     }
     validator.finish()?;
 
-    let mut file = fs::File::create(path).map_err(|e| {
+    let mut file = fs::File::create_new(path).map_err(|e| {
         InferenceError::Inference(format!(
             "write_f16_file: failed to create {}: {e}",
             path.display()
@@ -1312,24 +1317,19 @@ fn write_f16_file(
                 "write_f16_file: write failure on {}: {e}",
                 path.display()
             ))
-        })
+        })?;
+        bytes_written += buf.len();
+        Ok(())
     };
 
     write_all(b"KHF1")?;
-    bytes_written += 4;
     write_all(&1u32.to_le_bytes())?;
-    bytes_written += 4;
     write_all(&(shape.len() as u32).to_le_bytes())?;
-    bytes_written += 4;
     for &dim in shape {
         write_all(&(dim as u64).to_le_bytes())?;
-        bytes_written += 8;
     }
     write_all(&(data.len() as u64).to_le_bytes())?;
-    bytes_written += 8;
-
     write_all(&payload)?;
-    bytes_written += payload.len();
 
     Ok(bytes_written)
 }

@@ -189,6 +189,7 @@ fn reader_refuses_a_tensor_of_the_wrong_length() {
     let (cfg, _, output) = convert_tiny(tmp.path());
     let path = tensor_file(&output, 0, PrefusionNormKind::InputLayernorm);
     let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
     write_f32_vector_file(&path, &vec![0.25_f32; cfg.hidden_size + 1]).unwrap();
     assert_refused(&cfg, &output, "expected one dimension");
 
@@ -212,10 +213,12 @@ fn reader_refuses_a_non_finite_value() {
     let path = tensor_file(&output, 1, PrefusionNormKind::PostAttentionLayernorm);
     let mut values = vec![0.5_f32; cfg.hidden_size];
     values[3] = f32::NAN;
+    fs::remove_file(&path).unwrap();
     write_f32_vector_file(&path, &values).unwrap();
     assert_refused(&cfg, &output, "non-finite");
 
     values[3] = f32::INFINITY;
+    fs::remove_file(&path).unwrap();
     write_f32_vector_file(&path, &values).unwrap();
     assert_refused(&cfg, &output, "non-finite");
 }
