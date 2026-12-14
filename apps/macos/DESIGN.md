@@ -88,6 +88,8 @@ choose the base again. Show the weights on each turn and retry the saved request
 with that same choice. Pass `--lora FILE` to `generate_lora` or to the persistent
 `chat_metal --serve` process. Changing weights reloads the model. Reuse only a
 session with matching model, tokenizer and adapter. Ignore retired processes.
+For existing adapters, check the target of a link at discovery and again before
+launch. Keep the selected path for the engine.
 
 ### Understanding a model
 
