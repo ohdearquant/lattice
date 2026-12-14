@@ -13,7 +13,7 @@ use test_support::{
 
 /// Whether a known model directory has its required cache files.
 ///
-/// Encoders require `model.safetensors` and their checksum entry's tokenizer.
+/// Encoders require `model.safetensors` and their checksum entry's tokenizer as regular files.
 /// Pinned snapshots require every file in the snapshot catalog, including shards.
 /// This checks presence only. It follows marker symlinks and ignores extra files,
 /// sizes and contents. Unknown or non-UTF8 directory basenames return false.
@@ -31,7 +31,7 @@ pub fn has_cached_model_files(model_dir: &Path) -> bool {
                     .all(|&(file, _, _)| model_dir.join(file).is_file())
         });
     };
-    model_dir.join("model.safetensors").exists() && model_dir.join(tokenizer).exists()
+    model_dir.join("model.safetensors").is_file() && model_dir.join(tokenizer).is_file()
 }
 
 /// **Unstable**: the tokenizer file that a managed model's checksum entry pins.
@@ -149,18 +149,27 @@ fn ensure_partial_cache_with(
     })?;
     let tokenizer_file = tokenizer_filename(model_name)
         .ok_or_else(|| InferenceError::UnsupportedModel(model_name.to_owned()))?;
+    let files = [
+        ("model.safetensors", model_sha),
+        (tokenizer_file, tokenizer_sha),
+    ]
+    .map(|(name, sha)| (name, model_dir.join(name), sha));
+    // Repairing one file can remove corrupt bytes before the other path is checked.
+    for (_, path, _) in &files {
+        match path.metadata() {
+            Ok(meta) if !meta.is_file() => {
+                let message = format!("not a regular file: {}", path.display());
+                return Err(InferenceError::Download(message));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
     create_model_dir(model_dir)?;
     let (hf_model_id, revision) = hf_source(model_name)?;
     let base_url = format!("https://huggingface.co/{hf_model_id}/resolve/{revision}");
-    for (filename, expected_sha) in [
-        ("model.safetensors", model_sha),
-        (tokenizer_file, tokenizer_sha),
-    ] {
-        download(
-            &format!("{base_url}/{filename}"),
-            &model_dir.join(filename),
-            expected_sha,
-        )?;
+    for (filename, path, expected_sha) in files {
+        download(&format!("{base_url}/{filename}"), &path, expected_sha)?;
     }
     Ok(())
 }
