@@ -1,4 +1,4 @@
-//! Offline tests for `embed` image and download modes.
+//! Offline tests for `embed` output and download modes.
 //!
 //! The compiled binary runs against local fixtures. The full vision parity test is opt-in.
 
@@ -6,6 +6,39 @@ use std::process::Command;
 
 fn embed_cmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_embed"))
+}
+
+#[test]
+fn identity_requires_embedding_json_before_model_access() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("absent");
+    for args in [
+        &["--identity", "--text", "hello"][..],
+        &[
+            "--identity",
+            "--image",
+            "x",
+            "--vision-model-dir",
+            "missing",
+        ],
+        &["--json", "--download-only", "--identity"],
+    ] {
+        let output = embed_cmd()
+            .env("LATTICE_OFFLINE", "1")
+            .env("LATTICE_MODEL_CACHE", &cache)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.starts_with(
+                "ERROR: --identity requires --json and cannot be used with --download-only"
+            ),
+            "{error}"
+        );
+        assert!(!cache.exists());
+    }
 }
 
 #[test]
@@ -121,6 +154,7 @@ fn help_still_works_with_no_arguments_related_to_image_mode() {
     assert!(stderr.contains("--image"), "stderr: {stderr}");
     assert!(stderr.contains("--vision-model-dir"), "stderr: {stderr}");
     assert!(stderr.contains("--metal"), "stderr: {stderr}");
+    assert!(stderr.contains("--identity"), "stderr: {stderr}");
     assert!(
         stderr.contains("--model embeddinggemma-2 --vision-model-dir"),
         "{stderr}"
@@ -156,6 +190,7 @@ fn snapshot_download_offline_reports_the_canonical_slug_and_ignores_overrides() 
         let value: serde_json::Value =
             serde_json::from_str(stdout.trim().strip_prefix("@@lattice ").unwrap()).unwrap();
         assert_eq!(value["ev"], "download_done");
+        assert!(value.get("space").is_none());
         assert_eq!(value["model"], slug);
         assert_eq!(value["ok"], false);
         let error = value["error"].as_str().unwrap();
@@ -246,10 +281,13 @@ mod gemma_fixture;
 #[cfg(feature = "image")]
 mod images {
     use super::{embed_cmd, gemma_fixture};
+    use lattice_embed::service::{EmbeddingSpaceIdentity, IdentityMode};
     use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
+    use lattice_embed::{EmbeddingModel, EmbeddingRole, NativeEmbeddingService};
     use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
     use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
     use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part::{Image, Text};
+    use serde_json::{Value, json};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -275,7 +313,16 @@ mod images {
         cmd
     }
 
-    fn check(cmd: &mut Command, dir: &Path, rows: &[Vec<f32>]) {
+    fn check(
+        cmd: &mut Command,
+        model: &str,
+        rows: &[Vec<f32>],
+        images: bool,
+        space: Option<Value>,
+    ) {
+        if space.is_some() {
+            cmd.arg("--identity");
+        }
         let output = cmd.output().unwrap();
         assert!(
             output.status.success(),
@@ -283,14 +330,17 @@ mod images {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
-        let event: serde_json::Value =
+        let mut event: Value =
             serde_json::from_str(stdout.strip_prefix("@@lattice ").unwrap()).unwrap();
-        assert_eq!(event.as_object().unwrap().len(), 8);
+        assert_eq!(event.as_object_mut().unwrap().remove("space"), space);
+        assert_eq!(event.as_object().unwrap().len(), if images { 8 } else { 7 });
         assert_eq!(event["ev"], "embed_done");
-        assert_eq!(event["model"], dir.to_str().unwrap());
+        assert_eq!(event["model"], model);
         assert_eq!(event["dims"], rows[0].len());
         assert_eq!(event["count"], rows.len());
-        assert_eq!(event["images"], rows.len());
+        if images {
+            assert_eq!(event["images"], rows.len());
+        }
         assert!(event["ms"].is_u64());
         for (key, expected) in [
             (
@@ -317,6 +367,60 @@ mod images {
                     "{key}: {a:?}"
                 );
             }
+        }
+    }
+
+    fn known(space: &EmbeddingSpaceIdentity) -> Value {
+        let EmbeddingSpaceIdentity::Known(id) = space else {
+            panic!("missing fixture identity");
+        };
+        assert_eq!(id.mode(), IdentityMode::Full);
+        json!({"status":"known","id":id.to_string()})
+    }
+
+    #[tokio::test]
+    async fn text_identity_matches_the_generic_native_batch() {
+        const CHILD: &str = "LATTICE_TEST_EMBED_IDENTITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            gemma_fixture::write_checkpoint(tmp.path());
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "images::text_identity_matches_the_generic_native_batch",
+                ])
+                .env(CHILD, "1")
+                .env("LATTICE_OFFLINE", "1")
+                .env("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR", tmp.path())
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+
+        let model = EmbeddingModel::EmbeddingGemma2;
+        let texts = ["a b c".to_string(), "c b a".to_string()];
+        let direct = NativeEmbeddingService::with_model(model)
+            .embed_identified(&texts, model, EmbeddingRole::Generic)
+            .await
+            .unwrap();
+        let mut cmd = embed_cmd();
+        cmd.args(["--model", "embeddinggemma-2", "--json"]);
+        for text in &texts {
+            cmd.arg("--text").arg(text);
+        }
+        for space in [None, Some(known(&direct.identity))] {
+            check(
+                &mut cmd,
+                "embeddinggemma-2",
+                &direct.embeddings,
+                false,
+                space,
+            );
         }
     }
 
@@ -369,8 +473,10 @@ mod images {
             let row = model.embed_image(&bytes, "a", pooling).unwrap();
             check(
                 batch(dir, &[&path]).args(["--prompt", "a"]).args(flags),
-                dir,
+                dir.to_str().unwrap(),
                 &[row],
+                true,
+                None,
             );
         }
         let late = batch(dir, &[&path, &dir.join("missing.png")])
@@ -379,6 +485,55 @@ mod images {
             .unwrap();
         assert!(!late.status.success() && late.stdout.is_empty());
         assert!(String::from_utf8_lossy(&late.stderr).contains("missing.png"));
+    }
+
+    #[test]
+    fn image_identity_covers_the_ordered_batch_at_each_pooling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(dir, false, 512).unwrap();
+        let model = VisionEmbeddingModel::from_directory_identified(dir).unwrap();
+        let a = png(dir, "a file.png", [255, 0, 0]);
+        let b = png(dir, "b.png", [0, 0, 255]);
+        let mut spaces = Vec::new();
+        for (flags, pooling) in [
+            (&[][..], PoolingStrategy::MeanVisualTokens),
+            (&["--pooling", "last_token"], PoolingStrategy::LastToken),
+        ] {
+            let [mut first, mut second] = [&b, &a].map(|path| {
+                model
+                    .embed_image_identified(&fs::read(path).unwrap(), "a", pooling)
+                    .unwrap()
+            });
+            assert!(first.identity.known_match(&second.identity));
+            let space = known(&first.identity);
+            spaces.push(space.clone());
+            let rows = [first.embeddings.remove(0), second.embeddings.remove(0)];
+            check(
+                batch(dir, &[&b, &a]).args(["--prompt", "a"]).args(flags),
+                dir.to_str().unwrap(),
+                &rows,
+                true,
+                Some(space),
+            );
+        }
+        assert_ne!(spaces[0], spaces[1]);
+        let failed = |cmd: &mut Command, message: &str| {
+            let result = cmd.arg("--identity").output().unwrap();
+            assert!(!result.status.success() && result.stdout.is_empty());
+            let err = String::from_utf8_lossy(&result.stderr);
+            assert!(err.contains(message), "{err}");
+        };
+        failed(
+            &mut batch(dir, &[&a, &dir.join("missing.png")]),
+            "missing.png",
+        );
+        failed(
+            batch(dir, &[&a]).args(["--prompt", "j"]),
+            "image_grids length",
+        );
+        #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+        failed(batch(dir, &[&a]).arg("--metal"), "Metal embedding failed");
     }
 
     #[test]
@@ -417,7 +572,9 @@ mod images {
             if !prompt.is_empty() {
                 cmd.args(["--prompt", prompt]);
             }
-            check(&mut cmd, &dir, &rows);
+            for space in [None, Some(json!({"status":"unavailable"}))] {
+                check(&mut cmd, dir.to_str().unwrap(), &rows, true, space);
+            }
         }
     }
 }
