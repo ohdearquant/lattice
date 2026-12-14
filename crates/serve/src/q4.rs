@@ -1,5 +1,5 @@
 use lattice_inference::quant::quarot::QuarotTensorReader;
-use lattice_weights::q4_weights::{Q4_BLOCK_BYTES, quantize_f32_to_q4, save_q4_file};
+use lattice_weights::q4_weights::{Q4_BLOCK_BYTES, quantize_f32_to_q4, save_new_q4_file};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -186,10 +186,8 @@ pub fn quantize_model(
             let out_path = output_dir.join(&out_filename);
 
             if !dry_run {
-                // The path-based writer replaces files, so reserve this name first.
-                drop(create_output(&out_path)?);
-                save_q4_file(&out_path, &q4)
-                    .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+                save_new_q4_file(&out_path, &q4)
+                    .map_err(|e| format!("failed to write {}: {e}. {RETRY}", out_path.display()))?;
             }
 
             let elapsed = tensor_start.elapsed();
