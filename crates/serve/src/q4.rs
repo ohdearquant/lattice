@@ -87,13 +87,21 @@ struct IndexEntry {
 }
 
 /// Convert a checkpoint to Q4 and F16 files, or validate the conversion without writing.
+/// Writes require a new or empty output directory.
 pub fn quantize_model(
     model_dir: &Path,
     output_dir: &Path,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !dry_run {
-        fs::create_dir_all(output_dir)?;
+        let path = output_dir.display();
+        let retry = "Retry with a new or empty directory.";
+        let first = fs::create_dir_all(output_dir)
+            .and_then(|()| fs::read_dir(output_dir)?.next().transpose())
+            .map_err(|e| format!("cannot prepare output directory {path}: {e}. {retry}"))?;
+        if first.is_some() {
+            return Err(format!("output directory {path} is not empty. {retry}").into());
+        }
         let source_config = model_dir.join("config.json");
         let output_config = output_dir.join("config.json");
         fs::copy(&source_config, &output_config).map_err(|e| {
