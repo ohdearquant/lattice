@@ -548,10 +548,8 @@ final class AppStore {
             // http_request telemetry is consumed by ServeController's own onEvent handler into
             // its request log; it belongs to the serve daemon, not a train/quant/gen LiveRun.
             break
-        case .status(let line):
+        case .status(let line), .unknown(let line), .requestError(_, let line):
             run.appendLog(line)
-        case .unknown(let j):
-            run.appendLog(j)
         }
     }
 
@@ -733,12 +731,19 @@ final class AppStore {
             // Route generation events to the current chat LiveRun only while it is in flight.
             guard let lr = self.sessionTurn, lr === self.liveRun, lr.status == .running else { return }
             self.consume(ev, into: lr)
-            // The serve loop does not exit between requests, so we drive completion
-            // via the done:true token event rather than the process exit.
-            if case .genToken(let g) = ev, g.done == true {
-                self.sessionTurn = nil
-                self.finish(lr, code: 0)
+            // chat_metal stays alive after an error and emits no done token for that request.
+            let code: Int32
+            switch ev {
+            case .genToken(let token) where token.done == true:
+                code = 0
+            case .requestError(let message, _):
+                let reason = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                lr.failureReason = reason.isEmpty ? "The model couldn’t complete this request." : reason
+                code = 1
+            default: return
             }
+            self.sessionTurn = nil
+            self.finish(lr, code: code)
         }
         h.onExit = { [weak self, weak h] code in
             // Identity guard: a superseded session (model switch) exits asynchronously AFTER its
