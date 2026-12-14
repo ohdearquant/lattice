@@ -18,8 +18,8 @@ final class TrainingTests: XCTestCase {
         return (root, input, TrainConfig(dataDir: data))
     }
 
-    private func writeAdapter(_ file: URL, rank: Int = 8, length: Int = 8) throws {
-        let header = #"{"__metadata__":{"rank":"\#(rank)","alpha":"16"},"lora_A":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#
+    private func writeAdapter(_ file: URL, rank: Int = 8, alpha: Int = 16, length: Int = 8) throws {
+        let header = #"{"__metadata__":{"rank":"\#(rank)","alpha":"\#(alpha)"},"lora_A":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#
         var bytes = withUnsafeBytes(of: UInt64(header.utf8.count).littleEndian) { Data($0) }
         bytes.append(contentsOf: header.utf8)
         bytes.append(Data(repeating: 0, count: length))
@@ -142,6 +142,11 @@ final class TrainingTests: XCTestCase {
         XCTAssertEqual(store.runs.first?.lastLoss, 1.5)
         XCTAssertEqual(run.baseNLL, 2)
         XCTAssertEqual(store.runs.first?.bestVal, 1.9)
+        let record = try XCTUnwrap(store.runs.first)
+        XCTAssertEqual(record.trainingChange, LossChange(2, 1.5))
+        XCTAssertEqual(record.heldOutChange, LossChange(1.6, 1.9))
+        let archive = try JSONEncoder().encode(record)
+        XCTAssertEqual(try JSONDecoder().decode(RunRecord.self, from: archive), record)
         let saved = LatticeBridge.trainedAdapters(model: run.modelName, support: root)
         var other = try XCTUnwrap(LatticeBridge.inspectModelDir(model))
         let base = other
@@ -201,5 +206,125 @@ final class TrainingTests: XCTestCase {
         for invalid in ["step 2 train NLL: 1.0bad", "step 1 train NLL: NaN", "step 2 sample 3 NLL: 2.1 held-out NLL: inf"] {
             XCTAssertEqual(LatticeEventParser.parse(line: invalid), .status(invalid))
         }
+    }
+
+    func testMicroPresetAndRestoreKeepTheFolderAndValidationChoice() throws {
+        let (root, model, initial) = try fixture()
+        let data = try XCTUnwrap(initial.dataDir)
+        var custom = initial
+        custom.lr = 0.005
+        custom.seqLen = 512
+        custom.maxValid = "0"
+        custom.maxTrain = "41"
+        custom.scoreAll = false
+        let noValidation = custom.microLoRA
+        XCTAssertEqual(noValidation.defaults, initial)
+        XCTAssertEqual(noValidation.steps, 5)
+        XCTAssertEqual(noValidation.rank, 2)
+        XCTAssertTrue(noValidation.summary.contains("Micro-LoRA"))
+        let first = try noValidation.prepare(model: model, support: root)
+        let flag = try XCTUnwrap(first.args.firstIndex(of: "--max-valid"))
+        XCTAssertEqual(first.args.dropFirst(flag + 1).first, "0")
+        XCTAssertNil(try noValidation.finish(first.file, success: false, receipt: nil))
+        try Data([1]).write(to: data.appendingPathComponent("valid.jsonl"))
+        custom.hasValidation = true
+        var preset = custom.microLoRA
+        XCTAssertEqual(preset.defaults, TrainConfig(dataDir: data, hasValidation: true))
+        let run = try preset.prepare(model: model, support: root)
+        XCTAssertEqual(run.args, [
+            "--model-dir", model.path, "--data-dir", data.path,
+            "--first-layer", "22", "--steps", "5", "--lr", "0.001", "--rank", "2", "--alpha", "4.0",
+            "--seq-len", "64", "--max-train", "3", "--max-valid", "3", "--log-every", "1",
+            "--gdn-modules", "served", "--save", run.file.path
+        ])
+        try writeAdapter(run.file, rank: 2, alpha: 4)
+        let path = try XCTUnwrap(preset.finish(run.file, success: true, receipt: run.file.path))
+        var base = try XCTUnwrap(LatticeBridge.inspectModelDir(model))
+        base.adapters = LatticeBridge.trainedAdapters(model: base.name, support: root.resolvingSymlinksInPath())
+        let saved = try XCTUnwrap(base.savedAdapter(at: path))
+        XCTAssertEqual(saved.rank, 2)
+        XCTAssertEqual(saved.alpha, 4)
+        preset.steps += 1
+        XCTAssertFalse(preset.summary.contains("Micro-LoRA"))
+        XCTAssertEqual(custom.steps, 25)
+    }
+
+    @MainActor
+    func testCompareOnlyCompletedMeansFromThisRun() throws {
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "local")
+        run.train = TrainConfig(hasValidation: true).microLoRA
+        func score(_ line: String) throws {
+            store.consume(try XCTUnwrap(LatticeEventParser.parse(line: line)), into: run)
+        }
+        try score("step 0 train NLL: 4.125 held-out NLL: 5.125")
+        try score("step 2 train NLL: 3 held-out NLL: 3.5")
+        run.status = .done
+        XCTAssertNil(run.trainingChange)
+        XCTAssertNil(run.heldOutChange)
+        run.status = .running
+        try score("step 5 train NLL: 2.5 held-out NLL: 5.625")
+        XCTAssertNil(run.trainingChange)
+        run.status = .done
+        store.consume(.trainDone(.init(base_nll: 9, final_nll: 8, best_val: 3.5)), into: run)
+        XCTAssertEqual(run.baseNLL, 9)
+        XCTAssertEqual(run.trainingChange?.delta, -1.625)
+        XCTAssertEqual(run.heldOutChange?.delta, 0.5)
+        run.status = .failed
+        XCTAssertNil(run.trainingChange)
+        XCTAssertNil(run.heldOutChange)
+        run.status = .done
+        run.train?.scoreAll = false
+        XCTAssertNil(run.trainingChange)
+        XCTAssertEqual(run.heldOutChange?.delta, 0.5)
+        run.train?.scoreAll = true
+        XCTAssertEqual(run.bestVal, 3.5)
+        XCTAssertEqual(run.heldOutChange?.after, 5.625)
+        try score("step 5 sample 0 NLL: 2.25 held-out NLL: 4.625")
+        XCTAssertNil(run.trainingChange)
+        XCTAssertEqual(run.heldOutChange?.delta, -0.5)
+        run.cancelled = true
+        XCTAssertNil(run.heldOutChange)
+        run.cancelled = false
+        try score("step 5 train NLL: 1")
+        XCTAssertEqual(run.trainingChange, LossChange(4.125, 1))
+        XCTAssertNil(run.heldOutChange)
+        let next = LiveRun(kind: .train, modelName: run.modelName)
+        next.train = run.train
+        next.status = .done
+        store.consume(try XCTUnwrap(LatticeEventParser.parse(line: "step 5 train NLL: 1 held-out NLL: 2")), into: next)
+        store.consume(.trainDone(.init(base_nll: 9, final_nll: 1, best_val: 2)), into: next)
+        XCTAssertNil(next.trainingChange)
+        XCTAssertNil(next.heldOutChange)
+        let sample = LiveRun(kind: .train, modelName: run.modelName)
+        sample.train = run.train
+        for line in ["step 0 sample 1 NLL: 1.5", "step 5 train NLL: 1.25"] {
+            store.consume(try XCTUnwrap(LatticeEventParser.parse(line: line)), into: sample)
+        }
+        sample.status = .done
+        XCTAssertNil(sample.trainingChange)
+        XCTAssertNil(LossChange(.infinity, 1))
+        XCTAssertNil(LossChange(2, .nan))
+        XCTAssertNil(LossChange(-Double.greatestFiniteMagnitude, .greatestFiniteMagnitude))
+    }
+
+    @MainActor
+    func testLongRunRetainsBaselineBeyondChartWindowAndReadsLegacyRecords() throws {
+        let legacy = #"{"id":"id","kind":"LoRA","model":"Qwen","status":"done","startedAt":0,"lastLoss":1.25,"bestVal":1.75}"#
+        let record = try JSONDecoder().decode(RunRecord.self, from: Data(legacy.utf8))
+        XCTAssertEqual(record.lastLoss, 1.25)
+        XCTAssertNil(record.trainingChange)
+        XCTAssertNil(record.heldOutChange)
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "local")
+        run.train = TrainConfig(hasValidation: true, steps: 1000, scoreAll: false)
+        for i in 0...1000 {
+            let event = LatticeEvent.trainStep(.init(step: i, loss: nil, val_loss: i == 0 ? 4.75 : 3.75))
+            store.consume(event, into: run)
+        }
+        run.status = .done
+        XCTAssertEqual(run.points.count, 512)
+        XCTAssertNil(run.trainingChange)
+        XCTAssertEqual(run.heldOutChange?.delta, -1)
     }
 }

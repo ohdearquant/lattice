@@ -13,7 +13,7 @@ import ImageIO
 
 /// Configuration for `train_grad_full` (multi-layer exact-gradient LoRA trainer).
 /// The driver defaults to scoring every fifth step and the last one.
-struct TrainConfig {
+struct TrainConfig: Equatable {
     /// Directory containing `train.jsonl` and optionally `valid.jsonl`.
     var dataDir: URL?
     var hasValidation = false
@@ -37,6 +37,14 @@ struct TrainConfig {
     var logEvery = "5"
     var scoreAll = true
 
+    var defaults: Self { Self(dataDir: dataDir, hasValidation: hasValidation) }
+
+    var microLoRA: Self {
+        Self(dataDir: dataDir, hasValidation: hasValidation, firstLayer: 22, steps: 5,
+             lr: 0.001, rank: 2, alpha: 4, seqLen: 64, maxTrain: "3", maxValid: "3",
+             logEvery: "1", scoreAll: true)
+    }
+
     var settingsError: String? {
         if !(1...100_000).contains(Int(maxTrain) ?? -1) { return "Enter 1 to 100,000 training examples." }
         if hasValidation && !(0...100_000).contains(Int(maxValid) ?? -1) { return "Enter 0 to 100,000 held-out examples." }
@@ -45,7 +53,7 @@ struct TrainConfig {
     }
 
     var summary: String {
-        "Rank \(rank) · layers \(firstLayer)–23 · \(steps) steps · \(scoreAll ? "train" : "sample") NLL"
+        (self == microLoRA ? "Micro-LoRA · " : "") + "Rank \(rank) · layers \(firstLayer)–23 · \(steps) steps · \(scoreAll ? "train" : "sample") NLL"
     }
 
     private func invalid(_ description: String) -> NSError {
