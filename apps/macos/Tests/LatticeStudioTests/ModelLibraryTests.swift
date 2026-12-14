@@ -57,12 +57,12 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertEqual(installed.canEmbedText, entry.isEmbedding, id)
             let backing = root.appendingPathComponent("regular")
             let missing = root.appendingPathComponent("missing")
+            let partial = dir.appendingPathComponent("partial.q4")
             for (marker, required) in [(tokenizer, true), (config, entry.requiresConfig)] {
                 try fm.moveItem(at: marker, to: backing)
                 try fm.createDirectory(at: marker, withIntermediateDirectories: false)
                 XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, required, marker.path)
                 if required {
-                    let partial = dir.appendingPathComponent("partial.q4")
                     try Data([1]).write(to: partial)
                     XCTAssertNil(LatticeBridge.inspectModelDir(dir), marker.path)
                     try fm.removeItem(at: partial)
@@ -84,10 +84,45 @@ final class ModelLibraryTests: XCTestCase {
             try fm.removeItem(at: config)
             XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, entry.requiresConfig, id)
             try Data("{}".utf8).write(to: config)
+            try Data([1]).write(to: partial)
+            let mixed = try XCTUnwrap(LatticeBridge.inspectModelDir(dir), id)
+            XCTAssertEqual(mixed.format, entry.isEmbedding ? .embedding : .bf16, id)
+            XCTAssertEqual(mixed.canEmbedText, entry.isEmbedding, id)
             try Data().write(to: model)
             XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+            try fm.removeItem(at: partial)
             try fm.removeItem(at: model)
             XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+        }
+    }
+
+    func testQ4NeedsARegularFileAndFollowsLinks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("demo-q4-quarot")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let layer = dir.appendingPathComponent("layer.q4")
+        let missing = root.appendingPathComponent("missing")
+        let file = dir.appendingPathComponent("other.bin")
+        try Data([1]).write(to: file)
+        XCTAssertNil(LatticeBridge.inspectModelDir(dir))
+        try fm.createDirectory(at: layer, withIntermediateDirectories: false)
+        XCTAssertNil(LatticeBridge.inspectModelDir(dir))
+        try fm.removeItem(at: layer)
+        for target in [missing, root] {
+            try fm.createSymbolicLink(at: layer, withDestinationURL: target)
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir))
+            try fm.removeItem(at: layer)
+        }
+
+        try fm.createSymbolicLink(at: layer, withDestinationURL: file)
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.format, .quarot)
+        for name in ["model.safetensors", "model.safetensors.index.json"] {
+            let marker = dir.appendingPathComponent(name)
+            try fm.createSymbolicLink(at: marker, withDestinationURL: missing)
+            XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.format, .quarot, name)
+            try fm.removeItem(at: marker)
         }
     }
 

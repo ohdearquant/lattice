@@ -26,6 +26,9 @@ design studies in the historical record.
    also require a regular config file. Follow links to regular files. Check
    the file type before opening a config. Local file discovery alone does
    not prove integrity.
+   Only mark a folder as Q4 when it has a regular .q4 file and neither
+   model.safetensors nor its index exists. Follow links to regular files.
+   An unrelated .q4 entry must not hide the original.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.
