@@ -519,15 +519,15 @@ final class AppStore {
                 run.genTokensTotal = g.gen_tokens
                 run.genTotalMs = g.total_ms
                 run.genDone = true
-            } else if !g.token.isEmpty {
+            } else if !g.token.isEmpty && !run.sawThinkClose {
                 // Split reasoning vs response by the </think> boundary in the GENERATED text.
                 // The token that completes </think> is counted as the last reasoning token.
-                if run.sawThinkClose {
-                    // response tokens are derived from the engine total at resolution, not here
-                } else {
-                    run.genReasoningTokens += 1
-                    if run.genText.contains("</think>") { run.sawThinkClose = true }
-                }
+                // response tokens are derived from the engine total at resolution, not here
+                run.genReasoningTokens += 1
+                let marker = ChatFinalization.closeTag
+                // A done event may append text without counting it. A late token must check that text too.
+                let tail = run.genDone ? run.genText[...] : run.genText.suffix(g.token.count + marker.count - 1)
+                if tail.contains(marker) { run.sawThinkClose = true }
             }
         case .perplexity(let p):
             // Append — a run may emit several rows (bf16/q4/quarot/adapter).
