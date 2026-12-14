@@ -101,6 +101,9 @@ session with matching model, tokenizer and adapter. Ignore retired processes.
 For existing adapters, check the target of a link at discovery and again before
 launch. Keep the selected path for the engine.
 
+Explain that Chat sends the conversation, that a warm Metal session can reuse
+the matching start of a prompt and that the input count covers the entire prompt.
+
 ### Understanding a model
 
 In Inspect, show what the selected model can do in this Studio build and why.
@@ -148,6 +151,8 @@ endpoint examples and the request log. Read `/health` as plain text,
 Provide explicit non-streaming POST examples for `/v1/chat/completions`
 and `/v1/embeddings` and explicit adapter load by path and unload by ID.
 Only offer adapters from the running base model’s library.
+Remind API clients to send conversation history even when a Qwen Metal worker
+can reuse matching tokens.
 
 For an OpenAI chat request, let people try the same text with the base model
 or one loaded adapter from the running model’s library. Default to the base model.

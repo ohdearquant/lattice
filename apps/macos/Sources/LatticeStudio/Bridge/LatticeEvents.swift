@@ -77,7 +77,7 @@ enum LatticeEvent: Equatable {
         var ttft_ms: Double?
         // Additive done-event stats (chat_metal + generate_lora). Older binaries omit them,
         // so all are optional and the parser tolerates their absence.
-        var prompt_tokens: Int?   // input (prompt) tokens the engine actually prefilled
+        var prompt_tokens: Int?   // full input length, including any reused prefix
         var gen_tokens: Int?      // total tokens generated this turn
         var total_ms: Double?     // total prefill + decode wall time in ms
     }
