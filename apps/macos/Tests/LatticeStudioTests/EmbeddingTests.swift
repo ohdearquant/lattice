@@ -139,9 +139,10 @@ final class EmbeddingTests: XCTestCase {
 
     func testOnlyOriginalSingleShardVisionModelsAreOffered() throws {
         let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("vision-model", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: dir) }
+        defer { try? fm.removeItem(at: root) }
         func write(_ file: String, _ text: String) throws {
             try Data(text.utf8).write(to: dir.appendingPathComponent(file))
         }
