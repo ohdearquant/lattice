@@ -3,6 +3,9 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::needless_range_loop)]
 
+/// Plain Q4 conversion shared by `lattice quantize` and `quantize_q4`.
+#[doc(hidden)]
+pub mod q4;
 /// Shared HTTP serving contract (error envelope, `finish_reason`, `max_tokens`
 /// zero-rejection, `/v1/models` body) consumed by both the `lattice` unified
 /// server and the `lattice_serve` daemon binaries (ADR-080 cluster C2).

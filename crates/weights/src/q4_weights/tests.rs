@@ -424,6 +424,42 @@ fn test_block_boundary_continuity() {
 }
 
 #[test]
+fn q4_writers_produce_identical_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.q4");
+    let second = dir.path().join("second.q4");
+    let values: Vec<_> = (0..64).map(|i| i as f32 - 32.0).collect();
+    let tensor = quantize_f32_to_q4(&values, &[8, 8]).unwrap();
+    save_q4_file(&first, &tensor).unwrap();
+    save_new_q4_file(&second, &tensor).unwrap();
+    assert_eq!(
+        std::fs::read(first).unwrap(),
+        std::fs::read(second).unwrap()
+    );
+}
+
+#[test]
+fn new_q4_save_preserves_existing_data() {
+    let path = temp_file("occupied", ".q4");
+    std::fs::write(&path, b"original").unwrap();
+    let tensor = quantize_f32_to_q4(&[1.0; 32], &[32]).unwrap();
+    let error = save_new_q4_file(&path, &tensor).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+}
+
+#[test]
+fn save_q4_file_replaces_longer_contents() {
+    let path = temp_file("replace", ".q4");
+    let bytes = q4_file_bytes(&[2, 32], 64, 0x3c00, 0xbc00);
+    std::fs::write(&path, &bytes).unwrap();
+    let tensor = load_q4_file(&path).unwrap();
+    std::fs::write(&path, vec![0; bytes.len() + 1]).unwrap();
+    save_q4_file(&path, &tensor).unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn test_save_load_round_trip() {
     let f32_vals: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) / 4.0).collect();
     let bf16_vals = to_bf16(&f32_vals);
