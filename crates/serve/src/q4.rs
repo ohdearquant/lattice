@@ -16,7 +16,7 @@ use lattice_weights::f16_encode;
 ///
 /// Rule: quantize weight matrices for projections, MLP layers, embeddings, and lm_head.
 /// Keep scalars, norms, biases, conv1d weights, and Mamba-specific parameters in f16.
-pub(super) fn should_quantize(name: &str) -> bool {
+pub fn should_quantize(name: &str) -> bool {
     // MoE routed-expert tensors are stored as one fused array per layer,
     // shape `[num_experts, out_features, in_features]`, WITHOUT a trailing
     // `.weight` suffix (e.g. `model.language_model.layers.0.mlp.experts
@@ -86,7 +86,8 @@ struct IndexEntry {
     numel: usize,
 }
 
-pub(super) fn quantize_model(
+/// Convert a checkpoint to Q4 and F16 files, or validate the conversion without writing.
+pub fn quantize_model(
     model_dir: &Path,
     output_dir: &Path,
     dry_run: bool,
