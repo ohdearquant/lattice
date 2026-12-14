@@ -105,15 +105,48 @@ import XCTest
         store.models = [base, plain, copy, encoder]
         let cpu = base.chatTurn(prompt: "Hi", config: store.chatConfig(for: base), thinking: false)
         XCTAssertEqual(cpu.inferenceLabel, "CPU bf16")
-        store.selectSidebarModel(copy)
-        XCTAssertEqual(screen.chatModels.map(\.name), [base.name])
-        XCTAssertNil(screen.selectedModel)
-        XCTAssertEqual(screen.metalChoice?.name, copy.name)
+        screen.applyDefaults()
+        let run = LiveRun(kind: .chat, modelName: base.name)
+        XCTAssertTrue(store.begin(run))
+        run.chatExample = (store.chatConfig(for: base).modelArgs, "base command")
+        run.status = .done
+        XCTAssertEqual(store.chatCommand, "base command")
+
+        for target in [plain, copy] {
+            store.selectSidebarModel(target)
+            for gpu in [false, true, false] {
+                store.chatUseGPU = gpu
+                screen.applyDefaults()
+                store.models.reverse()
+                screen.applyDefaults()
+                XCTAssertEqual(store.chatSelectedModelName, target.name)
+                XCTAssertEqual(screen.pickerNames.filter { $0 == target.name }.count, 1)
+                XCTAssertFalse(screen.pickerNames.contains(encoder.name))
+                if gpu {
+                    XCTAssertNil(screen.metalChoice)
+                    XCTAssertEqual(screen.pickerNames, screen.chatModels.map(\.name))
+                    XCTAssertEqual(screen.selectedModel?.path, target.path)
+                } else {
+                    XCTAssertEqual(screen.chatModels.map(\.name), [base.name])
+                    XCTAssertEqual(screen.pickerNames, [base.name, target.name])
+                    XCTAssertNil(screen.selectedModel)
+                    XCTAssertNil(store.chatCommand)
+                    XCTAssertEqual(screen.metalChoice?.path, target.path)
+                }
+            }
+            store.models.removeAll { $0.id == target.id }
+            screen.applyDefaults()
+            XCTAssertEqual(store.chatSelectedModelName, base.name)
+            XCTAssertNil(screen.metalChoice)
+            XCTAssertEqual(screen.pickerNames, [base.name])
+            store.models = [base, plain, copy, encoder]
+        }
         store.chatUseGPU = true
-        XCTAssertNil(screen.metalChoice)
+        screen.applyDefaults()
         XCTAssertEqual(screen.chatModels.map(\.name), [base.name, plain.name, copy.name])
         for (model, label) in [(copy, "GPU Metal Q4 rotated"), (plain, "GPU Metal q4"), (base, "GPU Metal bf16")] {
             store.selectSidebarModel(model)
+            screen.applyDefaults()
             let visible = try XCTUnwrap(screen.selectedModel)
             let turn = visible.chatTurn(prompt: "Hi", config: store.chatConfig(for: visible), thinking: true)
             XCTAssertEqual(turn.modelName, store.chatSelectedModelName)
@@ -125,6 +158,27 @@ import XCTest
             store.chatSelectedModelName = name
             XCTAssertNil(screen.selectedModel)
         }
+    }
+
+    func testOnlyQ4CopyHasAGPUChoiceUntilRemoved() throws {
+        let (store, base, _, _) = try fixture()
+        var copy = base
+        copy.format = .q4
+        copy.name += "-q4"
+        copy.path = base.path.deletingLastPathComponent().appendingPathComponent(copy.name)
+        let screen = ChatScreen(store: store)
+        store.models = [copy]
+        screen.applyDefaults()
+        XCTAssertEqual(store.chatSelectedModelName, copy.name)
+        XCTAssertEqual(screen.pickerNames, [copy.name])
+        XCTAssertEqual(screen.metalChoice?.path, copy.path)
+        XCTAssertNil(screen.selectedModel)
+        store.selectSidebarModel(copy)
+        store.models = []
+        screen.applyDefaults()
+        XCTAssertTrue(store.chatSelectedModelName.isEmpty)
+        XCTAssertNil(screen.metalChoice)
+        XCTAssertTrue(screen.pickerNames.isEmpty)
     }
 
     func testBaseIsDefaultAndRetryKeepsExactChoiceAndBudget() throws {

@@ -1,0 +1,7 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift	        if metalChoice != nil { return }		ChatAdapterTests/testMetalTargetAndTurnKeepTheSelectedCopy
+apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift	        if let metalChoice { names.append(metalChoice.name) }		ChatAdapterTests/testMetalTargetAndTurnKeepTheSelectedCopy
+apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift	        if choices.isEmpty { choices = store.models.filter { $0.supportsChat(useGPU: true) } }		ChatAdapterTests/testOnlyQ4CopyHasAGPUChoiceUntilRemoved
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	            guard hasTokenizer else { return nil }		ModelLibraryTests/testPartialEngineDownloadDoesNotLookInstalled
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	            if curated.requiresConfig && !isFile(config) { return nil }		ModelLibraryTests/testPartialEngineDownloadDoesNotLookInstalled
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	        guard isFile(url) else { return nil }		ModelLibraryTests/testConfigReaderLeavesNonFileInputUntouched
