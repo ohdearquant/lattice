@@ -283,8 +283,10 @@ enum LatticeBridge {
             return nil
         }
         let names = Set(files.map { $0.lastPathComponent })
-        let hasSafetensors = names.contains("model.safetensors") || names.contains("model.safetensors.index.json")
-        let hasQ4 = files.contains { $0.pathExtension == "q4" }
+        let hasSafetensors = ["model.safetensors", "model.safetensors.index.json"].contains {
+            fm.fileExists(atPath: dir.appendingPathComponent($0).path)
+        }
+        let hasQ4 = !hasSafetensors && files.contains { $0.pathExtension == "q4" && isFile($0) }
         guard hasSafetensors || hasQ4 else { return nil }
 
         let name = dir.lastPathComponent
