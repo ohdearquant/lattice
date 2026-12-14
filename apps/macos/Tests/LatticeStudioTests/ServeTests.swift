@@ -4,6 +4,10 @@ import XCTest
 private final class RefreshedList: LocalProtocol {}
 private final class LongBody: LocalProtocol {}
 private final class DuplicateIDs: LocalProtocol {}
+private final class AdapterChat: LocalProtocol {
+    static let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".safetensors")
+    static let path = String(decoding: try! JSONEncoder().encode(file.path), as: UTF8.self)
+}
 
 private class LocalProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -26,6 +30,15 @@ private class LocalProtocol: URLProtocol {
                                redirectResponse: redirect)
             return
         case "/unexpected": XCTFail("A redirect reached a second handler"); return
+        case "/v1/lora/load" where self is AdapterChat:
+            body = #"{"object":"lora.adapter","id":7,"status":"loaded","path":\#(AdapterChat.path)}"#
+        case "/v1/lora" where self is AdapterChat:
+            body = #"""
+            {"adapters":[{"id":8,"name":"local","path":"/foreign.safetensors"},
+                         {"id":7,"name":"local","path":\#(AdapterChat.path)},{"id":9,"name":"local"}]}
+            """#
+        case "/v1/chat/completions" where self is AdapterChat: body = "{}"
+        case "/v1/messages" where self is AdapterChat: body = "{}"
         case "/v1/lora" where self is DuplicateIDs:
             body = #"{"adapters":[{"id":7,"name":"a"},{"id":7,"name":"b"}]}"#
         case "/v1/lora" where self is RefreshedList:
@@ -59,8 +72,13 @@ private class LocalProtocol: URLProtocol {
         return config
     }
 
-    private func daemon(_ child: RunHandle) -> ServeController {
-        ServeController(configuration: configuration) { _ in
+    private func daemon(_ child: RunHandle,
+                        using handler: @escaping () -> LocalProtocol.Type = { LocalProtocol.self }) -> ServeController {
+        ServeController(configuration: {
+            let config = self.configuration()
+            config.protocolClasses = [handler()]
+            return config
+        }) { _ in
             (child, LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
         }
     }
@@ -142,6 +160,8 @@ private class LocalProtocol: URLProtocol {
         XCTAssertEqual(chat["model"] as? String, "qwen")
         XCTAssertEqual(chat["messages"] as? [[String:String]], [["role":"user", "content":input]])
         XCTAssertNil(chat["thinking"])
+        XCTAssertEqual(chat["lora"] as? [[String: Int]], [])
+        XCTAssertNil(try body(request(.messages, resident: 7))["lora"])
         let messages = try body(request(.messages))
         XCTAssertEqual(try request(.messages).url?.path, "/v1/messages")
         XCTAssertEqual(messages["model"] as? String, "qwen")
@@ -200,15 +220,78 @@ private class LocalProtocol: URLProtocol {
         XCTAssertNil(serve.launchCommand)
     }
 
+    func testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter() async throws {
+        let child = RunHandle()
+        var empty = false
+        let serve = daemon(child) { empty ? RefreshedList.self : AdapterChat.self }
+        defer { serve.stop() }
+        let file = AdapterChat.file
+        try Data([1]).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var model = base
+        let saved = AdapterInfo(name: "local", path: file, sizeBytes: 1, baseModel: base.name, weightFile: file)
+        model.adapters = [saved]
+        XCTAssertTrue(serve.start(model: model))
+        child.onEvent?(.ready)
+        serve.send(.load, models: [model], adapterID: saved.id)
+        await serve.pending?.value
+        XCTAssertEqual(serve.response?.acknowledged, true)
+        let selected = try XCTUnwrap(serve.residents?.first { $0.id == 7 })
+        XCTAssertEqual(serve.chatOptions(in: [model]).choices, [selected])
+        var different = model
+        different.path = model.path.appendingPathComponent("copy")
+        XCTAssertTrue(serve.chatOptions(in: [different, base]).choices.isEmpty)
+        XCTAssertNil(serve.chatAdapter)
+
+        @MainActor func post(_ route: ServeRoute, unloadID: UInt32) async throws -> [String: Any] {
+            serve.send(route, text: "repeat", models: [model], residentID: unloadID)
+            await serve.pending?.value
+            let reply = try XCTUnwrap(serve.response)
+            XCTAssertEqual(reply.route, route)
+            XCTAssertTrue(reply.confirmed)
+            let payload = try XCTUnwrap(reply.payload)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
+        }
+        let plain = try await post(.chat, unloadID: 7)
+        XCTAssertEqual(plain["lora"] as? [[String: Int]], [])
+        XCTAssertEqual(serve.response?.chatWeights, "Base model")
+        serve.chatAdapter = selected
+        let tuned = try await post(.chat, unloadID: 8)
+        XCTAssertEqual(tuned["lora"] as? [[String: Int]], [["id": 7, "scale": 1]])
+        serve.chatAdapter = nil
+        XCTAssertEqual(serve.response?.chatWeights, "#7 · scale 1 · local")
+        serve.chatAdapter = selected
+        let messages = try await post(.messages, unloadID: 7)
+        XCTAssertNil(messages["lora"])
+        XCTAssertNil(serve.response?.chatWeights)
+        XCTAssertEqual(serve.chatAdapter, selected)
+        XCTAssertNotNil(serve.chatOptions(in: [base]).issue)
+
+        empty = true
+        serve.send(.unload, residentID: 7)
+        await serve.pending?.value
+        XCTAssertEqual(serve.response?.acknowledged, true)
+        XCTAssertEqual(serve.residents, [])
+        empty = false
+        serve.send(.chat, text: "repeat", models: [model])
+        XCTAssertNil(serve.pending)
+        XCTAssertNil(serve.response)
+        XCTAssertTrue(serve.requestError?.contains("#7") == true)
+        serve.chatAdapter = nil
+        let again = try await post(.chat, unloadID: 8)
+        XCTAssertEqual(again["lora"] as? [[String: Int]], [])
+        serve.chatAdapter = selected
+        serve.stop()
+        XCTAssertNil(serve.chatAdapter)
+    }
+
     func testLoopbackRepliesAcknowledgmentRefreshAndCancellation() async throws {
         let child = RunHandle()
         var requests = 0
-        let serve = ServeController(configuration: {
+        let serve = daemon(child) {
             requests += 1
-            let config = self.configuration()
-            if requests == 5 { config.protocolClasses = [RefreshedList.self] }
-            return config
-        }) { _ in (child, LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [])) }
+            return requests == 5 ? RefreshedList.self : LocalProtocol.self
+        }
         defer { serve.stop() }
         XCTAssertTrue(serve.start(model: base, embedding: encoder("bge-small-en-v1.5")))
         child.onEvent?(.ready)

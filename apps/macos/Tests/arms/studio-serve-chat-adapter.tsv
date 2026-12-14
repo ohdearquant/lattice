@@ -1,0 +1,9 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	else { body["lora"] = resident.map { [["id": $0, "scale": Adapter.scale]] } ?? [] }	else if let resident { body["lora"] = [["id": resident, "scale": Adapter.scale]] }	ServeTests/testRequestBodiesAreBoundToTheServingModelAndKnownWeights
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	self.residents = updated.adapters	self.residents = updated.adapters; self.chatAdapter = updated.adapters?.first	ServeTests/testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	route == .chat ? chosen?.id : 		ServeTests/testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	$0.path.map(paths.contains) == true	$0.path.map(paths.contains) != nil	ServeTests/testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	static let scale: UInt32 = 1	static let scale: UInt32 = 2	ServeTests/testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	if route == .chat, let issue = chatOptions(in: models).issue	if route == .load, let issue = chatOptions(in: models).issue	ServeTests/testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	        chatAdapter = nil		ServeTests/testChatPinsTheBaseUntilAnExplicitChoiceAndRefusesAStaleAdapter
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	if self == .messages { body["thinking"]	if self == .messages && resident == nil { body["thinking"]	ServeTests/testRequestBodiesAreBoundToTheServingModelAndKnownWeights

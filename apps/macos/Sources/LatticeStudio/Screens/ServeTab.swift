@@ -352,6 +352,8 @@ struct ServeTab: View {
     private var tryEndpoint: some View {
         OpaquePanel {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
+                let options = route == .chat ? store.serve?.chatOptions(in: store.models) : nil
+                let hint = options?.issue ?? instruction
                 Text("Try a local endpoint").font(Theme.Fonts.inspectorTitle)
                 HStack {
                     Picker("Endpoint", selection: $route) {
@@ -367,6 +369,19 @@ struct ServeTab: View {
                 if route.needsText {
                     TextField("Enter text", text: $prompt, axis: .vertical).lineLimit(2...5)
                 }
+                if let options, let serve = store.serve {
+                    @Bindable var session = serve
+                    Picker("Chat weights", selection: $session.chatAdapter) {
+                        Text("Base model").tag(ServeRoute.Adapter?.none)
+                        if options.issue != nil, let old = serve.chatAdapter {
+                            Text("#\(old.id) · Unavailable").tag(Optional(old))
+                        }
+                        ForEach(options.choices) { item in
+                            Text(verbatim: item.label).tag(Optional(item))
+                        }
+                    }
+                    .disabled(!ready || serve.pending != nil)
+                }
                 if route == .load, !adapters.isEmpty {
                     Picker("Saved adapter", selection: $adapterID) {
                         Text("Select…").tag(String?.none)
@@ -379,8 +394,8 @@ struct ServeTab: View {
                         ForEach(list) { Text("#\($0.id)  \($0.name)").tag(Optional($0.id)) }
                     }
                 }
-                if let instruction {
-                    Text(instruction).foregroundStyle(Theme.Palette.textTertiary)
+                if let hint {
+                    Text(hint).foregroundStyle(Theme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
@@ -393,8 +408,8 @@ struct ServeTab: View {
                                               adapterID: adapterID, residentID: residentID)
                         }
                         .buttonStyle(LatticePrimaryButtonStyle())
-                        .disabled(instruction != nil)
-                        if route == .unload || route == .load {
+                        .disabled(hint != nil)
+                        if route == .chat || route == .unload || route == .load {
                             Button("Refresh list") { store.serve?.send(.adapters) }.disabled(!running || !ready)
                         }
                     }
@@ -470,6 +485,9 @@ private struct ServeReplyView: View {
             }
             Text(verbatim: "\(reply.route.method)  \(reply.route.rawValue)")
                 .font(Theme.Fonts.codeFont).textSelection(.enabled)
+            if let weights = reply.chatWeights {
+                Text(verbatim: "Requested weights · \(weights)").textSelection(.enabled)
+            }
             if let payload = reply.payload {
                 DisclosureGroup("Request JSON") {
                     HStack(alignment: .top) {
