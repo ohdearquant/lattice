@@ -9,6 +9,7 @@
 //! When `--json` is set, emits a single `@@lattice {"ev":"embed_done",...}` line
 //! to stdout in addition to the human-readable summary. Add `--identity` to
 //! request the declared space of this batch. Full verification can read all weights.
+//! For text, `--json --token-counts` reports input and embedded lengths in row order.
 //!
 //! This is a native terminal tool built on a multi-threaded async runtime
 //! (`#[tokio::main]`), which is categorically unsupported on
@@ -34,7 +35,7 @@ mod cli {
     use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part;
 
     const USAGE: &str = "\
-usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json [--identity]]
+usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json [--identity | --token-counts]]
        embed --model <NAME> --download-only [--json]
        embed --image <PATH> [--image <PATH> ...] --vision-model-dir <DIR>
              [--prompt <TEXT>] [--pooling mean_visual|last_token] [--metal] [--json [--identity]]
@@ -52,6 +53,9 @@ text options:
                    qwen3-embedding-4b, embeddinggemma-2
                    Also accepts HuggingFace IDs like BAAI/bge-small-en-v1.5.
   --text <TEXT>    Text to embed. Repeat for multiple texts.
+  --token-counts   With --json, include token_counts in text order. Each row gives
+                   before_truncation and embedded, including special tokens.
+                   A smaller embedded count means the input was cut.
   --download-only  Install or verify cached files. Also accepts qwen3.5-0.8b, qwen3.5-2b
                    and decider-0.8b. Snapshot verification does not load a model.
                    Emits @@lattice {\"ev\":\"download_done\",\"ok\":bool} with --json.
@@ -79,6 +83,7 @@ common options:
         json: bool,
         identity: bool,
         space: Option<EmbeddingSpaceIdentity>,
+        counts: Option<Vec<lattice_embed::TokenCount>>,
     }
 
     impl Output {
@@ -133,6 +138,7 @@ common options:
         let mut use_metal = false;
         let mut output = Output::default();
         let mut download_only = false;
+        let mut token_counts = false;
 
         let mut args = std::env::args().skip(1);
         while let Some(flag) = args.next() {
@@ -150,6 +156,7 @@ common options:
                 "--metal" => use_metal = true,
                 "--json" => output.json = true,
                 "--identity" => output.identity = true,
+                "--token-counts" => token_counts = true,
                 "--download-only" => download_only = true,
                 "--help" | "-h" => {
                     eprintln!("{USAGE}");
@@ -159,6 +166,14 @@ common options:
             }
         }
 
+        if token_counts && (!output.json || output.identity || download_only || !images.is_empty())
+        {
+            return Err(
+                "--token-counts requires --json and text. Omit --identity, --image and \
+                 --download-only."
+                    .into(),
+            );
+        }
         if output.identity && (!output.json || download_only) {
             return Err(
                 "--identity requires --json and cannot be used with --download-only".into(),
@@ -274,6 +289,21 @@ common options:
                 .embed_identified(&texts, model, EmbeddingRole::Generic)
                 .await
                 .and_then(|batch| output.bind(batch, texts.len()))
+        } else if token_counts {
+            service
+                .embed_with_report(&texts, model, EmbeddingRole::Generic)
+                .await
+                .and_then(|batch| {
+                    let counts = batch.token_counts;
+                    if batch.embeddings.len() != texts.len()
+                        || counts.len() != texts.len()
+                        || counts.iter().any(|c| c.embedded > c.before_truncation)
+                    {
+                        return Err(EmbedError::InferenceFailed("invalid token report".into()));
+                    }
+                    output.counts = Some(counts);
+                    Ok(batch.embeddings)
+                })
         } else {
             service.embed(&texts, model).await
         };
@@ -298,7 +328,9 @@ common options:
         };
 
         let dims = first.len();
-        if output.identity && (dims == 0 || embeddings.iter().any(|row| row.len() != dims)) {
+        if (output.identity || output.counts.is_some())
+            && (dims == 0 || embeddings.iter().any(|row| row.len() != dims))
+        {
             return failure("inconsistent embedding dimensions");
         }
         let count = embeddings.len();
@@ -342,6 +374,11 @@ common options:
             }
             if output.identity {
                 obj["space"] = output.space_json();
+            }
+            if let Some(counts) = output.counts {
+                obj["token_counts"] = counts.into_iter().map(|c| {
+                    serde_json::json!({"before_truncation": c.before_truncation, "embedded": c.embedded})
+                }).collect();
             }
             println!("@@lattice {obj}");
         }
@@ -493,7 +530,7 @@ common options:
         let request = || Output {
             json: true,
             identity: true,
-            space: None,
+            ..Output::default()
         };
         let missing = serde_json::json!({"status":"unavailable"});
         let known = serde_json::json!({"status":"known","id":id.to_string()});
