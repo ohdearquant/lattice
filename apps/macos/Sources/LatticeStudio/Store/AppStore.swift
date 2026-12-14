@@ -564,7 +564,8 @@ final class AppStore {
             record(run, code: run.embed == nil ? 1 : 0)
             return
         }
-        guard run.quant != nil || run.trainFile != nil else { record(run, code: code); return }
+        // Only a successful prepare sets inputBytes or trainFile. A plan alone doesn't own staging.
+        guard run.inputBytes != nil || run.trainFile != nil else { record(run, code: code); return }
         run.finalizing = true
         run.status = .running
         let success = code == 0 && !run.cancelled
