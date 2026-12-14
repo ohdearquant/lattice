@@ -15,7 +15,9 @@
 use clap::{Parser, Subcommand};
 
 use self::diagnostics::{diagnostic, error_diagnostic};
+use lattice_inference::quant::quarot::convert::{ConversionOptions, convert_quarot_qwen35};
 use lattice_model_io::download::{cached_pinned_snapshot, ensure_pinned_snapshot};
+use std::path::{Path, PathBuf};
 
 mod chat;
 mod diagnostics;
@@ -24,6 +26,7 @@ mod embed;
 mod forecast;
 mod list;
 mod prune_score;
+mod q4;
 mod router;
 mod serve;
 
@@ -33,6 +36,18 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
+const CHAT_NAMES: [&str; 2] = ["qwen3.5-0.8b", "qwen3.5-2b"];
+const QUAROT_MEMORY: &str = "Estimated peak memory for QuaRot, including dry runs, is about 13 GiB for qwen3.5-0.8b \
+    and 29 GiB for qwen3.5-2b. This includes a 10% allowance. \
+    Leave extra memory for your system and apps. A dry run still loads weights and checks the rotation.";
+const SNAPSHOT_NAMES: [&str; 5] = [
+    CHAT_NAMES[0],
+    CHAT_NAMES[1],
+    "embeddinggemma-2",
+    "qwen3-embedding-0.6b",
+    "qwen3-embedding-4b",
+];
 
 #[derive(Subcommand)]
 enum Command {
@@ -49,8 +64,33 @@ PARTS counts regular files ending in .part; those files do not change STATUS."#
     /// Download a pinned Hugging Face snapshot or verify the cached copy
     Pull {
         /// Snapshot to install. Set LATTICE_OFFLINE=1 to require an existing copy.
-        #[arg(value_parser = ["qwen3.5-0.8b", "qwen3.5-2b", "embeddinggemma-2", "qwen3-embedding-0.6b", "qwen3-embedding-4b"])]
+        #[arg(value_parser = SNAPSHOT_NAMES)]
         slug: String,
+    },
+    /// Verify a cached snapshot and report its architecture and stored tensors
+    Info {
+        /// Snapshot to inspect. Reads and hashes every file and never downloads.
+        #[arg(value_parser = SNAPSHOT_NAMES)]
+        name: String,
+    },
+    /// Convert a verified local Qwen3.5 snapshot to a separate Q4 copy
+    ///
+    /// Preview with lattice quantize qwen3.5-0.8b --to q4 --dry-run.
+    /// For Metal chat, use --model OUTPUT --tokenizer-dir SOURCE.
+    #[command(after_help = QUAROT_MEMORY)]
+    Quantize {
+        /// Installed snapshot to re-read and verify. Never downloads.
+        #[arg(value_parser = CHAT_NAMES)]
+        name: String,
+        /// Write NAME-q4 or NAME-quarot-q4 beside the source. Existing outputs are refused.
+        #[arg(long, value_parser = ["q4", "q4-quarot"])]
+        to: String,
+        /// Decimal rotation seed, required only for q4-quarot
+        #[arg(long, value_name = "U64", required_if_eq("to", "q4-quarot"), value_parser = decimal_seed)]
+        seed: Option<u64>,
+        /// Run conversion checks without writing files
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Chat interactively or generate one response to --prompt
     #[command(group = clap::ArgGroup::new("source").required(true).args(["name", "model"]),
@@ -67,7 +107,7 @@ Q4 directory lacks tokenizer.json.
 With -p, the prompt is used literally and stdin is not read."#)]
     Chat {
         /// Verify and open a previously downloaded snapshot
-        #[arg(value_parser = ["qwen3.5-0.8b", "qwen3.5-2b"])]
+        #[arg(value_parser = CHAT_NAMES)]
         name: Option<String>,
         /// Path to model directory (SafeTensors, or a native Q4 quantized
         /// directory produced by `quantize_q4`)
@@ -500,12 +540,109 @@ fn fail(text: &str) -> ! {
     std::process::exit(1)
 }
 
+fn verified_snapshot(name: &str) -> PathBuf {
+    let missing = |reason: &str, hint: &str| -> ! {
+        eprint!("{}", error_diagnostic(reason));
+        eprintln!("{hint} lattice pull {name}");
+        std::process::exit(1)
+    };
+    match cached_pinned_snapshot(name) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => missing(&format!("{name} is not installed"), "Run"),
+        Err(e) => missing(&e.to_string(), "Repair the cache before running"),
+    }
+}
+
+fn decimal_seed(value: &str) -> Result<u64, &'static str> {
+    let error = "expected an unsigned decimal seed";
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(error);
+    }
+    value.parse().map_err(|_| error)
+}
+
+#[derive(Clone, Copy)]
+enum Q4Method {
+    Plain,
+    QuaRot(u64),
+}
+
+fn q4_method(to: &str, seed: Option<u64>) -> Result<Q4Method, &'static str> {
+    match (to, seed) {
+        ("q4", None) => Ok(Q4Method::Plain),
+        ("q4", Some(_)) => Err("--seed is only valid with --to q4-quarot"),
+        ("q4-quarot", Some(seed)) => Ok(Q4Method::QuaRot(seed)),
+        ("q4-quarot", None) => Err("--to q4-quarot requires --seed"),
+        _ => Err("expected --to q4 or --to q4-quarot"),
+    }
+}
+
+fn rotation_options(rotation_seed: u64, dry_run: bool) -> ConversionOptions {
+    ConversionOptions {
+        rotation_seed,
+        dry_run,
+        ..Default::default()
+    }
+}
+
+fn quantize(source: &Path, method: Q4Method, dry_run: bool) -> Result<Option<PathBuf>, String> {
+    let mut output = source.to_path_buf();
+    let suffix = match method {
+        Q4Method::Plain => "-q4",
+        Q4Method::QuaRot(_) => "-quarot-q4",
+    };
+    output.as_mut_os_string().push(suffix);
+    let path = output.display();
+    if !dry_run {
+        std::fs::create_dir(&output).map_err(|e| format!("cannot create {path}: {e}"))?;
+    }
+    let result = match method {
+        Q4Method::Plain => q4::quantize_model(source, &output, dry_run).map_err(|e| e.to_string()),
+        Q4Method::QuaRot(seed) => {
+            eprintln!(
+                "QuaRot seed {seed}. Output is unpromoted. Conversion does not certify quality."
+            );
+            convert_quarot_qwen35(source, &output, &rotation_options(seed, dry_run))
+                .map(|r| eprintln!("Planned weight data: {} bytes.", r.total_bytes_out))
+                .map_err(|e| e.to_string())
+        }
+    };
+    if dry_run {
+        result?;
+        eprintln!("Dry run complete. No files written.");
+        return Ok(None);
+    }
+    result.map_err(|e| format!("{e}. Inspect partial output at {path} before retrying."))?;
+    Ok(Some(output))
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
         Command::List => list::run().unwrap_or_else(|error| fail(&error.to_string())),
+        Command::Info { name } => {
+            let report = list::info(&name, &verified_snapshot(&name))
+                .unwrap_or_else(|error| fail(&error.to_string()));
+            print!("{report}");
+        }
+        Command::Quantize {
+            name,
+            to,
+            seed,
+            dry_run,
+        } => {
+            let method = q4_method(&to, seed).unwrap_or_else(|e| fail(e));
+            if matches!(method, Q4Method::QuaRot(_)) {
+                eprintln!("{QUAROT_MEMORY}");
+            }
+            let output =
+                quantize(&verified_snapshot(&name), method, dry_run).unwrap_or_else(|e| fail(&e));
+            if let Some(dir) = output {
+                print!("{}", diagnostic("", &dir.to_string_lossy()));
+            }
+        }
         Command::Pull { slug } => match ensure_pinned_snapshot(&slug) {
             Ok(dir) => print!("{}", diagnostic("", &dir.to_string_lossy())),
             Err(e) => fail(&e.to_string()),
@@ -521,18 +658,7 @@ async fn main() {
         } => {
             let model = match (model, name) {
                 (Some(path), None) => path,
-                (None, Some(name)) => {
-                    let missing = |reason: &str, hint: &str| -> ! {
-                        eprint!("{}", error_diagnostic(reason));
-                        eprintln!("{hint} lattice pull {name}");
-                        std::process::exit(1)
-                    };
-                    match cached_pinned_snapshot(&name) {
-                        Ok(Some(dir)) => dir.to_string_lossy().into_owned(),
-                        Ok(None) => missing(&format!("{name} is not installed"), "Run"),
-                        Err(e) => missing(&e.to_string(), "Repair the cache before running"),
-                    }
-                }
+                (None, Some(name)) => verified_snapshot(&name).to_string_lossy().into_owned(),
                 _ => fail("choose either NAME or --model PATH"),
             };
             chat::run_chat(
@@ -569,7 +695,6 @@ async fn main() {
             embedding_model: embedding_model_dir,
             embedding_model_id,
         } => {
-            use std::path::Path;
             use std::sync::Arc;
             use std::sync::atomic::AtomicU64;
             use tokio::sync::Semaphore;
@@ -625,7 +750,7 @@ async fn main() {
             let cpu_admission = Arc::new(Semaphore::new(max_cpu_requests));
             let serving_model = match selected.open_lattice(
                 lattice_serve::serving_provider::LatticeOpenOptions {
-                    tokenizer_dir: tokenizer_dir.map(std::path::PathBuf::from),
+                    tokenizer_dir: tokenizer_dir.map(PathBuf::from),
                     max_pending,
                     max_resident_adapters,
                     max_resident_adapter_bytes,
@@ -903,8 +1028,6 @@ async fn main() {
             tokenizer_dir,
             cpu_weight_store,
         } => {
-            use std::path::Path;
-
             let model_path = Path::new(&model);
             let tokenizer_dir_path = tokenizer_dir.as_deref().map(Path::new);
             match doctor::build_report_in_store(
@@ -937,6 +1060,175 @@ async fn main() {
             Ok(false) => std::process::exit(1),
             Err(e) => fail(&e.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod quantize_tests {
+    use super::*;
+    use std::fs;
+
+    const NAME: &str = "qwen3.5-0.8b";
+
+    #[test]
+    fn accepts_only_named_chat_models_and_decimal_rotation_seeds() {
+        let parse = |args: &str| {
+            Cli::try_parse_from(
+                ["lattice", "quantize"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+            .map(|cli| cli.command)
+        };
+        for name in [NAME, "qwen3.5-2b"] {
+            for (flag, preview) in [("", false), ("--dry-run", true)] {
+                assert!(matches!(
+                    parse(&format!("{name} --to q4 {flag}")),
+                    Ok(Command::Quantize { to, seed, dry_run, .. }) if dry_run == preview && matches!(q4_method(&to, seed), Ok(Q4Method::Plain))
+                ));
+                for seed in [0, 42, u64::MAX] {
+                    let Ok(Command::Quantize {
+                        to,
+                        seed: input,
+                        dry_run,
+                        ..
+                    }) = parse(&format!("{name} --to q4-quarot --seed {seed} {flag}"))
+                    else {
+                        panic!("rejected {name} with seed {seed}")
+                    };
+                    let Ok(Q4Method::QuaRot(parsed)) = q4_method(&to, input) else {
+                        panic!("expected QuaRot")
+                    };
+                    let opts = rotation_options(parsed, dry_run);
+                    assert_eq!((opts.rotation_seed, opts.dry_run), (seed, preview));
+                    assert_eq!((opts.tolerance, opts.num_probe_tokens), (1e-5, 4));
+                }
+            }
+        }
+        for name in [
+            "",
+            "embeddinggemma-2",
+            "qwen3-embedding-0.6b",
+            "qwen3-embedding-4b",
+            "decider-0.8b",
+            "qwen3.5",
+            "Qwen/Qwen3.5-0.8B",
+            "foo/bar",
+            "qwen3.5-2b-quarot-q4",
+            "qwen3.5-0.8b-q4",
+            "./qwen3.5-2b",
+        ] {
+            assert!(parse(&format!("{name} --to q4")).is_err(), "{name}");
+        }
+        for flags in [
+            "",
+            "--to q8",
+            "--to q4-quarot",
+            "--to q4 --output-dir x",
+            "--to q4 --to q4",
+            "--to q4 --model-dir x",
+            "--to q4-quarot --seed=+42",
+            "--to q4 --dry-run --dry-run",
+            "--to q4-quarot --seed 1 --seed 2",
+        ] {
+            assert!(parse(&format!("{NAME} {flags}")).is_err(), "{flags}");
+        }
+        for seed in ["", "0x2a", "+42", "-1", "1.5", "18446744073709551616"] {
+            assert!(
+                parse(&format!("{NAME} --to q4-quarot --seed {seed}")).is_err(),
+                "{seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn method_rejects_mismatched_seeds_before_verification() {
+        assert!(matches!(q4_method("q4", None), Ok(Q4Method::Plain)));
+        for seed in [0, 42, u64::MAX] {
+            assert!(matches!(
+                q4_method("q4-quarot", Some(seed)), Ok(Q4Method::QuaRot(s)) if s == seed
+            ));
+            assert!(q4_method("q4", Some(seed)).is_err());
+            assert!(q4_method("unknown", Some(seed)).is_err());
+        }
+        assert!(q4_method("q4-quarot", None).is_err());
+        assert!(q4_method("unknown", None).is_err());
+    }
+
+    #[test]
+    fn preview_and_two_writers_preserve_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join(NAME);
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("config.json"), b"{}").unwrap();
+        let header = br#"{"lm_head.weight":{"dtype":"F32","shape":[1,32],"data_offsets":[0,128]}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        bytes.extend([0; 128]);
+        let model = source.join("model.safetensors");
+        fs::write(&model, &bytes).unwrap();
+        let output = root.path().join("qwen3.5-0.8b-q4");
+        assert_eq!(quantize(&source, Q4Method::Plain, true).unwrap(), None);
+        assert!(!output.exists());
+
+        let start = std::sync::Barrier::new(2);
+        let convert = || {
+            start.wait();
+            quantize(&source, Q4Method::Plain, false)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(convert);
+            (convert(), other.join().unwrap())
+        });
+        let (won, lost) = if a.is_ok() { (a, b) } else { (b, a) };
+        assert_eq!(won.unwrap().as_deref(), Some(output.as_path()));
+        assert!(lost.unwrap_err().starts_with("cannot create"));
+        assert_eq!(fs::read(output.join("config.json")).unwrap(), b"{}");
+        let index = output.join("quantize_index.json");
+        let original = fs::read(&index).unwrap();
+        assert_eq!(quantize(&source, Q4Method::Plain, true).unwrap(), None);
+        assert_eq!(fs::read(index).unwrap(), original);
+        assert_eq!(fs::read(model).unwrap(), bytes);
+        assert_eq!(source.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn reserved_output_and_later_failures_are_distinct() {
+        for (method, suffix) in [
+            (Q4Method::Plain, "-q4"),
+            (Q4Method::QuaRot(7), "-quarot-q4"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join(NAME);
+            let output = root.path().join(format!("{NAME}{suffix}"));
+            fs::create_dir(&source).unwrap();
+            let run = |preview| quantize(&source, method, preview).unwrap_err();
+            assert!(!run(true).contains("partial output"));
+            assert!(!output.exists());
+            assert!(
+                run(false).contains(&format!("Inspect partial output at {}", output.display()))
+            );
+            assert!(output.is_dir());
+            let refused = || assert!(run(false).starts_with("cannot create"));
+            refused();
+            fs::write(output.join("keep"), b"original").unwrap();
+            refused();
+            assert_eq!(fs::read(output.join("keep")).unwrap(), b"original");
+            fs::remove_file(output.join("keep")).unwrap();
+            fs::remove_dir(&output).unwrap();
+            fs::write(&output, b"original").unwrap();
+            refused();
+            assert_eq!(fs::read(&output).unwrap(), b"original");
+            #[cfg(unix)]
+            {
+                fs::remove_file(&output).unwrap();
+                std::os::unix::fs::symlink(&source, &output).unwrap();
+                refused();
+                fs::remove_dir(&source).unwrap();
+                refused();
+                assert_eq!(fs::read_link(&output).unwrap(), source);
+            }
+        }
     }
 }
 
@@ -974,6 +1266,10 @@ mod chat_prompt_cli_tests {
                 Cli::try_parse_from(["lattice", "pull", slug]).unwrap().command,
                 Command::Pull { slug: parsed } if parsed == slug
             ));
+            assert!(matches!(
+                Cli::try_parse_from(["lattice", "info", slug]).unwrap().command,
+                Command::Info { name } if name == slug
+            ));
             let chat = Cli::try_parse_from(["lattice", "chat", slug, "-p", "hello"]);
             if slug.starts_with("qwen3.5-") {
                 assert!(matches!(
@@ -991,28 +1287,34 @@ mod chat_prompt_cli_tests {
             "./qwen3.5-2b",
             "qwen3.5-2b@main",
         ] {
-            for command in ["pull", "chat"] {
-                assert!(
-                    Cli::try_parse_from(["lattice", command, bad]).is_err(),
-                    "{command} {bad}"
-                );
+            for command in ["pull", "info", "chat"] {
+                let Err(error) = Cli::try_parse_from(["lattice", command, bad]) else {
+                    panic!("accepted {command} {bad}");
+                };
+                assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
             }
         }
         assert!(Cli::try_parse_from(["lattice", "chat"]).is_err());
-        assert!(Cli::try_parse_from(["lattice", "pull"]).is_err());
+        for command in ["pull", "info"] {
+            assert!(Cli::try_parse_from(["lattice", command]).is_err());
+            assert!(Cli::try_parse_from(["lattice", command, "qwen3.5-2b", "extra"]).is_err());
+            for flag in ["--token", "--revision", "--model"] {
+                assert!(
+                    Cli::try_parse_from(["lattice", command, "qwen3.5-2b", flag, "x"]).is_err()
+                );
+            }
+        }
         assert!(parse_chat(&["qwen3.5-2b"]).is_err());
         assert!(
             Cli::try_parse_from(["lattice", "chat", "qwen3.5-2b", "--model", "local"]).is_err()
         );
-        for flag in ["--token", "--revision", "--model"] {
-            assert!(Cli::try_parse_from(["lattice", "pull", "qwen3.5-2b", flag, "x"]).is_err());
-        }
     }
 
     #[test]
     fn snapshot_help_explains_download_and_startup() {
         for (command, text) in [
             ("pull", "LATTICE_OFFLINE"),
+            ("info", "never downloads"),
             ("chat", "Chat never downloads"),
         ] {
             let Err(help) = Cli::try_parse_from(["lattice", command, "--help"]) else {

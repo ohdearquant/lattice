@@ -506,6 +506,78 @@ jobs:
       - name: Run embedding-drift gate
         run: cargo run --release -p lattice-embed --bin embed-drift -- --enforce --json
 
+      - &embedding-checks
+        name: Compare embedding vectors, token counts and drift (informational)
+        env:
+          LATTICE_OFFLINE: '1'
+          LATTICE_PARITY_GATE_ENFORCE: '1'
+          LATTICE_TOKEN_REPORT_ENFORCE: '1'
+          LATTICE_DRIFT_GATE_ENFORCE: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=(
+            bge_small_parity_vs_hf
+            e5_small_parity_vs_hf
+            all_minilm_l6_v2_parity_vs_hf
+            paraphrase_multilingual_minilm_l12_v2_parity_vs_hf
+            bert_family_counts_are_exact_at_the_limit
+            bert_family_role_instruction_is_counted
+            bert_family_report_matches_role_embedding
+            embedding_drift_vs_frozen_baselines
+          )
+          status=0
+          output=$(timeout -k 10s 4m cargo test --locked --release --offline -p lattice-embed \
+            --test embed_parity_vs_hf --test token_report --test embed_drift_baseline \
+            -- --exact --color never --show-output "${tests[@]}" 2>&1) || status=$?
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          printf '%s\n' "$output"
+          echo "::$token::"
+
+          check_results() {
+            local name state
+            reason=complete
+            rows=()
+            for name in "${tests[@]}"; do
+              case "$(grep -F "test $name ... " <<<"$output")" in
+                "test $name ... ok") state=ok ;;
+                *"test $name ... FAILED"*) state=failed ;;
+                *"test $name ... ignored"*) state=ignored ;;
+                '') state=missing ;;
+                *) state=unexpected ;;
+              esac
+              rows+=("test=$name status=$state")
+              [[ $state == ok ]] || reason=$state
+            done
+            if (( status )); then
+              reason=cargo
+              if grep -Eq -- '--offline was specified|offline mode' <<<"$output"; then
+                reason=offline-miss
+              elif (( status == 124 || status == 137 )); then
+                reason=timeout
+              fi
+            elif grep -Eq 'LATTICE_.*SKIPPED|skipped=[1-9]' <<<"$output"; then
+              reason=skipped
+            elif grep -Eq '[1-9][0-9]* ignored' <<<"$output"; then
+              reason=ignored
+            elif [[ $(grep -Ec '^test [^ ]+ \.\.\. ' <<<"$output") != "${#tests[@]}" && $reason == complete ]]; then
+              reason=count
+            fi
+            [[ $reason == complete ]]
+          }
+
+          verdict=pass
+          check_results || verdict=fail
+          if [[ $reason == timeout ]]; then
+            verdict=inconclusive
+          fi
+          printf '%s\n' "PARITY_TRIAL verdict=$verdict reason=$reason" "${rows[@]}" \
+            | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || echo "::warning::Could not write the parity trial summary."
+          if [[ $verdict != pass ]]; then
+            echo "::warning::Embedding parity trial $verdict ($reason)."
+          fi
+
   # x86_64 counterpart to embed-drift, and an equally required gate. The x86
   # kernels differ from the aarch64 ones, so each ISA gets its own required
   # drift check: a regression that only surfaces under one ISA's summation order
@@ -569,6 +641,8 @@ jobs:
 
       - name: Run x86_64 embedding-drift gate
         run: cargo run --release -p lattice-embed --bin embed-drift -- --enforce --json
+
+      - *embedding-checks
 
   # wasm embedding parity gate (PR #681). Proves the wasm32-compiled
   # `LatticeEmbedder` binding (crates/embed/src/wasm.rs) produces output that
