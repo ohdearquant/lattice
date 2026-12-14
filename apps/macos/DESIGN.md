@@ -158,6 +158,9 @@ Copy the local process launch from the bridge. Distinguish a session launch
 from a turn. A one-shot example substitutes a sample prompt. Never put a
 conversation in this footer.
 
+In the Chat inspector, expose each field's visible name to VoiceOver. Keep
+the current values, placeholders, keyboard controls and layout.
+
 ### Streaming answers
 
 Keep live and completed answers on the same parser. Count a closing reasoning
