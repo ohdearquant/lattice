@@ -309,6 +309,23 @@ final class TrainingTests: XCTestCase {
     }
 
     @MainActor
+    func testScrubFollowsLatestOnceTheSelectedStepLeavesTheChart() {
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "fixture")
+        var scrub: Int? = nil
+        for step in 0...523 {
+            store.consume(.trainStep(.init(step: step, loss: Double(step))), into: run)
+            if step == 12 { scrub = 10 }
+            let selection = TrainTab.selection(scrub, in: run.points)
+            scrub = selection.scrub
+            if step >= 521 {
+                XCTAssertEqual(scrub, step == 521 ? 10 : nil)
+                XCTAssertEqual(selection.point?.step, step == 521 ? 10 : step)
+            }
+        }
+    }
+
+    @MainActor
     func testLongRunRetainsBaselineBeyondChartWindowAndReadsLegacyRecords() throws {
         let legacy = #"{"id":"id","kind":"LoRA","model":"Qwen","status":"done","startedAt":0,"lastLoss":1.25,"bestVal":1.75}"#
         let record = try JSONDecoder().decode(RunRecord.self, from: Data(legacy.utf8))
