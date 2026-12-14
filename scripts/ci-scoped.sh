@@ -31,6 +31,12 @@ echo "=== Doc Lint ==="
 echo "=== Scope ==="
 scope=$(python3 scripts/affected_packages.py "$base" "$head")
 echo "scope: $scope"
+if [ "$scope" = "STUDIO" ]; then
+    # This test scans tracked text across the workspace, including app guides and scripts.
+    cargo test -p lattice-inference --test legacy_generate_removed
+    echo "=== Scoped CI Passed ==="
+    exit 0
+fi
 if [ "$scope" = "NONE" ]; then
     echo "No Rust package is reached by this change; clippy and tests are skipped."
     echo "=== Scoped CI Passed ==="

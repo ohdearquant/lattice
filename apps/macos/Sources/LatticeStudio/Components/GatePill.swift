@@ -92,11 +92,7 @@ struct GatePill: View {
         }
         .padding(.horizontal, Theme.Space.sm)
         .padding(.vertical, 3)
-        .background(
-            status == .run
-                ? status.fillColor.opacity(pulseOpacity * 0.7 + 0.3)
-                : status.fillColor
-        )
+        .background(status.fillColor)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.pill, style: .continuous))
     }
 }

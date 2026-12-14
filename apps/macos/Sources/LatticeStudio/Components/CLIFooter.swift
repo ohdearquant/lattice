@@ -2,9 +2,7 @@ import SwiftUI
 
 // MARK: - CLIFooter
 //
-// A full-width strip that sits at the very bottom of the main column showing the exact
-// `lattice ...` CLI command equivalent to the current GUI configuration — an honesty feature
-// ("the GUI shows what the Rust engine actually receives").
+// A running session or server launch, or a one-shot example with a sample prompt.
 //
 // Layout (left to right, inside a horizontal padding of Theme.Space.xl):
 //   "CLI" chip · command text (grows, truncates) · CopyButton · optional caption
@@ -53,7 +51,6 @@ struct CLIFooter: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .textSelection(.enabled)
-                    .layoutPriority(1)
 
                 // Copy button.
                 CopyButton(command)
@@ -62,6 +59,7 @@ struct CLIFooter: View {
                 if let caption = caption {
                     Spacer(minLength: Theme.Space.md)
                     Text(caption)
+                        .layoutPriority(1)
                         .font(Theme.Fonts.caption)
                         .foregroundStyle(Theme.Palette.textTertiary)
                         .lineLimit(1)
@@ -83,8 +81,8 @@ struct CLIFooter: View {
     VStack(spacing: 0) {
         Spacer()
         CLIFooter(
-            command: "lattice chat qwen3.6-27b-q4 --think --reasoning-budget 1024 --temperature 0.7 --top-k 50 --top-p 0.9",
-            caption: "streaming from local subprocess"
+            command: "/usr/local/bin/chat_metal --json --serve --model-dir /tmp/qwen3.5-0.8b-q4",
+            caption: "Start a Metal session"
         )
     }
     .frame(width: 760, height: 160)
@@ -95,7 +93,7 @@ struct CLIFooter: View {
     VStack(spacing: 0) {
         Spacer()
         CLIFooter(
-            command: "lattice_serve --model ~/.lattice/models/qwen3.5-0.8b --port 11435",
+            command: "/usr/local/bin/lattice_serve --model /tmp/qwen3.5-0.8b --host 127.0.0.1 --port 11435",
             caption: "http://127.0.0.1:11435/v1"
         )
     }

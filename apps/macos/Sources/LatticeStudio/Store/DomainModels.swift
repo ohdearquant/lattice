@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 
 // MARK: - Navigation
@@ -5,18 +6,18 @@ import SwiftUI
 /// The verb tabs in the main column. The app is model-centric: a model is selected in the
 /// sidebar, then acted on through one of these verbs. Chat is home.
 enum Screen: String, CaseIterable, Identifiable, Hashable {
-    case chat, serve, quantize, train, inspect
+    case chat, serve, quantize, train, inspect, embed
     var id: String { rawValue }
 
     var index: String {
         switch self {
-        case .chat: "01"; case .serve: "02"; case .quantize: "03"; case .train: "04"; case .inspect: "05"
+        case .chat: "01"; case .serve: "02"; case .quantize: "03"; case .train: "04"; case .inspect: "05"; case .embed: "06"
         }
     }
     var title: String {
         switch self {
         case .chat: "Chat"; case .serve: "Serve"; case .quantize: "Quantize"
-        case .train: "Train"; case .inspect: "Inspect"
+        case .train: "Train"; case .inspect: "Inspect"; case .embed: "Embed"
         }
     }
     var symbol: String {
@@ -26,11 +27,12 @@ enum Screen: String, CaseIterable, Identifiable, Hashable {
         case .quantize: "rectangle.compress.vertical"
         case .train:    "dial.high"
         case .inspect:  "cube.transparent"
+        case .embed:    "point.3.connected.trianglepath.dotted"
         }
     }
     var shortcut: KeyEquivalent {
         switch self {
-        case .chat: "1"; case .serve: "2"; case .quantize: "3"; case .train: "4"; case .inspect: "5"
+        case .chat: "1"; case .serve: "2"; case .quantize: "3"; case .train: "4"; case .inspect: "5"; case .embed: "6"
         }
     }
 
@@ -74,6 +76,68 @@ struct ModelInfo: Identifiable, Equatable {
     var intermediateSize: Int?  // intermediate_size — FFN/MLP inner width (3584 for qwen3.5)
     var isEmbedding: Bool = false
     var adapters: [AdapterInfo] = []
+    var canTrain = false
+    var imageAlignment: Int?
+
+    func supportsChat(useGPU: Bool) -> Bool {
+        !isEmbedding && (format == .bf16 || (useGPU && format.isQuantized))
+    }
+
+    // Honest hardware label, snapshotted at send time, never changes after dispatch.
+    func chatTurn(prompt: String, config: GenConfig, thinking: Bool) -> ChatTurn {
+        let formatName = format == .quarot ? "Q4 rotated" : format.rawValue.lowercased()
+        let backend = config.useGPU ? "GPU Metal" : "CPU"
+        return ChatTurn(prompt: prompt, modelName: name, retryConfig: config,
+                        inferenceLabel: "\(backend) \(formatName)", prefilledOpenThink: thinking)
+    }
+
+    var chatAdapters: [AdapterInfo] {
+        guard !isEmbedding else { return [] }
+        return adapters.filter { adapter in
+            guard let base = adapter.baseModel?.split(separator: "/").last,
+                  adapter.weightFile != nil else { return false }
+            return base.lowercased() == name.lowercased()
+        }
+    }
+
+    func savedAdapter(at path: String) -> AdapterInfo? {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        return chatAdapters.first { $0.weightFile?.standardizedFileURL == url }
+    }
+
+    var originalDirectory: URL? {
+        let folder = path.lastPathComponent
+        let lower = folder.lowercased()
+        guard format.isQuantized, let suffix = ["-q4-quarot", "-quarot-q4", "-quarot", "-q4"]
+            .first(where: { lower.hasSuffix($0) }) else { return nil }
+        let base = String(folder.dropLast(suffix.count))
+        guard !["", ".", ".."].contains(base) else { return nil }
+        return path.deletingLastPathComponent().appendingPathComponent(base, isDirectory: true)
+    }
+
+    func tokenizerSibling(for binary: LatticeBinary, environment: [String: String]) -> URL? {
+        guard !hasTokenizer,
+              binary == .latticeServe || (binary == .chatMetal && environment["LATTICE_TOKENIZER_DIR", default: ""].isEmpty),
+              let original = originalDirectory, LatticeBridge.isFile(original.appendingPathComponent("tokenizer.json"))
+        else { return nil }
+        return original
+    }
+
+    var generationSettings: [String: Any]? {
+        let name = "generation_config.json"
+        let local = path.appendingPathComponent(name)
+        let file = FileManager.default.fileExists(atPath: local.path) ? local : originalDirectory?.appendingPathComponent(name)
+        return file.flatMap(LatticeBridge.readConfig)
+    }
+
+    var canServe: Bool { supportsChat(useGPU: true) }
+    var canEmbedText: Bool { encoder != nil }
+    var canServeEmbeddings: Bool { encoder?.purpose == .bert }
+
+    private var encoder: CuratedModel? {
+        guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
+        return curatedCatalog.first { $0.isEmbedding && $0.id == name.lowercased() }
+    }
 }
 
 struct AdapterInfo: Identifiable, Equatable {
@@ -94,12 +158,19 @@ struct AdapterInfo: Identifiable, Equatable {
     /// package has no usable weight file.
     ///
     /// Resolved ONCE at discovery (`LatticeBridge.discoverAdapterPackages` /
-    /// `discoverAdapters`) via `resolveWeightFile`, NOT recomputed per access — the Chat
+    /// `discoverAdapters`) using `weightSize`, NOT recomputed per access — the Chat
     /// picker filters non-runnable adapters (`weightFile == nil`) on every re-render, so this
     /// must be a cheap stored read, never per-frame file I/O. `nil` is honest: the picker
     /// hides the adapter and callers omit `--lora` rather than pass a path the engine cannot
     /// read (it would otherwise silently run the base model under the adapter's label).
     var weightFile: URL? = nil
+
+    /// Only nonempty regular files qualify, following links to their target.
+    static func weightSize(_ url: URL) -> Int64? {
+        var info = stat()
+        guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+        return info.st_size
+    }
 
     /// Resolve the primary `.safetensors` weight file for an adapter package.
     ///
@@ -111,21 +182,18 @@ struct AdapterInfo: Identifiable, Equatable {
     ///   3. `adapter_model.safetensors` — PEFT
     ///   4. highest-numbered `*_adapters.safetensors` — MLX checkpoint (training stopped
     ///      before consolidation; pick the latest step)
-    /// Returns `path` unchanged when it already points at a file (loose-file adapters), or
-    /// `nil` when no weight file exists.
+    /// Returns `path` unchanged for a usable loose file, or
+    /// `nil` when no usable weight file exists.
     static func resolveWeightFile(at path: URL) -> URL? {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path.path, isDirectory: &isDir) else { return nil }
-        if !isDir.boolValue { return path }
+        if !isDir.boolValue { return weightSize(path) == nil ? nil : path }
 
-        func candidate(_ name: String) -> URL? {
-            let u = path.appendingPathComponent(name)
-            return fm.fileExists(atPath: u.path) ? u : nil
+        for name in ["adapters.safetensors", "adapter.safetensors", "adapter_model.safetensors"] {
+            let file = path.appendingPathComponent(name)
+            if weightSize(file) != nil { return file }
         }
-        if let f = candidate("adapters.safetensors") { return f }
-        if let f = candidate("adapter.safetensors") { return f }
-        if let f = candidate("adapter_model.safetensors") { return f }
 
         guard let children = try? fm.contentsOfDirectory(
             at: path, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
@@ -137,7 +205,7 @@ struct AdapterInfo: Identifiable, Equatable {
             Int(url.lastPathComponent.prefix { $0.isNumber }) ?? -1
         }
         return children
-            .filter { $0.lastPathComponent.hasSuffix("_adapters.safetensors") }
+            .filter { $0.lastPathComponent.hasSuffix("_adapters.safetensors") && weightSize($0) != nil }
             .max { a, b in
                 let sa = step(a), sb = step(b)
                 return sa != sb ? sa < sb : a.lastPathComponent < b.lastPathComponent
@@ -147,43 +215,48 @@ struct AdapterInfo: Identifiable, Equatable {
 
 // MARK: - Curated model catalog (Get Models sheet)
 
-// UI treatment axis: .downloadable → one-click Download (engine has a checksum-verified
-// downloader); .importOnly → "Copy HF URL" + manual Import (no in-app downloader). The
-// Qwen embedding model is import-only too — its loader has no fetch path, only a local-dir
-// lookup — so it belongs with the generative models, not in the Download section.
-enum CuratedKind { case downloadable, importOnly }
-
 struct CuratedModel: Identifiable {
-    let id: String          // canonical name used by the embed binary
-    let name: String
-    let kind: CuratedKind
-    let detail: String      // e.g. "384 dim · ~130 MB" or one-line description
-    let approxSize: String? // downloadable models only
-    let hfURL: String?      // import-only models — HuggingFace source link
+    enum Purpose { case chat, bert, text }
+    let repo: String
+    let title: String
+    let detail: String
+    let megabytes: Int
+    let purpose: Purpose
+    let requiresConfig: Bool
+
+    var id: String { String(repo.split(separator: "/").last ?? "").lowercased() }
+    var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
+    var isEmbedding: Bool { purpose != .chat }
+
+    init(_ repo: String, _ title: String, _ detail: String, _ megabytes: Int,
+         _ purpose: Purpose = .text, requiresConfig: Bool = false) {
+        self.repo = repo
+        self.title = title
+        self.detail = detail
+        self.megabytes = megabytes
+        self.purpose = purpose
+        self.requiresConfig = requiresConfig
+    }
 }
 
 let curatedCatalog: [CuratedModel] = [
-    // Downloadable embeddings — `embed --model <id> --download-only --json` (checksum-verified)
-    CuratedModel(id: "bge-small-en-v1.5",    name: "bge-small-en-v1.5",    kind: .downloadable,   detail: "384 dim · English",       approxSize: "~130 MB", hfURL: nil),
-    CuratedModel(id: "bge-base-en-v1.5",     name: "bge-base-en-v1.5",     kind: .downloadable,   detail: "768 dim · English",       approxSize: "~440 MB", hfURL: nil),
-    CuratedModel(id: "bge-large-en-v1.5",    name: "bge-large-en-v1.5",    kind: .downloadable,   detail: "1024 dim · English",      approxSize: "~1.3 GB", hfURL: nil),
-    CuratedModel(id: "multilingual-e5-small", name: "multilingual-e5-small", kind: .downloadable,  detail: "384 dim · Multilingual",  approxSize: "~470 MB", hfURL: nil),
-    CuratedModel(id: "multilingual-e5-base",  name: "multilingual-e5-base",  kind: .downloadable,  detail: "768 dim · Multilingual",  approxSize: "~1.1 GB", hfURL: nil),
-    CuratedModel(id: "all-minilm-l6-v2",      name: "all-minilm-l6-v2",      kind: .downloadable,  detail: "384 dim · English",       approxSize: "~90 MB",  hfURL: nil),
-    CuratedModel(id: "paraphrase-multilingual-minilm-l12-v2", name: "paraphrase-multilingual-minilm-l12-v2", kind: .downloadable,
-                 detail: "384 dim · Multilingual", approxSize: "~470 MB", hfURL: nil),
-
-    // Import-only — no in-app downloader; fetch from HuggingFace, then use Import from Disk
-    CuratedModel(id: "qwen3.5-0.8b", name: "qwen3.5-0.8b", kind: .importOnly,
-                 detail: "0.8B generative model — lightweight, fast",
-                 approxSize: nil, hfURL: "https://huggingface.co/Qwen/Qwen3.5-0.8B"),
-    CuratedModel(id: "qwen3.5-2b",   name: "qwen3.5-2b",   kind: .importOnly,
-                 detail: "2B generative model — better quality",
-                 approxSize: nil, hfURL: "https://huggingface.co/Qwen/Qwen3.5-2B"),
-    CuratedModel(id: "qwen3-embedding-0.6b", name: "qwen3-embedding-0.6b", kind: .importOnly,
-                 detail: "0.6B embedding model — import-only (no in-app download)",
-                 approxSize: nil, hfURL: "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"),
-]
+    .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130, .bert),
+    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, Q4, LoRA and image embeddings", 1760, .chat, requiresConfig: true),
+    .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text embeddings · 768 dimensions", 1520, requiresConfig: true),
+    .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90, .bert),
+    .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 490, .bert),
+    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, Q4, LoRA and image embeddings", 4560, .chat, requiresConfig: true),
+    .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440, .bert),
+    .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1340, .bert),
+    .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1130, .bert, requiresConfig: true),
+    .init("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+          "Multilingual MiniLM L12", "Multilingual similarity · 384 dimensions", 480, .bert),
+    .init("Qwen/Qwen3-Embedding-0.6B", "Qwen3 Embedding · 0.6B", "Multilingual search · 1,024 dimensions", 1200, requiresConfig: true),
+    .init("Qwen/Qwen3-Embedding-4B", "Qwen3 Embedding · 4B", "Multilingual search · 2,560 dimensions", 8060, requiresConfig: true),
+].sorted {
+    if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
+    return ($0.megabytes, $0.id) < ($1.megabytes, $1.id)
+}
 
 // MARK: - Chat domain models (owned by AppStore; moved here from ChatScreen so the store can persist them)
 
@@ -203,10 +276,7 @@ struct ChatTurn: Identifiable {
     var status: TurnStatus = .running
     var tokensPerSecond: Double? = nil
     /// Per-turn token accounting, captured from the engine done event at resolution.
-    /// `cachedInputTokens` is always 0 today: the serve loop resets the KV cache every turn,
-    /// so there is no cross-turn prefix cache. Surfaced honestly rather than hidden.
     var promptTokens: Int? = nil
-    var cachedInputTokens: Int = 0
     var reasoningTokens: Int? = nil
     var responseTokens: Int? = nil
     var totalMs: Double? = nil
@@ -214,7 +284,7 @@ struct ChatTurn: Identifiable {
     /// Shown instead of "(no output)" so the user knows WHY the engine produced nothing.
     var errorMessage: String? = nil
     /// The GenConfig used to produce this turn — stored so Retry can re-launch the identical run.
-    var retryConfig: ChatGenConfig? = nil
+    var retryConfig: GenConfig? = nil
     /// Honest hardware label, snapshotted at send time: "GPU Metal bf16", "CPU bf16", etc.
     /// Never updated after the run starts — what launched is what ran.
     var inferenceLabel: String? = nil
@@ -225,73 +295,6 @@ struct ChatTurn: Identifiable {
     /// thinkingText and leaves responseText empty so the unfinished turn is skipped from history.
     /// Snapshotted at send time (Retry mutates the turn in place and keeps this flag).
     var prefilledOpenThink: Bool = false
-}
-
-/// The generation parameters needed to retry a failed/empty turn.
-/// Mirrors fields of GenConfig but uses serialisation-friendly plain types so it can live on ChatTurn.
-struct ChatGenConfig: Equatable {
-    var modelDirPath: String?
-    var model: String?
-    var tokenizerDirPath: String?
-    var adapterFilePath: String?
-    var prompt: String
-    var maxTokens: Int
-    var seed: UInt64?
-    var temperature: Double
-    var topK: Int = 50
-    var topP: Double = 0.9
-    var repetitionPenalty: Double = 1.1
-    /// Whether this config targets the GPU Metal path (chat_metal) or CPU (generate_lora).
-    var useGPU: Bool = false
-}
-
-/// One A/B experiment pair (base column vs adapter column).
-struct ComparePair: Identifiable {
-    enum Side { case base, adapter }
-
-    let id = UUID()
-    let prompt: String           // raw user text (for display)
-    let baseLabel: String        // base model name, snapshotted at creation
-    let adapterLabel: String     // adapter name, snapshotted at creation
-    var baseText: String = ""
-    var baseTokS: Double? = nil
-    var baseDone: Bool = false
-    var adapterText: String = ""
-    var adapterTokS: Double? = nil
-    var adapterDone: Bool = false
-    var failed: Bool = false
-    var failureReason: String? = nil  // surface engine error when failed
-}
-
-/// Tracks which phase of an A/B run sequence is active.
-enum ABPhase { case idle, base, adapter }
-
-// MARK: - Eval compare domain models (owned by AppStore via evalComparePairs)
-
-/// One column in an N-way compare pair — holds the result for a single model/adapter slot.
-struct EvalColumn {
-    /// Display label snapshotted at pair creation: "model-name · adapter-name · device-tag".
-    /// Survives picker changes — labels never relabel a completed result.
-    let label: String
-    /// Accumulated token stream from gen_token events.
-    var text: String = ""
-    /// Final tok/s from the generation done event.
-    var tokS: Double? = nil
-    /// True once this column's run has completed (done or failed).
-    var done: Bool = false
-    /// True if the run failed AND produced no output (honest failure, not partial output).
-    var failed: Bool = false
-    /// Engine error message from the run log when failed == true. Honest-nil when unknown.
-    var failureReason: String? = nil
-}
-
-/// One N-way compare experiment — shared prompt, one EvalColumn per model/adapter slot.
-struct EvalComparePair: Identifiable {
-    let id = UUID()
-    /// Raw user prompt text (shown as the cell header in each column).
-    let prompt: String
-    /// One entry per slot at the time the pair was submitted. Immutable count; column content mutates.
-    var columns: [EvalColumn]
 }
 
 // MARK: - PPL measurement cache
@@ -316,6 +319,19 @@ enum RunKind: String, Equatable, Codable {
 }
 enum RunStatus: String, Equatable, Codable { case idle, running, paused, done, failed }
 
+struct LossChange: Codable, Equatable {
+    let before: Double
+    let after: Double
+
+    init?(_ before: Double?, _ after: Double?) {
+        guard let before, let after, before.isFinite, after.isFinite, (after - before).isFinite else { return nil }
+        self.before = before
+        self.after = after
+    }
+
+    var delta: Double { after - before }
+}
+
 struct RunRecord: Identifiable, Equatable, Codable {
     var id: String
     var kind: RunKind
@@ -327,6 +343,8 @@ struct RunRecord: Identifiable, Equatable, Codable {
     var durationS: Double?
     var configSummary: String?
     var adapterPath: String?
+    var trainingChange: LossChange?
+    var heldOutChange: LossChange?
 }
 
 // MARK: - Live training series (drives the oscilloscope strip chart + scrub-to-freeze)
@@ -334,7 +352,8 @@ struct RunRecord: Identifiable, Equatable, Codable {
 struct TrainPoint: Identifiable, Equatable {
     var id: Int { step }
     var step: Int
-    var loss: Double
+    var loss: Double?
+    var sample: Int?
     var valLoss: Double?
     var gradNorm: Double?
     var lr: Double?
@@ -350,22 +369,43 @@ final class LiveRun {
     var totalSteps: Int?
 
     // Train
+    var train: TrainConfig?
+    var trainFile: URL?
+    var adapterReceipt: String?
     var points: [TrainPoint] = []
     var bestVal: Double?
     var baseNLL: Double?
+    // Keep the observed baseline even when it leaves the chart or a later summary disagrees.
+    var trainingStart: TrainPoint?
+
+    private var finalScore: TrainPoint? {
+        guard status == .done, !cancelled, let train, let point = points.last,
+              point.step == train.steps else { return nil }
+        return point
+    }
+
+    var trainingChange: LossChange? {
+        guard train?.scoreAll == true, trainingStart?.sample == nil,
+              let finalScore, finalScore.sample == nil else { return nil }
+        return LossChange(trainingStart?.loss, finalScore.loss)
+    }
+
+    var heldOutChange: LossChange? { LossChange(trainingStart?.valLoss, finalScore?.valLoss) }
+
     var savedAdapterPath: String?
 
     // Quantize
-    var quantBeforeMB: Double?
-    var quantAfterMB: Double?
-    var quantRatio: Double?
-    var quantLayerIndex: Int = 0
-    var quantLayerCount: Int = 0
-    var verdict: String?
-    var quantMaxAbs: Double?     // QuaRot forward-equivalence max abs error
-    var quantScheme: String?     // dominant quantization scheme seen in quant_layer events
+    var quant: QuantConfig?
+    var tensor: LatticeEvent.QuantLayer?
+    var quantResult: LatticeEvent.QuantDone?
+    var inputBytes: Int64?
+    var outputBytes: Int64?
+    var cancelled = false
+    var chatExample: (modelArgs: [String], command: String)?
+    var finalizing = false
+    var isActive: Bool { status == .running || status == .paused }
 
-    // Generation streaming (chat / generate_lora --json mode)
+    // Chat
     var genText: String = ""       // accumulated incremental token deltas from gen_token events
     var genTokS: Double? = nil     // final tokens/sec from the done event (tok_s field)
     var genDone: Bool = false      // set true when the gen_token done event arrives
@@ -383,6 +423,7 @@ final class LiveRun {
 
     // Embed (embed --json mode)
     // Exactly one embed_done event is expected per run (batch mode: all texts in one call).
+    var embedConfig: EmbedConfig?
     var embed: LatticeEvent.EmbedDone? = nil
 
     // Completion hook — fired by AppStore.finish() after status and RunRecord are set.
