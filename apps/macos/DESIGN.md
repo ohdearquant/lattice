@@ -36,6 +36,10 @@ design studies in the historical record.
    A declared chat family requires tokenizer.json even in a folder named for a
    catalog encoder. When the family cannot determine the tokenizer file, use the
    catalog entry before folder hints.
+   Show the local model’s own name, task and format when the folder’s catalog
+   entry and the local model disagree about the task. Omit the catalog title,
+   description and source link in that case. Use the same rule for local search
+   and the Embed picker. Keep installed-name tracking and Open unchanged.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.
