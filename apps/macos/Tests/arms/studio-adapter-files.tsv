@@ -1,0 +1,7 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	guard let size = AdapterInfo.weightSize(f) else { return nil }	let size = AdapterInfo.weightSize(f) ?? 0	ChatAdapterTests/testLinkedWeightsAreCheckedAtDiscoveryAndLaunch
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	return weightSize(path) == nil ? nil : path	return path	ChatAdapterTests/testLinkedWeightsAreCheckedAtDiscoveryAndLaunch
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	if weightSize(file) != nil { return file }	if fm.fileExists(atPath: file.path) { return file }	ChatAdapterTests/testPackageSkipsNonFilesInPriorityOrder
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	 && weightSize($0) != nil		ChatAdapterTests/testPackageSkipsNonFilesInPriorityOrder
+apps/macos/Sources/LatticeStudio/Bridge/Drivers.swift	AdapterInfo.weightSize(file) != nil	let info = try? FileManager.default.attributesOfItem(atPath: file.path), info[.type] as? FileAttributeType == .typeRegular, (info[.size] as? NSNumber)?.intValue ?? 0 > 0	ChatAdapterTests/testLinkedWeightsAreCheckedAtDiscoveryAndLaunch
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	, info.st_size > 0		ChatAdapterTests/testEmptyWeightsAreSkippedAtDiscovery

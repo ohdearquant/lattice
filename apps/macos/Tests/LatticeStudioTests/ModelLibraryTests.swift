@@ -1,0 +1,459 @@
+import XCTest
+@testable import Lattice
+
+final class ModelLibraryTests: XCTestCase {
+    func testEveryCatalogDownloadHasAUniqueIDAndExpectedConfigRequirements() {
+        XCTAssertEqual(curatedCatalog.filter(\.requiresConfig).map(\.id).sorted(), [
+            "embeddinggemma-2", "multilingual-e5-base", "qwen3-embedding-0.6b",
+            "qwen3-embedding-4b", "qwen3.5-0.8b", "qwen3.5-2b"
+        ])
+        XCTAssertEqual(curatedCatalog.count, 12)
+        XCTAssertEqual(Set(curatedCatalog.map(\.id)).count, 12)
+    }
+
+    @MainActor
+    func testLibraryOrderAndOfflineSwitch() {
+        XCTAssertEqual(curatedCatalog.prefix(2).map(\.id), ["qwen3.5-0.8b", "qwen3.5-2b"])
+        XCTAssertTrue(curatedCatalog.dropFirst(2).allSatisfy(\.isEmbedding))
+        let sizes = curatedCatalog.dropFirst(2).map(\.megabytes)
+        XCTAssertEqual(sizes, sizes.sorted())
+        XCTAssertFalse(GetModelsSheet.offlineMode(nil))
+        for value in ["", "  0", " No ", "FALSE", "Off\n"] {
+            XCTAssertFalse(GetModelsSheet.offlineMode(value))
+        }
+        XCTAssertTrue(GetModelsSheet.offlineMode("1"))
+        XCTAssertTrue(GetModelsSheet.offlineMode("enabled"))
+    }
+
+    func testPartialEngineDownloadDoesNotLookInstalled() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        for entry in curatedCatalog {
+            let id = entry.id
+            let dir = root.appendingPathComponent(id)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let wordPiece = id.hasPrefix("bge-") || id == "all-minilm-l6-v2"
+            let weights: [String: String] = switch id {
+            case "qwen3-embedding-4b": ["a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"]
+            case "qwen3.5-0.8b", "qwen3.5-2b": ["a": "model.safetensors-00001-of-00001.safetensors"]
+            default: ["a": "model.safetensors"]
+            }
+            let model = dir.appendingPathComponent(try XCTUnwrap(weights["a"]))
+            if model.lastPathComponent != "model.safetensors" {
+                let index = try JSONSerialization.data(withJSONObject: ["weight_map": weights])
+                try index.write(to: dir.appendingPathComponent("model.safetensors.index.json"))
+            }
+            for file in weights.values { try Data([1]).write(to: dir.appendingPathComponent(file)) }
+            let config = dir.appendingPathComponent("config.json")
+            try Data(#"{"torch_dtype":"float32"}"#.utf8).write(to: config)
+            try Data("{}".utf8).write(to: dir.appendingPathComponent(wordPiece ? "tokenizer.json" : "vocab.txt"))
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+            let tokenizer = dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json")
+            try Data("{}".utf8).write(to: tokenizer)
+            let installed = try XCTUnwrap(LatticeBridge.inspectModelDir(dir), id)
+            XCTAssertTrue(installed.hasTokenizer, id)
+            XCTAssertEqual(installed.dtype, "F32", id)
+            XCTAssertEqual(installed.canEmbedText, entry.isEmbedding, id)
+            let backing = root.appendingPathComponent("regular")
+            let missing = root.appendingPathComponent("missing")
+            let partial = dir.appendingPathComponent("partial.q4")
+            for (marker, required) in [(tokenizer, true), (config, entry.requiresConfig)] {
+                try fm.moveItem(at: marker, to: backing)
+                try fm.createDirectory(at: marker, withIntermediateDirectories: false)
+                XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, required, marker.path)
+                if required {
+                    try Data([1]).write(to: partial)
+                    XCTAssertNil(LatticeBridge.inspectModelDir(dir), marker.path)
+                    try fm.removeItem(at: partial)
+                }
+                try fm.removeItem(at: marker)
+                for target in [root, missing, backing] {
+                    try fm.createSymbolicLink(at: marker, withDestinationURL: target)
+                    let linked = LatticeBridge.inspectModelDir(dir)
+                    if target == backing {
+                        XCTAssertTrue(try XCTUnwrap(linked).hasTokenizer, marker.path)
+                        XCTAssertEqual(linked?.dtype, "F32", marker.path)
+                    } else {
+                        XCTAssertEqual(linked == nil, required, marker.path)
+                    }
+                    try fm.removeItem(at: marker)
+                }
+                try fm.moveItem(at: backing, to: marker)
+            }
+            try fm.removeItem(at: config)
+            XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, entry.requiresConfig, id)
+            try Data("{}".utf8).write(to: config)
+            try Data([1]).write(to: partial)
+            let mixed = try XCTUnwrap(LatticeBridge.inspectModelDir(dir), id)
+            XCTAssertEqual(mixed.format, entry.isEmbedding ? .embedding : .bf16, id)
+            XCTAssertEqual(mixed.canEmbedText, entry.isEmbedding, id)
+            try Data().write(to: model)
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+            try fm.removeItem(at: partial)
+            try fm.removeItem(at: model)
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
+        }
+    }
+
+    func testQ4NeedsARegularFileAndFollowsLinks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("demo-q4-quarot")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let layer = dir.appendingPathComponent("layer.q4")
+        let missing = root.appendingPathComponent("missing")
+        let file = dir.appendingPathComponent("other.bin")
+        try Data([1]).write(to: file)
+        XCTAssertNil(LatticeBridge.inspectModelDir(dir))
+        try fm.createDirectory(at: layer, withIntermediateDirectories: false)
+        XCTAssertNil(LatticeBridge.inspectModelDir(dir))
+        try fm.removeItem(at: layer)
+        for target in [missing, root] {
+            try fm.createSymbolicLink(at: layer, withDestinationURL: target)
+            XCTAssertNil(LatticeBridge.inspectModelDir(dir))
+            try fm.removeItem(at: layer)
+        }
+
+        try fm.createSymbolicLink(at: layer, withDestinationURL: file)
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.format, .quarot)
+        for name in ["model.safetensors", "model.safetensors.index.json"] {
+            let marker = dir.appendingPathComponent(name)
+            try fm.createSymbolicLink(at: marker, withDestinationURL: missing)
+            XCTAssertEqual(LatticeBridge.inspectModelDir(dir)?.format, .quarot, name)
+            try fm.removeItem(at: marker)
+        }
+    }
+
+    private func inspect(_ name: String, _ config: String?, tokenizer: String = "tokenizer.json") throws -> ModelInfo {
+        try XCTUnwrap(scan(name, config, tokenizer: tokenizer), name)
+    }
+
+    private func scan(_ name: String, _ config: String?, tokenizer: String) throws -> ModelInfo? {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent(name)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for file in ["model.safetensors", tokenizer] {
+            try Data([1]).write(to: dir.appendingPathComponent(file))
+        }
+        if let config { try Data(config.utf8).write(to: dir.appendingPathComponent("config.json")) }
+        return LatticeBridge.inspectModelDir(dir)
+    }
+
+    private let qwen3 = #"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}"#
+
+    func testQwen3EmbeddingUsesCatalogTask() throws {
+        let encoder = try inspect("Qwen3-Embedding-0.6B", qwen3)
+        XCTAssertTrue(encoder.canEmbedText)
+        XCTAssertFalse(encoder.supportsChat(useGPU: true))
+    }
+
+    func testQwen3DecoderKeepsChat() throws {
+        let decoder = try inspect("Qwen3-0.6B", qwen3)
+        XCTAssertTrue(decoder.supportsChat(useGPU: false))
+        XCTAssertFalse(decoder.isEmbedding)
+    }
+
+    func testDeclaredChatFamilySurvivesE5InUUID() throws {
+        let model = try inspect("E5AAAAAA-AAAA-4AAA-9AAA-AAAAAAAAAAAA", #"""
+        {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24},
+         "vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#)
+        XCTAssertTrue(model.supportsChat(useGPU: false))
+        XCTAssertTrue(model.canTrain)
+        XCTAssertEqual(model.imageAlignment, 32)
+    }
+
+    func testBGENameKeepsTheRightTokenizer() throws {
+        let chat = try inspect("bge-export", #"{"text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#)
+        XCTAssertTrue(chat.hasTokenizer)
+        XCTAssertTrue(chat.canTrain)
+        XCTAssertTrue(try inspect("BGE-small-en-v1.5", nil, tokenizer: "vocab.txt").canEmbedText)
+    }
+
+    func testChatInMiniLMFolderUsesTokenizerJSON() throws {
+        let name = "all-MiniLM-L6-v2"
+        let config = #"{"model_type":"bert","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let chat = try inspect(name, config)
+        XCTAssertTrue(chat.supportsChat(useGPU: false))
+        XCTAssertTrue(chat.canTrain)
+        XCTAssertFalse(chat.canEmbedText)
+        XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"))
+    }
+
+    func testChatInBGEFolderUsesTokenizerJSON() throws {
+        let config = #"{"model_type":"gemma4"}"#
+        for name in ["bge-base-en-v1.5", "bge-small-en-v1.5", "bge-large-en-v1.5"] {
+            let chat = try inspect(name, config)
+            XCTAssertTrue(chat.supportsChat(useGPU: false), name)
+            XCTAssertFalse(chat.canEmbedText, name)
+            XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"), name)
+        }
+    }
+
+    func testTextFamilyOverridesFolderWithoutAddingEncoders() throws {
+        for family in ["bert", "roberta", "xlm-roberta", "camembert", "embedding_gemma2", "embedding_gemma2_text"] {
+            let model = try inspect("local", #"{"model_type":"qwen3_5","text_config":{"model_type":"\#(family)"}}"#)
+            XCTAssertEqual(model.format, .embedding, family)
+            XCTAssertFalse(model.canEmbedText, family)
+            XCTAssertFalse(model.canServeEmbeddings, family)
+        }
+        for family in ["gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text"] {
+            XCTAssertTrue(try inspect("demo-embedding", #"{"model_type":"\#(family)"}"#).supportsChat(useGPU: false), family)
+        }
+    }
+
+    func testNonStringNestedTypeUsesRootOnlyForClassification() throws {
+        let model = try inspect("demo-e5", #"{"model_type":"qwen3_5","text_config":{"model_type":7,"num_hidden_layers":24}}"#)
+        XCTAssertTrue(model.supportsChat(useGPU: false))
+        XCTAssertFalse(model.canTrain)
+    }
+
+    func testFallbackUsesWholeFolderWords() throws {
+        for name in ["stage5", "mybge", "gteaway", "nonembedding", "minilms", "E5AAAAAA-AAAA-4AAA-9AAA-AAAAAAAAAAAA"] {
+            XCTAssertTrue(try inspect(name, nil).supportsChat(useGPU: false), name)
+        }
+        for name in ["E5-small", "txt_E5", "my-BGE", "GTE.v1", "MiniLM-local", "Qwen3-Embedding-demo", "EmbeddingGemma-v2"] {
+            XCTAssertEqual(try inspect(name, #"{"model_type":"unknown"}"#).format, .embedding, name)
+        }
+        XCTAssertEqual(try inspect("local-e5", "{").format, .embedding)
+    }
+
+    func testConfigReaderLeavesNonFileInputUntouched() throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close() }
+        let json = Data(#"{"torch_dtype":"float32"}"#.utf8)
+        try pipe.fileHandleForWriting.write(contentsOf: json)
+        try pipe.fileHandleForWriting.close()
+        let input = URL(fileURLWithPath: "/dev/fd/\(pipe.fileHandleForReading.fileDescriptor)")
+        XCTAssertNil(LatticeBridge.readConfig(input))
+        let reader = try FileHandle(forReadingFrom: input)
+        defer { try? reader.close() }
+        XCTAssertEqual(try reader.readToEnd(), json)
+    }
+
+    func testInspectSeparatesFormatFromConfiguredTextDtype() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent("all-minilm-l6-v2")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["model.safetensors", "vocab.txt"] {
+            try Data([1]).write(to: dir.appendingPathComponent(name))
+        }
+        let file = dir.appendingPathComponent("config.json")
+        for (json, expected) in [
+            ("{}", "Unknown"),
+            (#"{"dtype":"invalid"}"#, "Unknown"),
+            (#"{"torch_dtype":"float16","dtype":"fp16"}"#, "F16"),
+            (#"{"dtype":"bf16","torch_dtype":"float32"}"#, "Unknown"),
+            (#"{"dtype":null,"torch_dtype":"float32"}"#, "Unknown"),
+            (#"{"dtype":"fp32","text_config":{"dtype":false}}"#, "Unknown"),
+            (#"{"dtype":"f32","text_config":{}}"#, "F32"),
+            (#"{"dtype":"f32","text_config":{"dtype":"torch.bfloat16"}}"#, "BF16"),
+        ] {
+            try Data(json.utf8).write(to: file)
+            let model = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+            XCTAssertEqual(model.dtype, expected, json)
+            XCTAssertEqual(model.format, .embedding)
+        }
+        try Data([1]).write(to: root.appendingPathComponent("layer.q4"))
+        try Data(#"{"torch_dtype":"bfloat16"}"#.utf8).write(to: root.appendingPathComponent("config.json"))
+        let quantized = try XCTUnwrap(LatticeBridge.inspectModelDir(root))
+        XCTAssertEqual(quantized.format, .q4)
+        XCTAssertEqual(quantized.dtype, "BF16")
+    }
+
+    func testExitAloneCannotConfirmInstallation() {
+        for entry in curatedCatalog {
+            let id = entry.id
+            XCTAssertEqual(entry.source?.absoluteString, "https://huggingface.co/\(entry.repo)")
+            let config = DownloadConfig(canonicalName: id)
+            XCTAssertEqual(config.args, ["--model", id, "--download-only", "--json"])
+            let line = #"@@lattice {"ev":"download_done","model":"\#(id)","ok":true}"#
+            guard case .downloadDone(let ok) = LatticeEventParser.parse(line: line) else { return XCTFail(line) }
+            XCTAssertNil(config.failure(ok, exit: 0), id)
+            XCTAssertNotNil(config.failure(ok, exit: 1), id)
+            XCTAssertNotNil(config.failure(nil, exit: 0), id)
+            XCTAssertNotNil(config.failure(.init(model: "other", ok: true), exit: 0), id)
+            let failed = LatticeEvent.DownloadDone(model: id, ok: false, error: "offline")
+            XCTAssertEqual(config.failure(failed, exit: 1), "offline", id)
+            XCTAssertEqual(config.failure(failed, exit: 0), "offline", id)
+        }
+    }
+
+    @MainActor
+    func testFinalEventArrivesBeforeExitEvenWithoutNewline() async throws {
+        let handle = RunHandle()
+        let exit = expectation(description: "process completed")
+        var events: [String] = []
+        handle.onEvent = { event in
+            if case .downloadDone(let receipt) = event { events.append(receipt.model ?? "") }
+        }
+        handle.onExit = { code in
+            XCTAssertEqual(code, 0)
+            XCTAssertEqual(events, ["first", "last"])
+            exit.fulfill()
+        }
+        let lines = ["first", "last"].map { #"@@lattice {"ev":"download_done","model":"\#($0)","ok":true}"# }
+        try handle.start(.init(executable: URL(fileURLWithPath: "/usr/bin/printf"),
+                               arguments: ["%s", lines.joined(separator: "\n")], cwd: nil))
+        await fulfillment(of: [exit], timeout: 5)
+    }
+
+    func testImportMaterializesEverySnapshotFileBeforePublish() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let hub = root.appendingPathComponent("hub")
+        let source = hub.appendingPathComponent("snapshots/qwen3-embedding-4b", isDirectory: true)
+        let cache = root.appendingPathComponent("models")
+        let dest = cache.appendingPathComponent(source.lastPathComponent)
+        try fm.createDirectory(at: source.appendingPathComponent(".nested"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let blobs = hub.appendingPathComponent("blobs")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let index = #"{"weight_map":{"x":"shard.safetensors","y":"head.safetensors"}}"#
+        let files = [
+            ("config.json", "../../blobs/config", "{}"),
+            ("model.safetensors.index.json", blobs.appendingPathComponent("index").path, index),
+            ("shard.safetensors", "../../blobs/weights", "weights"),
+            ("head.safetensors", blobs.appendingPathComponent("head").path, "head"),
+            ("tokenizer.json", "actual.json", "{}"),
+            (".nested/extra", blobs.appendingPathComponent("extra").path, "extra")
+        ]
+        for (name, path, value) in files {
+            try Data(value.utf8).write(to: URL(fileURLWithPath: path, relativeTo: source))
+            try fm.createSymbolicLink(atPath: source.appendingPathComponent(name).path, withDestinationPath: path)
+        }
+        try LatticeBridge.importFolder(source, into: cache)
+        try fm.removeItem(at: hub)
+        for (name, _, value) in files {
+            let file = dest.appendingPathComponent(name)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType, .typeRegular)
+            XCTAssertEqual(try Data(contentsOf: file), Data(value.utf8))
+        }
+        XCTAssertEqual(LatticeBridge.weightBytes(in: dest), 11)
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dest)?.format, .embedding)
+    }
+
+    func testImportRefusesDirectoryBrokenAndCyclicLinksWithoutPublishing() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = root.appendingPathComponent("models")
+        let source = root.appendingPathComponent("snapshot")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try Data([1]).write(to: source.appendingPathComponent("model.safetensors"))
+        let link = source.appendingPathComponent("extra")
+        for target in [".", "missing", "extra"] {
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+            XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("regular files"))
+            }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), [])
+            try fm.removeItem(at: link)
+        }
+    }
+
+    func testImportThroughLinkedModelFolderUsesItsResolvedRoot() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let stored = root.appendingPathComponent("volume/model")
+        let selected = root.appendingPathComponent("chosen")
+        let cache = root.appendingPathComponent("library")
+        try fm.createDirectory(at: stored, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: stored.appendingPathComponent("config.json"))
+        try Data([1]).write(to: stored.appendingPathComponent("model.safetensors"))
+        try fm.createSymbolicLink(atPath: selected.path, withDestinationPath: stored.path)
+        try LatticeBridge.importFolder(selected, into: cache)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), ["chosen"])
+        XCTAssertEqual(LatticeBridge.weightBytes(in: cache.appendingPathComponent("chosen")), 1)
+    }
+
+    private func assertRefusedLink(_ source: URL, to target: URL, cache: URL, name: String = "model.safetensors") throws {
+        let fm = FileManager.default
+        try Data([1]).write(to: target)
+        let link = source.appendingPathComponent(name)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+        defer { try? fm.removeItem(at: link) }
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("regular files"))
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), [])
+    }
+
+    func testImportRejectsExternalLinksAndFalseSnapshotPaths() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let cache = root.appendingPathComponent("library")
+        let source = root.appendingPathComponent("other/rev")
+        let blob = root.appendingPathComponent("blobs/file")
+        let alias = root.appendingPathComponent("snapshots/alias")
+        for dir in [source, blob.deletingLastPathComponent(), alias.deletingLastPathComponent()] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try assertRefusedLink(source, to: root.appendingPathComponent("outside"), cache: cache)
+        try assertRefusedLink(source, to: blob, cache: cache)
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: source.path)
+        try assertRefusedLink(alias, to: blob, cache: cache)
+        try Data([1]).write(to: source.appendingPathComponent("model.safetensors"))
+        try assertRefusedLink(source, to: root.appendingPathComponent("notes"), cache: cache, name: ".sidecar")
+    }
+
+    func testImportRejectsSnapshotLinksBeyondTheBlobStore() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let cache = root.appendingPathComponent("library")
+        let source = root.appendingPathComponent("snapshots/rev")
+        let blobs = root.appendingPathComponent("blobs")
+        let lookalike = root.appendingPathComponent("blobs-evil")
+        let other = root.appendingPathComponent("other")
+        for dir in [source, blobs, lookalike, other] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try assertRefusedLink(source, to: other.appendingPathComponent("file"), cache: cache)
+        try assertRefusedLink(source, to: lookalike.appendingPathComponent("file"), cache: cache)
+        try fm.moveItem(at: blobs, to: root.appendingPathComponent("original"))
+        try fm.createSymbolicLink(atPath: blobs.path, withDestinationPath: lookalike.path)
+        try assertRefusedLink(source, to: blobs.appendingPathComponent("file"), cache: cache)
+    }
+
+    func testStagedImportValidatesShardsAndNeverReplaces() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cache = root.appendingPathComponent("models")
+        let source = root.appendingPathComponent("Qwen3-Embedding-4B")
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let dest = cache.appendingPathComponent("qwen3-embedding-4b")
+        let index = source.appendingPathComponent("model.safetensors.index.json")
+        try Data("{}".utf8).write(to: source.appendingPathComponent("config.json"))
+        try Data(#"{"weight_map":{"x":"../a.safetensors"}}"#.utf8).write(to: index)
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        try Data(#"{"weight_map":{"x":"a.safetensors","y":"b.safetensors"}}"#.utf8).write(to: index)
+        try Data([1]).write(to: source.appendingPathComponent("a.safetensors"))
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        let part = source.appendingPathComponent("b.safetensors")
+        try Data([2]).write(to: part)
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        XCTAssertFalse(fm.fileExists(atPath: dest.path))
+        try Data("{}".utf8).write(to: source.appendingPathComponent("tokenizer.json"))
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: source))
+        try LatticeBridge.importFolder(source, into: cache)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: cache.path), ["qwen3-embedding-4b"])
+        XCTAssertEqual(LatticeBridge.inspectModelDir(dest)?.format, .embedding)
+        try Data([3]).write(to: part)
+        XCTAssertThrowsError(try LatticeBridge.importFolder(source, into: cache))
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("b.safetensors")), Data([2]))
+    }
+}

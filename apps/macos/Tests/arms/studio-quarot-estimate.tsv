@@ -1,0 +1,3 @@
+apps/macos/Sources/LatticeStudio/Screens/QuantizeTab.swift	guard self == .quarot else { return nil }		QuantizationTests/testQuaRotEstimateIncludesDryRunsAndBothCatalogModels
+apps/macos/Sources/LatticeStudio/Screens/QuantizeTab.swift	, including dry runs,	,	QuantizationTests/testQuaRotEstimateIncludesDryRunsAndBothCatalogModels
+apps/macos/Sources/LatticeStudio/Screens/QuantizeTab.swift	13 GiB for qwen3.5-0.8b	29 GiB for qwen3.5-0.8b	QuantizationTests/testQuaRotEstimateIncludesDryRunsAndBothCatalogModels
