@@ -7,7 +7,8 @@
 //! ```
 //!
 //! When `--json` is set, emits a single `@@lattice {"ev":"embed_done",...}` line
-//! to stdout in addition to the human-readable summary.
+//! to stdout in addition to the human-readable summary. Add `--identity` to
+//! request the declared space of this batch. Full verification can read all weights.
 //!
 //! This is a native terminal tool built on a multi-threaded async runtime
 //! (`#[tokio::main]`), which is categorically unsupported on
@@ -22,20 +23,23 @@ mod cli {
     use std::str::FromStr;
     use std::time::Instant;
 
+    use lattice_embed::service::{EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
     use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
-    use lattice_embed::{EmbeddingModel, EmbeddingService, NativeEmbeddingService};
+    use lattice_embed::{
+        EmbedError, EmbeddingModel, EmbeddingRole, EmbeddingService, NativeEmbeddingService,
+    };
     use lattice_inference_core::InferenceError;
     use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
     use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
     use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part;
 
     const USAGE: &str = "\
-usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json]
+usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json [--identity]]
        embed --model <NAME> --download-only [--json]
        embed --image <PATH> [--image <PATH> ...] --vision-model-dir <DIR>
-             [--prompt <TEXT>] [--pooling mean_visual|last_token] [--metal] [--json]
+             [--prompt <TEXT>] [--pooling mean_visual|last_token] [--metal] [--json [--identity]]
        embed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>
-             [--image <PATH> ...] [--prompt <TEXT>] [--json]
+             [--image <PATH> ...] [--prompt <TEXT>] [--json [--identity]]
 
 Generate embeddings for one or more text strings, or one or more images.
 --image and --text are mutually exclusive.
@@ -65,15 +69,58 @@ image options:
 
 common options:
   --json           Emit a structured @@lattice {\"ev\":\"embed_done\",...} line to stdout.
+  --identity       With --json, include the batch space (Full v1 or unavailable).
+                   May read all weights. Not valid with --download-only.
   -h, --help       Print this help and exit.
 ";
 
+    #[derive(Default)]
+    struct Output {
+        json: bool,
+        identity: bool,
+        space: Option<EmbeddingSpaceIdentity>,
+    }
+
+    impl Output {
+        fn bind(
+            &mut self,
+            batch: IdentifiedEmbeddings,
+            count: usize,
+        ) -> lattice_embed::Result<Vec<Vec<f32>>> {
+            if batch.embeddings.len() != count || batch.backends.len() != count {
+                return Err(EmbedError::InferenceFailed(
+                    "identity batch count mismatch".into(),
+                ));
+            }
+            self.space = Some(match &self.space {
+                Some(previous) if !previous.known_match(&batch.identity) => {
+                    EmbeddingSpaceIdentity::Unavailable
+                }
+                _ => batch.identity,
+            });
+            Ok(batch.embeddings)
+        }
+
+        fn space_json(&self) -> serde_json::Value {
+            match &self.space {
+                Some(EmbeddingSpaceIdentity::Known(id)) if id.mode() == IdentityMode::Full => {
+                    serde_json::json!({"status": "known", "id": id.to_string()})
+                }
+                _ => serde_json::json!({"status": "unavailable"}),
+            }
+        }
+    }
+
+    fn failure(message: impl std::fmt::Display) -> ExitCode {
+        eprintln!("ERROR: {message}");
+        ExitCode::FAILURE
+    }
+
     #[tokio::main]
     pub(crate) async fn main() -> ExitCode {
-        run().await.unwrap_or_else(|message| {
-            eprintln!("ERROR: {message}\n\n{USAGE}");
-            ExitCode::FAILURE
-        })
+        run()
+            .await
+            .unwrap_or_else(|message| failure(format_args!("{message}\n\n{USAGE}")))
     }
 
     async fn run() -> Result<ExitCode, String> {
@@ -84,7 +131,7 @@ common options:
         let mut prompt = String::new();
         let mut pooling_arg: Option<String> = None;
         let mut use_metal = false;
-        let mut emit_json = false;
+        let mut output = Output::default();
         let mut download_only = false;
 
         let mut args = std::env::args().skip(1);
@@ -101,7 +148,8 @@ common options:
                 "--prompt" => prompt = value()?,
                 "--pooling" => pooling_arg = Some(value()?),
                 "--metal" => use_metal = true,
-                "--json" => emit_json = true,
+                "--json" => output.json = true,
+                "--identity" => output.identity = true,
                 "--download-only" => download_only = true,
                 "--help" | "-h" => {
                     eprintln!("{USAGE}");
@@ -111,6 +159,11 @@ common options:
             }
         }
 
+        if output.identity && (!output.json || download_only) {
+            return Err(
+                "--identity requires --json and cannot be used with --download-only".into(),
+            );
+        }
         if !images.is_empty()
             && (download_only
                 || matches!(model_name.as_deref(), Some("qwen3.5-0.8b" | "qwen3.5-2b")))
@@ -141,17 +194,18 @@ common options:
                 if pooling_arg.is_some() || use_metal {
                     return Err("EmbeddingGemma 2 images do not accept --pooling or --metal".into());
                 }
-                return Ok(match gemma_images(&images, dir, &prompt, emit_json) {
-                    Ok(status) => status,
-                    Err(err) => {
-                        eprintln!("ERROR: EmbeddingGemma 2 image embedding failed: {err}");
-                        ExitCode::FAILURE
-                    }
-                });
+                return Ok(
+                    gemma_images(&images, dir, &prompt, output).unwrap_or_else(|err| {
+                        failure(format_args!(
+                            "EmbeddingGemma 2 image embedding failed: {err}"
+                        ))
+                    }),
+                );
             }
-            return Ok(run_image_mode(
-                &images, dir, &prompt, pooling, use_metal, emit_json,
-            ));
+            return Ok(
+                run_image_mode(&images, dir, &prompt, pooling, use_metal, output)
+                    .unwrap_or_else(failure),
+            );
         }
 
         if !download_only && texts.is_empty() {
@@ -193,7 +247,7 @@ common options:
                     ExitCode::FAILURE
                 }
             };
-            if emit_json {
+            if output.json {
                 println!("@@lattice {receipt}");
             }
             return Ok(status);
@@ -215,16 +269,21 @@ common options:
         let service = NativeEmbeddingService::with_model(model);
 
         let t0 = Instant::now();
-        let embeddings = match service.embed(&texts, model).await {
-            Ok(e) => e,
-            Err(err) => {
-                eprintln!("ERROR: embedding failed: {err}");
-                return Ok(ExitCode::FAILURE);
-            }
+        let result = if output.identity {
+            service
+                .embed_identified(&texts, model, EmbeddingRole::Generic)
+                .await
+                .and_then(|batch| output.bind(batch, texts.len()))
+        } else {
+            service.embed(&texts, model).await
+        };
+        let embeddings = match result {
+            Ok(rows) => rows,
+            Err(err) => return Ok(failure(format_args!("embedding failed: {err}"))),
         };
         let elapsed_ms = t0.elapsed().as_millis();
 
-        Ok(report(model, &embeddings, elapsed_ms, false, emit_json))
+        Ok(report(model, &embeddings, elapsed_ms, false, output))
     }
 
     fn report(
@@ -232,14 +291,16 @@ common options:
         embeddings: &[Vec<f32>],
         elapsed_ms: u128,
         images: bool,
-        emit_json: bool,
+        output: Output,
     ) -> ExitCode {
         let Some(first) = embeddings.first() else {
-            eprintln!("ERROR: service returned zero embeddings");
-            return ExitCode::FAILURE;
+            return failure("service returned zero embeddings");
         };
 
         let dims = first.len();
+        if output.identity && (dims == 0 || embeddings.iter().any(|row| row.len() != dims)) {
+            return failure("inconsistent embedding dimensions");
+        }
         let count = embeddings.len();
 
         // Build NxN pairwise cosine matrix.
@@ -264,7 +325,7 @@ common options:
             eprintln!("  [{i}] {}", vals.join("  "));
         }
 
-        if emit_json {
+        if output.json {
             // Build preview: first 8 dims of each vector.
             let preview: Vec<_> = embeddings.iter().map(|row| &row[..dims.min(8)]).collect();
             let mut obj = serde_json::json!({
@@ -278,6 +339,9 @@ common options:
             });
             if images {
                 obj["images"] = count.into();
+            }
+            if output.identity {
+                obj["space"] = output.space_json();
             }
             println!("@@lattice {obj}");
         }
@@ -311,7 +375,7 @@ common options:
         images: &[String],
         dir: &str,
         prompt: &str,
-        emit_json: bool,
+        output: Output,
     ) -> Result<ExitCode, InferenceError> {
         eprintln!("Loading EmbeddingGemma 2 checkpoint from {dir}...");
         let model = EmbeddingGemma2Model::from_model_dir(std::path::Path::new(dir))?;
@@ -338,7 +402,7 @@ common options:
             embeddings.append(&mut rows);
         }
         let elapsed_ms = t0.elapsed().as_millis();
-        Ok(report(dir, &embeddings, elapsed_ms, true, emit_json))
+        Ok(report(dir, &embeddings, elapsed_ms, true, output))
     }
 
     /// `--image` mode: pool one embedding per image through a loaded
@@ -352,56 +416,115 @@ common options:
         prompt: &str,
         pooling: PoolingStrategy,
         use_metal: bool,
-        emit_json: bool,
-    ) -> ExitCode {
+        mut output: Output,
+    ) -> Result<ExitCode, String> {
         eprintln!("Loading vision-language checkpoint from {vision_model_dir}...");
-        let model =
-            match VisionEmbeddingModel::from_directory(std::path::Path::new(vision_model_dir)) {
-                Ok(m) => m,
-                Err(err) => {
-                    eprintln!("ERROR: failed to load vision-language checkpoint: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
+        let dir = std::path::Path::new(vision_model_dir);
+        let model = if output.identity {
+            VisionEmbeddingModel::from_directory_identified(dir)
+        } else {
+            VisionEmbeddingModel::from_directory(dir)
+        }
+        .map_err(|err| format!("failed to load vision-language checkpoint: {err}"))?;
         let dims = model.dimensions();
         eprintln!("Dimensions: {dims}");
-        eprintln!("Images:     {}", images.len());
-        eprintln!();
+        eprintln!("Images:     {}\n", images.len());
 
         let t0 = Instant::now();
-        let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(images.len());
+        let mut embeddings = Vec::with_capacity(images.len());
         for path in images {
-            let bytes = match std::fs::read(path) {
-                Ok(b) => b,
-                Err(err) => {
-                    eprintln!("ERROR: failed to read image '{path}': {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let result = if use_metal {
-                model.embed_image_metal(&bytes, prompt, pooling)
-            } else {
-                model.embed_image(&bytes, prompt, pooling)
-            };
-            let embedding = match result {
-                Ok(v) => v,
-                Err(err) if use_metal => {
-                    eprintln!(
-                        "ERROR: Metal embedding failed for '{path}': {err}\n\
+            let bytes = std::fs::read(path)
+                .map_err(|err| format!("failed to read image '{path}': {err}"))?;
+            let failed = |err| {
+                if use_metal {
+                    format!(
+                        "Metal embedding failed for '{path}': {err}\n\
                          Falling back to the CPU path is not automatic -- rerun without \
                          --metal if that is what you want."
-                    );
-                    return ExitCode::FAILURE;
-                }
-                Err(err) => {
-                    eprintln!("ERROR: embedding failed for '{path}': {err}");
-                    return ExitCode::FAILURE;
+                    )
+                } else {
+                    format!("embedding failed for '{path}': {err}")
                 }
             };
-            embeddings.push(embedding);
+            if output.identity {
+                let batch = if use_metal {
+                    model.embed_image_metal_identified(&bytes, prompt, pooling)
+                } else {
+                    model.embed_image_identified(&bytes, prompt, pooling)
+                }
+                .map_err(failed)?;
+                let rows = output.bind(batch, 1).map_err(|err| err.to_string())?;
+                if rows[0].len() != dims {
+                    return Err(format!("unexpected image output width for '{path}'"));
+                }
+                embeddings.extend(rows);
+            } else {
+                let row = if use_metal {
+                    model.embed_image_metal(&bytes, prompt, pooling)
+                } else {
+                    model.embed_image(&bytes, prompt, pooling)
+                }
+                .map_err(failed)?;
+                embeddings.push(row);
+            }
         }
         let elapsed_ms = t0.elapsed().as_millis();
-        report(vision_model_dir, &embeddings, elapsed_ms, true, emit_json)
+        Ok(report(
+            vision_model_dir,
+            &embeddings,
+            elapsed_ms,
+            true,
+            output,
+        ))
+    }
+
+    #[test]
+    fn only_consistent_full_batches_report_a_space() {
+        use EmbeddingSpaceIdentity::{Known, Unavailable};
+        use lattice_arch::embedding_space::KnownEmbeddingSpaceId;
+        let id = KnownEmbeddingSpaceId::from_digest(IdentityMode::Full, [1; 32]);
+        let other = KnownEmbeddingSpaceId::from_digest(IdentityMode::Full, [2; 32]);
+        let header = KnownEmbeddingSpaceId::from_digest(IdentityMode::Header, [1; 32]);
+        let batch = |identity| IdentifiedEmbeddings {
+            embeddings: vec![vec![1.0]],
+            identity,
+            backends: vec![None],
+        };
+        let request = || Output {
+            json: true,
+            identity: true,
+            space: None,
+        };
+        let missing = serde_json::json!({"status":"unavailable"});
+        let known = serde_json::json!({"status":"known","id":id.to_string()});
+        for (ids, expected) in [
+            (vec![], &missing),
+            (vec![Unavailable, Unavailable], &missing),
+            (vec![Known(header)], &missing),
+            (vec![Known(id), Known(id)], &known),
+            (vec![Known(id), Known(other), Known(id)], &missing),
+            (vec![Known(id), Unavailable, Known(id)], &missing),
+            (vec![Unavailable, Known(id)], &missing),
+        ] {
+            let mut output = request();
+            for next in ids {
+                assert_eq!(output.bind(batch(next), 1).unwrap(), [vec![1.0]]);
+            }
+            assert_eq!(&output.space_json(), expected);
+        }
+        let mut output = request();
+        assert!(output.bind(batch(Known(id)), 2).is_err());
+        assert!(output.bind(batch(Known(id)), 0).is_err());
+        let mut bad = batch(Known(id));
+        bad.backends.clear();
+        assert!(output.bind(bad, 1).is_err());
+        assert!(output.space.is_none());
+        for rows in [vec![], vec![vec![]], vec![vec![1.0], vec![]]] {
+            assert_eq!(
+                report("test", &rows, 0, false, request()),
+                ExitCode::FAILURE
+            );
+        }
     }
 }
 
