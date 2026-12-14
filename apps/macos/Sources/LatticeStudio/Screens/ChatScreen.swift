@@ -179,6 +179,17 @@ struct ChatScreen: View {
 
     // MARK: - Settings inspector (inline; binds directly to store)
 
+    private func inspectorHeading(_ title: Text, top: CGFloat = Theme.Space.lg) -> some View {
+        title
+            .font(Theme.Fonts.sectionLabel)
+            .tracking(Theme.Space.labelTracking)
+            .foregroundStyle(Theme.Palette.textTertiary)
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.top, top)
+            .padding(.bottom, Theme.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     @ViewBuilder
     private var settingsInspector: some View {
         ScrollView(.vertical, showsIndicators: false) {
@@ -202,26 +213,13 @@ struct ChatScreen: View {
 
                 // ── TARGET ──────────────────────────────────────────────────────────
 
-                Text("TARGET")
-                    .font(Theme.Fonts.sectionLabel)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.bottom, Theme.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                inspectorHeading(Text("TARGET"), top: 0)
 
                 VStack(spacing: 0) {
                     // Model picker — menu (may have many options; segmented would overflow)
                     let names = pickerNames
-                    ParamRowMenu(
-                        label: "Model",
-                        options: names,
-                        selection: Binding(
-                            get: { store.chatSelectedModelName },
-                            set: { store.chatSelectedModelName = $0 }
-                        )
-                    )
-                    .disabled(names.isEmpty || (names.count == 1 && names.first == store.chatSelectedModelName))
+                    ParamRowMenu(label: "Model", options: names, selection: $store.chatSelectedModelName)
+                        .disabled(names.isEmpty || (names.count == 1 && names.first == store.chatSelectedModelName))
 
                     // Backend — segmented CPU/GPU (two options; segmented is correct)
                     ParamRowPicker(
@@ -336,14 +334,7 @@ struct ChatScreen: View {
 
                 // ── THINK ──────────────────────────────────────────────────────────
 
-                Text("THINK")
-                    .font(Theme.Fonts.sectionLabel)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.top, Theme.Space.lg)
-                    .padding(.bottom, Theme.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                inspectorHeading(Text("THINK"))
 
                 VStack(spacing: 0) {
                     // Think on/off — when off, a closed <think></think> is injected so the model
@@ -353,13 +344,10 @@ struct ChatScreen: View {
                             .font(Theme.Fonts.bodyStrong)
                             .foregroundStyle(Theme.Palette.textPrimary)
                         Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { store.chatEnableThinking },
-                            set: { store.chatEnableThinking = $0 }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(Theme.Palette.signal)
+                        Toggle("", isOn: $store.chatEnableThinking)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(Theme.Palette.signal)
                     }
                     .frame(height: Theme.Space.rowHeightComfortable)
                     .padding(.horizontal, Theme.Space.lg)
@@ -385,75 +373,26 @@ struct ChatScreen: View {
 
                 // ── DECODE PARAMS ──────────────────────────────────────────────────
 
-                Text("DECODE")
-                    .font(Theme.Fonts.sectionLabel)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.top, Theme.Space.lg)
-                    .padding(.bottom, Theme.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                inspectorHeading(Text("DECODE"))
 
                 VStack(spacing: 0) {
                     // Temperature — real flag: --temperature (default 0.7)
-                    ParamRowField(
-                        label: "Temperature",
-                        text: Binding(
-                            get: { store.chatTempText },
-                            set: { store.chatTempText = $0 }
-                        ),
-                        placeholder: "0.7"
-                    )
+                    ParamRowField(label: "Temperature", text: $store.chatTempText, placeholder: "0.7")
 
                     // Top-k — real flag: --top-k (default 50)
-                    ParamRowField(
-                        label: "Top-k",
-                        text: Binding(
-                            get: { store.chatTopKText },
-                            set: { store.chatTopKText = $0 }
-                        ),
-                        placeholder: "50"
-                    )
+                    ParamRowField(label: "Top-k", text: $store.chatTopKText, placeholder: "50")
 
                     // Top-p — real flag: --top-p (default 0.9)
-                    ParamRowField(
-                        label: "Top-p",
-                        text: Binding(
-                            get: { store.chatTopPText },
-                            set: { store.chatTopPText = $0 }
-                        ),
-                        placeholder: "0.9"
-                    )
+                    ParamRowField(label: "Top-p", text: $store.chatTopPText, placeholder: "0.9")
 
                     // Repetition penalty — real flag: --repetition-penalty (default 1.1)
-                    ParamRowField(
-                        label: "Rep penalty",
-                        text: Binding(
-                            get: { store.chatRepPenaltyText },
-                            set: { store.chatRepPenaltyText = $0 }
-                        ),
-                        placeholder: "1.1"
-                    )
+                    ParamRowField(label: "Rep penalty", text: $store.chatRepPenaltyText, placeholder: "1.1")
 
                     // Max tokens — real flag: --max-tokens (default 2048 answer budget)
-                    ParamRowField(
-                        label: "Max tokens",
-                        text: Binding(
-                            get: { store.chatMaxTokensText },
-                            set: { store.chatMaxTokensText = $0 }
-                        ),
-                        placeholder: "2048"
-                    )
+                    ParamRowField(label: "Max tokens", text: $store.chatMaxTokensText, placeholder: "2048")
 
                     // Seed — real flag: --seed (empty = non-deterministic)
-                    ParamRowField(
-                        label: "Seed",
-                        text: Binding(
-                            get: { store.chatSeedText },
-                            set: { store.chatSeedText = $0 }
-                        ),
-                        placeholder: "random"
-                    )
+                    ParamRowField(label: "Seed", text: $store.chatSeedText, placeholder: "random")
                 }
                 .instrumentPanel()
                 .padding(.horizontal, Theme.Space.lg)
