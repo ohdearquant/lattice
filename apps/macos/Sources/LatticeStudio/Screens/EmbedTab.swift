@@ -150,10 +150,24 @@ struct EmbedTab: View {
     }
 }
 
+extension LatticeEvent.EmbedDone {
+    func cutNotice(for pair: (Int, Int)) -> String? {
+        guard let counts = token_counts, counts.indices.contains(pair.0), counts.indices.contains(pair.1) else { return nil }
+        let cuts = [pair.0, pair.1].compactMap { i -> String? in
+            guard counts[i].embedded < counts[i].before_truncation else { return nil }
+            return "Item \(i + 1) was cut to \(counts[i].embedded) tokens."
+        }
+        guard !cuts.isEmpty else { return nil }
+        let scope = cuts.count == 1 ? "that limit" : "those limits"
+        return cuts.joined(separator: " ") + " Text beyond \(scope) didn’t count toward this score."
+    }
+}
+
 private struct Comparison: View {
     let result: LatticeEvent.EmbedDone
     let labels: [String]
     @State private var selected: (Int, Int)?
+    @State private var showTokenCounts = false
 
     var body: some View {
         OpaquePanel {
@@ -180,11 +194,26 @@ private struct Comparison: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    if let notice = result.cutNotice(for: pair) {
+                        Label(notice, systemImage: "scissors")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     matrix(scores, pair)
                     Text("Select a cell to inspect two items. Scores near 1 mean more alike. Zero means the vectors are perpendicular. Negative scores point in opposing directions. Compare within this run.")
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
+                }
+                if let counts = result.token_counts {
+                    Toggle("Show token counts", isOn: $showTokenCounts).toggleStyle(.checkbox)
+                    if showTokenCounts {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(counts.indices, id: \.self) { i in
+                                Text("Item \(i + 1) used \(counts[i].embedded) of \(counts[i].before_truncation) tokens")
+                            }
+                            Text("Counts include any special tokens added during tokenization.").foregroundStyle(Theme.Palette.inkDim)
+                        }
+                    }
                 }
                 if let rows = result.preview {
                     DisclosureGroup("Vector preview · first \(min(8, result.dims)) values") {

@@ -385,12 +385,12 @@ final class AppStore {
 
     @discardableResult
     func launch(_ bin: LatticeBinary, args: [String], kind: RunKind, model: String, totalSteps: Int? = nil,
-                prepared: LiveRun? = nil) -> LiveRun {
+                prepared: LiveRun? = nil, resolved: LaunchSpec? = nil) -> LiveRun {
         let run = prepared ?? LiveRun(kind: kind, modelName: model)
         guard begin(run) else { return run }
         run.totalSteps = totalSteps
 
-        guard let spec = LatticeBridge.launchSpec(bin, args: args) else {
+        guard let spec = resolved ?? LatticeBridge.launchSpec(bin, args: args) else {
             run.status = .failed
             run.appendLog("error: could not resolve `\(bin.binName)` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR.")
             return run
