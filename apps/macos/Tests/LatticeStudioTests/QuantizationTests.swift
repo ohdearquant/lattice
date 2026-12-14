@@ -84,6 +84,57 @@ final class QuantizationTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testFailedPreparationLeavesExistingStagingAlone() async throws {
+        for method in [QuantMethod.q4, .quarot] {
+            let config = QuantConfig(modelDir: try source(), method: method)
+            try fm.createDirectory(at: config.outputDir, withIntermediateDirectories: false)
+            try fm.createDirectory(at: config.staging, withIntermediateDirectories: false)
+            let marker = config.staging.appendingPathComponent("keep")
+            let bytes = Data("unrelated".utf8)
+            try bytes.write(to: marker)
+
+            let store = AppStore(restoringSession: false)
+            store.startQuantize(config)
+            let run = try XCTUnwrap(store.lastQuant)
+            let recorded = expectation(description: "Preparation failure recorded")
+            run.onComplete = { _ in recorded.fulfill() }
+            await fulfillment(of: [recorded], timeout: 5)
+
+            XCTAssertNil(run.inputBytes)
+            XCTAssertNotNil(run.failureReason)
+            XCTAssertEqual(store.runs.map(\.status), [.failed])
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: config.outputDir.path), [])
+            XCTAssertEqual(try? Data(contentsOf: marker), bytes)
+        }
+    }
+
+    @MainActor
+    func testFailedOrCancelledConversionCleansPreparedStaging() async throws {
+        for method in [QuantMethod.q4, .quarot] {
+            for cancelled in [false, true] {
+                let config = QuantConfig(modelDir: try source(), method: method, seed: 7)
+                let store = AppStore(restoringSession: false)
+                let run = LiveRun(kind: method == .q4 ? .quantizeQ4 : .quantizeQuaRot,
+                                  modelName: config.modelDir.lastPathComponent)
+                XCTAssertTrue(store.begin(run))
+                run.quant = config
+                run.inputBytes = try config.prepare()
+                try write(config, manifest: method == .q4 ? #"[{"file":"w.q4"}]"# :
+                          #"{"quarot_seed":7,"tensors":[{"file":"w.q4"}]}"#)
+                run.cancelled = cancelled
+                let recorded = expectation(description: "Conversion failure recorded")
+                run.onComplete = { _ in recorded.fulfill() }
+                store.finish(run, code: cancelled ? 0 : 1)
+                await fulfillment(of: [recorded], timeout: 5)
+
+                XCTAssertEqual(store.runs.map(\.status), [.failed])
+                XCTAssertFalse(fm.fileExists(atPath: config.staging.path))
+                XCTAssertFalse(fm.fileExists(atPath: config.outputDir.path))
+            }
+        }
+    }
+
     func testShardsCountOnceAndMissingInputsStopBeforeStaging() throws {
         let dir = try source()
         let index = dir.appendingPathComponent("model.safetensors.index.json")
