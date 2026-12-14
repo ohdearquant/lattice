@@ -1,8 +1,6 @@
-//! Argument-validation tests for `embed` image and download modes.
+//! Offline tests for `embed` image and download modes.
 //!
-//! Drives the compiled binary directly (no model loading, no network) so
-//! these cover the hand-rolled arg loop's validation branches without
-//! needing a real vision-language checkpoint.
+//! The compiled binary runs against local fixtures. The full vision parity test is opt-in.
 
 use std::process::Command;
 
@@ -123,6 +121,10 @@ fn help_still_works_with_no_arguments_related_to_image_mode() {
     assert!(stderr.contains("--image"), "stderr: {stderr}");
     assert!(stderr.contains("--vision-model-dir"), "stderr: {stderr}");
     assert!(stderr.contains("--metal"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--model embeddinggemma-2 --vision-model-dir"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -187,4 +189,235 @@ fn chat_download_names_do_not_become_encoders() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--image cannot be combined"));
+}
+
+#[test]
+fn value_flags_require_an_argument() {
+    for name in [
+        "--image",
+        "--model",
+        "--vision-model-dir",
+        "--prompt",
+        "--pooling",
+        "--text",
+    ] {
+        let r = embed_cmd().arg(name).output().unwrap();
+        assert!(!r.status.success() && r.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&r.stderr)
+                .starts_with(&format!("ERROR: {name} requires an argument\n"))
+        );
+    }
+}
+
+#[test]
+fn gemma_images_reject_qwen_options_before_loading() {
+    for flags in [
+        &["--pooling", "mean_visual"][..],
+        &["--pooling", "last_token"],
+        &["--metal"],
+    ] {
+        let output = embed_cmd()
+            .args([
+                "--model",
+                "embeddinggemma-2",
+                "--image",
+                "a.png",
+                "--vision-model-dir",
+                "missing",
+                "--json",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.starts_with("ERROR: EmbeddingGemma 2 images do not accept --pooling or --metal"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(feature = "image")]
+#[path = "../src/service/native/identity/gemma_fixture.rs"]
+mod gemma_fixture;
+
+#[cfg(feature = "image")]
+mod images {
+    use super::{embed_cmd, gemma_fixture};
+    use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
+    use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
+    use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
+    use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part::{Image, Text};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
+
+    fn png(folder: &Path, name: &str, color: [u8; 3]) -> PathBuf {
+        let path = folder.join(name);
+        image::RgbImage::from_pixel(4, 4, image::Rgb(color))
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    fn batch(dir: &Path, paths: &[&Path]) -> Command {
+        let mut cmd = embed_cmd();
+        cmd.env("LATTICE_OFFLINE", "1")
+            .args(["--json", "--vision-model-dir"])
+            .arg(dir);
+        for path in paths {
+            cmd.arg("--image").arg(path);
+        }
+        cmd
+    }
+
+    fn check(cmd: &mut Command, dir: &Path, rows: &[Vec<f32>]) {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let event: serde_json::Value =
+            serde_json::from_str(stdout.strip_prefix("@@lattice ").unwrap()).unwrap();
+        assert_eq!(event.as_object().unwrap().len(), 8);
+        assert_eq!(event["ev"], "embed_done");
+        assert_eq!(event["model"], dir.to_str().unwrap());
+        assert_eq!(event["dims"], rows[0].len());
+        assert_eq!(event["count"], rows.len());
+        assert_eq!(event["images"], rows.len());
+        assert!(event["ms"].is_u64());
+        for (key, expected) in [
+            (
+                "preview",
+                rows.iter().map(|r| r[..8].to_vec()).collect::<Vec<_>>(),
+            ),
+            (
+                "cosine",
+                rows.iter()
+                    .map(|a| {
+                        rows.iter()
+                            .map(|b| lattice_embed::utils::cosine_similarity(a, b))
+                            .collect()
+                    })
+                    .collect(),
+            ),
+        ] {
+            let actual: Vec<Vec<f32>> = serde_json::from_value(event[key].clone()).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(a.len(), b.len());
+                assert!(
+                    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5),
+                    "{key}: {a:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemma_images_refuse_bad_inputs_and_text_only_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        gemma_fixture::write_checkpoint(dir);
+        let path = png(dir, "input.png", [0, 0, 0]);
+        let refuses = |reason: &str| {
+            let r = batch(dir, &[&path])
+                .args(["--model", "embeddinggemma-2"])
+                .output()
+                .unwrap();
+            assert!(!r.status.success() && r.stdout.is_empty());
+            let error = String::from_utf8_lossy(&r.stderr);
+            assert!(error.contains(reason), "{error}");
+        };
+        refuses("declares no image token layout");
+        let mut bytes = fs::read(&path).unwrap();
+        fs::write(&path, []).unwrap();
+        refuses("encoded image is empty");
+        // Replace the RGB8 IHDR dimensions and their CRC, leaving the tiny payload intact.
+        bytes[16..20].copy_from_slice(&8193u32.to_be_bytes());
+        bytes[20..24].copy_from_slice(&8192u32.to_be_bytes());
+        bytes[29..33].copy_from_slice(&0x120a3630u32.to_be_bytes());
+        fs::write(&path, bytes).unwrap();
+        refuses("8193x8192");
+        fs::write(&path, b"bad").unwrap();
+        refuses("encoded image decode failed");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        refuses("exceeds 64 MiB");
+    }
+
+    #[test]
+    fn image_mode_still_defaults_to_qwen35() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(dir, false, 512).unwrap();
+        let model = VisionEmbeddingModel::from_directory(dir).unwrap();
+        let path = png(dir, "a.png", [128, 64, 32]);
+        let bytes = fs::read(&path).unwrap();
+        for (flags, pooling) in [
+            (&[][..], PoolingStrategy::MeanVisualTokens),
+            (&["--pooling", "last_token"], PoolingStrategy::LastToken),
+        ] {
+            let row = model.embed_image(&bytes, "a", pooling).unwrap();
+            check(
+                batch(dir, &[&path]).args(["--prompt", "a"]).args(flags),
+                dir,
+                &[row],
+            );
+        }
+        let late = batch(dir, &[&path, &dir.join("missing.png")])
+            .args(["--prompt", "a"])
+            .output()
+            .unwrap();
+        assert!(!late.status.success() && late.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&late.stderr).contains("missing.png"));
+    }
+
+    #[test]
+    #[ignore = "requires a local vision checkpoint in LATTICE_EMBEDDINGGEMMA2_MODEL_DIR"]
+    fn gemma_image_order_and_prompt_match_direct_cpu_calls() {
+        let dir = PathBuf::from(std::env::var_os("LATTICE_EMBEDDINGGEMMA2_MODEL_DIR").unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let b = png(tmp.path(), "b.png", [0, 0, 255]);
+        let a = png(tmp.path(), "a.png", [255, 0, 0]);
+        for prompt in ["", " find: blue\n"] {
+            let model = EmbeddingGemma2Model::from_model_dir(&dir).unwrap();
+            let rows = [&b, &a].map(|path| {
+                let image = Image(
+                    EmbeddingGemma2Rgb8Image::from_encoded(&fs::read(path).unwrap()).unwrap(),
+                );
+                let parts = if prompt.is_empty() {
+                    vec![image]
+                } else {
+                    vec![Text(prompt.into()), image]
+                };
+                model
+                    .encode_parts_at_widths(&parts, &[model.dimensions()], &mut || false)
+                    .unwrap()
+                    .embeddings
+                    .remove(0)
+            });
+            drop(model);
+            assert!(
+                rows[0][..8]
+                    .iter()
+                    .zip(&rows[1])
+                    .any(|(a, b)| (a - b).abs() > 1e-4)
+            );
+            let mut cmd = batch(&dir, &[&b, &a]);
+            cmd.args(["--model", "embeddinggemma-2"]);
+            if !prompt.is_empty() {
+                cmd.args(["--prompt", prompt]);
+            }
+            check(&mut cmd, &dir, &rows);
+        }
+    }
 }

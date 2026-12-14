@@ -1,4 +1,4 @@
-//! CLI tool for generating text embeddings using lattice-embed.
+//! CLI tool for generating text and image embeddings using lattice-embed.
 //!
 //! # Usage
 //!
@@ -24,18 +24,18 @@ mod cli {
 
     use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
     use lattice_embed::{EmbeddingModel, EmbeddingService, NativeEmbeddingService};
-
-    fn usage(msg: &str) -> ExitCode {
-        eprintln!("ERROR: {msg}\n");
-        eprintln!("{USAGE}");
-        ExitCode::FAILURE
-    }
+    use lattice_inference_core::InferenceError;
+    use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
+    use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
+    use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part;
 
     const USAGE: &str = "\
 usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json]
        embed --model <NAME> --download-only [--json]
        embed --image <PATH> [--image <PATH> ...] --vision-model-dir <DIR>
              [--prompt <TEXT>] [--pooling mean_visual|last_token] [--metal] [--json]
+       embed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>
+             [--image <PATH> ...] [--prompt <TEXT>] [--json]
 
 Generate embeddings for one or more text strings, or one or more images.
 --image and --text are mutually exclusive.
@@ -54,9 +54,10 @@ text options:
 
 image options:
   --image <PATH>         Path to a PNG or JPEG file to embed. Repeat for multiple images.
-  --vision-model-dir <DIR>  Directory of a Qwen3.5 vision-language checkpoint (required
-                            with --image).
-  --prompt <TEXT>        Text prompt assembled around each image. Default: empty.
+  --vision-model-dir <DIR>  Local checkpoint directory. The default is Qwen3.5.
+  --model embeddinggemma-2  CPU only. Up to 64 MiB per image. Omit --metal and --pooling.
+  --prompt <TEXT>        For EmbeddingGemma 2, nonempty text goes before each image.
+                         For Qwen3.5, text is assembled around the image. Default: empty.
   --pooling <STRATEGY>   mean_visual (default) or last_token.
   --metal                Run the ViT forward pass on the Metal GPU instead of the CPU.
                          Fails with a clear error (no silent CPU fallback) if no Metal
@@ -69,8 +70,13 @@ common options:
 
     #[tokio::main]
     pub(crate) async fn main() -> ExitCode {
-        let args: Vec<String> = std::env::args().collect();
+        run().await.unwrap_or_else(|message| {
+            eprintln!("ERROR: {message}\n\n{USAGE}");
+            ExitCode::FAILURE
+        })
+    }
 
+    async fn run() -> Result<ExitCode, String> {
         let mut model_name: Option<String> = None;
         let mut texts: Vec<String> = Vec::new();
         let mut images: Vec<String> = Vec::new();
@@ -78,110 +84,78 @@ common options:
         let mut prompt = String::new();
         let mut pooling_arg: Option<String> = None;
         let mut use_metal = false;
-        let mut emit_json: bool = false;
-        let mut download_only: bool = false;
+        let mut emit_json = false;
+        let mut download_only = false;
 
-        let mut i = 1;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--model" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        return usage("--model requires an argument");
-                    };
-                    model_name = Some(v.clone());
-                }
-                "--text" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        return usage("--text requires an argument");
-                    };
-                    texts.push(v.clone());
-                }
-                "--image" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        return usage("--image requires an argument");
-                    };
-                    images.push(v.clone());
-                }
-                "--vision-model-dir" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        return usage("--vision-model-dir requires an argument");
-                    };
-                    vision_model_dir = Some(v.clone());
-                }
-                "--prompt" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        return usage("--prompt requires an argument");
-                    };
-                    prompt = v.clone();
-                }
-                "--pooling" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        return usage("--pooling requires an argument");
-                    };
-                    pooling_arg = Some(v.clone());
-                }
-                "--metal" => {
-                    use_metal = true;
-                }
-                "--json" => {
-                    emit_json = true;
-                }
-                "--download-only" => {
-                    download_only = true;
-                }
+        let mut args = std::env::args().skip(1);
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or_else(|| format!("{flag} requires an argument"))
+            };
+            match flag.as_str() {
+                "--model" => model_name = Some(value()?),
+                "--text" => texts.push(value()?),
+                "--image" => images.push(value()?),
+                "--vision-model-dir" => vision_model_dir = Some(value()?),
+                "--prompt" => prompt = value()?,
+                "--pooling" => pooling_arg = Some(value()?),
+                "--metal" => use_metal = true,
+                "--json" => emit_json = true,
+                "--download-only" => download_only = true,
                 "--help" | "-h" => {
                     eprintln!("{USAGE}");
-                    return ExitCode::SUCCESS;
+                    return Ok(ExitCode::SUCCESS);
                 }
-                other => return usage(&format!("unknown argument: {other}")),
+                other => return Err(format!("unknown argument: {other}")),
             }
-            i += 1;
         }
 
         if !images.is_empty()
             && (download_only
                 || matches!(model_name.as_deref(), Some("qwen3.5-0.8b" | "qwen3.5-2b")))
         {
-            return usage("--image cannot be combined with a download or a chat model slug");
+            return Err("--image cannot be combined with a download or a chat model slug".into());
         }
         if !images.is_empty() && !texts.is_empty() {
-            return usage("--image and --text are mutually exclusive");
+            return Err("--image and --text are mutually exclusive".into());
         }
         if !images.is_empty() && vision_model_dir.is_none() {
-            return usage("--vision-model-dir is required with --image");
+            return Err("--vision-model-dir is required with --image".into());
         }
         if images.is_empty() && vision_model_dir.is_some() {
-            return usage("--vision-model-dir requires --image");
+            return Err("--vision-model-dir requires --image".into());
         }
         let pooling = match pooling_arg.as_deref() {
             None | Some("mean_visual") => PoolingStrategy::MeanVisualTokens,
             Some("last_token") => PoolingStrategy::LastToken,
             Some(other) => {
-                return usage(&format!(
+                return Err(format!(
                     "--pooling must be 'mean_visual' or 'last_token', got '{other}'"
                 ));
             }
         };
 
-        if !images.is_empty() {
-            return run_image_mode(
-                &images,
-                vision_model_dir.as_deref().unwrap(),
-                &prompt,
-                pooling,
-                use_metal,
-                emit_json,
-            );
+        if let Some(dir) = vision_model_dir.as_deref() {
+            if model_name.as_deref() == Some("embeddinggemma-2") {
+                if pooling_arg.is_some() || use_metal {
+                    return Err("EmbeddingGemma 2 images do not accept --pooling or --metal".into());
+                }
+                return Ok(match gemma_images(&images, dir, &prompt, emit_json) {
+                    Ok(status) => status,
+                    Err(err) => {
+                        eprintln!("ERROR: EmbeddingGemma 2 image embedding failed: {err}");
+                        ExitCode::FAILURE
+                    }
+                });
+            }
+            return Ok(run_image_mode(
+                &images, dir, &prompt, pooling, use_metal, emit_json,
+            ));
         }
 
         if !download_only && texts.is_empty() {
-            return usage("at least one --text argument is required");
+            return Err("at least one --text argument is required".into());
         }
 
         let model = model_name
@@ -222,11 +196,11 @@ common options:
             if emit_json {
                 println!("@@lattice {receipt}");
             }
-            return status;
+            return Ok(status);
         }
 
         let Ok(model) = model else {
-            return usage(&format!(
+            return Err(format!(
                 "--model '{}' is not a recognised embedding model",
                 model_name.unwrap_or_default()
             ));
@@ -245,35 +219,38 @@ common options:
             Ok(e) => e,
             Err(err) => {
                 eprintln!("ERROR: embedding failed: {err}");
-                return ExitCode::FAILURE;
+                return Ok(ExitCode::FAILURE);
             }
         };
         let elapsed_ms = t0.elapsed().as_millis();
 
-        if embeddings.is_empty() {
+        Ok(report(model, &embeddings, elapsed_ms, false, emit_json))
+    }
+
+    fn report(
+        model: impl std::fmt::Display,
+        embeddings: &[Vec<f32>],
+        elapsed_ms: u128,
+        images: bool,
+        emit_json: bool,
+    ) -> ExitCode {
+        let Some(first) = embeddings.first() else {
             eprintln!("ERROR: service returned zero embeddings");
             return ExitCode::FAILURE;
-        }
+        };
 
-        let dims = embeddings[0].len();
+        let dims = first.len();
         let count = embeddings.len();
 
         // Build NxN pairwise cosine matrix.
-        let mut cosine: Vec<Vec<f32>> = Vec::with_capacity(count);
-        for i in 0..count {
-            let mut row = Vec::with_capacity(count);
-            for j in 0..count {
-                let sim = lattice_embed::utils::cosine_similarity(&embeddings[i], &embeddings[j]);
-                row.push(sim);
-            }
-            cosine.push(row);
-        }
-
-        // Build preview: first 8 dims of each vector.
-        let preview_len = dims.min(8);
-        let preview: Vec<Vec<f32>> = embeddings
+        let cosine: Vec<Vec<_>> = embeddings
             .iter()
-            .map(|e| e[..preview_len].to_vec())
+            .map(|a| {
+                embeddings
+                    .iter()
+                    .map(|b| lattice_embed::utils::cosine_similarity(a, b))
+                    .collect()
+            })
             .collect();
 
         eprintln!("=== Embedding Results ===");
@@ -288,7 +265,9 @@ common options:
         }
 
         if emit_json {
-            let obj = serde_json::json!({
+            // Build preview: first 8 dims of each vector.
+            let preview: Vec<_> = embeddings.iter().map(|row| &row[..dims.min(8)]).collect();
+            let mut obj = serde_json::json!({
                 "ev": "embed_done",
                 "model": model.to_string(),
                 "dims": dims,
@@ -297,10 +276,69 @@ common options:
                 "preview": preview,
                 "ms": elapsed_ms,
             });
+            if images {
+                obj["images"] = count.into();
+            }
             println!("@@lattice {obj}");
         }
 
         ExitCode::SUCCESS
+    }
+
+    fn read_gemma_image(path: &str) -> Result<EmbeddingGemma2Rgb8Image, InferenceError> {
+        use std::io::Read;
+
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let invalid =
+            |err: std::io::Error| InferenceError::InvalidInput(format!("reading '{path}': {err}"));
+        let too_large = || InferenceError::InvalidInput(format!("image '{path}' exceeds 64 MiB"));
+        let file = std::fs::File::open(path).map_err(invalid)?;
+        let len = file.metadata().map_err(invalid)?.len();
+        if len > LIMIT {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::with_capacity(len as usize + 1);
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(invalid)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(too_large());
+        }
+        EmbeddingGemma2Rgb8Image::from_encoded(&bytes)
+    }
+
+    fn gemma_images(
+        images: &[String],
+        dir: &str,
+        prompt: &str,
+        emit_json: bool,
+    ) -> Result<ExitCode, InferenceError> {
+        eprintln!("Loading EmbeddingGemma 2 checkpoint from {dir}...");
+        let model = EmbeddingGemma2Model::from_model_dir(std::path::Path::new(dir))?;
+        let dims = model.dimensions();
+        eprintln!("Dimensions: {dims}");
+        eprintln!("Images:     {}\n", images.len());
+        let t0 = Instant::now();
+        let mut parts = Vec::with_capacity(2);
+        if !prompt.is_empty() {
+            parts.push(EmbeddingGemma2Part::Text(prompt.to_owned()));
+        }
+        let mut embeddings = Vec::with_capacity(images.len());
+        for path in images {
+            parts.push(EmbeddingGemma2Part::Image(read_gemma_image(path)?));
+            let mut rows = model
+                .encode_parts_at_widths(&parts, &[dims], &mut || false)?
+                .embeddings;
+            parts.pop();
+            if rows.len() != 1 || rows[0].len() != dims {
+                return Err(InferenceError::Inference(
+                    "unexpected EmbeddingGemma 2 image output shape".into(),
+                ));
+            }
+            embeddings.append(&mut rows);
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        Ok(report(dir, &embeddings, elapsed_ms, true, emit_json))
     }
 
     /// `--image` mode: pool one embedding per image through a loaded
@@ -363,49 +401,7 @@ common options:
             embeddings.push(embedding);
         }
         let elapsed_ms = t0.elapsed().as_millis();
-        let count = embeddings.len();
-
-        let mut cosine: Vec<Vec<f32>> = Vec::with_capacity(count);
-        for i in 0..count {
-            let mut row = Vec::with_capacity(count);
-            for j in 0..count {
-                let sim = lattice_embed::utils::cosine_similarity(&embeddings[i], &embeddings[j]);
-                row.push(sim);
-            }
-            cosine.push(row);
-        }
-        let preview_len = dims.min(8);
-        let preview: Vec<Vec<f32>> = embeddings
-            .iter()
-            .map(|e| e[..preview_len].to_vec())
-            .collect();
-
-        eprintln!("=== Embedding Results ===");
-        eprintln!("Dims:    {dims}");
-        eprintln!("Count:   {count}");
-        eprintln!("Elapsed: {elapsed_ms}ms");
-        eprintln!();
-        eprintln!("Pairwise cosine similarity:");
-        for (i, row) in cosine.iter().enumerate() {
-            let vals: Vec<String> = row.iter().map(|v| format!("{v:.4}")).collect();
-            eprintln!("  [{i}] {}", vals.join("  "));
-        }
-
-        if emit_json {
-            let obj = serde_json::json!({
-                "ev": "embed_done",
-                "model": vision_model_dir,
-                "dims": dims,
-                "count": count,
-                "images": count,
-                "cosine": cosine,
-                "preview": preview,
-                "ms": elapsed_ms,
-            });
-            println!("@@lattice {obj}");
-        }
-
-        ExitCode::SUCCESS
+        report(vision_model_dir, &embeddings, elapsed_ms, true, emit_json)
     }
 }
 
