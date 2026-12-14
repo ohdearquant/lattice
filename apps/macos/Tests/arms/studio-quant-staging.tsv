@@ -1,0 +1,3 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	guard run.inputBytes != nil || run.trainFile != nil else	guard run.quant != nil || run.trainFile != nil else	QuantizationTests/testFailedPreparationLeavesExistingStagingAlone
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	guard run.inputBytes != nil || run.trainFile != nil else	guard run.trainFile != nil else	QuantizationTests/testFailedOrCancelledConversionCleansPreparedStaging

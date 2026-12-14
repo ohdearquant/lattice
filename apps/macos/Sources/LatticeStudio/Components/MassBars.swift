@@ -35,16 +35,14 @@ struct MassBars: View {
     @State private var animationProgress: Double = 0.0  // 0→1
 
     private var ratio: Double {
-        beforeMB > 0 ? beforeMB / afterMB : 1.0
+        afterMB > 0 ? beforeMB / afterMB : 1.0
     }
 
     private var displayedRatio: Double {
         1.0 + (ratio - 1.0) * animationProgress
     }
 
-    private var afterFraction: Double {
-        beforeMB > 0 ? afterMB / beforeMB : 1.0
-    }
+    private var scale: Double { max(.leastNonzeroMagnitude, beforeMB, afterMB) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
@@ -57,44 +55,31 @@ struct MassBars: View {
             )
             .padding(.bottom, Theme.Space.xs)
 
-            // BEFORE bar (full width = reference)
+            // Scale both bars against the larger artifact.
             barRow(
                 label: beforeLabel,
                 size: beforeMB,
-                fraction: 1.0,
+                fraction: beforeMB / scale,
                 color: Theme.Palette.inkDim,
                 progress: animationProgress
             )
 
-            // AFTER bar (proportionally narrower)
             barRow(
                 label: afterLabel,
                 size: afterMB,
-                fraction: afterFraction,
+                fraction: afterMB / scale,
                 color: Theme.Palette.signal,
                 progress: animationProgress
             )
         }
-        .onAppear {
-            if animated {
-                if reduceMotion {
-                    animationProgress = 1.0
-                } else {
-                    withAnimation(.easeOut(duration: Theme.Motion.focus)) {
-                        animationProgress = 1.0
-                    }
-                }
-            } else {
-                animationProgress = 1.0
-            }
-        }
+        .onAppear { resetAndAnimate() }
         .onChange(of: beforeMB) { _, _ in resetAndAnimate() }
         .onChange(of: afterMB) { _, _ in resetAndAnimate() }
     }
 
     private func resetAndAnimate() {
         animationProgress = 0.0
-        if reduceMotion {
+        if reduceMotion || !animated {
             animationProgress = 1.0
         } else {
             withAnimation(.easeOut(duration: Theme.Motion.focus)) {
@@ -115,7 +100,7 @@ struct MassBars: View {
             Text(label)
                 .font(Theme.Fonts.cell)
                 .foregroundStyle(Theme.Palette.inkDim)
-                .frame(width: 40, alignment: .trailing)
+                .frame(width: 54, alignment: .trailing)
 
             // Bar track
             GeometryReader { geo in
@@ -139,15 +124,15 @@ struct MassBars: View {
                 .font(Theme.Fonts.cell)
                 .foregroundStyle(Theme.Palette.inkDim)
                 .monospacedDigit()
-                .frame(width: 64, alignment: .trailing)
+                .frame(width: 86, alignment: .trailing)
         }
     }
 
     private func formattedMB(_ mb: Double) -> String {
         if mb >= 1024 {
-            String(format: "%.2f GB", mb / 1024.0)
+            String(format: "%.2f GiB", mb / 1024.0)
         } else {
-            String(format: "%.0f MB", mb)
+            String(format: "%.0f MiB", mb)
         }
     }
 }

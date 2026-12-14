@@ -1,13 +1,13 @@
 import XCTest
-@testable import LatticeStudio
+@testable import Lattice
 
 final class LatticeEventsTests: XCTestCase {
 
     // MARK: - Regex compilation
 
     func testAllStaticPatternsCompile() {
-        XCTAssertNotNil(HumanLineParser.reTrainStepFull,  "reTrainStepFull failed to compile")
-        XCTAssertNotNil(HumanLineParser.reTrainStepNoVal, "reTrainStepNoVal failed to compile")
+        XCTAssertNotNil(HumanLineParser.reTrainStep,  "reTrainStep failed to compile")
+        XCTAssertNotNil(HumanLineParser.reTrainBaseline, "reTrainBaseline failed to compile")
         XCTAssertNotNil(HumanLineParser.reDoneFull,       "reDoneFull failed to compile")
         XCTAssertNotNil(HumanLineParser.reDoneNoVal,      "reDoneNoVal failed to compile")
         XCTAssertNotNil(HumanLineParser.reQuantLayer,     "reQuantLayer failed to compile")
@@ -25,7 +25,7 @@ final class LatticeEventsTests: XCTestCase {
             return XCTFail("expected trainStep")
         }
         XCTAssertEqual(s.step, 5)
-        XCTAssertEqual(s.loss, 3.9876, accuracy: 1e-9)
+        XCTAssertEqual(s.loss ?? .nan, 3.9876, accuracy: 1e-9)
         XCTAssertEqual(s.val_loss ?? 0, 4.4321, accuracy: 1e-9)
     }
 
@@ -35,7 +35,7 @@ final class LatticeEventsTests: XCTestCase {
             return XCTFail("expected trainStep")
         }
         XCTAssertEqual(s.step, 0)
-        XCTAssertEqual(s.loss, 4.1234, accuracy: 1e-9)
+        XCTAssertEqual(s.loss ?? .nan, 4.1234, accuracy: 1e-9)
         XCTAssertNil(s.val_loss)
     }
 
