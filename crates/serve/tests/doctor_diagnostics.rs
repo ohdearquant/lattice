@@ -16,7 +16,8 @@ fn model_command_error(command: &str, model: &Path) -> String {
 
 fn snapshot_error(cache: &Path, command: &str, name: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
-        .args([command, name])
+        .args(command.split_ascii_whitespace())
+        .arg(name)
         .env("LATTICE_MODEL_CACHE", cache)
         .env("LATTICE_OFFLINE", "1")
         .env("RUST_LOG", "off")
@@ -29,6 +30,54 @@ fn snapshot_error(cache: &Path, command: &str, name: &str) -> String {
 }
 
 #[test]
+fn quantize_checks_seed_then_warns_before_opening_the_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("absent");
+    let name = "qwen3.5-0.8b";
+    assert_eq!(
+        snapshot_error(&cache, "quantize --to q4 --seed 1", name),
+        "Error: --seed is only valid with --to q4-quarot\n"
+    );
+    let help = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .args(["quantize", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for flag in ["", "--dry-run"] {
+        let args = format!("quantize --to q4-quarot --seed 0 {flag}");
+        let error = snapshot_error(&cache, &args, name);
+        let (warning, reason) = error.split_once('\n').unwrap();
+        assert!(
+            warning.contains("13 GiB for qwen3.5-0.8b")
+                && warning.contains("29 GiB for qwen3.5-2b")
+        );
+        assert!(warning.contains("dry runs") && help.contains(warning));
+        assert_eq!(
+            reason,
+            format!("Error: {name} is not installed\nRun lattice pull {name}\n")
+        );
+    }
+    assert!(!cache.exists());
+}
+
+#[test]
+fn info_needs_a_name_and_prints_usage() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lattice"))
+        .arg("info")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("Usage: lattice info <NAME>")
+    );
+}
+
+#[test]
 fn offline_pull_and_named_chat_leave_an_absent_cache_absent() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("empty");
@@ -38,10 +87,17 @@ fn offline_pull_and_named_chat_leave_an_absent_cache_absent() {
         error.starts_with("Error: ") && error.contains("LATTICE_OFFLINE"),
         "{error}"
     );
-    assert_eq!(
-        snapshot_error(&cache, "chat", slug),
-        format!("Error: {slug} is not installed\nRun lattice pull {slug}\n")
-    );
+    for command in [
+        "chat",
+        "info",
+        "quantize --to q4",
+        "quantize --to q4 --dry-run",
+    ] {
+        assert_eq!(
+            snapshot_error(&cache, command, slug),
+            format!("Error: {slug} is not installed\nRun lattice pull {slug}\n")
+        );
+    }
     assert!(!cache.exists());
 }
 
@@ -56,12 +112,39 @@ fn a_corrupt_snapshot_requires_repair_before_named_chat() {
     let error = snapshot_error(dir.path(), "pull", slug);
     assert!(error.starts_with("Error: Checksum mismatch"), "{error}");
     assert_eq!(error.lines().count(), 1);
-    assert_eq!(
-        snapshot_error(dir.path(), "chat", slug),
-        format!("{error}Repair the cache before running lattice pull {slug}\n")
-    );
+    for command in [
+        "chat",
+        "info",
+        "quantize --to q4",
+        "quantize --to q4 --dry-run",
+    ] {
+        assert_eq!(
+            snapshot_error(dir.path(), command, slug),
+            format!("{error}Repair the cache before running lattice pull {slug}\n")
+        );
+    }
     assert_eq!(std::fs::read(first_pin).unwrap(), [0; 390]);
     assert_eq!(path.read_dir().unwrap().count(), 1);
+
+    let extra = path.join("extra.safetensors");
+    std::fs::write(&extra, b"invalid header").unwrap();
+    let error = snapshot_error(dir.path(), "info", slug);
+    assert!(
+        error.contains("unexpected snapshot entry") && error.contains("extra.safetensors"),
+        "{error}"
+    );
+    assert_eq!(snapshot_error(dir.path(), "quantize --to q4", slug), error);
+    assert_eq!(std::fs::read(&extra).unwrap(), b"invalid header");
+    #[cfg(unix)]
+    {
+        let control = path.join("bad\n\u{1b}file");
+        std::fs::rename(&extra, &control).unwrap();
+        let error = snapshot_error(dir.path(), "quantize --to q4-quarot --seed 42", slug);
+        assert!(error.contains(r"bad\n\u{1b}file") && !error.contains('\u{1b}'));
+        assert_eq!(std::fs::read(control).unwrap(), b"invalid header");
+    }
+    assert!(!dir.path().join("qwen3.5-0.8b-q4").exists());
+    assert!(!dir.path().join("qwen3.5-0.8b-quarot-q4").exists());
 }
 
 #[test]

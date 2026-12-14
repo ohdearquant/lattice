@@ -110,6 +110,34 @@ the general pull flags and registry design below for these commands.
    size-only shortcut.
    Keep `--model PATH` local and retain all existing chat options. Neither
    chat form starts a transfer. No HTTP behavior changes.
+4. `lattice info NAME` requires NAME and accepts the same five canonical names as `lattice pull SLUG`.
+   This decision takes precedence over “Show system/model/backend information” in the command tree.
+   Without NAME, print usage and exit unsuccessfully. Print no system or backend report. Accept no
+   path, revision or `decider-0.8b`. Verify NAME through decision 2. Every lookup re-reads and hashes
+   the whole snapshot, with the same cost and trust assumptions as decision 3. Use the same missing
+   and invalid cache diagnostics. Never start a transfer or change the cache.
+   Read the declared architecture from the first element of the top-level `architectures` array
+   in the bounded `config.json` reader. Require a non-empty string there. A missing or wrong-typed
+   value is invalid metadata. For tensor metadata use only the headers of the `.safetensors` files
+   listed in the snapshot's pinned catalog. Print the name, declared architecture, stored tensor
+   elements, tensor count and sorted distinct dtypes to stdout in that order, one field per line.
+   Count every stored tensor, including auxiliary tensors, using checked shape products and sums.
+   This gives no active parameter count or device or backend compatibility verdict. On invalid
+   metadata, an empty snapshot or overflow, report the error on stderr and exit unsuccessfully
+   without partial output.
+5. `lattice quantize NAME --to q4|q4-quarot [--seed U64] [--dry-run]` accepts the two names
+   in decision 3 and verifies them through decision 2. No download. Plain Q4 rejects a seed.
+   QuaRot requires an explicit decimal seed, uses the converter's default tolerance and probe
+   count and leaves its output unpromoted. Conversion does not certify quantization quality.
+   The destination is a sibling of the verified snapshot, `NAME-q4` or `NAME-quarot-q4`.
+   Dry run creates nothing. A write exclusively creates the destination and refuses any
+   existing entry. If a subsequent error leaves partial output, report its location and require
+   inspection before retrying. Print the output directory to stdout only on successful write.
+   The source snapshot keeps the tokenizer. The two standalone converters keep their flags.
+   Its output directory is used with `--model PATH`; the NAME forms of `chat`, `info` and
+   `pull` do not resolve it.
+   Before any QuaRot work starts, a dry run included, the command prints its estimated peak memory,
+   and its help text gives the same figures.
 
 #### Command tree
 
