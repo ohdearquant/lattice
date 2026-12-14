@@ -300,55 +300,6 @@ struct ChatTurn: Identifiable {
     var prefilledOpenThink: Bool = false
 }
 
-/// One A/B experiment pair (base column vs adapter column).
-struct ComparePair: Identifiable {
-    enum Side { case base, adapter }
-
-    let id = UUID()
-    let prompt: String           // raw user text (for display)
-    let baseLabel: String        // base model name, snapshotted at creation
-    let adapterLabel: String     // adapter name, snapshotted at creation
-    var baseText: String = ""
-    var baseTokS: Double? = nil
-    var baseDone: Bool = false
-    var adapterText: String = ""
-    var adapterTokS: Double? = nil
-    var adapterDone: Bool = false
-    var failed: Bool = false
-    var failureReason: String? = nil  // surface engine error when failed
-}
-
-/// Tracks which phase of an A/B run sequence is active.
-enum ABPhase { case idle, base, adapter }
-
-// MARK: - Eval compare domain models (owned by AppStore via evalComparePairs)
-
-/// One column in an N-way compare pair — holds the result for a single model/adapter slot.
-struct EvalColumn {
-    /// Display label snapshotted at pair creation: "model-name · adapter-name · device-tag".
-    /// Survives picker changes — labels never relabel a completed result.
-    let label: String
-    /// Accumulated token stream from gen_token events.
-    var text: String = ""
-    /// Final tok/s from the generation done event.
-    var tokS: Double? = nil
-    /// True once this column's run has completed (done or failed).
-    var done: Bool = false
-    /// True if the run failed AND produced no output (honest failure, not partial output).
-    var failed: Bool = false
-    /// Engine error message from the run log when failed == true. Honest-nil when unknown.
-    var failureReason: String? = nil
-}
-
-/// One N-way compare experiment — shared prompt, one EvalColumn per model/adapter slot.
-struct EvalComparePair: Identifiable {
-    let id = UUID()
-    /// Raw user prompt text (shown as the cell header in each column).
-    let prompt: String
-    /// One entry per slot at the time the pair was submitted. Immutable count; column content mutates.
-    var columns: [EvalColumn]
-}
-
 // MARK: - PPL measurement cache
 
 /// A single measured perplexity snapshot, keyed into AppStore.measuredPPL by modelID.

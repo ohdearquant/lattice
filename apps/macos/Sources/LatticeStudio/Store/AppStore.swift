@@ -112,38 +112,6 @@ final class AppStore {
     var chatAwaitingTurnID: UUID? = nil
     var chatUserStoppedTurnID: UUID? = nil
 
-    // MARK: - Hoisted Eval workspace state (Stage 1 — structural plumbing)
-
-    // Active tab in EvalScreen ("PPL" | "Compare" | "Similar").
-    var evalActiveTab: String = "PPL"
-    // Model selection (multi-select; survives navigation).
-    var evalSelectedModelNames: Set<String> = []
-    // Per-model adapter selection: modelName → adapterName.
-    var evalSelectedAdapterNames: [String: String] = [:]
-    // Generation knobs — separate from chat context; eval and chat are independent contexts.
-    var evalTempText: String = "0.7"
-    var evalMaxTokensText: String = "256"
-    var evalSeedText: String = ""
-    // Whether Compare tab generation should use the GPU Metal path.
-    // When true, each column dispatches to chat_metal (GPU Metal).
-    // When false, each column dispatches to generate_lora (CPU BF16).
-    // Honest-label contract: the label in EvalColumn.label is snapshotted at send time
-    // from the actual GenConfig.useGPU value so it always matches the binary that ran.
-    var evalUseGPU: Bool = false
-    // PPL corpus path (nil = use built-in default ~200-token corpus).
-    // Stored as a path string because URL is not directly @Observable-friendly.
-    var evalCorpusPath: String? = nil
-
-    // MARK: - Eval compare state (Stage 3 — N-way generation compare)
-
-    // Accumulated compare experiment pairs for the COMPARE tab.
-    // Each pair holds one EvalColumn per configured slot. Persists across navigation.
-    var evalComparePairs: [EvalComparePair] = []
-    // Index of the column currently being generated (0-based). -1 = idle.
-    var evalComparePhase: Int = -1
-    // ID of the pair currently being generated. nil = idle.
-    var evalCompareAwaitingPairID: UUID? = nil
-
     // MARK: - Hoisted PPL state (survives ModelsScreen teardown)
 
     /// Last measured perplexity per model ID. Keyed by ModelInfo.id (path).
