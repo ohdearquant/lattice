@@ -102,7 +102,8 @@ struct StripChart: View {
                 if let yVal = series.value(from: point) {
                     LineMark(
                         x: .value("Step", point.step),
-                        y: .value(series.label, yVal)
+                        y: .value(series.label, yVal),
+                        series: .value("Metric", series.label)
                     )
                     .foregroundStyle(Theme.Palette.signal)
                     .lineStyle(StrokeStyle(lineWidth: 1.5))
@@ -111,11 +112,12 @@ struct StripChart: View {
 
             // Val loss overlay (dashed, inkDim) when primary is .loss
             if series == .loss {
-                ForEach(validPoints.filter { $0.valLoss != nil }) { point in
+                ForEach(points) { point in
                     if let val = point.valLoss {
                         LineMark(
                             x: .value("Step", point.step),
-                            y: .value("VAL", val)
+                            y: .value("VAL", val),
+                            series: .value("Metric", "Held-out")
                         )
                         .foregroundStyle(Theme.Palette.inkDim.opacity(0.7))
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -167,12 +169,10 @@ struct StripChart: View {
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
                                 isDragging = true
-                                let xPos = value.location.x - geo.frame(in: .local).minX
-                                if let step: Int = proxy.value(atX: xPos) {
+                                if let frame = proxy.plotFrame,
+                                   let x: Double = proxy.value(atX: value.location.x - geo[frame].minX) {
                                     // Clamp to available range
-                                    let minStep = validPoints.first?.step ?? 0
-                                    let maxStep = validPoints.last?.step ?? 0
-                                    scrubStep = max(minStep, min(maxStep, step))
+                                    scrubStep = points.min { abs(Double($0.step) - x) < abs(Double($1.step) - x) }?.step
                                 }
                             }
                             .onEnded { _ in

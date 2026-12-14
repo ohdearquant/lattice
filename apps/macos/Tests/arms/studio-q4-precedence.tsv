@@ -1,0 +1,7 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	["model.safetensors", "model.safetensors.index.json"]	["model.safetensors.index.json"]	ModelLibraryTests/testPartialEngineDownloadDoesNotLookInstalled
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	["model.safetensors", "model.safetensors.index.json"]	["model.safetensors"]	ModelLibraryTests/testPartialEngineDownloadDoesNotLookInstalled
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	fm.fileExists(atPath: dir.appendingPathComponent($0).path)	names.contains($0)	ModelLibraryTests/testQ4NeedsARegularFileAndFollowsLinks
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	!hasSafetensors && files.contains	files.contains	ModelLibraryTests/testPartialEngineDownloadDoesNotLookInstalled
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	$0.pathExtension == "q4" && isFile($0)	isFile($0)	ModelLibraryTests/testQ4NeedsARegularFileAndFollowsLinks
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	$0.pathExtension == "q4" && isFile($0)	$0.pathExtension == "q4"	ModelLibraryTests/testQ4NeedsARegularFileAndFollowsLinks

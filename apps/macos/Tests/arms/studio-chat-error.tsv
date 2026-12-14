@@ -1,0 +1,5 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/LatticeEvents.swift	case "error":	case "rejected":	ChatAdapterTests/testRejectedChatTurnFinishesOnceAndKeepsTheSession
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	code = 1	code = 0	ChatAdapterTests/testRejectedChatTurnFinishesOnceAndKeepsTheSession
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	case .requestError(let message, _):	case .requestError(_, let message):	ChatAdapterTests/testRejectedChatTurnFinishesOnceAndKeepsTheSession
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	self.chatSessionHandle === h, !h.stopped	!h.stopped	ChatAdapterTests/testRetiredSessionCannotDeliverReadyTokensCompletionOrExitToReplacement

@@ -12,7 +12,7 @@ import SwiftUI
 //   - Matches against provided CommandSpec list (fuzzy prefix match)
 //   - Arguments after the command name appear as editable ArgChip tokens
 //   - onRun called with (command: String, args: [String])
-//   - ⏎ fires the first match; ⌫ removes last arg chip; ⎋ dismisses
+//   - ⏎ fires the selected match; ⌫ removes last arg chip; ⎋ dismisses
 //   - Corner radius: Theme.Radius.commandBar = 10px
 
 // MARK: - Command spec model
@@ -63,6 +63,50 @@ struct ArgChip: View {
     }
 }
 
+struct CommandInput {
+    var text = "" {
+        didSet {
+            let words = text.trimmingCharacters(in: .whitespaces).split(separator: " ")
+            let token = String(words.first ?? "")
+            if token != commandToken { selectedCommandIndex = 0 }
+            commandToken = token
+            typedArgs = words.dropFirst().map(String.init)
+        }
+    }
+    var selectedCommandIndex = 0
+    private(set) var commandToken = ""
+    private(set) var typedArgs: [String] = []
+
+    func matches(in commands: [CommandSpec]) -> [CommandSpec] {
+        let q = commandToken.lowercased()
+        guard !q.isEmpty else { return commands }
+        return commands.filter {
+            $0.title.lowercased().hasPrefix(q) ||
+            $0.title.lowercased().contains(q)
+        }
+    }
+
+    func row(in matches: [CommandSpec]) -> Int? {
+        matches.isEmpty ? nil : min(max(0, selectedCommandIndex), matches.count - 1)
+    }
+
+    mutating func move(by delta: Int, in matches: [CommandSpec]) {
+        guard let row = row(in: matches) else { return }
+        selectedCommandIndex = min(max(0, row + delta), matches.count - 1)
+    }
+
+    func active(in matches: [CommandSpec]) -> CommandSpec? {
+        row(in: matches).map { matches[$0] }
+    }
+
+    /// Merge typed args with command defaults (typed overrides defaults positionally).
+    func submit(in matches: [CommandSpec], to run: (String, [String]) -> Void) -> Bool {
+        guard let cmd = active(in: matches) else { return false }
+        run(cmd.title, typedArgs + cmd.args.dropFirst(typedArgs.count))
+        return true
+    }
+}
+
 // MARK: - CommandBar
 
 /// The floating ⌘K command palette. The only glass surface in the instrument.
@@ -85,54 +129,10 @@ struct CommandBar: View {
     let commands: [CommandSpec]
     let onRun: (String, [String]) -> Void
 
-    @State private var inputText: String = ""
-    @State private var resolvedArgs: [String] = []
-    @State private var selectedCommandIndex: Int = 0
+    @State private var input = CommandInput()
     @FocusState private var fieldFocused: Bool
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    // MARK: Parsing
-
-    private var tokens: [String] {
-        inputText
-            .trimmingCharacters(in: .whitespaces)
-            .split(separator: " ", omittingEmptySubsequences: true)
-            .map(String.init)
-    }
-
-    private var commandToken: String { tokens.first ?? "" }
-
-    private var typedArgs: [String] { Array(tokens.dropFirst()) }
-
-    private var filteredCommands: [CommandSpec] {
-        let q = commandToken.lowercased()
-        guard !q.isEmpty else { return commands }
-        return commands.filter {
-            $0.title.lowercased().hasPrefix(q) ||
-            $0.title.lowercased().contains(q)
-        }
-    }
-
-    private var activeCommand: CommandSpec? {
-        guard !filteredCommands.isEmpty else { return nil }
-        let idx = min(selectedCommandIndex, filteredCommands.count - 1)
-        return filteredCommands[idx]
-    }
-
-    /// Merge typed args with command defaults (typed overrides defaults positionally).
-    private var effectiveArgs: [String] {
-        guard let cmd = activeCommand else { return typedArgs }
-        var result = cmd.args
-        for (i, typed) in typedArgs.enumerated() {
-            if i < result.count {
-                result[i] = typed
-            } else {
-                result.append(typed)
-            }
-        }
-        return result
-    }
 
     // MARK: Body
 
@@ -151,24 +151,23 @@ struct CommandBar: View {
             }
             .onAppear {
                 fieldFocused = true
-                selectedCommandIndex = 0
-                inputText = ""
-                resolvedArgs = []
+                input = CommandInput()
             }
         }
     }
 
     private var palette: some View {
-        VStack(spacing: 0) {
+        let matches = input.matches(in: commands)
+        return VStack(spacing: 0) {
             // Input line
-            inputLine
+            inputLine(matches)
 
             // Divider
             Theme.Palette.hairline.frame(height: 1)
 
             // Results list
-            if !filteredCommands.isEmpty {
-                resultsList
+            if !matches.isEmpty {
+                resultsList(matches)
             } else {
                 noMatchRow
             }
@@ -204,8 +203,10 @@ struct CommandBar: View {
 
     // MARK: Input line
 
-    private var inputLine: some View {
-        HStack(spacing: Theme.Space.sm) {
+    private func inputLine(_ matches: [CommandSpec]) -> some View {
+        let activeCommand = input.active(in: matches)
+        let commandToken = input.commandToken
+        return HStack(spacing: Theme.Space.sm) {
             // ⌘K glyph
             Text("⌘")
                 .font(Theme.Fonts.readout)
@@ -222,21 +223,21 @@ struct CommandBar: View {
                 }
 
                 // Arg chips for typed args (beyond first token)
-                ForEach(Array(typedArgs.enumerated()), id: \.offset) { idx, arg in
+                ForEach(Array(input.typedArgs.enumerated()), id: \.offset) { idx, arg in
                     ArgChip(
                         text: arg,
                         isFocused: false,
                         onRemove: {
                             // Remove last word from input
-                            let parts = inputText.split(separator: " ").dropLast()
-                            inputText = parts.joined(separator: " ")
+                            let parts = input.text.split(separator: " ").dropLast()
+                            input.text = parts.joined(separator: " ")
                         }
                     )
                 }
 
                 // Placeholder arg hints (from command spec, beyond what's typed)
                 if let cmd = activeCommand {
-                    let hintArgs = cmd.args.dropFirst(typedArgs.count)
+                    let hintArgs = cmd.args.dropFirst(input.typedArgs.count)
                     ForEach(Array(hintArgs.enumerated()), id: \.offset) { _, hint in
                         Text(hint)
                             .font(Theme.Fonts.readout)
@@ -248,7 +249,7 @@ struct CommandBar: View {
             }
 
             // Actual text field (mono)
-            TextField("", text: $inputText)
+            TextField("", text: $input.text)
                 .font(Theme.Fonts.readout)
                 .foregroundStyle(Theme.Palette.ink)
                 .monospacedDigit()
@@ -260,11 +261,11 @@ struct CommandBar: View {
                     return .handled
                 }
                 .onKeyPress(.upArrow) {
-                    selectedCommandIndex = max(0, selectedCommandIndex - 1)
+                    input.move(by: -1, in: matches)
                     return .handled
                 }
                 .onKeyPress(.downArrow) {
-                    selectedCommandIndex = min(filteredCommands.count - 1, selectedCommandIndex + 1)
+                    input.move(by: 1, in: matches)
                     return .handled
                 }
 
@@ -279,12 +280,13 @@ struct CommandBar: View {
 
     // MARK: Results list
 
-    private var resultsList: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(filteredCommands.enumerated()), id: \.element.id) { idx, cmd in
-                commandRow(cmd: cmd, isSelected: idx == selectedCommandIndex)
+    private func resultsList(_ matches: [CommandSpec]) -> some View {
+        let selected = input.row(in: matches)
+        return VStack(spacing: 0) {
+            ForEach(Array(matches.enumerated()), id: \.element.id) { idx, cmd in
+                commandRow(cmd: cmd, isSelected: idx == selected)
                     .onTapGesture {
-                        selectedCommandIndex = idx
+                        input.selectedCommandIndex = idx
                         fireRun()
                     }
             }
@@ -342,13 +344,11 @@ struct CommandBar: View {
     // MARK: Actions
 
     private func fireRun() {
-        guard let cmd = activeCommand else { return }
-        onRun(cmd.title, effectiveArgs)
-        dismiss()
+        if input.submit(in: input.matches(in: commands), to: onRun) { dismiss() }
     }
 
     private func dismiss() {
-        inputText = ""
+        input.text = ""
         isPresented = false
     }
 }
@@ -365,6 +365,7 @@ extension CommandSpec {
         CommandSpec(title: "quantize", args: ["<model>"], description: "Quantize a model to Q4"),
         CommandSpec(title: "train", args: ["<model>"], description: "Fine-tune with LoRA"),
         CommandSpec(title: "inspect", args: ["<model>"], description: "Inspect model architecture"),
+        CommandSpec(title: "embed", args: ["<model>"], description: "Compare text or image embeddings"),
         CommandSpec(title: "get models", args: [], description: "Download or import a model"),
         CommandSpec(title: "stop", args: [], description: "Stop the current run"),
     ]

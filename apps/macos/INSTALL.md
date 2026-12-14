@@ -73,48 +73,28 @@ to step 2.
 
 ## 3. Get your first model
 
-The app opens on the **Models** screen. To add a model, open **Get Models**. There
-are three ways to add one.
+Open **Model library** in the sidebar. Search by name or task, or choose
+**Chat**, **Embed** or **On this Mac**.
 
-### Download an embedding model (one click)
+### Download from Hugging Face
 
-Embedding models power search and similarity. In the download section, pick one (for
-example `bge-small-en-v1.5`, about 130 MB) and click **Download**. The app fetches it,
-verifies its checksum, and shows it as installed.
+1. Try **Qwen3.5 · 0.8B** (about 1.76 GB) for chat or **MiniLM L6**
+   (about 90 MB) for text similarity.
+2. Choose **Download**. The engine verifies checksums for the selected model.
+   Use **Cancel** to stop a transfer or **Retry** after a failure.
+   Canceling a snapshot can leave partial files in a hidden folder named
+   `.<model>.part-<pid>-<sequence>` in your library (by default `~/.lattice/models`).
+3. Choose **Open** to chat or compare text. For images, use **…** on a downloaded
+   Qwen3.5 model and choose **Compare images**.
 
-### Import a chat model from HuggingFace
+Use **…** to copy the Hugging Face URL or, when online, open the model page.
 
-The generative chat models (the Qwen family) are added by importing a download from
-HuggingFace:
+### Import a local folder
 
-1. In the import section, click **Copy HF URL** next to a model. Start with
-   **qwen3.5-0.8b**, the smallest and fastest.
-2. Download the model files. The app copied a URL like
-   `https://huggingface.co/Qwen/Qwen3.5-0.8B`; the repository id is the part after
-   `huggingface.co/`. Download it with HuggingFace's CLI:
-
-   ```bash
-   pip install -U "huggingface_hub[cli]"
-   huggingface-cli download Qwen/Qwen3.5-0.8B --local-dir qwen3.5-0.8b
-   ```
-
-   or clone it directly (needs `git-lfs`):
-
-   ```bash
-   git clone https://huggingface.co/Qwen/Qwen3.5-0.8B
-   ```
-
-   Use whichever repository the app gave you. The **Copy HF URL** button is the
-   source of truth.
-3. Back in the app, choose **Import from Disk**, then **Import Model**, and select the
-   folder you downloaded. A model folder must contain `config.json` and at least one
-   `.safetensors` file. The app copies it into `~/.lattice/models`.
-
-### Import any model already on disk
-
-If you already have a model folder (a 16-bit model, a Q4-quantized model, or an
-embedding model), use **Import from Disk** directly. The same `config.json` plus
-`.safetensors` rule applies.
+Choose **Import folder…** even offline. Include `config.json`, the tokenizer, the
+safetensors weights and any shard index. For a catalog model, use the last part
+of its Hugging Face name (such as `Qwen3.5-0.8B`) as the folder name.
+Studio copies it to the library shown below the list. It won’t replace an existing folder.
 
 ---
 
