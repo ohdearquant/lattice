@@ -1066,16 +1066,21 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
                 set -eu
                 kind=$1
                 shift
-                [[ "$*" == "-c release --package-path apps/macos --disable-automatic-resolution"* ]] || exit 80
+                [[ $# == 8 && "$*" == "-c release --package-path apps/macos --disable-automatic-resolution "* ]] || exit 80
                 state=edited
                 if cmp -s base "Feature File.swift"; then state=base; fi
                 echo "$state $kind" >> calls
                 if [[ "$kind" == build ]]; then
+                    [[ "$6 $7 $8" == "--build-tests -Xswiftc -enable-testing" ]] || exit 82
                     [[ "$scenario" != "$state-build" ]] || exit 2
+                    if [[ "$state:$scenario" == edited:stale-binary ]]; then
+                        [[ ! -f GateTests.xctest ]] || exit 2
+                        echo "$assertion" > GateTests.xctest
+                    fi
                     if [[ "$state:$scenario" == edited:interrupt ]]; then kill -TERM "$PPID"; fi
                     exit 0
                 fi
-                [[ "$kind" == test && "$*" == *"--filter GateTests/testFlag"* ]] || exit 81
+                [[ "$kind" == test && "$6 $7 $8" == "--skip-build --filter GateTests/testFlag"* ]] || exit 81
                 pass="Test Case '-[LatticeStudioTests.GateTests testFlag]' passed (0.001 seconds)."
                 if [[ "$state" == base ]]; then
                     [[ "$scenario" != missing ]] || exit 0
@@ -1088,6 +1093,7 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
                     survives) echo "$pass"; exit 0 ;;
                     different) echo "${assertion/testFlag/testOther}" ;;
                     crash) echo "unexpected signal" ;;
+                    stale-binary) cat GateTests.xctest ;;
                     *) echo "$assertion" ;;
                 esac
                 exit 1
@@ -1139,6 +1145,14 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
                     self.assertNotIn("edited test", calls)
                 else:
                     self.assertIn(f"arm 1 {self.path} {self.name}: SURVIVED", log)
+
+    def test_failed_rebuild_never_uses_the_previous_failing_test_binary(self):
+        rows = [self.arm(), self.arm("value = 12121", "value = 0")]
+        log, calls, _, _ = self.check("stale-binary", rows)
+        self.assertEqual(calls.splitlines(), ["base build", "base test", "edited build", "edited test", "edited build"])
+        self.assertIn(f"arm 1 {self.path} {self.name}: KILLED", log)
+        self.assertIn(f"arm 2 {self.path} {self.name}: build failed", log)
+        self.assertEqual(log.count(self.assertion), 1)
 
     def test_deletion_and_literal_replacement_quote_the_evidence_and_restore(self):
         new = 'value = "$0 & [x] $(echo ok)"'

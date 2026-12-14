@@ -33,8 +33,10 @@ done < "$1"
 ((count > 0)) || fail "no controls in $1"
 
 flags=(-c release --package-path apps/macos --disable-automatic-resolution)
-swift build "${flags[@]}"
-swift test "${flags[@]}" --filter "$filter" > "$work/base" 2>&1 || { cat "$work/base"; fail "baseline failed"; }
+build_tests=(swift build "${flags[@]}" --build-tests -Xswiftc -enable-testing)
+run_tests=(swift test "${flags[@]}" --skip-build --filter)
+"${build_tests[@]}"
+"${run_tests[@]}" "$filter" > "$work/base" 2>&1 || { cat "$work/base"; fail "baseline failed"; }
 for test in "${tests[@]}"; do
     grep -Eq "^Test Case '-\[([[:alnum:]_]+[.])?${test%/*} ${test#*/}]' passed " "$work/base" ||
         fail "baseline did not pass $test"
@@ -81,8 +83,8 @@ for ((i = 1; i <= count; i++)); do
         printf '%s' "${new[i]}"
         tail -c "+$after" "$work/original"
     } > "$active"
-    swift build "${flags[@]}" || fail "$label: build failed"
-    if ! swift test "${flags[@]}" --filter "$test" > "$work/test" 2>&1 &&
+    "${build_tests[@]}" || fail "$label: build failed"
+    if ! "${run_tests[@]}" "$test" > "$work/test" 2>&1 &&
         assertion=$(grep -Em1 ": error: -\[([[:alnum:]_]+[.])?${test%/*} ${test#*/}] : (XCT(Assert[[:alnum:]]*|Unwrap|Fail) failed([: ]|$)|failed - )" "$work/test"); then
         printf '%s\n' "$assertion"
         result=KILLED

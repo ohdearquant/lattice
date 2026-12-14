@@ -1,4 +1,5 @@
 # Source	Unique literal	Replacement	XCTest
+# Each row removes or replaces one line; the named test must then fail.
 apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift	        if metalChoice != nil { return }		ChatAdapterTests/testMetalTargetAndTurnKeepTheSelectedCopy
 apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift	        if let metalChoice { names.append(metalChoice.name) }		ChatAdapterTests/testMetalTargetAndTurnKeepTheSelectedCopy
 apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift	        if choices.isEmpty { choices = store.models.filter { $0.supportsChat(useGPU: true) } }		ChatAdapterTests/testOnlyQ4CopyHasAGPUChoiceUntilRemoved
