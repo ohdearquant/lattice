@@ -9,9 +9,6 @@ import AppKit
 //
 // HONEST DATA ONLY — status and log rows read through store.serveDisplay* accessors.
 // Empty states are shown verbatim; no placeholder rows or fabricated status ever reach the ship path.
-//
-// Note: each request is stateless — the serve loop resets KV state per call, so there is no
-// cross-turn prefix cache. The whole prompt is re-prefilled every request.
 
 struct ServeTab: View {
     @Bindable var store: AppStore
@@ -456,14 +453,11 @@ struct ServeTab: View {
                 // 4. Python block
                 CopyableCodeBlock(title: "Python \u{00B7} openai SDK", code: pythonText)
 
-                // 5. Honest footnote — stateless / no cross-turn prefix cache
-                Text(
-                    "Each request is stateless \u{2014} the serve loop resets KV state per call, " +
-                    "so there is no cross-turn prefix cache."
-                )
-                .font(Theme.Fonts.caption)
-                .foregroundStyle(Theme.Palette.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
+                // 5. Conversation history
+                Text("Send the conversation with each request. Qwen on Metal can reuse matching tokens at the start.")
+                    .font(Theme.Fonts.caption)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(Theme.Space.lg)
         }

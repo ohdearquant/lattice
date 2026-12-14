@@ -398,16 +398,14 @@ struct ChatScreen: View {
                 .padding(.horizontal, Theme.Space.lg)
 
                 // ── NOTE CARD ──────────────────────────────────────────────────────
-                // True statement: the serve loop resets KV state per turn — there is no
-                // cross-turn prefix cache. The GUI shows what the engine actually receives.
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("NO CROSS-TURN PROMPT CACHE")
+                    Text("Conversation history")
                         .font(Theme.Fonts.sectionLabel)
                         .textCase(.uppercase)
                         .tracking(Theme.Space.labelTracking)
                         .foregroundStyle(Theme.Palette.textTertiary)
-                    Text("Each turn is explicit. The GUI shows what the Rust engine actually receives.")
+                    Text("Chat includes earlier messages. Metal can reuse work when the prompt starts the same way. The count covers the whole prompt.")
                         .font(Theme.Fonts.caption)
                         .foregroundStyle(Theme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -740,7 +738,7 @@ struct ChatScreen: View {
     }
 
     // Honest per-turn telemetry as pills: hardware tag (plain) · tok/s (accent) · prompt · reasoning
-    // (only when > 0) · reply · total. No "cached" pill — there is no cross-turn prefix cache.
+    // (only when > 0) · reply · total. The done event omits the reuse count.
     @ViewBuilder
     private func metricsRow(_ turn: ChatTurn) -> some View {
         if let tps = turn.tokensPerSecond {

@@ -276,10 +276,7 @@ struct ChatTurn: Identifiable {
     var status: TurnStatus = .running
     var tokensPerSecond: Double? = nil
     /// Per-turn token accounting, captured from the engine done event at resolution.
-    /// `cachedInputTokens` is always 0 today: the serve loop resets the KV cache every turn,
-    /// so there is no cross-turn prefix cache. Surfaced honestly rather than hidden.
     var promptTokens: Int? = nil
-    var cachedInputTokens: Int = 0
     var reasoningTokens: Int? = nil
     var responseTokens: Int? = nil
     var totalMs: Double? = nil
