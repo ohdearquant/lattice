@@ -98,6 +98,16 @@ Score the training mean every step. Use up to three training and three held-out
 examples with a 64-token cap. Explain skipped examples and memorization. Restore
 defaults without losing the data folder. Only the Train button starts a run.
 
+When no folder is selected in Train, offer ‘Use sample data’ beside ‘Choose
+examples…’. Explain the task in plain language. The sample labels music X,
+gardening Q and baking Z. On selection, write the examples built into Studio
+to train.jsonl and valid.jsonl in Application Support/Lattice/DeskLabels.
+Reuse an intact pair. Leave changed files untouched and explain how to choose
+other examples. Selecting the sample leaves every setting alone. Applying
+the preset keeps the data. Only ‘Train adapter’ starts a run.
+A better score may just mean the model learned the answer format. Quality and
+training time aren’t guaranteed.
+
 Use the normal adapter library and save checks. Compare step zero with the
 final scored step of that run separately for training and held-out means. Keep
 the observed pairs in history. A lower training loss alone does not show

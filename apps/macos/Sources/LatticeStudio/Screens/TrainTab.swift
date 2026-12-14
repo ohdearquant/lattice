@@ -53,19 +53,26 @@ struct TrainTab: View {
                 preview(config)
                 HStack {
                     Button("Choose examples…", action: chooseDataFolder)
-                        .buttonStyle(LatticeSecondaryButtonStyle()).disabled(choosing)
                     if let folder = config.dataDir {
                         Text(folder.lastPathComponent).lineLimit(1).truncationMode(.middle).help(folder.path)
                         Spacer()
                         GatePill(.pass, label: config.hasValidation ? "Train + validation" : "Train only")
+                    } else {
+                        Button("Use sample data") { selectExamples(nil) }
                     }
-                }
+                }.buttonStyle(LatticeSecondaryButtonStyle()).disabled(choosing)
                 if let dataError { Text(dataError).foregroundStyle(Theme.Palette.error) }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Use one prompt and answer per line in train.jsonl. Add valid.jsonl to check on separate examples.")
-                    Text(#"{"prompt":"What is the capital of Japan?","completion":"Tokyo"}"#)
-                        .font(Theme.Fonts.codeFont).textSelection(.enabled)
-                }.foregroundStyle(Theme.Palette.inkDim)
+                    if config.dataDir == nil || config.usingSample {
+                        Text("DeskLabels teaches the model to answer X for music, Q for gardening and Z for baking.")
+                        Text("A better score may just mean the model learned the answer format. Quality and training time aren’t guaranteed.")
+                    }
+                    if !config.usingSample {
+                        Text("Use one prompt and answer per line in train.jsonl. Add valid.jsonl to check on separate examples.")
+                        Text(#"{"prompt":"What is the capital of Japan?","completion":"Tokyo"}"#)
+                            .font(Theme.Fonts.codeFont).textSelection(.enabled)
+                    }
+                }.foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 Divider()
                 HStack {
                     Text("Rank").font(Theme.Fonts.bodyStrong)
@@ -168,14 +175,17 @@ struct TrainTab: View {
         panel.canChooseFiles = false
         panel.message = "Choose the folder containing train.jsonl and, optionally, valid.jsonl."
         guard panel.runModal() == .OK, let folder = panel.url else { return }
+        selectExamples(folder)
+    }
+
+    private func selectExamples(_ folder: URL?) {
         choosing = true
         Task {
-            let (train, held) = await Task.detached {
-                (TrainConfig.hasData(folder, "train.jsonl"), TrainConfig.hasData(folder, "valid.jsonl"))
+            let files = await Task.detached {
+                TrainConfig.examples(folder, support: folder == nil ? AppStore.appSupportDir : nil)
             }.value
-            store.training.dataDir = train ? folder : nil
-            store.training.hasValidation = train && held
-            dataError = train ? nil : "Choose a folder with a readable, nonempty train.jsonl file."
+            store.training.useExamples(files)
+            dataError = files != nil ? nil : (folder == nil ? TrainConfig.sampleError : TrainConfig.folderError)
             choosing = false
         }
     }
