@@ -16,6 +16,12 @@ import XCTest
         window.center()
         window.orderFrontRegardless()
 
+        func value(_ node: NSObject, _ name: String) -> AnyObject? {
+            let selector = NSSelectorFromString(name)
+            guard node.responds(to: selector) else { return nil }
+            return node.perform(selector)?.takeUnretainedValue()
+        }
+
         var tree: [String] = []
         var names: [String?] = []
         for _ in 0..<40 {
@@ -24,20 +30,24 @@ import XCTest
             window.displayIfNeeded()
             tree.removeAll()
             names.removeAll()
-            var pending = NSAccessibility.unignoredChildren(from: window.accessibilityChildren() ?? [])
-            pending.append(host)
+            var level: [Any] = [window, host]
             var seen = Set<ObjectIdentifier>()
-            while let item = pending.popLast() {
-                guard let node = item as? NSAccessibilityProtocol else {
-                    tree.append(String(describing: type(of: item)))
-                    continue
+            for _ in 0..<64 {
+                var children: [Any] = []
+                for item in level {
+                    guard let node = item as? NSObject else {
+                        tree.append("\(type(of: item)) ?(nil)")
+                        continue
+                    }
+                    guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
+                    let role = value(node, "accessibilityRole") as? String
+                    let label = value(node, "accessibilityLabel") as? String
+                    tree.append("\(type(of: node)) \(role ?? "?")(\(label ?? "nil"))")
+                    if let role, roles.contains(where: { $0.rawValue == role }) { names.append(label) }
+                    children += value(node, "accessibilityChildren") as? [Any] ?? []
                 }
-                guard seen.insert(ObjectIdentifier(node)).inserted else { continue }
-                let role = node.accessibilityRole()
-                let label = node.accessibilityLabel()
-                tree.append("\(role?.rawValue ?? "?")(\(label ?? "nil"))")
-                if let role, roles.contains(role) { names.append(label) }
-                pending += NSAccessibility.unignoredChildren(from: node.accessibilityChildren() ?? [])
+                if children.isEmpty { break }
+                level = children
             }
             if !names.isEmpty { break }
         }
