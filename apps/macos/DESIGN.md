@@ -156,6 +156,12 @@ conversation in this footer.
 In the Chat inspector, expose each field's visible name to VoiceOver. Keep
 the current values, placeholders, keyboard controls and layout.
 
+### Streaming answers
+
+Keep live and completed answers on the same parser. Count a closing reasoning
+tag once even when it crosses token boundaries. An unfinished reasoning block
+stays out of the next prompt.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).
