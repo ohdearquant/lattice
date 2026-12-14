@@ -1,5 +1,5 @@
 use lattice_inference::quant::quarot::QuarotTensorReader;
-use lattice_weights::q4_weights::{Q4_BLOCK_BYTES, quantize_f32_to_q4, save_q4_file};
+use lattice_weights::q4_weights::{Q4_BLOCK_BYTES, quantize_f32_to_q4, save_new_q4_file};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -16,7 +16,7 @@ use lattice_weights::f16_encode;
 ///
 /// Rule: quantize weight matrices for projections, MLP layers, embeddings, and lm_head.
 /// Keep scalars, norms, biases, conv1d weights, and Mamba-specific parameters in f16.
-pub(super) fn should_quantize(name: &str) -> bool {
+pub fn should_quantize(name: &str) -> bool {
     // MoE routed-expert tensors are stored as one fused array per layer,
     // shape `[num_experts, out_features, in_features]`, WITHOUT a trailing
     // `.weight` suffix (e.g. `model.language_model.layers.0.mlp.experts
@@ -86,16 +86,38 @@ struct IndexEntry {
     numel: usize,
 }
 
-pub(super) fn quantize_model(
+const RETRY: &str = "Retry with a new or empty directory.";
+
+fn create_output(path: &Path) -> Result<fs::File, String> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("failed to create {}: {e}. {RETRY}", path.display()))
+}
+
+/// Convert a checkpoint to Q4 and F16 files, or validate the conversion without writing.
+/// Writes require a new or empty directory and create each output exclusively.
+/// A failed conversion can leave partial output.
+pub fn quantize_model(
     model_dir: &Path,
     output_dir: &Path,
     dry_run: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !dry_run {
-        fs::create_dir_all(output_dir)?;
+        let path = output_dir.display();
+        let first = fs::create_dir_all(output_dir)
+            .and_then(|()| fs::read_dir(output_dir)?.next().transpose())
+            .map_err(|e| format!("cannot prepare output directory {path}: {e}. {RETRY}"))?;
+        if first.is_some() {
+            return Err(format!("output directory {path} is not empty. {RETRY}").into());
+        }
         let source_config = model_dir.join("config.json");
         let output_config = output_dir.join("config.json");
-        fs::copy(&source_config, &output_config).map_err(|e| {
+        let mut source = lattice_weights::mmap_trust::open_regular_file_no_hang(&source_config)?;
+        let mut config = create_output(&output_config)?;
+        config.set_permissions(source.metadata()?.permissions())?;
+        std::io::copy(&mut source, &mut config).map_err(|e| {
             format!(
                 "failed to copy {} to {}: {e}",
                 source_config.display(),
@@ -164,8 +186,8 @@ pub(super) fn quantize_model(
             let out_path = output_dir.join(&out_filename);
 
             if !dry_run {
-                save_q4_file(&out_path, &q4)
-                    .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+                save_new_q4_file(&out_path, &q4)
+                    .map_err(|e| format!("failed to write {}: {e}. {RETRY}", out_path.display()))?;
             }
 
             let elapsed = tensor_start.elapsed();
@@ -208,8 +230,7 @@ pub(super) fn quantize_model(
             let out_path = output_dir.join(&out_filename);
 
             if !dry_run {
-                let mut f = fs::File::create(&out_path)
-                    .map_err(|e| format!("failed to create {}: {e}", out_path.display()))?;
+                let mut f = create_output(&out_path)?;
                 // Minimal header: magic "KHF1" + version u32 + ndim u32 + shape[i] u64 + numel u64 + data
                 f.write_all(b"KHF1")?;
                 f.write_all(&1u32.to_le_bytes())?;
@@ -249,7 +270,8 @@ pub(super) fn quantize_model(
         let index_path = output_dir.join("quantize_index.json");
         let index_json = serde_json::to_string_pretty(&index_entries)
             .map_err(|e| format!("failed to serialize index: {e}"))?;
-        fs::write(&index_path, index_json)
+        create_output(&index_path)?
+            .write_all(index_json.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", index_path.display()))?;
         eprintln!("Index written: {}", index_path.display());
     }

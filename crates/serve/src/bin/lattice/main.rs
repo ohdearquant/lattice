@@ -17,6 +17,7 @@ use clap::{Parser, Subcommand};
 use self::diagnostics::{diagnostic, error_diagnostic};
 use lattice_inference::quant::quarot::convert::{ConversionOptions, convert_quarot_qwen35};
 use lattice_model_io::download::{cached_pinned_snapshot, ensure_pinned_snapshot};
+use lattice_serve::q4;
 use std::path::{Path, PathBuf};
 
 mod chat;
@@ -26,7 +27,6 @@ mod embed;
 mod forecast;
 mod list;
 mod prune_score;
-mod q4;
 mod router;
 mod serve;
 

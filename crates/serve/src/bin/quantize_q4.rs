@@ -13,9 +13,7 @@
 //! Each iteration materializes one whole tensor as `f32` alongside its Q4
 //! or F16 output, without staging a full `f64` tensor.
 
-#[path = "lattice/q4.rs"]
-mod q4;
-
+use lattice_serve::q4;
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------

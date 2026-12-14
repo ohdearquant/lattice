@@ -630,8 +630,16 @@ pub fn stream_quantize_shard(
 /// blocks       [Q4Block; n]  n × 20 bytes
 /// ```
 pub fn save_q4_file(path: &std::path::Path, tensor: &Q4Tensor) -> std::io::Result<()> {
+    write_q4_tensor(std::fs::File::create(path)?, tensor)
+}
+
+/// Write a [`Q4Tensor`] in the [`save_q4_file`] format, refusing an existing path.
+pub fn save_new_q4_file(path: &std::path::Path, tensor: &Q4Tensor) -> std::io::Result<()> {
+    write_q4_tensor(std::fs::File::create_new(path)?, tensor)
+}
+
+fn write_q4_tensor(mut f: std::fs::File, tensor: &Q4Tensor) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::File::create(path)?;
     f.write_all(b"KHQ4")?;
     f.write_all(&2u32.to_le_bytes())?;
     f.write_all(&(tensor.shape.len() as u32).to_le_bytes())?;
