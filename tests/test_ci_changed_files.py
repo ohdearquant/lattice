@@ -1309,11 +1309,16 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
         self._commit("apps/macos/Package.swift", "manifest")
         check(["swift=true", "arms=false"])
         arms = ["apps/macos/Tests/arms/" + name for name in ("a file.tsv", "two\nlines.tsv")]
-        for path in arms:
+        ignored = ["apps/macos/Tests/arms/" + name for name in ("q4.csv", "nested/q4.tsv")]
+        for path in ignored:
+            with self.subTest(path=path):
+                self._commit(path, "ignored")
+                check(["swift=true", "arms=false"])
+        for path in arms + ignored:
             target = self.repo / path
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_text("case")
-        self._git("add", "--", *arms)
+        self._git("add", "--", *arms, *ignored)
         self._git("commit", "-q", "-m", "add controls")
         check(["swift=true", "arms=true"])
         runner = self.repo / "scripts/swift-line-removal-controls.sh"

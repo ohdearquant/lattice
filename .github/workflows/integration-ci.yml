@@ -48,7 +48,7 @@ jobs:
         run: |
           set -euo pipefail
           swift=$(git diff --name-only HEAD^1 HEAD -- apps/macos/)
-          arms=$(git diff --name-only --no-renames --diff-filter=AMT HEAD^1 HEAD -- apps/macos/Tests/arms/)
+          arms=$(git diff --name-only --no-renames --diff-filter=AMT HEAD^1 HEAD -- ':(glob)apps/macos/Tests/arms/*.tsv')
           {
             if [[ -n "$swift" ]]; then echo "swift=true"; else echo "swift=false"; fi
             if [[ -n "$arms" ]]; then echo "arms=true"; else echo "arms=false"; fi
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           files="$RUNNER_TEMP/studio-arms"
-          git diff --name-only --no-renames --diff-filter=AMT -z HEAD^1 HEAD -- apps/macos/Tests/arms/ > "$files"
+          git diff --name-only --no-renames --diff-filter=AMT -z HEAD^1 HEAD -- ':(glob)apps/macos/Tests/arms/*.tsv' > "$files"
           test -s "$files"
           status=0
           while IFS= read -r -d '' file; do

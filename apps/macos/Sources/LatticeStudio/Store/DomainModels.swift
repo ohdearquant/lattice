@@ -117,7 +117,7 @@ struct ModelInfo: Identifiable, Equatable {
     func tokenizerSibling(for binary: LatticeBinary, environment: [String: String]) -> URL? {
         guard !hasTokenizer,
               binary == .latticeServe || (binary == .chatMetal && environment["LATTICE_TOKENIZER_DIR", default: ""].isEmpty),
-              let original = originalDirectory, isFile(original.appendingPathComponent("tokenizer.json"))
+              let original = originalDirectory, LatticeBridge.isFile(original.appendingPathComponent("tokenizer.json"))
         else { return nil }
         return original
     }
@@ -126,12 +126,7 @@ struct ModelInfo: Identifiable, Equatable {
         let name = "generation_config.json"
         let local = path.appendingPathComponent(name)
         let file = FileManager.default.fileExists(atPath: local.path) ? local : originalDirectory?.appendingPathComponent(name)
-        guard let file, isFile(file) else { return nil }
-        return LatticeBridge.readConfig(file)
-    }
-
-    private func isFile(_ url: URL) -> Bool {
-        (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        return file.flatMap(LatticeBridge.readConfig)
     }
 
     var canServe: Bool { supportsChat(useGPU: true) }

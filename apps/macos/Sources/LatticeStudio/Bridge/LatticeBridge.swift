@@ -291,9 +291,13 @@ enum LatticeBridge {
         let lower = name.lowercased()
         let curated = curatedCatalog.first { $0.id == lower }
         let wordPiece = lower.hasPrefix("bge-") || lower == "all-minilm-l6-v2"
-        let hasTokenizer = names.contains(wordPiece ? "vocab.txt" : "tokenizer.json")
-        if !hasQ4, let curated, !hasTokenizer || weightBytes(in: dir) == nil ||
-            (curated.requiresConfig && !names.contains("config.json")) { return nil }
+        let hasTokenizer = isFile(dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json"))
+        let config = dir.appendingPathComponent("config.json")
+        if let curated {
+            guard hasTokenizer else { return nil }
+            if curated.requiresConfig && !isFile(config) { return nil }
+            if !hasQ4 && weightBytes(in: dir) == nil { return nil }
+        }
         var format: ModelFormat = hasQ4 ? .q4 : .bf16
         if hasQ4 && lower.contains("quarot") { format = .quarot }
         let isEmbedding = ["minilm", "bge", "embedding", "e5", "gte"].contains { lower.contains($0) }
@@ -317,7 +321,7 @@ enum LatticeBridge {
         var canTrain = false
         var alignment: Int?
         var dtype = "Unknown"
-        if let rawCfg = readConfig(dir.appendingPathComponent("config.json")) {
+        if let rawCfg = readConfig(config) {
             // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
             // Prefer the nested dict when present; fall back to top-level.
             let cfg: [String: Any]
@@ -408,9 +412,14 @@ enum LatticeBridge {
         )
     }
 
+    static func isFile(_ url: URL) -> Bool {
+        (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+    }
+
     static func readConfig(_ url: URL) -> [String: Any]? { readJSON(url) as? [String: Any] }
 
     static func readJSON(_ url: URL) -> Any? {
+        guard isFile(url) else { return nil }
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
         let limit = 8 * 1024 * 1024
