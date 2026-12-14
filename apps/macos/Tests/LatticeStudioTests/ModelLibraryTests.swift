@@ -49,11 +49,38 @@ final class ModelLibraryTests: XCTestCase {
             try Data(#"{"torch_dtype":"float32"}"#.utf8).write(to: config)
             try Data("{}".utf8).write(to: dir.appendingPathComponent(wordPiece ? "tokenizer.json" : "vocab.txt"))
             XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
-            try Data("{}".utf8).write(to: dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json"))
+            let tokenizer = dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json")
+            try Data("{}".utf8).write(to: tokenizer)
             let installed = try XCTUnwrap(LatticeBridge.inspectModelDir(dir), id)
             XCTAssertTrue(installed.hasTokenizer, id)
             XCTAssertEqual(installed.dtype, "F32", id)
             XCTAssertEqual(installed.canEmbedText, entry.isEmbedding, id)
+            let backing = root.appendingPathComponent("regular")
+            let missing = root.appendingPathComponent("missing")
+            for (marker, required) in [(tokenizer, true), (config, entry.requiresConfig)] {
+                try fm.moveItem(at: marker, to: backing)
+                try fm.createDirectory(at: marker, withIntermediateDirectories: false)
+                XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, required, marker.path)
+                if required {
+                    let partial = dir.appendingPathComponent("partial.q4")
+                    try Data([1]).write(to: partial)
+                    XCTAssertNil(LatticeBridge.inspectModelDir(dir), marker.path)
+                    try fm.removeItem(at: partial)
+                }
+                try fm.removeItem(at: marker)
+                for target in [root, missing, backing] {
+                    try fm.createSymbolicLink(at: marker, withDestinationURL: target)
+                    let linked = LatticeBridge.inspectModelDir(dir)
+                    if target == backing {
+                        XCTAssertTrue(try XCTUnwrap(linked).hasTokenizer, marker.path)
+                        XCTAssertEqual(linked?.dtype, "F32", marker.path)
+                    } else {
+                        XCTAssertEqual(linked == nil, required, marker.path)
+                    }
+                    try fm.removeItem(at: marker)
+                }
+                try fm.moveItem(at: backing, to: marker)
+            }
             try fm.removeItem(at: config)
             XCTAssertEqual(LatticeBridge.inspectModelDir(dir) == nil, entry.requiresConfig, id)
             try Data("{}".utf8).write(to: config)
@@ -62,6 +89,19 @@ final class ModelLibraryTests: XCTestCase {
             try fm.removeItem(at: model)
             XCTAssertNil(LatticeBridge.inspectModelDir(dir), id)
         }
+    }
+
+    func testConfigReaderLeavesNonFileInputUntouched() throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close() }
+        let json = Data(#"{"torch_dtype":"float32"}"#.utf8)
+        try pipe.fileHandleForWriting.write(contentsOf: json)
+        try pipe.fileHandleForWriting.close()
+        let input = URL(fileURLWithPath: "/dev/fd/\(pipe.fileHandleForReading.fileDescriptor)")
+        XCTAssertNil(LatticeBridge.readConfig(input))
+        let reader = try FileHandle(forReadingFrom: input)
+        defer { try? reader.close() }
+        XCTAssertEqual(try reader.readToEnd(), json)
     }
 
     func testInspectSeparatesFormatFromConfiguredTextDtype() throws {
