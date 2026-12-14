@@ -319,6 +319,19 @@ enum RunKind: String, Equatable, Codable {
 }
 enum RunStatus: String, Equatable, Codable { case idle, running, paused, done, failed }
 
+struct LossChange: Codable, Equatable {
+    let before: Double
+    let after: Double
+
+    init?(_ before: Double?, _ after: Double?) {
+        guard let before, let after, before.isFinite, after.isFinite, (after - before).isFinite else { return nil }
+        self.before = before
+        self.after = after
+    }
+
+    var delta: Double { after - before }
+}
+
 struct RunRecord: Identifiable, Equatable, Codable {
     var id: String
     var kind: RunKind
@@ -330,6 +343,8 @@ struct RunRecord: Identifiable, Equatable, Codable {
     var durationS: Double?
     var configSummary: String?
     var adapterPath: String?
+    var trainingChange: LossChange?
+    var heldOutChange: LossChange?
 }
 
 // MARK: - Live training series (drives the oscilloscope strip chart + scrub-to-freeze)
@@ -360,6 +375,23 @@ final class LiveRun {
     var points: [TrainPoint] = []
     var bestVal: Double?
     var baseNLL: Double?
+    // Keep the observed baseline even when it leaves the chart or a later summary disagrees.
+    var trainingStart: TrainPoint?
+
+    private var finalScore: TrainPoint? {
+        guard status == .done, !cancelled, let train, let point = points.last,
+              point.step == train.steps else { return nil }
+        return point
+    }
+
+    var trainingChange: LossChange? {
+        guard train?.scoreAll == true, trainingStart?.sample == nil,
+              let finalScore, finalScore.sample == nil else { return nil }
+        return LossChange(trainingStart?.loss, finalScore.loss)
+    }
+
+    var heldOutChange: LossChange? { LossChange(trainingStart?.valLoss, finalScore?.valLoss) }
+
     var savedAdapterPath: String?
 
     // Quantize

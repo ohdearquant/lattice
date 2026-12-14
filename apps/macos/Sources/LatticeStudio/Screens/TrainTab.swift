@@ -50,7 +50,7 @@ struct TrainTab: View {
                 Text(model.name).font(Theme.Fonts.bodyStrong)
                 Text("Teach this model from examples. Training runs locally on CPU and saves a small adapter alongside your library. The original weights stay unchanged.")
                     .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
-                Divider()
+                preview(config)
                 HStack {
                     Button("Choose examples…", action: chooseDataFolder)
                         .buttonStyle(LatticeSecondaryButtonStyle()).disabled(choosing)
@@ -106,6 +106,32 @@ struct TrainTab: View {
                 if let run = store.liveRun, run.isActive { Text("Finish or stop \(run.kind.rawValue) first.") }
             }.padding(Theme.Space.lg)
         }
+    }
+
+    private let caution = "A lower training loss alone does not show improvement on a new example."
+
+    private func preview(_ config: TrainConfig) -> some View {
+        let preset = config.microLoRA
+        let applied = config == preset
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Label("Micro-LoRA", systemImage: "slider.horizontal.3").font(Theme.Fonts.bodyStrong)
+                Text("Preview").font(.caption.weight(.semibold)).foregroundStyle(Theme.Palette.signal)
+                Spacer()
+                Button("Restore defaults") { store.training = config.defaults }
+                    .buttonStyle(.link).disabled(config == config.defaults)
+                Button(applied ? "Preset applied" : "Apply preset") { store.training = preset }
+                    .disabled(applied)
+            }
+            Text("Rank \(preset.rank) · Alpha \(Int(preset.alpha)) · Layers \(preset.firstLayer)–23 · \(preset.steps) steps · Learning rate \(String(preset.lr))")
+                .monospacedDigit()
+            Text("Check average loss at every step on up to \(preset.maxTrain) training examples and \(preset.maxValid) held-out examples if available. Examples over \(preset.seqLen) tokens are skipped.")
+            Text("Small runs can memorize answers. \(caution)")
+                .foregroundStyle(Theme.Palette.inkDim)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
+        .background(Theme.Palette.signalGlow, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var settings: some View {
@@ -202,7 +228,7 @@ struct TrainTab: View {
                         if let held = point.valLoss {
                             ReadoutWell(label: "HELD-OUT NLL", value: String(format: "%.4f", held))
                         }
-                        if let base = run.baseNLL, point.step != 0 {
+                        if let base = run.baseNLL, point.step != 0, point.sample == nil, run.trainingChange == nil {
                             ReadoutWell(label: "BASE NLL", value: String(format: "%.4f", base))
                         }
                     }
@@ -213,6 +239,11 @@ struct TrainTab: View {
                          (point.valLoss == nil ? "" : "The dashed line tracks held-out examples. ") +
                          (config.scoreAll ? "" : "Each sample score may describe a different example."))
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
+                }
+                comparison(run.trainingChange, run.heldOutChange)
+                if run.trainingChange != nil && run.heldOutChange == nil {
+                    Text(caution)
+                        .foregroundStyle(Theme.Palette.inkDim)
                 }
                 if let path = run.savedAdapterPath {
                     HStack {
@@ -250,6 +281,36 @@ struct TrainTab: View {
         }
     }
 
+    @ViewBuilder private func comparison(_ train: LossChange?, _ held: LossChange?) -> some View {
+        if train != nil || held != nil {
+            Grid(alignment: .trailing, horizontalSpacing: 16, verticalSpacing: 6) {
+                GridRow {
+                    Text("Mean NLL").gridColumnAlignment(.leading)
+                    Text("Step 0")
+                    Text("Final")
+                    Text("Change")
+                }.foregroundStyle(Theme.Palette.inkDim)
+                if let train { scoreRow("Training", train) }
+                if let held { scoreRow("Held-out", held) }
+            }.monospacedDigit().help("Lower is better. Change is final mean NLL minus step zero.")
+        }
+    }
+
+    private func scoreRow(_ name: String, _ change: LossChange) -> some View {
+        let start = String(format: "%.4f", change.before)
+        let end = String(format: "%.4f", change.after)
+        let delta = String(format: "%+.4f", change.delta)
+        return GridRow {
+            Text(name)
+            Text(start)
+            Text(end)
+            Text(delta).fontWeight(.medium)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) mean negative log likelihood")
+        .accessibilityValue("Step zero \(start), final \(end), change \(delta)")
+    }
+
     @ViewBuilder private var history: some View {
         let previous = store.runs.filter { $0.kind == .train && $0.startedAt != store.lastTrain?.startedAt }
         if !previous.isEmpty {
@@ -260,7 +321,8 @@ struct TrainTab: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(record.model + " · " + record.startedAt.formatted(date: .abbreviated, time: .shortened))
                             Text(record.configSummary ?? record.status.rawValue).foregroundStyle(Theme.Palette.inkDim)
-                            if let loss = record.lastLoss { Text(String(format: "Last NLL  %.4f", loss)).font(Theme.Fonts.codeFont) }
+                            comparison(record.trainingChange, record.heldOutChange)
+                            if record.trainingChange == nil, let loss = record.lastLoss { Text(String(format: "Last NLL  %.4f", loss)).font(Theme.Fonts.codeFont) }
                         }
                         Spacer()
                         if let path = record.adapterPath { reveal(path) }

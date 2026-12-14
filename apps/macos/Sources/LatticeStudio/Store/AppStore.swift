@@ -465,7 +465,10 @@ final class AppStore {
             // best checkpoint), so any running minimum would diverge from the saved adapter
             // and jump at trainDone. The live per-step held-out NLL is already shown in the
             // HELD-OUT well; BEST VAL stays honest-nil until trainDone reports it.
-            if s.step == 0 { run.baseNLL = s.loss }
+            if s.step == 0 {
+                run.baseNLL = s.sample == nil ? s.loss : nil
+                run.trainingStart = point
+            }
             run.points.append(point)
             if run.points.count > 512 { run.points.removeFirst() }
         case .trainEval(let e):
@@ -571,7 +574,9 @@ final class AppStore {
             kind: run.kind, model: run.modelName, status: run.status, startedAt: run.startedAt,
             lastLoss: run.currentLoss, bestVal: run.bestVal,
             durationS: Date().timeIntervalSince(run.startedAt),
-            configSummary: run.train?.summary ?? run.quant.map { $0.dryRun ? "Dry run" : $0.outputDir.lastPathComponent }, adapterPath: run.savedAdapterPath
+            configSummary: run.train?.summary ?? run.quant.map { $0.dryRun ? "Dry run" : $0.outputDir.lastPathComponent },
+            adapterPath: run.savedAdapterPath,
+            trainingChange: run.trainingChange, heldOutChange: run.heldOutChange
         )
         runs.insert(rec, at: 0)
         // Persist the archive immediately after appending the finished record.

@@ -89,6 +89,20 @@ a matching receipt and a weight file. Keep adapters separate from model
 folders in Studio’s Application Support directory, indexed by base model.
 Preserve discovery of existing adapters.
 
+### Trying a micro-LoRA
+
+In Train, offer a Preview preset for a small adapter. Show its settings before
+applying them. Keep the examples folder and make every setting editable. Train
+layers 22 and 23 at rank 2, alpha 4 and learning rate 0.001 for five steps.
+Score the training mean every step. Use up to three training and three held-out
+examples with a 64-token cap. Explain skipped examples and memorization. Restore
+defaults without losing the data folder. Only the Train button starts a run.
+
+Use the normal adapter library and save checks. Compare step zero with the
+final scored step of that run separately for training and held-out means. Keep
+the observed pairs in history. A lower training loss alone does not show
+improvement on a new example. This preset does not enable automatic routing.
+
 ### Using an adapter in Chat
 
 Keep one Chat header in the main column. The inspector and sidebar choose the
