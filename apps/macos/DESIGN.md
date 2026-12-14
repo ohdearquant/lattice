@@ -29,6 +29,10 @@ design studies in the historical record.
    Only mark a folder as Q4 when it has a regular .q4 file and neither
    model.safetensors nor its index exists. Follow links to regular files.
    An unrelated .q4 entry must not hide the original.
+   Use the declared model family when it identifies the task. For ambiguous
+   or missing metadata, use the catalog and whole words in the folder name.
+   A stray sequence of letters or digits must never hide Chat, Train or image
+   input.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.
