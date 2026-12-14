@@ -233,7 +233,8 @@ import XCTest
     }
 
     func testLinkedWeightsAreCheckedAtDiscoveryAndLaunch() throws {
-        let (store, model, adapter, file) = try fixture()
+        let (store, model, adapter, _) = try fixture()
+        let file = try XCTUnwrap(adapter.weightFile)
         let fm = FileManager.default
         let dir = file.deletingLastPathComponent()
         let target = dir.appendingPathComponent("weights")
