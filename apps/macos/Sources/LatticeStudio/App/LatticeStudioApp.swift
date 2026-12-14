@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         serve.stop()
         store?.stopRun()
+        store?.downloads.values.forEach { $0.stop() }
     }
 
     // Closing the last window must NOT quit: the app lives in the menu bar and the OpenAI
@@ -91,10 +92,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem?.button?.toolTip = serve.isRunning ? "Lattice · API on :\(serve.port)" : "Lattice"
     }
 
-    /// The model the tray will serve: whatever Chat has selected, else the first discovered model.
+    /// The model the tray will serve: the selected chat model or the first compatible model.
     private func serveTargetModel() -> ModelInfo? {
         guard let store else { return nil }
-        return store.models.first { $0.name == store.chatSelectedModelName } ?? store.models.first
+        let choices = store.models.filter(\.canServe)
+        return choices.first { $0.name == store.chatSelectedModelName } ?? choices.first
     }
 
     // NSMenuDelegate: rebuild the menu each time it opens so server state is always current.
@@ -180,10 +182,6 @@ struct LatticeStudioApp: App {
         WindowGroup("Lattice", id: "main") {
             ContentView(store: store)
                 .frame(minWidth: 1120, minHeight: 720)
-                // The studio is a dark instrument panel by identity — lock the canvas to dark
-                // rather than tracking system appearance, so the surface, accent, and telemetry
-                // read as designed regardless of the host's light/dark setting.
-                .preferredColorScheme(.dark)
                 .background(WindowAccessor { window in appDelegate.attach(window: window) })
                 .onAppear {
                     store.onAppear()

@@ -30,6 +30,36 @@ final class AppStore {
     var adapters: [AdapterInfo] = []
     var runs: [RunRecord] = []
     var liveRun: LiveRun?
+    var lastQuant: LiveRun?
+    var lastTrain: LiveRun?
+    var training = TrainConfig()
+    var lastEmbed: LiveRun?
+    var embedText = ""
+    var embedImages: [URL] = []
+    var embedImageMode = false
+    var embedPrompt = ""
+    var embedLastToken = false
+
+    var embedModels: [ModelInfo] {
+        models.filter { embedImageMode ? $0.imageAlignment != nil : $0.canEmbedText }
+    }
+
+    var embedModel: ModelInfo? {
+        let choices = embedModels
+        return choices.first { $0.id == targetModel?.id } ?? choices.first
+    }
+
+    var embedRequest: EmbedConfig? {
+        guard let model = embedModel else { return nil }
+        let texts = embedImageMode ? [] : embedText.split(whereSeparator: \.isNewline)
+            .map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return EmbedConfig(model: model.name.lowercased(), texts: texts, folder: model.path,
+                           images: embedImageMode ? embedImages : [], alignment: embedImageMode ? model.imageAlignment : nil,
+                           prompt: embedImageMode ? embedPrompt : "", lastToken: embedImageMode && embedLastToken)
+    }
+    private let saveSession: Bool
+    var quantMethod: QuantMethod = .q4
+    var quantSeed = String(0xC0FFEE)
     // The RUN CONTROLS / Decode inspector starts OPEN: the approved chat mockup docks it as a
     // permanent right column (Think toggle, token budget, sampling), so a new session sees the
     // exact knobs the engine will receive. The header gear (and ⌘\) collapse it to a full-width
@@ -58,8 +88,8 @@ final class AppStore {
     // bubble at send time. A GPU-flagged run NEVER appears with a CPU label, and vice versa.
     var chatUseGPU: Bool = false
     // Selections — survive navigation.
-    var chatSelectedModelName: String = ""
-    var chatSelectedAdapterName: String = "none"
+    var chatSelectedModelName: String = "" { didSet { chatLoadError = nil } }
+    var chatAdapter: AdapterInfo? { didSet { chatLoadError = nil } }
     // Generation knob text fields.
     var chatTempText: String = "0.7"
     // 2048 = ANSWER token budget. With a thinking budget set (below), reasoning tokens are
@@ -122,8 +152,9 @@ final class AppStore {
 
     // MARK: - Get Models state
 
-    // Canonical names of models currently being downloaded.
-    var downloadingModels: Set<String> = []
+    // Downloads are independent of the active trainer and survive closing the sheet.
+    var downloads: [String: RunHandle] = [:]
+    private var discovery: Task<Void, Never>?
     // Per-model download errors; cleared when a download is retried or succeeds.
     var downloadErrors: [String: String] = [:]
     // Name of model currently being imported from disk ("" when idle).
@@ -132,15 +163,8 @@ final class AppStore {
     var importError: String? = nil
 
     private var handle: RunHandle?
-    // Dedicated handles for concurrent downloads — keyed by ObjectIdentifier so each
-    // download gets its own RunHandle and never evicts a training/eval job from `handle`.
-    var _downloadHandles: [ObjectIdentifier: RunHandle] = [:]
 
-    // Handles stopped to make way for a new run, kept alive here until their terminationHandler
-    // delivers onExit. RunHandle.terminationHandler captures [weak self], so once `launch()`
-    // reassigns `handle` the old handle would otherwise deallocate before its exit callback runs:
-    // finish() (and the run's onComplete) would never fire and an awaiting chat turn would hang
-    // .running forever. Each handle removes itself from this map inside its own onExit.
+    // Keep retiring runs alive until onExit has released any awaiting chat turn.
     private var retiringHandles: [ObjectIdentifier: RunHandle] = [:]
 
     // MARK: - Chat GPU session (persistent serve process — keeps model warm across turns)
@@ -158,18 +182,38 @@ final class AppStore {
     /// spawned or after the session has exited (Stop pressed / model changed / app quit).
     private var chatSessionHandle: RunHandle?
     /// Model path the live session was spawned for (empty string when no session).
-    private var chatSessionModelPath: String = ""
-    /// Tokenizer path the live session was spawned for (nil when not needed).
-    private var chatSessionTokenizerPath: String?
+    private var chatSessionModelPath: String { chatSessionArgs.dropFirst().first ?? "" }
+    /// Includes the tokenizer and LoRA file used at launch, never a prompt.
+    private var chatSessionArgs: [String] = []
+    private var residentAdapter: AdapterInfo?
+    private weak var sessionTurn: LiveRun?
+
+    func loadedForChat(_ model: ModelInfo?) -> Bool {
+        guard let model else { return false }
+        return !isChatModelLoading && residentModel?.id == model.id && residentAdapter == chatAdapter
+    }
+
+    var chatCommand: String? {
+        guard let model = model(named: chatSelectedModelName), model.supportsChat(useGPU: chatUseGPU) else { return nil }
+        if chatUseGPU {
+            guard loadedForChat(model), chatSessionModelPath == model.path.path else { return nil }
+            return chatSessionHandle?.liveCommand
+        }
+        guard let run = liveRun(matching: [.chat]), run.status == .done, !run.cancelled,
+              let example = run.chatExample, example.modelArgs == chatConfig(for: model).modelArgs else { return nil }
+        return example.command
+    }
+
+    var residentWeights: String { residentAdapter?.name ?? "Base" }
 
     /// True when a warm chat_metal serve process is resident and holding the model in GPU memory.
-    var isChatSessionWarm: Bool { chatSessionHandle?.isRunning == true }
+    var isChatSessionWarm: Bool { chatSessionHandle?.isRunning == true && chatSessionHandle?.stopped == false }
 
     /// Display name of the model the warm chat serve process is currently holding in memory,
     /// or nil when no session is warm. Lets the UI state exactly which model is loaded rather
     /// than only which one is selected.
     var chatWarmModelName: String? {
-        guard chatSessionHandle?.isRunning == true, !chatSessionModelPath.isEmpty else { return nil }
+        guard isChatSessionWarm, !chatSessionModelPath.isEmpty else { return nil }
         return models.first(where: { $0.path.path == chatSessionModelPath })?.name
             ?? URL(fileURLWithPath: chatSessionModelPath).lastPathComponent
     }
@@ -178,7 +222,7 @@ final class AppStore {
     /// (carries its on-disk size for the runtime pill). Honest-nil if warm but unrecognized —
     /// the name still shows via `chatWarmModelName`, only the size is withheld.
     var residentModel: ModelInfo? {
-        guard chatSessionHandle?.isRunning == true, !chatSessionModelPath.isEmpty else { return nil }
+        guard isChatSessionWarm, !chatSessionModelPath.isEmpty else { return nil }
         return models.first(where: { $0.path.path == chatSessionModelPath })
     }
 
@@ -195,7 +239,9 @@ final class AppStore {
     var serveDisplayServingModel: String? { serve?.servingModelName }
     var serveDisplayPort: Int { serve?.port ?? 11435 }
 
-    init() {
+    init(restoringSession: Bool = true) {
+        saveSession = restoringSession
+        guard restoringSession else { return }
         runs = Self.loadRunArchive()
         measuredPPL = Self.loadPPLArchive()
         // Reap trainer processes orphaned by a previous app crash or force-quit.
@@ -277,19 +323,28 @@ final class AppStore {
     }
 
     func refreshModels() {
-        Task.detached {
+        discovery?.cancel()
+        discovery = Task.detached {
             let found = LatticeBridge.discoverModels()
-            let foundAdapters: [AdapterInfo]
+            let packages: [AdapterInfo]
             if let root = LatticeBridge.repoRoot {
-                foundAdapters = LatticeBridge.discoverAdapterPackages(in: root.appendingPathComponent("adapters", isDirectory: true))
+                packages = LatticeBridge.discoverAdapterPackages(in: root.appendingPathComponent("adapters", isDirectory: true))
             } else {
-                foundAdapters = []
+                packages = []
+            }
+            let support = AppStore.appSupportDir
+            let foundAdapters = packages + found.filter(\.canTrain).flatMap { model in
+                support.map { LatticeBridge.trainedAdapters(model: model.name, support: $0) } ?? []
             }
             // Attach compatible adapters to each model so the Chat A/B picker
             // (selectedModel.adapters) can offer them; the global list still backs MODELS.
             let withAdapters = LatticeBridge.associateAdapters(foundAdapters, into: found)
             await MainActor.run {
+                guard !Task.isCancelled else { return }
                 self.models = withAdapters
+                if let id = self.workingModel?.id {
+                    self.workingModel = withAdapters.first { $0.id == id }
+                }
                 self.adapters = foundAdapters
             }
         }
@@ -324,66 +379,60 @@ final class AppStore {
         workingModel = model
         // Embedding models aren't chat targets; keep the last valid chat model so switching to
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
+        if model.imageAlignment != nil || model.canEmbedText { embedImageMode = model.imageAlignment != nil }
         if !model.isEmbedding { chatSelectedModelName = model.name }
-    }
-
-    /// Resolve the tokenizer directory a quantized model needs: a `-q4`/`-quarot` checkpoint
-    /// ships weights only, so its tokenizer lives in the bf16 sibling directory. Mirrors
-    /// `ChatScreen.warmGenConfig`. nil for a model that carries its own tokenizer.
-    func tokenizerSiblingDir(for model: ModelInfo) -> URL? {
-        guard model.format.isQuantized else { return nil }
-        let baseName = model.name
-            .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-        let siblingURL = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-        let tokenizerJSON = siblingURL.appendingPathComponent("tokenizer.json")
-        return FileManager.default.fileExists(atPath: tokenizerJSON.path) ? siblingURL : nil
     }
 
     /// Hold `model` resident in GPU memory without sending a prompt — backs the sidebar "Load"
     /// pill. Forces GPU + flips the Chat target so the runtime pill, sidebar dot, and Chat all
     /// reflect the newly-resident model. No-op if a session for this exact model is already warm.
     func loadModel(_ model: ModelInfo) {
+        guard jobsRunning == 0 else { return }
         selectSidebarModel(model)
         chatUseGPU = true
-        let cfg = GenConfig(
-            modelDir: model.path,
-            model: nil,
-            tokenizerDir: tokenizerSiblingDir(for: model),
-            adapterPath: nil,
-            prompt: "",
-            maxTokens: 1,
-            seed: nil,
-            temperature: 0.7,
-            topK: 50,
-            topP: 0.9,
-            repetitionPenalty: 1.0,
-            useGPU: true
-        )
-        warmChatSession(cfg)
+        warmChatSession(chatConfig(for: model))
+    }
+
+    func chatConfig(for model: ModelInfo, environment: [String: String] = ProcessInfo.processInfo.environment) -> GenConfig {
+        let binary: LatticeBinary = chatUseGPU ? .chatMetal : .generateLora
+        return GenConfig(modelDir: model.path, tokenizerDir: model.tokenizerSibling(for: binary, environment: environment),
+                         adapter: chatAdapter, prompt: "", maxTokens: 1, useGPU: chatUseGPU)
     }
 
     /// Whether a job is currently running (drives the sidebar "Jobs" footer). The engine runs
     /// one job at a time through `liveRun`, so this is 0 or 1.
-    var jobsRunning: Int {
-        guard let run = liveRun else { return 0 }
-        return (run.status == .running || run.status == .paused) ? 1 : 0
+    var jobsRunning: Int { liveRun?.isActive == true ? 1 : 0 }
+
+    func begin(_ run: LiveRun) -> Bool {
+        if let active = liveRun, active.isActive, active !== run {
+            run.status = .failed
+            run.failureReason = "Finish or stop \(active.kind.rawValue) before starting another job."
+            return false
+        }
+        liveRun = run
+        return true
     }
 
     // MARK: Launch / lifecycle (the generic primitive screens build typed configs on top of)
 
     @discardableResult
-    func launch(_ bin: LatticeBinary, args: [String], kind: RunKind, model: String, totalSteps: Int? = nil) -> LiveRun {
-        let run = LiveRun(kind: kind, modelName: model)
+    func launch(_ bin: LatticeBinary, args: [String], kind: RunKind, model: String, totalSteps: Int? = nil,
+                prepared: LiveRun? = nil) -> LiveRun {
+        let run = prepared ?? LiveRun(kind: kind, modelName: model)
+        guard begin(run) else { return run }
         run.totalSteps = totalSteps
-        liveRun = run
 
         guard let spec = LatticeBridge.launchSpec(bin, args: args) else {
             run.status = .failed
             run.appendLog("error: could not resolve `\(bin.binName)` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR.")
             return run
         }
-        run.appendLog("$ \(spec.executable.lastPathComponent) \(args.joined(separator: " "))")
+        let arguments = switch kind {
+        case .chat: "[private prompt]"
+        case .embed: "[\(run.embedConfig?.labels.count ?? 0) local items]"
+        default: args.joined(separator: " ")
+        }
+        run.appendLog("$ \(spec.executable.lastPathComponent) \(arguments)")
 
         if let prior = handle, prior.isRunning {
             // Retain the superseded handle until its onExit fires (see retiringHandles). The
@@ -396,7 +445,10 @@ final class AppStore {
         let h = RunHandle()
         h.onEvent = { [weak self] ev in self?.consume(ev, into: run) }
         do {
-            try h.start(spec)
+            try h.start(spec, env: run.embedConfig?.environment)
+            if case .generateLora = bin, kind == .chat, let command = spec.command(samplePrompt: true) {
+                run.chatExample = (Array(args.prefix { $0 != "--prompt" }), command)
+            }
             // Register AFTER a successful start so we never record a pid that never launched.
             let pid = h.pid
             RunRegistry.register(
@@ -428,40 +480,35 @@ final class AppStore {
         return run
     }
 
-    private func consume(_ event: LatticeEvent, into run: LiveRun) {
+    func consume(_ event: LatticeEvent, into run: LiveRun) {
         switch event {
         case .trainStep(let s):
-            // Step 0 carries the pre-training NLL, which equals train_done.base_nll
-            // (verified byte-identical against the binary). Capture it on the first event
-            // so "Δ FROM BASE" reads live from step 0 instead of "—" until the run ends.
+            // A baseline can contain only held-out NLL when full training scoring is off.
+            let point = TrainPoint(step: s.step, loss: s.loss, sample: s.sample, valLoss: s.val_loss,
+                                   gradNorm: s.grad_norm, lr: s.lr, tokS: s.tok_s)
+            if let last = run.points.last {
+                guard s.step >= last.step else { return }
+                if s.step == last.step { run.points.removeLast() }
+            }
+            // Step 0 carries the pre-training NLL when the trainer scores the training set.
+            // Capture it before completion so the base score is visible during training.
             // BEST VAL is deliberately NOT tracked here: the trainer computes its final
             // held-out NLL once at completion (eval_valid on the saved final weights, not a
             // best checkpoint), so any running minimum would diverge from the saved adapter
             // and jump at trainDone. The live per-step held-out NLL is already shown in the
             // HELD-OUT well; BEST VAL stays honest-nil until trainDone reports it.
             if s.step == 0 { run.baseNLL = s.loss }
-            run.points.append(TrainPoint(step: s.step, loss: s.loss, valLoss: s.val_loss,
-                                         gradNorm: s.grad_norm, lr: s.lr, tokS: s.tok_s))
+            run.points.append(point)
+            if run.points.count > 512 { run.points.removeFirst() }
         case .trainEval(let e):
             run.bestVal = e.best_val ?? min(run.bestVal ?? e.val_loss, e.val_loss)
         case .trainDone(let d):
-            run.baseNLL = d.base_nll
-            run.bestVal = d.best_val ?? run.bestVal
-            run.savedAdapterPath = d.saved
-        case .quantLayer(let q):
-            run.quantLayerIndex = q.i
-            run.quantLayerCount = q.n
-            // Track the dominant quantized scheme (first non-passthrough scheme wins).
-            // F16 layers are kept as-is; the quantized scheme is what gives the after-bits.
-            if run.quantScheme == nil, q.scheme != "F16", q.scheme != "BF16" {
-                run.quantScheme = q.scheme
-            }
-        case .quantDone(let q):
-            run.quantBeforeMB = q.before_mb
-            run.quantAfterMB = q.after_mb
-            run.quantRatio = q.ratio
-            run.verdict = q.verdict
-            run.quantMaxAbs = q.max_abs
+            run.baseNLL = d.base_nll ?? run.baseNLL
+            // The human-readable summary reports the final held-out value, not a best checkpoint.
+            run.bestVal = d.best_val ?? run.bestVal ?? run.points.last?.valLoss
+            if let saved = d.saved { run.adapterReceipt = saved }
+        case .quantLayer(let q): run.tensor = q
+        case .quantDone(let q): run.quantResult = q
         case .genToken(let g):
             // Accumulate streamed text; do NOT write token deltas to the generic log
             // so the log stays clean for loader status lines and error messages.
@@ -472,21 +519,22 @@ final class AppStore {
                 run.genTokensTotal = g.gen_tokens
                 run.genTotalMs = g.total_ms
                 run.genDone = true
-            } else if !g.token.isEmpty {
+            } else if !g.token.isEmpty && !run.sawThinkClose {
                 // Split reasoning vs response by the </think> boundary in the GENERATED text.
                 // The token that completes </think> is counted as the last reasoning token.
-                if run.sawThinkClose {
-                    // response tokens are derived from the engine total at resolution, not here
-                } else {
-                    run.genReasoningTokens += 1
-                    if run.genText.contains("</think>") { run.sawThinkClose = true }
-                }
+                // response tokens are derived from the engine total at resolution, not here
+                run.genReasoningTokens += 1
+                let marker = ChatFinalization.closeTag
+                // A done event may append text without counting it. A late token must check that text too.
+                let tail = run.genDone ? run.genText[...] : run.genText.suffix(g.token.count + marker.count - 1)
+                if tail.contains(marker) { run.sawThinkClose = true }
             }
         case .perplexity(let p):
             // Append — a run may emit several rows (bf16/q4/quarot/adapter).
             run.perplexities.append(p)
         case .embedDone(let e):
-            // Replace — exactly one embed_done event per batch run.
+            guard run.kind == .embed, run.isActive else { return }
+            if run.embed != nil { run.failureReason = "The engine returned two results for one batch." }
             run.embed = e
         case .downloadDone:
             // download_done events are handled by downloadModel's dedicated RunHandle;
@@ -507,28 +555,63 @@ final class AppStore {
         }
     }
 
-    private func finish(_ run: LiveRun, code: Int32) {
+    func finish(_ run: LiveRun, code: Int32) {
+        if run.kind == .embed {
+            if run.cancelled {
+                run.failureReason = "Comparison stopped."
+            } else if code == 0, run.embed.flatMap({ run.embedConfig?.accepts($0) }) != true {
+                run.failureReason = "The engine returned an incomplete or mismatched result. Check the model and try again."
+            }
+            if code != 0 || run.failureReason != nil { run.embed = nil }
+            record(run, code: run.embed == nil ? 1 : 0)
+            return
+        }
+        guard run.quant != nil || run.trainFile != nil else { record(run, code: code); return }
+        run.finalizing = true
+        run.status = .running
+        let success = code == 0 && !run.cancelled
+        Task {
+            do {
+                if let config = run.quant {
+                    run.outputBytes = try await Task.detached { try config.finish(success: success) }.value
+                } else if let config = run.train, let file = run.trainFile {
+                    let receipt = run.adapterReceipt
+                    run.savedAdapterPath = try await Task.detached {
+                        try config.finish(file, success: success, receipt: receipt)
+                    }.value
+                }
+            } catch {
+                run.failureReason = error.localizedDescription
+            }
+            run.finalizing = false
+            record(run, code: success && run.failureReason == nil ? 0 : 1)
+        }
+    }
+
+    private func record(_ run: LiveRun, code: Int32) {
         run.status = (code == 0) ? .done : .failed
         // Capture the failure reason from the log when the process exits non-zero.
         // Look for the last non-empty log line that isn't a banner (===) or launch echo ($).
         // This surfaces the actual engine error (e.g. "Error: load model: Model not found…")
         // without fabricating anything — honest-nil when no such line exists.
-        if code != 0 {
+        if code != 0 && run.failureReason == nil {
             run.failureReason = run.log.last(where: { line in
                 !line.isEmpty && !line.hasPrefix("$") && !line.hasPrefix("===")
             })
         }
         let rec = RunRecord(
-            id: "\(run.kind.rawValue)-\(Int(run.startedAt.timeIntervalSince1970))",
+            id: UUID().uuidString,
             kind: run.kind, model: run.modelName, status: run.status, startedAt: run.startedAt,
             lastLoss: run.currentLoss, bestVal: run.bestVal,
             durationS: Date().timeIntervalSince(run.startedAt),
-            configSummary: nil, adapterPath: run.savedAdapterPath
+            configSummary: run.train?.summary ?? run.quant.map { $0.dryRun ? "Dry run" : $0.outputDir.lastPathComponent }, adapterPath: run.savedAdapterPath
         )
         runs.insert(rec, at: 0)
         // Persist the archive immediately after appending the finished record.
-        persistRunArchive()
-        if run.savedAdapterPath != nil { refreshModels() }
+        if saveSession {
+            persistRunArchive()
+            if run.savedAdapterPath != nil || run.outputBytes != nil { refreshModels() }
+        }
         // Fire the completion hook last — status, record, and disk state are all finalised.
         // Used by screens to chain A/B follow-up runs (e.g. base eval → adapter eval).
         run.onComplete?(run)
@@ -540,43 +623,16 @@ final class AppStore {
     ///
     /// Keeps the model resident in GPU memory between chat turns by writing JSON request objects
     /// to the session's stdin. A new session is spawned on the first send, and on any subsequent
-    /// send where the model or tokenizer path has changed. The existing session is reused for all
-    /// sends that target the same model — no reload between turns.
+    /// send where the model, tokenizer or adapter has changed. The existing session is reused for
+    /// sends that target the same weights.
     ///
     /// Isolated to the Chat GPU flow; Train/Eval screens continue to use `runGenerate` unchanged.
     @discardableResult
     @MainActor
     func runChatGPU(_ config: GenConfig) -> LiveRun {
-        let modelName: String
-        if let dir = config.modelDir {
-            modelName = dir.lastPathComponent
-        } else if let name = config.model {
-            modelName = name
-        } else {
-            modelName = "chat"
-        }
+        let run = LiveRun(kind: .chat, modelName: config.modelDir?.lastPathComponent ?? config.model ?? "chat")
+        guard begin(run) else { return run }
 
-        let run = LiveRun(kind: .chat, modelName: modelName)
-        liveRun = run
-
-        // A spawn means the weights load now; surface that as model-loading so the UI shows
-        // the same LOADING state whether the user pressed Load first or sent a cold message.
-        // "Warm" means a session for THIS exact model+tokenizer is already resident — switching
-        // the picker to a different model is a reload, so it must show LOADING too.
-        let modelPath = config.modelDir?.path ?? config.model ?? ""
-        let tokenizerPath = config.tokenizerDir?.path
-        let wasWarm = (chatSessionHandle?.isRunning == true
-            && chatSessionModelPath == modelPath
-            && chatSessionTokenizerPath == tokenizerPath)
-        guard spawnChatSession(config) else {
-            isChatModelLoading = false
-            run.status = .failed
-            run.appendLog("error: \(chatLoadError ?? "could not start chat session")")
-            return run
-        }
-        if !wasWarm { isChatModelLoading = true }
-
-        // Encode the request and write it to the session's stdin.
         let req = ChatServeRequest(
             prompt: config.prompt,
             max_tokens: config.maxTokens,
@@ -593,7 +649,19 @@ final class AppStore {
             run.appendLog("error: failed to encode request JSON")
             return run
         }
-        chatSessionHandle?.send(line: reqLine)
+        guard spawnChatSession(config, turn: run), let h = chatSessionHandle else {
+            run.status = .failed
+            run.failureReason = chatLoadError ?? "Couldn’t start chat."
+            return run
+        }
+        do {
+            try h.send(line: reqLine)
+        } catch {
+            sessionTurn = nil
+            h.stop()
+            run.status = .failed
+            run.failureReason = error.localizedDescription
+        }
         return run
     }
 
@@ -601,57 +669,61 @@ final class AppStore {
     ///
     /// Backs the "Load model" button: spawns (or reuses) the serve process so the weights become
     /// resident before the first message, turning the first turn's multi-second cold load into an
-    /// up-front, visible step. No-op when a session for this exact model+tokenizer is already warm.
+    /// up-front, visible step. No-op when a session for these exact weights and tokenizer is already warm.
     @MainActor
     func warmChatSession(_ config: GenConfig) {
-        let modelPath = config.modelDir?.path ?? config.model ?? ""
-        let tokenizerPath = config.tokenizerDir?.path
-        if chatSessionHandle?.isRunning == true,
-           chatSessionModelPath == modelPath, chatSessionTokenizerPath == tokenizerPath {
-            return
-        }
-        chatLoadError = nil
-        isChatModelLoading = true
-        if !spawnChatSession(config) {
-            isChatModelLoading = false
-        }
+        guard jobsRunning == 0 else { return }
+        _ = spawnChatSession(config, turn: nil)
     }
 
-    /// Ensure a warm `chat_metal --json --serve` process exists for this config's model+tokenizer,
+    /// Ensure a warm `chat_metal --json --serve` process exists for this model, tokenizer and adapter,
     /// spawning one if needed and tearing down a session bound to a different model. Does NOT send a
     /// request — shared by `runChatGPU` (which then sends) and `warmChatSession` (load-only).
     /// Returns true when a live session is available; on failure sets `chatLoadError` and returns false.
     @MainActor
-    private func spawnChatSession(_ config: GenConfig) -> Bool {
-        let modelPath = config.modelDir?.path ?? config.model ?? ""
-        let tokenizerPath = config.tokenizerDir?.path
+    private func spawnChatSession(_ config: GenConfig, turn: LiveRun?) -> Bool {
+        chatLoadError = config.adapterError(in: models)
+        guard chatLoadError == nil else { return false }
 
-        // Tear down the existing session if the model or tokenizer has changed.
-        if chatSessionHandle?.isRunning == true,
-           (chatSessionModelPath != modelPath || chatSessionTokenizerPath != tokenizerPath) {
-            chatSessionHandle?.stop()
-            chatSessionHandle = nil
+        // Tear down the existing session if the model, tokenizer or adapter has changed.
+        if isChatSessionWarm && matchesChatSession(config) {
+            sessionTurn = turn
+            return true
         }
-        if chatSessionHandle?.isRunning == true { return true }
-
-        var args: [String] = ["--json", "--serve"]
-        if let dir = config.modelDir {
-            args += ["--model-dir", dir.path]
-        } else if let name = config.model {
-            args += ["--model", name]
-        }
-        if let tokDir = config.tokenizerDir {
-            args += ["--tokenizer-dir", tokDir.path]
-        }
-
-        guard let spec = LatticeBridge.launchSpec(.chatMetal, args: args) else {
+        chatSessionHandle?.stop()
+        chatSessionHandle = nil
+        sessionTurn = nil
+        isChatModelLoading = false
+        guard let spec = LatticeBridge.launchSpec(.chatMetal, args: ["--json", "--serve"] + config.modelArgs) else {
             chatLoadError = "could not resolve `chat_metal` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR."
             return false
         }
 
         let h = RunHandle()
-        h.onEvent = { [weak self] ev in
-            guard let self = self else { return }
+        do {
+            try h.start(spec, recordLaunch: true)
+        } catch {
+            chatLoadError = "launch failed: \(error.localizedDescription)"
+            return false
+        }
+        installChatSession(h, for: config, turn: turn)
+        return true
+    }
+
+    func matchesChatSession(_ config: GenConfig) -> Bool {
+        chatSessionArgs == config.modelArgs && residentAdapter == config.adapter
+    }
+
+    func installChatSession(_ h: RunHandle, for config: GenConfig, turn: LiveRun?) {
+        chatSessionHandle = h
+        chatSessionArgs = config.modelArgs
+        residentAdapter = config.adapter
+        sessionTurn = turn
+        // A spawn means the weights load now; surface that as model-loading so the UI shows
+        // the same LOADING state whether the user pressed Load first or sent a cold message.
+        isChatModelLoading = true
+        h.onEvent = { [weak self, weak h] ev in
+            guard let self, let h, self.chatSessionHandle === h, !h.stopped else { return }
             // `ready` fires once when the weights finish loading. Clear the loading flag even
             // when no generation turn is in flight (the Load button warms with no request).
             if case .ready = ev {
@@ -659,11 +731,12 @@ final class AppStore {
                 return
             }
             // Route generation events to the current chat LiveRun only while it is in flight.
-            guard let lr = self.liveRun, lr.kind == .chat, lr.status == .running else { return }
+            guard let lr = self.sessionTurn, lr === self.liveRun, lr.status == .running else { return }
             self.consume(ev, into: lr)
             // The serve loop does not exit between requests, so we drive completion
             // via the done:true token event rather than the process exit.
             if case .genToken(let g) = ev, g.done == true {
+                self.sessionTurn = nil
                 self.finish(lr, code: 0)
             }
         }
@@ -672,34 +745,42 @@ final class AppStore {
             // replacement is already installed. Without this check, the old session's exit would
             // clobber the new chatSessionHandle, mark the new (running) turn .failed, and drop the
             // freshly-warmed model. Only act when this handle is still the current session.
-            guard let self = self, self.chatSessionHandle === h else { return }
+            guard let self, let h, self.chatSessionHandle === h else { return }
+            let name = self.residentAdapter?.weightFile?.lastPathComponent ?? self.chatSessionModelPath
             self.chatSessionHandle = nil
-            self.chatSessionModelPath = ""
-            self.chatSessionTokenizerPath = nil
+            self.chatSessionArgs = []
+            self.residentAdapter = nil
             self.isChatModelLoading = false
             // Resolve any in-flight turn when the session exits unexpectedly.
-            if let lr = self.liveRun, lr.kind == .chat, lr.status == .running {
-                self.finish(lr, code: code)
+            let turn = self.sessionTurn
+            self.sessionTurn = nil
+            if let turn, turn.isActive {
+                self.finish(turn, code: code == 0 ? 1 : code)
+            } else if !h.stopped && code != 0 {
+                self.chatLoadError = "Couldn’t load \(name). Check the model and weights."
             }
         }
-
-        do {
-            try h.start(spec)
-        } catch {
-            chatLoadError = "launch failed: \(error.localizedDescription)"
-            return false
-        }
-
-        chatSessionHandle = h
-        chatSessionModelPath = modelPath
-        chatSessionTokenizerPath = tokenizerPath
-        return true
     }
 
-    func pauseRun() { handle?.pause(); liveRun?.status = .paused }
-    func resumeRun() { handle?.resume(); liveRun?.status = .running }
-    func stopRun() {
+    func pauseRun() {
+        guard let handle, handle.isRunning else { return }
+        handle.pause()
+        if handle.isPaused { liveRun?.status = .paused }
+    }
+
+    func resumeRun() {
+        guard let handle, handle.isRunning else { return }
+        handle.resume()
+        if !handle.isPaused { liveRun?.status = .running }
+    }
+    func stopJob() {
+        guard let run = liveRun, run.isActive, !run.finalizing else { return }
+        run.cancelled = true
         handle?.stop()
+    }
+
+    func stopRun() {
+        stopJob()
         // Stop the chat GPU session so the model unloads from GPU memory.
         // The next GPU chat send will respawn it — one reload per explicit Stop only.
         chatSessionHandle?.stop()

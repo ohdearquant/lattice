@@ -5,8 +5,8 @@ import AppKit
 //
 // The architecture readout for the working model: format, dtype, params, and the full
 // transformer geometry (hidden, FFN, heads, KV heads, GDN heads, context, vocab) as a grid of
-// ReadoutWells. Every well is honest-nil — a field absent from the model config is omitted, never
-// fabricated. Extracted verbatim from the retired ModelsScreen inspector so the geometry readout
+// ReadoutWells. Missing geometry is omitted and an unproven config dtype is marked unknown.
+// Extracted from the retired ModelsScreen inspector so the geometry readout
 // survives the redesign.
 
 private let inspectByteFormatter: ByteCountFormatter = {
@@ -99,7 +99,7 @@ struct InspectTab: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: Well specs (honest-nil — a field absent from the config is omitted)
+    // MARK: Well specs (omit missing geometry)
 
     private struct WellSpec {
         let label: String
@@ -111,9 +111,12 @@ struct InspectTab: View {
     }
 
     private func modelWells(for model: ModelInfo) -> [WellSpec] {
-        var ws: [WellSpec] = []
-        ws.append(WellSpec("FORMAT", model.format.rawValue))
-        ws.append(WellSpec("DTYPE", model.dtype))
+        var ws = [
+            WellSpec("FORMAT", model.format.rawValue),
+            WellSpec("SIZE", inspectByteFormatter.string(fromByteCount: model.sizeBytes)),
+            WellSpec("FILES", "\(model.fileCount)"),
+            WellSpec("CONFIG DTYPE", model.dtype),
+        ]
         if let params = model.params { ws.append(WellSpec("PARAMS", params)) }
         if let hidden = model.hidden { ws.append(WellSpec("HIDDEN", "\(hidden)")) }
         if let ffn = model.intermediateSize { ws.append(WellSpec("FFN", "\(ffn)")) }
@@ -128,8 +131,6 @@ struct InspectTab: View {
             ws.append(WellSpec("GDN HEADS", "\(k)/\(v)"))
         }
         if let layers = model.layerSummary { ws.append(WellSpec("LAYERS", layers)) }
-        ws.append(WellSpec("SIZE", inspectByteFormatter.string(fromByteCount: model.sizeBytes)))
-        ws.append(WellSpec("FILES", "\(model.fileCount)"))
         ws.append(WellSpec("TOKENIZER", model.hasTokenizer ? "yes" : "—"))
         return ws
     }
