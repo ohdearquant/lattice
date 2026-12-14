@@ -327,4 +327,111 @@ final class TrainingTests: XCTestCase {
         XCTAssertNil(run.trainingChange)
         XCTAssertEqual(run.heldOutChange?.delta, -1)
     }
+
+    private func historyDirectory() throws -> URL {
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    @MainActor
+    func testMissingHistoryStartsEmptyAndReopensWithISODates() throws {
+        let root = try historyDirectory()
+        for folder in [root, root.appendingPathComponent("new")] {
+            let store = AppStore(historyFolder: folder)
+            XCTAssertTrue(store.runs.isEmpty && store.measuredPPL.isEmpty && store.historyNotices.isEmpty)
+            let run = LiveRun(kind: .train, modelName: "new")
+            run.startedAt = Date(timeIntervalSince1970: 0)
+            store.finish(run, code: 0)
+            store.measuredPPL["new"] = MeasuredPPL(modelID: "new", bf16: 1.5)
+            store.persistPPLArchive()
+            let json = try String(contentsOf: folder.appendingPathComponent("runs.json"), encoding: .utf8)
+            XCTAssertTrue(json.contains("1970-01-01T00:00:00Z"))
+            let restored = AppStore(historyFolder: folder)
+            XCTAssertEqual(restored.runs, store.runs)
+            XCTAssertEqual(restored.measuredPPL, store.measuredPPL)
+            XCTAssertTrue(restored.historyNotices.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testOneUnreadableRecordBlocksOnlyRunWritesUntilQuit() throws {
+        let folder = try historyDirectory()
+        let url = folder.appendingPathComponent("runs.json")
+        let first = #"{"id":"a","kind":"LoRA","model":"old","status":"done","startedAt":"2026-01-01T12:00:00Z"}"#
+        let data = Data("[\(first),{\"id\":\"incomplete\"}]".utf8)
+        try data.write(to: url)
+        let store = AppStore(historyFolder: folder)
+        XCTAssertTrue(store.runs.isEmpty)
+        XCTAssertEqual(store.historyNotices.count, 1)
+        let notice = try XCTUnwrap(store.historyNotices.first)
+        XCTAssertTrue(notice.contains("runs.json") && notice.contains("New run records") && notice.contains("quit"))
+        for name in ["one", "two"] {
+            store.finish(LiveRun(kind: .embed, modelName: name), code: 1)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+        }
+        XCTAssertEqual(store.runs.map(\.model), ["two", "one"])
+        store.measuredPPL["one"] = MeasuredPPL(modelID: "one", quant: 1.75)
+        store.persistPPLArchive()
+        let reopened = AppStore(historyFolder: folder)
+        XCTAssertEqual(reopened.measuredPPL, store.measuredPPL)
+        XCTAssertEqual(reopened.historyNotices, [notice])
+    }
+
+    @MainActor
+    func testBrokenPerplexityFileLeavesRunComparisonsWritable() throws {
+        let folder = try historyDirectory()
+        let bad = folder.appendingPathComponent("ppl.json")
+        let original = Data("invalid".utf8)
+        try original.write(to: bad)
+        let records = #"[{"id":"a","kind":"LoRA","model":"old","status":"done","startedAt":"2026-01-01T12:00:00Z","trainingChange":{"before":2,"after":1}}]"#
+        try Data(records.utf8).write(to: folder.appendingPathComponent("runs.json"))
+        let store = AppStore(historyFolder: folder)
+        XCTAssertEqual(store.historyNotices.count, 1)
+        XCTAssertTrue(try XCTUnwrap(store.historyNotices.first).contains("New perplexity measurements"))
+        store.measuredPPL["old"] = MeasuredPPL(modelID: "old")
+        store.persistPPLArchive()
+        store.finish(LiveRun(kind: .train, modelName: "next"), code: 0)
+        let reopened = AppStore(historyFolder: folder)
+        XCTAssertEqual(reopened.runs.map(\.model), ["next", "old"])
+        XCTAssertEqual(reopened.runs.last?.trainingChange?.delta, -1)
+        XCTAssertEqual(try Data(contentsOf: bad), original)
+    }
+
+    @MainActor
+    func testUnreadableHistoryPathsStayInPlace() throws {
+        let folder = try historyDirectory()
+        let link = folder.appendingPathComponent("runs.json")
+        let directory = folder.appendingPathComponent("ppl.json")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "missing")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        let store = AppStore(historyFolder: folder)
+        XCTAssertEqual(store.historyNotices.count, 2)
+        store.finish(LiveRun(kind: .train, modelName: "local"), code: 0)
+        store.persistPPLArchive()
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), "missing")
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: directory.path).isEmpty)
+        XCTAssertEqual(AppStore(historyFolder: nil).historyNotices.count, 2)
+    }
+
+    @MainActor
+    func testWriteAndEncodingFailuresKeepNewHistoryInMemory() throws {
+        let folder = try historyDirectory()
+        let preview = AppStore(historyFolder: folder, saveSession: false)
+        preview.finish(LiveRun(kind: .train, modelName: "preview"), code: 0)
+        preview.persistPPLArchive()
+        XCTAssertTrue(try fm.contentsOfDirectory(atPath: folder.path).isEmpty)
+        XCTAssertTrue(preview.historyNotices.isEmpty)
+
+        let store = AppStore(historyFolder: folder)
+        try fm.createDirectory(at: folder.appendingPathComponent("runs.json"), withIntermediateDirectories: false)
+        store.finish(LiveRun(kind: .train, modelName: "local"), code: 0)
+        XCTAssertEqual(store.runs.first?.status, .done)
+        XCTAssertTrue(try XCTUnwrap(store.historyNotices.first).contains("save runs.json"))
+        store.measuredPPL["local"] = MeasuredPPL(modelID: "local", quant: .nan)
+        store.persistPPLArchive()
+        XCTAssertEqual(store.historyNotices.count, 2)
+        XCTAssertFalse(fm.fileExists(atPath: folder.appendingPathComponent("ppl.json").path))
+    }
 }

@@ -13,6 +13,14 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             SpanningRuntimeBar(store: store)
+            ForEach(store.historyNotices, id: \.self) { notice in
+                Label(notice, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(Theme.Palette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
+                    .background(Theme.Palette.amber.opacity(0.12))
+            }
             HStack(spacing: 0) {
                 ModelSidebar(store: store)
                 MainColumn(store: store)

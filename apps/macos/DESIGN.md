@@ -103,6 +103,12 @@ final scored step of that run separately for training and held-out means. Keep
 the observed pairs in history. A lower training loss alone does not show
 improvement on a new example. This preset does not enable automatic routing.
 
+Start with empty history if its file is missing. If Studio cannot read a saved
+history file, leave it untouched and show which new records will last only
+until quit. A problem with run history must not stop perplexity measurements
+from being saved, or the reverse. Keep adapter saves and model refresh
+available.
+
 ### Using an adapter in Chat
 
 Keep one Chat header in the main column. The inspector and sidebar choose the
