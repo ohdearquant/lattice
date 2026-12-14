@@ -36,6 +36,9 @@ design studies in the historical record.
 2. **Quantize.** Explain Q4 and QuaRot, validate the destination, offer a dry
    run and show progress and actual before/after sizes. Use `quantize_q4` and
    `quantize_quarot`.
+   Before a QuaRot dry run or save, show the CLI’s estimated peak memory for
+   both catalog originals. Keep the estimate and its allowance identical to the
+   CLI. Explain that the result is text only and needs the original tokenizer.
    For a quantized model, use a local tokenizer when present. Otherwise Chat
    and Serve look for the tokenizer in the original folder next to the copy.
    Chat leaves a nonempty `LATTICE_TOKENIZER_DIR` override to `chat_metal` and

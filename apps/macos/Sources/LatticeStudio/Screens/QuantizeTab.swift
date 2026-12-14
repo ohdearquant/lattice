@@ -1,5 +1,16 @@
 import SwiftUI
 
+extension QuantMethod {
+    var peakMemoryNotice: String? {
+        guard self == .quarot else { return nil }
+        return """
+        Estimated peak memory for QuaRot, including dry runs, is about 13 GiB for qwen3.5-0.8b \
+        and 29 GiB for qwen3.5-2b. This includes a 10% allowance. \
+        Leave extra memory for your system and apps. A dry run still loads weights and checks the rotation.
+        """
+    }
+}
+
 // MARK: - Quantize verb tab
 //
 // Runs `quantize_q4` (plain Q4_0) or `quantize_quarot` (Hadamard-rotated Q4_0) over a BF16 model,
@@ -54,9 +65,15 @@ struct QuantizeTab: View {
                     }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 235)
                 }
                 Text(rotated
-                     ? "QuaRot rotates Qwen3.5 weights before packing them into 4 bits to reduce the effect of outliers. Checking the rotation uses extra time and memory."
+                     ? "QuaRot rotates Qwen3.5 weights before packing them into 4 bits to reduce the effect of outliers. The copy is text only. Keep the original folder for its tokenizer."
                      : "Q4 packs large weights into 4 bits and keeps sensitive values at higher precision. The smaller copy can use less memory, with some loss of accuracy.")
                     .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
+                if let notice = config.method.peakMemoryNotice {
+                    Label(notice, systemImage: "memorychip")
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.Palette.signalGlow, in: RoundedRectangle(cornerRadius: 10))
+                }
                 if rotated {
                     HStack {
                         Text("Rotation seed").font(Theme.Fonts.bodyStrong)

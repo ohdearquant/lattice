@@ -20,6 +20,15 @@ final class QuantizationTests: XCTestCase {
         }
     }
 
+    func testQuaRotEstimateIncludesDryRunsAndBothCatalogModels() {
+        XCTAssertNil(QuantMethod.q4.peakMemoryNotice)
+        XCTAssertEqual(QuantMethod.quarot.peakMemoryNotice, """
+            Estimated peak memory for QuaRot, including dry runs, is about 13 GiB for qwen3.5-0.8b \
+            and 29 GiB for qwen3.5-2b. This includes a 10% allowance. \
+            Leave extra memory for your system and apps. A dry run still loads weights and checks the rotation.
+            """)
+    }
+
     func testDryRunAndRotationSeed() throws {
         let dir = try source()
         let plan = QuantConfig(modelDir: dir, method: .quarot, seed: UInt64.max, dryRun: true)
