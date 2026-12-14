@@ -79,6 +79,11 @@ final class TrainingTests: XCTestCase {
         try Data(#"{"model_type":"qwen3_5","num_hidden_layers":24}"#.utf8).write(to: path)
         XCTAssertEqual(LatticeBridge.inspectModelDir(model)?.canTrain, true)
         try Data([2]).write(to: model.appendingPathComponent("weight.q4"))
+        XCTAssertEqual(LatticeBridge.inspectModelDir(model)?.canTrain, true)
+        let mixedSupport = root.appendingPathComponent("mixed", isDirectory: true)
+        XCTAssertNoThrow(try config.prepare(model: model, support: mixedSupport))
+        try fm.removeItem(at: model.appendingPathComponent("model.safetensors"))
+        XCTAssertNotEqual(LatticeBridge.inspectModelDir(model)?.canTrain, true)
         XCTAssertThrowsError(try config.prepare(model: model, support: root))
     }
 

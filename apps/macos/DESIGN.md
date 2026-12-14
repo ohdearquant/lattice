@@ -26,6 +26,9 @@ design studies in the historical record.
    also require a regular config file. Follow links to regular files. Check
    the file type before opening a config. Local file discovery alone does
    not prove integrity.
+   Only mark a folder as Q4 when it has a regular .q4 file and neither
+   model.safetensors nor its index exists. Follow links to regular files.
+   An unrelated .q4 entry must not hide the original.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.
@@ -88,6 +91,8 @@ choose the base again. Show the weights on each turn and retry the saved request
 with that same choice. Pass `--lora FILE` to `generate_lora` or to the persistent
 `chat_metal --serve` process. Changing weights reloads the model. Reuse only a
 session with matching model, tokenizer and adapter. Ignore retired processes.
+For existing adapters, check the target of a link at discovery and again before
+launch. Keep the selected path for the engine.
 
 ### Understanding a model
 
@@ -157,6 +162,9 @@ take precedence.
 Copy the local process launch from the bridge. Distinguish a session launch
 from a turn. A one-shot example substitutes a sample prompt. Never put a
 conversation in this footer.
+
+In the Chat inspector, expose each field's visible name to VoiceOver. Keep
+the current values, placeholders, keyboard controls and layout.
 
 ### Streaming answers
 
