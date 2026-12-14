@@ -194,6 +194,41 @@ private class LocalProtocol: URLProtocol {
         XCTAssertThrowsError(try request(.load, id: adapter.id))
     }
 
+    func testRequestLogDistinguishesEmbeddingInputFromReplyOutput() throws {
+        let child = RunHandle()
+        let serve = daemon(child)
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base, embedding: encoder("bge-small-en-v1.5")))
+        child.onEvent?(.ready)
+        let missing = "Token count unavailable"
+        let cases: [(ServeRoute, Int, String, String, String)] = [
+            (.embed, 200, #""prompt_tokens":17,"tokens":null"#, "17", "17 input tokens for the batch"),
+            (.embed, 200, #""prompt_tokens":1,"tokens":8"#, "1", "1 input token for the batch"),
+            (.embed, 400, #""prompt_tokens":17,"tokens":null"#, "—", missing),
+            (.embed, 200, #""tokens":8"#, "—", missing),
+            (.embed, 200, #""prompt_tokens":null"#, "—", missing),
+            (.embed, 200, #""prompt_tokens":-1"#, "—", missing),
+            (.chat, 200, #""prompt_tokens":17,"tokens":3"#, "3", "3 output tokens"),
+            (.messages, 200, #""tokens":1"#, "1", "1 output token"),
+            (.chat, 200, #""tokens":0"#, "0", "0 output tokens"),
+            (.chat, 200, #""prompt_tokens":17"#, "—", missing),
+            (.chat, 500, #""tokens":2"#, "—", missing),
+            (.health, 200, #""tokens":null"#, "—", missing),
+            (.load, 200, #""prompt_tokens":5,"tokens":3"#, "—", missing),
+        ]
+        for (route, status, counts, text, label) in cases {
+            let line = #"@@lattice {"ev":"http_request","method":"\#(route.method)","route":"\#(route.rawValue)","#
+                + #""status":\#(status),\#(counts),"dur_ms":4.5,"stream":\#(route == .chat)}"#
+            let prior = serve.requestLog.count
+            child.onEvent?(try XCTUnwrap(LatticeEventParser.parse(line: line)))
+            XCTAssertEqual(serve.requestLog.count, prior + 1, line)
+            let display = try XCTUnwrap(serve.requestLog.last).tokenDisplay
+            XCTAssertEqual(display.text, text, line)
+            XCTAssertEqual(display.label, label, line)
+        }
+        XCTAssertEqual(ServeRoute.models.help, "See the running chat model's ID. This list omits the encoder.")
+    }
+
     func testRetiredHandlesCannotActivateTheReplacement() throws {
         let first = RunHandle(), next = RunHandle()
         var handles = [first, next]

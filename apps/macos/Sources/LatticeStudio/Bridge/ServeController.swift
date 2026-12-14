@@ -5,14 +5,21 @@ import Observation
 
 /// One row in the live request log. Stamped with wall-clock time on receipt.
 struct ServeLogEntry: Identifiable, Equatable {
-    let id: UUID
-    let clock: String   // "HH:mm:ss" local time, stamped when the event arrives
-    let method: String
-    let route: String
-    let status: Int
-    let tokens: Int?    // nil for non-generating routes (health, models, root)
-    let durMs: Double
-    let stream: Bool
+    let id = UUID()
+    let clock: String
+    let request: LatticeEvent.HttpRequest
+
+    var tokenDisplay: (text: String, label: String) {
+        let missing = ("—", "Token count unavailable")
+        guard request.method == "POST", request.status == 200,
+              let route = ServeRoute(rawValue: request.route) else { return missing }
+
+        let input = route == .embed
+        guard input || route == .chat || route == .messages,
+              let count = input ? request.prompt_tokens : request.tokens, count >= 0 else { return missing }
+        let unit = count == 1 ? "token" : "tokens"
+        return (String(count), input ? "\(count) input \(unit) for the batch" : "\(count) output \(unit)")
+    }
 }
 
 // MARK: - OpenAI-compatible HTTP daemon lifecycle.
@@ -193,17 +200,7 @@ final class ServeController {
                 self.onChange?()
             case .httpRequest(let r):
                 let clock = ServeController.clockFormatter.string(from: Date())
-                let entry = ServeLogEntry(
-                    id: UUID(),
-                    clock: clock,
-                    method: r.method,
-                    route: r.route,
-                    status: r.status,
-                    tokens: r.tokens,
-                    durMs: r.dur_ms,
-                    stream: r.stream
-                )
-                self.requestLog.append(entry)
+                self.requestLog.append(ServeLogEntry(clock: clock, request: r))
                 if self.requestLog.count > 200 {
                     self.requestLog.removeFirst(self.requestLog.count - 200)
                 }
@@ -274,7 +271,7 @@ enum ServeRoute: String, CaseIterable {
     var help: String {
         switch self {
         case .health: "Check that the local server answers."
-        case .models: "See the IDs and capabilities advertised by this server."
+        case .models: "See the running chat model's ID. This list omits the encoder."
         case .metrics: "Inspect the server’s Prometheus counters and timings."
         case .adapters: "List adapters in memory and see which ones are applied."
         case .chat: "Get one OpenAI reply. Compare the same prompt with the base model or an adapter loaded at /v1/lora/load."
