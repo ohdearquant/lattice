@@ -142,6 +142,11 @@ Provide explicit non-streaming POST examples for `/v1/chat/completions`
 and `/v1/embeddings` and explicit adapter load by path and unload by ID.
 Only offer adapters from the running base model’s library.
 
+For an OpenAI chat request, let people try the same text with the base model
+or one loaded adapter from the running model’s library. Default to the base model.
+Show the requested ID and scale. Loading never selects an adapter. If a
+chosen adapter disappears, require a fresh choice before sending.
+
 Show status, response, elapsed time, and what to do on errors. No automatic
 writes. Scope all actions to the current ready child on loopback. Refuse
 redirects. Limit response size and cancellation lifetime to that launch.

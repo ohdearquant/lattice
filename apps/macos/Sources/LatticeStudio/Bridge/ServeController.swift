@@ -55,6 +55,7 @@ final class ServeController {
 
     private(set) var response: ServeRoute.Reply?
     private(set) var residents: [ServeRoute.Adapter]?
+    var chatAdapter: ServeRoute.Adapter?
     private(set) var requestError: String?
     private(set) var pending: Task<Void, Never>?
     private var diagnostic: String?
@@ -74,6 +75,16 @@ final class ServeController {
         self.launch = launch
     }
 
+    func chatOptions(in models: [ModelInfo]) -> (choices: [ServeRoute.Adapter], issue: String?) {
+        let base = models.first { $0.path == servingModelPath }
+        let paths = Set(base?.chatAdapters.compactMap { $0.weightFile?.path } ?? [])
+        let choices = (residents ?? []).filter { $0.path.map(paths.contains) == true }
+        if let chatAdapter, !choices.contains(chatAdapter) {
+            return (choices, "Adapter #\(chatAdapter.id) is unavailable. Choose Base model or another loaded adapter.")
+        }
+        return (choices, nil)
+    }
+
     func cancelRequest() {
         guard let task = pending else { return }
         task.cancel()
@@ -84,9 +95,14 @@ final class ServeController {
     func send(_ route: ServeRoute, text: String = "", models: [ModelInfo] = [],
               adapterID: String? = nil, residentID: UInt32? = nil) {
         guard pending == nil, let child = handle, child.isRunning, isReady, let model = servingModelPath else { return }
-        let resident = residents?.first { $0.id == residentID }?.id
-        let encoder = servingEncoder
         response = nil
+        if route == .chat, let issue = chatOptions(in: models).issue {
+            requestError = issue
+            return
+        }
+        let chosen = chatAdapter
+        let resident = route == .chat ? chosen?.id : residents?.first(where: { $0.id == residentID })?.id
+        let encoder = servingEncoder
         requestError = nil
         pending = Task { [weak self, weak child] in
             guard let self, let child else { return }
@@ -100,8 +116,9 @@ final class ServeController {
                 }.value
                 guard current() else { return }
                 if route == .load || route == .unload || route == .adapters { self.residents = nil }
-                let reply = try await route.send(request, configuration: self.configuration())
+                var reply = try await route.send(request, configuration: self.configuration())
                 guard current() else { return }
+                if route == .chat { reply.chatWeights = chosen?.label ?? "Base model" }
                 self.response = reply
                 if !reply.success {
                     self.requestError = (300..<400).contains(reply.status)
@@ -219,6 +236,7 @@ final class ServeController {
         response = nil
         requestError = nil
         residents = nil
+        chatAdapter = nil
         servingEncoderPath = nil
         diagnostic = nil
         let prior = handle
@@ -259,7 +277,7 @@ enum ServeRoute: String, CaseIterable {
         case .models: "See the IDs and capabilities advertised by this server."
         case .metrics: "Inspect the server’s Prometheus counters and timings."
         case .adapters: "List adapters in memory and see which ones are applied."
-        case .chat: "Get one complete reply in OpenAI format."
+        case .chat: "Get one OpenAI reply. Compare the same prompt with the base model or an adapter loaded at /v1/lora/load."
         case .messages: "Try Anthropic Messages with up to 128 output tokens and thinking disabled."
         case .embed: "Turn text into a vector using the encoder loaded at startup."
         case .load: "Load local weights into memory. Loading alone doesn’t apply them."
@@ -275,7 +293,13 @@ enum ServeRoute: String, CaseIterable {
         return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Enter some text." : nil
     }
 
-    struct Adapter: Decodable, Identifiable, Equatable { let id: UInt32; let name: String }
+    struct Adapter: Decodable, Identifiable, Hashable {
+        let id: UInt32
+        let name: String
+        let path: String?
+        static let scale: UInt32 = 1
+        var label: String { "#\(id) · scale \(Self.scale) · \(name)" }
+    }
     struct Reply {
         let route: ServeRoute
         let status: Int
@@ -283,6 +307,7 @@ enum ServeRoute: String, CaseIterable {
         let body: String
         let preview: String
         let payload: String?
+        var chatWeights: String?
         var adapters: [Adapter]?
         var acknowledged = false
         var confirmed: Bool {
@@ -313,6 +338,7 @@ enum ServeRoute: String, CaseIterable {
             body = ["model": model.lastPathComponent, "stream": false, "max_tokens": 128,
                     "messages": [["role": "user", "content": text]]]
             if self == .messages { body["thinking"] = ["type": "disabled"] }
+            else { body["lora"] = resident.map { [["id": $0, "scale": Adapter.scale]] } ?? [] }
         case .embed:
             guard let encoder else { throw Refusal("Restart with an embedding model selected.") }
             body = ["model": encoder, "input": text]
