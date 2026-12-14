@@ -126,6 +126,80 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
+    private func inspect(_ name: String, _ config: String?, tokenizer: String = "tokenizer.json") throws -> ModelInfo {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent(name)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for file in ["model.safetensors", tokenizer] {
+            try Data([1]).write(to: dir.appendingPathComponent(file))
+        }
+        if let config { try Data(config.utf8).write(to: dir.appendingPathComponent("config.json")) }
+        return try XCTUnwrap(LatticeBridge.inspectModelDir(dir), name)
+    }
+
+    private let qwen3 = #"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}"#
+
+    func testQwen3EmbeddingUsesCatalogTask() throws {
+        let encoder = try inspect("Qwen3-Embedding-0.6B", qwen3)
+        XCTAssertTrue(encoder.canEmbedText)
+        XCTAssertFalse(encoder.supportsChat(useGPU: true))
+    }
+
+    func testQwen3DecoderKeepsChat() throws {
+        let decoder = try inspect("Qwen3-0.6B", qwen3)
+        XCTAssertTrue(decoder.supportsChat(useGPU: false))
+        XCTAssertFalse(decoder.isEmbedding)
+    }
+
+    func testDeclaredChatFamilySurvivesE5InUUID() throws {
+        let model = try inspect("E5AAAAAA-AAAA-4AAA-9AAA-AAAAAAAAAAAA", #"""
+        {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24},
+         "vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#)
+        XCTAssertTrue(model.supportsChat(useGPU: false))
+        XCTAssertTrue(model.canTrain)
+        XCTAssertEqual(model.imageAlignment, 32)
+    }
+
+    func testBGENameKeepsTheRightTokenizer() throws {
+        let chat = try inspect("bge-export", #"{"model_type":"qwen3_5","num_hidden_layers":24}"#)
+        XCTAssertTrue(chat.hasTokenizer)
+        XCTAssertTrue(chat.canTrain)
+        XCTAssertTrue(try inspect("bge-small-en-v1.5", nil, tokenizer: "vocab.txt").canEmbedText)
+        XCTAssertTrue(try inspect("bge-base-en-v1.5", #"{"model_type":"gemma4"}"#, tokenizer: "vocab.txt").hasTokenizer)
+    }
+
+    func testTextFamilyOverridesFolderWithoutAddingEncoders() throws {
+        for family in ["bert", "roberta", "xlm-roberta", "camembert", "embedding_gemma2", "embedding_gemma2_text"] {
+            let model = try inspect("local", #"{"model_type":"qwen3_5","text_config":{"model_type":"\#(family)"}}"#)
+            XCTAssertEqual(model.format, .embedding, family)
+            XCTAssertFalse(model.canEmbedText, family)
+            XCTAssertFalse(model.canServeEmbeddings, family)
+        }
+        for family in ["gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text"] {
+            XCTAssertTrue(try inspect("demo-embedding", #"{"model_type":"\#(family)"}"#).supportsChat(useGPU: false), family)
+        }
+    }
+
+    func testNonStringNestedTypeUsesRootOnlyForClassification() throws {
+        let model = try inspect("demo-e5", #"{"model_type":"qwen3_5","text_config":{"model_type":7,"num_hidden_layers":24}}"#)
+        XCTAssertTrue(model.supportsChat(useGPU: false))
+        XCTAssertFalse(model.canTrain)
+    }
+
+    func testFallbackUsesWholeFolderWords() throws {
+        for name in ["stage5", "mybge", "gteaway", "nonembedding", "minilms", "E5AAAAAA-AAAA-4AAA-9AAA-AAAAAAAAAAAA"] {
+            XCTAssertTrue(try inspect(name, nil).supportsChat(useGPU: false), name)
+        }
+        for name in ["E5-small", "txt_E5", "my-BGE", "GTE.v1", "MiniLM-local", "Qwen3-Embedding-demo", "EmbeddingGemma-v2"] {
+            XCTAssertEqual(try inspect(name, #"{"model_type":"unknown"}"#).format, .embedding, name)
+        }
+        XCTAssertEqual(try inspect("local-e5", "{").format, .embedding)
+    }
+
     func testConfigReaderLeavesNonFileInputUntouched() throws {
         let pipe = Pipe()
         defer { try? pipe.fileHandleForReading.close() }

@@ -292,9 +292,27 @@ enum LatticeBridge {
         let name = dir.lastPathComponent
         let lower = name.lowercased()
         let curated = curatedCatalog.first { $0.id == lower }
-        let wordPiece = lower.hasPrefix("bge-") || lower == "all-minilm-l6-v2"
-        let hasTokenizer = isFile(dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json"))
         let config = dir.appendingPathComponent("config.json")
+        let rawCfg = readConfig(config)
+        // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
+        // Prefer the nested dict when present; fall back to top-level.
+        let cfg = rawCfg?["text_config"] as? [String: Any] ?? rawCfg
+        let family = cfg?["model_type"] as? String ?? rawCfg?["model_type"] as? String
+        let isEmbedding: Bool
+        switch family {
+        case "bert", "xlm-roberta", "roberta", "camembert", "embedding_gemma2", "embedding_gemma2_text":
+            isEmbedding = true
+        case "qwen3_5", "qwen3_5_text", "gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text":
+            isEmbedding = false
+        default:
+            // Qwen3 decoders and Qwen3 Embedding both declare qwen3.
+            let hints: [Substring] = ["minilm", "bge", "embedding", "embeddinggemma", "e5", "gte"]
+            isEmbedding = curated?.isEmbedding ?? lower.split { !$0.isLetter && !$0.isNumber }
+                .contains(where: hints.contains)
+        }
+        let wordPiece = lower == "all-minilm-l6-v2" ||
+            (lower.hasPrefix("bge-") && (curated != nil || isEmbedding))
+        let hasTokenizer = isFile(dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json"))
         if let curated {
             guard hasTokenizer else { return nil }
             if curated.requiresConfig && !isFile(config) { return nil }
@@ -302,7 +320,6 @@ enum LatticeBridge {
         }
         var format: ModelFormat = hasQ4 ? .q4 : .bf16
         if hasQ4 && lower.contains("quarot") { format = .quarot }
-        let isEmbedding = ["minilm", "bge", "embedding", "e5", "gte"].contains { lower.contains($0) }
         if isEmbedding && !hasQ4 { format = .embedding }
 
         var size: Int64 = 0
@@ -323,15 +340,7 @@ enum LatticeBridge {
         var canTrain = false
         var alignment: Int?
         var dtype = "Unknown"
-        if let rawCfg = readConfig(config) {
-            // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
-            // Prefer the nested dict when present; fall back to top-level.
-            let cfg: [String: Any]
-            if let nested = rawCfg["text_config"] as? [String: Any] {
-                cfg = nested
-            } else {
-                cfg = rawCfg
-            }
+        if let rawCfg, let cfg {
             let type = (cfg["model_type"] ?? rawCfg["model_type"]) as? String
             // train_grad_full stops at layer 23, even for a deeper model.
             if format == .bf16 && hasTokenizer && (type == "qwen3_5" || type == "qwen3_5_text") {
