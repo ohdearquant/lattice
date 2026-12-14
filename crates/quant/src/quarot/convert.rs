@@ -582,18 +582,26 @@ pub(crate) fn read_quarot_seed_from_index(
 /// delta_threshold` or [`PromotionState::Rejected`] otherwise, and writes
 /// the manifest back. Every other field round-trips unchanged.
 ///
-/// This function performs no PPL measurement itself — it only records a
-/// measurement the caller already computed (`bin/eval_perplexity`'s
-/// dual-Q4 mode calls this after printing its own verdict). Fail-closed: a
-/// missing, malformed, or bare-array manifest is `Err`, never a silent
-/// no-op — a caller that cannot durably record the result must not report
-/// success either.
+/// The caller supplies both measurements. The scores, threshold and signed
+/// delta must all be finite. Invalid numbers fail before any manifest I/O.
+/// A missing, malformed or bare-array manifest also returns an error.
+/// The dual-Q4 CLI records the result before reporting a verdict.
 pub fn record_ppl_gate_result(
     quarot_dir: &Path,
     unrotated_ppl: f64,
     quarot_ppl: f64,
     delta_threshold: f64,
 ) -> Result<PromotionRecord, InferenceError> {
+    let delta = quarot_ppl - unrotated_ppl;
+    if ![unrotated_ppl, quarot_ppl, delta_threshold, delta]
+        .into_iter()
+        .all(f64::is_finite)
+    {
+        return Err(InferenceError::Inference(
+            "record_ppl_gate_result: both PPL scores, threshold and delta must be finite"
+                .to_string(),
+        ));
+    }
     let path = quarot_dir.join("quantize_index.json");
     let bytes = fs::read(&path).map_err(|e| {
         InferenceError::Inference(format!(
@@ -622,7 +630,6 @@ pub fn record_ppl_gate_result(
         ))
     })?;
 
-    let delta = quarot_ppl - unrotated_ppl;
     let passed = delta < delta_threshold;
     let record = PromotionRecord {
         state: if passed {

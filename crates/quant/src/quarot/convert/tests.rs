@@ -2573,6 +2573,29 @@ fn record_ppl_gate_result_rejects_on_fail() {
 }
 
 #[test]
+fn record_ppl_gate_result_preserves_index_on_non_finite_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("quantize_index.json");
+    fs::write(&path, object_form_manifest_json(None)).unwrap();
+    let prior = record_ppl_gate_result(tmp.path(), 25.0, 24.5, 0.5).unwrap();
+    let bytes = fs::read(&path).unwrap();
+
+    let refuse = |plain, rotated, threshold| {
+        let err = record_ppl_gate_result(tmp.path(), plain, rotated, threshold).unwrap_err();
+        assert!(err.to_string().contains("must be finite"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(read_promotion_record(tmp.path()).unwrap(), prior);
+    };
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        refuse(value, 25.0, 0.5);
+        refuse(25.0, value, 0.5);
+        refuse(25.0, 25.0, value);
+    }
+    refuse(-f64::MAX, f64::MAX, 0.5);
+    refuse(f64::MAX, -f64::MAX, 0.5);
+}
+
+#[test]
 fn record_ppl_gate_result_overwrites_prior_state() {
     // A re-recorded measurement (e.g. re-running the gate after a
     // model fix) must overwrite the previous marker, not accumulate.
