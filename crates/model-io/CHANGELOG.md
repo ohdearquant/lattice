@@ -10,5 +10,7 @@
 
 ### Fixed
 
+- Encoder caches require regular weight and tokenizer files. Partial downloads
+  reject non-file targets before repairing either file.
 - `download::has_cached_model_files` recognizes complete pinned snapshots,
   including sharded weights. It checks file presence only.

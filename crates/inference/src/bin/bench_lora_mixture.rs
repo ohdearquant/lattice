@@ -11,6 +11,11 @@
 //! phases: a coefficient-only fast path that skips the blend still pays the
 //! unload+load cost, and a combined number cannot tell the two apart.
 //!
+//! Supply regular Q4 files and `tokenizer.json` in the model directory. File symlinks
+//! are refused. Decode measures fixed-length throughput with greedy selection and
+//! no template stops. The model's own end token can still stop generation early.
+//! A count mismatch fails the bench before it prints a speed for that row.
+//!
 //! # Output
 //!
 //! ```text
@@ -27,8 +32,8 @@
 //! SWAP_BENCH r=1 k=1 layers=<n> blend_us=<f> unload_us=<f> load_us=<f> iters=<n>
 //! SWAP_BENCH r=1 k=4 layers=<n> blend_us=<f> unload_us=<f> load_us=<f> iters=<n>
 //! ...
-//! DECODE_BENCH r=1 k=1 tok_s=<f>
-//! DECODE_BENCH r=1 k=4 tok_s=<f>
+//! DECODE_BENCH r=1 k=1 tok_s=<f> generated=<n>
+//! DECODE_BENCH r=1 k=4 tok_s=<f> generated=<n>
 //! ...
 //! ```
 //!
@@ -40,10 +45,10 @@
 //!
 //! # Env vars
 //!
-//!   LATTICE_MODEL_DIR   Q4 model dir (optional; enables GPU decode bench)
+//!   LATTICE_MODEL_DIR   Q4 model dir (optional; a supplied invalid dir fails the bench)
 //!   BENCH_WARMUP        warmup iterations for blend bench (default 5)
 //!   BENCH_ITERS         measured iterations (default 20)
-//!   BENCH_NEW_TOKENS    tokens to generate in decode bench (default 32)
+//!   BENCH_NEW_TOKENS    positive decode length (default 32)
 //!   BENCH_RANKS         comma-separated positive ranks (default 1,2); an explicit
 //!                       override emits a BENCH_RANKS_APPLIED marker
 #![allow(clippy::field_reassign_with_default)]
@@ -106,6 +111,63 @@ fn parse_ranks(raw: Option<&str>) -> Result<Vec<usize>, String> {
         .collect()
 }
 
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn decode_config(
+    raw: Option<&std::ffi::OsStr>,
+) -> Result<lattice_inference::GenerateConfig, &'static str> {
+    let max_new_tokens = raw
+        .unwrap_or_else(|| std::ffi::OsStr::new("32"))
+        .to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .ok_or("BENCH_NEW_TOKENS must be a positive integer")?;
+    let mut cfg = lattice_inference::GenerateConfig::default();
+    cfg.max_new_tokens = max_new_tokens;
+    cfg.temperature = 0.0;
+    cfg.seed = Some(42);
+    cfg.enable_thinking = false;
+    cfg.stop_token_ids.clear();
+    Ok(cfg)
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn gpu_files(
+    raw: Option<std::ffi::OsString>,
+) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let dir = std::path::PathBuf::from(raw);
+    if !dir.is_dir() {
+        return Err(format!(
+            "LATTICE_MODEL_DIR is not a directory: {}",
+            dir.display()
+        ));
+    }
+    let tokenizer = dir.join("tokenizer.json");
+    if !tokenizer.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "expected a regular tokenizer.json in {}",
+            dir.display()
+        ));
+    }
+    Ok(Some((dir, tokenizer)))
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn check_decode(
+    rank: usize,
+    k: usize,
+    stage: &str,
+    expected: usize,
+    generated: usize,
+) -> Result<(), String> {
+    if generated != expected {
+        return Err(format!(
+            "{stage} r={rank} k={k}: expected={expected} generated={generated}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_inference::forward::metal_qwen35::{LoraLayerData, blend_lora_layer_data};
@@ -126,10 +188,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // rather than emit an unreadable measurement.
         return Err("BENCH_ITERS must be at least 1".into());
     }
-    let new_tokens: usize = std::env::var("BENCH_NEW_TOKENS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(32);
+    let gen_cfg = decode_config(std::env::var_os("BENCH_NEW_TOKENS").as_deref())?;
 
     let ranks_env = match std::env::var("BENCH_RANKS") {
         Ok(value) => Some(value),
@@ -223,8 +282,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // GPU decode bench: only if a model directory is available.
-    if let Ok(model_dir_str) = std::env::var("LATTICE_MODEL_DIR") {
-        run_gpu_decode_bench(&model_dir_str, new_tokens, warmup, iters, &ranks)?;
+    if let Some((dir, tokenizer)) = gpu_files(std::env::var_os("LATTICE_MODEL_DIR"))? {
+        run_gpu_decode_bench(&dir, &tokenizer, &gen_cfg, warmup, iters, &ranks)?;
     } else {
         eprintln!(
             "[bench_lora_mixture] LATTICE_MODEL_DIR not set; skipping GPU decode bench. \
@@ -237,13 +296,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run_gpu_decode_bench(
-    model_dir_str: &str,
-    new_tokens: usize,
+    dir: &std::path::Path,
+    tokenizer_path: &std::path::Path,
+    gen_cfg: &lattice_inference::GenerateConfig,
     warmup: usize,
     iters: usize,
     ranks: &[usize],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use lattice_inference::GenerateConfig;
     use lattice_inference::forward::metal_qwen35::{
         LoraLayerData, MetalQwen35State, blend_lora_layer_data,
     };
@@ -253,26 +312,14 @@ fn run_gpu_decode_bench(
 
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
 
-    let dir = std::path::Path::new(model_dir_str);
-    if !dir.exists() {
-        eprintln!("[bench_lora_mixture] model dir does not exist: {model_dir_str}");
-        return Ok(());
-    }
-
-    let tokenizer_path = dir.join("tokenizer.json");
-    if !tokenizer_path.exists() {
-        eprintln!("[bench_lora_mixture] tokenizer.json not found; skipping GPU bench");
-        return Ok(());
-    }
-
-    eprintln!("[bench_lora_mixture] loading model from {model_dir_str}");
+    eprintln!("[bench_lora_mixture] loading model from {}", dir.display());
 
     let cfg = Qwen35Config::from_model_dir(dir).map_err(|e| format!("config.json load: {e}"))?;
 
-    let mut metal = MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, 512)
+    let mut metal = MetalQwen35State::from_q4_dir(dir, tokenizer_path, &cfg, 512)
         .map_err(|e| format!("Metal Q4 init: {e}"))?;
 
-    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;
+    let tokenizer = BpeTokenizer::from_tokenizer_json(tokenizer_path)?;
 
     const D_IN: usize = 1024;
     const D_OUT: usize = 4096;
@@ -307,10 +354,6 @@ fn run_gpu_decode_bench(
             let weight = 1.0 / k as f32;
             let refs: Vec<(&[LoraLayerData], f32)> =
                 adapters.iter().map(|a| (a.as_slice(), weight)).collect();
-
-            let mut gen_cfg = GenerateConfig::default();
-            gen_cfg.max_new_tokens = new_tokens;
-            gen_cfg.enable_thinking = false;
 
             // Swap-cost bench: blend, GPU unload, GPU load, timed as three
             // separate phases in the same order `ResidencyRegistry::apply`
@@ -366,12 +409,22 @@ fn run_gpu_decode_bench(
             );
 
             // Warmup
-            let _ = metal.generate_with_lora_mixture(&refs, prompt, &tokenizer, &gen_cfg);
+            let warmed = metal
+                .generate_with_lora_mixture(&refs, prompt, &tokenizer, gen_cfg)?
+                .generated_tokens;
+            check_decode(rank, k, "warmup", gen_cfg.max_new_tokens, warmed)?;
 
             // Measure
             let start = Instant::now();
-            let out = metal.generate_with_lora_mixture(&refs, prompt, &tokenizer, &gen_cfg)?;
+            let out = metal.generate_with_lora_mixture(&refs, prompt, &tokenizer, gen_cfg)?;
             let elapsed_s = start.elapsed().as_secs_f64();
+            check_decode(
+                rank,
+                k,
+                "decode",
+                gen_cfg.max_new_tokens,
+                out.generated_tokens,
+            )?;
             let tok_s = out.generated_tokens as f64 / elapsed_s;
 
             println!(
@@ -388,6 +441,57 @@ fn run_gpu_decode_bench(
 mod tests {
     use super::*;
     use lattice_inference::model::qwen35_config::Qwen35Config;
+
+    #[test]
+    fn decode_requires_a_fixed_positive_count() {
+        let cfg = decode_config(None).unwrap();
+        assert_eq!(cfg.max_new_tokens, 32);
+        assert_eq!(cfg.temperature, 0.0);
+        assert_eq!(cfg.seed, Some(42));
+        assert!(!cfg.enable_thinking);
+        assert!(cfg.stop_token_ids.is_empty());
+        assert_eq!(decode_config(Some("7".as_ref())).unwrap().max_new_tokens, 7);
+        for value in ["", "0", "-1", "xx", "18446744073709551616"] {
+            assert!(decode_config(Some(value.as_ref())).is_err());
+        }
+    }
+
+    #[test]
+    fn check_decode_requires_exactly_the_requested_count() {
+        assert!(check_decode(2, 4, "decode", 32, 32).is_ok());
+        for (stage, generated) in [("decode", 10), ("warmup", 31), ("decode", 33)] {
+            assert_eq!(
+                check_decode(2, 4, stage, 32, generated).unwrap_err(),
+                format!("{stage} r=2 k=4: expected=32 generated={generated}")
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_unset_model_dir_skips_the_gpu_arm() {
+        assert!(gpu_files(None).unwrap().is_none());
+        assert!(gpu_files(Some("".into())).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("q4");
+        let tokenizer = dir.join("tokenizer.json");
+        let files = || gpu_files(Some(dir.clone().into_os_string()));
+        assert!(files().is_err());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(files().unwrap_err().contains("tokenizer.json"));
+        std::fs::create_dir(&tokenizer).unwrap();
+        assert!(files().is_err());
+        std::fs::remove_dir(&tokenizer).unwrap();
+        std::fs::write(&tokenizer, "{}").unwrap();
+        assert_eq!(files().unwrap(), Some((dir.clone(), tokenizer.clone())));
+        assert!(gpu_files(Some(tokenizer.clone().into_os_string())).is_err());
+        #[cfg(unix)]
+        {
+            let target = dir.join("target.json");
+            std::fs::rename(&tokenizer, &target).unwrap();
+            std::os::unix::fs::symlink(target, tokenizer).unwrap();
+            assert!(files().is_err());
+        }
+    }
 
     #[test]
     fn rank_override_defaults_parses_and_rejects_invalid_inputs() {
