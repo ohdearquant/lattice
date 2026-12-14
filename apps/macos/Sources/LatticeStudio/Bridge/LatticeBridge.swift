@@ -310,8 +310,7 @@ enum LatticeBridge {
             isEmbedding = curated?.isEmbedding ?? lower.split { !$0.isLetter && !$0.isNumber }
                 .contains(where: hints.contains)
         }
-        let wordPiece = lower == "all-minilm-l6-v2" ||
-            (lower.hasPrefix("bge-") && (curated != nil || isEmbedding))
+        let wordPiece = isEmbedding && (lower == "all-minilm-l6-v2" || lower.hasPrefix("bge-"))
         let hasTokenizer = isFile(dir.appendingPathComponent(wordPiece ? "vocab.txt" : "tokenizer.json"))
         if let curated {
             guard hasTokenizer else { return nil }

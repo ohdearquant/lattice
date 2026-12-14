@@ -33,6 +33,9 @@ design studies in the historical record.
    or missing metadata, use the catalog and whole words in the folder name.
    A stray sequence of letters or digits must never hide Chat, Train or image
    input.
+   A declared chat family requires tokenizer.json even in a folder named for a
+   catalog encoder. When the family cannot determine the tokenizer file, use the
+   catalog entry before folder hints.
    Show local models first. Within local and available models, group by task
    (Chat, then Embed), then order by increasing size. Keep a transfer failure in
    the affected row. Show offline mode once above the list, with import available.
