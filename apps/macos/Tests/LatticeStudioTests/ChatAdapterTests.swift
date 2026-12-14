@@ -358,6 +358,7 @@ import XCTest
         target.modelDir = model.path.appendingPathComponent("different")
         XCTAssertFalse(store.matchesChatSession(target))
         old.onEvent?(.ready)
+        old.onEvent?(try XCTUnwrap(LatticeEventParser.parse(line: #"@@lattice {"ev":"error","msg":"missing \"prompt\" field"}"#)))
         old.onEvent?(.genToken(.init(token: "stale", done: true)))
         old.onExit?(9)
         XCTAssertTrue(store.isChatModelLoading)
@@ -375,6 +376,54 @@ import XCTest
         next.onExit?(1)
         XCTAssertEqual(cpu.status, .running)
         XCTAssertEqual(cpu.genText, "")
+    }
+
+    func testRejectedChatTurnFinishesOnceAndKeepsTheSession() throws {
+        let (store, model, adapter, _) = try fixture()
+        store.chatUseGPU = true
+        store.chatAdapter = adapter
+        var config = store.chatConfig(for: model, environment: [:])
+        let handle = RunHandle()
+        try handle.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        defer { handle.closeInput() }
+
+        let first = LiveRun(kind: .chat, modelName: model.name)
+        var completions: [RunStatus] = []
+        first.onComplete = { completions.append($0.status) }
+        XCTAssertTrue(store.begin(first))
+        store.installChatSession(handle, for: config, turn: first)
+        handle.onEvent?(.ready)
+        let reason = "generation failed: Inference error: prompt (8 tokens) plus effective decode cap " +
+            "(4096 tokens; max_new_tokens=4096) exceeds model context window (4096)"
+        let error = try XCTUnwrap(LatticeEventParser.parse(line: #"@@lattice {"ev":"error","msg":"\#(reason)"}"#))
+        handle.onEvent?(.status(reason))
+        handle.onEvent?(try XCTUnwrap(LatticeEventParser.parse(line: #"@@lattice {"ev":"note","msg":"error"}"#)))
+        XCTAssertEqual(first.status, .running)
+        handle.onEvent?(error)
+        XCTAssertEqual(first.failureReason, reason)
+        XCTAssertEqual(first.status, .failed)
+        XCTAssertEqual(store.jobsRunning, 0)
+
+        let token = try XCTUnwrap(LatticeEventParser.parse(line: #"@@lattice {"ev":"gen_token","token":"OK","done":false}"#))
+        let done = try XCTUnwrap(LatticeEventParser.parse(line: #"@@lattice {"ev":"gen_token","token":"","done":true}"#))
+        handle.onEvent?(token)
+        handle.onEvent?(done)
+        handle.onEvent?(error)
+        XCTAssertEqual(first.genText, "")
+        XCTAssertEqual(completions, [.failed])
+        XCTAssertEqual(store.runs.count, 1)
+        guard store.loadedForChat(model), store.matchesChatSession(config) else {
+            return XCTFail("The same model and adapter should still be ready")
+        }
+        config.prompt = "Hi"
+        let next = store.runChatGPU(config)
+        handle.onEvent?(token)
+        handle.onEvent?(done)
+        XCTAssertEqual(next.genText, "OK")
+        XCTAssertEqual(next.status, .done)
+        XCTAssertNil(next.failureReason)
+        XCTAssertEqual(store.jobsRunning, 0)
+        XCTAssertEqual(store.runs.count, 2)
     }
 
     func testExitBeforeDoneCannotClaimSuccess() throws {
