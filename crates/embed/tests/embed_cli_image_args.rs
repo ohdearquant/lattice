@@ -8,37 +8,165 @@ fn embed_cmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_embed"))
 }
 
+fn json_stdin(bytes: &[u8]) -> std::fs::File {
+    use std::io::{Seek, Write};
+
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(bytes).unwrap();
+    file.rewind().unwrap();
+    file
+}
+
 #[test]
-fn identity_requires_embedding_json_before_model_access() {
+fn input_json_refuses_conflicts_and_invalid_documents_before_model_access() {
+    use std::io::Seek;
+
     let root = tempfile::tempdir().unwrap();
     let cache = root.path().join("absent");
-    for args in [
-        &["--identity", "--text", "hello"][..],
-        &[
-            "--identity",
-            "--image",
-            "x",
-            "--vision-model-dir",
-            "missing",
-        ],
-        &["--json", "--download-only", "--identity"],
+    let refuses = |args: &[&str], doc: &[u8], reason: &str| {
+        let mut stdin = json_stdin(doc);
+        let out = embed_cmd()
+            .arg("--input-json")
+            .args(args)
+            .stdin(stdin.try_clone().unwrap())
+            .env("LATTICE_OFFLINE", "1")
+            .env("LATTICE_MODEL_CACHE", &cache)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.starts_with(&format!("ERROR: --input-json {reason}")),
+            "{error}"
+        );
+        assert!(!error.contains("private-row") && !cache.exists());
+        stdin.stream_position().unwrap()
+    };
+    for flags in [&["--text", ""][..], &["--prompt", ""], &["--download-only"]] {
+        assert_eq!(
+            refuses(flags, br#"["private-row"]"#, "cannot be combined"),
+            0
+        );
+    }
+    for doc in [
+        b"".as_slice(),
+        b"null",
+        b"\"x\"",
+        b"[\"private-row\",0]",
+        b"[\"\xff\"]",
+        b"[\"a\"] []",
+    ] {
+        refuses(&[], doc, "expects a JSON array");
+    }
+    refuses(&[], b"[]", "requires a nonempty array");
+    let image = ["--image", "a.png", "--vision-model-dir", "missing"];
+    refuses(&image, b"[\"a\"]", "expects one JSON string");
+    let mut over = br#"["a"]"#.to_vec();
+    over.resize(1024 * 1024 + 1, b' ');
+    refuses(&[], &over, "exceeds 1 MiB");
+}
+
+#[path = "../src/service/native/identity/qwen_fixture.rs"]
+mod qwen_fixture;
+
+#[test]
+fn identity_requires_embedding_json_before_model_access() {
+    let identity = "ERROR: --identity requires --json and cannot be used with --download-only";
+    let counts = "ERROR: --token-counts requires --json and text";
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("absent");
+    for (args, reason) in [
+        ("--identity --text hello", identity),
+        ("--identity --image x --vision-model-dir missing", identity),
+        ("--json --download-only --identity", identity),
+        ("--token-counts --text hello", counts),
+        (
+            "--json --token-counts --image x --vision-model-dir missing",
+            counts,
+        ),
+        ("--json --download-only --token-counts", counts),
+        ("--text x --identity --json --token-counts", counts),
     ] {
         let output = embed_cmd()
             .env("LATTICE_OFFLINE", "1")
             .env("LATTICE_MODEL_CACHE", &cache)
-            .args(args)
+            .args(args.split_ascii_whitespace())
             .output()
             .unwrap();
         assert!(!output.status.success() && output.stdout.is_empty());
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            error.starts_with(
-                "ERROR: --identity requires --json and cannot be used with --download-only"
-            ),
-            "{error}"
-        );
+        assert!(error.starts_with(reason), "{args:?}: {error}");
         assert!(!cache.exists());
     }
+}
+
+#[test]
+fn token_counts_follow_text_order_and_report_only_real_cuts() {
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    qwen_fixture::checkpoint(dir.path(), false);
+    let command = || {
+        let mut cmd = embed_cmd();
+        cmd.env("LATTICE_OFFLINE", "1")
+            .env("LATTICE_NO_GPU", "1")
+            .env("LATTICE_QWEN_MODEL_DIR", dir.path())
+            .env("HOME", dir.path())
+            .args(["--model", "qwen3-embedding-0.6b", "--json"]);
+        cmd
+    };
+    let texts = ["a", "a a a a a a a", "a a a a a a"];
+    let mut cmd = command();
+    for text in texts {
+        cmd.args(["--text", text]);
+    }
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let event: Value =
+            serde_json::from_str(stdout.strip_prefix("@@lattice ").unwrap()).unwrap();
+        assert_eq!(event["ev"], "embed_done");
+        assert_eq!(event["count"], 3);
+        let ms = event["ms"].as_u64().unwrap();
+        (
+            stdout.replacen(&format!("\"ms\":{ms}"), "\"ms\":0", 1),
+            event,
+        )
+    };
+    let (plain, original) = run(&mut cmd);
+    assert!(original.get("token_counts").is_none());
+    let (reported, event) = run(cmd.arg("--token-counts"));
+    let counts = json!([
+        {"before_truncation": 3, "embedded": 3},
+        {"before_truncation": 9, "embedded": 8},
+        {"before_truncation": 8, "embedded": 8}
+    ]);
+    assert_eq!(event["token_counts"], counts);
+    let extra = format!(",\"token_counts\":{counts}");
+    assert_eq!(reported.replacen(&extra, "", 1), plain);
+    let mut document = serde_json::to_vec(&texts).unwrap();
+    document.resize(1024 * 1024, b' ');
+    let (from_input, _) = run(command()
+        .args(["--token-counts", "--input-json"])
+        .stdin(json_stdin(&document)));
+    assert_eq!(from_input, reported);
+
+    let literals = ["--input-json", "--prompt", "--text"];
+    let mut flags = command();
+    for value in literals {
+        flags.args(["--text", value]);
+    }
+    let (from_flags, _) = run(&mut flags);
+    let (from_doc, _) = run(command()
+        .arg("--input-json")
+        .stdin(json_stdin(&serde_json::to_vec(&literals).unwrap())));
+    assert_eq!(from_doc, from_flags);
 }
 
 #[test]
@@ -155,6 +283,13 @@ fn help_still_works_with_no_arguments_related_to_image_mode() {
     assert!(stderr.contains("--vision-model-dir"), "stderr: {stderr}");
     assert!(stderr.contains("--metal"), "stderr: {stderr}");
     assert!(stderr.contains("--identity"), "stderr: {stderr}");
+    assert!(stderr.contains("--token-counts"), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            "--input-json     Read one UTF-8 JSON document from stdin to EOF (up to 1 MiB)."
+        ),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("--model embeddinggemma-2 --vision-model-dir"),
         "{stderr}"
@@ -280,7 +415,7 @@ mod gemma_fixture;
 
 #[cfg(feature = "image")]
 mod images {
-    use super::{embed_cmd, gemma_fixture};
+    use super::{embed_cmd, gemma_fixture, json_stdin};
     use lattice_embed::service::{EmbeddingSpaceIdentity, IdentityMode};
     use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
     use lattice_embed::{EmbeddingModel, EmbeddingRole, NativeEmbeddingService};
@@ -422,6 +557,15 @@ mod images {
                 space,
             );
         }
+        check(
+            embed_cmd()
+                .args(["--model", "embeddinggemma-2", "--json", "--input-json"])
+                .stdin(json_stdin(&serde_json::to_vec(&texts).unwrap())),
+            "embeddinggemma-2",
+            &direct.embeddings,
+            false,
+            Some(known(&direct.identity)),
+        );
     }
 
     #[test]
@@ -473,6 +617,16 @@ mod images {
             let row = model.embed_image(&bytes, "a", pooling).unwrap();
             check(
                 batch(dir, &[&path]).args(["--prompt", "a"]).args(flags),
+                dir.to_str().unwrap(),
+                std::slice::from_ref(&row),
+                true,
+                None,
+            );
+            check(
+                batch(dir, &[&path])
+                    .args(flags)
+                    .arg("--input-json")
+                    .stdin(json_stdin(br#""a""#)),
                 dir.to_str().unwrap(),
                 &[row],
                 true,

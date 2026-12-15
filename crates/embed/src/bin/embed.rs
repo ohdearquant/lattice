@@ -9,6 +9,7 @@
 //! When `--json` is set, emits a single `@@lattice {"ev":"embed_done",...}` line
 //! to stdout in addition to the human-readable summary. Add `--identity` to
 //! request the declared space of this batch. Full verification can read all weights.
+//! For text, `--json --token-counts` reports input and embedded lengths in row order.
 //!
 //! This is a native terminal tool built on a multi-threaded async runtime
 //! (`#[tokio::main]`), which is categorically unsupported on
@@ -19,6 +20,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod cli {
+    use std::io::Read;
     use std::process::ExitCode;
     use std::str::FromStr;
     use std::time::Instant;
@@ -34,12 +36,13 @@ mod cli {
     use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part;
 
     const USAGE: &str = "\
-usage: embed [--model <NAME>] --text <TEXT> [--text <TEXT> ...] [--json [--identity]]
+usage: embed [--model <NAME>] (--text <TEXT> [--text <TEXT> ...] | --input-json)
+             [--json [--identity | --token-counts]]
        embed --model <NAME> --download-only [--json]
        embed --image <PATH> [--image <PATH> ...] --vision-model-dir <DIR>
-             [--prompt <TEXT>] [--pooling mean_visual|last_token] [--metal] [--json [--identity]]
+             [--prompt <TEXT> | --input-json] [--pooling mean_visual|last_token] [--metal] [--json [--identity]]
        embed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>
-             [--image <PATH> ...] [--prompt <TEXT>] [--json [--identity]]
+             [--image <PATH> ...] [--prompt <TEXT> | --input-json] [--json [--identity]]
 
 Generate embeddings for one or more text strings, or one or more images.
 --image and --text are mutually exclusive.
@@ -52,6 +55,9 @@ text options:
                    qwen3-embedding-4b, embeddinggemma-2
                    Also accepts HuggingFace IDs like BAAI/bge-small-en-v1.5.
   --text <TEXT>    Text to embed. Repeat for multiple texts.
+  --token-counts   With --json, include token_counts in text order. Each row gives
+                   before_truncation and embedded, including special tokens.
+                   A smaller embedded count means the input was cut.
   --download-only  Install or verify cached files. Also accepts qwen3.5-0.8b, qwen3.5-2b
                    and decider-0.8b. Snapshot verification does not load a model.
                    Emits @@lattice {\"ev\":\"download_done\",\"ok\":bool} with --json.
@@ -68,6 +74,10 @@ image options:
                          device is available on this build/machine.
 
 common options:
+  --input-json     Read one UTF-8 JSON document from stdin to EOF (up to 1 MiB).
+                   Use a nonempty array of strings for text or one string for the
+                   shared image prompt. Keep image paths in --image. Omit --text,
+                   --prompt and --download-only.
   --json           Emit a structured @@lattice {\"ev\":\"embed_done\",...} line to stdout.
   --identity       With --json, include the batch space (Full v1 or unavailable).
                    May read all weights. Not valid with --download-only.
@@ -79,6 +89,7 @@ common options:
         json: bool,
         identity: bool,
         space: Option<EmbeddingSpaceIdentity>,
+        counts: Option<Vec<lattice_embed::TokenCount>>,
     }
 
     impl Output {
@@ -123,16 +134,32 @@ common options:
             .unwrap_or_else(|message| failure(format_args!("{message}\n\n{USAGE}")))
     }
 
+    fn input_document<T: serde::de::DeserializeOwned>(expected: &str) -> Result<T, String> {
+        const LIMIT: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("reading --input-json: {e}"))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("--input-json exceeds 1 MiB".into());
+        }
+        serde_json::from_slice(&bytes).map_err(|_| format!("--input-json expects {expected}"))
+    }
+
     async fn run() -> Result<ExitCode, String> {
         let mut model_name: Option<String> = None;
         let mut texts: Vec<String> = Vec::new();
         let mut images: Vec<String> = Vec::new();
         let mut vision_model_dir: Option<String> = None;
-        let mut prompt = String::new();
+        let mut prompt = None;
+        let mut input_json = false;
         let mut pooling_arg: Option<String> = None;
         let mut use_metal = false;
         let mut output = Output::default();
         let mut download_only = false;
+        let mut token_counts = false;
 
         let mut args = std::env::args().skip(1);
         while let Some(flag) = args.next() {
@@ -145,11 +172,13 @@ common options:
                 "--text" => texts.push(value()?),
                 "--image" => images.push(value()?),
                 "--vision-model-dir" => vision_model_dir = Some(value()?),
-                "--prompt" => prompt = value()?,
+                "--prompt" => prompt = Some(value()?),
+                "--input-json" => input_json = true,
                 "--pooling" => pooling_arg = Some(value()?),
                 "--metal" => use_metal = true,
                 "--json" => output.json = true,
                 "--identity" => output.identity = true,
+                "--token-counts" => token_counts = true,
                 "--download-only" => download_only = true,
                 "--help" | "-h" => {
                     eprintln!("{USAGE}");
@@ -159,6 +188,19 @@ common options:
             }
         }
 
+        if input_json && (download_only || !texts.is_empty() || prompt.is_some()) {
+            return Err(
+                "--input-json cannot be combined with --text, --prompt or --download-only".into(),
+            );
+        }
+        if token_counts && (!output.json || output.identity || download_only || !images.is_empty())
+        {
+            return Err(
+                "--token-counts requires --json and text. Omit --identity, --image and \
+                 --download-only."
+                    .into(),
+            );
+        }
         if output.identity && (!output.json || download_only) {
             return Err(
                 "--identity requires --json and cannot be used with --download-only".into(),
@@ -190,10 +232,16 @@ common options:
         };
 
         if let Some(dir) = vision_model_dir.as_deref() {
-            if model_name.as_deref() == Some("embeddinggemma-2") {
-                if pooling_arg.is_some() || use_metal {
-                    return Err("EmbeddingGemma 2 images do not accept --pooling or --metal".into());
-                }
+            let gemma = model_name.as_deref() == Some("embeddinggemma-2");
+            if gemma && (pooling_arg.is_some() || use_metal) {
+                return Err("EmbeddingGemma 2 images do not accept --pooling or --metal".into());
+            }
+            let prompt = if input_json {
+                input_document("one JSON string for the image prompt")?
+            } else {
+                prompt.unwrap_or_default()
+            };
+            if gemma {
                 return Ok(
                     gemma_images(&images, dir, &prompt, output).unwrap_or_else(|err| {
                         failure(format_args!(
@@ -208,7 +256,12 @@ common options:
             );
         }
 
-        if !download_only && texts.is_empty() {
+        if input_json {
+            texts = input_document("a JSON array of strings for text")?;
+            if texts.is_empty() {
+                return Err("--input-json requires a nonempty array for text".into());
+            }
+        } else if !download_only && texts.is_empty() {
             return Err("at least one --text argument is required".into());
         }
 
@@ -274,6 +327,21 @@ common options:
                 .embed_identified(&texts, model, EmbeddingRole::Generic)
                 .await
                 .and_then(|batch| output.bind(batch, texts.len()))
+        } else if token_counts {
+            service
+                .embed_with_report(&texts, model, EmbeddingRole::Generic)
+                .await
+                .and_then(|batch| {
+                    let counts = batch.token_counts;
+                    if batch.embeddings.len() != texts.len()
+                        || counts.len() != texts.len()
+                        || counts.iter().any(|c| c.embedded > c.before_truncation)
+                    {
+                        return Err(EmbedError::InferenceFailed("invalid token report".into()));
+                    }
+                    output.counts = Some(counts);
+                    Ok(batch.embeddings)
+                })
         } else {
             service.embed(&texts, model).await
         };
@@ -298,7 +366,9 @@ common options:
         };
 
         let dims = first.len();
-        if output.identity && (dims == 0 || embeddings.iter().any(|row| row.len() != dims)) {
+        if (output.identity || output.counts.is_some())
+            && (dims == 0 || embeddings.iter().any(|row| row.len() != dims))
+        {
             return failure("inconsistent embedding dimensions");
         }
         let count = embeddings.len();
@@ -343,6 +413,11 @@ common options:
             if output.identity {
                 obj["space"] = output.space_json();
             }
+            if let Some(counts) = output.counts {
+                obj["token_counts"] = counts.into_iter().map(|c| {
+                    serde_json::json!({"before_truncation": c.before_truncation, "embedded": c.embedded})
+                }).collect();
+            }
             println!("@@lattice {obj}");
         }
 
@@ -350,8 +425,6 @@ common options:
     }
 
     fn read_gemma_image(path: &str) -> Result<EmbeddingGemma2Rgb8Image, InferenceError> {
-        use std::io::Read;
-
         const LIMIT: u64 = 64 * 1024 * 1024;
         let invalid =
             |err: std::io::Error| InferenceError::InvalidInput(format!("reading '{path}': {err}"));
@@ -493,7 +566,7 @@ common options:
         let request = || Output {
             json: true,
             identity: true,
-            space: None,
+            ..Output::default()
         };
         let missing = serde_json::json!({"status":"unavailable"});
         let known = serde_json::json!({"status":"known","id":id.to_string()});
