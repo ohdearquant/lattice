@@ -59,6 +59,7 @@ Configuration validity also requires:
 | `batch_size`                        | In `1..=8192`; the upper bound prevents excessive allocation. |
 | `val_split`                         | In the closed interval `[0, 1]`.                              |
 | `accumulation_steps`                | Greater than zero.                                            |
+| `checkpoint_interval`               | Greater than zero when `checkpoint_dir` is set.               |
 | Optimizer, regularization, schedule | Each nested configuration must validate.                      |
 
 The effective batch size reported by `effective_batch_size()` is
@@ -215,11 +216,6 @@ correct       = trunc(batch_size × accuracy rate)
 Validation returns 110% of epoch training loss and 95% of epoch training
 accuracy. These values exercise reporting and stopping behavior only; neither
 is produced from model predictions.
-
-`checkpoint_interval` is not validated. When both a checkpoint directory is
-configured and the interval is zero, the periodic modulo check panics. Use a
-positive interval whenever checkpointing is enabled. Supplying a directory does
-not write a checkpoint: only callbacks receive the object.
 
 ### Metrics and callbacks
 

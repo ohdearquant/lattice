@@ -1,6 +1,9 @@
 //! Successful-load evidence for directory-backed and in-memory BERT models.
 
 use super::{BertConfig, BertModel, infer_config_from_safetensors};
+use lattice_arch::embedding_space::{
+    Artifact, ArtifactRole, EmbeddingSpaceDescriptor, IdentityMode, PolicyEntry, PolicyValue,
+};
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::common::{
     load_tokenizer_capped_by_config_with_report, load_tokenizer_with_report,
@@ -10,6 +13,27 @@ use lattice_weights::consumed::{
     ConsumedBytes, ConsumedSafetensors, DigestRequest, WeightDigestMode,
 };
 use std::path::Path;
+
+/// Revision of BERT native output semantics not already distinguished by inputs.
+const OUTPUT_REVISION: &str = "bert-native-output-v2";
+
+const fn identity_mode(mode: WeightDigestMode) -> IdentityMode {
+    match mode {
+        WeightDigestMode::Full => IdentityMode::Full,
+        WeightDigestMode::Header => IdentityMode::Header,
+    }
+}
+
+const _: () = {
+    assert!(matches!(
+        identity_mode(WeightDigestMode::Full),
+        IdentityMode::Full
+    ));
+    assert!(matches!(
+        identity_mode(WeightDigestMode::Header),
+        IdentityMode::Header
+    ));
+};
 
 /// Inputs retained only after BERT weight assembly succeeds.
 #[derive(Clone, Debug)]
@@ -196,5 +220,122 @@ impl BertModel {
     /// retained with the model; callers must resolve current output policy too.
     pub fn load_report(&self) -> Option<&BertLoadReport> {
         self.load_report.as_ref()
+    }
+
+    /// Builds a BERT recipe from load evidence and resolved output settings.
+    /// Raw Generic producers pass no paired query and passage prefixes.
+    #[doc(hidden)]
+    pub fn embedding_space_descriptor(
+        &self,
+        mode: IdentityMode,
+        family: &str,
+        paired_prefixes: Option<(&str, &str)>,
+    ) -> Option<EmbeddingSpaceDescriptor> {
+        let report = self.load_report()?;
+        if identity_mode(report.weights().mode()) != mode {
+            return None;
+        }
+        let mut artifacts = vec![
+            Artifact {
+                role: ArtifactRole::Config,
+                logical_identifier: "config.json".into(),
+                file_size: report.config().size(),
+                recipe_digest: report.config().digest(),
+            },
+            Artifact {
+                role: ArtifactRole::Safetensors,
+                logical_identifier: "model.safetensors".into(),
+                file_size: report.weights().file_size(),
+                recipe_digest: report.weights().recipe_digest(),
+            },
+        ];
+        artifacts.extend(report.tokenizer().iter().map(|(name, input)| Artifact {
+            role: ArtifactRole::Tokenizer,
+            logical_identifier: name.clone(),
+            file_size: input.size(),
+            recipe_digest: input.digest(),
+        }));
+        let config = self.config();
+        let mut policy = Vec::new();
+        let mut add = |key: &str, value| {
+            policy.push(PolicyEntry {
+                key: key.into(),
+                value,
+            })
+        };
+        for (key, value) in [
+            ("config.vocab_size", config.vocab_size),
+            ("config.hidden_size", config.hidden_size),
+            ("config.num_hidden_layers", config.num_hidden_layers),
+            ("config.num_attention_heads", config.num_attention_heads),
+            ("config.intermediate_size", config.intermediate_size),
+            (
+                "config.max_position_embeddings",
+                config.max_position_embeddings,
+            ),
+            ("config.type_vocab_size", config.type_vocab_size),
+            (
+                "input.max_tokens",
+                self.tokenizer().max_seq_len().min(config.max_positions()),
+            ),
+            ("output.dimension", self.dimensions()),
+        ] {
+            add(key, PolicyValue::Unsigned(value as u64));
+        }
+        // Only RoBERTa-family checkpoints carry an offset; recording it for them alone
+        // leaves every other BERT model's identity unchanged.
+        if config.position_offset != 0 {
+            add(
+                "config.position_offset",
+                PolicyValue::Unsigned(config.position_offset as u64),
+            );
+        }
+        add(
+            "config.layer_norm_eps",
+            PolicyValue::F32(config.layer_norm_eps),
+        );
+        let (query, passage) = paired_prefixes.unwrap_or_default();
+        let pooling = self.pooling().name();
+        for (key, value) in [
+            ("pooling", pooling),
+            ("normalization", "l2"),
+            ("tokenizer.format", report.tokenizer_format()),
+            ("tokenizer.program", "lattice-tokenizer-v2"),
+            ("input.truncation_side", "right"),
+            ("input.program", "single-sequence-special-tokens-v1"),
+            ("role.generic", ""),
+            ("role.query", query),
+            ("role.passage", passage),
+            (
+                "role.compatibility",
+                if paired_prefixes.is_some() {
+                    "paired-query-passage;generic-unprefixed;text-only"
+                } else {
+                    "generic-unprefixed;text-only"
+                },
+            ),
+            ("precision", "f32"),
+            ("adapter", "none"),
+            ("vision", "unsupported"),
+        ] {
+            add(key, PolicyValue::String(value.into()));
+        }
+        for (key, value) in report.tokenizer_settings() {
+            use lattice_tokenizer::common::TokenizerPolicyValue as V;
+            let value = match value {
+                V::Boolean(value) => PolicyValue::Boolean(*value),
+                V::Unsigned(value) => PolicyValue::Unsigned(*value),
+                V::String(value) => PolicyValue::String(value.clone()),
+                V::F32(value) => PolicyValue::F32(*value),
+            };
+            add(&format!("tokenizer.effective.{key}"), value);
+        }
+        Some(EmbeddingSpaceDescriptor {
+            mode,
+            output_revision: OUTPUT_REVISION.into(),
+            producer_family: family.into(),
+            artifacts,
+            policy,
+        })
     }
 }

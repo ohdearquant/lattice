@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use lattice_arch::embedding_space::EmbeddingSpaceIdentity;
+use lattice_arch::family::Backend;
 use lattice_inference::error::InferenceError;
 use lattice_inference::forward::cpu_f16::PoolingStrategy;
 
@@ -38,11 +40,17 @@ pub(crate) trait PooledEmbeddingService: Send + Sync {
     ) -> Result<Vec<f32>, InferenceError>;
 }
 
+pub(crate) type IdentifiedTextBatch = (Vec<Vec<f32>>, EmbeddingSpaceIdentity, Option<Backend>);
+
 pub(crate) trait TextEmbeddingService: Send + Sync {
     fn representation(&self) -> EmbeddingRepresentation;
     fn max_context(&self) -> usize;
     fn count_batch(&self, input: &[String]) -> Vec<TokenCounts>;
     fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError>;
+    fn encode_batch_identified(
+        &self,
+        input: &[String],
+    ) -> Result<IdentifiedTextBatch, InferenceError>;
 }
 
 /// Shared access to a loaded pooled embedding service.
@@ -156,5 +164,15 @@ impl TextEmbeddingHandle {
     /// Computes one embedding vector for each input string.
     pub fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.inner.encode_batch(input)
+    }
+
+    /// Returns ordered vectors, their shared space identity and the batch backend.
+    /// Empty batches have no backend. An empty batch, ordinary load or missing
+    /// evidence yields an unavailable identity.
+    pub fn encode_batch_identified(
+        &self,
+        input: &[String],
+    ) -> Result<IdentifiedTextBatch, InferenceError> {
+        self.inner.encode_batch_identified(input)
     }
 }
