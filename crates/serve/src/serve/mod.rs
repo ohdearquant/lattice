@@ -109,8 +109,8 @@ pub mod metal_worker;
 mod messages;
 /// In-process Prometheus text-format metrics registry (issue #583), shared
 /// by any binary that calls [`metrics::ServeMetrics`]'s recording methods
-/// from its own request-completion hook (currently `lattice_serve.rs`'s
-/// `emit_serve_event`).
+/// from its own request-completion hook. The standalone server and its
+/// Messages handler share the same request event and counters.
 pub mod metrics;
 #[doc(hidden)]
 pub use messages::messages;

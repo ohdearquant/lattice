@@ -116,6 +116,60 @@ fn bert_position_range_counts_the_padding_offset() {
     );
 }
 
+fn offset_directory_with_longer_tokenizer() -> tempfile::TempDir {
+    let mut cfg = config(12, 16);
+    cfg["model_type"] = serde_json::json!("xlm-roberta");
+    cfg["pad_token_id"] = serde_json::json!(1);
+    let mut tensors = checkpoint("", true);
+    replace(&mut tensors, "embeddings.position_embeddings.weight", 16);
+    let dir = model_directory(&tensors, VOCAB, &cfg);
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"model_max_length":16}"#,
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn offset_window_scalar_matches_packed() {
+    let dir = offset_directory_with_longer_tokenizer();
+    let model = BertModel::from_directory(dir.path()).unwrap();
+    let text = "red ".repeat(13);
+    assert_eq!(model.config().max_positions(), 14);
+    assert_eq!(model.tokenizer().tokenize(&text).real_length, 15);
+    let packed = model.encode_batch_packed(&[&text, "blue"]).unwrap();
+    let scalar = model.encode(&text).unwrap();
+    assert_eq!(packed.len(), 2);
+    assert_eq!(packed[0].len(), HIDDEN);
+    assert_eq!(scalar.len(), HIDDEN);
+    for (&a, &b) in scalar.iter().zip(&packed[0]) {
+        approx::assert_abs_diff_eq!(a, b, epsilon = 1e-4);
+    }
+}
+
+#[test]
+fn offset_window_cross_encoder_uses_the_same_prefix_with_and_without_a_hook() {
+    let dir = offset_directory_with_longer_tokenizer();
+    let model = CrossEncoderModel::from_directory(dir.path()).unwrap();
+    let doc = "blue ".repeat(11);
+    let longer = format!("{doc}green");
+    let tokenizer = model.bert().tokenizer();
+    let first = tokenizer.tokenize_pair("red", &doc);
+    let second = tokenizer.tokenize_pair("red", &longer);
+    let cap = model.bert().config().max_positions();
+    assert_eq!(cap, 14);
+    assert_eq!((first.real_length, second.real_length), (15, 16));
+    assert_eq!(first.input_ids[..cap], second.input_ids[..cap]);
+    assert_ne!(first.input_ids[cap], second.input_ids[cap]);
+    let score = model.score("red", &doc);
+    let hooked = model
+        .score_with_hook("red", &longer, &super::NoopLoraHook)
+        .unwrap();
+    assert!(score.is_finite());
+    assert_eq!(score.to_bits(), hooked.to_bits());
+}
+
 #[test]
 fn bert_refuses_word_table_shorter_than_the_tokenizer_vocabulary() {
     let vocab = format!("{VOCAB}extra\n");

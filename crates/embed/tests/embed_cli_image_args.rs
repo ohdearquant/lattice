@@ -4,6 +4,12 @@
 
 use std::process::Command;
 
+use lattice_embed::DEFAULT_MAX_BATCH_SIZE;
+use limits::{INPUT_JSON_BYTES, INPUT_JSON_MIB};
+
+#[path = "../src/bin/embed/limits.rs"]
+mod limits;
+
 fn embed_cmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_embed"))
 }
@@ -63,8 +69,54 @@ fn input_json_refuses_conflicts_and_invalid_documents_before_model_access() {
     let image = ["--image", "a.png", "--vision-model-dir", "missing"];
     refuses(&image, b"[\"a\"]", "expects one JSON string");
     let mut over = br#"["a"]"#.to_vec();
-    over.resize(1024 * 1024 + 1, b' ');
-    refuses(&[], &over, "exceeds 1 MiB");
+    over.resize(INPUT_JSON_BYTES + 1, b' ');
+    refuses(&[], &over, &format!("exceeds {INPUT_JSON_MIB} MiB"));
+}
+
+#[test]
+fn text_count_precedes_model_selection_for_both_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("absent");
+    let check = |cmd: &mut Command, expected: &str| {
+        let out = cmd
+            .env("LATTICE_OFFLINE", "1")
+            .env("LATTICE_MODEL_CACHE", &cache)
+            .args(["--model", "not-an-encoder", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(error.lines().next(), Some(expected));
+        assert!(!error.contains("LX934") && !cache.exists());
+    };
+    let count_error = format!("ERROR: too many texts (maximum {DEFAULT_MAX_BATCH_SIZE})");
+    let byte_error = format!("ERROR: --input-json exceeds {INPUT_JSON_MIB} MiB");
+    for (n, expected) in [
+        (
+            DEFAULT_MAX_BATCH_SIZE,
+            "ERROR: --model 'not-an-encoder' is not a recognised embedding model",
+        ),
+        (DEFAULT_MAX_BATCH_SIZE + 1, count_error.as_str()),
+    ] {
+        let rows = vec!["LX934"; n];
+        let mut flags = embed_cmd();
+        for &row in &rows {
+            flags.args(["--text", row]);
+        }
+        check(&mut flags, expected);
+        let mut doc = serde_json::to_vec(&rows).unwrap();
+        for (size, reason) in [
+            (doc.len(), expected),
+            (INPUT_JSON_BYTES, expected),
+            (INPUT_JSON_BYTES + 1, byte_error.as_str()),
+        ] {
+            doc.resize(size, b' ');
+            check(
+                embed_cmd().arg("--input-json").stdin(json_stdin(&doc)),
+                reason,
+            );
+        }
+    }
 }
 
 #[path = "../src/service/native/identity/qwen_fixture.rs"]
@@ -151,7 +203,7 @@ fn token_counts_follow_text_order_and_report_only_real_cuts() {
     let extra = format!(",\"token_counts\":{counts}");
     assert_eq!(reported.replacen(&extra, "", 1), plain);
     let mut document = serde_json::to_vec(&texts).unwrap();
-    document.resize(1024 * 1024, b' ');
+    document.resize(INPUT_JSON_BYTES, b' ');
     let (from_input, _) = run(command()
         .args(["--token-counts", "--input-json"])
         .stdin(json_stdin(&document)));
@@ -279,21 +331,22 @@ fn help_still_works_with_no_arguments_related_to_image_mode() {
         .expect("embed binary must run");
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("--image"), "stderr: {stderr}");
-    assert!(stderr.contains("--vision-model-dir"), "stderr: {stderr}");
-    assert!(stderr.contains("--metal"), "stderr: {stderr}");
-    assert!(stderr.contains("--identity"), "stderr: {stderr}");
-    assert!(stderr.contains("--token-counts"), "stderr: {stderr}");
-    assert!(
-        stderr.contains(
-            "--input-json     Read one UTF-8 JSON document from stdin to EOF (up to 1 MiB)."
+    for option in [
+        "--image",
+        "--vision-model-dir",
+        "--metal",
+        "--identity",
+        "--token-counts",
+        "--model embeddinggemma-2 --vision-model-dir",
+        "@@lattice {\"ev\":\"embed_done\",...}",
+        "@@lattice {\"ev\":\"download_done\",\"ok\":bool}",
+        &format!(
+            "--input-json     Read one UTF-8 JSON document from stdin to EOF (up to {INPUT_JSON_MIB} MiB)."
         ),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("--model embeddinggemma-2 --vision-model-dir"),
-        "{stderr}"
-    );
+        &format!("Up to {DEFAULT_MAX_BATCH_SIZE} texts per call with --text or --input-json."),
+    ] {
+        assert!(stderr.contains(option), "missing {option} in {stderr}");
+    }
 }
 
 #[test]
