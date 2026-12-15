@@ -120,7 +120,8 @@ impl BertModel {
         } else {
             load_tokenizer_with_report(dir)?
         };
-        let model_path = dir.join("model.safetensors");
+        let filename = "model.safetensors";
+        let model_path = dir.join(filename);
         if !model_path.exists() {
             let sharded = dir.join("model.safetensors.index.json");
             if sharded.exists() {
@@ -134,9 +135,7 @@ impl BertModel {
                 dir.display()
             )));
         }
-        let (safetensors, weights) =
-            SafetensorsFile::open_with_report(&model_path, "model.safetensors", mode, observe)?;
-        let safetensors = Box::new(safetensors);
+        let safetensors = Box::new(SafetensorsFile::open(&model_path)?);
         // The tokenizer's length lookup may already have read `config.json`; the
         // model config is parsed from those same bytes, so the cap and the config
         // cannot come from two different versions of the file.
@@ -159,6 +158,7 @@ impl BertModel {
         };
         let mut model = Self::assemble(config, tokenizer, safetensors)?;
         if let Some(text) = config_text {
+            let weights = model._safetensors.consumed_report(filename, mode, observe);
             let config = ConsumedBytes::capture(text.as_bytes(), "config.json", observe);
             let tokenizer = tokenizer_inputs
                 .inputs
