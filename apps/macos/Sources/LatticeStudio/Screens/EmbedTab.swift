@@ -31,7 +31,7 @@ struct EmbedTab: View {
                         Label(photos ? "Choose a vision model" : "Add a text encoder",
                               systemImage: photos ? "photo.stack" : "text.viewfinder")
                     } description: {
-                        Text(photos ? "Get Qwen3.5 · 0.8B from the model library, then choose Compare images from its menu."
+                        Text(photos ? "In the model library, choose Compare images from a vision model’s menu. Try Qwen3.5 · 0.8B."
                              : "Start with MiniLM L6 (about 90 MB) or try EmbeddingGemma 2 for 768 dimensions.")
                     } actions: {
                         Button("Open model library") { store.getModelsPresented = true }
@@ -79,8 +79,8 @@ struct EmbedTab: View {
                     Spacer()
                     Button("Library…") { store.getModelsPresented = true }
                 }
-                if let alignment = request.alignment {
-                    images(alignment)
+                if let encoder = request.imageEncoder {
+                    images(encoder)
                 } else {
                     HStack {
                         Text("One phrase per line, up to eight").foregroundStyle(Theme.Palette.inkDim)
@@ -121,16 +121,20 @@ struct EmbedTab: View {
         }
     }
 
-    @ViewBuilder private func images(_ alignment: Int) -> some View {
+    @ViewBuilder private func images(_ encoder: ImageEncoder) -> some View {
+        let requirement = switch encoder {
+        case .qwen(let alignment): "Both sides must be divisible by \(alignment) pixels."
+        case .gemma: "Up to 64 MiB each. Images are resized automatically."
+        }
         HStack {
             Button(store.embedImages.isEmpty ? "Choose images…" : "Change images…") {
                 let panel = NSOpenPanel()
                 panel.allowedContentTypes = [.png, .jpeg]
-                panel.message = "Choose up to eight images. Width and height must be multiples of \(alignment)."
+                panel.message = "Choose up to eight images. \(requirement)"
                 panel.allowsMultipleSelection = true
                 if panel.runModal() == .OK { store.embedImages = panel.urls }
             }
-            Text("PNG or JPEG · both sides divisible by \(alignment) pixels")
+            Text("PNG or JPEG · \(requirement)")
                 .foregroundStyle(Theme.Palette.inkDim)
         }
         ForEach(Array(store.embedImages.prefix(8).enumerated()), id: \.offset) { i, url in
@@ -138,14 +142,16 @@ struct EmbedTab: View {
                 .lineLimit(1).truncationMode(.middle).help(url.path)
         }
         TextField("Optional prompt for every image", text: $store.embedPrompt)
-        Picker("Pooling", selection: $store.embedLastToken) {
-            Text("Mean visual").tag(false)
-            Text("Last token").tag(true)
-        }.pickerStyle(.segmented)
-        Text(store.embedLastToken
-            ? "Use the last token, including the effect of any prompt."
-            : "Average the positions that represent the image. Use this for visual similarity.")
-            .foregroundStyle(Theme.Palette.inkDim)
+        if case .qwen = encoder {
+            Picker("Pooling", selection: $store.embedLastToken) {
+                Text("Mean visual").tag(false)
+                Text("Last token").tag(true)
+            }.pickerStyle(.segmented)
+            Text(store.embedLastToken
+                ? "Use the last token, including the effect of any prompt."
+                : "Average the positions that represent the image. Use this for visual similarity.")
+                .foregroundStyle(Theme.Palette.inkDim)
+        }
     }
 }
 

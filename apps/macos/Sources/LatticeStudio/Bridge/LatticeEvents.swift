@@ -118,6 +118,7 @@ enum LatticeEvent: Equatable {
             let embedded: Int
         }
         var token_counts: [TokenCount]?
+        var space: [String: String]?
         /// Model identifier as reported by the binary (e.g. "bge-small-en-v1.5").
         var model: String?
         /// Output embedding dimensionality (required).

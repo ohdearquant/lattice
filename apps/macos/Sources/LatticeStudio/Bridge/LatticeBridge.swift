@@ -126,13 +126,14 @@ enum LatticeBridge {
             .appendingPathComponent(".lattice/models", isDirectory: true)
     }
 
-    static func prebuiltBinary(_ bin: LatticeBinary) -> URL? {
+    static func prebuiltBinary(_ bin: LatticeBinary, bundledOnly: Bool = false) -> URL? {
         let fm = FileManager.default
         // (a) Bundled binary — preferred when running as a .app from /Applications.
         if let resourceURL = Bundle.main.resourceURL {
             let u = resourceURL.appendingPathComponent("bin/\(bin.binName)")
             if fm.isExecutableFile(atPath: u.path) { return u }
         }
+        if bundledOnly { return nil }
         // (b) Explicit LATTICE_BIN_DIR override — dev convenience.
         if let dir = ProcessInfo.processInfo.environment["LATTICE_BIN_DIR"] {
             let u = URL(fileURLWithPath: dir).appendingPathComponent(bin.binName)
@@ -167,6 +168,11 @@ enum LatticeBridge {
         }
         cargoArgs += ["--"] + args
         return LaunchSpec(executable: cargo, arguments: cargoArgs, cwd: root)
+    }
+
+    static func embedSpec(for encoder: ImageEncoder?) -> LaunchSpec? {
+        guard encoder == .gemma else { return launchSpec(.embed, args: []) }
+        return prebuiltBinary(.embed, bundledOnly: true).map { LaunchSpec(executable: $0, arguments: []) }
     }
 
     // MARK: Model discovery — scan the cache into ModelInfo + indented adapters.
@@ -243,6 +249,11 @@ enum LatticeBridge {
         try fm.moveItem(at: copy, to: dest)
     }
 
+    static func fileSize(_ url: URL) -> Int? {
+        let file = try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        return file?.isRegularFile == true ? file?.fileSize : nil
+    }
+
     static func weightBytes(in dir: URL, single: Bool = false) -> Int64? {
         let index = dir.appendingPathComponent("model.safetensors.index.json")
         var names: Set<String> = ["model.safetensors"]
@@ -254,9 +265,7 @@ enum LatticeBridge {
         var total: Int64 = 0
         for name in names {
             guard !name.contains("/"), name.hasSuffix(".safetensors"),
-                  let file = try? dir.appendingPathComponent(name).resolvingSymlinksInPath()
-                    .resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                  file.isRegularFile == true, let size = file.fileSize, size > 0,
+                  let size = fileSize(dir.appendingPathComponent(name)), size > 0,
                   size <= Int64.max - total else { return nil }
             total += Int64(size)
         }
@@ -275,6 +284,21 @@ enum LatticeBridge {
             if let m = inspectModelDir(entry) { models.append(m) }
         }
         return models.sorted { $0.name < $1.name }
+    }
+
+    private static func hasGemmaVision(_ config: [String: Any]) -> Bool {
+        func integer(_ value: Any?) -> UInt32? {
+            guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), !CFNumberIsFloatType(n) else { return nil }
+            return UInt32(exactly: n)
+        }
+        guard config["model_type"] as? String == "embedding_gemma2",
+              let text = config["text_config"] as? [String: Any], text["model_type"] as? String == "embedding_gemma2_text",
+              let vision = config["vision_config"] as? [String: Any], vision["model_type"] as? String == "gemma4_vision",
+              let vocab = integer(text["vocab_size"]) else { return false }
+        return ["image_token_id", "boi_token_id", "eoi_token_id"].allSatisfy {
+            guard let token = integer(config[$0]) else { return false }
+            return token < vocab
+        }
     }
 
     static func inspectModelDir(_ dir: URL) -> ModelInfo? {
@@ -337,7 +361,7 @@ enum LatticeBridge {
         var gdnValueHeads: Int? = nil
         var intermediateSize: Int? = nil
         var canTrain = false
-        var alignment: Int?
+        var imageEncoder: ImageEncoder?
         var dtype = "Unknown"
         if let rawCfg, let cfg {
             let type = (cfg["model_type"] ?? rawCfg["model_type"]) as? String
@@ -350,8 +374,13 @@ enum LatticeBridge {
                    rawCfg["image_token_id"] is Int, rawCfg["vision_start_token_id"] is Int,
                    rawCfg["vision_end_token_id"] is Int, !names.contains("quantize_index.json"),
                    weightBytes(in: dir, single: true) != nil {
-                    alignment = patch * merge
+                    imageEncoder = .qwen(patch * merge)
                 }
+            } else if format == .embedding, hasGemmaVision(rawCfg), !names.contains("quantize_index.json"),
+                      (fileSize(dir.appendingPathComponent("tokenizer.json")) ?? 0) > 0,
+                      (fileSize(dir.appendingPathComponent("model.safetensors")) ?? 0) > 0,
+                      weightBytes(in: dir, single: true) != nil {
+                imageEncoder = .gemma
             }
             hidden = cfg["hidden_size"] as? Int
             vocab = cfg["vocab_size"] as? Int
@@ -418,7 +447,7 @@ enum LatticeBridge {
             attnHeads: attnHeads, kvHeads: kvHeads, headDim: headDim,
             gdnKeyHeads: gdnKeyHeads, gdnValueHeads: gdnValueHeads,
             intermediateSize: intermediateSize,
-            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageAlignment: alignment
+            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageEncoder: imageEncoder
         )
     }
 
@@ -773,10 +802,15 @@ enum LatticeBridge {
 }
 
 @MainActor
-enum EmbedHelp {
+struct EmbedHelp {
+    var tokenCounts = false
+    private var identity = false
+    private var imageCommand = false
+    var gemmaImages: Bool { imageCommand && identity }
+
     // An update can replace the binary at the same path, even with a preserved modification date.
     private typealias Revision = (URL, dev_t, ino_t, off_t, Int, Int)
-    private static var last: (revision: Revision, enabled: Bool)?
+    private static var last: (revision: Revision, read: Task<EmbedHelp, Never>)?
 
     private static func revision(_ url: URL) async -> Revision? {
         await Task.detached { () -> Revision? in
@@ -786,18 +820,34 @@ enum EmbedHelp {
         }.value
     }
 
-    static func offersTokenCounts(_ base: LaunchSpec) async -> Bool {
+    static func read(_ base: LaunchSpec) async -> EmbedHelp {
         // A first cargo build has no engine binary to identify yet. Never cache cargo as an engine.
-        guard base.arguments.isEmpty, let key = await revision(base.executable) else { return false }
-        if let last, last.revision == key { return last.enabled }
+        guard base.arguments.isEmpty, let key = await revision(base.executable) else { return EmbedHelp() }
+        if let last, last.revision == key { return await last.read.value }
+        let read = Task { () -> EmbedHelp in
+            guard let help = await probe(base), let current = await revision(base.executable), current == key else {
+                if let cached = last, cached.revision == key { last = nil }
+                return EmbedHelp()
+            }
+            return help
+        }
+        last = (key, read)
+        return await read.value
+    }
+
+    private static func probe(_ base: LaunchSpec) async -> EmbedHelp? {
         var help = base
         help.arguments = ["--help"]
-        let enabled: Bool? = await withCheckedContinuation { reply in
+        return await withCheckedContinuation { reply in
             let probe = RunHandle()
-            var advertised = false
+            var advertised = EmbedHelp()
             probe.onEvent = { event in
-                if case .status(let line) = event, line.split(whereSeparator: \.isWhitespace).first == "--token-counts" {
-                    advertised = true
+                guard case .status(let line) = event else { return }
+                let words = line.split(whereSeparator: \.isWhitespace)
+                if words.first == "--token-counts" { advertised.tokenCounts = true }
+                if words.first == "--identity" { advertised.identity = true }
+                if words.starts(with: ["embed", "--model", "embeddinggemma-2", "--vision-model-dir", "<DIR>", "--image", "<PATH>"]) {
+                    advertised.imageCommand = true
                 }
             }
             probe.onExit = { [weak probe] code in
@@ -813,9 +863,6 @@ enum EmbedHelp {
                 }
             } catch { probe.onExit?(-1) }
         }
-        guard let enabled, let current = await revision(base.executable), current == key else { return false }
-        last = (key, enabled)
-        return enabled
     }
 }
 
