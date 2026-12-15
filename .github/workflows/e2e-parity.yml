@@ -59,8 +59,9 @@ on:
 # sharing one queue: GitHub cancels a PENDING run whenever another run enters
 # its group, even with cancel-in-progress false, so a schedule/push/dispatch
 # trio sharing github.ref could replace each other while queued.
+# Group main pushes by commit so earlier commits keep their queued runs.
 concurrency:
-  group: e2e-parity-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: e2e-parity-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
