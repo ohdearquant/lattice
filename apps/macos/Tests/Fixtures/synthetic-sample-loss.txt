@@ -1,0 +1,6 @@
+step    0  held-out NLL: 5.1250  (train scoring off)
+step    1  sample 0 NLL: 4.3750  held-out NLL: 4.6250
+step    2  sample 1 NLL: 3.2500  held-out NLL: 4.5000
+step    3  sample 2 NLL: 5.3750  held-out NLL: 4.8750
+step    4  sample 0 NLL: 3.2500  held-out NLL: 5.0000
+step    5  sample 1 NLL: 2.8750  held-out NLL: 5.6250
