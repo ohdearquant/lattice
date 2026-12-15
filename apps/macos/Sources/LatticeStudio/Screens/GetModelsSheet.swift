@@ -36,7 +36,7 @@ struct GetModelsSheet: View {
         let serving = words.contains { $0.key == "serve" }
 
         func matches(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
-            let task = model?.libraryTask ?? (entry?.isEmbedding == true ? .embed : .chat)
+            let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
             let embedding = task == .embed
             guard filter == .all || filter == .local || (filter == .embed ? task == .embed : task == .chat) else { return false }
             if words.isEmpty { return true }
@@ -66,7 +66,7 @@ struct GetModelsSheet: View {
         }
 
         let local = models.compactMap { model -> LocalMatch? in
-            let entry = byName[model.name].flatMap { model.libraryTask == ($0.isEmbedding ? .embed : .chat) ? $0 : nil }
+            let entry = byName[model.name].flatMap { model.libraryTask == $0.libraryTask ? $0 : nil }
             return matches(entry, model) ? LocalMatch(model: model, entry: entry) : nil
         }.sorted {
             let a = $0.model, b = $1.model
@@ -149,17 +149,21 @@ struct GetModelsSheet: View {
 
     private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
         let id = entry?.id ?? model?.name ?? ""
-        let task = model?.libraryTask ?? (entry?.isEmbedding == true ? .embed : .chat)
+        let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
         let color = task == .embed ? Theme.Palette.signal : Color.teal
-        let symbol = task == .chat ? "bubble.left.and.bubble.right" : task.symbol
+        let badge: (symbol: String, label: String) = switch task {
+        case .chat: ("bubble.left.and.bubble.right", Screen.chat.title)
+        case .embed: (Screen.embed.symbol, "Embedding")
+        case .inspect: (Screen.inspect.symbol, Screen.inspect.title)
+        }
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
-                Image(systemName: symbol)
+                Image(systemName: badge.symbol)
                     .font(.system(size: 17, weight: .medium))
                     .foregroundStyle(color)
                     .frame(width: 38, height: 38)
                     .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityLabel(task == .embed ? "Embedding" : task.title)
+                    .accessibilityLabel(badge.label)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(entry?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
                     Text(store.downloads[id] == nil ? (entry?.detail ?? model?.format.rawValue ?? "") : "Downloading and verifying…")
