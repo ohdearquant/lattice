@@ -34,7 +34,7 @@ async fn assert_response(response: Response, status: StatusCode, body: Value) {
     assert_eq!(actual_body, body);
 }
 
-fn hold_all_embedding_permits(
+pub(super) fn hold_all_embedding_permits(
     embedding: &Arc<EmbeddingState>,
 ) -> Vec<tokio::sync::OwnedSemaphorePermit> {
     (0..EMBEDDING_MAX_CONCURRENT_JOBS)

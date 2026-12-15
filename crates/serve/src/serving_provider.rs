@@ -192,7 +192,13 @@ pub struct TextEmbeddingPlan {
 impl TextEmbeddingPlan {
     /// Loads the selected provider's text embedding service.
     pub fn load(self) -> Result<TextEmbeddingHandle, String> {
-        self.inner.load()
+        self.inner.load(false)
+    }
+
+    /// Binds the text space at load, reading the same open weights once more
+    /// for Full evidence when a configuration file is present.
+    pub fn load_identified(self) -> Result<TextEmbeddingHandle, String> {
+        self.inner.load(true)
     }
 }
 
@@ -246,7 +252,7 @@ pub(crate) trait TextEmbeddingProvider: Sync {
 }
 
 pub(crate) trait TextEmbeddingLoadPlan {
-    fn load(self: Box<Self>) -> Result<TextEmbeddingHandle, String>;
+    fn load(self: Box<Self>, identified: bool) -> Result<TextEmbeddingHandle, String>;
 }
 
 /// Plans a pooled embedding load from a checkpoint directory.

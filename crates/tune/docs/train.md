@@ -59,6 +59,7 @@ Configuration validity also requires:
 | `batch_size`                        | In `1..=8192`; the upper bound prevents excessive allocation. |
 | `val_split`                         | In the closed interval `[0, 1]`.                              |
 | `accumulation_steps`                | Greater than zero.                                            |
+| `checkpoint_interval`               | Greater than zero when `checkpoint_dir` is set.               |
 | Optimizer, regularization, schedule | Each nested configuration must validate.                      |
 
 The effective batch size reported by `effective_batch_size()` is
@@ -169,17 +170,15 @@ For a minimization monitor, an epoch improves only when
 `current > best + min_delta`. An unknown monitor yields no metric and therefore
 does not advance or reset the loop's patience counter.
 
-The current `TrainingState` starts `best_metric` at positive infinity. That is
-appropriate for a minimizing monitor, but a maximizing monitor never improves
-against the initial value; `val_accuracy` monitoring will therefore exhaust
-patience unless state is initialized or restored differently. This is a current
-behavior to account for when selecting the monitor.
+`TrainingLoop::new` starts `best_metric` at negative infinity for maximization
+and positive infinity for minimization. With a finite `min_delta`, the first
+finite score sets the baseline in either mode.
 
 ## CPU training-loop lifecycle
 
 `TrainingLoop::new` validates its configuration, sets the state learning rate
-to the optimizer base rate, creates empty metrics and callbacks, and clones the
-optional early-stopping configuration. `train` rejects an empty dataset.
+to the optimizer base rate, and creates empty metrics and callbacks.
+`train` rejects an empty dataset.
 
 For a nonzero validation split, it calls `dataset.split(1.0 - val_split)` and
 uses the returned training and validation datasets. With a zero split it clones
@@ -217,11 +216,6 @@ correct       = trunc(batch_size × accuracy rate)
 Validation returns 110% of epoch training loss and 95% of epoch training
 accuracy. These values exercise reporting and stopping behavior only; neither
 is produced from model predictions.
-
-`checkpoint_interval` is not validated. When both a checkpoint directory is
-configured and the interval is zero, the periodic modulo check panics. Use a
-positive interval whenever checkpointing is enabled. Supplying a directory does
-not write a checkpoint: only callbacks receive the object.
 
 ### Metrics and callbacks
 
