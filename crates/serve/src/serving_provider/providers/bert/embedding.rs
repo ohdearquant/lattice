@@ -107,11 +107,12 @@ impl TextEmbeddingService for BertTextEmbeddingService {
     fn max_context(&self) -> usize {
         self.model
             .config()
-            .max_position_embeddings
+            .max_positions()
             .min(self.model.tokenizer().max_seq_len())
     }
 
     fn count_batch(&self, input: &[String]) -> Vec<TokenCounts> {
+        let window = self.max_context();
         let references: Vec<&str> = input.iter().map(String::as_str).collect();
         self.model
             .tokenizer()
@@ -119,7 +120,7 @@ impl TextEmbeddingService for BertTextEmbeddingService {
             .iter()
             .map(|tokens| TokenCounts {
                 pre_truncation: tokens.pre_truncation_len,
-                embedded: tokens.real_length,
+                embedded: tokens.real_length.min(window),
             })
             .collect()
     }
@@ -203,6 +204,45 @@ mod tests {
                 .encode_batch(&references)
                 .expect("reference batch must encode")
         );
+    }
+
+    #[test]
+    fn text_plan_counts_only_usable_positions_with_a_longer_tokenizer_limit() {
+        use crate::serve::embeddings::check_embeddings_item_fits_window;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(temp.path(), "roberta");
+        let config = path.join("config.json");
+        let mut fields: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        fields["model_type"] = "xlm-roberta".into();
+        fields["pad_token_id"] = 1.into();
+        fs::write(config, serde_json::to_vec(&fields).unwrap()).unwrap();
+        for (limit, expected) in [(MAX_POSITIONS, MAX_POSITIONS - 2), (8, 8)] {
+            fs::write(
+                path.join("tokenizer_config.json"),
+                format!(r#"{{"model_max_length":{limit}}}"#),
+            )
+            .unwrap();
+            let model = BertModel::from_directory(&path).unwrap();
+            assert_eq!(model.tokenizer().max_seq_len(), limit);
+            let service = plan_text_embeddings(&path, None).unwrap().load().unwrap();
+            let window = service.max_context();
+            assert_eq!(window, expected);
+            let texts = ["hello ".repeat(window - 2), "hello ".repeat(window - 1)];
+            let counts = service.count_batch(&texts);
+            for (i, text) in texts.iter().enumerate() {
+                assert_eq!(counts[i].pre_truncation, window + i);
+                assert_eq!(
+                    counts[i].embedded,
+                    model.embedding_token_counts(text).embedded
+                );
+            }
+            check_embeddings_item_fits_window(0, counts[0].pre_truncation, window).unwrap();
+            let err =
+                check_embeddings_item_fits_window(1, counts[1].pre_truncation, window).unwrap_err();
+            assert_eq!(err.code(), "context_length_exceeded");
+        }
     }
 
     #[test]
