@@ -302,6 +302,10 @@ enum LatticeBridge {
         }
     }
 
+    static func isInkling(_ config: [String: Any]?) -> Bool {
+        config?["model_type"] as? String == "inkling2_loop"
+    }
+
     static func inspectModelDir(_ dir: URL) -> ModelInfo? {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
@@ -319,12 +323,15 @@ enum LatticeBridge {
         let curated = curatedCatalog.first { $0.id == lower }
         let config = dir.appendingPathComponent("config.json")
         let rawCfg = readConfig(config)
+        let inkling = isInkling(rawCfg)
         // Some models (e.g. MLX VLM repacks) nest text fields under `text_config`.
         // Prefer the nested dict when present; fall back to top-level.
-        let cfg = rawCfg?["text_config"] as? [String: Any] ?? rawCfg
+        let text = rawCfg?["text_config"] as? [String: Any]
+        let cfg = text ?? rawCfg
         let family = cfg?["model_type"] as? String ?? rawCfg?["model_type"] as? String
         let isEmbedding: Bool
-        switch family {
+        // A top-level Inkling declaration takes precedence over the nested text family.
+        switch inkling ? "inkling2_loop" : family {
         case "bert", "xlm-roberta", "roberta", "camembert", "embedding_gemma2", "embedding_gemma2_text":
             isEmbedding = true
         case "qwen3_5", "qwen3_5_text", "gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text":
@@ -342,9 +349,10 @@ enum LatticeBridge {
             if curated.requiresConfig && !isFile(config) { return nil }
             if !hasQ4 && weightBytes(in: dir) == nil { return nil }
         }
-        var format: ModelFormat = hasQ4 ? .q4 : .bf16
-        if hasQ4 && lower.contains("quarot") { format = .quarot }
-        if isEmbedding && !hasQ4 { format = .embedding }
+        let format: ModelFormat
+        if inkling { format = .inkling }
+        else if hasQ4 { format = lower.contains("quarot") ? .quarot : .q4 }
+        else { format = isEmbedding ? .embedding : .bf16 }
 
         var size: Int64 = 0
         for f in files {
@@ -353,7 +361,8 @@ enum LatticeBridge {
 
         var hidden: Int? = nil
         var vocab: Int? = nil
-        var layerSummary: String? = nil
+        var layerSummary: String?
+        var loop: ModelInfo.Loop?
         var contextLen: Int? = nil
         var attnHeads: Int? = nil
         var kvHeads: Int? = nil
@@ -396,8 +405,10 @@ enum LatticeBridge {
             gdnKeyHeads = cfg["linear_num_key_heads"] as? Int
             gdnValueHeads = cfg["linear_num_value_heads"] as? Int
             intermediateSize = cfg["intermediate_size"] as? Int
-            // Derive layer summary from real `layer_types` array when available.
-            if let layerTypes = cfg["layer_types"] as? [String] {
+            if inkling {
+                loop = ModelInfo.Loop(text)
+            } else if let layerTypes = cfg["layer_types"] as? [String] {
+                // Derive layer summary from real `layer_types` array when available.
                 // Count each type and surface all non-zero counts.
                 var gdn = 0
                 var gqa = 0
@@ -434,7 +445,7 @@ enum LatticeBridge {
             if let first = declared.first, declared.allSatisfy({ $0 == first }) { dtype = first }
         }
 
-        let params = parseParamCount(from: name)
+        let params = inkling && curated != nil ? nil : parseParamCount(from: name)
         // Scan for adapters: loose .safetensors in the model dir (excluding model weight
         // shards), plus anything in an `adapters/` subdirectory.
         let looseAdapters = discoverAdapters(in: dir)
@@ -448,7 +459,8 @@ enum LatticeBridge {
             attnHeads: attnHeads, kvHeads: kvHeads, headDim: headDim,
             gdnKeyHeads: gdnKeyHeads, gdnValueHeads: gdnValueHeads,
             intermediateSize: intermediateSize,
-            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageEncoder: imageEncoder
+            isEmbedding: isEmbedding, adapters: adapters, canTrain: canTrain, imageEncoder: imageEncoder,
+            loop: loop
         )
     }
 

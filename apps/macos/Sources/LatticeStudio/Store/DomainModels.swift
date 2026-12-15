@@ -48,6 +48,7 @@ enum ModelFormat: String, Equatable {
     case q4 = "Q4"
     case quarot = "QuaRot Q4"
     case embedding = "Embed"
+    case inkling = "Inkling 2"
     case unknown = "—"
 
     var badge: String { self == .quarot ? "rotated" : rawValue }
@@ -84,6 +85,39 @@ struct ModelInfo: Identifiable, Equatable {
     var canTrain = false
     var imageEncoder: ImageEncoder?
 
+    struct Loop: Equatable {
+        let prelude, core, passes, coda: Int
+
+        var stored: Int { prelude + core + coda }
+        var applications: Int { stored + core * (passes - 1) }
+
+        init?(_ value: Any?) {
+            guard let text = value as? [String: Any],
+                  let loop = text["loop_config"] as? [String: Any] else { return nil }
+            if let type = text["model_type"], !(type is NSNull), type as? String != "inkling2_loop_text" { return nil }
+            if let flag = loop["is_varloop"], !(flag is NSNull) {
+                guard let n = flag as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID(), !n.boolValue else { return nil }
+            }
+            // JSON booleans and integral doubles can both cast to Int. Match the engine's
+            // integer bounds, which cap the product below 2^31 even for 64 passes.
+            func count(_ value: Any?) -> Int? {
+                guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
+                      !CFNumberIsFloatType(n), let i = Int(exactly: n), (1...16_777_216).contains(i) else { return nil }
+                return i
+            }
+            guard let layers = count(text["num_hidden_layers"]),
+                  let block = count(text["n_layers_per_attn_res_block"]),
+                  let start = count(loop["core_start"]), let end = count(loop["core_end"]),
+                  let repeats = count(loop["num_passes"]), repeats <= 64,
+                  start < end, end <= layers, start % block == 0, end % block == 0 else { return nil }
+            prelude = start
+            core = end - start
+            passes = repeats
+            coda = layers - end
+        }
+    }
+    var loop: Loop?
+
     func supportsChat(useGPU: Bool) -> Bool {
         !isEmbedding && (format == .bf16 || (useGPU && format.isQuantized))
     }
@@ -97,7 +131,7 @@ struct ModelInfo: Identifiable, Equatable {
     }
 
     var chatAdapters: [AdapterInfo] {
-        guard !isEmbedding else { return [] }
+        guard canServe else { return [] }
         return adapters.filter { adapter in
             guard let base = adapter.baseModel?.split(separator: "/").last,
                   adapter.weightFile != nil else { return false }
@@ -136,6 +170,7 @@ struct ModelInfo: Identifiable, Equatable {
     }
 
     var canServe: Bool { supportsChat(useGPU: true) }
+    var libraryTask: Screen { isEmbedding ? .embed : canServe ? .chat : .inspect }
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
 

@@ -36,8 +36,9 @@ struct GetModelsSheet: View {
         let serving = words.contains { $0.key == "serve" }
 
         func matches(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
-            let embedding = model?.isEmbedding ?? entry?.isEmbedding ?? false
-            guard filter == .all || filter == .local || filter == (embedding ? .embed : .chat) else { return false }
+            let task = model?.libraryTask ?? (entry?.isEmbedding == true ? .embed : .chat)
+            let embedding = task == .embed
+            guard filter == .all || filter == .local || (filter == .embed ? task == .embed : task == .chat) else { return false }
             if words.isEmpty { return true }
             let images = model.map { $0.imageEncoder != nil } ?? !embedding
             lazy var servesText = model?.canServeEmbeddings ?? (entry?.purpose == .bert)
@@ -65,7 +66,7 @@ struct GetModelsSheet: View {
         }
 
         let local = models.compactMap { model -> LocalMatch? in
-            let entry = byName[model.name].flatMap { $0.isEmbedding == model.isEmbedding ? $0 : nil }
+            let entry = byName[model.name].flatMap { model.libraryTask == ($0.isEmbedding ? .embed : .chat) ? $0 : nil }
             return matches(entry, model) ? LocalMatch(model: model, entry: entry) : nil
         }.sorted {
             let a = $0.model, b = $1.model
@@ -148,9 +149,9 @@ struct GetModelsSheet: View {
 
     private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
         let id = entry?.id ?? model?.name ?? ""
-        let isEmbedding = entry?.isEmbedding ?? model?.isEmbedding ?? false
-        let color = isEmbedding ? Theme.Palette.signal : Color.teal
-        let symbol = isEmbedding ? "point.3.connected.trianglepath.dotted" : "bubble.left.and.bubble.right"
+        let task = model?.libraryTask ?? (entry?.isEmbedding == true ? .embed : .chat)
+        let color = task == .embed ? Theme.Palette.signal : Color.teal
+        let symbol = task == .chat ? "bubble.left.and.bubble.right" : task.symbol
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 Image(systemName: symbol)
@@ -158,7 +159,7 @@ struct GetModelsSheet: View {
                     .foregroundStyle(color)
                     .frame(width: 38, height: 38)
                     .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityLabel(isEmbedding ? "Embedding" : "Chat")
+                    .accessibilityLabel(task == .embed ? "Embedding" : task.title)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(entry?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
                     Text(store.downloads[id] == nil ? (entry?.detail ?? model?.format.rawValue ?? "") : "Downloading and verifying…")
@@ -182,7 +183,7 @@ struct GetModelsSheet: View {
                     } else if let model {
                         Button {
                             store.selectSidebarModel(model)
-                            store.selection = model.canEmbedText ? .embed : model.isEmbedding ? .inspect : .chat
+                            store.selection = model.canEmbedText ? .embed : model.canServe ? .chat : .inspect
                             dismiss()
                         } label: {
                             Label("Open", systemImage: "checkmark.circle.fill")

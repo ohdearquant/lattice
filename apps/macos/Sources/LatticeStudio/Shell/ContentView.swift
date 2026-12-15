@@ -61,16 +61,13 @@ struct ContentView: View {
                 store.selectSidebarModel(m)
             }
         }
-        switch cmd {
-        case "chat":       retarget(); store.selection = .chat
-        case "serve":      retarget(); store.selection = .serve
-        case "quantize":   retarget(); store.selection = .quantize
-        case "train":      retarget(); store.selection = .train
-        case "inspect":    retarget(); store.selection = .inspect
-        case "embed":      retarget(); store.selection = .embed
-        case "get models": store.getModelsPresented = true
-        case "stop":       store.stopRun()
-        default:           break
+        if let screen = Screen(rawValue: cmd) {
+            store.selection = screen
+            retarget()
+        } else if cmd == "get models" {
+            store.getModelsPresented = true
+        } else if cmd == "stop" {
+            store.stopRun()
         }
     }
 

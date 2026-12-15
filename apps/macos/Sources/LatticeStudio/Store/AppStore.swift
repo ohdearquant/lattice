@@ -183,8 +183,7 @@ final class AppStore {
     /// than only which one is selected.
     var chatWarmModelName: String? {
         guard isChatSessionWarm, !chatSessionModelPath.isEmpty else { return nil }
-        return models.first(where: { $0.path.path == chatSessionModelPath })?.name
-            ?? URL(fileURLWithPath: chatSessionModelPath).lastPathComponent
+        return residentModel?.name ?? URL(fileURLWithPath: chatSessionModelPath).lastPathComponent
     }
 
     /// The resolved ModelInfo for the resident warm session, when it maps to a known model
@@ -192,7 +191,7 @@ final class AppStore {
     /// the name still shows via `chatWarmModelName`, only the size is withheld.
     var residentModel: ModelInfo? {
         guard isChatSessionWarm, !chatSessionModelPath.isEmpty else { return nil }
-        return models.first(where: { $0.path.path == chatSessionModelPath })
+        return models.first { $0.id == chatSessionModelPath && $0.canServe }
     }
 
     /// True from the moment a serve process is spawned until it emits `ready` (model resident).
@@ -351,8 +350,7 @@ final class AppStore {
 
     // The model currently targeted across TRAIN / QUANTIZE / CHAT. Set from MODELS via `use(_:on:)`.
     var workingModel: ModelInfo?
-    // Sensible default target: first non-embedding model, else first of any.
-    var defaultModel: ModelInfo? { models.first { !$0.isEmbedding } ?? models.first }
+    var defaultModel: ModelInfo? { models.first(where: \.canServe) ?? models.first }
     // The effective target a screen should drive: explicit working model, else the default.
     var targetModel: ModelInfo? { workingModel ?? defaultModel }
 
@@ -362,22 +360,22 @@ final class AppStore {
         selection = screen
     }
 
-    /// Pick a model from the sidebar: it becomes the working target for every verb tab AND
-    /// the Chat target, so the model header, Inspect/Quantize/Train, and Chat all stay in sync
-    /// with one click. Does not change the active verb tab — the user stays where they are.
+    /// Keep the working model and Chat target in sync when the model supports Chat.
+    /// Selecting an Inkling checkpoint opens Inspect from any tab.
     func selectSidebarModel(_ model: ModelInfo) {
         workingModel = model
+        if model.format == .inkling { selection = .inspect }
+        if model.imageEncoder != nil || model.canEmbedText { embedImageMode = !model.canEmbedText }
         // Embedding models aren't chat targets; keep the last valid chat model so switching to
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
-        if model.imageEncoder != nil || model.canEmbedText { embedImageMode = !model.canEmbedText }
-        if !model.isEmbedding { chatSelectedModelName = model.name }
+        if model.canServe { chatSelectedModelName = model.name }
     }
 
     /// Hold `model` resident in GPU memory without sending a prompt — backs the sidebar "Load"
     /// pill. Forces GPU + flips the Chat target so the runtime pill, sidebar dot, and Chat all
     /// reflect the newly-resident model. No-op if a session for this exact model is already warm.
     func loadModel(_ model: ModelInfo) {
-        guard jobsRunning == 0 else { return }
+        guard model.canServe, jobsRunning == 0 else { return }
         selectSidebarModel(model)
         chatUseGPU = true
         warmChatSession(chatConfig(for: model))
