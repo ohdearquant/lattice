@@ -246,6 +246,27 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertFalse(encoder.supportsChat(useGPU: true))
     }
 
+    @MainActor
+    func testCommandPrefersExactModelNameOverEarlierSubstring() throws {
+        let earlier = try inspect("a-local-model", qwen3)
+        let exact = try inspect("Local-Model", qwen3)
+        let qwen = try inspect("Qwen", qwen3)
+        let store = AppStore(restoringSession: false)
+        store.models = [earlier, exact, try inspect("other-Qwen", qwen3), qwen, try inspect("QWEN", qwen3)]
+        let view = ContentView(store: store)
+        view.handleCommand("chat", ["", "QWEN"])
+        XCTAssertEqual(store.chatSelectedModelName, qwen.name)
+        view.handleCommand("chat", ["LOCAL-model"])
+        XCTAssertEqual(store.targetModel, exact)
+        XCTAssertEqual(store.chatSelectedModelName, exact.name)
+        view.handleCommand("inspect", ["LoC"])
+        XCTAssertEqual(store.targetModel, earlier)
+        XCTAssertEqual(store.chatSelectedModelName, earlier.name)
+        view.handleCommand("serve", ["missing"])
+        XCTAssertEqual(store.targetModel, earlier)
+        XCTAssertEqual(store.selection, .serve)
+    }
+
     func testQwen3DecoderKeepsChat() throws {
         let decoder = try inspect("Qwen3-0.6B", qwen3)
         XCTAssertTrue(decoder.supportsChat(useGPU: false))
