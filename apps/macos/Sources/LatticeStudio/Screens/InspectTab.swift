@@ -24,6 +24,7 @@ struct InspectTab: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.lg) {
                     header(model)
+                    if model.format == .inkling { inkling(model.loop) }
                     wellGrid(model)
                     revealRow(model)
                 }
@@ -48,6 +49,28 @@ struct InspectTab: View {
                 GatePill(.pass, label: model.format.badge)
             }
         }
+    }
+
+    private func inkling(_ loop: ModelInfo.Loop?) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            if let loop {
+                Text("\(loop.stored) stored layers · \(loop.applications) applications per token")
+                    .font(Theme.Fonts.bodyStrong)
+                HStack(spacing: Theme.Space.md) {
+                    ReadoutWell(label: "PRELUDE", value: "\(loop.prelude)")
+                    ReadoutWell(label: "CORE × PASSES", value: "\(loop.core) × \(loop.passes)")
+                    ReadoutWell(label: "CODA", value: "\(loop.coda)")
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Prelude layers, \(loop.prelude). Core layers, \(loop.core). Passes, \(loop.passes). Coda layers, \(loop.coda).")
+                Text("Passes share the core weights. Each layer application keeps its own state.")
+            } else {
+                Text("Loop geometry unknown").font(Theme.Fonts.bodyStrong)
+            }
+            Text("Inkling 2 · Studio reads the configuration without loading the weights. For generation with safetensors, use `lattice serve` on CPU.")
+                .foregroundStyle(Theme.Palette.inkDim)
+        }
+        .font(.callout)
     }
 
     private func wellGrid(_ model: ModelInfo) -> some View {
