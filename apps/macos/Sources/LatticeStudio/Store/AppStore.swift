@@ -41,7 +41,7 @@ final class AppStore {
     var embedLastToken = false
 
     var embedModels: [ModelInfo] {
-        models.filter { embedImageMode ? $0.imageAlignment != nil : $0.canEmbedText }
+        models.filter { embedImageMode ? $0.imageEncoder != nil : $0.canEmbedText }
     }
 
     var embedModel: ModelInfo? {
@@ -53,9 +53,10 @@ final class AppStore {
         guard let model = embedModel else { return nil }
         let texts = embedImageMode ? [] : embedText.split(whereSeparator: \.isNewline)
             .map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let encoder = embedImageMode ? model.imageEncoder : nil
         return EmbedConfig(model: model.name.lowercased(), texts: texts, folder: model.path,
-                           images: embedImageMode ? embedImages : [], alignment: embedImageMode ? model.imageAlignment : nil,
-                           prompt: embedImageMode ? embedPrompt : "", lastToken: embedImageMode && embedLastToken)
+                           images: embedImageMode ? embedImages : [], imageEncoder: encoder,
+                           prompt: embedImageMode ? embedPrompt : "", lastToken: embedImageMode && encoder != .gemma && embedLastToken)
     }
     private let saveSession: Bool
     var quantMethod: QuantMethod = .q4
@@ -307,15 +308,24 @@ final class AppStore {
             // Attach compatible adapters to each model so the Chat A/B picker
             // (selectedModel.adapters) can offer them; the global list still backs MODELS.
             let withAdapters = LatticeBridge.associateAdapters(foundAdapters, into: found)
-            await MainActor.run {
-                guard !Task.isCancelled else { return }
-                self.models = withAdapters
-                if let id = self.workingModel?.id {
-                    self.workingModel = withAdapters.first { $0.id == id }
-                }
-                self.adapters = foundAdapters
-            }
+            let hasGemma = withAdapters.contains { $0.imageEncoder == .gemma }
+            await self.publishModels(withAdapters, adapters: foundAdapters,
+                                     embed: hasGemma ? LatticeBridge.embedSpec(for: .gemma) : nil)
         }
+    }
+
+    func publishModels(_ found: [ModelInfo], adapters: [AdapterInfo], embed: LaunchSpec?) async {
+        guard !Task.isCancelled else { return }
+        func show(_ list: [ModelInfo]) {
+            models = list
+            if let id = workingModel?.id { workingModel = list.first { $0.id == id } }
+        }
+        self.adapters = adapters
+        // Keep the rest of the library usable while the bundled tool answers.
+        var visible = found
+        for i in found.indices where found[i].imageEncoder == .gemma { visible[i].imageEncoder = nil }
+        show(visible)
+        if let embed, await EmbedHelp.read(embed).gemmaImages, !Task.isCancelled { show(found) }
     }
 
     /// Move adapter directory to Trash and refresh the adapter list.
@@ -347,7 +357,7 @@ final class AppStore {
         workingModel = model
         // Embedding models aren't chat targets; keep the last valid chat model so switching to
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
-        if model.imageAlignment != nil || model.canEmbedText { embedImageMode = model.imageAlignment != nil }
+        if model.imageEncoder != nil || model.canEmbedText { embedImageMode = !model.canEmbedText }
         if !model.isEmbedding { chatSelectedModelName = model.name }
     }
 

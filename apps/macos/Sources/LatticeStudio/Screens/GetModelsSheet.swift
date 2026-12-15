@@ -39,7 +39,7 @@ struct GetModelsSheet: View {
             let embedding = model?.isEmbedding ?? entry?.isEmbedding ?? false
             guard filter == .all || filter == .local || filter == (embedding ? .embed : .chat) else { return false }
             if words.isEmpty { return true }
-            let images = model.map { $0.imageAlignment != nil } ?? !embedding
+            let images = model.map { $0.imageEncoder != nil } ?? !embedding
             lazy var servesText = model?.canServeEmbeddings ?? (entry?.purpose == .bert)
             lazy var encoder = model?.canEmbedText ?? embedding
             lazy var text = [model?.name, model?.format.rawValue, entry?.title, entry?.detail,
@@ -208,9 +208,10 @@ struct GetModelsSheet: View {
                     }
                     if let model {
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
-                        if model.imageAlignment != nil {
+                        if model.imageEncoder != nil {
                             Button("Compare images") {
                                 store.selectSidebarModel(model)
+                                store.embedImageMode = true
                                 store.selection = .embed
                                 dismiss()
                             }

@@ -227,7 +227,7 @@ final class ModelLibraryTests: XCTestCase {
         """#
         let name = "Multilingual-E5-Small"
         let local = try inspect(name, vision)
-        XCTAssertEqual(local.imageAlignment, 32)
+        XCTAssertEqual(local.imageEncoder, .qwen(32))
         XCTAssertEqual(local.embedPickerTitle, name)
         XCTAssertFalse(local.canEmbedText)
         XCTAssertEqual(try inspect("Qwen3.5-0.8B", vision).embedPickerTitle, "Qwen3.5 · 0.8B")
@@ -260,7 +260,7 @@ final class ModelLibraryTests: XCTestCase {
         """#)
         XCTAssertTrue(model.supportsChat(useGPU: false))
         XCTAssertTrue(model.canTrain)
-        XCTAssertEqual(model.imageAlignment, 32)
+        XCTAssertEqual(model.imageEncoder, .qwen(32))
     }
 
     func testBGENameKeepsTheRightTokenizer() throws {
