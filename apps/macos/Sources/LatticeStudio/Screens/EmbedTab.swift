@@ -156,12 +156,15 @@ struct EmbedTab: View {
 }
 
 extension LatticeEvent.EmbedDone {
-    func cutNotice(for pair: (Int, Int)) -> String? {
-        guard let counts = token_counts, counts.indices.contains(pair.0), counts.indices.contains(pair.1) else { return nil }
-        let cuts = [pair.0, pair.1].compactMap { i -> String? in
+    func cutNotice(for pair: (Int, Int)? = nil) -> String? {
+        guard let counts = token_counts, counts.count == count else { return nil }
+        func sentence(_ i: Int) -> String? {
             guard counts[i].embedded < counts[i].before_truncation else { return nil }
             return "Item \(i + 1) was cut to \(counts[i].embedded) tokens."
         }
+        guard let pair else { return count == 1 ? sentence(0) : nil }
+        guard counts.indices.contains(pair.0), counts.indices.contains(pair.1) else { return nil }
+        let cuts = [pair.0, pair.1].compactMap(sentence)
         guard !cuts.isEmpty else { return nil }
         let scope = cuts.count == 1 ? "that limit" : "those limits"
         return cuts.joined(separator: " ") + " Text beyond \(scope) didn’t count toward this score."
@@ -199,14 +202,12 @@ private struct Comparison: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    if let notice = result.cutNotice(for: pair) {
-                        Label(notice, systemImage: "scissors")
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    cutNotice(for: pair)
                     matrix(scores, pair)
                     Text("Select a cell to inspect two items. Scores near 1 mean more alike. Zero means the vectors are perpendicular. Negative scores point in opposing directions. Compare within this run.")
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 } else {
+                    cutNotice()
                     Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
                 }
                 if let counts = result.token_counts {
@@ -233,6 +234,14 @@ private struct Comparison: View {
                     }
                 }
             }.padding(Theme.Space.lg)
+        }
+    }
+
+    @ViewBuilder
+    private func cutNotice(for pair: (Int, Int)? = nil) -> some View {
+        if let notice = result.cutNotice(for: pair) {
+            Label(notice, systemImage: "scissors")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
