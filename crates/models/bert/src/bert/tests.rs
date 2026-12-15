@@ -290,7 +290,7 @@ fn test_from_bytes_matches_from_directory() {
 }
 
 // -------------------------------------------------------------------------
-// Fused batched forward parity (mutation-sensitive)
+// Batched forward parity
 //
 // Guards the `encode_batch` rewrite: the fused batched forward path
 // (`forward_batch` + `multi_head_attention_batched`) must produce the same
@@ -299,9 +299,7 @@ fn test_from_bytes_matches_from_directory() {
 // attention leakage through the padding mask, and position-id drift for any
 // sequence after the first (see forward_batch's embedding-lookup comment).
 //
-// Reverting `encode_batch` to loop per-item (or breaking the position-id /
-// mask plumbing in `forward_batch`/`multi_head_attention_batched`) must make
-// these tests fail, not just the CI bench numbers regress.
+// A loop of scalar encodes could also pass these numerical comparisons.
 // -------------------------------------------------------------------------
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -312,6 +310,44 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
     dot / (na * nb)
+}
+
+fn assert_batch_matches_solo(model: &BertModel, texts: &[&str], case: &str) {
+    let pooling = model.pooling();
+    let batched = model.encode_batch(texts).unwrap();
+    assert_eq!(batched.len(), texts.len(), "{case} {pooling:?}");
+    for (i, (row, text)) in batched.iter().zip(texts).enumerate() {
+        let solo = model.encode(text).unwrap();
+        assert_eq!(row.len(), model.dimensions(), "{case} {pooling:?} row {i}");
+        assert_eq!(row.len(), solo.len(), "{case} {pooling:?} row {i}");
+        let cos = cosine(row, &solo);
+        let max_abs_diff = row
+            .iter()
+            .zip(&solo)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            cos >= 0.99999 && max_abs_diff <= 1e-4,
+            "{case} {pooling:?} text[{i}] ({text:?}): batched vs solo cosine {cos} (min 0.99999), \
+             max-abs-diff {max_abs_diff} (max 1e-4)"
+        );
+    }
+}
+
+#[test]
+fn tiny_batch_matches_scalar_for_all_pooling_modes() {
+    let dir = checkpoint_support::tiny_bert_checkpoint(1, 2);
+    let full = "bar ".repeat(30);
+    let texts = ["hello", "foo hello world", full.as_str(), "hello"];
+    for pooling in BertPooling::ALL {
+        let mut model = BertModel::from_directory(dir.path()).unwrap();
+        model.set_pooling(pooling);
+        for (text, len) in texts.into_iter().zip([3, 5, 32, 3]) {
+            let counts = model.embedding_token_counts(text);
+            assert_eq!((counts.before_truncation, counts.embedded), (len, len));
+        }
+        assert_batch_matches_solo(&model, &texts, "tiny");
+    }
 }
 
 #[test]
@@ -330,7 +366,7 @@ fn test_encode_batch_matches_per_item_encode_mixed_lengths() {
             aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat \
             nulla pariatur excepteur sint occaecat cupidatat non proident sunt in culpa qui \
             officia deserunt mollit anim id est laborum";
-    let texts: Vec<&str> = vec![
+    let texts = [
         short,
         medium,
         long_text,
@@ -340,27 +376,7 @@ fn test_encode_batch_matches_per_item_encode_mixed_lengths() {
         "one more",
         long_text,
     ];
-
-    let batched = model.encode_batch(&texts).unwrap();
-    assert_eq!(batched.len(), texts.len());
-
-    for (i, text) in texts.iter().enumerate() {
-        let solo = model.encode(text).unwrap();
-        let cos = cosine(&batched[i], &solo);
-        let max_abs_diff = batched[i]
-            .iter()
-            .zip(solo.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            cos >= 0.99999,
-            "text[{i}] ({text:?}...): batched vs solo cosine {cos} < 0.99999"
-        );
-        assert!(
-            max_abs_diff <= 1e-4,
-            "text[{i}] ({text:?}...): max-abs-diff {max_abs_diff} > 1e-4"
-        );
-    }
+    assert_batch_matches_solo(&model, &texts, "mixed");
 }
 
 #[test]
@@ -374,26 +390,7 @@ fn test_encode_batch_boundary_max_and_min_length() {
     // (single real token beyond [CLS]/[SEP] framing) -- the widest padding gap
     // this path can produce.
     let max_len_text = "word ".repeat(model.config().max_position_embeddings);
-    let one_token_text = "a";
-    let texts: Vec<&str> = vec![&max_len_text, one_token_text];
-
-    let batched = model.encode_batch(&texts).unwrap();
-    assert_eq!(batched.len(), 2);
-
-    for (i, text) in texts.iter().enumerate() {
-        let solo = model.encode(text).unwrap();
-        let cos = cosine(&batched[i], &solo);
-        let max_abs_diff = batched[i]
-            .iter()
-            .zip(solo.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(cos >= 0.99999, "boundary text[{i}]: cosine {cos} < 0.99999");
-        assert!(
-            max_abs_diff <= 1e-4,
-            "boundary text[{i}]: max-abs-diff {max_abs_diff} > 1e-4"
-        );
-    }
+    assert_batch_matches_solo(&model, &[&max_len_text, "a"], "boundary");
 }
 
 // -------------------------------------------------------------------------
