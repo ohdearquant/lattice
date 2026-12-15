@@ -1313,7 +1313,10 @@ impl TextEmbeddingProvider for TextTestProvider {
 struct TestTextLoadPlan;
 
 impl TextEmbeddingLoadPlan for TestTextLoadPlan {
-    fn load(self: Box<Self>) -> Result<crate::serving_embeddings::TextEmbeddingHandle, String> {
+    fn load(
+        self: Box<Self>,
+        _identified: bool,
+    ) -> Result<crate::serving_embeddings::TextEmbeddingHandle, String> {
         Err("test text service is not loadable".to_owned())
     }
 }
