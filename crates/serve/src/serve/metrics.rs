@@ -231,6 +231,48 @@ fn escape_label(raw: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Prints a structured telemetry line to stdout for the app bridge to
+/// parse, AND records the same observation into the process's
+/// `/metrics` registry (issue #583) -- the single call site both
+/// consumers (the stdout bridge, the Prometheus scrape endpoint) share,
+/// so they can never observe a different request count for the same
+/// traffic.
+///
+/// Not part of the supported API. It is public only so the standalone
+/// server binary and the Messages handler share one function.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)]
+pub fn emit_serve_event(
+    metrics: &ServeMetrics,
+    method: &str,
+    route: &str,
+    status: u16,
+    prompt_tokens: Option<usize>,
+    completion_tokens: Option<usize>,
+    dur_ms: f64,
+    stream: bool,
+    error_code: Option<&str>,
+) {
+    metrics.record_request(method, route, status, dur_ms / 1000.0);
+    metrics.record_tokens(prompt_tokens.unwrap_or(0), completion_tokens.unwrap_or(0));
+    if let Some(code) = error_code {
+        metrics.record_error(code);
+    }
+    println!(
+        "@@lattice {}",
+        serde_json::json!({
+            "ev": "http_request",
+            "method": method,
+            "route": route,
+            "status": status,
+            "tokens": completion_tokens,
+            "prompt_tokens": prompt_tokens,
+            "dur_ms": dur_ms,
+            "stream": stream,
+        })
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
