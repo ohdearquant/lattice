@@ -52,11 +52,12 @@ struct ContentView: View {
     }
 
     // Route a ⌘K command to a verb tab / action. A leading model-name argument preselects the
-    // working model first, so `chat qwen3` opens Chat already pointed at that model.
-    private func handleCommand(_ cmd: String, _ args: [String]) {
+    // working model, so `chat qwen3` opens Chat already pointed at that model.
+    func handleCommand(_ cmd: String, _ args: [String]) {
         func retarget() {
             guard let arg = args.first(where: { !$0.isEmpty })?.lowercased() else { return }
-            if let m = store.models.first(where: { $0.name.lowercased().contains(arg) }) {
+            if let m = store.models.first(where: { $0.name.lowercased() == arg })
+                ?? store.models.first(where: { $0.name.lowercased().contains(arg) }) {
                 store.selectSidebarModel(m)
             }
         }
