@@ -142,7 +142,7 @@ impl TextEmbeddingService for BertTextEmbeddingService {
     }
 }
 
-#[cfg(all(test, feature = "test-utils"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::serving_provider::plan_text_embeddings;
