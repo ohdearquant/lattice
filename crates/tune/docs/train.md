@@ -11,10 +11,10 @@ The public interfaces distinguish five relevant execution paths:
 
 | Path                      | What works now                                                                                                                                  | What it does not do                                                                                   |
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `TrainingLoop`            | Validates configuration, splits and batches data, invokes callbacks, records metrics, applies early stopping, and produces checkpoint metadata. | It simulates loss and accuracy and never forwards through or updates a network.                       |
+| `TrainingLoop`            | Validates configuration, prepares the dataset and calls the train, epoch, and batch start callbacks. The checkpoint API captures metadata only. | The first training batch returns `TuneError::Training` before any weight update.                      |
 | `GpuTrainer::validate`    | Runs the WGPU network forward, checks outputs for NaN/Infinity, computes loss, and reports top-class accuracy.                                  | It is evaluation only and does not update weights.                                                    |
 | `GpuTrainer::train_batch` | Runs forward, finite-value checks, loss calculation, and placeholder backward preparation.                                                      | It always returns `TuneError::Training` at the optimizer update. No optimizer choice changes weights. |
-| `JitAdapter::adapt_cpu`   | Batches examples, observes its timeout and patience rules, and returns a loss history.                                                          | Its per-step loss is simulated; it does not adapt a model.                                            |
+| `JitAdapter::adapt_cpu`   | Checks the input, configures the dataset and checks the timeout before each step.                                                               | The first attempted CPU step returns `TuneError::Training` before recording a loss.                   |
 | `JitAdapter::adapt_gpu`   | Uses the same batching and stop rules, when the `gpu` feature is enabled.                                                                       | It delegates to `GpuTrainer::train_batch`, so it currently fails at the optimizer update.             |
 
 Treat these boundaries as part of the API contract. In particular, callers must
@@ -187,36 +187,28 @@ the original dataset as the training data and has no validation data. The
 training dataset is configured with the selected batch size, shuffling enabled,
 and either the configured seed or 42 when no seed is provided.
 
-The lifecycle is:
+Once data preparation succeeds, the loop calls `on_train_start(config)`.
+At each epoch it records the zero-based epoch, resets the step, loss and
+accuracy counters, and calls `on_epoch_start(epoch)`.
 
-1. Invoke `on_train_start(config)` on callbacks.
-2. For each epoch, record the zero-based epoch in state, reset that epoch's
-   step/loss/correct/total counters, then invoke `on_epoch_start(epoch)`.
-3. For every batch, invoke `on_batch_start(batch_idx)`, run the simulated batch
-   operation, then invoke `on_batch_end(batch_idx, loss)`.
-4. When validation exists, calculate the simulated validation loss and
-   accuracy. Build and append `EpochMetrics`, then invoke
-   `on_epoch_end(epoch, metrics)`.
-5. Evaluate early stopping. A stop breaks the epoch loop before that epoch's
-   learning-rate update and periodic checkpoint callback.
-6. Set the next learning rate from the schedule using the base optimizer rate,
-   current global step, and current epoch.
-7. If checkpointing is enabled and the epoch count is an interval multiple,
-   construct an in-memory checkpoint and invoke `on_checkpoint`.
-8. Invoke `on_train_end(metrics)` and return a clone of the aggregate metrics.
+On the first batch, the loop calls `on_batch_start(batch_idx)`. The CPU
+batch step then returns `TuneError::Training`. The error propagates before
+`on_batch_end`, the epoch metrics, early stopping, periodic checkpoints or
+`on_train_end`. For supervised LoRA fine-tuning, use the separate
+`train_grad_full` binary.
 
-The simulated batch implementation increments both per-epoch and global step,
-adds the batch size to examples seen, and uses the following synthetic values:
+A nonempty dataset can still yield an empty training split. For example,
+`val_split = 1.0` places every example in validation. With no batches the
+loop skips the failing step and can reach epoch reporting. The validation
+helper scales the training counters by 1.1 for loss and 0.95 for accuracy.
+Both values are zero for an empty epoch.
 
-```text
-loss          = 0.5 × exp(-0.01 × global_step) + 0.1
-accuracy rate = 0.6 + 0.35 × (1 - exp(-0.005 × global_step))
-correct       = trunc(batch_size × accuracy rate)
-```
-
-Validation returns 110% of epoch training loss and 95% of epoch training
-accuracy. These values exercise reporting and stopping behavior only; neither
-is produced from model predictions.
+When an epoch completes, the loop records `EpochMetrics`, calls `on_epoch_end`
+and checks early stopping. A stop skips the learning-rate update and periodic
+checkpoint callback for that epoch. Otherwise the schedule uses the base
+learning rate, global step and epoch. With checkpointing enabled, the loop
+calls `on_checkpoint` every `checkpoint_interval` epochs. On normal exit
+it calls `on_train_end` and returns a copy of the metrics.
 
 `checkpoint_interval` is not validated. When both a checkpoint directory is
 configured and the interval is zero, the periodic modulo check panics. Use a
@@ -381,22 +373,18 @@ these strategy values to a model update path.
 
 ### Adaptation loop and result
 
-Both CPU and GPU adaptation reject an empty example vector, create a dataset
-with the configured batch size, shuffle it, and use the configured seed or 42.
-When a batch iterator reaches the end, the adapter resets the dataset epoch and
-continues with the next batch.
+Both methods reject empty input and configure a dataset with the requested
+batch size, shuffling enabled and the configured seed or 42. Each step checks
+whether elapsed time exceeds the timeout.
 
-At the start of each requested step it checks `elapsed > timeout`; equality
-does not stop the run. It records a completed step's loss, then resets patience
-only when `loss < best_loss - min_delta`. Any other loss increments the counter;
-when it reaches `patience`, the result is early-stopped. A zero patience value
-therefore stops on the first non-improving completed step.
+On CPU, the first attempted step returns `TuneError::Training` before the
+adapter records a loss or updates patience. If the timeout expires before
+that step, the result has `timed_out = true`, zero completed steps, an empty
+loss history and positive infinity for the final loss.
 
-CPU adaptation uses the synthetic loss:
-
-```text
-1 / (1 + 0.1 × step) + abs(sin(0.1 × step) × 0.1)
-```
+Only the GPU path fetches batches, resetting the dataset epoch when exhausted.
+For a completed step, `loss < best_loss - min_delta` resets patience. Other
+losses increment the counter until it reaches `patience`.
 
 GPU adaptation invokes `GpuTrainer::train_batch` and then, if a run could
 finish, validates the same adaptation dataset to obtain final accuracy. The
