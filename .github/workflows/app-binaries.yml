@@ -65,8 +65,9 @@ on:
 # other's queue: GitHub cancels a PENDING run whenever another run enters its
 # group, even with cancel-in-progress false, so two different trigger kinds
 # sharing one group could still replace each other while queued.
+# Group main pushes by commit so earlier commits keep their queued runs.
 concurrency:
-  group: app-binaries-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: app-binaries-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

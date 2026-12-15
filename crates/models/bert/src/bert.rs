@@ -531,7 +531,7 @@ impl BertModel {
     /// **Stable**: single-text encoding entry point; consumed by `lattice-embed`.
     pub fn encode(&self, text: &str) -> Result<Vec<f32>, InferenceError> {
         let input = self.tokenizer.tokenize(text);
-        let seq_len = input.real_length;
+        let seq_len = self.usable_len(&input);
         check_encode_working_set(seq_len, &self.config)?;
         let mut buffers = AttentionBuffers::new(
             seq_len,
@@ -540,13 +540,7 @@ impl BertModel {
             self.config.intermediate_size,
         );
 
-        let hidden_states = self.forward(
-            &input.input_ids[..seq_len],
-            &input.attention_mask[..seq_len],
-            &input.token_type_ids[..seq_len],
-            seq_len,
-            &mut buffers,
-        );
+        let hidden_states = self.forward_tokenized(&input, &mut buffers);
 
         let mut pooled = self.pool(&hidden_states, &input.attention_mask[..seq_len], seq_len);
         l2_normalize(&mut pooled);
@@ -637,15 +631,8 @@ impl BertModel {
         let batch = tokenized.len();
         let hidden_size = self.config.hidden_size;
 
-        // Packed layout: concatenate each sequence's REAL tokens only (no padding),
-        // tracked via `cu_seqlens` (cumulative offsets; `cu_seqlens[b]..cu_seqlens[b
-        // + 1]` is sequence b's row range). `TokenizedInput::real_length` already
-        // records each sequence's true length independently of how the tokenizer
-        // padded it for its own batch-local `input_ids`/`token_type_ids`, so packing
-        // is a matter of slicing off the real prefix, not re-deriving it. The
-        // `max_positions()` clamp mirrors `forward_with_hook`'s single-item
-        // truncation of an over-long sequence, applied per sequence rather than
-        // uniformly across the whole batch.
+        // Padding is batch-local. Cap each real prefix independently so the row
+        // offsets match the tokens a single input would use.
         let mut cu_seqlens = Vec::with_capacity(batch + 1);
         cu_seqlens.push(0usize);
         let mut input_ids = Vec::new();
@@ -699,7 +686,12 @@ impl BertModel {
         )
     }
 
-    /// Forward pass for a pre-tokenized input; used by `CrossEncoderModel`.
+    /// Number of real tokens backed by position embeddings.
+    pub(crate) fn usable_len(&self, input: &lattice_tokenizer::TokenizedInput) -> usize {
+        input.real_length.min(self.config.max_positions())
+    }
+
+    /// Forward pass for a pre-tokenized input.
     pub(crate) fn forward_tokenized(
         &self,
         input: &lattice_tokenizer::TokenizedInput,
@@ -715,7 +707,7 @@ impl BertModel {
         buffers: &mut AttentionBuffers,
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
-        let seq_len = input.real_length;
+        let seq_len = self.usable_len(input);
         // `lora` here is caller-supplied and may be a real adapter (see
         // `CrossEncoderModel::score_with_hook`). The FFN fast path (#675) is
         // still taken here: `LoraHook::apply` only ever adds a delta that
@@ -730,28 +722,8 @@ impl BertModel {
             &input.input_ids[..seq_len],
             &input.attention_mask[..seq_len],
             &input.token_type_ids[..seq_len],
-            seq_len,
             buffers,
             lora,
-        )
-    }
-
-    /// Internal full transformer forward pass (no-op hook).
-    fn forward(
-        &self,
-        input_ids: &[u32],
-        attention_mask: &[u32],
-        token_type_ids: &[u32],
-        seq_len: usize,
-        buffers: &mut AttentionBuffers,
-    ) -> Vec<f32> {
-        self.forward_with_hook(
-            input_ids,
-            attention_mask,
-            token_type_ids,
-            seq_len,
-            buffers,
-            &NoopLoraHook,
         )
     }
 
@@ -785,18 +757,17 @@ impl BertModel {
         input_ids: &[u32],
         attention_mask: &[u32],
         token_type_ids: &[u32],
-        seq_len: usize,
         buffers: &mut AttentionBuffers,
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
         let hidden_size = self.config.hidden_size;
         let intermediate_size = self.config.intermediate_size;
+        let seq_len = input_ids.len();
         let used_hidden = seq_len * hidden_size;
 
-        debug_assert_eq!(input_ids.len(), seq_len);
+        debug_assert!(seq_len <= self.config.max_positions());
         debug_assert_eq!(attention_mask.len(), seq_len);
         debug_assert_eq!(token_type_ids.len(), seq_len);
-        let seq_len = seq_len.min(self.config.max_positions());
 
         let mut hidden = vec![0.0f32; used_hidden];
 
@@ -935,11 +906,6 @@ impl BertModel {
     /// `[total, hidden_size]` hidden-state tensor (`total == cu_seqlens[batch]`);
     /// callers slice out each sequence's `cu_seqlens[b]..cu_seqlens[b + 1]` region
     /// and pool it individually.
-    ///
-    /// This is a new function, not a modification of [`Self::forward`]/
-    /// [`Self::forward_with_hook`] -- `encode()` and `forward_tokenized` (used by
-    /// `CrossEncoderModel`) are untouched and keep their existing single-sequence
-    /// behavior and performance.
     fn forward_batch(
         &self,
         input_ids: &[u32],
@@ -970,9 +936,7 @@ impl BertModel {
         // `cu_seqlens` rather than a uniform stride -- the one correctness-critical
         // detail carried over from the pre-#677 padded path's flattening. Callers
         // (`encode_batch_packed`) are responsible for capping each sequence's real
-        // length at `max_positions()` before building `cu_seqlens`/`input_ids`, the
-        // same truncation `forward_with_hook` applies per single sequence; this
-        // function trusts `cu_seqlens` to already reflect that.
+        // length at `max_positions()` before building `cu_seqlens`/`input_ids`.
         for b in 0..batch {
             let start = cu_seqlens[b];
             let end = cu_seqlens[b + 1];

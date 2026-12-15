@@ -37,8 +37,8 @@ repository-wide decision record.
 
 | Decision                        | Current location                                                                                                                           |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Multi-provider teacher strategy | [ADR-001-teacher-providers.md](ADR-001-teacher-providers.md)                                                                               |
-| Model registry with lineage     | [ADR-002-model-registry.md](ADR-002-model-registry.md)                                                                                     |
+| Multi-provider teacher strategy | [crate-local pointer](ADR-001-teacher-providers.md) → [maintained ADR-028](../../../docs/adr/ADR-028-teacher-providers.md)                 |
+| Model registry with lineage     | [crate-local pointer](ADR-002-model-registry.md) → [maintained ADR-029](../../../docs/adr/ADR-029-model-registry.md)                       |
 | Fine-tuning pipeline            | [crate-local pointer](adr/ADR-001-finetuning-pipeline.md) → [maintained ADR-027](../../../docs/adr/ADR-027-finetuning-pipeline.md)         |
 | Knowledge distillation pipeline | [crate-local pointer](adr/ADR-003-knowledge-distillation.md) → [maintained ADR-030](../../../docs/adr/ADR-030-knowledge-distillation.md)   |
 | LoRA adapter management         | [crate-local pointer](adr/ADR-004-lora-adapter-management.md) → [maintained ADR-031](../../../docs/adr/ADR-031-lora-adapter-management.md) |

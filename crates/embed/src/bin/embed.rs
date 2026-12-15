@@ -19,23 +19,31 @@
 //! a target, only a feature set, and `native` stays on by default).
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "embed/limits.rs"]
+mod limits;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod cli {
     use std::io::Read;
     use std::process::ExitCode;
     use std::str::FromStr;
     use std::time::Instant;
 
+    use super::limits::{INPUT_JSON_BYTES, INPUT_JSON_MIB};
     use lattice_embed::service::{EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
     use lattice_embed::vision::{PoolingStrategy, VisionEmbeddingModel};
     use lattice_embed::{
-        EmbedError, EmbeddingModel, EmbeddingRole, EmbeddingService, NativeEmbeddingService,
+        DEFAULT_MAX_BATCH_SIZE, EmbedError, EmbeddingModel, EmbeddingRole, EmbeddingService,
+        NativeEmbeddingService,
     };
     use lattice_inference_core::InferenceError;
     use lattice_model_embeddinggemma2::EmbeddingGemma2Model;
     use lattice_model_embeddinggemma2::image::EmbeddingGemma2Rgb8Image;
     use lattice_model_embeddinggemma2::model::EmbeddingGemma2Part;
 
-    const USAGE: &str = "\
+    fn usage() -> String {
+        format!(
+            "\
 usage: embed [--model <NAME>] (--text <TEXT> [--text <TEXT> ...] | --input-json)
              [--json [--identity | --token-counts]]
        embed --model <NAME> --download-only [--json]
@@ -55,12 +63,13 @@ text options:
                    qwen3-embedding-4b, embeddinggemma-2
                    Also accepts HuggingFace IDs like BAAI/bge-small-en-v1.5.
   --text <TEXT>    Text to embed. Repeat for multiple texts.
+                   Up to {DEFAULT_MAX_BATCH_SIZE} texts per call with --text or --input-json.
   --token-counts   With --json, include token_counts in text order. Each row gives
                    before_truncation and embedded, including special tokens.
                    A smaller embedded count means the input was cut.
   --download-only  Install or verify cached files. Also accepts qwen3.5-0.8b, qwen3.5-2b
                    and decider-0.8b. Snapshot verification does not load a model.
-                   Emits @@lattice {\"ev\":\"download_done\",\"ok\":bool} with --json.
+                   Emits @@lattice {{\"ev\":\"download_done\",\"ok\":bool}} with --json.
 
 image options:
   --image <PATH>         Path to a PNG or JPEG file to embed. Repeat for multiple images.
@@ -74,15 +83,17 @@ image options:
                          device is available on this build/machine.
 
 common options:
-  --input-json     Read one UTF-8 JSON document from stdin to EOF (up to 1 MiB).
+  --input-json     Read one UTF-8 JSON document from stdin to EOF (up to {INPUT_JSON_MIB} MiB).
                    Use a nonempty array of strings for text or one string for the
                    shared image prompt. Keep image paths in --image. Omit --text,
                    --prompt and --download-only.
-  --json           Emit a structured @@lattice {\"ev\":\"embed_done\",...} line to stdout.
+  --json           Emit a structured @@lattice {{\"ev\":\"embed_done\",...}} line to stdout.
   --identity       With --json, include the batch space (Full v1 or unavailable).
                    May read all weights. Not valid with --download-only.
   -h, --help       Print this help and exit.
-";
+"
+        )
+    }
 
     #[derive(Default)]
     struct Output {
@@ -131,19 +142,18 @@ common options:
     pub(crate) async fn main() -> ExitCode {
         run()
             .await
-            .unwrap_or_else(|message| failure(format_args!("{message}\n\n{USAGE}")))
+            .unwrap_or_else(|message| failure(format_args!("{message}\n\n{}", usage())))
     }
 
     fn input_document<T: serde::de::DeserializeOwned>(expected: &str) -> Result<T, String> {
-        const LIMIT: u64 = 1024 * 1024;
         let mut bytes = Vec::new();
         std::io::stdin()
             .lock()
-            .take(LIMIT + 1)
+            .take(INPUT_JSON_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("reading --input-json: {e}"))?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("--input-json exceeds 1 MiB".into());
+        if bytes.len() > INPUT_JSON_BYTES {
+            return Err(format!("--input-json exceeds {INPUT_JSON_MIB} MiB"));
         }
         serde_json::from_slice(&bytes).map_err(|_| format!("--input-json expects {expected}"))
     }
@@ -181,7 +191,7 @@ common options:
                 "--token-counts" => token_counts = true,
                 "--download-only" => download_only = true,
                 "--help" | "-h" => {
-                    eprintln!("{USAGE}");
+                    eprintln!("{}", usage());
                     return Ok(ExitCode::SUCCESS);
                 }
                 other => return Err(format!("unknown argument: {other}")),
@@ -263,6 +273,10 @@ common options:
             }
         } else if !download_only && texts.is_empty() {
             return Err("at least one --text argument is required".into());
+        }
+
+        if !download_only && texts.len() > DEFAULT_MAX_BATCH_SIZE {
+            return Err(format!("too many texts (maximum {DEFAULT_MAX_BATCH_SIZE})"));
         }
 
         let model = model_name
