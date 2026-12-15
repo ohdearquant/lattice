@@ -460,7 +460,7 @@ struct EvalConfig {
 /// The binary accepts a model identifier and one or more `--text` values.
 /// `--json` is always appended to emit the structured `@@lattice embed_done` event.
 ///
-/// Image mode takes the original model directory instead of a model identifier.
+/// Image mode takes the original model directory. Gemma also requires its model identifier.
 struct EmbedConfig: Equatable {
     /// Model identifier — a short name resolvable by the embed binary (e.g. "bge-small-en-v1.5").
     var model: String
@@ -468,15 +468,15 @@ struct EmbedConfig: Equatable {
     var texts: [String]
     var folder: URL
     var images: [URL] = []
-    var alignment: Int?
+    var imageEncoder: ImageEncoder?
     var prompt = ""
     var lastToken = false
 
-    var labels: [String] { alignment == nil ? texts : images.map(\.lastPathComponent) }
+    var labels: [String] { imageEncoder == nil ? texts : images.map(\.lastPathComponent) }
     var inputError: String? {
-        guard !labels.isEmpty else { return alignment == nil ? "Add text to get started." : "Choose at least one image." }
+        guard !labels.isEmpty else { return imageEncoder == nil ? "Add text to get started." : "Choose at least one image." }
         guard labels.count <= 8 else { return "Compare up to eight items at once." }
-        guard (alignment == nil ? images.isEmpty : texts.isEmpty) else { return "Compare one kind of input at a time." }
+        guard (imageEncoder == nil ? images.isEmpty : texts.isEmpty) else { return "Compare one kind of input at a time." }
         guard (texts + [prompt]).allSatisfy({ !$0.utf8.contains(0) && $0.utf8.count <= 16_384 }) else {
             return "Use up to 16 KB of plain text per entry, without null characters."
         }
@@ -490,34 +490,59 @@ struct EmbedConfig: Equatable {
         return env
     }
 
+    private struct InputError: LocalizedError {
+        let errorDescription: String?
+    }
+
     @MainActor
-    func prepare(_ base: LaunchSpec) async -> LaunchSpec {
+    func prepare(_ base: LaunchSpec?) async throws -> LaunchSpec {
+        guard let base else {
+            throw InputError(errorDescription: "The embed tool is missing. Install the complete Lattice Studio app.")
+        }
         var spec = base
         spec.arguments += args
-        if alignment == nil, await EmbedHelp.offersTokenCounts(base) {
-            spec.arguments.append("--token-counts")
+        switch imageEncoder {
+        case .gemma:
+            guard await EmbedHelp.read(base).gemmaImages else {
+                throw InputError(errorDescription: "Update Lattice Studio to compare images with EmbeddingGemma 2.")
+            }
+        case .qwen: break
+        case nil:
+            if await EmbedHelp.read(base).tokenCounts { spec.arguments.append("--token-counts") }
         }
         return spec
     }
 
     var args: [String] {
-        if alignment != nil {
-            return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
-                    "--prompt", prompt] + images.flatMap { ["--image", $0.path] } + ["--json"]
+        guard let imageEncoder else { return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json"] }
+        let files = images.flatMap { ["--image", $0.path] }
+        let dir = ["--vision-model-dir", folder.path]
+        switch imageEncoder {
+        case .gemma:
+            let input = prompt.isEmpty ? [] : ["--prompt", prompt]
+            return ["--model", "embeddinggemma-2"] + dir + files + input + ["--identity", "--json"]
+        case .qwen:
+            return dir + ["--pooling", lastToken ? "last_token" : "mean_visual", "--prompt", prompt] + files + ["--json"]
         }
-        return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json"]
     }
 
     func imageError() -> String? {
-        guard let alignment else { return nil }
+        guard let imageEncoder else { return nil }
         for url in images {
+            if imageEncoder == .gemma {
+                guard let size = LatticeBridge.fileSize(url), size > 0 else { return "Can’t read \(url.lastPathComponent). Choose a PNG or JPEG." }
+                if size > 64 * 1024 * 1024 { return "\(url.lastPathComponent) exceeds 64 MiB. Choose a smaller PNG or JPEG." }
+            }
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let type = CGImageSourceGetType(source) as String?,
+                  imageEncoder != .gemma || type == "public.png" || type == "public.jpeg",
                   let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let w = meta[kCGImagePropertyPixelWidth] as? Int,
                   let h = meta[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else {
                 return "Can’t read \(url.lastPathComponent). Choose a PNG or JPEG."
             }
-            guard alignment > 0, w.isMultiple(of: alignment), h.isMultiple(of: alignment) else {
+            if case .qwen(let alignment) = imageEncoder,
+               alignment <= 0 || !w.isMultiple(of: alignment) || !h.isMultiple(of: alignment) {
                 return "\(url.lastPathComponent) is \(w) × \(h). Choose a copy with both sides divisible by \(alignment)."
             }
         }
@@ -527,13 +552,14 @@ struct EmbedConfig: Equatable {
     func accepts(_ result: LatticeEvent.EmbedDone) -> Bool {
         let count = labels.count
         guard inputError == nil, result.count == count, result.dims > 0,
-              result.model == (alignment == nil ? model : folder.path),
-              result.images == (alignment == nil ? nil : count),
+              imageEncoder != .gemma || result.space == ["status": "unavailable"],
+              result.model == (imageEncoder == nil ? model : folder.path),
+              result.images == (imageEncoder == nil ? nil : count),
               let ms = result.ms, ms.isFinite, ms >= 0,
               let matrix = result.cosine, matrix.count == count,
               let preview = result.preview, preview.count == count else { return false }
         if let counts = result.token_counts {
-            guard alignment == nil, counts.count == count,
+            guard imageEncoder == nil, counts.count == count,
                   counts.allSatisfy({ $0.embedded > 0 && $0.embedded <= $0.before_truncation }) else { return false }
         }
         return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
@@ -662,13 +688,16 @@ extension AppStore {
             } else if let error = await Task.detached(operation: { config.imageError() }).value {
                 run.failureReason = error
             } else if !run.cancelled {
-                var spec = await Task.detached { LatticeBridge.launchSpec(.embed, args: []) }.value
-                if let base = spec, !run.cancelled { spec = await config.prepare(base) }
-                if !run.cancelled {
-                    launch(.embed, args: spec?.arguments ?? config.args, kind: .embed,
-                           model: config.model, prepared: run, resolved: spec)
-                    if run.status != .failed { return }
-                }
+                let base = await Task.detached { LatticeBridge.embedSpec(for: config.imageEncoder) }.value
+                do {
+                    guard !run.cancelled else { throw CancellationError() }
+                    let spec = try await config.prepare(base)
+                    if !run.cancelled {
+                        launch(.embed, args: spec.arguments, kind: .embed,
+                               model: config.model, prepared: run, resolved: spec)
+                        if run.status != .failed { return }
+                    }
+                } catch { run.failureReason = error.localizedDescription }
             }
             finish(run, code: 1)
         }

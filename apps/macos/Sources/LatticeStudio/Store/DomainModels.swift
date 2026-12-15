@@ -54,6 +54,11 @@ enum ModelFormat: String, Equatable {
     var isQuantized: Bool { self == .q4 || self == .quarot }
 }
 
+enum ImageEncoder: Equatable {
+    case qwen(Int)
+    case gemma
+}
+
 struct ModelInfo: Identifiable, Equatable {
     var id: String { path.path }
     var name: String
@@ -77,7 +82,7 @@ struct ModelInfo: Identifiable, Equatable {
     var isEmbedding: Bool = false
     var adapters: [AdapterInfo] = []
     var canTrain = false
-    var imageAlignment: Int?
+    var imageEncoder: ImageEncoder?
 
     func supportsChat(useGPU: Bool) -> Bool {
         !isEmbedding && (format == .bf16 || (useGPU && format.isQuantized))
