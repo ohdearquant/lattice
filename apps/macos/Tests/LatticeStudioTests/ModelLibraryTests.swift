@@ -220,6 +220,26 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
+    func testEmbedPickerUsesCatalogTitlesOnlyForTheDetectedTask() throws {
+        let vision = #"""
+        {"model_type":"qwen3_5","vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#
+        let name = "Multilingual-E5-Small"
+        let local = try inspect(name, vision)
+        XCTAssertEqual(local.imageAlignment, 32)
+        XCTAssertEqual(local.embedPickerTitle, name)
+        XCTAssertFalse(local.canEmbedText)
+        XCTAssertEqual(try inspect("Qwen3.5-0.8B", vision).embedPickerTitle, "Qwen3.5 · 0.8B")
+
+        let encoder = try inspect(name, nil)
+        XCTAssertEqual(encoder.embedPickerTitle, "Multilingual E5 Small")
+        XCTAssertTrue(encoder.canServeEmbeddings)
+        let renamed = try inspect("Qwen3.5-2B", #"{"model_type":"bert"}"#)
+        XCTAssertEqual(renamed.embedPickerTitle, renamed.name)
+        XCTAssertFalse(renamed.canEmbedText)
+    }
+
     func testQwen3EmbeddingUsesCatalogTask() throws {
         let encoder = try inspect("Qwen3-Embedding-0.6B", qwen3)
         XCTAssertTrue(encoder.canEmbedText)
