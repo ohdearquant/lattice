@@ -177,9 +177,14 @@ pub struct PooledEmbeddingPlan {
 }
 
 impl PooledEmbeddingPlan {
-    /// Loads the selected provider's pooled embedding service.
+    /// Loads the pooled service without computing a space identity.
     pub fn load(self) -> Result<PooledEmbeddingHandle, InferenceError> {
-        self.inner.load()
+        self.inner.load(false)
+    }
+
+    /// Loads the pooled service and reads the weights once more for full identity evidence.
+    pub fn load_identified(self) -> Result<PooledEmbeddingHandle, InferenceError> {
+        self.inner.load(true)
     }
 }
 
@@ -232,7 +237,7 @@ pub(crate) trait PooledEmbeddingProvider: Sync {
 }
 
 pub(crate) trait PooledEmbeddingLoadPlan {
-    fn load(self: Box<Self>) -> Result<PooledEmbeddingHandle, InferenceError>;
+    fn load(self: Box<Self>, identified: bool) -> Result<PooledEmbeddingHandle, InferenceError>;
 }
 
 pub(crate) trait TextEmbeddingProvider: Sync {

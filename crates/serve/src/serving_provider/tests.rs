@@ -1092,6 +1092,7 @@ struct TestPooledLoadPlan;
 impl PooledEmbeddingLoadPlan for TestPooledLoadPlan {
     fn load(
         self: Box<Self>,
+        _identified: bool,
     ) -> Result<
         crate::serving_embeddings::PooledEmbeddingHandle,
         lattice_inference::error::InferenceError,
