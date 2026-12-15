@@ -134,9 +134,16 @@ struct ModelInfo: Identifiable, Equatable {
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
 
+    var embedPickerTitle: String { catalogMatch?.title ?? name }
+
+    private var catalogMatch: CuratedModel? {
+        let slug = name.lowercased()
+        return curatedCatalog.first { $0.id == slug && $0.isEmbedding == isEmbedding }
+    }
+
     private var encoder: CuratedModel? {
         guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
-        return curatedCatalog.first { $0.isEmbedding && $0.id == name.lowercased() }
+        return catalogMatch
     }
 }
 

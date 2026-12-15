@@ -208,6 +208,77 @@ final class TrainingTests: XCTestCase {
         }
     }
 
+    func testDeskLabelsPreservesExistingFilesAndKeepsManualSelectionAvailable() throws {
+        let (root, _, initial) = try fixture()
+        let folder = root.appendingPathComponent("DeskLabels", isDirectory: true)
+        let train = folder.appendingPathComponent("train.jsonl")
+        let valid = folder.appendingPathComponent("valid.jsonl")
+        let mine = Data("my data".utf8)
+        XCTAssertNil(TrainConfig.examples(nil, support: nil))
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try mine.write(to: train)
+        XCTAssertNil(TrainConfig.examples(nil, support: root))
+        XCTAssertFalse(fm.fileExists(atPath: valid.path))
+        try mine.write(to: valid)
+        XCTAssertNil(TrainConfig.examples(nil, support: root))
+        XCTAssertEqual(try Data(contentsOf: train), mine)
+        XCTAssertEqual(try Data(contentsOf: valid), mine)
+        let manual = try XCTUnwrap(TrainConfig.examples(initial.dataDir, support: nil))
+        XCTAssertFalse(manual.sample || manual.validation)
+        XCTAssertEqual(manual.folder, initial.dataDir)
+    }
+
+    func testSelectingExamplesOnlyChangesTheDataAndRechecksBothFiles() throws {
+        let (root, model, _) = try fixture()
+        let folder = root.appendingPathComponent("DeskLabels", isDirectory: true)
+        var config = TrainConfig(steps: 15, rank: 4, maxValid: "0", scoreAll: false)
+        let original = config
+        config.useExamples(try XCTUnwrap(TrainConfig.examples(nil, support: root)))
+        var expected = original
+        expected.dataDir = folder
+        expected.hasValidation = true
+        expected.usingSample = true
+        XCTAssertEqual(config, expected)
+        XCTAssertEqual(config.microLoRA.dataDir, folder)
+        XCTAssertTrue(config.microLoRA.usingSample && config.microLoRA.defaults.usingSample)
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("Adapters").path))
+        let launch = try config.prepare(model: model, support: root)
+        XCTAssertTrue(launch.args.contains(folder.path))
+        XCTAssertFalse(launch.file.path.hasPrefix(folder.path + "/"))
+        let valid = folder.appendingPathComponent("valid.jsonl")
+        let saved = try Data(contentsOf: valid)
+        try (saved + Data([10])).write(to: valid)
+        XCTAssertThrowsError(try config.prepare(model: model, support: root))
+        XCTAssertNil(TrainConfig.examples(nil, support: root))
+        XCTAssertEqual(try Data(contentsOf: valid), saved + Data([10]))
+        try saved.write(to: valid)
+        try fm.removeItem(at: folder.appendingPathComponent("train.jsonl"))
+        XCTAssertThrowsError(try config.prepare(model: model, support: root))
+        config.useExamples(nil)
+        XCTAssertEqual(config, original)
+    }
+
+    func testDeskLabelsHasDistinctTrainingAndHeldOutPrompts() throws {
+        let (root, _, _) = try fixture()
+        let folder = try XCTUnwrap(TrainConfig.examples(nil, support: root)).folder
+        XCTAssertEqual(TrainConfig.examples(nil, support: root)?.folder, folder)
+        var prompts = Set<String>()
+        for (file, count) in [("train.jsonl", 15), ("valid.jsonl", 6)] {
+            let text = try String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
+            let lines = text.split(separator: "\n")
+            XCTAssertEqual(lines.count, count)
+            var labels: [String] = []
+            for line in lines {
+                let row = try JSONDecoder().decode([String: String].self, from: Data(line.utf8))
+                XCTAssertEqual(row.count, 2)
+                XCTAssertTrue(prompts.insert(try XCTUnwrap(row["prompt"])).inserted)
+                labels.append(try XCTUnwrap(row["completion"]))
+            }
+            XCTAssertEqual(Set(labels.prefix(3)), [" X", " Q", " Z"])
+            for label in [" X", " Q", " Z"] { XCTAssertEqual(labels.filter { $0 == label }.count, count / 3) }
+        }
+    }
+
     func testMicroPresetAndRestoreKeepTheFolderAndValidationChoice() throws {
         let (root, model, initial) = try fixture()
         let data = try XCTUnwrap(initial.dataDir)
@@ -306,6 +377,23 @@ final class TrainingTests: XCTestCase {
         XCTAssertNil(LossChange(.infinity, 1))
         XCTAssertNil(LossChange(2, .nan))
         XCTAssertNil(LossChange(-Double.greatestFiniteMagnitude, .greatestFiniteMagnitude))
+    }
+
+    @MainActor
+    func testScrubFollowsLatestOnceTheSelectedStepLeavesTheChart() {
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "fixture")
+        var scrub: Int? = nil
+        for step in 0...523 {
+            store.consume(.trainStep(.init(step: step, loss: Double(step))), into: run)
+            if step == 12 { scrub = 10 }
+            let selection = TrainTab.selection(scrub, in: run.points)
+            scrub = selection.scrub
+            if step >= 521 {
+                XCTAssertEqual(scrub, step == 521 ? 10 : nil)
+                XCTAssertEqual(selection.point?.step, step == 521 ? 10 : step)
+            }
+        }
     }
 
     @MainActor

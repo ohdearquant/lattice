@@ -55,6 +55,9 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertFalse(run.accepts(event))
         event.images = 1
         XCTAssertTrue(run.accepts(event))
+        event.token_counts = [.init(before_truncation: 2, embedded: 1)]
+        XCTAssertFalse(run.accepts(event))
+        event.token_counts = nil
         event.model = run.model
         XCTAssertFalse(run.accepts(event))
         let json = #"@@lattice {"ev":"embed_done","model":"a","dims":1,"count":1,"cosine":[[1]],"preview":[[1]],"ms":0,"images":1}"#
@@ -74,9 +77,100 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertNil(request.imageError())
     }
 
+    func testNoticeTracksOnlyTheSelectedPair() {
+        var request = batch
+        request.texts += batch.texts
+        let fits = #"{"before_truncation":256,"embedded":256}"#
+        let cut = #"{"before_truncation":257,"embedded":256}"#
+        let json = #"@@lattice {"ev":"embed_done","model":"embeddinggemma-2","dims":1,"count":4,"ms":2,"# +
+            #""cosine":[[1,1,1,1],[1,1,1,1],[1,1,1,1],[1,1,1,1]],"preview":[[1],[1],[1],[1]],"# +
+            #""token_counts":[\#(fits),\#(cut),\#(fits),\#(cut)]}"#
+        guard case .embedDone(let parsed) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        XCTAssertTrue(request.accepts(parsed))
+        XCTAssertEqual(parsed.cutNotice(for: (0, 1)),
+                       "Item 2 was cut to 256 tokens. Text beyond that limit didn’t count toward this score.")
+        XCTAssertNil(parsed.cutNotice(for: (0, 2)))
+        XCTAssertEqual(parsed.cutNotice(for: (1, 2)), parsed.cutNotice(for: (0, 1)))
+        XCTAssertEqual(parsed.cutNotice(for: (1, 3)),
+                       "Item 2 was cut to 256 tokens. Item 4 was cut to 256 tokens. Text beyond those limits didn’t count toward this score.")
+    }
+
+    @MainActor
+    func testUnknownEngineStillPublishesTheScoreWithoutANotice() async throws {
+        let cargo = LaunchSpec(executable: folder.appendingPathComponent("cargo"), arguments: ["run", "--bin", "embed", "--"])
+        let build = await batch.prepare(cargo)
+        XCTAssertEqual(build.arguments, cargo.arguments + batch.args)
+        let legacy = #"@@lattice {"ev":"embed_done","model":"embeddinggemma-2","dims":1,"count":2,"cosine":[[1,-1],[-1,1]],"preview":[[1],[-1]],"ms":2}"#
+        guard case .embedDone(let original) = LatticeEventParser.parse(line: legacy) else { return XCTFail(legacy) }
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .embed, modelName: batch.model)
+        run.embedConfig = batch
+        XCTAssertTrue(store.begin(run))
+        store.consume(.embedDone(original), into: run)
+        store.finish(run, code: 0)
+        XCTAssertEqual(run.status, .done)
+        XCTAssertNil(run.failureReason)
+        let published = try XCTUnwrap(run.embed)
+        XCTAssertNil(published.cutNotice(for: (0, 1)))
+        XCTAssertEqual(published.cosine?[0][1], -1)
+    }
+
+    @MainActor
+    func testHelpOnlyOncePerEngineRevisionAndNeverForImages() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let base = LaunchSpec(executable: dir.appendingPathComponent("embed"), arguments: [], cwd: dir)
+        func install(_ flag: String, exit: Int = 0) throws {
+            let script = """
+            #!/bin/sh
+            echo probe >> probes
+            [ "$#" = 1 ] && [ "$1" = --help ] && [ "$LATTICE_OFFLINE" = 1 ] || exit 2
+            echo '  \(flag)   With --json, include counts.' >&2
+            exit \(exit)
+            """
+            try Data(script.utf8).write(to: base.executable, options: .atomic)
+            try fm.setAttributes([.posixPermissions: 0o700, .modificationDate: Date(timeIntervalSince1970: 1)],
+                                 ofItemAtPath: base.executable.path)
+        }
+        func probes() throws -> Int {
+            try String(contentsOf: dir.appendingPathComponent("probes"), encoding: .utf8).split(separator: "\n").count
+        }
+
+        try install("--token-counts")
+        var cargo = base
+        cargo.arguments = ["run", "--bin", "embed", "--"]
+        _ = await batch.prepare(cargo)
+        let photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], alignment: 32)
+        let image = await photos.prepare(base)
+        XCTAssertEqual(image.arguments, photos.args)
+        XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent("probes").path))
+        for _ in 0..<2 {
+            let current = await batch.prepare(base)
+            XCTAssertEqual(current.arguments, batch.args + ["--token-counts"])
+        }
+        XCTAssertEqual(try probes(), 1)
+        try install("--token-countx")
+        for _ in 0..<2 {
+            let old = await batch.prepare(base)
+            XCTAssertEqual(old.arguments, batch.args)
+        }
+        XCTAssertEqual(try probes(), 2)
+        try install("--token-counts", exit: 1)
+        for _ in 0..<2 {
+            let failed = await batch.prepare(base)
+            XCTAssertEqual(failed.arguments, batch.args)
+        }
+        XCTAssertEqual(try probes(), 4)
+    }
+
     func testRejectMalformedResults() {
         XCTAssertTrue(batch.accepts(result))
         let corrupt: [(inout LatticeEvent.EmbedDone) -> Void] = [
+            { $0.token_counts = [] },
+            { $0.token_counts = Array(repeating: .init(before_truncation: 1, embedded: 2), count: 2) },
+            { $0.token_counts = Array(repeating: .init(before_truncation: 1, embedded: 0), count: 2) },
             { $0.model = "elsewhere" }, { $0.images = 2 }, { $0.count = 3 }, { $0.ms = nil }, { $0.ms = -1 },
             { $0.preview = nil }, { $0.preview = [[0], [0]] }, { $0.preview?[0][0] = .infinity },
             { $0.cosine = nil }, { $0.cosine = [[1, 0]] }, { $0.cosine = [[1], [1, 1]] },
