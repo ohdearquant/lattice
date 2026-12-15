@@ -405,6 +405,8 @@ final class ModelLibraryTests: XCTestCase {
             let dir = root.appendingPathComponent(file)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             try data.write(to: dir.appendingPathComponent(file))
+            let stale = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+            XCTAssertTrue(stale.canServe)
             try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
             let model = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
             XCTAssertEqual(model.format, .inkling)
@@ -412,6 +414,7 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertFalse(model.supportsChat(useGPU: false))
             XCTAssertFalse(model.supportsChat(useGPU: true))
             XCTAssertFalse(server.start(model: model))
+            XCTAssertFalse(server.start(model: stale))
             XCTAssertTrue(calls.isEmpty, file)
         }
         let qwen = try inspect("qwen", #"{"model_type":"qwen3_5"}"#)
@@ -442,6 +445,7 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testInklingBlocksRetryAndPendingConversionAfterRefresh() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -453,19 +457,88 @@ final class ModelLibraryTests: XCTestCase {
         let before = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
         let copies = [QuantMethod.q4, .quarot].map { QuantConfig(modelDir: dir, method: $0, dryRun: true) }
         for plan in copies { XCTAssertEqual(try plan.prepare(), 1) }
-        try Data(inkling.utf8).write(to: file)
+        let store = AppStore(restoringSession: false)
+        store.models = [before]
+        let retries = [false, true].map { GenConfig(modelDir: before.path, prompt: "Hello", useGPU: $0) }
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+
+        try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
         let after = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
-        for gpu in [false, true] {
-            let retry = GenConfig(modelDir: before.path, prompt: "Hello", useGPU: gpu)
-            XCTAssertNil(retry.adapterError(in: [before]))
+        for retry in retries {
+            let reason = try XCTUnwrap(retry.adapterError(in: store.models))
+            XCTAssertTrue(reason.contains("Inkling 2"))
+            let active = LiveRun(kind: .chat, modelName: before.name)
+            XCTAssertTrue(store.begin(active))
+            XCTAssertEqual(store.runGenerate(retry).failureReason, reason)
+            XCTAssertTrue(store.liveRun === active)
+            store.liveRun = nil
+            if retry.useGPU {
+                let session = RunHandle()
+                try session.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+                defer { session.stop() }
+                store.installChatSession(session, for: retry, turn: nil)
+                store.warmChatSession(retry)
+                XCTAssertEqual(store.chatLoadError, reason)
+                XCTAssertTrue(store.isChatSessionWarm)
+            }
+        }
+        for plan in copies {
+            XCTAssertThrowsError(try plan.prepare()) { XCTAssertTrue($0.localizedDescription.contains("Inkling 2")) }
+        }
+
+        try Data(#"{"model_type":"qwen3_5","text_config":{"model_type":"inkling2_loop"}}"#.utf8).write(to: file)
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+        try fm.removeItem(at: file)
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+        try Data(qwen3.utf8).write(to: file)
+        for retry in retries {
+            XCTAssertNil(retry.adapterError(in: store.models))
             XCTAssertNotNil(retry.adapterError(in: [after]))
             var restored = retry
             restored.modelDir = URL(fileURLWithPath: dir.path, isDirectory: false)
             XCTAssertNotNil(restored.adapterError(in: [after]))
         }
-        for plan in copies {
-            XCTAssertThrowsError(try plan.prepare()) { XCTAssertTrue($0.localizedDescription.contains("Inkling 2")) }
+    }
+
+    @MainActor
+    func testStandaloneRechecksBothFoldersBeforeReplacingTheServer() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        func model(_ name: String, _ config: String, _ tokenizer: String) throws -> ModelInfo {
+            let dir = root.appendingPathComponent(name)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for file in ["model.safetensors", tokenizer] {
+                try Data([1]).write(to: dir.appendingPathComponent(file))
+            }
+            try Data(config.utf8).write(to: dir.appendingPathComponent("config.json"))
+            return try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
         }
+        let qwen = try model("qwen", qwen3, "tokenizer.json")
+        let bert = try model("bge-small-en-v1.5", #"{"model_type":"bert"}"#, "vocab.txt")
+        var launches = 0
+        let first = RunHandle()
+        let server = ServeController(launch: { _ in
+            launches += 1
+            let spec = LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [])
+            return (launches == 1 ? first : RunHandle(), spec)
+        })
+        defer { server.stop() }
+        XCTAssertTrue(server.start(model: qwen, embedding: bert))
+        first.onEvent?(.ready)
+        for entry in [qwen, bert] {
+            let file = entry.path.appendingPathComponent("config.json")
+            let original = try Data(contentsOf: file)
+            try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
+            XCTAssertFalse(server.start(model: qwen, embedding: bert))
+            XCTAssertTrue(server.lastError?.contains("Inkling 2") == true)
+            XCTAssertEqual(launches, 1)
+            XCTAssertFalse(first.stopped)
+            XCTAssertTrue(server.isReady)
+            try original.write(to: file)
+        }
+        XCTAssertTrue(server.start(model: qwen, embedding: bert))
+        XCTAssertEqual(launches, 2)
     }
 
     func testNonStringNestedTypeUsesRootOnlyForClassification() throws {

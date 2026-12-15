@@ -354,7 +354,8 @@ struct GenConfig {
     var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
 
     func adapterError(in models: [ModelInfo]) -> String? {
-        if let dir = modelDir, models.contains(where: { $0.format == .inkling && $0.id == dir.path }) {
+        if let dir = modelDir,
+           models.contains(where: { $0.format == .inkling && $0.id == dir.path }) || LatticeBridge.isInkling(in: dir) {
             return "Studio can only inspect Inkling 2. For safetensors, use lattice serve on CPU."
         }
         guard let adapter else { return nil }
