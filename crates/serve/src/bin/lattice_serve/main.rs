@@ -116,7 +116,7 @@ mod imp {
     use lattice_serve::serve::metal_worker::WorkerEvent;
     #[cfg(all(test, feature = "metal-gpu", feature = "test-utils"))]
     use lattice_serve::serve::metal_worker::{ContextWindowPolicy, MetalWorker};
-    use lattice_serve::serve::metrics::ServeMetrics;
+    use lattice_serve::serve::metrics::{ServeMetrics, emit_serve_event};
     use lattice_serve::serve::stream_usage::{StreamingUsage, Usage, usage_chunk};
     use lattice_serve::serving_provider::{
         self, ServingEntry, StandaloneLoadOptions, StandaloneOptionPresence,
@@ -2331,44 +2331,6 @@ mod imp {
             }
         };
         api_err.into_response()
-    }
-
-    /// Prints a structured telemetry line to stdout for the app bridge to
-    /// parse, AND records the same observation into the process's
-    /// `/metrics` registry (issue #583) -- the single call site both
-    /// consumers (the stdout bridge, the Prometheus scrape endpoint) share,
-    /// so they can never observe a different request count for the same
-    /// traffic.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_serve_event(
-        metrics: &ServeMetrics,
-        method: &str,
-        route: &str,
-        status: u16,
-        prompt_tokens: Option<usize>,
-        completion_tokens: Option<usize>,
-        dur_ms: f64,
-        stream: bool,
-        error_code: Option<&str>,
-    ) {
-        metrics.record_request(method, route, status, dur_ms / 1000.0);
-        metrics.record_tokens(prompt_tokens.unwrap_or(0), completion_tokens.unwrap_or(0));
-        if let Some(code) = error_code {
-            metrics.record_error(code);
-        }
-        println!(
-            "@@lattice {}",
-            json!({
-                "ev": "http_request",
-                "method": method,
-                "route": route,
-                "status": status,
-                "tokens": completion_tokens,
-                "prompt_tokens": prompt_tokens,
-                "dur_ms": dur_ms,
-                "stream": stream,
-            })
-        );
     }
 
     fn unix_secs() -> u64 {

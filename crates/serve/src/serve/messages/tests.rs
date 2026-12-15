@@ -337,6 +337,7 @@ async fn invalid_inputs() {
 
 async fn admitted(
     streaming: bool,
+    metrics: Option<Arc<ServeMetrics>>,
 ) -> (
     ServingHandle,
     crate::serving_worker::WorkerJob,
@@ -355,7 +356,7 @@ async fn admitted(
     r["stream"] = json!(streaming);
     r["metadata"] = json!({"user_id":"canary"});
     let mut response = tokio::spawn(async move {
-        messages(post(r.to_string()), &serving, "local", 8, false, None).await
+        messages(post(r.to_string()), &serving, "local", 8, false, metrics).await
     });
     let job = tokio::select! {
         pending = jobs.recv() => match pending {
@@ -368,6 +369,55 @@ async fn admitted(
     assert!(!job.cfg.enable_thinking);
     assert_eq!(job.cfg.total_token_cap, Some(7));
     (host, job, response)
+}
+
+fn assert_failed_request(metrics: &ServeMetrics, status: u16, kind: &str) {
+    let report = metrics.render("local", 0);
+    assert!(report.contains(&format!(
+        "method=\"POST\",route=\"/v1/messages\",status=\"{status}\",model=\"local\"}} 1\n"
+    )));
+    assert!(report.contains(&format!(
+        "lattice_errors_total{{code=\"{kind}\",model=\"local\"}} 1\n"
+    )));
+}
+
+#[test]
+fn only_observed_failures_print_a_messages_request() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact", "--nocapture", "--test-threads=1",
+            "serve::messages::tests::errors_before_any_text_stay_http_in_both_modes",
+            "serve::messages::tests::streaming_failure_has_one_terminal_error_and_no_success",
+            "serve::messages::tests::cancelled_request_and_dropped_stream_both_notify_the_worker",
+            "serve::messages::tests::overloaded_worker_rejects_before_headers_and_empty_success_has_no_delta",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && stdout.contains("4 passed"),
+        "{stdout}"
+    );
+    let mut statuses = Vec::new();
+    for (_, row) in stdout
+        .lines()
+        .filter_map(|line| line.split_once("@@lattice "))
+    {
+        let event: Value = serde_json::from_str(row).unwrap();
+        let status = event["status"].as_u64().unwrap();
+        assert!(event["dur_ms"].as_f64().unwrap() >= 0.0);
+        assert_eq!(
+            event,
+            json!({
+                "ev":"http_request", "method":"POST", "route":"/v1/messages",
+                "status":status, "stream":status == 200, "tokens":null, "prompt_tokens":null,
+                "dur_ms": event["dur_ms"]
+            })
+        );
+        statuses.push(status);
+    }
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 400, 400, 503, 503, 503, 503, 503, 503]);
 }
 
 #[tokio::test]
@@ -396,16 +446,19 @@ async fn errors_before_any_text_stay_http_in_both_modes() {
                 "api_error",
             ),
         ] {
-            let (_host, job, response) = admitted(streaming).await;
+            let metrics = Arc::new(ServeMetrics::default());
+            let (_host, job, response) = admitted(streaming, Some(metrics.clone())).await;
             assert!(job.reply(event));
             refusal(response.await.unwrap(), status, kind).await;
+            assert_failed_request(&metrics, status, kind);
         }
     }
 }
 
 #[tokio::test]
 async fn streaming_failure_has_one_terminal_error_and_no_success() {
-    let (_host, job, response) = admitted(true).await;
+    let metrics = Arc::new(ServeMetrics::default());
+    let (_host, job, response) = admitted(true, Some(metrics.clone())).await;
     assert!(job.reply(WorkerEvent::Delta("partial".into())));
     let response = response.await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -426,12 +479,14 @@ async fn streaming_failure_has_one_terminal_error_and_no_success() {
     .unwrap();
     assert_eq!(last["type"], "error");
     assert_eq!(last["error"]["type"], "api_error");
+    assert_failed_request(&metrics, 200, "api_error");
 }
 
 #[tokio::test]
 async fn cancelled_request_and_dropped_stream_both_notify_the_worker() {
     for streaming in [false, true] {
-        let (_host, mut job, response) = admitted(streaming).await;
+        let metrics = Arc::new(ServeMetrics::default());
+        let (_host, mut job, response) = admitted(streaming, Some(metrics.clone())).await;
         if streaming {
             assert!(job.reply(WorkerEvent::Delta("partial".into())));
             let stream = response.await.unwrap();
@@ -442,6 +497,11 @@ async fn cancelled_request_and_dropped_stream_both_notify_the_worker() {
             assert!(response.await.unwrap_err().is_cancelled());
         }
         assert!(*job.cancel.borrow_and_update());
+        assert!(
+            !metrics
+                .render("local", 0)
+                .contains("route=\"/v1/messages\"")
+        );
     }
 }
 
@@ -521,7 +581,7 @@ fn replay_agrees_with_engine_before_and_during_final_flush() {
 
 #[tokio::test]
 async fn overloaded_worker_rejects_before_headers_and_empty_success_has_no_delta() {
-    let (host, job, response) = admitted(true).await;
+    let (host, job, response) = admitted(true, None).await;
     let mut r = request();
     let (chat, k) = prepare(&r);
     let (_, count) = host
