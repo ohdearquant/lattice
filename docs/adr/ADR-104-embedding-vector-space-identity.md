@@ -321,8 +321,8 @@ following 13 groups require explicit dispositions:
 | E7    | Pooled serving trait/handles in `crates/serve/src/serving_embeddings.rs` | Propagate the same identity through this abstraction independently of the embed trait. Loader format and dimensions are insufficient.                                                     |
 | E8    | Text serving trait/handles in `crates/serve/src/serving_embeddings.rs`   | Propagate the same identity through the separate text abstraction and its handles.                                                                                                        |
 | E9    | `serving_provider/providers/qwen/embedding.rs`                           | Cover directory/preloaded provenance, actual context/tokenizer cap and per-call pooling/fallback policy using the shared codec.                                                           |
-| E10   | Pooled HTTP in `serve/embeddings.rs`, `bin/lattice/serve.rs`             | Resolve default `mean_visual` and supported overrides first; derive identity from the service/request policy rather than echoed labels. Exact additive transport shape remains OPEN.      |
-| E11   | Text HTTP in `serve/embeddings.rs`, `bin/lattice_serve/main.rs`          | Cover distinct DTO, handler and construction arms. Unsupported dimensions stay rejected; ignored user/label metadata cannot forge identity.                                               |
+| E10   | Pooled HTTP in `serve/embeddings.rs`, `bin/lattice/serve.rs`             | Resolve default `mean_visual` and supported overrides first; derive identity from the service/request policy rather than echoed labels. Transport shape is in E10 and E11 below.          |
+| E11   | Text HTTP in `serve/embeddings.rs`, `bin/lattice_serve/main.rs`          | Cover distinct DTO, handler and construction arms. Unsupported dimensions stay rejected; ignored user/label metadata cannot forge identity. See E10 and E11 below.                        |
 | E12   | Direct family, forward and vision APIs                                   | OPEN declaration/configuration/report population. Account for all public embedding producers and any formats outside the safetensors recipe before claiming completion.                   |
 | E13   | Remote and third-party producers                                         | Explicit Unavailable unless an authoritative recipe can be established. Aliases, dimensions and shared sentinels are insufficient.                                                        |
 
@@ -468,6 +468,46 @@ An ordinary load, missing evidence (including inferred config) or an empty resul
 gives `Unavailable`. Propagate load, descriptor and inference errors. Share one BERT
 descriptor builder with native and E4 producers. Preserve their existing IDs and
 output revisions. The HTTP contract remains a separate decision.
+
+### E10 and E11 HTTP embedding identity
+
+On `lattice serve` and `lattice_serve`, `--embedding-identity` requests Full evidence at
+the selected embedding model's single load. Preserve ordinary startup cost without
+the flag and existing model selection and failure behavior with it.
+
+For `POST /v1/embeddings`, the operator flag alone changes no response bytes.
+A client opts in with one `Lattice-Embedding-Identity: v1` header. The name is
+case-insensitive. The sole accepted value is the case-sensitive ASCII token `v1`
+after HTTP whitespace handling. Reject empty, repeated, comma-joined or other
+values, including `v2`. A future server must answer a v1 request with v1 or
+reject it with 400. Never substitute another version. A missing field from an
+older server supplies no evidence.
+
+Preserve this order, stopping at the first error.
+
+1. Any deployment authentication runs upstream. Neither handler adds an auth check.
+2. Check content type, bounded body read and JSON decoding with the existing schemas.
+3. E10 resolves pooling (default `mean_visual` or explicit `mean_visual` or
+   `last_token`), normalizes input and checks for a loaded embedder. E11 checks
+   unsupported parameters including dimensions, parses text input, requires a
+   loaded embedder, checks the model name, then the item and total token limits.
+4. Validate the optional header. A malformed, duplicate or unsupported value
+   returns HTTP 400 `invalid_request` before taking an embedding permit.
+5. Admit work as today. E10 keeps its aggregate and per-item token checks inside
+   the admitted job. Preserve permits, error mapping, usage and request events.
+
+Without the header keep ordinary output byte-for-byte. With it, each successful
+`data[i]` adds E6's `space` object (known Full v1 ID or explicit `unavailable`)
+and, when reported, `backend` (`cpu` or `metal`) for the actual execution,
+including vision fallback. Preserve row order, indices, vectors and existing
+response fields. E10 binds each text or image row to its own E7 result under
+the resolved pooling. E11 binds each row to the one E8 batch after checking
+the count. Make no batch-level claim. Model labels and user metadata cannot
+supply evidence. Ordinary loads always answer `unavailable` under the header.
+Never reload, look up a path after encoding, run a second forward or return
+partial success.
+
+D9's separate plain-array CLI in `bin/lattice/embed.rs` is outside E10 and E11.
 
 ### D8: independent codec controls and successful-load controls
 
