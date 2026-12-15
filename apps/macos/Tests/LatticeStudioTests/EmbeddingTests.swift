@@ -104,6 +104,27 @@ final class EmbeddingTests: XCTestCase {
         }
     }
 
+    func testSingleCutUsesTheItemSentenceWithoutAScore() {
+        let json = #"@@lattice {"ev":"embed_done","model":"all-minilm-l6-v2","dims":1,"count":1,"ms":2,"cosine":[[1]],"preview":[[1]],"token_counts":[{"before_truncation":257,"embedded":256}]}"#
+        guard case .embedDone(let parsed) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        let input = Array(repeating: "a", count: 255).joined(separator: " ")
+        let request = EmbedConfig(model: "all-minilm-l6-v2", texts: [input], folder: folder)
+        XCTAssertTrue(request.accepts(parsed))
+        XCTAssertEqual(parsed.cutNotice(), "Item 1 was cut to 256 tokens.")
+    }
+
+    func testSingleNoticeNeedsOneTruncatedRow() {
+        var one = LatticeEvent.EmbedDone(dims: 1, count: 1)
+        XCTAssertNil(one.cutNotice())
+        one.token_counts = [.init(before_truncation: 256, embedded: 256)]
+        XCTAssertNil(one.cutNotice())
+        var two = result
+        two.token_counts = Array(repeating: .init(before_truncation: 257, embedded: 256), count: 2)
+        XCTAssertNil(two.cutNotice())
+        one.token_counts = two.token_counts
+        XCTAssertNil(one.cutNotice())
+    }
+
     func testNoticeTracksOnlyTheSelectedPair() {
         var request = batch
         request.texts += batch.texts
