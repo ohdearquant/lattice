@@ -134,7 +134,7 @@ private struct SidebarModelRow: View {
     private var selected: Bool { store.targetModel?.id == model.id }
     private var resident: Bool { store.loadedForChat(model) }
     private var loading: Bool {
-        store.isChatModelLoading && store.chatWarmModelName == model.name
+        model.canServe && store.isChatModelLoading && store.chatWarmModelName == model.name
     }
 
     var body: some View {
@@ -203,7 +203,7 @@ private struct SidebarModelRow: View {
     // Trailing: a Load pill on hover (non-resident generative models), else the format badge.
     @ViewBuilder
     private var trailing: some View {
-        if hovered && !resident && !loading && !model.isEmbedding && store.jobsRunning == 0 {
+        if hovered && !resident && !loading && model.canServe && store.jobsRunning == 0 {
             Button { store.loadModel(model) } label: {
                 Text("Load")
                     .font(.system(size: 10, weight: .semibold))
@@ -229,7 +229,7 @@ private struct SidebarModelRow: View {
 
     private var badgeText: String? {
         switch model.format {
-        case .bf16: return "BF16"
+        case .bf16, .inkling: return model.format.rawValue
         case .q4, .quarot: return "Q4"
         case .embedding, .unknown: return nil
         }

@@ -318,8 +318,153 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertFalse(model.canEmbedText, family)
             XCTAssertFalse(model.canServeEmbeddings, family)
         }
-        for family in ["gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text"] {
+        for family in ["gemma4", "gemma4_text", "inkling2_loop_text"] {
             XCTAssertTrue(try inspect("demo-embedding", #"{"model_type":"\#(family)"}"#).supportsChat(useGPU: false), family)
+        }
+        XCTAssertFalse(try inspect("demo-embedding", #"{"model_type":"inkling2_loop"}"#).supportsChat(useGPU: false))
+    }
+
+    private let inkling = #"""
+    {"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text","num_hidden_layers":24,
+     "n_layers_per_attn_res_block":6,"loop_config":{"core_start":6,"core_end":18,"num_passes":3,"is_varloop":false}}}
+    """#
+
+    func testInklingUsesStoredLayersAndSeparatePasses() throws {
+        let model = try inspect("inkling", inkling)
+        let loop = try XCTUnwrap(model.loop)
+        XCTAssertEqual([loop.prelude, loop.core, loop.passes, loop.coda], [6, 12, 3, 6])
+        XCTAssertEqual([loop.stored, loop.applications], [24, 48])
+        for (passes, count) in [(1, 24), (64, 780)] {
+            let config = inkling.replacingOccurrences(of: #""num_passes":3"#, with: #""num_passes":\#(passes)"#)
+            XCTAssertEqual(try inspect("inkling", config).loop?.applications, count)
+        }
+    }
+
+    func testInklingRejectsInvalidGeometryWithoutInferringChat() throws {
+        for (field, bad) in [
+            (#""core_start":6"#, ["0", "-6", "5", "18", "null"]),
+            (#""core_end":18"#, ["17", "30", "true"]),
+            (#""num_passes":3"#, ["0", "65", "true", "3.0", "3.5", #""3""#, "18446744073709551615"]),
+            (#""num_hidden_layers":24"#, ["16777217", "false"]),
+            (#""n_layers_per_attn_res_block":6"#, ["0", "4"]),
+            (#""is_varloop":false"#, ["true", "0"])
+        ] {
+            for value in bad {
+                let replacement = String(field.prefix { $0 != ":" }) + ":" + value
+                let model = try inspect("demo", inkling.replacingOccurrences(of: field, with: replacement))
+                XCTAssertEqual(model.format, .inkling)
+                XCTAssertNil(model.loop, replacement)
+                XCTAssertNil(model.layerSummary)
+            }
+        }
+    }
+
+    @MainActor
+    func testOnlyTopLevelInklingOverridesTheNameAndTextTower() throws {
+        let config = #"""
+        {"model_type":"inkling2_loop","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24},
+         "vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#
+        for name in ["qwen3.5-0.8b", "bge-small-en-v1.5", "demo-embedding"] {
+            var model = try inspect(name, config)
+            XCTAssertEqual(model.libraryTask, .inspect)
+            let matches = GetModelsSheet.search("inspect", in: [model]).local
+            XCTAssertEqual(matches.map(\.id), [model.id])
+            XCTAssertNil(try XCTUnwrap(matches.first).entry)
+            for task in ["Chat", "Host", "Serve", "Embed", "Train", "Quantize", "Images", "Compare"] {
+                XCTAssertTrue(GetModelsSheet.search(task, in: [model]).local.isEmpty, task)
+            }
+            for filter in [GetModelsSheet.Filter.chat, .embed] {
+                XCTAssertTrue(GetModelsSheet.search("", in: [model], filter: filter).local.isEmpty)
+            }
+            XCTAssertNil(model.loop)
+            XCTAssertFalse(model.canTrain)
+            XCTAssertFalse(model.canEmbedText)
+            XCTAssertFalse(model.canServeEmbeddings)
+            XCTAssertNil(model.imageEncoder)
+            model.adapters = [AdapterInfo(name: "A", path: model.path, sizeBytes: 1, baseModel: name, weightFile: model.path)]
+            XCTAssertTrue(model.chatAdapters.isEmpty)
+        }
+        let nested = #"{"model_type":"qwen3_5","text_config":{"model_type":"inkling2_loop"}}"#
+        XCTAssertTrue(try inspect("demo-embedding", nested).canServe)
+    }
+
+    @MainActor
+    func testStandaloneLauncherNeverReceivesInkling() throws {
+        // See the_standalone_server_refuses_an_inkling2_checkpoint_by_name in the Inkling 2 provider tests.
+        // Only lattice serve admits safetensors on CPU. Neither format goes to lattice_serve.
+        var calls = [[String]]()
+        let server = ServeController(launch: { args in calls.append(args); return nil })
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let header = Data(#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#.utf8)
+        let weights = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) } + header + Data(count: 4)
+        for (file, data) in [("model.safetensors", weights), ("weights.q4", Data("q4".utf8))] {
+            let dir = root.appendingPathComponent(file)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: dir.appendingPathComponent(file))
+            try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
+            let model = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+            XCTAssertEqual(model.format, .inkling)
+            XCTAssertNil(model.loop)
+            XCTAssertFalse(model.supportsChat(useGPU: false))
+            XCTAssertFalse(model.supportsChat(useGPU: true))
+            XCTAssertFalse(server.start(model: model))
+            XCTAssertTrue(calls.isEmpty, file)
+        }
+        let qwen = try inspect("qwen", #"{"model_type":"qwen3_5"}"#)
+        XCTAssertFalse(server.start(model: qwen))
+        XCTAssertEqual(calls, [["--model", qwen.path.path, "--host", "127.0.0.1", "--port", "11435"]])
+    }
+
+    @MainActor
+    func testInklingCommandAndSidebarKeepTheLastChatModel() throws {
+        let model = try inspect("local-inkling", inkling)
+        let qwen = try inspect("qwen", qwen3)
+        let store = AppStore(restoringSession: false)
+        store.models = [model, qwen]
+        XCTAssertEqual(store.defaultModel, qwen)
+        store.selectSidebarModel(qwen)
+        store.chatUseGPU = false
+        store.loadModel(model)
+        XCTAssertFalse(store.chatUseGPU)
+        XCTAssertEqual(store.targetModel, qwen)
+        let view = ContentView(store: store)
+        for screen in Screen.allCases {
+            store.selectSidebarModel(qwen)
+            store.selection = .chat
+            view.handleCommand(screen.rawValue, ["", "Inkling"])
+            XCTAssertEqual(store.selection, .inspect)
+            XCTAssertEqual(store.targetModel, model)
+            XCTAssertEqual(store.chatSelectedModelName, qwen.name)
+        }
+    }
+
+    func testInklingBlocksRetryAndPendingConversionAfterRefresh() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        try Data([1]).write(to: dir.appendingPathComponent("model.safetensors"))
+        let file = dir.appendingPathComponent("config.json")
+        try Data(qwen3.utf8).write(to: file)
+        let before = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        let copies = [QuantMethod.q4, .quarot].map { QuantConfig(modelDir: dir, method: $0, dryRun: true) }
+        for plan in copies { XCTAssertEqual(try plan.prepare(), 1) }
+        try Data(inkling.utf8).write(to: file)
+        let after = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        for gpu in [false, true] {
+            let retry = GenConfig(modelDir: before.path, prompt: "Hello", useGPU: gpu)
+            XCTAssertNil(retry.adapterError(in: [before]))
+            XCTAssertNotNil(retry.adapterError(in: [after]))
+            var restored = retry
+            restored.modelDir = URL(fileURLWithPath: dir.path, isDirectory: false)
+            XCTAssertNotNil(restored.adapterError(in: [after]))
+        }
+        for plan in copies {
+            XCTAssertThrowsError(try plan.prepare()) { XCTAssertTrue($0.localizedDescription.contains("Inkling 2")) }
         }
     }
 

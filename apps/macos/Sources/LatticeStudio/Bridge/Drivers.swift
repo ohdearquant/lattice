@@ -231,10 +231,11 @@ struct QuantConfig {
     }
 
     func prepare() throws -> Int64 {
-        guard LatticeBridge.readConfig(modelDir.appendingPathComponent("config.json")) != nil,
+        guard let config = LatticeBridge.readConfig(modelDir.appendingPathComponent("config.json")),
               let bytes = LatticeBridge.weightBytes(in: modelDir) else {
             throw invalid("The source needs config.json and all safetensors weights. Check the model folder.")
         }
+        guard !LatticeBridge.isInkling(config) else { throw invalid("Studio can only inspect Inkling 2.") }
         if !dryRun {
             var info = stat()
             guard lstat(outputDir.path, &info) != 0, errno == ENOENT else {
@@ -353,6 +354,9 @@ struct GenConfig {
     var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
 
     func adapterError(in models: [ModelInfo]) -> String? {
+        if let dir = modelDir, models.contains(where: { $0.format == .inkling && $0.id == dir.path }) {
+            return "Studio can only inspect Inkling 2. For safetensors, use lattice serve on CPU."
+        }
         guard let adapter else { return nil }
         let name = adapter.weightFile?.lastPathComponent ?? adapter.name
         guard let base = models.first(where: { $0.path == modelDir }),

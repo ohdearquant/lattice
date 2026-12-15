@@ -57,7 +57,7 @@ struct MainColumn: View {
                 }
             }
             Spacer(minLength: Theme.Space.md)
-            if store.selection != .embed { residency }
+            if store.selection != .embed, displayedModel?.format != .inkling { residency }
             // New-chat + settings reveal on header hover so the resting corner matches the mockup's
             // clean "● Resident"; both stay reachable on hover (and via ⌘\ / the inspector).
             headerControls
@@ -123,11 +123,9 @@ struct MainColumn: View {
 
     private func formatLabel(_ f: ModelFormat) -> String {
         switch f {
-        case .bf16: return "BF16"
-        case .q4: return "Q4"
+        case .bf16, .inkling, .q4, .unknown: return f.rawValue
         case .quarot: return "Q4 rotated"
         case .embedding: return "Embedding"
-        case .unknown: return "—"
         }
     }
 
