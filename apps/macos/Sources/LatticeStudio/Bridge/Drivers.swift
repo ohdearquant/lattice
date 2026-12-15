@@ -677,12 +677,13 @@ extension AppStore {
 
     /// A dedicated handle keeps each download independent of active runs.
     @MainActor
-    func downloadModel(_ entry: CuratedModel) {
+    func downloadModel(_ entry: CuratedModel,
+                       launch: (LatticeBinary, [String]) -> LaunchSpec? = LatticeBridge.launchSpec) {
         let id = entry.id
         guard downloads[id] == nil, model(named: id) == nil else { return }
         downloadErrors[id] = nil
         let config = DownloadConfig(canonicalName: id)
-        guard let spec = LatticeBridge.launchSpec(.embed, args: config.args) else {
+        guard let spec = launch(.embed, config.args) else {
             downloadErrors[id] = "The embed tool is missing. Install the complete app or build the engine."
             return
         }
@@ -696,7 +697,7 @@ extension AppStore {
             if self.downloadErrors[id] == nil { self.refreshModels() }
         }
         do {
-            try transfer.start(spec)
+            try transfer.start(spec, env: ["LATTICE_MODEL_CACHE": modelCachePath])
             downloads[id] = transfer
         } catch {
             downloadErrors[id] = error.localizedDescription
