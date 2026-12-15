@@ -306,6 +306,11 @@ enum LatticeBridge {
         config?["model_type"] as? String == "inkling2_loop"
     }
 
+    static func isInkling(in directory: URL?) -> Bool {
+        guard let directory else { return false }
+        return isInkling(readConfig(directory.appendingPathComponent("config.json")))
+    }
+
     static func inspectModelDir(_ dir: URL) -> ModelInfo? {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {

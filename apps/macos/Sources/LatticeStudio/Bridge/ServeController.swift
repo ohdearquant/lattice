@@ -170,8 +170,10 @@ final class ServeController {
     /// Report an unsuitable choice, missing binary or launch failure in `lastError`.
     @discardableResult
     func start(model: ModelInfo, embedding: ModelInfo? = nil) -> Bool {
-        guard model.canServe, embedding?.canServeEmbeddings != false else {
-            lastError = "Select a chat model and an optional local BERT encoder."
+        let inkling = LatticeBridge.isInkling(in: model.path) || LatticeBridge.isInkling(in: embedding?.path)
+        guard !inkling, model.canServe, embedding?.canServeEmbeddings != false else {
+            lastError = inkling ? "Studio can only inspect Inkling 2. Refresh the model library."
+                                : "Select a chat model and an optional local BERT encoder."
             onChange?()
             return false
         }
