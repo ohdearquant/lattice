@@ -101,6 +101,12 @@ multiplex through a higher-level router.
 | Load model at startup (not lazy)    | No first-call latency spike               | Slows process startup even when embedding is unused; complicates integration tests | Lazy loading is strictly better for startup time                  |
 | Multiple models per service         | Fewer service instances to manage         | Requires model registry, routing by request; cache becomes more complex            | Model-per-service is simpler and sufficient for current usage     |
 
+## Implementation status (2026-12-15)
+
+The Qwen3 cache path [requires known model and tokenizer revisions](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L700-L716). Its [filename](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L735-L739) appends the SHA-256 digest of the base model revision after the dimension. The [cache reader](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/qwen3-embedding/src/lib.rs#L1198-L1203) passes both the model and tokenizer revisions to the file parser.
+
+The [loader](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L592-L612) considers the legacy filename (model and dimension) only for the [default location](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L696-L698), with no explicit directory or environment override. A [fallback read](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L753-L763) requires the current file to be absent and the legacy file to exist.
+
 ## Consequences
 
 ### Positive

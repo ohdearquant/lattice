@@ -127,6 +127,12 @@ architecture needs its own forward pass refers to numerical execution, not a req
 duplicate token-budget, cancellation, sampling-policy and output-stream control. ADR-090 decides
 that new driver explicitly; it does not infer authorization from this clarification or ADR-080.
 
+## Implementation status (2026-12-15)
+
+For choice 3, the [native service](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L520-L534) selects pooling by model. The [BERT mapping](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/model.rs#L329-L344) uses CLS for BGE and mean pooling for multilingual E5 and both MiniLM variants.
+
+For choice 4, BERT also fuses QKV. At [load time](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L406-L411) it [concatenates the query, key and value weights and biases](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L59-L83) for each layer. Both [single-text](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L833-L842) and [packed](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L1028-L1037) attention use those buffers.
+
 ## References
 
 - `src/model/bert.rs` — `BertConfig`, `BertModel`, field drop order warning, LayerNorm
