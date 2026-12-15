@@ -181,6 +181,13 @@ Omit `--pooling` and `--metal`. For this command require `space.status` to be
 Show only a complete matching result after successful exit. Support
 cancellation and explain how to recover from errors.
 
+Keep the exact UTF-8 bytes of each text and the shared image prompt. With
+`--input-json`, send one JSON document on standard input and close the pipe.
+Keep file paths in the command. On an older engine, use the original flags
+only if every text and the prompt is ASCII. Otherwise stop before launch and show
+“Update the embed tool to compare this text without changing it.”
+Match a result to the submitted text bytes, including the order of the rows.
+
 ### Trying local endpoints
 
 Use the standalone `lattice_serve` already launched by Studio. Offer a local
