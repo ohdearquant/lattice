@@ -161,6 +161,7 @@ enum LatticeEvent: Equatable {
         var route: String
         var status: Int
         var tokens: Int?    // nil for non-generating routes
+        var prompt_tokens: Int?
         var dur_ms: Double
         var stream: Bool
     }
