@@ -98,6 +98,16 @@ Score the training mean every step. Use up to three training and three held-out
 examples with a 64-token cap. Explain skipped examples and memorization. Restore
 defaults without losing the data folder. Only the Train button starts a run.
 
+When no folder is selected in Train, offer ‘Use sample data’ beside ‘Choose
+examples…’. Explain the task in plain language. The sample labels music X,
+gardening Q and baking Z. On selection, write the examples built into Studio
+to train.jsonl and valid.jsonl in Application Support/Lattice/DeskLabels.
+Reuse an intact pair. Leave changed files untouched and explain how to choose
+other examples. Selecting the sample leaves every setting alone. Applying
+the preset keeps the data. Only ‘Train adapter’ starts a run.
+A better score may just mean the model learned the answer format. Quality and
+training time aren’t guaranteed.
+
 Use the normal adapter library and save checks. Compare step zero with the
 final scored step of that run separately for training and held-out means. Keep
 the observed pairs in history. A lower training loss alone does not show
@@ -146,18 +156,27 @@ other supported flows unchanged. No new downloads, client or architecture path.
 
 ### Comparing embeddings
 
-Open Embed with ⌘6 or from the command bar. Compare up to eight text examples
-or PNG and JPEG images per run. Keep the inputs when switching tools. The
-library advertises the capabilities of the bundled CLI. For images, show the
-required size alignment and offer a shared prompt and mean visual or last
-token pooling. The CPU CLI owns preprocessing, model execution and similarity.
-A score describes a pair in that batch. It gives no probability of a match.
+Open Embed with ⌘6 or from the command bar. Compare up to eight texts or PNG
+and JPEG images per run. Keep inputs when switching tools. Offer one optional
+prompt for all images. For Qwen3.5, show size alignment and offer mean visual
+or last token pooling. Keep EmbeddingGemma 2 text available. Show its image
+option only for a local vision checkpoint when the bundled `embed --help`
+advertises both the EmbeddingGemma 2 image command and `--identity`. Check
+once per executable revision. This check controls visibility only. Explain
+the 64 MiB limit per image and automatic resizing for EmbeddingGemma 2.
+The CPU engine handles preprocessing, inference and similarity. A score
+describes a pair in that batch. It gives no probability of a match.
 
-Run `embed --model ID --text … --json` or `embed --vision-model-dir DIR
---image … --prompt … --pooling … --json`. Pass the chosen local directory
-through the engine’s model overrides where needed. No automatic transfer on
-Compare. Display only a complete matching result after successful exit.
-Support cancellation and show an actionable reason when the run fails.
+Use `embed --model ID --text … --json` for text and the local model overrides
+where needed. For Qwen3.5 images, use `embed --vision-model-dir DIR --image …
+--prompt … --pooling … --json`. Verify EmbeddingGemma 2 support on the build
+Mac or a Mac mini by embedding a real image through Studio’s driver and the
+packaged `embed` binary. Pass `--model embeddinggemma-2 --vision-model-dir DIR`,
+one `--image PATH` per image, optional `--prompt TEXT` and `--identity --json`.
+Omit `--pooling` and `--metal`. For this command require `space.status` to be
+`unavailable` with no ID. Never retry as another family or download on Compare.
+Show only a complete matching result after successful exit. Support
+cancellation and explain how to recover from errors.
 
 ### Trying local endpoints
 

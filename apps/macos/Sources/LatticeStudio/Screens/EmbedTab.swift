@@ -73,8 +73,7 @@ struct EmbedTab: View {
                         }
                     })) {
                         ForEach(store.embedModels) { model in
-                            Text(curatedCatalog.first { $0.id == model.name.lowercased() }?.title ?? model.name)
-                                .tag(model.path)
+                            Text(model.embedPickerTitle).tag(model.path)
                         }
                     }
                     Spacer()
