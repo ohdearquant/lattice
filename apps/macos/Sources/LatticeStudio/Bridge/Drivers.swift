@@ -457,14 +457,12 @@ struct EvalConfig {
 
 /// Configuration for `embed` (batch text or image embedding with cosine similarity report).
 ///
-/// The binary accepts a model identifier and one or more `--text` values.
 /// `--json` is always appended to emit the structured `@@lattice embed_done` event.
 ///
 /// Image mode takes the original model directory. Gemma also requires its model identifier.
 struct EmbedConfig: Equatable {
     /// Model identifier — a short name resolvable by the embed binary (e.g. "bge-small-en-v1.5").
     var model: String
-    /// Texts to embed. Each becomes one `--text <value>` flag pair.
     var texts: [String]
     var folder: URL
     var images: [URL] = []
@@ -490,6 +488,14 @@ struct EmbedConfig: Equatable {
         return env
     }
 
+    // Swift equality considers canonically equivalent spellings equal. Tokenizers may not.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model == rhs.model && lhs.folder == rhs.folder && lhs.images == rhs.images
+            && lhs.imageEncoder == rhs.imageEncoder && lhs.lastToken == rhs.lastToken
+            && lhs.prompt.utf8.elementsEqual(rhs.prompt.utf8)
+            && lhs.texts.elementsEqual(rhs.texts) { $0.utf8.elementsEqual($1.utf8) }
+    }
+
     private struct InputError: LocalizedError {
         let errorDescription: String?
     }
@@ -499,30 +505,44 @@ struct EmbedConfig: Equatable {
         guard let base else {
             throw InputError(errorDescription: "The embed tool is missing. Install the complete Lattice Studio app.")
         }
-        var spec = base
-        spec.arguments += args
-        switch imageEncoder {
-        case .gemma:
-            guard await EmbedHelp.read(base).gemmaImages else {
-                throw InputError(errorDescription: "Update Lattice Studio to compare images with EmbeddingGemma 2.")
-            }
-        case .qwen: break
-        case nil:
-            if await EmbedHelp.read(base).tokenCounts { spec.arguments.append("--token-counts") }
+        let help = await EmbedHelp.read(base)
+        if imageEncoder == .gemma && !help.gemmaImages {
+            throw InputError(errorDescription: "Update Lattice Studio to compare images with EmbeddingGemma 2.")
         }
+        var spec = base
+        if help.inputJSON {
+            spec.input = try await Task.detached {
+                let encoder = JSONEncoder()
+                let data = try (imageEncoder == nil ? encoder.encode(texts) : encoder.encode(prompt))
+                guard data.count <= 1_048_576 else {
+                    throw InputError(errorDescription: "Use up to 1 MiB of JSON input.")
+                }
+                return data
+            }.value
+        } else if !(texts + [prompt]).allSatisfy({ $0.utf8.allSatisfy { $0 < 128 } }) {
+            throw InputError(errorDescription: "Update the embed tool to compare this text without changing it.")
+        }
+        spec.arguments += arguments(useJSON: help.inputJSON)
+        if imageEncoder == nil, help.tokenCounts { spec.arguments.append("--token-counts") }
         return spec
     }
 
-    var args: [String] {
-        guard let imageEncoder else { return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json"] }
+    var args: [String] { arguments(useJSON: false) }
+
+    private func arguments(useJSON: Bool) -> [String] {
+        guard let imageEncoder else {
+            let input = useJSON ? ["--input-json"] : texts.flatMap { ["--text", $0] }
+            return ["--model", model] + input + ["--json"]
+        }
         let files = images.flatMap { ["--image", $0.path] }
         let dir = ["--vision-model-dir", folder.path]
+        let input = useJSON ? ["--input-json"] : ["--prompt", prompt]
         switch imageEncoder {
         case .gemma:
-            let input = prompt.isEmpty ? [] : ["--prompt", prompt]
-            return ["--model", "embeddinggemma-2"] + dir + files + input + ["--identity", "--json"]
+            let shared = useJSON || !prompt.isEmpty ? input : []
+            return ["--model", "embeddinggemma-2"] + dir + files + shared + ["--identity", "--json"]
         case .qwen:
-            return dir + ["--pooling", lastToken ? "last_token" : "mean_visual", "--prompt", prompt] + files + ["--json"]
+            return dir + ["--pooling", lastToken ? "last_token" : "mean_visual"] + input + files + ["--json"]
         }
     }
 

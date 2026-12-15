@@ -120,6 +120,12 @@ final scored step of that run separately for training and held-out means. Keep
 the observed pairs in history. A lower training loss alone does not show
 improvement on a new example. This preset does not enable automatic routing.
 
+Start with empty history if its file is missing. If Studio cannot read a saved
+history file, leave it untouched and show which new records will last only
+until quit. A problem with run history must not stop perplexity measurements
+from being saved, or the reverse. Keep adapter saves and model refresh
+available.
+
 ### Using an adapter in Chat
 
 Keep one Chat header in the main column. The inspector and sidebar choose the
@@ -184,6 +190,13 @@ Omit `--pooling` and `--metal`. For this command require `space.status` to be
 `unavailable` with no ID. Never retry as another family or download on Compare.
 Show only a complete matching result after successful exit. Support
 cancellation and explain how to recover from errors.
+
+Keep the exact UTF-8 bytes of each text and the shared image prompt. With
+`--input-json`, send one JSON document on standard input and close the pipe.
+Keep file paths in the command. On an older engine, use the original flags
+only if every text and the prompt is ASCII. Otherwise stop before launch and show
+“Update the embed tool to compare this text without changing it.”
+Match a result to the submitted text bytes, including the order of the rows.
 
 ### Trying local endpoints
 

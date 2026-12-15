@@ -56,6 +56,7 @@ struct LaunchSpec {
     var executable: URL
     var arguments: [String]
     var cwd: URL?
+    var input: Data?
 
     func command(samplePrompt: Bool = false) -> String? {
         var args = arguments
@@ -804,6 +805,7 @@ enum LatticeBridge {
 @MainActor
 struct EmbedHelp {
     var tokenCounts = false
+    var inputJSON = false
     private var identity = false
     private var imageCommand = false
     var gemmaImages: Bool { imageCommand && identity }
@@ -845,6 +847,7 @@ struct EmbedHelp {
                 guard case .status(let line) = event else { return }
                 let words = line.split(whereSeparator: \.isWhitespace)
                 if words.first == "--token-counts" { advertised.tokenCounts = true }
+                if words.first == "--input-json" { advertised.inputJSON = true }
                 if words.first == "--identity" { advertised.identity = true }
                 if words.starts(with: ["embed", "--model", "embeddinggemma-2", "--vision-model-dir", "<DIR>", "--image", "<PATH>"]) {
                     advertised.imageCommand = true
@@ -872,6 +875,7 @@ final class RunHandle {
     private let process = Process()
     private let outPipe = Pipe()
     private let inPipe = Pipe()
+    private var inputFailed = false
     private var buffer = Data()
     private let quant = QuantAccumulator()
     private(set) var isPaused = false
@@ -899,7 +903,24 @@ final class RunHandle {
         process.standardError = outPipe
         process.standardInput = inPipe
 
+        let writer = inPipe.fileHandleForWriting
+        // The child can reject its flags before reading. Limit SIGPIPE handling to this pipe.
+        if spec.input != nil, fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == -1 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         try process.run()
+        let sent = DispatchGroup()
+        if let data = spec.input {
+            DispatchQueue.global(qos: .userInitiated).async(group: sent) {
+                do {
+                    try writer.write(contentsOf: data)
+                    try writer.close()
+                } catch {
+                    self.inputFailed = true
+                    try? writer.close()
+                }
+            }
+        }
         if recordLaunch { command = spec.command() }
         // The child can exit before its last event is read. One reader orders
         // all callbacks through EOF, even for a line without a trailing LF.
@@ -913,7 +934,12 @@ final class RunHandle {
             if !buffer.isEmpty { ingest(Data([0x0A])) }
             process.waitUntilExit()
             let code = process.terminationStatus
-            DispatchQueue.main.async { self.onExit?(code) }
+            sent.notify(queue: .main) {
+                if self.inputFailed && code == 0 {
+                    self.onEvent?(.status("The embed tool closed before receiving the comparison. Try again."))
+                    self.onExit?(1)
+                } else { self.onExit?(code) }
+            }
         }
     }
 
