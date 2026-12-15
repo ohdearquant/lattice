@@ -429,6 +429,45 @@ loaded tokenizer's `embedding_settings()`, refreshed after a cap change.
 | `normalizer.kind`, `normalizer.i.kind`                                         | 3       | When a Unigram normalizer exists, `precompiled-sequence-v1` and each ordered step's `precompiled`, `replace-string` or `replace-regex`                               |
 | `normalizer.i.charsmap_sha256`, `normalizer.i.pattern`, `normalizer.i.content` | 3       | Unigram precompiled map digest or the replacement step's pattern and replacement text                                                                                |
 
+### E8 directory BERT text embeddings
+
+The text serving route accepts raw Generic strings. Use `bert-directory-generic-v1`
+with output revision `bert-native-output-v2`. This route claims no equality with
+`bert-bytes-generic-v1` or any registry family, even for the same files. A registry
+checkpoint served here remains Generic regardless of its name.
+
+Use the [E4 effective fields](#effective-fields-for-bert-bytes-generic-v1) with the
+resolved directory tokenizer and pooling. Keep all three role prefixes empty and
+`role.compatibility` set to `generic-unprefixed;text-only`. The directory basename
+can affect only the default pool. Apply any explicit override before recording the
+pool. Never hash the basename. With identical bytes and settings, different names
+that resolve to the same pool give the same ID. A change of pool changes the ID.
+
+Use `config.json` and `model.safetensors` for the model artifacts. Label each
+recorded tokenizer input `read.<index>/<filename>` in zero-based read order.
+Include length probes and repeated reads, even when the tokenizer also reads
+`config.json`. Record the selected parser in `tokenizer.format`. Directory loaders
+also support `wordpiece-vocab-txt`, `bpe-vocab-json`, `bpe-vocab-txt` and
+`sentencepiece-model`.
+
+`TextEmbeddingPlan::load()` keeps its cost. `load_identified()` reads the weights
+once more for Full evidence from the same open backing used to assemble the model.
+Never reopen the file by path for this pass.
+Bind one ID at load. A cloned handle retains that binding across path replacement.
+`TextEmbeddingHandle::encode_batch_identified` returns the ordered vectors from one
+batch call and one space identity.
+
+E8 narrows D5's per-vector reporting to one `Option<Backend>` per batch because
+all vectors in a call share the CPU backend of the directory loader. Return
+`Some(Backend::Cpu)` for a nonempty batch and `None` for an empty batch. A loader
+that can mix backends within a call must change this result shape before it ships.
+Keep the backend out of the ID.
+
+An ordinary load, missing evidence (including inferred config) or an empty result
+gives `Unavailable`. Propagate load, descriptor and inference errors. Share one BERT
+descriptor builder with native and E4 producers. Preserve their existing IDs and
+output revisions. The HTTP contract remains a separate decision.
+
 ### D8: independent codec controls and successful-load controls
 
 Implementation validation must distinguish these witnesses:
