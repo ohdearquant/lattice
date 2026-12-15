@@ -21,7 +21,10 @@ design studies in the historical record.
    --json` for all twelve catalog models. The CLI verifies seven encoder downloads
    and five pinned snapshots (Qwen3.5 0.8B and 2B, Qwen3 Embedding 0.6B and 4B,
    and EmbeddingGemma 2). Download starts on request. Keep folder import and the
-   model page available. Show a catalog model as installed only when its
+   model page available.
+   Send downloads to the folder shown in the library even when the engine
+   starts in another working directory.
+   Show a catalog model as installed only when its
    tokenizer is a regular file. The five snapshots and Multilingual E5 Base
    also require a regular config file. Follow links to regular files. Check
    the file type before opening a config. Local file discovery alone does
