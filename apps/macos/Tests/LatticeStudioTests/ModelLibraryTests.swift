@@ -55,6 +55,7 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertTrue(installed.hasTokenizer, id)
             XCTAssertEqual(installed.dtype, "F32", id)
             XCTAssertEqual(installed.canEmbedText, entry.isEmbedding, id)
+            XCTAssertEqual(installed.libraryTask, entry.libraryTask, id)
             let backing = root.appendingPathComponent("regular")
             let missing = root.appendingPathComponent("missing")
             let partial = dir.appendingPathComponent("partial.q4")
@@ -193,6 +194,8 @@ final class ModelLibraryTests: XCTestCase {
         let encoder = try inspect("all-minilm-l6-v2", nil, tokenizer: "vocab.txt")
         let other = try inspect("qwen3.5-2b", #"{"model_type":"qwen3_5","num_hidden_layers":32}"#)
         let models = [encoder, other, copy, base]
+        let tasks: [ModelInfo.LibraryTask] = models.map(\.libraryTask)
+        XCTAssertEqual(tasks, [.embed, .chat, .chat, .chat])
         for query in ["train", "compare images", "image", "images"] {
             let result = GetModelsSheet.search(query, in: models)
             XCTAssertEqual(result.local.map(\.model.id), [base.id], query)
@@ -211,6 +214,8 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(local.catalog.isEmpty)
 
         let renamed = try inspect("qwen3.5-2b", #"{"model_type":"bert"}"#)
+        XCTAssertEqual(renamed.libraryTask, .embed)
+        XCTAssertFalse(renamed.canEmbedText)
         let row = try XCTUnwrap(GetModelsSheet.search("2b", in: [renamed], filter: .embed).local.first)
         XCTAssertNil(row.entry)
         for query in ["chat", "train", "embed", "embedding", "serve", "Qwen/Qwen3.5-2B"] {
@@ -445,25 +450,44 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testInklingBlocksRetryAndPendingConversionAfterRefresh() throws {
+    private func mutableQwen() throws -> (ModelInfo, URL) {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: false)
-        defer { try? fm.removeItem(at: dir) }
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
         try Data([1]).write(to: dir.appendingPathComponent("model.safetensors"))
         let file = dir.appendingPathComponent("config.json")
         try Data(qwen3.utf8).write(to: file)
-        let before = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
-        let copies = [QuantMethod.q4, .quarot].map { QuantConfig(modelDir: dir, method: $0, dryRun: true) }
+        return (try XCTUnwrap(LatticeBridge.inspectModelDir(dir)), file)
+    }
+
+    @MainActor
+    func testInklingBlocksPendingConversionAfterRefresh() throws {
+        let (before, file) = try mutableQwen()
+        let copies = [QuantMethod.q4, .quarot].map { QuantConfig(modelDir: before.path, method: $0, dryRun: true) }
         for plan in copies { XCTAssertEqual(try plan.prepare(), 1) }
+        try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
+        for plan in copies {
+            XCTAssertThrowsError(try plan.prepare()) { XCTAssertTrue($0.localizedDescription.contains("Inkling 2")) }
+        }
+    }
+
+    @MainActor
+    private func staleRetries() throws -> (AppStore, [GenConfig], URL) {
+        let (before, file) = try mutableQwen()
         let store = AppStore(restoringSession: false)
         store.models = [before]
         let retries = [false, true].map { GenConfig(modelDir: before.path, prompt: "Hello", useGPU: $0) }
         for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
-
         try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
-        let after = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        for retry in retries { XCTAssertNotNil(retry.adapterError(in: store.models)) }
+        return (store, retries, file)
+    }
+
+    @MainActor
+    func testInklingBlocksRetryAfterRefresh() throws {
+        let (store, retries, file) = try staleRetries()
+        let before = try XCTUnwrap(store.models.first)
         for retry in retries {
             let reason = try XCTUnwrap(retry.adapterError(in: store.models))
             XCTAssertTrue(reason.contains("Inkling 2"))
@@ -482,14 +506,29 @@ final class ModelLibraryTests: XCTestCase {
                 XCTAssertTrue(store.isChatSessionWarm)
             }
         }
-        for plan in copies {
-            XCTAssertThrowsError(try plan.prepare()) { XCTAssertTrue($0.localizedDescription.contains("Inkling 2")) }
-        }
+        try Data(qwen3.utf8).write(to: file)
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+    }
 
+    @MainActor
+    func testRetryIgnoresNestedInklingConfig() throws {
+        let (store, retries, file) = try staleRetries()
         try Data(#"{"model_type":"qwen3_5","text_config":{"model_type":"inkling2_loop"}}"#.utf8).write(to: file)
         for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
-        try fm.removeItem(at: file)
+    }
+
+    @MainActor
+    func testRetryAllowsRemovedConfig() throws {
+        let (store, retries, file) = try staleRetries()
+        try FileManager.default.removeItem(at: file)
         for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+    }
+
+    @MainActor
+    func testCachedInklingStillBlocksRetryAfterConfigRestore() throws {
+        let (store, retries, file) = try staleRetries()
+        let dir = try XCTUnwrap(store.models.first?.path)
+        let after = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
         try Data(qwen3.utf8).write(to: file)
         for retry in retries {
             XCTAssertNil(retry.adapterError(in: store.models))

@@ -170,7 +170,8 @@ struct ModelInfo: Identifiable, Equatable {
     }
 
     var canServe: Bool { supportsChat(useGPU: true) }
-    var libraryTask: Screen { isEmbedding ? .embed : canServe ? .chat : .inspect }
+    enum LibraryTask { case chat, embed, inspect }
+    var libraryTask: LibraryTask { isEmbedding ? .embed : canServe ? .chat : .inspect }
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
 
@@ -274,6 +275,7 @@ struct CuratedModel: Identifiable {
     var id: String { String(repo.split(separator: "/").last ?? "").lowercased() }
     var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
     var isEmbedding: Bool { purpose != .chat }
+    var libraryTask: ModelInfo.LibraryTask { isEmbedding ? .embed : .chat }
 
     init(_ repo: String, _ title: String, _ detail: String, _ megabytes: Int,
          _ purpose: Purpose = .text, requiresConfig: Bool = false) {
