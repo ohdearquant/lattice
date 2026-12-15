@@ -186,6 +186,53 @@ final class TrainingTests: XCTestCase {
     }
 
     @MainActor
+    private static func syntheticSampleChart() throws -> TrainTab {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Fixtures/synthetic-sample-loss.txt")
+        let lines = try String(contentsOf: file, encoding: .utf8)
+        let store = AppStore(restoringSession: false)
+        let run = LiveRun(kind: .train, modelName: "Synthetic · Qwen3.5 0.8B")
+        var config = TrainConfig(hasValidation: true).microLoRA
+        config.scoreAll = false
+        run.train = config
+        for line in lines.split(separator: "\n") {
+            store.consume(try XCTUnwrap(LatticeEventParser.parse(line: String(line))), into: run)
+        }
+        store.liveRun = run
+        store.lastTrain = run
+        return TrainTab(store: store)
+    }
+
+    @MainActor
+    func testSampleChartKeepsEachExampleSeparateFromTheHeldOutMean() throws {
+        let tab = try Self.syntheticSampleChart()
+        let points = try XCTUnwrap(tab.store.lastTrain).points
+        let marks: [StripSeries.Mark?] = [
+            nil, .dot(sample: 0, value: 4.375), .dot(sample: 1, value: 3.25),
+            .dot(sample: 2, value: 5.375), .dot(sample: 0, value: 3.25), .dot(sample: 1, value: 2.875)
+        ]
+        XCTAssertEqual(points.map(\.step), [0, 1, 2, 3, 4, 5])
+        XCTAssertEqual(points.map { StripSeries.loss.mark(for: $0) }, marks)
+        XCTAssertEqual(points.map(\.valLoss), [5.125, 4.625, 4.5, 4.875, 5, 5.625])
+        let selected = try XCTUnwrap(TrainTab.selection(4, in: points).point)
+        XCTAssertEqual(selected.step, 4)
+        XCTAssertEqual(selected.sample, 0)
+        XCTAssertEqual(TrainTab.selection(nil, in: points).point?.sample, 1)
+    }
+
+    func testSampleIndexOnlyAffectsTrainingLoss() {
+        let sample = TrainPoint(step: 1, loss: 4, sample: 0, valLoss: 3, gradNorm: 2)
+        XCTAssertEqual(StripSeries.valLoss.mark(for: sample), .curve(3))
+        XCTAssertEqual(StripSeries.gradNorm.mark(for: sample), .curve(2))
+        for held in [nil, 3.0] as [Double?] {
+            let mean = TrainPoint(step: 1, loss: 4, valLoss: held)
+            XCTAssertEqual(StripSeries.loss.mark(for: mean), .curve(4))
+        }
+        XCTAssertEqual(StripSeries.loss.mark(for: TrainPoint(step: 1, loss: 4, sample: 0)), .dot(sample: 0, value: 4))
+        XCTAssertNil(StripSeries.loss.mark(for: TrainPoint(step: 0, sample: 0)))
+    }
+
+    @MainActor
     func testSampleScoringPreservesMissingMeansAndLatestStep() throws {
         let store = AppStore(restoringSession: false)
         let run = LiveRun(kind: .train, modelName: "fixture")

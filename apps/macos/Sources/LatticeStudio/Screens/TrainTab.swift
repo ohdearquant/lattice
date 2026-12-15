@@ -238,7 +238,8 @@ struct TrainTab: View {
                     }
                     HStack {
                         if let loss = point.loss {
-                            ReadoutWell(label: point.sample == nil ? "TRAIN NLL" : "SAMPLE NLL", value: String(format: "%.4f", loss))
+                            let label = point.sample.map { "SAMPLE \($0) NLL" } ?? "TRAIN NLL"
+                            ReadoutWell(label: label, value: String(format: "%.4f", loss))
                         }
                         if let held = point.valLoss {
                             ReadoutWell(label: "HELD-OUT NLL", value: String(format: "%.4f", held))
@@ -252,8 +253,8 @@ struct TrainTab: View {
                         StripChart(points: run.points, scrubStep: cursor).frame(height: 145)
                     }
                     Text("Lower negative log likelihood (NLL) means better predictions on the supplied answers. " +
-                         (point.valLoss == nil ? "" : "The dashed line tracks held-out examples. ") +
-                         (config.scoreAll ? "" : "Each sample score may describe a different example."))
+                         (point.valLoss == nil ? "" : "The dashed line shows the held-out mean at baseline and after updates. ") +
+                         (config.scoreAll && point.sample == nil ? "" : "Sample NLL is measured before the update. Dots can represent different examples."))
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 }
                 comparison(run.trainingChange, run.heldOutChange)
