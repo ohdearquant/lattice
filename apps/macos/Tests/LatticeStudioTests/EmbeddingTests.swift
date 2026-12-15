@@ -142,6 +142,18 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertEqual(published.cosine?[0][1], -1)
     }
 
+    private let samples = [
+        "Fresh bread from the oven.", "caf\u{e9}", "cafe\u{301}",
+        "D\u{e9}jà vu à Montr\u{e9}al", "Việt Nam", "Hà Nội có mưa", "São Paulo", "mañana",
+        "안녕하세요", "한국어 문장을 검색합니다", "내일 서울 날씨가 어때요?", "서울역에서 만나요.", "서울", "가격", "한글", "각",
+        "ちょっとだけ待ってください。", "がぎぐげご", "東京で電車に乗る", "こんにちは", "오늘은 맑음", "ฝนตกไหม", "دبي", "μικρό",
+        "\u{212b}", "Å", "\u{2126}", "Ω", "\u{212a}", "K", "\u{f900}", "豈",
+        "Vô cùng cảm ơn", "سؤال", "हिंदी", "قُرْآن", "حمد", "გთხოვთ", "Dzień dobry",
+        "カフェでコーヒーを飲む。",
+        "각각", "한글을 입력합니다.", "오늘 하루는 어땠나요?", "বাংলা", "עברית", "всё хорошо", "Україна",
+        "☕\u{fe0f} 🌊",
+    ]
+
     private func tool(_ flags: [String], replacing prior: LaunchSpec? = nil, exit: Int = 0) throws -> LaunchSpec {
         let fm = FileManager.default
         let dir = prior?.cwd ?? fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -152,15 +164,35 @@ final class EmbeddingTests: XCTestCase {
         let base = LaunchSpec(executable: dir.appendingPathComponent("embed"), arguments: [], cwd: dir)
         let script = """
         #!/bin/sh
-        [ "$#" = 1 ] && [ "$1" = --help ] && [ "$LATTICE_OFFLINE" = 1 ] || exit 2
-        echo probe >> probes
-        echo '  \(flags.joined(separator: "   option\n  "))   option' >&2
-        exit \(exit)
+        [ "$LATTICE_OFFLINE" = 1 ] || exit 2
+        if [ "$1" = --help ]; then
+            [ "$#" = 1 ] || exit 3
+            echo probe >> probes
+            echo '  \(flags.joined(separator: "   option\n  "))   option' >&2
+            exit \(exit)
+        fi
+        exec /bin/cat
         """
         try Data(script.utf8).write(to: base.executable, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o700, .modificationDate: Date(timeIntervalSince1970: 1)],
                              ofItemAtPath: base.executable.path)
         return base
+    }
+
+    @MainActor
+    private func echo(_ spec: LaunchSpec, exit: Int32 = 0) async throws -> Data {
+        let handle = RunHandle()
+        let done = expectation(description: "child exited after EOF")
+        var reply = Data()
+        handle.onEvent = { if case .status(let line) = $0 { reply.append(contentsOf: line.utf8) } }
+        handle.onExit = { code in
+            XCTAssertEqual(code, exit)
+            done.fulfill()
+        }
+        try handle.start(spec, env: ["LATTICE_OFFLINE": "1"])
+        defer { handle.stop() }
+        await fulfillment(of: [done], timeout: 5)
+        return reply
     }
 
     private func probes(_ base: LaunchSpec) throws -> Int {
@@ -169,32 +201,150 @@ final class EmbeddingTests: XCTestCase {
     }
 
     @MainActor
-    func testHelpOnlyOncePerEngineRevisionAndNeverForQwenImages() async throws {
-        let base = try tool(["--token-counts"])
+    func testHelpSharedByImagesAndTextOncePerEngineRevision() async throws {
+        let base = try tool(["--token-counts", "--input-json-extra"])
+        let length = try Data(contentsOf: base.executable).count
         var cargo = base
         cargo.arguments = ["run", "--bin", "embed", "--"]
         _ = try await batch.prepare(cargo)
-        let photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(base.cwd).appendingPathComponent("probes").path))
+        var photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+        photos.prompt = "--input-json"
         let image = try await photos.prepare(base)
         XCTAssertEqual(image.arguments, photos.args)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(base.cwd).appendingPathComponent("probes").path))
+        XCTAssertNil(image.input)
         for _ in 0..<2 {
             let current = try await batch.prepare(base)
             XCTAssertEqual(current.arguments, batch.args + ["--token-counts"])
         }
         XCTAssertEqual(try probes(base), 1)
-        _ = try tool(["--token-countx"], replacing: base)
+        _ = try tool(["--token-countx", "--input-json-extra"], replacing: base)
+        XCTAssertEqual(try Data(contentsOf: base.executable).count, length)
         for _ in 0..<2 {
             let old = try await batch.prepare(base)
             XCTAssertEqual(old.arguments, batch.args)
+            XCTAssertNil(old.input)
         }
         XCTAssertEqual(try probes(base), 2)
-        _ = try tool(["--token-counts"], replacing: base, exit: 1)
+        _ = try tool(["--input-json"], replacing: base)
+        let json = try await batch.prepare(base)
+        XCTAssertEqual(json.arguments, ["--model", batch.model, "--input-json", "--json"])
+        photos.prompt = "A city"
+        let modern = try await photos.prepare(base)
+        XCTAssertFalse(modern.arguments.contains("--prompt"))
+        XCTAssertEqual(try probes(base), 3)
+        _ = try tool(["--token-counts", "--input-json"], replacing: base, exit: 1)
         for _ in 0..<2 {
             let failed = try await batch.prepare(base)
             XCTAssertEqual(failed.arguments, batch.args)
         }
-        XCTAssertEqual(try probes(base), 4)
+        XCTAssertEqual(try probes(base), 5)
+    }
+
+    @MainActor
+    func testKoreanKelvinSignAndCafeBytesReachChildInRowOrder() async throws {
+        let base = try tool(["--input-json", "--token-counts"])
+        XCTAssertEqual(samples.count, 48)
+        var request = batch
+        for start in stride(from: 0, to: samples.count, by: 8) {
+            request.texts = Array(samples[start..<(start + 8)])
+            let spec = try await request.prepare(base)
+            XCTAssertEqual(spec.arguments, ["--model", batch.model, "--input-json", "--json", "--token-counts"])
+            let data = try await echo(spec)
+            let rows = try JSONDecoder().decode([String].self, from: data)
+            XCTAssertEqual(rows.map { Array($0.utf8) }, request.texts.map { Array($0.utf8) })
+        }
+
+        let image = folder.appendingPathComponent("city 1.png")
+        var photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [image], imageEncoder: .qwen(32))
+        for prompt in ["", "서울\n\u{212a} caf\u{e9} \"--text\""] {
+            photos.prompt = prompt
+            let spec = try await photos.prepare(base)
+            XCTAssertEqual(spec.arguments, ["--vision-model-dir", folder.path, "--pooling", "mean_visual",
+                                            "--input-json", "--image", image.path, "--json"])
+            let data = try await echo(spec)
+            XCTAssertEqual(Array(try JSONDecoder().decode(String.self, from: data).utf8), Array(prompt.utf8))
+        }
+    }
+
+    @MainActor
+    func testFullBatchDrainsConcurrentlyAndEarlyExitFails() async throws {
+        let base = try tool(["--input-json"])
+        var request = batch
+        request.texts = Array(repeating: String(repeating: "\u{1}", count: 16_384), count: 8)
+        XCTAssertNil(request.inputError)
+        var spec = try await request.prepare(base)
+        let payload = try XCTUnwrap(spec.input)
+        XCTAssertEqual(payload.count, 786_457)
+        let data = try await echo(spec)
+        XCTAssertEqual(payload, data)
+        spec.executable = URL(fileURLWithPath: "/bin/sh")
+        spec.arguments = ["-c", "exec 0<&-; exit 0"]
+        _ = try await echo(spec, exit: 1)
+    }
+
+    @MainActor
+    func testGemmaPromptUsesTheSamePipeWithoutPooling() async throws {
+        let command = "embed --model embeddinggemma-2 --vision-model-dir <DIR> --image <PATH>"
+        let engine = try tool([command, "--identity", "--token-counts", "--input-json"])
+        let file = folder.appendingPathComponent("scene.png")
+        var request = EmbedConfig(model: batch.model, texts: [], folder: folder, images: [file], imageEncoder: .gemma)
+        for prompt in ["", "서울 \u{212a} cafe\u{301}"] {
+            request.prompt = prompt
+            let spec = try await request.prepare(engine)
+            XCTAssertEqual(spec.arguments, ["--model", batch.model, "--vision-model-dir", folder.path,
+                                            "--image", file.path, "--input-json", "--identity", "--json"])
+            let bytes = try await echo(spec)
+            XCTAssertEqual(Array(try JSONDecoder().decode(String.self, from: bytes).utf8), Array(prompt.utf8))
+        }
+        _ = try tool([command, "--identity"], replacing: engine)
+        do {
+            _ = try await request.prepare(engine)
+            XCTFail("Legacy Gemma prompt launched")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Update the embed tool to compare this text without changing it.")
+        }
+    }
+
+    @MainActor
+    func testLegacyOrUnknownEngineOnlyAcceptsASCII() async throws {
+        let old = try tool(["--token-counts"])
+        let cargo = LaunchSpec(executable: folder, arguments: ["run", "--bin", "embed", "--"])
+        var text = batch
+        var photos = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+        for sample in samples where sample.utf8.contains(where: { $0 >= 128 }) {
+            text.texts = ["a", sample]
+            photos.prompt = sample
+            for request in [text, photos] {
+                for engine in [old, cargo] {
+                    do {
+                        _ = try await request.prepare(engine)
+                        XCTFail("Legacy launch accepted non-ASCII input")
+                    } catch {
+                        XCTAssertEqual(error.localizedDescription, "Update the embed tool to compare this text without changing it.")
+                    }
+                }
+            }
+        }
+    }
+
+    func testChangingOnlySpellingOrOrderInvalidatesComparison() {
+        var first = batch
+        first.texts = ["caf\u{e9}", "\u{212a}"]
+        var edited = first
+        edited.texts.reverse()
+        XCTAssertNotEqual(first, edited)
+        for pair in [("caf\u{e9}", "cafe\u{301}"), ("\u{212a}", "K")] {
+            XCTAssertEqual(pair.0, pair.1)
+            first.texts = [pair.0]
+            edited.texts = [pair.1]
+            XCTAssertNotEqual(first, edited)
+            var image = EmbedConfig(model: "vision", texts: [], folder: folder, images: [folder], imageEncoder: .qwen(32))
+            image.prompt = pair.0
+            var other = image
+            other.prompt = pair.1
+            XCTAssertNotEqual(image, other)
+        }
     }
 
     @MainActor

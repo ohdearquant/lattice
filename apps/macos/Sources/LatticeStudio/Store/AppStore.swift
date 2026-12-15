@@ -208,11 +208,9 @@ final class AppStore {
     var serveDisplayServingModel: String? { serve?.servingModelName }
     var serveDisplayPort: Int { serve?.port ?? 11435 }
 
-    init(restoringSession: Bool = true) {
-        saveSession = restoringSession
+    convenience init(restoringSession: Bool = true) {
+        self.init(historyFolder: restoringSession ? Self.appSupportDir : nil, saveSession: restoringSession)
         guard restoringSession else { return }
-        runs = Self.loadRunArchive()
-        measuredPPL = Self.loadPPLArchive()
         // Reap trainer processes orphaned by a previous app crash or force-quit.
         // Done synchronously at init so no orphan can race with an immediately-launched run.
         let reaped = RunRegistry.reapOrphans()
@@ -246,49 +244,63 @@ final class AppStore {
         return dir
     }
 
-    /// URL of the on-disk runs.json archive in the app's Application Support directory.
-    private static var runsArchiveURL: URL? {
-        appSupportDir?.appendingPathComponent("runs.json")
+    private enum Archive: String, CaseIterable { case runs = "runs.json", ppl = "ppl.json" }
+    private let historyFolder: URL?
+    private var historyErrors: [Archive: String] = [:]
+
+    var historyNotices: [String] {
+        Archive.allCases.compactMap { file in
+            guard let error = historyErrors[file] else { return nil }
+            let records = file == .runs ? "New run records" : "New perplexity measurements"
+            return "\(error) \(records) last only until you quit."
+        }
     }
 
-    /// Decode the persisted run archive from disk. Returns an empty array on any failure
-    /// (missing file, corrupt JSON, schema mismatch) — honest empty, never fabricated.
-    private static func loadRunArchive() -> [RunRecord] {
-        guard let url = runsArchiveURL,
-              let data = try? Data(contentsOf: url) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([RunRecord].self, from: data)) ?? []
+    init(historyFolder: URL?, saveSession: Bool = true) {
+        self.saveSession = saveSession
+        self.historyFolder = historyFolder
+        guard saveSession else { return }
+        runs = read(.runs, empty: [])
+        measuredPPL = read(.ppl, empty: [:])
     }
 
-    /// Atomically write the finished run archive to disk. Call only with completed records.
-    private func persistRunArchive() {
-        guard let url = Self.runsArchiveURL else { return }
+    private func read<T: Decodable>(_ file: Archive, empty: T) -> T {
+        guard let folder = historyFolder else {
+            historyErrors[file] = "Studio can’t open the history folder."
+            return empty
+        }
+        let url = folder.appendingPathComponent(file.rawValue)
+        do {
+            // Reading a dangling link also reports fileReadNoSuchFile. Check the entry itself.
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                return empty
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(T.self, from: Data(contentsOf: url))
+        } catch {
+            historyErrors[file] = "Studio couldn’t read \(file.rawValue). It will leave the file untouched."
+            return empty
+        }
+    }
+
+    private func save<T: Encodable>(_ records: T, to file: Archive) {
+        guard saveSession, historyErrors[file] == nil, let folder = historyFolder else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = .prettyPrinted
-        guard let data = try? encoder.encode(runs) else { return }
-        try? data.write(to: url, options: .atomic)
-    }
-
-    // MARK: PPL archive persistence
-
-    private static var pplArchiveURL: URL? {
-        appSupportDir?.appendingPathComponent("ppl.json")
-    }
-
-    private static func loadPPLArchive() -> [String: MeasuredPPL] {
-        guard let url = pplArchiveURL,
-              let data = try? Data(contentsOf: url) else { return [:] }
-        return (try? JSONDecoder().decode([String: MeasuredPPL].self, from: data)) ?? [:]
+        do {
+            try encoder.encode(records).write(to: folder.appendingPathComponent(file.rawValue), options: .atomic)
+        } catch {
+            historyErrors[file] = "Studio couldn’t save \(file.rawValue)."
+        }
     }
 
     func persistPPLArchive() {
-        guard let url = Self.pplArchiveURL else { return }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .prettyPrinted
-        guard let data = try? encoder.encode(measuredPPL) else { return }
-        try? data.write(to: url, options: .atomic)
+        save(measuredPPL, to: .ppl)
     }
 
     func refreshModels() {
@@ -591,7 +603,7 @@ final class AppStore {
         runs.insert(rec, at: 0)
         // Persist the archive immediately after appending the finished record.
         if saveSession {
-            persistRunArchive()
+            save(runs, to: .runs)
             if run.savedAdapterPath != nil || run.outputBytes != nil { refreshModels() }
         }
         // Fire the completion hook last — status, record, and disk state are all finalised.
