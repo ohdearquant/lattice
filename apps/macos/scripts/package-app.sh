@@ -16,7 +16,7 @@
 # Idempotent: re-running overwrites dist/ cleanly.
 #
 # Signing: ad-hoc codesign only (no Developer ID required).
-# Recipients must right-click → Open, or: xattr -dr com.apple.quarantine Lattice.app
+# For first launch, see step 2 in apps/macos/INSTALL.md.
 # See DISTRIBUTION.md for the Developer ID upgrade path.
 
 set -euo pipefail
@@ -262,5 +262,4 @@ echo ""
 echo "==> Done. Artifacts in $OUT_DIR/"
 du -sh "$BUNDLE" "$DMG" "$ZIP"
 echo ""
-echo "Distribution note: Recipients must right-click → Open on first launch (Gatekeeper)."
-echo "Or: xattr -dr com.apple.quarantine '$BUNDLE'"
+echo "For first launch, see step 2 in apps/macos/INSTALL.md."
