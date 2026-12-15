@@ -1,10 +1,14 @@
 use crate::serving_embeddings::{
-    EmbeddingRepresentation, TextEmbeddingHandle, TextEmbeddingService, TokenCounts,
+    EmbeddingRepresentation, IdentifiedTextBatch, TextEmbeddingHandle, TextEmbeddingService,
+    TokenCounts,
 };
 use crate::serving_provider::TextEmbeddingLoadPlan;
+use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, IdentityMode, KnownEmbeddingSpaceId};
+use lattice_arch::family::Backend;
 use lattice_inference::error::InferenceError;
 use lattice_inference::model::BertModel;
 use lattice_inference::pool::{BertPooling, default_bert_pooling_for_model_name};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,7 +20,7 @@ pub(super) struct BertTextEmbeddingPlan {
 }
 
 impl TextEmbeddingLoadPlan for BertTextEmbeddingPlan {
-    fn load(self: Box<Self>) -> Result<TextEmbeddingHandle, String> {
+    fn load(self: Box<Self>, identified: bool) -> Result<TextEmbeddingHandle, String> {
         if !self.directory.exists() {
             return Err(format!(
                 "embedding model directory not found: {}",
@@ -27,7 +31,12 @@ impl TextEmbeddingLoadPlan for BertTextEmbeddingPlan {
             "[lattice_serve] loading embedding model from {} ...",
             self.directory.display()
         );
-        let mut model = BertModel::from_directory(&self.directory).map_err(|error| {
+        let loader = if identified {
+            BertModel::from_directory_with_report
+        } else {
+            BertModel::from_directory
+        };
+        let mut model = loader(&self.directory).map_err(|error| {
             format!(
                 "embedding model load failed ({}): {error}",
                 self.directory.display()
@@ -50,6 +59,22 @@ impl TextEmbeddingLoadPlan for BertTextEmbeddingPlan {
             }
         };
         model.set_pooling(pooling);
+        let identity = match model.embedding_space_descriptor(
+            IdentityMode::Full,
+            "bert-directory-generic-v1",
+            None,
+        ) {
+            Some(descriptor) => {
+                let canonical = descriptor
+                    .canonical_bytes()
+                    .map_err(|error| error.to_string())?;
+                EmbeddingSpaceIdentity::Known(KnownEmbeddingSpaceId::from_digest(
+                    descriptor.mode,
+                    Sha256::digest(canonical).into(),
+                ))
+            }
+            None => EmbeddingSpaceIdentity::Unavailable,
+        };
         let representation = EmbeddingRepresentation {
             loader_format: BERT_LOADER_FORMAT,
             dimensions: model.dimensions(),
@@ -61,6 +86,7 @@ impl TextEmbeddingLoadPlan for BertTextEmbeddingPlan {
         Ok(TextEmbeddingHandle::new(Arc::new(
             BertTextEmbeddingService {
                 model,
+                identity,
                 representation,
             },
         )))
@@ -69,6 +95,7 @@ impl TextEmbeddingLoadPlan for BertTextEmbeddingPlan {
 
 struct BertTextEmbeddingService {
     model: BertModel,
+    identity: EmbeddingSpaceIdentity,
     representation: EmbeddingRepresentation,
 }
 
@@ -100,6 +127,18 @@ impl TextEmbeddingService for BertTextEmbeddingService {
     fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError> {
         let references: Vec<&str> = input.iter().map(String::as_str).collect();
         self.model.encode_batch(&references)
+    }
+
+    fn encode_batch_identified(
+        &self,
+        input: &[String],
+    ) -> Result<IdentifiedTextBatch, InferenceError> {
+        let vectors = self.encode_batch(input)?;
+        if vectors.is_empty() {
+            Ok((vectors, EmbeddingSpaceIdentity::Unavailable, None))
+        } else {
+            Ok((vectors, self.identity.clone(), Some(Backend::Cpu)))
+        }
     }
 }
 
@@ -223,5 +262,116 @@ mod tests {
             "embedding model load failed ({}): ",
             malformed.display()
         )));
+    }
+
+    fn identified(path: &std::path::Path, pool: Option<&str>) -> TextEmbeddingHandle {
+        plan_text_embeddings(path, pool.map(str::to_owned))
+            .unwrap()
+            .load_identified()
+            .unwrap()
+    }
+
+    #[test]
+    fn text_identity_preserves_order_and_is_bound_to_the_loaded_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(temp.path(), "bge-small-en-v1.5");
+        // Fix the exact bytes independently of the fixture serializer's float spelling.
+        fs::write(path.join("config.json"), br#"{"model_type":"bert","vocab_size":10,"hidden_size":384,"num_hidden_layers":1,"num_attention_heads":6,"intermediate_size":16,"max_position_embeddings":16,"type_vocab_size":2,"layer_norm_eps":0.00001}"#).unwrap();
+        let inputs = input_strings();
+        let ordinary = plan_text_embeddings(&path, None).unwrap().load().unwrap();
+        let (expected, absent, cpu) = ordinary.encode_batch_identified(&inputs).unwrap();
+        assert_eq!(expected, ordinary.encode_batch(&inputs).unwrap());
+        assert!(matches!(absent, EmbeddingSpaceIdentity::Unavailable));
+        assert_eq!(cpu, Some(Backend::Cpu));
+
+        let handle = identified(&path, None);
+        let bound_handle = handle.clone();
+        let (vectors, identity, backend) = handle.encode_batch_identified(&inputs).unwrap();
+        assert_eq!(vectors, expected);
+        assert_eq!(backend, cpu);
+        let EmbeddingSpaceIdentity::Known(id) = &identity else {
+            panic!("missing Full identity")
+        };
+        assert_eq!(
+            id.to_string(),
+            "lattice-embedding-space:v1:full:sha256:8ce50a1ce78488d5c63b3c6fe8a7be5d545fccf94be7988d0234ec0e38b0b457"
+        );
+        let (empty, unavailable, backend) = handle.encode_batch_identified(&[]).unwrap();
+        assert!(empty.is_empty());
+        assert!(matches!(unavailable, EmbeddingSpaceIdentity::Unavailable));
+        assert!(!absent.known_match(&unavailable));
+        assert_eq!(backend, None);
+
+        fs::rename(&path, temp.path().join("previous")).unwrap();
+        let replacement = fixture(temp.path(), "bge-small-en-v1.5");
+        fs::copy(
+            temp.path().join("previous/config.json"),
+            replacement.join("config.json"),
+        )
+        .unwrap();
+        let weights = replacement.join("model.safetensors");
+        let mut data = fs::read(&weights).unwrap();
+        // Flip the last output LayerNorm bias sign, preserving the header.
+        *data.last_mut().unwrap() ^= 0x80;
+        fs::write(weights, data).unwrap();
+        let (changed, current, _) = identified(&path, None)
+            .encode_batch_identified(&inputs)
+            .unwrap();
+        assert!(matches!(current, EmbeddingSpaceIdentity::Known(_)));
+        assert!(!identity.known_match(&current));
+        assert_ne!(vectors, changed);
+        let (again, bound, _) = bound_handle.encode_batch_identified(&inputs).unwrap();
+        assert!(identity.known_match(&bound));
+        assert_eq!(vectors, again);
+    }
+
+    #[test]
+    fn text_identity_uses_resolved_pooling_and_length_inputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let bge = fixture(temp.path(), "bge-default");
+        let other = fixture(temp.path(), "bge-alias");
+        let mean = fixture(temp.path(), "all-minilm-default");
+        let space = |path: &std::path::Path, pool| {
+            let (_, id, _) = identified(path, pool)
+                .encode_batch_identified(&input_strings())
+                .unwrap();
+            assert!(matches!(id, EmbeddingSpaceIdentity::Known(_)));
+            id
+        };
+        let cls = space(&bge, None);
+        assert!(cls.known_match(&space(&other, None)));
+        assert!(cls.known_match(&space(&mean, Some("cls"))));
+        let default_mean = space(&mean, None);
+        assert!(!cls.known_match(&default_mean));
+        assert!(default_mean.known_match(&space(&bge, Some("mean"))));
+        fs::write(
+            bge.join("tokenizer_config.json"),
+            br#"{"model_max_length":8}"#,
+        )
+        .unwrap();
+        assert!(!cls.known_match(&space(&bge, None)));
+    }
+
+    #[test]
+    fn text_identified_load_distinguishes_missing_evidence_from_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(temp.path(), "bge-inferred");
+        fs::remove_file(path.join("config.json")).unwrap();
+        let (vectors, id, backend) = identified(&path, None)
+            .encode_batch_identified(&input_strings())
+            .unwrap();
+        assert_eq!(vectors.len(), INPUTS.len());
+        assert!(matches!(id, EmbeddingSpaceIdentity::Unavailable));
+        assert_eq!(backend, Some(Backend::Cpu));
+        let error = || {
+            plan_text_embeddings(&path, Some("invalid".into()))
+                .unwrap()
+                .load_identified()
+                .err()
+                .unwrap()
+        };
+        assert!(error().starts_with("invalid --embedding-pooling"));
+        fs::remove_file(path.join("model.safetensors")).unwrap();
+        assert!(error().starts_with("embedding model load failed"));
     }
 }
