@@ -17,6 +17,7 @@ struct TrainConfig: Equatable {
     /// Directory containing `train.jsonl` and optionally `valid.jsonl`.
     var dataDir: URL?
     var hasValidation = false
+    var usingSample = false
     /// First materialised (trained) layer index. Default 19 (last 5 of 24 for Qwen3.5-0.8B).
     var firstLayer = 19
     /// Adam optimizer steps. Default 25.
@@ -37,12 +38,12 @@ struct TrainConfig: Equatable {
     var logEvery = "5"
     var scoreAll = true
 
-    var defaults: Self { Self(dataDir: dataDir, hasValidation: hasValidation) }
+    var defaults: Self { Self(dataDir: dataDir, hasValidation: hasValidation, usingSample: usingSample) }
 
     var microLoRA: Self {
-        Self(dataDir: dataDir, hasValidation: hasValidation, firstLayer: 22, steps: 5,
-             lr: 0.001, rank: 2, alpha: 4, seqLen: 64, maxTrain: "3", maxValid: "3",
-             logEvery: "1", scoreAll: true)
+        Self(dataDir: dataDir, hasValidation: hasValidation, usingSample: usingSample,
+             firstLayer: 22, steps: 5, lr: 0.001, rank: 2, alpha: 4, seqLen: 64,
+             maxTrain: "3", maxValid: "3", logEvery: "1", scoreAll: true)
     }
 
     var settingsError: String? {
@@ -60,6 +61,81 @@ struct TrainConfig: Equatable {
         NSError(domain: "Lattice.Train", code: 1, userInfo: [NSLocalizedDescriptionKey: description])
     }
 
+    static let sampleError = "Couldn’t use DeskLabels. Check Application Support/Lattice/DeskLabels or choose your own examples."
+    static let folderError = "Choose a folder with a readable, nonempty train.jsonl file."
+    typealias Examples = (folder: URL, validation: Bool, sample: Bool)
+
+    private static let deskLabels = [
+        ("train.jsonl", Data((#"""
+        {"prompt":"Answer X, Q or Z. Tune the piano.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Water the roses.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Bake a loaf.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Repot the fern.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Preheat the oven.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Play the drums.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Sift some flour.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Practice a duet.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Trim the hedge.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Rehearse the chorus.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Add the yeast.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Sow tomato seeds.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Plant tulip bulbs.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Strum a chord.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Knead the dough.\nLabel","completion":" Z"}
+        """# + "\n").utf8)),
+        ("valid.jsonl", Data((#"""
+        {"prompt":"Answer X, Q or Z. Mix the cake batter.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Weed the flower bed.\nLabel","completion":" Q"}
+        {"prompt":"Answer X, Q or Z. Polish the trumpet.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Read the sheet music.\nLabel","completion":" X"}
+        {"prompt":"Answer X, Q or Z. Grease a muffin tin.\nLabel","completion":" Z"}
+        {"prompt":"Answer X, Q or Z. Prune the apple tree.\nLabel","completion":" Q"}
+        """# + "\n").utf8))
+    ]
+
+    private static func intactSample(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        func type(_ url: URL) -> FileAttributeType? {
+            (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        }
+        guard type(folder) == .typeDirectory else { return false }
+        return deskLabels.allSatisfy { name, bytes in
+            let file = folder.appendingPathComponent(name)
+            guard type(file) == .typeRegular, let reader = try? FileHandle(forReadingFrom: file) else { return false }
+            defer { try? reader.close() }
+            return (try? reader.read(upToCount: bytes.count + 1)) == bytes
+        }
+    }
+
+    static func examples(_ selected: URL?, support: URL?) -> Examples? {
+        if let selected {
+            guard hasData(selected, "train.jsonl") else { return nil }
+            return (selected, hasData(selected, "valid.jsonl"), false)
+        }
+        guard let support else { return nil }
+        let folder = support.appendingPathComponent("DeskLabels", isDirectory: true)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: folder.path) {
+            // Publish the pair together without replacing a user's edits.
+            let staging = support.appendingPathComponent(".DeskLabels-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try fm.createDirectory(at: staging, withIntermediateDirectories: false)
+                defer { try? fm.removeItem(at: staging) }
+                for (name, bytes) in deskLabels {
+                    try bytes.write(to: staging.appendingPathComponent(name), options: .withoutOverwriting)
+                }
+                try fm.moveItem(at: staging, to: folder)
+            } catch { return nil }
+        }
+        return intactSample(folder) ? (folder, true, true) : nil
+    }
+
+    mutating func useExamples(_ files: Examples?) {
+        dataDir = files?.folder
+        hasValidation = files?.validation ?? false
+        usingSample = files?.sample ?? false
+    }
+
     static func hasData(_ folder: URL, _ name: String) -> Bool {
         let path = folder.appendingPathComponent(name)
         guard let file = try? path.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]) else { return false }
@@ -68,11 +144,11 @@ struct TrainConfig: Equatable {
 
     /// - Parameter model: Full path to the BF16 model directory (must contain `model.safetensors` / index).
     func prepare(model: URL, support: URL?) throws -> (file: URL, args: [String]) {
-        guard let dataDir, Self.hasData(dataDir, "train.jsonl") else {
-            throw invalid("Choose a folder with a readable, nonempty train.jsonl file.")
+        guard let dataDir, usingSample ? Self.intactSample(dataDir) : Self.hasData(dataDir, "train.jsonl") else {
+            throw invalid(usingSample ? Self.sampleError : Self.folderError)
         }
         if let settingsError { throw invalid(settingsError) }
-        if hasValidation && Int(maxValid) != 0 && !Self.hasData(dataDir, "valid.jsonl") {
+        if !usingSample && hasValidation && Int(maxValid) != 0 && !Self.hasData(dataDir, "valid.jsonl") {
             throw invalid("The validation file changed. Choose the folder again or set held-out examples to zero.")
         }
         guard let support, LatticeBridge.inspectModelDir(model)?.canTrain == true,
@@ -414,7 +490,16 @@ struct EmbedConfig: Equatable {
         return env
     }
 
-    /// The exact argument array passed to the subprocess.
+    @MainActor
+    func prepare(_ base: LaunchSpec) async -> LaunchSpec {
+        var spec = base
+        spec.arguments += args
+        if alignment == nil, await EmbedHelp.offersTokenCounts(base) {
+            spec.arguments.append("--token-counts")
+        }
+        return spec
+    }
+
     var args: [String] {
         if alignment != nil {
             return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
@@ -447,6 +532,10 @@ struct EmbedConfig: Equatable {
               let ms = result.ms, ms.isFinite, ms >= 0,
               let matrix = result.cosine, matrix.count == count,
               let preview = result.preview, preview.count == count else { return false }
+        if let counts = result.token_counts {
+            guard alignment == nil, counts.count == count,
+                  counts.allSatisfy({ $0.embedded > 0 && $0.embedded <= $0.before_truncation }) else { return false }
+        }
         return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
             && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
     }
@@ -573,8 +662,13 @@ extension AppStore {
             } else if let error = await Task.detached(operation: { config.imageError() }).value {
                 run.failureReason = error
             } else if !run.cancelled {
-                launch(.embed, args: config.args, kind: .embed, model: config.model, prepared: run)
-                if run.status != .failed { return }
+                var spec = await Task.detached { LatticeBridge.launchSpec(.embed, args: []) }.value
+                if let base = spec, !run.cancelled { spec = await config.prepare(base) }
+                if !run.cancelled {
+                    launch(.embed, args: spec?.arguments ?? config.args, kind: .embed,
+                           model: config.model, prepared: run, resolved: spec)
+                    if run.status != .failed { return }
+                }
             }
             finish(run, code: 1)
         }
@@ -583,12 +677,13 @@ extension AppStore {
 
     /// A dedicated handle keeps each download independent of active runs.
     @MainActor
-    func downloadModel(_ entry: CuratedModel) {
+    func downloadModel(_ entry: CuratedModel,
+                       launch: (LatticeBinary, [String]) -> LaunchSpec? = LatticeBridge.launchSpec) {
         let id = entry.id
         guard downloads[id] == nil, model(named: id) == nil else { return }
         downloadErrors[id] = nil
         let config = DownloadConfig(canonicalName: id)
-        guard let spec = LatticeBridge.launchSpec(.embed, args: config.args) else {
+        guard let spec = launch(.embed, config.args) else {
             downloadErrors[id] = "The embed tool is missing. Install the complete app or build the engine."
             return
         }
@@ -602,7 +697,7 @@ extension AppStore {
             if self.downloadErrors[id] == nil { self.refreshModels() }
         }
         do {
-            try transfer.start(spec)
+            try transfer.start(spec, env: ["LATTICE_MODEL_CACHE": modelCachePath])
             downloads[id] = transfer
         } catch {
             downloadErrors[id] = error.localizedDescription

@@ -113,6 +113,11 @@ enum LatticeEvent: Equatable {
     // `dims` and `count` are required. `cosine` and `preview` carry the payload
     // matrices; both may be absent for very large batches to keep the line bounded.
     struct EmbedDone: Codable, Equatable {
+        struct TokenCount: Codable, Equatable {
+            let before_truncation: Int
+            let embedded: Int
+        }
+        var token_counts: [TokenCount]?
         /// Model identifier as reported by the binary (e.g. "bge-small-en-v1.5").
         var model: String?
         /// Output embedding dimensionality (required).

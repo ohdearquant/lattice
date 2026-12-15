@@ -772,6 +772,53 @@ enum LatticeBridge {
     }
 }
 
+@MainActor
+enum EmbedHelp {
+    // An update can replace the binary at the same path, even with a preserved modification date.
+    private typealias Revision = (URL, dev_t, ino_t, off_t, Int, Int)
+    private static var last: (revision: Revision, enabled: Bool)?
+
+    private static func revision(_ url: URL) async -> Revision? {
+        await Task.detached { () -> Revision? in
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            return (url, info.st_dev, info.st_ino, info.st_size, info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
+        }.value
+    }
+
+    static func offersTokenCounts(_ base: LaunchSpec) async -> Bool {
+        // A first cargo build has no engine binary to identify yet. Never cache cargo as an engine.
+        guard base.arguments.isEmpty, let key = await revision(base.executable) else { return false }
+        if let last, last.revision == key { return last.enabled }
+        var help = base
+        help.arguments = ["--help"]
+        let enabled: Bool? = await withCheckedContinuation { reply in
+            let probe = RunHandle()
+            var advertised = false
+            probe.onEvent = { event in
+                if case .status(let line) = event, line.split(whereSeparator: \.isWhitespace).first == "--token-counts" {
+                    advertised = true
+                }
+            }
+            probe.onExit = { [weak probe] code in
+                probe?.onExit = nil
+                reply.resume(returning: code == 0 ? advertised : nil)
+            }
+            do {
+                try probe.start(help, env: ["LATTICE_OFFLINE": "1"])
+                probe.closeInput()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak probe] in
+                    probe?.stop()
+                    probe?.onExit?(-1)
+                }
+            } catch { probe.onExit?(-1) }
+        }
+        guard let enabled, let current = await revision(base.executable), current == key else { return false }
+        last = (key, enabled)
+        return enabled
+    }
+}
+
 // MARK: - A single running lattice subprocess: streaming, pausable, killable.
 
 final class RunHandle {

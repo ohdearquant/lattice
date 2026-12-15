@@ -7,12 +7,8 @@ struct GetModelsSheet: View {
     @State private var query = ""
     @State private var filter = Filter.all
 
-    private enum Filter: String, CaseIterable {
+    enum Filter: String, CaseIterable {
         case all = "All models", chat = "Chat", embed = "Embed", local = "On this Mac"
-    }
-
-    private func matches(_ terms: String) -> Bool {
-        query.split(whereSeparator: \.isWhitespace).allSatisfy { terms.localizedCaseInsensitiveContains(String($0)) }
     }
 
     var offline = offlineMode(ProcessInfo.processInfo.environment["LATTICE_OFFLINE"])
@@ -22,30 +18,67 @@ struct GetModelsSheet: View {
         return !["", "0", "off", "false", "no"].contains(flag)
     }
 
-    private func includes(_ embedding: Bool) -> Bool {
-        filter == .all || filter == .local || filter == (embedding ? .embed : .chat)
+    struct LocalMatch: Identifiable {
+        let model: ModelInfo
+        let entry: CuratedModel?
+        var id: String { model.id }
     }
 
-    private var catalog: [CuratedModel] {
-        guard filter != .local else { return [] }
-        let present = Set(store.models.map(\.name))
-        return curatedCatalog.filter {
-            !present.contains($0.id) && includes($0.isEmbedding) && matches("\($0.repo) \($0.title) \($0.detail)")
+    private static let actions = Screen.allCases.map(\.rawValue) + ["compare", "image", "encoder", "host", "embeddings"]
+    private static let byName = Dictionary(uniqueKeysWithValues: curatedCatalog.map { ($0.id, $0) })
+
+    static func search(_ query: String, in models: [ModelInfo], filter: Filter = .all)
+        -> (local: [LocalMatch], catalog: [CuratedModel]) {
+        let words = query.split(whereSeparator: \.isWhitespace).map { word in
+            let key = word.lowercased()
+            return (text: String(word), key: key, prefixes: key.count == 1 ? [] : actions.filter { $0.hasPrefix(key) })
         }
-    }
+        let serving = words.contains { $0.key == "serve" }
 
-    private var local: [ModelInfo] {
-        store.models.filter { model in
-            let entry = curatedCatalog.first { $0.id == model.name }
-            return includes(model.isEmbedding) &&
-                matches("\(model.name) \(model.format.rawValue) \(entry?.title ?? "") \(entry?.detail ?? "")")
+        func matches(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
+            let embedding = model?.isEmbedding ?? entry?.isEmbedding ?? false
+            guard filter == .all || filter == .local || filter == (embedding ? .embed : .chat) else { return false }
+            if words.isEmpty { return true }
+            let images = model.map { $0.imageAlignment != nil } ?? !embedding
+            lazy var servesText = model?.canServeEmbeddings ?? (entry?.purpose == .bert)
+            lazy var encoder = model?.canEmbedText ?? embedding
+            lazy var text = [model?.name, model?.format.rawValue, entry?.title, entry?.detail,
+                             entry?.source == nil ? nil : entry?.repo].compactMap { $0 }.joined(separator: " ")
+            func supports(_ key: String) -> Bool? {
+                switch key {
+                case "chat", "host": model?.canServe ?? !embedding
+                case "train": model?.canTrain ?? !embedding
+                case "quantize": !embedding && (model?.format ?? .bf16) == .bf16
+                case "serve": (model?.canServe ?? !embedding) || servesText
+                case "encoder", "text": encoder
+                case "image", "images": !serving && images
+                case "embed", "embedding", "embeddings", "compare", "comparison":
+                    serving ? servesText : images || encoder
+                case "inspect": true
+                default: nil
+                }
+            }
+            return words.allSatisfy { word in
+                if let supported = supports(word.key) { return supported }
+                return word.prefixes.contains { supports($0) == true } || text.localizedCaseInsensitiveContains(word.text)
+            }
+        }
+
+        let local = models.compactMap { model -> LocalMatch? in
+            let entry = byName[model.name].flatMap { $0.isEmbedding == model.isEmbedding ? $0 : nil }
+            return matches(entry, model) ? LocalMatch(model: model, entry: entry) : nil
         }.sorted {
-            if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
-            return ($0.sizeBytes, $0.name) < ($1.sizeBytes, $1.name)
+            let a = $0.model, b = $1.model
+            if a.isEmbedding != b.isEmbedding { return !a.isEmbedding }
+            return (a.sizeBytes, a.name) < (b.sizeBytes, b.name)
         }
+        if filter == .local { return (local, []) }
+        let present = Set(models.map(\.name))
+        return (local, curatedCatalog.filter { !present.contains($0.id) && matches($0) })
     }
 
     var body: some View {
+        let results = Self.search(query, in: store.models, filter: filter)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 18) {
                 HStack {
@@ -88,17 +121,15 @@ struct GetModelsSheet: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(local) { model in
-                        row(curatedCatalog.first { $0.id == model.name }, model)
-                    }
-                    ForEach(catalog) { entry in row(entry, nil) }
+                    ForEach(results.local) { row($0.entry, $0.model) }
+                    ForEach(results.catalog) { row($0, nil) }
                 }
                 .padding(.horizontal, 22)
             }
             .id([filter.rawValue, query])
             .background(Theme.Palette.panel)
             .overlay {
-                if local.isEmpty && catalog.isEmpty {
+                if results.local.isEmpty && results.catalog.isEmpty {
                     if query.isEmpty {
                         ContentUnavailableView("No local models", systemImage: "externaldrive",
                                                description: Text("Download a model from All models or import a folder below."))
