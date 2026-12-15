@@ -390,13 +390,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Lattice Studio (macOS App)
 
-Lattice Studio is a native SwiftUI app for macOS 14+. It wraps the Rust engine
-in an instrument-panel interface: live loss curves, before/after quantization
-comparisons, multi-turn chat, and a model library manager.
-
-> New to the app? [`apps/macos/INSTALL.md`](apps/macos/INSTALL.md) is a
-> step-by-step install, get-a-model, and first-chat guide. The reference below
-> covers building the bundle and what each screen does.
+Lattice Studio runs the Rust engine on your Mac (macOS 14 or later).
+Follow the [installation guide](apps/macos/INSTALL.md) to get the app
+or build it from source.
 
 ### Build and package
 
@@ -421,48 +417,31 @@ Rust toolchain on the recipient machine.
 
 ### Install
 
-Drag `Lattice.app` from the `.dmg` to `/Applications`.
-
-The app is ad-hoc signed. On first launch, right-click and choose "Open" to
-bypass Gatekeeper, then click "Open" in the dialog. macOS remembers the
-exception for subsequent launches. Alternatively:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Lattice.app
-```
+[Install and open the app](apps/macos/INSTALL.md#2-install-and-open-it).
+Open **Model library** (⇧⌘L), search for **MiniLM L6** (about 90 MB),
+choose **Download**, then **Open**. In **Embed**, leave the text box empty
+and choose **Try an example** → **Compare**. Select a cell off the diagonal
+to see the two sentences and their cosine similarity. How closely do the
+two boat sentences match each other compared with the one about bread?
 
 ### What is in Lattice Studio
 
-**Models (cmd-1).** A table of all local models and adapters under
-`~/.lattice/models`, with file manifests, config details (18 GatedDeltaNet + 6
-GQA layers called out explicitly), and Download/Verify/Reveal in Finder actions.
+- **⌘1 Chat** — Choose **CPU bf16** or **GPU Metal** for a compatible model
+  and send a message.
+- **⌘2 Serve** — Choose a chat model. To try `/v1/embeddings`, select a
+  BERT encoder under **Embeddings** before **Start Server**. You can also
+  try `/v1/chat/completions` and `/v1/messages` and copy the full response.
+- **⌘3 Quantize** — Choose Q4 or QuaRot Q4. Use **Dry run** to check the
+  conversion before **Save 4-bit copy**.
+- **⌘4 Train** — Select a folder with `train.jsonl` and optional `valid.jsonl`.
+  Try the **Micro-LoRA** preset, follow loss by step and review **Training history**.
+- **⌘5 Inspect** — Check the format, size, files and tokenizer. Choose
+  **Reveal in Finder** to locate the model.
+- **⌘6 Embed** — Compare up to eight lines of text. For a supported Qwen3.5
+  model, choose **Compare images** from its library menu.
 
-**Train (cmd-2).** LoRA fine-tuning with a live loss oscilloscope. A 56-point
-hero loss numeral ticks digit-by-digit as the run progresses. Scrub the loss
-curve to freeze all metric readouts (lr, grad-norm, tok/s, ETA) to any step.
-Results stream as line-delimited JSON from the engine.
-
-**Quantize (cmd-3).** Q4 or QuaRot quantization. A side-by-side comparison shows
-size, bits, and estimated PPL before and after. True-scale bars animate to show
-the compression ratio. A gate pill states the result: PASS, WARN, or FAIL.
-
-**Chat (cmd-4).** A single streaming transcript replays completed turns into
-each prompt. The GPU path reuses a persistent `chat_metal --serve` process so
-the selected model stays resident between turns; the CPU path launches
-`generate_lora` once per turn. The shipped Chat screen does not yet expose
-adapter selection or parallel base-vs.-adapter comparison.
-
-**Data (cmd-5).** Paste raw text or load files. Preview the derived
-`{prompt, completion}` pairs as a JSONL table, validate token counts (using the
-same tokenizer the engine uses), and export straight into the Train dataset
-field.
-
-**Runs (cmd-6).** Archive of every training and quantization run. Select a row
-to reopen its exact config and view the frozen loss curve.
-
-The command bar (cmd-K) runs everything from a single keyboard shortcut:
-`train qwen3.5 r8` or `quantize quarot` parse into argument chips and fire a
-run.
+Press ⌘K, type `train` and press Return to open **Train**. Review the
+settings and choose **Train adapter** when you’re ready to start.
 
 ---
 
