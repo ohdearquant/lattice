@@ -452,7 +452,8 @@ also support `wordpiece-vocab-txt`, `bpe-vocab-json`, `bpe-vocab-txt` and
 
 `TextEmbeddingPlan::load()` keeps its cost. `load_identified()` reads the weights
 once more for Full evidence from the same open backing used to assemble the model.
-Never reopen the file by path for this pass.
+Never reopen the file by path for this pass. As D1 states, this pass does not guard
+against in-place modification of the open file.
 Bind one ID at load. A cloned handle retains that binding across path replacement.
 `TextEmbeddingHandle::encode_batch_identified` returns the ordered vectors from one
 batch call and one space identity.
