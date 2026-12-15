@@ -145,6 +145,81 @@ final class ModelLibraryTests: XCTestCase {
 
     private let qwen3 = #"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}"#
 
+    @MainActor
+    func testSearchByActionUsesTheCatalogAndCurrentFilter() {
+        let chat = curatedCatalog.filter { !$0.isEmbedding }.map(\.id)
+        let text = curatedCatalog.filter(\.isEmbedding).map(\.id)
+        let bert = curatedCatalog.filter { $0.purpose == .bert }.map(\.id)
+        for query in ["Train", "Trai", "Quan", "QUANTIZE", "  compare\nIMAGES", "image comparison", "image", "Serve host", "Chat Serve"] {
+            XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), chat, query)
+        }
+        for query in ["Serve encoder", "Embeddings serve", "Serve Embed"] {
+            XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), bert, query)
+        }
+        XCTAssertEqual(GetModelsSheet.search("Serve", in: []).catalog.map(\.id), chat + bert)
+        XCTAssertEqual(GetModelsSheet.search("Embed", in: [], filter: .embed).catalog.map(\.id), text)
+        XCTAssertEqual(GetModelsSheet.search("Inspect", in: []).catalog.map(\.id), curatedCatalog.map(\.id))
+        XCTAssertEqual(GetModelsSheet.search("embed MiniLM L6", in: []).catalog.map(\.id), ["all-minilm-l6-v2"])
+        XCTAssertTrue(GetModelsSheet.search("train", in: [], filter: .embed).catalog.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("serve images", in: []).catalog.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("Train impossible", in: []).catalog.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("", in: [], filter: .local).catalog.isEmpty)
+    }
+
+    @MainActor
+    func testRepositoryQueryKeepsTheOpenRowAfterDownload() throws {
+        for entry in curatedCatalog {
+            let name = entry.id
+            let tokenizer = name == "all-minilm-l6-v2" || name.hasPrefix("bge-") ? "vocab.txt" : "tokenizer.json"
+            let model = try inspect(name, "{}", tokenizer: tokenizer)
+            let query = entry.repo.uppercased()
+            XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), [name])
+            let installed = GetModelsSheet.search(query, in: [model])
+            XCTAssertTrue(installed.catalog.isEmpty, name)
+            XCTAssertEqual(installed.local.map(\.model.id), [model.id])
+            XCTAssertEqual(installed.local.first?.entry?.source, entry.source)
+            XCTAssertEqual(GetModelsSheet.search(query, in: [model], filter: .local).local.count, 1)
+        }
+    }
+
+    @MainActor
+    func testLocalTaskSearchUsesDetectedActionsDespiteNamesAndDescriptions() throws {
+        let base = try inspect("multilingual-e5-small", #"""
+        {"model_type":"qwen3_5","num_hidden_layers":24,"vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#)
+        var copy = try inspect("train-quantize-images", nil)
+        copy.format = .q4
+        let encoder = try inspect("all-minilm-l6-v2", nil, tokenizer: "vocab.txt")
+        let other = try inspect("qwen3.5-2b", #"{"model_type":"qwen3_5","num_hidden_layers":32}"#)
+        let models = [encoder, other, copy, base]
+        for query in ["train", "compare images", "image", "images"] {
+            let result = GetModelsSheet.search(query, in: models)
+            XCTAssertEqual(result.local.map(\.model.id), [base.id], query)
+            XCTAssertNil(result.local.first?.entry)
+        }
+        let wrong = GetModelsSheet.search("intfloat/multilingual-e5-small", in: models)
+        XCTAssertTrue(wrong.local.isEmpty && wrong.catalog.isEmpty)
+        XCTAssertEqual(GetModelsSheet.search("serve encoder", in: models).local.map(\.model.id), [encoder.id])
+        XCTAssertEqual(GetModelsSheet.search("serve host", in: models).local.count, 3)
+        XCTAssertEqual(GetModelsSheet.search("quantize", in: models).local.count, 2)
+        XCTAssertEqual(GetModelsSheet.search("Q4", in: [copy]).local.first?.id, copy.id)
+        XCTAssertEqual(GetModelsSheet.search("train-quantize", in: models).local.first?.id, copy.id)
+        XCTAssertTrue(GetModelsSheet.search("Q4", in: [copy], filter: .embed).local.isEmpty)
+        let local = GetModelsSheet.search(" \n", in: models, filter: .local)
+        XCTAssertEqual(local.local.map(\.id), [copy.id, other.id, base.id, encoder.id])
+        XCTAssertTrue(local.catalog.isEmpty)
+
+        let renamed = try inspect("qwen3.5-2b", #"{"model_type":"bert"}"#)
+        let row = try XCTUnwrap(GetModelsSheet.search("2b", in: [renamed], filter: .embed).local.first)
+        XCTAssertNil(row.entry)
+        for query in ["chat", "train", "embed", "embedding", "serve", "Qwen/Qwen3.5-2B"] {
+            let result = GetModelsSheet.search(query, in: [renamed])
+            XCTAssertTrue(result.local.isEmpty, query)
+            XCTAssertFalse(result.catalog.contains { $0.id == renamed.name }, query)
+        }
+    }
+
     func testQwen3EmbeddingUsesCatalogTask() throws {
         let encoder = try inspect("Qwen3-Embedding-0.6B", qwen3)
         XCTAssertTrue(encoder.canEmbedText)
