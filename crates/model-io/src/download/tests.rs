@@ -2341,52 +2341,82 @@ fn snapshot_redirects_are_checked_before_connecting() {
         run(url, "never", false);
     }
     let cdn = "https://us.aws.cdn.hf.co/file";
-    for ip in [
-        "10.0.0.1",
-        "100.64.0.1",
-        "172.31.255.255",
-        "::ffff:127.0.0.1",
-        "::127.0.0.1",
-        "64:ff9b::7f00:1",
-        "64:ff9b:1:101::1",
-        "64:ff9b:1::808:808",
-        "2002:a00:1::",
-        "fc00::1",
-        "::",
-        "::1",
-        "ff02::1",
-        "fe80::1",
-        "192.0.0.8",
-        "192.0.2.1",
-        "192.88.99.2",
-        "169.254.0.1",
-        "198.18.0.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "224.0.0.1",
-        "0.0.0.0",
-        "2001:db8::1",
-        "2001:1::4",
-        "2001:2::1",
-        "3fff:fff::1",
-        "8.8.8.8 127.0.0.1",
-    ] {
-        run(cdn, ip, false);
+    // IANA IPv4 and IPv6 Special-Purpose Address Space, snapshot 2026-12-14.
+    // Test the enclosing blocks outside their exceptions. Retired blocks and
+    // Teredo have no affirmative global flag and stay excluded.
+    let registry = [
+        ("0.0.0.1", false),            // 0.0.0.0/8 Current network (RFC 791)
+        ("0.0.0.0", false),            // 0.0.0.0/32 Current host (RFC 1122)
+        ("10.0.0.1", false),           // 10.0.0.0/8 Private (RFC 1918)
+        ("100.64.0.1", false),         // 100.64.0.0/10 Shared (RFC 6598)
+        ("127.0.0.1", false),          // 127.0.0.0/8 Loopback (RFC 1122)
+        ("169.254.0.1", false),        // 169.254.0.0/16 Link local (RFC 3927)
+        ("172.31.255.255", false),     // 172.16.0.0/12 Private (RFC 1918)
+        ("192.0.0.11", false),         // 192.0.0.0/24 IETF protocols (RFC 6890)
+        ("192.0.0.1", false),          // 192.0.0.0/29 Service continuity (RFC 7335)
+        ("192.0.0.8", false),          // 192.0.0.8/32 Dummy address (RFC 7600)
+        ("192.0.0.9", true),           // 192.0.0.9/32 PCP anycast (RFC 7723)
+        ("192.0.0.10", true),          // 192.0.0.10/32 TURN anycast (RFC 8155)
+        ("192.0.0.170", false),        // 192.0.0.170/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.0.171", false),        // 192.0.0.171/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.2.1", false),          // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+        ("192.31.196.1", true),        // 192.31.196.0/24 AS112 (RFC 7535)
+        ("192.52.193.1", true),        // 192.52.193.0/24 AMT (RFC 7450)
+        ("192.88.99.1", false),        // 192.88.99.0/24 Retired 6to4 relay (RFC 7526)
+        ("192.88.99.2", false),        // 192.88.99.2/32 6a44 relay (RFC 6751)
+        ("192.168.0.1", false),        // 192.168.0.0/16 Private (RFC 1918)
+        ("192.175.48.1", true),        // 192.175.48.0/24 AS112 delegation (RFC 7534)
+        ("198.18.0.1", false),         // 198.18.0.0/15 Benchmarking (RFC 2544)
+        ("198.51.100.1", false),       // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+        ("203.0.113.1", false),        // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
+        ("240.0.0.1", false),          // 240.0.0.0/4 Reserved (RFC 1112)
+        ("255.255.255.255", false),    // 255.255.255.255/32 Limited broadcast (RFC 8190, 919)
+        ("::1", false),                // ::1/128 Loopback (RFC 4291)
+        ("::", false),                 // ::/128 Unspecified (RFC 4291)
+        ("64:ff9b:1:101::1", false),   // 64:ff9b:1::/48 Local translation (RFC 8215)
+        ("64:ff9b:1::808:808", false), // A public tail cannot identify the translation prefix.
+        ("100::1", false),             // 100::/64 Discard (RFC 6666)
+        ("100:0:0:1::1", false),       // 100:0:0:1::/64 Dummy prefix (RFC 9780)
+        ("2001:1::4", false),          // 2001::/23 IETF protocols (RFC 2928)
+        ("2001::1", false),            // 2001::/32 Teredo (RFC 4380, 8190)
+        ("2001:1::1", true),           // 2001:1::1/128 PCP anycast (RFC 7723)
+        ("2001:1::2", true),           // 2001:1::2/128 TURN anycast (RFC 8155)
+        ("2001:1::3", true),           // 2001:1::3/128 DNS-SD anycast (RFC 9665)
+        ("2001:2::1", false),          // 2001:2::/48 Benchmarking (RFC 5180, erratum 1752)
+        ("2001:3::1", true),           // 2001:3::/32 AMT (RFC 7450)
+        ("2001:4:112::1", true),       // 2001:4:112::/48 AS112 (RFC 7535)
+        ("2001:10::1", false),         // 2001:10::/28 Retired ORCHID (RFC 4843)
+        ("2001:20::1", true),          // 2001:20::/28 ORCHIDv2 (RFC 7343)
+        ("2001:3f::1", true),          // 2001:30::/28 Drone IDs (RFC 9374)
+        ("2001:db8::1", false),        // 2001:db8::/32 Documentation (RFC 3849)
+        ("2620:4f:8000::1", true),     // 2620:4f:8000::/48 AS112 delegation (RFC 7534)
+        ("3fff:fff::1", false),        // 3fff::/20 Documentation (RFC 9637)
+        ("5f00::1", false),            // 5f00::/16 SRv6 (RFC 9602)
+        ("fc00::1", false),            // fc00::/7 Unique local (RFC 4193, 8190)
+        ("fe80::1", false),            // fe80::/10 Link local (RFC 4291)
+    ];
+    // ADR-103 uses the embedded IPv4 decision even when the outer flag is
+    // false (mapped), true (well-known NAT64) or unspecified (6to4).
+    // The compatible form is covered by the same rule outside the registry.
+    let embedded = [
+        ("::ffff:127.0.0.1", false), // ::ffff:0:0/96 IPv4-mapped (RFC 4291)
+        ("::ffff:8.8.8.8", true),
+        ("::127.0.0.1", false), // ::/96 IPv4-compatible (RFC 4291)
+        ("::8.8.8.8", true),
+        ("64:ff9b::7f00:1", false), // 64:ff9b::/96 NAT64 (RFC 6052)
+        ("64:ff9b::808:808", true),
+        ("2002:a00:1::", false), // 2002::/16 6to4 (RFC 3056)
+        ("2002:808:808::", true),
+    ];
+    for (ip, allowed) in registry.into_iter().chain(embedded) {
+        assert_eq!(global_unicast(ip.parse().unwrap()), allowed, "{ip}");
+        run(cdn, ip, allowed);
     }
-    for ip in [
-        "1.1.1.1",
-        "::ffff:8.8.8.8",
-        "::8.8.8.8",
-        "2002:808:808::",
-        "64:ff9b::808:808",
-        "192.0.0.9",
-        "2606:4700:4700::1111",
-        "2001:3::1",
-        "2001:20::1",
-        "2001:3f::1",
-    ] {
-        run(cdn, ip, true);
-    }
+    run(cdn, "224.0.0.1", false);
+    run(cdn, "ff02::1", false);
+    run(cdn, "8.8.8.8 127.0.0.1", false);
+    run(cdn, "1.1.1.1", true);
+    run(cdn, "2606:4700:4700::1111", true);
     run("https://HF.CO:443/file", "8.8.8.8", true);
     run("https://cdn.huggingface.co/file", "1.1.1.1", true);
 }
