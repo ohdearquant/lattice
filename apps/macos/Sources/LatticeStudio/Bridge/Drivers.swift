@@ -490,7 +490,16 @@ struct EmbedConfig: Equatable {
         return env
     }
 
-    /// The exact argument array passed to the subprocess.
+    @MainActor
+    func prepare(_ base: LaunchSpec) async -> LaunchSpec {
+        var spec = base
+        spec.arguments += args
+        if alignment == nil, await EmbedHelp.offersTokenCounts(base) {
+            spec.arguments.append("--token-counts")
+        }
+        return spec
+    }
+
     var args: [String] {
         if alignment != nil {
             return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
@@ -523,6 +532,10 @@ struct EmbedConfig: Equatable {
               let ms = result.ms, ms.isFinite, ms >= 0,
               let matrix = result.cosine, matrix.count == count,
               let preview = result.preview, preview.count == count else { return false }
+        if let counts = result.token_counts {
+            guard alignment == nil, counts.count == count,
+                  counts.allSatisfy({ $0.embedded > 0 && $0.embedded <= $0.before_truncation }) else { return false }
+        }
         return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
             && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
     }
@@ -649,8 +662,13 @@ extension AppStore {
             } else if let error = await Task.detached(operation: { config.imageError() }).value {
                 run.failureReason = error
             } else if !run.cancelled {
-                launch(.embed, args: config.args, kind: .embed, model: config.model, prepared: run)
-                if run.status != .failed { return }
+                var spec = await Task.detached { LatticeBridge.launchSpec(.embed, args: []) }.value
+                if let base = spec, !run.cancelled { spec = await config.prepare(base) }
+                if !run.cancelled {
+                    launch(.embed, args: spec?.arguments ?? config.args, kind: .embed,
+                           model: config.model, prepared: run, resolved: spec)
+                    if run.status != .failed { return }
+                }
             }
             finish(run, code: 1)
         }
