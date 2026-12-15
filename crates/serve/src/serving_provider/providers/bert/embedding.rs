@@ -271,12 +271,53 @@ mod tests {
             .unwrap()
     }
 
+    fn identity_fixture(parent: &std::path::Path) -> PathBuf {
+        let path = fixture(parent, "bge-small-en-v1.5");
+        // Fix the exact bytes independently of the fixture serializer's float spelling.
+        fs::write(path.join("config.json"), br#"{"model_type":"bert","vocab_size":10,"hidden_size":384,"num_hidden_layers":1,"num_attention_heads":6,"intermediate_size":16,"max_position_embeddings":16,"type_vocab_size":2,"layer_norm_eps":0.00001}"#).unwrap();
+        path
+    }
+
+    #[test]
+    fn text_identity_keeps_both_length_probes_on_wordpiece_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = identity_fixture(temp.path());
+        let inputs = input_strings();
+        let ordinary = || plan_text_embeddings(&path, None).unwrap().load().unwrap();
+        let expected = ordinary().encode_batch(&inputs).unwrap();
+
+        fs::write(path.join("tokenizer.json"), b"{}").unwrap();
+        let model = BertModel::from_directory_with_report(&path).unwrap();
+        let report = model.load_report().unwrap();
+        assert_eq!(report.tokenizer_format(), "wordpiece-vocab-txt");
+        let [json, first, second, vocab] = report.tokenizer() else {
+            panic!("expected JSON, both length probes and the vocabulary")
+        };
+        assert_eq!(json.0, "read.0/tokenizer.json");
+        assert_eq!(first.0, "read.1/config.json");
+        assert_eq!(second.0, "read.2/config.json");
+        assert_eq!(vocab.0, "read.3/vocab.txt");
+        assert_eq!(&first.1, report.config());
+        assert_eq!(first.1, second.1);
+
+        assert_eq!(ordinary().encode_batch(&inputs).unwrap(), expected);
+        let (vectors, identity, _) = identified(&path, None)
+            .encode_batch_identified(&inputs)
+            .unwrap();
+        assert_eq!(vectors, expected);
+        let EmbeddingSpaceIdentity::Known(id) = identity else {
+            panic!("missing Full identity")
+        };
+        assert_eq!(
+            id.to_string(),
+            "lattice-embedding-space:v1:full:sha256:c03257b246af765d2ff09e7b9613b4f18375bf7a2255fd7d4238e680fd9c1256"
+        );
+    }
+
     #[test]
     fn text_identity_preserves_order_and_is_bound_to_the_loaded_checkpoint() {
         let temp = tempfile::tempdir().unwrap();
-        let path = fixture(temp.path(), "bge-small-en-v1.5");
-        // Fix the exact bytes independently of the fixture serializer's float spelling.
-        fs::write(path.join("config.json"), br#"{"model_type":"bert","vocab_size":10,"hidden_size":384,"num_hidden_layers":1,"num_attention_heads":6,"intermediate_size":16,"max_position_embeddings":16,"type_vocab_size":2,"layer_norm_eps":0.00001}"#).unwrap();
+        let path = identity_fixture(temp.path());
         let inputs = input_strings();
         let ordinary = plan_text_embeddings(&path, None).unwrap().load().unwrap();
         let (expected, absent, cpu) = ordinary.encode_batch_identified(&inputs).unwrap();
@@ -303,12 +344,7 @@ mod tests {
         assert_eq!(backend, None);
 
         fs::rename(&path, temp.path().join("previous")).unwrap();
-        let replacement = fixture(temp.path(), "bge-small-en-v1.5");
-        fs::copy(
-            temp.path().join("previous/config.json"),
-            replacement.join("config.json"),
-        )
-        .unwrap();
+        let replacement = identity_fixture(temp.path());
         let weights = replacement.join("model.safetensors");
         let mut data = fs::read(&weights).unwrap();
         // Flip the last output LayerNorm bias sign, preserving the header.
