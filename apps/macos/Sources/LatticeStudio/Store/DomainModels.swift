@@ -54,6 +54,11 @@ enum ModelFormat: String, Equatable {
     var isQuantized: Bool { self == .q4 || self == .quarot }
 }
 
+enum ImageEncoder: Equatable {
+    case qwen(Int)
+    case gemma
+}
+
 struct ModelInfo: Identifiable, Equatable {
     var id: String { path.path }
     var name: String
@@ -77,7 +82,7 @@ struct ModelInfo: Identifiable, Equatable {
     var isEmbedding: Bool = false
     var adapters: [AdapterInfo] = []
     var canTrain = false
-    var imageAlignment: Int?
+    var imageEncoder: ImageEncoder?
 
     func supportsChat(useGPU: Bool) -> Bool {
         !isEmbedding && (format == .bf16 || (useGPU && format.isQuantized))
@@ -134,9 +139,16 @@ struct ModelInfo: Identifiable, Equatable {
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
 
+    var embedPickerTitle: String { catalogMatch?.title ?? name }
+
+    private var catalogMatch: CuratedModel? {
+        let slug = name.lowercased()
+        return curatedCatalog.first { $0.id == slug && $0.isEmbedding == isEmbedding }
+    }
+
     private var encoder: CuratedModel? {
         guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
-        return curatedCatalog.first { $0.isEmbedding && $0.id == name.lowercased() }
+        return catalogMatch
     }
 }
 

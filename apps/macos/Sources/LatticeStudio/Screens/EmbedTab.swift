@@ -31,7 +31,7 @@ struct EmbedTab: View {
                         Label(photos ? "Choose a vision model" : "Add a text encoder",
                               systemImage: photos ? "photo.stack" : "text.viewfinder")
                     } description: {
-                        Text(photos ? "Get Qwen3.5 · 0.8B from the model library, then choose Compare images from its menu."
+                        Text(photos ? "In the model library, choose Compare images from a vision model’s menu. Try Qwen3.5 · 0.8B."
                              : "Start with MiniLM L6 (about 90 MB) or try EmbeddingGemma 2 for 768 dimensions.")
                     } actions: {
                         Button("Open model library") { store.getModelsPresented = true }
@@ -73,15 +73,14 @@ struct EmbedTab: View {
                         }
                     })) {
                         ForEach(store.embedModels) { model in
-                            Text(curatedCatalog.first { $0.id == model.name.lowercased() }?.title ?? model.name)
-                                .tag(model.path)
+                            Text(model.embedPickerTitle).tag(model.path)
                         }
                     }
                     Spacer()
                     Button("Library…") { store.getModelsPresented = true }
                 }
-                if let alignment = request.alignment {
-                    images(alignment)
+                if let encoder = request.imageEncoder {
+                    images(encoder)
                 } else {
                     HStack {
                         Text("One phrase per line, up to eight").foregroundStyle(Theme.Palette.inkDim)
@@ -122,16 +121,20 @@ struct EmbedTab: View {
         }
     }
 
-    @ViewBuilder private func images(_ alignment: Int) -> some View {
+    @ViewBuilder private func images(_ encoder: ImageEncoder) -> some View {
+        let requirement = switch encoder {
+        case .qwen(let alignment): "Both sides must be divisible by \(alignment) pixels."
+        case .gemma: "Up to 64 MiB each. Images are resized automatically."
+        }
         HStack {
             Button(store.embedImages.isEmpty ? "Choose images…" : "Change images…") {
                 let panel = NSOpenPanel()
                 panel.allowedContentTypes = [.png, .jpeg]
-                panel.message = "Choose up to eight images. Width and height must be multiples of \(alignment)."
+                panel.message = "Choose up to eight images. \(requirement)"
                 panel.allowsMultipleSelection = true
                 if panel.runModal() == .OK { store.embedImages = panel.urls }
             }
-            Text("PNG or JPEG · both sides divisible by \(alignment) pixels")
+            Text("PNG or JPEG · \(requirement)")
                 .foregroundStyle(Theme.Palette.inkDim)
         }
         ForEach(Array(store.embedImages.prefix(8).enumerated()), id: \.offset) { i, url in
@@ -139,14 +142,29 @@ struct EmbedTab: View {
                 .lineLimit(1).truncationMode(.middle).help(url.path)
         }
         TextField("Optional prompt for every image", text: $store.embedPrompt)
-        Picker("Pooling", selection: $store.embedLastToken) {
-            Text("Mean visual").tag(false)
-            Text("Last token").tag(true)
-        }.pickerStyle(.segmented)
-        Text(store.embedLastToken
-            ? "Use the last token, including the effect of any prompt."
-            : "Average the positions that represent the image. Use this for visual similarity.")
-            .foregroundStyle(Theme.Palette.inkDim)
+        if case .qwen = encoder {
+            Picker("Pooling", selection: $store.embedLastToken) {
+                Text("Mean visual").tag(false)
+                Text("Last token").tag(true)
+            }.pickerStyle(.segmented)
+            Text(store.embedLastToken
+                ? "Use the last token, including the effect of any prompt."
+                : "Average the positions that represent the image. Use this for visual similarity.")
+                .foregroundStyle(Theme.Palette.inkDim)
+        }
+    }
+}
+
+extension LatticeEvent.EmbedDone {
+    func cutNotice(for pair: (Int, Int)) -> String? {
+        guard let counts = token_counts, counts.indices.contains(pair.0), counts.indices.contains(pair.1) else { return nil }
+        let cuts = [pair.0, pair.1].compactMap { i -> String? in
+            guard counts[i].embedded < counts[i].before_truncation else { return nil }
+            return "Item \(i + 1) was cut to \(counts[i].embedded) tokens."
+        }
+        guard !cuts.isEmpty else { return nil }
+        let scope = cuts.count == 1 ? "that limit" : "those limits"
+        return cuts.joined(separator: " ") + " Text beyond \(scope) didn’t count toward this score."
     }
 }
 
@@ -154,6 +172,7 @@ private struct Comparison: View {
     let result: LatticeEvent.EmbedDone
     let labels: [String]
     @State private var selected: (Int, Int)?
+    @State private var showTokenCounts = false
 
     var body: some View {
         OpaquePanel {
@@ -180,11 +199,26 @@ private struct Comparison: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    if let notice = result.cutNotice(for: pair) {
+                        Label(notice, systemImage: "scissors")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     matrix(scores, pair)
                     Text("Select a cell to inspect two items. Scores near 1 mean more alike. Zero means the vectors are perpendicular. Negative scores point in opposing directions. Compare within this run.")
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
+                }
+                if let counts = result.token_counts {
+                    Toggle("Show token counts", isOn: $showTokenCounts).toggleStyle(.checkbox)
+                    if showTokenCounts {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(counts.indices, id: \.self) { i in
+                                Text("Item \(i + 1) used \(counts[i].embedded) of \(counts[i].before_truncation) tokens")
+                            }
+                            Text("Counts include any special tokens added during tokenization.").foregroundStyle(Theme.Palette.inkDim)
+                        }
+                    }
                 }
                 if let rows = result.preview {
                     DisclosureGroup("Vector preview · first \(min(8, result.dims)) values") {
