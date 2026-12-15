@@ -2037,19 +2037,21 @@ mod imp {
         body: Body,
     ) -> Response {
         let timer = Instant::now();
-        const ROUTE: &str = "/v1/embeddings";
-        if let Err(err) = lattice_serve::serve::require_json_content_type(&headers) {
+        let record = |status, prompt_tokens, error_code| {
             emit_serve_event(
                 &s.metrics,
                 "POST",
-                ROUTE,
-                415,
-                None,
+                "/v1/embeddings",
+                status,
+                prompt_tokens,
                 None,
                 timer.elapsed().as_secs_f64() * 1000.0,
                 false,
-                Some(err.code()),
+                error_code,
             );
+        };
+        if let Err(err) = lattice_serve::serve::require_json_content_type(&headers) {
+            record(415, None, Some(err.code()));
             return err.into_response();
         }
         let body = match to_bytes(body, REQUEST_BODY_LIMIT_BYTES).await {
@@ -2062,17 +2064,7 @@ mod imp {
                 } else {
                     (StatusCode::BAD_REQUEST, "invalid_request")
                 };
-                emit_serve_event(
-                    &s.metrics,
-                    "POST",
-                    ROUTE,
-                    status.as_u16(),
-                    None,
-                    None,
-                    timer.elapsed().as_secs_f64() * 1000.0,
-                    false,
-                    Some(code),
-                );
+                record(status.as_u16(), None, Some(code));
                 return err_response(
                     status,
                     if is_length_limit {
@@ -2087,17 +2079,7 @@ mod imp {
         let req: TextEmbeddingsRequest = match serde_json::from_slice(&body) {
             Ok(req) => req,
             Err(_) => {
-                emit_serve_event(
-                    &s.metrics,
-                    "POST",
-                    ROUTE,
-                    400,
-                    None,
-                    None,
-                    timer.elapsed().as_secs_f64() * 1000.0,
-                    false,
-                    Some("invalid_request_body"),
-                );
+                record(400, None, Some("invalid_request_body"));
                 return err_response(
                     StatusCode::BAD_REQUEST,
                     "invalid request body",
@@ -2106,48 +2088,18 @@ mod imp {
             }
         };
         if let Err(err) = check_embeddings_unsupported_fields(&req) {
-            emit_serve_event(
-                &s.metrics,
-                "POST",
-                ROUTE,
-                400,
-                None,
-                None,
-                timer.elapsed().as_secs_f64() * 1000.0,
-                false,
-                Some(err.code()),
-            );
+            record(400, None, Some(err.code()));
             return err.into_response();
         }
         let texts = match parse_embeddings_input(&req.input) {
             Ok(texts) => texts,
             Err(err) => {
-                emit_serve_event(
-                    &s.metrics,
-                    "POST",
-                    ROUTE,
-                    400,
-                    None,
-                    None,
-                    timer.elapsed().as_secs_f64() * 1000.0,
-                    false,
-                    Some(err.code()),
-                );
+                record(400, None, Some(err.code()));
                 return err.into_response();
             }
         };
         let Some(embedding) = s.embedding.clone() else {
-            emit_serve_event(
-                &s.metrics,
-                "POST",
-                ROUTE,
-                503,
-                None,
-                None,
-                timer.elapsed().as_secs_f64() * 1000.0,
-                false,
-                Some("embedding_model_not_loaded"),
-            );
+            record(503, None, Some("embedding_model_not_loaded"));
             return lattice_serve::serve::ApiError::EmbeddingModelNotLoaded {
                 message: "no embedding model is loaded; start lattice_serve with \
                           --embedding-model <dir>"
@@ -2157,83 +2109,37 @@ mod imp {
         };
         if let Err(err) = check_embeddings_model(req.model.as_deref(), embedding.model_id.as_ref())
         {
-            emit_serve_event(
-                &s.metrics,
-                "POST",
-                ROUTE,
-                400,
-                None,
-                None,
-                timer.elapsed().as_secs_f64() * 1000.0,
-                false,
-                Some(err.code()),
-            );
+            record(400, None, Some(err.code()));
             return err.into_response();
         }
 
         let embedding_model_id = embedding.model_id.clone();
         let token_counts = embedding.service.count_batch(&texts);
-        let item_token_counts: Vec<usize> = token_counts.iter().map(|t| t.embedded).collect();
-        let item_pre_truncation_counts: Vec<usize> =
-            token_counts.iter().map(|t| t.pre_truncation).collect();
-        let prompt_tokens: usize = item_token_counts.iter().sum();
-        // Checked per item before encoding: the tokenizer truncates to its
-        // own limit, so the guard must compare the pre-truncation count.
-        // See `check_embeddings_item_fits_window`'s
-        // doc comment. The guard tests `pre_truncation_len`, not
-        // `real_length`: the tokenizer's own `max_seq_len` truncation runs
-        // first, so `real_length` can never exceed it and the guard would be
-        // unsatisfiable whenever `max_seq_len <= max_position_embeddings`.
-        let max_position_embeddings = embedding.service.max_context();
-        if let Some((index, &token_count)) = item_pre_truncation_counts
-            .iter()
-            .enumerate()
-            .find(|&(_, &count)| count > max_position_embeddings)
-        {
-            let err =
-                check_embeddings_item_fits_window(index, token_count, max_position_embeddings)
-                    .unwrap_err();
-            emit_serve_event(
-                &s.metrics,
-                "POST",
-                ROUTE,
-                400,
-                Some(prompt_tokens),
-                None,
-                timer.elapsed().as_secs_f64() * 1000.0,
-                false,
-                Some(err.code()),
-            );
-            return err.into_response();
+        // Even an early rejection reports the embedded total for the entire batch.
+        let prompt_tokens: usize = token_counts.iter().map(|t| t.embedded).sum();
+        // Checked per item before encoding. The guard tests the pre-truncation
+        // count, not `real_length`: the tokenizer's own `max_seq_len`
+        // truncation runs first, so `real_length` can never exceed it and the
+        // guard would be unsatisfiable whenever
+        // `max_seq_len <= max_position_embeddings`. See
+        // `check_embeddings_item_fits_window`'s doc comment.
+        let window = embedding.service.max_context();
+        for (index, counts) in token_counts.into_iter().enumerate() {
+            if let Err(err) =
+                check_embeddings_item_fits_window(index, counts.pre_truncation, window)
+            {
+                record(400, Some(prompt_tokens), Some(err.code()));
+                return err.into_response();
+            }
         }
         if let Err(err) = check_embeddings_total_tokens(prompt_tokens) {
-            emit_serve_event(
-                &s.metrics,
-                "POST",
-                ROUTE,
-                400,
-                Some(prompt_tokens),
-                None,
-                timer.elapsed().as_secs_f64() * 1000.0,
-                false,
-                Some(err.code()),
-            );
+            record(400, Some(prompt_tokens), Some(err.code()));
             return err.into_response();
         }
         let admission_permit = match try_acquire_embedding_slot(&embedding.admission) {
             Ok(permit) => permit,
             Err(err) => {
-                emit_serve_event(
-                    &s.metrics,
-                    "POST",
-                    ROUTE,
-                    503,
-                    Some(prompt_tokens),
-                    None,
-                    timer.elapsed().as_secs_f64() * 1000.0,
-                    false,
-                    Some(err.code()),
-                );
+                record(503, Some(prompt_tokens), Some(err.code()));
                 return err.into_response();
             }
         };
@@ -2245,17 +2151,7 @@ mod imp {
         let vectors = match encode_result {
             Ok(Ok(vectors)) => vectors,
             Ok(Err(err)) => {
-                emit_serve_event(
-                    &s.metrics,
-                    "POST",
-                    ROUTE,
-                    500,
-                    Some(prompt_tokens),
-                    None,
-                    timer.elapsed().as_secs_f64() * 1000.0,
-                    false,
-                    Some("internal_error"),
-                );
+                record(500, Some(prompt_tokens), Some("internal_error"));
                 return err_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("embedding generation failed: {err}"),
@@ -2263,17 +2159,7 @@ mod imp {
                 );
             }
             Err(join_err) => {
-                emit_serve_event(
-                    &s.metrics,
-                    "POST",
-                    ROUTE,
-                    500,
-                    Some(prompt_tokens),
-                    None,
-                    timer.elapsed().as_secs_f64() * 1000.0,
-                    false,
-                    Some("internal_error"),
-                );
+                record(500, Some(prompt_tokens), Some("internal_error"));
                 return err_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &format!("embedding worker task failed: {join_err}"),
@@ -2284,17 +2170,7 @@ mod imp {
 
         let body =
             build_embeddings_response(embedding_model_id.as_ref(), &vectors, prompt_tokens as u64);
-        emit_serve_event(
-            &s.metrics,
-            "POST",
-            ROUTE,
-            200,
-            Some(prompt_tokens),
-            None,
-            timer.elapsed().as_secs_f64() * 1000.0,
-            false,
-            None,
-        );
+        record(200, Some(prompt_tokens), None);
         Json(body).into_response()
     }
 
