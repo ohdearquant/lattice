@@ -973,10 +973,8 @@ impl BertModel {
             self.config.layer_norm_eps,
         );
 
-        let mut qkv = vec![0.0f32; used_hidden * 3];
-        let mut concat = vec![0.0f32; used_hidden];
-        let mut attn_out = vec![0.0f32; used_hidden];
-        let mut ffn_intermediate = vec![0.0f32; used_intermediate];
+        // The FFN reuses QKV and concat.
+        let mut work = vec![0.0f32; (4 * used_hidden).max(used_intermediate)];
         let mut temp = vec![0.0f32; used_hidden];
         let max_seq_len = cu_seqlens
             .windows(2)
@@ -993,6 +991,7 @@ impl BertModel {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
 
+            let (qkv, concat) = work[..4 * used_hidden].split_at_mut(3 * used_hidden);
             lattice_compute::__internal::multi_head_attention_batched_fused_qkv(
                 &hidden,
                 &bert_attention_projections(layer),
@@ -1002,9 +1001,9 @@ impl BertModel {
                 hidden_size,
                 num_heads,
                 head_dim,
-                &mut qkv,
-                &mut concat,
-                &mut attn_out,
+                qkv,
+                concat,
+                &mut temp,
                 &mut q_head,
                 &mut k_head,
                 &mut v_all_t,
@@ -1016,17 +1015,18 @@ impl BertModel {
 
             residual_add_layer_norm(
                 &mut hidden,
-                &attn_out,
+                &temp,
                 layer.attn_layer_norm_weight.data,
                 layer.attn_layer_norm_bias.data,
                 hidden_size,
                 self.config.layer_norm_eps,
             );
 
+            let intermediate = &mut work[..used_intermediate];
             matmul_bt(
                 &hidden,
                 layer.ffn_intermediate_weight.data,
-                &mut ffn_intermediate,
+                intermediate,
                 total,
                 hidden_size,
                 intermediate_size,
@@ -1040,14 +1040,14 @@ impl BertModel {
                 lora,
                 layer_idx,
                 &hidden,
-                &mut ffn_intermediate,
+                intermediate,
                 layer.ffn_intermediate_bias.data,
                 hidden_size,
                 intermediate_size,
             );
 
             matmul_bt(
-                &ffn_intermediate,
+                intermediate,
                 layer.ffn_output_weight.data,
                 &mut temp,
                 total,
@@ -1059,7 +1059,7 @@ impl BertModel {
                 lora,
                 layer_idx,
                 "ffn_output",
-                &ffn_intermediate,
+                intermediate,
                 &mut temp,
                 intermediate_size,
                 hidden_size,
