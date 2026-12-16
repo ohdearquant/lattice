@@ -130,6 +130,7 @@ Metal prefill problem, and the public benchmark measures exactly that.
    layer applies the temperature the checkpoint publishes (one value, or one per question kind) before the softmax
    and reports the value it used. This is the checkpoint's own calibration, not a lattice-fitted one; ADR-097
    decision 6 (no content-free prior division) is unchanged.
+   After the letter table resolves, the server logs the temperature and its source file to stderr once per load.
 6. **The wire layer is `/v1/systemone`, format-compatible with the public benchmark.** Request `{model, state,
    questions}` with kinds `choice` (2-255 options, each with criteria text), `noul` (yes/no), `score` (2-10 ordered
    levels); response `answers{key:{type, choice, probabilities}}` and `usage.input_tokens`. The prompt rendering for

@@ -171,8 +171,11 @@ async fn a_request_is_scored_by_the_worker_and_answered() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["model"], "decider-0.8b-v1");
     assert_eq!(body["answers"]["colour"]["choice"], "green", "{body}");
-    assert!(body["usage"]["input_tokens"].as_u64().expect("count") > 0);
-    assert_eq!(body["usage"]["output_tokens"], 0);
+    let usage = &body["usage"];
+    assert!(usage["input_tokens"].as_u64().expect("usage.input_tokens") > 0);
+    assert_eq!(usage["output_tokens"], 0, "usage.output_tokens");
+    assert_eq!(usage.as_object().expect("usage").len(), 2, "{body}");
+    assert_eq!(body.as_object().expect("response").len(), 3, "{body}");
 }
 
 #[tokio::test]
