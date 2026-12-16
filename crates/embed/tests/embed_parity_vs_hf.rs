@@ -606,12 +606,7 @@ async fn paraphrase_multilingual_minilm_l12_v2_parity_vs_hf() {
 // Qwen3-Embedding-0.6B parity test
 // ---------------------------------------------------------------------------
 
-// TODO(lattice#103): Qwen3-Embedding forward-pass divergence (cosine 0.948 on
-// whitespace input, 0.989 on "fox" even when tokens match HF exactly). Tracked
-// at https://github.com/ohdearquant/lattice/issues/103. Run with `--ignored` to
-// exercise. Remove this attribute once the bug is fixed.
 #[tokio::test]
-#[ignore = "Qwen3-Embedding forward-pass divergence — see lattice#103"]
 async fn qwen3_embedding_0_6b_parity_vs_hf() {
     let goldens = load_fixture("qwen3_embedding_0_6b.json");
 
@@ -623,7 +618,11 @@ async fn qwen3_embedding_0_6b_parity_vs_hf() {
     }
 
     // Set the env var so the service finds the model directory.
-    // SAFETY: single-threaded test setup; no concurrent env reads during set.
+    // SAFETY: set_var must not race another thread that reads or writes the
+    // environment. The release parity workflow runs this file with
+    // `--test-threads=1`, so no other test runs while the variable is set. A
+    // run with weights present and the default thread count has no such
+    // guarantee.
     unsafe {
         std::env::set_var("LATTICE_QWEN_MODEL_DIR", &qwen_model_dir);
     }
