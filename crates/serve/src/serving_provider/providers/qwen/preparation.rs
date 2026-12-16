@@ -1,25 +1,21 @@
 use crate::serve::ApiError;
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-use crate::serve::contract::normalize_request;
 use crate::serve::contract::{
     ChatRequest, GenerationDefaults, MaxTokensPolicy, NormalizedChatMessage, RequestedChatOptions,
-    ServeProfile, ValidatedChatRequest, apply_max_tokens_policy,
+    ServeProfile, ValidatedChatRequest, apply_max_tokens_policy, normalize_request,
     normalize_request_with_context_and_thinking, validate_temperature, validate_top_p,
 };
 use crate::serve::into_engine_chat_messages;
 use crate::serve::prepare::PreparedChatRequest;
 use crate::serve::prompt_adapter::PromptAdapter;
 use crate::serving_host::LatticeExecutionRequest;
-use crate::serving_preparation::PreparationHandle;
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-use crate::serving_preparation::RequestPreparation;
+use crate::serving_preparation::{PreparationHandle, RequestPreparation};
 use crate::serving_provider::providers::framed_prompt::refuse_reserved_characters;
 use lattice_inference::generation::GenerateConfig;
 use lattice_inference::model::qwen35_config::QWEN_CHAT_IM_END_TOKEN_ID;
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 use std::sync::Arc;
+
+use super::cpu::QwenCpuSource;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QwenPromptAdapter;
@@ -223,29 +219,54 @@ impl QwenChatDefaults {
     }
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-struct QwenPreparation {
-    tokenizer: Arc<BpeTokenizer>,
-    model_max_context: usize,
-    restore_empty_reasoning: bool,
+enum QwenPreparation {
+    Cpu(QwenCpuSource),
+    #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+    Worker {
+        tokenizer: Arc<BpeTokenizer>,
+        model_max_context: usize,
+        restore_empty_reasoning: bool,
+    },
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+impl QwenPreparation {
+    fn bpe_tokenizer(&self) -> &BpeTokenizer {
+        match self {
+            Self::Cpu(source) => source.tokenizer(),
+            #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+            Self::Worker { tokenizer, .. } => tokenizer,
+        }
+    }
+}
+
 impl RequestPreparation for QwenPreparation {
     fn tokenize_len(&self, prompt: &str) -> usize {
-        super::framed::framed_prompt_ids(&self.tokenizer, prompt).len()
+        super::framed::framed_prompt_ids(self.bpe_tokenizer(), prompt).len()
     }
 
     fn max_context(&self) -> usize {
-        self.model_max_context
+        match self {
+            Self::Cpu(source) => source.max_context(),
+            #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+            Self::Worker {
+                model_max_context, ..
+            } => *model_max_context,
+        }
     }
 
     fn tokenizer(&self) -> Option<&BpeTokenizer> {
-        Some(&self.tokenizer)
+        Some(self.bpe_tokenizer())
     }
 
     fn messages_history(&self) -> Option<bool> {
-        Some(self.restore_empty_reasoning)
+        Some(match self {
+            Self::Cpu(_) => false,
+            #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+            Self::Worker {
+                restore_empty_reasoning,
+                ..
+            } => *restore_empty_reasoning,
+        })
     }
 
     fn prepare_lattice_with_thinking(
@@ -256,14 +277,20 @@ impl RequestPreparation for QwenPreparation {
         max_tokens_cap: usize,
         vision_supported: bool,
     ) -> Result<(PreparedChatRequest, bool), ApiError> {
+        let profile = ServeProfile::lattice(model_id, max_tokens_cap);
+        let profile = match (self, vision_supported) {
+            (Self::Cpu(_), _) => profile.with_vision_support(false),
+            #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+            (Self::Worker { .. }, vision) => profile
+                .with_vision_support(vision)
+                .with_logprobs_support(false),
+        };
         prepare_chat_request_with_profile(
             req,
             defaults,
-            ServeProfile::lattice(model_id, max_tokens_cap)
-                .with_vision_support(vision_supported)
-                .with_logprobs_support(false),
+            profile,
             |prompt| self.tokenize_len(prompt),
-            || self.model_max_context,
+            || self.max_context(),
         )
     }
 
@@ -277,7 +304,7 @@ impl RequestPreparation for QwenPreparation {
         normalize_request(
             req,
             defaults,
-            ServeProfile::lattice_serve(model_id, self.model_max_context)
+            ServeProfile::lattice_serve(model_id, self.max_context())
                 .with_vision_support(vision_supported),
         )
     }
@@ -296,7 +323,7 @@ impl RequestPreparation for QwenPreparation {
         prepare_standalone_chat_request(
             req,
             defaults,
-            ServeProfile::lattice_serve(model_id, self.model_max_context)
+            ServeProfile::lattice_serve(model_id, self.max_context())
                 .with_vision_support(vision_supported),
         )
     }
@@ -329,31 +356,33 @@ impl RequestPreparation for QwenPreparation {
     }
 
     fn supports_adapters(&self) -> bool {
-        true
+        !matches!(self, Self::Cpu(_))
     }
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 impl PreparationHandle {
+    pub(super) fn qwen_cpu(source: QwenCpuSource) -> Self {
+        Self::new(Arc::new(QwenPreparation::Cpu(source)))
+    }
+
     #[cfg(test)]
     pub(crate) fn qwen(tokenizer: Arc<BpeTokenizer>, model_max_context: usize) -> Self {
         Self::qwen_with_history(tokenizer, model_max_context, false)
     }
 
+    #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
     pub(crate) fn qwen_with_history(
         tokenizer: Arc<BpeTokenizer>,
         model_max_context: usize,
         restore_empty_reasoning: bool,
     ) -> Self {
-        Self::new(Arc::new(QwenPreparation {
+        Self::new(Arc::new(QwenPreparation::Worker {
             tokenizer,
             model_max_context,
             restore_empty_reasoning,
         }))
     }
-}
 
-impl PreparationHandle {
     pub(crate) fn prepare_messages(
         &self,
         req: &ChatRequest,
