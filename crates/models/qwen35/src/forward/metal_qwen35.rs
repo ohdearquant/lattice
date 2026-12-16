@@ -1369,6 +1369,8 @@ mod inner {
     }
 
     #[cfg(test)]
+    mod decision_readout_tests;
+    #[cfg(test)]
     mod min_p_compact_sampling_tests;
 
     /// **Unstable**: output from chat completion; fields may expand with streaming and usage stats.
