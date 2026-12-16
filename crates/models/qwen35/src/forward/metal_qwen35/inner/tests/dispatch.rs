@@ -212,6 +212,10 @@ fn dispatch_matmul_q4_writes_all_rows() {
 /// widths 1 and 255, rows moved between the two output slots of a threadgroup,
 /// an activation read at a nonzero row offset, and disjoint output ranges
 /// whose guard words must stay untouched.
+///
+/// Without `LATTICE_METAL_TEST_ENFORCE` the test returns early and reports a
+/// pass when there is no Metal device or the fixture resolves a format other
+/// than Q8_0. Only a pass with that variable set shows the comparison ran.
 #[test]
 fn gathered_q8_head_rows_match_full_projection_bitwise() {
     let _gpu_guard = gpu_test_lock();
