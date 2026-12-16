@@ -617,16 +617,6 @@ async fn qwen3_embedding_0_6b_parity_vs_hf() {
         return;
     }
 
-    // Set the env var so the service finds the model directory.
-    // SAFETY: set_var must not race another thread that reads or writes the
-    // environment. The release parity workflow runs this file with
-    // `--test-threads=1`, so no other test runs while the variable is set. A
-    // run with weights present and the default thread count has no such
-    // guarantee.
-    unsafe {
-        std::env::set_var("LATTICE_QWEN_MODEL_DIR", &qwen_model_dir);
-    }
-
     let model = EmbeddingModel::Qwen3Embedding0_6B;
     let service = NativeEmbeddingService::with_model(model);
 
