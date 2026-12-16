@@ -190,11 +190,15 @@ fn embed_service_e5_tokenizer_parity() {
 /// P0-E1: Qwen BPE tokenizer used by NativeEmbeddingService appends EOS
 /// id=151643 (P0-T2 fix).
 ///
-/// Before the fix: 0/10 cases passed (EOS absent).
-/// After the fix: 10/10 cases pass.  These cases are a subset of those in
-/// `qwen3_embedding_0_6b_bpe_parity` in `audit_tokenizer_parity.rs`.
+/// Check five audit cases and the five sequences used for HF vector parity.
 #[test]
 fn embed_service_qwen_tokenizer_parity() {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        input: String,
+        input_ids: Vec<u32>,
+    }
+
     let dir = qwen_dir();
     let tok = load_tokenizer(&dir).unwrap_or_else(|e| {
         panic!(
@@ -233,4 +237,23 @@ fn embed_service_qwen_tokenizer_parity() {
             },
         ],
     );
+
+    let rows: [Row; 5] = serde_json::from_slice(include_bytes!(
+        "fixtures/embed_parity_v1/qwen3_embedding_0_6b.json"
+    ))
+    .unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        let case = i + 1;
+        let got = tok.tokenize(&row.input);
+        assert_eq!(
+            got.real_length,
+            row.input_ids.len(),
+            "Qwen HF row {case} length"
+        );
+        assert_eq!(
+            &got.input_ids[..got.real_length],
+            row.input_ids.as_slice(),
+            "Qwen HF row {case} input_ids"
+        );
+    }
 }
