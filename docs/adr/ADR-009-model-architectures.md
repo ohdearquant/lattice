@@ -80,7 +80,7 @@ Support **two primary model families** (BERT encoder and Qwen3 decoder) as first
 3. **Mean pool vs last-token pool**: BERT embedding is the mean of all non-padding token representations. Qwen3 embedding is the last non-padding token (EOS position). These require different pooling implementations in `src/pool.rs`. Using a wrong pooling function silently produces vectors of the right shape but wrong quality.
 4. **QKV fusion at load time (Qwen3)**: `QwenLayerWeights` stores `fused_qkv: Vec<f32>` (Q+K+V rows concatenated). For BERT, Q/K/V are separate because `num_attention_heads == num_kv_heads` and the classical BERT implementation keeps them separate. Qwen3's GQA groups make fusion particularly effective (single GEMM produces all queries and fewer key/value vectors).
 5. **Matryoshka dimension truncation (Qwen3)**: Qwen3-Embedding supports outputting embeddings of variable dimension (e.g., 256, 512, 1024 instead of the full hidden_size). The model is trained with Matryoshka loss; truncating the output vector to the desired dimension before L2 normalization is sufficient.
-6. **Self-referential weight storage (BertModel)**: `BertModel` uses `mem::transmute` to extend slice lifetimes to `'static`. This is safe only because the `Box<SafetensorsFile>` backing store is declared before the weight slices in the struct (RFC 1857 drop order). A comment in `src/model/bert.rs` warns against reordering fields.
+6. **Self-referential weights in `BertModel`** borrow from a `Box<SafetensorsFile>`. In `crates/models/bert/src/bert.rs`, `mem::transmute` extends their lifetime to `'static`. Rust drops fields in declaration order (RFC 1857), so `weights` must precede `_safetensors` to drop the borrowed slices before their owner.
 
 ---
 

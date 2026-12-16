@@ -227,8 +227,8 @@ fn enforce_encode_working_set(
 ///
 /// **WARNING**: Do **NOT** reorder these fields. Moving `_safetensors` above
 /// `weights` would cause the backing store to be freed before the borrowing
-/// slices, which is undefined behavior. The `test_struct_field_drop_order` test
-/// in this module validates this invariant at compile-test time.
+/// slices, which is undefined behavior. The test
+/// `bert_model_declares_weights_before_safetensors` checks this declaration order.
 pub struct BertModel {
     config: BertConfig,
     tokenizer: Box<dyn Tokenizer>,
@@ -416,7 +416,7 @@ impl BertModel {
         // 3. `weights` is declared BEFORE `_safetensors`, so weights is dropped first
         // 4. Therefore `_safetensors` (the backing store) outlives `weights` (the borrower)
         // 5. `_safetensors` is Box<SafetensorsFile>, so the mmap address is stable
-        // WARNING: Do NOT reorder the fields of BertModel. See test_struct_field_drop_order.
+        // WARNING: Preserve field order. See bert_model_declares_weights_before_safetensors.
         let weights: BertWeights<'static> = unsafe { std::mem::transmute(weights_tmp) };
 
         Ok(Self {
@@ -1489,12 +1489,7 @@ mod embedding_rows_tests;
 #[cfg(test)]
 mod managed_tokenizer_tests;
 
-/// Compile-time guard for the struct field drop-order invariant.
-///
-/// `BertModel` relies on Rust dropping struct fields in declaration order
-/// (RFC 1857): `weights` (the borrower) must be dropped before `_safetensors`
-/// (the backing store). If this language guarantee ever changes, or if someone
-/// accidentally reorders the fields, this test will catch it.
+/// Checks the order of the two fields in the source declaration of `BertModel`.
 #[cfg(test)]
 mod drop_order_tests;
 
