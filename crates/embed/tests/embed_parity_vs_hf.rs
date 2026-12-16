@@ -271,7 +271,7 @@ async fn embed_passage_text(
 
 #[tokio::test]
 async fn bge_small_parity_vs_hf() {
-    check_f32(
+    check_parity(
         "bge_small_parity_vs_hf",
         EmbeddingModel::BgeSmallEnV15,
         "bge_small_en_v15.json",
@@ -283,7 +283,7 @@ async fn bge_small_parity_vs_hf() {
 
 #[tokio::test]
 async fn e5_small_parity_vs_hf() {
-    check_f32(
+    check_parity(
         "e5_small_parity_vs_hf",
         EmbeddingModel::MultilingualE5Small,
         "multilingual_e5_small.json",
@@ -296,7 +296,7 @@ async fn e5_small_parity_vs_hf() {
 // XLM-RoBERTa positions start after the padding row. This fixture checks that offset.
 #[tokio::test]
 async fn e5_base_parity_vs_hf() {
-    check_f32(
+    check_parity(
         "e5_base_parity_vs_hf",
         EmbeddingModel::MultilingualE5Base,
         "multilingual_e5_base.json",
@@ -308,7 +308,7 @@ async fn e5_base_parity_vs_hf() {
 
 #[tokio::test]
 async fn all_minilm_l6_v2_parity_vs_hf() {
-    check_f32(
+    check_parity(
         "all_minilm_l6_v2_parity_vs_hf",
         EmbeddingModel::AllMiniLmL6V2,
         "all_minilm_l6_v2.json",
@@ -321,7 +321,7 @@ async fn all_minilm_l6_v2_parity_vs_hf() {
 // The sixth input exercises truncation to 128 tokens.
 #[tokio::test]
 async fn paraphrase_multilingual_minilm_l12_v2_parity_vs_hf() {
-    check_f32(
+    check_parity(
         "paraphrase_multilingual_minilm_l12_v2_parity_vs_hf",
         EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
         "paraphrase_multilingual_minilm_l12_v2.json",
@@ -331,7 +331,19 @@ async fn paraphrase_multilingual_minilm_l12_v2_parity_vs_hf() {
     .await;
 }
 
-async fn check_f32(
+#[tokio::test]
+async fn qwen3_embedding_0_6b_parity_vs_hf() {
+    check_parity(
+        "qwen3_embedding_0_6b_parity_vs_hf",
+        EmbeddingModel::Qwen3Embedding0_6B,
+        "qwen3_embedding_0_6b.json",
+        "qwen3-0.6b",
+        5,
+    )
+    .await;
+}
+
+async fn check_parity(
     test_name: &str,
     model: EmbeddingModel,
     fixture: &str,
@@ -353,15 +365,31 @@ async fn check_f32(
         );
     }
 
-    let model_dir = lattice_model_io::default_cache_dir()
-        .expect("resolve model cache for F32 parity")
-        .join(model.to_string());
+    let qwen = model == EmbeddingModel::Qwen3Embedding0_6B;
+    let model_dir = if qwen {
+        PathBuf::from(std::env::var("HOME").unwrap()).join(".lattice/models/qwen3-embedding-0.6b")
+    } else {
+        lattice_model_io::default_cache_dir()
+            .expect("resolve model cache for F32 parity")
+            .join(model.to_string())
+    };
     if !model_dir.join("model.safetensors").exists() {
         record_vector_weight_skip(test_name, &model_dir);
         return;
     }
 
-    let service = NativeEmbeddingService::with_model(model);
+    let (service, floor, ceiling) = if qwen {
+        let service = NativeEmbeddingService::with_model_directory(model, model_dir)
+            .without_saved_embeddings()
+            .expect("saved embeddings are disabled before the first load");
+        (service, COS_SIM_MIN_QWEN, MAX_ABS_DIFF_QWEN)
+    } else {
+        (
+            NativeEmbeddingService::with_model(model),
+            COS_SIM_MIN_F32,
+            MAX_ABS_DIFF_F32,
+        )
+    };
     let passage = matches!(
         model,
         EmbeddingModel::MultilingualE5Small | EmbeddingModel::MultilingualE5Base
@@ -372,7 +400,11 @@ async fn check_f32(
     let mut max_diff = 0.0_f64;
 
     for golden in &goldens {
-        assert_eq!(golden.prompt_prefix, prefix, "[{label}] prompt prefix");
+        assert_eq!(
+            golden.prompt_prefix, prefix,
+            "[{label}] prompt prefix for {:?}",
+            golden.input
+        );
         let lattice_vec = if passage {
             embed_passage_text(&service, &golden.input, model).await
         } else {
@@ -382,24 +414,16 @@ async fn check_f32(
         assert_eq!(
             lattice_vec.len(),
             golden.embedding_dim,
-            "[{label}] dimension mismatch: got {}, want {}",
-            lattice_vec.len(),
-            golden.embedding_dim
+            "[{label}] dimension mismatch for {:?}",
+            golden.input
         );
 
         let cos = cosine_sim(&lattice_vec, &golden.embedding);
         let diff = max_abs_diff(&lattice_vec, &golden.embedding);
-        if !observe_parity(
-            &mut min_cos,
-            &mut max_diff,
-            cos,
-            diff,
-            COS_SIM_MIN_F32,
-            MAX_ABS_DIFF_F32,
-        ) {
+        if !observe_parity(&mut min_cos, &mut max_diff, cos, diff, floor, ceiling) {
             failures += 1;
             eprintln!(
-                "PARITY FAIL [{label}] input={:?}\n  cosine={:.6}  (need ≥ {COS_SIM_MIN_F32})\n  max_abs_diff={diff:.2e}  (need ≤ {MAX_ABS_DIFF_F32})\n  pooling={}, prompt_prefix={}",
+                "PARITY FAIL [{label}] input={:?}\n  cosine={:.6}  (need ≥ {floor})\n  max_abs_diff={diff:.2e}  (need ≤ {ceiling})\n  pooling={}, prompt_prefix={}",
                 golden.input, cos, golden.pooling, golden.prompt_prefix,
             );
         } else {
@@ -419,84 +443,6 @@ async fn check_f32(
         failures,
         0,
         "[{label}] {failures}/{} parity checks failed — see stderr",
-        goldens.len()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Qwen3-Embedding-0.6B parity test
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn qwen3_embedding_0_6b_parity_vs_hf() {
-    let goldens = load_fixture("qwen3_embedding_0_6b.json");
-
-    let qwen_model_dir =
-        PathBuf::from(std::env::var("HOME").unwrap()).join(".lattice/models/qwen3-embedding-0.6b");
-    if !qwen_model_dir.join("model.safetensors").exists() {
-        record_vector_weight_skip("qwen3_embedding_0_6b_parity_vs_hf", &qwen_model_dir);
-        return;
-    }
-
-    let model = EmbeddingModel::Qwen3Embedding0_6B;
-    let service = NativeEmbeddingService::with_model_directory(model, qwen_model_dir.clone())
-        .without_saved_embeddings()
-        .expect("saved embeddings are disabled before the first load");
-
-    let mut failures = 0;
-    let mut min_cos = 1.0_f64;
-    let mut max_diff = 0.0_f64;
-
-    for golden in &goldens {
-        // Golden was generated without a prefix (document side, Qwen's
-        // document_instruction() returns None).
-        assert_eq!(
-            golden.prompt_prefix, "",
-            "Qwen golden must have empty prompt_prefix; got {:?}",
-            golden.prompt_prefix
-        );
-        let lattice_vec = embed_text(&service, &golden.input, model).await;
-
-        assert_eq!(
-            lattice_vec.len(),
-            golden.embedding_dim,
-            "Qwen dimension mismatch: got {}, want {}",
-            lattice_vec.len(),
-            golden.embedding_dim
-        );
-
-        let cos = cosine_sim(&lattice_vec, &golden.embedding);
-        let diff = max_abs_diff(&lattice_vec, &golden.embedding);
-        if !observe_parity(
-            &mut min_cos,
-            &mut max_diff,
-            cos,
-            diff,
-            COS_SIM_MIN_QWEN,
-            MAX_ABS_DIFF_QWEN,
-        ) {
-            failures += 1;
-            eprintln!(
-                "PARITY FAIL [qwen3-0.6b] input={:?}\n  cosine={:.6}  (need ≥ {COS_SIM_MIN_QWEN})\n  max_abs_diff={diff:.2e}  (need ≤ {MAX_ABS_DIFF_QWEN})\n  pooling={}",
-                golden.input, cos, golden.pooling,
-            );
-        } else {
-            println!(
-                "  [qwen3-0.6b] '{:.40}' cosine={:.6} max_diff={:.2e}",
-                golden.input, cos, diff
-            );
-        }
-    }
-
-    println!(
-        "[qwen3-0.6b] aggregate: min_cosine={min_cos:.6} max_abs_diff={max_diff:.2e} failures={failures}/{}",
-        goldens.len()
-    );
-
-    assert_eq!(
-        failures,
-        0,
-        "[qwen3-0.6b] {failures}/{} parity checks failed — see stderr",
         goldens.len()
     );
 }
