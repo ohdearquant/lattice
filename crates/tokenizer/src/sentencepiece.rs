@@ -64,7 +64,7 @@ struct BestPathNode {
     id: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SentencePieceInner {
     normalizer: Option<Arc<precompiled::Pipeline>>,
     pieces: Arc<[SentencePieceEntry]>,
@@ -497,31 +497,12 @@ impl SentencePieceTokenizer {
     ///
     /// Override the configured maximum sequence length.
     pub fn with_max_seq_len(&self, max_seq_len: usize) -> Self {
-        let inner = SentencePieceInner {
-            normalizer: self.inner.normalizer.clone(),
-            pieces: self.inner.pieces.clone(),
-            id_to_piece: self.inner.id_to_piece.clone(),
-            vocab_size: self.inner.vocab_size,
-            trie: self.inner.trie.clone(),
-            min_score: self.inner.min_score,
-            unk_id: self.inner.unk_id,
-            pad_id: self.inner.pad_id,
-            bos_id: self.inner.bos_id,
-            eos_id: self.inner.eos_id,
-            add_bos: self.inner.add_bos,
-            add_eos: self.inner.add_eos,
-            max_seq_len,
-            dummy_prefix: self.inner.dummy_prefix,
-            remove_extra_whitespaces: self.inner.remove_extra_whitespaces,
-            escape_whitespaces: self.inner.escape_whitespaces,
-            byte_fallback_ids: self.inner.byte_fallback_ids.clone(),
-            added_tokens: self.inner.added_tokens.clone(),
-            added_tokens_sorted: self.inner.added_tokens_sorted.clone(),
-            cache: self.inner.cache.clone(),
-        };
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.clone().into_limited(max_seq_len)
+    }
+
+    pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self
     }
 
     /// **Unstable**: vocabulary size accessor; count may shift with special-token handling.
