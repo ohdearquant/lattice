@@ -260,4 +260,39 @@ mod tests {
             "the default window refuses a prompt plus {over_default} new tokens"
         );
     }
+
+    #[test]
+    fn cpu_preparation_refuses_reserved_characters_only_on_the_chat_path() {
+        use crate::serve::ApiError;
+        use crate::serve::contract::GenerationDefaults;
+
+        let model =
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(4096);
+        let host = from_model(model);
+        for content in ["a\u{FDD0}b", "a\u{FDD1}b"] {
+            let req: ChatRequest = serde_json::from_value(serde_json::json!({
+                "model": "served-model",
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": 5,
+            }))
+            .expect("chat request");
+            match host.prepare(&req, "served-model", 64, 4096) {
+                Err(ApiError::BadRequest { code, .. }) => assert_eq!(code, "invalid_messages"),
+                Err(other) => panic!("unexpected refusal: {other:?}"),
+                Ok(_) => panic!("the chat path must refuse a reserved character"),
+            }
+            let preparation = host.preparation();
+            assert!(preparation.refuse_standalone_unsupported(&req).is_ok());
+            assert!(
+                preparation
+                    .prepare_standalone(
+                        &req,
+                        GenerationDefaults::standard(64),
+                        "served-model",
+                        false
+                    )
+                    .is_ok()
+            );
+        }
+    }
 }
