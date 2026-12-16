@@ -202,3 +202,161 @@ fn dispatch_matmul_q4_writes_all_rows() {
         "dispatch_matmul_q4 result diverges from CPU dequant ref: max_abs_diff={diff:.4e}"
     );
 }
+
+/// Projecting Q8_0 head rows gathered into a compact buffer, in caller order,
+/// must give the same bits as those rows of the full-vocabulary projection of
+/// the same post-norm row.
+///
+/// `gemv_q8_decode` reads each output's weights at `r * row_bytes`, so source
+/// says yes; whether the compiled kernel agrees is measured here. It covers
+/// widths 1 and 255, rows moved between the two output slots of a threadgroup,
+/// an activation read at a nonzero row offset, and disjoint output ranges
+/// whose guard words must stay untouched.
+#[test]
+fn gathered_q8_head_rows_match_full_projection_bitwise() {
+    let _gpu_guard = gpu_test_lock();
+    let enforce = std::env::var("LATTICE_METAL_TEST_ENFORCE").is_ok();
+    let Some(device) = Device::system_default() else {
+        assert!(
+            !enforce,
+            "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device present"
+        );
+        return;
+    };
+    let (cfg, weights) = tiny_metal_qwen35_fixture();
+    let state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny MetalQwen35State fixture");
+    if !matches!(state.engine.quant_format, QuantFormat::Q8_0) {
+        assert!(
+            !enforce,
+            "this test measures the Q8_0 head, but the fixture resolved another format"
+        );
+        return;
+    }
+
+    // Hidden width 1,024 matches the decision checkpoint: each lane owns one block.
+    let (vocab, k) = (515usize, 1024usize);
+    let row_bytes = k / 32 * 34;
+    let (packed, _) = super::checkpoint_refusals::make_q8_weight_bytes(0xD1_0005_u64, vocab, k);
+    assert_eq!(packed.len(), vocab * row_bytes);
+    let head = Q4WeightBuf::from_buffer(device.new_buffer_with_data(
+        packed.as_ptr() as *const _,
+        packed.len() as u64,
+        MTLResourceOptions::StorageModeShared,
+    ));
+
+    let mut xrng = 0x0D1A_11CE_u64;
+    let rows_x: Vec<f32> = (0..5 * k)
+        .map(|_| {
+            xrng = xrng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((xrng >> 11) as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0
+        })
+        .collect();
+    let x_buf = device.new_buffer_with_data(
+        rows_x.as_ptr() as *const _,
+        (rows_x.len() * 4) as u64,
+        MTLResourceOptions::StorageModeShared,
+    );
+    let x_offset = (3 * k * 4) as u64;
+
+    const SENTINEL: f32 = -123_456.0;
+    let full_init = vec![SENTINEL; vocab];
+    let full_buf = device.new_buffer_with_data(
+        full_init.as_ptr() as *const _,
+        (vocab * 4) as u64,
+        MTLResourceOptions::StorageModeShared,
+    );
+
+    // An odd row into an even slot, the last (even) row, and 255 rows in a
+    // stride-7 order that mixes both slot moves. Guards sit at 0, 2, 4 and 260.
+    let wide: Vec<usize> = (0..255).map(|j| (j * 7 + 3) % vocab).collect();
+    let picks: [(Vec<usize>, usize); 3] = [(vec![vocab - 2], 1), (vec![vocab - 1], 3), (wide, 5)];
+    let guards = [0usize, 2, 4, 260];
+    let out_len = 261usize;
+    let out_init = vec![SENTINEL; out_len];
+    let out_buf = device.new_buffer_with_data(
+        out_init.as_ptr() as *const _,
+        (out_len * 4) as u64,
+        MTLResourceOptions::StorageModeShared,
+    );
+
+    let compact: Vec<Q4WeightBuf> = picks
+        .iter()
+        .map(|(rows, _)| {
+            let mut bytes = Vec::with_capacity(rows.len() * row_bytes);
+            for &t in rows {
+                let src = t * row_bytes;
+                bytes.extend_from_slice(&packed[src..src + row_bytes]);
+            }
+            Q4WeightBuf::from_buffer(device.new_buffer_with_data(
+                bytes.as_ptr() as *const _,
+                bytes.len() as u64,
+                MTLResourceOptions::StorageModeShared,
+            ))
+        })
+        .collect();
+
+    let cmd = state.engine.queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    state.dispatch_gemm(
+        enc,
+        &x_buf,
+        x_offset,
+        &head,
+        &full_buf,
+        0,
+        1,
+        vocab as u32,
+        k as u32,
+    );
+    for ((rows, off), qw) in picks.iter().zip(&compact) {
+        state.dispatch_gemm(
+            enc,
+            &x_buf,
+            x_offset,
+            qw,
+            &out_buf,
+            (*off * 4) as u64,
+            1,
+            rows.len() as u32,
+            k as u32,
+        );
+    }
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+
+    // SAFETY: StorageModeShared, GPU work completed, lengths match the allocations.
+    let full: &[f32] =
+        unsafe { std::slice::from_raw_parts(full_buf.contents() as *const f32, vocab) };
+    // SAFETY: as above.
+    let out: &[f32] =
+        unsafe { std::slice::from_raw_parts(out_buf.contents() as *const f32, out_len) };
+
+    for (t, v) in full.iter().enumerate() {
+        assert!(
+            v.is_finite() && v.to_bits() != SENTINEL.to_bits(),
+            "full projection row {t} not written or not finite: {v}"
+        );
+    }
+    for (rows, off) in &picks {
+        for (j, &t) in rows.iter().enumerate() {
+            assert_eq!(
+                out[off + j].to_bits(),
+                full[t].to_bits(),
+                "width {} compact row {j} (vocabulary row {t}): {} against {}",
+                rows.len(),
+                out[off + j],
+                full[t]
+            );
+        }
+    }
+    for g in guards {
+        assert_eq!(
+            out[g].to_bits(),
+            SENTINEL.to_bits(),
+            "guard word {g} was overwritten"
+        );
+    }
+}
