@@ -618,7 +618,9 @@ async fn qwen3_embedding_0_6b_parity_vs_hf() {
     }
 
     let model = EmbeddingModel::Qwen3Embedding0_6B;
-    let service = NativeEmbeddingService::with_model(model);
+    let service = NativeEmbeddingService::with_model_directory(model, qwen_model_dir.clone())
+        .without_saved_embeddings()
+        .expect("saved embeddings are disabled before the first load");
 
     let mut failures = 0;
     let mut min_cos = 1.0_f64;
