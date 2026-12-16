@@ -21,7 +21,7 @@ fn test_max_text_chars_deprecated_alias_matches() {
 
 #[tokio::test]
 async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects() {
-    struct Override(std::sync::atomic::AtomicUsize);
+    struct Override(std::sync::atomic::AtomicUsize, EmbeddingModel);
     use std::sync::atomic::Ordering::Relaxed;
     #[async_trait]
     impl EmbeddingService for Override {
@@ -36,7 +36,7 @@ async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects()
         ) -> Result<Vec<Vec<f32>>> {
             self.0.fetch_add(1, Relaxed);
             assert_eq!(role, EmbeddingRole::Query);
-            assert_eq!(model, EmbeddingModel::MultilingualE5Small);
+            assert_eq!(model, self.1);
             validate_texts(texts)?;
             assert_eq!(texts, ["raw"]);
             Ok(vec![vec![3.]])
@@ -48,22 +48,23 @@ async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects()
             "role override"
         }
     }
-    let probe = Override(Default::default());
-    let service: &dyn EmbeddingService = &probe;
-    let model = EmbeddingModel::MultilingualE5Small;
-    let query = EmbeddingRole::Query;
-    let batch = service
-        .embed_with_identity(&["raw".into()], model, query)
-        .await
-        .unwrap();
-    assert_eq!(batch.embeddings, [vec![3.]]);
-    assert!(matches!(batch.identity, BatchIdentity::Unavailable));
-    assert!(!batch.identity.known_match(&batch.identity));
-    assert!(matches!(
-        service.embed_with_identity(&[], model, query).await,
-        Err(EmbedError::InvalidInput(_))
-    ));
-    assert_eq!(probe.0.load(Relaxed), 2);
+    for &model in EmbeddingModel::ALL {
+        let probe = Override(Default::default(), model);
+        let service: &dyn EmbeddingService = &probe;
+        let query = EmbeddingRole::Query;
+        let batch = service
+            .embed_with_identity(&["raw".into()], model, query)
+            .await
+            .unwrap();
+        assert_eq!(batch.embeddings, [vec![3.]]);
+        assert!(matches!(batch.identity, BatchIdentity::Unavailable));
+        assert!(!batch.identity.known_match(&batch.identity));
+        assert!(matches!(
+            service.embed_with_identity(&[], model, query).await,
+            Err(EmbedError::InvalidInput(_))
+        ));
+        assert_eq!(probe.0.load(Relaxed), 2);
+    }
 }
 
 /// An implementor that overrides only the required methods.
@@ -142,27 +143,26 @@ mod native_tests {
     use super::*;
     use crate::{EmbeddingModel, ModelConfig};
 
-    /// Default service loads BgeSmallEnV15 — only that model is supported.
     #[test]
     fn test_native_service_supports_only_loaded_model() {
         let service = NativeEmbeddingService::default();
-        assert!(service.supports_model(EmbeddingModel::BgeSmallEnV15));
-        // All other models must be rejected even if they are local.
-        assert!(!service.supports_model(EmbeddingModel::BgeBaseEnV15));
-        assert!(!service.supports_model(EmbeddingModel::BgeLargeEnV15));
-        assert!(!service.supports_model(EmbeddingModel::MultilingualE5Small));
-        assert!(!service.supports_model(EmbeddingModel::MultilingualE5Base));
-        assert!(!service.supports_model(EmbeddingModel::Qwen3Embedding0_6B));
-        assert!(!service.supports_model(EmbeddingModel::Qwen3Embedding4B));
-        assert!(!service.supports_model(EmbeddingModel::TextEmbedding3Small));
+        let default = EmbeddingModel::BgeSmallEnV15;
+        for &model in EmbeddingModel::ALL {
+            assert_eq!(service.supports_model(model), model == default, "{model:?}");
+        }
     }
 
-    /// with_model() constructor — only the selected model is supported.
     #[test]
     fn test_native_service_with_model_supports_only_that_model() {
-        let service = NativeEmbeddingService::with_model(EmbeddingModel::MultilingualE5Small);
-        assert!(service.supports_model(EmbeddingModel::MultilingualE5Small));
-        assert!(!service.supports_model(EmbeddingModel::BgeSmallEnV15));
+        for &configured in EmbeddingModel::ALL {
+            let service = std::sync::Arc::new(NativeEmbeddingService::with_model(configured));
+            let cached = CachedEmbeddingService::new(service.clone(), 1);
+            for &model in EmbeddingModel::ALL {
+                let expected = configured == model && !model.is_remote();
+                let answers = [service.supports_model(model), cached.supports_model(model)];
+                assert_eq!(answers, [expected; 2], "{configured:?} / {model:?}");
+            }
+        }
     }
 
     #[test]

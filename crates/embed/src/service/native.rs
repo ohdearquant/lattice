@@ -921,7 +921,7 @@ impl EmbeddingService for NativeEmbeddingService {
     }
 
     fn supports_model(&self, model: EmbeddingModel) -> bool {
-        model == self.model_config.model
+        model == self.model_config.model && model.is_local()
     }
 
     fn name(&self) -> &'static str {
