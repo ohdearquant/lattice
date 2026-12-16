@@ -351,18 +351,15 @@ pub(crate) fn multi_head_attention_in_place(
 
     {
         let scores = &mut buffers.scores[..used_scores];
-        for h in 0..num_heads {
-            for i in 0..seq_len {
-                let row = &mut scores[(h * seq_len + i) * seq_len..(h * seq_len + i + 1) * seq_len];
-                for j in 0..seq_len {
-                    if attention_mask[j] == 0 {
-                        // Mask structurally with -inf, not a finite sentinel. A finite
-                        // sentinel can be *exceeded* by a valid logit that sits below it,
-                        // which would make the masked key the softmax row max and hand it
-                        // dominant probability (the #361 leakage mode, fixed in flash.rs;
-                        // standard.rs is the live materialized CPU path). softmax_attention
-                        // zeros an all-masked row via its max-finiteness guard.
-                        row[j] = f32::NEG_INFINITY;
+        // BERT normally passes just the real prefix. Finding a zero also
+        // guarantees a nonempty mask before splitting the scores into rows.
+        if attention_mask.contains(&0) {
+            for row in scores.chunks_exact_mut(seq_len) {
+                for (score, &key) in row.iter_mut().zip(attention_mask) {
+                    if key == 0 {
+                        // A finite sentinel can beat a valid logit (#361).
+                        // Softmax zeros a row of negative infinities.
+                        *score = f32::NEG_INFINITY;
                     }
                 }
             }

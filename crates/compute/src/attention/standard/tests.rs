@@ -56,6 +56,38 @@ impl LoraHook for PackedLoraTrace {
     }
 }
 
+const IDENTITY_2X2: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const IDENTITY_4X4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, // row 0
+    0.0, 1.0, 0.0, 0.0, // row 1
+    0.0, 0.0, 1.0, 0.0, // row 2
+    0.0, 0.0, 0.0, 1.0, // row 3
+];
+
+fn identity_projections<'a>(identity: &'a [f32], zeros: &'a [f32]) -> AttentionProjections<'a> {
+    let n = zeros.len();
+    assert_eq!(identity.len(), n * n);
+    let weight = || Tensor2D {
+        data: identity,
+        rows: n,
+        cols: n,
+    };
+    let bias = || Tensor1D {
+        data: zeros,
+        len: n,
+    };
+    AttentionProjections {
+        query_weight: weight(),
+        query_bias: bias(),
+        key_weight: weight(),
+        key_bias: bias(),
+        value_weight: weight(),
+        value_bias: bias(),
+        output_weight: weight(),
+        output_bias: bias(),
+    }
+}
+
 /// Build identity-like weights and run multi_head_attention on a small
 /// 2-token, 2-head, head_dim=2 model to verify the SIMD matmul path
 /// produces numerically correct results.
@@ -69,56 +101,10 @@ fn test_attention_simd_matches_expected() {
     // hidden_states: 2 tokens, each of dim 4
     let hidden_states = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 
-    // Use identity weight matrices (4x4) so Q=K=V=hidden_states (before bias).
-    let identity_4x4: Vec<f32> = vec![
-        1.0, 0.0, 0.0, 0.0, // row 0
-        0.0, 1.0, 0.0, 0.0, // row 1
-        0.0, 0.0, 1.0, 0.0, // row 2
-        0.0, 0.0, 0.0, 1.0, // row 3
-    ];
-    let zero_bias_4: Vec<f32> = vec![0.0; 4];
-
     // `AttentionBuffers` also sizes an FFN scratch, which attention does not use.
     let intermediate_size = hidden_size;
 
-    let layer = AttentionProjections {
-        query_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        query_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-        key_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        key_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-        value_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        value_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-        output_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        output_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-    };
+    let layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
 
     let attention_mask = vec![1u32; seq_len];
     let mut buffers = AttentionBuffers::new(seq_len, hidden_size, num_heads, intermediate_size);
@@ -178,49 +164,9 @@ fn test_attention_mask_suppresses_tokens() {
 
     let hidden_states = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
-    let identity_2x2: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
-    let zero_bias_2: Vec<f32> = vec![0.0; 2];
-
     let intermediate_size = hidden_size;
 
-    let layer = AttentionProjections {
-        query_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        query_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        key_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        key_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        value_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        value_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        output_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        output_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-    };
+    let layer = identity_projections(&IDENTITY_2X2, &[0.0; 2]);
 
     // Mask out the third token
     let mask_all = vec![1u32, 1, 1];
@@ -266,13 +212,39 @@ fn test_attention_mask_suppresses_tokens() {
 }
 
 #[test]
+fn mixed_and_dense_key_masks_apply_to_every_head_on_reuse() {
+    let mut layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
+    // Equal logits make each output the exact mean of the unmasked rows.
+    layer.query_weight.data = &[0.0; 16];
+    let hidden = [
+        1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0, 7.0, 8.0, 7.0, 8.0, 9.0, 10.0,
+    ];
+    let mut buffers = AttentionBuffers::new(5, 4, 2, 4);
+    for (mask, expected) in [
+        ([u32::MAX, 0, 2, 0], [3.0_f32, 4.0, 5.0, 6.0]),
+        ([1; 4], [4.0, 5.0, 6.0, 7.0]),
+        ([0; 4], [0.0; 4]),
+        ([0, 0, 0, 2], [7.0, 8.0, 9.0, 10.0]),
+    ] {
+        let output = multi_head_attention(
+            &hidden,
+            &layer,
+            &mask,
+            4,
+            4,
+            2,
+            2,
+            &mut buffers,
+            &NoopLoraHook,
+            0,
+        );
+        assert_eq!(output, expected.repeat(4), "mask {mask:?}");
+    }
+}
+
+#[test]
 fn masked_token_value_does_not_leak_when_valid_score_below_sentinel() {
-    // #361 live-path (standard.rs) regression. A masked key is excluded with -inf,
-    // not a finite sentinel. Construct a row whose only VALID score sits below where
-    // the old -10_000 sentinel lived: with the finite sentinel the masked key becomes
-    // the softmax row max and its (large) value leaks into the output; with -inf the
-    // valid key dominates and the masked value is suppressed. Reverting line 258 to
-    // `-10_000.0` makes this fail (row-0 output jumps to the masked token's value).
+    // A finite sentinel would give the masked token all the weight (#361).
     let seq_len = 2;
     let num_heads = 1;
     let head_dim = 2;
@@ -284,50 +256,11 @@ fn masked_token_value_does_not_leak_when_valid_score_below_sentinel() {
 
     // Distinct Q/K projections drive score[0][0] = Q_0·K_0·scale below -10_000:
     // Q_0 = [200,0], K_0 = [-100,0] -> -20000 * (1/sqrt(2)) ≈ -14142.
-    let query_w: Vec<f32> = vec![200.0, 0.0, 0.0, 0.0];
-    let key_w: Vec<f32> = vec![-100.0, 0.0, 0.0, 0.0];
-    let identity_2x2: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
-    let zero_bias_2: Vec<f32> = vec![0.0; 2];
     let intermediate_size = hidden_size;
 
-    let layer = AttentionProjections {
-        query_weight: Tensor2D {
-            data: &query_w,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        query_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        key_weight: Tensor2D {
-            data: &key_w,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        key_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        value_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        value_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        output_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        output_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-    };
+    let mut layer = identity_projections(&IDENTITY_2X2, &[0.0; 2]);
+    layer.query_weight.data = &[200.0, 0.0, 0.0, 0.0];
+    layer.key_weight.data = &[-100.0, 0.0, 0.0, 0.0];
 
     // Mask token 1 (the large-value token) for every query row.
     let mask = vec![1u32, 0];
