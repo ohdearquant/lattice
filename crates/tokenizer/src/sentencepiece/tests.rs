@@ -340,6 +340,17 @@ fn sentencepiece_fused_span_is_resolved_as_a_vocabulary_piece_first() {
 }
 
 #[test]
+fn initial_limit_reuses_state_and_boxed_copy_preserves_original() {
+    let fresh = synthetic_tokenizer();
+    let state = Arc::as_ptr(&fresh.inner);
+    let loaded = fresh.into_limited(1);
+    assert_eq!(Arc::as_ptr(&loaded.inner), state);
+    let copy = loaded.with_max_seq_len_boxed(2).unwrap();
+    assert_eq!(copy.tokenize("hello world").input_ids, [1, 2]);
+    assert_eq!(loaded.tokenize_to_ids("hello world"), [1]);
+}
+
+#[test]
 fn test_sentencepiece_pre_truncation_len_exceeds_real_length_when_truncated() {
     // "hello world" -> [▁hello(1), ▁world(2)] untruncated (2 tokens).
     // With max_seq_len=1, the tokenizer truncates to 1 token but must

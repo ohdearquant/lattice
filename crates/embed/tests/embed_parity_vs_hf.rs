@@ -269,146 +269,120 @@ async fn embed_passage_text(
     vecs.pop().expect("empty embed result")
 }
 
-// ---------------------------------------------------------------------------
-// BGE-small-en-v1.5 parity test
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn bge_small_parity_vs_hf() {
-    let goldens = load_fixture("bge_small_en_v15.json");
-
-    let model_dir =
-        PathBuf::from(std::env::var("HOME").unwrap()).join(".lattice/models/bge-small-en-v1.5");
-    if !model_dir.join("model.safetensors").exists() {
-        record_vector_weight_skip("bge_small_parity_vs_hf", &model_dir);
-        return;
-    }
-
-    let model = EmbeddingModel::BgeSmallEnV15;
-    let service = NativeEmbeddingService::with_model(model);
-
-    let mut failures = 0;
-    let mut min_cos = 1.0_f64;
-    let mut max_diff = 0.0_f64;
-
-    for golden in &goldens {
-        // Golden was generated without any prompt prefix (BGE has none).
-        // Use plain embed() to match.
-        let lattice_vec = embed_text(&service, &golden.input, model).await;
-
-        assert_eq!(
-            lattice_vec.len(),
-            golden.embedding_dim,
-            "BGE dimension mismatch: got {}, want {}",
-            lattice_vec.len(),
-            golden.embedding_dim
-        );
-
-        let cos = cosine_sim(&lattice_vec, &golden.embedding);
-        let diff = max_abs_diff(&lattice_vec, &golden.embedding);
-        if !observe_parity(
-            &mut min_cos,
-            &mut max_diff,
-            cos,
-            diff,
-            COS_SIM_MIN_F32,
-            MAX_ABS_DIFF_F32,
-        ) {
-            failures += 1;
-            eprintln!(
-                "PARITY FAIL [bge-small] input={:?}\n  cosine={:.6}  (need ≥ {COS_SIM_MIN_F32})\n  max_abs_diff={diff:.2e}  (need ≤ {MAX_ABS_DIFF_F32})\n  pooling={}, prompt_prefix={}",
-                golden.input, cos, golden.pooling, golden.prompt_prefix,
-            );
-        } else {
-            println!(
-                "  [bge-small] '{:.40}' cosine={:.6} max_diff={:.2e}",
-                golden.input, cos, diff
-            );
-        }
-    }
-
-    println!(
-        "[bge-small] aggregate: min_cosine={min_cos:.6} max_abs_diff={max_diff:.2e} failures={failures}/{}",
-        goldens.len()
-    );
-
-    assert_eq!(
-        failures,
-        0,
-        "[bge-small] {failures}/{} parity checks failed — see stderr",
-        goldens.len()
-    );
+    check_f32(
+        "bge_small_parity_vs_hf",
+        EmbeddingModel::BgeSmallEnV15,
+        "bge_small_en_v15.json",
+        "bge-small",
+        5,
+    )
+    .await;
 }
-
-// ---------------------------------------------------------------------------
-// multilingual-e5-small parity test
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn e5_small_parity_vs_hf() {
-    e5_parity_vs_hf(
+    check_f32(
         "e5_small_parity_vs_hf",
-        "multilingual_e5_small.json",
-        "multilingual-e5-small",
         EmbeddingModel::MultilingualE5Small,
+        "multilingual_e5_small.json",
         "e5-small",
+        5,
     )
     .await;
 }
 
-// ---------------------------------------------------------------------------
-// multilingual-e5-base parity test (XLM-RoBERTa: positions start after the
-// padding row, so this is the fixture that checks the position offset)
-// ---------------------------------------------------------------------------
-
+// XLM-RoBERTa positions start after the padding row. This fixture checks that offset.
 #[tokio::test]
 async fn e5_base_parity_vs_hf() {
-    e5_parity_vs_hf(
+    check_f32(
         "e5_base_parity_vs_hf",
-        "multilingual_e5_base.json",
-        "multilingual-e5-base",
         EmbeddingModel::MultilingualE5Base,
+        "multilingual_e5_base.json",
         "e5-base",
+        5,
     )
     .await;
 }
 
-async fn e5_parity_vs_hf(
+#[tokio::test]
+async fn all_minilm_l6_v2_parity_vs_hf() {
+    check_f32(
+        "all_minilm_l6_v2_parity_vs_hf",
+        EmbeddingModel::AllMiniLmL6V2,
+        "all_minilm_l6_v2.json",
+        "all-minilm-l6",
+        5,
+    )
+    .await;
+}
+
+// The sixth input exercises truncation to 128 tokens.
+#[tokio::test]
+async fn paraphrase_multilingual_minilm_l12_v2_parity_vs_hf() {
+    check_f32(
+        "paraphrase_multilingual_minilm_l12_v2_parity_vs_hf",
+        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2,
+        "paraphrase_multilingual_minilm_l12_v2.json",
+        "paraphrase-multilingual-minilm-l12",
+        6,
+    )
+    .await;
+}
+
+async fn check_f32(
     test_name: &str,
-    fixture: &str,
-    slug: &str,
     model: EmbeddingModel,
+    fixture: &str,
     label: &str,
+    expected_rows: usize,
 ) {
     let goldens = load_fixture(fixture);
+    assert_eq!(
+        goldens.len(),
+        expected_rows,
+        "[{label}] reference row count"
+    );
+    let mut inputs = std::collections::HashSet::with_capacity(expected_rows);
+    for golden in &goldens {
+        assert!(
+            inputs.insert(golden.input.as_str()),
+            "[{label}] duplicate reference input: {:?}",
+            golden.input
+        );
+    }
 
-    let model_dir = PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".lattice/models")
-        .join(slug);
+    let model_dir = lattice_model_io::default_cache_dir()
+        .expect("resolve model cache for F32 parity")
+        .join(model.to_string());
     if !model_dir.join("model.safetensors").exists() {
         record_vector_weight_skip(test_name, &model_dir);
         return;
     }
 
     let service = NativeEmbeddingService::with_model(model);
-
+    let passage = matches!(
+        model,
+        EmbeddingModel::MultilingualE5Small | EmbeddingModel::MultilingualE5Base
+    );
+    let prefix = if passage { "passage: " } else { "" };
     let mut failures = 0;
     let mut min_cos = 1.0_f64;
     let mut max_diff = 0.0_f64;
 
     for golden in &goldens {
-        // Golden was generated with "passage: " prefix via embed_passage().
-        assert_eq!(
-            golden.prompt_prefix, "passage: ",
-            "E5 golden must use 'passage: ' prefix; got {:?}",
-            golden.prompt_prefix
-        );
-        let lattice_vec = embed_passage_text(&service, &golden.input, model).await;
+        assert_eq!(golden.prompt_prefix, prefix, "[{label}] prompt prefix");
+        let lattice_vec = if passage {
+            embed_passage_text(&service, &golden.input, model).await
+        } else {
+            embed_text(&service, &golden.input, model).await
+        };
 
         assert_eq!(
             lattice_vec.len(),
             golden.embedding_dim,
-            "E5 dimension mismatch: got {}, want {}",
+            "[{label}] dimension mismatch: got {}, want {}",
             lattice_vec.len(),
             golden.embedding_dim
         );
@@ -445,159 +419,6 @@ async fn e5_parity_vs_hf(
         failures,
         0,
         "[{label}] {failures}/{} parity checks failed — see stderr",
-        goldens.len()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// all-MiniLM-L6-v2 parity test
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn all_minilm_l6_v2_parity_vs_hf() {
-    let goldens = load_fixture("all_minilm_l6_v2.json");
-
-    let model_dir =
-        PathBuf::from(std::env::var("HOME").unwrap()).join(".lattice/models/all-minilm-l6-v2");
-    if !model_dir.join("model.safetensors").exists() {
-        record_vector_weight_skip("all_minilm_l6_v2_parity_vs_hf", &model_dir);
-        return;
-    }
-
-    let model = EmbeddingModel::AllMiniLmL6V2;
-    let service = NativeEmbeddingService::with_model(model);
-
-    let mut failures = 0;
-    let mut min_cos = 1.0_f64;
-    let mut max_diff = 0.0_f64;
-
-    for golden in &goldens {
-        // Golden was generated without any prompt prefix (MiniLM has none).
-        assert_eq!(
-            golden.prompt_prefix, "",
-            "all-MiniLM-L6-v2 golden must have empty prompt_prefix; got {:?}",
-            golden.prompt_prefix
-        );
-        let lattice_vec = embed_text(&service, &golden.input, model).await;
-
-        assert_eq!(
-            lattice_vec.len(),
-            golden.embedding_dim,
-            "all-MiniLM-L6-v2 dimension mismatch: got {}, want {}",
-            lattice_vec.len(),
-            golden.embedding_dim
-        );
-
-        let cos = cosine_sim(&lattice_vec, &golden.embedding);
-        let diff = max_abs_diff(&lattice_vec, &golden.embedding);
-        if !observe_parity(
-            &mut min_cos,
-            &mut max_diff,
-            cos,
-            diff,
-            COS_SIM_MIN_F32,
-            MAX_ABS_DIFF_F32,
-        ) {
-            failures += 1;
-            eprintln!(
-                "PARITY FAIL [all-minilm-l6] input={:?}\n  cosine={:.6}  (need ≥ {COS_SIM_MIN_F32})\n  max_abs_diff={diff:.2e}  (need ≤ {MAX_ABS_DIFF_F32})\n  pooling={}, prompt_prefix={}",
-                golden.input, cos, golden.pooling, golden.prompt_prefix,
-            );
-        } else {
-            println!(
-                "  [all-minilm-l6] '{:.40}' cosine={:.6} max_diff={:.2e}",
-                golden.input, cos, diff
-            );
-        }
-    }
-
-    println!(
-        "[all-minilm-l6] aggregate: min_cosine={min_cos:.6} max_abs_diff={max_diff:.2e} failures={failures}/{}",
-        goldens.len()
-    );
-
-    assert_eq!(
-        failures,
-        0,
-        "[all-minilm-l6] {failures}/{} parity checks failed — see stderr",
-        goldens.len()
-    );
-}
-
-// ---------------------------------------------------------------------------
-// paraphrase-multilingual-MiniLM-L12-v2 parity test
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn paraphrase_multilingual_minilm_l12_v2_parity_vs_hf() {
-    let goldens = load_fixture("paraphrase_multilingual_minilm_l12_v2.json");
-
-    let model_dir = PathBuf::from(std::env::var("HOME").unwrap())
-        .join(".lattice/models/paraphrase-multilingual-minilm-l12-v2");
-    if !model_dir.join("model.safetensors").exists() {
-        record_vector_weight_skip(
-            "paraphrase_multilingual_minilm_l12_v2_parity_vs_hf",
-            &model_dir,
-        );
-        return;
-    }
-
-    let model = EmbeddingModel::ParaphraseMultilingualMiniLmL12V2;
-    let service = NativeEmbeddingService::with_model(model);
-
-    let mut failures = 0;
-    let mut min_cos = 1.0_f64;
-    let mut max_diff = 0.0_f64;
-
-    for golden in &goldens {
-        // Golden was generated without any prompt prefix (paraphrase-multilingual has none).
-        assert_eq!(
-            golden.prompt_prefix, "",
-            "paraphrase-multilingual golden must have empty prompt_prefix; got {:?}",
-            golden.prompt_prefix
-        );
-        let lattice_vec = embed_text(&service, &golden.input, model).await;
-
-        assert_eq!(
-            lattice_vec.len(),
-            golden.embedding_dim,
-            "paraphrase-multilingual dimension mismatch: got {}, want {}",
-            lattice_vec.len(),
-            golden.embedding_dim
-        );
-
-        let cos = cosine_sim(&lattice_vec, &golden.embedding);
-        let diff = max_abs_diff(&lattice_vec, &golden.embedding);
-        if !observe_parity(
-            &mut min_cos,
-            &mut max_diff,
-            cos,
-            diff,
-            COS_SIM_MIN_F32,
-            MAX_ABS_DIFF_F32,
-        ) {
-            failures += 1;
-            eprintln!(
-                "PARITY FAIL [paraphrase-multilingual-minilm-l12] input={:?}\n  cosine={:.6}  (need ≥ {COS_SIM_MIN_F32})\n  max_abs_diff={diff:.2e}  (need ≤ {MAX_ABS_DIFF_F32})\n  pooling={}, prompt_prefix={}",
-                golden.input, cos, golden.pooling, golden.prompt_prefix,
-            );
-        } else {
-            println!(
-                "  [paraphrase-multilingual-minilm-l12] '{:.40}' cosine={:.6} max_diff={:.2e}",
-                golden.input, cos, diff
-            );
-        }
-    }
-
-    println!(
-        "[paraphrase-multilingual-minilm-l12] aggregate: min_cosine={min_cos:.6} max_abs_diff={max_diff:.2e} failures={failures}/{}",
-        goldens.len()
-    );
-
-    assert_eq!(
-        failures,
-        0,
-        "[paraphrase-multilingual-minilm-l12] {failures}/{} parity checks failed — see stderr",
         goldens.len()
     );
 }

@@ -74,7 +74,7 @@ pub struct BackfillConfig {
     pub max_concurrent: usize,
     /// Whether new documents should be dual-written during migration.
     pub dual_write: bool,
-    /// Raw progress threshold at which query routing may choose the target model.
+    /// Raw progress needed for early target queries during active dual writes.
     pub target_query_threshold: f64,
     /// Seconds to retain both write models after a completed cutover.
     pub rollback_window_secs: u64,

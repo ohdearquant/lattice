@@ -33,7 +33,7 @@ pub struct WordPieceTokenizer {
     inner: Arc<WordPieceInner>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WordPieceInner {
     id_to_token: Vec<String>,
     vocab_size: usize,
@@ -515,26 +515,12 @@ impl WordPieceTokenizer {
     ///
     /// Override the configured maximum sequence length.
     pub fn with_max_seq_len(&self, max_seq_len: usize) -> Self {
-        let inner = WordPieceInner {
-            id_to_token: self.inner.id_to_token.clone(),
-            vocab_size: self.inner.vocab_size,
-            whole_word_trie: self.inner.whole_word_trie.clone(),
-            continuation_trie: self.inner.continuation_trie.clone(),
-            added_tokens: self.inner.added_tokens.clone(),
-            added_tokens_sorted: self.inner.added_tokens_sorted.clone(),
-            cls_id: self.inner.cls_id,
-            sep_id: self.inner.sep_id,
-            pad_id: self.inner.pad_id,
-            unk_id: self.inner.unk_id,
-            mask_id: self.inner.mask_id,
-            max_seq_len,
-            max_input_chars_per_word: self.inner.max_input_chars_per_word,
-            continuing_subword_prefix: self.inner.continuing_subword_prefix.clone(),
-            cache: self.inner.cache.clone(),
-        };
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.clone().into_limited(max_seq_len)
+    }
+
+    pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self
     }
 
     /// **Unstable**: maximum sequence length accessor.
@@ -861,6 +847,10 @@ impl Tokenizer for WordPieceTokenizer {
 
     fn supports_pair_tokenization(&self) -> bool {
         true
+    }
+
+    fn try_tokenize_pair(&self, query: &str, doc: &str) -> Result<TokenizedInput, InferenceError> {
+        Ok(self.tokenize_pair(query, doc))
     }
 
     fn tokenize_pair(&self, query: &str, document: &str) -> TokenizedInput {
