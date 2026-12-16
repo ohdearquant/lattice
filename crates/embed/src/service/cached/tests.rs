@@ -3,17 +3,23 @@ use crate::error::EmbedError;
 use crate::service::{
     MAX_TEXT_BYTES, NativeEmbeddingService, reset_validate_texts_calls, validate_texts_calls,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct IdentityProbe {
     version: AtomicUsize,
     requests: Mutex<Vec<(EmbeddingRole, Vec<String>)>>,
-    short: AtomicBool,
+    row_delta: AtomicIsize,
 }
 
 impl IdentityProbe {
+    fn rows(&self, texts: &[String]) -> usize {
+        texts
+            .len()
+            .saturating_add_signed(self.row_delta.load(Ordering::SeqCst))
+    }
+
     fn current(&self) -> BatchIdentity {
         use lattice_arch::embedding_space::{IdentityMode, KnownEmbeddingSpaceId};
         let byte = self.version.load(Ordering::SeqCst) as u8;
@@ -26,8 +32,18 @@ impl IdentityProbe {
 #[async_trait]
 impl EmbeddingService for IdentityProbe {
     async fn embed(&self, texts: &[String], _: EmbeddingModel) -> Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|_| vec![-1.]).collect())
+        Ok(vec![vec![-1.]; self.rows(texts)])
     }
+
+    async fn count_tokens(
+        &self,
+        texts: &[String],
+        _: EmbeddingModel,
+        _: EmbeddingRole,
+    ) -> Result<Vec<TokenCount>> {
+        Ok(vec![TokenCount::new(1, 1); self.rows(texts)])
+    }
+
     async fn embed_with_identity(
         &self,
         texts: &[String],
@@ -39,9 +55,7 @@ impl EmbeddingService for IdentityProbe {
             return Err(EmbedError::Unsupported("failure".into()));
         }
         let mut embeddings: Vec<_> = texts.iter().map(|t| vec![t.len() as f32]).collect();
-        if self.short.load(Ordering::SeqCst) {
-            embeddings.pop();
-        }
+        embeddings.resize_with(self.rows(texts), || vec![-1.]);
         Ok(EmbeddingsWithIdentity {
             embeddings,
             identity: self.current(),
@@ -159,14 +173,14 @@ async fn identity_cache_preserves_ordinary_rows_errors_and_disabled_behavior() {
             .await,
         Err(EmbedError::Unsupported(_))
     ));
-    probe.short.store(true, Ordering::SeqCst);
+    probe.row_delta.store(-1, Ordering::SeqCst);
     let mixed = ["same".into(), "b".into(), "c".into()];
     assert!(matches!(
         cache.embed_with_identity(&mixed, model, role).await,
         Err(EmbedError::InferenceFailed(_))
     ));
     assert_eq!(cache.cache_stats().size, 2);
-    probe.short.store(false, Ordering::SeqCst);
+    probe.row_delta.store(0, Ordering::SeqCst);
     cache.clear_cache();
     assert!(
         cache
@@ -187,6 +201,53 @@ async fn identity_cache_preserves_ordinary_rows_errors_and_disabled_behavior() {
     }
     assert_eq!(disabled.cache_stats().size, 0);
     assert_eq!(probe.requests.lock().unwrap().len(), 6);
+}
+
+fn assert_vector_count_error<T: std::fmt::Debug>(result: Result<T>, rows: usize) {
+    let expected = format!("embedding service returned {rows} vectors for 2 inputs");
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, EmbedError::InferenceFailed(message) if *message == expected),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn disabled_vectors_require_one_row_per_input() {
+    let probe = Arc::new(IdentityProbe::default());
+    let cache = CachedEmbeddingService::new(probe.clone(), 0);
+    let texts = ["old".into(), "same".into()];
+    let model = EmbeddingModel::MultilingualE5Small;
+    for (delta, rows) in [(-1, 1), (1, 3)] {
+        probe.row_delta.store(delta, Ordering::SeqCst);
+        assert_vector_count_error(cache.embed(&texts, model).await, rows);
+        assert_vector_count_error(
+            cache
+                .embed_with_report(&texts, model, EmbeddingRole::Query)
+                .await,
+            rows,
+        );
+    }
+    assert_eq!(cache.cache_stats().size, 0);
+}
+
+#[tokio::test]
+async fn disabled_identity_requires_one_row_per_input() {
+    let probe = Arc::new(IdentityProbe::default());
+    let cache = CachedEmbeddingService::new(probe.clone(), 0);
+    let model = EmbeddingModel::MultilingualE5Small;
+    let role = EmbeddingRole::Query;
+    let texts = ["old".into(), "same".into()];
+    for (delta, rows) in [(-1, 1), (1, 3)] {
+        probe.row_delta.store(delta, Ordering::SeqCst);
+        assert_vector_count_error(cache.embed_with_identity(&texts, model, role).await, rows);
+    }
+    assert!(matches!(
+        cache.embed_with_identity(&["fail".into()], model, role).await,
+        Err(EmbedError::Unsupported(message)) if message == "failure"
+    ));
+    assert_eq!(cache.cache_stats().size, 0);
+    assert_eq!(probe.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -664,7 +725,7 @@ async fn delegate_error_still_validates_once() {
 
     assert_eq!(validate_texts_calls(), 1);
     assert_eq!(inner.calls(), 1);
-    assert!(matches!(error, EmbedError::InferenceFailed(_)));
+    assert!(matches!(error, EmbedError::InferenceFailed(message) if message == "probe failure"));
 }
 
 #[tokio::test(flavor = "current_thread")]
