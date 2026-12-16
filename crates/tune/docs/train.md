@@ -176,31 +176,23 @@ finite score sets the baseline in either mode.
 
 ## CPU training-loop lifecycle
 
-`TrainingLoop::new` validates its configuration, sets the state learning rate
-to the optimizer base rate, and creates empty metrics and callbacks.
-`train` rejects an empty dataset.
+`TrainingLoop::new` validates the config, sets the base learning rate and
+starts with empty metrics and callbacks. `train` returns `TuneError::Dataset`
+before callbacks for empty input or an empty training split. A single example
+at the default split (0.1) or any input at `val_split = 1.0` triggers this error.
 
-For a nonzero validation split, it calls `dataset.split(1.0 - val_split)` and
-uses the returned training and validation datasets. With a zero split it clones
-the original dataset as the training data and has no validation data. The
-training dataset is configured with the selected batch size, shuffling enabled,
-and either the configured seed or 42 when no seed is provided.
+A positive split uses `dataset.split(1.0 - val_split)`, truncating the training
+count. A zero split clones the input and omits validation. The loop sets the
+batch size and enables shuffling with the configured seed or 42.
 
-Once data preparation succeeds, the loop calls `on_train_start(config)`.
-At each epoch it records the zero-based epoch, resets the step, loss and
-accuracy counters, and calls `on_epoch_start(epoch)`.
+The loop calls `on_train_start(config)`. Each epoch resets the step, loss
+and accuracy counters and calls `on_epoch_start(epoch)` with its zero-based
+index. After `on_batch_start(batch_idx)`, the first CPU batch returns
+`TuneError::Training`. The loop exits before `on_batch_end`, validation, epoch
+metrics, early stopping, checkpoints or `on_train_end`. Use `train_grad_full`
+for supervised LoRA training.
 
-On the first batch, the loop calls `on_batch_start(batch_idx)`. The CPU
-batch step then returns `TuneError::Training`. The error propagates before
-`on_batch_end`, the epoch metrics, early stopping, periodic checkpoints or
-`on_train_end`. For supervised LoRA fine-tuning, use the separate
-`train_grad_full` binary.
-
-A nonempty dataset can still yield an empty training split. For example,
-`val_split = 1.0` places every example in validation. With no batches the
-loop skips the failing step and can reach epoch reporting. The validation
-helper scales the training counters by 1.1 for loss and 0.95 for accuracy.
-Both values are zero for an empty epoch.
+The validation helper scales training loss by 1.1 and accuracy by 0.95.
 
 When an epoch completes, the loop records `EpochMetrics`, calls `on_epoch_end`
 and checks early stopping. A stop skips the learning-rate update and periodic
