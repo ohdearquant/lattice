@@ -231,9 +231,13 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
 
     let service = service(checkpoint_dir.path(), IdentityMode::Header);
     let config = service.model_config;
-    let loaded =
-        super::super::load_qwen_model(config, IdentityMode::Header, Some(checkpoint_dir.path()))
-            .unwrap();
+    let loaded = super::super::load_qwen_model(
+        config,
+        IdentityMode::Header,
+        Some(checkpoint_dir.path()),
+        true,
+    )
+    .unwrap();
     let LoadedModel::Qwen { model, .. } = &loaded else {
         panic!("fixture must load Qwen");
     };
@@ -254,9 +258,13 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
             .to_string_lossy()
             .starts_with("embed_qwen3-embedding-0.6b_32d_")
     );
-    let restored =
-        super::super::load_qwen_model(config, IdentityMode::Header, Some(checkpoint_dir.path()))
-            .unwrap();
+    let restored = super::super::load_qwen_model(
+        config,
+        IdentityMode::Header,
+        Some(checkpoint_dir.path()),
+        true,
+    )
+    .unwrap();
     let LoadedModel::Qwen { model, .. } = restored else {
         panic!("fixture must load Qwen");
     };
