@@ -383,6 +383,20 @@ fn wordpiece_word_length_limit_counts_unicode_characters() {
 }
 
 #[test]
+fn initial_limit_reuses_state_and_same_limit_copy_resets_cache() {
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\na";
+    let fresh = WordPieceTokenizer::from_str_with_cache_capacity(vocab, 3).unwrap();
+    let state = Arc::as_ptr(&fresh.inner);
+    let loaded = fresh.into_limited(3);
+    assert_eq!(Arc::as_ptr(&loaded.inner), state);
+    assert_eq!(loaded.tokenize("a a").input_ids, [2, 5, 3]);
+    let copy = loaded.with_max_seq_len(3);
+    assert!(loaded.inner.cache.get(&"a".to_owned()).is_some());
+    assert!(copy.inner.cache.get(&"a".to_owned()).is_none());
+    assert_eq!(copy.inner.cache.capacity(), 3);
+}
+
+#[test]
 fn wordpiece_over_limit_words_do_not_enter_cache() {
     let json = r###"{"model":{"type":"WordPiece","max_input_chars_per_word":3,"vocab":{"[PAD]":0,"[UNK]":1,"[CLS]":2,"[SEP]":3,"[MASK]":4,"a":5,"##a":6,"я":7,"##я":8}}}"###;
     let tokenizer = WordPieceTokenizer::from_tokenizer_json_str(json).unwrap();

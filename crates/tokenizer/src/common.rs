@@ -547,7 +547,7 @@ fn load_tokenizer_recording(
                 let merges = read_text("merges.txt", observe)?;
                 let tokenizer = BpeTokenizer::from_vocab_texts(&vocab, &merges, format)?;
                 return Ok((
-                    Box::new(tokenizer.with_max_seq_len(max_seq_len)),
+                    Box::new(tokenizer.into_limited(max_seq_len)),
                     TokenizerFormat::BpeVocab(format),
                 ));
             }
@@ -556,7 +556,7 @@ fn load_tokenizer_recording(
     if wordpiece_vocab_only || model_dir.join("vocab.txt").exists() {
         let vocab = read_text("vocab.txt", observe)?;
         return Ok((
-            Box::new(WordPieceTokenizer::from_str(&vocab)?.with_max_seq_len(max_seq_len)),
+            Box::new(WordPieceTokenizer::from_str(&vocab)?.into_limited(max_seq_len)),
             TokenizerFormat::WordPieceVocab,
         ));
     }
@@ -568,9 +568,7 @@ fn load_tokenizer_recording(
         })?;
         observe("tokenizer.model", &bytes);
         return Ok((
-            Box::new(
-                SentencePieceTokenizer::from_model_bytes(&bytes)?.with_max_seq_len(max_seq_len),
-            ),
+            Box::new(SentencePieceTokenizer::from_model_bytes(&bytes)?.into_limited(max_seq_len)),
             TokenizerFormat::SentencePieceModel,
         ));
     }
@@ -631,19 +629,16 @@ fn json_tokenizer(
 ) -> Result<Option<LoadedTokenizer>, InferenceError> {
     let loaded: LoadedTokenizer = match model_type {
         "WordPiece" => (
-            Box::new(
-                WordPieceTokenizer::from_tokenizer_json_str(text)?.with_max_seq_len(max_seq_len),
-            ),
+            Box::new(WordPieceTokenizer::from_tokenizer_json_str(text)?.into_limited(max_seq_len)),
             TokenizerFormat::WordPieceJson,
         ),
         "BPE" => (
-            Box::new(BpeTokenizer::from_tokenizer_json_str(text)?.with_max_seq_len(max_seq_len)),
+            Box::new(BpeTokenizer::from_tokenizer_json_str(text)?.into_limited(max_seq_len)),
             TokenizerFormat::BpeJson,
         ),
         "Unigram" | "SentencePieceUnigram" => (
             Box::new(
-                SentencePieceTokenizer::from_tokenizer_json_str(text)?
-                    .with_max_seq_len(max_seq_len),
+                SentencePieceTokenizer::from_tokenizer_json_str(text)?.into_limited(max_seq_len),
             ),
             TokenizerFormat::SentencePieceJson,
         ),

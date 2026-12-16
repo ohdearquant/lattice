@@ -704,6 +704,20 @@ fn test_bpe_special_token_passthrough() {
 }
 
 #[test]
+fn initial_limit_reuses_state_and_copy_keeps_the_newline_table() {
+    let fresh = synthetic_bpe();
+    let state = Arc::as_ptr(&fresh.inner);
+    let table = fresh.newline_boundary_table();
+    let loaded = fresh.into_limited(1);
+    assert_eq!(Arc::as_ptr(&loaded.inner), state);
+    assert_eq!(loaded.tokenize_to_ids("hello world"), [11]);
+    let copy = loaded.with_max_seq_len(2);
+    assert!(Arc::ptr_eq(&table, &copy.newline_boundary_table()));
+    assert_eq!(copy.tokenize_to_ids("hello world"), [11, 16]);
+    assert_eq!(loaded.max_seq_len(), 1);
+}
+
+#[test]
 fn test_bpe_truncation_preserves_eos() {
     let tokenizer = synthetic_bpe().with_add_eos().with_max_seq_len(2);
     let ids = tokenizer.tokenize_to_ids("hello world");
