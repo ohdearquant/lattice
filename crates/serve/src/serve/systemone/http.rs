@@ -95,6 +95,10 @@ impl DeciderServing {
             })?
             .with_max_seq_len(usize::MAX);
         let labels = resolve_labels(&tokenizer, config.max_options)?;
+        eprintln!(
+            "[systemone] temperature={} from decider_config.json",
+            config.temperature
+        );
         Ok(Some(Self::from_parts(Arc::new(tokenizer), labels, config)))
     }
 
@@ -198,6 +202,8 @@ async fn systemone(State(state): State<RouteState>, body: Bytes) -> Response {
             Ok(labels) => labels,
             Err(error) => return refused(error),
         };
+        // The worker can take the ids. Preparation saved the token count, and reply
+        // validation only needs the option count from each row.
         rows.push(ScoreRow {
             ids: std::mem::take(&mut row.ids),
             labels: labels.to_vec(),
