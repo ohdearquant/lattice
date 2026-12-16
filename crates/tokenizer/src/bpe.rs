@@ -12,7 +12,7 @@ use crate::common::{
 };
 use lattice_inference_core::InferenceError;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
@@ -20,6 +20,7 @@ use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::{UnicodeNormalization, is_nfc};
 
 mod declared_split;
+pub(crate) mod merge;
 use declared_split::DeclaredSplit;
 
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
@@ -69,7 +70,7 @@ struct BpeInner {
     vocab: HashMap<String, u32>,
     id_to_token: Vec<String>,
     vocab_size: usize,
-    merges: HashMap<String, HashMap<String, usize>>,
+    merges: merge::Ranks,
     byte_encoder: Vec<char>,
     special_tokens: HashMap<String, u32>,
     special_tokens_sorted: Vec<String>,
@@ -118,40 +119,6 @@ fn loading_inner(tokenizer: &mut BpeTokenizer) -> Result<&mut BpeInner, Inferenc
     Arc::get_mut(&mut tokenizer.inner).ok_or_else(|| {
         InferenceError::Tokenizer("BPE tokenizer unexpectedly shared during loading".into())
     })
-}
-
-#[derive(Debug, Clone)]
-struct BpeNode {
-    token: String,
-    prev: Option<usize>,
-    next: Option<usize>,
-    alive: bool,
-    version: u64,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct Candidate {
-    rank: usize,
-    left: usize,
-    right: usize,
-    left_version: u64,
-    right_version: u64,
-}
-
-impl Ord for Candidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rank
-            .cmp(&self.rank)
-            .then_with(|| other.left.cmp(&self.left))
-            .then_with(|| other.right.cmp(&self.right))
-    }
-}
-
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 #[derive(Debug, Default)]
@@ -442,16 +409,7 @@ impl BpeTokenizer {
             .copied()
             .filter(|id| !added_render.contains_key(id))
             .collect();
-        let mut merge_ranks: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        for (rank, (left, right)) in merges.into_iter().enumerate() {
-            // First occurrence defines the rank: merges are listed in priority
-            // order, so a duplicate pair must not demote it to a later rank.
-            merge_ranks
-                .entry(left)
-                .or_default()
-                .entry(right)
-                .or_insert(rank);
-        }
+        let merge_ranks = merge::build_ranks(merges);
 
         let mut special_tokens = added_tokens;
         // A zero-length special token would match at every position
@@ -1175,7 +1133,7 @@ impl BpeTokenizer {
     }
 
     fn encode_piece_to_ids(&self, encoded: &str, out: &mut Vec<u32>) {
-        let merged = self.bpe_merge(encoded);
+        let merged = merge::apply(&self.inner.merges, encoded.chars().map(|ch| ch.to_string()));
         for token in merged {
             if let Some(&id) = self.inner.vocab.get(token.as_str()) {
                 out.push(id);
@@ -1212,115 +1170,6 @@ impl BpeTokenizer {
         let mut out = String::with_capacity(text.len());
         for &byte in text.as_bytes() {
             out.push(self.inner.byte_encoder[byte as usize]);
-        }
-        out
-    }
-
-    fn merge_rank(&self, left: &str, right: &str) -> Option<usize> {
-        self.inner
-            .merges
-            .get(left)
-            .and_then(|inner| inner.get(right))
-            .copied()
-    }
-
-    fn push_candidate(&self, nodes: &[BpeNode], heap: &mut BinaryHeap<Candidate>, left: usize) {
-        let Some(right) = nodes[left].next else {
-            return;
-        };
-        if !nodes[left].alive || !nodes[right].alive {
-            return;
-        }
-        let Some(rank) = self.merge_rank(nodes[left].token.as_str(), nodes[right].token.as_str())
-        else {
-            return;
-        };
-        heap.push(Candidate {
-            rank,
-            left,
-            right,
-            left_version: nodes[left].version,
-            right_version: nodes[right].version,
-        });
-    }
-
-    fn bpe_merge(&self, encoded: &str) -> Vec<String> {
-        let mut nodes: Vec<BpeNode> = encoded
-            .chars()
-            .enumerate()
-            .map(|(idx, ch)| BpeNode {
-                token: ch.to_string(),
-                prev: idx.checked_sub(1),
-                next: None,
-                alive: true,
-                version: 0,
-            })
-            .collect();
-
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        for idx in 0..nodes.len().saturating_sub(1) {
-            nodes[idx].next = Some(idx + 1);
-        }
-
-        let mut heap = BinaryHeap::new();
-        for idx in 0..nodes.len().saturating_sub(1) {
-            self.push_candidate(&nodes, &mut heap, idx);
-        }
-
-        while let Some(candidate) = heap.pop() {
-            if candidate.left >= nodes.len() || candidate.right >= nodes.len() {
-                continue;
-            }
-            let left = &nodes[candidate.left];
-            let right = &nodes[candidate.right];
-            if !left.alive
-                || !right.alive
-                || left.next != Some(candidate.right)
-                || left.version != candidate.left_version
-                || right.version != candidate.right_version
-            {
-                continue;
-            }
-
-            let right_next = nodes[candidate.right].next;
-            let right_token = nodes[candidate.right].token.clone();
-            nodes[candidate.left].token.push_str(right_token.as_str());
-            nodes[candidate.left].version = nodes[candidate.left].version.wrapping_add(1);
-            nodes[candidate.left].next = right_next;
-
-            if let Some(next) = right_next {
-                nodes[next].prev = Some(candidate.left);
-                // NOTE: do NOT bump next.version here — its *token* hasn't changed,
-                // only its prev pointer.  Bumping it would invalidate still-valid
-                // candidates (next, next.next) already in the priority queue.
-            }
-
-            nodes[candidate.right].alive = false;
-            nodes[candidate.right].version = nodes[candidate.right].version.wrapping_add(1);
-
-            if let Some(prev) = nodes[candidate.left].prev {
-                self.push_candidate(&nodes, &mut heap, prev);
-            }
-            self.push_candidate(&nodes, &mut heap, candidate.left);
-        }
-
-        let mut first = 0usize;
-        while first < nodes.len() && !nodes[first].alive {
-            first += 1;
-        }
-        if first >= nodes.len() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        let mut current = Some(first);
-        while let Some(idx) = current {
-            if nodes[idx].alive {
-                out.push(nodes[idx].token.clone());
-            }
-            current = nodes[idx].next;
         }
         out
     }
@@ -1469,9 +1318,7 @@ fn parse_merges_txt(text: &str) -> Vec<(String, String)> {
     merges
 }
 
-/// Shared with the additive Gemma BPE path (`tokenizer::gemma_bpe`), which
-/// parses the same `tokenizer.json` `model.merges` shape but builds its own
-/// merge-rank table and pretokenization pipeline; see ADR-082 G17.
+/// Qwen and Gemma build independent rank tables from the same ordered syntax (ADR-082 G17).
 pub(crate) fn parse_merges_json(
     value: &JsonValue,
 ) -> Result<Vec<(String, String)>, InferenceError> {
