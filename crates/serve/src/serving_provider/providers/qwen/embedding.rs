@@ -349,6 +349,22 @@ impl crate::serving_embeddings::PooledEmbeddingService for EmbeddingModel {
     ) -> Result<Vec<f32>, InferenceError> {
         self.embed_image_best_effort(image, "", pooling)
     }
+
+    fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<(Vec<f32>, EmbeddingSpaceIdentity, Backend), InferenceError> {
+        EmbeddingModel::embed_text_identified(self, text, pooling)
+    }
+
+    fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<(Vec<f32>, EmbeddingSpaceIdentity, Backend), InferenceError> {
+        self.embed_image_best_effort_identified(image, pooling)
+    }
 }
 
 #[cfg(test)]
