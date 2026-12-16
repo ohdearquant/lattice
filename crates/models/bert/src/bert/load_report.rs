@@ -160,14 +160,13 @@ impl BertModel {
             )));
         }
         let safetensors = Box::new(SafetensorsFile::open(&model_path)?);
-        // The tokenizer's length lookup may already have read `config.json`; the
-        // model config is parsed from those same bytes, so the cap and the config
-        // cannot come from two different versions of the file.
+        // Untyped tokenizer JSON can trigger two length probes. Use the last
+        // recorded config for both model assembly and its digest.
         let config_path = dir.join("config.json");
         let tokenizer_config = tokenizer_inputs
             .inputs
             .iter()
-            .find(|input| input.logical_identifier == "config.json");
+            .rfind(|input| input.logical_identifier == "config.json");
         let config_text = match tokenizer_config {
             Some(input) => Some(
                 String::from_utf8(input.bytes.clone())
