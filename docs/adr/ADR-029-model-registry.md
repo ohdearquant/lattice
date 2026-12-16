@@ -181,4 +181,4 @@ registries can be added as an optional backend.
 ## References
 
 - RegisteredModel: `crates/tune/src/registry/model.rs`
-- ModelRegistry: `crates/tune/src/registry/storage.rs`
+- ModelRegistry: `crates/tune/src/registry/storage/registry.rs`
