@@ -266,6 +266,26 @@ async fn a_worker_row_of_the_wrong_length_is_a_server_error() {
 }
 
 #[tokio::test]
+async fn worker_width_error_precedes_non_finite_logits_and_extra_rows() {
+    const TWO_CHOICES: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}, "size": {"type": "choice", "instructions": "Pick the size.", "criteria": ["small", "large"]}}}"#;
+    let (app, _worker) = served(4, |rows| {
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.ids.is_empty()));
+        assert_eq!(rows[0].labels, [1000, 1001, 1002]);
+        assert_eq!(rows[1].labels, [1000, 1001]);
+        Ok(vec![vec![0.0, 3.0, 1.0], vec![f32::NAN], vec![0.0]])
+    });
+    let (status, body) = post_body(app, TWO_CHOICES).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["type"], "server_error", "{body}");
+    assert_eq!(body["error"]["code"], "internal_error", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "row 1: the worker returned 1 logits for a row with 2 options"
+    );
+}
+
+#[tokio::test]
 async fn a_non_finite_worker_logit_is_a_server_error() {
     let (app, _worker) = served(4, |_| Ok(vec![vec![0.0, f32::NAN, 1.0]]));
     let (status, body) = post_body(app, ONE_CHOICE).await;
