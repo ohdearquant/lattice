@@ -401,6 +401,7 @@ fn canceled_queued_initialization_freezes_identity_mode_at_start() {
         identity_mode: service.identity_mode,
         initialization_started: std::sync::atomic::AtomicBool::new(true),
         model_directory: service.model_directory.clone(),
+        restore_saved_embeddings: service.restore_saved_embeddings,
     };
     let change = service.with_identity_mode(IdentityMode::Header);
     let rejected = change.is_err();
