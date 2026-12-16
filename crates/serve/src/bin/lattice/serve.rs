@@ -1373,8 +1373,8 @@ pub async fn embeddings(
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     use lattice_serve::serve::embeddings::{
-        EmbeddingsRequest, check_pooled_service_total_tokens, embed_pooled_items,
-        normalize_embedding_items, parse_pooling,
+        EmbeddingsRequest, check_pooled_service_total_tokens, embedding_identity_requested,
+        normalize_embedding_items, parse_pooling, pooled_response,
     };
 
     lattice_serve::serve::require_json_content_type(&headers)?;
@@ -1416,6 +1416,7 @@ pub async fn embeddings(
             code: "vision_unsupported",
         });
     };
+    let identify = embedding_identity_requested(&headers)?;
     let model_id = state.model_id.clone();
 
     // #1397: bounded concurrent-job admission FIRST, mirroring
@@ -1430,14 +1431,14 @@ pub async fn embeddings(
     // inside the job below, instead of before it.
     let permit = try_acquire_embedding_slot(&state.embedding_admission)?;
 
-    let (data, usage) = run_pooled_embedding_job(permit, move || {
+    let response = run_pooled_embedding_job(permit, move || {
         // #1397: aggregate token-budget check, mirroring `lattice_serve.rs`'s
         // `check_embeddings_total_tokens` -- runs inside the admitted job,
         // before `embed_items`, so a request already admitted past the
         // concurrency cap is still rejected before its actual pooled-decoder
         // work starts.
         check_pooled_service_total_tokens(&embedder, &items)?;
-        embed_pooled_items(&embedder, items, pooling)
+        pooled_response(&embedder, items, pooling, model_id, identify)
     })
     .await
     .map_err(|e| {
@@ -1447,13 +1448,7 @@ pub async fn embeddings(
         }
     })??;
 
-    Ok(Json(lattice_serve::serve::embeddings::EmbeddingsResponse {
-        object: "list",
-        data,
-        model: model_id,
-        usage,
-    })
-    .into_response())
+    Ok(Json(response).into_response())
 }
 
 // -----------------------------------------------------------------------

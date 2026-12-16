@@ -29,7 +29,8 @@
 //! - `POST /v1/chat/completions` — streaming (SSE) and non-streaming, OpenAI shape
 //! - `POST /v1/embeddings`       — OpenAI shape (issue #584); answers 503
 //!   `embedding_model_not_loaded` unless `--embedding-model` was passed at
-//!   startup (see `EmbeddingState`, `AppState::embedding`)
+//!   startup (see `EmbeddingState`, `AppState::embedding`). Add `--embedding-identity`
+//!   to request Full evidence when available for clients sending `Lattice-Embedding-Identity: v1`.
 //! - `GET  /v1/models`           — advertises the single loaded chat model
 //! - `GET  /health`              — liveness probe (`ok`)
 //! - `GET  /metrics`             — Prometheus text-format metrics (issue #583):
@@ -106,9 +107,9 @@ mod imp {
         ValidatedChatRequest, normalize_messages, normalize_request,
     };
     use lattice_serve::serve::embeddings::{
-        TextEmbeddingsRequest, build_embeddings_response, check_embeddings_item_fits_window,
+        TextEmbeddingsRequest, build_text_response, check_embeddings_item_fits_window,
         check_embeddings_model, check_embeddings_total_tokens, check_embeddings_unsupported_fields,
-        parse_embeddings_input,
+        embedding_identity_requested, parse_embeddings_input,
     };
     use lattice_serve::serve::into_engine_chat_messages;
     #[cfg(all(test, feature = "test-utils"))]
@@ -240,12 +241,26 @@ mod imp {
         embedding_model_dir: &std::path::Path,
         pooling_override: Option<&str>,
     ) -> Result<Arc<EmbeddingState>, String> {
-        let plan = serving_provider::plan_text_embeddings(
+        load_text_embedder(
             embedding_model_dir,
             pooling_override.map(str::to_owned),
+            false,
         )
-        .map_err(|error| error.to_string())?;
-        Ok(embedding_state(embedding_model_dir, plan.load()?))
+    }
+
+    fn load_text_embedder(
+        directory: &std::path::Path,
+        pooling: Option<String>,
+        identify: bool,
+    ) -> Result<Arc<EmbeddingState>, String> {
+        let plan = serving_provider::plan_text_embeddings(directory, pooling)
+            .map_err(|error| error.to_string())?;
+        let service = if identify {
+            plan.load_identified()?
+        } else {
+            plan.load()?
+        };
+        Ok(embedding_state(directory, service))
     }
 
     /// See [`EmbeddingState::admission`].
@@ -281,11 +296,10 @@ mod imp {
     /// future), so a permit held only in the caller's stack frame would
     /// release on disconnect while the job kept running -- letting repeated
     /// disconnects admit unbounded concurrent jobs past the cap.
-    async fn run_embedding_encode(
+    async fn run_embedding_encode<T: Send + 'static>(
         permit: tokio::sync::OwnedSemaphorePermit,
-        work: impl FnOnce() -> Result<Vec<Vec<f32>>, lattice_inference::InferenceError> + Send + 'static,
-    ) -> Result<Result<Vec<Vec<f32>>, lattice_inference::InferenceError>, tokio::task::JoinError>
-    {
+        work: impl FnOnce() -> Result<T, lattice_inference::InferenceError> + Send + 'static,
+    ) -> Result<Result<T, lattice_inference::InferenceError>, tokio::task::JoinError> {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             work()
@@ -2136,6 +2150,13 @@ mod imp {
             record(400, Some(prompt_tokens), Some(err.code()));
             return err.into_response();
         }
+        let identify = match embedding_identity_requested(&headers) {
+            Ok(identify) => identify,
+            Err(err) => {
+                record(400, Some(prompt_tokens), Some(err.code()));
+                return err.into_response();
+            }
+        };
         let admission_permit = match try_acquire_embedding_slot(&embedding.admission) {
             Ok(permit) => permit,
             Err(err) => {
@@ -2145,11 +2166,23 @@ mod imp {
         };
 
         let encode_result = run_embedding_encode(admission_permit, move || {
-            embedding.service.encode_batch(&texts)
+            if !identify {
+                return embedding
+                    .service
+                    .encode_batch(&texts)
+                    .map(|vectors| (vectors, None));
+            }
+            let (vectors, space, backend) = embedding.service.encode_batch_identified(&texts)?;
+            if vectors.len() != texts.len() {
+                return Err(lattice_inference::InferenceError::Inference(
+                    "embedding row count does not match input".to_string(),
+                ));
+            }
+            Ok((vectors, Some((space, backend))))
         })
         .await;
-        let vectors = match encode_result {
-            Ok(Ok(vectors)) => vectors,
+        let (vectors, evidence) = match encode_result {
+            Ok(Ok(batch)) => batch,
             Ok(Err(err)) => {
                 record(500, Some(prompt_tokens), Some("internal_error"));
                 return err_response(
@@ -2168,8 +2201,12 @@ mod imp {
             }
         };
 
-        let body =
-            build_embeddings_response(embedding_model_id.as_ref(), &vectors, prompt_tokens as u64);
+        let body = build_text_response(
+            embedding_model_id.as_ref(),
+            &vectors,
+            prompt_tokens as u64,
+            evidence,
+        );
         record(200, Some(prompt_tokens), None);
         Json(body).into_response()
     }
@@ -2626,13 +2663,11 @@ mod imp {
             None => None,
             Some(embedding_model_arg) => {
                 let embedding_model_dir = resolve_model_dir(&embedding_model_arg);
-                let plan = serving_provider::plan_text_embeddings(
+                Some(load_text_embedder(
                     &embedding_model_dir,
                     parse_arg(&args, "--embedding-pooling")?,
-                )
-                .map_err(|error| error.to_string())?;
-                let service = plan.load()?;
-                Some(embedding_state(&embedding_model_dir, service))
+                    parse_flag(&args, "--embedding-identity"),
+                )?)
             }
         };
 

@@ -94,8 +94,6 @@ jobs:
       - name: Run embedding parity gate
         # LATTICE_PARITY_GATE_ENFORCE=1 makes a missing checkpoint fail-closed
         # instead of silently skipping (see record_vector_weight_skip).
-        # One test thread: the Qwen3-Embedding test sets LATTICE_QWEN_MODEL_DIR
-        # with std::env::set_var, which must not race another test.
         env:
           LATTICE_PARITY_GATE_ENFORCE: '1'
         run: |

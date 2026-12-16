@@ -388,6 +388,13 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// is unchanged.
         #[arg(long)]
         embedding_model: Option<String>,
+        #[arg(
+            long,
+            help = "Hash the embedding model at load so requests with the header \
+            Lattice-Embedding-Identity: v1 get a vector space ID. Without this flag \
+            those requests get status unavailable. Reads all weights at load."
+        )]
+        embedding_identity: bool,
         /// Identity recorded for the embedding model, overriding the
         /// directory basename (ADR-094 decision 1, amendment 2).
         ///
@@ -616,6 +623,23 @@ fn quantize(source: &Path, method: Q4Method, dry_run: bool) -> Result<Option<Pat
     Ok(Some(output))
 }
 
+fn load_pooled_embedder(
+    directory: &Path,
+    identify: bool,
+) -> Result<lattice_serve::serving_embeddings::PooledEmbeddingHandle, String> {
+    let plan = lattice_serve::serving_provider::plan_pooled_embeddings(directory)
+        .map_err(|error| error.to_string())?;
+    let loaded = if identify {
+        plan.load_identified()
+    } else {
+        plan.load()
+    };
+    loaded.map_err(|error| match error {
+        lattice_inference::error::InferenceError::InvalidInput(message) => message,
+        other => other.to_string(),
+    })
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -693,6 +717,7 @@ async fn main() {
             router_pin,
             router_learn,
             embedding_model: embedding_model_dir,
+            embedding_identity,
             embedding_model_id,
         } => {
             use std::sync::Arc;
@@ -810,17 +835,7 @@ async fn main() {
             } else if let (Some(embedding_source), Some(embedding_directory)) =
                 (embedding_source, embedding_directory)
             {
-                let result =
-                    lattice_serve::serving_provider::plan_pooled_embeddings(embedding_directory)
-                        .map_err(|error| error.to_string())
-                        .and_then(|plan| {
-                            plan.load().map_err(|error| match error {
-                                lattice_inference::error::InferenceError::InvalidInput(message) => {
-                                    message
-                                }
-                                other => other.to_string(),
-                            })
-                        });
+                let result = load_pooled_embedder(embedding_directory, embedding_identity);
                 match result {
                     Ok(embedding_model) => {
                         eprintln!(
@@ -1977,6 +1992,21 @@ mod router_learn_cli_tests {
 #[cfg(test)]
 mod embedding_model_cli_tests {
     use super::*;
+
+    #[test]
+    fn embedding_identity_requires_an_explicit_flag() {
+        for (args, expected) in [(&[][..], false), (&["--embedding-identity"][..], true)] {
+            let cli = Cli::try_parse_from(
+                ["lattice", "serve", "--model", "/tmp/model"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .unwrap();
+            assert!(
+                matches!(cli.command, Command::Serve { embedding_identity, .. } if embedding_identity == expected)
+            );
+        }
+    }
 
     fn parse_embedder(args: &[&str]) -> (Option<String>, Option<String>) {
         let mut full = vec!["lattice", "serve", "--model", "/tmp/model"];

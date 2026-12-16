@@ -6,6 +6,107 @@ use lattice_serve::serve::embeddings::test_support::{tiny_embedding_model, tiny_
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
+#[path = "../../../../../tests/support/embedding_identity.rs"]
+mod identity;
+
+fn checkpoint_app(path: &std::path::Path, identify: bool) -> axum::Router {
+    let mut state = tiny_state(64);
+    state.embedding_model = Some(crate::load_pooled_embedder(path, identify).unwrap());
+    router(state)
+}
+
+#[tokio::test]
+async fn pooled_identity_covers_the_whole_weight_file_at_load() {
+    use lattice_weights::{SafetensorsFile, consumed::WeightDigestMode};
+    use sha2::{Digest, Sha256};
+
+    for (indexed, name) in [
+        (false, "model.safetensors"),
+        (true, "model-00001-of-00001.safetensors"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(dir.path(), indexed, 512)
+            .unwrap();
+        let path = dir.path().join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let (_, report) =
+            SafetensorsFile::open_with_report(&path, name, WeightDigestMode::Full, &mut |_| {})
+                .unwrap();
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(report.content_digest(), Some(digest));
+
+        let plain = checkpoint_app(dir.path(), false);
+        let full = checkpoint_app(dir.path(), true);
+        // Leave the mapped file intact. Only the final byte of a vision tensor
+        // changes in its replacement, so text inference cannot reveal the swap.
+        std::fs::rename(&path, dir.path().join("original")).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+
+        let body = json!({"input": "abcd"});
+        let bound = identity::compare(&plain, &full, body.clone(), 1).await;
+        if !indexed {
+            assert_eq!(
+                bound[0].to_string(),
+                "lattice-embedding-space:v1:full:sha256:d492133406de175c1a90a70e7e45e3963ed3734a40ea7b1dca7fd73ca94b9f6c"
+            );
+        }
+        let replaced = identity::compare(&plain, &checkpoint_app(dir.path(), true), body, 1).await;
+        assert_ne!(bound, replaced);
+    }
+}
+
+#[test]
+fn pooled_identity_preserves_the_multiple_shard_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(root, true, 512).unwrap();
+    let index = root.join("model.safetensors.index.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    let first = manifest["weight_map"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    let second = "second.safetensors";
+    std::fs::copy(root.join(first.as_str().unwrap()), root.join(second)).unwrap();
+    *first = json!(second);
+    std::fs::write(index, manifest.to_string()).unwrap();
+
+    let expected = format!(
+        "decoder checkpoint: Invalid safetensors file: checkpoint at {} is sharded across 2 files; pooled vision embedding requires one decoder safetensors shard",
+        root.display()
+    );
+    for identify in [false, true] {
+        let error = crate::load_pooled_embedder(root, identify).err().unwrap();
+        assert_eq!(error, expected);
+    }
+}
+
+#[tokio::test]
+async fn pooled_identity_tracks_the_input_kind_and_resolved_pooling() {
+    let dir = tempfile::tempdir().unwrap();
+    lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(dir.path(), false, 512).unwrap();
+    let plain = checkpoint_app(dir.path(), false);
+    let full = checkpoint_app(dir.path(), true);
+    let compare = |body| identity::compare(&plain, &full, body, 2);
+    let mean = compare(json!({"input": ["abcd", "a"]})).await;
+    assert_eq!(mean[0], mean[1]);
+    let explicit = compare(json!({"input": ["abcd", "a"], "pooling": "mean_visual"})).await;
+    assert_eq!(mean, explicit);
+    let last = compare(json!({"input": ["abcd", "a"], "pooling": "last_token"})).await;
+    assert_eq!(last[0], last[1]);
+    assert_ne!(mean[0], last[0]);
+    #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+    {
+        let image = json!({"type": "image_url", "image_url": {"url": tiny_png_data_uri(0)}});
+        let mixed = compare(json!({"input": [image, "abcd"]})).await;
+        assert_ne!(mixed[0], mean[0]);
+        assert_eq!(mixed[1], mean[0]);
+    }
+}
+
 fn raw_embeddings_request(body: Body) -> Request<Body> {
     Request::builder()
         .method("POST")
@@ -149,7 +250,9 @@ async fn pooled_route_busy_refusal_keeps_its_full_error_envelope() {
                 .expect("fixture must hold each admission slot")
         })
         .collect();
-    let response = router(state)
+    let app = router(state);
+    identity::check_busy(&app).await;
+    let response = app
         .oneshot(post_embeddings(json!({"input": "a"})))
         .await
         .expect("router must return a response");
