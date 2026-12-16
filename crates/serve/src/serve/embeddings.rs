@@ -25,6 +25,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::serving_embeddings::{PooledEmbeddingHandle, PooledEmbeddingService};
+use lattice_arch::embedding_space::{EmbeddingSpaceIdentity, IdentityMode};
+use lattice_arch::family::Backend;
 use lattice_inference::error::InferenceError;
 use lattice_inference::forward::cpu_f16::PoolingStrategy;
 
@@ -248,6 +250,30 @@ pub fn normalize_embedding_items(
         .collect()
 }
 
+/// Check the opt-in after validating the request and before taking a permit.
+#[doc(hidden)]
+pub fn embedding_identity_requested(headers: &axum::http::HeaderMap) -> Result<bool, ApiError> {
+    let mut values = headers.get_all("lattice-embedding-identity").iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(false),
+        (Some(value), None) if value.as_bytes() == b"v1" => Ok(true),
+        _ => Err(ApiError::BadRequest {
+            message: "Expected a single Lattice-Embedding-Identity header with the value v1."
+                .to_string(),
+            code: "invalid_request",
+        }),
+    }
+}
+
+fn wire_space(space: EmbeddingSpaceIdentity) -> Value {
+    match space {
+        EmbeddingSpaceIdentity::Known(id) if id.mode() == IdentityMode::Full => {
+            json!({"status": "known", "id": id.to_string()})
+        }
+        _ => json!({"status": "unavailable"}),
+    }
+}
+
 /// `POST /v1/embeddings` response body: OpenAI `embeddings` shape.
 #[derive(Serialize)]
 pub struct EmbeddingsResponse {
@@ -336,50 +362,103 @@ pub fn embed_pooled_items(
     embed_pooled_service(model, items, pooling)
 }
 
+/// Bind evidence to each individual forward, including vision fallback.
+#[doc(hidden)]
+pub fn pooled_response(
+    model: &PooledEmbeddingHandle,
+    items: Vec<NormalizedEmbeddingItem>,
+    pooling: PoolingStrategy,
+    model_id: String,
+    identify: bool,
+) -> Result<impl Serialize + use<>, ApiError> {
+    #[derive(Serialize)]
+    struct Identified {
+        #[serde(flatten)]
+        datum: EmbeddingDatum,
+        space: Value,
+        backend: &'static str,
+    }
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Reply {
+        Ordinary(EmbeddingsResponse),
+        Identified {
+            object: &'static str,
+            data: Vec<Identified>,
+            model: String,
+            usage: EmbeddingsUsage,
+        },
+    }
+
+    if !identify {
+        let (data, usage) = embed_pooled_items(model, items, pooling)?;
+        return Ok(Reply::Ordinary(EmbeddingsResponse {
+            object: "list",
+            data,
+            model: model_id,
+            usage,
+        }));
+    }
+
+    let (data, usage) = pooled_rows(model, items, |index, item| {
+        let (vector, space, backend) = match item {
+            NormalizedEmbeddingItem::Text(text) => model.embed_text_identified(text, pooling),
+            NormalizedEmbeddingItem::Image(bytes) => model.embed_image_identified(bytes, pooling),
+        }?;
+        Ok(Identified {
+            datum: datum(index, vector),
+            space: wire_space(space),
+            backend: backend.name(),
+        })
+    })?;
+    Ok(Reply::Identified {
+        object: "list",
+        data,
+        model: model_id,
+        usage,
+    })
+}
+
+fn datum(index: usize, embedding: Vec<f32>) -> EmbeddingDatum {
+    debug_assert!(
+        {
+            let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
+            (norm - 1.0).abs() < 1e-3 || embedding.iter().all(|x| *x == 0.0)
+        },
+        "pooled embedding must already be L2-normalized"
+    );
+    EmbeddingDatum {
+        object: "embedding",
+        index,
+        embedding,
+    }
+}
+
 fn embed_pooled_service(
     embedder: &dyn PooledEmbeddingService,
     items: Vec<NormalizedEmbeddingItem>,
     pooling: PoolingStrategy,
 ) -> Result<(Vec<EmbeddingDatum>, EmbeddingsUsage), ApiError> {
+    pooled_rows(embedder, items, |index, item| {
+        let vector = match item {
+            NormalizedEmbeddingItem::Text(text) => embedder.embed_text(text, pooling),
+            NormalizedEmbeddingItem::Image(bytes) => embedder.embed_image(bytes, pooling),
+        }?;
+        Ok(datum(index, vector))
+    })
+}
+
+fn pooled_rows<Row>(
+    embedder: &dyn PooledEmbeddingService,
+    items: Vec<NormalizedEmbeddingItem>,
+    encode: impl Fn(usize, &NormalizedEmbeddingItem) -> Result<Row, InferenceError>,
+) -> Result<(Vec<Row>, EmbeddingsUsage), ApiError> {
     let max_context = embedder.max_context();
     let mut data = Vec::with_capacity(items.len());
     let mut prompt_tokens = 0usize;
     for (index, item) in items.into_iter().enumerate() {
-        let embedding = match &item {
-            NormalizedEmbeddingItem::Text(text) => {
-                // Single tokenize() call: admission uses the pre-truncation
-                // count so an input the tokenizer would truncate is rejected
-                // instead of silently embedded from a truncated prefix;
-                // `usage.prompt_tokens` still reports the real (possibly
-                // truncated) count the forward pass actually consumes --
-                // see `tokenize_lengths`'s doc comment.
-                let counts = embedder.text_counts(text);
-                check_item_fits_window(index, counts.pre_truncation, max_context)?;
-                prompt_tokens += counts.embedded;
-                embedder.embed_text(text, pooling)
-            }
-            NormalizedEmbeddingItem::Image(bytes) => {
-                let token_count = embedder
-                    .image_scaffold_len(bytes)
-                    .map_err(map_embedding_error)?;
-                check_item_fits_window(index, token_count, max_context)?;
-                prompt_tokens += token_count;
-                embedder.embed_image(bytes, pooling)
-            }
-        }
-        .map_err(map_embedding_error)?;
-        debug_assert!(
-            {
-                let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-                (norm - 1.0).abs() < 1e-3 || embedding.iter().all(|x| *x == 0.0)
-            },
-            "pooled embedding must already be L2-normalized"
-        );
-        data.push(EmbeddingDatum {
-            object: "embedding",
-            index,
-            embedding,
-        });
+        prompt_tokens += pooled_item_tokens(embedder, &item, index, max_context)?;
+        data.push(encode(index, &item).map_err(map_embedding_error)?);
     }
     Ok((
         data,
@@ -473,6 +552,34 @@ pub fn check_pooled_service_total_tokens(
     check_pooled_service(model, items)
 }
 
+fn pooled_item_tokens(
+    embedder: &dyn PooledEmbeddingService,
+    item: &NormalizedEmbeddingItem,
+    index: usize,
+    max_context: usize,
+) -> Result<usize, ApiError> {
+    let (admission_count, real_count) = match item {
+        NormalizedEmbeddingItem::Text(text) => {
+            // Single tokenize() call: admission uses the pre-truncation
+            // count so an input the tokenizer would truncate is rejected
+            // instead of silently embedded from a truncated prefix;
+            // `usage.prompt_tokens` still reports the real (possibly
+            // truncated) count the forward pass actually consumes --
+            // see `tokenize_lengths`'s doc comment.
+            let counts = embedder.text_counts(text);
+            (counts.pre_truncation, counts.embedded)
+        }
+        NormalizedEmbeddingItem::Image(bytes) => {
+            let count = embedder
+                .image_scaffold_len(bytes)
+                .map_err(map_embedding_error)?;
+            (count, count)
+        }
+    };
+    check_item_fits_window(index, admission_count, max_context)?;
+    Ok(real_count)
+}
+
 fn check_pooled_service(
     embedder: &dyn PooledEmbeddingService,
     items: &[NormalizedEmbeddingItem],
@@ -480,20 +587,7 @@ fn check_pooled_service(
     let max_context = embedder.max_context();
     let mut total_tokens = 0usize;
     for (index, item) in items.iter().enumerate() {
-        let (admission_count, real_count) = match item {
-            NormalizedEmbeddingItem::Text(text) => {
-                let counts = embedder.text_counts(text);
-                (counts.pre_truncation, counts.embedded)
-            }
-            NormalizedEmbeddingItem::Image(bytes) => {
-                let count = embedder
-                    .image_scaffold_len(bytes)
-                    .map_err(map_embedding_error)?;
-                (count, count)
-            }
-        };
-        check_item_fits_window(index, admission_count, max_context)?;
-        total_tokens += real_count;
+        total_tokens += pooled_item_tokens(embedder, item, index, max_context)?;
     }
     if total_tokens > MAX_EMBEDDING_TOTAL_TOKENS {
         return Err(ApiError::BadRequest {
@@ -1010,15 +1104,34 @@ pub fn build_embeddings_response(
     embeddings: &[Vec<f32>],
     prompt_tokens: u64,
 ) -> Value {
+    build_text_response(model, embeddings, prompt_tokens, None)
+}
+
+/// Add row evidence only for an identified text batch from a single model load.
+#[doc(hidden)]
+pub fn build_text_response(
+    model: &str,
+    embeddings: &[Vec<f32>],
+    prompt_tokens: u64,
+    evidence: Option<(EmbeddingSpaceIdentity, Option<Backend>)>,
+) -> Value {
+    let evidence = evidence.map(|(id, backend)| (wire_space(id), backend));
     let data: Vec<Value> = embeddings
         .iter()
         .enumerate()
         .map(|(index, embedding)| {
-            json!({
+            let mut row = json!({
                 "object": "embedding",
                 "embedding": embedding,
                 "index": index,
-            })
+            });
+            if let Some((space, backend)) = &evidence {
+                row["space"] = space.clone();
+                if let Some(backend) = backend {
+                    row["backend"] = json!(backend.name());
+                }
+            }
+            row
         })
         .collect();
     json!({
@@ -1030,4 +1143,27 @@ pub fn build_embeddings_response(
             "total_tokens": prompt_tokens,
         },
     })
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use lattice_arch::embedding_space::KnownEmbeddingSpaceId;
+
+    #[test]
+    fn text_rows_omit_unknown_backend_and_never_promote_header_only_evidence() {
+        let vectors = [vec![0.1_f32, -0.0]];
+        let header = KnownEmbeddingSpaceId::from_digest(IdentityMode::Header, [1; 32]);
+        let body = build_text_response(
+            "label",
+            &vectors,
+            3,
+            Some((EmbeddingSpaceIdentity::Known(header), None)),
+        );
+        let mut ordinary = build_embeddings_response("label", &vectors, 3);
+        assert!(ordinary["data"][0].get("space").is_none());
+        assert!(ordinary["data"][0].get("backend").is_none());
+        ordinary["data"][0]["space"] = json!({"status":"unavailable"});
+        assert_eq!(body, ordinary);
+    }
 }

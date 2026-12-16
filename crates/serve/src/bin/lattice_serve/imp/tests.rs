@@ -868,7 +868,7 @@ async fn embedding_permit_survives_dropped_request_future() {
         release_rx
             .recv()
             .expect("release_tx must not be dropped before sending");
-        Ok(Vec::new())
+        Ok(())
     }));
 
     started_rx
