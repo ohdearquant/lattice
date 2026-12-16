@@ -75,31 +75,29 @@ impl TrainingLoop {
         &self.metrics
     }
 
-    /// Train on a dataset
-    ///
-    /// This returns a training error because CPU optimizer integration is not
-    /// implemented. Use the `train_grad_full` binary for LoRA SFT.
+    /// Returns `TuneError::Dataset` before callbacks if no training examples remain.
+    /// CPU batches return `TuneError::Training`. Use `train_grad_full` for LoRA SFT.
     pub fn train(&mut self, dataset: &mut Dataset) -> Result<TrainingMetrics> {
         if dataset.is_empty() {
             return Err(TuneError::Dataset("Dataset is empty".to_string()));
         }
 
-        // Split into train/val if configured
         let (mut train_data, val_data) = if self.config.val_split > 0.0 {
             let (train, val) = dataset.split(1.0 - self.config.val_split)?;
+            if train.is_empty() {
+                return Err(TuneError::Dataset("Empty training split".into()));
+            }
             (train, Some(val))
         } else {
             (dataset.clone(), None)
         };
 
-        // Configure dataset batching
         train_data.set_config(
             crate::data::DatasetConfig::with_batch_size(self.config.batch_size)
                 .shuffle(true)
                 .seed(self.config.seed.unwrap_or(42)),
         )?;
 
-        // Notify callbacks
         for cb in &mut self.callbacks {
             cb.on_train_start(&self.config);
         }
