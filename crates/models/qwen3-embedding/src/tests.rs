@@ -1156,7 +1156,7 @@ fn build_cache_test_model(inference_config: ModelInferenceConfig, dim: usize) ->
         tokenizer: Box::new(NullTokenizer),
         rope,
         output_dim: None,
-        buffers: Mutex::new(ForwardBuffers::new()),
+        buffers: Mutex::default(),
         cache: Mutex::new(HashMap::new()),
         metal: None,
         weights: ManuallyDrop::new(weights),
@@ -2050,25 +2050,50 @@ fn profiled_forward_matches_base_ordinary_bits() {
 }
 
 #[test]
+fn forward_buffers_reuse_the_widest_projection() {
+    let layout = |b: &ForwardBuffers| {
+        [&b.hidden, &b.residual, &b.projected, &b.scattered].map(|v| (v.len(), v.as_ptr()))
+    };
+    for (hidden, inter, projected, scattered) in [
+        (1024, 3072, 6144, 6144),
+        (33, 2048, 4096, 4096),
+        (33, 15, 4096, 4096),
+        (8193, 15, 8193, 4096),
+        (4, 0, 4096, 4096),
+    ] {
+        let cfg = QwenConfig {
+            hidden_size: hidden,
+            intermediate_size: inter,
+            ..QwenConfig::qwen3_embedding_0_6b()
+        };
+        let mut buffers = ForwardBuffers::default();
+        for n in [1, 3] {
+            buffers.ensure_capacity(n, n, &cfg);
+            let warm = layout(&buffers);
+            assert_eq!(
+                warm.map(|v| v.0),
+                [hidden, hidden, projected, scattered].map(|w| w * n)
+            );
+            buffers.ensure_capacity(n, n, &cfg);
+            buffers.ensure_capacity(1, 1, &cfg);
+            assert_eq!(layout(&buffers), warm);
+        }
+    }
+}
+
+#[test]
 fn profiled_short_prefill_ignores_retained_buffer_tails() {
     let model = build_forward_test_model();
     let (long_ids, long_len) = model.tokenize_for_embedding("four").unwrap();
     model.forward_profiled(&long_ids, long_len, &mut ProfileTimings::default());
-    {
-        let mut buffers = model.buffers.lock().unwrap();
-        buffers.hidden[4..].fill(f32::NAN);
-        buffers.residual[4..].fill(f32::NAN);
-        buffers.qkv_buf[8..].fill(f32::NAN);
-        buffers.q_buf[4..].fill(f32::NAN);
-        buffers.k_buf[2..].fill(f32::NAN);
-        buffers.v_buf[2..].fill(f32::NAN);
-        buffers.attn_out[4..].fill(f32::NAN);
-        buffers.gate_up_buf[12..].fill(f32::NAN);
-        buffers.gate_buf[6..].fill(f32::NAN);
-        buffers.up_buf[6..].fill(f32::NAN);
-        buffers.ffn_out[4..].fill(f32::NAN);
-    }
     for text in ["one", "two", "one"] {
+        {
+            let mut buffers = model.buffers.lock().unwrap();
+            buffers.hidden[4..].fill(f32::NAN);
+            buffers.residual[4..].fill(f32::NAN);
+            buffers.projected.fill(f32::NAN);
+            buffers.scattered.fill(f32::NAN);
+        }
         let (ids, seq_len) = model.tokenize_for_embedding(text).unwrap();
         let expected = forward_reference(text);
         assert_eq!(ids.as_slice(), expected.ids);
@@ -2078,6 +2103,12 @@ fn profiled_short_prefill_ignores_retained_buffer_tails() {
         assert_matches_reference(&actual, expected.final_hidden);
         assert_same_bits(&actual, &build_forward_test_model().forward(&ids, seq_len));
         assert_eq!(layers.len(), 2);
+        let buffers = model.buffers.lock().unwrap();
+        for work in [&buffers.projected, &buffers.scattered] {
+            let (active, tail) = work.split_at(seq_len * 12);
+            assert!(active.iter().all(|x| x.is_finite()));
+            assert!(tail.iter().all(|x| x.is_nan()), "retained tail");
+        }
     }
 }
 
