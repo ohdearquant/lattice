@@ -849,6 +849,10 @@ impl Tokenizer for WordPieceTokenizer {
         true
     }
 
+    fn try_tokenize_pair(&self, query: &str, doc: &str) -> Result<TokenizedInput, InferenceError> {
+        Ok(self.tokenize_pair(query, doc))
+    }
+
     fn tokenize_pair(&self, query: &str, document: &str) -> TokenizedInput {
         let max_seq_len = self.inner.max_seq_len;
         let mut scratch = TokenizeScratch::default();

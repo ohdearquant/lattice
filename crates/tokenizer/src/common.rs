@@ -109,9 +109,8 @@ pub trait Tokenizer: Send + Sync {
 
     /// Non-panicking variant of [`tokenize_pair`](Self::tokenize_pair).
     ///
-    /// Returns `Err(InferenceError::UnsupportedOperation)` when the tokenizer
-    /// does not support pair encoding.  Implementors that support pair
-    /// encoding should override both this method and `tokenize_pair`.
+    /// Returns [`InferenceError::Tokenizer`] when pair encoding is unsupported.
+    /// Tokenizers that support pairs should override both methods.
     fn try_tokenize_pair(
         &self,
         query: &str,
