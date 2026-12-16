@@ -259,9 +259,13 @@ struct QwenPooledEmbeddingPlan {
 }
 
 impl PooledEmbeddingLoadPlan for QwenPooledEmbeddingPlan {
-    fn load(self: Box<Self>) -> Result<PooledEmbeddingHandle, InferenceError> {
-        let model = embedding::EmbeddingModel::from_directory(&self.directory)
-            .map_err(InferenceError::InvalidInput)?;
+    fn load(self: Box<Self>, identified: bool) -> Result<PooledEmbeddingHandle, InferenceError> {
+        let model = if identified {
+            embedding::EmbeddingModel::from_directory_identified(&self.directory)
+        } else {
+            embedding::EmbeddingModel::from_directory(&self.directory)
+        }
+        .map_err(InferenceError::InvalidInput)?;
         Ok(PooledEmbeddingHandle::new(Arc::new(model)))
     }
 }

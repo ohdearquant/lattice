@@ -27,6 +27,8 @@ pub struct TokenCounts {
     pub embedded: usize,
 }
 
+type IdentifiedPooledEmbedding = (Vec<f32>, EmbeddingSpaceIdentity, Backend);
+
 pub(crate) trait PooledEmbeddingService: Send + Sync {
     fn representation(&self) -> EmbeddingRepresentation;
     fn max_context(&self) -> usize;
@@ -38,6 +40,16 @@ pub(crate) trait PooledEmbeddingService: Send + Sync {
         image: &[u8],
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError>;
+    fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError>;
+    fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError>;
 }
 
 pub(crate) type IdentifiedTextBatch = (Vec<Vec<f32>>, EmbeddingSpaceIdentity, Option<Backend>);
@@ -102,6 +114,26 @@ impl PooledEmbeddingHandle {
     ) -> Result<Vec<f32>, InferenceError> {
         self.inner.embed_image(image, pooling)
     }
+
+    /// Returns the text vector, its space and the backend used. Rejects input over the context limit.
+    /// A service loaded without identity evidence reports `Unavailable`.
+    pub fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_text_identified(text, pooling)
+    }
+
+    /// Returns the image vector, its space and the vision backend used after any CPU retry.
+    /// A service loaded without identity evidence reports `Unavailable`.
+    pub fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_image_identified(image, pooling)
+    }
 }
 
 impl PooledEmbeddingService for PooledEmbeddingHandle {
@@ -131,6 +163,22 @@ impl PooledEmbeddingService for PooledEmbeddingHandle {
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
         self.inner.embed_image(image, pooling)
+    }
+
+    fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_text_identified(text, pooling)
+    }
+
+    fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_image_identified(image, pooling)
     }
 }
 
