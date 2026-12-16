@@ -15,10 +15,9 @@ Knowledge distillation and training infrastructure for lattice neural models.
 placeholders, not end-to-end training. `DistillationPipeline::label_single` does
 not contact a teacher API and fails closed with `TuneError::TeacherApi`. Fixed
 labels are available only through the non-default `simulated-teacher` feature and
-explicitly named simulation methods. `TrainingLoop::train` drives batching, callbacks, metrics, early
-stopping, and in-memory checkpoints, but its loss and accuracy are simulated and
-it does not update model weights. Do not treat either result as evidence of live
-teacher labeling or trained parameters.
+explicitly named simulation methods. `TrainingLoop::train` returns
+`TuneError::Training` at the first training batch. Do not treat either result
+as evidence of live teacher labeling or trained parameters.
 
 ## Pipeline Overview
 
@@ -249,30 +248,21 @@ config.validate()?;
 
 ### Training Loop
 
-The CPU loop below reports simulated metrics and does not forward through or
-update a neural network.
-
-```rust
-use lattice_tune::train::{TrainingConfig, TrainingLoop};
-use lattice_tune::data::Dataset;
-
-let config = TrainingConfig::quick();  // Fast training preset
-let mut trainer = TrainingLoop::new(config)?;
-
-let metrics = trainer.train(&mut dataset)?;
-println!("Simulated final loss: {:.4}", metrics.final_train_loss);
-println!("Epochs completed: {}", metrics.epochs_completed);
-```
+The CPU loop calls `on_batch_start` for the first training batch and returns
+`TuneError::Training` before `on_batch_end` or epoch reporting. For supervised
+LoRA fine-tuning, use the separate `train_grad_full` binary.
 
 ### Checkpointing
 
-`Checkpoint` is an in-memory record. The training loop sends periodic records to
-`TrainingCallback::on_checkpoint`; it does not write `checkpoint_dir`, and
-`Checkpoint` has no file `save`, `load`, or `into_network` methods. Callers own
-any serialization and persistence. Resuming restores only loop epoch, global
-step, and metrics—not model weights or optimizer state.
+`TrainingLoop::checkpoint()` captures the epoch, global step and metrics in
+memory. The weight and optimizer buffers start empty. The loop leaves
+serialization and file writes to the caller, even with `checkpoint_dir` set.
+`resume_from` restores only the epoch, global step and metrics.
 
 ```rust
+use lattice_tune::train::{TrainingConfig, TrainingLoop};
+
+let mut trainer = TrainingLoop::new(TrainingConfig::quick())?;
 let checkpoint = trainer.checkpoint();
 trainer.resume_from(&checkpoint);
 ```
