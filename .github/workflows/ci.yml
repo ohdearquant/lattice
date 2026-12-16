@@ -2529,7 +2529,7 @@ jobs:
       # would otherwise try to turn on optional platform-gated features.
       - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
         with:
-          package: lattice-fann,lattice-transport,lattice-inference,lattice-embed,lattice-tune
+          package: lattice-fann,lattice-transport,lattice-inference,lattice-embed,lattice-tune,lattice-serve
           feature-group: default-features
       # Pure observer, added after the gate above and byte-for-byte unable to
       # change its verdict. Under 0.x semver a workspace minor bump (e.g.
