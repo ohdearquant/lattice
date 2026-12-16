@@ -129,6 +129,13 @@ The rollback-window row always writes both models; it does not depend on the
 all documents created after query cutover in both indexes, allowing a caller to restore
 source queries without losing those newly written records.
 
+During <code>InProgress</code> this configuration keeps the source as its query model even
+when <code>route_query</code> already returns <code>Target</code> above the threshold. The
+early query cutover is offered only through <code>route_query</code>; the configuration
+names the target as its query model once the migration completes. An application that
+wants the early cutover takes queries from <code>route_query</code> and writes from this
+configuration.
+
 <code>RoutingPhase::Stable</code> describes the current routing arrangement, not necessarily
 a successful completed migration. It is also returned for planned, paused, failed, and
 cancelled states. Code that needs to know the actual lifecycle state must read
