@@ -510,6 +510,7 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "benches/pruning_bench.rs"),
     (".", "benches/quarot_hadamard_bench.rs"),
     (".", "benches/tokenizer_bench.rs"),
+    (".", "examples/bench_bf16_projection_shapes.rs"),
     (".", "examples/bench_gdn.rs"),
     (".", "examples/bench_qwen35_image_embed_paths.rs"),
     ("../serve", "examples/bench_serve_http.rs"),
@@ -603,10 +604,11 @@ const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     CallSelector::Path(&["MetalErnie45State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
-    // QwenModel::from_directory attempts MetalForwardPass::new internally
-    // (crates/models/qwen3-embedding/src/lib.rs) whenever Metal is available, so
-    // every caller of it is a helper-mediated Metal construction site (#1274).
+    // QwenModel::from_directory and from_directory_with_cpu_weight_store attempt
+    // MetalForwardPass::new internally (crates/models/qwen3-embedding/src/lib.rs) whenever
+    // Metal is available, so every caller is a helper-mediated Metal construction site (#1274).
     CallSelector::Path(&["QwenModel", "from_directory"]),
+    CallSelector::Path(&["QwenModel", "from_directory_with_cpu_weight_store"]),
 ];
 /// A construction site exempted from the live shared-lock requirement.
 ///

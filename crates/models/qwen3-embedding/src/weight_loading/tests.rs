@@ -739,7 +739,71 @@ fn rank_zero_embedding_is_a_shape_error_in_every_loader() {
     for error in [
         borrowed(&source).unwrap_err(),
         owned(&mut sharded).unwrap_err(),
+        bf16_store(&mut sharded).err().unwrap(),
     ] {
         assert_shape(error, "embed_tokens.weight", &[0, 2], &[]);
+    }
+}
+
+fn bf16_store<S: TensorSource + ?Sized>(
+    source: &mut S,
+) -> Result<(Bf16StoreWeights, CpuWeightLoadReport), InferenceError> {
+    read_bf16_store_weights(source, 2, 2, 3, 1, 1, 3)
+}
+
+#[test]
+fn bf16_store_holds_a_group_as_bits_only_when_every_part_is_bf16() {
+    use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
+
+    let mut entries = bf16_tensors();
+    for tensor in &mut entries {
+        if tensor.name == "layers.0.self_attn.k_proj.weight" {
+            tensor.dtype = "F32";
+        }
+    }
+    let checkpoint = Checkpoint::new(&entries);
+    let reference = owned(&mut checkpoint.sharded()).unwrap();
+    let reference = reference.assemble_borrowed_weights();
+    let single = bf16_store(&mut checkpoint.single()).unwrap();
+    let sharded = bf16_store(&mut checkpoint.sharded()).unwrap();
+    for (weights, report) in [single, sharded] {
+        let held: Vec<bool> = weights
+            .projections
+            .iter()
+            .flat_map(|p| {
+                [
+                    p.qkv.is_bf16(),
+                    p.o.is_bf16(),
+                    p.gate_up.is_bf16(),
+                    p.down.is_bf16(),
+                ]
+            })
+            .collect();
+        assert_eq!(held, [false, true, true, true, true, true, true, true]);
+        for (p, layer) in weights.projections.iter().zip(&reference.layers) {
+            assert_eq!(*p.qkv.to_f32(), *layer.fused_qkv);
+            assert_eq!(*p.o.to_f32(), *layer.o_proj_weight.data);
+            assert_eq!(*p.gate_up.to_f32(), *layer.fused_gate_up);
+            assert_eq!(*p.down.to_f32(), *layer.down_proj_weight.data);
+        }
+        for (i, layer) in reference.layers.iter().enumerate() {
+            assert_eq!(weights.q_norm[i], layer.q_norm_weight.data);
+            assert_eq!(weights.k_norm[i], layer.k_norm_weight.data);
+            assert_eq!(weights.input_ln[i], layer.input_layernorm_weight.data);
+            assert_eq!(
+                weights.post_ln[i],
+                layer.post_attention_layernorm_weight.data
+            );
+        }
+        let globals = weights.assemble_globals();
+        assert_eq!(
+            globals.embed_tokens.to_f32_vec(),
+            reference.embed_tokens.to_f32_vec()
+        );
+        assert_eq!(globals.norm_weight.data, reference.norm_weight.data);
+        assert!(globals.layers.is_empty());
+        assert_eq!(report.count("F32", CpuWeightStore::F32), 1);
+        assert_eq!(report.count("BF16", CpuWeightStore::F32), 11);
+        assert_eq!(report.count("BF16", CpuWeightStore::Bf16), 12);
     }
 }

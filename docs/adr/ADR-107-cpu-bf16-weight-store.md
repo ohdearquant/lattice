@@ -101,3 +101,18 @@ per parameter. The token table is already held as its bf16 bits and widened one 
    existing Qwen3-Embedding parity tests use (bit identity is observed, not promised, as in decision 7); and the encode
    time from a paired run quoted beside the memory figure. The raw rows of each of these measurements are committed
    under `docs/bench_results/adr-107-qwen3-embedding/`, with the change that cites them.
+
+**Measured (2026-12-17).** These figures are from an Apple M4 with the published Qwen3-Embedding-0.6B checkpoint; the
+method and raw records are in `docs/bench_results/adr-107-qwen3-embedding/`. The shape microbench put the bf16 sum at
+32 rows at 1.387 to 1.407 times the f32 sum over three runs, inside the 1.5 limit. Over six interleaved pairs in fresh
+processes:
+
+- Resident memory after load was 40.6% lower under `Bf16` than under `F32`. The median reduction was 0.40577 against
+  the registered 0.40, a margin of 0.006.
+- The embeddings were bit-identical to those of the `F32` store.
+- Encoding was 22% slower (median ratio 1.220).
+- The load peak fell by 26%, from 3.36 GB to 2.48 GB. Under both stores it stayed 1.19 GB above the settled figure.
+
+A caller choosing `Bf16` gives up about a fifth of CPU encode throughput for about two fifths of the settled weight
+memory. The 40% threshold passes with little room, so a later change that adds resident f32 state under `Bf16` has to
+measure against it again.

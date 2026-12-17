@@ -36,6 +36,10 @@ use embedding_result::{FinalRowObserver, FinalRowsObserver};
 #[doc(inline)]
 pub use lattice_arch::qwen_config::QwenConfig;
 use lattice_compute::attention::gqa::{GqaConfig, GqaScratch, apply_gqa_attention};
+use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
+#[doc(inline)]
+pub use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
+use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, rms_norm, silu_inplace};
 use lattice_compute::pool::{l2_normalize, last_token_pool};
 use lattice_compute::rope::RopeTable;
@@ -52,6 +56,7 @@ use std::time::Instant;
 
 /// **Unstable**: Qwen3 checkpoint assembly over neutral weight storage.
 pub mod weight_loading;
+pub use weight_loading::CpuWeightLoadReport;
 
 /// Backing storage for Qwen model weights: an owned heap allocation read from
 /// a single-file or sharded checkpoint. `None` only for test fixtures whose
@@ -603,6 +608,8 @@ struct ForwardBuffers {
     projected: Vec<f32>,
     scattered: Vec<f32>,
     gqa_scratch: GqaScratch,
+    // Widening scratch for matrices held as bf16 bits; unused by the f32 store.
+    bf16_scratch: Bf16MatmulScratch,
 }
 
 impl ForwardBuffers {
@@ -763,6 +770,97 @@ pub struct QwenModel {
     // field declaration order — a reorder cannot cause use-after-free.
     weights: ManuallyDrop<QwenWeights<'static>>,
     _storage: ManuallyDrop<SafetensorsStorage>,
+    /// Weights of a [`CpuWeightStore::Bf16`] load, `None` under the f32 store. `weights`
+    /// borrows its token table and final norm, and is released first by `Drop`.
+    bf16_store: Option<Box<weight_loading::Bf16StoreWeights>>,
+    cpu_weight_load_report: CpuWeightLoadReport,
+}
+
+/// The weights one directory load read, in the store it was asked for.
+enum LoadedWeights {
+    F32(Box<weight_loading::OwnedQwenWeights>),
+    Bf16(Box<weight_loading::Bf16StoreWeights>),
+}
+
+impl LoadedWeights {
+    fn read<S: weight_loading::ProjectionSource + ?Sized>(
+        source: &mut S,
+        config: &QwenConfig,
+        store: CpuWeightStore,
+    ) -> Result<(Self, CpuWeightLoadReport), InferenceError> {
+        match store {
+            CpuWeightStore::F32 => {
+                let owned = weight_loading::read_owned_weights(
+                    source,
+                    config.num_hidden_layers,
+                    config.hidden_size,
+                    config.num_attention_heads,
+                    config.num_key_value_heads,
+                    config.head_dim,
+                    config.intermediate_size,
+                )?;
+                let report = weight_loading::f32_store_report(
+                    source,
+                    config.num_hidden_layers,
+                    owned.holds_bf16_table(),
+                )?;
+                Ok((Self::F32(Box::new(owned)), report))
+            }
+            CpuWeightStore::Bf16 => {
+                let (weights, report) = weight_loading::read_bf16_store_weights(
+                    source,
+                    config.num_hidden_layers,
+                    config.hidden_size,
+                    config.num_attention_heads,
+                    config.num_key_value_heads,
+                    config.head_dim,
+                    config.intermediate_size,
+                )?;
+                tracing::info!(
+                    projection_bytes = weights.projection_bytes(),
+                    "Qwen3 layer matrices read for the bf16 CPU weight store"
+                );
+                Ok((Self::Bf16(Box::new(weights)), report))
+            }
+        }
+    }
+}
+
+/// A matrix the CPU forward multiplies, borrowed from the store the model was loaded in.
+#[derive(Clone, Copy)]
+enum CpuMatrix<'a> {
+    F32(&'a [f32]),
+    Held(&'a WeightMatrix),
+}
+
+impl CpuMatrix<'_> {
+    #[inline]
+    fn matmul_bt(
+        self,
+        a: &[f32],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        scratch: &mut Bf16MatmulScratch,
+    ) {
+        match self {
+            Self::F32(w) => matmul_bt(a, w, c, m, k, n),
+            Self::Held(w) => w.matmul_bt(a, c, m, k, n, scratch),
+        }
+    }
+}
+
+/// The weights one layer of the CPU forward reads.
+struct CpuLayer<'a> {
+    input_ln: &'a [f32],
+    post_ln: &'a [f32],
+    q_norm: &'a [f32],
+    k_norm: &'a [f32],
+    qkv: CpuMatrix<'a>,
+    o: CpuMatrix<'a>,
+    gate_up: CpuMatrix<'a>,
+    down: CpuMatrix<'a>,
 }
 
 /// Validated input for repeatable CPU embedding forwards in benchmark tooling.
@@ -789,8 +887,9 @@ impl Drop for QwenModel {
         // The Metal pass binds the projection storage owned by `_storage` in place,
         // so it is released before that storage.
         self.metal = None;
-        // SAFETY: `weights` holds slice references into the data owned by `_storage`.
-        // We drop `weights` first to release those references, then drop `_storage`.
+        // SAFETY: `weights` holds slice references into the data owned by `_storage`, or by
+        // `bf16_store` under the bf16 store. We drop `weights` first to release those
+        // references, then drop `_storage`; `bf16_store` is dropped after this body returns.
         // Using `ManuallyDrop` here makes this ordering explicit and independent of
         // field declaration order — a future field reorder cannot cause use-after-free.
         unsafe {
@@ -883,27 +982,66 @@ impl QwenModel {
     /// checkpoint, local backing and fused-weight state are dropped and no
     /// partially built model is returned.
     pub fn from_directory(dir: &Path) -> Result<Self, InferenceError> {
-        Self::load_directory(dir, false, true)
+        Self::load_directory(dir, false, true, CpuWeightStore::F32)
+    }
+
+    /// **Unstable**: load like [`Self::from_directory`], holding the CPU forward's matrices in
+    /// `store`.
+    ///
+    /// [`CpuWeightStore::Bf16`] holds each layer's four multiplied matrices (fused Q/K/V,
+    /// output, fused gate/up, down) as their BF16 bits when the checkpoint stores them as BF16,
+    /// which halves their resident bytes and adds a widening pass to every product. It is a
+    /// CPU-only store: a build with Metal support refuses it unless `LATTICE_NO_GPU` is set,
+    /// and [`Self::weights`] returns an error for a model loaded in it.
+    pub fn from_directory_with_cpu_weight_store(
+        dir: &Path,
+        store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        Self::load_directory(dir, false, true, store)
     }
 
     /// Load with Full reports from the inputs consumed by this successful load.
     #[doc(hidden)]
     pub fn from_directory_with_full_report(dir: &Path) -> Result<Self, InferenceError> {
-        Self::load_directory(dir, true, true)
+        Self::load_directory(dir, true, true, CpuWeightStore::F32)
     }
 
     /// Loads a local checkpoint fixture without initializing a Metal backend.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn load_cpu_fixture(dir: &Path) -> Result<Self, InferenceError> {
-        Self::load_directory(dir, false, false)
+        Self::load_directory(dir, false, false, CpuWeightStore::F32)
+    }
+
+    /// Loads a local checkpoint fixture in `store` without initializing a Metal backend.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn load_cpu_fixture_with_cpu_weight_store(
+        dir: &Path,
+        store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        Self::load_directory(dir, false, false, store)
     }
 
     fn load_directory(
         dir: &Path,
         reporting: bool,
         allow_metal: bool,
+        store: CpuWeightStore,
     ) -> Result<Self, InferenceError> {
+        // The bf16 store has no Metal path: refuse before reading any tensor.
+        if store == CpuWeightStore::Bf16
+            && allow_metal
+            && cfg!(all(target_os = "macos", feature = "metal-gpu"))
+            && !lattice_model_io::env_switch_enabled("LATTICE_NO_GPU")
+        {
+            return Err(InferenceError::InvalidInput(
+                "the bf16 CPU weight store is CPU-only, and this build runs the Qwen3 layers on \
+                 Metal: load with CpuWeightStore::F32, or set LATTICE_NO_GPU=1 to run them on \
+                 the CPU"
+                    .into(),
+            ));
+        }
         let (tokenizer, tokenizer_report) = if reporting {
             let (tokenizer, report) = lattice_tokenizer::common::load_tokenizer_with_report(dir)?;
             (tokenizer, Some(report))
@@ -948,7 +1086,7 @@ impl QwenModel {
 
         let mut single_report = None;
         let mut sharded_report = None;
-        let storage = if model_path.exists() {
+        let loaded = if model_path.exists() {
             let mut file = if reporting {
                 let (file, report) = SafetensorsFile::open_with_report(
                     &model_path,
@@ -963,15 +1101,7 @@ impl QwenModel {
             };
             // The file is dropped once its tensors are moved into the owner, so its
             // mapping does not stay resident beside the f32 weights.
-            weight_loading::read_owned_weights(
-                &mut file,
-                config.num_hidden_layers,
-                config.hidden_size,
-                config.num_attention_heads,
-                config.num_key_value_heads,
-                config.head_dim,
-                config.intermediate_size,
-            )?
+            LoadedWeights::read(&mut file, &config, store)?
         } else if index_path.exists() {
             tracing::info!(
                 index = %index_path.display(),
@@ -982,17 +1112,9 @@ impl QwenModel {
             } else {
                 ShardedSafetensors::open_index(&index_path)?
             };
-            let owned = weight_loading::load_owned_weights(
-                &mut sharded,
-                config.num_hidden_layers,
-                config.hidden_size,
-                config.num_attention_heads,
-                config.num_key_value_heads,
-                config.head_dim,
-                config.intermediate_size,
-            )?;
+            let loaded = LoadedWeights::read(&mut sharded, &config, store)?;
             sharded_report = sharded.full_report().cloned();
-            owned
+            loaded
         } else {
             return Err(InferenceError::ModelNotFound(format!(
                 "missing model.safetensors or model.safetensors.index.json in {}",
@@ -1000,8 +1122,12 @@ impl QwenModel {
             )));
         };
 
-        let storage = Box::new(storage);
-        let weights_tmp = storage.assemble_borrowed_weights();
+        let (loaded, cpu_weight_load_report) = loaded;
+        tracing::info!("{cpu_weight_load_report}");
+        let weights_tmp = match &loaded {
+            LoadedWeights::F32(storage) => storage.assemble_borrowed_weights(),
+            LoadedWeights::Bf16(store) => store.assemble_globals(),
+        };
 
         if weights_tmp.embed_tokens.rows() != config.vocab_size {
             return Err(InferenceError::InvalidInput(format!(
@@ -1016,13 +1142,12 @@ impl QwenModel {
         } else if lattice_model_io::env_switch_enabled("LATTICE_NO_GPU") {
             tracing::info!("Metal GPU disabled by LATTICE_NO_GPU env var");
             None
-        } else {
+        } else if let LoadedWeights::F32(storage) = &loaded {
             // SAFETY: the pass binds `storage`'s projection memory in place. The box
             // moves into `_storage` below without moving that memory, nothing writes
             // it after load, and `Drop` releases `metal` before `_storage`.
-            match unsafe {
-                MetalForwardPass::with_owned_weights(&config, &storage, gpu_max_seq_len)
-            } {
+            match unsafe { MetalForwardPass::with_owned_weights(&config, storage, gpu_max_seq_len) }
+            {
                 Ok(m) => {
                     tracing::info!(
                         max_seq_len = gpu_max_seq_len,
@@ -1035,12 +1160,19 @@ impl QwenModel {
                     None
                 }
             }
+        } else {
+            // A bf16 store load reaches here only on a build without Metal support.
+            None
         };
 
         // SAFETY: The boxed owner holds the data borrowed by `weights_tmp`.
-        // It is boxed before borrowing and retained in `_storage`; `Drop`
-        // releases `weights` before `_storage`, independent of field order.
+        // It is boxed before borrowing and retained in `_storage` or `bf16_store`;
+        // `Drop` releases `weights` before either, independent of field order.
         let weights: QwenWeights<'static> = unsafe { std::mem::transmute(weights_tmp) };
+        let (storage, bf16_store) = match loaded {
+            LoadedWeights::F32(storage) => (Some(storage), None),
+            LoadedWeights::Bf16(store) => (None, Some(store)),
+        };
 
         let rope = RopeTable::new(config.head_dim, max_context, config.rope_theta);
 
@@ -1061,7 +1193,9 @@ impl QwenModel {
             cache: Mutex::new(HashMap::with_capacity(1024)),
             metal,
             weights: ManuallyDrop::new(weights),
-            _storage: ManuallyDrop::new(Some(storage)),
+            _storage: ManuallyDrop::new(storage),
+            bf16_store,
+            cpu_weight_load_report,
         })
     }
 
@@ -1104,9 +1238,59 @@ impl QwenModel {
         self.tokenizer.as_ref()
     }
 
-    /// **Unstable**: access model weights for lm_head weight tying.
-    pub fn weights(&self) -> &QwenWeights<'_> {
-        &self.weights
+    /// **Unstable**: access the model's f32 weights, for lm_head weight tying or to build
+    /// another backend's copy of them.
+    ///
+    /// # Errors
+    ///
+    /// [`InferenceError::InvalidInput`], naming the f32 store, for a model loaded with
+    /// [`CpuWeightStore::Bf16`]: that store holds the layer matrices as BF16 bits, so it has
+    /// no f32 views to lend. A model loaded with [`CpuWeightStore::F32`] (every constructor
+    /// but [`Self::from_directory_with_cpu_weight_store`]) always returns `Ok`.
+    pub fn weights(&self) -> Result<&QwenWeights<'_>, InferenceError> {
+        if self.bf16_store.is_some() {
+            return Err(InferenceError::InvalidInput(
+                "this Qwen3 model was loaded with the bf16 CPU weight store, which holds its layer \
+                 matrices as BF16 bits and has no f32 weights to lend: load it with \
+                 CpuWeightStore::F32 to read them"
+                    .into(),
+            ));
+        }
+        Ok(&self.weights)
+    }
+
+    /// **Unstable**: the store the CPU forward holds its matrices in, and how the load held
+    /// each tensor it read. Its `Display` is the line the load logs.
+    pub fn cpu_weight_load_report(&self) -> &CpuWeightLoadReport {
+        &self.cpu_weight_load_report
+    }
+
+    /// The weights layer `index` of the CPU forward reads, from the store the model holds.
+    fn cpu_layer(&self, index: usize) -> CpuLayer<'_> {
+        if let Some(store) = self.bf16_store.as_deref() {
+            let p = &store.projections[index];
+            return CpuLayer {
+                input_ln: &store.input_ln[index],
+                post_ln: &store.post_ln[index],
+                q_norm: &store.q_norm[index],
+                k_norm: &store.k_norm[index],
+                qkv: CpuMatrix::Held(&p.qkv),
+                o: CpuMatrix::Held(&p.o),
+                gate_up: CpuMatrix::Held(&p.gate_up),
+                down: CpuMatrix::Held(&p.down),
+            };
+        }
+        let layer = &self.weights.layers[index];
+        CpuLayer {
+            input_ln: layer.input_layernorm_weight.data,
+            post_ln: layer.post_attention_layernorm_weight.data,
+            q_norm: layer.q_norm_weight.data,
+            k_norm: layer.k_norm_weight.data,
+            qkv: CpuMatrix::F32(&layer.fused_qkv),
+            o: CpuMatrix::F32(layer.o_proj_weight.data),
+            gate_up: CpuMatrix::F32(&layer.fused_gate_up),
+            down: CpuMatrix::F32(layer.down_proj_weight.data),
+        }
     }
 
     /// **Unstable**: access the RoPE frequency table.
@@ -1691,6 +1875,7 @@ impl QwenModel {
             projected,
             scattered,
             gqa_scratch,
+            bf16_scratch,
         } = &mut *bufs;
 
         let hidden = &mut hidden[..seq_len * hidden_size];
@@ -1708,25 +1893,20 @@ impl QwenModel {
         observer.record(ForwardStage::Embedding, stamp);
 
         for layer_idx in 0..self.config.num_hidden_layers {
-            let layer = &self.weights.layers[layer_idx];
+            let layer = self.cpu_layer(layer_idx);
 
             let stamp = observer.start();
             // --- Pre-attention RMSNorm ---
             residual.copy_from_slice(hidden);
-            rms_norm(hidden, layer.input_layernorm_weight.data, hidden_size, eps);
+            rms_norm(hidden, layer.input_ln, hidden_size, eps);
             observer.record(ForwardStage::PreNorm, stamp);
 
             let stamp = observer.start();
             // --- Fused QKV projection: 1 GEMM instead of 3 ---
             let qkv_buf = &mut projected[..seq_len * qkv_dim];
-            matmul_bt(
-                hidden,
-                &layer.fused_qkv,
-                qkv_buf,
-                seq_len,
-                hidden_size,
-                qkv_dim,
-            );
+            layer
+                .qkv
+                .matmul_bt(hidden, qkv_buf, seq_len, hidden_size, qkv_dim, bf16_scratch);
 
             // --- Scatter fused QKV to contiguous Q, K, V buffers ---
             let (q_buf, kv) = scattered[..seq_len * qkv_dim].split_at_mut(seq_len * q_dim);
@@ -1750,7 +1930,7 @@ impl QwenModel {
                     let q_start = pos * q_dim + h * head_dim;
                     rms_norm(
                         &mut q_buf[q_start..q_start + head_dim],
-                        layer.q_norm_weight.data,
+                        layer.q_norm,
                         head_dim,
                         eps,
                     );
@@ -1759,7 +1939,7 @@ impl QwenModel {
                     let k_start = pos * kv_dim + h * head_dim;
                     rms_norm(
                         &mut k_buf[k_start..k_start + head_dim],
-                        layer.k_norm_weight.data,
+                        layer.k_norm,
                         head_dim,
                         eps,
                     );
@@ -1817,14 +1997,9 @@ impl QwenModel {
 
             let stamp = observer.start();
             // Output projection: maps q_dim back to hidden_size.
-            matmul_bt(
-                attn_out,
-                layer.o_proj_weight.data,
-                hidden,
-                seq_len,
-                q_dim,
-                hidden_size,
-            );
+            layer
+                .o
+                .matmul_bt(attn_out, hidden, seq_len, q_dim, hidden_size, bf16_scratch);
 
             // Residual connection.
             for i in 0..seq_len * hidden_size {
@@ -1836,12 +2011,7 @@ impl QwenModel {
             let stamp = observer.start();
             // --- Pre-FFN RMSNorm ---
             residual.copy_from_slice(hidden);
-            rms_norm(
-                hidden,
-                layer.post_attention_layernorm_weight.data,
-                hidden_size,
-                eps,
-            );
+            rms_norm(hidden, layer.post_ln, hidden_size, eps);
 
             observer.record(ForwardStage::PostNorm, stamp);
 
@@ -1849,13 +2019,13 @@ impl QwenModel {
             // --- Fused SwiGLU FFN: 1 GEMM instead of 2 for gate+up ---
             // The attention output in `projected` is dead once the output projection has run.
             let gate_up_buf = &mut projected[..seq_len * gate_up_dim];
-            matmul_bt(
+            layer.gate_up.matmul_bt(
                 hidden,
-                &layer.fused_gate_up,
                 gate_up_buf,
                 seq_len,
                 hidden_size,
                 gate_up_dim,
+                bf16_scratch,
             );
 
             // Scatter fused gate+up to separate contiguous buffers. Q, K and V in
@@ -1877,14 +2047,9 @@ impl QwenModel {
             // Down projection on contiguous gate_buf. The fused gate+up in `projected`
             // is dead once scattered into gate and up.
             let ffn_out = &mut projected[..seq_len * hidden_size];
-            matmul_bt(
-                gate_buf,
-                layer.down_proj_weight.data,
-                ffn_out,
-                seq_len,
-                inter,
-                hidden_size,
-            );
+            layer
+                .down
+                .matmul_bt(gate_buf, ffn_out, seq_len, inter, hidden_size, bf16_scratch);
 
             // Residual connection.
             for i in 0..seq_len * hidden_size {
