@@ -315,6 +315,7 @@ impl SentencePieceTokenizer {
             .or_else(|| special_id(&["<unk>"]));
 
         let pp = parse_post_processor_flags(root);
+        // The template names its own special tokens, which can differ from <s>/</s> in the vocabulary.
         let bos_id = pp.bos_id.or_else(|| special_id(&["<bos>", "<s>"]));
         let eos_id = pp.eos_id.or_else(|| special_id(&["<eos>", "</s>"]));
         let pad_id = special_id(&["<pad>"]);
