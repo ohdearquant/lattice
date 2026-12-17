@@ -117,15 +117,21 @@ fn raw_embeddings_request(body: Body) -> Request<Body> {
 }
 
 async fn assert_error_envelope(
-    response: axum::response::Response,
+    app: axum::Router,
+    request: Request<Body>,
     status: StatusCode,
     message: &str,
     error_type: &str,
     code: &str,
-) {
+) -> Value {
+    let response = app
+        .oneshot(request)
+        .await
+        .expect("router must return a response");
     assert_eq!(response.status(), status);
+    let body = json_body(response).await;
     assert_eq!(
-        json_body(response).await,
+        body,
         json!({
             "error": {
                 "message": message,
@@ -135,6 +141,19 @@ async fn assert_error_envelope(
             }
         })
     );
+    body
+}
+
+fn hold_slots(state: &AppState) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+    (0..EMBEDDING_MAX_CONCURRENT_JOBS)
+        .map(|_| {
+            state
+                .embedding_admission
+                .clone()
+                .try_acquire_owned()
+                .expect("fixture must hold each admission slot")
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -144,12 +163,9 @@ async fn pooled_route_body_failures_keep_their_full_error_envelopes() {
         lattice_serve::serve::REQUEST_BODY_LIMIT_BYTES
             + 1
     ]));
-    let response = router(state_with_embedder())
-        .oneshot(request)
-        .await
-        .expect("router must return a response");
     assert_error_envelope(
-        response,
+        router(state_with_embedder()),
+        request,
         StatusCode::PAYLOAD_TOO_LARGE,
         "request body exceeds 1 MiB limit",
         "invalid_request_error",
@@ -160,31 +176,17 @@ async fn pooled_route_body_failures_keep_their_full_error_envelopes() {
     let unreadable = Body::from_stream(futures::stream::iter([Err::<Vec<u8>, _>(
         std::io::Error::other("fixture body stream failed"),
     )]));
-    let response = router(state_with_embedder())
-        .oneshot(raw_embeddings_request(unreadable))
-        .await
-        .expect("router must return a response");
-    assert_error_envelope(
-        response,
-        StatusCode::BAD_REQUEST,
-        "invalid JSON request body",
-        "invalid_request_error",
-        "invalid_request_body",
-    )
-    .await;
-
-    let response = router(state_with_embedder())
-        .oneshot(raw_embeddings_request(Body::from("{")))
-        .await
-        .expect("router must return a response");
-    assert_error_envelope(
-        response,
-        StatusCode::BAD_REQUEST,
-        "invalid JSON request body",
-        "invalid_request_error",
-        "invalid_request_body",
-    )
-    .await;
+    for body in [unreadable, Body::from("{")] {
+        assert_error_envelope(
+            router(state_with_embedder()),
+            raw_embeddings_request(body),
+            StatusCode::BAD_REQUEST,
+            "invalid JSON request body",
+            "invalid_request_error",
+            "invalid_request_body",
+        )
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -223,12 +225,9 @@ async fn pooled_route_input_refusals_keep_their_full_error_envelopes() {
     ];
 
     for (body, message, code) in cases {
-        let response = router(state_with_embedder())
-            .oneshot(post_embeddings(body))
-            .await
-            .expect("router must return a response");
         assert_error_envelope(
-            response,
+            router(state_with_embedder()),
+            post_embeddings(body),
             StatusCode::BAD_REQUEST,
             message,
             "invalid_request_error",
@@ -241,23 +240,12 @@ async fn pooled_route_input_refusals_keep_their_full_error_envelopes() {
 #[tokio::test]
 async fn pooled_route_busy_refusal_keeps_its_full_error_envelope() {
     let state = state_with_embedder();
-    let held: Vec<_> = (0..EMBEDDING_MAX_CONCURRENT_JOBS)
-        .map(|_| {
-            state
-                .embedding_admission
-                .clone()
-                .try_acquire_owned()
-                .expect("fixture must hold each admission slot")
-        })
-        .collect();
+    let held = hold_slots(&state);
     let app = router(state);
     identity::check_busy(&app).await;
-    let response = app
-        .oneshot(post_embeddings(json!({"input": "a"})))
-        .await
-        .expect("router must return a response");
     assert_error_envelope(
-        response,
+        app,
+        post_embeddings(json!({"input": "a"})),
         StatusCode::SERVICE_UNAVAILABLE,
         "too many outstanding /v1/embeddings requests; retry shortly",
         "server_error",
@@ -271,12 +259,9 @@ async fn pooled_route_busy_refusal_keeps_its_full_error_envelope() {
 async fn pooled_route_aggregate_budget_refusal_keeps_its_full_error_envelope() {
     let item = "a".repeat(480);
     let items: Vec<_> = std::iter::repeat_n(Value::String(item), 80).collect();
-    let response = router(state_with_embedder())
-        .oneshot(post_embeddings(json!({"input": items})))
-        .await
-        .expect("router must return a response");
     assert_error_envelope(
-        response,
+        router(state_with_embedder()),
+        post_embeddings(json!({"input": items})),
         StatusCode::BAD_REQUEST,
         "input has 38400 total scaffold tokens across all items; maximum is 32768",
         "invalid_request_error",
@@ -287,12 +272,9 @@ async fn pooled_route_aggregate_budget_refusal_keeps_its_full_error_envelope() {
 
 #[tokio::test]
 async fn pooled_route_precedence_keeps_the_current_refusal_order() {
-    let response = router(state_with_embedder())
-        .oneshot(post_embeddings(json!({"input": [], "pooling": "max"})))
-        .await
-        .expect("router must return a response");
     assert_error_envelope(
-        response,
+        router(state_with_embedder()),
+        post_embeddings(json!({"input": [], "pooling": "max"})),
         StatusCode::BAD_REQUEST,
         "pooling must be 'mean_visual' or 'last_token', got 'max'",
         "invalid_request_error",
@@ -300,12 +282,9 @@ async fn pooled_route_precedence_keeps_the_current_refusal_order() {
     )
     .await;
 
-    let response = router(tiny_state(64))
-        .oneshot(post_embeddings(json!({"input": []})))
-        .await
-        .expect("router must return a response");
     assert_error_envelope(
-        response,
+        router(tiny_state(64)),
+        post_embeddings(json!({"input": []})),
         StatusCode::BAD_REQUEST,
         "input must not be empty",
         "invalid_request_error",
@@ -314,21 +293,10 @@ async fn pooled_route_precedence_keeps_the_current_refusal_order() {
     .await;
 
     let no_model_state = tiny_state(64);
-    let held_no_model: Vec<_> = (0..EMBEDDING_MAX_CONCURRENT_JOBS)
-        .map(|_| {
-            no_model_state
-                .embedding_admission
-                .clone()
-                .try_acquire_owned()
-                .expect("fixture must hold each admission slot")
-        })
-        .collect();
-    let response = router(no_model_state)
-        .oneshot(post_embeddings(json!({"input": "a"})))
-        .await
-        .expect("router must return a response");
+    let held_no_model = hold_slots(&no_model_state);
     assert_error_envelope(
-        response,
+        router(no_model_state),
+        post_embeddings(json!({"input": "a"})),
         StatusCode::BAD_REQUEST,
         "embeddings require a loaded vision-language checkpoint; restart this server with \u{60}--model\u{60} pointed at a vision-language checkpoint directory to enable this route",
         "invalid_request_error",
@@ -338,21 +306,10 @@ async fn pooled_route_precedence_keeps_the_current_refusal_order() {
     drop(held_no_model);
 
     let busy_state = state_with_embedder();
-    let held_busy: Vec<_> = (0..EMBEDDING_MAX_CONCURRENT_JOBS)
-        .map(|_| {
-            busy_state
-                .embedding_admission
-                .clone()
-                .try_acquire_owned()
-                .expect("fixture must hold each admission slot")
-        })
-        .collect();
-    let response = router(busy_state)
-        .oneshot(post_embeddings(json!({"input": []})))
-        .await
-        .expect("router must return a response");
+    let held_busy = hold_slots(&busy_state);
     assert_error_envelope(
-        response,
+        router(busy_state),
+        post_embeddings(json!({"input": []})),
         StatusCode::BAD_REQUEST,
         "input must not be empty",
         "invalid_request_error",
@@ -362,12 +319,9 @@ async fn pooled_route_precedence_keeps_the_current_refusal_order() {
     drop(held_busy);
 
     let items: Vec<_> = std::iter::repeat_n(Value::String("a".repeat(513)), 65).collect();
-    let response = router(state_with_embedder())
-        .oneshot(post_embeddings(json!({"input": items})))
-        .await
-        .expect("router must return a response");
     assert_error_envelope(
-        response,
+        router(state_with_embedder()),
+        post_embeddings(json!({"input": items})),
         StatusCode::BAD_REQUEST,
         "input item 0 has 513 scaffold tokens, exceeding the model's context window of 512 tokens",
         "invalid_request_error",
@@ -477,16 +431,34 @@ async fn pooled_route_returns_distinct_vectors_for_both_pooling_modes() {
 
 #[tokio::test]
 async fn pooled_route_compute_failure_discards_earlier_batch_vectors() {
-    let response = router(state_with_embedder())
-        .oneshot(post_embeddings(json!({"input": ["a", ""]})))
-        .await
-        .expect("router must return a response");
-    assert_error_envelope(
-        response,
+    let batch = json!({"input": ["a", ""]});
+    let expected = assert_error_envelope(
+        router(state_with_embedder()),
+        post_embeddings(batch.clone()),
         StatusCode::INTERNAL_SERVER_ERROR,
         "inference failed",
         "server_error",
         "internal_error",
     )
     .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    lattice_model_qwen35::test_support::write_tiny_vlm_checkpoint(dir.path(), false, 512).unwrap();
+    let plain = checkpoint_app(dir.path(), false);
+    let full = checkpoint_app(dir.path(), true);
+    let success = || identity::compare(&plain, &full, json!({"input": ["a"]}), 1);
+    let before = success().await;
+    for (load, app) in [("plain", &plain), ("full", &full)] {
+        for headers in [&[][..], &["v1"]] {
+            let (status, bytes) = identity::request(app, &batch, headers).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{load} {headers:?}"
+            );
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body, expected, "{load} {headers:?}");
+        }
+    }
+    assert_eq!(success().await, before);
 }
