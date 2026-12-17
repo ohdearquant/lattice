@@ -67,6 +67,49 @@ async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects()
     }
 }
 
+#[tokio::test]
+async fn embed_one_requires_exactly_one_row() {
+    const TEXT: &str = "  café  ";
+    const MODEL: EmbeddingModel = EmbeddingModel::MultilingualE5Small;
+    type Rows = Result<Vec<Vec<f32>>>;
+    struct Reply(std::sync::Mutex<Option<Rows>>);
+
+    #[async_trait]
+    impl EmbeddingService for Reply {
+        async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Rows {
+            assert_eq!(texts, [TEXT]);
+            assert_eq!(model, MODEL);
+            self.0.lock().unwrap().take().unwrap()
+        }
+        fn supports_model(&self, _: EmbeddingModel) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "reply"
+        }
+    }
+
+    async fn one(rows: Rows) -> Result<Vec<f32>> {
+        let reply = Reply(std::sync::Mutex::new(Some(rows)));
+        let service: &dyn EmbeddingService = &reply;
+        let result = service.embed_one(TEXT, MODEL).await;
+        assert!(reply.0.into_inner().unwrap().is_none());
+        result
+    }
+
+    assert_eq!(one(Ok(vec![vec![3., -1.]])).await.unwrap(), [3., -1.]);
+    assert!(one(Ok(vec![vec![]])).await.unwrap().is_empty());
+    let missing = one(Ok(vec![])).await;
+    assert!(matches!(missing, Err(EmbedError::Internal(s)) if s == "no embedding generated"));
+    let error = one(Err(EmbedError::InvalidInput("inner".into()))).await;
+    assert!(matches!(error, Err(EmbedError::InvalidInput(s)) if s == "inner"));
+    let got = one(Ok(vec![vec![1.], vec![9.]])).await;
+    assert!(
+        matches!(got, Err(EmbedError::Internal(_))),
+        "two rows returned {got:?}"
+    );
+}
+
 /// An implementor that overrides only the required methods.
 struct PlainService;
 
