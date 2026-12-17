@@ -1161,6 +1161,8 @@ fn build_cache_test_model(inference_config: ModelInferenceConfig, dim: usize) ->
         metal: None,
         weights: ManuallyDrop::new(weights),
         _storage: ManuallyDrop::new(None),
+        bf16_store: None,
+        cpu_weight_load_report: CpuWeightLoadReport::default(),
     }
 }
 
@@ -2230,6 +2232,8 @@ fn identified_full_metal_reports_actual_backend() {
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod drop_order;
+
+mod cpu_weight_store;
 
 mod cache_identity {
     use super::*;

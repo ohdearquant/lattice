@@ -8,10 +8,13 @@ use lattice_weights::{
 use std::borrow::Cow;
 
 mod aligned;
+mod bf16_store;
 
 pub(crate) use aligned::ProjectionStorage;
 #[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
 pub(crate) use aligned::drop_log;
+pub use bf16_store::CpuWeightLoadReport;
+pub(crate) use bf16_store::{Bf16StoreWeights, f32_store_report, read_bf16_store_weights};
 
 /// **Unstable**: assemble Qwen3 weights borrowing from a single safetensors file.
 ///
@@ -197,6 +200,11 @@ impl OwnedQwenWeights {
                 down: &b.down_proj[i],
             })
             .collect()
+    }
+
+    /// Whether the token table is held as its BF16 bits.
+    pub(crate) fn holds_bf16_table(&self) -> bool {
+        !self.embed_bf16.is_empty()
     }
 
     /// **Unstable**: borrow tensor views from the owner.
