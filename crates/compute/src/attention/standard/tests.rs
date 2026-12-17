@@ -314,6 +314,38 @@ fn standard_no_overflow_rejects_wrapping_product() {
     assert_standard_no_overflow(1usize << 32, 2, 2, 1);
 }
 
+fn run_with_mask(mask: &[u32]) {
+    let layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
+    let hidden_states = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let mut buffers = AttentionBuffers::new(3, 4, 2, 4);
+    multi_head_attention(
+        &hidden_states,
+        &layer,
+        mask,
+        2,
+        4,
+        2,
+        2,
+        &mut buffers,
+        &NoopLoraHook,
+        0,
+    );
+}
+
+#[test]
+#[should_panic(expected = "attention_mask length must equal seq_len")]
+fn short_mask_is_rejected_before_any_key_is_scored() {
+    // The masking loop zips each score row with the mask, so a short mask
+    // would leave the trailing keys unmasked if it ever reached that loop.
+    run_with_mask(&[1, 0][..1]);
+}
+
+#[test]
+#[should_panic(expected = "attention_mask length must equal seq_len")]
+fn long_mask_is_rejected() {
+    run_with_mask(&[1, 0, 0]);
+}
+
 /// The all-heads order: every head's scaled scores first, then the key mask
 /// and softmax over all heads in one call, then each head's context.
 #[allow(clippy::too_many_arguments)]
