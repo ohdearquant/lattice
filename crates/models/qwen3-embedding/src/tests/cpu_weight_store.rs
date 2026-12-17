@@ -192,6 +192,9 @@ fn the_load_report_counts_how_each_tensor_is_held() {
 
 #[test]
 fn the_bf16_store_refuses_a_build_that_runs_the_layers_on_metal() {
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    let _guard = gpu_test_lock();
+
     let dir = checkpoint("BF16");
     let result = QwenModel::from_directory_with_cpu_weight_store(dir.path(), CpuWeightStore::Bf16);
     let metal_build = cfg!(all(target_os = "macos", feature = "metal-gpu"));

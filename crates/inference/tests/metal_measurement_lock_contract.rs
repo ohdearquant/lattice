@@ -607,6 +607,8 @@ const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     // (crates/models/qwen3-embedding/src/lib.rs) whenever Metal is available, so
     // every caller of it is a helper-mediated Metal construction site (#1274).
     CallSelector::Path(&["QwenModel", "from_directory"]),
+    // Loads exactly as from_directory does, with the CPU weight store chosen by the caller.
+    CallSelector::Path(&["QwenModel", "from_directory_with_cpu_weight_store"]),
 ];
 /// A construction site exempted from the live shared-lock requirement.
 ///
