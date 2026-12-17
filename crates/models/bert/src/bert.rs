@@ -130,7 +130,7 @@ pub(crate) fn check_encode_working_set(
     let bytes = (|| {
         let head_dim = hidden.checked_div(heads)?;
         // Include every AttentionBuffers vector and the forward hidden-state vector.
-        let scores = heads.checked_add(1)?.checked_mul(seq)?.checked_mul(seq)?;
+        let scores = seq.checked_mul(seq)?;
         let hidden_buffers = seq.checked_mul(hidden)?.checked_mul(11)?;
         let intermediate_buffer = seq.checked_mul(intermediate)?;
         let head_buffers = seq.checked_mul(head_dim)?.checked_mul(3)?;

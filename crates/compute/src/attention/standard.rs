@@ -27,7 +27,6 @@ pub struct AttentionBuffers {
     pub q: Vec<f32>,
     pub k: Vec<f32>,
     pub v: Vec<f32>,
-    pub scores: Vec<f32>,
     pub context: Vec<f32>,
     pub concat: Vec<f32>,
     pub ffn_intermediate: Vec<f32>,
@@ -69,7 +68,6 @@ impl AttentionBuffers {
             q: vec![0.0; max_seq_len * hidden_size],
             k: vec![0.0; max_seq_len * hidden_size],
             v: vec![0.0; max_seq_len * hidden_size],
-            scores: vec![0.0; num_heads * max_seq_len * max_seq_len],
             context: vec![0.0; num_heads * max_seq_len * head_dim],
             concat: vec![0.0; max_seq_len * hidden_size],
             ffn_intermediate: vec![0.0; max_seq_len * intermediate_size],
@@ -95,7 +93,6 @@ impl AttentionBuffers {
         self.q.len()
             + self.k.len()
             + self.v.len()
-            + self.scores.len()
             + self.context.len()
             + self.concat.len()
             + self.ffn_intermediate.len()
