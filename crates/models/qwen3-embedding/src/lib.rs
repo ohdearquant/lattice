@@ -1791,6 +1791,7 @@ impl QwenModel {
 
             let stamp = observer.start();
             // --- Grouped-Query Attention (batched per KV-head) ---
+            // The fused QKV in `projected` is dead once scattered into Q, K and V.
             let attn_out = &mut projected[..seq_len * q_dim];
             let gqa_cfg = GqaConfig {
                 num_heads,
@@ -1846,6 +1847,7 @@ impl QwenModel {
 
             let stamp = observer.start();
             // --- Fused SwiGLU FFN: 1 GEMM instead of 2 for gate+up ---
+            // The attention output in `projected` is dead once the output projection has run.
             let gate_up_buf = &mut projected[..seq_len * gate_up_dim];
             matmul_bt(
                 hidden,
@@ -1856,7 +1858,8 @@ impl QwenModel {
                 gate_up_dim,
             );
 
-            // Scatter fused gate+up to separate contiguous buffers.
+            // Scatter fused gate+up to separate contiguous buffers. Q, K and V in
+            // `scattered` are dead once attention has run.
             let (gate_buf, up_buf) =
                 scattered[..seq_len * gate_up_dim].split_at_mut(seq_len * inter);
             for i in 0..seq_len {
@@ -1871,7 +1874,8 @@ impl QwenModel {
             silu_inplace(gate_buf);
             elementwise_mul(gate_buf, up_buf);
 
-            // Down projection on contiguous gate_buf.
+            // Down projection on contiguous gate_buf. The fused gate+up in `projected`
+            // is dead once scattered into gate and up.
             let ffn_out = &mut projected[..seq_len * hidden_size];
             matmul_bt(
                 gate_buf,
