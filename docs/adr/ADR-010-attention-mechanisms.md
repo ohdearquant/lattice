@@ -18,7 +18,7 @@ The crate supports three distinct attention algorithms, each suited to different
 - Used by BERT encoder models.
 - Bidirectional: no causal mask.
 - Equal Q, K, V head counts.
-- Pre-allocated `AttentionBuffers` (q/k/v/scores/context/concat/ffn_intermediate + per-head reshape buffers).
+- Pre-allocated `AttentionBuffers` (q/k/v/context/concat/ffn_intermediate + per-head reshape buffers, including one `seq_len x seq_len` score buffer that each head reuses in turn).
 - Original decision: padding positions masked with `-10,000.0`; the implementation correction above documents the shipped `-inf` mask and all-masked-row guard.
 - Matmul convention: `matmul_bt` (computes A @ B^T; B is stored row-major, transposed logically).
 
