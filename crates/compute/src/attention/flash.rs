@@ -364,7 +364,6 @@ pub fn estimate_materialized_attention_buffer_bytes(
     let floats = max_seq_len * hidden_size // q
         + max_seq_len * hidden_size // k
         + max_seq_len * hidden_size // v
-        + num_heads * max_seq_len * max_seq_len // scores
         + num_heads * max_seq_len * head_dim // context
         + max_seq_len * hidden_size // concat
         + max_seq_len * intermediate_size // ffn_intermediate

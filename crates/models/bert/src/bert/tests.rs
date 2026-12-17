@@ -9,23 +9,27 @@ mod checkpoint_support;
 mod packed_scratch_dump;
 
 #[test]
-fn encode_working_set_guard_refuses_issue_shape_and_accepts_bge_presets() {
-    let mut config = BertConfig::bge_small();
-    config.hidden_size = 8192;
-    config.num_attention_heads = 8192;
-    let error = check_encode_working_set(2048, &config)
+fn encode_working_set_guard_refuses_long_input_and_accepts_bge_presets() {
+    let config = BertConfig::bge_small();
+    let error = check_encode_working_set(32768, &config)
         .unwrap_err()
         .to_string();
     for expected in [
-        "seq_len=2048",
-        "hidden_size=8192",
-        "num_attention_heads=8192",
+        "seq_len=32768",
+        "hidden_size=384",
+        "num_attention_heads=12",
         "intermediate_size=1536",
-        "computed_bytes=138206535680",
+        "computed_bytes=5062524928",
         "cap_bytes=4294967296",
     ] {
         assert!(error.contains(expected), "{error}");
     }
+
+    // Only one head's seq_len x seq_len score plane is live at a time.
+    let mut many_heads = BertConfig::bge_small();
+    many_heads.hidden_size = 8192;
+    many_heads.num_attention_heads = 8192;
+    check_encode_working_set(2048, &many_heads).unwrap();
 
     for preset in [
         BertConfig::bge_small(),
@@ -43,7 +47,7 @@ fn encode_working_set_guard_accepts_cap_and_rejects_one_element_more() {
     let mut config = BertConfig::bge_small();
     config.hidden_size = 1;
     config.num_attention_heads = 1;
-    config.intermediate_size = 1_073_741_808;
+    config.intermediate_size = 1_073_741_809;
     check_encode_working_set(1, &config).unwrap();
     config.intermediate_size += 1;
     let error = check_encode_working_set(1, &config)
