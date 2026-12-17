@@ -5,7 +5,7 @@
 //! performs Viterbi decoding with optional byte fallback.
 
 use crate::common::{
-    JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, json_path, known_special_id, pad_ids,
+    JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, json_path, pad_ids,
     parse_added_tokens, parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
 };
 use lattice_inference_core::InferenceError;
@@ -68,7 +68,6 @@ struct BestPathNode {
 struct SentencePieceInner {
     normalizer: Option<Arc<precompiled::Pipeline>>,
     pieces: Arc<[SentencePieceEntry]>,
-    id_to_piece: Arc<[String]>,
     vocab_size: usize,
     trie: Arc<ByteTrie>,
     min_score: f32,
@@ -300,31 +299,31 @@ impl SentencePieceTokenizer {
             });
         }
 
-        let mut vocab_map = HashMap::new();
-        for (idx, piece) in pieces.iter().enumerate() {
-            vocab_map.insert(piece.piece.clone(), idx as u32);
-        }
-
+        // Prefer the first alias, but the last row for a repeated piece, as in the trie.
+        let special_id = |names: &[&str]| {
+            names.iter().find_map(|&name| {
+                pieces
+                    .iter()
+                    .rposition(|p| p.piece == name)
+                    .map(|i| i as u32)
+            })
+        };
         let unk_id = json_path(root, &["model", "unk_id"])
             .and_then(JsonValue::as_u64)
             .map(|value| checked_special_id(value, "unk_id"))
             .transpose()?
-            .or_else(|| known_special_id(&vocab_map, &["<unk>"]));
-        let bos_id = known_special_id(&vocab_map, &["<bos>", "<s>"]);
-        let eos_id = known_special_id(&vocab_map, &["<eos>", "</s>"]);
-        let pad_id = known_special_id(&vocab_map, &["<pad>"]);
+            .or_else(|| special_id(&["<unk>"]));
 
         let pp = parse_post_processor_flags(root);
+        let bos_id = pp.bos_id.or_else(|| special_id(&["<bos>", "<s>"]));
+        let eos_id = pp.eos_id.or_else(|| special_id(&["<eos>", "</s>"]));
+        let pad_id = special_id(&["<pad>"]);
         let model = ParsedSentencePieceModel {
             normalizer: precompiled::Pipeline::from_json(root)?.map(Arc::new),
             pieces,
             unk_id,
-            // TemplateProcessing IDs are authoritative when present — the template
-            // declares its own special tokens (which may be e.g. [CLS]/[SEP] even when
-            // <s>/</s> also exist in vocab). Only fall back to vocab-name guesses
-            // when the template did not supply explicit IDs.
-            bos_id: pp.bos_id.or(bos_id),
-            eos_id: pp.eos_id.or(eos_id),
+            bos_id,
+            eos_id,
             pad_id,
             add_bos: pp.add_bos,
             add_eos: pp.add_eos,
@@ -351,14 +350,8 @@ impl SentencePieceTokenizer {
         })?;
         let pad_id = model.pad_id.unwrap_or(unk_id);
 
-        // A malformed tokenizer.json (`model.unk_id`) or native `.model` trainer_spec
-        // (unk/bos/eos/pad fields) can declare a special-token id past the end of the
-        // vocabulary even when it fits in u32. viterbi_encode emits `unk_id` directly
-        // for unmatched input, and bos/eos are
-        // prepended/appended, so an out-of-range id flows straight into the model's
-        // embedding gather (out-of-bounds read) or `id_to_piece` lookup. Reject the
-        // malformed model at construction rather than emit an invalid token id (mirrors
-        // the BPE/WordPiece malformed-tokenizer guards).
+        // These IDs can be emitted without a trie match. Bound them to the base
+        // pieces before a malformed JSON or protobuf ID reaches the embedding table.
         let vocab_len = model.pieces.len() as u32;
         for (name, id) in [
             ("unk_id", Some(unk_id)),
@@ -410,11 +403,9 @@ impl SentencePieceTokenizer {
         added_tokens_sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let mut trie_entries = Vec::with_capacity(model.pieces.len());
         let mut byte_fallback_ids = vec![None; 256];
-        let mut id_to_piece = Vec::with_capacity(model.pieces.len());
 
         for (idx, piece) in model.pieces.iter().enumerate() {
             let id = idx as u32;
-            id_to_piece.push(piece.piece.clone());
             match piece.kind {
                 SentencePieceType::Normal | SentencePieceType::UserDefined => {
                     trie_entries.push((piece.piece.as_str(), id));
@@ -436,7 +427,6 @@ impl SentencePieceTokenizer {
         let inner = SentencePieceInner {
             normalizer: model.normalizer,
             pieces: model.pieces.into(),
-            id_to_piece: id_to_piece.into(),
             vocab_size,
             trie: Arc::new(trie),
             min_score,
@@ -513,11 +503,9 @@ impl SentencePieceTokenizer {
         self.inner.max_seq_len
     }
 
-    /// **Unstable**: reverse lookup for debugging; id_to_piece table layout may change.
-    ///
-    /// Reverse lookup for debugging.
+    /// **Unstable**. Returns the piece text for IDs in the base vocabulary.
     pub fn token_for_id(&self, id: u32) -> Option<&str> {
-        self.inner.id_to_piece.get(id as usize).map(String::as_str)
+        self.inner.pieces.get(id as usize).map(|p| p.piece.as_str())
     }
 
     fn normalize(&self, text: &str) -> String {
@@ -801,9 +789,7 @@ impl SentencePieceTokenizer {
         {
             out.push(id);
         } else if self
-            .inner
-            .id_to_piece
-            .get(self.inner.unk_id as usize)
+            .token_for_id(self.inner.unk_id)
             .is_some_and(|piece| piece.as_bytes() == bytes)
         {
             out.push(self.inner.unk_id);
@@ -828,7 +814,7 @@ impl Tokenizer for SentencePieceTokenizer {
         use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
         let mut settings = base_settings(
             self.inner.max_seq_len,
-            self.inner.id_to_piece.len(),
+            self.inner.pieces.len(),
             "sentencepiece-single-v2",
         );
         settings.push(("min_score".into(), V::F32(self.inner.min_score)));
