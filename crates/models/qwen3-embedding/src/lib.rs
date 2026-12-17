@@ -595,54 +595,20 @@ impl ForwardObserver for TimingObserver<'_> {
 
 /// Pre-allocated buffers for the forward pass, reused across calls.
 /// Buffers grow monotonically — allocate larger if needed, never shrink.
+#[derive(Default)]
 struct ForwardBuffers {
     hidden: Vec<f32>,
     residual: Vec<f32>,
-    /// Fused QKV GEMM output: [seq_len, q_dim + 2*kv_dim].
-    qkv_buf: Vec<f32>,
-    /// Scattered contiguous Q: [seq_len, q_dim].
-    q_buf: Vec<f32>,
-    /// Scattered contiguous K: [seq_len, kv_dim].
-    k_buf: Vec<f32>,
-    /// Scattered contiguous V: [seq_len, kv_dim].
-    v_buf: Vec<f32>,
-    attn_out: Vec<f32>,
-    /// GQA scratch: batched Q, scores, context, K/V per KV-head.
+    // Once scattered, a projection can give its storage to the next output.
+    projected: Vec<f32>,
+    scattered: Vec<f32>,
     gqa_scratch: GqaScratch,
-    /// Fused gate+up GEMM output: [seq_len, 2*intermediate_size].
-    gate_up_buf: Vec<f32>,
-    /// Scattered contiguous gate: [seq_len, intermediate_size].
-    gate_buf: Vec<f32>,
-    /// Scattered contiguous up: [seq_len, intermediate_size].
-    up_buf: Vec<f32>,
-    ffn_out: Vec<f32>,
 }
 
 impl ForwardBuffers {
-    fn new() -> Self {
-        Self {
-            hidden: Vec::new(),
-            residual: Vec::new(),
-            qkv_buf: Vec::new(),
-            q_buf: Vec::new(),
-            k_buf: Vec::new(),
-            v_buf: Vec::new(),
-            attn_out: Vec::new(),
-            gqa_scratch: GqaScratch::default(),
-            gate_up_buf: Vec::new(),
-            gate_buf: Vec::new(),
-            up_buf: Vec::new(),
-            ffn_out: Vec::new(),
-        }
-    }
-
     fn ensure_capacity(&mut self, seq_len: usize, attention_len: usize, cfg: &QwenConfig) {
         let hidden = cfg.hidden_size;
-        let qkv_dim = cfg.q_dim() + 2 * cfg.kv_dim();
-        let q_dim = cfg.q_dim();
-        let kv_dim = cfg.kv_dim();
-        let inter = cfg.intermediate_size;
-        let gate_up_dim = 2 * inter;
+        let width = (cfg.q_dim() + 2 * cfg.kv_dim()).max(2 * cfg.intermediate_size);
 
         let resize = |buf: &mut Vec<f32>, needed: usize| {
             if buf.len() < needed {
@@ -652,11 +618,8 @@ impl ForwardBuffers {
 
         resize(&mut self.hidden, seq_len * hidden);
         resize(&mut self.residual, seq_len * hidden);
-        resize(&mut self.qkv_buf, seq_len * qkv_dim);
-        resize(&mut self.q_buf, seq_len * q_dim);
-        resize(&mut self.k_buf, seq_len * kv_dim);
-        resize(&mut self.v_buf, seq_len * kv_dim);
-        resize(&mut self.attn_out, seq_len * q_dim);
+        resize(&mut self.projected, seq_len * width.max(hidden));
+        resize(&mut self.scattered, seq_len * width);
         self.gqa_scratch.reserve_for(
             attention_len,
             GqaConfig {
@@ -665,10 +628,6 @@ impl ForwardBuffers {
                 head_dim: cfg.head_dim,
             },
         );
-        resize(&mut self.gate_up_buf, seq_len * gate_up_dim);
-        resize(&mut self.gate_buf, seq_len * inter);
-        resize(&mut self.up_buf, seq_len * inter);
-        resize(&mut self.ffn_out, seq_len * hidden);
     }
 }
 
@@ -1098,7 +1057,7 @@ impl QwenModel {
             tokenizer,
             rope,
             output_dim: None,
-            buffers: Mutex::new(ForwardBuffers::new()),
+            buffers: Mutex::default(),
             cache: Mutex::new(HashMap::with_capacity(1024)),
             metal,
             weights: ManuallyDrop::new(weights),
@@ -1726,20 +1685,12 @@ impl QwenModel {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         bufs.ensure_capacity(seq_len, attention_len, &self.config);
 
-        // Destructure to satisfy the borrow checker — each field is independent.
         let ForwardBuffers {
             hidden,
             residual,
-            qkv_buf,
-            q_buf,
-            k_buf,
-            v_buf,
-            attn_out,
+            projected,
+            scattered,
             gqa_scratch,
-            gate_up_buf,
-            gate_buf,
-            up_buf,
-            ffn_out,
         } = &mut *bufs;
 
         let hidden = &mut hidden[..seq_len * hidden_size];
@@ -1767,7 +1718,7 @@ impl QwenModel {
 
             let stamp = observer.start();
             // --- Fused QKV projection: 1 GEMM instead of 3 ---
-            let qkv_buf = &mut qkv_buf[..seq_len * qkv_dim];
+            let qkv_buf = &mut projected[..seq_len * qkv_dim];
             matmul_bt(
                 hidden,
                 &layer.fused_qkv,
@@ -1778,9 +1729,8 @@ impl QwenModel {
             );
 
             // --- Scatter fused QKV to contiguous Q, K, V buffers ---
-            let q_buf = &mut q_buf[..seq_len * q_dim];
-            let k_buf = &mut k_buf[..seq_len * kv_dim];
-            let v_buf = &mut v_buf[..seq_len * kv_dim];
+            let (q_buf, kv) = scattered[..seq_len * qkv_dim].split_at_mut(seq_len * q_dim);
+            let (k_buf, v_buf) = kv.split_at_mut(seq_len * kv_dim);
             for i in 0..seq_len {
                 let qkv_row = i * qkv_dim;
                 q_buf[i * q_dim..(i + 1) * q_dim]
@@ -1841,7 +1791,7 @@ impl QwenModel {
 
             let stamp = observer.start();
             // --- Grouped-Query Attention (batched per KV-head) ---
-            let attn_out = &mut attn_out[..seq_len * q_dim];
+            let attn_out = &mut projected[..seq_len * q_dim];
             let gqa_cfg = GqaConfig {
                 num_heads,
                 num_kv_heads,
@@ -1896,7 +1846,7 @@ impl QwenModel {
 
             let stamp = observer.start();
             // --- Fused SwiGLU FFN: 1 GEMM instead of 2 for gate+up ---
-            let gate_up_buf = &mut gate_up_buf[..seq_len * gate_up_dim];
+            let gate_up_buf = &mut projected[..seq_len * gate_up_dim];
             matmul_bt(
                 hidden,
                 &layer.fused_gate_up,
@@ -1907,8 +1857,8 @@ impl QwenModel {
             );
 
             // Scatter fused gate+up to separate contiguous buffers.
-            let gate_buf = &mut gate_buf[..seq_len * inter];
-            let up_buf = &mut up_buf[..seq_len * inter];
+            let (gate_buf, up_buf) =
+                scattered[..seq_len * gate_up_dim].split_at_mut(seq_len * inter);
             for i in 0..seq_len {
                 let gu_row = i * gate_up_dim;
                 gate_buf[i * inter..(i + 1) * inter]
@@ -1918,11 +1868,11 @@ impl QwenModel {
             }
 
             // SiLU + elementwise mul on contiguous buffers.
-            silu_inplace(&mut gate_buf[..seq_len * inter]);
-            elementwise_mul(&mut gate_buf[..seq_len * inter], &up_buf[..seq_len * inter]);
+            silu_inplace(gate_buf);
+            elementwise_mul(gate_buf, up_buf);
 
             // Down projection on contiguous gate_buf.
-            let ffn_out = &mut ffn_out[..seq_len * hidden_size];
+            let ffn_out = &mut projected[..seq_len * hidden_size];
             matmul_bt(
                 gate_buf,
                 layer.down_proj_weight.data,

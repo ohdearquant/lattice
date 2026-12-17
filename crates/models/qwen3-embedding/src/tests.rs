@@ -1156,7 +1156,7 @@ fn build_cache_test_model(inference_config: ModelInferenceConfig, dim: usize) ->
         tokenizer: Box::new(NullTokenizer),
         rope,
         output_dim: None,
-        buffers: Mutex::new(ForwardBuffers::new()),
+        buffers: Mutex::default(),
         cache: Mutex::new(HashMap::new()),
         metal: None,
         weights: ManuallyDrop::new(weights),
@@ -2049,26 +2049,21 @@ fn profiled_forward_matches_base_ordinary_bits() {
     }
 }
 
+mod forward_buffers;
+
 #[test]
 fn profiled_short_prefill_ignores_retained_buffer_tails() {
     let model = build_forward_test_model();
     let (long_ids, long_len) = model.tokenize_for_embedding("four").unwrap();
     model.forward_profiled(&long_ids, long_len, &mut ProfileTimings::default());
-    {
-        let mut buffers = model.buffers.lock().unwrap();
-        buffers.hidden[4..].fill(f32::NAN);
-        buffers.residual[4..].fill(f32::NAN);
-        buffers.qkv_buf[8..].fill(f32::NAN);
-        buffers.q_buf[4..].fill(f32::NAN);
-        buffers.k_buf[2..].fill(f32::NAN);
-        buffers.v_buf[2..].fill(f32::NAN);
-        buffers.attn_out[4..].fill(f32::NAN);
-        buffers.gate_up_buf[12..].fill(f32::NAN);
-        buffers.gate_buf[6..].fill(f32::NAN);
-        buffers.up_buf[6..].fill(f32::NAN);
-        buffers.ffn_out[4..].fill(f32::NAN);
-    }
     for text in ["one", "two", "one"] {
+        {
+            let mut buffers = model.buffers.lock().unwrap();
+            buffers.hidden[4..].fill(f32::NAN);
+            buffers.residual[4..].fill(f32::NAN);
+            buffers.projected.fill(f32::NAN);
+            buffers.scattered.fill(f32::NAN);
+        }
         let (ids, seq_len) = model.tokenize_for_embedding(text).unwrap();
         let expected = forward_reference(text);
         assert_eq!(ids.as_slice(), expected.ids);
@@ -2078,6 +2073,12 @@ fn profiled_short_prefill_ignores_retained_buffer_tails() {
         assert_matches_reference(&actual, expected.final_hidden);
         assert_same_bits(&actual, &build_forward_test_model().forward(&ids, seq_len));
         assert_eq!(layers.len(), 2);
+        let buffers = model.buffers.lock().unwrap();
+        for work in [&buffers.projected, &buffers.scattered] {
+            let (active, tail) = work.split_at(seq_len * 12);
+            assert!(active.iter().all(|x| x.is_finite()));
+            assert!(tail.iter().all(|x| x.is_nan()), "retained tail");
+        }
     }
 }
 
