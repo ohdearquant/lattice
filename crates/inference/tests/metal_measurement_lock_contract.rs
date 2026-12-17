@@ -604,11 +604,10 @@ const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     CallSelector::Path(&["MetalErnie45State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
-    // QwenModel::from_directory attempts MetalForwardPass::new internally
-    // (crates/models/qwen3-embedding/src/lib.rs) whenever Metal is available, so
-    // every caller of it is a helper-mediated Metal construction site (#1274).
+    // QwenModel::from_directory and from_directory_with_cpu_weight_store attempt
+    // MetalForwardPass::new internally (crates/models/qwen3-embedding/src/lib.rs) whenever
+    // Metal is available, so every caller is a helper-mediated Metal construction site (#1274).
     CallSelector::Path(&["QwenModel", "from_directory"]),
-    // Loads exactly as from_directory does, with the CPU weight store chosen by the caller.
     CallSelector::Path(&["QwenModel", "from_directory_with_cpu_weight_store"]),
 ];
 /// A construction site exempted from the live shared-lock requirement.
