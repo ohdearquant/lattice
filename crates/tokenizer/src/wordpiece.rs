@@ -8,8 +8,8 @@
 pub use crate::common::{TokenizedInput, Tokenizer};
 
 use crate::common::{
-    ThreadSafeLruCache, invert_vocab, json_object_to_vocab, json_path, pad_ids,
-    pad_ids_with_token_types, parse_added_tokens, parse_json,
+    JsonValue, ThreadSafeLruCache, invert_vocab, json_object_to_vocab, json_path, pad_ids,
+    pad_ids_with_token_types, parse_added_tokens, parse_typed_json,
 };
 use lattice_inference_core::InferenceError;
 #[cfg(feature = "parallel")]
@@ -287,41 +287,35 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a `tokenizer.json` string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if model_type != "WordPiece" {
-            return Err(InferenceError::Tokenizer(format!(
-                "expected WordPiece tokenizer.json model type, found {model_type:?}"
-            )));
-        }
+        Self::from_json(&parse_typed_json(text, "WordPiece")?)
+    }
+
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
         let vocab =
-            json_object_to_vocab(json_path(&root, &["model", "vocab"]).ok_or_else(|| {
+            json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
             })?)?;
-        let added = parse_added_tokens(&root);
-        let unk_token = match json_path(&root, &["model", "unk_token"]) {
+        let added = parse_added_tokens(root);
+        let unk_token = match json_path(root, &["model", "unk_token"]) {
             Some(value) => value.as_str().ok_or_else(|| {
                 InferenceError::Tokenizer("WordPiece unk_token must be a string".into())
             })?,
             None => "[UNK]",
         };
-        let max_input_chars_per_word =
-            match json_path(&root, &["model", "max_input_chars_per_word"]) {
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|limit| usize::try_from(limit).ok())
-                    .ok_or_else(|| {
-                        InferenceError::Tokenizer(
-                            "WordPiece max_input_chars_per_word must be a nonnegative integer"
-                                .into(),
-                        )
-                    })?,
-                None => DEFAULT_MAX_INPUT_CHARS_PER_WORD,
-            };
+        let max_input_chars_per_word = match json_path(root, &["model", "max_input_chars_per_word"])
+        {
+            Some(value) => value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .ok_or_else(|| {
+                    InferenceError::Tokenizer(
+                        "WordPiece max_input_chars_per_word must be a nonnegative integer".into(),
+                    )
+                })?,
+            None => DEFAULT_MAX_INPUT_CHARS_PER_WORD,
+        };
         let continuing_subword_prefix =
-            match json_path(&root, &["model", "continuing_subword_prefix"]) {
+            match json_path(root, &["model", "continuing_subword_prefix"]) {
                 Some(value) => value.as_str().ok_or_else(|| {
                     InferenceError::Tokenizer(
                         "WordPiece continuing_subword_prefix must be a string".into(),

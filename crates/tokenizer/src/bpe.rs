@@ -7,8 +7,8 @@
 use crate::common::{
     JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
     json_path, known_special_id, pad_ids, parse_added_token_ids, parse_added_tokens, parse_json,
-    parse_post_processor_flags, parse_rendered_added_tokens, push_eos_preserving_limit,
-    vocab_txt_to_map,
+    parse_post_processor_flags, parse_rendered_added_tokens, parse_typed_json,
+    push_eos_preserving_limit, vocab_txt_to_map,
 };
 use lattice_inference_core::InferenceError;
 use std::cmp::Ordering;
@@ -251,30 +251,25 @@ impl BpeTokenizer {
 
     /// **Unstable**: load from a Hugging Face tokenizer.json string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        if model_type != "BPE" {
-            return Err(InferenceError::Tokenizer(format!(
-                "expected BPE tokenizer.json model type, found {model_type:?}"
-            )));
-        }
-        validate_bpe_model_fields(&root)?;
+        Self::from_json(&parse_typed_json(text, "BPE")?)
+    }
+
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        validate_bpe_model_fields(root)?;
 
         let vocab =
-            json_object_to_vocab(json_path(&root, &["model", "vocab"]).ok_or_else(|| {
+            json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
             })?)?;
 
-        let merges_value = json_path(&root, &["model", "merges"]).ok_or_else(|| {
+        let merges_value = json_path(root, &["model", "merges"]).ok_or_else(|| {
             InferenceError::Tokenizer("tokenizer.json missing model.merges".into())
         })?;
         let merges = parse_merges_json(merges_value)?;
-        let added = parse_added_tokens(&root);
-        let rendered_added = parse_rendered_added_tokens(&root);
-        let declared_added_ids = parse_added_token_ids(&root);
-        let ignore_merges = match json_path(&root, &["model", "ignore_merges"]) {
+        let added = parse_added_tokens(root);
+        let rendered_added = parse_rendered_added_tokens(root);
+        let declared_added_ids = parse_added_token_ids(root);
+        let ignore_merges = match json_path(root, &["model", "ignore_merges"]) {
             None | Some(JsonValue::Null) => false,
             Some(JsonValue::Bool(value)) => *value,
             Some(_) => {
@@ -297,7 +292,7 @@ impl BpeTokenizer {
             },
         )?;
 
-        match json_path(&root, &["model", "unk_token"]) {
+        match json_path(root, &["model", "unk_token"]) {
             Some(JsonValue::Null) => loading_inner(&mut tokenizer)?.unk_id = None,
             Some(JsonValue::String(unk_token)) => {
                 let inner = loading_inner(&mut tokenizer)?;
@@ -318,7 +313,7 @@ impl BpeTokenizer {
             }
         }
 
-        let pp = parse_post_processor_flags(&root);
+        let pp = parse_post_processor_flags(root);
         if pp.add_bos {
             let inner = loading_inner(&mut tokenizer)?;
             inner.add_bos = true;
@@ -342,16 +337,16 @@ impl BpeTokenizer {
                 loading_inner(&mut tokenizer)?.eos_id = Some(eos_id);
             }
         }
-        if let Some(pad_id) = declared_pad_id(&tokenizer.inner, &declared_added_ids, &root)? {
+        if let Some(pad_id) = declared_pad_id(&tokenizer.inner, &declared_added_ids, root)? {
             loading_inner(&mut tokenizer)?.pad_id = pad_id;
         }
 
-        validate_bpe_pretokenizer(&root)?;
-        if let Some(mode) = declared_pretokenize_mode(&root)? {
+        validate_bpe_pretokenizer(root)?;
+        if let Some(mode) = declared_pretokenize_mode(root)? {
             loading_inner(&mut tokenizer)?.pre_tokenize_mode = mode;
         }
-        loading_inner(&mut tokenizer)?.nfc = declares_nfc_normalizer(&root)?;
-        let normalized = parse_normalized_added_contents(&root)?;
+        loading_inner(&mut tokenizer)?.nfc = declares_nfc_normalizer(root)?;
+        let normalized = parse_normalized_added_contents(root)?;
         if !normalized.is_empty() {
             match_after_normalizing(loading_inner(&mut tokenizer)?, &normalized);
         }
