@@ -6,7 +6,7 @@
 
 use crate::common::{
     JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, json_path, known_special_id, pad_ids,
-    parse_added_tokens, parse_json, parse_post_processor_flags, push_eos_preserving_limit,
+    parse_added_tokens, parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
 };
 use lattice_inference_core::InferenceError;
 use std::collections::HashMap;
@@ -246,17 +246,11 @@ impl SentencePieceTokenizer {
     ///
     /// Load from a Hugging Face `tokenizer.json` payload.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        if model_type != "Unigram" && model_type != "SentencePieceUnigram" {
-            return Err(InferenceError::Tokenizer(format!(
-                "expected Unigram tokenizer.json model type, found {model_type:?}"
-            )));
-        }
+        Self::from_json(&parse_typed_json(text, "Unigram")?)
+    }
 
-        let vocab_entries = json_path(&root, &["model", "vocab"])
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        let vocab_entries = json_path(root, &["model", "vocab"])
             .and_then(JsonValue::as_array)
             .ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
@@ -268,7 +262,7 @@ impl SentencePieceTokenizer {
         // it true; some recovery paths omit it). Only an explicit `false`
         // suppresses inference — so a model that genuinely declares no byte
         // fallback keeps a literal `<0xNN>` text token as Normal (#255).
-        let byte_fallback_enabled = json_path(&root, &["model", "byte_fallback"])
+        let byte_fallback_enabled = json_path(root, &["model", "byte_fallback"])
             .and_then(JsonValue::as_bool)
             != Some(false);
 
@@ -311,7 +305,7 @@ impl SentencePieceTokenizer {
             vocab_map.insert(piece.piece.clone(), idx as u32);
         }
 
-        let unk_id = json_path(&root, &["model", "unk_id"])
+        let unk_id = json_path(root, &["model", "unk_id"])
             .and_then(JsonValue::as_u64)
             .map(|value| checked_special_id(value, "unk_id"))
             .transpose()?
@@ -320,9 +314,9 @@ impl SentencePieceTokenizer {
         let eos_id = known_special_id(&vocab_map, &["<eos>", "</s>"]);
         let pad_id = known_special_id(&vocab_map, &["<pad>"]);
 
-        let pp = parse_post_processor_flags(&root);
+        let pp = parse_post_processor_flags(root);
         let model = ParsedSentencePieceModel {
-            normalizer: precompiled::Pipeline::from_json(&root)?.map(Arc::new),
+            normalizer: precompiled::Pipeline::from_json(root)?.map(Arc::new),
             pieces,
             unk_id,
             // TemplateProcessing IDs are authoritative when present — the template
@@ -337,7 +331,7 @@ impl SentencePieceTokenizer {
             dummy_prefix: true,
             remove_extra_whitespaces: true,
             escape_whitespaces: true,
-            added_tokens: parse_added_tokens(&root),
+            added_tokens: parse_added_tokens(root),
         };
 
         Self::from_parsed_model(
