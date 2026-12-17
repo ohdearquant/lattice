@@ -314,6 +314,191 @@ fn standard_no_overflow_rejects_wrapping_product() {
     assert_standard_no_overflow(1usize << 32, 2, 2, 1);
 }
 
+/// The all-heads order: every head's scaled scores first, then the key mask
+/// and softmax over all heads in one call, then each head's context.
+#[allow(clippy::too_many_arguments)]
+fn all_heads_reference(
+    input: &[f32],
+    fused_weight: &[f32],
+    fused_bias: &[f32],
+    output_weight: &[f32],
+    output_bias: &[f32],
+    mask: &[u32],
+    seq_len: usize,
+    hidden_size: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let row_width = 3 * hidden_size;
+    let mut qkv = vec![0.0; seq_len * row_width];
+    matmul_bt(
+        input,
+        fused_weight,
+        &mut qkv,
+        seq_len,
+        hidden_size,
+        row_width,
+    );
+    add_bias(&mut qkv, fused_bias, row_width);
+
+    let square = seq_len * seq_len;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut scores = vec![0.0; num_heads * square];
+    let mut q_head = vec![0.0; seq_len * head_dim];
+    let mut k_head = vec![0.0; seq_len * head_dim];
+    let mut head = vec![0.0; square];
+    for h in 0..num_heads {
+        let lanes = h * head_dim..(h + 1) * head_dim;
+        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+            q_head[i * head_dim..(i + 1) * head_dim].copy_from_slice(&row[lanes.clone()]);
+            k_head[i * head_dim..(i + 1) * head_dim]
+                .copy_from_slice(&row[hidden_size..][lanes.clone()]);
+        }
+        matmul_bt(&q_head, &k_head, &mut head, seq_len, head_dim, seq_len);
+        for (score, &raw) in scores[h * square..(h + 1) * square].iter_mut().zip(&head) {
+            *score = raw * scale;
+        }
+    }
+    if mask.contains(&0) {
+        for row in scores.chunks_exact_mut(seq_len) {
+            for (score, &key) in row.iter_mut().zip(mask) {
+                if key == 0 {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
+    softmax_attention(&mut scores, seq_len, num_heads);
+
+    let mut concat = vec![0.0; seq_len * hidden_size];
+    let mut v_head_t = vec![0.0; head_dim * seq_len];
+    let mut context = vec![0.0; seq_len * head_dim];
+    for h in 0..num_heads {
+        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+            for d in 0..head_dim {
+                v_head_t[d * seq_len + i] = row[2 * hidden_size + h * head_dim + d];
+            }
+        }
+        matmul_bt(
+            &scores[h * square..(h + 1) * square],
+            &v_head_t,
+            &mut context,
+            seq_len,
+            seq_len,
+            head_dim,
+        );
+        for i in 0..seq_len {
+            let dst = i * hidden_size + h * head_dim;
+            concat[dst..dst + head_dim].copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
+        }
+    }
+
+    let mut output = vec![0.0; seq_len * hidden_size];
+    matmul_bt(
+        &concat,
+        output_weight,
+        &mut output,
+        seq_len,
+        hidden_size,
+        hidden_size,
+    );
+    add_bias(&mut output, output_bias, hidden_size);
+    output
+}
+
+/// Running one head at a time through a single score scratch must give the
+/// same bits as the all-heads order, with and without masked keys, a fully
+/// masked input, and buffers reused across lengths.
+#[test]
+fn per_head_attention_matches_all_heads_order_bit_for_bit() {
+    let (hidden_size, num_heads, head_dim) = (24, 3, 8);
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    let weights: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..hidden_size * hidden_size).map(|_| next()).collect())
+        .collect();
+    let biases: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..hidden_size).map(|_| next()).collect())
+        .collect();
+    let weight = |i: usize| Tensor2D {
+        data: &weights[i],
+        rows: hidden_size,
+        cols: hidden_size,
+    };
+    let bias = |i: usize| Tensor1D {
+        data: &biases[i],
+        len: hidden_size,
+    };
+    let layer = AttentionProjections {
+        query_weight: weight(0),
+        query_bias: bias(0),
+        key_weight: weight(1),
+        key_bias: bias(1),
+        value_weight: weight(2),
+        value_bias: bias(2),
+        output_weight: weight(3),
+        output_bias: bias(3),
+    };
+    let fused_weight = weights[..3].concat();
+    let fused_bias = biases[..3].concat();
+
+    let max_seq_len = 37;
+    let hidden: Vec<f32> = (0..max_seq_len * hidden_size)
+        .map(|_| next() * 4.0)
+        .collect();
+    let mut buffers = AttentionBuffers::new(max_seq_len, hidden_size, num_heads, hidden_size);
+    for (seq_len, masked) in [
+        (37, &[3, 36][..]),
+        (37, &[][..]),
+        (20, &[0, 19][..]),
+        (5, &[0, 1, 2, 3, 4][..]),
+        (1, &[][..]),
+    ] {
+        let mut mask = vec![1u32; seq_len];
+        for &i in masked {
+            mask[i] = 0;
+        }
+        let input = &hidden[..seq_len * hidden_size];
+        multi_head_attention_in_place(
+            input,
+            &layer,
+            &fused_weight,
+            &fused_bias,
+            &mask,
+            seq_len,
+            hidden_size,
+            num_heads,
+            head_dim,
+            &mut buffers,
+            &NoopLoraHook,
+            0,
+        );
+        let expected = all_heads_reference(
+            input,
+            &fused_weight,
+            &fused_bias,
+            &weights[3],
+            &biases[3],
+            &mask,
+            seq_len,
+            hidden_size,
+            num_heads,
+            head_dim,
+        );
+        let got: Vec<u32> = buffers.temp[..seq_len * hidden_size]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let expected: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, expected, "seq_len {seq_len}, masked keys {masked:?}");
+    }
+}
+
 /// Weights-free parity check between the packed `multi_head_attention_batched_fused_qkv`
 /// (#677) and the single-sequence `multi_head_attention` path, run over
 /// synthetic (no model file) inputs so it exercises in default CI.
