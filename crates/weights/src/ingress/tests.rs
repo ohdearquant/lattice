@@ -2,42 +2,57 @@ use super::*;
 
 #[test]
 fn accepts_finite_values_including_signed_zero_and_subnormal() {
-    let values = [0.0f32, -0.0, 1.0, -1.0, f32::MIN_POSITIVE / 2.0];
+    let values = [0.0, -0.0, 1.0, -1.0, f32::MIN_POSITIVE / 2.0, f32::MAX];
     reset_decoded_f32_finite_check_count();
-    let tensor = IngestedTensor::decoded_f32("test", "t", &[5], "F32", &values);
-    assert!(validate_ingested_tensor(tensor).is_ok());
+    let shape = [values.len()];
+    let tensor = IngestedTensor::decoded_f32("test", "t", &shape, "F32", &values);
+    validate_ingested_tensor(tensor).unwrap();
     let checks = decoded_f32_finite_check_count();
     assert_eq!(checks, values.len());
     assert_ne!(checks, 0, "the test scan observable must collect checks");
 }
 
-#[test]
-fn rejects_nan() {
-    let values = [1.0f32, f32::NAN, 3.0];
-    let tensor = IngestedTensor::decoded_f32("test", "t", &[3], "F32", &values);
-    let err = validate_ingested_tensor(tensor).expect_err("NaN must be rejected");
-    let msg = err.to_string();
-    assert!(msg.contains('t'), "error should name the tensor: {msg}");
-    assert!(
-        msg.contains("element index 1"),
-        "error should point at the offending index: {msg}"
+fn assert_bad_value(values: &[f32], dtype: &'static str, index: usize) {
+    let len = values.len();
+    let shape = [len];
+    let tensor = IngestedTensor::decoded_f32("test", "t", &shape, dtype, values);
+    let err = validate_ingested_tensor(tensor).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Invalid safetensors file: test: tensor t ({dtype}) has non-finite value {} \
+             at element index {index} of {len} (shape [{len}])",
+            values[index]
+        )
     );
 }
 
 #[test]
+fn rejects_nan() {
+    assert_bad_value(&[1.0, f32::NAN, 3.0], "F32", 1);
+}
+
+#[test]
 fn rejects_positive_infinity() {
-    let values = [1.0f32, f32::INFINITY];
-    let tensor = IngestedTensor::decoded_f32("test", "t", &[2], "F16", &values);
-    let err = validate_ingested_tensor(tensor).expect_err("+inf must be rejected");
-    assert!(err.to_string().contains("element index 1"));
+    assert_bad_value(&[1.0, f32::INFINITY], "F16", 1);
 }
 
 #[test]
 fn rejects_negative_infinity() {
-    let values = [f32::NEG_INFINITY, 2.0];
-    let tensor = IngestedTensor::decoded_f32("test", "t", &[2], "BF16", &values);
-    let err = validate_ingested_tensor(tensor).expect_err("-inf must be rejected");
-    assert!(err.to_string().contains("element index 0"));
+    assert_bad_value(&[f32::NEG_INFINITY, 2.0], "BF16", 0);
+}
+
+#[test]
+fn reports_first_non_finite_across_groups_and_tail() {
+    let mut values = [1.0; 515];
+    for index in [514, 257, 256, 255, 0] {
+        values[index] = if index == 256 {
+            f32::NEG_INFINITY
+        } else {
+            f32::NAN
+        };
+        assert_bad_value(&values, "F32", index);
+    }
 }
 
 #[test]
@@ -145,52 +160,23 @@ fn q8_rejects_non_finite_source_with_tensor_attribution() {
     }
 }
 
+fn q8_error(data: &[i8], scales: &[f32]) -> String {
+    let tensor = IngestedTensor::q8("in-memory Q8 quantization", "q_proj", &[2, 2], data, scales);
+    validate_ingested_tensor(tensor).unwrap_err().to_string()
+}
+
 #[test]
 fn q8_rejects_quantized_geometry_mismatch() {
-    let data = [1i8, 2, 3];
-    let scales = [0.5f32, 1.0];
-    let tensor = IngestedTensor::q8(
-        "in-memory Q8 quantization",
-        "q_proj",
-        &[2, 2],
-        &data,
-        &scales,
-    );
-
-    let err = validate_ingested_tensor(tensor).expect_err("short Q8 data must be rejected");
-    assert!(err.to_string().contains("data element count 3"));
-
-    let data = [1i8, 2, 3, 4];
-    let scales = [0.5f32];
-    let tensor = IngestedTensor::q8(
-        "in-memory Q8 quantization",
-        "q_proj",
-        &[2, 2],
-        &data,
-        &scales,
-    );
-    let err = validate_ingested_tensor(tensor).expect_err("short scales must be rejected");
-    assert!(err.to_string().contains("scale count 1"));
+    assert!(q8_error(&[1, 2, 3], &[0.5, 1.0]).contains("data element count 3"));
+    assert!(q8_error(&[1, 2, 3, 4], &[0.5]).contains("scale count 1"));
 }
 
 #[test]
 fn q8_rejects_non_positive_scale() {
-    let data = [1i8, 2, 3, 4];
-
-    for bad in [0.0f32, -1.0] {
-        let scales = [0.5f32, bad];
-        let tensor = IngestedTensor::q8(
-            "in-memory Q8 quantization",
-            "q_proj",
-            &[2, 2],
-            &data,
-            &scales,
-        );
-
-        let err =
-            validate_ingested_tensor(tensor).expect_err("non-positive Q8 scale must be rejected");
+    for bad in [0.0, -1.0] {
+        let err = q8_error(&[1, 2, 3, 4], &[0.5, bad]);
         assert!(
-            err.to_string().contains("non-positive scale"),
+            err.contains("non-positive scale"),
             "unexpected error for scale {bad}: {err}"
         );
     }
@@ -198,18 +184,7 @@ fn q8_rejects_non_positive_scale() {
 
 #[test]
 fn q8_rejects_non_finite_scale() {
-    let data = [1i8, 2, 3, 4];
-    let scales = [0.5f32, f32::INFINITY];
-    let tensor = IngestedTensor::q8(
-        "in-memory Q8 quantization",
-        "q_proj",
-        &[2, 2],
-        &data,
-        &scales,
-    );
-
-    let err = validate_ingested_tensor(tensor).expect_err("non-finite Q8 scale must be rejected");
-    assert!(err.to_string().contains("non-finite scale"));
+    assert!(q8_error(&[1, 2, 3, 4], &[0.5, f32::INFINITY]).contains("non-finite scale"));
 }
 
 /// Mutation sensitivity: with the `!v.is_finite()` scan removed (or
@@ -221,7 +196,5 @@ fn q8_rejects_non_finite_scale() {
 fn all_of_a_finite_tensor_is_scanned_not_just_the_first_element() {
     let mut values = vec![1.0f32; 64];
     values[63] = f32::NAN;
-    let tensor = IngestedTensor::decoded_f32("test", "t", &[64], "F32", &values);
-    let err = validate_ingested_tensor(tensor).expect_err("tail NaN must be caught");
-    assert!(err.to_string().contains("element index 63"));
+    assert_bad_value(&values, "F32", 63);
 }

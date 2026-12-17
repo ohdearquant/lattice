@@ -412,6 +412,24 @@ fn checked_shape_numel(
         })
 }
 
+// A reduction lets the compiler check several values at once. Bound the
+// second, ordered search to one group even when the first failure is late.
+fn first_non_finite(values: &[f32]) -> Option<(usize, f32)> {
+    const GROUP: usize = 256;
+    let (block, failed) = values.chunks(GROUP).enumerate().find(|(_, chunk)| {
+        chunk.iter().fold(false, |bad, value| {
+            #[cfg(test)]
+            record_decoded_f32_finite_check();
+            bad | !value.is_finite()
+        })
+    })?;
+    failed
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+        .map(|(i, &value)| (block * GROUP + i, value))
+}
+
 /// Validate one ingested tensor at the exact point its bytes become trusted
 /// tensor data: the declared shape's element count must not overflow, the
 /// payload's element count must exactly match that shape, and every element
@@ -450,13 +468,7 @@ pub fn validate_ingested_tensor(tensor: IngestedTensor<'_>) -> Result<(), Infere
                     tensor.shape,
                 )));
             }
-            if !known_finite
-                && let Some((idx, bad)) = values.iter().enumerate().find(|(_, v)| {
-                    #[cfg(test)]
-                    record_decoded_f32_finite_check();
-                    !v.is_finite()
-                })
-            {
+            if !known_finite && let Some((idx, bad)) = first_non_finite(values) {
                 return Err(error_kind.error(format!(
                     "{}: tensor {} ({dtype_label}) has non-finite value {bad} at element index \
                      {idx} of {numel} (shape {:?})",
