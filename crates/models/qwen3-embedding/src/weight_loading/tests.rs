@@ -347,17 +347,17 @@ fn owned_views_survive_source_drop_and_alias_one_fused_copy() {
         );
     }
 }
-#[test]
-fn single_file_owner_takes_every_bf16_conversion_and_aliases_fused() {
-    let entries: Vec<Entry> = tensors()
-        .into_iter()
-        .map(|tensor| Entry {
-            dtype: "BF16",
-            ..tensor
-        })
-        .collect();
-    let checkpoint = Checkpoint::new(&entries);
-    let mut source = checkpoint.single();
+
+fn bf16_tensors() -> Vec<Entry> {
+    let mut entries = tensors();
+    for tensor in &mut entries {
+        tensor.dtype = "BF16";
+    }
+    entries
+}
+
+fn single_owner(mut source: SafetensorsFile, direct: bool) -> OwnedQwenWeights {
+    assert_eq!(source.direct_bf16(), direct);
     let owner = read_owned_weights(&mut source, 2, 2, 3, 1, 1, 3).unwrap();
     assert_eq!(
         lattice_weights::__internal::safetensors_cached_f32_tensor_count(&source),
@@ -367,15 +367,58 @@ fn single_file_owner_takes_every_bf16_conversion_and_aliases_fused() {
     let weights = owner.assemble_borrowed_weights();
     assert_literal_weights(&weights);
     assert_projection_views_alias_fused(&weights);
-    assert_bf16_table_held_once(&owner, &weights);
-    let sharded_owner = owned(&mut checkpoint.sharded()).unwrap();
+    owner
+}
+
+#[test]
+fn single_file_owner_takes_every_bf16_conversion_and_aliases_fused() {
+    let checkpoint = Checkpoint::new(&bf16_tensors());
+    let owner = single_owner(checkpoint.single(), true);
+    assert_bf16_table_held_once(&owner, &owner.assemble_borrowed_weights());
+    let mut shards = checkpoint.sharded();
+    assert!(!shards.direct_bf16());
+    let sharded_owner = owned(&mut shards).unwrap();
     let sharded = sharded_owner.assemble_borrowed_weights();
     assert_literal_weights(&sharded);
     assert_bf16_table_held_once(&sharded_owner, &sharded);
 }
+
+#[test]
+fn projection_fallback_preserves_mixed_f32_and_cached_weights() {
+    let mut mixed = bf16_tensors();
+    mixed[1].dtype = "F32";
+    for (entries, cached) in [(tensors(), false), (mixed, false), (bf16_tensors(), true)] {
+        let checkpoint = Checkpoint::new(&entries);
+        let source = checkpoint.single();
+        if cached {
+            source.get_f32_tensor(&entries[2].name).unwrap();
+        }
+        single_owner(source, false);
+    }
+}
+
+#[test]
+fn direct_bf16_checks_values_before_shape_or_next_projection() {
+    for i in [0, 3, 5] {
+        let mut entries = bf16_tensors();
+        entries[2].shape = vec![6];
+        entries[2].values[i] = f32::INFINITY;
+        entries.remove(3);
+        let checkpoint = Checkpoint::new(&entries);
+        let error = read_owned_weights(&mut checkpoint.single(), 2, 2, 3, 1, 1, 3).unwrap_err();
+        assert!(
+            matches!(error, InferenceError::InvalidSafetensors(ref message)
+            if message.contains("layers.0.self_attn.q_proj.weight") && message.contains(&format!("element index {i} of 6"))),
+            "{error:?}"
+        );
+    }
+}
+
 struct Bf16EmbeddingSource {
     table: Option<lattice_weights::Bf16Bits>,
 }
+
+impl ProjectionSource for Bf16EmbeddingSource {}
 
 impl TensorSource for Bf16EmbeddingSource {
     fn has_tensor(&mut self, name: &str) -> Result<bool, InferenceError> {
