@@ -358,7 +358,7 @@ fn bf16_tensors() -> Vec<Entry> {
 
 fn single_owner(mut source: SafetensorsFile, direct: bool) -> OwnedQwenWeights {
     assert_eq!(source.direct_bf16(), direct);
-    let owner = read_owned_weights(&mut source, 2, 2, 3, 1, 1, 3).unwrap();
+    let (owner, _) = read_owned_weights(&mut source, 2, 2, 3, 1, 1, 3).unwrap();
     assert_eq!(
         lattice_weights::__internal::safetensors_cached_f32_tensor_count(&source),
         0
@@ -795,13 +795,11 @@ fn bf16_store_holds_a_group_as_bits_only_when_every_part_is_bf16() {
                 layer.post_attention_layernorm_weight.data
             );
         }
-        let globals = weights.assemble_globals();
         assert_eq!(
-            globals.embed_tokens.to_f32_vec(),
+            weights.embed_tokens().to_f32_vec(),
             reference.embed_tokens.to_f32_vec()
         );
-        assert_eq!(globals.norm_weight.data, reference.norm_weight.data);
-        assert!(globals.layers.is_empty());
+        assert_eq!(weights.final_norm(), reference.norm_weight.data);
         assert_eq!(report.count("F32", CpuWeightStore::F32), 1);
         assert_eq!(report.count("BF16", CpuWeightStore::F32), 11);
         assert_eq!(report.count("BF16", CpuWeightStore::Bf16), 12);

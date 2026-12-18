@@ -1,5 +1,6 @@
 //! Qwen3 weight assembly over neutral safetensors reads.
 
+use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
 use lattice_inference_core::InferenceError;
 use lattice_weights::{
     EmbeddingTable, QwenLayerWeights, QwenWeights, SafetensorsFile, ShardedSafetensors, Tensor1D,
@@ -14,7 +15,7 @@ pub(crate) use aligned::ProjectionStorage;
 #[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
 pub(crate) use aligned::drop_log;
 pub use bf16_store::CpuWeightLoadReport;
-pub(crate) use bf16_store::{Bf16StoreWeights, f32_store_report, read_bf16_store_weights};
+pub(crate) use bf16_store::{Bf16StoreWeights, read_bf16_store_weights};
 
 /// **Unstable**: assemble Qwen3 weights borrowing from a single safetensors file.
 ///
@@ -200,11 +201,6 @@ impl OwnedQwenWeights {
                 down: &b.down_proj[i],
             })
             .collect()
-    }
-
-    /// Whether the token table is held as its BF16 bits.
-    pub(crate) fn holds_bf16_table(&self) -> bool {
-        !self.embed_bf16.is_empty()
     }
 
     /// **Unstable**: borrow tensor views from the owner.
@@ -406,6 +402,7 @@ pub fn load_owned_weights(
         head_dim,
         intermediate_size,
     )
+    .map(|(owner, _)| owner)
 }
 
 /// Single-file sources can validate BF16 directly in the mapping. A sharded
@@ -434,7 +431,8 @@ impl ProjectionSource for SafetensorsFile {
 
 /// Read each projection into its final page-aligned slot. Q/K/V and gate/up
 /// share one buffer per group. A previously converted source still transfers
-/// its cached allocations one tensor at a time.
+/// its cached allocations one tensor at a time. The report records each tensor
+/// as it is read.
 pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
     source: &mut S,
     num_layers: usize,
@@ -443,18 +441,24 @@ pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
     num_kv_heads: usize,
     head_dim: usize,
     intermediate_size: usize,
-) -> Result<OwnedQwenWeights, InferenceError> {
+) -> Result<(OwnedQwenWeights, CpuWeightLoadReport), InferenceError> {
+    let mut report = CpuWeightLoadReport::new(CpuWeightStore::F32);
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
     let qkv_out_dim = q_dim + 2 * kv_dim;
     let gate_up_out_dim = 2 * intermediate_size;
 
     // A BF16 token table keeps its bits; one row is widened per token at lookup.
+    let embed_dtype = source.tensor_dtype("embed_tokens.weight")?;
     let (embed_data, embed_bf16, embed_shape) =
         match source.get_bf16_bits_owned("embed_tokens.weight")? {
-            Some((bits, shape)) => (Vec::new(), Some(bits), shape),
+            Some((bits, shape)) => {
+                report.record(embed_dtype, CpuWeightStore::Bf16);
+                (Vec::new(), Some(bits), shape)
+            }
             None => {
                 let (data, shape) = source.get_f32_tensor_owned("embed_tokens.weight")?;
+                report.record(embed_dtype, CpuWeightStore::F32);
                 (data, None, shape)
             }
         };
@@ -475,7 +479,7 @@ pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
 
     let mut b = QwenBacking {
         embed_tokens: embed_data,
-        norm_weight: read_norm(source, "norm.weight", hidden_size)?,
+        norm_weight: bf16_store::norm(source, &mut report, "norm.weight", hidden_size)?,
         fused_qkv: Vec::with_capacity(num_layers),
         o_proj: Vec::with_capacity(num_layers),
         q_norm: Vec::with_capacity(num_layers),
@@ -489,11 +493,13 @@ pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
     let direct = source.direct_bf16();
     for i in 0..num_layers {
         let p = format!("layers.{i}");
-        let group = |src: &mut S, cols, parts: &[(&str, usize)]| {
-            projection_group(src, direct, &p, cols, parts)
+        let group =
+            |src: &mut S, report: &mut CpuWeightLoadReport, cols, parts: &[(&str, usize)]| {
+                projection_group(src, report, direct, &p, cols, parts)
+            };
+        let norm = |src: &mut S, report: &mut CpuWeightLoadReport, part: &str, len| {
+            bf16_store::norm(src, report, &format!("{p}.{part}.weight"), len)
         };
-        let norm =
-            |src: &mut S, part: &str, len| read_norm(src, &format!("{p}.{part}.weight"), len);
 
         let qkv = [
             ("self_attn.q_proj", q_dim),
@@ -501,25 +507,34 @@ pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
             ("self_attn.v_proj", kv_dim),
         ];
         let output = [("self_attn.o_proj", hidden_size)];
-        b.fused_qkv.push(group(source, hidden_size, &qkv)?);
-        b.o_proj.push(group(source, q_dim, &output)?);
-        b.q_norm.push(norm(source, "self_attn.q_norm", head_dim)?);
-        b.k_norm.push(norm(source, "self_attn.k_norm", head_dim)?);
+        b.fused_qkv
+            .push(group(source, &mut report, hidden_size, &qkv)?);
+        b.o_proj.push(group(source, &mut report, q_dim, &output)?);
+        b.q_norm
+            .push(norm(source, &mut report, "self_attn.q_norm", head_dim)?);
+        b.k_norm
+            .push(norm(source, &mut report, "self_attn.k_norm", head_dim)?);
         b.input_ln
-            .push(norm(source, "input_layernorm", hidden_size)?);
+            .push(norm(source, &mut report, "input_layernorm", hidden_size)?);
 
         let gate_up = [
             ("mlp.gate_proj", intermediate_size),
             ("mlp.up_proj", intermediate_size),
         ];
         let down = [("mlp.down_proj", hidden_size)];
-        b.fused_gate_up.push(group(source, hidden_size, &gate_up)?);
-        b.down_proj.push(group(source, intermediate_size, &down)?);
-        b.post_ln
-            .push(norm(source, "post_attention_layernorm", hidden_size)?);
+        b.fused_gate_up
+            .push(group(source, &mut report, hidden_size, &gate_up)?);
+        b.down_proj
+            .push(group(source, &mut report, intermediate_size, &down)?);
+        b.post_ln.push(norm(
+            source,
+            &mut report,
+            "post_attention_layernorm",
+            hidden_size,
+        )?);
     }
 
-    Ok(OwnedQwenWeights {
+    let owner = OwnedQwenWeights {
         backing: b,
         embed_bf16: embed_bf16.unwrap_or_default(),
         num_layers,
@@ -531,7 +546,8 @@ pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
         qkv_out_dim,
         gate_up_out_dim,
         embed_vocab,
-    })
+    };
+    Ok((owner, report))
 }
 
 fn check_shape(name: &str, shape: &[usize], expected: &[usize]) -> Result<(), InferenceError> {
@@ -557,6 +573,7 @@ fn read_norm<S: TensorSource + ?Sized>(
 
 fn projection_group<S: ProjectionSource + ?Sized>(
     source: &mut S,
+    report: &mut CpuWeightLoadReport,
     direct: bool,
     layer: &str,
     cols: usize,
@@ -575,6 +592,7 @@ fn projection_group<S: ProjectionSource + ?Sized>(
     let mut offset = 0;
     for &(part, rows) in parts {
         let name = format!("{layer}.{part}.weight");
+        report.record(source.tensor_dtype(&name)?, CpuWeightStore::F32);
         let matrix = if direct && let Some(file) = source.single_file() {
             let bytes = lattice_weights::__internal::safetensors_bf16_payload(file, &name)?;
             check_shape(&name, require_shape(file, &name)?, &[rows, cols])?;

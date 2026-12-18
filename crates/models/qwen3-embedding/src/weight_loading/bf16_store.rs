@@ -8,26 +8,11 @@
 use super::{check_shape, read_norm};
 use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
 use lattice_inference_core::InferenceError;
-use lattice_weights::{EmbeddingTable, QwenWeights, Tensor1D, Tensor2D, TensorSource};
+use lattice_weights::{EmbeddingTable, Tensor2D, TensorSource};
 use std::collections::BTreeMap;
 
 const EMBED: &str = "embed_tokens.weight";
 const FINAL_NORM: &str = "norm.weight";
-
-/// Tensors below each `layers.<i>` prefix, in the order the loaders read them.
-const LAYER_TENSORS: [&str; 11] = [
-    "self_attn.q_proj.weight",
-    "self_attn.k_proj.weight",
-    "self_attn.v_proj.weight",
-    "self_attn.o_proj.weight",
-    "self_attn.q_norm.weight",
-    "self_attn.k_norm.weight",
-    "input_layernorm.weight",
-    "mlp.gate_proj.weight",
-    "mlp.up_proj.weight",
-    "mlp.down_proj.weight",
-    "post_attention_layernorm.weight",
-];
 
 /// **Unstable**: how a CPU load held the tensors it read, counted by each tensor's
 /// header-declared dtype.
@@ -41,14 +26,14 @@ pub struct CpuWeightLoadReport {
 }
 
 impl CpuWeightLoadReport {
-    fn new(store: CpuWeightStore) -> Self {
+    pub(crate) fn new(store: CpuWeightStore) -> Self {
         Self {
             store,
             counts: BTreeMap::new(),
         }
     }
 
-    fn record(&mut self, dtype: Option<String>, held: CpuWeightStore) {
+    pub(crate) fn record(&mut self, dtype: Option<String>, held: CpuWeightStore) {
         let dtype = dtype.unwrap_or_else(|| "unknown".to_string());
         *self.counts.entry((dtype, held)).or_insert(0) += 1;
     }
@@ -94,30 +79,6 @@ impl std::fmt::Display for CpuWeightLoadReport {
     }
 }
 
-/// The report of a load in the f32 store, read from the tensor headers after the load. Every
-/// tensor is held as f32 except a token table the loader kept as its BF16 bits.
-pub(crate) fn f32_store_report<S: TensorSource + ?Sized>(
-    source: &mut S,
-    num_layers: usize,
-    embed_held_as_bits: bool,
-) -> Result<CpuWeightLoadReport, InferenceError> {
-    let mut report = CpuWeightLoadReport::new(CpuWeightStore::F32);
-    let embed_held = if embed_held_as_bits {
-        CpuWeightStore::Bf16
-    } else {
-        CpuWeightStore::F32
-    };
-    report.record(source.tensor_dtype(EMBED)?, embed_held);
-    report.record(source.tensor_dtype(FINAL_NORM)?, CpuWeightStore::F32);
-    for i in 0..num_layers {
-        for tensor in LAYER_TENSORS {
-            let dtype = source.tensor_dtype(&format!("layers.{i}.{tensor}"))?;
-            report.record(dtype, CpuWeightStore::F32);
-        }
-    }
-    Ok(report)
-}
-
 /// The four matrices of one layer that the CPU forward multiplies.
 pub(crate) struct CpuProjections {
     pub(crate) qkv: WeightMatrix,
@@ -141,10 +102,9 @@ pub(crate) struct Bf16StoreWeights {
 }
 
 impl Bf16StoreWeights {
-    /// The token table and the final norm. `layers` is empty: the layer weights are read
-    /// through [`Self::projections`] and the per-layer norm fields.
-    pub(crate) fn assemble_globals(&self) -> QwenWeights<'_> {
-        let embed_tokens = if self.embed_bf16.is_empty() {
+    /// The token table, as its BF16 bits when the checkpoint stores it as BF16.
+    pub(crate) fn embed_tokens(&self) -> EmbeddingTable<'_> {
+        if self.embed_bf16.is_empty() {
             Tensor2D {
                 data: &self.embed_tokens,
                 rows: self.embed_vocab,
@@ -157,15 +117,12 @@ impl Bf16StoreWeights {
                 rows: self.embed_vocab,
                 cols: self.hidden_size,
             }
-        };
-        QwenWeights {
-            embed_tokens,
-            norm_weight: Tensor1D {
-                data: &self.norm_weight,
-                len: self.hidden_size,
-            },
-            layers: Vec::new(),
         }
+    }
+
+    /// The final norm weight.
+    pub(crate) fn final_norm(&self) -> &[f32] {
+        &self.norm_weight
     }
 
     /// Bytes the four multiplied matrices of every layer occupy.
@@ -294,7 +251,8 @@ pub(crate) fn read_bf16_store_weights<S: TensorSource + ?Sized>(
     Ok((weights, report))
 }
 
-fn norm<S: TensorSource + ?Sized>(
+/// Reads a norm weight as f32 and records it in `report`.
+pub(crate) fn norm<S: TensorSource + ?Sized>(
     source: &mut S,
     report: &mut CpuWeightLoadReport,
     name: &str,

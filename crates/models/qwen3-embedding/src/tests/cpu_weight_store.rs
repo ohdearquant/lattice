@@ -107,10 +107,9 @@ fn bf16_store_matches_the_f32_store_and_halves_the_projection_bytes() {
     let f32_model = load(dir.path(), CpuWeightStore::F32);
     let bf16_model = load(dir.path(), CpuWeightStore::Bf16);
 
-    let store = bf16_model
-        .bf16_store
-        .as_deref()
-        .expect("a bf16 load keeps its store");
+    let ModelWeights::Bf16(store) = &*bf16_model.weights else {
+        panic!("a bf16 load keeps its store");
+    };
     assert_eq!(store.projections.len(), 2);
     for p in &store.projections {
         assert!(p.qkv.is_bf16() && p.o.is_bf16() && p.gate_up.is_bf16() && p.down.is_bf16());
@@ -212,6 +211,6 @@ fn the_bf16_store_refuses_a_build_that_runs_the_layers_on_metal() {
     } else {
         let model = result.unwrap();
         assert!(!model.has_gpu());
-        assert!(model.bf16_store.is_some());
+        assert!(matches!(&*model.weights, ModelWeights::Bf16(_)));
     }
 }

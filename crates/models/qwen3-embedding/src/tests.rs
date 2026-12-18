@@ -1159,9 +1159,8 @@ fn build_cache_test_model(inference_config: ModelInferenceConfig, dim: usize) ->
         buffers: Mutex::default(),
         cache: Mutex::new(HashMap::new()),
         metal: None,
-        weights: ManuallyDrop::new(weights),
+        weights: ManuallyDrop::new(ModelWeights::F32(weights)),
         _storage: ManuallyDrop::new(None),
-        bf16_store: None,
         cpu_weight_load_report: CpuWeightLoadReport::default(),
     }
 }
@@ -1179,7 +1178,7 @@ fn build_rope_capacity_test_model() -> QwenModel {
         2,
     );
     model.tokenizer = Box::new(TwoTokenTokenizer);
-    model.weights = ManuallyDrop::new(QwenWeights {
+    model.weights = ManuallyDrop::new(ModelWeights::F32(QwenWeights {
         embed_tokens: lattice_weights::Tensor2D {
             data: &EMBED_TOKENS,
             rows: 2,
@@ -1191,7 +1190,7 @@ fn build_rope_capacity_test_model() -> QwenModel {
             len: 2,
         },
         layers: Vec::new(),
-    });
+    }));
     model
 }
 
@@ -1736,11 +1735,11 @@ fn build_forward_test_model() -> QwenModel {
     };
     model.rope = RopeTable::new(2, 8, 10_000.0);
     model.tokenizer = Box::new(ForwardFixtureTokenizer);
-    model.weights = ManuallyDrop::new(QwenWeights {
+    model.weights = ManuallyDrop::new(ModelWeights::F32(QwenWeights {
         embed_tokens: tensor(&EMBEDDINGS, 4, 4).into(),
         norm_weight: norm(&NORM),
         layers: vec![layer.clone(), layer],
-    });
+    }));
     model
 }
 
@@ -2974,6 +2973,7 @@ fn single_file_load_holds_one_copy_of_fused_projections() {
     std::fs::write(root.join("model.safetensors"), bytes).unwrap();
 
     let model = QwenModel::from_directory(root).unwrap();
-    assert_eq!(model.weights.layers.len(), 1);
-    crate::weight_loading::tests::assert_projection_views_alias_fused(&model.weights);
+    let weights = model.weights().unwrap();
+    assert_eq!(weights.layers.len(), 1);
+    crate::weight_loading::tests::assert_projection_views_alias_fused(weights);
 }
