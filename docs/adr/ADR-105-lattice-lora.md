@@ -151,6 +151,8 @@ One blend kernel computes, for each logical projection:
 
 where `c_e` is the mixture coefficient and `s_e` the adapter's validated scale. The result is applied at unit scale.
 
+When forming `B*`, the shared kernel returns a validation error if any weighted entry is non-finite, including when two finite operands overflow.
+
 The new API carries this in its types:
 
 - a raw adapter view holds its source scale;

@@ -22,6 +22,20 @@ fn concatenates_unequal_ranks_with_effective_weights() {
 }
 
 #[test]
+fn weighted_b_stops_at_the_last_finite_product() {
+    let (a, b) = ([0.125], [2.0]);
+    let blend = |weight| {
+        let entry = (&a[..], &b[..], 1, weight);
+        blend_effective_weights("fixture", [entry].into_iter(), 1, 1, 1)
+    };
+    for limit in [f32::MAX, f32::MIN] {
+        assert_eq!(blend(limit / 2.0).unwrap().b, [limit]);
+        assert!(matches!(blend(limit), Err(LoraError::Validation(_))));
+    }
+    assert!(matches!(blend(f32::NAN), Err(LoraError::Validation(_))));
+}
+
+#[test]
 fn rank_zero_empty_factors_are_valid_but_positive_rank_placeholders_are_not() {
     let entries = [(&[][..], &[][..], 0, 0.5)];
     let out = blend_effective_weights("fixture", entries.into_iter(), 0, 2, 2).unwrap();
@@ -83,6 +97,20 @@ fn slice_bridges_match_iterator_and_preserve_validation_order() {
             actual.b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             reference.b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    // Only the last row of the second adapter overflows.
+    for result in [
+        blend_layer_effective_weights("fixture", &[(&first, 1.0), (&second, f32::MAX)], 3, 2, 2),
+        blend_layer_data_effective_weights(
+            "fixture",
+            &[(&data_first, 1.0), (&data_second, f32::MAX)],
+            3,
+            2,
+            2,
+        ),
+    ] {
+        assert!(matches!(result, Err(LoraError::Validation(_))));
     }
 
     let invalid = LoraLayer {
