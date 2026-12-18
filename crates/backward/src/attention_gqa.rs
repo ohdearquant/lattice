@@ -694,6 +694,11 @@ mod tests {
         run_gqa_lora_gradcheck_with_eps(false, Some(0.1), 1e-2);
     }
 
+    #[test]
+    fn forced_gqa_gradcheck_with_large_norm_eps() {
+        run_gqa_lora_gradcheck_with_eps(true, Some(0.1), 1e-2);
+    }
+
     fn run_gqa_lora_gradcheck(forced: bool) {
         run_gqa_lora_gradcheck_with_eps(forced, None, 1e-3);
     }
@@ -851,8 +856,8 @@ mod tests {
             use crate::dispatch::{Backend, Operation, force_scalar};
             let dispatch = force_scalar();
             let (scalar, calls) = lattice_compute::forward::cpu::observe_matmul_calls(|| {
-                dispatch
-                    .gqa_backward(
+                match norm_eps {
+                    None => dispatch.gqa_backward(
                         &dy,
                         &cache,
                         &w_q,
@@ -867,8 +872,26 @@ mod tests {
                         Some(&lora_b_v),
                         lora_rank,
                         lora_scale,
-                    )
-                    .unwrap()
+                    ),
+                    Some(eps) => dispatch.gqa_backward_with_norm_eps(
+                        &dy,
+                        &cache,
+                        &w_q,
+                        &w_k,
+                        &w_v,
+                        &w_o,
+                        &q_norm_w,
+                        &k_norm_w,
+                        Some(&lora_a_q),
+                        Some(&lora_b_q),
+                        Some(&lora_a_v),
+                        Some(&lora_b_v),
+                        lora_rank,
+                        lora_scale,
+                        eps,
+                    ),
+                }
+                .unwrap()
             });
             assert_eq!(calls, 0);
             assert_eq!(
