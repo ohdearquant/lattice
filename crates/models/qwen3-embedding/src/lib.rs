@@ -46,7 +46,7 @@ use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
 use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{EmbeddingTokenCounts, TokenizedInput, Tokenizer, load_tokenizer};
-use lattice_weights::{QwenWeights, SafetensorsFile, ShardedSafetensors};
+use lattice_weights::{EmbeddingTable, QwenWeights, SafetensorsFile, ShardedSafetensors};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
@@ -768,12 +768,33 @@ pub struct QwenModel {
     // Both fields are `ManuallyDrop` so that `Drop for QwenModel` can enforce
     // explicit drop order: `metal`, then `weights`, then `_storage`. This is independent of
     // field declaration order — a reorder cannot cause use-after-free.
-    weights: ManuallyDrop<QwenWeights<'static>>,
+    weights: ManuallyDrop<ModelWeights>,
     _storage: ManuallyDrop<SafetensorsStorage>,
-    /// Weights of a [`CpuWeightStore::Bf16`] load, `None` under the f32 store. `weights`
-    /// borrows its token table and final norm, and is released first by `Drop`.
-    bf16_store: Option<Box<weight_loading::Bf16StoreWeights>>,
     cpu_weight_load_report: CpuWeightLoadReport,
+}
+
+/// The weights the forward reads, in the store the model was loaded in.
+enum ModelWeights {
+    /// f32 views into the owner kept in `QwenModel::_storage`.
+    F32(QwenWeights<'static>),
+    /// The bf16 store owns its weights; `_storage` is empty.
+    Bf16(Box<weight_loading::Bf16StoreWeights>),
+}
+
+impl ModelWeights {
+    fn embed_tokens(&self) -> EmbeddingTable<'_> {
+        match self {
+            Self::F32(weights) => weights.embed_tokens,
+            Self::Bf16(store) => store.embed_tokens(),
+        }
+    }
+
+    fn final_norm(&self) -> &[f32] {
+        match self {
+            Self::F32(weights) => weights.norm_weight.data,
+            Self::Bf16(store) => store.final_norm(),
+        }
+    }
 }
 
 /// The weights one directory load read, in the store it was asked for.
@@ -790,7 +811,7 @@ impl LoadedWeights {
     ) -> Result<(Self, CpuWeightLoadReport), InferenceError> {
         match store {
             CpuWeightStore::F32 => {
-                let owned = weight_loading::read_owned_weights(
+                let (owned, report) = weight_loading::read_owned_weights(
                     source,
                     config.num_hidden_layers,
                     config.hidden_size,
@@ -798,11 +819,6 @@ impl LoadedWeights {
                     config.num_key_value_heads,
                     config.head_dim,
                     config.intermediate_size,
-                )?;
-                let report = weight_loading::f32_store_report(
-                    source,
-                    config.num_hidden_layers,
-                    owned.holds_bf16_table(),
                 )?;
                 Ok((Self::F32(Box::new(owned)), report))
             }
@@ -887,9 +903,9 @@ impl Drop for QwenModel {
         // The Metal pass binds the projection storage owned by `_storage` in place,
         // so it is released before that storage.
         self.metal = None;
-        // SAFETY: `weights` holds slice references into the data owned by `_storage`, or by
-        // `bf16_store` under the bf16 store. We drop `weights` first to release those
-        // references, then drop `_storage`; `bf16_store` is dropped after this body returns.
+        // SAFETY: under the f32 store `weights` holds slice references into the data owned
+        // by `_storage`. We drop `weights` first to release those references, then drop
+        // `_storage`.
         // Using `ManuallyDrop` here makes this ordering explicit and independent of
         // field declaration order — a future field reorder cannot cause use-after-free.
         unsafe {
@@ -1124,15 +1140,13 @@ impl QwenModel {
 
         let (loaded, cpu_weight_load_report) = loaded;
         tracing::info!("{cpu_weight_load_report}");
-        let weights_tmp = match &loaded {
-            LoadedWeights::F32(storage) => storage.assemble_borrowed_weights(),
-            LoadedWeights::Bf16(store) => store.assemble_globals(),
+        let embed_rows = match &loaded {
+            LoadedWeights::F32(storage) => storage.assemble_borrowed_weights().embed_tokens.rows(),
+            LoadedWeights::Bf16(store) => store.embed_tokens().rows(),
         };
-
-        if weights_tmp.embed_tokens.rows() != config.vocab_size {
+        if embed_rows != config.vocab_size {
             return Err(InferenceError::InvalidInput(format!(
-                "Qwen embed_tokens rows {} do not match config vocab_size {}",
-                weights_tmp.embed_tokens.rows(),
+                "Qwen embed_tokens rows {embed_rows} do not match config vocab_size {}",
                 config.vocab_size
             )));
         }
@@ -1165,13 +1179,16 @@ impl QwenModel {
             None
         };
 
-        // SAFETY: The boxed owner holds the data borrowed by `weights_tmp`.
-        // It is boxed before borrowing and retained in `_storage` or `bf16_store`;
-        // `Drop` releases `weights` before either, independent of field order.
-        let weights: QwenWeights<'static> = unsafe { std::mem::transmute(weights_tmp) };
-        let (storage, bf16_store) = match loaded {
-            LoadedWeights::F32(storage) => (Some(storage), None),
-            LoadedWeights::Bf16(store) => (None, Some(store)),
+        let (weights, storage) = match loaded {
+            LoadedWeights::F32(storage) => {
+                // SAFETY: The boxed owner holds the data these views borrow. Moving the box
+                // into `_storage` does not move that data, and `Drop` releases `weights`
+                // before `_storage`, independent of field order.
+                let views: QwenWeights<'static> =
+                    unsafe { std::mem::transmute(storage.assemble_borrowed_weights()) };
+                (ModelWeights::F32(views), Some(storage))
+            }
+            LoadedWeights::Bf16(store) => (ModelWeights::Bf16(store), None),
         };
 
         let rope = RopeTable::new(config.head_dim, max_context, config.rope_theta);
@@ -1194,7 +1211,6 @@ impl QwenModel {
             metal,
             weights: ManuallyDrop::new(weights),
             _storage: ManuallyDrop::new(storage),
-            bf16_store,
             cpu_weight_load_report,
         })
     }
@@ -1248,15 +1264,15 @@ impl QwenModel {
     /// no f32 views to lend. A model loaded with [`CpuWeightStore::F32`] (every constructor
     /// but [`Self::from_directory_with_cpu_weight_store`]) always returns `Ok`.
     pub fn weights(&self) -> Result<&QwenWeights<'_>, InferenceError> {
-        if self.bf16_store.is_some() {
-            return Err(InferenceError::InvalidInput(
+        match &*self.weights {
+            ModelWeights::F32(weights) => Ok(weights),
+            ModelWeights::Bf16(_) => Err(InferenceError::InvalidInput(
                 "this Qwen3 model was loaded with the bf16 CPU weight store, which holds its layer \
                  matrices as BF16 bits and has no f32 weights to lend: load it with \
                  CpuWeightStore::F32 to read them"
                     .into(),
-            ));
+            )),
         }
-        Ok(&self.weights)
     }
 
     /// **Unstable**: the store the CPU forward holds its matrices in, and how the load held
@@ -1267,29 +1283,33 @@ impl QwenModel {
 
     /// The weights layer `index` of the CPU forward reads, from the store the model holds.
     fn cpu_layer(&self, index: usize) -> CpuLayer<'_> {
-        if let Some(store) = self.bf16_store.as_deref() {
-            let p = &store.projections[index];
-            return CpuLayer {
-                input_ln: &store.input_ln[index],
-                post_ln: &store.post_ln[index],
-                q_norm: &store.q_norm[index],
-                k_norm: &store.k_norm[index],
-                qkv: CpuMatrix::Held(&p.qkv),
-                o: CpuMatrix::Held(&p.o),
-                gate_up: CpuMatrix::Held(&p.gate_up),
-                down: CpuMatrix::Held(&p.down),
-            };
-        }
-        let layer = &self.weights.layers[index];
-        CpuLayer {
-            input_ln: layer.input_layernorm_weight.data,
-            post_ln: layer.post_attention_layernorm_weight.data,
-            q_norm: layer.q_norm_weight.data,
-            k_norm: layer.k_norm_weight.data,
-            qkv: CpuMatrix::F32(&layer.fused_qkv),
-            o: CpuMatrix::F32(layer.o_proj_weight.data),
-            gate_up: CpuMatrix::F32(&layer.fused_gate_up),
-            down: CpuMatrix::F32(layer.down_proj_weight.data),
+        match &*self.weights {
+            ModelWeights::Bf16(store) => {
+                let p = &store.projections[index];
+                CpuLayer {
+                    input_ln: &store.input_ln[index],
+                    post_ln: &store.post_ln[index],
+                    q_norm: &store.q_norm[index],
+                    k_norm: &store.k_norm[index],
+                    qkv: CpuMatrix::Held(&p.qkv),
+                    o: CpuMatrix::Held(&p.o),
+                    gate_up: CpuMatrix::Held(&p.gate_up),
+                    down: CpuMatrix::Held(&p.down),
+                }
+            }
+            ModelWeights::F32(weights) => {
+                let layer = &weights.layers[index];
+                CpuLayer {
+                    input_ln: layer.input_layernorm_weight.data,
+                    post_ln: layer.post_attention_layernorm_weight.data,
+                    q_norm: layer.q_norm_weight.data,
+                    k_norm: layer.k_norm_weight.data,
+                    qkv: CpuMatrix::F32(&layer.fused_qkv),
+                    o: CpuMatrix::F32(layer.o_proj_weight.data),
+                    gate_up: CpuMatrix::F32(&layer.fused_gate_up),
+                    down: CpuMatrix::F32(layer.down_proj_weight.data),
+                }
+            }
         }
     }
 
@@ -1403,7 +1423,7 @@ impl QwenModel {
             self.inference_config.eos_token_id,
         );
 
-        let rows = self.weights.embed_tokens.rows();
+        let rows = self.weights.embed_tokens().rows();
         if let Some(&id) = ids.iter().find(|&&id| id as usize >= rows) {
             return Err(InferenceError::InvalidInput(format!(
                 "Qwen token id {id} is outside embedding row bound {rows}"
@@ -1553,7 +1573,7 @@ impl QwenModel {
         for mut row in final_rows {
             rms_norm(
                 &mut row,
-                self.weights.norm_weight.data,
+                self.weights.final_norm(),
                 hidden_size,
                 self.config.rms_norm_eps,
             );
@@ -1790,7 +1810,7 @@ impl QwenModel {
                 let mut hidden_input = vec![0.0f32; seq_len * hidden_size];
                 for i in 0..seq_len {
                     let tok_id = input_ids[i] as usize;
-                    self.weights.embed_tokens.copy_row_into(
+                    self.weights.embed_tokens().copy_row_into(
                         tok_id,
                         &mut hidden_input[i * hidden_size..(i + 1) * hidden_size],
                     );
@@ -1886,7 +1906,7 @@ impl QwenModel {
         for i in 0..seq_len {
             let tok_id = input_ids[i] as usize;
             self.weights
-                .embed_tokens
+                .embed_tokens()
                 .copy_row_into(tok_id, &mut hidden[i * hidden_size..(i + 1) * hidden_size]);
         }
 
@@ -2060,7 +2080,7 @@ impl QwenModel {
         }
 
         let stamp = observer.start();
-        observer.final_norm(hidden, self.weights.norm_weight.data, hidden_size, eps);
+        observer.final_norm(hidden, self.weights.final_norm(), hidden_size, eps);
         observer.record(ForwardStage::FinalNorm, stamp);
 
         let output = observer.finish(hidden);

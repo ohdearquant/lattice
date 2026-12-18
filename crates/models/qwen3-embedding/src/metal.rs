@@ -1199,6 +1199,7 @@ mod inner {
                 ffn,
             )
             .expect("fixture tensors match the config")
+            .0
         }
     }
 
