@@ -1831,9 +1831,12 @@ impl<'a> CompileCtx<'a> {
                     ))
                     .into());
                 }
-                if min_items > p {
+                // Without `items` the array closes after the prefix, so it cannot
+                // reach a `minItems` above the prefix length.
+                let items_schema = schema.get("items");
+                if min_items > p && items_schema.is_none() {
                     return Err(SchemaError(format!(
-                        "array minItems ({min_items}) > prefixItems length ({p}) is not supported with prefixItems"
+                        "array minItems ({min_items}) > prefixItems length ({p}) needs an `items` schema for the elements after the prefix"
                     )).into());
                 }
 
@@ -1863,16 +1866,25 @@ impl<'a> CompileCtx<'a> {
                     emitted += 1;
                 }
 
-                // If `items` is also present, append a bounded uniform tail.
-                // p prefix items already emitted; max >= p validated above.
+                // If `items` is also present, append the elements `minItems`
+                // still requires after the prefix, then a bounded uniform tail.
+                // max >= max(p, minItems) validated above.
                 // slack = None → unbounded; slack = Some(0) → epsilon (no extra items).
-                if let Some(items_schema) = schema.get("items") {
+                if let Some(items_schema) = items_schema {
                     let item = self.compile_member(&format!("arr_{n}_item"), Some(items_schema))?;
                     if let Some(item_id) = item
                         && emitted == p
                     {
-                        // depth=1: leading-comma continuation after the fixed prefix.
-                        let slack = max_items.map(|m| m - p);
+                        let required = min_items.saturating_sub(p);
+                        for _ in 0..required {
+                            alt.push(Symbol::Terminal(b','));
+                            alt.push(Symbol::NonTerminal(ws_id));
+                            alt.push(Symbol::NonTerminal(item_id));
+                            alt.push(Symbol::NonTerminal(ws_id));
+                        }
+                        emitted += required;
+                        // depth=1: leading-comma continuation after the required elements.
+                        let slack = max_items.map(|m| m - p - required);
                         let tail_id = self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
                         alt.push(Symbol::NonTerminal(tail_id));
                     }
