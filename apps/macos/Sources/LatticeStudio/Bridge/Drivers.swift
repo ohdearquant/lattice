@@ -487,9 +487,16 @@ struct EmbedConfig: Equatable {
 /// on stdout, then exits 0 (success) or 1 (failure). No `--text` is needed.
 struct DownloadConfig {
     var canonicalName: String
+    /// The library folder Studio scans. The engine starts in another directory, so a relative
+    /// `LATTICE_MODEL_CACHE` would resolve to a different folder there.
+    var cache: URL = LatticeBridge.modelCacheDir
 
     var args: [String] {
         ["--model", canonicalName, "--download-only", "--json"]
+    }
+
+    var environment: [String: String] {
+        ["LATTICE_MODEL_CACHE": cache.absoluteURL.path]
     }
 
     func failure(_ receipt: LatticeEvent.DownloadDone?, exit: Int32) -> String? {
@@ -629,7 +636,7 @@ extension AppStore {
             if self.downloadErrors[id] == nil { self.refreshModels() }
         }
         do {
-            try transfer.start(spec)
+            try transfer.start(spec, env: config.environment)
             downloads[id] = transfer
         } catch {
             downloadErrors[id] = error.localizedDescription
