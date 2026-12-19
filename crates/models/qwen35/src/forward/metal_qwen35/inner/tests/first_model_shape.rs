@@ -8,9 +8,10 @@
 //!
 //! Token-by-token decode is held to `MAX_LOGPROB_GAP`. A 5-token prompt keeps the cache inside
 //! one decode partition; a 300-token prompt takes the partitioned decode and its reduce pass.
-//! The batched prefill is held to `PREFILL_MAX_LOGPROB_GAP`: on this checkpoint it measured
-//! 0.041 nats at head size 64 and 0.071 at head size 256 after a 300-token prompt, while
-//! token-by-token decode stayed under 0.024 at both lengths.
+//! The batched prefill is held to `PREFILL_MAX_LOGPROB_GAP`: on this checkpoint, after a
+//! 300-token prompt, its first step measured 0.041 nats at head size 64 and 0.071 at head
+//! size 256, and its worst step at head size 64 0.065, while token-by-token decode at head
+//! size 64 measured at most 0.033.
 
 use super::*;
 use crate::model::qwen35::first_model_fixture::{HEAD_DIM, write_first_model_checkpoint_with};
