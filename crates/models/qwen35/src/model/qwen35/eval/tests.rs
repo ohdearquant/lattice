@@ -939,25 +939,16 @@ fn batched_option_scores_depend_on_the_whole_prompt() {
 }
 
 #[test]
-fn batched_option_scoring_falls_back_to_the_serial_scorer_for_moe() {
-    let mut model = build_model(test_config(), 0x0A71_0C13);
-    model.config.num_experts = Some(1);
-    model.config.num_experts_per_tok = Some(1);
+fn batched_option_scoring_of_a_moe_config_matches_the_serial_scorer() {
+    let model = build_moe_model(0x0A71_0C13);
     assert!(model.config.is_moe());
-    let (serial, batched) = serial_and_batched(&model, &[3, 14, 15, 92, 65], &[10, 20, 30]);
-    assert_eq!(
-        serial
-            .logits
-            .iter()
-            .map(|v| v.to_bits())
-            .collect::<Vec<_>>(),
-        batched
-            .logits
-            .iter()
-            .map(|v| v.to_bits())
-            .collect::<Vec<_>>(),
-        "a config the batched prefill refuses takes the serial path"
-    );
+    let letters = [10_u32, 20, 30];
+    let mut rng = 0x5EED_0C13_u64;
+    for len in [1usize, 7, 40] {
+        let prompt = random_prompt(&mut rng, len);
+        let (serial, batched) = serial_and_batched(&model, &prompt, &letters);
+        assert_scores_close(&serial, &batched, &format!("len {len}"));
+    }
 }
 
 #[test]
@@ -1081,36 +1072,6 @@ fn shared_prefix_length_leaves_every_row_a_token() {
 }
 
 #[test]
-fn shared_prefix_scoring_falls_back_to_the_serial_scorer_for_moe() {
-    let mut model = build_model(test_config(), 0x0A71_0C23);
-    model.config.num_experts = Some(1);
-    model.config.num_experts_per_tok = Some(1);
-    assert!(model.config.is_moe());
-    let rows: [(&[u32], &[u32]); 2] =
-        [(&[3, 14, 15, 92], &[10, 20]), (&[3, 14, 15, 65], &[10, 20])];
-    let shared = model
-        .score_option_rows_shared_prefix(&rows)
-        .expect("scores");
-    for ((prompt_ids, letter_ids), scores) in rows.iter().zip(&shared) {
-        let serial = model
-            .score_option_letters(prompt_ids, letter_ids)
-            .expect("serial");
-        assert_eq!(
-            serial
-                .logits
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-            scores
-                .logits
-                .iter()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>()
-        );
-    }
-}
-
-#[test]
 fn shared_prefix_scoring_refuses_a_bad_row_like_the_serial_scorer() {
     let model = build_model(test_config(), 0x0A71_0C24);
     let rows: [(&[u32], &[u32]); 2] = [(&[1, 2, 3], &[4]), (&[], &[4])];
@@ -1154,9 +1115,7 @@ fn preparing_shared_rows_checks_every_row_before_any_prefill() {
         Ok(Some(Some(prefix))) => assert_eq!(prefix.ids(), &[1, 2, 3]),
         other => panic!("expected the shared prefix, got {other:?}"),
     }
-    let mut moe = build_model(test_config(), 0x0A71_0C26);
-    moe.config.num_experts = Some(1);
-    moe.config.num_experts_per_tok = Some(1);
+    let moe = build_moe_model(0x0A71_0C26);
     match moe.prepare_shared_scoring_prefix_with_cancel(&shared, &mut count) {
         Ok(Some(Some(prefix))) => assert_eq!(prefix.ids(), &[1, 2, 3]),
         other => panic!("expected the shared prefix of a MoE config, got {other:?}"),
@@ -1402,19 +1361,7 @@ fn logit_bits(scores: &OptionScores) -> Vec<u32> {
 #[test]
 fn a_moe_shared_prefix_is_prefilled_once_and_scores_rows_like_the_serial_scorer() {
     let model = build_moe_model(0x0A71_0C41);
-    let cfg = &model.config;
-    let geometry = qwen35_gdn_geometry(cfg).expect("geometry");
-    let mut gdn: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
-        .map(|_| GatedDeltaNetState::from_geometry(&geometry))
-        .collect();
-    let mut cache = KvCache::new(cfg.num_full_attention_layers());
-    assert!(
-        matches!(
-            model.prefill_tokens_batched_for_generate(&[1, 2], &mut gdn, &mut cache),
-            Err(InferenceError::UnsupportedModel(_))
-        ),
-        "the fixture must be a model the batched prefill refuses"
-    );
+    assert!(model.config.is_moe());
     let mut rng = 0x5EED_0C41_u64;
     let state = random_prompt(&mut rng, 40);
     let suffixes = [random_prompt(&mut rng, 1), random_prompt(&mut rng, 6)];
@@ -1442,24 +1389,24 @@ fn a_moe_shared_prefix_is_prefilled_once_and_scores_rows_like_the_serial_scorer(
         let serial = model
             .score_option_letters(prompt_ids, letter_ids)
             .expect("serial");
-        assert_eq!(logit_bits(&serial), logit_bits(scores), "row {index}");
+        assert_scores_close(&serial, scores, &format!("row {index} vs serial"));
         // Each read copies the prefix, so a second read scores the same.
-        for read in 0..2 {
-            let again = model
-                .score_option_letters_after_prefix(&prefix, prompt_ids, letter_ids)
-                .expect("after prefix");
-            assert_eq!(
-                logit_bits(&serial),
-                logit_bits(&again),
-                "row {index}, read {read}"
-            );
-        }
+        let first = model
+            .score_option_letters_after_prefix(&prefix, prompt_ids, letter_ids)
+            .expect("after prefix");
+        assert_scores_close(&serial, &first, &format!("row {index} after prefix"));
+        let again = model
+            .score_option_letters_after_prefix(&prefix, prompt_ids, letter_ids)
+            .expect("after prefix");
+        assert_eq!(logit_bits(&first), logit_bits(&again), "row {index}");
     }
 }
 
 #[test]
-fn a_moe_prefill_asks_to_cancel_before_each_token() {
+fn a_moe_prefill_asks_to_cancel_before_each_layer() {
     let model = build_moe_model(0x0A71_0C42);
+    let layers = model.config.num_hidden_layers;
+    assert!(layers >= 3);
     let prefix_ids: [u32; 5] = [3, 14, 15, 92, 65];
     let calls = std::cell::Cell::new(0);
     let prefix = model
@@ -1469,7 +1416,7 @@ fn a_moe_prefill_asks_to_cancel_before_each_token() {
         })
         .expect("prefill")
         .expect("not cancelled");
-    assert_eq!(calls.get(), prefix_ids.len());
+    assert_eq!(calls.get(), layers);
     calls.set(0);
     let cancelled = model
         .prefill_scoring_prefix_with_cancel(&prefix_ids, &mut || {
@@ -1478,7 +1425,7 @@ fn a_moe_prefill_asks_to_cancel_before_each_token() {
         })
         .expect("prefill");
     assert!(cancelled.is_none());
-    assert_eq!(calls.get(), 3, "no token runs after the cancel");
+    assert_eq!(calls.get(), 3, "no layer runs after the cancel");
     calls.set(0);
     let row = [&prefix_ids[..], &[7, 8, 9][..]].concat();
     let scored = model
@@ -1488,5 +1435,5 @@ fn a_moe_prefill_asks_to_cancel_before_each_token() {
         })
         .expect("score");
     assert!(scored.is_none());
-    assert_eq!(calls.get(), 2, "no token runs after the cancel");
+    assert_eq!(calls.get(), 2, "no layer runs after the cancel");
 }
