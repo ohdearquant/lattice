@@ -979,6 +979,69 @@ fn a_serving_configuration_that_does_not_describe_the_model_is_refused() {
     load_checkpoint(&parent, &run).expect("restored");
 }
 
+#[test]
+fn per_layer_lists_of_another_length_are_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    let run = small_run(&split);
+    let (mut bound, mut trainer) = start::<4>(&split, &run);
+    assert_eq!(advance(&mut trainer, &mut bound, Some(1)).len(), 1);
+    let cursor = bound.cursor(run.train.budget).expect("cursor");
+    let parent = dir.path().join("checkpoints");
+    fs::create_dir(&parent).expect("parent");
+    let attempt = |name: &str, config: &[u8]| {
+        let mut other = run.clone();
+        other.config_sha256 = sha256(config);
+        save_checkpoint(&parent, name, &other, &trainer, &cursor, config, TOKENIZER)
+    };
+
+    // The control: a mask with one kept entry per layer is accepted.
+    attempt(
+        "control",
+        &edited(CONFIG, |c| c["layer_mask"] = serde_json::json!([true])),
+    )
+    .expect("one kept entry per layer");
+    let saved = entries(&parent);
+
+    for (what, mask) in [
+        ("empty mask", serde_json::json!([])),
+        ("long mask", serde_json::json!([true, true])),
+        ("dropped layer", serde_json::json!([false])),
+    ] {
+        let config = edited(CONFIG, |c| c["layer_mask"] = mask.clone());
+        assert!(
+            matches!(
+                attempt("g", &config),
+                Err(CheckpointError::Mismatch(
+                    "the serving configuration does not describe the model"
+                ))
+            ),
+            "{what}"
+        );
+    }
+    for (what, key, value) in [
+        ("empty layer types", "layer_types", serde_json::json!([])),
+        (
+            "long layer types",
+            "layer_types",
+            serde_json::json!(["full_attention", "full_attention"]),
+        ),
+        ("mask not a list", "layer_mask", serde_json::json!(true)),
+    ] {
+        let config = edited(CONFIG, |c| c[key] = value.clone());
+        assert!(
+            matches!(
+                attempt("g", &config),
+                Err(CheckpointError::Malformed(
+                    "config.json is not a Qwen3.5 configuration"
+                ))
+            ),
+            "{what}"
+        );
+    }
+    assert_eq!(entries(&parent), saved);
+}
+
 /// The A1 restart check: S = 128, M = 96, groups of 16 and a budget of 12,066
 /// labels give U = 6 with the last window scoring one label. Three updates, a save, a
 /// restore and three more end bit for bit where six uninterrupted updates do.

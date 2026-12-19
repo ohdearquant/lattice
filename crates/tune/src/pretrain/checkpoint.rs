@@ -400,14 +400,33 @@ fn read_generation(
 /// The file is read through that loader, defaults included, and must give every block
 /// full attention, the head tied to the token table, no experts, no multi-token head,
 /// no rotation seed, no vision tower and every layer kept, with each dimension, the norm
-/// epsilon, the rotary base and width and the context equal to `shape`'s.
+/// epsilon, the rotary base and width and the context equal to `shape`'s. The per-layer
+/// lists must have one entry per layer after loading, and a `layer_mask` the file spells
+/// must already be one `true` per layer, since the loader reads a mask of another length
+/// as every layer kept.
 fn check_serving_config(config_json: &[u8], shape: &ModelShape) -> Result<(), CheckpointError> {
     let text = std::str::from_utf8(config_json)
         .map_err(|_| CheckpointError::Malformed("config.json is not UTF-8"))?;
     let config = Qwen35Config::from_config_json_str(text)
         .map_err(|_| CheckpointError::Malformed("config.json is not a Qwen3.5 configuration"))?;
+    let raw: Map<String, Value> = serde_json::from_str(text)
+        .map_err(|_| CheckpointError::Malformed("config.json is not a JSON object"))?;
+    let spelled_masks_keep_every_layer = [
+        raw.get("layer_mask"),
+        raw.get("text_config").and_then(|t| t.get("layer_mask")),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|mask| {
+        mask.as_array().is_some_and(|entries| {
+            entries.len() == shape.layers && entries.iter().all(|e| e.as_bool() == Some(true))
+        })
+    });
     let block = &shape.block;
-    let describes = config.vocab_size == shape.vocab
+    let describes = spelled_masks_keep_every_layer
+        && config.layer_types.len() == shape.layers
+        && config.layer_mask.len() == shape.layers
+        && config.vocab_size == shape.vocab
         && config.num_hidden_layers == shape.layers
         && config.hidden_size == block.dim
         && config.num_attention_heads == block.q_heads
