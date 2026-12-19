@@ -199,14 +199,19 @@ impl<const S: usize> PackedSampler<S> {
     }
 
     /// Bind the split again at a cursor written by [`BoundSampler::cursor`], after
-    /// checking that the cursor belongs to this seed, window length, split and budget.
+    /// checking that the cursor belongs to this seed, window length and split, and
+    /// that it was written under the run's label budget `budget`.
     pub fn resume<'a>(
         &self,
         split: &'a [ShardReader],
         cursor: &SamplerCursor,
+        budget: u64,
     ) -> Result<BoundSampler<'a, S>, DataError> {
         if cursor.version != ORDER_VERSION {
             return Err(DataError::CursorMismatch("order version"));
+        }
+        if cursor.budget != budget {
+            return Err(DataError::CursorMismatch("budget"));
         }
         if cursor.seed != self.seed {
             return Err(DataError::CursorMismatch("seed"));
@@ -229,11 +234,11 @@ impl<const S: usize> PackedSampler<S> {
                 windows: bound.windows,
             });
         }
-        let budget_windows = bound.budget_windows(cursor.budget)?;
+        let budget_windows = bound.budget_windows(budget)?;
         if bound.global(cursor.next)? > u128::from(budget_windows) {
             return Err(DataError::CursorMismatch("next ordinal"));
         }
-        if cursor.committed_labels != bound.committed_labels(cursor.next, cursor.budget)? {
+        if cursor.committed_labels != bound.committed_labels(cursor.next, budget)? {
             return Err(DataError::CursorMismatch("committed label count"));
         }
         bound.cursor = cursor.next;
