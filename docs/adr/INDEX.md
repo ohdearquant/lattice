@@ -144,6 +144,52 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [106](ADR-106-inkling2-loop-model.md)                         | Running Inkling 2 Mini, a looped mixture-of-experts text model, on the CPU                                   | Proposed (2026-11-23) | ADR-092, ADR-100, ADR-103                                                      |
 | [107](ADR-107-cpu-bf16-weight-store.md)                       | An opt-in bf16 weight store for the Qwen3.5 CPU path                                                         | Proposed (2026-11-26) | ADR-098                                                                        |
 
+## pretraining (ADR-108 to ADR-117)
+
+These ADRs cover pretraining only. Post-training and RL infrastructure are separate, later ADR sets.
+
+| ADR                                  | Title                                                     | Status                | Relates to                |
+| ------------------------------------ | --------------------------------------------------------- | --------------------- | ------------------------- |
+| [108](ADR-108-corpus-rights.md)      | Rights review for the English prose corpus                | Proposed (2026-12-19) |                           |
+| [109](ADR-109-token-shards.md)       | Versioned token shards and a checked memory-mapped reader | Proposed (2026-12-19) | ADR-108, ADR-117          |
+| [110](ADR-110-packed-sampling.md)    | Packed windows, deterministic order and resume            | Proposed (2026-12-19) | ADR-109                   |
+| [111](ADR-111-preprocessing.md)      | Reproducible preprocessing from reviewed text to IDs      | Proposed (2026-12-19) | ADR-108, ADR-109, ADR-117 |
+| [112](ADR-112-pretraining-loop.md)   | One token mean per pretraining update                     | Proposed (2026-12-19) | ADR-110                   |
+| [113](ADR-113-adamw-schedule.md)     | Clipped AdamW and a step-indexed warmup cosine            | Proposed (2026-12-19) | ADR-112                   |
+| [114](ADR-114-checkpoint-resume.md)  | Restart from one committed checkpoint generation          | Proposed (2026-12-19) | ADR-110, ADR-113          |
+| [115](ADR-115-rented-compute.md)     | Qualify one rented A100 against the CPU trainer           | Proposed (2026-12-19) | ADR-112, ADR-114          |
+| [116](ADR-116-heldout-evaluation.md) | Held-out evaluation and the first model's stopping rule   | Proposed (2026-12-19) | ADR-110, ADR-111, ADR-117 |
+| [117](ADR-117-byte-bpe.md)           | Deterministic byte BPE for the first decoder              | Proposed (2026-12-19) | ADR-005                   |
+
+### Pretraining plan labels
+
+ADR-108 to ADR-117 and the documents under [`docs/pretraining/`](../pretraining/) name the parts of the pretraining plan by these labels.
+
+| Label  | Meaning                                                                                                                                                                                                    | Decided in                                           |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| §2a    | The first model: ten full-attention Qwen3.5 blocks, width 256, SwiGLU 704, four query and two key-value heads of width 64, a tied 8,192-row byte BPE table and context 1,024, 10,131,968 parameters in all | ADR-112                                              |
+| D1     | The data path: corpus review, shards, sampler and preprocessing                                                                                                                                            | ADR-108 to ADR-111                                   |
+| D2     | The trainer: update loop, optimizer, checkpoint, rented compute and evaluation                                                                                                                             | ADR-112 to ADR-116                                   |
+| T, T1  | The tokenizer, and its first implementation unit (fit, serialize and verify)                                                                                                                               | ADR-117, [T1](../pretraining/T1-byte-bpe-trainer.md) |
+| D3     | Numerical tolerances for each execution path                                                                                                                                                               | ADR-115 (proposed screening limits)                  |
+| D6     | The corpus of the first run                                                                                                                                                                                | ADR-108, ADR-109                                     |
+| D7     | The tokenizer of the first run                                                                                                                                                                             | ADR-117                                              |
+| D8     | What a resume promises on a GPU                                                                                                                                                                            | ADR-114                                              |
+| D11    | Fixed reduction order                                                                                                                                                                                      | ADR-112                                              |
+| D12    | Which positions a window serves and scores                                                                                                                                                                 | ADR-110                                              |
+| D14    | The rented-compute backend                                                                                                                                                                                 | ADR-115                                              |
+| D15    | The loss reduction: one token mean per update                                                                                                                                                              | ADR-112                                              |
+| K1     | The corpus format and its reader                                                                                                                                                                           | ADR-109, ADR-110                                     |
+| I1     | Weight initialization                                                                                                                                                                                      | ADR-112                                              |
+| B1, B4 | Sequence linear backward, and chunked cross-entropy                                                                                                                                                        | ADR-112                                              |
+| G1     | The gradient accumulator                                                                                                                                                                                   | ADR-112                                              |
+| A1     | A two-block, 460,032-parameter whole-model check                                                                                                                                                           | ADR-112                                              |
+| O1, O2 | AdamW, and the learning-rate schedule                                                                                                                                                                      | ADR-113                                              |
+| C1     | The checkpoint                                                                                                                                                                                             | ADR-114                                              |
+| E1v    | Held-out evaluation                                                                                                                                                                                        | ADR-116                                              |
+| S0     | Loading and decoding a checkpoint at the first model's shape, checked against the trainer's logits                                                                                                         | ADR-116                                              |
+| S1     | The FLOP model                                                                                                                                                                                             | ADR-115                                              |
+
 ## informational
 
 | ADR                             | Title                            | Status        |

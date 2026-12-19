@@ -2144,3 +2144,80 @@ fn absent_layer_types_follows_the_file_interval_at_the_preset_layer_count() {
         );
     }
 }
+
+fn model_type_refusal(json: &str) -> String {
+    Qwen35Config::from_config_json_str(json)
+        .expect_err("a config of another family must be refused")
+        .to_string()
+}
+
+#[test]
+fn configs_of_other_families_are_refused_by_their_model_type() {
+    let inkling = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/inkling2_mini_config.json"
+    ));
+    let gemma = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../inference/tests/fixtures/gemma4/e2b_config.json"
+    ));
+    for (json, found) in [(inkling, "inkling2_loop"), (gemma, "gemma4")] {
+        let err = model_type_refusal(json);
+        assert!(
+            err.contains(&format!(
+                "model_type \"{found}\" is not a Qwen 3.5 checkpoint"
+            )),
+            "{found}: {err}"
+        );
+    }
+
+    // Without its vision_config the Inkling 2 file fits the Qwen 3.5 geometry fields, so the
+    // declared family is the only thing that tells the two apart.
+    let mut text_only: serde_json::Value = serde_json::from_str(inkling).unwrap();
+    assert!(
+        text_only
+            .as_object_mut()
+            .unwrap()
+            .remove("vision_config")
+            .is_some()
+    );
+    let err = model_type_refusal(&text_only.to_string());
+    assert!(
+        err.contains("model_type \"inkling2_loop\" is not a Qwen 3.5 checkpoint"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_foreign_text_config_model_type_is_refused_by_name() {
+    let mut wrapped: serde_json::Value = serde_json::from_str(&wrapped_config_json()).unwrap();
+    wrapped["text_config"]["model_type"] = serde_json::json!("gemma4_text");
+    let err = model_type_refusal(&wrapped.to_string());
+    assert!(
+        err.contains("text_config.model_type \"gemma4_text\" is not a Qwen 3.5 checkpoint"),
+        "{err}"
+    );
+}
+
+#[test]
+fn every_qwen35_model_type_parses_and_an_undeclared_one_still_does() {
+    for &top in QWEN35_MODEL_TYPES {
+        let mut wrapped: serde_json::Value = serde_json::from_str(&wrapped_config_json()).unwrap();
+        wrapped["model_type"] = serde_json::json!(top);
+        for &text in QWEN35_TEXT_MODEL_TYPES {
+            wrapped["text_config"]["model_type"] = serde_json::json!(text);
+            Qwen35Config::from_config_json_str(&wrapped.to_string())
+                .unwrap_or_else(|e| panic!("{top} with {text}: {e}"));
+        }
+        let mut flat: serde_json::Value = serde_json::from_str(&flat_config_json()).unwrap();
+        flat["model_type"] = serde_json::json!(top);
+        Qwen35Config::from_config_json_str(&flat.to_string())
+            .unwrap_or_else(|e| panic!("flat {top}: {e}"));
+    }
+    for json in [wrapped_config_json(), flat_config_json()] {
+        let mut undeclared: serde_json::Value = serde_json::from_str(&json).unwrap();
+        undeclared.as_object_mut().unwrap().remove("model_type");
+        Qwen35Config::from_config_json_str(&undeclared.to_string())
+            .expect("a config that declares no model_type still parses");
+    }
+}

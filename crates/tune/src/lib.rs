@@ -10,7 +10,8 @@
 //! [`registry`].
 //!
 //! Optional features add serialization, GPU paths, registry storage, LoRA
-//! inference integration, and backward-training support.
+//! inference integration, backward-training support, and full-parameter
+//! pre-training.
 //!
 //! See [`docs/design.md`](https://github.com/ohdearquant/lattice/blob/main/crates/tune/docs/design.md)
 //! for architecture, lifecycle boundaries, and links to the subsystem guides.
@@ -21,6 +22,8 @@ pub mod data;
 pub mod distill;
 pub mod error;
 pub mod lora;
+#[cfg(feature = "pretrain")]
+pub mod pretrain;
 pub mod registry;
 pub mod train;
 #[cfg(feature = "train-backward")]

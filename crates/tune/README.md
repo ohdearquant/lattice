@@ -352,6 +352,7 @@ maintain both sides themselves.
 | `safetensors`       | No      | PEFT-compatible LoRA adapter serialization                                                                                |
 | `inference-hook`    | No      | `impl LoraHook for LoraAdapter` (pulls in `lattice-inference`)                                                            |
 | `train-backward`    | No      | Backward/gradient training surface (pulls in `lattice-inference`)                                                         |
+| `pretrain`          | No      | Full-parameter pre-training support (pulls in `lattice-backward` and `memmap2`)                                           |
 | `mixture`           | No      | Online adapter-selector refit from preference feedback (experimental, bench-gated; pulls in `lattice-fann/online-router`) |
 | `simulated-teacher` | No      | Fixed labels for tests and examples; never enables the default labeling path                                              |
 

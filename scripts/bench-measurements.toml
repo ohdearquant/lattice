@@ -20,6 +20,7 @@ rust_inventory_limitation = "does not discover Rust tests, except the one tracke
 # tracked here by hand until it is reachable through a bounded glob.
 confirmed_outside_rust_inventory = [
     "crates/embed/examples/identity_load_time.rs",
+    "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
     "crates/tune/tests/bench_backward_737.rs",
 ]
 
@@ -100,6 +101,7 @@ paths = [
     "crates/inference/examples/bench_qwen35_image_embed_paths.rs",
     "crates/serve/examples/bench_serve_http.rs",
     "crates/serve/examples/bench_serve_prepare.rs",
+    "crates/serve/examples/bench_systemone_metal.rs",
     "crates/serve/examples/bench_systemone_scoring.rs",
     "crates/inference/examples/bench_simdgroup.rs",
     "crates/inference/examples/bench_stability.rs",
