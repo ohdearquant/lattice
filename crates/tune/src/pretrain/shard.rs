@@ -23,8 +23,9 @@
 //! corruption; it does not authenticate the shard. The expected digest comes from a
 //! manifest the caller trusts.
 //!
-//! The writer creates the shard read-only for its owner and unreadable by anyone
-//! else, since the ids can be decoded back to the source text. The reader maps the
+//! The writer creates its spool readable and writable by its owner alone, and the
+//! shard read-only for its owner and unreadable by anyone else, since the ids can be
+//! decoded back to the source text. The reader maps the
 //! file under the trust checks of `lattice_weights::mmap_trust`, which refuse a file
 //! or directory another user can write. As with every memory-mapped weights file,
 //! the checks cannot stop the owner from writing to the mapped pages through another
@@ -624,14 +625,15 @@ pub struct ShardWriter {
 }
 
 impl ShardWriter {
-    /// Start a shard whose ids are spooled to `spool_path`, which must not exist.
+    /// Start a shard whose ids are spooled to `spool_path`, which must not exist. The
+    /// spool is created with mode 0o600; on a target without Unix permissions nothing
+    /// is created and the shard is refused.
     pub fn create(spool_path: &Path, spec: ShardSpec) -> Result<Self, ShardError> {
         spec.check().map_err(|kind| fail(spool_path, None, kind))?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(spool_path)
-            .map_err(|e| io(spool_path, e))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        owner_only(&mut options, spool_path, 0o600)?;
+        let file = options.open(spool_path).map_err(|e| io(spool_path, e))?;
         Ok(Self {
             spool: BufWriter::new(file),
             spool_path: spool_path.to_owned(),
@@ -718,7 +720,7 @@ impl ShardWriter {
 
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        owner_read_only(&mut options, path)?;
+        owner_only(&mut options, path, 0o400)?;
         let out = options.open(path).map_err(|e| io(path, e))?;
         *created = true;
         let mut out = BufWriter::new(out);
@@ -780,14 +782,14 @@ impl ShardWriter {
 }
 
 #[cfg(unix)]
-fn owner_read_only(options: &mut OpenOptions, _path: &Path) -> Result<(), ShardError> {
+fn owner_only(options: &mut OpenOptions, _path: &Path, mode: u32) -> Result<(), ShardError> {
     use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o400);
+    options.mode(mode);
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn owner_read_only(_options: &mut OpenOptions, path: &Path) -> Result<(), ShardError> {
+fn owner_only(_options: &mut OpenOptions, path: &Path, _mode: u32) -> Result<(), ShardError> {
     Err(fail(
         path,
         None,

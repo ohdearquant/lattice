@@ -128,6 +128,19 @@ fn the_finished_shard_is_read_only_for_its_owner_alone() {
 }
 
 #[test]
+fn the_spool_is_readable_by_its_owner_alone() {
+    let dir = tempfile::tempdir().expect("dir");
+    let spool = dir.path().join("mode.spool");
+    let mut writer = ShardWriter::create(&spool, spec()).expect("spool");
+    writer.push_doc(&[10, 11]).expect("push");
+    let mode = std::fs::metadata(&spool)
+        .expect("stat")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
 fn every_truncation_and_appended_junk_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let (path, reader) = build(dir.path(), "whole", &[&[10, 11, 12, 13, 14, 15]]);
@@ -261,6 +274,17 @@ fn malformed_offsets_and_ids_are_refused_after_a_valid_trailer() {
             id: 13,
         },
         (payload + 8) as u64,
+    ));
+    let mut image = bytes.clone();
+    set_u32(&mut image, payload + 20, 13);
+    cases.push((
+        "final separator",
+        image,
+        ShardErrorKind::MissingSeparator {
+            document: 1,
+            id: 13,
+        },
+        (payload + 20) as u64,
     ));
     let mut image = bytes.clone();
     set_u32(&mut image, payload + 12, 9);
