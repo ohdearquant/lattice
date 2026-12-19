@@ -145,7 +145,8 @@ pub struct Families {
     /// Dropped duplicates and excluded near copies, in identifier order.
     pub excluded: Vec<String>,
     /// For each excluded document, the families its text stands for, in name
-    /// order: the family it was joined to, and the family of each document it was
+    /// order: the family it was joined to, and the family of every document reached
+    /// by following, in turn, the document it duplicates and each document it was
     /// excluded as a near copy of. A family with no encoded document is left out.
     pub ties: BTreeMap<String, Vec<String>>,
 }
@@ -270,12 +271,14 @@ pub fn families(
         }
     }
     let mut out = BTreeSet::new();
+    let mut stands_for: Vec<Vec<usize>> = vec![Vec::new(); ordered.len()];
     for set in &found.duplicates {
         let kept = lookup(&set.kept)?;
         for dropped in &set.dropped {
             let dropped = lookup(dropped)?;
             union.join(kept, dropped);
             out.insert(dropped);
+            stands_for[dropped].push(kept);
         }
     }
     let flagged: BTreeSet<(&str, &str)> = found
@@ -284,7 +287,6 @@ pub fn families(
         .map(|pair| (pair.first.as_str(), pair.second.as_str()))
         .collect();
     let mut reviewed = BTreeSet::new();
-    let mut near_out: Vec<(usize, usize)> = Vec::new();
     for review in reviews {
         let pair = if review.first <= review.second {
             (review.first, review.second)
@@ -304,7 +306,7 @@ pub fn families(
             Some(name) if name == pair.0 || name == pair.1 => {
                 let (gone, other) = if name == pair.0 { (a, b) } else { (b, a) };
                 out.insert(gone);
-                near_out.push((gone, other));
+                stands_for[gone].push(other);
             }
             Some(name) => return Err(FamilyError::BadExclusion(name.to_owned())),
         }
@@ -325,14 +327,18 @@ pub fn families(
     }
     let mut ties: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for &position in &out {
-        let mut roots = vec![union.find(position)];
-        for &(gone, other) in &near_out {
-            if gone == position {
-                roots.push(union.find(other));
+        let mut reached = BTreeSet::from([position]);
+        let mut pending = vec![position];
+        while let Some(node) = pending.pop() {
+            for &next in &stands_for[node] {
+                if reached.insert(next) {
+                    pending.push(next);
+                }
             }
         }
-        let mut names: Vec<String> = roots
+        let mut names: Vec<String> = reached
             .into_iter()
+            .map(|node| union.find(node))
             .filter(|root| groups.get(root).is_some_and(|members| !members.is_empty()))
             .map(|root| ordered[root].id.to_owned())
             .collect();

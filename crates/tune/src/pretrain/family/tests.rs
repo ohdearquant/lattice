@@ -373,3 +373,47 @@ fn probing_an_excluded_copy_counts_against_the_family_it_stands_for() {
         Err(FamilyError::UnknownDocument("nowhere".to_owned()))
     );
 }
+
+#[test]
+fn a_dropped_duplicate_stands_for_what_its_kept_copy_was_excluded_against() {
+    let text = "one two three four five six seven eight nine ten";
+    let documents = [
+        doc("a1", &[], text),
+        doc("a2", &[], text),
+        doc(
+            "b1",
+            &[],
+            "one two three four five six seven eight nine eleven",
+        ),
+    ];
+    let found = screen(&documents).expect("screen");
+    assert_eq!(
+        found.near.len(),
+        1,
+        "the kept copy and the near copy are flagged"
+    );
+    let grouped = families(
+        &documents,
+        &found,
+        &[Review {
+            first: "a1",
+            second: "b1",
+            exclude: Some("a1"),
+        }],
+    )
+    .expect("families");
+    assert_eq!(names(&grouped), vec![("b1", vec!["b1"])]);
+    assert_eq!(grouped.excluded, vec!["a1".to_owned(), "a2".to_owned()]);
+    assert_eq!(
+        grouped.ties,
+        BTreeMap::from([
+            ("a1".to_owned(), vec!["b1".to_owned()]),
+            ("a2".to_owned(), vec!["b1".to_owned()]),
+        ])
+    );
+    let splits = BTreeMap::from([("b1", Split::Test)]);
+    assert_eq!(
+        check_split_table(&grouped, &splits, &["a2"]),
+        Err(FamilyError::ProbedInTest("b1".to_owned()))
+    );
+}
