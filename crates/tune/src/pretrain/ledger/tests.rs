@@ -456,6 +456,8 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
     ];
     let digests: Vec<[u8; 32]> = split.iter().map(ShardReader::shard_sha256).collect();
 
+    const SERVING: &[u8] = br#"{"model_type":"qwen3_5_text","vocab_size":32,"num_hidden_layers":1,"hidden_size":8,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":4,"intermediate_size":12,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},"max_position_embeddings":4,"tie_word_embeddings":true,"layer_types":["full_attention"],"mtp_num_hidden_layers":0}
+"#;
     let shape = ModelShape {
         vocab: 32,
         layers: 1,
@@ -504,7 +506,7 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
         windows: bound.windows(),
         shards: digests.clone(),
         tokenizer_sha256: sha256(TOKENIZER),
-        config_sha256: sha256(b"{}\n"),
+        config_sha256: sha256(SERVING),
     };
     let model = PretrainModel::new(shape).expect("model");
     let params = model.init(7, 0.02).expect("init");
@@ -513,7 +515,7 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
     let parent = dir.path().join("checkpoints");
     std::fs::create_dir(&parent).expect("parent");
     let cursor = bound.cursor(train.budget).expect("cursor");
-    save_checkpoint(&parent, "g1", &run, &trainer, &cursor, b"{}\n", TOKENIZER).expect("save");
+    save_checkpoint(&parent, "g1", &run, &trainer, &cursor, SERVING, TOKENIZER).expect("save");
     let restored = load_checkpoint(&parent, &run).expect("load");
 
     let shards = [

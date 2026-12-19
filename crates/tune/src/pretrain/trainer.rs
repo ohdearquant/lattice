@@ -315,9 +315,28 @@ impl Trainer {
             return Ok(None);
         }
         let update = done + 1;
-        if BoundSampler::position(sampler) == self.windows {
+        let advanced = BoundSampler::position(sampler) == self.windows;
+        if advanced {
             sampler.advance_epoch()?;
         }
+        match self.commit_update(sampler, update) {
+            Ok(report) => Ok(Some(report)),
+            Err(error) => {
+                if advanced {
+                    sampler.retreat_epoch()?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Read the group starting at the cursor, step the optimizer and move the cursor.
+    /// On an error before the optimizer commits, nothing has changed.
+    fn commit_update<const S: usize>(
+        &mut self,
+        sampler: &mut BoundSampler<'_, S>,
+        update: u64,
+    ) -> Result<StepReport, TrainError> {
         let first = BoundSampler::position(sampler);
         let end = first.saturating_add(self.config.group).min(self.windows);
         let mut accumulator = GradAccumulator::new(self.optimizer.params().len());
@@ -361,7 +380,7 @@ impl Trainer {
             },
         )?;
         sampler.seek(next)?;
-        Ok(Some(StepReport {
+        Ok(StepReport {
             update,
             epoch: sampler.epoch(),
             first,
@@ -370,7 +389,7 @@ impl Trainer {
             loss: mean.loss,
             grad_norm,
             lr,
-        }))
+        })
     }
 }
 

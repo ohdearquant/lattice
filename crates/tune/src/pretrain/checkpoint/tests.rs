@@ -7,7 +7,10 @@ use lattice_backward::block::BlockShape;
 use lattice_backward::seq::Tile;
 
 const TOKENIZER: &[u8] = b"{\"model\":{\"type\":\"BPE\"}}\n";
-const CONFIG: &[u8] = b"{\"model_type\":\"lattice-pretrain\"}\n";
+const CONFIG: &[u8] = br#"{"model_type":"qwen3_5_text","vocab_size":32,"num_hidden_layers":1,"hidden_size":8,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":4,"intermediate_size":12,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},"max_position_embeddings":4,"tie_word_embeddings":true,"layer_types":["full_attention"],"num_experts":null,"num_experts_per_tok":null,"moe_intermediate_size":null,"shared_expert_intermediate_size":null,"mtp_num_hidden_layers":0}
+"#;
+const A1_CONFIG: &[u8] = br#"{"model_type":"qwen3_5_text","vocab_size":260,"num_hidden_layers":2,"hidden_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":384,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000000.0,"partial_rotary_factor":0.25},"max_position_embeddings":128,"tie_word_embeddings":true,"layer_types":["full_attention","full_attention"],"num_experts":null,"num_experts_per_tok":null,"moe_intermediate_size":null,"shared_expert_intermediate_size":null,"mtp_num_hidden_layers":0}
+"#;
 const LEDGER: [u8; 32] = [2; 32];
 const SEED: u64 = 7;
 const STD: f64 = 0.02;
@@ -93,6 +96,11 @@ fn plan() -> ExecutionPlan {
     }
 }
 
+/// The serving configuration of each shape these tests train.
+fn serving(shape: &ModelShape) -> &'static [u8] {
+    if *shape == A1 { A1_CONFIG } else { CONFIG }
+}
+
 fn identity(
     split: &[ShardReader],
     shape: ModelShape,
@@ -111,7 +119,7 @@ fn identity(
         windows,
         shards: split.iter().map(ShardReader::shard_sha256).collect(),
         tokenizer_sha256: sha256(TOKENIZER),
-        config_sha256: sha256(CONFIG),
+        config_sha256: sha256(serving(&shape)),
     }
 }
 
@@ -185,7 +193,15 @@ fn save<const S: usize>(
     bound: &BoundSampler<'_, S>,
 ) -> Result<PathBuf, CheckpointError> {
     let cursor = bound.cursor(run.train.budget).expect("cursor");
-    save_checkpoint(parent, name, run, trainer, &cursor, CONFIG, TOKENIZER)
+    save_checkpoint(
+        parent,
+        name,
+        run,
+        trainer,
+        &cursor,
+        serving(&run.shape),
+        TOKENIZER,
+    )
 }
 
 /// A parent holding one generation saved after three of the small run's updates,
@@ -829,6 +845,138 @@ fn the_weights_file_reads_as_safetensors() {
             .collect();
         assert_eq!(view.data(), expected.as_slice());
     }
+}
+
+fn edited(config: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut value: serde_json::Value = serde_json::from_slice(config).expect("config");
+    edit(&mut value);
+    serde_json::to_vec(&value).expect("render")
+}
+
+#[test]
+fn a_serving_configuration_that_does_not_describe_the_model_is_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    let run = small_run(&split);
+    let (mut bound, mut trainer) = start::<4>(&split, &run);
+    assert_eq!(advance(&mut trainer, &mut bound, Some(1)).len(), 1);
+    let cursor = bound.cursor(run.train.budget).expect("cursor");
+    let parent = dir.path().join("checkpoints");
+    fs::create_dir(&parent).expect("parent");
+    let attempt = |name: &str, config: &[u8]| {
+        let mut other = run.clone();
+        other.config_sha256 = sha256(config);
+        save_checkpoint(&parent, name, &other, &trainer, &cursor, config, TOKENIZER)
+    };
+
+    // The control: the fixture rendered again with nothing changed is accepted.
+    attempt("control", &edited(CONFIG, |_| {})).expect("the model's own configuration");
+    let saved = entries(&parent);
+
+    type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+    let refused: [(&str, Edit); 15] = [
+        ("vocabulary", Box::new(|c| c["vocab_size"] = 64.into())),
+        ("width", Box::new(|c| c["hidden_size"] = 16.into())),
+        (
+            "depth",
+            Box::new(|c| {
+                c["num_hidden_layers"] = 2.into();
+                c["layer_types"] = serde_json::json!(["full_attention", "full_attention"]);
+            }),
+        ),
+        (
+            "query heads",
+            Box::new(|c| c["num_attention_heads"] = 2.into()),
+        ),
+        (
+            "key and value heads",
+            Box::new(|c| c["num_key_value_heads"] = 1.into()),
+        ),
+        ("head width", Box::new(|c| c["head_dim"] = 8.into())),
+        (
+            "rotary width",
+            Box::new(|c| c["rope_parameters"]["partial_rotary_factor"] = 1.0.into()),
+        ),
+        (
+            "rotary base",
+            Box::new(|c| c["rope_parameters"]["rope_theta"] = 1e6.into()),
+        ),
+        (
+            "ffn width",
+            Box::new(|c| c["intermediate_size"] = 24.into()),
+        ),
+        (
+            "norm epsilon",
+            Box::new(|c| c["rms_norm_eps"] = 1e-5.into()),
+        ),
+        (
+            "context",
+            Box::new(|c| c["max_position_embeddings"] = 8.into()),
+        ),
+        (
+            "untied head",
+            Box::new(|c| c["tie_word_embeddings"] = false.into()),
+        ),
+        (
+            "linear attention",
+            Box::new(|c| c["layer_types"] = serde_json::json!(["linear_attention"])),
+        ),
+        ("experts", Box::new(|c| c["num_experts"] = 4.into())),
+        (
+            "multi-token head",
+            Box::new(|c| c["mtp_num_hidden_layers"] = 1.into()),
+        ),
+    ];
+    for (what, edit) in refused {
+        let config = edited(CONFIG, |c| edit(c));
+        assert!(
+            matches!(
+                attempt("g", &config),
+                Err(CheckpointError::Mismatch(
+                    "the serving configuration does not describe the model"
+                ))
+            ),
+            "{what}"
+        );
+    }
+    for (what, config) in [
+        ("no dimensions", b"{}".to_vec()),
+        (
+            "another family",
+            edited(CONFIG, |c| c["model_type"] = "llama".into()),
+        ),
+    ] {
+        assert!(
+            matches!(
+                attempt("g", &config),
+                Err(CheckpointError::Malformed(
+                    "config.json is not a Qwen3.5 configuration"
+                ))
+            ),
+            "{what}"
+        );
+    }
+    assert_eq!(entries(&parent), saved);
+
+    // A generation whose stored configuration was replaced, with every hash and the
+    // run's digest made to agree, is refused when it is read.
+    let load = dir.path().join("load");
+    fs::create_dir(&load).expect("load");
+    let parent = saved_after_three(&load, &split);
+    let bad = edited(CONFIG, |c| c["hidden_size"] = 16.into());
+    edit_member(&parent, "g3", CONFIG_FILE, |bytes| *bytes = bad.clone());
+    rewrite(&parent, "g3", |_| {});
+    let mut other = run.clone();
+    other.config_sha256 = sha256(&bad);
+    assert!(matches!(
+        load_checkpoint(&parent, &other),
+        Err(CheckpointError::Mismatch(
+            "the serving configuration does not describe the model"
+        ))
+    ));
+    edit_member(&parent, "g3", CONFIG_FILE, |bytes| *bytes = CONFIG.to_vec());
+    rewrite(&parent, "g3", |_| {});
+    load_checkpoint(&parent, &run).expect("restored");
 }
 
 /// The A1 restart check: S = 128, M = 96, groups of 16 and a budget of 12,066
