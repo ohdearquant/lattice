@@ -154,6 +154,9 @@ impl RopeTable {
         for t in 0..positions {
             for i in 0..half {
                 let angle = t as f64 * theta.powf(-((2 * i) as f64) / rope_dim as f64);
+                if !angle.is_finite() {
+                    return Err(SeqError::Shape("a rotary angle is not finite"));
+                }
                 cos.push(angle.cos() as f32);
                 sin.push(angle.sin() as f32);
             }
@@ -186,6 +189,9 @@ impl RopeTable {
 #[derive(Debug, Clone)]
 pub struct BlockCache {
     rows: usize,
+    shape: BlockShape,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
     x: Vec<f32>,
     inv1: Vec<f32>,
     n1: Vec<f32>,
@@ -368,6 +374,12 @@ fn triangle(rows: usize) -> Result<usize, SeqError> {
     Ok(product(rows, next)? / 2)
 }
 
+fn rope_rows(values: &[f32], rows: usize, half: usize) -> Result<&[f32], SeqError> {
+    values
+        .get(..product(rows, half)?)
+        .ok_or(SeqError::Shape("the rotary table is shorter than the rows"))
+}
+
 fn check_rope(shape: &BlockShape, rope: &RopeTable, rows: usize) -> Result<(), SeqError> {
     if rope.half != shape.rope_dim / 2 {
         return Err(SeqError::Shape(
@@ -481,6 +493,9 @@ pub fn block_forward(
         y,
         BlockCache {
             rows,
+            shape: *shape,
+            rope_cos: rope_rows(&rope.cos, rows, rope.half)?.to_vec(),
+            rope_sin: rope_rows(&rope.sin, rows, rope.half)?.to_vec(),
             x: x.to_vec(),
             inv1,
             n1,
@@ -516,10 +531,26 @@ pub fn block_backward(
     rope: &RopeTable,
 ) -> Result<(Vec<f32>, BlockGrads), SeqError> {
     shape.check(w)?;
+    if cache.shape != *shape {
+        return Err(SeqError::Shape(
+            "the cache was made with another block shape",
+        ));
+    }
     let rows = cache.rows;
     check_len("dy", dy.len(), product(rows, shape.dim)?)?;
     check_len("cache", cache.x.len(), rows * shape.dim)?;
     check_rope(shape, rope, rows)?;
+    let same = |table: &[f32], cached: &[f32]| -> Result<bool, SeqError> {
+        Ok(rope_rows(table, rows, rope.half)?
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(cached.iter().map(|v| v.to_bits())))
+    };
+    if !same(&rope.cos, &cache.rope_cos)? || !same(&rope.sin, &cache.rope_sin)? {
+        return Err(SeqError::Shape(
+            "the rotary table differs from the forward pass",
+        ));
+    }
     let d = shape.dim;
     let hd = shape.head_dim;
     let nq = shape.q_heads;

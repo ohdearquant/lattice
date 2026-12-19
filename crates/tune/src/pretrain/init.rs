@@ -131,6 +131,9 @@ pub fn init_norm(len: usize, param: NormParam) -> Vec<f32> {
 /// The standard deviation of a projection that writes into the residual stream of a
 /// model with `layers` blocks: `std / sqrt(2 layers)`.
 pub fn residual_std(std: f64, layers: u32) -> Result<f64, InitError> {
+    if !std.is_finite() || std <= 0.0 || std > MAX_STD {
+        return Err(InitError::BadStd(std));
+    }
     if layers == 0 {
         return Err(InitError::NoLayers);
     }
