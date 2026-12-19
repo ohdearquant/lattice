@@ -15,6 +15,16 @@
 //!
 //! These checks enforce what the review recorded. They do not make the rights
 //! decision, and a row that passes them is only as sound as the review behind it.
+//!
+//! The `reviewer` and `signed_on` fields record who signed and when; nothing here
+//! authenticates them. The ledger's integrity rests on the shard header binding its
+//! SHA-256 and on the run pinning each shard's trailer digest, so a ledger is trusted
+//! only from storage the run controls, as a checkpoint is.
+//!
+//! [`check_shard`] reads no original file. A shard is admitted to a run only when
+//! [`check_shard`] passes and [`verify_source`] passes for every row against the
+//! originals and notices it names; preprocessing then tokenizes each cleaned text
+//! and compares it with the row's interval of shard ids.
 
 use std::collections::BTreeSet;
 
@@ -562,7 +572,9 @@ pub fn verify_source(
 /// Resolve every document of `reader` to exactly one admitted row of `ledger`: the
 /// header binds this ledger, the rows run over the documents in order with no gap or
 /// repeat, each row's token interval is its document's, each row is in `split` and
-/// passes [`check_row`], and no edition appears twice.
+/// passes [`check_row`], and no edition appears twice. It reads no original file:
+/// success means the ledger is consistent with the shard and the policy, not that
+/// the sources still match; admission also runs [`verify_source`] on every row.
 pub fn check_shard(
     ledger: &Ledger,
     name: &str,
