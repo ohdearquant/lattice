@@ -244,13 +244,33 @@ fn norm_rows(
         for &value in row {
             sq += value * value;
         }
-        let i = 1.0 / (sq / width as f32 + eps).sqrt();
+        let i = if sq.is_finite() {
+            1.0 / (sq / width as f32 + eps).sqrt()
+        } else {
+            overflowed_inverse_rms(row, sq, eps)
+        };
         inv.push(i);
         for j in 0..width {
             out[r * width + j] = row[j] * (norm_scale(gamma[j]) * i);
         }
     }
     (out, inv)
+}
+
+/// The inverse RMS of a row whose sum of squares overflowed `f32`. The row is
+/// divided by its largest magnitude before squaring, so a row of finite values
+/// keeps its norm; a row holding an infinity keeps the plain result.
+fn overflowed_inverse_rms(row: &[f32], sq: f32, eps: f32) -> f32 {
+    let peak = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if !peak.is_finite() {
+        return 1.0 / (sq / row.len() as f32 + eps).sqrt();
+    }
+    let mut unit_sq = 0.0f32;
+    for &value in row {
+        let unit = value / peak;
+        unit_sq += unit * unit;
+    }
+    1.0 / (peak * (unit_sq / row.len() as f32 + eps / (peak * peak)).sqrt())
 }
 
 fn norm_backward(

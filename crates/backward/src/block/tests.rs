@@ -391,6 +391,26 @@ fn the_public_norm_matches_central_differences() {
 }
 
 #[test]
+fn the_public_norm_keeps_a_row_whose_squares_overflow() {
+    let x = [1e20f32, -1e20, 2e20, 0.0];
+    let gamma = [0.0f32; 4];
+    let (y, inv) = rms_norm_forward(&x, &gamma, 1, 4, EPS).expect("forward");
+    let rms = 1e20f64 * 1.5f64.sqrt();
+    assert!(
+        (f64::from(inv[0]) * rms - 1.0).abs() < 1e-5,
+        "inv {}",
+        inv[0]
+    );
+    for (got, value) in y.iter().zip(x) {
+        let want = f64::from(value) / rms;
+        assert!(
+            (f64::from(*got) - want).abs() < 1e-5,
+            "{got} against {want}"
+        );
+    }
+}
+
+#[test]
 fn a_rerun_is_bitwise() {
     let x = values(T * D, 1, 1.0);
     let p = params();
