@@ -4,13 +4,12 @@ use std::time::Duration;
 use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
-use lattice_compute::attention::standard::AttentionBuffers;
+use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
     add_bias, add_bias_gelu, gelu, layer_norm, matmul_bt, softmax_attention,
 };
 use lattice_compute::lora_hook::NoopLoraHook;
 use lattice_compute::pool::{l2_normalize, mean_pool};
-use lattice_inference::attention::standard::multi_head_attention;
 use lattice_model_bert::{BertConfig, BertModel};
 use lattice_tokenizer::{Tokenizer, WordPieceTokenizer};
 use lattice_weights::{BertWeights, Tensor1D, Tensor2D, TransformerLayerWeights};
@@ -50,7 +49,50 @@ struct SyntheticModelStorage {
 struct ModelFixture {
     config: BertConfig,
     weights: BertWeights<'static>,
+    fused_qkv: Vec<FusedQkv>,
     _storage: SyntheticModelStorage,
+}
+
+/// One layer's Q/K/V weights and biases concatenated once, as `BertModel` does at load time.
+#[derive(Debug)]
+struct FusedQkv {
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+}
+
+impl FusedQkv {
+    fn from_layer(layer: &TransformerLayerWeights<'_>) -> Self {
+        let weight = layer
+            .query_weight
+            .data
+            .iter()
+            .chain(layer.key_weight.data.iter())
+            .chain(layer.value_weight.data.iter())
+            .copied()
+            .collect();
+        let bias = layer
+            .query_bias
+            .data
+            .iter()
+            .chain(layer.key_bias.data.iter())
+            .chain(layer.value_bias.data.iter())
+            .copied()
+            .collect();
+        Self { weight, bias }
+    }
+}
+
+fn attention_projections<'a>(layer: &TransformerLayerWeights<'a>) -> AttentionProjections<'a> {
+    AttentionProjections {
+        query_weight: layer.query_weight,
+        query_bias: layer.query_bias,
+        key_weight: layer.key_weight,
+        key_bias: layer.key_bias,
+        value_weight: layer.value_weight,
+        value_bias: layer.value_bias,
+        output_weight: layer.attn_output_weight,
+        output_bias: layer.attn_output_bias,
+    }
 }
 
 #[derive(Debug)]
@@ -383,14 +425,15 @@ fn synthetic_input(config: &BertConfig, seq_len: usize, token_offset: usize) -> 
 }
 
 fn forward_pass(
-    config: &BertConfig,
-    weights: &BertWeights<'_>,
+    model: &ModelFixture,
     input_ids: &[u32],
     attention_mask: &[u32],
     token_type_ids: &[u32],
     seq_len: usize,
     buffers: &mut AttentionBuffers,
 ) -> Vec<f32> {
+    let config = &model.config;
+    let weights = &model.weights;
     let hidden_size = config.hidden_size;
     let intermediate_size = config.intermediate_size;
     let used_hidden = seq_len * hidden_size;
@@ -436,10 +479,12 @@ fn forward_pass(
         config.layer_norm_eps,
     );
 
-    for layer in &weights.layers {
-        let mut attn_output = multi_head_attention(
+    for (layer_idx, (layer, fused)) in weights.layers.iter().zip(&model.fused_qkv).enumerate() {
+        lattice_compute::__internal::multi_head_attention_in_place(
             &hidden,
-            layer,
+            &attention_projections(layer),
+            &fused.weight,
+            &fused.bias,
             attention_mask,
             seq_len,
             hidden_size,
@@ -447,20 +492,22 @@ fn forward_pass(
             hidden_size / config.num_attention_heads,
             buffers,
             &NoopLoraHook,
-            0,
+            layer_idx,
         );
 
-        for i in 0..used_hidden {
-            attn_output[i] += hidden[i];
+        {
+            let attn_output = &buffers.temp[..used_hidden];
+            for i in 0..used_hidden {
+                hidden[i] += attn_output[i];
+            }
         }
         layer_norm(
-            &mut attn_output,
+            &mut hidden,
             layer.attn_layer_norm_weight.data,
             layer.attn_layer_norm_bias.data,
             hidden_size,
             config.layer_norm_eps,
         );
-        hidden = attn_output;
 
         let used_intermediate = seq_len * intermediate_size;
         {
@@ -510,14 +557,12 @@ fn forward_pass(
 }
 
 fn encode_with_weights(
-    config: &BertConfig,
-    weights: &BertWeights<'_>,
+    model: &ModelFixture,
     input: &SyntheticInput,
     buffers: &mut AttentionBuffers,
 ) -> Vec<f32> {
     let hidden_states = forward_pass(
-        config,
-        weights,
+        model,
         &input.input_ids,
         &input.attention_mask,
         &input.token_type_ids,
@@ -529,21 +574,20 @@ fn encode_with_weights(
         &hidden_states,
         &input.attention_mask,
         input.seq_len,
-        config.hidden_size,
+        model.config.hidden_size,
     );
     l2_normalize(&mut pooled);
     pooled
 }
 
 fn encode_batch_with_weights(
-    config: &BertConfig,
-    weights: &BertWeights<'_>,
+    model: &ModelFixture,
     inputs: &[SyntheticInput],
     buffers: &mut AttentionBuffers,
 ) -> Vec<Vec<f32>> {
     let mut outputs = Vec::with_capacity(inputs.len());
     for input in inputs {
-        outputs.push(encode_with_weights(config, weights, input, buffers));
+        outputs.push(encode_with_weights(model, input, buffers));
     }
     outputs
 }
@@ -720,9 +764,11 @@ fn model_fixture() -> &'static ModelFixture {
     MODEL.get_or_init(|| {
         let config = bge_small_config();
         let (weights, storage) = synthetic_bert_weights(&config);
+        let fused_qkv = weights.layers.iter().map(FusedQkv::from_layer).collect();
         ModelFixture {
             config,
             weights,
+            fused_qkv,
             _storage: storage,
         }
     })
@@ -1062,12 +1108,7 @@ fn bench_full_forward_pass(c: &mut Criterion) {
         group.throughput(Throughput::Elements(1));
         group.bench_function(BenchmarkId::new("seq_len", seq_len), |b| {
             b.iter(|| {
-                let embedding = encode_with_weights(
-                    &fixture.config,
-                    &fixture.weights,
-                    black_box(&input),
-                    &mut buffers,
-                );
+                let embedding = encode_with_weights(fixture, black_box(&input), &mut buffers);
                 black_box(embedding);
             });
         });
@@ -1114,8 +1155,7 @@ fn bench_batch_encoding_throughput(c: &mut Criterion) {
             fixture.config.intermediate_size,
         );
 
-        let serial =
-            encode_batch_with_weights(&fixture.config, &fixture.weights, &inputs, &mut buffers);
+        let serial = encode_batch_with_weights(fixture, &inputs, &mut buffers);
         let packed = model
             .encode_batch(&texts)
             .expect("the packed encode succeeds");
@@ -1136,12 +1176,8 @@ fn bench_batch_encoding_throughput(c: &mut Criterion) {
         group.throughput(Throughput::Elements(batch_size as u64));
         group.bench_function(BenchmarkId::new("serial", batch_size), |b| {
             b.iter(|| {
-                let outputs = encode_batch_with_weights(
-                    &fixture.config,
-                    &fixture.weights,
-                    black_box(inputs.as_slice()),
-                    &mut buffers,
-                );
+                let outputs =
+                    encode_batch_with_weights(fixture, black_box(inputs.as_slice()), &mut buffers);
                 black_box(outputs);
             });
         });
@@ -1160,7 +1196,8 @@ fn bench_batch_encoding_throughput(c: &mut Criterion) {
 
 fn bench_attention_kernel(c: &mut Criterion) {
     let (layer_weights, _layer_storage) = synthetic_layer_weights(HIDDEN_SIZE, INTERMEDIATE_SIZE);
-    let layer = &layer_weights;
+    let projections = attention_projections(&layer_weights);
+    let fused = FusedQkv::from_layer(&layer_weights);
     let mut group = c.benchmark_group("attention_kernel");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
@@ -1174,9 +1211,11 @@ fn bench_attention_kernel(c: &mut Criterion) {
         group.throughput(Throughput::Elements((NUM_HEADS * seq_len * seq_len) as u64));
         group.bench_function(BenchmarkId::new("seq_len", seq_len), |b| {
             b.iter(|| {
-                let output = multi_head_attention(
+                lattice_compute::__internal::multi_head_attention_in_place(
                     black_box(hidden_states.as_slice()),
-                    layer,
+                    &projections,
+                    &fused.weight,
+                    &fused.bias,
                     black_box(attention_mask.as_slice()),
                     seq_len,
                     HIDDEN_SIZE,
@@ -1186,7 +1225,7 @@ fn bench_attention_kernel(c: &mut Criterion) {
                     &NoopLoraHook,
                     0,
                 );
-                black_box(output);
+                black_box(&buffers.temp[..seq_len * HIDDEN_SIZE]);
             });
         });
     }
@@ -1197,9 +1236,10 @@ fn bench_attention_kernel(c: &mut Criterion) {
 // ---------------------------------------------------------------------------
 // Packed-batch attention kernel benchmark
 //
-// `bench_attention_kernel` above exercises `multi_head_attention`, the
-// single-sequence per-head path. This group times the same packed kernel
-// that BERT calls with preallocated scratch. The end-to-end `e2e_bench`
+// `bench_attention_kernel` above exercises `multi_head_attention_in_place`, the
+// single-sequence path, with Q/K/V fused once as `BertModel` does at load.
+// This group times the same packed kernel that BERT calls with preallocated
+// scratch. The end-to-end `e2e_bench`
 // batch groups include allocation, the rest of the encoder and pooling.
 //
 // It is not in any default bench workflow: `scripts/bench-ci.sh` and
