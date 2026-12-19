@@ -111,8 +111,23 @@ fn run_metal() -> Result<(), String> {
             .collect()
     }
 
-    fn max_abs(a: &Logits, b: &Logits) -> f32 {
-        a.iter()
+    fn max_abs(a: &Logits, b: &Logits) -> Result<f32, String> {
+        if a.len() != b.len() {
+            return Err(format!("arms returned {} and {} rows", a.len(), b.len()));
+        }
+        if let Some((row, (x, y))) = a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .find(|(_, (x, y))| x.len() != y.len())
+        {
+            return Err(format!(
+                "row {row}: arms returned {} and {} logits",
+                x.len(),
+                y.len()
+            ));
+        }
+        Ok(a.iter()
             .zip(b)
             .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
             .fold(0.0, |largest, difference| {
@@ -121,7 +136,7 @@ fn run_metal() -> Result<(), String> {
                 } else {
                     largest.max(difference)
                 }
-            })
+            }))
     }
 
     fn argmax(row: &[f32]) -> Option<usize> {
@@ -206,6 +221,13 @@ fn run_metal() -> Result<(), String> {
                     (id, spec.clone())
                 })
                 .collect();
+            if repeated.len() < count {
+                println!(
+                    "SKIP line={line} rows={count} reason=repeat_id_collision:{}",
+                    repeated.len()
+                );
+                continue;
+            }
             let body = serde_json::json!({
                 "model": "default",
                 "state": value["state"],
@@ -375,6 +397,8 @@ fn run_metal() -> Result<(), String> {
         let [Some(shared), Some(perrow), Some(perrow2)] = kept else {
             return Err(format!("req {index}: an arm kept no logits"));
         };
+        let shared_vs_perrow =
+            max_abs(shared, perrow).map_err(|error| format!("req {index}: {error}"))?;
         let disagree = shared
             .iter()
             .zip(perrow)
@@ -389,7 +413,7 @@ fn run_metal() -> Result<(), String> {
             u8::from(identical[index][1]),
             u8::from(identical[index][2]),
             u8::from(bits(perrow) == bits(perrow2)),
-            max_abs(shared, perrow),
+            shared_vs_perrow,
             perrow.len(),
         );
     }
