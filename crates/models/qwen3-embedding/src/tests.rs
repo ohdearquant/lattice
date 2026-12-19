@@ -2232,6 +2232,9 @@ fn identified_full_metal_reports_actual_backend() {
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod drop_order;
 
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod metal_batch;
+
 mod cpu_weight_store;
 
 mod cache_identity {

@@ -659,16 +659,18 @@ fn insert_flushing_at_cap(
     cache.insert(key, entry);
 }
 
-/// Token budget of one packed CPU forward in [`QwenModel::encode_batch`]. It bounds the
+/// Token budget of one packed forward in [`QwenModel::encode_batch`]. It bounds the
 /// size of each pack's forward buffers; a single text longer than the budget runs as a pack
-/// of one. The value is not yet tuned.
+/// of one. A Metal pass lowers it to the rows its buffers hold. The value is not yet tuned.
 const PACKED_FORWARD_MAX_TOKENS: usize = 1024;
 
 #[cfg(test)]
 thread_local! {
-    /// Token count of each packed CPU forward run on this thread, in order, for tests.
+    /// Token count of each packed forward run on this thread, in order, for tests.
     static PACKED_FORWARD_TOKENS: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Packed forwards on this thread that the Metal pass completed, for tests.
+    static METAL_PACKED_FORWARDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1598,15 +1600,22 @@ impl QwenModel {
 
     /// Batch-encode multiple texts.
     ///
-    /// Uses the same cache as [`Self::encode`]. On the CPU backend the texts that miss the
-    /// cache run as packed forwards under an internal token budget, so each
-    /// weight matrix is read once per pack instead of once per text. The budget bounds packs
-    /// of several texts only: a text longer than the budget runs alone, as a pack of one.
-    /// With a Metal forward pass loaded, texts run one at a time through [`Self::encode`].
+    /// Uses the same cache as [`Self::encode`]. The texts that miss the cache run as packed
+    /// forwards under an internal token budget, so each weight matrix is read once per pack
+    /// instead of once per text. The budget bounds packs of several texts only: a text
+    /// longer than the budget runs alone, as a pack of one. With a Metal forward pass, a pack
+    /// runs on Metal within the rows its buffers hold, as [`Self::encode`] runs one text,
+    /// and on the CPU if the Metal pass refuses it.
     pub fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, InferenceError> {
-        if self.metal.is_some() {
-            return texts.iter().map(|text| self.encode(text)).collect();
-        }
+        let budget = match self.metal.as_ref() {
+            Some(metal) => PACKED_FORWARD_MAX_TOKENS.min(
+                metal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .max_seq_len(),
+            ),
+            None => PACKED_FORWARD_MAX_TOKENS,
+        };
 
         let mut outputs: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
         // Exact IDs disambiguate pending sequences that share a primary key.
@@ -1663,14 +1672,12 @@ impl QwenModel {
             }
         }
 
-        let hidden_size = self.config.hidden_size;
         let dim = self.dimensions();
         let mut next = 0;
         while next < pending.len() {
             let mut end = next + 1;
             let mut tokens = pending[next].2.len();
-            while end < pending.len() && tokens + pending[end].2.len() <= PACKED_FORWARD_MAX_TOKENS
-            {
+            while end < pending.len() && tokens + pending[end].2.len() <= budget {
                 tokens += pending[end].2.len();
                 end += 1;
             }
@@ -1682,14 +1689,7 @@ impl QwenModel {
             }
             #[cfg(test)]
             PACKED_FORWARD_TOKENS.with(|packs| packs.borrow_mut().push(packed_ids.len()));
-            let pooled_rows = self.forward_cpu_segments(
-                &packed_ids,
-                &segments,
-                FinalRowsObserver {
-                    segments: &segments,
-                    hidden_size,
-                },
-            );
+            let pooled_rows = self.forward_packed(&packed_ids, &segments);
 
             for ((indices, key, _ids, token_ids_sha256), pooled) in pack.iter().zip(pooled_rows) {
                 let mut output = if dim < pooled.len() {
@@ -1834,6 +1834,52 @@ impl QwenModel {
         (
             self.forward_cpu(input_ids, seq_len, NoopObserver),
             QwenEmbeddingBackend::Cpu,
+        )
+    }
+
+    /// The final-normed last row of each of `segments`, packed back to back in `input_ids`:
+    /// on Metal when a pass is loaded, as [`Self::forward`] runs, and on the CPU otherwise
+    /// or when the pass refuses.
+    fn forward_packed(&self, input_ids: &[u32], segments: &[usize]) -> Vec<Vec<f32>> {
+        let hidden_size = self.config.hidden_size;
+        if let Some(ref metal_mutex) = self.metal {
+            let mut hidden_input = vec![0.0f32; input_ids.len() * hidden_size];
+            for (row, &token) in hidden_input.chunks_exact_mut(hidden_size).zip(input_ids) {
+                self.weights
+                    .embed_tokens()
+                    .copy_row_into(token as usize, row);
+            }
+            let mut metal = metal_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match metal.forward_segments(&hidden_input, segments) {
+                Ok(hidden) => {
+                    #[cfg(test)]
+                    METAL_PACKED_FORWARDS.with(|count| count.set(count.get() + 1));
+                    let mut end = 0;
+                    return segments
+                        .iter()
+                        .map(|&len| {
+                            end += len;
+                            hidden[(end - 1) * hidden_size..end * hidden_size].to_vec()
+                        })
+                        .collect();
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Metal packed forward failed ({} tokens), falling back to CPU: {e}",
+                        input_ids.len()
+                    );
+                }
+            }
+        }
+        self.forward_cpu_segments(
+            input_ids,
+            segments,
+            FinalRowsObserver {
+                segments,
+                hidden_size,
+            },
         )
     }
 
