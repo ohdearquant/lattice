@@ -148,7 +148,7 @@ fn resume<'a, const S: usize>(
 ) -> (BoundSampler<'a, S>, Trainer) {
     let bound = PackedSampler::<S>::new(run.sampler_seed, S)
         .expect("sampler")
-        .resume(split, &checkpoint.cursor)
+        .resume(split, &checkpoint.cursor, run.train.budget)
         .expect("resume");
     let model = PretrainModel::new(run.shape).expect("model");
     let trainer =
