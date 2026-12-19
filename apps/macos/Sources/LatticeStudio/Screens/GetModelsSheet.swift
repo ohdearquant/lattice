@@ -11,8 +11,23 @@ struct GetModelsSheet: View {
         case all = "All models", chat = "Chat", embed = "Embed", local = "On this Mac"
     }
 
-    private func matches(_ terms: String) -> Bool {
-        query.split(whereSeparator: \.isWhitespace).allSatisfy { terms.localizedCaseInsensitiveContains(String($0)) }
+    /// Every word of the query must appear in `terms`; a word ending in "s" also matches without it.
+    static func matches(_ query: String, _ terms: String) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).allSatisfy { word in
+            terms.localizedCaseInsensitiveContains(String(word))
+                || (word.count > 3 && word.lowercased().hasSuffix("s")
+                    && terms.localizedCaseInsensitiveContains(String(word.dropLast())))
+        }
+    }
+
+    static func terms(_ entry: CuratedModel) -> String {
+        ([entry.repo, entry.title, entry.detail] + entry.taskWords).joined(separator: " ")
+    }
+
+    static func terms(_ model: ModelInfo) -> String {
+        let entry = model.catalogEntry
+        return ([model.name, model.format.rawValue, entry?.repo ?? "", entry?.title ?? "", entry?.detail ?? ""]
+            + model.taskWords).joined(separator: " ")
     }
 
     var offline = offlineMode(ProcessInfo.processInfo.environment["LATTICE_OFFLINE"])
@@ -30,15 +45,13 @@ struct GetModelsSheet: View {
         guard filter != .local else { return [] }
         let present = Set(store.models.map(\.name))
         return curatedCatalog.filter {
-            !present.contains($0.id) && includes($0.isEmbedding) && matches("\($0.repo) \($0.title) \($0.detail)")
+            !present.contains($0.id) && includes($0.isEmbedding) && Self.matches(query, Self.terms($0))
         }
     }
 
     private var local: [ModelInfo] {
         store.models.filter { model in
-            let entry = model.catalogEntry
-            return includes(model.isEmbedding) &&
-                matches("\(model.name) \(model.format.rawValue) \(entry?.title ?? "") \(entry?.detail ?? "")")
+            includes(model.isEmbedding) && Self.matches(query, Self.terms(model))
         }.sorted {
             if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
             return ($0.sizeBytes, $0.name) < ($1.sizeBytes, $1.name)

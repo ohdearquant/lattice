@@ -139,6 +139,19 @@ struct ModelInfo: Identifiable, Equatable {
     var canServe: Bool { supportsChat(useGPU: true) }
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
+    var canQuantize: Bool { format == .bf16 && !isEmbedding }
+
+    /// Model library search words for the Studio actions detected in this folder.
+    var taskWords: [String] {
+        var words: [String] = []
+        if canServe { words += ["chat", "serve", "host"] }
+        if canServeEmbeddings { words += ["serve", "encoder"] }
+        if canTrain { words += ["train", "training"] }
+        if canQuantize { words += ["quantize", "quantization"] }
+        if canEmbedText { words += ["embed", "embedding", "text", "compare", "comparison"] }
+        if imageAlignment != nil { words += ["image", "compare", "comparison"] }
+        return words
+    }
 
     private var encoder: CuratedModel? {
         guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
@@ -233,6 +246,16 @@ struct CuratedModel: Identifiable {
     var id: String { String(repo.split(separator: "/").last ?? "").lowercased() }
     var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
     var isEmbedding: Bool { purpose != .chat }
+
+    /// Model library search words for the Studio actions this download offers once installed.
+    var taskWords: [String] {
+        switch purpose {
+        case .chat: ["chat", "serve", "host", "train", "training", "quantize", "quantization",
+                     "image", "compare", "comparison"]
+        case .bert: ["embed", "embedding", "text", "compare", "comparison", "serve", "encoder"]
+        case .text: ["embed", "embedding", "text", "compare", "comparison"]
+        }
+    }
 
     init(_ repo: String, _ title: String, _ detail: String, _ megabytes: Int,
          _ purpose: Purpose = .text, requiresConfig: Bool = false) {
