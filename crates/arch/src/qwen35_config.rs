@@ -1066,6 +1066,57 @@ struct HfLayerTypesPresenceFile {
     text_config: Option<HfLayerTypesPresence>,
 }
 
+/// Top-level `config.json` `model_type` values of the checkpoints this parser reads: the
+/// vision-language wrappers and the text-only files saved as `Qwen3_5ForCausalLM` or its
+/// mixture-of-experts sibling.
+const QWEN35_MODEL_TYPES: &[&str] = &["qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"];
+
+/// `text_config.model_type` values of the wrapped checkpoints this parser reads.
+const QWEN35_TEXT_MODEL_TYPES: &[&str] = &["qwen3_5_text", "qwen3_5_moe_text"];
+
+#[derive(Debug, serde::Deserialize)]
+struct HfModelType {
+    #[serde(default)]
+    model_type: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct HfModelTypesFile {
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    text_config: Option<HfModelType>,
+}
+
+// Refuse a checkpoint of another family by the `model_type` it declares, before its fields are
+// read as Qwen 3.5 geometry. A file that declares none still parses: hand-written and converted
+// configs often omit it, and the geometry validation still applies to them.
+fn check_qwen35_model_types(json: &str) -> Result<(), InferenceError> {
+    let file: HfModelTypesFile = serde_json::from_str(json)
+        .map_err(|e| InferenceError::Inference(format!("invalid Qwen config.json: {e}")))?;
+    let declared = [
+        ("model_type", file.model_type, QWEN35_MODEL_TYPES),
+        (
+            "text_config.model_type",
+            file.text_config.and_then(|text| text.model_type),
+            QWEN35_TEXT_MODEL_TYPES,
+        ),
+    ];
+    for (field, found, supported) in declared {
+        match found {
+            Some(found) if !supported.contains(&found.as_str()) => {
+                return Err(InferenceError::Inference(format!(
+                    "unsupported config.json: {field} {found:?} is not a Qwen 3.5 checkpoint \
+                     (supported: {})",
+                    supported.join(", ")
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Default for Qwen35Config {
     fn default() -> Self {
         Self::qwen36_35b_a3b()
@@ -1410,6 +1461,7 @@ impl Qwen35Config {
     pub fn from_config_json_str_validated(
         json: &str,
     ) -> Result<ValidatedQwen35Config, InferenceError> {
+        check_qwen35_model_types(json)?;
         let parsed: HfQwenConfigFile = serde_json::from_str(json)
             .map_err(|e| InferenceError::Inference(format!("invalid Qwen config.json: {e}")))?;
 
