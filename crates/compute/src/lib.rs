@@ -71,12 +71,16 @@ pub mod __internal {
     }
 
     /// Single-sequence standard attention over a fused Q/K/V projection, writing into `buffers`.
+    ///
+    /// `output_weight`, when given, replaces `projections.output_weight` with the same weight
+    /// held as a [`ProjectionWeight`](crate::forward::cpu::ProjectionWeight).
     #[inline]
     pub fn multi_head_attention_in_place(
         hidden_states: &[f32],
         projections: &AttentionProjections<'_>,
-        fused_qkv_weight: &[f32],
+        fused_qkv_weight: &crate::forward::cpu::ProjectionWeight,
         fused_qkv_bias: &[f32],
+        output_weight: Option<&crate::forward::cpu::ProjectionWeight>,
         attention_mask: &[u32],
         seq_len: usize,
         hidden_size: usize,
@@ -91,6 +95,7 @@ pub mod __internal {
             projections,
             fused_qkv_weight,
             fused_qkv_bias,
+            output_weight,
             attention_mask,
             seq_len,
             hidden_size,
@@ -106,12 +111,14 @@ pub mod __internal {
     ///
     /// Each head buffer must fit the longest sequence; V uses `hidden_size` rows,
     /// and scores need the square of that sequence length. Only active prefixes are used.
+    /// `output_weight` is used as in [`multi_head_attention_in_place`].
     #[inline]
     pub fn multi_head_attention_batched_fused_qkv(
         hidden_states: &[f32],
         projections: &AttentionProjections<'_>,
-        fused_qkv_weight: &[f32],
+        fused_qkv_weight: &crate::forward::cpu::ProjectionWeight,
         fused_qkv_bias: &[f32],
+        output_weight: Option<&crate::forward::cpu::ProjectionWeight>,
         cu_seqlens: &[usize],
         hidden_size: usize,
         num_heads: usize,
@@ -132,6 +139,7 @@ pub mod __internal {
             projections,
             fused_qkv_weight,
             fused_qkv_bias,
+            output_weight,
             cu_seqlens,
             hidden_size,
             num_heads,
