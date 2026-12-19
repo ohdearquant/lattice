@@ -301,14 +301,15 @@ impl Qwen35Model {
     /// **Unstable**: prefill a prompt prefix once, for scoring several prompts
     /// that continue it with [`Self::score_option_letters_after_prefix`].
     ///
-    /// The prefix runs through the batched prefill and computes no logits.
+    /// The prefix runs through the batched prefill and computes no logits. A
+    /// mixture-of-experts config, which the batched prefill does not run,
+    /// prefills the prefix one token at a time.
     ///
     /// # Errors
     ///
     /// `InvalidInput` for an empty prefix, a token outside the vocabulary, or
     /// a prefix that leaves no position within the RoPE capacity for a
-    /// continuation. `UnsupportedModel` for a mixture-of-experts config, which
-    /// the batched prefill does not run.
+    /// continuation.
     pub fn prefill_scoring_prefix(
         &self,
         prefix_ids: &[u32],
@@ -317,7 +318,8 @@ impl Qwen35Model {
     }
 
     /// **Unstable**: [`Self::prefill_scoring_prefix`], asking `should_cancel` before each layer
-    /// of the prefill. `Ok(None)` means it returned true and no prefix was built.
+    /// of the batched prefill, or before each token of a mixture-of-experts config's prefill.
+    /// `Ok(None)` means it returned true and no prefix was built.
     ///
     /// # Errors
     ///
@@ -341,12 +343,22 @@ impl Qwen35Model {
             .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
             .collect();
         let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        if !self.prefill_tokens_batched_state_only(
+        let prefilled = match self.prefill_tokens_batched_state_only(
             prefix_ids,
             &mut gdn_states,
             &mut kv_cache,
             should_cancel,
-        )? {
+        ) {
+            Err(InferenceError::UnsupportedModel(_)) => self.prefill_tokens_serial_with_cancel(
+                prefix_ids,
+                &mut gdn_states,
+                &mut kv_cache,
+                &mut ForwardScratch::new(),
+                should_cancel,
+            ),
+            prefilled => prefilled?,
+        };
+        if !prefilled {
             return Ok(None);
         }
         Ok(Some(ScoringPrefix {
@@ -382,8 +394,9 @@ impl Qwen35Model {
     }
 
     /// **Unstable**: [`Self::score_option_letters_after_prefix`], asking `should_cancel`
-    /// before each layer of the prefill. `Ok(None)` means it returned true and the row was not
-    /// scored; `prefix` is unchanged either way.
+    /// before each layer of the batched prefill, or before each token of a mixture-of-experts
+    /// config's prefill. `Ok(None)` means it returned true and the row was not scored; `prefix`
+    /// is unchanged either way.
     ///
     /// # Errors
     ///
@@ -399,16 +412,52 @@ impl Qwen35Model {
         let kv_dim = self.config.checked_full_kv_dim()?;
         let mut gdn_states = prefix.gdn_states.clone();
         let mut kv_cache = prefix.kv_cache.fork(prompt_ids.len(), kv_dim);
-        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
+        let logits = match self.prefill_tokens_batched_for_generate_with_cancel(
             suffix,
             &mut gdn_states,
             &mut kv_cache,
             should_cancel,
-        )?
-        else {
-            return Ok(None);
+        ) {
+            Ok(Some(logits)) => logits,
+            Ok(None) => return Ok(None),
+            Err(InferenceError::UnsupportedModel(_)) => {
+                let mut scratch = ForwardScratch::new();
+                if !self.prefill_tokens_serial_with_cancel(
+                    suffix,
+                    &mut gdn_states,
+                    &mut kv_cache,
+                    &mut scratch,
+                    should_cancel,
+                ) {
+                    return Ok(None);
+                }
+                scratch.logits[..self.config.vocab_size].to_vec()
+            }
+            Err(error) => return Err(error),
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
+    }
+
+    /// Runs `ids` through [`Self::forward_step`] one token at a time from the
+    /// position the state has reached, leaving the last token's logits in
+    /// `scratch.logits`. `should_cancel` is asked before each token; `false`
+    /// means it returned true, and the state must then be discarded.
+    fn prefill_tokens_serial_with_cancel(
+        &self,
+        ids: &[u32],
+        gdn_states: &mut [GatedDeltaNetState],
+        kv_cache: &mut KvCache,
+        scratch: &mut ForwardScratch,
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        for &token_id in ids {
+            if should_cancel() {
+                return false;
+            }
+            self.forward_step(token_id, kv_cache.seq_len, gdn_states, kv_cache, scratch);
+            kv_cache.seq_len += 1;
+        }
+        true
     }
 
     /// The tokens of `prompt_ids` after `prefix`, once the row passes the checks of
@@ -541,8 +590,9 @@ impl Qwen35Model {
     ///
     /// With a single row, or rows that share no prefix, each row is scored by
     /// [`Self::score_option_letters_batched`]. A mixture-of-experts config,
-    /// which the batched prefill does not run, scores each row with the serial
-    /// [`Self::score_option_letters`].
+    /// which the batched prefill does not run, prefills the shared prefix and
+    /// each row's continuation one token at a time, and scores rows that share
+    /// no prefix with the serial [`Self::score_option_letters`].
     ///
     /// # Errors
     ///
@@ -579,9 +629,8 @@ impl Qwen35Model {
     /// share is prefilled once with [`Self::prefill_scoring_prefix_with_cancel`].
     ///
     /// `Ok(Some(Some(prefix)))` holds that prefix, which every row continues by at
-    /// least one token. `Ok(Some(None))` means nothing is shared: a single row, rows
-    /// that share no prefix, or a mixture-of-experts config, which the batched
-    /// prefill does not run. Each row is then scored alone. `Ok(None)` means
+    /// least one token. `Ok(Some(None))` means nothing is shared: a single row, or
+    /// rows that share no prefix. Each row is then scored alone. `Ok(None)` means
     /// `should_cancel` returned true during the prefill.
     ///
     /// # Errors
@@ -596,7 +645,7 @@ impl Qwen35Model {
             self.check_option_scoring_input(prompt_ids, letter_ids)?;
         }
         let shared = shared_scoring_prefix_len(rows);
-        if self.config.is_moe() || rows.len() < 2 || shared == 0 {
+        if rows.len() < 2 || shared == 0 {
             return Ok(Some(None));
         }
         Ok(self
