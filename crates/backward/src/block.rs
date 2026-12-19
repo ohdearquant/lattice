@@ -186,6 +186,7 @@ impl RopeTable {
 #[derive(Debug, Clone)]
 pub struct BlockCache {
     rows: usize,
+    shape: BlockShape,
     x: Vec<f32>,
     inv1: Vec<f32>,
     n1: Vec<f32>,
@@ -439,6 +440,7 @@ pub fn block_forward(
         y,
         BlockCache {
             rows,
+            shape: *shape,
             x: x.to_vec(),
             inv1,
             n1,
@@ -474,6 +476,11 @@ pub fn block_backward(
     rope: &RopeTable,
 ) -> Result<(Vec<f32>, BlockGrads), SeqError> {
     shape.check(w)?;
+    if cache.shape != *shape {
+        return Err(SeqError::Shape(
+            "the cache was made with another block shape",
+        ));
+    }
     let rows = cache.rows;
     check_len("dy", dy.len(), product(rows, shape.dim)?)?;
     check_len("cache", cache.x.len(), rows * shape.dim)?;

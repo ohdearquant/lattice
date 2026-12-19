@@ -436,4 +436,17 @@ fn bad_shapes_and_lengths_are_refused() {
             found: T * D - 1
         })
     );
+    assert_eq!(
+        block_backward(
+            &x,
+            &cache,
+            &BlockShape { eps: 1e-5, ..SHAPE },
+            &weights(&p),
+            &table
+        )
+        .err(),
+        Some(SeqError::Shape(
+            "the cache was made with another block shape"
+        ))
+    );
 }
