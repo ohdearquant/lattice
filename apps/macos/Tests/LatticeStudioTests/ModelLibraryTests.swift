@@ -185,6 +185,21 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"))
     }
 
+    func testLibraryRowKeepsTheLocalTaskWhenTheFolderIsNamedAfterTheOtherKind() throws {
+        let qwen = #"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let bert = #"{"model_type":"bert"}"#
+        for name in ["multilingual-e5-small", "all-minilm-l6-v2", "bge-small-en-v1.5"] {
+            let chat = try inspect(name, qwen)
+            XCTAssertFalse(chat.isEmbedding, name)
+            XCTAssertNil(chat.catalogEntry, name)
+        }
+        let encoder = try inspect("qwen3.5-0.8b", bert)
+        XCTAssertTrue(encoder.isEmbedding)
+        XCTAssertNil(encoder.catalogEntry)
+        XCTAssertEqual(try inspect("multilingual-e5-small", bert).catalogEntry?.title, "Multilingual E5 Small")
+        XCTAssertEqual(try inspect("qwen3.5-0.8b", qwen).catalogEntry?.title, "Qwen3.5 · 0.8B")
+    }
+
     func testChatInBGEFolderUsesTokenizerJSON() throws {
         let config = #"{"model_type":"gemma4"}"#
         for name in ["bge-base-en-v1.5", "bge-small-en-v1.5", "bge-large-en-v1.5"] {
