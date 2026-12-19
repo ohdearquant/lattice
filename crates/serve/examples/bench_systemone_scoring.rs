@@ -11,9 +11,7 @@
 //!            request has more than one row and they share a prefix, and each
 //!            row that continues it is scored from a copy
 //!            (`score_option_letters_after_prefix`); any other row is scored
-//!            alone (`score_option_letters_batched`). A model the batched
-//!            prefill does not run (mixture-of-experts) builds the prefix and
-//!            each continuation one token at a time, as the host does.
+//!            alone (`score_option_letters_batched`).
 //!   perrow   every row scored alone (`score_option_letters_batched`), the
 //!            path before the shared prefix.
 //!   perrow2  the same as `perrow`, run again: the control for the spread two
