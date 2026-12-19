@@ -515,7 +515,10 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
     let parent = dir.path().join("checkpoints");
     std::fs::create_dir(&parent).expect("parent");
     let cursor = bound.cursor(train.budget).expect("cursor");
-    save_checkpoint(&parent, "g1", &run, &trainer, &cursor, SERVING, TOKENIZER).expect("save");
+    save_checkpoint(
+        &parent, "g1", &run, &trainer, &cursor, &split, SERVING, TOKENIZER,
+    )
+    .expect("save");
     let restored = load_checkpoint(&parent, &run).expect("load");
 
     let shards = [

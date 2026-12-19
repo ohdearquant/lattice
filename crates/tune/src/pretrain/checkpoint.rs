@@ -8,7 +8,10 @@
 //! settings. The generation is written to a fresh sibling directory, synced, read back
 //! and checked, renamed into place, and only then named by the `CURRENT` pointer in the
 //! parent, which holds the generation name and the manifest's SHA-256. A run
-//! interrupted at any point leaves `CURRENT` naming one complete generation.
+//! interrupted at any point leaves `CURRENT` naming one complete generation. Before
+//! anything is written, every shard of the split is hashed again through
+//! [`ShardReader::verify`]; a shard whose bytes changed after it was opened refuses
+//! the save, and the save reports how long the hashing took.
 //!
 //! [`load_checkpoint`] follows `CURRENT` and checks the whole generation against the
 //! run before returning anything: every size and hash, the exact member set, the
@@ -27,6 +30,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use lattice_arch::qwen35_config::{LayerType, Qwen35Config};
 use serde_json::{Map, Value};
@@ -36,6 +40,7 @@ use super::adamw::{DecayGroup, FlatAdamW, OptimError, ParamLayout};
 use super::init::INIT_STREAM_VERSION;
 use super::model::{EMBED, ModelError, ModelShape, PretrainModel};
 use super::sampler::{ORDER_VERSION, SamplerCursor};
+use super::shard::ShardReader;
 use super::trainer::{TrainConfig, TrainError, Trainer, consumed_windows, updates_for_run};
 
 /// The manifest schema this module writes and reads.
@@ -116,6 +121,16 @@ pub enum CheckpointError {
     /// A run count could not be formed.
     #[error(transparent)]
     Train(#[from] TrainError),
+    /// A shard's bytes changed after the run opened it.
+    #[error("shard {path} changed after it was opened: expected SHA-256 {expected}, found {found}")]
+    ShardChanged {
+        /// The shard's file.
+        path: PathBuf,
+        /// The digest checked when the shard was opened, in hex.
+        expected: String,
+        /// The digest of the mapped bytes now, in hex.
+        found: String,
+    },
     /// A test stopped publication.
     #[cfg(test)]
     #[error("publication stopped after {0}")]
@@ -163,6 +178,17 @@ pub struct RunIdentity {
     pub config_sha256: [u8; 32],
 }
 
+/// A committed save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedGeneration {
+    /// The generation's directory.
+    pub dir: PathBuf,
+    /// The shards hashed again before anything was written.
+    pub shards_verified: usize,
+    /// The wall time those hashes took.
+    pub verify_time: Duration,
+}
+
 /// A restored generation, ready to rebuild the trainer and the sampler.
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
@@ -181,17 +207,23 @@ pub struct Checkpoint {
 /// Write the trainer's state and `cursor` as generation `generation` under `parent`
 /// and point `CURRENT` at it. `cursor` must be the sampler position the trainer's
 /// completed updates left, `config_json` a Qwen3.5 configuration that describes
-/// `run.shape` and both files the ones `run` names by SHA-256. Nothing is written when the state does not match `run`.
-/// Returns the generation's directory.
+/// `run.shape` and both files the ones `run` names by SHA-256. `split` must be the
+/// shards the cursor names, in order: every one is hashed again before anything is
+/// written, and a shard whose mapped bytes no longer give the digest checked when it
+/// was opened refuses the save with both digests. Nothing is written when the state
+/// does not match `run`. Returns the generation's directory, the number of shards
+/// hashed and the wall time the hashing took.
+#[allow(clippy::too_many_arguments)]
 pub fn save_checkpoint(
     parent: &Path,
     generation: &str,
     run: &RunIdentity,
     trainer: &Trainer,
     cursor: &SamplerCursor,
+    split: &[ShardReader],
     config_json: &[u8],
     tokenizer_json: &[u8],
-) -> Result<PathBuf, CheckpointError> {
+) -> Result<SavedGeneration, CheckpointError> {
     check_name(generation)?;
     if ModelRecord::of(trainer.model().shape()) != ModelRecord::of(&run.shape) {
         return Err(CheckpointError::Mismatch("the model shape"));
@@ -214,6 +246,24 @@ pub fn save_checkpoint(
     if sha256(config_json) != run.config_sha256 {
         return Err(CheckpointError::Mismatch("the serving configuration"));
     }
+    if !split
+        .iter()
+        .map(ShardReader::shard_sha256)
+        .eq(cursor.shards.iter().copied())
+    {
+        return Err(CheckpointError::Mismatch("the shards"));
+    }
+    let started = Instant::now();
+    for shard in split {
+        if shard.verify().is_err() {
+            return Err(CheckpointError::ShardChanged {
+                path: shard.path().to_path_buf(),
+                expected: hex(&shard.shard_sha256()),
+                found: hex(&shard.mapped_sha256()),
+            });
+        }
+    }
+    let verify_time = started.elapsed();
     let optimizer = trainer.optimizer();
     let layout = layout_entries(optimizer.layout());
     let layout_sha256 = sha256(render_layout(&layout).as_bytes());
@@ -299,7 +349,11 @@ pub fn save_checkpoint(
     crash_after(STAGES[6])?;
     sync_dir(parent)?;
     crash_after(STAGES[7])?;
-    Ok(target)
+    Ok(SavedGeneration {
+        dir: target,
+        shards_verified: split.len(),
+        verify_time,
+    })
 }
 
 /// Read the generation `CURRENT` names under `parent` and check it against `run`
@@ -400,14 +454,33 @@ fn read_generation(
 /// The file is read through that loader, defaults included, and must give every block
 /// full attention, the head tied to the token table, no experts, no multi-token head,
 /// no rotation seed, no vision tower and every layer kept, with each dimension, the norm
-/// epsilon, the rotary base and width and the context equal to `shape`'s.
+/// epsilon, the rotary base and width and the context equal to `shape`'s. The per-layer
+/// lists must have one entry per layer after loading, and a `layer_mask` the file spells
+/// must already be one `true` per layer, since the loader reads a mask of another length
+/// as every layer kept.
 fn check_serving_config(config_json: &[u8], shape: &ModelShape) -> Result<(), CheckpointError> {
     let text = std::str::from_utf8(config_json)
         .map_err(|_| CheckpointError::Malformed("config.json is not UTF-8"))?;
     let config = Qwen35Config::from_config_json_str(text)
         .map_err(|_| CheckpointError::Malformed("config.json is not a Qwen3.5 configuration"))?;
+    let raw: Map<String, Value> = serde_json::from_str(text)
+        .map_err(|_| CheckpointError::Malformed("config.json is not a JSON object"))?;
+    let spelled_masks_keep_every_layer = [
+        raw.get("layer_mask"),
+        raw.get("text_config").and_then(|t| t.get("layer_mask")),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|mask| {
+        mask.as_array().is_some_and(|entries| {
+            entries.len() == shape.layers && entries.iter().all(|e| e.as_bool() == Some(true))
+        })
+    });
     let block = &shape.block;
-    let describes = config.vocab_size == shape.vocab
+    let describes = spelled_masks_keep_every_layer
+        && config.layer_types.len() == shape.layers
+        && config.layer_mask.len() == shape.layers
+        && config.vocab_size == shape.vocab
         && config.num_hidden_layers == shape.layers
         && config.hidden_size == block.dim
         && config.num_attention_heads == block.q_heads
