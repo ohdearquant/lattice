@@ -363,6 +363,39 @@ fn the_rotary_table_uses_the_given_base() {
         RopeTable::new(3, 3, THETA).err(),
         Some(SeqError::Shape("the rotary width is odd"))
     );
+    assert_eq!(
+        RopeTable::new(64, 2, 1e-320).err(),
+        Some(SeqError::Shape("a rotary angle is not finite"))
+    );
+}
+
+#[test]
+fn the_backward_refuses_a_rotary_table_other_than_the_forward_one() {
+    let shape = BlockShape {
+        rope_dim: 4,
+        ..SHAPE
+    };
+    let x = values(T * D, 1, 1.0);
+    let dy = values(T * D, 99, 1.0);
+    let p = params();
+    let table = RopeTable::new(4, T, THETA).expect("table");
+    let (_, cache) = block_forward(&x, T, &shape, &weights(&p), &table).expect("forward");
+    let other = RopeTable::new(4, T, 500.0).expect("table");
+    assert_ne!(table.cos(), other.cos());
+    assert_eq!(
+        block_backward(&dy, &cache, &shape, &weights(&p), &other).err(),
+        Some(SeqError::Shape(
+            "the rotary table differs from the forward pass"
+        ))
+    );
+    let (dx, grads) = block_backward(&dy, &cache, &shape, &weights(&p), &table).expect("backward");
+    let longer = RopeTable::new(4, T + 3, THETA).expect("table");
+    let (dx_longer, grads_longer) =
+        block_backward(&dy, &cache, &shape, &weights(&p), &longer).expect("backward");
+    assert_eq!(bits(&dx), bits(&dx_longer));
+    for (a, b) in grad_list(&grads).iter().zip(grad_list(&grads_longer)) {
+        assert_eq!(bits(a), bits(b));
+    }
 }
 
 #[test]
