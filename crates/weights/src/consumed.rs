@@ -1,6 +1,6 @@
 //! Generic digest reports captured from bytes consumed by successful loaders.
 
-use sha2::{Digest, Sha256};
+use sha2_11::{Digest, Sha256};
 
 /// Amount of weight content requested by a load report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -30,6 +30,10 @@ memmap2 = "0.9"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# Full-content load digests only: sha2 0.11 selects the ARMv8 SHA-2 instructions at
+# run time on aarch64 with no crate feature, where 0.10 needs its `asm` feature and an
+# assembly build for them. The rest of the workspace stays on 0.10 for now.
+sha2_11 = { package = "sha2", version = "0.11" }
 
 # Two independent unix-only uses: (1) `fcntl(F_GETPATH)` for `f32_weights.rs`'s
 # `real_path_of_open_file`, which reports the real path of an already-open shard descriptor

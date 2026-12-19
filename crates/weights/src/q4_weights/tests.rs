@@ -2222,6 +2222,23 @@ fn test_merged_qkvz_cache_rejects_same_size_stale_source() {
 }
 
 #[test]
+fn q4_fingerprint_matches_sha2_0_10_and_the_fips_180_2_vector() {
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        q4_sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    for len in [0usize, 1, 55, 56, 63, 64, 65, 1_048_579] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        assert_eq!(
+            q4_sha256_hex(&bytes),
+            format!("{:x}", Sha256::digest(&bytes)),
+            "length {len}"
+        );
+    }
+}
+
+#[test]
 fn test_merged_qkvz_source_fingerprint_matches_file_fingerprint_after_write() {
     let (qkv_p, z_p, merged_p) = merge_test_paths("fingerprint");
     write_test_q4_source(&qkv_p, 4, 8, 2.0);
