@@ -52,11 +52,10 @@ enum LoadedModel {
 ```
 
 Both `BertModel` and `QwenModel` are wrapped in `Arc` so they can be shared across
-concurrent `embed()` calls without cloning the model weights. The `encode_batch` dispatch
-has one asymmetry: `BertModel` supports true parallel batching (`encode_batch(&[&str])`),
-while `QwenModel` exposes `encode(&str)` per-item. The `LoadedModel::encode_batch` wrapper
-calls the Qwen path in a sequential loop — this is because the decoder model has internal
-KV-cache state managed per call.
+concurrent `embed()` calls without cloning the model weights. `BertModel` batches through
+`encode_batch(&[&str])`. `QwenModel::encode_batch` is cache-aware: on CPU, the inputs that
+miss the cache run as packed forwards of up to 1,024 tokens. The exception is identified
+Full mode, which calls `encode_identified_uncached` once per Qwen input.
 
 **`LATTICE_EMBED_DIM` environment variable for MRL**
 
@@ -102,6 +101,12 @@ multiplex through a higher-level router.
 | Load model at startup (not lazy)    | No first-call latency spike               | Slows process startup even when embedding is unused; complicates integration tests | Lazy loading is strictly better for startup time                  |
 | Multiple models per service         | Fewer service instances to manage         | Requires model registry, routing by request; cache becomes more complex            | Model-per-service is simpler and sufficient for current usage     |
 
+## Implementation status (2026-12-15)
+
+The Qwen3 cache path [requires known model and tokenizer revisions](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L700-L716). Its [filename](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L735-L739) appends the SHA-256 digest of the base model revision after the dimension. The [cache reader](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/qwen3-embedding/src/lib.rs#L1198-L1203) passes both the model and tokenizer revisions to the file parser.
+
+The [loader](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L592-L612) considers the legacy filename (model and dimension) only for the [default location](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L696-L698), with no explicit directory or environment override. A [fallback read](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L753-L763) requires the current file to be absent and the legacy file to exist.
+
 ## Consequences
 
 ### Positive
@@ -119,7 +124,7 @@ multiplex through a higher-level router.
 ### Risks
 
 - The `LATTICE_EMBED_DIM` env var is read once at construction. Changes after construction have no effect. If the env var is set to an invalid value (non-numeric, out of range, or set for a non-MRL model), `with_model_from_env()` returns `Err` and the service fails to construct — there is no fallback to the native dimension.
-- Sequential per-item encoding for Qwen3 (vs batch encoding for BERT) means that large batches to Qwen3 take O(N) calls to the model instead of O(1). For the current workload (individual semantic queries), this is acceptable. High-throughput bulk embedding with Qwen3 would require batching at the model level.
+- Identified Full mode encodes Qwen3 inputs one at a time, so a Full-mode batch of N inputs takes N forwards. A packed Full-mode CPU forward that keeps every output bit-identical to per-input encoding, by issuing each projection with its own input's row count, measured 1.190x on short batches and 1.045x on mixed-length batches on an Apple silicon machine, below the 1.20x threshold fixed before the run, so Full mode stays per input on CPU.
 
 ## References
 

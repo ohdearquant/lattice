@@ -80,7 +80,7 @@ Support **two primary model families** (BERT encoder and Qwen3 decoder) as first
 3. **Mean pool vs last-token pool**: BERT embedding is the mean of all non-padding token representations. Qwen3 embedding is the last non-padding token (EOS position). These require different pooling implementations in `src/pool.rs`. Using a wrong pooling function silently produces vectors of the right shape but wrong quality.
 4. **QKV fusion at load time (Qwen3)**: `QwenLayerWeights` stores `fused_qkv: Vec<f32>` (Q+K+V rows concatenated). For BERT, Q/K/V are separate because `num_attention_heads == num_kv_heads` and the classical BERT implementation keeps them separate. Qwen3's GQA groups make fusion particularly effective (single GEMM produces all queries and fewer key/value vectors).
 5. **Matryoshka dimension truncation (Qwen3)**: Qwen3-Embedding supports outputting embeddings of variable dimension (e.g., 256, 512, 1024 instead of the full hidden_size). The model is trained with Matryoshka loss; truncating the output vector to the desired dimension before L2 normalization is sufficient.
-6. **Self-referential weight storage (BertModel)**: `BertModel` uses `mem::transmute` to extend slice lifetimes to `'static`. This is safe only because the `Box<SafetensorsFile>` backing store is declared before the weight slices in the struct (RFC 1857 drop order). A comment in `src/model/bert.rs` warns against reordering fields.
+6. **Self-referential weights in `BertModel`** borrow from a `Box<SafetensorsFile>`. In `crates/models/bert/src/bert.rs`, `mem::transmute` extends their lifetime to `'static`. Rust drops fields in declaration order (RFC 1857), so `weights` must precede `_safetensors` to drop the borrowed slices before their owner.
 
 ---
 
@@ -126,6 +126,12 @@ pooling are not unified by that session boundary. The negative consequence that 
 architecture needs its own forward pass refers to numerical execution, not a requirement to
 duplicate token-budget, cancellation, sampling-policy and output-stream control. ADR-090 decides
 that new driver explicitly; it does not infer authorization from this clarification or ADR-080.
+
+## Implementation status (2026-12-15)
+
+For choice 3, the [native service](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/native.rs#L520-L534) selects pooling by model. The [BERT mapping](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/model.rs#L329-L344) uses CLS for BGE and mean pooling for multilingual E5 and both MiniLM variants.
+
+For choice 4, BERT also fuses QKV. At [load time](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L406-L411) it [concatenates the query, key and value weights and biases](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L59-L83) for each layer. Both [single-text](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L833-L842) and [packed](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/models/bert/src/bert.rs#L1028-L1037) attention use those buffers.
 
 ## References
 

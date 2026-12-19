@@ -997,12 +997,9 @@ fn bench_attention_kernel(c: &mut Criterion) {
 // Packed-batch attention kernel benchmark
 //
 // `bench_attention_kernel` above exercises `multi_head_attention`, the
-// single-sequence per-head path. No other declared bench target in this crate
-// calls `multi_head_attention_batched`, the packed-batch path that
-// `BertModel::forward_batch` uses: the only route that reaches it is
-// `e2e_bench`, transitively and only at that binary's own input sizes, which
-// top out around 100 tokens. The group below is the direct caller that closes
-// that gap.
+// single-sequence per-head path. This group times the same packed kernel
+// that BERT calls with preallocated scratch. The end-to-end `e2e_bench`
+// batch groups include allocation, the rest of the encoder and pooling.
 //
 // It is not in any default bench workflow: `scripts/bench-ci.sh` and
 // `scripts/bench-gate.sh` both select `elementwise_cpu_bench` with no features,
@@ -1024,7 +1021,7 @@ fn bench_attention_kernel(c: &mut Criterion) {
 // `max_position_embeddings` limit.
 //
 // Requires `--features bench-internals` to reach
-// `multi_head_attention_batched`, which stays `pub(crate)` otherwise; the
+// the packed kernel through the facade. The
 // group itself is always registered (empty no-op body without the feature),
 // matching the `inference_perf` bench's convention for gated groups.
 // ---------------------------------------------------------------------------
@@ -1048,63 +1045,32 @@ fn bench_attention_batched_kernel(c: &mut Criterion) {
         // Primary axis: sequence length, single packed segment (batch=1),
         // sweeping the dispatch-bound short end through the arithmetic-bound
         // long end (see geometry note above).
-        for seq_len in [16usize, 32, 64, 128, 256, 384, 512] {
-            let cu_seqlens = vec![0usize, seq_len];
-            let total = seq_len;
-            let hidden_states = random_vec(total * HIDDEN_SIZE);
-            let mut q = vec![0.0f32; total * HIDDEN_SIZE];
-            let mut k = vec![0.0f32; total * HIDDEN_SIZE];
-            let mut v = vec![0.0f32; total * HIDDEN_SIZE];
-            let mut qkv = vec![0.0f32; total * HIDDEN_SIZE * 3];
-            let mut concat = vec![0.0f32; total * HIDDEN_SIZE];
-            let mut output = vec![0.0f32; total * HIDDEN_SIZE];
-
-            group.throughput(Throughput::Elements((NUM_HEADS * seq_len * seq_len) as u64));
-            group.bench_function(BenchmarkId::new("seq_len", seq_len), |b| {
-                b.iter(|| {
-                    multi_head_attention_batched(
-                        black_box(hidden_states.as_slice()),
-                        layer,
-                        black_box(fused_qkv_weight.as_slice()),
-                        black_box(fused_qkv_bias.as_slice()),
-                        black_box(cu_seqlens.as_slice()),
-                        HIDDEN_SIZE,
-                        NUM_HEADS,
-                        HEAD_DIM,
-                        &mut q,
-                        &mut k,
-                        &mut v,
-                        &mut qkv,
-                        &mut concat,
-                        &mut output,
-                        &NoopLoraHook,
-                        0,
-                    );
-                    black_box(output.as_slice());
-                });
-            });
-        }
-
+        let lengths = [16usize, 32, 64, 128, 256, 384, 512]
+            .into_iter()
+            .map(|len| (BenchmarkId::new("seq_len", len), 1, len));
         // Secondary axis: batch shape at a fixed representative seq_len
         // (mirrors `bench_batch_encoding_throughput`'s batch_size sweep at
-        // seq_len=32), confirming a multi-segment `cu_seqlens` batch reaches
-        // the same code path real callers (`BertModel::forward_batch`) use.
-        let batch_seq_len = 32usize;
-        for batch_size in [1usize, 4, 8, 16] {
-            let cu_seqlens: Vec<usize> = (0..=batch_size).map(|i| i * batch_seq_len).collect();
-            let total = batch_size * batch_seq_len;
+        // seq_len=32), using several equal-length packed segments.
+        let batches = [1usize, 4, 8, 16]
+            .into_iter()
+            .map(|size| (BenchmarkId::new("batch_size", size), size, 32));
+        for (id, batch_size, seq_len) in lengths.chain(batches) {
+            let cu_seqlens: Vec<_> = (0..=batch_size).map(|i| i * seq_len).collect();
+            let total = batch_size * seq_len;
             let hidden_states = random_vec(total * HIDDEN_SIZE);
-            let mut q = vec![0.0f32; total * HIDDEN_SIZE];
-            let mut k = vec![0.0f32; total * HIDDEN_SIZE];
-            let mut v = vec![0.0f32; total * HIDDEN_SIZE];
+            let mut q_head = vec![0.0; seq_len * HEAD_DIM];
+            let mut k_head = vec![0.0; seq_len * HEAD_DIM];
+            let mut v_all_t = vec![0.0; seq_len * HIDDEN_SIZE];
+            let mut scores = vec![0.0; seq_len * seq_len];
+            let mut context = vec![0.0; seq_len * HEAD_DIM];
             let mut qkv = vec![0.0f32; total * HIDDEN_SIZE * 3];
             let mut concat = vec![0.0f32; total * HIDDEN_SIZE];
             let mut output = vec![0.0f32; total * HIDDEN_SIZE];
 
             group.throughput(Throughput::Elements(
-                (batch_size * NUM_HEADS * batch_seq_len * batch_seq_len) as u64,
+                (batch_size * NUM_HEADS * seq_len * seq_len) as u64,
             ));
-            group.bench_function(BenchmarkId::new("batch_size", batch_size), |b| {
+            group.bench_function(id, |b| {
                 b.iter(|| {
                     multi_head_attention_batched(
                         black_box(hidden_states.as_slice()),
@@ -1115,12 +1081,14 @@ fn bench_attention_batched_kernel(c: &mut Criterion) {
                         HIDDEN_SIZE,
                         NUM_HEADS,
                         HEAD_DIM,
-                        &mut q,
-                        &mut k,
-                        &mut v,
                         &mut qkv,
                         &mut concat,
                         &mut output,
+                        &mut q_head,
+                        &mut k_head,
+                        &mut v_all_t,
+                        &mut scores,
+                        &mut context,
                         &NoopLoraHook,
                         0,
                     );

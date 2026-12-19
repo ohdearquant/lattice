@@ -12,6 +12,9 @@
 //! time, so the committed golden bytes are the behavior contract instead of
 //! a within-test before/after.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -165,13 +168,17 @@ fn write_single_file_fixture(model_dir: &Path) {
     write_safetensors(&model_dir.join("model.safetensors"), &fixture_tensors());
 }
 
-fn run_quantize_q4(model_dir: &Path, output_dir: &Path) {
-    let bin = env!("CARGO_BIN_EXE_quantize_q4");
-    let status = Command::new(bin)
-        .arg("--model-dir")
+fn quantize_q4_command(model_dir: &Path, output_dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quantize_q4"));
+    cmd.arg("--model-dir")
         .arg(model_dir)
         .arg("--output-dir")
-        .arg(output_dir)
+        .arg(output_dir);
+    cmd
+}
+
+fn run_quantize_q4(model_dir: &Path, output_dir: &Path) {
+    let status = quantize_q4_command(model_dir, output_dir)
         .status()
         .expect("spawn quantize_q4");
     assert!(status.success(), "quantize_q4 exited with {status}");
@@ -245,6 +252,151 @@ fn output_includes_source_config_json_verbatim() {
     let output_config = std::fs::read_to_string(output_dir.join("config.json"))
         .expect("quantized artifact includes config.json");
     assert_eq!(output_config, CONFIG_JSON);
+}
+
+fn snapshot(dir: &Path) -> BTreeMap<OsString, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let file = entry.unwrap();
+            (file.file_name(), fs::read(file.path()).unwrap())
+        })
+        .collect()
+}
+
+fn assert_dry_run(model: &Path, output: &Path) {
+    let run = quantize_q4_command(model, output)
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    assert!(log.contains("Tensors processed: 3"), "{log}");
+}
+
+fn assert_protected(model: &Path, output: &Path) {
+    let dir = if output.is_file() {
+        output.parent().unwrap()
+    } else {
+        output
+    };
+    let before = snapshot(dir);
+    assert_dry_run(model, output);
+    assert_eq!(snapshot(dir), before);
+    let run = quantize_q4_command(model, output).output().unwrap();
+    assert_refusal(run.status, &String::from_utf8_lossy(&run.stderr), output);
+    assert_eq!(snapshot(dir), before);
+}
+
+fn assert_refusal(status: std::process::ExitStatus, log: &str, path: &Path) {
+    assert_eq!(status.code(), Some(1), "{log}");
+    assert!(log.contains(path.to_string_lossy().as_ref()), "{log}");
+    assert!(log.contains("new or empty directory"), "{log}");
+}
+
+#[test]
+fn refuses_occupied_outputs_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    write_single_file_fixture(&model);
+    let occupied = dir.path().join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    let file = occupied.join(".keep");
+    fs::write(&file, b"keep").unwrap();
+    let original = snapshot(&model);
+    for output in [&occupied, &file, &model, &model.join("../model")] {
+        assert_protected(&model, output);
+    }
+    #[cfg(unix)]
+    {
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&model, &alias).unwrap();
+        assert_protected(&model, &alias);
+    }
+    assert_eq!(snapshot(&model), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_files_created_after_the_directory_check() {
+    use std::io::{self, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let model = tempfile::tempdir().unwrap();
+    write_single_file_fixture(model.path());
+    for file in [
+        "model_layers_0_mlp_gate_proj_weight.q4",
+        "model_layers_0_input_layernorm_weight.f16",
+        "quantize_index.json",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let target = dir.path().join(file);
+
+        // The first diagnostic follows config creation and precedes all tensor writes.
+        // Backpressure holds the real CLI there until the other writer has finished.
+        let (mut stderr, mut reader) = UnixStream::pair().unwrap();
+        stderr.set_nonblocking(true).unwrap();
+        let mut padding = io::repeat(b' ').take(8 << 20);
+        let full = io::copy(&mut padding, &mut stderr).unwrap_err();
+        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+        stderr.set_nonblocking(false).unwrap();
+        let timeout = Duration::from_secs(30);
+        reader.set_read_timeout(Some(timeout)).unwrap();
+        let mut child = quantize_q4_command(model.path(), dir.path())
+            .stderr(OwnedFd::from(stderr))
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !config.is_file() {
+            if child.try_wait().unwrap().is_some() || start.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("converter did not reach config creation for {file}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let planted = fs::File::create_new(&target).and_then(|mut f| f.write_all(b"other writer"));
+        let mut log = String::new();
+        let drain = reader.read_to_string(&mut log);
+        if drain.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        drain.unwrap();
+        planted.unwrap();
+        assert_refusal(status, log.trim_start(), &target);
+        assert_eq!(fs::read(&target).unwrap(), b"other writer");
+        assert_eq!(fs::read_to_string(config).unwrap(), CONFIG_JSON);
+    }
+}
+
+#[test]
+fn writes_once_to_new_or_empty_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    write_single_file_fixture(&model);
+    let original = snapshot(&model);
+    let new = dir.path().join("nested/out");
+    let empty = dir.path().join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert_dry_run(&model, &new);
+    assert_dry_run(&model, &empty);
+    assert!(!dir.path().join("nested").exists());
+    assert!(snapshot(&empty).is_empty());
+    for output in [&new, &empty] {
+        run_quantize_q4(&model, output);
+        assert_q4_matches_golden(output);
+        assert_eq!(
+            fs::read_to_string(output.join("config.json")).unwrap(),
+            CONFIG_JSON
+        );
+        assert!(output.join("quantize_index.json").is_file());
+        assert_protected(&model, output);
+    }
+    assert_eq!(snapshot(&model), original);
 }
 
 /// Parses the kept-tensor `.f16` output format `quantize_q4` writes: magic

@@ -3,8 +3,8 @@ import Foundation
 // MARK: - The `@@lattice {json}` event protocol
 //
 // CONTRACT shared between the Swift app and the Rust binaries' `--json` mode.
-// The Rust trainer/quantizer prints one line per event, prefixed with the sentinel
-// so it is unambiguous even amid other stdout:
+// train_grad_full emits human-readable lines, including its save receipt.
+// Keep decoding the structured training events for compatibility.
 //
 //   @@lattice {"ev":"train_step","step":420,"loss":0.6121,"lr":1.81e-4,"grad_norm":0.93,"tok_s":1820.0}
 //
@@ -21,6 +21,7 @@ enum LatticeEvent: Equatable {
     case quantLayer(QuantLayer)
     case quantDone(QuantDone)
     case genToken(GenToken)
+    case requestError(message: String, raw: String)
     case ready                        // chat_metal --serve: model fully loaded, serve loop ready
     case httpRequest(HttpRequest)     // lattice_serve: one event per HTTP request, after response
     case perplexity(Perplexity)   // eval_perplexity --json: one row per measurement label
@@ -31,7 +32,8 @@ enum LatticeEvent: Equatable {
 
     struct TrainStep: Codable, Equatable {
         var step: Int
-        var loss: Double
+        var loss: Double?
+        var sample: Int?
         var lr: Double?
         var grad_norm: Double?
         var tok_s: Double?
@@ -75,7 +77,7 @@ enum LatticeEvent: Equatable {
         var ttft_ms: Double?
         // Additive done-event stats (chat_metal + generate_lora). Older binaries omit them,
         // so all are optional and the parser tolerates their absence.
-        var prompt_tokens: Int?   // input (prompt) tokens the engine actually prefilled
+        var prompt_tokens: Int?   // full input length, including any reused prefix
         var gen_tokens: Int?      // total tokens generated this turn
         var total_ms: Double?     // total prefill + decode wall time in ms
     }
@@ -110,6 +112,15 @@ enum LatticeEvent: Equatable {
     //
     // `dims` and `count` are required. `cosine` and `preview` carry the payload
     // matrices; both may be absent for very large batches to keep the line bounded.
+    // With `--token-counts` (text only) the event also carries
+    //   "token_counts":[{"before_truncation":12,"embedded":12}, ...]
+    // one row per text in input order, counting special tokens. A row whose `embedded` is
+    // smaller than `before_truncation` was cut to the model's length limit.
+    struct TokenCount: Codable, Equatable {
+        var before_truncation: Int
+        var embedded: Int
+    }
+
     struct EmbedDone: Codable, Equatable {
         /// Model identifier as reported by the binary (e.g. "bge-small-en-v1.5").
         var model: String?
@@ -117,12 +128,15 @@ enum LatticeEvent: Equatable {
         var dims: Int
         /// Number of embeddings produced in this batch (required).
         var count: Int
+        var images: Int?
         /// Pairwise cosine-similarity matrix [count × count]. Absent for large batches.
         var cosine: [[Double]]?
         /// Preview vectors — first 8 floats of each embedding. Absent for large batches.
         var preview: [[Double]]?
         /// Wall-clock milliseconds for this batch.
         var ms: Double?
+        /// Input and embedded token counts per text, present when requested with `--token-counts`.
+        var token_counts: [TokenCount]?
     }
 
     // MARK: - DownloadDone event (embed --download-only --json)
@@ -143,15 +157,18 @@ enum LatticeEvent: Equatable {
     //
     // CONTRACT:
     //   @@lattice {"ev":"http_request","method":"POST","route":"/v1/chat/completions",
-    //              "status":200,"tokens":926,"dur_ms":8432.5,"stream":true}
+    //              "status":200,"tokens":926,"prompt_tokens":38,"dur_ms":8432.5,"stream":true}
     //
     // Emitted once per HTTP request after the response (including full SSE stream) is complete.
-    // `tokens` is null for non-generating routes (GET /health, GET /v1/models, GET /).
+    // `tokens` counts output tokens and is null for routes that generate nothing (GET /health,
+    // GET /v1/models, GET /, POST /v1/embeddings). `prompt_tokens` counts input tokens where the
+    // route measured them; an embeddings request can carry it on a refusal too.
     struct HttpRequest: Codable, Equatable {
         var method: String
         var route: String
         var status: Int
-        var tokens: Int?    // nil for non-generating routes
+        var tokens: Int?    // output tokens; nil for routes that generate nothing
+        var prompt_tokens: Int?
         var dur_ms: Double
         var stream: Bool
     }
@@ -159,6 +176,7 @@ enum LatticeEvent: Equatable {
 
 /// Tagged envelope used to peek the `ev` discriminator before decoding the full payload.
 private struct EventTag: Codable { var ev: String }
+private struct RequestError: Decodable { let msg: String }
 
 enum LatticeEventParser {
     /// Parse a single raw stdout/stderr line into an event.
@@ -167,7 +185,7 @@ enum LatticeEventParser {
     ///   1. `@@lattice {json}` sentinel — structured JSON protocol (future --json mode).
     ///   2. Human-readable stdout patterns emitted by today's binaries (fallback).
     ///   3. Anything else → `.status(line)` so the UI can display it as a log line.
-    static func parse(line rawLine: String) -> LatticeEvent? {
+    static func parse(line rawLine: String, quant: QuantAccumulator = QuantAccumulator()) -> LatticeEvent? {
         let line = stripANSI(rawLine.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !line.isEmpty else { return nil }
 
@@ -177,7 +195,7 @@ enum LatticeEventParser {
         }
 
         // --- Path 2: human-readable fallback ---
-        if let ev = HumanLineParser.parse(line) { return ev }
+        if let ev = HumanLineParser.parse(line, quant: quant) { return ev }
 
         // --- Path 3: raw status ---
         return .status(line)
@@ -191,12 +209,19 @@ enum LatticeEventParser {
         guard let tag = try? decoder.decode(EventTag.self, from: data) else { return .unknown(jsonText) }
 
         switch tag.ev {
-        case "train_step":  return (try? decoder.decode(LatticeEvent.TrainStep.self, from: data)).map(LatticeEvent.trainStep) ?? .unknown(jsonText)
+        case "train_step":
+            guard let step = try? decoder.decode(LatticeEvent.TrainStep.self, from: data), step.loss != nil else {
+                return .unknown(jsonText)
+            }
+            return .trainStep(step)
         case "train_eval":  return (try? decoder.decode(LatticeEvent.TrainEval.self, from: data)).map(LatticeEvent.trainEval) ?? .unknown(jsonText)
         case "train_done":  return (try? decoder.decode(LatticeEvent.TrainDone.self, from: data)).map(LatticeEvent.trainDone) ?? .unknown(jsonText)
         case "quant_layer": return (try? decoder.decode(LatticeEvent.QuantLayer.self, from: data)).map(LatticeEvent.quantLayer) ?? .unknown(jsonText)
         case "quant_done":  return (try? decoder.decode(LatticeEvent.QuantDone.self, from: data)).map(LatticeEvent.quantDone) ?? .unknown(jsonText)
         case "gen_token":   return (try? decoder.decode(LatticeEvent.GenToken.self, from: data)).map(LatticeEvent.genToken) ?? .unknown(jsonText)
+        case "error":
+            guard let error = try? decoder.decode(RequestError.self, from: data) else { return .unknown(jsonText) }
+            return .requestError(message: error.msg, raw: jsonText)
         case "ready":        return .ready
         case "http_request": return (try? decoder.decode(LatticeEvent.HttpRequest.self, from: data)).map(LatticeEvent.httpRequest) ?? .unknown(jsonText)
         case "perplexity":   return (try? decoder.decode(LatticeEvent.Perplexity.self, from: data)).map(LatticeEvent.perplexity) ?? .unknown(jsonText)
@@ -267,29 +292,16 @@ final class QuantAccumulator {
             verdict: self.verdict, max_abs: self.maxAbs, est_ppl_delta: nil
         ))
     }
-
-    func reset() {
-        beforeMB = nil; afterMB = nil; ratio = nil; maxAbs = nil; verdict = nil
-    }
 }
-
-/// Shared per-process accumulator.  RunHandle is one-process-per-instance, so we
-/// keep a single thread-local-style global here; the main-thread delivery in RunHandle
-/// means there is no data race.
-private var _quantAccumulator = QuantAccumulator()
-
-/// Reset the shared quant accumulator at the start of every quantization run.
-/// Called by the Store layer before launching a new quant subprocess.
-func resetQuantAccumulator() { _quantAccumulator.reset() }
 
 enum HumanLineParser {
     // MARK: Entry point
 
-    static func parse(_ line: String) -> LatticeEvent? {
+    static func parse(_ line: String, quant: QuantAccumulator = QuantAccumulator()) -> LatticeEvent? {
         if let ev = parseTrainStep(line)   { return ev }
         if let ev = parseTrainDone(line)   { return ev }
         if let ev = parseQuantLayer(line)  { return ev }
-        if let ev = parseQuantSummary(line){ return ev }
+        if let ev = parseQuantSummary(line, quant) { return ev }
         return nil
     }
 
@@ -301,39 +313,28 @@ enum HumanLineParser {
     // Without validation:
     //   "  step    0  train NLL: 4.1234"
     //   "  step   10  train NLL: 3.80  (delta from base: -0.32)"
-    static let reTrainStepFull = try? NSRegularExpression(
-        pattern: #"^\s*step\s+(\d+)\s+train NLL:\s*([0-9]+(?:\.[0-9]+)?)\s+held-out NLL:\s*([0-9]+(?:\.[0-9]+)?)"#
+    static let reTrainStep = try? NSRegularExpression(
+        pattern: #"^\s*step\s+([0-9]+)\s+(?:train|sample ([0-9]+)) NLL:\s*([0-9]+(?:\.[0-9]+)?)(?:\s+held-out NLL:\s*([0-9]+(?:\.[0-9]+)?))?(?:\s+\([^)]+\))?$"#
     )
-    static let reTrainStepNoVal = try? NSRegularExpression(
-        pattern: #"^\s*step\s+(\d+)\s+train NLL:\s*([0-9]+(?:\.[0-9]+)?)"#
+    static let reTrainBaseline = try? NSRegularExpression(
+        pattern: #"^\s*step\s+([0-9]+)\s+(?:held-out NLL:\s*([0-9]+(?:\.[0-9]+)?)\s+)?\(train scoring off\)$"#
     )
 
     private static func parseTrainStep(_ line: String) -> LatticeEvent? {
-        // Full variant first (with held-out NLL).
-        if let m = reTrainStepFull?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
-            guard let stepR  = Range(m.range(at: 1), in: line),
-                  let lossR  = Range(m.range(at: 2), in: line),
-                  let valR   = Range(m.range(at: 3), in: line),
-                  let step   = Int(line[stepR]),
-                  let loss   = Double(line[lossR]),
-                  let valLoss = Double(line[valR]) else { return nil }
-            return .trainStep(LatticeEvent.TrainStep(
-                step: step, loss: loss, lr: nil, grad_norm: nil, tok_s: nil,
-                val_loss: valLoss, eta_s: nil
-            ))
+        guard line.hasPrefix("step") else { return nil }
+        let baseline = line.hasSuffix("(train scoring off)")
+        let pattern = baseline ? reTrainBaseline : reTrainStep
+        guard let match = pattern?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return nil }
+        func field(_ i: Int) -> Substring? {
+            Range(match.range(at: i), in: line).map { line[$0] }
         }
-        // No-val variant.
-        if let m = reTrainStepNoVal?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
-            guard let stepR = Range(m.range(at: 1), in: line),
-                  let lossR = Range(m.range(at: 2), in: line),
-                  let step  = Int(line[stepR]),
-                  let loss  = Double(line[lossR]) else { return nil }
-            return .trainStep(LatticeEvent.TrainStep(
-                step: step, loss: loss, lr: nil, grad_norm: nil, tok_s: nil,
-                val_loss: nil, eta_s: nil
-            ))
-        }
-        return nil
+        guard let step = field(1).flatMap({ Int($0) }) else { return nil }
+        let sample = baseline ? nil : field(2).flatMap { Int($0) }
+        let loss = baseline ? nil : field(3).flatMap { Double($0) }
+        let held = field(baseline ? 2 : 4).flatMap { Double($0) }
+        guard baseline || field(2) == nil || sample != nil,
+              loss?.isFinite != false, held?.isFinite != false else { return nil }
+        return .trainStep(.init(step: step, loss: loss, sample: sample, val_loss: held))
     }
 
     // MARK: - train_grad_full done lines
@@ -351,6 +352,9 @@ enum HumanLineParser {
     )
 
     private static func parseTrainDone(_ line: String) -> LatticeEvent? {
+        if line.hasPrefix("saved adapter ("), let end = line.range(of: ") → ") {
+            return .trainDone(.init(saved: String(line[end.upperBound...])))
+        }
         guard line.hasPrefix("===") && line.contains("done:") else { return nil }
 
         if let m = reDoneFull?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
@@ -444,7 +448,7 @@ enum HumanLineParser {
     static let reRatio      = try? NSRegularExpression(pattern: #"(?:Ratio|Compression):\s*([0-9]+(?:\.[0-9]+)?)x"#)
     static let reForwardEquiv = try? NSRegularExpression(pattern: #"Forward-equiv:.*max_abs=([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)(?:.*tol=([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?))?"#)
 
-    private static func parseQuantSummary(_ line: String) -> LatticeEvent? {
+    private static func parseQuantSummary(_ line: String, _ quant: QuantAccumulator) -> LatticeEvent? {
         let ns = NSRange(line.startIndex..., in: line)
 
         if let m = reInputSize?.firstMatch(in: line, range: ns),
@@ -452,19 +456,19 @@ enum HumanLineParser {
            let uR = Range(m.range(at: 2), in: line),
            let v  = Double(line[vR]) {
             let mb = String(line[uR]) == "GB" ? v * 1024.0 : v
-            return _quantAccumulator.update(beforeMB: mb)
+            return quant.update(beforeMB: mb)
         }
         if let m = reOutputSize?.firstMatch(in: line, range: ns),
            let vR = Range(m.range(at: 1), in: line),
            let uR = Range(m.range(at: 2), in: line),
            let v  = Double(line[vR]) {
             let mb = String(line[uR]) == "GB" ? v * 1024.0 : v
-            return _quantAccumulator.update(afterMB: mb)
+            return quant.update(afterMB: mb)
         }
         if let m = reRatio?.firstMatch(in: line, range: ns),
            let vR = Range(m.range(at: 1), in: line),
            let v  = Double(line[vR]) {
-            return _quantAccumulator.update(ratio: v)
+            return quant.update(ratio: v)
         }
         if let m = reForwardEquiv?.firstMatch(in: line, range: ns),
            let vR = Range(m.range(at: 1), in: line),
@@ -475,7 +479,7 @@ enum HumanLineParser {
                let tol  = Double(line[tolR]) {
                 derived = v <= tol ? "PASS" : "FAIL"
             }
-            return _quantAccumulator.update(maxAbs: v, verdict: derived)
+            return quant.update(maxAbs: v, verdict: derived)
         }
         return nil
     }
@@ -490,10 +494,10 @@ func _latticeParserSelfTest() -> Bool {
     var ok = true
 
     let r1 = LatticeEventParser.parse(line: "  step    5  train NLL: 3.9876  held-out NLL: 4.4321  (train d -0.1358)")
-    if case .trainStep(let s) = r1, s.step == 5, abs(s.loss - 3.9876) < 1e-9, s.val_loss == 4.4321 {} else { ok = false }
+    if case .trainStep(let s) = r1, s.step == 5, abs((s.loss ?? .nan) - 3.9876) < 1e-9, s.val_loss == 4.4321 {} else { ok = false }
 
     let r2 = LatticeEventParser.parse(line: "  step    0  train NLL: 4.1234")
-    if case .trainStep(let s) = r2, s.step == 0, abs(s.loss - 4.1234) < 1e-9, s.val_loss == nil {} else { ok = false }
+    if case .trainStep(let s) = r2, s.step == 0, abs((s.loss ?? .nan) - 4.1234) < 1e-9, s.val_loss == nil {} else { ok = false }
 
     let r3 = LatticeEventParser.parse(line: "=== done: train 4.1234\u{2192}3.1234 (-1.0000)  |  held-out 4.5678\u{2192}4.1000 (-0.4678)  in 12.3s ===")
     if case .trainDone(let d) = r3, let b = d.base_nll, abs(b - 4.1234) < 1e-9,

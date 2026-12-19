@@ -11,6 +11,7 @@ extend-exclude = [
     "crates/inference/tests/fixtures/gemma4/tokenizer/**",
     "crates/inference/tests/fixtures/paddleocr_vl/tokenizer/**",
     "crates/serve/tests/fixtures/systemone_decider_0_8b/label_table.json",
+    "crates/models/inkling2/tests/fixtures/inkling2_synthetic_logits.txt",
     "crates/inference/benchmarks/golden_logits/**",
     "crates/embed/tests/fixtures/**",
     "docs/bench_results/**",
@@ -25,7 +26,9 @@ extend-exclude = [
 # `caf.u.e9.`: a French word spelled with a Unicode escape for its final e-acute in a tokenizer pre-tokenization
 # test string; the checker reads the three letters before the escape as a misspelled word. Matches only that
 # escaped spelling.
-extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", 'caf.u.e9.']
+# `</thi\nnk>`: a Studio chat test splits the `</think>` close tag with an escaped newline to check that a
+# broken tag is not read as a boundary; the checker reads `thi` as a misspelled word. Matches only that split tag.
+extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", 'caf.u.e9.', '</thi\\nnk>']
 
 [default.extend-words]
 # Domain vocabulary and established abbreviations, not misspellings:

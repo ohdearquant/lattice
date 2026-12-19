@@ -58,8 +58,9 @@ on:
 # other's queue: GitHub cancels a PENDING run whenever another run enters its
 # group, even with cancel-in-progress false, so two different trigger kinds
 # sharing one group could still replace each other while queued.
+# Group main pushes by commit so earlier commits keep their queued runs.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -233,6 +234,9 @@ jobs:
 
   ci:
     name: CI
+    # Dev and test binaries need assertions, but CI never ships their debug symbols.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
@@ -301,6 +305,8 @@ jobs:
   # spending runner time executing.
   feature-matrix:
     name: feature-matrix
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
@@ -536,6 +542,9 @@ jobs:
       # tests, which moved here from lattice-tune with the module.
       - name: fann — online-router (build + run tests)
         run: cargo test -p lattice-fann --features online-router --lib
+      - name: fann — scalar online-router tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo test --locked -p lattice-fann --lib --no-default-features --features online-router
       # lattice-inference's OWN `mixture` feature is a different feature from the
       # lattice-tune one two steps above, and nothing here used to enable it, so
       # crates/router/src/mixture.rs (the AdapterRouter gate) was compiled by
@@ -2080,6 +2089,7 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: assert selected compiler is 1.93.1
         run: rustc --version | grep -F 1.93.1
@@ -2512,13 +2522,14 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: semver-checks
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # metal-gpu does not compile on Linux and must stay off; default-features
       # keeps the check to each crate's own `[features] default = [...]` set
       # rather than the action's heuristic all-features-ish default, which
       # would otherwise try to turn on optional platform-gated features.
       - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2
         with:
-          package: lattice-fann,lattice-transport,lattice-inference,lattice-embed,lattice-tune
+          package: lattice-fann,lattice-transport,lattice-inference,lattice-embed,lattice-tune,lattice-serve
           feature-group: default-features
       # Pure observer, added after the gate above and byte-for-byte unable to
       # change its verdict. Under 0.x semver a workspace minor bump (e.g.

@@ -5,7 +5,7 @@ import SwiftUI
 //
 // Single-mode chat interface.
 //
-// Layout (inside ScreenScaffold):
+// Layout within the Chat tab
 //   • TRANSCRIPT — scrollable column of ChatTurn bubbles, max-width 920pt.
 //   • COMPOSER   — rounded TextEditor with Send/Stop as a 30×30 in-composer button.
 //
@@ -51,7 +51,7 @@ private struct TypingDots: View {
     }
 }
 
-// File-scoped byte formatter for the model-bar meta + hero subline (GB-scale model sizes).
+// File-scoped byte formatter for the hero subline (GB-scale model sizes).
 private let chatByteFormatter: ByteCountFormatter = {
     let f = ByteCountFormatter()
     f.allowedUnits = [.useMB, .useGB]
@@ -63,12 +63,6 @@ private let chatByteFormatter: ByteCountFormatter = {
 
 struct ChatScreen: View {
     @Bindable var store: AppStore
-
-    /// When embedded in the MainColumn (the redesigned shell), the column already supplies the
-    /// model header + residency + new-chat/settings affordances, so the in-screen `chatModelBar`
-    /// is suppressed to avoid a duplicate model strip. The settings inspector stays reachable from
-    /// the column header's gear. Defaults to the standalone layout (own model bar).
-    var embedded: Bool = false
 
     // MARK: Local state (ephemeral; does NOT need to survive navigation)
 
@@ -84,19 +78,26 @@ struct ChatScreen: View {
     // MARK: Store-backed derived helpers
 
     // CPU mode (generate_lora): bf16 only — generate_lora loads from_safetensors.
-    // GPU mode (chat_metal): bf16 + q4 — Metal path supports both formats.
+    // GPU mode (chat_metal): bf16, plain Q4 and rotated Q4.
     // Embedding models are never generative; excluded in both modes.
-    private var chatModels: [ModelInfo] {
-        if store.chatUseGPU {
-            store.models.filter { $0.format == .bf16 || $0.format == .q4 }
-        } else {
-            store.models.filter { $0.format == .bf16 }
-        }
+    var chatModels: [ModelInfo] { store.models.filter { $0.supportsChat(useGPU: store.chatUseGPU) } }
+
+    var selectedModel: ModelInfo? {
+        guard let model = store.model(named: store.chatSelectedModelName),
+              model.supportsChat(useGPU: store.chatUseGPU) else { return nil }
+        return model
     }
 
-    private var selectedModel: ModelInfo? {
-        if let m = chatModels.first(where: { $0.name == store.chatSelectedModelName }) { return m }
-        return chatModels.first
+    var metalChoice: ModelInfo? {
+        guard !store.chatUseGPU, let model = store.model(named: store.chatSelectedModelName),
+              !model.isEmbedding, model.format.isQuantized else { return nil }
+        return model
+    }
+
+    var pickerNames: [String] {
+        var names = chatModels.map(\.name)
+        if let metalChoice { names.append(metalChoice.name) }
+        return names
     }
 
     // isRunning: true while a single-mode run is in-flight.
@@ -105,60 +106,59 @@ struct ChatScreen: View {
     }
 
     private var canSend: Bool {
-        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isRunning
+        guard let model = selectedModel, store.jobsRunning == 0 else { return false }
+        if let adapter = store.chatAdapter, !model.chatAdapters.contains(adapter) { return false }
+        return !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: Body
 
-    var body: some View {
+    private var conversation: some View {
         VStack(spacing: 0) {
-            if !embedded {
-                chatModelBar
-                Rectangle()
-                    .fill(Theme.Palette.hairline)
-                    .frame(height: 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("CHAT STREAM")
+                    .font(Theme.Fonts.sectionLabel)
+                    .textCase(.uppercase)
+                    .tracking(Theme.Space.labelTracking)
+                    .foregroundStyle(Theme.Palette.textTertiary)
+                Text(store.chatUseGPU ? "Metal · resident session" : "CPU · local generation")
+                    .font(Theme.Fonts.caption)
+                    .foregroundStyle(Theme.Palette.textTertiary)
             }
-            if embedded {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("CHAT STREAM")
-                        .font(Theme.Fonts.sectionLabel)
-                        .textCase(.uppercase)
-                        .tracking(Theme.Space.labelTracking)
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                    Text("Resident session")
-                        .font(Theme.Fonts.caption)
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                }
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.vertical, Theme.Space.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Theme.Palette.hairline.frame(height: 1)
-            }
-            transcriptArea
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.vertical, Theme.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Theme.Palette.hairline.frame(height: 1)
+            transcriptArea.frame(minHeight: 0, maxHeight: .infinity).clipped()
             composerBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Theme.Palette.canvas)
-        .inspector(isPresented: $store.inspectorPresented) {
-            settingsInspector
-                // Fixed width, not a resizable range. The inspector holds greedy full-width
-                // content (status pills with Spacers, the Load button); auto-sizing to that
-                // content within a min/ideal/max range has no single stable width, so the
-                // column oscillated every time layout re-ran (the 1 Hz memory tick re-triggered
-                // it). A fixed column cannot resize itself.
-                .inspectorColumnWidth(320)
+    }
+
+    var body: some View {
+        // Constrain the native split view to the space below the tools, even for an empty chat.
+        GeometryReader { space in
+            conversation.frame(height: space.size.height)
+                .inspector(isPresented: $store.inspectorPresented) {
+                    settingsInspector
+                        // Fixed width, not a resizable range. The inspector holds greedy full-width
+                        // content (status pills with Spacers, the Load button); auto-sizing to that
+                        // content within a min/ideal/max range has no single stable width, so the
+                        // column oscillated every time layout re-ran (the 1 Hz memory tick re-triggered
+                        // it). A fixed column cannot resize itself.
+                        .inspectorColumnWidth(320)
+                }
         }
         .onAppear { applyDefaults() }
         .onChange(of: store.models) { _, _ in applyDefaults() }
-        .onChange(of: store.chatSelectedModelName) { _, _ in
+        .onChange(of: selectedModel?.id) { _, _ in
             // Picking a different model resets the sampling knobs to that model's recommended
             // defaults (from its generation_config.json). Manual edits hold until the next switch.
             if let model = selectedModel { applySamplingDefaults(for: model) }
         }
         .onChange(of: store.chatUseGPU) { _, _ in
-            // Backend toggle changes the eligible model set (CPU drops Q4) — re-validate
-            // the selection so the picker never shows a model that isn't in chatModels.
+            // A Q4 copy stays selectable on CPU so switching back to GPU restores the same target.
             applyDefaults()
         }
         .onChange(of: store.liveRun?.genText) { _, newText in
@@ -177,101 +177,18 @@ struct ChatScreen: View {
         }
     }
 
-    // MARK: - Model bar  (always-visible "what am I talking to, and is it fast")
-
-    private var chatModelBar: some View {
-        HStack(spacing: Theme.Space.md) {
-            // Residency dot: generating (accent) · loaded in GPU memory (green) · ready (idle)
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-
-            // Model picker — borderless menu so it reads as a title, not a boxed control
-            Menu {
-                ForEach(chatModels) { m in
-                    Button {
-                        store.chatSelectedModelName = m.name
-                    } label: {
-                        if m.name == selectedModel?.name {
-                            Label(m.name, systemImage: "checkmark")
-                        } else {
-                            Text(m.name)
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(selectedModel?.name ?? "No model")
-                        .font(Theme.Fonts.bodyStrong)
-                        .foregroundStyle(Theme.Palette.ink)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Theme.Palette.textTertiary)
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(chatModels.count <= 1)
-
-            // Quiet meta: params · size · residency — the fit + local story, inline
-            if let m = selectedModel {
-                Text(metaLine(m))
-                    .font(Theme.Fonts.caption)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-            }
-
-            Spacer(minLength: Theme.Space.md)
-
-            // Backend — compact CPU/GPU. Full sampling/generation knobs live in the inspector.
-            Picker("", selection: Binding(
-                get: { store.chatUseGPU ? "GPU" : "CPU" },
-                set: { store.chatUseGPU = ($0 == "GPU") }
-            )) {
-                Text("CPU").tag("CPU")
-                Text("GPU").tag("GPU")
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .fixedSize()
-            .help("CPU bf16 or GPU Metal")
-
-            // New conversation
-            Button { newConversation() } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Theme.Palette.textSecondary)
-            }
-            .buttonStyle(.plain)
-            .disabled(store.chatTurns.isEmpty)
-            .help("New conversation")
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .frame(height: 48)
-        .background(Theme.Palette.canvas)
-    }
-
-    // Residency color for the model-bar dot.
-    private var statusColor: Color {
-        if isRunning { return Theme.Palette.signal }
-        if store.chatUseGPU && store.isChatSessionWarm { return Theme.Palette.success }
-        return Theme.Palette.idle
-    }
-
-    // params · size · residency — honest, compact. "loaded" only when this exact model is warm.
-    private func metaLine(_ model: ModelInfo) -> String {
-        var parts: [String] = []
-        if let p = model.params { parts.append(p) }
-        parts.append(chatByteFormatter.string(fromByteCount: model.sizeBytes))
-        if !FileManager.default.fileExists(atPath: model.path.path) {
-            parts.append("not found")
-        } else if store.chatUseGPU && store.isChatSessionWarm && store.chatWarmModelName == model.name {
-            parts.append("loaded")
-        }
-        return parts.joined(separator: " · ")
-    }
-
     // MARK: - Settings inspector (inline; binds directly to store)
+
+    private func inspectorHeading(_ title: Text, top: CGFloat = Theme.Space.lg) -> some View {
+        title
+            .font(Theme.Fonts.sectionLabel)
+            .tracking(Theme.Space.labelTracking)
+            .foregroundStyle(Theme.Palette.textTertiary)
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.top, top)
+            .padding(.bottom, Theme.Space.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     @ViewBuilder
     private var settingsInspector: some View {
@@ -296,25 +213,13 @@ struct ChatScreen: View {
 
                 // ── TARGET ──────────────────────────────────────────────────────────
 
-                Text("TARGET")
-                    .font(Theme.Fonts.sectionLabel)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.bottom, Theme.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                inspectorHeading(Text("TARGET"), top: 0)
 
                 VStack(spacing: 0) {
                     // Model picker — menu (may have many options; segmented would overflow)
-                    ParamRowMenu(
-                        label: "Model",
-                        options: chatModels.map(\.name),
-                        selection: Binding(
-                            get: { store.chatSelectedModelName },
-                            set: { store.chatSelectedModelName = $0 }
-                        )
-                    )
-                    .disabled(chatModels.count <= 1)
+                    let names = pickerNames
+                    ParamRowMenu(label: "Model", options: names, selection: $store.chatSelectedModelName)
+                        .disabled(names.isEmpty || (names.count == 1 && names.first == store.chatSelectedModelName))
 
                     // Backend — segmented CPU/GPU (two options; segmented is correct)
                     ParamRowPicker(
@@ -335,7 +240,7 @@ struct ChatScreen: View {
                         // the weights finish loading. Gate the resident state on the loading flag so
                         // "LOADED" never shows while the model is still streaming off disk.
                         let modelLoading = store.isChatModelLoading
-                        let selectedLoaded = (warmName == model.name) && !modelLoading
+                        let selectedLoaded = store.loadedForChat(model)
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 GatePill(exists ? .pass : .fail, label: exists ? "ON DISK" : "NOT FOUND")
@@ -365,7 +270,7 @@ struct ChatScreen: View {
                                     Text("IN MEMORY")
                                         .font(Theme.Fonts.cell)
                                         .foregroundStyle(Theme.Palette.inkDim)
-                                    Text(warmName)
+                                    Text(warmName + " · " + store.residentWeights).lineLimit(1)
                                         .font(Theme.Fonts.readout)
                                         .foregroundStyle(selectedLoaded ? Theme.Palette.signal : Theme.Palette.ink)
                                     Spacer()
@@ -383,9 +288,9 @@ struct ChatScreen: View {
                         // doesn't pay the multi-second cold model load. GPU mode only; the CPU path
                         // is a one-shot subprocess with no persistent session to warm.
                         if store.chatUseGPU {
-                            let canLoad = !modelLoading && !selectedLoaded && !isRunning
+                            let canLoad = !modelLoading && !selectedLoaded && store.jobsRunning == 0
                             Button {
-                                if let cfg = warmGenConfig() { store.warmChatSession(cfg) }
+                                store.warmChatSession(store.chatConfig(for: model))
                             } label: {
                                 HStack(spacing: 6) {
                                     if modelLoading {
@@ -429,14 +334,7 @@ struct ChatScreen: View {
 
                 // ── THINK ──────────────────────────────────────────────────────────
 
-                Text("THINK")
-                    .font(Theme.Fonts.sectionLabel)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.top, Theme.Space.lg)
-                    .padding(.bottom, Theme.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                inspectorHeading(Text("THINK"))
 
                 VStack(spacing: 0) {
                     // Think on/off — when off, a closed <think></think> is injected so the model
@@ -446,13 +344,10 @@ struct ChatScreen: View {
                             .font(Theme.Fonts.bodyStrong)
                             .foregroundStyle(Theme.Palette.textPrimary)
                         Spacer()
-                        Toggle("", isOn: Binding(
-                            get: { store.chatEnableThinking },
-                            set: { store.chatEnableThinking = $0 }
-                        ))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(Theme.Palette.signal)
+                        Toggle("", isOn: $store.chatEnableThinking)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(Theme.Palette.signal)
                     }
                     .frame(height: Theme.Space.rowHeightComfortable)
                     .padding(.horizontal, Theme.Space.lg)
@@ -478,90 +373,39 @@ struct ChatScreen: View {
 
                 // ── DECODE PARAMS ──────────────────────────────────────────────────
 
-                Text("DECODE")
-                    .font(Theme.Fonts.sectionLabel)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.top, Theme.Space.lg)
-                    .padding(.bottom, Theme.Space.sm)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                inspectorHeading(Text("DECODE"))
 
                 VStack(spacing: 0) {
                     // Temperature — real flag: --temperature (default 0.7)
-                    ParamRowField(
-                        label: "Temperature",
-                        text: Binding(
-                            get: { store.chatTempText },
-                            set: { store.chatTempText = $0 }
-                        ),
-                        placeholder: "0.7"
-                    )
+                    ParamRowField(label: "Temperature", text: $store.chatTempText, placeholder: "0.7")
 
                     // Top-k — real flag: --top-k (default 50)
-                    ParamRowField(
-                        label: "Top-k",
-                        text: Binding(
-                            get: { store.chatTopKText },
-                            set: { store.chatTopKText = $0 }
-                        ),
-                        placeholder: "50"
-                    )
+                    ParamRowField(label: "Top-k", text: $store.chatTopKText, placeholder: "50")
 
                     // Top-p — real flag: --top-p (default 0.9)
-                    ParamRowField(
-                        label: "Top-p",
-                        text: Binding(
-                            get: { store.chatTopPText },
-                            set: { store.chatTopPText = $0 }
-                        ),
-                        placeholder: "0.9"
-                    )
+                    ParamRowField(label: "Top-p", text: $store.chatTopPText, placeholder: "0.9")
 
                     // Repetition penalty — real flag: --repetition-penalty (default 1.1)
-                    ParamRowField(
-                        label: "Rep penalty",
-                        text: Binding(
-                            get: { store.chatRepPenaltyText },
-                            set: { store.chatRepPenaltyText = $0 }
-                        ),
-                        placeholder: "1.1"
-                    )
+                    ParamRowField(label: "Rep penalty", text: $store.chatRepPenaltyText, placeholder: "1.1")
 
                     // Max tokens — real flag: --max-tokens (default 2048 answer budget)
-                    ParamRowField(
-                        label: "Max tokens",
-                        text: Binding(
-                            get: { store.chatMaxTokensText },
-                            set: { store.chatMaxTokensText = $0 }
-                        ),
-                        placeholder: "2048"
-                    )
+                    ParamRowField(label: "Max tokens", text: $store.chatMaxTokensText, placeholder: "2048")
 
                     // Seed — real flag: --seed (empty = non-deterministic)
-                    ParamRowField(
-                        label: "Seed",
-                        text: Binding(
-                            get: { store.chatSeedText },
-                            set: { store.chatSeedText = $0 }
-                        ),
-                        placeholder: "random"
-                    )
+                    ParamRowField(label: "Seed", text: $store.chatSeedText, placeholder: "random")
                 }
                 .instrumentPanel()
                 .padding(.horizontal, Theme.Space.lg)
 
                 // ── NOTE CARD ──────────────────────────────────────────────────────
-                // True statement: the serve loop resets KV state per turn — there is no
-                // cross-turn prefix cache. The GUI shows what the engine actually receives.
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("NO CROSS-TURN PROMPT CACHE")
+                    Text("Conversation history")
                         .font(Theme.Fonts.sectionLabel)
                         .textCase(.uppercase)
                         .tracking(Theme.Space.labelTracking)
                         .foregroundStyle(Theme.Palette.textTertiary)
-                    Text("Each turn is explicit. The GUI shows what the Rust engine actually receives.")
+                    Text("Chat includes earlier messages. Metal can reuse work when the prompt starts the same way. The count covers the whole prompt.")
                         .font(Theme.Fonts.caption)
                         .foregroundStyle(Theme.Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -626,46 +470,38 @@ struct ChatScreen: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-                .frame(maxHeight: .infinity)
-                .layoutPriority(-1)
+        VStack(spacing: Theme.Space.lg) {
+            Image(systemName: "circle.hexagongrid.fill")
+                .font(.system(size: 32, weight: .regular))
+                .foregroundStyle(Theme.Palette.signal)
 
-            VStack(spacing: Theme.Space.lg) {
-                Image(systemName: "circle.hexagongrid.fill")
-                    .font(.system(size: 32, weight: .regular))
-                    .foregroundStyle(Theme.Palette.signal)
-
-                VStack(spacing: 6) {
-                    Text(selectedModel?.name ?? "No model loaded")
-                        .font(Theme.Fonts.display(22, .bold))
-                        .foregroundStyle(Theme.Palette.ink)
-                        .multilineTextAlignment(.center)
-                    Text(heroSubline)
-                        .font(Theme.Fonts.body)
-                        .foregroundStyle(Theme.Palette.textSecondary)
-                        .multilineTextAlignment(.center)
-                }
-
-                if selectedModel != nil {
-                    exampleChips
-                } else {
-                    Button("Get a model") { store.getModelsPresented = true }
-                        .buttonStyle(LatticePrimaryButtonStyle())
-                        .padding(.top, Theme.Space.xs)
-                }
+            VStack(spacing: 6) {
+                Text(selectedModel?.name ?? metalChoice?.name ?? "No model loaded")
+                    .font(Theme.Fonts.display(22, .bold))
+                    .foregroundStyle(Theme.Palette.ink)
+                    .multilineTextAlignment(.center)
+                Text(heroSubline)
+                    .font(Theme.Fonts.body)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    .multilineTextAlignment(.center)
             }
-            .frame(maxWidth: 480)
-            .padding(.horizontal, Theme.Space.xl)
 
-            Spacer(minLength: 0)
-                .frame(maxHeight: .infinity)
+            if selectedModel != nil || metalChoice != nil {
+                exampleChips
+            } else {
+                Button("Get a model") { store.getModelsPresented = true }
+                    .buttonStyle(LatticePrimaryButtonStyle())
+                    .padding(.top, Theme.Space.xs)
+            }
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: 480)
+        .padding(.horizontal, Theme.Space.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // Subline under the model name: params · size · "private and offline" — honest, no theater.
     private var heroSubline: String {
+        if metalChoice != nil { return "Select GPU below to chat with this Q4 copy." }
         guard let m = selectedModel else {
             return "Add a model to start chatting locally. Private and offline, no account."
         }
@@ -773,6 +609,9 @@ struct ChatScreen: View {
                     .font(Theme.Fonts.sectionLabel)
                     .tracking(Theme.Space.labelTracking)
                     .foregroundStyle(Theme.Palette.textSecondary)
+                Text(turn.retryConfig?.weightsLabel ?? "Base")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.inkDim)
+                    .lineLimit(1).truncationMode(.middle).help(turn.retryConfig?.adapter?.weightFile?.path ?? "Base weights")
             }
 
             if !turn.thinkingText.isEmpty {
@@ -885,8 +724,8 @@ struct ChatScreen: View {
                     .foregroundStyle(Theme.Palette.error)
             }
 
-            // Hardware label while generating, before tok/s is known.
-            if turn.tokensPerSecond == nil, let label = turn.inferenceLabel, turn.status == .running {
+            // Keep the label when a run has no rate to report.
+            if turn.tokensPerSecond == nil, let label = turn.inferenceLabel {
                 Text(label)
                     .font(Theme.Fonts.caption)
                     .foregroundStyle(Theme.Palette.textTertiary)
@@ -899,28 +738,29 @@ struct ChatScreen: View {
     }
 
     // Honest per-turn telemetry as pills: hardware tag (plain) · tok/s (accent) · prompt · reasoning
-    // (only when > 0) · reply · total. No "cached" pill — there is no cross-turn prefix cache.
+    // (only when > 0) · reply · total. The done event omits the reuse count.
     @ViewBuilder
     private func metricsRow(_ turn: ChatTurn) -> some View {
         if let tps = turn.tokensPerSecond {
-            HStack(spacing: 6) {
-                if let label = turn.inferenceLabel {
-                    metricPill(hardwareTag(label), highlighted: false)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if let label = turn.inferenceLabel {
+                        metricPill(label, highlighted: false)
+                    }
+                    metricPill(tpsText(tps), highlighted: true)
+                    if let pt = turn.promptTokens {
+                        metricPill("\(pt.formatted()) prompt", highlighted: false)
+                    }
+                    if let rt = turn.reasoningTokens, rt > 0 {
+                        metricPill("\(rt.formatted()) reasoning", highlighted: false)
+                    }
+                    if let rp = turn.responseTokens {
+                        metricPill("\(rp.formatted()) reply", highlighted: false)
+                    }
+                    if let ms = turn.totalMs {
+                        metricPill(String(format: "%.1f s", ms / 1000.0), highlighted: false)
+                    }
                 }
-                metricPill(tpsText(tps), highlighted: true)
-                if let pt = turn.promptTokens {
-                    metricPill("\(pt.formatted()) prompt", highlighted: false)
-                }
-                if let rt = turn.reasoningTokens, rt > 0 {
-                    metricPill("\(rt.formatted()) reasoning", highlighted: false)
-                }
-                if let rp = turn.responseTokens {
-                    metricPill("\(rp.formatted()) reply", highlighted: false)
-                }
-                if let ms = turn.totalMs {
-                    metricPill(String(format: "%.1f s", ms / 1000.0), highlighted: false)
-                }
-                Spacer(minLength: 0)
             }
             .padding(.top, 2)
         }
@@ -958,7 +798,7 @@ struct ChatScreen: View {
                                      help: "Regenerate") {
                     retryTurn(turn: turn, config: cfg)
                 }
-                .disabled(isRunning)
+                .disabled(store.jobsRunning > 0)
             }
             Spacer(minLength: 0)
         }
@@ -982,19 +822,13 @@ struct ChatScreen: View {
         .help(help)
     }
 
-    private func retryButton(_ turn: ChatTurn, _ cfg: ChatGenConfig) -> some View {
+    private func retryButton(_ turn: ChatTurn, _ cfg: GenConfig) -> some View {
         Button { retryTurn(turn: turn, config: cfg) } label: {
             Label("Retry", systemImage: "arrow.clockwise")
                 .font(Theme.Fonts.caption)
         }
         .buttonStyle(LatticeSecondaryButtonStyle())
-        .disabled(isRunning)
-    }
-
-    private func hardwareTag(_ label: String) -> String {
-        if label.hasPrefix("GPU") { return "GPU" }
-        if label.hasPrefix("CPU") { return "CPU" }
-        return label
+        .disabled(store.jobsRunning > 0)
     }
 
     private func tpsText(_ tps: Double) -> String {
@@ -1005,6 +839,7 @@ struct ChatScreen: View {
 
     private var composerBar: some View {
         VStack(spacing: 8) {
+            weightsPicker
             composerField
             composerFooter
         }
@@ -1013,6 +848,39 @@ struct ChatScreen: View {
         .padding(.horizontal, Theme.Space.lg)
         .padding(.vertical, Theme.Space.md)
         .background(Theme.Palette.canvas)
+    }
+
+    @ViewBuilder private var weightsPicker: some View {
+        let choices = selectedModel?.chatAdapters ?? []
+        if !choices.isEmpty || store.chatAdapter != nil {
+            HStack(spacing: 12) {
+                Menu {
+                    Button("Base weights") { store.chatAdapter = nil }
+                    Divider()
+                    ForEach(choices) { adapter in
+                        Button { store.chatAdapter = adapter } label: {
+                            Label(adapter.name, systemImage: adapter == store.chatAdapter ? "checkmark" : "square.stack")
+                        }
+                    }
+                } label: {
+                    Label(store.chatAdapter?.name ?? "Base weights", systemImage: "square.stack.3d.up")
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .frame(maxWidth: 220, alignment: .leading).disabled(store.jobsRunning > 0)
+                .help(store.chatAdapter?.weightFile?.path ?? "Choose a LoRA for this model")
+                .accessibilityLabel("Chat weights")
+                Text("Changing weights reloads the model on the next message.")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.inkDim)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+        }
+        if let selected = store.chatAdapter, !choices.contains(selected) {
+            Text("“\(selected.name)” is unavailable for this model. Choose a compatible adapter or Base weights.")
+                .foregroundStyle(Theme.Palette.error).fixedSize(horizontal: false, vertical: true)
+        } else if let error = store.chatLoadError {
+            Text(error).foregroundStyle(Theme.Palette.error).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     // The field holds the text area plus an inline control cluster — reasoning toggle, CPU/GPU
@@ -1060,7 +928,7 @@ struct ChatScreen: View {
 
     private var composerPlaceholder: String {
         if let name = selectedModel?.name { return "Message \(name)…" }
-        return "Message…"
+        return metalChoice == nil ? "Message…" : "Select GPU to use this Q4 copy…"
     }
 
     // Reasoning on/off — when off, a closed <think></think> is injected so the model answers
@@ -1189,16 +1057,14 @@ struct ChatScreen: View {
 
     // MARK: - Actions
 
-    private func applyDefaults() {
-        if store.chatSelectedModelName.isEmpty ||
-           chatModels.first(where: { $0.name == store.chatSelectedModelName }) == nil {
-            let target = store.targetModel
-            if let t = target, t.format == .bf16 {
-                store.chatSelectedModelName = t.name
-            } else {
-                store.chatSelectedModelName = chatModels.first?.name ?? ""
-            }
-        }
+    func applyDefaults() {
+        guard selectedModel == nil else { return }
+        if metalChoice != nil { return }
+        var choices = chatModels
+        if choices.isEmpty { choices = store.models.filter { $0.supportsChat(useGPU: true) } }
+        let target = store.targetModel?.id
+        let preferred = choices.first { $0.id == target }
+        store.chatSelectedModelName = (preferred ?? choices.first)?.name ?? ""
     }
 
     /// Load a model's recommended sampling defaults from its `generation_config.json` whenever
@@ -1211,55 +1077,11 @@ struct ChatScreen: View {
 
         // Resolve generation_config.json: the model dir first, then the bf16 sibling for Q4
         // models that don't ship the file alongside the weights.
-        let base = model.name
-            .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-            .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-        var dirs = [model.path]
-        if base != model.name {
-            dirs.append(LatticeBridge.modelCacheDir.appendingPathComponent(base, isDirectory: true))
-        }
-        let configURL = dirs
-            .map { $0.appendingPathComponent("generation_config.json") }
-            .first { FileManager.default.fileExists(atPath: $0.path) }
-
-        guard let url = configURL,
-              let data = try? Data(contentsOf: url),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return }
+        guard let json = model.generationSettings else { return }
 
         if let t = json["temperature"] as? Double { store.chatTempText = trimNumber(t) }
         if let k = json["top_k"] as? Int { store.chatTopKText = String(k) }
         if let p = json["top_p"] as? Double { store.chatTopPText = trimNumber(p) }
-    }
-
-    /// Build a prompt-less GenConfig for the selected GPU model, used to warm the serve session
-    /// from the Load button. Mirrors `send()`'s model + tokenizer resolution (Q4 tokenizer lives
-    /// in the bf16 sibling). Returns nil when GPU mode is off or no model is selected.
-    private func warmGenConfig() -> GenConfig? {
-        guard store.chatUseGPU, let model = selectedModel else { return nil }
-        let tokenizerDirURL: URL? = {
-            guard model.format == .q4 else { return nil }
-            let baseName = model.name
-                .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-            let siblingURL = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-            let tokenizerJSON = siblingURL.appendingPathComponent("tokenizer.json")
-            return FileManager.default.fileExists(atPath: tokenizerJSON.path) ? siblingURL : nil
-        }()
-        return GenConfig(
-            modelDir: model.path,
-            model: nil,
-            tokenizerDir: tokenizerDirURL,
-            adapterPath: nil,
-            prompt: "",
-            maxTokens: 1,
-            seed: nil,
-            temperature: 0.7,
-            topK: 50,
-            topP: 0.9,
-            repetitionPenalty: 1.0,
-            useGPU: true
-        )
     }
 
     /// Format a sampling value without float noise: 1.0 -> "1.0", 0.95 -> "0.95", 0.7 -> "0.7".
@@ -1288,21 +1110,6 @@ struct ChatScreen: View {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if copiedTurnID == turnID { copiedTurnID = nil }
         }
-    }
-
-    /// Compose the per-turn metrics readout. Returns nil until the turn is finalized (tok/s known),
-    /// so a half-empty line never flashes mid-stream. "cached" is always 0: there is no cross-turn
-    /// prefix cache — the serve loop resets KV state every request — and that is shown honestly.
-    private func statsLine(_ turn: ChatTurn) -> String? {
-        guard let tps = turn.tokensPerSecond else { return nil }
-        var parts: [String] = [String(format: "%.1f tok/s", tps)]
-        if let pt = turn.promptTokens { parts.append("\(pt) in") }
-        parts.append("\(turn.cachedInputTokens) cached")
-        if let rt = turn.reasoningTokens, rt > 0 { parts.append("\(rt) reasoning") }
-        if let rp = turn.responseTokens { parts.append("\(rp) reply") }
-        if let ms = turn.totalMs { parts.append(String(format: "%.1fs total", ms / 1000.0)) }
-        if let label = turn.inferenceLabel { parts.append(label) }
-        return parts.joined(separator: "  ·  ")
     }
 
     /// Build ChatML from completed turns (single-mode history as context).
@@ -1334,7 +1141,7 @@ struct ChatScreen: View {
 
     private func send() {
         let rawUserText = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawUserText.isEmpty, !isRunning else { return }
+        guard canSend, let model = selectedModel else { return }
 
         let temperature = Double(store.chatTempText) ?? 0.7
         let maxTokens = Int(store.chatMaxTokensText) ?? 256
@@ -1348,83 +1155,34 @@ struct ChatScreen: View {
             return n > 0 ? n : nil
         }()
         let chatMLPrompt = renderChatML(newUserText: rawUserText, enableThinking: store.chatEnableThinking)
-        let useGPU = store.chatUseGPU
 
-        // For Q4 models on the GPU path: the tokenizer lives in the bf16 sibling directory.
-        // The GPU binary (chat_metal) requires --tokenizer-dir when the model dir has no
-        // tokenizer.json. CPU path (generate_lora) ignores this flag.
-        let tokenizerDirURL: URL? = {
-            guard useGPU, let model = selectedModel, model.format == .q4 else { return nil }
-            // The bf16 sibling is the same name without a "-q4" / "-quarot" suffix.
-            let modelName = model.name
-            let baseName = modelName
-                .replacingOccurrences(of: "-q4", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: "-quarot", with: "", options: .caseInsensitive)
-            let siblingURL = LatticeBridge.modelCacheDir.appendingPathComponent(baseName, isDirectory: true)
-            let tokenizerJSON = siblingURL.appendingPathComponent("tokenizer.json")
-            return FileManager.default.fileExists(atPath: tokenizerJSON.path) ? siblingURL : nil
-        }()
+        var cfg = store.chatConfig(for: model)
+        cfg.prompt = chatMLPrompt
+        cfg.maxTokens = maxTokens
+        cfg.seed = seed
+        cfg.temperature = temperature
+        cfg.topK = topK
+        cfg.topP = topP
+        cfg.repetitionPenalty = repetitionPenalty
+        cfg.reasoningBudget = reasoningBudget
 
-        // Honest hardware label — snapshotted at send time, never changes after dispatch.
-        // "GPU Metal q4" / "GPU Metal bf16" / "CPU bf16"
-        let inferenceLabel: String = {
-            if useGPU {
-                let fmtTag = (selectedModel?.format == .q4) ? "q4" : "bf16"
-                return "GPU Metal \(fmtTag)"
-            } else {
-                return "CPU bf16"
-            }
-        }()
-
-        // Snapshot GenConfig for Retry (plain types; no URL reference needed)
-        let retryCfg = ChatGenConfig(
-            modelDirPath: selectedModel?.path.path,
-            model: selectedModel == nil ? (store.chatSelectedModelName.isEmpty ? nil : store.chatSelectedModelName) : nil,
-            tokenizerDirPath: tokenizerDirURL?.path,
-            adapterFilePath: nil,
-            prompt: chatMLPrompt,
-            maxTokens: maxTokens,
-            seed: seed,
-            temperature: temperature,
-            topK: topK,
-            topP: topP,
-            repetitionPenalty: repetitionPenalty,
-            useGPU: useGPU
-        )
-
-        var turn = ChatTurn(prompt: rawUserText)
-        turn.modelName = selectedModel?.name
-        turn.retryConfig = retryCfg
-        turn.inferenceLabel = inferenceLabel
         // Thinking-on prefills an open <think> into the prompt (renderChatML), so a truncated
         // reasoning stream is tagless. Snapshot the mode so finalization treats such a stream
         // as unfinished reasoning rather than the answer (prevents history poisoning).
-        turn.prefilledOpenThink = store.chatEnableThinking
+        let turn = model.chatTurn(prompt: rawUserText, config: cfg, thinking: store.chatEnableThinking)
         let turnID = turn.id
         store.chatTurns.append(turn)
         store.chatAwaitingTurnID = turnID
 
         composerText = ""
 
-        let cfg = GenConfig(
-            modelDir: selectedModel?.path,
-            model: selectedModel == nil ? (store.chatSelectedModelName.isEmpty ? nil : store.chatSelectedModelName) : nil,
-            tokenizerDir: tokenizerDirURL,
-            adapterPath: nil,
-            prompt: chatMLPrompt,
-            maxTokens: maxTokens,
-            seed: seed,
-            temperature: temperature,
-            topK: topK,
-            topP: topP,
-            repetitionPenalty: repetitionPenalty,
-            reasoningBudget: reasoningBudget,
-            useGPU: useGPU
-        )
+        launchTurn(turnID, cfg)
+    }
 
+    private func launchTurn(_ turnID: UUID, _ cfg: GenConfig) {
         // GPU Metal path: use the persistent serve session (model stays warm between turns).
         // CPU path: keep using the one-shot generate_lora subprocess (unchanged).
-        let run = useGPU ? store.runChatGPU(cfg) : store.runGenerate(cfg)
+        let run = cfg.useGPU ? store.runChatGPU(cfg) : store.runGenerate(cfg)
 
         // Resolve via the run's own completion hook so the turn lands even if the user navigates
         // away from Chat before generation finishes (the .onChange handlers only fire while
@@ -1442,44 +1200,19 @@ struct ChatScreen: View {
     }
 
     /// Retry a failed/empty turn with its original GenConfig.
-    private func retryTurn(turn: ChatTurn, config: ChatGenConfig) {
-        guard !isRunning else { return }
+    private func retryTurn(turn: ChatTurn, config: GenConfig) {
+        guard store.jobsRunning == 0 else { return }
         guard let idx = store.chatTurns.firstIndex(where: { $0.id == turn.id }) else { return }
 
         // Reset in-place to running state
         store.chatTurns[idx].responseText = ""
+        store.chatTurns[idx].thinkingText = ""
         store.chatTurns[idx].status = .running
         store.chatTurns[idx].errorMessage = nil
         store.chatTurns[idx].tokensPerSecond = nil
         store.chatAwaitingTurnID = turn.id
 
-        let modelDir: URL? = config.modelDirPath.flatMap { URL(fileURLWithPath: $0) }
-        let tokenizerDir: URL? = config.tokenizerDirPath.flatMap { URL(fileURLWithPath: $0) }
-        let adapterPath: URL? = config.adapterFilePath.flatMap { URL(fileURLWithPath: $0) }
-        let cfg = GenConfig(
-            modelDir: modelDir,
-            model: config.model,
-            tokenizerDir: tokenizerDir,
-            adapterPath: adapterPath,
-            prompt: config.prompt,
-            maxTokens: config.maxTokens,
-            seed: config.seed,
-            temperature: config.temperature,
-            topK: config.topK,
-            topP: config.topP,
-            repetitionPenalty: config.repetitionPenalty,
-            useGPU: config.useGPU
-        )
-
-        // GPU Metal path: use the persistent serve session (model stays warm between turns).
-        // CPU path: keep using the one-shot generate_lora subprocess (unchanged).
-        let run = config.useGPU ? store.runChatGPU(cfg) : store.runGenerate(cfg)
-        run.onComplete = { [turnID = turn.id] completed in
-            self.resolveTurn(id: turnID, from: completed, status: completed.status)
-        }
-        if run.status == .failed {
-            resolveTurn(id: turn.id, from: run, status: .failed)
-        }
+        launchTurn(turn.id, config)
     }
 
     private func resolveTurn(id turnID: UUID, from run: LiveRun, status: RunStatus) {
@@ -1503,6 +1236,9 @@ struct ChatScreen: View {
                                                    prefilledOpenThink: store.chatTurns[idx].prefilledOpenThink)
             thinkingText = parsed.thinking
             responseText = parsed.response
+        } else if status == .failed {
+            thinkingText = ""
+            responseText = wasUserStopped ? "Stopped." : ""
         } else {
             thinkingText = ""
             let cleaned = run.log
@@ -1510,11 +1246,7 @@ struct ChatScreen: View {
                 .joined(separator: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
 
-            if cleaned.isEmpty && status == .failed {
-                responseText = wasUserStopped ? "Stopped." : ""
-            } else {
-                responseText = cleaned
-            }
+            responseText = cleaned
         }
 
         store.chatTurns[idx].responseText = responseText
@@ -1527,8 +1259,8 @@ struct ChatScreen: View {
         }
 
         // Surface engine error for failed turns with no output.
-        if store.chatTurns[idx].status == .failed && responseText.isEmpty {
-            let errorLine = run.log
+        if store.chatTurns[idx].status == .failed {
+            let errorLine = run.failureReason ?? run.log
                 .filter { !$0.hasPrefix("$ ") }
                 .last { line in
                     let lo = line.lowercased()
@@ -1538,7 +1270,8 @@ struct ChatScreen: View {
                 }
                 ?? run.log.filter { !$0.hasPrefix("$ ") }.last
                 ?? "Generation failed to start."
-            store.chatTurns[idx].errorMessage = errorLine
+            let file = store.chatTurns[idx].retryConfig?.adapter?.weightFile?.lastPathComponent
+            store.chatTurns[idx].errorMessage = file.map { errorLine.contains($0) ? errorLine : $0 + " · " + errorLine } ?? errorLine
         }
 
         if status == .done || wasUserStopped {

@@ -2,7 +2,7 @@
 
 **Status**: Proposed\
 **Date**: 2026-11-26\
-**Crates**: lattice-compute, lattice-model-qwen35, lattice-serve\
+**Crates**: lattice-compute, lattice-model-qwen35, lattice-serve, lattice-model-qwen3-embedding (Amendment 1)\
 **Depends on**: ADR-098
 
 ## Context
@@ -72,3 +72,47 @@ costs is the widening work on every product, and that cost has to be measured be
   packed copy beside the model's bf16 matrices. The memory saving is the f32 CPU forward's alone.
 - `WeightMatrix` replaces `Vec<f32>` as the field type of the matrices it covers. Callers that read a matrix as a
   slice use `as_f32()` (f32 store only) or `to_f32()` (either store).
+
+## Amendment 1 (2026-12-17): the Qwen3-Embedding CPU path
+
+Qwen3-Embedding-0.6B's published checkpoint stores its matrices as BF16. The CPU loader widens the projection matrices
+into one f32 owner, and resident memory after load is about 2,420,356 KiB, or 2.3 GiB (#2796), close to four bytes
+per parameter. The token table is already held as its bf16 bits and widened one row per token.
+
+1. `CpuWeightStore` becomes a load option of `QwenModel` (lattice-model-qwen3-embedding). The default is `F32`;
+   `from_directory` and every existing constructor keep it. The option is selected in the model crate only: nothing in
+   lattice-embed or a service configuration selects `Bf16` in this change. Exposing it there is a later change, made
+   after the numbers in point 5, with its own amendment line.
+2. Under `Bf16`, the four projection matrices of each layer that the CPU forward multiplies (fused Q/K/V, output, fused
+   gate/up, down) are held as bf16 bits when the checkpoint stores them as BF16, and their products run through
+   `matmul_bt_bf16` with scratch owned by the forward buffers. Norms stay f32. The token table keeps its current
+   handling under both stores.
+3. `Bf16` is a CPU-only store. A load under `Bf16` that would build the Metal forward pass refuses with an error that
+   names the f32 store and `LATTICE_NO_GPU`, and a WGPU forward built from such a model refuses the same way. On a Mac
+   this means a build with Metal support refuses `Bf16` unless `LATTICE_NO_GPU` is set, because that build otherwise
+   runs the layers on Metal; set `LATTICE_NO_GPU=1` or use a build without Metal support to load `Bf16`. Neither
+   backend is skipped silently or fed weights widened at upload; widening at upload needs its own amendment and
+   measurements.
+4. The load reports what it held, in the line form of decision 5.
+5. These thresholds were registered before any measurement. The shape microbench (`bench_bf16_projection_shapes`) on
+   the benchmark host continues the work only if the bf16 sum over the four products is at most 1.5 times the f32 sum
+   at 32 rows. Before the option merges: resident memory after load, in fresh processes in interleaved order on the
+   published 0.6B checkpoint, at least 40% lower under `Bf16` than under `F32`; embeddings within the bound the
+   existing Qwen3-Embedding parity tests use (bit identity is observed, not promised, as in decision 7); and the encode
+   time from a paired run quoted beside the memory figure. The raw rows of each of these measurements are committed
+   under `docs/bench_results/adr-107-qwen3-embedding/`, with the change that cites them.
+
+**Measured (2026-12-17).** These figures are from an Apple M4 with the published Qwen3-Embedding-0.6B checkpoint; the
+method and raw records are in `docs/bench_results/adr-107-qwen3-embedding/`. The shape microbench put the bf16 sum at
+32 rows at 1.387 to 1.407 times the f32 sum over three runs, inside the 1.5 limit. Over six interleaved pairs in fresh
+processes:
+
+- Resident memory after load was 40.6% lower under `Bf16` than under `F32`. The median reduction was 0.40577 against
+  the registered 0.40, a margin of 0.006.
+- The embeddings were bit-identical to those of the `F32` store.
+- Encoding was 22% slower (median ratio 1.220).
+- The load peak fell by 26%, from 3.36 GB to 2.48 GB. Under both stores it stayed 1.19 GB above the settled figure.
+
+A caller choosing `Bf16` gives up about a fifth of CPU encode throughput for about two fifths of the settled weight
+memory. The 40% threshold passes with little room, so a later change that adds resident f32 state under `Bf16` has to
+measure against it again.

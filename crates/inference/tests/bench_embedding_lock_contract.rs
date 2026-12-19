@@ -108,7 +108,7 @@ fn sensitive(tokens: proc_macro2::TokenStream) -> bool {
     tokens.into_iter().any(|token| match token {
         proc_macro2::TokenTree::Ident(id) => matches!(
             id.to_string().as_str(),
-            "model" | "_gpu_lock" | "gpu_test_lock" | "encode"
+            "model" | "_gpu_lock" | "gpu_test_lock" | "encode" | "encode_identified_uncached"
         ),
         proc_macro2::TokenTree::Group(group) => sensitive(group.stream()),
         proc_macro2::TokenTree::Literal(literal) => {
@@ -168,7 +168,7 @@ impl<'ast> Visit<'ast> for Work {
         visit::visit_expr_call(self, call);
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        if call.method == "encode" {
+        if call.method == "encode_identified_uncached" {
             if path_is(&call.receiver, &["model"]) {
                 self.bad |= self.deferred > 0 || !call.attrs.is_empty();
                 self.encodes += 1;
@@ -176,6 +176,7 @@ impl<'ast> Visit<'ast> for Work {
                 self.other_encodes += 1;
             }
         }
+        self.other_encodes += usize::from(call.method == "encode");
         visit::visit_expr_method_call(self, call);
     }
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
@@ -293,9 +294,19 @@ fn benchmark_qwen_encode_keeps_the_measurement_guard() {
 #[test]
 fn benchmark_qwen_contract_rejects_real_source_mutations() {
     let guard = "            #[cfg(all(target_os = \"macos\", feature = \"metal-gpu\"))]\n            let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n";
-    let encode = "            let _ = model.encode(\"warmup\").unwrap();";
+    let encode = "            let _ = model.encode_identified_uncached(\"warmup\").unwrap();";
     assert!(SOURCE.contains(guard) && SOURCE.contains(encode));
     for mutated in [
+        SOURCE.replacen(
+            encode,
+            &format!("{encode}\n            other.encode(\"warmup\");"),
+            1,
+        ),
+        SOURCE.replace(
+            "model.encode_identified_uncached(text)",
+            "model.encode(text)",
+        ),
+        SOURCE.replacen("encode_identified_uncached", "encode", 1),
         SOURCE.replacen(guard, "", 1),
         SOURCE.replacen("feature = \"metal-gpu\"", "feature = \"other\"", 1),
         SOURCE.replacen(guard, &format!("{guard}            drop(_gpu_lock);\n"), 1),
@@ -306,19 +317,19 @@ fn benchmark_qwen_contract_rejects_real_source_mutations() {
         ),
         SOURCE.replacen(
             encode,
-            "            let _ = other.encode(\"warmup\").unwrap();",
+            "            let _ = other.encode_identified_uncached(\"warmup\").unwrap();",
             1,
         ),
         SOURCE.replacen(encode, "", 1),
         SOURCE.replacen(encode, &format!("{encode}\n{encode}"), 1),
         SOURCE.replacen(
             encode,
-            &format!("{encode}\n            other.encode(\"warmup\");"),
+            &format!("{encode}\n            other.encode_identified_uncached(\"warmup\");"),
             1,
         ),
         SOURCE.replacen(
             encode,
-            "            let _ = || model.encode(\"warmup\");",
+            "            let _ = || model.encode_identified_uncached(\"warmup\");",
             1,
         ),
         SOURCE.replacen(

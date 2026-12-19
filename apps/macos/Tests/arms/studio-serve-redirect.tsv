@@ -1,0 +1,2 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/ServeController.swift	(300..<400).contains(reply.status)	(303..<400).contains(reply.status)	ServeTests/testRedirectAndUnboundedBodiesCannotSucceed

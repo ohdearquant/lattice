@@ -63,7 +63,7 @@ struct ParamRowField: View {
             // Recessed input well: a fill + border distinguish an editable field from a
             // read-only readout (which is a bare Text on the same hairline row). The border
             // brightens to the signal accent on focus so the edit target is unmistakable.
-            TextField(placeholder, text: $text)
+            TextField(placeholder, text: $text).accessibilityLabel(Text(label))
                 .font(Theme.Fonts.readout)
                 .foregroundStyle(Theme.Palette.ink)
                 .monospacedDigit()
@@ -192,7 +192,7 @@ struct ParamRowStepper: View {
             Text(label)
                 .instrumentLabel()
             Spacer()
-            TextField("", text: $text)
+            TextField("", text: $text).accessibilityLabel(Text(label))
                 .font(Theme.Fonts.readout)
                 .foregroundStyle(Theme.Palette.ink)
                 .monospacedDigit()
@@ -213,7 +213,7 @@ struct ParamRowStepper: View {
                     .foregroundStyle(Theme.Palette.inkDim)
             }
             if step > 0 {
-                Stepper("", value: $value, in: range, step: step)
+                Stepper("", value: $value, in: range, step: step).accessibilityLabel(Text(label))
                     .labelsHidden()
             }
         }
@@ -267,7 +267,7 @@ struct ParamRowPicker: View {
                     Text(opt).tag(opt)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.segmented).accessibilityLabel(Text(label))
             .frame(maxWidth: 200)
             .labelsHidden()
         }
@@ -305,7 +305,7 @@ struct ParamRowMenu: View {
                     Text(opt).tag(opt)
                 }
             }
-            .pickerStyle(.menu)
+            .pickerStyle(.menu).accessibilityLabel(Text(label))
             .labelsHidden()
             .font(Theme.Fonts.readout)
             .fixedSize()

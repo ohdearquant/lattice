@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -646,6 +647,8 @@ def _run_required_gate(
     gate_id: str,
     selector_values: dict[str, str],
     result_values: dict[str, str] | None = None,
+    *,
+    event_name: str = "pull_request",
 ) -> subprocess.CompletedProcess[str]:
     contents = workflow.read_text(encoding="utf-8")
     step = _workflow_step(_workflow_job(contents, gate_id), "Resolve gate")
@@ -661,13 +664,15 @@ def _run_required_gate(
             return "success"
         if expression.startswith(selector_prefix):
             return selector_values.get(expression.removeprefix(selector_prefix), "")
+        if expression in ("needs.parity.outputs.cpu", "needs.parity.outputs.metal"):
+            return (result_values or {}).get(expression.rsplit(".", 1)[1], "success")
         if expression.startswith("needs.") and expression.endswith(".result"):
             job = expression.removeprefix("needs.").removesuffix(".result")
             return (result_values or {}).get(job, "success")
         if expression == "github.event.pull_request.draft":
             return "false"
         if expression == "github.event_name":
-            return "pull_request"
+            return event_name
         raise AssertionError(f"unhandled gate expression: {expression}")
 
     script = re.sub(r"\$\{\{\s*([^}]+?)\s*\}\}", expression_value, script)
@@ -803,6 +808,115 @@ class ChangedFilesTests(unittest.TestCase):
             ["crates/fann/src/change.rs", "docs/followup.md"],
         )
 
+    def test_studio_member_scope_and_retired_api_scan(self) -> None:
+        scripts = self.repo / "scripts"
+        scripts.mkdir()
+        (scripts / "affected_packages.py").write_bytes((_ROOT / "scripts/affected_packages.py").read_bytes())
+        for name in ("lint-rust-fmt-coverage.sh", "lint-docs.sh"):
+            tool = scripts / name
+            tool.write_text('#!/bin/sh\necho "${0##*/}${*:+ $*}"\n', encoding="utf-8")
+            tool.chmod(0o755)
+        scan = "test -p lattice-inference --test legacy_generate_removed"
+        retired = "lattice_inference" + "::generate"
+        cargo = scripts / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  metadata\\ *) echo \'{"workspace_root":".","workspace_members":["serve"],'
+            '"packages":[{"id":"serve","name":"serve","dependencies":[],'
+            '"manifest_path":"crates/serve/Cargo.toml"}]}\' ;;\n'
+            '  fmt\\ *) echo "$*" ;;\n'
+            '  clippy\\ *) echo "$*"; exit 19 ;;\n'
+            f'  "{scan}") echo "$*"; if git grep -Fq "{retired}" -- apps/macos/scripts; then exit 7; fi ;;\n'
+            '  *) exit 23 ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+
+        def check(base, head, scope, ref="integration/studio", event="pull_request", code=0):
+            with self.subTest(base=base, head=head, ref=ref, event=event, code=code):
+                result = subprocess.run(
+                    ["sh", str(_ROOT / "scripts/ci-scoped.sh"), base, head],
+                    cwd=self.repo,
+                    env={
+                        **os.environ,
+                        "PATH": f"{scripts}:{os.environ['PATH']}",
+                        "GITHUB_EVENT_NAME": event,
+                        "GITHUB_BASE_REF": ref,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 19 if scope == "--workspace" else code, result)
+                self.assertIn(f"scope: {scope}\n", result.stdout)
+                lines = result.stdout.splitlines()
+                self.assertIn("fmt --all -- --check", lines)
+                self.assertIn("lint-rust-fmt-coverage.sh --selftest", lines)
+                self.assertIn("lint-rust-fmt-coverage.sh", lines)
+                self.assertIn("lint-docs.sh", lines)
+                self.assertEqual(lines.count(scan), int(scope == "STUDIO"))
+                self.assertEqual("Scoped CI Passed" in result.stdout, scope != "--workspace" and code == 0)
+                self.assertEqual("clippy --workspace -- -D warnings" in result.stdout, scope == "--workspace")
+
+        base = self._commit("README.md", "base")
+        source = "apps/macos/Sources/LatticeStudio/Screens/ChatScreen.swift"
+        app = self._commit(source, "chat")
+        self._commit("apps/macos/Tests/LatticeStudioTests/ChatAdapterTests.swift", "test")
+        self._commit("apps/macos/DESIGN.md", "design")
+        docs = self._commit("apps/macos/INSTALL.md", "install")
+        check(base, app, "STUDIO")
+        check(base, docs, "STUDIO")
+        check(app, app, "NONE")
+        for ref in ("main", "integration/other", "integration/studio-extra", ""):
+            check(base, app, "--workspace", ref=ref)
+        check(base, app, "--workspace", event="push")
+        readme = self._commit("README.md", "update")
+        check(app, readme, "--workspace")
+        self._commit(source, "chat again")
+        rust = self._commit("crates/serve/src/lib.rs", "rust")
+        check(readme, rust, "--workspace")
+        self._commit(source, "edited")
+        package = self._commit("apps/macos/Package.swift", "manifest")
+        check(rust, package, "--workspace")
+        self._git("config", "diff.renames", "true")
+        self._git("mv", source, "outside.swift")
+        self._git("commit", "-q", "-m", "move out")
+        renamed = self._git("rev-parse", "HEAD")
+        check(package, renamed, "--workspace")
+        check(renamed, package, "--workspace")
+        before = renamed
+        for extra in (
+            "Sources/LatticeStudio/Package.swift",
+            "Sources/LatticeStudio/Info.plist",
+            "scripts/build.swift",
+            "Tests/OtherTests/Test.swift",
+            "Tests/arms/nested/q4.tsv",
+            "Tests/arms/q4.csv",
+            "Resources/logo.png",
+        ):
+            after = self._commit("apps/macos/" + extra, extra)
+            check(before, after, "--workspace")
+            before = after
+        icon = self._commit("apps/macos/scripts/generate-icon.py", "# icon")
+        check(before, icon, "STUDIO")
+        script = "apps/macos/scripts/package-app.sh"
+        clean = self._commit(script, "# package")
+        check(icon, clean, "STUDIO")
+        bad = self._commit(script, "# " + retired)
+        check(clean, bad, "STUDIO", code=7)
+        clean = self._commit(script, "# package")
+        arm = "apps/macos/Tests/arms/q4.tsv"
+        controls = self._commit(arm, "control")
+        check(clean, controls, "STUDIO")
+        check(bad, controls, "STUDIO")
+        check(clean, controls, "--workspace", ref="integration/other")
+        mixed = self._commit("README.md", "notes")
+        check(clean, mixed, "--workspace")
+        self._git("mv", arm, "outside.tsv")
+        self._git("commit", "-q", "-m", "move control out")
+        check(mixed, self._git("rev-parse", "HEAD"), "--workspace")
+
     def test_rename_reports_the_relevant_source_and_destination(self) -> None:
         base = self._commit("crates/embed/src/moved.rs", "code\n")
         (self.repo / "docs").mkdir()
@@ -932,7 +1046,206 @@ class ChangedFilesTests(unittest.TestCase):
         self.assertIn("unsupported change-detection event", result.stderr)
 
 
+class SwiftLineRemovalControlsTests(unittest.TestCase):
+    path = "Feature File.swift"
+    name = "GateTests/testFlag"
+    source = "let a = 0  // €\n    value = 12121\nlet b = 2"
+    assertion = "Feature.swift:2: error: -[LatticeStudioTests.GateTests testFlag] : XCTAssertEqual failed: (0) != (1)"
+
+    def check(self, scenario, rows, ok=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / self.path
+            source.write_text(self.source)
+            original = hashlib.sha256(source.read_bytes()).digest()
+            (root / "base").write_bytes(source.read_bytes())
+            (root / "control.tsv").write_text("# controls\n\n" + "\n".join(rows))
+            swift = root / "swift"
+            swift.write_text(textwrap.dedent("""\
+                #!/bin/bash
+                set -eu
+                kind=$1
+                shift
+                [[ "$*" == "-c release --package-path apps/macos --disable-automatic-resolution"* ]] || exit 80
+                state=edited
+                if cmp -s base "Feature File.swift"; then state=base; fi
+                echo "$state $kind" >> calls
+                if [[ "$kind" == build ]]; then
+                    [[ "$scenario" != "$state-build" ]] || exit 2
+                    if [[ "$state:$scenario" == edited:interrupt ]]; then kill -TERM "$PPID"; fi
+                    exit 0
+                fi
+                [[ "$kind" == test && "$*" == *"--filter GateTests/testFlag"* ]] || exit 81
+                pass="Test Case '-[LatticeStudioTests.GateTests testFlag]' passed (0.001 seconds)."
+                if [[ "$state" == base ]]; then
+                    [[ "$scenario" != missing ]] || exit 0
+                    echo "$pass"
+                    [[ "$scenario" != base-test ]]
+                    exit
+                fi
+                cat "Feature File.swift" >> edits
+                case "$scenario" in
+                    survives) echo "$pass"; exit 0 ;;
+                    different) echo "${assertion/testFlag/testOther}" ;;
+                    crash) echo "unexpected signal" ;;
+                    *) echo "$assertion" ;;
+                esac
+                exit 1
+                """))
+            swift.chmod(0o755)
+            summary = root / "summary"
+            summary.touch()
+            result = subprocess.run(
+                ["/bin/bash", _ROOT / "scripts/swift-line-removal-controls.sh", "control.tsv"],
+                cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20,
+                env={"PATH": f"{root}:/usr/bin:/bin", "scenario": scenario,
+                     "assertion": self.assertion, "GITHUB_STEP_SUMMARY": str(summary)},
+            )
+            self.assertEqual(hashlib.sha256(source.read_bytes()).digest(), original)
+            self.assertEqual(result.returncode == 0, ok, result.stdout)
+            for name in ("calls", "edits"):
+                (root / name).touch()
+            return result.stdout, (root / "calls").read_text(), (root / "edits").read_text(), summary.read_text()
+
+    def arm(self, old="    value = 12121", new=""):
+        return "\t".join((self.path, old, new, self.name))
+
+    def test_requires_a_passing_baseline_for_every_test(self):
+        for mode in ("base-build", "base-test", "missing", "partial"):
+            with self.subTest(mode=mode):
+                log, calls, _, _ = self.check(mode, [self.arm(), self.arm() + "Two"])
+                self.assertIn("base build", calls)
+                self.assertNotIn("edited", calls)
+                self.assertNotIn("KILLED", log)
+                if mode == "partial":
+                    self.assertIn("baseline did not pass GateTests/testFlagTwo", log)
+
+    def test_rejects_stale_controls_and_counts_every_refusal(self):
+        stale = [self.arm(old) for old in ("missing", "let", "121")]
+        for extra in ([], [self.arm()]):
+            log, calls, _, summary = self.check("stale", stale + extra)
+            self.assertEqual(log.count(": REFUSED"), 3)
+            self.assertIn(f"3 of {len(stale + extra)} arms refused", summary)
+            self.assertEqual(calls.count("edited test"), len(extra))
+            self.assertEqual(log.count(": KILLED"), len(extra))
+
+    def test_only_a_matching_assertion_kills_the_control(self):
+        for mode in ("survives", "different", "crash", "edited-build", "interrupt"):
+            with self.subTest(mode=mode):
+                log, calls, _, _ = self.check(mode, [self.arm()])
+                self.assertIn("edited build", calls)
+                self.assertNotIn("KILLED", log)
+                if mode in ("edited-build", "interrupt"):
+                    self.assertNotIn("edited test", calls)
+                else:
+                    self.assertIn(f"arm 1 {self.path} {self.name}: SURVIVED", log)
+
+    def test_deletion_and_literal_replacement_quote_the_evidence_and_restore(self):
+        new = 'value = "$0 & [x] $(echo ok)"'
+        log, calls, edits, summary = self.check("kill", [self.arm(), self.arm("value = 12121", new)], ok=True)
+        self.assertEqual(calls.count("edited test"), 2)
+        self.assertNotIn("12121", edits)
+        self.assertIn("    " + new, edits)
+        self.assertEqual(log.count(self.assertion), 2)
+        self.assertIn(f"{self.path}:2 value = 12121", log)
+        for n in (1, 2):
+            self.assertIn(f"arm {n} {self.path} {self.name}: KILLED", log)
+        self.assertIn("0 of 2 arms refused", summary)
+
+    def test_preserves_bytes_at_both_ends_without_a_final_newline(self):
+        start, end = "let a", "b = 2"
+        _, _, edits, _ = self.check("kill", [self.arm(start, "var a"), self.arm(end, "b = 3")], ok=True)
+        self.assertEqual(edits, self.source.replace(start, "var a") + self.source.replace(end, "b = 3"))
+
+    def test_invalid_input_never_counts_as_a_control(self):
+        for rows in ([], ["bad"], [self.arm() + "\textra"], ["../" + self.arm()]):
+            log, calls, _, _ = self.check("kill", rows)
+            self.assertNotIn("KILLED", log)
+            self.assertNotIn("edited", calls)
+
+
 class MergeQueueWorkflowTests(unittest.TestCase):
+    _PROTECTED = {
+        "ci-gate", "parity-gate", "app-binaries-gate", "cargo-audit-gate",
+        "cargo-deny", "typos", "actionlint",
+    }
+
+    def _check_protected_triggers(self, document: dict, path: str) -> set[str]:
+        names = {
+            job.get("name", job_id).strip().casefold()
+            for job_id, job in document["jobs"].items()
+        }
+        protected = names & self._PROTECTED
+        if protected:
+            events = _require_mapping(document.get("on"), path)
+            pr = _require_mapping(events.get("pull_request"), path)
+            self.assertEqual(pr.get("branches"), ["main"], path)
+            self.assertNotIn("branches-ignore", pr, path)
+        return protected
+
+    def test_protected_checks_only_run_on_pulls_into_main(self) -> None:
+        found = set()
+        for path in (_ROOT / ".github/workflows").iterdir():
+            if path.suffix in (".yml", ".yaml"):
+                document = _parse_workflow(path.read_text(encoding="utf-8"), path.name)
+                found.update(self._check_protected_triggers(document, path.name))
+        self.assertEqual(found, self._PROTECTED)
+
+    def test_rejects_protected_check_on_an_integration_base(self) -> None:
+        for selector in (
+            "branches: ['integration/**']",
+            "branches: ['**']",
+            "branches: [main, 'integration/**']",
+            "branches: [main], branches-ignore: [release]",
+            "branches-ignore: [release]",
+            "",
+        ):
+            workflow = (
+                f"on: {{pull_request: {{{selector}}}}}\n"
+                "jobs: {build: {name: ci-gate, runs-on: ubuntu-latest}}\n"
+            )
+            document = _parse_workflow(workflow, "fixture.yml")
+            with self.subTest(selector=selector), self.assertRaises(AssertionError):
+                self._check_protected_triggers(document, "fixture.yml")
+
+    def test_integration_checks_cannot_satisfy_main_on_the_same_head(self) -> None:
+        path = ".github/workflows/integration-ci.yml"
+        document = _parse_workflow((_ROOT / path).read_text(encoding="utf-8"), path)
+        self.assertEqual(set(document["on"]), {"pull_request"})
+        self.assertEqual(document["on"]["pull_request"]["branches"], ["integration/**"])
+        jobs = document["jobs"]
+        self.assertEqual(set(jobs), {"linux", "swift", "controls", "summary"})
+        for job_id, job in jobs.items():
+            runner = "macos-latest" if job_id in ("swift", "controls") else "ubuntu-latest"
+            self.assertEqual(job["runs-on"], runner)
+            name = job.get("name", job_id)
+            self.assertNotIn("${{", name)
+            for context in self._PROTECTED:
+                self.assertNotIn(context, name.casefold())
+        swift, controls = jobs["swift"], jobs["controls"]
+        self.assertEqual(swift["needs"], "linux")
+        self.assertEqual(swift["if"], "needs.linux.outputs.swift == 'true'")
+        self.assertEqual(controls["needs"], ["linux", "swift"])
+        self.assertEqual(controls["if"], "needs.linux.outputs.arms == 'true'")
+        self.assertEqual(jobs["summary"]["needs"], ["linux", "swift", "controls"])
+        self.assertEqual(jobs["summary"]["if"], "always()")
+        step = jobs["summary"]["steps"][0]
+        for state in (
+            "false skipped false skipped", "true success false skipped", "true success true success",
+            "true skipped false skipped", "true failure false skipped", "true success true skipped",
+            "true success true failure", "false skipped true success", "bad skipped false skipped",
+            "true success bad skipped", "false success false skipped", "true success false success",
+        ):
+            with self.subTest(state=state):
+                env = dict(zip(("SWIFT", "BUILD", "ARMS", "CONTROLS"), state.split()))
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step["run"]], capture_output=True,
+                    env=dict(os.environ, RESULT="success", GITHUB_STEP_SUMMARY=os.devnull, **env),
+                )
+                self.assertEqual(result.returncode == 0, state in {
+                    "false skipped false skipped", "true success false skipped", "true success true success",
+                })
+
     def test_every_required_workflow_listens_for_merge_group_checks(self) -> None:
         trigger = (
             "  merge_group:\n"
@@ -974,6 +1287,52 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
         self._git("add", path)
         self._git("commit", "-q", "-m", f"write {path}")
         return self._git("rev-parse", "HEAD")
+
+    def test_studio_checks_follow_the_merge_diff(self):
+        path = ".github/workflows/integration-ci.yml"
+        contents = (_ROOT / path).read_text()
+        select = _workflow_run_script_from_contents(contents, "linux", "studio", path)
+        run = _parse_workflow(contents, path)["jobs"]["controls"]["steps"][-1]["run"]
+        output = self.repo / "output"
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), RUNNER_TEMP=str(self.repo))
+
+        def check(expected):
+            output.write_text("")
+            result = subprocess.run(["bash", "-e", "-c", select], cwd=self.repo, env=env, capture_output=True)
+            self.assertEqual(result.returncode == 0, expected is not None)
+            self.assertEqual(output.read_text().splitlines(), expected or [])
+
+        self._commit("first", "one")
+        check(None)
+        self._commit("second", "two")
+        check(["swift=false", "arms=false"])
+        self._commit("apps/macos/Package.swift", "manifest")
+        check(["swift=true", "arms=false"])
+        arms = ["apps/macos/Tests/arms/" + name for name in ("a file.tsv", "two\nlines.tsv")]
+        ignored = ["apps/macos/Tests/arms/" + name for name in ("q4.csv", "nested/q4.tsv")]
+        for path in ignored:
+            with self.subTest(path=path):
+                self._commit(path, "ignored")
+                check(["swift=true", "arms=false"])
+        for path in arms + ignored:
+            target = self.repo / path
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_text("case")
+        self._git("add", "--", *arms, *ignored)
+        self._git("commit", "-q", "-m", "add controls")
+        check(["swift=true", "arms=true"])
+        runner = self.repo / "scripts/swift-line-removal-controls.sh"
+        runner.parent.mkdir()
+        runner.write_text("#!/bin/bash\nprintf '%s\\0' \"$1\" >> ran\n[[ \"$1\" != *'a file.tsv' ]]\n")
+        runner.chmod(0o755)
+        result = subprocess.run(["bash", "-e", "-c", run], cwd=self.repo, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / "ran").read_text().split("\0"), [*arms, ""])
+        self._commit(arms[0], "edit")
+        check(["swift=true", "arms=true"])
+        self._git("rm", "-q", "--", *arms)
+        self._git("commit", "-q", "-m", "remove controls")
+        check(["swift=true", "arms=false"])
 
     def _run_filter(
         self,
@@ -1131,6 +1490,29 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
 
     def test_app_binaries_observes_detector_failure_status(self) -> None:
         self._assert_detector_failure_is_observed(_APP_BINARIES_WORKFLOW)
+
+    def test_parity_checks_each_local_action_it_executes(self) -> None:
+        workflow = _E2E_PARITY_WORKFLOW
+        doc = _parse_workflow(workflow.read_text(encoding="utf-8"), workflow.name)
+        actions: dict[str, set[str]] = {}
+        for job, config in doc["jobs"].items():
+            for step in config.get("steps", []):
+                path = step.get("uses", "")
+                if path.startswith("./.github/actions/"):
+                    actions.setdefault(path[2:], set()).add(job)
+        self.assertIn(".github/actions/rust-setup", actions)
+        head = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text(encoding="utf-8"))
+        for action, jobs in actions.items():
+            for leaf in ("action.yml", "scripts/verify.sh"):
+                path = f"{action}/{leaf}"
+                base, head = head, self._commit(path, "changed\n")
+                with self.subTest(path=path):
+                    result, output = self._run_filter(workflow, base, head, event="pull_request")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    tune = "true" if "layer23-golden" in jobs else "false"
+                    self.assertCountEqual(output.splitlines(), ["engine=true", f"tune={tune}"])
+            with self.subTest(push=action):
+                self.assertIn(f"{action}/**", doc["on"]["push"]["paths"])
 
     def test_e2e_parity_runs_the_base_detector_and_classifies_its_change(
         self,
@@ -2017,41 +2399,6 @@ class TestRunnerContractTests(unittest.TestCase):
             _require_tests_collected(unittest.TestSuite())
 
 
-class E2eParityChangeFilterTests(unittest.TestCase):
-    def test_future_rust_setup_action_changes_trigger_engine_parity(self) -> None:
-        workflow = (
-            _ROOT / ".github/workflows/e2e-parity.yml"
-        ).read_text(encoding="utf-8")
-        filters = [
-            line.strip()
-            for line in workflow.splitlines()
-            if line.strip().startswith("if grep -E ")
-        ]
-        self.assertGreaterEqual(len(filters), 1)
-        engine_filter = filters[0]
-
-        self.assertIn(
-            r"^\.github/actions/rust-setup/",
-            engine_filter,
-        )
-        pattern_match = re.search(r"grep -E '([^']+)'", engine_filter)
-        self.assertIsNotNone(pattern_match)
-        pattern = pattern_match.group(1)
-
-        for changed_path in (
-            ".github/actions/rust-setup/action.yml",
-            ".github/actions/rust-setup/scripts/verify.sh",
-        ):
-            with self.subTest(changed_path=changed_path):
-                result = subprocess.run(
-                    ["grep", "-E", pattern],
-                    input=f"{changed_path}\n",
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(result.returncode, 0)
-
-
 class E2eReporterWorkflowTests(unittest.TestCase):
     _REPORTING_CONTRACTS = (
         (
@@ -2062,7 +2409,7 @@ class E2eReporterWorkflowTests(unittest.TestCase):
             "python3 scripts/e2e_parity_check.py",
         ),
         (
-            "metal-parity",
+            "parity",
             "Post Metal parity report",
             "e2e-metal-parity",
             "Run Metal attention/KV parity check",
@@ -2124,6 +2471,34 @@ class E2eReporterWorkflowTests(unittest.TestCase):
         self,
     ) -> None:
         self._assert_reporting_contract(self.workflow)
+
+    def test_parity_requires_both_backends_after_shared_setup(self) -> None:
+        job = _parse_workflow(self.workflow, "e2e-parity")["jobs"]["parity"]
+        steps = {s["id"]: s for s in job["steps"] if "id" in s}
+        self.assertEqual(steps["rust"]["uses"], "./.github/actions/rust-setup")
+        # Both Metal steps must still run after a CPU error, never after failed setup.
+        self.assertEqual(
+            steps["build-metal"]["if"],
+            "${{ !cancelled() && github.event_name != 'merge_group' && steps.rust.outcome == 'success' }}",
+        )
+        self.assertEqual(
+            steps["metal"]["if"],
+            "${{ !cancelled() && steps.build-metal.outcome == 'success' }}",
+        )
+        for backend in ("cpu", "metal"):
+            self.assertIn("scripts/e2e_parity_check.py", steps[backend]["run"])
+            self.assertEqual(job["outputs"][backend], "${{ steps." + backend + ".outcome }}")
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch", "merge_group"):
+            for key in ("parity", "cpu", "metal"):
+                for result in ("failure", "cancelled", "skipped", ""):
+                    with self.subTest(event=event, key=key, result=result):
+                        gate = _run_required_gate(
+                            _E2E_PARITY_WORKFLOW, "parity-gate",
+                            {"engine": "true", "tune": "false"}, {key: result},
+                            event_name=event,
+                        )
+                        allowed = (event, key, result) == ("merge_group", "metal", "skipped")
+                        self.assertEqual(gate.returncode, 0 if allowed else 1, gate.stdout)
 
     def test_contract_rejects_reporter_and_gate_mutations(self) -> None:
         mutations = {}

@@ -33,40 +33,45 @@ impl Drop for StagingFile {
 
 impl TargetLock {
     pub(super) fn create_stage(self) -> std::io::Result<(StagingFile, std::fs::File)> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
-        }
-        self.create_stage_with(|stage| options.open(stage))
+        self.create_stage_with(create_file)
     }
 
     fn create_stage_with(
         self,
-        mut open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
+        open: impl FnMut(&Path) -> std::io::Result<std::fs::File>,
     ) -> std::io::Result<(StagingFile, std::fs::File)> {
+        sweep_stages(&self.target, target_filename(&self.target)?)?;
+        let (path, file) = self.reserve(0, open)?;
+        Ok((StagingFile { path, _lock: self }, file))
+    }
+
+    #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+    pub(super) fn stage_directory(&self) -> std::io::Result<PathBuf> {
+        use std::hash::{BuildHasher, RandomState};
+
+        // A reused PID may have left every low counter value in the retry window occupied.
+        let mask = RandomState::new().hash_one(&self.target) | (1 << 63);
+        // File-only legacy sweeping would match unrelated names sharing a dotted slug.
+        self.reserve(mask, |path| super::model_dir_builder().create(path))
+            .map(|(path, ())| path)
+    }
+
+    fn reserve<T>(
+        &self,
+        mask: u64,
+        mut open: impl FnMut(&Path) -> std::io::Result<T>,
+    ) -> std::io::Result<(PathBuf, T)> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
         let path = &self.target;
         let filename = target_filename(path)?;
-        sweep_stages(path, filename)?;
         for _ in 0..TEMP_ATTEMPTS {
-            let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+            let sequence = NEXT_STAGE.fetch_add(1, Ordering::Relaxed) ^ mask;
             let suffix = format!("{STAGE_SUFFIX}-{}-{sequence}", std::process::id());
             let stage = path.with_file_name(sidecar_name(filename, &suffix));
             match open(&stage) {
-                Ok(file) => {
-                    return Ok((
-                        StagingFile {
-                            path: stage,
-                            _lock: self,
-                        },
-                        file,
-                    ));
-                }
+                Ok(file) => return Ok((stage, file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -79,6 +84,17 @@ impl TargetLock {
             ),
         ))
     }
+}
+
+pub(super) fn create_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    options.open(path)
 }
 
 fn target_filename(path: &Path) -> std::io::Result<&OsStr> {
@@ -262,6 +278,77 @@ pub(super) mod test_support {
             unique_stage_target(name.as_encoded_bytes()),
             Some(&b"model-\xff"[..])
         );
+    }
+
+    #[cfg(feature = "download")]
+    #[test]
+    fn snapshot_directory_skips_a_reused_pid_window() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("qwen3.5-0.8b");
+        let prefix = format!(".qwen3.5-0.8b.part-{}-", std::process::id());
+        let stale = |i| root.path().join(format!("{prefix}{i}"));
+        for i in 0..TEMP_ATTEMPTS {
+            std::fs::create_dir(stale(i))?;
+            std::fs::write(stale(i).join("keep"), i.to_le_bytes())?;
+        }
+
+        let stage = lock_target(&target)?.stage_directory()?;
+        assert_eq!(stage.parent(), Some(root.path()));
+        assert!(stage.is_dir() && !target.exists());
+        let name = stage.file_name().unwrap();
+        assert!(is_partial_download_file(name));
+        let suffix = name.to_str().unwrap().strip_prefix(&prefix).unwrap();
+        assert!(suffix.parse::<u64>().unwrap() >= 1 << 63);
+        for i in 0..TEMP_ATTEMPTS {
+            assert_eq!(std::fs::read(stale(i).join("keep"))?, i.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn file_reservation_leaves_other_snapshot_directories_alone() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let name = format!(".qwen3.5-0.8b.part-1-{}", u64::MAX);
+        let stage = root.path().join(&name);
+        std::fs::create_dir(&stage)?;
+        std::fs::write(stage.join("keep"), b"snapshot")?;
+        assert!(is_partial_download_file(OsStr::new(&name)));
+        assert_eq!(
+            unique_stage_target(name.as_bytes()),
+            Some(&b"qwen3.5-0.8b"[..])
+        );
+
+        let other = root.path().join("qwen3.5-0.8b.json");
+        let (file_stage, _file) = lock_target(&other)?.create_stage()?;
+        let file_name = file_stage.path.file_name().unwrap().to_str().unwrap();
+        let (_, suffix) = file_name.rsplit_once('-').unwrap();
+        assert!(suffix.parse::<u64>().unwrap() < 1 << 63);
+        assert_eq!(std::fs::read(stage.join("keep"))?, b"snapshot");
+        Ok(())
+    }
+
+    #[test]
+    fn masked_reservation_retries_only_collisions_within_the_limit() -> std::io::Result<()> {
+        use std::io::ErrorKind::{AlreadyExists, PermissionDenied};
+        let root = tempfile::tempdir()?;
+        let lock = lock_target(&root.path().join("snapshot"))?;
+        for (limit, error) in [
+            (64, None),
+            (64, Some(AlreadyExists)),
+            (2, Some(PermissionDenied)),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            let result = lock.reserve(1 << 63, |path| {
+                assert!(seen.insert(path.to_owned()));
+                if seen.len() < limit {
+                    return Err(AlreadyExists.into());
+                }
+                error.map_or(Ok(()), |kind| Err(kind.into()))
+            });
+            assert_eq!(seen.len(), limit);
+            assert_eq!(result.err().map(|e| e.kind()), error);
+        }
+        Ok(())
     }
 
     #[test]

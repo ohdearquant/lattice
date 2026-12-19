@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use lattice_arch::embedding_space::EmbeddingSpaceIdentity;
+use lattice_arch::family::Backend;
 use lattice_inference::error::InferenceError;
 use lattice_inference::forward::cpu_f16::PoolingStrategy;
 
@@ -25,6 +27,8 @@ pub struct TokenCounts {
     pub embedded: usize,
 }
 
+type IdentifiedPooledEmbedding = (Vec<f32>, EmbeddingSpaceIdentity, Backend);
+
 pub(crate) trait PooledEmbeddingService: Send + Sync {
     fn representation(&self) -> EmbeddingRepresentation;
     fn max_context(&self) -> usize;
@@ -36,13 +40,29 @@ pub(crate) trait PooledEmbeddingService: Send + Sync {
         image: &[u8],
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError>;
+    fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError>;
+    fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError>;
 }
+
+pub(crate) type IdentifiedTextBatch = (Vec<Vec<f32>>, EmbeddingSpaceIdentity, Option<Backend>);
 
 pub(crate) trait TextEmbeddingService: Send + Sync {
     fn representation(&self) -> EmbeddingRepresentation;
     fn max_context(&self) -> usize;
     fn count_batch(&self, input: &[String]) -> Vec<TokenCounts>;
     fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError>;
+    fn encode_batch_identified(
+        &self,
+        input: &[String],
+    ) -> Result<IdentifiedTextBatch, InferenceError>;
 }
 
 /// Shared access to a loaded pooled embedding service.
@@ -94,6 +114,26 @@ impl PooledEmbeddingHandle {
     ) -> Result<Vec<f32>, InferenceError> {
         self.inner.embed_image(image, pooling)
     }
+
+    /// Returns the text vector, its space and the backend used. Rejects input over the context limit.
+    /// A service loaded without identity evidence reports `Unavailable`.
+    pub fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_text_identified(text, pooling)
+    }
+
+    /// Returns the image vector, its space and the vision backend used after any CPU retry.
+    /// A service loaded without identity evidence reports `Unavailable`.
+    pub fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_image_identified(image, pooling)
+    }
 }
 
 impl PooledEmbeddingService for PooledEmbeddingHandle {
@@ -123,6 +163,22 @@ impl PooledEmbeddingService for PooledEmbeddingHandle {
         pooling: PoolingStrategy,
     ) -> Result<Vec<f32>, InferenceError> {
         self.inner.embed_image(image, pooling)
+    }
+
+    fn embed_text_identified(
+        &self,
+        text: &str,
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_text_identified(text, pooling)
+    }
+
+    fn embed_image_identified(
+        &self,
+        image: &[u8],
+        pooling: PoolingStrategy,
+    ) -> Result<IdentifiedPooledEmbedding, InferenceError> {
+        self.inner.embed_image_identified(image, pooling)
     }
 }
 
@@ -156,5 +212,15 @@ impl TextEmbeddingHandle {
     /// Computes one embedding vector for each input string.
     pub fn encode_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.inner.encode_batch(input)
+    }
+
+    /// Returns ordered vectors, their shared space identity and the batch backend.
+    /// Empty batches have no backend. An empty batch, ordinary load or missing
+    /// evidence yields an unavailable identity.
+    pub fn encode_batch_identified(
+        &self,
+        input: &[String],
+    ) -> Result<IdentifiedTextBatch, InferenceError> {
+        self.inner.encode_batch_identified(input)
     }
 }

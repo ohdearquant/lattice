@@ -129,12 +129,53 @@ class ComparisonTests(unittest.TestCase):
                 with self.assertRaises(qc.DumpError):
                     qc.compare(self.reference, candidate)
 
+    def markdown(self, candidate):
+        return qc._markdown(qc.compare(self.reference, candidate), self.reference, candidate)
+
+    def test_markdown_sorts_by_position_then_id_and_omits_prompts(self):
+        sample = self.reference["cases"][0]
+        self.reference["cases"] = [dict(copy.deepcopy(sample), id=key) for key in "lkjihgfedcba"]
+        candidate = copy.deepcopy(self.reference)
+        for case in candidate["cases"]:
+            case["generated_ids"][2 if case["id"] == "l" else 10] = ord(case["id"])
+        report = self.markdown(candidate)
+        self.assertEqual(report.count("| token |"), 10)
+        self.assertIn("| 2 | 1 |\n| 10 | 11 |", report)
+        self.assertIn('| `"l"` | 2 | token | ID 2 | ID 108 |\n| `"a"` | 10 | token | ID 10 | ID 97 |', report)
+        self.assertIn('| `"i"` | 10 | token |', report)
+        self.assertNotIn('`"j"`', report)
+        self.assertNotIn(sample["prompt"], report)
+        candidate["cases"].reverse()
+        self.assertEqual(report, self.markdown(candidate))
+
+    def test_markdown_escapes_labels_and_distinguishes_stops(self):
+        self.reference["name"] = "x\n`|<img>\u202e"
+        self.reference["cases"][1]["id"] = "b|`\r"
+        candidate = copy.deepcopy(self.reference)
+        candidate["cases"][1]["generated_ids"].pop()
+        candidate["cases"][2]["stop_reason"] = "stop"
+        report = self.markdown(candidate)
+        self.assertIn(r'x\n\u0060\u007c\u003cimg\u003e\u202e', report)
+        self.assertIn(r'| `"b\u007c\u0060\r"` | 9 | length | 10 tokens (eos) | 9 tokens (eos) |', report)
+        self.assertIn('| `"c"` | 0 | termination | 0 tokens (eos) | 0 tokens (stop) |', report)
+        self.reference["cases"] = self.reference["cases"][2:]
+        identical = self.markdown(self.reference)
+        self.assertEqual(identical.count("| 0 | 0 | 1 | n/a |"), 2)
+        self.assertNotIn("Earliest differences", identical)
+
     def test_cli_fixture_and_malformed_dump_refuse(self):
         command = [sys.executable, str(ROOT / "quality_compare.py"),
                    str(FIXTURES / "reference.json"), str(FIXTURES / "candidate.json")]
         run = subprocess.run(command, capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout)["prefix_matches"]["10"]["eligible"], 2)
+        expected = qc.compare(self.reference, self.candidate)
+        self.assertEqual(run.stdout, json.dumps(expected, indent=2, allow_nan=False) + "\n")
+        markdown = subprocess.run([*command, "--markdown"], capture_output=True, text=True)
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        self.assertEqual(markdown.stdout, self.markdown(self.candidate) + "\n")
+        self.assertIn("| 10 | 1 | 2 | 1 | 50.00% |", markdown.stdout)
+        self.assertIn("| 50 | 0 | 1 | 2 | 0.00% |", markdown.stdout)
+        self.assertIn('| `"a"` | 9 | token | ID 9 | ID 99 |', markdown.stdout)
         with tempfile.TemporaryDirectory() as tmp:
             bad = Path(tmp) / "bad.json"
             for text in ('{"schema_version": 1, "schema_version": 1}', '{"value": NaN}', '{', "[" * 100000 + "]" * 100000):
@@ -145,6 +186,9 @@ class ComparisonTests(unittest.TestCase):
                     self.assertEqual(failed.returncode, 2)
                     self.assertEqual(failed.stdout, "")
                     self.assertIn("refused", failed.stderr)
+            bad_report = subprocess.run([*command[:3], str(bad), "--markdown"], capture_output=True, text=True)
+            self.assertEqual((bad_report.returncode, bad_report.stdout), (2, ""))
+            self.assertIn("refused", bad_report.stderr)
             bad.write_bytes(b"\xff")
             invalid_utf8 = subprocess.run([*command[:2], str(FIXTURES / "reference.json"), str(bad)],
                                           capture_output=True, text=True, check=False)

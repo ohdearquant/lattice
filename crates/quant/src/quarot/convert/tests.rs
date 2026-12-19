@@ -934,7 +934,7 @@ fn dry_run_bytes_out_matches_real_write() {
     // Non-circular guard: the reported total must equal the SUM of the
     // actual on-disk tensor file sizes. A dry==real check alone is circular
     // (both sides apply the same formula); this catches drift between the
-    // byte formula and what write_f16_file / save_q4_file actually write.
+    // byte formula and what write_f16_file / save_new_q4_file actually write.
     let mut on_disk: u64 = 0;
     for dent in std::fs::read_dir(&output_real).unwrap() {
         let path = dent.unwrap().path();
@@ -1308,6 +1308,40 @@ fn convert_quarot_qwen35_accepts_empty_pre_existing_output_dir() {
     .unwrap();
     assert!(report.planned_quantized > 0);
     assert!(output.join("config.json").exists());
+}
+
+#[test]
+fn conversion_refuses_existing_files_after_layout_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("input");
+    let output = tmp.path().join("output");
+    write_input_dir(&tiny_cfg(true), &input, 53);
+    let opts = ConversionOptions {
+        rotation_seed: 0xABCD_EF01,
+        num_probe_tokens: 2,
+        ..Default::default()
+    };
+    convert_quarot_qwen35(&input, &output, &opts).unwrap();
+    let files = list_dir_recursive(&output);
+
+    for suffix in [".q4", ".f16", ".f32", "quantize_index.json", "config.json"] {
+        let (name, _) = files
+            .iter()
+            .find(|(name, _)| name.to_string_lossy().ends_with(suffix))
+            .unwrap();
+        let dir = tempfile::tempdir_in(tmp.path()).unwrap();
+        validate_output_dir_layout(&input, dir.path()).unwrap();
+        let path = dir.path().join(name);
+        let marker: &[u8] = b"existing file";
+        fs::write(&path, marker).unwrap();
+
+        let err = convert_after_layout_check(&input, dir.path(), &opts).unwrap_err();
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "{err}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), marker, "{}", path.display());
+    }
 }
 
 // ------------------------------------------------------------------
@@ -2570,6 +2604,29 @@ fn record_ppl_gate_result_rejects_on_fail() {
 
     let reread = read_promotion_record(tmp.path()).unwrap();
     assert_eq!(reread.state, PromotionState::Rejected);
+}
+
+#[test]
+fn record_ppl_gate_result_preserves_index_on_non_finite_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("quantize_index.json");
+    fs::write(&path, object_form_manifest_json(None)).unwrap();
+    let prior = record_ppl_gate_result(tmp.path(), 25.0, 24.5, 0.5).unwrap();
+    let bytes = fs::read(&path).unwrap();
+
+    let refuse = |plain, rotated, threshold| {
+        let err = record_ppl_gate_result(tmp.path(), plain, rotated, threshold).unwrap_err();
+        assert!(err.to_string().contains("must be finite"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(read_promotion_record(tmp.path()).unwrap(), prior);
+    };
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        refuse(value, 25.0, 0.5);
+        refuse(25.0, value, 0.5);
+        refuse(25.0, 25.0, value);
+    }
+    refuse(-f64::MAX, f64::MAX, 0.5);
+    refuse(f64::MAX, -f64::MAX, 0.5);
 }
 
 #[test]

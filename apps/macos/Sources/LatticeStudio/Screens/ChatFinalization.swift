@@ -8,6 +8,7 @@ import Foundation
 /// - the live `.onChange` streaming router (runs on every token delta), and
 /// - `resolveTurn` finalization (runs once generation completes).
 enum ChatFinalization {
+    static let closeTag = "</think>"
 
     /// Split a cumulative generation string into (thinking, response) on the
     /// `<think>…</think>` boundary. Tag-only — it knows nothing about how the prompt was built.
@@ -16,22 +17,7 @@ enum ChatFinalization {
     /// - neither tag present: all of it is the response; thinking is empty.
     /// Always parses the FULL cumulative string, so a tag split across token deltas resolves on the next delta.
     static func split(_ raw: String) -> (thinking: String, response: String) {
-        let openTag = "<think>"
-        let closeTag = "</think>"
-        if let closeRange = raw.range(of: closeTag) {
-            var thinking = String(raw[raw.startIndex..<closeRange.lowerBound])
-            if let openRange = thinking.range(of: openTag) {
-                thinking = String(thinking[openRange.upperBound...])
-            }
-            let response = String(raw[closeRange.upperBound...])
-            return (thinking.trimmingCharacters(in: .whitespacesAndNewlines),
-                    response.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        if let openRange = raw.range(of: openTag) {
-            let thinking = String(raw[openRange.upperBound...])
-            return (thinking.trimmingCharacters(in: .whitespacesAndNewlines), "")
-        }
-        return ("", raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        finalize(raw, prefilledOpenThink: false)
     }
 
     /// Finalize a generation into (thinking, response), honoring whether the request
@@ -47,16 +33,12 @@ enum ChatFinalization {
     /// - no tags but `prefilledOpenThink`: tagless stream is reasoning, response empty.
     /// - no tags and not prefilled (thinking off): the raw stream is the answer.
     static func finalize(_ raw: String, prefilledOpenThink: Bool) -> (thinking: String, response: String) {
-        let parsed = split(raw)
-        if raw.contains("</think>") {
-            return parsed
-        }
-        if raw.contains("<think>") {
-            return (parsed.thinking, "")
-        }
-        if prefilledOpenThink {
-            return (raw.trimmingCharacters(in: .whitespacesAndNewlines), "")
-        }
-        return ("", raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let close = raw.range(of: closeTag)
+        let before = raw[..<(close?.lowerBound ?? raw.endIndex)]
+        let open = before.range(of: "<think>")
+        let text = before[(open?.upperBound ?? before.startIndex)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard prefilledOpenThink || close != nil || open != nil else { return ("", text) }
+        let answer = close.map { raw[$0.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines) }
+        return (text, answer ?? "")
     }
 }

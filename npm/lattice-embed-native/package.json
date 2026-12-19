@@ -3,6 +3,11 @@
   "version": "0.21.0",
   "description": "Native (napi-rs) Node.js bindings for lattice-embed: local BERT-family text embeddings (MiniLM, BGE) loaded directly from disk, no WASM overhead.",
   "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ohdearquant/lattice",
+    "directory": "npm/lattice-embed-native"
+  },
   "main": "index.js",
   "types": "index.d.ts",
   "exports": {

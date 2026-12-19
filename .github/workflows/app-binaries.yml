@@ -65,8 +65,9 @@ on:
 # other's queue: GitHub cancels a PENDING run whenever another run enters its
 # group, even with cancel-in-progress false, so two different trigger kinds
 # sharing one group could still replace each other while queued.
+# Group main pushes by commit so earlier commits keep their queued runs.
 concurrency:
-  group: app-binaries-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: app-binaries-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -194,6 +195,8 @@ jobs:
             macos-swift-${{ runner.os }}-
       - name: Compile macOS Studio Swift release
         run: swift build -c release --package-path apps/macos
+      - name: Test macOS Studio Swift release
+        run: swift test -c release --package-path apps/macos --disable-automatic-resolution
 
   # Required status context (ADR-066 F-1). Fails closed on change-detection
   # failure, passes when nothing relevant changed, otherwise mirrors the build.

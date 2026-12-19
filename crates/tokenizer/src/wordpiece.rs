@@ -8,14 +8,13 @@
 pub use crate::common::{TokenizedInput, Tokenizer};
 
 use crate::common::{
-    ThreadSafeLruCache, invert_vocab, json_object_to_vocab, json_path, pad_ids,
-    pad_ids_with_token_types, parse_added_tokens, parse_json,
+    JsonValue, ThreadSafeLruCache, invert_vocab, json_object_to_vocab, json_path, pad_ids,
+    pad_ids_with_token_types, parse_added_tokens, parse_typed_json,
 };
 use lattice_inference_core::InferenceError;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
@@ -34,7 +33,7 @@ pub struct WordPieceTokenizer {
     inner: Arc<WordPieceInner>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WordPieceInner {
     id_to_token: Vec<String>,
     vocab_size: usize,
@@ -264,9 +263,7 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a vocab.txt file.
     pub fn from_file(path: &Path) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let vocab_text = crate::common::read_text_file(path)?;
         Self::from_str(&vocab_text)
     }
 
@@ -282,9 +279,7 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a `tokenizer.json` payload.
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, InferenceError> {
-        let text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let text = crate::common::read_text_file(path)?;
         Self::from_tokenizer_json_str(&text)
     }
 
@@ -292,41 +287,35 @@ impl WordPieceTokenizer {
     ///
     /// Load tokenizer from a `tokenizer.json` string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        if model_type != "WordPiece" {
-            return Err(InferenceError::Tokenizer(format!(
-                "expected WordPiece tokenizer.json model type, found {model_type:?}"
-            )));
-        }
+        Self::from_json(&parse_typed_json(text, "WordPiece")?)
+    }
+
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
         let vocab =
-            json_object_to_vocab(json_path(&root, &["model", "vocab"]).ok_or_else(|| {
+            json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
             })?)?;
-        let added = parse_added_tokens(&root);
-        let unk_token = match json_path(&root, &["model", "unk_token"]) {
+        let added = parse_added_tokens(root);
+        let unk_token = match json_path(root, &["model", "unk_token"]) {
             Some(value) => value.as_str().ok_or_else(|| {
                 InferenceError::Tokenizer("WordPiece unk_token must be a string".into())
             })?,
             None => "[UNK]",
         };
-        let max_input_chars_per_word =
-            match json_path(&root, &["model", "max_input_chars_per_word"]) {
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|limit| usize::try_from(limit).ok())
-                    .ok_or_else(|| {
-                        InferenceError::Tokenizer(
-                            "WordPiece max_input_chars_per_word must be a nonnegative integer"
-                                .into(),
-                        )
-                    })?,
-                None => DEFAULT_MAX_INPUT_CHARS_PER_WORD,
-            };
+        let max_input_chars_per_word = match json_path(root, &["model", "max_input_chars_per_word"])
+        {
+            Some(value) => value
+                .as_u64()
+                .and_then(|limit| usize::try_from(limit).ok())
+                .ok_or_else(|| {
+                    InferenceError::Tokenizer(
+                        "WordPiece max_input_chars_per_word must be a nonnegative integer".into(),
+                    )
+                })?,
+            None => DEFAULT_MAX_INPUT_CHARS_PER_WORD,
+        };
         let continuing_subword_prefix =
-            match json_path(&root, &["model", "continuing_subword_prefix"]) {
+            match json_path(root, &["model", "continuing_subword_prefix"]) {
                 Some(value) => value.as_str().ok_or_else(|| {
                     InferenceError::Tokenizer(
                         "WordPiece continuing_subword_prefix must be a string".into(),
@@ -352,9 +341,7 @@ impl WordPieceTokenizer {
         path: &Path,
         cache_capacity: usize,
     ) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
+        let vocab_text = crate::common::read_text_file(path)?;
         Self::from_str_with_cache_capacity(&vocab_text, cache_capacity)
     }
 
@@ -522,26 +509,12 @@ impl WordPieceTokenizer {
     ///
     /// Override the configured maximum sequence length.
     pub fn with_max_seq_len(&self, max_seq_len: usize) -> Self {
-        let inner = WordPieceInner {
-            id_to_token: self.inner.id_to_token.clone(),
-            vocab_size: self.inner.vocab_size,
-            whole_word_trie: self.inner.whole_word_trie.clone(),
-            continuation_trie: self.inner.continuation_trie.clone(),
-            added_tokens: self.inner.added_tokens.clone(),
-            added_tokens_sorted: self.inner.added_tokens_sorted.clone(),
-            cls_id: self.inner.cls_id,
-            sep_id: self.inner.sep_id,
-            pad_id: self.inner.pad_id,
-            unk_id: self.inner.unk_id,
-            mask_id: self.inner.mask_id,
-            max_seq_len,
-            max_input_chars_per_word: self.inner.max_input_chars_per_word,
-            continuing_subword_prefix: self.inner.continuing_subword_prefix.clone(),
-            cache: self.inner.cache.clone(),
-        };
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.clone().into_limited(max_seq_len)
+    }
+
+    pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self
     }
 
     /// **Unstable**: maximum sequence length accessor.
@@ -750,22 +723,20 @@ impl WordPieceTokenizer {
 
 impl Tokenizer for WordPieceTokenizer {
     fn embedding_settings(&self) -> Option<Vec<(String, crate::common::TokenizerPolicyValue)>> {
-        use crate::common::{TokenizerPolicyValue as V, report_id, report_tokens};
-        let mut settings = vec![
-            (
-                "max_seq_len".into(),
-                V::Unsigned(self.inner.max_seq_len as u64),
-            ),
+        use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
+        let mut settings = base_settings(
+            self.inner.max_seq_len,
+            self.inner.id_to_token.len(),
+            "wordpiece-single-v4",
+        );
+        // Preserve the reported order as well as the sorted identity bytes.
+        settings.insert(
+            1,
             (
                 "max_input_chars_per_word".into(),
                 V::Unsigned(self.inner.max_input_chars_per_word as u64),
             ),
-            (
-                "vocab_size".into(),
-                V::Unsigned(self.inner.id_to_token.len() as u64),
-            ),
-            ("program".into(), V::String("wordpiece-single-v4".into())),
-        ];
+        );
         if self.inner.continuing_subword_prefix != "##" {
             settings.push((
                 "continuing_subword_prefix".into(),
@@ -870,6 +841,10 @@ impl Tokenizer for WordPieceTokenizer {
 
     fn supports_pair_tokenization(&self) -> bool {
         true
+    }
+
+    fn try_tokenize_pair(&self, query: &str, doc: &str) -> Result<TokenizedInput, InferenceError> {
+        Ok(self.tokenize_pair(query, doc))
     }
 
     fn tokenize_pair(&self, query: &str, document: &str) -> TokenizedInput {

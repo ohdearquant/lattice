@@ -1,0 +1,9 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/Drivers.swift	lr: 0.001, rank: 2	lr: 0.001, rank: 4	TrainingTests/testMicroPresetAndRestoreKeepTheFolderAndValidationChoice
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	!cancelled, 		TrainingTests/testCompareOnlyCompletedMeansFromThisRun
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	point.step == train.steps	point.step <= train.steps	TrainingTests/testCompareOnlyCompletedMeansFromThisRun
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	train?.scoreAll == true	train != nil	TrainingTests/testCompareOnlyCompletedMeansFromThisRun
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	, trainingStart?.sample == nil		TrainingTests/testCompareOnlyCompletedMeansFromThisRun
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	, finalScore.sample == nil		TrainingTests/testCompareOnlyCompletedMeansFromThisRun
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	finalScore?.valLoss	bestVal ?? finalScore?.valLoss	TrainingTests/testCompareOnlyCompletedMeansFromThisRun
+apps/macos/Sources/LatticeStudio/Store/DomainModels.swift	trainingStart?.loss	baseNLL	TrainingTests/testCompareOnlyCompletedMeansFromThisRun

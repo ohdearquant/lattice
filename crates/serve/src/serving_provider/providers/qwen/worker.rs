@@ -19,6 +19,15 @@ struct LoadedModel {
     model_max_context: usize,
 }
 
+fn stage_safetensors(
+    model_dir: &std::path::Path,
+    requested_context: usize,
+) -> Result<Qwen35Model, String> {
+    // Let checkpoint errors precede Metal's own rejection of a zero window.
+    Qwen35Model::from_safetensors_with_max_context(model_dir, requested_context.max(1))
+        .map_err(|error| format!("safetensors load failed: {error}"))
+}
+
 fn load_model(
     model_dir: &std::path::Path,
     tokenizer_path: &std::path::Path,
@@ -52,10 +61,8 @@ fn load_model(
             })
         }
         ModelFormat::Safetensors => {
-            let model = Qwen35Model::from_safetensors(model_dir)
-                .map_err(|error| format!("safetensors load failed: {error}"))?;
-            let config = model.config().clone();
-            let metal = MetalQwen35State::new(model.weights(), &config, requested_context)
+            let model = stage_safetensors(model_dir, requested_context)?;
+            let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
             Ok(LoadedModel {
@@ -119,9 +126,14 @@ pub(crate) fn vocabulary_after_ready(
 fn serving_parts(
     tokenizer: BpeTokenizer,
     metadata: &WorkerMetadata,
+    restore_empty_reasoning: bool,
 ) -> (Arc<BpeTokenizer>, PreparationHandle) {
     let tokenizer = Arc::new(serving_tokenizer(tokenizer, metadata.model_max_context));
-    let preparation = PreparationHandle::qwen(Arc::clone(&tokenizer), metadata.model_max_context);
+    let preparation = PreparationHandle::qwen_with_history(
+        Arc::clone(&tokenizer),
+        metadata.model_max_context,
+        restore_empty_reasoning,
+    );
     (tokenizer, preparation)
 }
 
@@ -158,7 +170,7 @@ impl RuntimeFactory for QwenFactory {
             restore_empty_reasoning,
         } = *self;
         let (state, tokenizer, metadata) = loader()?;
-        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata);
+        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata, restore_empty_reasoning);
         let runtime = QwenMetalRuntime::new(
             state,
             tokenizer,
@@ -183,6 +195,44 @@ mod tests {
     use crate::serving_worker::check_prompt_fits_window;
     use std::collections::HashMap;
 
+    fn checkpoint() -> (tempfile::TempDir, std::path::PathBuf) {
+        let root = tempfile::tempdir().expect("temporary fixture root");
+        let dir = root.path().join("model");
+        lattice_inference::qwen35_checkpoint_fixture::write_checkpoint(&dir).expect("checkpoint");
+        (root, dir)
+    }
+
+    #[test]
+    fn safetensors_staging_bounds_the_table_but_keeps_the_declared_window() {
+        let (_root, dir) = checkpoint();
+        let model = stage_safetensors(&dir, 17).expect("staged model");
+        assert_eq!(model.config().max_position_embeddings, 1024);
+        assert_eq!(model.max_context(), 17);
+    }
+
+    #[test]
+    fn safetensors_zero_window_reports_checkpoint_errors_before_metal_rejects_it() {
+        let _gpu = lattice_inference::measurement::gpu_test_lock();
+        let (root, dir) = checkpoint();
+        let tokenizer = dir.join("tokenizer.json");
+        let failure = |path| match load_model(path, &tokenizer, ModelFormat::Safetensors, 0) {
+            Err(error) => error,
+            Ok(_) => panic!("a zero window must fail"),
+        };
+        assert_eq!(
+            failure(root.path()),
+            format!(
+                "safetensors load failed: Model not found: missing model.safetensors or \
+                 model.safetensors.index.json in {}",
+                root.path().display()
+            )
+        );
+        assert_eq!(
+            failure(&dir),
+            "Metal init failed: new_session: max_cache_len must be > 0"
+        );
+    }
+
     #[test]
     fn served_window_sizes_the_clamp_the_tokenizer_and_the_refusal_alike() {
         let (window, source) = resolve_serve_context(262_144, None);
@@ -200,7 +250,8 @@ mod tests {
             Vec::new(),
         )
         .expect("tiny tokenizer must construct");
-        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata);
+        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata, true);
+        assert_eq!(preparation.provider().messages_history(), Some(true));
 
         // The tokenizer cap only ever rises to the window, so prompts are
         // counted whole before admission.
