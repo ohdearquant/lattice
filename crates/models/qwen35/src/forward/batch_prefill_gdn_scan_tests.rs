@@ -174,6 +174,96 @@ fn assert_scans_match(cfg: &Qwen35Config, seq_len: usize, warm: bool, seed: u64)
 }
 
 #[test]
+fn one_head_step_matches_the_token_loop_bitwise() {
+    // The last of four value heads, sharing its key head with the third, run
+    // alone on the calling thread from a warm state.
+    let cfg = config(2, 4, 32, 24);
+    let d = Dims::new(&cfg);
+    let seq_len = 70;
+    let h = 3;
+    let mut rng = 0x6a09_e667_f3bc_c908;
+    let weights = weights(&cfg, &mut rng);
+    let mut start = GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&cfg));
+    start.s_matrices = noise(&mut rng, start.s_matrices.len(), 0.5);
+    start.conv_buffer = noise(&mut rng, start.conv_buffer.len(), 1.0);
+    let qkv = noise(&mut rng, seq_len * d.qkv_dim, 1.0);
+    let z = noise(&mut rng, seq_len * d.output_dim, 1.0);
+    let beta: Vec<f32> = noise(&mut rng, seq_len * d.value_heads, 1.0)
+        .into_iter()
+        .map(|x| 0.5 + 0.5 * x)
+        .collect();
+    let alpha = noise(&mut rng, seq_len * d.value_heads, 2.0);
+
+    let mut expected_state = start.clone();
+    let mut expected = vec![f32::NAN; seq_len * d.output_dim];
+    {
+        let mut qkv = qkv.clone();
+        let mut z = z.clone();
+        let mut workspace = Workspace::new(&cfg);
+        let rows = ScanRows {
+            qkv: &mut qkv,
+            z: &mut z,
+            beta: &beta,
+            alpha: &alpha,
+            out: &mut expected,
+        };
+        scan_per_token(
+            &cfg,
+            &weights,
+            &mut expected_state,
+            seq_len,
+            rows,
+            workspace.work(),
+            0,
+        );
+    }
+
+    let mut state = start.clone();
+    let mut conv = qkv.clone();
+    let mut workspace = Workspace::new(&cfg);
+    conv_in_place(
+        &d,
+        &weights.conv1d_weight,
+        &mut state.conv_buffer,
+        &mut conv,
+        &mut workspace.conv_history,
+        &mut workspace.conv_acc,
+        seq_len,
+    );
+    let mut out = vec![f32::NAN; seq_len * d.value_dim];
+    let rows = HeadRows {
+        conv: &conv,
+        gate: &z,
+        beta: &beta,
+        alpha: &alpha,
+    };
+    let work = HeadWork {
+        s: &mut state.s_matrices[h * d.s_size..(h + 1) * d.s_size],
+        out: &mut out,
+        q: &mut workspace.q[..d.key_dim],
+        k: &mut workspace.k[..d.key_dim],
+        kv_mem: &mut workspace.kv_mem[..d.value_dim],
+        delta: &mut workspace.delta[..d.value_dim],
+        out_head: &mut workspace.out_head[..d.value_dim],
+    };
+    scan_head(&d, &weights, rows, h, seq_len, work);
+
+    let expected_head: Vec<f32> = (0..seq_len)
+        .flat_map(|t| {
+            let start = t * d.output_dim + h * d.value_dim;
+            expected[start..start + d.value_dim].iter().copied()
+        })
+        .collect();
+    assert!(expected_head.iter().all(|v| v.is_finite()));
+    assert_eq!(bits(&out), bits(&expected_head), "head output");
+    assert_eq!(
+        bits(&state.s_matrices[h * d.s_size..(h + 1) * d.s_size]),
+        bits(&expected_state.s_matrices[h * d.s_size..(h + 1) * d.s_size]),
+        "head state"
+    );
+}
+
+#[test]
 fn heads_scan_matches_the_token_loop_bitwise_at_the_production_shape() {
     // 16 key and value heads of 128, the 0.8B checkpoint's shape; 197 rows make
     // four conv blocks, the last one short.
