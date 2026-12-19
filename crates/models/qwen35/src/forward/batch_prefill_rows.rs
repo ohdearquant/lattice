@@ -19,14 +19,57 @@ use lattice_compute::lora_hook::LoraHook;
 use lattice_inference_core::InferenceError;
 use std::ops::Range;
 
-/// The bytes [`Qwen35Model::prefill_rows_after_state_with_cancel`] allocates
-/// for rows of `suffix_lens` tokens after a `cached_len`-position state, or
-/// `None` when the count overflows or the batch is beyond any buffer.
-///
-/// This counts every buffer whose size depends on the rows: the per-token
-/// activations, one linear-attention layer's state, one full-attention
-/// layer's keys and values for the longest row, and the read-out. The small
-/// fixed workspaces of the attention tiles and the recurrence are left out.
+/// The row lengths a packed batch's working set depends on: the token total,
+/// the longest row and the row count. A batch grows by one row with
+/// [`Self::with_row`], so finding where a batch ends costs one step per row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PackedRowsShape {
+    tokens: usize,
+    longest: usize,
+    rows: usize,
+}
+
+impl PackedRowsShape {
+    /// One row of `len` tokens.
+    pub(crate) fn of_row(len: usize) -> Self {
+        Self {
+            tokens: len,
+            longest: len,
+            rows: 1,
+        }
+    }
+
+    /// These rows and one more of `len` tokens, or `None` when a count
+    /// overflows.
+    pub(crate) fn with_row(self, len: usize) -> Option<Self> {
+        Some(Self {
+            tokens: self.tokens.checked_add(len)?,
+            longest: self.longest.max(len),
+            rows: self.rows.checked_add(1)?,
+        })
+    }
+
+    /// The bytes [`Qwen35Model::prefill_rows_after_state_with_cancel`]
+    /// allocates for these rows after a `cached_len`-position state, or `None`
+    /// when the count overflows or the batch is beyond any buffer.
+    ///
+    /// This counts every buffer whose size depends on the rows: the per-token
+    /// activations, one linear-attention layer's state, one full-attention
+    /// layer's keys and values for the longest row, the read-out, and for a
+    /// mixture-of-experts config each row's expert routes. The small fixed
+    /// workspaces of the attention tiles and the recurrence are left out.
+    pub(crate) fn working_set(&self, cfg: &Qwen35Config, cached_len: usize) -> Option<usize> {
+        let Self {
+            tokens,
+            longest,
+            rows,
+        } = *self;
+        packed_working_set(cfg, cached_len, tokens, longest, rows)
+    }
+}
+
+/// [`PackedRowsShape::working_set`] for rows of `suffix_lens` tokens.
+#[cfg(test)]
 pub(crate) fn packed_rows_working_set(
     cfg: &Qwen35Config,
     cached_len: usize,
@@ -36,6 +79,16 @@ pub(crate) fn packed_rows_working_set(
         .iter()
         .try_fold(0usize, |total, &len| total.checked_add(len))?;
     let longest = suffix_lens.iter().copied().max().unwrap_or(0);
+    packed_working_set(cfg, cached_len, tokens, longest, suffix_lens.len())
+}
+
+fn packed_working_set(
+    cfg: &Qwen35Config,
+    cached_len: usize,
+    tokens: usize,
+    longest: usize,
+    rows: usize,
+) -> Option<usize> {
     let phase = PhaseLayout::new(cfg, tokens).ok()?.len;
     let token_rows = tokens.checked_mul(cfg.hidden_size)?.checked_mul(3)?;
     let state = cfg
@@ -50,13 +103,27 @@ pub(crate) fn packed_rows_working_set(
         .checked_add(longest)?
         .checked_mul(cfg.full_kv_dim())?
         .checked_mul(2)?;
-    let readout = suffix_lens
-        .len()
-        .checked_mul(cfg.hidden_size.checked_add(cfg.vocab_size)?)?;
+    let readout = rows.checked_mul(cfg.hidden_size.checked_add(cfg.vocab_size)?)?;
+    // `moe_routes` and `moe_slots` hold one entry per route, `moe_offsets` one
+    // per expert and one more.
+    let routes = if cfg.is_moe() {
+        tokens
+            .checked_mul(cfg.num_experts_per_tok.unwrap_or(0))?
+            .checked_mul(2 * size_of::<(usize, f32)>())?
+            .checked_add(
+                cfg.num_experts
+                    .unwrap_or(0)
+                    .checked_add(1)?
+                    .checked_mul(size_of::<usize>())?,
+            )?
+    } else {
+        0
+    };
     [phase, token_rows, state, row_kv, readout]
         .iter()
         .try_fold(0usize, |total, &len| total.checked_add(len))?
-        .checked_mul(size_of::<f32>())
+        .checked_mul(size_of::<f32>())?
+        .checked_add(routes)
 }
 
 /// How many times this thread entered the packed row prefill.
@@ -502,5 +569,25 @@ mod tests {
         // The read-out alone is a row of logits per row.
         assert!(two - one >= cfg.vocab_size * size_of::<f32>());
         assert_eq!(packed_rows_working_set(&cfg, 16, &[usize::MAX, 1]), None);
+    }
+
+    #[test]
+    fn a_shape_grown_row_by_row_counts_each_prefix_of_the_rows() {
+        let cfg = tiny_test_config();
+        let lens = [3, 1, 70, 2, 70, 9, 1];
+        for cached_len in [0, 16, 300] {
+            let mut shape = PackedRowsShape::of_row(lens[0]);
+            for end in 1..=lens.len() {
+                if end > 1 {
+                    shape = shape.with_row(lens[end - 1]).expect("no overflow");
+                }
+                assert_eq!(
+                    shape.working_set(&cfg, cached_len),
+                    packed_rows_working_set(&cfg, cached_len, &lens[..end]),
+                    "{end} rows after {cached_len} positions"
+                );
+            }
+        }
+        assert_eq!(PackedRowsShape::of_row(usize::MAX).with_row(1), None);
     }
 }
