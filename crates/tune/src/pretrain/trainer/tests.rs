@@ -263,6 +263,47 @@ fn an_epoch_that_ends_inside_a_group_ends_the_update() {
 }
 
 #[test]
+fn a_budget_that_ends_inside_a_later_epoch_counts_the_earlier_ones() {
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    // Epochs of three windows of three labels: 14 labels fill epoch 0 and leave
+    // 3 and 2 for epoch 1.
+    let later = PackedSampler::<4>::new(7, 4)
+        .expect("sampler")
+        .bind(&split, 1)
+        .expect("bind");
+    let quotas: Vec<u64> = (0..3)
+        .map(|q| later.window_labels(q, 14).expect("labels"))
+        .collect();
+    assert_eq!(quotas, vec![3, 2, 0]);
+    assert_eq!(later.committed_labels(0, 14), Ok(9));
+    assert_eq!(later.committed_labels(3, 14), Ok(14));
+    let mut bound = PackedSampler::<4>::new(7, 4)
+        .expect("sampler")
+        .bind(&split, 0)
+        .expect("bind");
+    let mut trainer = trainer(shape(32, 4), config(1, 14), &bound);
+    assert_eq!(trainer.total_updates(), 5);
+    let summary: Vec<(u64, u64, u64, u64, u64)> = run(&mut trainer, &mut bound)
+        .iter()
+        .map(|r| (r.update, r.epoch, r.first, r.windows, r.valid))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (1, 0, 0, 1, 3),
+            (2, 0, 1, 1, 3),
+            (3, 0, 2, 1, 3),
+            (4, 1, 0, 1, 3),
+            (5, 1, 1, 1, 2)
+        ]
+    );
+    assert_eq!((bound.epoch(), bound.position()), (1, 2));
+    assert_eq!(trainer.consumed_after(5), Ok(5));
+    assert_eq!(trainer.step(&mut bound), Ok(None));
+}
+
+#[test]
 fn a_budget_that_ends_inside_a_group_stops_the_cursor_there() {
     let dir = tempfile::tempdir().expect("dir");
     let doc: Vec<u32> = (10..40).collect();
