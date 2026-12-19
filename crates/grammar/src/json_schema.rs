@@ -38,13 +38,14 @@ mod productivity;
 mod schema_compilation;
 
 use schema_compilation::{
-    RefStr, StrClass, build_trie_node, check_one_of_exclusivity, combine_ref_str, compile_const,
-    compile_enum, empty_container, extract_ref_name, flatten_any_of_branches, fold_literals_into,
-    fold_string_members, guard_literal_bytes, guard_schema_string_bytes, intersect_narrowing,
-    intersect_property_schemas, json_string_literal, literal_list_contains, literal_values_equal,
-    node_string_narrowing, ref_sub_forces_string, ref_terminal_string_class_of,
-    ref_type_array_permits_string, register_builtins, schema_type_names, string_class_of,
-    unrepresentable_ref_narrowing, value_matches_type,
+    RefStr, StrClass, build_trie_node, check_enum_caps, check_one_of_exclusivity, combine_ref_str,
+    compile_const, compile_enum, compile_enum_members, empty_container, extract_ref_name,
+    flatten_any_of_branches, fold_literals_into, fold_string_members, guard_literal_bytes,
+    guard_schema_string_bytes, intersect_narrowing, intersect_property_schemas,
+    json_string_literal, literal_list_contains, literal_values_equal, node_string_narrowing,
+    ref_sub_forces_string, ref_terminal_string_class_of, ref_type_array_permits_string,
+    register_builtins, schema_type_names, string_class_of, unrepresentable_ref_narrowing,
+    value_matches_type,
 };
 
 /// Maximum array cardinality (`minItems` / `maxItems`) the compiler will
@@ -276,22 +277,17 @@ fn compile_typed_non_string_enum(
     schema: &Value,
     type_name: &str,
 ) -> Result<Vec<Alt>, CompileError> {
-    let alts = compile_enum(values)?;
+    check_enum_caps(values)?;
     let const_value = schema.get("const");
     for value in values {
         if const_value.is_none_or(|constant| literal_values_equal(value, constant)) {
             ensure_representable_integer_literal(value, type_name)?;
         }
     }
-    let surviving: Vec<Alt> = values
-        .iter()
-        .zip(alts)
-        .filter(|(value, _)| {
-            value_matches_type(value, type_name)
-                && const_value.is_none_or(|constant| literal_values_equal(value, constant))
-        })
-        .map(|(_, alt)| alt)
-        .collect();
+    let surviving = compile_enum_members(values.iter().filter(|value| {
+        value_matches_type(value, type_name)
+            && const_value.is_none_or(|constant| literal_values_equal(value, constant))
+    }))?;
     if surviving.is_empty() {
         return Err(CompileError::EmptyLiteralIntersection);
     }
@@ -304,16 +300,15 @@ fn compile_typed_non_string_enum(
 /// the schema as unsatisfiable.
 #[inline(never)]
 fn compile_untyped_enum(values: &[Value], schema: &Value) -> Result<Vec<Alt>, CompileError> {
-    let alts = compile_enum(values)?;
     let Some(constant) = schema.get("const") else {
-        return Ok(alts);
+        return Ok(compile_enum(values)?);
     };
-    Ok(values
-        .iter()
-        .zip(alts)
-        .filter(|(value, _)| literal_values_equal(value, constant))
-        .map(|(_, alt)| alt)
-        .collect())
+    check_enum_caps(values)?;
+    Ok(compile_enum_members(
+        values
+            .iter()
+            .filter(|value| literal_values_equal(value, constant)),
+    )?)
 }
 
 #[inline(never)]
@@ -727,13 +722,13 @@ impl<'a> CompileCtx<'a> {
         schema: &Value,
         types: &[Value],
     ) -> Result<Vec<Alt>, CompileError> {
-        let alts = compile_enum(values)?;
+        check_enum_caps(values)?;
         let type_names = literal_array_type_names(types)?;
         let const_value = schema.get("const");
         let require_integer_range =
             type_names.contains(&"integer") && !type_names.contains(&"number");
-        let mut surviving = Vec::new();
-        for (value, alt) in values.iter().zip(alts) {
+        let mut kept = Vec::new();
+        for value in values {
             if const_value.is_some_and(|constant| !literal_values_equal(value, constant)) {
                 continue;
             }
@@ -745,9 +740,10 @@ impl<'a> CompileCtx<'a> {
                     .iter()
                     .any(|name| value_matches_type(value, name))
             {
-                surviving.push(alt);
+                kept.push(value);
             }
         }
+        let mut surviving = compile_enum_members(kept)?;
         if type_names.contains(&"string") {
             // Preserve the shared-prefix string trie while non-string literals stay disjoint.
             let mut strings = self.compile_string_type(schema)?;
