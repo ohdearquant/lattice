@@ -29,7 +29,10 @@
 //! or directory another user can write. As with every memory-mapped weights file,
 //! the checks cannot stop the owner from writing to the mapped pages through another
 //! handle after the shard was checked; the owner-read-only mode makes such a write
-//! need an explicit change of mode first.
+//! need an explicit change of mode first. [`ShardReader::verify`] hashes the mapped
+//! bytes again, so a caller that records something built on the served ids, such as
+//! a checkpoint, can confirm first that they are still the ids that were checked. On
+//! a target without Unix permissions the writer refuses to create a shard.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -575,6 +578,20 @@ impl ShardReader {
         (document < self.documents).then(|| self.offset(document)..self.offset(document + 1))
     }
 
+    /// Hash the mapped bytes again and compare them with the digest checked at open.
+    pub fn verify(&self) -> Result<(), ShardError> {
+        let trailer_start = self.map.len().saturating_sub(DIGEST);
+        let digest: [u8; 32] = Sha256::digest(&self.map[..trailer_start]).into();
+        if digest != self.shard_sha256 || self.map[trailer_start..] != digest {
+            return Err(fail(
+                &self.path,
+                Some(trailer_start as u64),
+                ShardErrorKind::ShardDigestMismatch,
+            ));
+        }
+        Ok(())
+    }
+
     /// Copy `out.len()` ids starting at token `start` into `out`.
     pub fn copy_tokens(&self, start: u64, out: &mut [u32]) -> Result<(), ShardError> {
         let end = start.checked_add(out.len() as u64);
@@ -656,7 +673,8 @@ impl ShardWriter {
     /// Write the shard to `path`, which must not exist, sync it and its directory,
     /// remove the spool, and open the result with [`ShardReader::open`]. If writing
     /// fails after `path` was created, the partly written file is removed; an existing
-    /// file at `path` is never touched. The shard is created with mode 0o400.
+    /// file at `path` is never touched. The shard is created with mode 0o400; on a
+    /// target without Unix permissions nothing is created and the shard is refused.
     pub fn finish(self, ledger_sha256: [u8; 32], path: &Path) -> Result<ShardReader, ShardError> {
         let spec = self.spec.clone();
         let mut created = false;
@@ -700,11 +718,7 @@ impl ShardWriter {
 
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o400);
-        }
+        owner_read_only(&mut options, path)?;
         let out = options.open(path).map_err(|e| io(path, e))?;
         *created = true;
         let mut out = BufWriter::new(out);
@@ -763,6 +777,24 @@ impl ShardWriter {
         std::fs::remove_file(&self.spool_path).map_err(|e| io(&self.spool_path, e))?;
         Ok(digest)
     }
+}
+
+#[cfg(unix)]
+fn owner_read_only(options: &mut OpenOptions, _path: &Path) -> Result<(), ShardError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o400);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn owner_read_only(_options: &mut OpenOptions, path: &Path) -> Result<(), ShardError> {
+    Err(fail(
+        path,
+        None,
+        ShardErrorKind::Untrusted(String::from(
+            "an owner-only shard can only be created with Unix permissions",
+        )),
+    ))
 }
 
 #[cfg(all(test, unix))]
