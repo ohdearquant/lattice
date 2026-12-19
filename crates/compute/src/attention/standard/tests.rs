@@ -350,6 +350,10 @@ fn long_mask_is_rejected() {
 /// and softmax over all heads in one call, then each head's context. The fused
 /// projection is the kernel's own; `ProjectionWeight`'s tests compare it with
 /// `matmul_bt`.
+///
+/// With `strided`, the per-head products are issued as the macOS kernel issues
+/// them (strided BLAS over the fused rows, context written into its columns);
+/// without it, each head is copied out and multiplied with `matmul_bt`.
 #[allow(clippy::too_many_arguments)]
 fn all_heads_reference(
     input: &[f32],
@@ -362,6 +366,7 @@ fn all_heads_reference(
     hidden_size: usize,
     num_heads: usize,
     head_dim: usize,
+    strided: bool,
 ) -> Vec<f32> {
     let row_width = 3 * hidden_size;
     let mut qkv = vec![0.0; seq_len * row_width];
@@ -375,13 +380,34 @@ fn all_heads_reference(
     let mut k_head = vec![0.0; seq_len * head_dim];
     let mut head = vec![0.0; square];
     for h in 0..num_heads {
-        let lanes = h * head_dim..(h + 1) * head_dim;
-        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
-            q_head[i * head_dim..(i + 1) * head_dim].copy_from_slice(&row[lanes.clone()]);
-            k_head[i * head_dim..(i + 1) * head_dim]
-                .copy_from_slice(&row[hidden_size..][lanes.clone()]);
+        if strided {
+            #[cfg(target_os = "macos")]
+            // SAFETY: `qkv` holds `seq_len` rows of `row_width` floats; the Q and K
+            // head blocks lie inside every row, and `head` holds `seq_len^2` floats.
+            unsafe {
+                crate::forward::cpu::sgemm_bt_strided(
+                    qkv.as_ptr().add(h * head_dim),
+                    row_width,
+                    qkv.as_ptr().add(hidden_size + h * head_dim),
+                    row_width,
+                    head.as_mut_ptr(),
+                    seq_len,
+                    seq_len,
+                    seq_len,
+                    head_dim,
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!("the strided reference exists only on macOS");
+        } else {
+            let lanes = h * head_dim..(h + 1) * head_dim;
+            for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+                q_head[i * head_dim..(i + 1) * head_dim].copy_from_slice(&row[lanes.clone()]);
+                k_head[i * head_dim..(i + 1) * head_dim]
+                    .copy_from_slice(&row[hidden_size..][lanes.clone()]);
+            }
+            matmul_bt(&q_head, &k_head, &mut head, seq_len, head_dim, seq_len);
         }
-        matmul_bt(&q_head, &k_head, &mut head, seq_len, head_dim, seq_len);
         for (score, &raw) in scores[h * square..(h + 1) * square].iter_mut().zip(&head) {
             *score = raw * scale;
         }
@@ -401,22 +427,45 @@ fn all_heads_reference(
     let mut v_head_t = vec![0.0; head_dim * seq_len];
     let mut context = vec![0.0; seq_len * head_dim];
     for h in 0..num_heads {
-        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
-            for d in 0..head_dim {
-                v_head_t[d * seq_len + i] = row[2 * hidden_size + h * head_dim + d];
+        if strided {
+            #[cfg(target_os = "macos")]
+            // SAFETY: the head's score block holds `seq_len^2` floats; the V head
+            // block lies inside every `qkv` row, and the head's columns lie inside
+            // every `concat` row.
+            unsafe {
+                crate::forward::cpu::sgemm_nn_strided(
+                    scores[h * square..].as_ptr(),
+                    seq_len,
+                    qkv.as_ptr().add(2 * hidden_size + h * head_dim),
+                    row_width,
+                    concat.as_mut_ptr().add(h * head_dim),
+                    hidden_size,
+                    seq_len,
+                    head_dim,
+                    seq_len,
+                );
             }
-        }
-        matmul_bt(
-            &scores[h * square..(h + 1) * square],
-            &v_head_t,
-            &mut context,
-            seq_len,
-            seq_len,
-            head_dim,
-        );
-        for i in 0..seq_len {
-            let dst = i * hidden_size + h * head_dim;
-            concat[dst..dst + head_dim].copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
+            #[cfg(not(target_os = "macos"))]
+            unreachable!("the strided reference exists only on macOS");
+        } else {
+            for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+                for d in 0..head_dim {
+                    v_head_t[d * seq_len + i] = row[2 * hidden_size + h * head_dim + d];
+                }
+            }
+            matmul_bt(
+                &scores[h * square..(h + 1) * square],
+                &v_head_t,
+                &mut context,
+                seq_len,
+                seq_len,
+                head_dim,
+            );
+            for i in 0..seq_len {
+                let dst = i * hidden_size + h * head_dim;
+                concat[dst..dst + head_dim]
+                    .copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
+            }
         }
     }
 
@@ -517,6 +566,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
             hidden_size,
             num_heads,
             head_dim,
+            cfg!(target_os = "macos"),
         );
         let got: Vec<u32> = buffers.temp[..seq_len * hidden_size]
             .iter()
@@ -524,6 +574,32 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
             .collect();
         let expected: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, expected, "seq_len {seq_len}, masked keys {masked:?}");
+
+        // The copied-head reference shares no per-head call with the kernel, so it
+        // bounds the kernel's products against plain contiguous ones.
+        let plain = all_heads_reference(
+            input,
+            &fused_projection,
+            &fused_bias,
+            &weights[3],
+            &biases[3],
+            &mask,
+            seq_len,
+            hidden_size,
+            num_heads,
+            head_dim,
+            false,
+        );
+        for (i, (&g, &p)) in buffers.temp[..seq_len * hidden_size]
+            .iter()
+            .zip(&plain)
+            .enumerate()
+        {
+            assert!(
+                (g - p).abs() <= 1e-5 * p.abs().max(1.0),
+                "seq_len {seq_len}, element {i}: kernel {g} vs copied-head reference {p}"
+            );
+        }
     }
 }
 

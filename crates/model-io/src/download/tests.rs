@@ -2102,6 +2102,57 @@ fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
     assert_eq!(std::fs::read(meta.join("state")).unwrap(), b"cache");
 }
 
+/// A cache left by an earlier download with files outside the pinned set, or with
+/// a damaged pinned file, is refused with the change that repairs it, and making
+/// that change repairs it.
+#[test]
+fn snapshot_refusals_name_the_repair_and_the_repair_works() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("model.safetensors");
+    std::fs::write(&model, MODEL_FIXTURE).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    let old = dir.join("vocab.json");
+    std::fs::write(&old, b"{}").unwrap();
+
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    let redownload = format!("remove {} to download it again", dir.display());
+    assert!(error.contains("unexpected snapshot entry"), "{error}");
+    assert!(error.contains(&old.display().to_string()), "{error}");
+    assert!(
+        error.contains(&format!(
+            "it is not one of the 2 pinned files: remove it, or {redownload}"
+        )),
+        "{error}"
+    );
+    std::fs::remove_file(&old).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+
+    std::fs::write(&model, b"truncated").unwrap();
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&model.display().to_string()), "{error}");
+    assert!(error.ends_with(&redownload), "{error}");
+    std::fs::remove_file(&model).unwrap();
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("cannot verify {}: ", model.display())),
+        "{error}"
+    );
+    assert!(error.ends_with(&redownload), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
+}
+
 #[test]
 fn snapshot_metadata_exceptions_require_the_expected_kind() {
     let root = tempfile::tempdir().unwrap();
