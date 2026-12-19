@@ -173,8 +173,10 @@ fn accumulate_routed_experts(
         // greater than the NEG_INFINITY seed); slicing at `usize::MAX * stride`
         // would overflow/panic. compute_router_probs already fails such rows
         // closed, but this keeps accumulation panic-free regardless of upstream
-        // router state.
-        if expert_id >= moe.experts.num_experts {
+        // router state. A route with no weight adds nothing and is skipped too,
+        // so a fail-closed router row cannot carry a non-finite expert output
+        // into the token as 0 × NaN.
+        if expert_id >= moe.experts.num_experts || weight == 0.0 {
             continue;
         }
         let (gate_w, up_w, down_w) = expert_weights(moe, expert_id);

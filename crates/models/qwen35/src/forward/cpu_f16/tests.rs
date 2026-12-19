@@ -546,6 +546,78 @@ fn test_moe_ffn_step_f16_nan_router_fails_closed_no_panic() {
     );
 }
 
+/// A fail-closed f16 router row gives every selected route zero weight, and
+/// such a route must be skipped: a non-finite routed expert behind it leaves
+/// the token's output exactly as finite experts do. f16 analogue of
+/// qwen35/moe.rs `test_zero_weight_route_skips_a_non_finite_expert`.
+#[test]
+fn test_moe_ffn_step_f16_zero_weight_route_skips_a_non_finite_expert() {
+    use crate::weights::f16_weights::{
+        F16, F16MoeLayerWeights, F16MoeRouter, F16RoutedExperts, F16SharedExpert,
+    };
+    let num_experts = 4usize;
+    let hidden = 4usize;
+    let inter = 2usize;
+    let top_k = 2usize;
+    let filled = |n: usize, value: f32| vec![F16::from_f32(value).0; n];
+
+    let run = |expert_value: f32| -> Vec<f32> {
+        let router = F16MoeRouter::new(
+            filled(num_experts * hidden, f32::NAN),
+            num_experts,
+            top_k,
+            hidden,
+        )
+        .unwrap();
+        let experts = F16RoutedExperts::new(
+            filled(num_experts * 2 * inter * hidden, expert_value),
+            filled(num_experts * hidden * inter, expert_value),
+            num_experts,
+            hidden,
+            inter,
+        )
+        .unwrap();
+        let shared = F16SharedExpert::new(
+            filled(inter * hidden, 0.5),
+            filled(inter * hidden, 0.25),
+            filled(hidden * inter, 0.125),
+            filled(hidden, 0.0),
+            hidden,
+            inter,
+        )
+        .unwrap();
+        let moe = F16MoeLayerWeights {
+            router,
+            experts,
+            shared_expert: shared,
+        };
+        let mut scratch = ForwardScratch::new();
+        scratch.ffn_out.resize(hidden, 1.0);
+        scratch.input_tmp.resize(hidden, 0.0);
+        scratch.expert_out.resize(hidden, 0.0);
+        scratch.gate_buf.resize(inter, 0.0);
+        scratch.up_buf.resize(inter, 0.0);
+        scratch.down_input.resize(inter, 0.0);
+        scratch.router_logits.resize(num_experts, 0.0);
+        scratch.router_selected.resize(top_k, (usize::MAX, 0.0));
+        moe_ffn_step_f16(&moe, &mut scratch, hidden);
+        assert!(
+            scratch.router_selected[..top_k]
+                .iter()
+                .all(|&(id, weight)| id < num_experts && weight == 0.0),
+            "the fixture must route through zero-weight ranks, got {:?}",
+            &scratch.router_selected[..top_k]
+        );
+        scratch.ffn_out[..hidden].to_vec()
+    };
+
+    let expected = run(0.0);
+    assert!(expected.iter().all(|v| v.is_finite() && *v != 0.0));
+    for poison in [f32::NAN, f32::INFINITY] {
+        assert_eq!(run(poison), expected, "experts filled with {poison}");
+    }
+}
+
 /// The non-obvious case the denom-else (not a max-only guard) is meant to
 /// catch: ONE router row is NaN while the rest are finite, so `max_logit`
 /// stays finite (Rust `f32::max` ignores a single NaN) but the NaN still

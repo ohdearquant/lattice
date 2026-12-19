@@ -1277,12 +1277,13 @@ impl Qwen35Model {
         }
 
         // Group the routes by expert, rows ascending within each group. A rank
-        // the router left unfilled names no expert and is skipped, as the token
-        // step skips it.
+        // the router left unfilled names no expert, and a rank it gave no
+        // weight adds nothing; both are skipped, as the token step skips them,
+        // so a non-finite expert output never reaches a row through a zero weight.
         moe_offsets.clear();
         moe_offsets.resize(num_experts + 1, 0);
-        for &(expert_id, _) in moe_routes.iter() {
-            if expert_id < num_experts {
+        for &(expert_id, weight) in moe_routes.iter() {
+            if expert_id < num_experts && weight != 0.0 {
                 moe_offsets[expert_id + 1] += 1;
             }
         }
@@ -1292,7 +1293,7 @@ impl Qwen35Model {
         moe_slots.clear();
         moe_slots.resize(moe_offsets[num_experts], (0, 0.0));
         for (route, &(expert_id, weight)) in moe_routes.iter().enumerate() {
-            if expert_id < num_experts {
+            if expert_id < num_experts && weight != 0.0 {
                 moe_slots[moe_offsets[expert_id]] = (route / top_k, weight);
                 moe_offsets[expert_id] += 1;
             }
@@ -1766,6 +1767,38 @@ mod tests {
         let (seq_logits, _, _) = run_sequential_prefill(&model, &prompt);
         let (batch_logits, _, _) = run_batched_prefill(&model, &prompt);
         assert_allclose("non-finite router logits", &seq_logits, &batch_logits, 1e-5);
+    }
+
+    /// A router row that fails closed gives every route zero weight, and a
+    /// route with no weight is skipped: a non-finite routed expert behind it
+    /// leaves the logits exactly as finite experts do, in the batch as in the
+    /// token step.
+    #[test]
+    fn moe_prefill_skips_a_non_finite_expert_behind_a_zero_weight_route() {
+        let build = |experts: Option<f32>| {
+            let mut model = build_random_moe_model(0x0BAD_2047_1357_9BDF, 4, 2, 32);
+            let FeedForwardWeights::Moe(moe) = &mut model.weights.layers[1].1.ffn else {
+                panic!("fixture uses MoE FFNs")
+            };
+            moe.router.gate.fill(f32::NAN);
+            if let Some(value) = experts {
+                moe.experts.gate_up_proj.fill(value);
+                moe.experts.down_proj.fill(value);
+            }
+            model
+        };
+        let prompt = [1, 7, 3, 9, 4, 2, 5];
+        let finite = build(None);
+        let (expected_batch, _, _) = run_batched_prefill(&finite, &prompt);
+        let (expected_seq, _, _) = run_sequential_prefill(&finite, &prompt);
+        assert!(expected_batch.iter().all(|value| value.is_finite()));
+        for poison in [f32::NAN, f32::INFINITY] {
+            let poisoned = build(Some(poison));
+            let (batch, _, _) = run_batched_prefill(&poisoned, &prompt);
+            let (seq, _, _) = run_sequential_prefill(&poisoned, &prompt);
+            assert_eq!(batch, expected_batch, "batched prefill, experts {poison}");
+            assert_eq!(seq, expected_seq, "token step, experts {poison}");
+        }
     }
 
     /// A non-trivial LoRA hook that adds a fixed delta to a specific (layer, module) pair.
