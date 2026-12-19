@@ -32,8 +32,10 @@ mod gdn_scan;
 
 #[path = "batch_prefill_rows.rs"]
 mod packed_rows;
+pub(crate) use packed_rows::PackedRowsShape;
 #[cfg(test)]
 pub(crate) use packed_rows::packed_row_calls;
+#[cfg(test)]
 pub(crate) use packed_rows::packed_rows_working_set;
 
 #[cfg(test)]

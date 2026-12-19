@@ -21,7 +21,7 @@
 use super::cache::{ForwardScratch, KvCache};
 use super::model::Qwen35Model;
 use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
-use crate::forward::batch_prefill::{not_cancelled, packed_rows_working_set};
+use crate::forward::batch_prefill::{PackedRowsShape, not_cancelled};
 use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_compute::option_scoring::{OptionScores, check_letter_ids, option_scores_from_logits};
@@ -481,10 +481,15 @@ impl Qwen35Model {
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
-            while end < rows.len()
-                && packed_rows_working_set(&self.config, cached_len, &lens[start..=end])
-                    .is_some_and(|bytes| bytes <= max_batch_bytes)
-            {
+            let mut shape = PackedRowsShape::of_row(lens[start]);
+            while let Some(grown) = lens.get(end).and_then(|&len| shape.with_row(len)) {
+                if grown
+                    .working_set(&self.config, cached_len)
+                    .is_none_or(|bytes| bytes > max_batch_bytes)
+                {
+                    break;
+                }
+                shape = grown;
                 end += 1;
             }
             if end - start == 1 || self.config.is_moe() {
