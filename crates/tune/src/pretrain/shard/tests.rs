@@ -109,6 +109,17 @@ fn documents_round_trip_with_their_separators() {
 }
 
 #[test]
+fn verify_hashes_the_mapping_again() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (_, mut reader) = build(dir.path(), "verify", &[&[10, 11], &[12]]);
+    reader.verify().expect("unchanged");
+    reader.shard_sha256[0] ^= 1;
+    let error = reader.verify().expect_err("the checked digest differs");
+    assert_eq!(error.kind, ShardErrorKind::ShardDigestMismatch);
+    assert_eq!(error.offset, Some(reader.map.len() as u64 - DIGEST as u64));
+}
+
+#[test]
 fn the_finished_shard_is_read_only_for_its_owner_alone() {
     let dir = tempfile::tempdir().expect("dir");
     let (path, _) = build(dir.path(), "mode", &[&[10, 11]]);
