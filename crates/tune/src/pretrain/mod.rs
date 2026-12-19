@@ -3,6 +3,7 @@
 pub mod adamw;
 pub mod canon;
 pub mod checkpoint;
+pub mod encode;
 pub mod family;
 pub mod grad;
 pub mod init;
