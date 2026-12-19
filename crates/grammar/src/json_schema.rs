@@ -2338,8 +2338,16 @@ impl<'a> CompileCtx<'a> {
     }
 
     /// Returns alternatives for "any JSON value" (used when no type is given).
+    ///
+    /// Objects and arrays nest to any depth through the shared `json_any_value`
+    /// rule, with unconstrained keys and elements. The matcher bounds nesting
+    /// itself: a stack deeper than its depth limit is reported as a limit, not
+    /// as a rejection.
     fn any_value_alts(&mut self) -> Vec<Alt> {
-        let Some(ws_id) = self.builder.rule_id("ws") else {
+        let (Some(ws_id), Some(str_id)) = (
+            self.builder.rule_id("ws"),
+            self.builder.rule_id("json_string"),
+        ) else {
             return vec![];
         };
         let mut alts: Vec<Alt> = ["json_string", "json_number", "json_boolean", "json_null"]
@@ -2347,9 +2355,95 @@ impl<'a> CompileCtx<'a> {
             .filter_map(|name| self.builder.rule_id(name))
             .map(|id| vec![Symbol::NonTerminal(id)])
             .collect();
-        // Inline empty object and empty array for v0.
-        alts.push(empty_container(ws_id, *b"{}"));
-        alts.push(empty_container(ws_id, *b"[]"));
+        let (object_id, array_id) = match (
+            self.builder.rule_id("json_any_object"),
+            self.builder.rule_id("json_any_array"),
+        ) {
+            (Some(object_id), Some(array_id)) => (object_id, array_id),
+            _ => {
+                let value_id = self.builder.reserve("json_any_value");
+                let object_id = self.builder.reserve("json_any_object");
+                let array_id = self.builder.reserve("json_any_array");
+                let ws = Symbol::NonTerminal(ws_id);
+                let value = Symbol::NonTerminal(value_id);
+                // member = string ws ':' ws value
+                let member_id = self.builder.add_rule(
+                    "json_any_member",
+                    vec![vec![
+                        Symbol::NonTerminal(str_id),
+                        ws.clone(),
+                        Symbol::Terminal(b':'),
+                        ws.clone(),
+                        value.clone(),
+                    ]],
+                );
+                // members = ws ',' ws member members | ε
+                let members_id = self.builder.reserve("json_any_members");
+                self.builder.add_rule(
+                    "json_any_members",
+                    vec![
+                        vec![
+                            ws.clone(),
+                            Symbol::Terminal(b','),
+                            ws.clone(),
+                            Symbol::NonTerminal(member_id),
+                            Symbol::NonTerminal(members_id),
+                        ],
+                        vec![],
+                    ],
+                );
+                // elements = ws ',' ws value elements | ε
+                let elements_id = self.builder.reserve("json_any_elements");
+                self.builder.add_rule(
+                    "json_any_elements",
+                    vec![
+                        vec![
+                            ws.clone(),
+                            Symbol::Terminal(b','),
+                            ws.clone(),
+                            value.clone(),
+                            Symbol::NonTerminal(elements_id),
+                        ],
+                        vec![],
+                    ],
+                );
+                self.builder.add_rule(
+                    "json_any_object",
+                    vec![
+                        empty_container(ws_id, *b"{}"),
+                        vec![
+                            Symbol::Terminal(b'{'),
+                            ws.clone(),
+                            Symbol::NonTerminal(member_id),
+                            Symbol::NonTerminal(members_id),
+                            ws.clone(),
+                            Symbol::Terminal(b'}'),
+                        ],
+                    ],
+                );
+                self.builder.add_rule(
+                    "json_any_array",
+                    vec![
+                        empty_container(ws_id, *b"[]"),
+                        vec![
+                            Symbol::Terminal(b'['),
+                            ws.clone(),
+                            value,
+                            Symbol::NonTerminal(elements_id),
+                            ws,
+                            Symbol::Terminal(b']'),
+                        ],
+                    ],
+                );
+                let mut value_alts = alts.clone();
+                value_alts.push(vec![Symbol::NonTerminal(object_id)]);
+                value_alts.push(vec![Symbol::NonTerminal(array_id)]);
+                self.builder.add_rule("json_any_value", value_alts);
+                (object_id, array_id)
+            }
+        };
+        alts.push(vec![Symbol::NonTerminal(object_id)]);
+        alts.push(vec![Symbol::NonTerminal(array_id)]);
         alts
     }
 
