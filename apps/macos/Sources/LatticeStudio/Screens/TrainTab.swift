@@ -182,10 +182,18 @@ struct TrainTab: View {
 
     // MARK: Live progress
 
+    /// The step selected on the chart while the run still holds its point, and the point the
+    /// readout shows: the selected one, or the latest once the selection has left the window.
+    static func readout(_ points: [TrainPoint], selected step: Int?) -> (step: Int?, point: TrainPoint?) {
+        guard let step, let point = points.first(where: { $0.step == step }) else { return (nil, points.last) }
+        return (step, point)
+    }
+
     private func progress(_ run: LiveRun, _ config: TrainConfig) -> some View {
         let status = run.cancelled ? (run.isActive ? "Stopping" : "Stopped") : run.status == .failed ? "Failed" :
             run.status == .paused ? "Paused" : run.finalizing ? "Saving" : run.isActive ? "Training" : "Saved"
-        let point = run.points.first { $0.step == scrub } ?? run.points.last
+        let shown = Self.readout(run.points, selected: scrub)
+        let point = shown.point
         return OpaquePanel {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -219,7 +227,7 @@ struct TrainTab: View {
                     HStack {
                         Text("Loss at step \(point.step)").font(Theme.Fonts.bodyStrong)
                         Spacer()
-                        if scrub != nil { Button("Latest") { scrub = nil }.buttonStyle(.link) }
+                        if shown.step != nil { Button("Latest") { scrub = nil }.buttonStyle(.link) }
                     }
                     HStack {
                         if let loss = point.loss {
@@ -233,7 +241,8 @@ struct TrainTab: View {
                         }
                     }
                     if run.points.lazy.filter({ $0.loss != nil || $0.valLoss != nil }).prefix(2).count == 2 {
-                        StripChart(points: run.points, scrubStep: $scrub).frame(height: 145)
+                        StripChart(points: run.points, scrubStep: Binding(get: { shown.step }, set: { scrub = $0 }))
+                            .frame(height: 145)
                     }
                     Text("Lower negative log likelihood (NLL) means better predictions on the supplied answers. " +
                          (point.valLoss == nil ? "" : "The dashed line tracks held-out examples. ") +
