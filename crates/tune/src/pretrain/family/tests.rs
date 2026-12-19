@@ -330,3 +330,46 @@ fn the_split_table_covers_the_encoded_documents_and_nothing_else() {
         Err(FamilyError::Unassigned("h1".to_owned()))
     );
 }
+
+#[test]
+fn probing_an_excluded_copy_counts_against_the_family_it_stands_for() {
+    let found = screen(&LINKED).expect("screen");
+    let grouped = families(
+        &LINKED,
+        &found,
+        &[Review {
+            first: "f1",
+            second: "f2",
+            exclude: Some("f2"),
+        }],
+    )
+    .expect("families");
+    assert_eq!(
+        grouped.ties,
+        BTreeMap::from([
+            ("f2".to_owned(), vec!["f1".to_owned()]),
+            ("g2".to_owned(), vec!["g1".to_owned()]),
+        ])
+    );
+    let splits = BTreeMap::from([
+        ("e1", Split::Train),
+        ("e2", Split::Train),
+        ("e3", Split::Train),
+        ("f1", Split::Test),
+        ("g1", Split::Test),
+        ("h1", Split::Train),
+    ]);
+    assert_eq!(check_split_table(&grouped, &splits, &["e1"]), Ok(()));
+    assert_eq!(
+        check_split_table(&grouped, &splits, &["g2"]),
+        Err(FamilyError::ProbedInTest("g1".to_owned()))
+    );
+    assert_eq!(
+        check_split_table(&grouped, &splits, &["f2"]),
+        Err(FamilyError::ProbedInTest("f1".to_owned()))
+    );
+    assert_eq!(
+        check_split_table(&grouped, &splits, &["nowhere"]),
+        Err(FamilyError::UnknownDocument("nowhere".to_owned()))
+    );
+}

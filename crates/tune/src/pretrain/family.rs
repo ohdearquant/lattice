@@ -144,6 +144,10 @@ pub struct Families {
     pub families: Vec<Family>,
     /// Dropped duplicates and excluded near copies, in identifier order.
     pub excluded: Vec<String>,
+    /// For each excluded document, the families its text stands for, in name
+    /// order: the family it was joined to, and the family of each document it was
+    /// excluded as a near copy of. A family with no encoded document is left out.
+    pub ties: BTreeMap<String, Vec<String>>,
 }
 
 /// Find the exact duplicate sets, flag near copies among the kept texts and list
@@ -280,6 +284,7 @@ pub fn families(
         .map(|pair| (pair.first.as_str(), pair.second.as_str()))
         .collect();
     let mut reviewed = BTreeSet::new();
+    let mut near_out: Vec<(usize, usize)> = Vec::new();
     for review in reviews {
         let pair = if review.first <= review.second {
             (review.first, review.second)
@@ -297,7 +302,9 @@ pub fn families(
         match review.exclude {
             None => union.join(a, b),
             Some(name) if name == pair.0 || name == pair.1 => {
-                out.insert(lookup(name)?);
+                let (gone, other) = if name == pair.0 { (a, b) } else { (b, a) };
+                out.insert(gone);
+                near_out.push((gone, other));
             }
             Some(name) => return Err(FamilyError::BadExclusion(name.to_owned())),
         }
@@ -316,6 +323,23 @@ pub fn families(
             members.push(document.id.to_owned());
         }
     }
+    let mut ties: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &position in &out {
+        let mut roots = vec![union.find(position)];
+        for &(gone, other) in &near_out {
+            if gone == position {
+                roots.push(union.find(other));
+            }
+        }
+        let mut names: Vec<String> = roots
+            .into_iter()
+            .filter(|root| groups.get(root).is_some_and(|members| !members.is_empty()))
+            .map(|root| ordered[root].id.to_owned())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        ties.insert(ordered[position].id.to_owned(), names);
+    }
     let families = groups
         .into_iter()
         .filter(|(_, members)| !members.is_empty())
@@ -328,27 +352,48 @@ pub fn families(
         .into_iter()
         .map(|position| ordered[position].id.to_owned())
         .collect();
-    Ok(Families { families, excluded })
+    Ok(Families {
+        families,
+        excluded,
+        ties,
+    })
 }
 
 /// Check a frozen split table that names the split of every encoded document: each
 /// family lies in one split, every encoded document has a split, the table names
-/// nothing else, and no family holding a document in `probed` is test text.
+/// nothing else, and no family a document in `probed` stands for is test text. An
+/// excluded document stands for the families in [`Families::ties`]; a probed name
+/// that is no document of the set is refused.
 pub fn check_split_table(
     families: &Families,
     splits: &BTreeMap<&str, Split>,
     probed: &[&str],
 ) -> Result<(), FamilyError> {
+    let mut family_of: BTreeMap<&str, &str> = BTreeMap::new();
+    for family in &families.families {
+        for member in &family.members {
+            family_of.insert(member.as_str(), family.name.as_str());
+        }
+    }
+    let mut probed_families: BTreeSet<&str> = BTreeSet::new();
+    for &id in probed {
+        if let Some(&name) = family_of.get(id) {
+            probed_families.insert(name);
+        } else if let Some(names) = families.ties.get(id) {
+            probed_families.extend(names.iter().map(String::as_str));
+        } else {
+            return Err(FamilyError::UnknownDocument(id.to_owned()));
+        }
+    }
     let mut seen = BTreeSet::new();
     for family in &families.families {
         let mut first: Option<Split> = None;
-        let mut was_probed = false;
+        let was_probed = probed_families.contains(family.name.as_str());
         for member in &family.members {
             let split = *splits
                 .get(member.as_str())
                 .ok_or_else(|| FamilyError::Unassigned(member.clone()))?;
             seen.insert(member.as_str());
-            was_probed |= probed.contains(&member.as_str());
             match first {
                 None => first = Some(split),
                 Some(earlier) if earlier != split => {
