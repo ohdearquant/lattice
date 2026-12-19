@@ -146,15 +146,18 @@ enum LatticeEvent: Equatable {
     //
     // CONTRACT:
     //   @@lattice {"ev":"http_request","method":"POST","route":"/v1/chat/completions",
-    //              "status":200,"tokens":926,"dur_ms":8432.5,"stream":true}
+    //              "status":200,"tokens":926,"prompt_tokens":38,"dur_ms":8432.5,"stream":true}
     //
     // Emitted once per HTTP request after the response (including full SSE stream) is complete.
-    // `tokens` is null for non-generating routes (GET /health, GET /v1/models, GET /).
+    // `tokens` counts output tokens and is null for routes that generate nothing (GET /health,
+    // GET /v1/models, GET /, POST /v1/embeddings). `prompt_tokens` counts input tokens where the
+    // route measured them; an embeddings request can carry it on a refusal too.
     struct HttpRequest: Codable, Equatable {
         var method: String
         var route: String
         var status: Int
-        var tokens: Int?    // nil for non-generating routes
+        var tokens: Int?    // output tokens; nil for routes that generate nothing
+        var prompt_tokens: Int?
         var dur_ms: Double
         var stream: Bool
     }
