@@ -265,6 +265,12 @@ const RECORDS: &[Record] = &[
         status: Status::Pending("standalone suite contract is not invoked by this admission"),
     },
     Record {
+        package: "../serve",
+        path: "examples/bench_systemone_metal.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Worker]),
+    },
+    Record {
         package: ".",
         path: "examples/decode_profile.rs",
         standalone: Some("gdn_profile_lock_contract"),
@@ -497,6 +503,11 @@ fn selected_owners() -> BTreeMap<String, BTreeSet<Owner>> {
         add(target.package, target.path, Owner::Generate);
     }
     add("../serve", "examples/bench_serve_prepare.rs", Owner::Worker);
+    add(
+        "../serve",
+        "examples/bench_systemone_metal.rs",
+        Owner::Worker,
+    );
     owners
 }
 

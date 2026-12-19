@@ -9,6 +9,7 @@
 //! - `minItems` / `maxItems` on arrays
 //! - `enum` and `const` on any type
 //! - `anyOf` / `oneOf`
+//! - boolean schemas: `true` accepts any value, `false` accepts none
 //! - `$ref` resolved within the same document (`#/$defs/...`,
 //!   `#/definitions/...`)
 //! - `$defs` / `definitions` for reusable sub-schemas
@@ -215,8 +216,9 @@ impl From<crate::pda::BuilderError> for SchemaError {
 
 /// Compile a JSON Schema `Value` into a `CompiledGrammar`.
 ///
-/// The schema is expected to be a JSON Schema object (an `{}` map).  Pass the
-/// full document root — `$defs` / `definitions` will be extracted automatically.
+/// The schema is expected to be a JSON Schema object (an `{}` map) or a
+/// boolean schema.  Pass the full document root — `$defs` / `definitions` will
+/// be extracted automatically. A `false` root accepts no value and is refused.
 ///
 /// Numeric schema comparisons use the `i64`/`u64`/`f64` values already represented
 /// in `serde_json::Value`, not original decimal text. Decimal spellings parsed
@@ -228,6 +230,11 @@ pub fn compile_json_schema(schema: &Value) -> Result<CompiledGrammar, SchemaErro
     // in CompileCtx::new clones its key with no per-site byte guard, so the
     // schema-wide cap must run here to dominate every public path (issue #474).
     guard_schema_string_bytes(schema)?;
+    if schema == &Value::Bool(false) {
+        return Err(SchemaError(
+            "the root schema is `false`, which accepts no value".to_string(),
+        ));
+    }
     let mut ctx = CompileCtx::new(schema)?;
     // Reserve "root" — may not be at index 0 because register_builtins() runs
     // first in CompileCtx::new().
@@ -736,6 +743,12 @@ impl<'a> CompileCtx<'a> {
     }
 
     fn compile_schema_inner(&mut self, schema: &'a Value) -> Result<Vec<Alt>, CompileError> {
+        // A `false` schema accepts no value, so its position is omitted, dropped
+        // or refused like any other member with no value. `true` reaches the
+        // untyped arm below and accepts any value.
+        if schema == &Value::Bool(false) {
+            return Err(CompileError::EmptyLiteralIntersection);
+        }
         // Handle `$ref` siblings before keyword dispatch: object-field
         // conjunctions are merged, while unrepresentable supported narrowing
         // keywords fail closed instead of widening the schema.

@@ -75,7 +75,7 @@ pub mod __internal {
     pub fn multi_head_attention_in_place(
         hidden_states: &[f32],
         projections: &AttentionProjections<'_>,
-        fused_qkv_weight: &[f32],
+        fused_qkv_weight: &crate::forward::cpu::ProjectionWeight,
         fused_qkv_bias: &[f32],
         attention_mask: &[u32],
         seq_len: usize,
@@ -110,7 +110,7 @@ pub mod __internal {
     pub fn multi_head_attention_batched_fused_qkv(
         hidden_states: &[f32],
         projections: &AttentionProjections<'_>,
-        fused_qkv_weight: &[f32],
+        fused_qkv_weight: &crate::forward::cpu::ProjectionWeight,
         fused_qkv_bias: &[f32],
         cu_seqlens: &[usize],
         hidden_size: usize,
