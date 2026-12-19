@@ -382,8 +382,14 @@ impl MetalQwen35State {
                     prof.gpu_span_gdn_mixer_ms += gpu_span_ms(layer_cmd);
                     prof.gpu_span_buffers += 1;
                 } else {
-                    // Attn-only (no MLP): measures pure GQA attention cost.
-                    self.encode_gqa_layer(
+                    // Attn-only (no MLP): measures pure GQA attention cost, in three buffers:
+                    // the projections up to the KV cache write, the attention with its output
+                    // gate, and the output projection.
+                    let mut gqa_cmd = layer_cmd;
+                    let mut split_wall_us = 0u128;
+                    let mut split_spans = [0.0f64; 2];
+                    let mut splits = 0usize;
+                    let gqa_enc = self.encode_gqa_layer(
                         layer_enc,
                         compact_idx,
                         full_idx,
@@ -394,27 +400,58 @@ impl MetalQwen35State {
                         &mut prof,
                         profiling,
                         mrope_override,
+                        |enc| {
+                            enc.end_encoding();
+                            let t_part = std::time::Instant::now();
+                            {
+                                let _signpost_commit = crate::forward::signpost::interval_in(
+                                    signpost_scope,
+                                    crate::forward::signpost::Label::DecodeCbCommit,
+                                );
+                                gqa_cmd.commit();
+                            }
+                            {
+                                let _signpost_wait = crate::forward::signpost::interval_in(
+                                    signpost_scope,
+                                    crate::forward::signpost::Label::DecodeCbWait,
+                                );
+                                gqa_cmd.wait_until_completed();
+                            }
+                            split_wall_us += t_part.elapsed().as_micros();
+                            if let Some(span) = split_spans.get_mut(splits) {
+                                *span = gpu_span_ms(gqa_cmd);
+                            }
+                            splits += 1;
+                            let next_cmd = queue.new_command_buffer();
+                            gqa_cmd = next_cmd;
+                            next_cmd.new_compute_command_encoder()
+                        },
                     );
                     full_idx += 1;
-                    layer_enc.end_encoding();
+                    gqa_enc.end_encoding();
                     let t_attn = std::time::Instant::now();
                     {
                         let _signpost_commit = crate::forward::signpost::interval_in(
                             signpost_scope,
                             crate::forward::signpost::Label::DecodeCbCommit,
                         );
-                        layer_cmd.commit();
+                        gqa_cmd.commit();
                     }
                     {
                         let _signpost_wait = crate::forward::signpost::interval_in(
                             signpost_scope,
                             crate::forward::signpost::Label::DecodeCbWait,
                         );
-                        layer_cmd.wait_until_completed();
+                        gqa_cmd.wait_until_completed();
                     }
-                    prof.gpu_gqa_attn_us += t_attn.elapsed().as_micros();
-                    prof.gpu_span_gqa_attn_ms += gpu_span_ms(layer_cmd);
-                    prof.gpu_span_buffers += 1;
+                    debug_assert_eq!(splits, 2, "GQA profile split count");
+                    let out_span = gpu_span_ms(gqa_cmd);
+                    prof.gpu_gqa_attn_us += split_wall_us + t_attn.elapsed().as_micros();
+                    prof.gpu_span_gqa_proj_ms += split_spans[0];
+                    prof.gpu_span_gqa_core_ms += split_spans[1];
+                    prof.gpu_span_gqa_out_ms += out_span;
+                    prof.gpu_span_gqa_attn_ms += split_spans[0] + split_spans[1] + out_span;
+                    prof.gpu_span_buffers += splits + 1;
                 }
                 let mut mlp_cmd = queue.new_command_buffer();
                 let mlp_enc = mlp_cmd.new_compute_command_encoder();
@@ -542,7 +579,7 @@ impl MetalQwen35State {
                 pct(prof.gpu_lm_head_us)
             );
             eprintln!(
-                "  NOTE: GPU time under serialized per-group command buffers (2 buffers per dense layer, 3 per MoE layer, plus 1 for lm_head). Absolute throughput is lower than the fused path."
+                "  NOTE: GPU time under serialized per-group command buffers (the mixer or attention and the MLP per layer, the attention cut into three, one more for a MoE layer, plus 1 for lm_head). Absolute throughput is lower than the fused path."
             );
             let span_us = |ms: f64| ms * 1_000.0;
             eprintln!(
@@ -562,6 +599,18 @@ impl MetalQwen35State {
             eprintln!(
                 "  gqa_attn_span:  {:>10.1} µs",
                 span_us(prof.gpu_span_gqa_attn_ms)
+            );
+            eprintln!(
+                "    gqa_proj_span: {:>9.1} µs  [norm, q/k/v projections, q/k norms, RoPE, KV cache write]",
+                span_us(prof.gpu_span_gqa_proj_ms)
+            );
+            eprintln!(
+                "    gqa_core_span: {:>9.1} µs  [decode attention and its output gate]",
+                span_us(prof.gpu_span_gqa_core_ms)
+            );
+            eprintln!(
+                "    gqa_out_span:  {:>9.1} µs  [o_proj]",
+                span_us(prof.gpu_span_gqa_out_ms)
             );
             eprintln!(
                 "  mlp_span:       {:>10.1} µs",
@@ -702,7 +751,7 @@ impl MetalQwen35State {
                 self.record_gdn_layer_access(_traffic_scope, gdn_dispatches_this_layer);
                 linear_idx += 1;
             } else {
-                self.encode_gqa_layer(
+                enc = self.encode_gqa_layer(
                     enc,
                     compact_idx,
                     full_idx,
@@ -713,6 +762,7 @@ impl MetalQwen35State {
                     &mut prof,
                     profiling,
                     mrope_override,
+                    |enc| enc,
                 );
                 full_idx += 1;
             }

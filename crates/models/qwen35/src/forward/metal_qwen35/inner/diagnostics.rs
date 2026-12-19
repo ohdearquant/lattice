@@ -194,6 +194,11 @@ pub(super) struct StepProfile {
     pub(super) gpu_span_gqa_attn_ms: f64,
     pub(super) gpu_span_mlp_ms: f64,
     pub(super) gpu_span_lm_head_ms: f64,
+    // The three parts of `gpu_span_gqa_attn_ms`: projections up to the KV cache write, the
+    // attention with its output gate, and the output projection.
+    pub(super) gpu_span_gqa_proj_ms: f64,
+    pub(super) gpu_span_gqa_core_ms: f64,
+    pub(super) gpu_span_gqa_out_ms: f64,
     pub(super) gpu_span_buffers: usize,
 }
 
