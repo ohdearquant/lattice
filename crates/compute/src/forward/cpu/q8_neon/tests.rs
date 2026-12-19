@@ -243,6 +243,50 @@ fn test_quantize_vec_into_zero_input_clears_reused_scratch() {
     assert_eq!(scratch, vec![0, 0]);
 }
 
+#[test]
+fn test_quantize_vec_tiny_input_keeps_relative_values() {
+    // max |x| = 1e-38 puts the scale near 7.9e-41, whose reciprocal overflows f32.
+    let x = [1.0e-38f32, 5.0e-39, -1.0e-38, 0.0, -2.5e-39];
+    let (q, s) = quantize_vec_q8(&x);
+    assert!(
+        s > 0.0 && (1.0 / s).is_infinite(),
+        "scale {s} is outside the overflow range"
+    );
+    assert_eq!((q[0], q[2], q[3]), (127, -127, 0));
+    assert!((60..=68).contains(&q[1]), "{q:?}");
+    assert!((-36..=-28).contains(&q[4]), "{q:?}");
+}
+
+#[test]
+fn test_quantize_vec_scale_below_f32_range_falls_back_to_max_abs() {
+    // 1e-44 / 127 rounds to zero in f32.
+    let (q, s) = quantize_vec_q8(&[1.0e-44, -1.0e-44, 0.0]);
+    assert_eq!(s, 1.0e-44);
+    assert_eq!(q, vec![1, -1, 0]);
+}
+
+#[test]
+fn test_pack_weights_tiny_blocks_keep_relative_values() {
+    let mut w = vec![0.0f32; 64];
+    w[0] = 1.0e-38;
+    w[1] = 5.0e-39;
+    w[2] = -1.0e-38;
+    w[32] = 1.0e-44;
+    w[37] = -1.0e-44;
+    let packed = pack_weights_q8(&w, 1, 64).unwrap();
+    let (first, second) = packed.split_at(Q8_0_BLOCK_BYTES);
+    let scale = load_q8_scale(first);
+    assert!(scale > 0.0 && (1.0 / scale).is_infinite(), "scale {scale}");
+    let q: Vec<i8> = first[4..].iter().map(|&b| b as i8).collect();
+    assert_eq!((q[0], q[2], q[3]), (127, -127, 0));
+    assert!((60..=68).contains(&q[1]), "{q:?}");
+    assert_eq!(load_q8_scale(second), 1.0e-44);
+    assert_eq!(
+        (second[4] as i8, second[9] as i8, second[5] as i8),
+        (1, -1, 0)
+    );
+}
+
 fn raw_blocks(
     n: usize,
     k: usize,

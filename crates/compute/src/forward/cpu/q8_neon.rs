@@ -380,8 +380,18 @@ pub fn quantize_vec_q8_into(x: &[f32], x_q: &mut Vec<i8>) -> f32 {
     let x_scale = max_abs / 127.0;
     let inv = 1.0 / x_scale;
     x_q.resize(x.len(), 0);
+    if inv.is_finite() {
+        for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
+            *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+        return x_scale;
+    }
+    // Below about 3.7e-37 the reciprocal overflows to infinity and every nonzero value would
+    // saturate, so divide instead. Below about 1.8e-43 the scale itself rounds to zero; use
+    // max_abs, which maps the vector onto {-1, 0, 1}.
+    let x_scale = if x_scale == 0.0 { max_abs } else { x_scale };
     for (dst, &v) in x_q.iter_mut().zip(x.iter()) {
-        *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        *dst = (v / x_scale).round().clamp(-127.0, 127.0) as i8;
     }
     x_scale
 }
@@ -472,13 +482,25 @@ pub fn pack_weights_q8(weights: &[f32], n: usize, k: usize) -> Result<Vec<u8>, I
                 .iter()
                 .copied()
                 .fold(0.0f32, |m, v| m.max(v.abs()));
-            let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
+            // As in `quantize_vec_q8_into`: a scale whose reciprocal overflows is divided by,
+            // and one that rounds to zero falls back to max_abs.
+            let scale = if max_abs == 0.0 {
+                0.0
+            } else {
+                let scale = max_abs / 127.0;
+                if scale == 0.0 { max_abs } else { scale }
+            };
             let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
 
             let off = b * Q8_0_BLOCK_BYTES;
             dst[off..off + 4].copy_from_slice(&scale.to_ne_bytes());
             for i in 0..QK8_0 {
-                dst[off + 4 + i] = (block_data[i] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                let q = if inv.is_finite() {
+                    block_data[i] * inv
+                } else {
+                    block_data[i] / scale
+                };
+                dst[off + 4 + i] = q.round().clamp(-127.0, 127.0) as i8 as u8;
             }
         }
     }
