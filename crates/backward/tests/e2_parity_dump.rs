@@ -20,11 +20,14 @@
 use std::fs;
 use std::path::PathBuf;
 
+use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_backward::attention_gqa::{gqa_backward_with_norm_eps, gqa_forward_with_cache};
+use lattice_backward::gdn::{GdnSaved, gdn_backward, gdn_forward_save};
 use lattice_backward::ops::{
     cross_entropy_backward, linear_vjp, lora_vjp, rmsnorm_backward, rope_backward, swiglu_backward,
 };
 use lattice_backward::tape::{rms_norm_forward, swiglu_forward};
+use lattice_compute::attention::gdn::GatedDeltaNetWeights;
 
 struct Rng(u64);
 
@@ -402,6 +405,147 @@ fn dump_gqa(root: &std::path::Path, rng: &mut Rng) {
     case.finish();
 }
 
+fn dump_gdn(root: &std::path::Path, rng: &mut Rng) {
+    let (seq_len, hidden, num_kh, num_vh) = (6, 16, 2, 4);
+    let (key_dim, value_dim, kernel_size) = (8, 8, 4);
+    let (rank, lora_scale) = (2, 0.5f32);
+    let qkv_dim = 2 * num_kh * key_dim + num_vh * value_dim;
+    let output_dim = num_vh * value_dim;
+    let mut cfg = Qwen35Config::qwen35_2b();
+    cfg.hidden_size = hidden;
+    cfg.linear_num_key_heads = num_kh;
+    cfg.linear_num_value_heads = Some(num_vh);
+    cfg.linear_key_head_dim = key_dim;
+    cfg.linear_value_head_dim = value_dim;
+    cfg.linear_conv_kernel_dim = kernel_size;
+    let rms_eps = cfg.rms_norm_eps;
+    let scale = 1.0 / (key_dim as f32).sqrt();
+
+    let x = rng.vec(seq_len * hidden, 1.0);
+    let w_qkv = rng.vec(qkv_dim * hidden, 0.3);
+    let w_z = rng.vec(output_dim * hidden, 0.3);
+    let w_b = rng.vec(num_vh * hidden, 0.3);
+    let w_a = rng.vec(num_vh * hidden, 0.3);
+    let conv_w = rng.vec(qkv_dim * kernel_size, 0.5);
+    let w_out = rng.vec(hidden * output_dim, 0.3);
+    let norm_w: Vec<f32> = rng.vec(value_dim, 0.1).iter().map(|v| 1.0 + v).collect();
+    let a_log: Vec<f32> = rng.vec(num_vh, 0.8).iter().map(|v| 0.5 + v).collect();
+    let dt_bias = rng.vec(num_vh, 0.1);
+    let a_qkv = rng.vec(rank * hidden, 0.3);
+    let b_qkv = rng.vec(qkv_dim * rank, 0.3);
+    let a_z = rng.vec(rank * hidden, 0.3);
+    let b_z = rng.vec(output_dim * rank, 0.3);
+    let a_b = rng.vec(rank * hidden, 0.3);
+    let b_b = rng.vec(num_vh * rank, 0.3);
+    let a_a = rng.vec(rank * hidden, 0.3);
+    let b_a = rng.vec(num_vh * rank, 0.3);
+    let a_out = rng.vec(rank * output_dim, 0.3);
+    let b_out = rng.vec(hidden * rank, 0.3);
+    let dy = rng.vec(seq_len * hidden, 1.0);
+
+    let weights = GatedDeltaNetWeights {
+        in_proj_qkv: w_qkv.clone().into(),
+        in_proj_qkv_rows: qkv_dim,
+        in_proj_qkv_cols: hidden,
+        in_proj_z: w_z.clone().into(),
+        in_proj_z_rows: output_dim,
+        in_proj_z_cols: hidden,
+        in_proj_b: w_b.clone(),
+        in_proj_b_rows: num_vh,
+        in_proj_b_cols: hidden,
+        in_proj_a: w_a.clone(),
+        in_proj_a_rows: num_vh,
+        in_proj_a_cols: hidden,
+        a_log: a_log.clone(),
+        dt_bias: dt_bias.clone(),
+        conv1d_weight: conv_w.clone(),
+        conv_dim: qkv_dim,
+        kernel_size,
+        norm_weight: norm_w.clone(),
+        out_proj: w_out.clone().into(),
+        out_proj_rows: hidden,
+        out_proj_cols: output_dim,
+    };
+    let mut saved = GdnSaved::new(
+        seq_len,
+        num_kh,
+        num_vh,
+        key_dim,
+        value_dim,
+        hidden,
+        qkv_dim,
+        output_dim,
+        kernel_size,
+        scale,
+        rms_eps,
+    );
+    let mut out = vec![0.0f32; seq_len * hidden];
+    gdn_forward_save(
+        &x,
+        &weights,
+        &cfg,
+        &mut saved,
+        &mut out,
+        Some(&a_qkv),
+        Some(&b_qkv),
+        Some(&a_z),
+        Some(&b_z),
+        Some(&a_b),
+        Some(&b_b),
+        Some(&a_a),
+        Some(&b_a),
+        Some(&a_out),
+        Some(&b_out),
+        rank,
+        lora_scale,
+    );
+    let grads = gdn_backward(&dy, &saved, &weights);
+
+    let mut case = Case::new(root, "gdn", "gdn");
+    case.int("seq_len", seq_len);
+    case.int("num_key_heads", num_kh);
+    case.int("num_value_heads", num_vh);
+    case.int("key_dim", key_dim);
+    case.int("value_dim", value_dim);
+    case.int("kernel_size", kernel_size);
+    case.float("lora_scale", lora_scale);
+    case.float("scale", scale);
+    case.float("rms_eps", rms_eps);
+    case.input("x", &x, &[seq_len, hidden]);
+    case.input("w_qkv", &w_qkv, &[qkv_dim, hidden]);
+    case.input("w_z", &w_z, &[output_dim, hidden]);
+    case.input("w_b", &w_b, &[num_vh, hidden]);
+    case.input("w_a", &w_a, &[num_vh, hidden]);
+    case.input("conv_w", &conv_w, &[qkv_dim, kernel_size]);
+    case.input("w_out", &w_out, &[hidden, output_dim]);
+    case.input("norm_w", &norm_w, &[value_dim]);
+    case.input("a_log", &a_log, &[num_vh]);
+    case.input("dt_bias", &dt_bias, &[num_vh]);
+    case.input("lora_a_qkv", &a_qkv, &[rank, hidden]);
+    case.input("lora_b_qkv", &b_qkv, &[qkv_dim, rank]);
+    case.input("lora_a_z", &a_z, &[rank, hidden]);
+    case.input("lora_b_z", &b_z, &[output_dim, rank]);
+    case.input("lora_a_b", &a_b, &[rank, hidden]);
+    case.input("lora_b_b", &b_b, &[num_vh, rank]);
+    case.input("lora_a_a", &a_a, &[rank, hidden]);
+    case.input("lora_b_a", &b_a, &[num_vh, rank]);
+    case.input("lora_a_out", &a_out, &[rank, output_dim]);
+    case.input("lora_b_out", &b_out, &[hidden, rank]);
+    case.upstream(&dy, &[seq_len, hidden]);
+    case.grad("x", &grads.dx);
+    case.grad("lora_a_qkv", &grads.grad_a_qkv);
+    case.grad("lora_b_qkv", &grads.grad_b_qkv);
+    case.grad("lora_a_z", &grads.grad_a_z);
+    case.grad("lora_b_z", &grads.grad_b_z);
+    case.grad("lora_a_b", &grads.grad_a_b);
+    case.grad("lora_b_b", &grads.grad_b_b);
+    case.grad("lora_a_a", &grads.grad_a_a);
+    case.grad("lora_b_a", &grads.grad_b_a);
+    case.grad("lora_a_out", &grads.grad_a_out);
+    case.grad("lora_b_out", &grads.grad_b_out);
+    case.finish();
+}
+
 #[test]
 #[ignore = "writes parity fixtures for an external autograd comparison; run with --ignored"]
 fn dump_backward_parity_cases() {
@@ -415,5 +559,6 @@ fn dump_backward_parity_cases() {
     dump_swiglu(&root, &mut rng);
     dump_cross_entropy(&root, &mut rng);
     dump_gqa(&root, &mut rng);
+    dump_gdn(&root, &mut rng);
     println!("e2 parity cases written to {}", root.display());
 }

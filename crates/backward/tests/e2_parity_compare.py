@@ -104,6 +104,52 @@ def gqa(t, p):
     return ctx.reshape(s, nq * hd) @ t["w_o"].T, {}
 
 
+def gdn(t, p):
+    s = p["seq_len"]
+    nkh, nvh = p["num_key_heads"], p["num_value_heads"]
+    kd, vd, ks = p["key_dim"], p["value_dim"], p["kernel_size"]
+    sc = p["lora_scale"]
+    x = t["x"]
+
+    def proj(w, name):
+        return x @ w.T + sc * (x @ t[f"lora_a_{name}"].T) @ t[f"lora_b_{name}"].T
+
+    qkv = proj(t["w_qkv"], "qkv")
+    z = proj(t["w_z"], "z")
+    beta = torch.sigmoid(proj(t["w_b"], "b"))
+    alpha = proj(t["w_a"], "a")
+    g = torch.exp(-torch.exp(t["a_log"]) * torch.nn.functional.softplus(alpha + t["dt_bias"]))
+
+    padded = torch.cat([torch.zeros(ks - 1, qkv.shape[1], dtype=qkv.dtype), qkv], dim=0)
+    conv = torch.stack([(padded[i : i + ks] * t["conv_w"].T).sum(dim=0) for i in range(s)])
+    c = torch.nn.functional.silu(conv)
+
+    ratio = nvh // nkh
+    q_total = nkh * kd
+    states = [torch.zeros(kd, vd, dtype=x.dtype) for _ in range(nvh)]
+    rows = []
+    for i in range(s):
+        heads = []
+        for h in range(nvh):
+            kh = h // ratio
+            q = c[i, kh * kd : (kh + 1) * kd]
+            k = c[i, q_total + kh * kd : q_total + (kh + 1) * kd]
+            v = c[i, 2 * q_total + h * vd : 2 * q_total + (h + 1) * vd]
+            q_hat = q / torch.sqrt((q * q).sum() + 1e-6)
+            k_hat = k / torch.sqrt((k * k).sum() + 1e-6)
+            prev = states[h]
+            delta = (v - (prev.T @ k_hat) * g[i, h]) * beta[i, h]
+            state = g[i, h] * prev + torch.outer(k_hat, delta)
+            states[h] = state
+            o = (state.T @ q_hat) * p["scale"]
+            rms = torch.sqrt((o * o).mean() + p["rms_eps"])
+            gate = torch.nn.functional.silu(z[i, h * vd : (h + 1) * vd])
+            heads.append(o / rms * t["norm_w"] * gate)
+        rows.append(torch.cat(heads))
+    gated = torch.stack(rows)
+    return gated @ t["w_out"].T + sc * (gated @ t["lora_a_out"].T) @ t["lora_b_out"].T, {}
+
+
 FORWARDS = {
     "linear": linear,
     "lora": lora,
@@ -112,6 +158,7 @@ FORWARDS = {
     "swiglu": swiglu,
     "cross_entropy": cross_entropy,
     "gqa": gqa,
+    "gdn": gdn,
 }
 
 
