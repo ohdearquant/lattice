@@ -207,6 +207,27 @@ fn the_budget_assigns_labels_by_global_ordinal() {
 }
 
 #[test]
+fn a_cursor_is_written_only_where_resume_accepts_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    let sampler = PackedSampler::<4>::new(7, 4).expect("sampler");
+    let mut bound = sampler.bind(&split, 0).expect("bind");
+    assert_eq!(bound.budget_windows(1), Ok(1));
+    bound.seek(1).expect("seek");
+    let cursor = bound.cursor(1).expect("cursor at the end of the budget");
+    let resumed = sampler.resume(&split, &cursor).expect("resume");
+    assert_eq!(resumed.position(), 1);
+    bound.seek(2).expect("seek");
+    assert_eq!(
+        bound.cursor(1),
+        Err(DataError::PastBudget {
+            run_window: 2,
+            budget_windows: 1
+        })
+    );
+}
+
+#[test]
 fn every_checkpoint_cut_resumes_the_uninterrupted_order() {
     let dir = tempfile::tempdir().expect("dir");
     let split = longer(dir.path());
