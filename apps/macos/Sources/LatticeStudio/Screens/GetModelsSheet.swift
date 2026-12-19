@@ -36,7 +36,7 @@ struct GetModelsSheet: View {
 
     private var local: [ModelInfo] {
         store.models.filter { model in
-            let entry = curatedCatalog.first { $0.id == model.name }
+            let entry = model.catalogEntry
             return includes(model.isEmbedding) &&
                 matches("\(model.name) \(model.format.rawValue) \(entry?.title ?? "") \(entry?.detail ?? "")")
         }.sorted {
@@ -89,7 +89,7 @@ struct GetModelsSheet: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(local) { model in
-                        row(curatedCatalog.first { $0.id == model.name }, model)
+                        row(model.catalogEntry, model)
                     }
                     ForEach(catalog) { entry in row(entry, nil) }
                 }

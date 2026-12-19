@@ -280,6 +280,7 @@ struct ServeTab: View {
                 .frame(width: 48, alignment: .trailing)
             Text("tokens")
                 .frame(width: 52, alignment: .trailing)
+                .help("Output tokens for a chat reply. Input tokens for an embeddings request.")
             Text("dur")
                 .frame(width: 52, alignment: .trailing)
         }
@@ -294,7 +295,6 @@ struct ServeTab: View {
         let durStr: String = entry.durMs < 1_000
             ? "\(Int(entry.durMs))ms"
             : String(format: "%.1fs", entry.durMs / 1_000)
-        let tokStr: String = entry.tokens.map { String($0) } ?? "\u{2014}"
         let statusColor: Color = (200..<300).contains(entry.status)
             ? Theme.Palette.success
             : Theme.Palette.crimson
@@ -318,9 +318,10 @@ struct ServeTab: View {
             Text("\(entry.status)")
                 .frame(width: 48, alignment: .trailing)
                 .foregroundStyle(statusColor)
-            Text(tokStr)
+            Text(entry.tokenText)
                 .frame(width: 52, alignment: .trailing)
                 .foregroundStyle(Theme.Palette.textTertiary)
+                .accessibilityLabel(entry.tokenAccessibilityLabel)
             Text(durStr)
                 .frame(width: 52, alignment: .trailing)
                 .foregroundStyle(Theme.Palette.textTertiary)
