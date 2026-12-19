@@ -47,6 +47,9 @@ pub(crate) use eval::{log_softmax_nll, run_strided_perplexity};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) mod first_model_fixture;
+
 /// Test-only tiny zero-weight model construction (ADR-080 C2), gated behind
 /// the `test-utils` Cargo feature (for `crates/serve/src/bin/lattice/main.rs`'s
 /// separate compilation unit) OR `cfg(test)` (for this crate's own library
