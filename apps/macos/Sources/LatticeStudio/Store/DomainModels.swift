@@ -130,6 +130,12 @@ struct ModelInfo: Identifiable, Equatable {
         return file.flatMap(LatticeBridge.readConfig)
     }
 
+    /// The catalog entry the Model library shows for this folder: the one its name matches,
+    /// unless the folder holds a model of the other task.
+    var catalogEntry: CuratedModel? {
+        curatedCatalog.first { $0.id == name && $0.isEmbedding == isEmbedding }
+    }
+
     var canServe: Bool { supportsChat(useGPU: true) }
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
