@@ -3,6 +3,7 @@
 pub mod adamw;
 pub mod grad;
 pub mod init;
+pub mod model;
 pub mod sampler;
 pub mod schedule;
 pub mod shard;
