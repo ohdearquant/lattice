@@ -81,9 +81,15 @@ fn scales_start_at_their_identity() {
     assert_eq!(init_norm(3, NormParam::Direct), vec![1.0; 3]);
     assert_eq!(residual_std(0.02, 10), Ok(0.02 / 20f64.sqrt()));
     assert_eq!(residual_std(0.02, 0), Err(InitError::NoLayers));
-    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX, MAX_STD * 2.0] {
         assert!(init_tensor("w", 1, 4, bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn the_largest_accepted_std_gives_finite_samples() {
+    let values = init_tensor("w", 1, 4096, MAX_STD).expect("init");
+    assert!(values.iter().all(|value| value.is_finite()));
 }
 
 #[test]
