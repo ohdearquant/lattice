@@ -241,9 +241,7 @@ impl Qwen35Model {
     /// The batched prefill runs each projection over the whole prompt as one matrix-matrix
     /// product instead of one matrix-vector product per token. Its last-position
     /// logits match the serial path's within floating-point rounding, not bit for bit, because
-    /// the products accumulate in a different order. A configuration the batched prefill does
-    /// not support (mixture-of-experts) takes the serial path, so the result then equals
-    /// [`Self::score_option_letters`] exactly. Every call builds its own state.
+    /// the products accumulate in a different order. Every call builds its own state.
     ///
     /// The batched prefill holds the whole prompt's activations at once, so its scratch memory
     /// grows linearly with the prompt length.
@@ -266,7 +264,7 @@ impl Qwen35Model {
 
     /// **Unstable**: [`Self::score_option_letters_batched`], asking `should_cancel` before each
     /// layer of the batched prefill. `Ok(None)` means it returned true and the row was not
-    /// scored. The serial path a mixture-of-experts config takes does not ask it.
+    /// scored.
     ///
     /// # Errors
     ///
@@ -284,16 +282,14 @@ impl Qwen35Model {
             .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
             .collect();
         let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        let logits = match self.prefill_tokens_batched_for_generate_with_cancel(
+        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
             prompt_ids,
             &mut gdn_states,
             &mut kv_cache,
             should_cancel,
-        ) {
-            Ok(Some(logits)) => logits,
-            Ok(None) => return Ok(None),
-            Err(InferenceError::UnsupportedModel(_)) => self.forward_prompt_debug(prompt_ids)?,
-            Err(error) => return Err(error),
+        )?
+        else {
+            return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
     }
@@ -301,9 +297,7 @@ impl Qwen35Model {
     /// **Unstable**: prefill a prompt prefix once, for scoring several prompts
     /// that continue it with [`Self::score_option_letters_after_prefix`].
     ///
-    /// The prefix runs through the batched prefill and computes no logits. A
-    /// mixture-of-experts config, which the batched prefill does not run,
-    /// prefills the prefix one token at a time.
+    /// The prefix runs through the batched prefill and computes no logits.
     ///
     /// # Errors
     ///
@@ -318,8 +312,7 @@ impl Qwen35Model {
     }
 
     /// **Unstable**: [`Self::prefill_scoring_prefix`], asking `should_cancel` before each layer
-    /// of the batched prefill, or before each token of a mixture-of-experts config's prefill.
-    /// `Ok(None)` means it returned true and no prefix was built.
+    /// of the batched prefill. `Ok(None)` means it returned true and no prefix was built.
     ///
     /// # Errors
     ///
@@ -343,22 +336,12 @@ impl Qwen35Model {
             .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
             .collect();
         let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        let prefilled = match self.prefill_tokens_batched_state_only(
+        if !self.prefill_tokens_batched_state_only(
             prefix_ids,
             &mut gdn_states,
             &mut kv_cache,
             should_cancel,
-        ) {
-            Err(InferenceError::UnsupportedModel(_)) => self.prefill_tokens_serial_with_cancel(
-                prefix_ids,
-                &mut gdn_states,
-                &mut kv_cache,
-                &mut ForwardScratch::new(),
-                should_cancel,
-            ),
-            prefilled => prefilled?,
-        };
-        if !prefilled {
+        )? {
             return Ok(None);
         }
         Ok(Some(ScoringPrefix {
@@ -394,9 +377,8 @@ impl Qwen35Model {
     }
 
     /// **Unstable**: [`Self::score_option_letters_after_prefix`], asking `should_cancel`
-    /// before each layer of the batched prefill, or before each token of a mixture-of-experts
-    /// config's prefill. `Ok(None)` means it returned true and the row was not scored; `prefix`
-    /// is unchanged either way.
+    /// before each layer of the batched prefill. `Ok(None)` means it returned true and the row
+    /// was not scored; `prefix` is unchanged either way.
     ///
     /// # Errors
     ///
@@ -412,52 +394,16 @@ impl Qwen35Model {
         let kv_dim = self.config.checked_full_kv_dim()?;
         let mut gdn_states = prefix.gdn_states.clone();
         let mut kv_cache = prefix.kv_cache.fork(prompt_ids.len(), kv_dim);
-        let logits = match self.prefill_tokens_batched_for_generate_with_cancel(
+        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
             suffix,
             &mut gdn_states,
             &mut kv_cache,
             should_cancel,
-        ) {
-            Ok(Some(logits)) => logits,
-            Ok(None) => return Ok(None),
-            Err(InferenceError::UnsupportedModel(_)) => {
-                let mut scratch = ForwardScratch::new();
-                if !self.prefill_tokens_serial_with_cancel(
-                    suffix,
-                    &mut gdn_states,
-                    &mut kv_cache,
-                    &mut scratch,
-                    should_cancel,
-                ) {
-                    return Ok(None);
-                }
-                scratch.logits[..self.config.vocab_size].to_vec()
-            }
-            Err(error) => return Err(error),
+        )?
+        else {
+            return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
-    }
-
-    /// Runs `ids` through [`Self::forward_step`] one token at a time from the
-    /// position the state has reached, leaving the last token's logits in
-    /// `scratch.logits`. `should_cancel` is asked before each token; `false`
-    /// means it returned true, and the state must then be discarded.
-    fn prefill_tokens_serial_with_cancel(
-        &self,
-        ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
-        scratch: &mut ForwardScratch,
-        should_cancel: &mut dyn FnMut() -> bool,
-    ) -> bool {
-        for &token_id in ids {
-            if should_cancel() {
-                return false;
-            }
-            self.forward_step(token_id, kv_cache.seq_len, gdn_states, kv_cache, scratch);
-            kv_cache.seq_len += 1;
-        }
-        true
     }
 
     /// The tokens of `prompt_ids` after `prefix`, once the row passes the checks of
@@ -490,8 +436,7 @@ impl Qwen35Model {
     /// in batches whose working set, counted before any buffer is made, stays within
     /// [`PACKED_SCORING_MAX_BYTES`]. A batch of one row, which is a request of one
     /// row or a row too large to share a batch, is scored by
-    /// [`Self::score_option_letters_after_prefix`], as is every row of a
-    /// mixture-of-experts config.
+    /// [`Self::score_option_letters_after_prefix`].
     ///
     /// `should_cancel` is asked before each layer. `Ok(None)` means it returned
     /// true and no scores are returned; `prefix` is unchanged either way.
@@ -541,7 +486,7 @@ impl Qwen35Model {
                 shape = grown;
                 end += 1;
             }
-            if end - start == 1 || self.config.is_moe() {
+            if end - start == 1 {
                 for (prompt_ids, letter_ids) in &rows[start..end] {
                     let Some(row) = self.score_option_letters_after_prefix_with_cancel(
                         prefix,
@@ -589,10 +534,7 @@ impl Qwen35Model {
     /// rounding.
     ///
     /// With a single row, or rows that share no prefix, each row is scored by
-    /// [`Self::score_option_letters_batched`]. A mixture-of-experts config,
-    /// which the batched prefill does not run, prefills the shared prefix and
-    /// each row's continuation one token at a time, and scores rows that share
-    /// no prefix with the serial [`Self::score_option_letters`].
+    /// [`Self::score_option_letters_batched`].
     ///
     /// # Errors
     ///
@@ -610,10 +552,6 @@ impl Qwen35Model {
                 rows,
                 &mut || false,
             )?),
-            None if self.config.is_moe() => rows
-                .iter()
-                .map(|(prompt_ids, letter_ids)| self.score_option_letters(prompt_ids, letter_ids))
-                .collect(),
             None => rows
                 .iter()
                 .map(|(prompt_ids, letter_ids)| {

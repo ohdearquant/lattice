@@ -55,9 +55,9 @@ impl PackedRowsShape {
     ///
     /// This counts every buffer whose size depends on the rows: the per-token
     /// activations, one linear-attention layer's state, one full-attention
-    /// layer's keys and values for the longest row, and the read-out. The
-    /// small fixed workspaces of the attention tiles and the recurrence are
-    /// left out.
+    /// layer's keys and values for the longest row, the read-out, and for a
+    /// mixture-of-experts config each row's expert routes. The small fixed
+    /// workspaces of the attention tiles and the recurrence are left out.
     pub(crate) fn working_set(&self, cfg: &Qwen35Config, cached_len: usize) -> Option<usize> {
         let Self {
             tokens,
@@ -104,10 +104,26 @@ fn packed_working_set(
         .checked_mul(cfg.full_kv_dim())?
         .checked_mul(2)?;
     let readout = rows.checked_mul(cfg.hidden_size.checked_add(cfg.vocab_size)?)?;
+    // `moe_routes` and `moe_slots` hold one entry per route, `moe_offsets` one
+    // per expert and one more.
+    let routes = if cfg.is_moe() {
+        tokens
+            .checked_mul(cfg.num_experts_per_tok.unwrap_or(0))?
+            .checked_mul(2 * size_of::<(usize, f32)>())?
+            .checked_add(
+                cfg.num_experts
+                    .unwrap_or(0)
+                    .checked_add(1)?
+                    .checked_mul(size_of::<usize>())?,
+            )?
+    } else {
+        0
+    };
     [phase, token_rows, state, row_kv, readout]
         .iter()
         .try_fold(0usize, |total, &len| total.checked_add(len))?
-        .checked_mul(size_of::<f32>())
+        .checked_mul(size_of::<f32>())?
+        .checked_add(routes)
 }
 
 /// How many times this thread entered the packed row prefill.

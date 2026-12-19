@@ -4,6 +4,7 @@ mod chunked_prefill;
 mod cross_turn_kv_cache;
 mod decode_attention;
 mod dispatch;
+mod first_model_shape;
 mod gdn_chunked_scan;
 mod grammar;
 mod layers;
