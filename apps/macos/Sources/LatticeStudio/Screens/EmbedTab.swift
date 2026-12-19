@@ -47,7 +47,8 @@ struct EmbedTab: View {
                         }
                     } else if request == submitted {
                         if let result = run.embed, run.status == .done {
-                            Comparison(result: result, labels: submitted.labels).id(run.startedAt)
+                            Comparison(result: result, labels: submitted.labels,
+                                       notice: submitted.truncationNotice(result)).id(run.startedAt)
                         } else {
                             Text(run.failureReason ?? run.log.last ?? "Check the model files and try again.")
                                 .foregroundStyle(run.cancelled ? Theme.Palette.inkDim : Theme.Palette.error)
@@ -153,6 +154,7 @@ struct EmbedTab: View {
 private struct Comparison: View {
     let result: LatticeEvent.EmbedDone
     let labels: [String]
+    let notice: String?
     @State private var selected: (Int, Int)?
 
     var body: some View {
@@ -185,6 +187,13 @@ private struct Comparison: View {
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
+                }
+                if let notice {
+                    Label {
+                        Text(notice).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "scissors").foregroundStyle(Theme.Palette.amber)
+                    }
                 }
                 if let rows = result.preview {
                     DisclosureGroup("Vector preview · first \(min(8, result.dims)) values") {

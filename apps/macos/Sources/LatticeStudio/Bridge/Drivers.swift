@@ -382,7 +382,8 @@ struct EvalConfig {
 /// Configuration for `embed` (batch text or image embedding with cosine similarity report).
 ///
 /// The binary accepts a model identifier and one or more `--text` values.
-/// `--json` is always appended to emit the structured `@@lattice embed_done` event.
+/// `--json` is always appended to emit the structured `@@lattice embed_done` event. Text runs also pass
+/// `--token-counts`, so the result says which texts were cut to the model's length limit.
 ///
 /// Image mode takes the original model directory instead of a model identifier.
 struct EmbedConfig: Equatable {
@@ -420,7 +421,7 @@ struct EmbedConfig: Equatable {
             return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
                     "--prompt", prompt] + images.flatMap { ["--image", $0.path] } + ["--json"]
         }
-        return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json"]
+        return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json", "--token-counts"]
     }
 
     func imageError() -> String? {
@@ -447,8 +448,30 @@ struct EmbedConfig: Equatable {
               let ms = result.ms, ms.isFinite, ms >= 0,
               let matrix = result.cosine, matrix.count == count,
               let preview = result.preview, preview.count == count else { return false }
+        if alignment == nil {
+            guard let counts = result.token_counts, counts.count == count,
+                  counts.allSatisfy({ 0 <= $0.embedded && $0.embedded <= $0.before_truncation }) else { return false }
+        } else if result.token_counts != nil {
+            return false
+        }
         return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
             && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
+    }
+
+    /// Names the texts the engine cut to the model's length limit, or nil when every text was embedded whole.
+    func truncationNotice(_ result: LatticeEvent.EmbedDone) -> String? {
+        guard alignment == nil, let counts = result.token_counts, counts.count == labels.count else { return nil }
+        let cut = counts.indices.filter { counts[$0].embedded < counts[$0].before_truncation }
+        guard !cut.isEmpty else { return nil }
+        let limits = Set(cut.map { counts[$0].embedded })
+        if labels.count == 1 {
+            return "This text was cut to \(counts[0].embedded) tokens. Text beyond that limit isn't part of the embedding."
+        }
+        let names = cut.map { String($0 + 1) }
+        let list = names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        let subject = cut.count == 1 ? "Item \(list) was" : "Items \(list) were"
+        let limit = limits.count == 1 ? limits.first.map { "\($0) tokens" } : nil
+        return "\(subject) cut to \(limit ?? "the model's length limit"). Text beyond that limit didn't count toward these scores."
     }
 }
 
