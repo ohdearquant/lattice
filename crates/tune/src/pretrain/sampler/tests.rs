@@ -215,7 +215,7 @@ fn a_cursor_is_written_only_where_resume_accepts_it() {
     assert_eq!(bound.budget_windows(1), Ok(1));
     bound.seek(1).expect("seek");
     let cursor = bound.cursor(1).expect("cursor at the end of the budget");
-    let resumed = sampler.resume(&split, &cursor).expect("resume");
+    let resumed = sampler.resume(&split, &cursor, 1).expect("resume");
     assert_eq!(resumed.position(), 1);
     bound.seek(2).expect("seek");
     assert_eq!(
@@ -242,7 +242,7 @@ fn every_checkpoint_cut_resumes_the_uninterrupted_order() {
         let cursor = first.cursor(100).expect("cursor");
         assert_eq!(cursor.next, cut);
         assert_eq!(cursor.committed_labels, 2 * cut);
-        let resumed = sampler.resume(&split, &cursor).expect("resume");
+        let resumed = sampler.resume(&split, &cursor, 100).expect("resume");
         assert_eq!(served(resumed), full[cut as usize..].to_vec(), "cut {cut}");
     }
 }
@@ -256,7 +256,7 @@ fn a_failed_step_replays_the_same_ids() {
     bound.next().expect("window").expect("read");
     let committed = bound.cursor(12).expect("cursor");
     let attempt: Vec<[u32; 3]> = bound.by_ref().take(2).map(|w| w.expect("window")).collect();
-    let mut again = sampler.resume(&split, &committed).expect("resume");
+    let mut again = sampler.resume(&split, &committed, 12).expect("resume");
     let replay: Vec<[u32; 3]> = again.by_ref().take(2).map(|w| w.expect("window")).collect();
     assert_eq!(replay, attempt);
 }
@@ -270,11 +270,15 @@ fn a_cursor_from_another_run_is_refused() {
     bound.seek(2).expect("seek");
     let cursor = bound.cursor(9).expect("cursor");
     assert_eq!(cursor.committed_labels, 4);
-    assert!(sampler.resume(&split, &cursor).is_ok());
+    assert!(sampler.resume(&split, &cursor, 9).is_ok());
+    assert_eq!(
+        sampler.resume(&split, &cursor, 10).err(),
+        Some(DataError::CursorMismatch("budget"))
+    );
     let refused = |change: &dyn Fn(&mut SamplerCursor)| {
         let mut stale = cursor.clone();
         change(&mut stale);
-        sampler.resume(&split, &stale).err()
+        sampler.resume(&split, &stale, 9).err()
     };
     let mismatch = |what| Some(DataError::CursorMismatch(what));
     assert_eq!(refused(&|c| c.shards[0][0] ^= 1), mismatch("shard digests"));
@@ -285,6 +289,7 @@ fn a_cursor_from_another_run_is_refused() {
     );
     assert_eq!(refused(&|c| c.version = 2), mismatch("order version"));
     assert_eq!(refused(&|c| c.seed = 12), mismatch("seed"));
+    assert_eq!(refused(&|c| c.budget = 10), mismatch("budget"));
     assert_eq!(refused(&|c| c.seq_len = 4), mismatch("window length"));
     assert_eq!(
         refused(&|c| c.committed_labels = 3),
