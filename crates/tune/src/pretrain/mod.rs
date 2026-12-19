@@ -7,3 +7,4 @@ pub mod model;
 pub mod sampler;
 pub mod schedule;
 pub mod shard;
+pub mod trainer;
