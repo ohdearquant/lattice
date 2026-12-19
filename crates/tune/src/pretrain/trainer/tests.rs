@@ -345,6 +345,44 @@ fn a_refused_optimizer_step_leaves_the_cursor_where_it_was() {
 }
 
 #[test]
+fn a_refused_update_at_an_epoch_boundary_leaves_the_cursor_at_the_epoch_end() {
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    let mut reference_bound = PackedSampler::<4>::new(7, 4)
+        .expect("sampler")
+        .bind(&split, 0)
+        .expect("bind");
+    let mut reference = trainer(shape(32, 4), config(1, 18), &reference_bound);
+    let expected = run(&mut reference, &mut reference_bound);
+    assert_eq!(expected.len(), 6);
+
+    let mut bound = PackedSampler::<4>::new(7, 4)
+        .expect("sampler")
+        .bind(&split, 0)
+        .expect("bind");
+    let mut trainer = trainer(shape(32, 4), config(1, 18), &bound);
+    for report in &expected[..3] {
+        assert_eq!(trainer.step(&mut bound), Ok(Some(report.clone())));
+    }
+    assert_eq!((bound.epoch(), bound.position()), (0, 3));
+    let before = state(&trainer);
+    trainer.config.beta1 = 1.0;
+    assert_eq!(
+        trainer.step(&mut bound),
+        Err(TrainError::Optim(OptimError::BadConfig(
+            "a beta is outside [0, 1)"
+        )))
+    );
+    assert_eq!(state(&trainer), before);
+    assert_eq!((bound.epoch(), bound.position()), (0, 3));
+    trainer.config.beta1 = 0.9;
+    for report in &expected[3..] {
+        assert_eq!(trainer.step(&mut bound), Ok(Some(report.clone())));
+    }
+    assert_eq!(trainer.step(&mut bound), Ok(None));
+}
+
+#[test]
 fn a_cursor_or_a_sampler_the_run_did_not_leave_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let split = fixture(dir.path());
