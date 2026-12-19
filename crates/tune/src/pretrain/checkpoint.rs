@@ -28,6 +28,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use lattice_arch::qwen35_config::{LayerType, Qwen35Config};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -179,8 +180,8 @@ pub struct Checkpoint {
 
 /// Write the trainer's state and `cursor` as generation `generation` under `parent`
 /// and point `CURRENT` at it. `cursor` must be the sampler position the trainer's
-/// completed updates left, `config_json` a JSON object and both files the ones `run`
-/// names by SHA-256. Nothing is written when the state does not match `run`.
+/// completed updates left, `config_json` a Qwen3.5 configuration that describes
+/// `run.shape` and both files the ones `run` names by SHA-256. Nothing is written when the state does not match `run`.
 /// Returns the generation's directory.
 pub fn save_checkpoint(
     parent: &Path,
@@ -209,6 +210,7 @@ pub fn save_checkpoint(
             "config.json is not a JSON object",
         ));
     }
+    check_serving_config(config_json, &run.shape)?;
     if sha256(config_json) != run.config_sha256 {
         return Err(CheckpointError::Mismatch("the serving configuration"));
     }
@@ -361,6 +363,7 @@ fn read_generation(
     if sha256(&config_json) != run.config_sha256 {
         return Err(CheckpointError::Mismatch("the serving configuration"));
     }
+    check_serving_config(&config_json, &run.shape)?;
     let params = decode_weights(model.layout(), &weights)?;
     let optimizer = FlatAdamW::from_bytes(
         &moments,
@@ -391,6 +394,46 @@ fn read_generation(
         config_json,
         tokenizer_json,
     })
+}
+
+/// Refuse a serving configuration that the Qwen3.5 loader would not read as `shape`.
+/// The file is read through that loader, defaults included, and must give every block
+/// full attention, the head tied to the token table, no experts, no multi-token head,
+/// no rotation seed, no vision tower and every layer kept, with each dimension, the norm
+/// epsilon, the rotary base and width and the context equal to `shape`'s.
+fn check_serving_config(config_json: &[u8], shape: &ModelShape) -> Result<(), CheckpointError> {
+    let text = std::str::from_utf8(config_json)
+        .map_err(|_| CheckpointError::Malformed("config.json is not UTF-8"))?;
+    let config = Qwen35Config::from_config_json_str(text)
+        .map_err(|_| CheckpointError::Malformed("config.json is not a Qwen3.5 configuration"))?;
+    let block = &shape.block;
+    let describes = config.vocab_size == shape.vocab
+        && config.num_hidden_layers == shape.layers
+        && config.hidden_size == block.dim
+        && config.num_attention_heads == block.q_heads
+        && config.num_key_value_heads == block.kv_heads
+        && config.head_dim == block.head_dim
+        && config.rope_dim() == block.rope_dim
+        && config.intermediate_size == block.ffn
+        && config.rms_norm_eps.to_bits() == block.eps.to_bits()
+        && config.rope_theta.to_bits() == shape.theta.to_bits()
+        && config.max_position_embeddings == shape.context
+        && config.tie_word_embeddings
+        && !config.is_moe()
+        && config.mtp_num_hidden_layers == 0
+        && config.quarot_rotation_seed.is_none()
+        && config.vision_config.is_none()
+        && config.layer_mask.iter().all(|&kept| kept)
+        && config
+            .layer_types
+            .iter()
+            .all(|&kind| kind == LayerType::FullAttention);
+    if !describes {
+        return Err(CheckpointError::Mismatch(
+            "the serving configuration does not describe the model",
+        ));
+    }
+    Ok(())
 }
 
 /// The checks a manifest must pass against the run before any member is read.
