@@ -7,7 +7,8 @@ final class EmbeddingTests: XCTestCase {
         EmbedConfig(model: "embeddinggemma-2", texts: ["a", "b"], folder: folder)
     }
     private var result: LatticeEvent.EmbedDone {
-        .init(model: batch.model, dims: 2, count: 2, cosine: [[1, -0.6], [-0.6, 1]], preview: [[1, 0], [-0.6, 0.8]], ms: 7)
+        .init(model: batch.model, dims: 2, count: 2, cosine: [[1, -0.6], [-0.6, 1]], preview: [[1, 0], [-0.6, 0.8]], ms: 7,
+              token_counts: [.init(before_truncation: 3, embedded: 3), .init(before_truncation: 3, embedded: 3)])
     }
 
     func testTextCatalogMatchesTheTenCLIIdentifiers() {
@@ -19,7 +20,7 @@ final class EmbeddingTests: XCTestCase {
         ])
         for id in ids {
             var run = EmbedConfig(model: id, texts: ["--metal", "two words"], folder: folder)
-            XCTAssertEqual(run.args, ["--model", id, "--text", "--metal", "--text", "two words", "--json"])
+            XCTAssertEqual(run.args, ["--model", id, "--text", "--metal", "--text", "two words", "--json", "--token-counts"])
             XCTAssertEqual(run.environment["LATTICE_OFFLINE"], "1")
             XCTAssertEqual(run.environment["LATTICE_MODEL_CACHE"], "/Local Library")
             XCTAssertEqual(run.environment["LATTICE_EMBEDDINGGEMMA2_MODEL_DIR"], id == "embeddinggemma-2" ? folder.path : nil)
@@ -55,6 +56,9 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertFalse(run.accepts(event))
         event.images = 1
         XCTAssertTrue(run.accepts(event))
+        event.token_counts = [.init(before_truncation: 1, embedded: 1)]
+        XCTAssertFalse(run.accepts(event))
+        event.token_counts = nil
         event.model = run.model
         XCTAssertFalse(run.accepts(event))
         let json = #"@@lattice {"ev":"embed_done","model":"a","dims":1,"count":1,"cosine":[[1]],"preview":[[1]],"ms":0,"images":1}"#
@@ -80,13 +84,36 @@ final class EmbeddingTests: XCTestCase {
             { $0.model = "elsewhere" }, { $0.images = 2 }, { $0.count = 3 }, { $0.ms = nil }, { $0.ms = -1 },
             { $0.preview = nil }, { $0.preview = [[0], [0]] }, { $0.preview?[0][0] = .infinity },
             { $0.cosine = nil }, { $0.cosine = [[1, 0]] }, { $0.cosine = [[1], [1, 1]] },
-            { $0.cosine?[0][1] = 1.1 }, { $0.cosine?[1][0] = .nan }, { $0.dims = 0 }
+            { $0.cosine?[0][1] = 1.1 }, { $0.cosine?[1][0] = .nan }, { $0.dims = 0 },
+            { $0.token_counts = nil }, { $0.token_counts = [.init(before_truncation: 3, embedded: 3)] },
+            { $0.token_counts?[1].embedded = 4 }, { $0.token_counts?[0].embedded = -1 }
         ]
         for alter in corrupt {
             var event = result
             alter(&event)
             XCTAssertFalse(batch.accepts(event))
         }
+    }
+
+    func testNoticeNamesOnlyTheTextsCutToTheLimit() {
+        let run = EmbedConfig(model: "all-minilm-l6-v2", texts: ["a", "b", "c"], folder: folder)
+        func event(_ rows: [(Int, Int)]) -> LatticeEvent.EmbedDone {
+            .init(model: run.model, dims: 1, count: rows.count, cosine: nil, preview: nil, ms: 0,
+                  token_counts: rows.map { .init(before_truncation: $0.0, embedded: $0.1) })
+        }
+        let after = " Text beyond that limit didn't count toward these scores."
+        XCTAssertNil(run.truncationNotice(event([(5, 5), (256, 256), (9, 9)])))
+        XCTAssertEqual(run.truncationNotice(event([(5, 5), (300, 256), (9, 9)])), "Item 2 was cut to 256 tokens." + after)
+        XCTAssertEqual(run.truncationNotice(event([(400, 256), (5, 5), (300, 256)])), "Items 1 and 3 were cut to 256 tokens." + after)
+        XCTAssertEqual(run.truncationNotice(event([(400, 256), (300, 255), (700, 256)])),
+                       "Items 1, 2 and 3 were cut to the model's length limit." + after)
+        XCTAssertNil(run.truncationNotice(event([(400, 256), (5, 5)])))
+        let one = EmbedConfig(model: run.model, texts: ["a"], folder: folder)
+        XCTAssertEqual(one.truncationNotice(event([(300, 256)])),
+                       "This text was cut to 256 tokens. Text beyond that limit isn't part of the embedding.")
+        let json = #"@@lattice {"ev":"embed_done","model":"a","dims":1,"count":1,"cosine":[[1]],"preview":[[1]],"ms":0,"token_counts":[{"before_truncation":300,"embedded":256}]}"#
+        guard case .embedDone(let parsed) = LatticeEventParser.parse(line: json) else { return XCTFail(json) }
+        XCTAssertEqual(parsed.token_counts, [.init(before_truncation: 300, embedded: 256)])
     }
 
     @MainActor

@@ -112,6 +112,15 @@ enum LatticeEvent: Equatable {
     //
     // `dims` and `count` are required. `cosine` and `preview` carry the payload
     // matrices; both may be absent for very large batches to keep the line bounded.
+    // With `--token-counts` (text only) the event also carries
+    //   "token_counts":[{"before_truncation":12,"embedded":12}, ...]
+    // one row per text in input order, counting special tokens. A row whose `embedded` is
+    // smaller than `before_truncation` was cut to the model's length limit.
+    struct TokenCount: Codable, Equatable {
+        var before_truncation: Int
+        var embedded: Int
+    }
+
     struct EmbedDone: Codable, Equatable {
         /// Model identifier as reported by the binary (e.g. "bge-small-en-v1.5").
         var model: String?
@@ -126,6 +135,8 @@ enum LatticeEvent: Equatable {
         var preview: [[Double]]?
         /// Wall-clock milliseconds for this batch.
         var ms: Double?
+        /// Input and embedded token counts per text, present when requested with `--token-counts`.
+        var token_counts: [TokenCount]?
     }
 
     // MARK: - DownloadDone event (embed --download-only --json)
