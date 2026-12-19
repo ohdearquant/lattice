@@ -1,5 +1,34 @@
 use super::*;
 use crate::SafetensorsFile;
+// The expected digests come from sha2 0.10, the version the rest of the
+// workspace hashes with, so these tests compare the two implementations.
+use sha2::{Digest, Sha256};
+
+#[test]
+fn consumed_digest_matches_sha2_0_10_and_the_fips_180_2_vector() {
+    let abc = ConsumedBytes::capture(b"abc", "abc", &mut |_| {}).digest();
+    assert_eq!(
+        abc,
+        [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ]
+    );
+    // Lengths on both sides of the one-block and two-block padding boundaries,
+    // and one long enough to run many blocks through the compression function.
+    for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 1_048_579] {
+        let input: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+            .collect();
+        let expected: [u8; 32] = Sha256::digest(&input).into();
+        assert_eq!(
+            ConsumedBytes::capture(&input, "input", &mut |_| {}).digest(),
+            expected,
+            "length {len}"
+        );
+    }
+}
 
 #[test]
 fn successful_open_reports_same_header_size_and_digest_path() {
