@@ -11,9 +11,7 @@
 //!            request has more than one row and they share a prefix, and each
 //!            row that continues it is scored from a copy
 //!            (`score_option_letters_after_prefix`); any other row is scored
-//!            alone (`score_option_letters_batched`). A model the batched
-//!            prefill does not run (mixture-of-experts) builds no prefix, and
-//!            every row is scored alone, as the host does.
+//!            alone (`score_option_letters_batched`).
 //!   perrow   every row scored alone (`score_option_letters_batched`), the
 //!            path before the shared prefix.
 //!   perrow2  the same as `perrow`, run again: the control for the spread two
@@ -80,7 +78,6 @@
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lattice_inference::InferenceError;
 use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix, shared_scoring_prefix_len};
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions};
@@ -139,7 +136,6 @@ fn score(model: &Qwen35Model, rows: &[Row], arm: Arm) -> Result<Logits, String> 
             Some(first) if rows.len() > 1 && shared > 0 => {
                 match model.prefill_scoring_prefix(&first.ids[..shared]) {
                     Ok(prefix) => Some(prefix),
-                    Err(InferenceError::UnsupportedModel(_)) => None,
                     Err(error) => return Err(format!("prefix: {error}")),
                 }
             }

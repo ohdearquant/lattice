@@ -158,17 +158,13 @@ impl<'model> DecoderSession for QwenCpuSession<'model> {
         &CAPABILITIES
     }
 
-    /// Reproduces `generate()`'s three-branch prefill choreography
+    /// Reproduces `generate()`'s two-branch prefill choreography
     /// (`model::qwen35::generation.rs:~140-192`) exactly, over this session's own
     /// `gdn_states`/`kv_cache`/`scratch` instead of `generate`'s locals:
     ///
     /// 1. `force_serial_prefill()` (test-only escape hatch; `false` in a release binary) ->
     ///    serial `prefill_tokens`, never attempting the batched call.
-    /// 2. Otherwise, batched first; on `Err(UnsupportedModel(_))` ONLY, fall back to serial
-    ///    (the batched call is documented, and tested by
-    ///    `test_batch_prefill_rejects_moe_without_panic` plus this row's own session-level
-    ///    control, to refuse before mutating `gdn_states`/`kv_cache`).
-    /// 3. Any other `Err` propagates unchanged.
+    /// 2. Otherwise, the batched prefill; its `Err` propagates unchanged.
     ///
     /// Does not sample: the post-prefill logits are left in `self.scratch.logits` for the
     /// first `select` to read, exactly where `generate()` leaves them before its own
@@ -191,25 +187,11 @@ impl<'model> DecoderSession for QwenCpuSession<'model> {
             self.kv_cache.seq_len = self.prompt_len;
             self.scratch.logits[..vocab_size].to_vec()
         } else {
-            match self.model.prefill_tokens_batched_for_generate(
+            self.model.prefill_tokens_batched_for_generate(
                 &self.prompt_ids,
                 &mut self.gdn_states,
                 &mut self.kv_cache,
-            ) {
-                Ok(logits) => logits,
-                Err(InferenceError::UnsupportedModel(_)) => {
-                    prefill_tokens(
-                        self.model,
-                        &self.prompt_ids,
-                        &mut self.gdn_states,
-                        &mut self.kv_cache,
-                        &mut self.scratch,
-                    );
-                    self.kv_cache.seq_len = self.prompt_len;
-                    self.scratch.logits[..vocab_size].to_vec()
-                }
-                Err(e) => return Err(e),
-            }
+            )?
         };
 
         // The batched path only mutates its own private `PrefillScratch`, so

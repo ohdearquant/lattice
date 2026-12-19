@@ -46,11 +46,12 @@ pub(crate) fn compute_router_probs(
     let input = &scratch.input_tmp[..hidden];
     let logits = &mut scratch.router_logits[..num_experts];
     matmul_bt(input, gate, logits, 1, hidden, num_experts);
+    router_softmax(&mut scratch.router_logits[..num_experts]);
+}
 
-    let max_logit = scratch.router_logits[..num_experts]
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+/// The router probabilities of one token, in place over its router logits.
+pub(crate) fn router_softmax(logits: &mut [f32]) {
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max_logit.is_finite() {
         // Fail closed on a degenerate (all non-finite) router row, mirroring the
         // attention softmax guard (lattice-compute attention/gqa.rs) and the sampler fallback
@@ -62,16 +63,16 @@ pub(crate) fn compute_router_probs(
         // silently zero the routed contribution. Zeroing the probabilities drops
         // the routed-expert path for this token (the always-on shared expert
         // still runs) instead of panicking or fabricating routing mass.
-        scratch.router_logits[..num_experts].fill(0.0);
+        logits.fill(0.0);
         return;
     }
     let mut denom = 0.0f32;
-    for v in &mut scratch.router_logits[..num_experts] {
+    for v in logits.iter_mut() {
         *v = (*v - max_logit).exp();
         denom += *v;
     }
     if denom > 0.0 {
-        for v in &mut scratch.router_logits[..num_experts] {
+        for v in logits.iter_mut() {
             *v /= denom;
         }
     } else {
@@ -85,25 +86,31 @@ pub(crate) fn compute_router_probs(
         // do not sum to 1), mixing experts with wrong weights. Zeroing drops the
         // routed-expert path (the shared expert still runs) rather than routing
         // on garbage.
-        scratch.router_logits[..num_experts].fill(0.0);
+        logits.fill(0.0);
     }
 }
 
 pub(crate) fn select_top_k(scratch: &mut ForwardScratch, num_experts: usize, top_k: usize) {
-    for slot in &mut scratch.router_selected[..top_k] {
+    select_top_k_of(
+        &scratch.router_logits[..num_experts],
+        &mut scratch.router_selected[..top_k],
+    );
+}
+
+/// The `selected.len()` most probable experts of `probs`, most probable first.
+/// A rank no probability fills keeps the `(usize::MAX, _)` sentinel.
+pub(crate) fn select_top_k_of(probs: &[f32], selected: &mut [(usize, f32)]) {
+    let top_k = selected.len();
+    for slot in selected.iter_mut() {
         *slot = (usize::MAX, f32::NEG_INFINITY);
     }
-    for (expert_id, prob) in scratch.router_logits[..num_experts]
-        .iter()
-        .copied()
-        .enumerate()
-    {
+    for (expert_id, prob) in probs.iter().copied().enumerate() {
         for rank in 0..top_k {
-            if prob > scratch.router_selected[rank].1 {
+            if prob > selected[rank].1 {
                 for shift in (rank + 1..top_k).rev() {
-                    scratch.router_selected[shift] = scratch.router_selected[shift - 1];
+                    selected[shift] = selected[shift - 1];
                 }
-                scratch.router_selected[rank] = (expert_id, prob);
+                selected[rank] = (expert_id, prob);
                 break;
             }
         }
@@ -111,15 +118,42 @@ pub(crate) fn select_top_k(scratch: &mut ForwardScratch, num_experts: usize, top
 }
 
 pub(crate) fn renormalize_selected(scratch: &mut ForwardScratch, top_k: usize) {
-    let top_sum: f32 = scratch.router_selected[..top_k]
-        .iter()
-        .map(|(_, p)| *p)
-        .sum();
+    renormalize(&mut scratch.router_selected[..top_k]);
+}
+
+/// Scale the selected experts' probabilities to sum to one.
+pub(crate) fn renormalize(selected: &mut [(usize, f32)]) {
+    let top_sum: f32 = selected.iter().map(|(_, p)| *p).sum();
     if top_sum > 0.0 {
-        for (_, prob) in &mut scratch.router_selected[..top_k] {
+        for (_, prob) in selected.iter_mut() {
             *prob /= top_sum;
         }
     }
+}
+
+/// The gate, up and down projections of routed expert `expert_id`.
+///
+/// HF Qwen MoE stores each expert gate_up_proj as [2 * intermediate, hidden]
+/// and splits F.linear(...).chunk(2, dim=-1): first half is gate, second is up.
+/// See transformers modeling_qwen3_moe.py:L222 and L244.
+pub(crate) fn expert_weights(moe: &MoeLayerWeights, expert_id: usize) -> (&[f32], &[f32], &[f32]) {
+    let hidden = moe.experts.hidden_size;
+    let inter = moe.experts.intermediate_size;
+    let gate_up_start = expert_id * 2 * inter * hidden;
+    let down_start = expert_id * hidden * inter;
+    let gate_up = &moe.experts.gate_up_proj[gate_up_start..gate_up_start + 2 * inter * hidden];
+    let (gate, up) = gate_up.split_at(inter * hidden);
+    (
+        gate,
+        up,
+        &moe.experts.down_proj[down_start..down_start + hidden * inter],
+    )
+}
+
+/// The sigmoid gate of the shared expert for one token.
+pub(crate) fn shared_expert_gate(input: &[f32], gate: &[f32]) -> f32 {
+    let gate_logit: f32 = input.iter().zip(gate.iter()).map(|(x, g)| x * g).sum();
+    1.0 / (1.0 + (-gate_logit).exp())
 }
 
 fn accumulate_routed_experts(
@@ -139,21 +173,13 @@ fn accumulate_routed_experts(
         // greater than the NEG_INFINITY seed); slicing at `usize::MAX * stride`
         // would overflow/panic. compute_router_probs already fails such rows
         // closed, but this keeps accumulation panic-free regardless of upstream
-        // router state.
-        if expert_id >= moe.experts.num_experts {
+        // router state. A route with no weight adds nothing and is skipped too,
+        // so a fail-closed router row cannot carry a non-finite expert output
+        // into the token as 0 × NaN.
+        if expert_id >= moe.experts.num_experts || weight == 0.0 {
             continue;
         }
-        let gate_up_stride = 2 * inter * hidden;
-        let gate_up_start = expert_id * gate_up_stride;
-        let down_start = expert_id * hidden * inter;
-
-        // HF Qwen MoE stores each expert gate_up_proj as [2 * intermediate, hidden]
-        // and splits F.linear(...).chunk(2, dim=-1): first half is gate, second is up.
-        // See transformers modeling_qwen3_moe.py:L222 and L244.
-        let gate_w = &moe.experts.gate_up_proj[gate_up_start..gate_up_start + inter * hidden];
-        let up_w = &moe.experts.gate_up_proj
-            [gate_up_start + inter * hidden..gate_up_start + 2 * inter * hidden];
-        let down_w = &moe.experts.down_proj[down_start..down_start + hidden * inter];
+        let (gate_w, up_w, down_w) = expert_weights(moe, expert_id);
 
         matmul_bt(
             &scratch.input_tmp[..hidden],
@@ -199,12 +225,7 @@ fn apply_shared_expert(
 ) {
     let shared = &moe.shared_expert;
 
-    let gate_logit: f32 = scratch.input_tmp[..hidden]
-        .iter()
-        .zip(shared.shared_expert_gate.iter())
-        .map(|(x, g)| x * g)
-        .sum();
-    let shared_gate = 1.0 / (1.0 + (-gate_logit).exp());
+    let shared_gate = shared_expert_gate(&scratch.input_tmp[..hidden], &shared.shared_expert_gate);
 
     matmul_bt(
         &scratch.input_tmp[..hidden],

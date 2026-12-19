@@ -314,6 +314,33 @@ fn standard_no_overflow_rejects_wrapping_product() {
     assert_standard_no_overflow(1usize << 32, 2, 2, 1);
 }
 
+#[test]
+fn head_copy_scratch_is_held_only_where_the_copy_path_runs() {
+    let (max_seq_len, hidden_size, num_heads) = (128, 768, 12);
+    let head_dim = hidden_size / num_heads;
+    let buffers = AttentionBuffers::new(max_seq_len, hidden_size, num_heads, 3072);
+    let lens = [
+        buffers.q_head.len(),
+        buffers.k_head.len(),
+        buffers.v_all_t.len(),
+        buffers.context_head.len(),
+    ];
+    if cfg!(target_os = "macos") {
+        assert_eq!(lens, [0; 4]);
+    } else {
+        assert_eq!(
+            lens,
+            [
+                max_seq_len * head_dim,
+                max_seq_len * head_dim,
+                hidden_size * max_seq_len,
+                max_seq_len * head_dim,
+            ]
+        );
+    }
+    assert_eq!(buffers.scores_head.len(), max_seq_len * max_seq_len);
+}
+
 fn run_with_mask(mask: &[u32]) {
     let layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
     let hidden_states = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -351,9 +378,10 @@ fn long_mask_is_rejected() {
 /// projection is the kernel's own; `ProjectionWeight`'s tests compare it with
 /// `matmul_bt`.
 ///
-/// With `strided`, the per-head products are issued as the macOS kernel issues
-/// them (strided BLAS over the fused rows, context written into its columns);
-/// without it, each head is copied out and multiplied with `matmul_bt`.
+/// With `as_kernel` on macOS, the per-head products are issued as the macOS
+/// kernel issues them (strided BLAS over the fused rows, context written into
+/// its columns). Otherwise each head is copied out and multiplied with
+/// `matmul_bt`, which is also what the kernel does off macOS.
 #[allow(clippy::too_many_arguments)]
 fn all_heads_reference(
     input: &[f32],
@@ -366,8 +394,9 @@ fn all_heads_reference(
     hidden_size: usize,
     num_heads: usize,
     head_dim: usize,
-    strided: bool,
+    as_kernel: bool,
 ) -> Vec<f32> {
+    let strided = as_kernel && cfg!(target_os = "macos");
     let row_width = 3 * hidden_size;
     let mut qkv = vec![0.0; seq_len * row_width];
     fused_weight.matmul(input, &mut qkv, seq_len);
@@ -397,8 +426,6 @@ fn all_heads_reference(
                     head_dim,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
-            unreachable!("the strided reference exists only on macOS");
         } else {
             let lanes = h * head_dim..(h + 1) * head_dim;
             for (i, row) in qkv.chunks_exact(row_width).enumerate() {
@@ -445,8 +472,6 @@ fn all_heads_reference(
                     seq_len,
                 );
             }
-            #[cfg(not(target_os = "macos"))]
-            unreachable!("the strided reference exists only on macOS");
         } else {
             for (i, row) in qkv.chunks_exact(row_width).enumerate() {
                 for d in 0..head_dim {
@@ -567,7 +592,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
             hidden_size,
             num_heads,
             head_dim,
-            cfg!(target_os = "macos"),
+            true,
         );
         let got: Vec<u32> = buffers.temp[..seq_len * hidden_size]
             .iter()
@@ -576,8 +601,9 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         let expected: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, expected, "seq_len {seq_len}, masked keys {masked:?}");
 
-        // The copied-head reference shares no per-head call with the kernel, so it
-        // bounds the kernel's products against plain contiguous ones.
+        // On macOS the copied-head reference shares no per-head call with the
+        // kernel, so it bounds the kernel's strided products against plain
+        // contiguous ones.
         let plain = all_heads_reference(
             input,
             &fused_projection,

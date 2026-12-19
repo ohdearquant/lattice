@@ -205,64 +205,6 @@ fn full_step_lifecycle_over_tiny_dense_model() {
 }
 
 // -----------------------------------------------------------------
-// Acceptance 2: MoE fallback precedes mutation, at the session level
-// (both `gdn_states` and `kv_cache`, not just `kv_cache` the way
-// `test_batch_prefill_rejects_moe_without_panic` does). Checkpoint-free:
-// `is_moe()` is a pure config predicate, so flagging a tiny dense model
-// MoE-shaped via config alone is enough to reach the refusal branch
-// without needing real MoE weights.
-// -----------------------------------------------------------------
-
-#[test]
-fn moe_fallback_precedes_mutation_of_gdn_states_and_kv_cache() {
-    let mut model = tiny_zero_model();
-    model.config.num_experts = Some(1);
-    model.config.num_experts_per_tok = Some(1);
-    assert!(model.config.is_moe());
-
-    let prompt_ids = tokenize(&model, "abc");
-    assert!(!prompt_ids.is_empty());
-
-    let mut session =
-        QwenCpuSession::new(&model, prompt_ids, 0.0, Some(7)).expect("an unspent ledger identity");
-
-    let pre_gdn: Vec<(Vec<f32>, Vec<f32>)> = session
-        .gdn_states
-        .iter()
-        .map(|s| (s.s_matrices.clone(), s.conv_buffer.clone()))
-        .collect();
-    let pre_k = session.kv_cache.k.clone();
-    let pre_v = session.kv_cache.v.clone();
-    let pre_seq_len = session.kv_cache.seq_len;
-
-    let err = session
-        .model
-        .prefill_tokens_batched_for_generate(
-            &session.prompt_ids,
-            &mut session.gdn_states,
-            &mut session.kv_cache,
-        )
-        .expect_err("MoE-flagged config must refuse the batched path");
-    assert!(matches!(err, InferenceError::UnsupportedModel(_)));
-
-    let post_gdn: Vec<(Vec<f32>, Vec<f32>)> = session
-        .gdn_states
-        .iter()
-        .map(|s| (s.s_matrices.clone(), s.conv_buffer.clone()))
-        .collect();
-    assert_eq!(
-        pre_gdn, post_gdn,
-        "gdn_states must be untouched by a refused batched prefill attempt \
-             -- the doc comment on prefill_tokens_batched_for_generate names \
-             gdn_states in the same breath as kv_cache, but the existing \
-             function-level test never checks it"
-    );
-    assert_eq!(pre_k, session.kv_cache.k);
-    assert_eq!(pre_v, session.kv_cache.v);
-    assert_eq!(pre_seq_len, session.kv_cache.seq_len);
-}
-
-// -----------------------------------------------------------------
 // The escape hatch is a peer of the other two branches, not a modifier:
 // this session's own `prefill` must still take the serial path when
 // `force_serial_prefill()` is forced true, and produce the same
