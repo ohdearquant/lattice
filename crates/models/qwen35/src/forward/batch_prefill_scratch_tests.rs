@@ -45,12 +45,11 @@ fn asymmetric_config() -> Qwen35Config {
     cfg
 }
 
-fn persistent_vectors(scratch: &PrefillScratch) -> [&Vec<f32>; 19] {
+fn persistent_vectors(scratch: &PrefillScratch) -> [&Vec<f32>; 18] {
     [
         &scratch.hidden,
         &scratch.residual,
         &scratch.attn_out,
-        &scratch.logits,
         &scratch.gdn_conv_token,
         &scratch.gdn_output_heads,
         &scratch.gdn_q_tmp,
@@ -75,7 +74,6 @@ fn poison_scratch(scratch: &mut PrefillScratch) {
         &mut scratch.hidden,
         &mut scratch.residual,
         &mut scratch.attn_out,
-        &mut scratch.logits,
         &mut scratch.gdn_conv_token,
         &mut scratch.gdn_output_heads,
         &mut scratch.gdn_q_tmp,
@@ -227,7 +225,6 @@ fn new_scratch_capacity_uses_largest_phase_not_the_sum() {
         seq_len * cfg.hidden_size,
         seq_len * cfg.hidden_size,
         seq_len * cfg.hidden_size,
-        cfg.vocab_size,
         qkv,
         output,
         value_heads * cfg.linear_key_head_dim,
@@ -244,11 +241,9 @@ fn new_scratch_capacity_uses_largest_phase_not_the_sum() {
         br,
         br,
     ];
-    for (values, expected) in persistent_vectors(&scratch)
-        .into_iter()
-        .zip(expected_persistent)
-    {
-        assert_eq!(values.len(), expected);
+    let vectors = persistent_vectors(&scratch);
+    assert_eq!(vectors.map(Vec::len), expected_persistent);
+    for (values, expected) in vectors.into_iter().zip(expected_persistent) {
         assert!(values.capacity() >= expected);
     }
 }

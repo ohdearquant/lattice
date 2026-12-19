@@ -193,23 +193,37 @@ fn test_overflowing_special_id_rejected_from_protobuf() {
 }
 
 #[test]
+fn special_ids_preserve_priority_and_share_piece_text() {
+    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(
+        r#"{"model":{"type":"Unigram","vocab":[
+            ["<unk>",0],["<bos>",0],["<eos>",0],["<pad>",0],
+            ["<unk>",0],["<bos>",0],["<eos>",0],["<pad>",0],["<s>",0],["</s>",0]
+        ]}}"#,
+    )
+    .unwrap();
+    let inner = &tokenizer.inner;
+    assert_eq!((inner.unk_id, inner.pad_id), (4, 7));
+    assert_eq!((inner.bos_id, inner.eos_id), (Some(5), Some(6)));
+    let text = tokenizer.token_for_id(5).unwrap();
+    assert_eq!(text, "<bos>");
+    assert!(std::ptr::eq(text, inner.pieces[5].piece.as_str()));
+}
+
+const ADDED_TOKEN_JSON: &str = r#"{
+    "added_tokens":[{"id":2,"content":"<extra>","special":false}],
+    "model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["▁a",-1.0]]}
+}"#;
+
+#[test]
 fn test_json_added_token_matches_before_normalization() {
-    let json = r#"{
-            "added_tokens":[{"id":2,"content":"<extra>","special":false}],
-            "model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["▁a",-1.0]]}
-        }"#;
-    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(json).unwrap();
+    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(ADDED_TOKEN_JSON).unwrap();
     let input = tokenizer.tokenize("<extra>");
     assert_eq!(&input.input_ids[..input.real_length], &[2]);
 }
 
 #[test]
 fn added_token_id_is_below_reported_vocab_size() {
-    let json = r#"{
-            "added_tokens":[{"id":2,"content":"<extra>","special":false}],
-            "model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["▁a",-1.0]]}
-        }"#;
-    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(json).unwrap();
+    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(ADDED_TOKEN_JSON).unwrap();
 
     let base = tokenizer.tokenize("a");
     assert_eq!(&base.input_ids[..base.real_length], &[1]);
@@ -222,11 +236,7 @@ fn added_token_id_is_below_reported_vocab_size() {
 
 #[test]
 fn added_token_id_is_below_trait_vocab_size() {
-    let json = r#"{
-            "added_tokens":[{"id":2,"content":"<extra>","special":false}],
-            "model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["▁a",-1.0]]}
-        }"#;
-    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(json).unwrap();
+    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(ADDED_TOKEN_JSON).unwrap();
     let tokenizer: &dyn Tokenizer = &tokenizer;
     let input = tokenizer.tokenize("<extra>");
     assert_eq!(&input.input_ids[..input.real_length], &[2]);
@@ -241,6 +251,7 @@ fn added_token_span_accepts_modest_extension_and_rejects_cap() {
     }"#;
     let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(allowed).unwrap();
     assert_eq!(tokenizer.vocab_size(), 4);
+    assert_eq!(tokenizer.token_for_id(3), None);
     let input = tokenizer.tokenize("<extra>");
     assert_eq!(&input.input_ids[..input.real_length], &[3]);
 
@@ -255,11 +266,7 @@ fn added_token_span_accepts_modest_extension_and_rejects_cap() {
 fn added_token_bound_survives_resize_without_changing_base_metadata() {
     use crate::common::TokenizerPolicyValue as V;
 
-    let json = r#"{
-        "added_tokens":[{"id":2,"content":"<extra>","special":false}],
-        "model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["▁a",-1.0]]}
-    }"#;
-    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(json).unwrap();
+    let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(ADDED_TOKEN_JSON).unwrap();
     let resized = tokenizer.with_max_seq_len(16);
     assert_eq!(tokenizer.vocab_size(), 3);
     assert_eq!(resized.vocab_size(), 3);
@@ -337,6 +344,17 @@ fn sentencepiece_fused_span_is_resolved_as_a_vocabulary_piece_first() {
     let json = r#"{"model":{"type":"Unigram","unk_id":0,"byte_fallback":false,"vocab":[["<unk>",30.0],["xy",30.0]]}}"#;
     let tokenizer = SentencePieceTokenizer::from_tokenizer_json_str(json).unwrap();
     assert_eq!(tokenizer.viterbi_encode("xy"), vec![1]);
+}
+
+#[test]
+fn initial_limit_reuses_state_and_boxed_copy_preserves_original() {
+    let fresh = synthetic_tokenizer();
+    let state = Arc::as_ptr(&fresh.inner);
+    let loaded = fresh.into_limited(1);
+    assert_eq!(Arc::as_ptr(&loaded.inner), state);
+    let copy = loaded.with_max_seq_len_boxed(2).unwrap();
+    assert_eq!(copy.tokenize("hello world").input_ids, [1, 2]);
+    assert_eq!(loaded.tokenize_to_ids("hello world"), [1]);
 }
 
 #[test]

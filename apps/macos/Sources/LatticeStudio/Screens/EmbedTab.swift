@@ -1,0 +1,261 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct EmbedTab: View {
+    @Bindable var store: AppStore
+    private var active: Bool { store.lastEmbed?.isActive == true }
+    private var photos: Bool { store.embedImageMode }
+
+    var body: some View {
+        let request = store.embedRequest
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.lg) {
+                HStack {
+                    Text("Compare embeddings").font(Theme.Fonts.screenTitle)
+                    Spacer()
+                    Picker("Input", selection: $store.embedImageMode) {
+                        Text("Text").tag(false)
+                        Text("Images").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 166).disabled(active)
+                }
+                if let request {
+                    setup(request)
+                    if request.labels.isEmpty && !active {
+                        Label("An embedding turns each item into a list of numbers. Compare two or more to see which pair the model finds most similar.", systemImage: "point.3.connected.trianglepath.dotted")
+                            .foregroundStyle(Theme.Palette.inkDim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    ContentUnavailableView {
+                        Label(photos ? "Choose a vision model" : "Add a text encoder",
+                              systemImage: photos ? "photo.stack" : "text.viewfinder")
+                    } description: {
+                        Text(photos ? "Get Qwen3.5 · 0.8B from the model library, then choose Compare images from its menu."
+                             : "Start with MiniLM L6 (about 90 MB) or try EmbeddingGemma 2 for 768 dimensions.")
+                    } actions: {
+                        Button("Open model library") { store.getModelsPresented = true }
+                    }
+                }
+                if let run = store.lastEmbed, let submitted = run.embedConfig {
+                    if run.isActive {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text(run.cancelled ? "Stopping…" : "Embedding with \(run.modelName)…").lineLimit(1)
+                            Spacer()
+                            Button("Stop") { store.stopJob() }.disabled(run.cancelled)
+                        }
+                    } else if request == submitted {
+                        if let result = run.embed, run.status == .done {
+                            Comparison(result: result, labels: submitted.labels,
+                                       notice: submitted.truncationNotice(result)).id(run.startedAt)
+                        } else {
+                            Text(run.failureReason ?? run.log.last ?? "Check the model files and try again.")
+                                .foregroundStyle(run.cancelled ? Theme.Palette.inkDim : Theme.Palette.error)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .foregroundStyle(Theme.Palette.ink)
+            .padding(Theme.Space.xl)
+            .frame(maxWidth: 780, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func setup(_ request: EmbedConfig) -> some View {
+        OpaquePanel {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Picker("Model", selection: Binding(get: { request.folder }, set: { folder in
+                        if let model = store.embedModels.first(where: { $0.path == folder }) {
+                            store.use(model, on: .embed)
+                        }
+                    })) {
+                        ForEach(store.embedModels) { model in
+                            Text(curatedCatalog.first { $0.id == model.name.lowercased() }?.title ?? model.name)
+                                .tag(model.path)
+                        }
+                    }
+                    Spacer()
+                    Button("Library…") { store.getModelsPresented = true }
+                }
+                if let alignment = request.alignment {
+                    images(alignment)
+                } else {
+                    HStack {
+                        Text("One phrase per line, up to eight").foregroundStyle(Theme.Palette.inkDim)
+                        Spacer()
+                        if store.embedText.isEmpty {
+                            Button("Try an example") {
+                                store.embedText = "A boat enters the harbor.\nA sailboat arrives in port.\nFresh bread from the oven."
+                            }.buttonStyle(.link)
+                        } else {
+                            Button("Clear") { store.embedText = "" }.buttonStyle(.link)
+                        }
+                    }
+                    TextEditor(text: $store.embedText)
+                        .font(.body).scrollContentBackground(.hidden)
+                        .padding(8).frame(height: 94)
+                        .overlay(alignment: .topLeading) {
+                            if store.embedText.isEmpty {
+                                Text("Type or paste a few lines…").foregroundStyle(Theme.Palette.inkDim)
+                                    .padding(13).allowsHitTesting(false)
+                            }
+                        }
+                        .background(Theme.Palette.wellSink, in: RoundedRectangle(cornerRadius: 8))
+                        .accessibilityLabel("Text to embed, one entry per line")
+                }
+                HStack {
+                    if let busy = store.liveRun, busy.isActive && !active {
+                        Text("Finish or stop \(busy.kind.rawValue) first.")
+                    } else {
+                        Text(request.inputError ?? "On this Mac · CPU · \(request.labels.count) \(request.labels.count == 1 ? "item" : "items")")
+                            .foregroundStyle(Theme.Palette.inkDim)
+                    }
+                    Spacer()
+                    Button(request.labels.count == 1 ? "Embed" : "Compare") { store.runEmbed(request) }
+                        .buttonStyle(LatticePrimaryButtonStyle()).keyboardShortcut(.return, modifiers: .command)
+                        .disabled(request.inputError != nil || store.jobsRunning > 0)
+                }
+            }.padding(Theme.Space.lg).disabled(active)
+        }
+    }
+
+    @ViewBuilder private func images(_ alignment: Int) -> some View {
+        HStack {
+            Button(store.embedImages.isEmpty ? "Choose images…" : "Change images…") {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = [.png, .jpeg]
+                panel.message = "Choose up to eight images. Width and height must be multiples of \(alignment)."
+                panel.allowsMultipleSelection = true
+                if panel.runModal() == .OK { store.embedImages = panel.urls }
+            }
+            Text("PNG or JPEG · both sides divisible by \(alignment) pixels")
+                .foregroundStyle(Theme.Palette.inkDim)
+        }
+        ForEach(Array(store.embedImages.prefix(8).enumerated()), id: \.offset) { i, url in
+            Label(url.lastPathComponent, systemImage: "\(i + 1).circle")
+                .lineLimit(1).truncationMode(.middle).help(url.path)
+        }
+        TextField("Optional prompt for every image", text: $store.embedPrompt)
+        Picker("Pooling", selection: $store.embedLastToken) {
+            Text("Mean visual").tag(false)
+            Text("Last token").tag(true)
+        }.pickerStyle(.segmented)
+        Text(store.embedLastToken
+            ? "Use the last token, including the effect of any prompt."
+            : "Average the positions that represent the image. Use this for visual similarity.")
+            .foregroundStyle(Theme.Palette.inkDim)
+    }
+}
+
+private struct Comparison: View {
+    let result: LatticeEvent.EmbedDone
+    let labels: [String]
+    let notice: String?
+    @State private var selected: (Int, Int)?
+
+    var body: some View {
+        OpaquePanel {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(labels.count == 1 ? "Embedding" : "Cosine similarity").font(Theme.Fonts.bodyStrong)
+                    Spacer()
+                    if let elapsed = result.ms {
+                        Text("\(result.dims) dimensions · \(String(format: "%.0f", elapsed)) ms").font(Theme.Fonts.mono(12))
+                            .help("Engine time. Text includes the initial model load. Images are timed after loading.")
+                    }
+                }
+                if let scores = result.cosine, labels.count > 1 {
+                    let pair = selected ?? closest(scores)
+                    HStack(spacing: 16) {
+                        Text(String(format: "%.4f", scores[pair.0][pair.1])).font(Theme.Fonts.heroAlt)
+                            .textSelection(.enabled)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(selected == nil ? "CLOSEST PAIR" : "SELECTED PAIR")
+                                .font(Theme.Fonts.cell).foregroundStyle(Theme.Palette.inkDim)
+                            ForEach([pair.0, pair.1], id: \.self) { i in
+                                Text("\(i + 1)   \(labels[i])").lineLimit(1).help(labels[i])
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    matrix(scores, pair)
+                    Text("Select a cell to inspect two items. Scores near 1 mean more alike. Zero means the vectors are perpendicular. Negative scores point in opposing directions. Compare within this run.")
+                        .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
+                }
+                if let notice {
+                    Label {
+                        Text(notice).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "scissors").foregroundStyle(Theme.Palette.amber)
+                    }
+                }
+                if let rows = result.preview {
+                    DisclosureGroup("Vector preview · first \(min(8, result.dims)) values") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(rows.indices, id: \.self) { i in
+                                Text("\(i + 1)   \(labels[i])").lineLimit(1).help(labels[i])
+                                Text(rows[i].map { String(format: "%+.4f", $0) }.joined(separator: "  "))
+                                    .font(Theme.Fonts.mono(12)).textSelection(.enabled)
+                                    .foregroundStyle(Theme.Palette.inkDim)
+                            }
+                        }.padding(.top, 8).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }.padding(Theme.Space.lg)
+        }
+    }
+
+    private func closest(_ scores: [[Double]]) -> (Int, Int) {
+        var pair = (0, 1)
+        for i in scores.indices {
+            for j in scores.indices where j > i && scores[i][j] > scores[pair.0][pair.1] {
+                pair = (i, j)
+            }
+        }
+        return pair
+    }
+
+    private func matrix(_ scores: [[Double]], _ pair: (Int, Int)) -> some View {
+        Grid(horizontalSpacing: 4, verticalSpacing: 4) {
+            GridRow {
+                Color.clear.frame(width: 18, height: 1)
+                ForEach(labels.indices, id: \.self) { i in
+                    Text("\(i + 1)").help(labels[i])
+                }
+            }
+            ForEach(scores.indices, id: \.self) { i in
+                GridRow {
+                    Text("\(i + 1)").help(labels[i])
+                    ForEach(scores[i].indices, id: \.self) { j in
+                        cell(i, j, scores[i][j], pair)
+                    }
+                }
+            }
+        }
+        .font(Theme.Fonts.mono(12))
+    }
+
+    private func cell(_ i: Int, _ j: Int, _ value: Double, _ pair: (Int, Int)) -> some View {
+        let tint = value < 0 ? Theme.Palette.amber : Theme.Palette.signal
+        let chosen = pair.0 == min(i, j) && pair.1 == max(i, j)
+        let shape = RoundedRectangle(cornerRadius: 5)
+        return Button {
+            selected = (min(i, j), max(i, j))
+        } label: {
+            Text(String(format: "%.2f", value))
+                .frame(maxWidth: .infinity, minHeight: 28)
+                .background(i == j ? Theme.Palette.wellSink : tint.opacity(0.06 + 0.28 * abs(value)), in: shape)
+                .overlay(shape.stroke(chosen ? tint : .clear, lineWidth: 1.5))
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain).disabled(i == j)
+        .accessibilityLabel("Items \(i + 1) and \(j + 1), similarity \(String(format: "%.4f", value))")
+        .help("\(labels[i])\n\(labels[j])")
+    }
+}

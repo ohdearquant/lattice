@@ -110,6 +110,34 @@ the general pull flags and registry design below for these commands.
    size-only shortcut.
    Keep `--model PATH` local and retain all existing chat options. Neither
    chat form starts a transfer. No HTTP behavior changes.
+4. `lattice info NAME` requires NAME and accepts the same five canonical names as `lattice pull SLUG`.
+   This decision takes precedence over “Show system/model/backend information” in the command tree.
+   Without NAME, print usage and exit unsuccessfully. Print no system or backend report. Accept no
+   path, revision or `decider-0.8b`. Verify NAME through decision 2. Every lookup re-reads and hashes
+   the whole snapshot, with the same cost and trust assumptions as decision 3. Use the same missing
+   and invalid cache diagnostics. Never start a transfer or change the cache.
+   Read the declared architecture from the first element of the top-level `architectures` array
+   in the bounded `config.json` reader. Require a non-empty string there. A missing or wrong-typed
+   value is invalid metadata. For tensor metadata use only the headers of the `.safetensors` files
+   listed in the snapshot's pinned catalog. Print the name, declared architecture, stored tensor
+   elements, tensor count and sorted distinct dtypes to stdout in that order, one field per line.
+   Count every stored tensor, including auxiliary tensors, using checked shape products and sums.
+   This gives no active parameter count or device or backend compatibility verdict. On invalid
+   metadata, an empty snapshot or overflow, report the error on stderr and exit unsuccessfully
+   without partial output.
+5. `lattice quantize NAME --to q4|q4-quarot [--seed U64] [--dry-run]` accepts the two names
+   in decision 3 and verifies them through decision 2. No download. Plain Q4 rejects a seed.
+   QuaRot requires an explicit decimal seed, uses the converter's default tolerance and probe
+   count and leaves its output unpromoted. Conversion does not certify quantization quality.
+   The destination is a sibling of the verified snapshot, `NAME-q4` or `NAME-quarot-q4`.
+   Dry run creates nothing. A write exclusively creates the destination and refuses any
+   existing entry. If a subsequent error leaves partial output, report its location and require
+   inspection before retrying. Print the output directory to stdout only on successful write.
+   The source snapshot keeps the tokenizer. The two standalone converters keep their flags.
+   Its output directory is used with `--model PATH`; the NAME forms of `chat`, `info` and
+   `pull` do not resolve it.
+   Before any QuaRot work starts, a dry run included, the command prints its estimated peak memory,
+   and its help text gives the same figures.
 
 #### Command tree
 
@@ -715,6 +743,72 @@ First chunk always includes `delta.role = "assistant"` with empty content. Token
 HTTP status codes: `400` for bad requests, `401` for auth failures, `404` for unknown models, `503` for engine not running / queue full.
 
 ### D6: Anthropic Messages API (`POST /v1/messages`)
+
+#### Amendment to D1, D3 and D6 for text Messages
+
+For #94 (P6), the following rules take precedence over the flag in D1, the D3 sketches
+and the D6 tables. They follow ADR-080 C2 and C3.
+
+1. Register `POST /v1/messages` beside `/v1/chat/completions` on both `lattice serve`
+   and `lattice_serve`, without a flag. Support the Qwen3.5 text provider first. Refuse
+   unsupported providers and automatic routing explicitly before submitting work.
+   Never silently fall back to a base model. Leave OpenAI behavior unchanged.
+   The route has the same bind address and the same access rule as
+   `/v1/chat/completions` on that listener and adds none of its own. The `x-api-key`
+   and `anthropic-version` request headers are accepted and not interpreted today.
+   When key authentication lands, `x-api-key` is checked by the same rule as the
+   Bearer token.
+   An SDK client that requires a key may pass any placeholder value; the route does not read
+   it until key authentication lands.
+2. Put the adapter in one private `messages` module inside `lattice_serve::serve`,
+   with one documented, doc-hidden entry point for the binaries. Use the existing
+   preparation and serving handle for one generation. Share the provider template,
+   model and context checks, admission, cancellation and metrics. Keep the current
+   dependencies and public chat and generation types.
+3. Require JSON, the served model name, positive integer `max_tokens` and a nonempty
+   list of user and assistant turns ending in a user turn. Accept strings and arrays
+   of text blocks. Prepend the optional top-level `system` exactly once. Bound the
+   body and arrays before materializing content and count the system turn toward
+   message and byte limits. Reject misplaced system turns, tools, images, duplicate
+   and unknown fields. For `metadata.user_id` record only presence. Never log its value.
+4. Disable thinking and enforce `max_tokens` as the total output cap. Accept a
+   `thinking` field that is absent or has `type` `disabled`. Refuse any other
+   `thinking` value by name with HTTP 400, never ignore it. Missing
+   `max_tokens` returns HTTP 400. Default `temperature` to 1.0. Validate it and `top_p`.
+   Forward a supplied positive `top_k` explicitly to the generation config.
+   The unified OpenAI profile ignores it. Apply the shared limits to nonempty
+   `stop_sequences`. An empty list requests no custom stops.
+5. Default to JSON. For `stream: true`, use the D3 event order with one text
+   block, zero or more text deltas and no `[DONE]`. Count the rendered prompt
+   with the provider tokenizer. Send that count in `message_start` and cumulative
+   generated tokens in `message_delta`. Check both against the completed generation.
+   JSON and streaming agree on text, usage and termination. Return admission
+   errors before starting SSE. After streaming starts, end failures with a typed
+   error and no success event. Cancel on disconnect. Every error on this route,
+   the typed stream error included, uses the Messages error envelope (`type`
+   `error` and an `error` object with `type` and `message`). Errors returned before
+   streaming starts, and every error in JSON mode, carry the status codes listed
+   above D6. No error message carries engine text, prompt content or a metadata
+   value.
+6. For custom stops, replay the retained token IDs through the existing incremental
+   detokenizer. Check for the earliest match **before** flushing incomplete UTF-8.
+   Only if none matched, flush and check again. Break equal offsets by request order.
+   Require the replayed text before the matched stop, or all of it when none
+   matched, to equal the text the engine returned, which `StopStringMatcher`
+   already ends before the matched stop. Report
+   `stop_sequence` and the matched string even for a match on the final flush.
+   Otherwise use `end_turn` for EOS or a stop token and `max_tokens` for budget
+   exhaustion, with a null sequence. Treat inconsistent output and unexpected exits
+   as errors. Skip replay when no custom stops were requested.
+
+One token containing bytes `61 c3` with stops `["a\uFFFD", "a"]` matches `"a"` before the
+unfinished character is flushed. Flushing first changes the answer. In the #94
+synthetic sweep (18 token pieces, lengths zero through three, 25 stop lists),
+flushing first disagreed with stepwise decoding in 759 of 154,375 cases. Checking
+before the flush and then on the tail agreed throughout. Require engine tests for
+both boundaries. Run ordinary and streaming Python SDK calls against both
+listeners with only the base URL changed, and again with a key set in the client.
+All of them succeed today.
 
 #### Supported request fields (v1)
 

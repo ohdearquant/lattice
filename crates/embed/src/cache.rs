@@ -8,7 +8,7 @@
 //! See docs/model.md for key construction, capacity semantics, and lifecycle details.
 
 use crate::model::ModelConfig;
-use crate::service::EmbeddingRole;
+use crate::service::{BatchIdentity, EmbeddingRole};
 use lru::LruCache;
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
@@ -38,9 +38,11 @@ const _: () = assert!(
     "NUM_SHARDS must be a power of 2"
 );
 
+type CacheEntry = (Arc<[f32]>, BatchIdentity);
+
 /// A single cache shard with its own LRU cache and hit/miss counters.
 struct CacheShard {
-    lru: RwLock<LruCache<CacheKey, Arc<[f32]>>>,
+    lru: RwLock<LruCache<CacheKey, CacheEntry>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -55,7 +57,7 @@ impl CacheShard {
     }
 
     #[inline]
-    fn get(&self, key: &CacheKey) -> Option<Arc<[f32]>> {
+    fn get(&self, key: &CacheKey) -> Option<CacheEntry> {
         let mut lru = self.lru.write();
         let result = lru.get(key).cloned();
         if result.is_some() {
@@ -67,7 +69,7 @@ impl CacheShard {
     }
 
     #[inline]
-    fn put(&self, key: CacheKey, embedding: Arc<[f32]>) {
+    fn put(&self, key: CacheKey, embedding: CacheEntry) {
         let mut lru = self.lru.write();
         lru.put(key, embedding);
     }
@@ -191,18 +193,16 @@ impl EmbeddingCache {
     /// Returns `Some(Arc<[f32]>)` if found (cheap refcount bump), `None` otherwise.
     /// Updates per-shard hit/miss counters for metrics.
     pub fn get(&self, key: &CacheKey) -> Option<Arc<[f32]>> {
+        let (vector, _) = self.get_entry(key)?;
+        debug!("cache hit for key {:?}", &key[..8]);
+        Some(vector)
+    }
+
+    pub(crate) fn get_entry(&self, key: &CacheKey) -> Option<CacheEntry> {
         if !self.enabled {
             return None;
         }
-
-        let idx = shard_index(key);
-        let result = self.shards[idx].get(key);
-
-        if result.is_some() {
-            debug!("cache hit for key {:?}", &key[..8]);
-        }
-
-        result
+        self.shards[shard_index(key)].get(key)
     }
 
     /// **Unstable**: internal cache storage method; interface may change.
@@ -210,13 +210,21 @@ impl EmbeddingCache {
     /// Converts the Vec into `Arc<[f32]>` for shared-ownership storage.
     /// If the shard is at capacity, its least recently used entry is evicted.
     pub fn put(&self, key: CacheKey, embedding: Vec<f32>) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            self.put_entry(key, embedding, BatchIdentity::Unavailable);
+            debug!("cached embedding for key {:?}", &key[..8]);
         }
+    }
 
-        let idx = shard_index(&key);
-        self.shards[idx].put(key, Arc::from(embedding));
-        debug!("cached embedding for key {:?}", &key[..8]);
+    pub(crate) fn put_entry(
+        &self,
+        key: CacheKey,
+        vector: impl Into<Arc<[f32]>>,
+        identity: BatchIdentity,
+    ) {
+        if self.enabled {
+            self.shards[shard_index(&key)].put(key, (vector.into(), identity));
+        }
     }
 
     /// **Unstable**: batch cache access; return type may change with cache redesign.
@@ -229,10 +237,7 @@ impl EmbeddingCache {
         }
 
         keys.iter()
-            .map(|key| {
-                let idx = shard_index(key);
-                self.shards[idx].get(key)
-            })
+            .map(|key| self.get_entry(key).map(|(vector, _)| vector))
             .collect()
     }
 
@@ -245,8 +250,7 @@ impl EmbeddingCache {
         }
 
         for (key, embedding) in entries {
-            let idx = shard_index(&key);
-            self.shards[idx].put(key, Arc::from(embedding));
+            self.put_entry(key, embedding, BatchIdentity::Unavailable);
         }
     }
 

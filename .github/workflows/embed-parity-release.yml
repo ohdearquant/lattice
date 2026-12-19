@@ -1,13 +1,12 @@
 name: embed-parity-release
 # Release-cadence embedding verification across the BERT-class production
-# models. The per-PR drift job checks lattice against frozen release baselines;
+# models and Qwen3-Embedding-0.6B. The per-PR drift job checks lattice against frozen release baselines;
 # this workflow also checks lattice against the Hugging Face reference. Both run
 # here because they detect different failure classes.
 #
 # The parity tests ordinarily skip absent weights, so the workflow sets
 # LATTICE_PARITY_GATE_ENFORCE=1. The drift command uses --enforce for the same
-# fail-closed provisioning guarantee. Qwen3-embedding-0.6b remains excluded
-# because its reference forward path is not yet within the parity tolerance.
+# fail-closed provisioning guarantee.
 
 on:
   push:
@@ -69,6 +68,12 @@ jobs:
           path: ~/.lattice/models/paraphrase-multilingual-minilm-l12-v2
           key: paraphrase-multilingual-minilm-l12-v2-v1
 
+      - name: Cache qwen3-embedding-0.6b weights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.lattice/models/qwen3-embedding-0.6b
+          key: qwen3-embedding-0.6b-v1
+
       # Download any model not restored from cache. --download-only is idempotent:
       # a cache hit leaves the weights in place and this just re-verifies them.
       - name: Provision model weights
@@ -79,7 +84,8 @@ jobs:
             multilingual-e5-small \
             multilingual-e5-base \
             all-minilm-l6-v2 \
-            paraphrase-multilingual-minilm-l12-v2; do
+            paraphrase-multilingual-minilm-l12-v2 \
+            qwen3-embedding-0.6b; do
             echo "::group::provision $model"
             cargo run --release -p lattice-embed --bin embed -- --model "$model" --download-only
             echo "::endgroup::"
@@ -92,7 +98,7 @@ jobs:
           LATTICE_PARITY_GATE_ENFORCE: '1'
         run: |
           cargo test --release -p lattice-embed --test embed_parity_vs_hf \
-            -- --nocapture
+            -- --nocapture --test-threads=1
 
       - name: Run embedding drift gate
         run: cargo run --release -p lattice-embed --bin embed-drift -- --enforce --json

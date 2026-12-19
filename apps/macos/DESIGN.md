@@ -1,5 +1,206 @@
 # Lattice Studio — Design Decision
 
+## Studio screen map
+
+The macOS app uses SwiftUI, AppKit and Foundation with zero SwiftPM dependencies.
+The CLI owns computation and all Hugging Face transfers. Keep disk work and
+subprocess I/O off the UI thread. Drain output in order before reporting exit,
+including a final line without a newline. Follow system appearance using the
+shared palette. Keep model selection, keyboard shortcuts, the command bar,
+active runs and history available across tools.
+
+The following plan extends the shipped model sidebar and six tools. Each
+control requires support from the bundled engine. Preview features are labelled.
+
+Use actual Studio screens with isolated sample data for Xcode previews. Keep
+design studies in the historical record.
+
+1. **Models.** Keep the library visible from the sidebar. Search by name or use,
+   see sizes, open local models, reveal them in Finder or copy a source link.
+   Show progress, cancellation and failures. Use `embed --model ID --download-only
+   --json` for all twelve catalog models. The CLI verifies seven encoder downloads
+   and five pinned snapshots (Qwen3.5 0.8B and 2B, Qwen3 Embedding 0.6B and 4B,
+   and EmbeddingGemma 2). Download starts on request. Keep folder import and the
+   model page available. Show a catalog model as installed only when its
+   tokenizer is a regular file. The five snapshots and Multilingual E5 Base
+   also require a regular config file. Follow links to regular files. Check
+   the file type before opening a config. Local file discovery alone does
+   not prove integrity.
+   Only mark a folder as Q4 when it has a regular .q4 file and neither
+   model.safetensors nor its index exists. Follow links to regular files.
+   An unrelated .q4 entry must not hide the original.
+   Use the declared model family when it identifies the task. For ambiguous
+   or missing metadata, use the catalog and whole words in the folder name.
+   A stray sequence of letters or digits must never hide Chat, Train or image
+   input.
+   A declared chat family requires tokenizer.json even in a folder named for a
+   catalog encoder. When the family cannot determine the tokenizer file, use the
+   catalog entry before folder hints.
+   Show local models first. Within local and available models, group by task
+   (Chat, then Embed), then order by increasing size. Keep a transfer failure in
+   the affected row. Show offline mode once above the list, with import available.
+   Stage imports privately and never replace an existing directory.
+2. **Quantize.** Explain Q4 and QuaRot, validate the destination, offer a dry
+   run and show progress and actual before/after sizes. Use `quantize_q4` and
+   `quantize_quarot`.
+   Before a QuaRot dry run or save, show the CLI’s estimated peak memory for
+   both catalog originals. Keep the estimate and its allowance identical to the
+   CLI. Explain that the result is text only and needs the original tokenizer.
+   For a quantized model, use a local tokenizer when present. Otherwise Chat
+   and Serve look for the tokenizer in the original folder next to the copy.
+   Chat leaves a nonempty `LATTICE_TOKENIZER_DIR` override to `chat_metal` and
+   skips the sibling lookup, while Serve ignores that variable. Look for
+   generation settings in the selected folder first. Recognize both QuaRot
+   naming orders. Remove a conversion suffix only at the end of a folder name.
+   On Metal, Chat offers plain and rotated Q4 copies. Keep the chosen copy
+   when Chat opens, the library refreshes or the backend changes. Show it
+   once in the model picker. On CPU, explain that the copy needs Metal and
+   keep Send and Copy Command unavailable for it. Drop the selection as soon
+   as the copy leaves the library. Label the active format on each turn.
+   Conversion alone does not establish the model’s quality.
+3. **Train.** Create a LoRA via `train_grad_full --save`. Choose data, layer
+   scope, steps and rank. Show real train, sample and held-out negative log
+   likelihood when printed, the run controls, history and saved adapter.
+4. **Embed.** Compare text through the ten supported local encoders, including
+   EmbeddingGemma 2. Use original Qwen3.5 vision models for images. Show cosine
+   similarity, dimensions, vector previews and elapsed time from `embed --json`.
+5. **Serve.** Keep launch, logs and snippets. Discover applicable routes on the
+   local server the app launched. Inspect health, models, metrics and adapters.
+   Require explicit requests for chat, embeddings and adapter changes.
+6. **Micro-LoRA.** A Preview preset within Train uses the same driver to make a
+   small adapter. Explain its limits and compare recorded results.
+
+### Creating an adapter
+
+Pick a full-precision Qwen3.5 model and a folder with `train.jsonl`. Show a
+prompt and completion example, the optional `valid.jsonl` file and the sample
+limits. Start small. Configure steps, rank, first layer, learning rate, alpha,
+context and sample caps. Use the served projections and the trainer's memory
+guard. Turn validation off when there is no validation set. Offer sample
+scoring as the cheaper alternative to scoring the entire training set.
+
+Use `train_grad_full --save` with a fresh path per run. Read the trainer’s
+plain text, including step zero, progress, held-out scores and the saved path.
+Distinguish training mean, per-sample loss and held-out loss. A lower negative
+log likelihood means the trainer predicts the supplied answers more closely.
+Display only observed values. Keep pause, resume, stop, failures, history and
+Finder access together. Publish a saved adapter only after a successful exit,
+a matching receipt and a weight file. Keep adapters separate from model
+folders in Studio’s Application Support directory, indexed by base model.
+Preserve discovery of existing adapters.
+
+### Trying a micro-LoRA
+
+In Train, offer a Preview preset for a small adapter. Show its settings before
+applying them. Keep the examples folder and make every setting editable. Train
+layers 22 and 23 at rank 2, alpha 4 and learning rate 0.001 for five steps.
+Score the training mean every step. Use up to three training and three held-out
+examples with a 64-token cap. Explain skipped examples and memorization. Restore
+defaults without losing the data folder. Only the Train button starts a run.
+
+Use the normal adapter library and save checks. Compare step zero with the
+final scored step of that run separately for training and held-out means. Keep
+the observed pairs in history. A lower training loss alone does not show
+improvement on a new example. This preset does not enable automatic routing.
+
+### Using an adapter in Chat
+
+Keep one Chat header in the main column. The inspector and sidebar choose the
+model. The composer and inspector choose the backend.
+
+Start with base weights. Offer adapters with a known association to the selected
+model, including Studio training outputs. Check the base and weight file before
+launch. Keep the selected name visible on failure and let the user explicitly
+choose the base again. Show the weights on each turn and retry the saved request
+with that same choice. Pass `--lora FILE` to `generate_lora` or to the persistent
+`chat_metal --serve` process. Changing weights reloads the model. Reuse only a
+session with matching model, tokenizer and adapter. Ignore retired processes.
+For existing adapters, check the target of a link at discovery and again before
+launch. Keep the selected path for the engine.
+
+Explain that Chat sends the conversation, that a warm Metal session can reuse
+the matching start of a prompt and that the input count covers the entire prompt.
+
+### Understanding a model
+
+In Inspect, show what the selected model can do in this Studio build and why.
+Link to the appropriate available tools and explain unknowns.
+
+Keep storage format separate from the numeric type declared in the configuration.
+Show the declared type for text weights when present and mark missing or
+contradictory fields as unknown. A configuration cannot verify the stored
+tensor types.
+
+When `config.json` declares top-level `model_type` `inkling2_loop`, label a
+local model as Inkling 2 instead of assuming BF16. For a readable `text_config`,
+show a compact prelude, repeated core and coda using the declared boundaries,
+the pass count, stored layers and layer applications per token. Explain that
+weights repeat while each application has separate state. Show unknown for
+missing, invalid or overflowing geometry. Make clear that this is config
+inspection, not proof the checkpoint loads.
+
+Text generation for this family uses the separate `lattice serve` CPU command.
+Do not offer the standalone `lattice_serve` child, Chat, quantization, LoRA
+training, image input or embeddings for a recognized Inkling checkpoint. Keep
+other supported flows unchanged. No new downloads, client or architecture path.
+
+### Comparing embeddings
+
+Open Embed with ⌘6 or from the command bar. Compare up to eight text examples
+or PNG and JPEG images per run. Keep the inputs when switching tools. The
+library advertises the capabilities of the bundled CLI. For images, show the
+required size alignment and offer a shared prompt and mean visual or last
+token pooling. The CPU CLI owns preprocessing, model execution and similarity.
+A score describes a pair in that batch. It gives no probability of a match.
+
+Run `embed --model ID --text … --json` or `embed --vision-model-dir DIR
+--image … --prompt … --pooling … --json`. Pass the chosen local directory
+through the engine’s model overrides where needed. No automatic transfer on
+Compare. Display only a complete matching result after successful exit.
+Support cancellation and show an actionable reason when the run fails.
+
+### Trying local endpoints
+
+Use the standalone `lattice_serve` already launched by Studio. Offer a local
+BERT encoder with `--embedding-model` at startup. Show connection state,
+endpoint examples and the request log. Read `/health` as plain text,
+`/v1/models` and `/v1/lora` as JSON and `/metrics` as Prometheus text.
+Provide explicit non-streaming POST examples for `/v1/chat/completions`
+and `/v1/embeddings` and explicit adapter load by path and unload by ID.
+Only offer adapters from the running base model’s library.
+Remind API clients to send conversation history even when a Qwen Metal worker
+can reuse matching tokens.
+
+For an OpenAI chat request, let people try the same text with the base model
+or one loaded adapter from the running model’s library. Default to the base model.
+Show the requested ID and scale. Loading never selects an adapter. If a
+chosen adapter disappears, require a fresh choice before sending.
+
+Show status, response, elapsed time, and what to do on errors. No automatic
+writes. Scope all actions to the current ready child on loopback. Refuse
+redirects. Limit response size and cancellation lifetime to that launch.
+Refresh adapter state after acknowledged changes. Use local fixtures for tests.
+Offer a non-streaming text example for `POST /v1/messages` with a
+positive token limit and no thinking.
+Show when the embedding model comes from
+`LATTICE_SERVE_EMBEDDING_MODEL` and let an explicit local choice
+take precedence.
+
+### Copy Command
+
+Copy the local process launch from the bridge. Distinguish a session launch
+from a turn. A one-shot example substitutes a sample prompt. Never put a
+conversation in this footer.
+
+In the Chat inspector, expose each field's visible name to VoiceOver. Keep
+the current values, placeholders, keyboard controls and layout.
+
+### Streaming answers
+
+Keep live and completed answers on the same parser. Count a closing reasoning
+tag once even when it crosses token boundaries. An unfinished reasoning block
+stays out of the next prompt.
+
 > **Status:** Decision doc. Two refined finalists, head-to-head, with a recommendation and a build sequence.
 > **Target:** macOS 26, SwiftUI, `swift build`. Toolchain verified: Apple Swift 6.3.2 / `arm64-apple-macosx26.0`.
 > **Backend:** the `lattice` pure-Rust engine, driven via CLI subprocesses (line-delimited JSON event stream).

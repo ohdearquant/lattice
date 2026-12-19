@@ -30,6 +30,7 @@
 // Run via `scripts/wasm-parity.sh` (skip-graceful / fail-closed discipline
 // lives there) or `make wasm-parity`. Exits non-zero on any check failure.
 
+import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -70,6 +71,48 @@ const MODELS = [
 // ---------------------------------------------------------------------------
 // Helpers (mirror cosine_sim / max_abs_diff in embed_parity_vs_hf.rs exactly)
 // ---------------------------------------------------------------------------
+
+function checkIdentity(embedder, input, expected) {
+  const result = embedder.embedWithIdentity(input);
+  try {
+    const vector = result.embedding;
+    assert.deepEqual(vector, expected);
+    const identity = result.identity;
+    assert.throws(() => { result.identity = 'mismatched'; }, TypeError);
+    assert.throws(() => { result.embedding = new Float32Array(); }, TypeError);
+    vector.fill(0);
+    assert.deepEqual(result.embedding, expected);
+    return identity;
+  } finally {
+    result.free();
+  }
+}
+
+function checkPolicy(modelBytes, configBytes, tokenizerBytes, text) {
+  const model = LatticeEmbedder.withIdentity(modelBytes, configBytes, tokenizerBytes);
+  try {
+    const id = (s) => {
+      const result = checkIdentity(model, s, model.embed(s));
+      assert.match(result, /^lattice-embedding-space:v1:full:sha256:[a-f0-9]{64}$/);
+      return result;
+    };
+    const mean = id(text);
+    assert.equal(id('a different input'), mean);
+    model.useClsPooling();
+    const cls = id(text);
+    assert.notEqual(cls, mean);
+    model.useClsPooling();
+    assert.throws(() => model.limitInputTokens(1));
+    assert.equal(id(text), cls);
+    model.limitInputTokens(4);
+    const limited = id(text);
+    assert.notEqual(limited, cls);
+    model.limitInputTokens(512);
+    assert.equal(id(text), limited);
+  } finally {
+    model.free();
+  }
+}
 
 function cosineSim(a, b) {
   if (a.length !== b.length) {
@@ -175,6 +218,9 @@ for (const modelSpec of MODELS) {
     );
   }
 
+  const first = goldens[0].input;
+  assert.equal(checkIdentity(embedder, first, embedder.embed(first)), undefined);
+
   let minCosGolden = 1.0;
   let maxDiffGolden = 0.0;
   let minCosNative = 1.0;
@@ -219,6 +265,8 @@ for (const modelSpec of MODELS) {
   console.log(
     `[${modelSpec.label}] aggregate wasm-vs-native: min_cosine=${minCosNative.toFixed(6)} max_abs_diff=${maxDiffNative.toExponential(3)}`,
   );
+  embedder.free();
+  checkPolicy(modelBytes, configBytes, tokenizerBytes, first);
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +292,7 @@ if (existsSync(longInputPath)) {
   embedder.limitInputTokens(ALL_MINILM_INPUT_LIMIT);
 
   const wasmVec = Array.from(embedder.embed(longCase.input));
+  embedder.free();
   check('wasm-vs-native long-input', 'all_minilm_l6_v2_long_input', wasmVec, nativeLongVecs[0], WASM_VS_NATIVE_COS_MIN, WASM_VS_NATIVE_MAX_ABS_DIFF);
 } else {
   console.error(`embed_parity_wasm.mjs: long_input_case.json not found at ${longInputPath}. This is a required check, not optional.`);

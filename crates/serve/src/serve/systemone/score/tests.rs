@@ -1,56 +1,6 @@
 use super::*;
-use crate::serve::systemone::{DeciderConfig, prepare_request};
-use lattice_inference::option_scoring::DecisionLabelTable;
-use lattice_tokenizer::{TokenizedInput, Tokenizer};
-
-/// A byte-level tokenizer, so a prepared request needs no real vocabulary.
-struct ByteTokenizer;
-
-impl Tokenizer for ByteTokenizer {
-    fn tokenize(&self, text: &str) -> TokenizedInput {
-        let ids: Vec<u32> = text.bytes().map(u32::from).collect();
-        let length = ids.len();
-        TokenizedInput {
-            input_ids: ids,
-            attention_mask: vec![1; length],
-            token_type_ids: vec![0; length],
-            real_length: length,
-            pre_truncation_len: length,
-        }
-    }
-
-    fn tokenize_batch(&self, texts: &[&str]) -> Vec<TokenizedInput> {
-        texts.iter().map(|text| self.tokenize(text)).collect()
-    }
-
-    fn vocab_size(&self) -> usize {
-        4096
-    }
-
-    fn max_seq_len(&self) -> usize {
-        usize::MAX
-    }
-}
-
-fn config(temperature: f64) -> DeciderConfig {
-    DeciderConfig {
-        version: "0.8b-v1".to_string(),
-        temperature,
-        max_state_tokens: 32768,
-        max_options: 255,
-        isolated_levels: true,
-    }
-}
-
-fn table(entries: usize) -> DecisionLabelTable {
-    DecisionLabelTable {
-        labels: (0..entries).map(|index| format!("L{index}")).collect(),
-        ids: (0..entries).map(|index| 1000 + index as u32).collect(),
-        open_ids: vec![10, 40],
-    }
-}
-
-const ONE_CHOICE: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}}}"#;
+use crate::serve::systemone::prepare_request;
+use crate::serve::systemone::tests::{ByteTokenizer, ONE_CHOICE, TWO_CHOICES, config, table};
 
 fn prepared(body: &str, temperature: f64) -> PreparedSystemOne {
     prepare_request(&ByteTokenizer, &table(255), &config(temperature), body).expect("prepares")
@@ -153,8 +103,6 @@ fn each_row_is_scored_with_its_own_ids_and_first_labels() {
         .to_serde_json();
     assert_eq!(answer["choice"], serde_json::json!("green"), "{answer}");
 }
-
-const TWO_CHOICES: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}, "size": {"type": "choice", "instructions": "Pick the size.", "criteria": ["small", "large"]}}}"#;
 
 #[test]
 fn the_scorer_is_called_once_per_row_in_row_order() {

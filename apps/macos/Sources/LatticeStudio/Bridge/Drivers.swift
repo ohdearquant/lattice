@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 
 // MARK: - Typed driver configs and AppStore convenience methods.
 //
@@ -11,56 +12,110 @@ import Foundation
 // MARK: - TrainConfig
 
 /// Configuration for `train_grad_full` (multi-layer exact-gradient LoRA trainer).
-///
-/// All defaults match the binary's own defaults so omitting a field is equivalent
-/// to not passing the flag. `--json` is always appended to activate the structured
-/// `@@lattice` event protocol (verified emitted by `train_grad_full --json`, 2026-06-21).
-struct TrainConfig {
-    /// Full path to the BF16 model directory (must contain `model.safetensors` / index).
-    var modelDir: URL
+/// The driver defaults to scoring every fifth step and the last one.
+struct TrainConfig: Equatable {
     /// Directory containing `train.jsonl` and optionally `valid.jsonl`.
-    var dataDir: URL
+    var dataDir: URL?
+    var hasValidation = false
     /// First materialised (trained) layer index. Default 19 (last 5 of 24 for Qwen3.5-0.8B).
-    var firstLayer: Int = 19
+    var firstLayer = 19
     /// Adam optimizer steps. Default 25.
-    var steps: Int = 25
+    var steps = 25
     /// Learning rate. Default 1e-3.
-    var lr: Double = 1e-3
+    var lr = 1e-3
     /// LoRA rank. Default 8.
-    var rank: Int = 8
+    var rank = 8
     /// LoRA alpha; effective scale = alpha/rank. Default 16.
-    var alpha: Double = 16.0
+    var alpha = 16.0
     /// Max tokens per sample. Default 64.
-    var seqLen: Int = 64
+    var seqLen = 64
     /// Training sample cap. Default 3.
-    var maxTrain: Int = 3
+    var maxTrain = "3"
     /// Held-out validation samples (0 = disabled). Default 16.
-    var maxValid: Int = 16
+    var maxValid = "16"
     /// Print NLL every N steps. Default 5.
-    var logEvery: Int = 5
-    /// When non-nil, the `--save <path>` flag is passed (Rust side in progress).
-    var savePath: URL? = nil
+    var logEvery = "5"
+    var scoreAll = true
 
-    /// The exact argument array passed to the subprocess.
-    var args: [String] {
-        var a: [String] = [
-            "--model-dir", modelDir.path,
-            "--data-dir",  dataDir.path,
-            "--first-layer", String(firstLayer),
-            "--steps",       String(steps),
-            "--lr",          String(lr),
-            "--rank",        String(rank),
-            "--alpha",       String(alpha),
-            "--seq-len",     String(seqLen),
-            "--max-train",   String(maxTrain),
-            "--max-valid",   String(maxValid),
-            "--log-every",   String(logEvery),
-            "--json",         // structured @@lattice event protocol (verified train_grad_full)
-        ]
-        if let save = savePath {
-            a += ["--save", save.path]
+    var defaults: Self { Self(dataDir: dataDir, hasValidation: hasValidation) }
+
+    var microLoRA: Self {
+        Self(dataDir: dataDir, hasValidation: hasValidation, firstLayer: 22, steps: 5,
+             lr: 0.001, rank: 2, alpha: 4, seqLen: 64, maxTrain: "3", maxValid: "3",
+             logEvery: "1", scoreAll: true)
+    }
+
+    var settingsError: String? {
+        if !(1...100_000).contains(Int(maxTrain) ?? -1) { return "Enter 1 to 100,000 training examples." }
+        if hasValidation && !(0...100_000).contains(Int(maxValid) ?? -1) { return "Enter 0 to 100,000 held-out examples." }
+        if !(1...1_000).contains(Int(logEvery) ?? -1) { return "Report every 1 to 1,000 steps." }
+        return nil
+    }
+
+    var summary: String {
+        (self == microLoRA ? "Micro-LoRA · " : "") + "Rank \(rank) · layers \(firstLayer)–23 · \(steps) steps · \(scoreAll ? "train" : "sample") NLL"
+    }
+
+    private func invalid(_ description: String) -> NSError {
+        NSError(domain: "Lattice.Train", code: 1, userInfo: [NSLocalizedDescriptionKey: description])
+    }
+
+    static func hasData(_ folder: URL, _ name: String) -> Bool {
+        let path = folder.appendingPathComponent(name)
+        guard let file = try? path.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey]) else { return false }
+        return file.isRegularFile == true && file.isReadable == true && (file.fileSize ?? 0) > 0
+    }
+
+    /// - Parameter model: Full path to the BF16 model directory (must contain `model.safetensors` / index).
+    func prepare(model: URL, support: URL?) throws -> (file: URL, args: [String]) {
+        guard let dataDir, Self.hasData(dataDir, "train.jsonl") else {
+            throw invalid("Choose a folder with a readable, nonempty train.jsonl file.")
         }
-        return a
+        if let settingsError { throw invalid(settingsError) }
+        if hasValidation && Int(maxValid) != 0 && !Self.hasData(dataDir, "valid.jsonl") {
+            throw invalid("The validation file changed. Choose the folder again or set held-out examples to zero.")
+        }
+        guard let support, LatticeBridge.inspectModelDir(model)?.canTrain == true,
+              LatticeBridge.weightBytes(in: model) != nil else {
+            throw invalid("Check the Qwen3.5 model, tokenizer and Application Support folder.")
+        }
+        let folder = support.appendingPathComponent("Adapters", isDirectory: true)
+            .appendingPathComponent(model.lastPathComponent, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let id = UUID().uuidString
+        let staging = folder.appendingPathComponent(".training-\(id)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        let file = staging.appendingPathComponent("LoRA-r\(rank)-\(id.prefix(8)).safetensors")
+        // The exact argument array passed to the subprocess.
+        let args = [
+            "--model-dir", model.path, "--data-dir", dataDir.path,
+            "--first-layer", String(firstLayer), "--steps", String(steps),
+            "--lr", String(lr), "--rank", String(rank), "--alpha", String(alpha),
+            "--seq-len", String(seqLen), "--max-train", maxTrain,
+            "--max-valid", hasValidation ? maxValid : "0", "--log-every", logEvery,
+            "--gdn-modules", "served", "--save", file.path
+        ]
+        return (file, scoreAll ? args : args + ["--no-train-score"])
+    }
+
+    func finish(_ file: URL, success: Bool, receipt: String?) throws -> String? {
+        let staging = file.deletingLastPathComponent()
+        guard staging.lastPathComponent.hasPrefix(".training-") else { throw invalid("Unexpected adapter folder.") }
+        defer {
+            unlink(file.path)
+            rmdir(staging.path)
+        }
+        guard success else { return nil }
+        let output = staging.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent)
+        guard receipt == file.path,
+              let meta = LatticeBridge.readSafetensorsMetadata(file, checkPayload: true),
+              meta["rank"] == String(rank), meta["alpha"].flatMap(Float.init) == Float(alpha) else {
+            throw invalid("The trainer didn’t confirm a complete adapter. Check the run log.")
+        }
+        guard renamex_np(file.path, output.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw invalid("Can’t save the adapter. Check the destination and available space.")
+        }
+        return output.resolvingSymlinksInPath().path
     }
 }
 
@@ -79,8 +134,6 @@ enum QuantMethod {
 struct QuantConfig {
     /// Full path to the BF16 input model directory.
     var modelDir: URL
-    /// Output directory (created by the binary if absent).
-    var outputDir: URL
     /// Which quantization method to run.
     var method: QuantMethod
     /// RNG seed for the Hadamard rotation (quarot only).
@@ -89,6 +142,65 @@ struct QuantConfig {
     var seed: UInt64? = nil
     /// Skip disk writes (full pipeline still runs).
     var dryRun: Bool = false
+
+    private let token = UUID()
+    private var parent: URL { modelDir.deletingLastPathComponent() }
+    var outputDir: URL {
+        parent.appendingPathComponent(modelDir.lastPathComponent + (method == .q4 ? "-q4" : "-q4-quarot"), isDirectory: true)
+    }
+    var staging: URL { parent.appendingPathComponent(".quantizing-\(token)", isDirectory: true) }
+
+    private func invalid(_ message: String) -> NSError {
+        NSError(domain: "Lattice.Quantize", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    func prepare() throws -> Int64 {
+        guard LatticeBridge.readConfig(modelDir.appendingPathComponent("config.json")) != nil,
+              let bytes = LatticeBridge.weightBytes(in: modelDir) else {
+            throw invalid("The source needs config.json and all safetensors weights. Check the model folder.")
+        }
+        if !dryRun {
+            var info = stat()
+            guard lstat(outputDir.path, &info) != 0, errno == ENOENT else {
+                throw invalid("Can’t create \(outputDir.lastPathComponent). Check permissions or move the existing item in Finder.")
+            }
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        }
+        return bytes
+    }
+
+    func finish(success: Bool) throws -> Int64? {
+        guard !dryRun else { return nil }
+        let fm = FileManager.default
+        var published = false
+        defer { if !published { try? fm.removeItem(at: staging) } }
+        guard success else { return nil }
+        let index = staging.appendingPathComponent("quantize_index.json")
+        let manifest = LatticeBridge.readJSON(index)
+        let object = manifest as? [String: Any]
+        let entries = (method == .quarot ? object?["tensors"] : manifest) as? [[String: Any]]
+        guard LatticeBridge.readConfig(staging.appendingPathComponent("config.json")) != nil,
+              method == .q4 || object?["quarot_seed"] as? UInt64 == (seed ?? 0xC0FFEE),
+              let entries, !entries.isEmpty else { throw invalid("The output has an incomplete model index or configuration.") }
+        var files = Set<String>()
+        var bytes: Int64 = 0
+        for entry in entries {
+            guard let name = entry["file"] as? String, !name.contains("/"), !name.contains("\0"),
+                  name.hasSuffix(".q4") || name.hasSuffix(".f16") || name.hasSuffix(".f32"), files.insert(name).inserted,
+                  let file = try? staging.appendingPathComponent(name).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  file.isRegularFile == true, let size = file.fileSize, size > 0, size <= Int64.max - bytes else {
+                throw invalid("The output contains an invalid or missing weight file.")
+            }
+            bytes += Int64(size)
+        }
+        guard files.contains(where: { $0.hasSuffix(".q4") }) else { throw invalid("No 4-bit weights were produced.") }
+        // Refuse even an empty folder or dangling link created during conversion.
+        guard renamex_np(staging.path, outputDir.path, UInt32(RENAME_EXCL)) == 0 else {
+            throw invalid("Can’t publish \(outputDir.lastPathComponent). Check the destination in Finder.")
+        }
+        published = true
+        return bytes
+    }
 
     /// The LatticeBinary enum case to use for this config.
     var binary: LatticeBinary {
@@ -102,7 +214,7 @@ struct QuantConfig {
     var args: [String] {
         var a: [String] = [
             "--model-dir",  modelDir.path,
-            "--output-dir", outputDir.path,
+            "--output-dir", (dryRun ? outputDir : staging).path,
         ]
         if method == .quarot {
             let s = seed ?? 0xC0FFEE
@@ -136,8 +248,8 @@ struct GenConfig {
     /// When set, `--tokenizer-dir` is appended to the arg array.
     /// Ignored by `generate_lora` (unknown flag, silently dropped).
     var tokenizerDir: URL? = nil
-    /// Path to a `.safetensors` LoRA adapter file. Nil = run base model only.
-    var adapterPath: URL? = nil
+    /// Selected LoRA file and base at send time. Nil = run base model only.
+    var adapter: AdapterInfo?
     /// Text prompt fed to the model.
     var prompt: String
     /// Maximum tokens to generate. Default 64.
@@ -162,8 +274,31 @@ struct GenConfig {
     /// Setting this to true on a non-bf16 model is valid: chat_metal auto-detects Q4.
     var useGPU: Bool = false
 
-    /// The exact argument array passed to the subprocess.
-    var args: [String] {
+    var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
+
+    func launchError(in models: [ModelInfo]) -> String? {
+        modelDir.flatMap(LatticeBridge.generationRefusal(for:)) ?? adapterError(in: models)
+    }
+
+    func adapterError(in models: [ModelInfo]) -> String? {
+        guard let adapter else { return nil }
+        let name = adapter.weightFile?.lastPathComponent ?? adapter.name
+        guard let base = models.first(where: { $0.path == modelDir }),
+              base.chatAdapters.contains(adapter), let file = adapter.weightFile else {
+            return "Can’t use \(name) with \(modelDir?.lastPathComponent ?? "this model"). Select a matching adapter or Base."
+        }
+        guard file.pathExtension == "safetensors", FileManager.default.isReadableFile(atPath: file.path),
+              AdapterInfo.weightSize(file) != nil else {
+            return "Can’t read \(name). Restore the file or choose different weights."
+        }
+        if adapter.path != file {
+            let declared = LatticeBridge.readMlxAdapterConfig(dir: adapter.path)?.baseModel
+            guard declared == adapter.baseModel else { return "Check the base model declared for \(name)." }
+        }
+        return nil
+    }
+
+    var modelArgs: [String] {
         var a: [String] = []
         if let dir = modelDir {
             a += ["--model-dir", dir.path]
@@ -173,9 +308,13 @@ struct GenConfig {
         if let tokDir = tokenizerDir {
             a += ["--tokenizer-dir", tokDir.path]
         }
-        if let adapter = adapterPath {
-            a += ["--lora", adapter.path]
-        }
+        if let adapter { a += ["--lora", (adapter.weightFile ?? adapter.path).path] }
+        return a
+    }
+
+    /// The exact argument array passed to the subprocess.
+    var args: [String] {
+        var a = modelArgs
         a += [
             "--prompt",      prompt,
             "--max-tokens",  String(maxTokens),
@@ -244,26 +383,99 @@ struct EvalConfig {
 
 // MARK: - EmbedConfig
 
-/// Configuration for `embed` (batch text embedding with cosine similarity report).
+/// Configuration for `embed` (batch text or image embedding with cosine similarity report).
 ///
 /// The binary accepts a model identifier and one or more `--text` values.
-/// `--json` is always appended to emit the structured `@@lattice embed_done` event.
+/// `--json` is always appended to emit the structured `@@lattice embed_done` event. Text runs also pass
+/// `--token-counts`, so the result says which texts were cut to the model's length limit.
 ///
-/// `model` is the only positional parameter; texts are each preceded by `--text`.
-struct EmbedConfig {
+/// Image mode takes the original model directory instead of a model identifier.
+struct EmbedConfig: Equatable {
     /// Model identifier — a short name resolvable by the embed binary (e.g. "bge-small-en-v1.5").
     var model: String
     /// Texts to embed. Each becomes one `--text <value>` flag pair.
     var texts: [String]
+    var folder: URL
+    var images: [URL] = []
+    var alignment: Int?
+    var prompt = ""
+    var lastToken = false
+
+    var labels: [String] { alignment == nil ? texts : images.map(\.lastPathComponent) }
+    var inputError: String? {
+        guard !labels.isEmpty else { return alignment == nil ? "Add text to get started." : "Choose at least one image." }
+        guard labels.count <= 8 else { return "Compare up to eight items at once." }
+        guard (alignment == nil ? images.isEmpty : texts.isEmpty) else { return "Compare one kind of input at a time." }
+        guard (texts + [prompt]).allSatisfy({ !$0.utf8.contains(0) && $0.utf8.count <= 16_384 }) else {
+            return "Use up to 16 KB of plain text per entry, without null characters."
+        }
+        return nil
+    }
+
+    var environment: [String: String] {
+        var env = ["LATTICE_OFFLINE": "1", "LATTICE_MODEL_CACHE": folder.deletingLastPathComponent().path]
+        if model.hasPrefix("qwen3-embedding-") { env["LATTICE_QWEN_MODEL_DIR"] = folder.path }
+        if model == "embeddinggemma-2" { env["LATTICE_EMBEDDINGGEMMA2_MODEL_DIR"] = folder.path }
+        return env
+    }
 
     /// The exact argument array passed to the subprocess.
     var args: [String] {
-        var a: [String] = ["--model", model]
-        for text in texts {
-            a += ["--text", text]
+        if alignment != nil {
+            return ["--vision-model-dir", folder.path, "--pooling", lastToken ? "last_token" : "mean_visual",
+                    "--prompt", prompt] + images.flatMap { ["--image", $0.path] } + ["--json"]
         }
-        a.append("--json")       // structured @@lattice embed_done event protocol
-        return a
+        return ["--model", model] + texts.flatMap { ["--text", $0] } + ["--json", "--token-counts"]
+    }
+
+    func imageError() -> String? {
+        guard let alignment else { return nil }
+        for url in images {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let w = meta[kCGImagePropertyPixelWidth] as? Int,
+                  let h = meta[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else {
+                return "Can’t read \(url.lastPathComponent). Choose a PNG or JPEG."
+            }
+            guard alignment > 0, w.isMultiple(of: alignment), h.isMultiple(of: alignment) else {
+                return "\(url.lastPathComponent) is \(w) × \(h). Choose a copy with both sides divisible by \(alignment)."
+            }
+        }
+        return nil
+    }
+
+    func accepts(_ result: LatticeEvent.EmbedDone) -> Bool {
+        let count = labels.count
+        guard inputError == nil, result.count == count, result.dims > 0,
+              result.model == (alignment == nil ? model : folder.path),
+              result.images == (alignment == nil ? nil : count),
+              let ms = result.ms, ms.isFinite, ms >= 0,
+              let matrix = result.cosine, matrix.count == count,
+              let preview = result.preview, preview.count == count else { return false }
+        if alignment == nil {
+            guard let counts = result.token_counts, counts.count == count,
+                  counts.allSatisfy({ 0 <= $0.embedded && $0.embedded <= $0.before_truncation }) else { return false }
+        } else if result.token_counts != nil {
+            return false
+        }
+        return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
+            && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
+    }
+
+    /// Names the texts the engine cut to the model's length limit, or nil when every text was embedded whole.
+    func truncationNotice(_ result: LatticeEvent.EmbedDone) -> String? {
+        guard alignment == nil, let counts = result.token_counts, counts.count == labels.count else { return nil }
+        let cut = counts.indices.filter { counts[$0].embedded < counts[$0].before_truncation }
+        guard !cut.isEmpty else { return nil }
+        let limits = Set(cut.map { counts[$0].embedded })
+        if labels.count == 1 {
+            return "This text was cut to \(counts[0].embedded) tokens. Text beyond that limit isn't part of the embedding."
+        }
+        let names = cut.map { String($0 + 1) }
+        let list = names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        let subject = cut.count == 1 ? "Item \(list) was" : "Items \(list) were"
+        let limit = limits.count == 1 ? limits.first.map { "\($0) tokens" } : nil
+        return "\(subject) cut to \(limit ?? "the model's length limit"). Text beyond that limit didn't count toward these scores."
     }
 }
 
@@ -275,9 +487,23 @@ struct EmbedConfig {
 /// on stdout, then exits 0 (success) or 1 (failure). No `--text` is needed.
 struct DownloadConfig {
     var canonicalName: String
+    /// The library folder Studio scans. The engine starts in another directory, so a relative
+    /// `LATTICE_MODEL_CACHE` would resolve to a different folder there.
+    var cache: URL = LatticeBridge.modelCacheDir
 
     var args: [String] {
         ["--model", canonicalName, "--download-only", "--json"]
+    }
+
+    var environment: [String: String] {
+        ["LATTICE_MODEL_CACHE": cache.absoluteURL.path]
+    }
+
+    func failure(_ receipt: LatticeEvent.DownloadDone?, exit: Int32) -> String? {
+        guard let receipt, receipt.model == canonicalName else {
+            return "No confirmation for \(canonicalName) from the engine (exit \(exit))."
+        }
+        return receipt.ok && exit == 0 ? nil : receipt.error ?? "Download failed (exit \(exit))."
     }
 }
 
@@ -286,36 +512,55 @@ struct DownloadConfig {
 extension AppStore {
 
     /// Launch `train_grad_full` with the given config.
-    ///
-    /// The returned `LiveRun` is already wired into `self.liveRun` and will receive
-    /// events via `consume(_:into:)`.
-    @discardableResult
     @MainActor
-    func startTrain(_ config: TrainConfig) -> LiveRun {
-        let modelName = config.modelDir.lastPathComponent
-        return launch(
-            .trainGradFull,
-            args: config.args,
-            kind: .train,
-            model: modelName,
-            totalSteps: config.steps
-        )
+    func startTrain(_ model: ModelInfo) {
+        let run = LiveRun(kind: .train, modelName: model.name)
+        guard model.canTrain, begin(run) else { return }
+        run.train = training
+        run.totalSteps = training.steps
+        lastTrain = run
+        startPrepared(run, model: model.path)
     }
 
     /// Launch `quantize_q4` or `quantize_quarot` depending on `config.method`.
-    @discardableResult
     @MainActor
-    func startQuantize(_ config: QuantConfig) -> LiveRun {
-        resetQuantAccumulator()
-        let modelName = config.modelDir.lastPathComponent
+    func startQuantize(_ config: QuantConfig) {
         let kind: RunKind = config.method == .q4 ? .quantizeQ4 : .quantizeQuaRot
-        return launch(
-            config.binary,
-            args: config.args,
-            kind: kind,
-            model: modelName,
-            totalSteps: nil
-        )
+        let run = LiveRun(kind: kind, modelName: config.modelDir.lastPathComponent)
+        guard begin(run) else { return }
+        run.quant = config
+        lastQuant = run
+        startPrepared(run, model: config.modelDir)
+    }
+
+    @MainActor
+    private func startPrepared(_ run: LiveRun, model: URL) {
+        Task {
+            do {
+                let binary: LatticeBinary
+                let args: [String]
+                if let config = run.train {
+                    let prepared = try await Task.detached {
+                        try config.prepare(model: model, support: AppStore.appSupportDir)
+                    }.value
+                    run.trainFile = prepared.file
+                    binary = .trainGradFull
+                    args = prepared.args
+                } else if let config = run.quant {
+                    run.inputBytes = try await Task.detached { try config.prepare() }.value
+                    binary = config.binary
+                    args = config.args
+                } else { return }
+                if !run.cancelled {
+                    launch(binary, args: args, kind: run.kind, model: run.modelName,
+                           totalSteps: run.totalSteps, prepared: run)
+                    if run.status != .failed { return }
+                }
+            } catch {
+                run.failureReason = error.localizedDescription
+            }
+            finish(run, code: 1)
+        }
     }
 
     /// Launch `eval_perplexity` with the given config.
@@ -352,147 +597,66 @@ extension AppStore {
     @discardableResult
     @MainActor
     func runEmbed(_ config: EmbedConfig) -> LiveRun {
-        return launch(
-            .embed,
-            args: config.args,
-            kind: .embed,
-            model: config.model,
-            totalSteps: nil
-        )
+        let run = LiveRun(kind: .embed, modelName: config.model)
+        guard begin(run) else { return run }
+        lastEmbed = run
+        run.embedConfig = config
+        Task {
+            if let error = config.inputError {
+                run.failureReason = error
+            } else if let error = await Task.detached(operation: { config.imageError() }).value {
+                run.failureReason = error
+            } else if !run.cancelled {
+                launch(.embed, args: config.args, kind: .embed, model: config.model, prepared: run)
+                if run.status != .failed { return }
+            }
+            finish(run, code: 1)
+        }
+        return run
     }
 
-    /// Download an embedding model via `embed --model <name> --download-only --json`.
-    ///
-    /// Spawns a dedicated RunHandle (separate from `liveRun`) so downloads do not evict
-    /// a running training/eval job. State changes (downloadingModels, downloadErrors) are
-    /// always published on the main actor. On success, calls refreshModels() so the new
-    /// model appears in the table and the "Get Models" sheet flips the row to INSTALLED.
+    /// A dedicated handle keeps each download independent of active runs.
     @MainActor
-    func downloadModel(canonicalName: String) {
-        downloadErrors.removeValue(forKey: canonicalName)
-        downloadingModels.insert(canonicalName)
-
-        guard let spec = LatticeBridge.launchSpec(.embed, args: DownloadConfig(canonicalName: canonicalName).args) else {
-            downloadingModels.remove(canonicalName)
-            downloadErrors[canonicalName] = "embed binary not found — run `make build` first"
+    func downloadModel(_ entry: CuratedModel) {
+        let id = entry.id
+        guard downloads[id] == nil, model(named: id) == nil else { return }
+        downloadErrors[id] = nil
+        let config = DownloadConfig(canonicalName: id)
+        guard let spec = LatticeBridge.launchSpec(.embed, args: config.args) else {
+            downloadErrors[id] = "The embed tool is missing. Install the complete app or build the engine."
             return
         }
-
-        let h = RunHandle()
-        let hid = ObjectIdentifier(h)
-        var sawDone = false
-
-        h.onEvent = { [weak self] ev in
-            guard let self = self else { return }
-            if case .downloadDone(let d) = ev {
-                sawDone = true
-                self.downloadingModels.remove(canonicalName)
-                if d.ok {
-                    self.refreshModels()
-                } else {
-                    self.downloadErrors[canonicalName] = d.error ?? "download failed (no error message)"
-                }
-            }
+        let transfer = RunHandle()
+        var receipt: LatticeEvent.DownloadDone?
+        transfer.onEvent = { if case .downloadDone(let done) = $0 { receipt = done } }
+        transfer.onExit = { [weak self] code in
+            guard let self, let finished = self.downloads.removeValue(forKey: id) else { return }
+            if finished.stopped { self.refreshModels(); return }
+            self.downloadErrors[id] = config.failure(receipt, exit: code)
+            if self.downloadErrors[id] == nil { self.refreshModels() }
         }
-        h.onExit = { [weak self] code in
-            guard let self = self else { return }
-            self._downloadHandles.removeValue(forKey: hid)
-            // Guard against a binary that exits without emitting download_done.
-            if !sawDone {
-                self.downloadingModels.remove(canonicalName)
-                if code != 0 {
-                    self.downloadErrors[canonicalName] = "embed exited with code \(code)"
-                } else {
-                    self.refreshModels()
-                }
-            }
-        }
-
         do {
-            try h.start(spec)
-            // Stash after successful start so the handle lives until onExit fires.
-            _downloadHandles[hid] = h
+            try transfer.start(spec, env: config.environment)
+            downloads[id] = transfer
         } catch {
-            downloadingModels.remove(canonicalName)
-            downloadErrors[canonicalName] = "launch failed: \(error.localizedDescription)"
+            downloadErrors[id] = error.localizedDescription
         }
     }
 
-    /// Import a model folder from disk into the model cache.
-    ///
-    /// Validates that the chosen folder contains `config.json` AND at least one
-    /// `.safetensors` file before touching the cache. Copies off the main thread;
-    /// publishes state on the main actor. Calls refreshModels() on success.
     @MainActor
     func importModel(from url: URL) {
-        let folderName = url.lastPathComponent
+        guard importingModel.isEmpty else { return }
         importError = nil
-        importingModel = folderName
-
-        Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-
-            // Validate: must have config.json
-            let configURL = url.appendingPathComponent("config.json")
-            guard fm.fileExists(atPath: configURL.path) else {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "'\(folderName)' has no config.json — not a model directory"
-                }
-                return
-            }
-
-            // Validate: must have at least one .safetensors file
-            let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-            let hasSafetensors = children.contains { $0.pathExtension == "safetensors" }
-            guard hasSafetensors else {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "'\(folderName)' has no .safetensors files — not a model directory"
-                }
-                return
-            }
-
-            let dest = LatticeBridge.modelCacheDir.appendingPathComponent(folderName, isDirectory: true)
-
-            // Refuse to overwrite an existing model to prevent silent data loss.
-            if fm.fileExists(atPath: dest.path) {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "'\(folderName)' already exists in the model cache — remove it first if you want to replace it"
-                }
-                return
-            }
-
-            // Ensure the model cache directory exists.
+        importingModel = url.lastPathComponent
+        Task {
+            defer { importingModel = "" }
             do {
-                try fm.createDirectory(at: LatticeBridge.modelCacheDir, withIntermediateDirectories: true)
+                try await Task.detached(priority: .utility) {
+                    try LatticeBridge.importFolder(url, into: LatticeBridge.modelCacheDir)
+                }.value
+                refreshModels()
             } catch {
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "could not create model cache directory: \(error.localizedDescription)"
-                }
-                return
-            }
-
-            // Copy to a hidden staging sibling on the same volume, then atomically rename
-            // into place. A crash mid-copy leaves only `.importing-<name>` (skipped by
-            // discoverModels via skipsHiddenFiles), never a half-written model at `dest`.
-            let staging = LatticeBridge.modelCacheDir.appendingPathComponent(".importing-\(folderName)", isDirectory: true)
-            try? fm.removeItem(at: staging)
-            do {
-                try fm.copyItem(at: url, to: staging)
-                try fm.moveItem(at: staging, to: dest)
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.refreshModels()
-                }
-            } catch {
-                try? fm.removeItem(at: staging)
-                await MainActor.run {
-                    self.importingModel = ""
-                    self.importError = "copy failed: \(error.localizedDescription)"
-                }
+                importError = error.localizedDescription
             }
         }
     }
@@ -505,23 +669,14 @@ extension AppStore {
     @discardableResult
     @MainActor
     func runGenerate(_ config: GenConfig) -> LiveRun {
-        // Derive a display name: prefer the explicit dir/model name, fall back to prompt prefix.
-        let modelName: String
-        if let dir = config.modelDir {
-            modelName = dir.lastPathComponent
-        } else if let name = config.model {
-            modelName = name
-        } else {
-            let prefix = config.prompt.prefix(24)
-            modelName = prefix.isEmpty ? "generate_lora" : "\(prefix)…"
-        }
         let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
-        return launch(
-            binary,
-            args: config.args,
-            kind: .chat,
-            model: modelName,
-            totalSteps: nil
-        )
+        let modelName = config.modelDir?.lastPathComponent ?? config.model ?? binary.binName
+        if let error = config.launchError(in: models) {
+            let run = LiveRun(kind: .chat, modelName: modelName)
+            run.status = .failed
+            run.failureReason = error
+            return run
+        }
+        return launch(binary, args: config.args, kind: .chat, model: modelName)
     }
 }

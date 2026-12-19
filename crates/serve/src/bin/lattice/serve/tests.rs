@@ -2335,6 +2335,8 @@ mod parity_table;
 mod production_adapter_observation;
 
 #[cfg(feature = "test-utils")]
+mod messages;
+#[cfg(feature = "test-utils")]
 mod stream_usage;
 
 #[cfg(feature = "test-utils")]

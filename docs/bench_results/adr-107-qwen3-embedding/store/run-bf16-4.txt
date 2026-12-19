@@ -1,0 +1,43 @@
+LOAD_RSS before_bytes=6488064 after_load_bytes=1286782976 after_encode_bytes=1303887872 load_ms=491 dims=1024 store=bf16
+CPU_STORE cpu weight store bf16: 113 BF16 held as f32, 197 BF16 held as bf16
+ENCODE_ROUND store=bf16 round=0 texts=3 ns=297738084 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=1 texts=3 ns=297329375 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=2 texts=3 ns=297371750 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=3 texts=3 ns=296769458 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=4 texts=3 ns=297552334 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=5 texts=3 ns=296774833 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=6 texts=3 ns=297939416 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=7 texts=3 ns=296974917 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=8 texts=3 ns=297051500 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=9 texts=3 ns=297004000 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=10 texts=3 ns=296891917 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=11 texts=3 ns=297947083 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=12 texts=3 ns=308466792 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=13 texts=3 ns=298270458 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=14 texts=3 ns=298290292 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=15 texts=3 ns=296582041 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=16 texts=3 ns=297297083 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=17 texts=3 ns=296707667 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=18 texts=3 ns=297208083 backend=Some(Cpu)
+ENCODE_ROUND store=bf16 round=19 texts=3 ns=296311292 backend=Some(Cpu)
+ROUNDS_RSS store=bf16 after_rounds_bytes=1314652160
+DUMP store=bf16 texts=3 path=adr107/dump-bf16-4.txt
+        6.85 real         6.73 user         0.11 sys
+          2478342144  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              154517  page reclaims
+                   4  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   5  voluntary context switches
+                  40  involuntary context switches
+         80160476153  instructions retired
+         26941107085  cycles elapsed
+          1292043704  peak memory footprint
+exit=0 store=bf16 pair=4
