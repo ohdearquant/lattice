@@ -686,7 +686,7 @@ final class AppStore {
     /// Returns true when a live session is available; on failure sets `chatLoadError` and returns false.
     @MainActor
     private func spawnChatSession(_ config: GenConfig, turn: LiveRun?) -> Bool {
-        chatLoadError = config.adapterError(in: models)
+        chatLoadError = config.launchError(in: models)
         guard chatLoadError == nil else { return false }
 
         // Tear down the existing session if the model, tokenizer or adapter has changed.
