@@ -94,6 +94,7 @@ pub mod bench_support {
             &bert_attention_projections(layer_weights),
             fused_qkv_weight,
             fused_qkv_bias,
+            None,
             cu_seqlens,
             hidden_size,
             num_heads,

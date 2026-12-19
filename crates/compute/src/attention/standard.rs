@@ -156,6 +156,7 @@ pub fn multi_head_attention(
         projections,
         &fused_qkv_weight,
         &fused_qkv_bias,
+        None,
         attention_mask,
         seq_len,
         hidden_size,
@@ -224,13 +225,16 @@ pub(crate) fn assert_standard_no_overflow(
 /// built once per layer at model-load time and threaded in alongside
 /// `projections`, whose output projection this kernel applies. The weight is a
 /// [`ProjectionWeight`], so it is already in the layout the platform's matrix
-/// multiply reads fastest.
+/// multiply reads fastest. `output_weight`, when given, is the same
+/// `[hidden_size, hidden_size]` output weight as `projections.output_weight`,
+/// held as a [`ProjectionWeight`], and is used in its place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn multi_head_attention_in_place(
     hidden_states: &[f32],
     projections: &AttentionProjections<'_>,
     fused_qkv_weight: &ProjectionWeight,
     fused_qkv_bias: &[f32],
+    output_weight: Option<&ProjectionWeight>,
     attention_mask: &[u32],
     seq_len: usize,
     hidden_size: usize,
@@ -470,12 +474,12 @@ pub(crate) fn multi_head_attention_in_place(
     {
         let concat = &buffers.concat[..used_hidden];
         let output = &mut buffers.temp[..used_hidden];
-        matmul_bt(
+        project_output(
             concat,
-            projections.output_weight.data,
+            projections,
+            output_weight,
             output,
             seq_len,
-            hidden_size,
             hidden_size,
         );
         add_bias(output, projections.output_bias.data, hidden_size);
@@ -488,6 +492,36 @@ pub(crate) fn multi_head_attention_in_place(
             hidden_size,
             hidden_size,
         );
+    }
+}
+
+/// `output = concat · Woᵀ` over `rows` rows, from `output_weight` when given and from
+/// `projections.output_weight` otherwise.
+fn project_output(
+    concat: &[f32],
+    projections: &AttentionProjections<'_>,
+    output_weight: Option<&ProjectionWeight>,
+    output: &mut [f32],
+    rows: usize,
+    hidden_size: usize,
+) {
+    match output_weight {
+        Some(weight) => {
+            assert_eq!(
+                (weight.out_features(), weight.in_features()),
+                (hidden_size, hidden_size),
+                "standard: output weight must be [hidden_size, hidden_size]"
+            );
+            weight.matmul(concat, output, rows);
+        }
+        None => matmul_bt(
+            concat,
+            projections.output_weight.data,
+            output,
+            rows,
+            hidden_size,
+            hidden_size,
+        ),
     }
 }
 
@@ -569,12 +603,13 @@ fn apply_lora_fused_qkv_rows(
 /// `output` receives the same output-projection result that
 /// `multi_head_attention_in_place` writes into `buffers.temp` (bias-added,
 /// LoRA-applied); callers add the residual and run `layer_norm` themselves, exactly
-/// as the single-sequence path does.
+/// as the single-sequence path does. `output_weight` is used as there.
 pub(crate) fn multi_head_attention_batched_inner(
     hidden_states: &[f32],
     projections: &AttentionProjections<'_>,
     fused_qkv_weight: &ProjectionWeight,
     fused_qkv_bias: &[f32],
+    output_weight: Option<&ProjectionWeight>,
     cu_seqlens: &[usize],
     hidden_size: usize,
     num_heads: usize,
@@ -798,12 +833,12 @@ pub(crate) fn multi_head_attention_batched_inner(
     // Fused output projection: one matmul_bt call across every row in the batch.
     let concat = &concat[..used_hidden];
     let output = &mut output[..used_hidden];
-    matmul_bt(
+    project_output(
         concat,
-        projections.output_weight.data,
+        projections,
+        output_weight,
         output,
         total,
-        hidden_size,
         hidden_size,
     );
     add_bias(output, projections.output_bias.data, hidden_size);
