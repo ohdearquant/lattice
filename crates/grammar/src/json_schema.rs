@@ -291,6 +291,24 @@ fn compile_typed_non_string_enum(
     Ok(surviving)
 }
 
+/// An untyped `enum` with a non-string member. A sibling `const` is a second
+/// assertion on the same value, so only the members equal to it survive. A
+/// `const` outside the enum leaves no alternative, and compilation then refuses
+/// the schema as unsatisfiable.
+#[inline(never)]
+fn compile_untyped_enum(values: &[Value], schema: &Value) -> Result<Vec<Alt>, CompileError> {
+    let alts = compile_enum(values)?;
+    let Some(constant) = schema.get("const") else {
+        return Ok(alts);
+    };
+    Ok(values
+        .iter()
+        .zip(alts)
+        .filter(|(value, _)| literal_values_equal(value, constant))
+        .map(|(_, alt)| alt)
+        .collect())
+}
+
 #[inline(never)]
 fn compile_literal_const(value: &Value, schema: &Value) -> Result<Vec<Alt>, CompileError> {
     let alts = compile_const(value)?;
@@ -764,7 +782,7 @@ impl<'a> CompileCtx<'a> {
                     .compile_string_type(schema)
                     .map_err(CompileError::Schema);
             }
-            return compile_enum(values).map_err(CompileError::Schema);
+            return compile_untyped_enum(values, schema);
         }
 
         // Handle `const`
