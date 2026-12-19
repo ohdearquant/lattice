@@ -22,6 +22,14 @@
 //! check completely before the first id is served. The trailer digest detects
 //! corruption; it does not authenticate the shard. The expected digest comes from a
 //! manifest the caller trusts.
+//!
+//! The writer creates the shard read-only for its owner and unreadable by anyone
+//! else, since the ids can be decoded back to the source text. The reader maps the
+//! file under the trust checks of `lattice_weights::mmap_trust`, which refuse a file
+//! or directory another user can write. As with every memory-mapped weights file,
+//! the checks cannot stop the owner from writing to the mapped pages through another
+//! handle after the shard was checked; the owner-read-only mode makes such a write
+//! need an explicit change of mode first.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -648,7 +656,7 @@ impl ShardWriter {
     /// Write the shard to `path`, which must not exist, sync it and its directory,
     /// remove the spool, and open the result with [`ShardReader::open`]. If writing
     /// fails after `path` was created, the partly written file is removed; an existing
-    /// file at `path` is never touched.
+    /// file at `path` is never touched. The shard is created with mode 0o400.
     pub fn finish(self, ledger_sha256: [u8; 32], path: &Path) -> Result<ShardReader, ShardError> {
         let spec = self.spec.clone();
         let mut created = false;
@@ -695,7 +703,7 @@ impl ShardWriter {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o644);
+            options.mode(0o400);
         }
         let out = options.open(path).map_err(|e| io(path, e))?;
         *created = true;
@@ -757,5 +765,5 @@ impl ShardWriter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

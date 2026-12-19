@@ -177,7 +177,9 @@ pub struct CrossEntropyGrads {
 /// where `mask` is false take no work and get a zero gradient. The first pass keeps
 /// each row's log-sum-exp across the vocabulary tiles; the second replays every tile
 /// for `softmax - one_hot` and folds it into `d_h` and `d_w`. The tile's two buffers
-/// are checked against [`TILE_BYTE_CAP`] before anything is allocated.
+/// are checked against [`TILE_BYTE_CAP`] before anything is allocated. Finite inputs
+/// can still sum to a gradient past the f32 range; that is refused like a non-finite
+/// loss, so a returned gradient is always finite.
 pub fn chunked_cross_entropy(
     h: &[f32],
     w: &[f32],
@@ -302,6 +304,12 @@ pub fn chunked_cross_entropy(
     }
     if !nll_sum.is_finite() {
         return Err(SeqError::NonFinite("the summed loss"));
+    }
+    if !d_h.iter().all(|value| value.is_finite()) {
+        return Err(SeqError::NonFinite("a hidden-state gradient"));
+    }
+    if !d_w.iter().all(|value| value.is_finite()) {
+        return Err(SeqError::NonFinite("a head gradient"));
     }
     Ok(CrossEntropyGrads {
         nll_sum,

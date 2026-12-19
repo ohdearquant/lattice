@@ -303,6 +303,20 @@ fn bad_inputs_and_oversized_tiles_are_refused() {
     );
 }
 
+#[test]
+fn finite_inputs_whose_gradient_overflows_are_refused() {
+    let h = [2.0e38f32; 4];
+    let w = [0.0f32; 2];
+    let tile = Tile { rows: 4, cols: 2 };
+    let result = chunked_cross_entropy(&h, &w, &[0; 4], &[true; 4], 4, 1, 2, tile);
+    assert_eq!(result, Err(SeqError::NonFinite("a head gradient")));
+
+    let small = [2.0e37f32; 4];
+    let grads =
+        chunked_cross_entropy(&small, &w, &[0; 4], &[true; 4], 4, 1, 2, tile).expect("finite");
+    assert!(grads.d_h.iter().chain(&grads.d_w).all(|v| v.is_finite()));
+}
+
 const R: usize = 4;
 const D_IN: usize = 5;
 const D_OUT: usize = 6;

@@ -20,12 +20,17 @@ pub const INIT_STREAM_VERSION: &[u8] = b"I1v1";
 
 const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// The largest standard deviation [`init_tensor`] accepts. A uniform draw is at least
+/// 2^-53, so a unit normal sample is below 8.6 in magnitude and every scaled sample
+/// stays inside the f32 range.
+pub const MAX_STD: f64 = f32::MAX as f64 / 16.0;
+
 /// Why an initialization was refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InitError {
-    /// A standard deviation is not finite and positive.
-    #[error("standard deviation {0} is not finite and positive")]
+    /// A standard deviation is not finite, positive and at most [`MAX_STD`].
+    #[error("standard deviation {0} is not finite, positive and at most MAX_STD")]
     BadStd(f64),
     /// A layer count of zero.
     #[error("the layer count is zero")]
@@ -94,7 +99,7 @@ fn unit(bits: u64) -> f64 {
 
 /// `len` normal samples with standard deviation `std` from the stream of `name`.
 pub fn init_tensor(name: &str, seed: u64, len: usize, std: f64) -> Result<Vec<f32>, InitError> {
-    if !std.is_finite() || std <= 0.0 {
+    if !std.is_finite() || std <= 0.0 || std > MAX_STD {
         return Err(InitError::BadStd(std));
     }
     let key = stream_key(seed, name);
