@@ -504,6 +504,7 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
         windows: bound.windows(),
         shards: digests.clone(),
         tokenizer_sha256: sha256(TOKENIZER),
+        config_sha256: sha256(b"{}\n"),
     };
     let model = PretrainModel::new(shape).expect("model");
     let params = model.init(7, 0.02).expect("init");

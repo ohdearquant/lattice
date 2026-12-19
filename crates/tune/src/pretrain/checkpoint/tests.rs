@@ -111,6 +111,7 @@ fn identity(
         windows,
         shards: split.iter().map(ShardReader::shard_sha256).collect(),
         tokenizer_sha256: sha256(TOKENIZER),
+        config_sha256: sha256(CONFIG),
     }
 }
 
@@ -651,6 +652,9 @@ fn a_generation_of_another_run_is_refused() {
     let mut other = run.clone();
     other.tokenizer_sha256[0] ^= 1;
     cases.push(("the tokenizer", other));
+    let mut other = run.clone();
+    other.config_sha256[0] ^= 1;
+    cases.push(("the serving configuration", other));
     for (expected, other) in &cases {
         let error = load_checkpoint(&parent, other).expect_err(expected);
         assert!(
@@ -714,6 +718,25 @@ fn save_refuses_before_writing_anything() {
         save_checkpoint(&parent, "g", &run, &trainer, &cursor, CONFIG, b"{}"),
         Err(CheckpointError::Mismatch("the tokenizer"))
     ));
+    let mut other = run.clone();
+    other.config_sha256 = sha256(b"{}");
+    assert!(matches!(
+        save_checkpoint(&parent, "g", &other, &trainer, &cursor, CONFIG, TOKENIZER),
+        Err(CheckpointError::Mismatch("the serving configuration"))
+    ));
+    for config in [&b"[]"[..], b"{", b"\"text\"", b""] {
+        let mut other = run.clone();
+        other.config_sha256 = sha256(config);
+        assert!(
+            matches!(
+                save_checkpoint(&parent, "g", &other, &trainer, &cursor, config, TOKENIZER),
+                Err(CheckpointError::Malformed(
+                    "config.json is not a JSON object"
+                ))
+            ),
+            "{config:?}"
+        );
+    }
     assert!(entries(&parent).is_empty());
 
     save_checkpoint(&parent, "g", &run, &trainer, &cursor, CONFIG, TOKENIZER).expect("save");

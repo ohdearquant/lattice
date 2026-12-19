@@ -158,6 +158,8 @@ pub struct RunIdentity {
     pub shards: Vec<[u8; 32]>,
     /// The SHA-256 of `tokenizer.json`.
     pub tokenizer_sha256: [u8; 32],
+    /// The SHA-256 of `config.json`.
+    pub config_sha256: [u8; 32],
 }
 
 /// A restored generation, ready to rebuild the trainer and the sampler.
@@ -177,7 +179,8 @@ pub struct Checkpoint {
 
 /// Write the trainer's state and `cursor` as generation `generation` under `parent`
 /// and point `CURRENT` at it. `cursor` must be the sampler position the trainer's
-/// completed updates left. Nothing is written when the state does not match `run`.
+/// completed updates left, `config_json` a JSON object and both files the ones `run`
+/// names by SHA-256. Nothing is written when the state does not match `run`.
 /// Returns the generation's directory.
 pub fn save_checkpoint(
     parent: &Path,
@@ -200,6 +203,14 @@ pub fn save_checkpoint(
     }
     if sha256(tokenizer_json) != run.tokenizer_sha256 {
         return Err(CheckpointError::Mismatch("the tokenizer"));
+    }
+    if serde_json::from_slice::<Map<String, Value>>(config_json).is_err() {
+        return Err(CheckpointError::Malformed(
+            "config.json is not a JSON object",
+        ));
+    }
+    if sha256(config_json) != run.config_sha256 {
+        return Err(CheckpointError::Mismatch("the serving configuration"));
     }
     let optimizer = trainer.optimizer();
     let layout = layout_entries(optimizer.layout());
@@ -346,6 +357,9 @@ fn read_generation(
     };
     if sha256(&tokenizer_json) != run.tokenizer_sha256 {
         return Err(CheckpointError::Mismatch("the tokenizer"));
+    }
+    if sha256(&config_json) != run.config_sha256 {
+        return Err(CheckpointError::Mismatch("the serving configuration"));
     }
     let params = decode_weights(model.layout(), &weights)?;
     let optimizer = FlatAdamW::from_bytes(
