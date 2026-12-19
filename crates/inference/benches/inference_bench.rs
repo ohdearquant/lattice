@@ -1270,6 +1270,10 @@ fn bench_batch_encoding_throughput(c: &mut Criterion) {
         assert_eq!(serial.len(), packed.len());
         for (row, (serial, packed)) in serial.iter().zip(&packed).enumerate() {
             assert_eq!(serial.len(), packed.len());
+            assert!(
+                serial.iter().chain(packed).all(|value| value.is_finite()),
+                "batch {batch_size} row {row}: an arm produced a value that is not finite"
+            );
             let max_diff = serial
                 .iter()
                 .zip(packed)
