@@ -230,7 +230,7 @@ fn every_gradient_matches_central_differences() {
     let table = rope();
     let dy = values(T * D, 99, 1.0);
     let (_, cache) = block_forward(&x, T, &SHAPE, &weights(&p), &table).expect("forward");
-    let (dx, grads) = block_backward(&dy, &cache, &SHAPE, &weights(&p), &table).expect("backward");
+    let (dx, grads) = block_backward(&dy, &cache, &SHAPE, &table).expect("backward");
     let (cos, sin) = (widen(table.cos()), widen(table.sin()));
     let c = widen(&dy);
     let loss = |x: &[f64], p: &[Vec<f64>]| -> f64 {
@@ -334,8 +334,7 @@ fn a_rerun_is_bitwise() {
     let dy = values(T * D, 99, 1.0);
     let run = || {
         let (y, cache) = block_forward(&x, T, &SHAPE, &weights(&p), &table).expect("forward");
-        let (dx, grads) =
-            block_backward(&dy, &cache, &SHAPE, &weights(&p), &table).expect("backward");
+        let (dx, grads) = block_backward(&dy, &cache, &SHAPE, &table).expect("backward");
         (y, dx, grads)
     };
     let (y1, dx1, g1) = run();
@@ -383,39 +382,18 @@ fn the_backward_refuses_a_rotary_table_other_than_the_forward_one() {
     let other = RopeTable::new(4, T, 500.0).expect("table");
     assert_ne!(table.cos(), other.cos());
     assert_eq!(
-        block_backward(&dy, &cache, &shape, &weights(&p), &other).err(),
+        block_backward(&dy, &cache, &shape, &other).err(),
         Some(SeqError::Shape(
             "the rotary table differs from the forward pass"
         ))
     );
-    let (dx, grads) = block_backward(&dy, &cache, &shape, &weights(&p), &table).expect("backward");
+    let (dx, grads) = block_backward(&dy, &cache, &shape, &table).expect("backward");
     let longer = RopeTable::new(4, T + 3, THETA).expect("table");
-    let (dx_longer, grads_longer) =
-        block_backward(&dy, &cache, &shape, &weights(&p), &longer).expect("backward");
+    let (dx_longer, grads_longer) = block_backward(&dy, &cache, &shape, &longer).expect("backward");
     assert_eq!(bits(&dx), bits(&dx_longer));
     for (a, b) in grad_list(&grads).iter().zip(grad_list(&grads_longer)) {
         assert_eq!(bits(a), bits(b));
     }
-}
-
-#[test]
-fn the_backward_refuses_weights_other_than_the_forward_ones() {
-    let x = values(T * D, 1, 1.0);
-    let dy = values(T * D, 99, 1.0);
-    let p = params();
-    let table = rope();
-    let (_, cache) = block_forward(&x, T, &SHAPE, &weights(&p), &table).expect("forward");
-    for part in 0..p.len() {
-        let mut other = p.clone();
-        other[part][0] += 0.25;
-        assert_eq!(
-            block_backward(&dy, &cache, &SHAPE, &weights(&other), &table).err(),
-            Some(SeqError::Shape("the weights differ from the forward pass")),
-            "weight {part}"
-        );
-    }
-    let copy = p.clone();
-    block_backward(&dy, &cache, &SHAPE, &weights(&copy), &table).expect("backward");
 }
 
 #[test]
@@ -489,7 +467,7 @@ fn bad_shapes_and_lengths_are_refused() {
     );
     let (_, cache) = block_forward(&x, T, &SHAPE, &weights(&p), &table).expect("forward");
     assert_eq!(
-        block_backward(&x[1..], &cache, &SHAPE, &weights(&p), &table).err(),
+        block_backward(&x[1..], &cache, &SHAPE, &table).err(),
         Some(SeqError::Length {
             what: "dy",
             expected: T * D,
@@ -497,14 +475,7 @@ fn bad_shapes_and_lengths_are_refused() {
         })
     );
     assert_eq!(
-        block_backward(
-            &x,
-            &cache,
-            &BlockShape { eps: 1e-5, ..SHAPE },
-            &weights(&p),
-            &table
-        )
-        .err(),
+        block_backward(&x, &cache, &BlockShape { eps: 1e-5, ..SHAPE }, &table).err(),
         Some(SeqError::Shape(
             "the cache was made with another block shape"
         ))

@@ -185,12 +185,14 @@ impl RopeTable {
     }
 }
 
-/// What [`block_backward`] needs from the forward pass.
+/// What [`block_backward`] needs from the forward pass, including the weights it
+/// read: the backward pass differentiates through those same weights, so it
+/// cannot be handed others.
 #[derive(Debug, Clone)]
-pub struct BlockCache {
+pub struct BlockCache<'w> {
     rows: usize,
     shape: BlockShape,
-    weights: u64,
+    weights: BlockWeights<'w>,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     x: Vec<f32>,
@@ -215,38 +217,11 @@ pub struct BlockCache {
     act: Vec<f32>,
 }
 
-impl BlockCache {
+impl BlockCache<'_> {
     /// The rows of the forward pass.
     pub fn rows(&self) -> usize {
         self.rows
     }
-}
-
-/// A digest of every weight's bits in field order. A change to any one value
-/// always changes it, so [`block_backward`] can refuse weights other than the
-/// forward pass's.
-fn weights_digest(w: &BlockWeights<'_>) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [
-        w.attn_norm,
-        w.q_gate,
-        w.k,
-        w.v,
-        w.o,
-        w.q_norm,
-        w.k_norm,
-        w.ffn_norm,
-        w.gate,
-        w.up,
-        w.down,
-    ] {
-        for value in part {
-            h = (h ^ u64::from(value.to_bits())).wrapping_mul(PRIME);
-        }
-        h = (h ^ part.len() as u64).wrapping_mul(PRIME);
-    }
-    h
 }
 
 fn norm_scale(gamma: f32) -> f32 {
@@ -379,13 +354,13 @@ fn check_rope(shape: &BlockShape, rope: &RopeTable, rows: usize) -> Result<(), S
 }
 
 /// The block forward pass over `rows` positions of `x`, `[rows, dim]`.
-pub fn block_forward(
+pub fn block_forward<'w>(
     x: &[f32],
     rows: usize,
     shape: &BlockShape,
-    w: &BlockWeights<'_>,
+    w: &BlockWeights<'w>,
     rope: &RopeTable,
-) -> Result<(Vec<f32>, BlockCache), SeqError> {
+) -> Result<(Vec<f32>, BlockCache<'w>), SeqError> {
     shape.check(w)?;
     check_len("x", x.len(), product(rows, shape.dim)?)?;
     check_rope(shape, rope, rows)?;
@@ -480,7 +455,7 @@ pub fn block_forward(
         BlockCache {
             rows,
             shape: *shape,
-            weights: weights_digest(w),
+            weights: *w,
             rope_cos: rope_rows(&rope.cos, rows, rope.half)?.to_vec(),
             rope_sin: rope_rows(&rope.sin, rows, rope.half)?.to_vec(),
             x: x.to_vec(),
@@ -509,22 +484,20 @@ pub fn block_forward(
 
 /// The block backward pass for the output gradient `dy`, `[rows, dim]`.
 ///
-/// Returns the input gradient and a gradient for every weight.
+/// Returns the input gradient and a gradient for every weight, taken at the
+/// weights the forward pass read.
 pub fn block_backward(
     dy: &[f32],
-    cache: &BlockCache,
+    cache: &BlockCache<'_>,
     shape: &BlockShape,
-    w: &BlockWeights<'_>,
     rope: &RopeTable,
 ) -> Result<(Vec<f32>, BlockGrads), SeqError> {
+    let w = &cache.weights;
     shape.check(w)?;
     if cache.shape != *shape {
         return Err(SeqError::Shape(
             "the cache was made with another block shape",
         ));
-    }
-    if weights_digest(w) != cache.weights {
-        return Err(SeqError::Shape("the weights differ from the forward pass"));
     }
     let rows = cache.rows;
     check_len("dy", dy.len(), product(rows, shape.dim)?)?;
