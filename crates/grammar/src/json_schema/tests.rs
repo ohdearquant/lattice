@@ -2616,6 +2616,7 @@ fn string_literal_small_set_compiles() {
     assert!(rejects(&g, b"\"delta\""));
 }
 
+mod boolean_schemas;
 mod cardinality_caps;
 mod typed_literals;
 
