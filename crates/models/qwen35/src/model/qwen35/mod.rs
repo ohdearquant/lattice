@@ -35,7 +35,8 @@ mod weights;
 
 pub use embed::HiddenPooling;
 pub use eval::{
-    PerplexityConfig, PerplexityReport, PrefillInput, ScoringPrefix, shared_scoring_prefix_len,
+    PACKED_SCORING_MAX_BYTES, PerplexityConfig, PerplexityReport, PrefillInput, ScoringPrefix,
+    shared_scoring_prefix_len,
 };
 /// Re-exported for the Metal Q4 perplexity harness in
 /// [`crate::forward::metal_qwen35`]; the CPU forward path consumes them
