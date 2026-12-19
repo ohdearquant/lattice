@@ -6,7 +6,7 @@
 
 use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
-    add_bias, add_bias_gelu, layer_norm, matmul_bt, residual_add_layer_norm,
+    ProjectionWeight, add_bias, add_bias_gelu, layer_norm, matmul_bt, residual_add_layer_norm,
 };
 use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
 use lattice_compute::pool::{BertPooling, cls_pool, l2_normalize, mean_pool};
@@ -52,7 +52,7 @@ pub mod load_report;
 /// change). See `lattice_compute::attention::standard::multi_head_attention_in_place`'s
 /// doc comment and PR #678.
 struct LayerFusedQkv {
-    weight: Vec<f32>,
+    weight: ProjectionWeight,
     bias: Vec<f32>,
 }
 
@@ -62,7 +62,9 @@ impl LayerFusedQkv {
     /// bias), enabling one `matmul_bt` call per layer instead of three
     /// (#674). Building this once per layer at load time, rather than per
     /// forward call, keeps the perf win: the concat cost is amortized over
-    /// every subsequent `encode`/`encode_batch` call for this model.
+    /// every subsequent `encode`/`encode_batch` call for this model. The weight
+    /// is an owned copy either way, so holding it in the platform's faster
+    /// layout ([`ProjectionWeight`]) costs no extra memory.
     fn build(layer: &TransformerLayerWeights<'_>) -> Self {
         let mut weight = Vec::with_capacity(
             layer.query_weight.data.len()
@@ -72,6 +74,11 @@ impl LayerFusedQkv {
         weight.extend_from_slice(layer.query_weight.data);
         weight.extend_from_slice(layer.key_weight.data);
         weight.extend_from_slice(layer.value_weight.data);
+        let weight = ProjectionWeight::from_rows(
+            weight,
+            layer.query_weight.rows + layer.key_weight.rows + layer.value_weight.rows,
+            layer.query_weight.cols,
+        );
 
         let mut bias = Vec::with_capacity(
             layer.query_bias.data.len() + layer.key_bias.data.len() + layer.value_bias.data.len(),
