@@ -1010,7 +1010,7 @@ fn create_model_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn sha256_hex(path: &Path) -> Result<String, InferenceError> {
-    use sha2::{Digest, Sha256};
+    use sha2_11::{Digest, Sha256};
     use std::io::Read;
 
     let mut file = std::fs::File::open(path)?;

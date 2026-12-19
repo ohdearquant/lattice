@@ -907,6 +907,31 @@ fn loopback_reply(status: &str, body: &[u8]) -> Vec<u8> {
     reply
 }
 
+#[test]
+fn file_checksum_matches_sha2_0_10_and_the_fips_180_2_vector() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let abc = dir.path().join("abc");
+    std::fs::write(&abc, b"abc").unwrap();
+    assert_eq!(
+        sha256_hex(&abc).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // Around the block and padding boundaries and the 64 KiB read buffer.
+    for len in [
+        0usize, 1, 55, 56, 63, 64, 65, 65_535, 65_536, 65_537, 200_003,
+    ] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        let path = dir.path().join(format!("f{len}"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            sha256_hex(&path).unwrap(),
+            format!("{:x}", Sha256::digest(&bytes)),
+            "length {len}"
+        );
+    }
+}
+
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn fixture_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
