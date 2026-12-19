@@ -10,9 +10,27 @@ struct ServeLogEntry: Identifiable, Equatable {
     let method: String
     let route: String
     let status: Int
-    let tokens: Int?    // nil for non-generating routes (health, models, root)
+    let tokens: Int?    // output tokens; nil for routes that generate nothing
+    let promptTokens: Int?
     let durMs: Double
     let stream: Bool
+
+    /// The TOKENS column: output tokens for a reply, input tokens for a successful embeddings
+    /// request, and nothing for any other row.
+    private var shownCount: (value: Int, unit: String)? {
+        if route == ServeRoute.embed.rawValue {
+            guard (200..<300).contains(status), let count = promptTokens else { return nil }
+            return (count, "input")
+        }
+        return tokens.map { ($0, "output") }
+    }
+
+    var tokenText: String { shownCount.map { String($0.value) } ?? "\u{2014}" }
+
+    var tokenAccessibilityLabel: String {
+        guard let shown = shownCount else { return "No token count" }
+        return "\(shown.value) \(shown.unit) \(shown.value == 1 ? "token" : "tokens")"
+    }
 }
 
 // MARK: - OpenAI-compatible HTTP daemon lifecycle.
@@ -200,6 +218,7 @@ final class ServeController {
                     route: r.route,
                     status: r.status,
                     tokens: r.tokens,
+                    promptTokens: r.prompt_tokens,
                     durMs: r.dur_ms,
                     stream: r.stream
                 )
@@ -274,7 +293,7 @@ enum ServeRoute: String, CaseIterable {
     var help: String {
         switch self {
         case .health: "Check that the local server answers."
-        case .models: "See the IDs and capabilities advertised by this server."
+        case .models: "See the running chat model’s ID. This list omits the encoder."
         case .metrics: "Inspect the server’s Prometheus counters and timings."
         case .adapters: "List adapters in memory and see which ones are applied."
         case .chat: "Get one OpenAI reply. Compare the same prompt with the base model or an adapter loaded at /v1/lora/load."
