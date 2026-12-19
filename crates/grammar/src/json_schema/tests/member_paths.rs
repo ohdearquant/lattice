@@ -101,6 +101,18 @@ fn a_member_behind_a_ref_is_named_relative_to_the_ref_target() {
 }
 
 #[test]
+fn a_member_behind_a_ref_with_sibling_keywords_is_named_relative_to_the_ref_target() {
+    let schema = json!({
+        "$defs":{"D":{"type":"object","properties":{"d":false}}},
+        "anyOf":[{"$ref":"#/$defs/D","required":["d"]},{"const":7}]
+    });
+    assert_eq!(
+        refusal(&schema),
+        "unsatisfiable schema: `$.d` accepts no value (`$` is the schema at `#/$defs/D`)"
+    );
+}
+
+#[test]
 fn a_root_that_accepts_no_value_keeps_its_message() {
     assert_eq!(
         refusal(&json!({"type":"integer","const":"x"})),

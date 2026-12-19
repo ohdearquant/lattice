@@ -1292,8 +1292,15 @@ impl<'a> CompileCtx<'a> {
             }
         }
 
+        // The merged object validates the same instance as the target, so a
+        // member path is relative to it, as in `compile_ref`.
         self.compile_object_fields(properties, required)
-            .map_err(Into::into)
+            .map_err(|error| match error {
+                CompileError::EmptyLiteralIntersection(path) => {
+                    SchemaError(path.describe(Some(ref_str)))
+                }
+                CompileError::Schema(error) => error,
+            })
     }
 
     /// Resolve `ref_str` through any chain of pure `$ref` indirections to the
