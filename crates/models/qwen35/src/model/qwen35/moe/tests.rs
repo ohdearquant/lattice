@@ -469,6 +469,71 @@ fn test_accumulate_skips_sentinel_expert_id() {
     );
 }
 
+/// A non-finite router row fails closed to zero probabilities, so every
+/// selected route carries zero weight. Such a route must be skipped: a
+/// non-finite routed expert behind it leaves the token's output exactly as
+/// finite experts do, the shared expert's alone.
+#[test]
+fn test_zero_weight_route_skips_a_non_finite_expert() {
+    use crate::model::qwen35::weights::{MoeLayerWeights, MoeRouter, RoutedExperts, SharedExpert};
+    let num_experts = 4usize;
+    let hidden = 4usize;
+    let inter = 2usize;
+    let top_k = 2usize;
+
+    let run = |expert_value: f32| -> Vec<f32> {
+        let mut router = MoeRouter::new(
+            vec![1.0f32; num_experts * hidden],
+            num_experts,
+            top_k,
+            hidden,
+        )
+        .unwrap();
+        router.gate.fill(f32::NAN);
+        let mut experts = RoutedExperts::new(
+            vec![0.0f32; num_experts * 2 * inter * hidden],
+            vec![0.0f32; num_experts * hidden * inter],
+            num_experts,
+            hidden,
+            inter,
+        )
+        .unwrap();
+        experts.gate_up_proj.fill(expert_value);
+        experts.down_proj.fill(expert_value);
+        let shared = SharedExpert::new(
+            vec![0.5f32; inter * hidden],
+            vec![0.25f32; inter * hidden],
+            vec![0.125f32; hidden * inter],
+            vec![0.0f32; hidden],
+            hidden,
+            inter,
+        )
+        .unwrap();
+        let moe = MoeLayerWeights {
+            router,
+            experts,
+            shared_expert: shared,
+        };
+        let mut scratch = make_scratch(num_experts, top_k, hidden);
+        scratch.ffn_out.fill(1.0);
+        moe_ffn_step(&moe, &mut scratch, hidden);
+        assert!(
+            scratch.router_selected[..top_k]
+                .iter()
+                .all(|&(id, weight)| id < num_experts && weight == 0.0),
+            "the fixture must route through zero-weight ranks, got {:?}",
+            &scratch.router_selected[..top_k]
+        );
+        scratch.ffn_out[..hidden].to_vec()
+    };
+
+    let expected = run(0.0);
+    assert!(expected.iter().all(|v| v.is_finite() && *v != 0.0));
+    for poison in [f32::NAN, f32::INFINITY] {
+        assert_eq!(run(poison), expected, "experts filled with {poison}");
+    }
+}
+
 // ── Memory pressure guard: threshold calculation ──────────────────────────
 
 /// Verify the memory threshold formula used at load time matches the ADR spec.
