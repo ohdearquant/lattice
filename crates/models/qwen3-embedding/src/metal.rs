@@ -1092,6 +1092,8 @@ mod inner {
 
         struct MemorySource(HashMap<String, (Vec<f32>, Vec<usize>)>);
 
+        impl crate::weight_loading::ProjectionSource for MemorySource {}
+
         impl TensorSource for MemorySource {
             fn has_tensor(&mut self, name: &str) -> Result<bool, InferenceError> {
                 Ok(self.0.contains_key(name))
@@ -1197,6 +1199,7 @@ mod inner {
                 ffn,
             )
             .expect("fixture tensors match the config")
+            .0
         }
     }
 

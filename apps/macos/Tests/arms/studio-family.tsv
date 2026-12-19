@@ -1,0 +1,11 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	case "qwen3_5", "qwen3_5_text",	case "qwen3", "qwen3_5", "qwen3_5_text",	ModelLibraryTests/testQwen3EmbeddingUsesCatalogTask
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	case "bert", "xlm-roberta",	case "qwen3", "bert", "xlm-roberta",	ModelLibraryTests/testQwen3DecoderKeepsChat
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	isEmbedding = false	isEmbedding = lower.contains("e5")	ModelLibraryTests/testDeclaredChatFamilySurvivesE5InUUID
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	let wordPiece = isEmbedding &&	let wordPiece = (isEmbedding || curated == nil) &&	ModelLibraryTests/testBGENameKeepsTheRightTokenizer
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	lower.hasPrefix("bge-")	(lower.hasPrefix("bge-") && (curated == nil || family != nil))	ModelLibraryTests/testBGENameKeepsTheRightTokenizer
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	cfg?["model_type"] as? String ?? rawCfg?["model_type"] as? String	rawCfg?["model_type"] as? String ?? cfg?["model_type"] as? String	ModelLibraryTests/testTextFamilyOverridesFolderWithoutAddingEncoders
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	cfg?["model_type"] as? String ?? rawCfg?["model_type"] as? String	(cfg?["model_type"] ?? rawCfg?["model_type"]) as? String	ModelLibraryTests/testNonStringNestedTypeUsesRootOnlyForClassification
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	.contains(where: hints.contains)	.contains { hints.contains($0) || lower.contains("e5") }	ModelLibraryTests/testFallbackUsesWholeFolderWords
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	let wordPiece = isEmbedding	let wordPiece = lower == "all-minilm-l6-v2" || isEmbedding	ModelLibraryTests/testChatInMiniLMFolderUsesTokenizerJSON
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	let wordPiece = isEmbedding	let wordPiece = (curated != nil && lower.hasPrefix("bge-")) || isEmbedding	ModelLibraryTests/testChatInBGEFolderUsesTokenizerJSON

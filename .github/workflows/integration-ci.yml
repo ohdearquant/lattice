@@ -8,13 +8,14 @@ name: integration-ci
 # `scripts/ci-scoped.sh`, the Linux checks of `scripts/ci.sh` limited to the
 # packages the change reaches (the packages owning a changed file plus their
 # workspace dependents, see `scripts/affected_packages.py`) and with no release
-# build. The macOS legs, the feature matrix and the parity and bench workflows do
-# not run here; none of them trigger on a base other than main.
+# build. Changes under apps/macos run the Swift release build and tests on Mac.
+# The full feature matrix, parity and bench workflows still run against main.
 
 on:
   pull_request:
     branches: ['integration/**']
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts already run the same checks on each head.
+    types: [opened, synchronize, reopened]
 
 concurrency:
   group: integration-ci-${{ github.event.pull_request.number }}
@@ -30,6 +31,11 @@ env:
 jobs:
   linux:
     name: integration-ci (ubuntu-latest)
+    outputs:
+      swift: ${{ steps.studio.outputs.swift }}
+      arms: ${{ steps.studio.outputs.arms }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     runs-on: ubuntu-latest
     steps:
       # Depth 2 holds the merge commit and its first parent (the integration
@@ -37,11 +43,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
+      - name: Select Studio checks
+        id: studio
+        run: |
+          set -euo pipefail
+          swift=$(git diff --name-only HEAD^1 HEAD -- apps/macos/)
+          arms=$(git diff --name-only --no-renames --diff-filter=AMT HEAD^1 HEAD -- ':(glob)apps/macos/Tests/arms/*.tsv')
+          {
+            if [[ -n "$swift" ]]; then echo "swift=true"; else echo "swift=false"; fi
+            if [[ -n "$arms" ]]; then echo "arms=true"; else echo "arms=false"; fi
+          } >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/rust-setup
         with:
           components: rustfmt, clippy
           pin-cargo-path: true
-          cache-on-failure: true
+          shared-key: ci
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
@@ -55,3 +71,88 @@ jobs:
       - run: ./scripts/ci-scoped.sh HEAD^1
         env:
           LATTICE_REQUIRE_DENO: '1'
+
+  swift:
+    name: Studio release and tests
+    needs: linux
+    if: needs.linux.outputs.swift == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Cache Swift release build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/macos/.build
+          key: integration-swift-${{ runner.os }}-${{ hashFiles('apps/macos/Package.swift', 'apps/macos/Package.resolved') }}
+          restore-keys: |
+            integration-swift-${{ runner.os }}-
+      - run: swift build -c release --package-path apps/macos --disable-automatic-resolution
+      - run: swift test -c release --package-path apps/macos --disable-automatic-resolution
+
+  controls:
+    name: Studio regression controls
+    needs: [linux, swift]
+    if: needs.linux.outputs.arms == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - name: Restore Swift release build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/macos/.build
+          key: integration-swift-${{ runner.os }}-${{ hashFiles('apps/macos/Package.swift', 'apps/macos/Package.resolved') }}
+          restore-keys: |
+            integration-swift-${{ runner.os }}-
+      - name: Check each changed control file
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/studio-arms"
+          git diff --name-only --no-renames --diff-filter=AMT -z HEAD^1 HEAD -- ':(glob)apps/macos/Tests/arms/*.tsv' > "$files"
+          test -s "$files"
+          status=0
+          while IFS= read -r -d '' file; do
+            scripts/swift-line-removal-controls.sh "$file" || status=1
+          done < "$files"
+          exit "$status"
+
+  # Keep member check names distinct even when a train reuses this head SHA.
+  summary:
+    name: integration summary
+    needs: [linux, swift, controls]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Report member coverage
+        env:
+          RESULT: ${{ needs.linux.result }}
+          SWIFT: ${{ needs.linux.outputs.swift }}
+          ARMS: ${{ needs.linux.outputs.arms }}
+          BUILD: ${{ needs.swift.result }}
+          CONTROLS: ${{ needs.controls.result }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## Integration member
+
+          The train runs the full checks selected by its diff against main.
+
+          | Main check | This member | Deferred to the train |
+          | --- | --- | --- |
+          | ci-gate | Scoped Linux checks ($RESULT) | Full CI, feature-matrix including macOS, msrv (Metal), ios-cross |
+          | parity-gate | Deferred | Linux parity, macOS e2e parity, Metal ratchet, layer-23 golden bridge, PaddleOCR Metal, Q4 and macOS vision |
+          | Studio | Swift release and tests ($BUILD), regression controls ($CONTROLS) | |
+          | app-binaries-gate | Deferred | App-shipped binaries and macOS Studio Swift release |
+          | cargo-audit-gate | Deferred | Both dependency audits |
+          | cargo-deny | Deferred | Dependency policy |
+          | typos | Deferred | Spelling |
+          | actionlint | Deferred | Workflow checks |
+          EOF
+          test "$RESULT" = success
+          case "$SWIFT:$BUILD:$ARMS:$CONTROLS" in
+            false:skipped:false:skipped|true:success:false:skipped|true:success:true:success) ;;
+            *) echo "::error::Studio checks did not match the selected changes"; exit 1 ;;
+          esac

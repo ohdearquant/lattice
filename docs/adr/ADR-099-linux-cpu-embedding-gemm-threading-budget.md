@@ -315,8 +315,8 @@ lengths and simultaneously active heads. The current packed BERT arrays alone co
 tokens, `H` hidden width, `I` FFN width). Active attention score matrices add
 `4*sum(s_i*s_i)` bytes over active head tasks, plus their Q/K/context and transpose
 buffers. Derive the final estimator from actual buffer lifetimes. The single-sequence
-`AttentionBuffers` currently retains additional full-head score storage and must have
-its own estimate. Reuse bounded workspaces rather than growing them inside layer loops.
+`AttentionBuffers` holds one `seq_len*seq_len` score plane that each head reuses in turn,
+and its estimate counts that one plane. Reuse bounded workspaces rather than growing them inside layer loops.
 [Packed buffers](https://github.com/ohdearquant/lattice/blob/61f5f25e89f5cff14b904f2cc62a4eb1377ed7f0/crates/inference/src/model/bert.rs#L782),
 [single-sequence buffers](https://github.com/ohdearquant/lattice/blob/61f5f25e89f5cff14b904f2cc62a4eb1377ed7f0/crates/inference/src/attention/standard.rs#L41).
 
@@ -511,6 +511,48 @@ Host-contention stress is a separate experiment with declared load, never certif
 a quiet performance run. Compare scheduling candidates within the same CPU and memory
 budget. If a resource envelope cannot load a model safely, report a refusal test rather
 than assigning it zero throughput in the speed comparison.
+
+### New Linux x86_64 measurement baseline (#1952)
+
+Legacy reproduction is unavailable. The original 18-shape list and corpus are missing.
+Register the following new inputs before timing. This section changes measurement only.
+It does not select a default, change the execution policy or qualify Linux aarch64.
+
+- Freeze one main commit, lockfile, toolchain, target and build flags. Build two binaries
+  there with identical settings except that the candidate enables `x86-gemm`. Record
+  separate feature lists and binary hashes. Use the pinned BGE-small and BGE-base
+  English v1.5 revisions, recording weight and vocabulary hashes. Verify the model,
+  CLS pooling, active kernel and thread count in each arm.
+- Freeze 1,024 synthetic texts with 55,693 content tokens and lengths spanning 1 to
+  256 before CLS and SEP. Separately freeze 1,024 representative technical passages
+  from redistributable Lattice documentation. Commit the document revision, ordered
+  paths, extraction and generator code and hashes, input hashes and order. Report
+  actual processed tokens including special tokens, truncation and padding separately.
+- The 18 projection shapes use `(M, K, N)`, with rows M in 16, 128 and 512. For
+  each hidden width H in 384 and 768 use `(K, N)` in `(H, H)`, `(H, 4H)` and
+  `(4H, H)`. Report fused QKV and tail shapes separately.
+- Use the measurement host, AMD Ryzen 7 PRO 8700GE (Zen 4), 8 physical cores,
+  16 threads and 61 GiB of memory. This host supports AVX2, FMA and AVX-512
+  (F, BW, DQ, VL, VNNI, BF16 and VBMI). Pin width 8 to eight distinct physical
+  cores. Record the affinity, whether SMT siblings were idle and the actual
+  kernel path (AVX-512 or AVX2) in each arm. Results apply to this CPU class
+  and do not transfer to an AVX2-only host.
+- Cross both models, both corpora, batches 1, 32 and 128 and widths 1 and 8.
+  The 24 primary cells use the ABBA order, sampling, rejection, stopping and interval
+  rules above. Use identical warm-up and work with resident models, empty or disabled
+  result caches and verified forward counts.
+  Report load separately. Preserve all arm data, rejected attempts and run conditions.
+- Assign the 24 cells to exclusive holds on the measurement host by whole cell.
+  Start each hold within 03:55–05:00 UTC. Each lasts at most 60 minutes and
+  never renews. Run both arms of every ABBA block of a cell within one hold.
+  Expiry ends the gate as `UNMEASURED`. Report an interrupted cell as
+  unmeasured and rerun the whole cell in a later hold. Never combine parts of
+  a cell from different holds.
+- Profile one additional arm per cell for tokenization, allocation, packing,
+  projections, attention, normalization and GELU, pooling, queueing and load.
+  Keep instrumented runs out of the primary estimates. Report the five-percentage-point
+  reorder decision above. An isolated phase share alone cannot establish an
+  end-to-end win. Record an inconclusive decision if the comparison is missing.
 
 ## Consequences
 

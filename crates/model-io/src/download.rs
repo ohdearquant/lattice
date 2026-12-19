@@ -11,25 +11,33 @@ use test_support::{
     DOWNLOAD_BODY_IDLE_OVERRIDE, create_download_target, download_lock_path, write_download_body,
 };
 
-/// Whether a directory has the files required for a model cache hit.
+/// Whether a known model directory has its required cache files.
 ///
-/// The directory's lexical basename must be a canonical supported model name.
-/// Unknown or non-UTF8 basenames return false. The required tokenizer filename
-/// comes from that model's checksum entry; another tokenizer file is insufficient.
-/// This checks file presence only; it does not verify checksums or model validity.
-/// Marker symlinks are followed, without resolving the directory's model name
-/// through its symlink target.
+/// Encoders require `model.safetensors` and their checksum entry's tokenizer as regular files.
+/// Pinned snapshots require every file in the snapshot catalog, including shards.
+/// This checks presence only. It follows marker symlinks and ignores extra files,
+/// sizes and contents. Unknown or non-UTF8 directory basenames return false.
+/// The name comes from the directory path itself, never a symlink target.
 pub fn has_cached_model_files(model_dir: &Path) -> bool {
     let Some(tokenizer) = pinned_tokenizer_filename(model_dir) else {
-        return false;
+        let Some(slug) = model_dir.file_name() else {
+            return false;
+        };
+        return SNAPSHOTS.iter().any(|snapshot| {
+            slug == snapshot.slug
+                && snapshot
+                    .files
+                    .iter()
+                    .all(|&(file, _, _)| model_dir.join(file).is_file())
+        });
     };
-    model_dir.join("model.safetensors").exists() && model_dir.join(tokenizer).exists()
+    model_dir.join("model.safetensors").is_file() && model_dir.join(tokenizer).is_file()
 }
 
 /// **Unstable**: the tokenizer file that a managed model's checksum entry pins.
 ///
-/// As for [`has_cached_model_files`], the directory's lexical basename must be a
-/// canonical supported model name; unknown or non-UTF8 basenames return `None`.
+/// Only canonical encoder basenames have a checksum entry here.
+/// Pinned snapshots, unknown names and non-UTF8 basenames return `None`.
 /// This is the only tokenizer file whose checksum the managed download path
 /// verifies, so a loader for a managed directory reads it and no other.
 pub fn pinned_tokenizer_filename(model_dir: &Path) -> Option<&'static str> {
@@ -100,12 +108,7 @@ fn ensure_model_files_inner_with_checksums(
     // rather than a download attempt. Applies whether or not the `download` feature
     // is compiled in.
     if offline {
-        return Err(InferenceError::ModelNotFound(format!(
-            "model files not found at {} and LATTICE_OFFLINE is set (offline mode: no \
-             download attempted). Pre-fetch the model into the cache, or unset \
-             LATTICE_OFFLINE to allow downloading.",
-            model_dir.display()
-        )));
+        return Err(missing_files(&model_dir, true));
     }
 
     // Downloads are unavailable when the `download` feature is off, and also on
@@ -115,12 +118,7 @@ fn ensure_model_files_inner_with_checksums(
     // `lattice-inference/download` resolve download-free instead of failing.
     #[cfg(not(all(feature = "download", not(target_arch = "wasm32"))))]
     {
-        Err(InferenceError::ModelNotFound(format!(
-            "model files not found at {} and automatic download is unavailable in this \
-             build (the `download` feature is off, or this is a wasm target). Pre-fetch \
-             the model files into the cache.",
-            model_dir.display()
-        )))
+        Err(missing_files(&model_dir, false))
     }
 
     #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -151,18 +149,27 @@ fn ensure_partial_cache_with(
     })?;
     let tokenizer_file = tokenizer_filename(model_name)
         .ok_or_else(|| InferenceError::UnsupportedModel(model_name.to_owned()))?;
+    let files = [
+        ("model.safetensors", model_sha),
+        (tokenizer_file, tokenizer_sha),
+    ]
+    .map(|(name, sha)| (name, model_dir.join(name), sha));
+    // Repairing one file can remove corrupt bytes before the other path is checked.
+    for (_, path, _) in &files {
+        match path.metadata() {
+            Ok(meta) if !meta.is_file() => {
+                let message = format!("not a regular file: {}", path.display());
+                return Err(InferenceError::Download(message));
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
     create_model_dir(model_dir)?;
     let (hf_model_id, revision) = hf_source(model_name)?;
     let base_url = format!("https://huggingface.co/{hf_model_id}/resolve/{revision}");
-    for (filename, expected_sha) in [
-        ("model.safetensors", model_sha),
-        (tokenizer_file, tokenizer_sha),
-    ] {
-        download(
-            &format!("{base_url}/{filename}"),
-            &model_dir.join(filename),
-            expected_sha,
-        )?;
+    for (filename, path, expected_sha) in files {
+        download(&format!("{base_url}/{filename}"), &path, expected_sha)?;
     }
     Ok(())
 }
@@ -204,6 +211,383 @@ fn hf_source(model_name: &str) -> Result<(&'static str, &'static str), Inference
         )),
         other => Err(InferenceError::UnsupportedModel(other.to_string())),
     }
+}
+
+fn missing_files(dir: &Path, offline: bool) -> InferenceError {
+    let cause = if offline {
+        "LATTICE_OFFLINE is set (offline mode: no download attempted). Pre-fetch the model into \
+         the cache, or unset LATTICE_OFFLINE to allow downloading."
+    } else {
+        "automatic download is unavailable in this build (the `download` feature is off, or this \
+         is a wasm target). Pre-fetch the model files into the cache."
+    };
+    InferenceError::ModelNotFound(format!(
+        "model files not found at {} and {cause}",
+        dir.display()
+    ))
+}
+
+struct Snapshot {
+    slug: &'static str,
+    repo: &'static str,
+    revision: &'static str,
+    files: &'static [(&'static str, u64, &'static str)],
+}
+
+const SNAPSHOTS: &[Snapshot] = &[
+    Snapshot {
+        slug: "qwen3.5-0.8b",
+        repo: "Qwen/Qwen3.5-0.8B",
+        revision: "2fc06364715b967f1860aea9cf38778875588b17",
+        files: &[
+            (
+                "preprocessor_config.json",
+                390,
+                "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+            ),
+            (
+                "config.json",
+                2_907,
+                "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204",
+            ),
+            (
+                "tokenizer_config.json",
+                16_709,
+                "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c",
+            ),
+            (
+                "model.safetensors.index.json",
+                50_900,
+                "d8a08838a613b025eb7952ed9db11696213e57e76a375661ef5c12f9dd5dcf4e",
+            ),
+            (
+                "tokenizer.json",
+                12_807_982,
+                "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+            ),
+            (
+                "model.safetensors-00001-of-00001.safetensors",
+                1_746_942_600,
+                "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696",
+            ),
+        ],
+    },
+    Snapshot {
+        slug: "qwen3.5-2b",
+        repo: "Qwen/Qwen3.5-2B",
+        revision: "15852e8c16360a2fea060d615a32b45270f8a8fc",
+        files: &[
+            (
+                "preprocessor_config.json",
+                390,
+                "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+            ),
+            (
+                "config.json",
+                2_908,
+                "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4",
+            ),
+            (
+                "tokenizer_config.json",
+                16_709,
+                "49e2b6e395f959f077f1e992b338919c0d4a9732fc6e613995e06557f843500c",
+            ),
+            (
+                "model.safetensors.index.json",
+                64_460,
+                "aca8afed9da75b0f050b408d270766fd77627f1af401e240f61c3b47d0db02f9",
+            ),
+            (
+                "tokenizer.json",
+                12_807_982,
+                "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+            ),
+            (
+                "model.safetensors-00001-of-00001.safetensors",
+                4_548_221_488,
+                "aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1",
+            ),
+        ],
+    },
+    Snapshot {
+        slug: "embeddinggemma-2",
+        repo: "google/embeddinggemma-2",
+        revision: "f9972ac22e696a105c482202646979e33e4b5a1e",
+        files: &[
+            (
+                "preprocessor_config.json",
+                511,
+                "ea2ae257e901064abdd98dceb19f2b0da06af600bed15e0f99f5c85c37ee9d78",
+            ),
+            (
+                "tokenizer_config.json",
+                1_599,
+                "17bd5d6e9364ca49a534e1502076593317c298d4a663623091ed45388f004874",
+            ),
+            (
+                "config.json",
+                4_455,
+                "b8f1e9931b57fbc054acdb445c41765d55b0074c58d145fa82839941ad1b5bb3",
+            ),
+            (
+                "tokenizer.json",
+                32_170_510,
+                "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+            ),
+            (
+                "model.safetensors",
+                1_488_915_288,
+                "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
+            ),
+        ],
+    },
+    Snapshot {
+        slug: "qwen3-embedding-0.6b",
+        repo: "Qwen/Qwen3-Embedding-0.6B",
+        revision: "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+        files: &[
+            (
+                "config.json",
+                727,
+                "b5bf1f51fc45be473a54718cef92448d90a1be001bf9b9a44b8c7f10a19feaa9",
+            ),
+            (
+                "tokenizer_config.json",
+                9_706,
+                "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+            ),
+            (
+                "tokenizer.json",
+                11_423_705,
+                "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
+            ),
+            (
+                "model.safetensors",
+                1_191_586_416,
+                "0437e45c94563b09e13cb7a64478fc406947a93cb34a7e05870fc8dcd48e23fd",
+            ),
+        ],
+    },
+    Snapshot {
+        slug: "qwen3-embedding-4b",
+        repo: "Qwen/Qwen3-Embedding-4B",
+        revision: "5cf2132abc99cad020ac570b19d031efec650f2b",
+        files: &[
+            (
+                "config.json",
+                727,
+                "78d2861cbbfd80eee05839200c5a3b7ed64c789f6c1cab4fbb84cc4eae33eaf5",
+            ),
+            (
+                "tokenizer_config.json",
+                7_256,
+                "2f58f4bbd7bbce15d683f525954ef3a92cd82f5e06415a9c513859bf8ab72436",
+            ),
+            (
+                "model.safetensors.index.json",
+                30_431,
+                "9d130c7f24fa1f9a2a7e19fad42c7d6d2d6fea31b180bdf3e8aac1924c26c39a",
+            ),
+            (
+                "tokenizer.json",
+                11_422_947,
+                "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
+            ),
+            (
+                "model-00002-of-00002.safetensors",
+                3_077_765_624,
+                "ed1b87c8e9eb7e535a1a155e4fd00d9f4dba80e58a6db48a4c9f82cede7079c1",
+            ),
+            (
+                "model-00001-of-00002.safetensors",
+                4_965_826_464,
+                "e70bfe3c970523fb7ef4eddffed2254ce3f1e7150c3de2af4342de129dd756f8",
+            ),
+        ],
+    },
+    Snapshot {
+        slug: "decider-0.8b",
+        repo: "Mapika/decider-0.8b",
+        revision: "a0a01d6f8135298f400a8c856b355793012ae971",
+        files: &[
+            (
+                "config.json",
+                1_790,
+                "3f56b6210db3c52e0bafb50da005eb52b6d340ab4ad980091879b397743675fc",
+            ),
+            (
+                "decider_config.json",
+                341,
+                "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+            ),
+            (
+                "model.safetensors",
+                1_504_827_608,
+                "6926f82ef7e9ea408ad881555204daa6bb694ca82509c4d1514b7be2e713563d",
+            ),
+            (
+                "tokenizer.json",
+                19_989_325,
+                "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+            ),
+        ],
+    },
+];
+
+/// Verify or install a complete directory from the pinned Hugging Face catalog.
+///
+/// Only canonical snapshot slugs are accepted. An existing directory must
+/// verify in place, even offline. No model is loaded and explicit model
+/// directory overrides are never installation targets.
+#[doc(hidden)]
+pub fn ensure_pinned_snapshot(slug: &str) -> Result<PathBuf, InferenceError> {
+    let snapshot = pinned_snapshot(slug)?;
+    let cache = crate::default_cache_dir()?;
+    let offline = crate::env_switch_enabled("LATTICE_OFFLINE");
+    let dir = cache.join(slug);
+    if snapshot.cached(&dir, offline)? {
+        return Ok(dir);
+    }
+    #[cfg(not(all(feature = "download", not(target_arch = "wasm32"))))]
+    {
+        Err(missing_files(&dir, false))
+    }
+    #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+    {
+        let agent = snapshot_agent(
+            ureq::unversioned::transport::DefaultConnector::default(),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
+        snapshot.install(&cache, |url| download_body(&agent, url))?;
+        Ok(dir)
+    }
+}
+
+fn pinned_snapshot(slug: &str) -> Result<&'static Snapshot, InferenceError> {
+    SNAPSHOTS
+        .iter()
+        .find(|s| s.slug == slug)
+        .ok_or_else(|| InferenceError::UnsupportedModel(slug.to_owned()))
+}
+
+/// Verify a pinned snapshot in the local cache without downloading or installing it.
+/// Only an absent directory for a known slug returns `None`. Unknown slugs and
+/// entries that fail verification return errors.
+#[doc(hidden)]
+pub fn cached_pinned_snapshot(slug: &str) -> Result<Option<PathBuf>, InferenceError> {
+    let snapshot = pinned_snapshot(slug)?;
+    let dir = crate::default_cache_dir()?.join(slug);
+    Ok(snapshot.cached(&dir, false)?.then_some(dir))
+}
+
+impl Snapshot {
+    fn cached(&self, dir: &Path, offline: bool) -> Result<bool, InferenceError> {
+        let meta = match dir.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return if offline {
+                    Err(missing_files(dir, true))
+                } else {
+                    Ok(false)
+                };
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let invalid = |file: &Path| {
+            InferenceError::Download(format!(
+                "unexpected snapshot entry for {} at revision {}: {}",
+                self.repo,
+                self.revision,
+                file.display()
+            ))
+        };
+        if !meta.is_dir() {
+            return Err(invalid(dir));
+        }
+        // An extra single-file checkpoint can take precedence over a pinned shard index.
+        for entry in dir.read_dir()? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if (name == ".DS_Store" && entry.file_type()?.is_file())
+                || (name == ".cache" && entry.file_type()?.is_dir())
+            {
+                continue;
+            }
+            if !self.files.iter().any(|(pin, _, _)| name == *pin) {
+                return Err(invalid(&entry.path()));
+            }
+        }
+        for &(filename, size, sha256) in self.files {
+            let path = dir.join(filename);
+            let meta = path.symlink_metadata().map_err(|e| {
+                InferenceError::Download(format!("cannot verify {}: {e}", path.display()))
+            })?;
+            if !meta.is_file() || meta.len() != size {
+                return Err(invalid(&path));
+            }
+            verify_file_checksum(&path, sha256, ChecksumFailureAction::Preserve)?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+    fn install<R: std::io::Read>(
+        &self,
+        cache: &Path,
+        mut fetch: impl FnMut(&str) -> Result<R, InferenceError>,
+    ) -> Result<(), InferenceError> {
+        create_model_dir(cache)?;
+        let target = cache.join(self.slug);
+        let lock = staging::lock_target(&target)?;
+        if self.cached(&target, false)? {
+            return Ok(());
+        }
+        let stage = lock.stage_directory()?;
+        let result = (|| {
+            for &(filename, size, digest) in self.files {
+                let path = stage.join(filename);
+                let url = format!(
+                    "https://huggingface.co/{}/resolve/{}/{}",
+                    self.repo, self.revision, filename
+                );
+                let mut file = staging::create_file(&path)?;
+                copy_exact(fetch(&url)?, &mut file, size, filename)?;
+                file.sync_all()?;
+                drop(file);
+                verify_file_checksum(&path, digest, ChecksumFailureAction::Preserve)?;
+            }
+            if target.try_exists()? {
+                return Err(InferenceError::Download(format!(
+                    "refusing to replace {}",
+                    target.display()
+                )));
+            }
+            std::fs::rename(&stage, &target)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(&stage);
+        }
+        result
+    }
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn copy_exact(
+    mut body: impl std::io::Read,
+    mut writer: impl std::io::Write,
+    bytes: u64,
+    name: &str,
+) -> Result<(), InferenceError> {
+    use std::io;
+    let count = io::copy(&mut io::Read::take(&mut body, bytes), &mut writer)?;
+    if count != bytes || io::copy(&mut io::Read::take(body, 1), &mut io::sink())? != 0 {
+        return Err(InferenceError::Download(format!(
+            "{name}: expected exactly {bytes} bytes"
+        )));
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 fn canonical_model_name(model_name: &str) -> Result<&str, InferenceError> {
@@ -387,12 +771,106 @@ const DOWNLOAD_INPUT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 const USER_AGENT: &str = concat!("lattice-model-io/", env!("CARGO_PKG_VERSION"));
 
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+const SNAPSHOT_DOMAINS: [&str; 2] = ["huggingface.co", "hf.co"];
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn global_unicast(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    // ADR-103, pinned snapshots. The IANA special-purpose registries include
+    // globally reachable exceptions inside otherwise excluded allocations.
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.segments() {
+            [0, 0, 0, 0, 0, 0 | 0xffff, a, b]
+            | [0x64, 0xff9b, 0, 0, 0, 0, a, b]
+            | [0x2002, a, b, ..] => Ipv4Addr::from_bits((u32::from(a) << 16) | u32::from(b)),
+            [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
+            | [0x2001, 3 | 0x20..=0x3f, ..]
+            | [0x2001, 4, 0x112, ..] => return true,
+            [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x3fff, 0..=0xfff, ..] => return false,
+            [0x2000..=0x3fff, ..] => return true,
+            _ => return false,
+        },
+    };
+    match v4.octets() {
+        [192, 0, 0, 9 | 10] => true,
+        [0 | 10 | 127 | 224..=255, ..]
+        | [100, 64..=127, ..]
+        | [169, 254, ..]
+        | [172, 16..=31, ..]
+        | [192, 0, 0 | 2, _]
+        | [192, 88, 99, _]
+        | [192, 168, ..]
+        | [198, 18 | 19, ..]
+        | [198, 51, 100, _]
+        | [203, 0, 113, _] => false,
+        _ => true,
+    }
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+struct SnapshotResolver<R>(R);
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+impl<R: ureq::unversioned::resolver::Resolver> ureq::unversioned::resolver::Resolver
+    for SnapshotResolver<R>
+{
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+        if uri.scheme_str() != Some("https")
+            || !uri.authority().is_some_and(|a| {
+                a.as_str().eq_ignore_ascii_case(&host)
+                    || a.as_str()
+                        .strip_suffix(":443")
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&host))
+            })
+            || host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+            || !SNAPSHOT_DOMAINS.iter().any(|domain| {
+                host == *domain || host.strip_suffix(*domain).is_some_and(|s| s.ends_with('.'))
+            })
+        {
+            return Err(ureq::Error::BadUri("untrusted snapshot origin".into()));
+        }
+
+        // The direct connector receives these exact addresses, including on
+        // redirects. A separate preflight lookup would leave a DNS race.
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        if addrs.is_empty()
+            || addrs.iter().any(|addr| {
+                addr.port() != 443
+                    || !global_unicast(addr.ip())
+                    || matches!(addr, std::net::SocketAddr::V6(v6) if v6.scope_id() != 0)
+            })
+        {
+            return Err(ureq::Error::BadUri("non-public snapshot address".into()));
+        }
+        Ok(addrs)
+    }
+}
+
 /// The client ureq 2 gave this module by default: no proxy from the
 /// environment, a 30 s connect timeout, and at most 5 redirects. ureq 3
 /// reads proxies from the environment, has no connect timeout and follows
 /// 10 redirects unless told otherwise.
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
-fn download_agent() -> ureq::Agent {
+fn download_config() -> ureq::config::Config {
     let idle_timeout = DOWNLOAD_INPUT_IDLE_TIMEOUT;
     #[cfg(test)]
     let idle_timeout = DOWNLOAD_BODY_IDLE_OVERRIDE.with(|slot| slot.get().unwrap_or(idle_timeout));
@@ -407,22 +885,45 @@ fn download_agent() -> ureq::Agent {
             .provider(ureq::tls::TlsProvider::NativeTls)
             .build(),
     );
-    config.build().into()
+    config.build()
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn snapshot_agent(
+    connector: impl ureq::unversioned::transport::Connector,
+    resolver: impl ureq::unversioned::resolver::Resolver,
+) -> ureq::Agent {
+    ureq::Agent::with_parts(download_config(), connector, SnapshotResolver(resolver))
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn download_agent() -> ureq::Agent {
+    download_config().into()
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn download_body(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<ureq::BodyReader<'static>, InferenceError> {
+    tracing::info!(%url, "downloading model artifact");
+    let response = agent
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|e| InferenceError::Download(format!("{url}: {e}")))?;
+    if !response.status().is_success() {
+        return Err(InferenceError::Download(format!(
+            "{url}: unexpected HTTP {}",
+            response.status()
+        )));
+    }
+    Ok(response.into_body().into_reader())
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn download_file(url: &str, path: &Path, expected: &str) -> Result<(), InferenceError> {
-    download_with(path, expected, || {
-        tracing::info!(%url, "downloading model artifact");
-        let agent = download_agent();
-        let response = agent
-            .get(url)
-            .header("User-Agent", USER_AGENT)
-            .call()
-            .map_err(|e| InferenceError::Download(format!("{url}: {e}")))?;
-
-        Ok(response.into_body().into_reader())
-    })
+    download_with(path, expected, || download_body(&download_agent(), url))
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -491,19 +992,21 @@ fn write_download_body_locked(
 // umask) produce exactly that under a group-writable umask such as 0002, so the
 // download would be refused by the loader it was fetched for.
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
-fn create_model_dir(dir: &Path) -> std::io::Result<()> {
+fn model_dir_builder() -> std::fs::DirBuilder {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(dir)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o755);
+        builder
     }
     #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
+    std::fs::DirBuilder::new()
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+fn create_model_dir(dir: &Path) -> std::io::Result<()> {
+    model_dir_builder().recursive(true).create(dir)
 }
 
 fn sha256_hex(path: &Path) -> Result<String, InferenceError> {

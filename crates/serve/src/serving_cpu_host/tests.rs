@@ -1,12 +1,16 @@
 use super::{CpuRuntimeSource, SharedCpuHandle};
+use crate::serve::lora::{AdapterIndex, ResidencyLimits};
 use crate::serve::prepare::PreparationHandle;
-use crate::serving_runtime::{ServingRuntime, WorkerFailure};
+use crate::serving_factory::ServingFactory;
+use crate::serving_runtime::{RuntimeFactory, ServingRuntime, WorkerFailure};
 use crate::serving_runtime_contract::{RuntimeInput, TextGenerationEntry};
+use crate::serving_worker::{AffineWorker, ContextWindowPolicy, WorkerMetadata, WorkerShutdown};
 use lattice_inference::generation::{GenerateConfig, GenerateOutput};
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use std::ops::Deref;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -198,6 +202,7 @@ impl ServingRuntime for OverlapRuntime {
     }
 }
 
+#[derive(Default)]
 struct ScoringSource {
     created_on: Mutex<Vec<ThreadId>>,
     calls: Mutex<Vec<String>>,
@@ -206,11 +211,23 @@ struct ScoringSource {
 
 impl CpuRuntimeSource for ScoringSource {
     fn create_runtime(&self) -> Box<dyn ServingRuntime + '_> {
-        self.created_on
-            .lock()
-            .expect("record lock")
-            .push(std::thread::current().id());
-        Box::new(ScoringRuntime { source: self })
+        Box::new(ScoringRuntime::new(self))
+    }
+}
+
+impl RuntimeFactory for Arc<ScoringSource> {
+    fn build(
+        self: Box<Self>,
+        _index: Arc<RwLock<AdapterIndex>>,
+        _limits: ResidencyLimits,
+    ) -> Result<(Box<dyn ServingRuntime>, WorkerMetadata, PreparationHandle), String> {
+        let metadata = WorkerMetadata {
+            format: "test".into(),
+            model_max_context: 128,
+            context_window_policy: ContextWindowPolicy::PromptAndMaxTokens,
+        };
+        let runtime = Box::new(ScoringRuntime::new(*self));
+        Ok((runtime, metadata, preparation()))
     }
 }
 
@@ -251,11 +268,22 @@ macro_rules! scoring_only_runtime {
 }
 
 /// Answers each row with its label ids as logits, recording each call.
-struct ScoringRuntime<'a> {
-    source: &'a ScoringSource,
+struct ScoringRuntime<S> {
+    source: S,
 }
 
-impl ServingRuntime for ScoringRuntime<'_> {
+impl<S: Deref<Target = ScoringSource>> ScoringRuntime<S> {
+    fn new(source: S) -> Self {
+        source
+            .created_on
+            .lock()
+            .expect("record lock")
+            .push(std::thread::current().id());
+        Self { source }
+    }
+}
+
+impl<S: Deref<Target = ScoringSource>> ServingRuntime for ScoringRuntime<S> {
     scoring_only_runtime!();
 
     fn begin_option_rows(
@@ -297,9 +325,8 @@ fn scoring_host() -> (SharedCpuHandle, Arc<ScoringSource>) {
 
 fn scoring_host_refusing_begin(refuse_begin: bool) -> (SharedCpuHandle, Arc<ScoringSource>) {
     let source = Arc::new(ScoringSource {
-        created_on: Mutex::new(Vec::new()),
-        calls: Mutex::new(Vec::new()),
         refuse_begin,
+        ..ScoringSource::default()
     });
     let host = SharedCpuHandle::new(
         Arc::clone(&source) as Arc<dyn CpuRuntimeSource>,
@@ -1001,6 +1028,45 @@ async fn cpu_scoring_begins_once_with_every_row_before_scoring_any() {
     assert_eq!(
         *source.calls.lock().expect("calls lock"),
         vec!["begin 2", "score 1", "score 1"]
+    );
+}
+
+#[tokio::test]
+async fn spawned_worker_begins_each_request_before_scoring_its_rows() {
+    let source = Arc::new(ScoringSource::default());
+    let factory = ServingFactory::new(Box::new(Arc::clone(&source)));
+    // The first reply can arrive just before the worker releases its permit.
+    let (owner, client, _, _) =
+        AffineWorker::spawn_with_vision(factory, 2, ResidencyLimits::default()).expect("spawn");
+    let rows = score_rows();
+    let second = rows[1..].to_vec();
+    for (request, expected) in [
+        (rows, vec![vec![10.0, 11.0, 12.0], vec![20.0, 21.0]]),
+        (second, vec![vec![20.0, 21.0]]),
+    ] {
+        let receiver = client.submit_score(request, None).expect("admitted");
+        let logits = tokio::time::timeout(Duration::from_secs(5), receiver)
+            .await
+            .expect("worker replied in time")
+            .expect("replied")
+            .expect("scored");
+        assert_eq!(logits, expected);
+    }
+
+    let admission = Arc::clone(&client.admission);
+    drop(client);
+    assert_eq!(
+        owner._inner.wait_for_exit(Duration::from_secs(5)),
+        WorkerShutdown::Joined
+    );
+    assert_eq!(admission.available_permits(), 2);
+    let created_on = source.created_on.lock().expect("record lock");
+    assert_eq!(created_on.len(), 1);
+    assert_ne!(created_on[0], std::thread::current().id());
+    drop(created_on);
+    assert_eq!(
+        *source.calls.lock().expect("calls lock"),
+        vec!["begin 2", "score 1", "score 1", "begin 1", "score 1"]
     );
 }
 

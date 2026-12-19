@@ -1,7 +1,7 @@
 //! Benchmark: Pure Rust inference vs ONNX Runtime for Qwen3-Embedding-0.6B.
 //!
 //! Usage:
-//!   cargo run --release -p lattice-inference --example bench_embedding --features "f16,bench-ort"
+//!   cargo run --release -p lattice-inference --example bench_embedding --features "f16,qwen3,bench-ort"
 
 use std::time::Instant;
 
@@ -11,6 +11,12 @@ fn main() {
     let short = "hello world";
     let medium = "The Qwen3 embedding model uses a decoder-only transformer architecture with grouped query attention, rotary position embeddings, SwiGLU FFN, and RMS normalization for efficient multilingual text representation across 100+ languages.";
     let long_text = "The Qwen3 embedding model uses a decoder-only transformer architecture with grouped query attention and rotary position embeddings for efficient multilingual text representation. ".repeat(25);
+
+    let cases = [
+        ("short", short, 10_u32),
+        ("medium", medium, 5),
+        ("long", long_text.as_str(), 3),
+    ];
 
     println!("=== Qwen3-Embedding-0.6B Benchmark ===\n");
     println!(
@@ -25,35 +31,35 @@ fn main() {
         let model_dir = format!("{home}/.lattice/models/qwen3-embedding-0.6b");
         let dir = std::path::Path::new(&model_dir);
         if dir.join("model.safetensors").exists() {
-            println!("--- Pure Rust (Accelerate AMX) ---");
-            let t0 = Instant::now();
+            println!("--- Lattice (uncached, tokenization through normalization) ---");
             #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
             let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
+            let t0 = Instant::now();
             let model = lattice_inference::QwenModel::from_directory(dir).unwrap();
             println!("  Load: {:.0}ms", t0.elapsed().as_millis());
 
-            let _ = model.encode("warmup").unwrap();
+            let _ = model.encode_identified_uncached("warmup").unwrap();
 
-            for (label, text) in [
-                ("short", short),
-                ("medium", medium),
-                ("long", long_text.as_str()),
-            ] {
-                let n = match label {
-                    "short" => 10,
-                    "medium" => 5,
-                    _ => 3,
-                };
+            for (label, text, n) in cases {
+                let mut backend = None;
                 let t = Instant::now();
                 for _ in 0..n {
-                    let _ = model.encode(text).unwrap();
+                    let (vector, actual) = model.encode_identified_uncached(text).unwrap();
+                    let _ = std::hint::black_box(vector);
+                    assert!(
+                        backend.replace(actual).is_none_or(|b| b == actual),
+                        "mixed backends in {label}"
+                    );
                 }
-                let ms = t.elapsed().as_millis() as f64 / n as f64;
-                println!("  {label:8}: {ms:>8.1}ms");
+                let ms = t.elapsed().as_secs_f64() * 1_000.0 / f64::from(n);
+                println!(
+                    "  {label:8}: {ms:>8.1}ms ({:?}, {n} forwards)",
+                    backend.unwrap()
+                );
             }
             println!();
         } else {
-            println!("--- Pure Rust: SKIPPED (no safetensors) ---\n");
+            println!("--- Lattice: SKIPPED (no safetensors) ---\n");
         }
     }
 
@@ -121,21 +127,12 @@ fn main() {
             // Warmup
             run_onnx_encode(&mut session, &tokenizer, "warmup");
 
-            for (label, text) in [
-                ("short", short),
-                ("medium", medium),
-                ("long", long_text.as_str()),
-            ] {
-                let n = match label {
-                    "short" => 10,
-                    "medium" => 5,
-                    _ => 3,
-                };
+            for (label, text, n) in cases {
                 let t = Instant::now();
                 for _ in 0..n {
-                    run_onnx_encode(&mut session, &tokenizer, text);
+                    let _ = std::hint::black_box(run_onnx_encode(&mut session, &tokenizer, text));
                 }
-                let ms = t.elapsed().as_millis() as f64 / n as f64;
+                let ms = t.elapsed().as_secs_f64() * 1_000.0 / f64::from(n);
                 println!("  {label:8}: {ms:>8.1}ms");
             }
             println!();

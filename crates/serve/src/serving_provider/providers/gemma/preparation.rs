@@ -335,12 +335,12 @@ impl RequestPreparation for GemmaPreparation {
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
     ) -> Result<PreparedCpuChat, ApiError> {
         let (prepared, config) =
             self.serving
-                .prepare(req, model_id, default_max_tokens, max_tokens_cap)?;
+                .prepare(req, model_id, defaults.max_tokens, max_tokens_cap)?;
         Ok(PreparedCpuChat { prepared, config })
     }
 
@@ -348,12 +348,12 @@ impl RequestPreparation for GemmaPreparation {
         &self,
         req: &ChatRequest,
         model_id: &str,
-        default_max_tokens: usize,
+        defaults: GenerationDefaults,
         max_tokens_cap: usize,
         _vision_supported: bool,
     ) -> Result<(PreparedChatRequest, bool), ApiError> {
         self.serving
-            .prepare(req, model_id, default_max_tokens, max_tokens_cap)
+            .prepare(req, model_id, defaults.max_tokens, max_tokens_cap)
             .map(|(prepared, config)| (prepared, config.enable_thinking))
     }
 

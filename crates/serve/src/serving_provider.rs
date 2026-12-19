@@ -177,9 +177,14 @@ pub struct PooledEmbeddingPlan {
 }
 
 impl PooledEmbeddingPlan {
-    /// Loads the selected provider's pooled embedding service.
+    /// Loads the pooled service without computing a space identity.
     pub fn load(self) -> Result<PooledEmbeddingHandle, InferenceError> {
-        self.inner.load()
+        self.inner.load(false)
+    }
+
+    /// Loads the pooled service and reads the weights once more for full identity evidence.
+    pub fn load_identified(self) -> Result<PooledEmbeddingHandle, InferenceError> {
+        self.inner.load(true)
     }
 }
 
@@ -192,7 +197,13 @@ pub struct TextEmbeddingPlan {
 impl TextEmbeddingPlan {
     /// Loads the selected provider's text embedding service.
     pub fn load(self) -> Result<TextEmbeddingHandle, String> {
-        self.inner.load()
+        self.inner.load(false)
+    }
+
+    /// Binds the text space at load, reading the same open weights once more
+    /// for Full evidence when a configuration file is present.
+    pub fn load_identified(self) -> Result<TextEmbeddingHandle, String> {
+        self.inner.load(true)
     }
 }
 
@@ -207,6 +218,9 @@ pub struct ImplicitPooledEmbeddingPlan {
 }
 
 pub(crate) trait LatticeRoutePlan {
+    fn supports_reasoning_budget(&self) -> bool {
+        false
+    }
     fn selection_marker(&self) -> String;
     fn implicit_embeddings(&self, model: &str) -> ImplicitPooledEmbeddingPlan;
     fn open(
@@ -229,7 +243,7 @@ pub(crate) trait PooledEmbeddingProvider: Sync {
 }
 
 pub(crate) trait PooledEmbeddingLoadPlan {
-    fn load(self: Box<Self>) -> Result<PooledEmbeddingHandle, InferenceError>;
+    fn load(self: Box<Self>, identified: bool) -> Result<PooledEmbeddingHandle, InferenceError>;
 }
 
 pub(crate) trait TextEmbeddingProvider: Sync {
@@ -243,7 +257,7 @@ pub(crate) trait TextEmbeddingProvider: Sync {
 }
 
 pub(crate) trait TextEmbeddingLoadPlan {
-    fn load(self: Box<Self>) -> Result<TextEmbeddingHandle, String>;
+    fn load(self: Box<Self>, identified: bool) -> Result<TextEmbeddingHandle, String>;
 }
 
 /// Plans a pooled embedding load from a checkpoint directory.
@@ -438,10 +452,31 @@ pub struct SelectedProvider<'a> {
     provider: &'a dyn ServingProvider,
     evidence: CheckpointEvidence,
     entry: ServingEntry,
+    lattice_reasoning_budget: Option<usize>,
     lattice_plan: Option<Box<dyn LatticeRoutePlan>>,
 }
 
 impl SelectedProvider<'_> {
+    /// Set a default for requests that use thinking, before opening the selected model.
+    ///
+    /// # Errors
+    /// Returns an error when this route cannot enforce a positive budget.
+    #[doc(hidden)]
+    pub fn with_lattice_reasoning_budget(mut self, tokens: usize) -> Result<Self, String> {
+        if tokens > 0
+            && !self
+                .lattice_plan
+                .as_ref()
+                .is_some_and(|plan| plan.supports_reasoning_budget())
+        {
+            return Err(
+                "unsupported_feature: --reasoning-budget is not supported for this model".into(),
+            );
+        }
+        self.lattice_reasoning_budget = (tokens > 0).then_some(tokens);
+        Ok(self)
+    }
+
     /// The route exposed by the selected provider's historical interface.
     pub fn legacy_route(&self) -> Option<ServedRoute> {
         self.provider
@@ -507,7 +542,9 @@ impl SelectedProvider<'_> {
                 &self.evidence.directory,
             ));
         };
-        plan.open(options, cpu_admission)
+        let mut host = plan.open(options, cpu_admission)?;
+        host.default_reasoning_budget = self.lattice_reasoning_budget;
+        Ok(host)
     }
 
     /// Validate standalone flag presence through the selected provider.
@@ -693,6 +730,7 @@ pub(crate) fn select_with_registry<'a>(
         evidence,
         entry,
         lattice_plan,
+        lattice_reasoning_budget: None,
     })
 }
 

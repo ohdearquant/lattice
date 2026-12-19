@@ -6,7 +6,9 @@
 
 ## Context
 
-ADR-044 shipped rotation-aware Q4 quantization: Hadamard rotation absorbed into weight matrices, RMSNorm fusion, forward-equivalence validated. The Metal Q4 forward path (`MetalQwen35State`) runs Qwen3.5-0.8B at 23.96 PPL (vs 25.57 naive Q4) — same memory, better quality.
+ADR-044 shipped rotation-aware Q4 quantization: Hadamard rotation absorbed into weight matrices, RMSNorm fusion, forward-equivalence validated. When this record was written, the Metal Q4 forward path (`MetalQwen35State`) ran Qwen3.5-0.8B at 23.96 PPL against 25.57 for unrotated Q4.
+
+**Superseded**: that quality comparison was taken before later forward-path fixes and no longer holds. On the corrected forward path, offline QuaRot v0 Q4 has higher perplexity than unrotated Q4. See ADR-044, amendment of 2026-07-06 and its section "Conclusion superseded (2026-07-06)", and ADR-072, finding W4.
 
 The next step is **LoRA adapter injection on top of the QuaRot Q4 base**. This combines the best quantized base (QuaRot Q4) with personalization (LoRA). Nobody has shipped this combination — it requires rotation-aware adapter composition that no existing inference engine implements.
 

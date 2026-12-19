@@ -1,0 +1,6 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Components/ParamRow.swift	TextField(placeholder, text: $text).accessibilityLabel(Text(label))	TextField(placeholder, text: $text)	ParamRowTests/testTemperatureFieldName
+apps/macos/Sources/LatticeStudio/Components/ParamRow.swift	TextField("", text: $text).accessibilityLabel(Text(label))	TextField("", text: $text)	ParamRowTests/testTokenBudgetFieldName
+apps/macos/Sources/LatticeStudio/Components/ParamRow.swift	Stepper("", value: $value, in: range, step: step).accessibilityLabel(Text(label))	Stepper("", value: $value, in: range, step: step)	ParamRowTests/testTokenBudgetStepperName
+apps/macos/Sources/LatticeStudio/Components/ParamRow.swift	.pickerStyle(.segmented).accessibilityLabel(Text(label))	.pickerStyle(.segmented)	ParamRowTests/testBackendPickerName
+apps/macos/Sources/LatticeStudio/Components/ParamRow.swift	.pickerStyle(.menu).accessibilityLabel(Text(label))	.pickerStyle(.menu)	ParamRowTests/testModelMenuName

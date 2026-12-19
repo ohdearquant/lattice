@@ -41,6 +41,13 @@ as a vision or audio tower, is refused with the key named. A factor for a module
 name the parser does not recognise inside a recognised block is skipped, and
 `LoraAdapter::skipped_factor_keys` lists it.
 
+The reader checks that each known projection uses a supported block and that
+both factors for a pair use the same block. Older Lattice PEFT exports used
+`self_attn` for BERT and Gated DeltaNet projections. The reader accepts these pairs under
+`base_model.model.model.layers.` with the uppercase `.lora_A.weight` and
+`.lora_B.weight` suffixes. PEFT sidecar matching uses the module's actual path
+in the file.
+
 | Producer | A key                                            | B key                                            | Stored shape before normalization   |
 | -------- | ------------------------------------------------ | ------------------------------------------------ | ----------------------------------- |
 | PEFT     | `...layers.{i}.self_attn.{module}.lora_A.weight` | `...layers.{i}.self_attn.{module}.lora_B.weight` | A `(rank, d_in)`, B `(d_out, rank)` |

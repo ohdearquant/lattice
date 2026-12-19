@@ -520,6 +520,17 @@ mod tests {
         let text = "a";
         let cached = cpu_model.encode(text).unwrap();
         assert_eq!(cpu_model.cache_size(), 1);
+        for _ in 0..3 {
+            let (uncached, forwards) =
+                observe_cpu_forwards(|| cpu_model.encode_identified_uncached(text));
+            let (output, backend) = uncached.unwrap();
+            assert_eq!(forwards, 1);
+            assert_eq!(output, cached);
+            assert_eq!(
+                backend,
+                lattice_model_qwen3_embedding::QwenEmbeddingBackend::Cpu
+            );
+        }
 
         for repeats in [1, 3] {
             let (result, forwards) =

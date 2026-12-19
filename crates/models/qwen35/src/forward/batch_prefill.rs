@@ -231,8 +231,6 @@ struct PrefillScratch {
     /// Tile buffers for the parallel query tiles, one per pool thread.
     tiled_workers: blocked_attention::WorkerTileBuffers,
 
-    /// Logits for the last prompt token only: `[vocab_size]`.
-    logits: Vec<f32>,
     /// Tile scratch for weight matrices held as bf16.
     bf16: Bf16MatmulScratch,
 
@@ -272,7 +270,6 @@ impl PrefillScratch {
             ),
             tiled_buffers: TiledAttentionBuffers::default(),
             tiled_workers: blocked_attention::WorkerTileBuffers::default(),
-            logits: Vec::new(),
             bf16: Bf16MatmulScratch::default(),
             gdn_conv_token: Vec::new(),
             gdn_output_heads: Vec::new(),
@@ -313,7 +310,6 @@ impl PrefillScratch {
         resize(&mut self.attn_out, token_hidden);
         resize(&mut self.phase.values, layout.len);
         self.phase.layout = layout;
-        resize(&mut self.logits, cfg.vocab_size);
 
         resize(&mut self.gdn_conv_token, qkv_dim);
         resize(&mut self.gdn_output_heads, output_dim);
@@ -501,15 +497,16 @@ impl Qwen35Model {
             hidden,
             cfg.rms_norm_eps,
         );
+        let mut logits = vec![0.0; cfg.vocab_size];
         self.weights.logits_weight().matmul_bt(
             last_hidden,
-            &mut scratch.logits[..cfg.vocab_size],
+            &mut logits,
             1,
             hidden,
             cfg.vocab_size,
             &mut scratch.bf16,
         );
-        scratch.logits[..cfg.vocab_size].to_vec()
+        logits
     }
 
     /// Batched-prefill entry point for the public `generate` / `generate_streaming`

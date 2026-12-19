@@ -18,5 +18,10 @@
   },
   "publishConfig": {
     "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ohdearquant/lattice",
+    "directory": "npm/lattice-embed-native/npm/darwin-arm64"
   }
 }

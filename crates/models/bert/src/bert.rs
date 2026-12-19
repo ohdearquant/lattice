@@ -130,7 +130,7 @@ pub(crate) fn check_encode_working_set(
     let bytes = (|| {
         let head_dim = hidden.checked_div(heads)?;
         // Include every AttentionBuffers vector and the forward hidden-state vector.
-        let scores = heads.checked_add(1)?.checked_mul(seq)?.checked_mul(seq)?;
+        let scores = seq.checked_mul(seq)?;
         let hidden_buffers = seq.checked_mul(hidden)?.checked_mul(11)?;
         let intermediate_buffer = seq.checked_mul(intermediate)?;
         let head_buffers = seq.checked_mul(head_dim)?.checked_mul(3)?;
@@ -154,8 +154,8 @@ fn packed_encode_working_set_bytes(
     let intermediate = config.intermediate_size as u64;
     let total = total_tokens? as u64;
     let head_dim = hidden.checked_div(heads)?;
-    // Packed forward owns ten hidden buffers, one intermediate buffer, and
-    // attention scratch sized for the chunk's longest sequence.
+    // Keep the original reservation, including the three removed Q/K/V planes.
+    // Changing chunk boundaries can change the GEMM shape and rounding.
     let hidden_buffers = total.checked_mul(hidden)?.checked_mul(10)?;
     let intermediate_buffer = total.checked_mul(intermediate)?;
     let transpose = seq.checked_mul(hidden)?;
@@ -227,8 +227,8 @@ fn enforce_encode_working_set(
 ///
 /// **WARNING**: Do **NOT** reorder these fields. Moving `_safetensors` above
 /// `weights` would cause the backing store to be freed before the borrowing
-/// slices, which is undefined behavior. The `test_struct_field_drop_order` test
-/// in this module validates this invariant at compile-test time.
+/// slices, which is undefined behavior. The test
+/// `bert_model_declares_weights_before_safetensors` checks this declaration order.
 pub struct BertModel {
     config: BertConfig,
     tokenizer: Box<dyn Tokenizer>,
@@ -328,6 +328,7 @@ impl BertModel {
         tokenizer_json: &str,
     ) -> Result<Self, InferenceError> {
         Self::from_bytes_capped(weights_bytes, config_json, tokenizer_json, None)
+            .map(|(model, _)| model)
     }
 
     /// **Unstable**: [`from_bytes`](Self::from_bytes) with the input length cap
@@ -358,6 +359,7 @@ impl BertModel {
             )));
         }
         Self::from_bytes_capped(weights_bytes, config_json, tokenizer_json, Some(max_tokens))
+            .map(|(model, _)| model)
     }
 
     fn from_bytes_capped(
@@ -365,7 +367,7 @@ impl BertModel {
         config_json: &str,
         tokenizer_json: &str,
         max_tokens: Option<usize>,
-    ) -> Result<Self, InferenceError> {
+    ) -> Result<(Self, &'static str), InferenceError> {
         let safetensors = Box::new(SafetensorsFile::from_bytes(weights_bytes)?);
         let config = BertConfig::from_json_str(config_json)?;
         // The tokenizer's own sequence-length cap has no `tokenizer_config.json`
@@ -374,9 +376,11 @@ impl BertModel {
         // 2048 embedding-workload cap.
         let config_cap = config.max_positions().min(2048);
         let max_seq_len = max_tokens.map_or(config_cap, |cap| cap.min(config_cap));
-        let tokenizer = lattice_tokenizer::tokenizer_from_json_str(tokenizer_json, max_seq_len)?;
-
-        Self::assemble(config, tokenizer, safetensors)
+        let (tokenizer, format) = lattice_tokenizer::common::tokenizer_from_json_str_with_format(
+            tokenizer_json,
+            max_seq_len,
+        )?;
+        Ok((Self::assemble(config, tokenizer, safetensors)?, format))
     }
 
     /// Shared tail of [`from_directory`](Self::from_directory) and
@@ -412,7 +416,7 @@ impl BertModel {
         // 3. `weights` is declared BEFORE `_safetensors`, so weights is dropped first
         // 4. Therefore `_safetensors` (the backing store) outlives `weights` (the borrower)
         // 5. `_safetensors` is Box<SafetensorsFile>, so the mmap address is stable
-        // WARNING: Do NOT reorder the fields of BertModel. See test_struct_field_drop_order.
+        // WARNING: Preserve field order. See bert_model_declares_weights_before_safetensors.
         let weights: BertWeights<'static> = unsafe { std::mem::transmute(weights_tmp) };
 
         Ok(Self {
@@ -482,6 +486,13 @@ impl BertModel {
                     "the loaded tokenizer cannot change its sequence limit".into(),
                 )
             })?;
+        if let Some(report) = &mut self.load_report {
+            report.tokenizer_settings = capped.embedding_settings().ok_or_else(|| {
+                InferenceError::Tokenizer(
+                    "capped tokenizer has no effective-setting declaration".into(),
+                )
+            })?;
+        }
         self.tokenizer = capped;
         Ok(())
     }
@@ -520,7 +531,7 @@ impl BertModel {
     /// **Stable**: single-text encoding entry point; consumed by `lattice-embed`.
     pub fn encode(&self, text: &str) -> Result<Vec<f32>, InferenceError> {
         let input = self.tokenizer.tokenize(text);
-        let seq_len = input.real_length;
+        let seq_len = self.usable_len(&input);
         check_encode_working_set(seq_len, &self.config)?;
         let mut buffers = AttentionBuffers::new(
             seq_len,
@@ -529,13 +540,7 @@ impl BertModel {
             self.config.intermediate_size,
         );
 
-        let hidden_states = self.forward(
-            &input.input_ids[..seq_len],
-            &input.attention_mask[..seq_len],
-            &input.token_type_ids[..seq_len],
-            seq_len,
-            &mut buffers,
-        );
+        let hidden_states = self.forward_tokenized(&input, &mut buffers);
 
         let mut pooled = self.pool(&hidden_states, &input.attention_mask[..seq_len], seq_len);
         l2_normalize(&mut pooled);
@@ -550,9 +555,8 @@ impl BertModel {
     /// index instead of a shared `batch * seq_len` padded stride. The position-wise
     /// stages (embedding lookup, Q/K/V projection, FFN, output projection) are each
     /// one `matmul_bt`/`layer_norm` call over every real row -- no wasted rows for
-    /// padding. Only the O(seq_len^2) attention score/context step loops per
-    /// sequence (see `lattice_compute::attention::standard::multi_head_attention_batched`) are run
-    /// serially, one sequence at a time, over disjoint output slices. A batch
+    /// padding. The O(seq_len^2) attention score/context step runs serially,
+    /// one sequence at a time, over disjoint output slices. A batch
     /// whose working set exceeds the cap is encoded in consecutive sub-batches;
     /// only a single sequence over the cap is refused. The implementation detail
     /// may change without API breakage.
@@ -627,15 +631,8 @@ impl BertModel {
         let batch = tokenized.len();
         let hidden_size = self.config.hidden_size;
 
-        // Packed layout: concatenate each sequence's REAL tokens only (no padding),
-        // tracked via `cu_seqlens` (cumulative offsets; `cu_seqlens[b]..cu_seqlens[b
-        // + 1]` is sequence b's row range). `TokenizedInput::real_length` already
-        // records each sequence's true length independently of how the tokenizer
-        // padded it for its own batch-local `input_ids`/`token_type_ids`, so packing
-        // is a matter of slicing off the real prefix, not re-deriving it. The
-        // `max_positions()` clamp mirrors `forward_with_hook`'s single-item
-        // truncation of an over-long sequence, applied per sequence rather than
-        // uniformly across the whole batch.
+        // Padding is batch-local. Cap each real prefix independently so the row
+        // offsets match the tokens a single input would use.
         let mut cu_seqlens = Vec::with_capacity(batch + 1);
         cu_seqlens.push(0usize);
         let mut input_ids = Vec::new();
@@ -689,7 +686,12 @@ impl BertModel {
         )
     }
 
-    /// Forward pass for a pre-tokenized input; used by `CrossEncoderModel`.
+    /// Number of real tokens backed by position embeddings.
+    pub(crate) fn usable_len(&self, input: &lattice_tokenizer::TokenizedInput) -> usize {
+        input.real_length.min(self.config.max_positions())
+    }
+
+    /// Forward pass for a pre-tokenized input.
     pub(crate) fn forward_tokenized(
         &self,
         input: &lattice_tokenizer::TokenizedInput,
@@ -705,7 +707,7 @@ impl BertModel {
         buffers: &mut AttentionBuffers,
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
-        let seq_len = input.real_length;
+        let seq_len = self.usable_len(input);
         // `lora` here is caller-supplied and may be a real adapter (see
         // `CrossEncoderModel::score_with_hook`). The FFN fast path (#675) is
         // still taken here: `LoraHook::apply` only ever adds a delta that
@@ -720,28 +722,8 @@ impl BertModel {
             &input.input_ids[..seq_len],
             &input.attention_mask[..seq_len],
             &input.token_type_ids[..seq_len],
-            seq_len,
             buffers,
             lora,
-        )
-    }
-
-    /// Internal full transformer forward pass (no-op hook).
-    fn forward(
-        &self,
-        input_ids: &[u32],
-        attention_mask: &[u32],
-        token_type_ids: &[u32],
-        seq_len: usize,
-        buffers: &mut AttentionBuffers,
-    ) -> Vec<f32> {
-        self.forward_with_hook(
-            input_ids,
-            attention_mask,
-            token_type_ids,
-            seq_len,
-            buffers,
-            &NoopLoraHook,
         )
     }
 
@@ -775,18 +757,17 @@ impl BertModel {
         input_ids: &[u32],
         attention_mask: &[u32],
         token_type_ids: &[u32],
-        seq_len: usize,
         buffers: &mut AttentionBuffers,
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
         let hidden_size = self.config.hidden_size;
         let intermediate_size = self.config.intermediate_size;
+        let seq_len = input_ids.len();
         let used_hidden = seq_len * hidden_size;
 
-        debug_assert_eq!(input_ids.len(), seq_len);
+        debug_assert!(seq_len <= self.config.max_positions());
         debug_assert_eq!(attention_mask.len(), seq_len);
         debug_assert_eq!(token_type_ids.len(), seq_len);
-        let seq_len = seq_len.min(self.config.max_positions());
 
         let mut hidden = vec![0.0f32; used_hidden];
 
@@ -925,11 +906,6 @@ impl BertModel {
     /// `[total, hidden_size]` hidden-state tensor (`total == cu_seqlens[batch]`);
     /// callers slice out each sequence's `cu_seqlens[b]..cu_seqlens[b + 1]` region
     /// and pool it individually.
-    ///
-    /// This is a new function, not a modification of [`Self::forward`]/
-    /// [`Self::forward_with_hook`] -- `encode()` and `forward_tokenized` (used by
-    /// `CrossEncoderModel`) are untouched and keep their existing single-sequence
-    /// behavior and performance.
     fn forward_batch(
         &self,
         input_ids: &[u32],
@@ -960,9 +936,7 @@ impl BertModel {
         // `cu_seqlens` rather than a uniform stride -- the one correctness-critical
         // detail carried over from the pre-#677 padded path's flattening. Callers
         // (`encode_batch_packed`) are responsible for capping each sequence's real
-        // length at `max_positions()` before building `cu_seqlens`/`input_ids`, the
-        // same truncation `forward_with_hook` applies per single sequence; this
-        // function trusts `cu_seqlens` to already reflect that.
+        // length at `max_positions()` before building `cu_seqlens`/`input_ids`.
         for b in 0..batch {
             let start = cu_seqlens[b];
             let end = cu_seqlens[b + 1];
@@ -999,13 +973,8 @@ impl BertModel {
             self.config.layer_norm_eps,
         );
 
-        let mut q = vec![0.0f32; used_hidden];
-        let mut k = vec![0.0f32; used_hidden];
-        let mut v = vec![0.0f32; used_hidden];
-        let mut qkv = vec![0.0f32; used_hidden * 3];
-        let mut concat = vec![0.0f32; used_hidden];
-        let mut attn_out = vec![0.0f32; used_hidden];
-        let mut ffn_intermediate = vec![0.0f32; used_intermediate];
+        // The FFN reuses QKV and concat.
+        let mut work = vec![0.0f32; (4 * used_hidden).max(used_intermediate)];
         let mut temp = vec![0.0f32; used_hidden];
         let max_seq_len = cu_seqlens
             .windows(2)
@@ -1022,7 +991,8 @@ impl BertModel {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
 
-            lattice_compute::__internal::multi_head_attention_batched_with_scratch(
+            let (qkv, concat) = work[..4 * used_hidden].split_at_mut(3 * used_hidden);
+            lattice_compute::__internal::multi_head_attention_batched_fused_qkv(
                 &hidden,
                 &bert_attention_projections(layer),
                 &fused.weight,
@@ -1031,12 +1001,9 @@ impl BertModel {
                 hidden_size,
                 num_heads,
                 head_dim,
-                &mut q,
-                &mut k,
-                &mut v,
-                &mut qkv,
-                &mut concat,
-                &mut attn_out,
+                qkv,
+                concat,
+                &mut temp,
                 &mut q_head,
                 &mut k_head,
                 &mut v_all_t,
@@ -1048,17 +1015,18 @@ impl BertModel {
 
             residual_add_layer_norm(
                 &mut hidden,
-                &attn_out,
+                &temp,
                 layer.attn_layer_norm_weight.data,
                 layer.attn_layer_norm_bias.data,
                 hidden_size,
                 self.config.layer_norm_eps,
             );
 
+            let intermediate = &mut work[..used_intermediate];
             matmul_bt(
                 &hidden,
                 layer.ffn_intermediate_weight.data,
-                &mut ffn_intermediate,
+                intermediate,
                 total,
                 hidden_size,
                 intermediate_size,
@@ -1072,14 +1040,14 @@ impl BertModel {
                 lora,
                 layer_idx,
                 &hidden,
-                &mut ffn_intermediate,
+                intermediate,
                 layer.ffn_intermediate_bias.data,
                 hidden_size,
                 intermediate_size,
             );
 
             matmul_bt(
-                &ffn_intermediate,
+                intermediate,
                 layer.ffn_output_weight.data,
                 &mut temp,
                 total,
@@ -1091,7 +1059,7 @@ impl BertModel {
                 lora,
                 layer_idx,
                 "ffn_output",
-                &ffn_intermediate,
+                intermediate,
                 &mut temp,
                 intermediate_size,
                 hidden_size,
@@ -1521,12 +1489,7 @@ mod embedding_rows_tests;
 #[cfg(test)]
 mod managed_tokenizer_tests;
 
-/// Compile-time guard for the struct field drop-order invariant.
-///
-/// `BertModel` relies on Rust dropping struct fields in declaration order
-/// (RFC 1857): `weights` (the borrower) must be dropped before `_safetensors`
-/// (the backing store). If this language guarantee ever changes, or if someone
-/// accidentally reorders the fields, this test will catch it.
+/// Checks the order of the two fields in the source declaration of `BertModel`.
 #[cfg(test)]
 mod drop_order_tests;
 

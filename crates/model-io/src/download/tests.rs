@@ -59,6 +59,29 @@ fn cache_presence_requires_each_models_tokenizer() {
             has_cached_model_files(&directory),
             "{name}: correct tokenizer alone"
         );
+        for file in ["model.safetensors", required] {
+            let marker = directory.join(file);
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir(&marker).unwrap();
+            assert!(
+                !has_cached_model_files(&directory),
+                "{name}: {file} is a directory"
+            );
+            assert!(matches!(
+                ensure_model_files_inner(name, root.path(), true),
+                Err(InferenceError::ModelNotFound(_))
+            ));
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::write(&marker, []).unwrap();
+            assert!(has_cached_model_files(&directory), "{name}: empty {file}");
+            #[cfg(unix)]
+            {
+                let target = marker.with_extension("target");
+                std::fs::rename(&marker, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &marker).unwrap();
+                assert!(has_cached_model_files(&directory), "{name}: linked {file}");
+            }
+        }
         std::fs::remove_file(directory.join("model.safetensors")).unwrap();
         assert!(
             !has_cached_model_files(&directory),
@@ -224,7 +247,23 @@ fn download_paths_are_not_group_writable_under_a_group_writable_umask() {
         let (stage, file) = create_download_target(&model_dir.join("model.safetensors"))
             .expect("create download target");
         drop(file);
-        for path in [root.join("cache"), model_dir.clone(), stage.path.clone()] {
+        let snapshot = root.join(FIXTURE_SNAPSHOT.slug);
+        FIXTURE_SNAPSHOT
+            .install(&root, |url| {
+                Ok(if url.ends_with("/tokenizer.json") {
+                    TOKENIZER_FIXTURE
+                } else {
+                    MODEL_FIXTURE
+                })
+            })
+            .unwrap();
+        for path in [
+            root.join("cache"),
+            model_dir.clone(),
+            stage.path.clone(),
+            snapshot.join("model.safetensors"),
+            snapshot,
+        ] {
             let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
             assert_eq!(
                 mode & 0o022,
@@ -666,6 +705,34 @@ fn partial_cache_rejects_corrupt_model_before_tokenizer_fetch() {
     assert!(!model_path.exists());
     assert!(!model_dir.join("vocab.txt").exists());
     assert_download_entries(&model_dir, &[download_lock_path(&model_path).unwrap()]);
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn partial_cache_rejects_non_files_before_repair() {
+    let name = "all-minilm-l6-v2";
+    for (invalid, other) in [
+        ("vocab.txt", "model.safetensors"),
+        ("model.safetensors", "vocab.txt"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(name);
+        let marker = dir.join(invalid);
+        let peer = dir.join(other);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(&peer, b"corrupt").unwrap();
+        let before = sha256_hex(&peer).unwrap();
+        let mut called = false;
+        let result = ensure_partial_cache_with(name, &dir, fixture_checksums(), |_, _, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called, "repair started with a directory at {invalid}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&marker.display().to_string()), "{error}");
+        assert!(marker.is_dir());
+        assert_eq!(sha256_hex(&peer).unwrap(), before);
+    }
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -1851,4 +1918,505 @@ mod transport_idle {
         assert_eq!(std::fs::read(&path).unwrap(), BODY);
         assert_download_entries(temp.path(), &[download_lock_path(&path).unwrap(), path]);
     }
+}
+
+const FIXTURE_SNAPSHOT: Snapshot = Snapshot {
+    slug: "test-1.0",
+    repo: "fixture/snapshot",
+    revision: "revision",
+    files: &[
+        (
+            "tokenizer.json",
+            TOKENIZER_FIXTURE.len() as u64,
+            TOKENIZER_FIXTURE_SHA256,
+        ),
+        (
+            "model.safetensors",
+            MODEL_FIXTURE.len() as u64,
+            MODEL_FIXTURE_SHA256,
+        ),
+    ],
+};
+
+#[test]
+fn snapshot_presence_requires_every_pinned_file() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    for snapshot in SNAPSHOTS {
+        let slug = snapshot.slug;
+        let dir = root.path().join(slug);
+        fs::create_dir(&dir).unwrap();
+        for &(name, _, _) in snapshot.files {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(has_cached_model_files(&dir), "{slug}");
+        assert_eq!(pinned_tokenizer_filename(&dir), None);
+        assert!(canonical_model_name(slug).is_err());
+        let extra = dir.join("extra.part");
+        fs::write(&extra, []).unwrap();
+        assert!(has_cached_model_files(&dir), "{slug} with extra file");
+        for &(name, _, _) in snapshot.files {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} missing {name}");
+            fs::create_dir(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} directory {name}");
+            fs::remove_dir(&path).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let marker = dir.join("config.json");
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink("extra.part", marker).unwrap();
+            assert!(has_cached_model_files(&dir), "{slug} file link");
+            fs::remove_file(&extra).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} broken link");
+            fs::write(extra, []).unwrap();
+        }
+        let copy = root.path().join(format!("{slug}-copy"));
+        fs::rename(&dir, &copy).unwrap();
+        assert!(!has_cached_model_files(&copy));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = slug.as_bytes().to_vec();
+            name.push(0xff);
+            let path = root.path().join(std::ffi::OsString::from_vec(name));
+            fs::rename(copy, &path).unwrap();
+            assert!(!has_cached_model_files(&path));
+        }
+    }
+}
+
+#[test]
+fn snapshot_catalog_is_closed() {
+    for slug in [
+        "",
+        "qwen3.5-0.8b/..",
+        "Qwen/Qwen3.5-0.8B",
+        "decider-0.8B",
+        "Mapika/decider-0.8b",
+        "bge-small-en-v1.5",
+        "https://hf.co",
+    ] {
+        assert!(matches!(
+            ensure_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
+        assert!(matches!(
+            cached_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
+    }
+    let mut slugs = std::collections::HashSet::new();
+    for model in SNAPSHOTS {
+        assert!(slugs.insert(model.slug));
+        assert_eq!(model.revision.len(), 40);
+        assert!(model.revision.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut files = std::collections::HashSet::new();
+        for &(name, bytes, digest) in model.files {
+            assert!(files.insert(name));
+            assert_eq!(Path::new(name).file_name().unwrap(), name);
+            if name.ends_with(".safetensors") {
+                assert!(!name.contains(['/', '\\']), "{name}");
+            }
+            assert!(bytes > 0);
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert!(files.contains("config.json") && files.contains("tokenizer.json"));
+        assert_ne!(
+            files.contains("model.safetensors"),
+            files.contains("model.safetensors.index.json")
+        );
+    }
+    assert_eq!(slugs.len(), 6);
+}
+
+#[test]
+fn decider_snapshot_requires_its_config_offline() {
+    const SIZE: u64 = MODEL_FIXTURE.len() as u64;
+    let decider = SNAPSHOTS.iter().find(|s| s.slug == "decider-0.8b").unwrap();
+    assert_eq!(decider.repo, "Mapika/decider-0.8b");
+    assert_eq!(decider.revision, "a0a01d6f8135298f400a8c856b355793012ae971");
+    assert_eq!(decider.files.len(), 4);
+    assert!(decider.files.iter().any(|f| f.0 == "model.safetensors"));
+    assert!(decider.files.contains(&(
+        "decider_config.json",
+        341,
+        "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+    )));
+
+    let fixture = Snapshot {
+        files: &[("decider_config.json", SIZE, MODEL_FIXTURE_SHA256)],
+        ..*decider
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decider_config.json");
+    assert!(fixture.cached(dir.path(), true).is_err());
+    std::fs::write(&path, MODEL_FIXTURE).unwrap();
+    assert!(fixture.cached(dir.path(), true).unwrap());
+    let altered = b"Model fixture";
+    std::fs::write(&path, altered).unwrap();
+    assert!(fixture.cached(dir.path(), true).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), altered);
+}
+
+#[test]
+fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    assert!(!FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
+    assert!(!dir.exists());
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("model.safetensors");
+    std::fs::write(&model, MODEL_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+
+    let finder = dir.join(".DS_Store");
+    let meta = dir.join(".cache");
+    std::fs::write(&finder, b"finder").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+    std::fs::create_dir(&meta).unwrap();
+    std::fs::write(meta.join("state"), b"cache").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+    let extra = dir.join("model.safetensors.index.json");
+    std::fs::write(&extra, b"shadow").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).is_err());
+    assert_eq!(std::fs::read(&extra).unwrap(), b"shadow");
+    std::fs::remove_file(extra).unwrap();
+    for bad in [b"truncated".as_slice(), b"Model fixture"] {
+        std::fs::write(&model, bad).unwrap();
+        for offline in [false, true] {
+            assert!(FIXTURE_SNAPSHOT.cached(&dir, offline).is_err());
+            assert_eq!(std::fs::read(&model).unwrap(), bad);
+        }
+    }
+    assert_eq!(std::fs::read(finder).unwrap(), b"finder");
+    assert_eq!(std::fs::read(meta.join("state")).unwrap(), b"cache");
+}
+
+#[test]
+fn snapshot_metadata_exceptions_require_the_expected_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    std::fs::write(dir.join("model.safetensors"), MODEL_FIXTURE).unwrap();
+    std::fs::create_dir(dir.join(".DS_Store")).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+    std::fs::remove_dir(dir.join(".DS_Store")).unwrap();
+    std::fs::write(dir.join(".cache"), b"").unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(dir.join(".cache")).unwrap();
+        std::os::unix::fs::symlink(".", dir.join(".cache")).unwrap();
+        assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+        std::fs::remove_file(dir.join(".cache")).unwrap();
+        let link = dir.join("model.safetensors");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("tokenizer.json", link).unwrap();
+        assert!(FIXTURE_SNAPSHOT.cached(dir, false).is_err());
+    }
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn snapshot_limits_before_checksum_and_publishes_only_complete_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    let legacy = dir.with_extension("part");
+    std::fs::write(&legacy, b"unrelated").unwrap();
+    for (bad, mismatch) in [
+        (b"model fixtur".as_slice(), false),
+        (b"model fixture!".as_slice(), false),
+        (b"Model fixture".as_slice(), true),
+    ] {
+        let err = FIXTURE_SNAPSHOT
+            .install(root.path(), |url| {
+                assert!(!dir.exists());
+                Ok(if url.ends_with("/tokenizer.json") {
+                    TOKENIZER_FIXTURE
+                } else {
+                    bad
+                })
+            })
+            .unwrap_err();
+        match err {
+            InferenceError::ChecksumMismatch { .. } => assert!(mismatch),
+            InferenceError::Download(message) => {
+                assert!(!mismatch && message.contains("expected exactly"))
+            }
+            other => panic!("{other}"),
+        }
+        assert!(!dir.exists());
+        assert!(!root.path().read_dir().unwrap().any(|e| {
+            let name = e.unwrap().file_name();
+            name != legacy.file_name().unwrap() && is_partial_download_file(&name)
+        }));
+    }
+    let mut sink = Vec::new();
+    let mut body = b"123456".as_slice();
+    assert!(copy_exact(&mut body, &mut sink, 3, "test").is_err());
+    assert_eq!(sink, b"123");
+    assert_eq!(body, b"56");
+
+    let mut requests = Vec::new();
+    FIXTURE_SNAPSHOT
+        .install(root.path(), |url| {
+            assert!(!dir.exists());
+            requests.push(url.to_owned());
+            Ok(if url.ends_with("/tokenizer.json") {
+                TOKENIZER_FIXTURE
+            } else {
+                MODEL_FIXTURE
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        requests,
+        [
+            "https://huggingface.co/fixture/snapshot/resolve/revision/tokenizer.json",
+            "https://huggingface.co/fixture/snapshot/resolve/revision/model.safetensors"
+        ]
+    );
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+    FIXTURE_SNAPSHOT
+        .install::<&[u8]>(root.path(), |_| panic!("refetched"))
+        .unwrap();
+    assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn snapshot_interruption_and_late_destination_leave_no_visible_download() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    for raced in [false, true] {
+        let err = FIXTURE_SNAPSHOT
+            .install(root.path(), |url| {
+                if url.ends_with("/tokenizer.json") {
+                    return Ok(TOKENIZER_FIXTURE);
+                }
+                if !raced {
+                    return Err(InferenceError::Download("connection lost".into()));
+                }
+                std::fs::create_dir(&dir).unwrap();
+                Ok(MODEL_FIXTURE)
+            })
+            .unwrap_err();
+        assert!(matches!(err, InferenceError::Download(_)));
+        assert_eq!(dir.exists(), raced);
+        assert!(!dir.join("tokenizer.json").exists());
+        assert!(
+            !root
+                .path()
+                .read_dir()
+                .unwrap()
+                .any(|e| is_partial_download_file(&e.unwrap().file_name()))
+        );
+    }
+    assert!(dir.read_dir().unwrap().next().is_none());
+    assert!(
+        FIXTURE_SNAPSHOT
+            .install::<&[u8]>(root.path(), |_| panic!("overwrote"))
+            .is_err()
+    );
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn snapshot_redirects_are_checked_before_connecting() {
+    use std::io::Read;
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
+    };
+
+    #[derive(Debug)]
+    struct Answers(&'static str);
+    impl Resolver for Answers {
+        fn resolve(
+            &self,
+            uri: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            let ips = if uri.path() == "/start" {
+                "1.1.1.1"
+            } else {
+                assert_ne!(self.0, "never", "resolved an untrusted URL {uri}");
+                self.0
+            };
+            for ip in ips.split_whitespace() {
+                addrs.push(std::net::SocketAddr::new(ip.parse().unwrap(), 443));
+            }
+            Ok(addrs)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Hop(&'static str, bool);
+    #[derive(Debug)]
+    struct Reply(LazyBuffers, String);
+
+    impl Connector for Hop {
+        type Out = Reply;
+        fn connect(
+            &self,
+            details: &ConnectionDetails<'_>,
+            _: Option<()>,
+        ) -> Result<Option<Reply>, ureq::Error> {
+            assert!(details.config.proxy().is_none());
+            let response = if details.uri.path() == "/start" {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    self.0
+                )
+            } else {
+                assert!(self.1, "connected to {}", details.uri);
+                assert_eq!(details.addrs.len(), 1);
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+            };
+            Ok(Some(Reply(LazyBuffers::new(4096, 4096), response)))
+        }
+    }
+    impl Transport for Reply {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.0
+        }
+        fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            let request = String::from_utf8_lossy(&self.0.output()[..amount]);
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            Ok(())
+        }
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            let bytes = self.1.as_bytes();
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            self.0.input_append_buf()[..bytes.len()].copy_from_slice(bytes);
+            self.0.input_appended(bytes.len());
+            self.1.clear();
+            Ok(true)
+        }
+        fn is_open(&mut self) -> bool {
+            !self.1.is_empty()
+        }
+        fn is_tls(&self) -> bool {
+            true
+        }
+    }
+
+    let run = |url, addresses, success| {
+        let agent = snapshot_agent(Hop(url, success), Answers(addresses));
+        assert_eq!(agent.config().max_redirects(), 5);
+        let response = download_body(&agent, "https://huggingface.co/start");
+        if success {
+            let mut text = String::new();
+            response.unwrap().read_to_string(&mut text).unwrap();
+            assert_eq!(text, "ok");
+        } else {
+            assert!(response.is_err(), "{url} {addresses}");
+        }
+    };
+    for url in [
+        "http://hf.co/file",
+        "https://hf.co.invalid/file",
+        "https://fakehf.co/file",
+        "https://127.0.0.1/file",
+        "https://10.0.0.1/file",
+        "https://[::1]/file",
+        "https://user@hf.co/file",
+        "https://hf.co:8080/file",
+        "https://a..hf.co/file",
+    ] {
+        run(url, "never", false);
+    }
+    let cdn = "https://us.aws.cdn.hf.co/file";
+    // IANA IPv4 and IPv6 Special-Purpose Address Space, snapshot 2026-12-14.
+    // Test the enclosing blocks outside their exceptions. Retired blocks and
+    // Teredo have no affirmative global flag and stay excluded.
+    let registry = [
+        ("0.0.0.1", false),            // 0.0.0.0/8 Current network (RFC 791)
+        ("0.0.0.0", false),            // 0.0.0.0/32 Current host (RFC 1122)
+        ("10.0.0.1", false),           // 10.0.0.0/8 Private (RFC 1918)
+        ("100.64.0.1", false),         // 100.64.0.0/10 Shared (RFC 6598)
+        ("127.0.0.1", false),          // 127.0.0.0/8 Loopback (RFC 1122)
+        ("169.254.0.1", false),        // 169.254.0.0/16 Link local (RFC 3927)
+        ("172.31.255.255", false),     // 172.16.0.0/12 Private (RFC 1918)
+        ("192.0.0.11", false),         // 192.0.0.0/24 IETF protocols (RFC 6890)
+        ("192.0.0.1", false),          // 192.0.0.0/29 Service continuity (RFC 7335)
+        ("192.0.0.8", false),          // 192.0.0.8/32 Dummy address (RFC 7600)
+        ("192.0.0.9", true),           // 192.0.0.9/32 PCP anycast (RFC 7723)
+        ("192.0.0.10", true),          // 192.0.0.10/32 TURN anycast (RFC 8155)
+        ("192.0.0.170", false),        // 192.0.0.170/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.0.171", false),        // 192.0.0.171/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.2.1", false),          // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+        ("192.31.196.1", true),        // 192.31.196.0/24 AS112 (RFC 7535)
+        ("192.52.193.1", true),        // 192.52.193.0/24 AMT (RFC 7450)
+        ("192.88.99.1", false),        // 192.88.99.0/24 Retired 6to4 relay (RFC 7526)
+        ("192.88.99.2", false),        // 192.88.99.2/32 6a44 relay (RFC 6751)
+        ("192.168.0.1", false),        // 192.168.0.0/16 Private (RFC 1918)
+        ("192.175.48.1", true),        // 192.175.48.0/24 AS112 delegation (RFC 7534)
+        ("198.18.0.1", false),         // 198.18.0.0/15 Benchmarking (RFC 2544)
+        ("198.51.100.1", false),       // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+        ("203.0.113.1", false),        // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
+        ("240.0.0.1", false),          // 240.0.0.0/4 Reserved (RFC 1112)
+        ("255.255.255.255", false),    // 255.255.255.255/32 Limited broadcast (RFC 8190, 919)
+        ("::1", false),                // ::1/128 Loopback (RFC 4291)
+        ("::", false),                 // ::/128 Unspecified (RFC 4291)
+        ("64:ff9b:1:101::1", false),   // 64:ff9b:1::/48 Local translation (RFC 8215)
+        ("64:ff9b:1::808:808", false), // A public tail cannot identify the translation prefix.
+        ("100::1", false),             // 100::/64 Discard (RFC 6666)
+        ("100:0:0:1::1", false),       // 100:0:0:1::/64 Dummy prefix (RFC 9780)
+        ("2001:1::4", false),          // 2001::/23 IETF protocols (RFC 2928)
+        ("2001::1", false),            // 2001::/32 Teredo (RFC 4380, 8190)
+        ("2001:1::1", true),           // 2001:1::1/128 PCP anycast (RFC 7723)
+        ("2001:1::2", true),           // 2001:1::2/128 TURN anycast (RFC 8155)
+        ("2001:1::3", true),           // 2001:1::3/128 DNS-SD anycast (RFC 9665)
+        ("2001:2::1", false),          // 2001:2::/48 Benchmarking (RFC 5180, erratum 1752)
+        ("2001:3::1", true),           // 2001:3::/32 AMT (RFC 7450)
+        ("2001:4:112::1", true),       // 2001:4:112::/48 AS112 (RFC 7535)
+        ("2001:10::1", false),         // 2001:10::/28 Retired ORCHID (RFC 4843)
+        ("2001:20::1", true),          // 2001:20::/28 ORCHIDv2 (RFC 7343)
+        ("2001:3f::1", true),          // 2001:30::/28 Drone IDs (RFC 9374)
+        ("2001:db8::1", false),        // 2001:db8::/32 Documentation (RFC 3849)
+        ("2620:4f:8000::1", true),     // 2620:4f:8000::/48 AS112 delegation (RFC 7534)
+        ("3fff:fff::1", false),        // 3fff::/20 Documentation (RFC 9637)
+        ("5f00::1", false),            // 5f00::/16 SRv6 (RFC 9602)
+        ("fc00::1", false),            // fc00::/7 Unique local (RFC 4193, 8190)
+        ("fe80::1", false),            // fe80::/10 Link local (RFC 4291)
+    ];
+    // ADR-103 uses the embedded IPv4 decision even when the outer flag is
+    // false (mapped), true (well-known NAT64) or unspecified (6to4).
+    // The compatible form is covered by the same rule outside the registry.
+    let embedded = [
+        ("::ffff:127.0.0.1", false), // ::ffff:0:0/96 IPv4-mapped (RFC 4291)
+        ("::ffff:8.8.8.8", true),
+        ("::127.0.0.1", false), // ::/96 IPv4-compatible (RFC 4291)
+        ("::8.8.8.8", true),
+        ("64:ff9b::7f00:1", false), // 64:ff9b::/96 NAT64 (RFC 6052)
+        ("64:ff9b::808:808", true),
+        ("2002:a00:1::", false), // 2002::/16 6to4 (RFC 3056)
+        ("2002:808:808::", true),
+    ];
+    for (ip, allowed) in registry.into_iter().chain(embedded) {
+        assert_eq!(global_unicast(ip.parse().unwrap()), allowed, "{ip}");
+        run(cdn, ip, allowed);
+    }
+    run(cdn, "224.0.0.1", false);
+    run(cdn, "ff02::1", false);
+    run(cdn, "8.8.8.8 127.0.0.1", false);
+    run(cdn, "1.1.1.1", true);
+    run(cdn, "2606:4700:4700::1111", true);
+    run("https://HF.CO:443/file", "8.8.8.8", true);
+    run("https://cdn.huggingface.co/file", "1.1.1.1", true);
 }

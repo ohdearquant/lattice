@@ -7,13 +7,12 @@
 use crate::common::{
     JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab,
     json_path, known_special_id, pad_ids, parse_added_token_ids, parse_added_tokens, parse_json,
-    parse_post_processor_flags, parse_rendered_added_tokens, push_eos_preserving_limit,
-    vocab_txt_to_map,
+    parse_post_processor_flags, parse_rendered_added_tokens, parse_typed_json,
+    push_eos_preserving_limit, vocab_txt_to_map,
 };
 use lattice_inference_core::InferenceError;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
@@ -21,6 +20,7 @@ use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::{UnicodeNormalization, is_nfc};
 
 mod declared_split;
+pub(crate) mod merge;
 use declared_split::DeclaredSplit;
 
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
@@ -65,12 +65,12 @@ pub struct BpeTokenizer {
     inner: Arc<BpeInner>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BpeInner {
     vocab: HashMap<String, u32>,
     id_to_token: Vec<String>,
     vocab_size: usize,
-    merges: HashMap<String, HashMap<String, usize>>,
+    merges: merge::Ranks,
     byte_encoder: Vec<char>,
     special_tokens: HashMap<String, u32>,
     special_tokens_sorted: Vec<String>,
@@ -119,40 +119,6 @@ fn loading_inner(tokenizer: &mut BpeTokenizer) -> Result<&mut BpeInner, Inferenc
     Arc::get_mut(&mut tokenizer.inner).ok_or_else(|| {
         InferenceError::Tokenizer("BPE tokenizer unexpectedly shared during loading".into())
     })
-}
-
-#[derive(Debug, Clone)]
-struct BpeNode {
-    token: String,
-    prev: Option<usize>,
-    next: Option<usize>,
-    alive: bool,
-    version: u64,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct Candidate {
-    rank: usize,
-    left: usize,
-    right: usize,
-    left_version: u64,
-    right_version: u64,
-}
-
-impl Ord for Candidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rank
-            .cmp(&self.rank)
-            .then_with(|| other.left.cmp(&self.left))
-            .then_with(|| other.right.cmp(&self.right))
-    }
-}
-
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 #[derive(Debug, Default)]
@@ -224,28 +190,36 @@ fn declared_pad_id(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum VocabFormat {
+    Json,
+    Text,
+}
+
 impl BpeTokenizer {
     /// **Unstable**: load from vocab.json + merges.txt (GPT-2 format).
     pub fn from_files(vocab_path: &Path, merges_path: &Path) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(vocab_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", vocab_path.display()))
-        })?;
-        let merges_text = fs::read_to_string(merges_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", merges_path.display()))
-        })?;
-        Self::from_vocab_texts(&vocab_text, &merges_text, true)
+        Self::from_vocab_files(vocab_path, merges_path, VocabFormat::Json)
+    }
+
+    fn from_vocab_files(
+        vocab_path: &Path,
+        merges_path: &Path,
+        format: VocabFormat,
+    ) -> Result<Self, InferenceError> {
+        let vocab_text = crate::common::read_text_file(vocab_path)?;
+        let merges_text = crate::common::read_text_file(merges_path)?;
+        Self::from_vocab_texts(&vocab_text, &merges_text, format)
     }
 
     pub(crate) fn from_vocab_texts(
         vocab_text: &str,
         merges_text: &str,
-        json: bool,
+        format: VocabFormat,
     ) -> Result<Self, InferenceError> {
-        let vocab = if json {
-            let vocab_json = parse_json(vocab_text)?;
-            json_object_to_vocab(&vocab_json)?
-        } else {
-            vocab_txt_to_map(vocab_text)
+        let vocab = match format {
+            VocabFormat::Json => json_object_to_vocab(&parse_json(vocab_text)?)?,
+            VocabFormat::Text => vocab_txt_to_map(vocab_text),
         };
         Self::from_vocab_and_merges(vocab, parse_merges_txt(merges_text))
     }
@@ -255,49 +229,47 @@ impl BpeTokenizer {
         vocab_txt_path: &Path,
         merges_path: &Path,
     ) -> Result<Self, InferenceError> {
-        let vocab_text = fs::read_to_string(vocab_txt_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", vocab_txt_path.display()))
-        })?;
-        let merges_text = fs::read_to_string(merges_path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", merges_path.display()))
-        })?;
-        Self::from_vocab_texts(&vocab_text, &merges_text, false)
+        Self::from_vocab_files(vocab_txt_path, merges_path, VocabFormat::Text)
     }
 
     /// **Unstable**: load from Hugging Face tokenizer.json file.
     pub fn from_tokenizer_json(path: &Path) -> Result<Self, InferenceError> {
-        let text = fs::read_to_string(path).map_err(|e| {
-            InferenceError::Tokenizer(format!("failed to read {}: {e}", path.display()))
-        })?;
-        Self::from_tokenizer_json_str(&text)
+        Self::from_tokenizer_json_recording(path, &mut |_| {})
+    }
+
+    /// Observe the input that yielded the tokenizer without reopening its path.
+    #[doc(hidden)]
+    pub fn from_tokenizer_json_recording(
+        path: &Path,
+        observe: &mut dyn FnMut(&[u8]),
+    ) -> Result<Self, InferenceError> {
+        let text = crate::common::read_text_file(path)?;
+        let tokenizer = Self::from_tokenizer_json_str(&text)?;
+        observe(text.as_bytes());
+        Ok(tokenizer)
     }
 
     /// **Unstable**: load from a Hugging Face tokenizer.json string.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        if model_type != "BPE" {
-            return Err(InferenceError::Tokenizer(format!(
-                "expected BPE tokenizer.json model type, found {model_type:?}"
-            )));
-        }
-        validate_bpe_model_fields(&root)?;
+        Self::from_json(&parse_typed_json(text, "BPE")?)
+    }
+
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        validate_bpe_model_fields(root)?;
 
         let vocab =
-            json_object_to_vocab(json_path(&root, &["model", "vocab"]).ok_or_else(|| {
+            json_object_to_vocab(json_path(root, &["model", "vocab"]).ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
             })?)?;
 
-        let merges_value = json_path(&root, &["model", "merges"]).ok_or_else(|| {
+        let merges_value = json_path(root, &["model", "merges"]).ok_or_else(|| {
             InferenceError::Tokenizer("tokenizer.json missing model.merges".into())
         })?;
         let merges = parse_merges_json(merges_value)?;
-        let added = parse_added_tokens(&root);
-        let rendered_added = parse_rendered_added_tokens(&root);
-        let declared_added_ids = parse_added_token_ids(&root);
-        let ignore_merges = match json_path(&root, &["model", "ignore_merges"]) {
+        let added = parse_added_tokens(root);
+        let rendered_added = parse_rendered_added_tokens(root);
+        let declared_added_ids = parse_added_token_ids(root);
+        let ignore_merges = match json_path(root, &["model", "ignore_merges"]) {
             None | Some(JsonValue::Null) => false,
             Some(JsonValue::Bool(value)) => *value,
             Some(_) => {
@@ -320,7 +292,7 @@ impl BpeTokenizer {
             },
         )?;
 
-        match json_path(&root, &["model", "unk_token"]) {
+        match json_path(root, &["model", "unk_token"]) {
             Some(JsonValue::Null) => loading_inner(&mut tokenizer)?.unk_id = None,
             Some(JsonValue::String(unk_token)) => {
                 let inner = loading_inner(&mut tokenizer)?;
@@ -341,7 +313,7 @@ impl BpeTokenizer {
             }
         }
 
-        let pp = parse_post_processor_flags(&root);
+        let pp = parse_post_processor_flags(root);
         if pp.add_bos {
             let inner = loading_inner(&mut tokenizer)?;
             inner.add_bos = true;
@@ -365,16 +337,16 @@ impl BpeTokenizer {
                 loading_inner(&mut tokenizer)?.eos_id = Some(eos_id);
             }
         }
-        if let Some(pad_id) = declared_pad_id(&tokenizer.inner, &declared_added_ids, &root)? {
+        if let Some(pad_id) = declared_pad_id(&tokenizer.inner, &declared_added_ids, root)? {
             loading_inner(&mut tokenizer)?.pad_id = pad_id;
         }
 
-        validate_bpe_pretokenizer(&root)?;
-        if let Some(mode) = declared_pretokenize_mode(&root)? {
+        validate_bpe_pretokenizer(root)?;
+        if let Some(mode) = declared_pretokenize_mode(root)? {
             loading_inner(&mut tokenizer)?.pre_tokenize_mode = mode;
         }
-        loading_inner(&mut tokenizer)?.nfc = declares_nfc_normalizer(&root)?;
-        let normalized = parse_normalized_added_contents(&root)?;
+        loading_inner(&mut tokenizer)?.nfc = declares_nfc_normalizer(root)?;
+        let normalized = parse_normalized_added_contents(root)?;
         if !normalized.is_empty() {
             match_after_normalizing(loading_inner(&mut tokenizer)?, &normalized);
         }
@@ -432,16 +404,7 @@ impl BpeTokenizer {
             .copied()
             .filter(|id| !added_render.contains_key(id))
             .collect();
-        let mut merge_ranks: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        for (rank, (left, right)) in merges.into_iter().enumerate() {
-            // First occurrence defines the rank: merges are listed in priority
-            // order, so a duplicate pair must not demote it to a later rank.
-            merge_ranks
-                .entry(left)
-                .or_default()
-                .entry(right)
-                .or_insert(rank);
-        }
+        let merge_ranks = merge::build_ranks(merges);
 
         let mut special_tokens = added_tokens;
         // A zero-length special token would match at every position
@@ -557,40 +520,14 @@ impl BpeTokenizer {
         Ok(tokenizer)
     }
 
-    fn rebuilt_inner(&self) -> BpeInner {
-        BpeInner {
-            vocab: self.inner.vocab.clone(),
-            id_to_token: self.inner.id_to_token.clone(),
-            vocab_size: self.inner.vocab_size,
-            merges: self.inner.merges.clone(),
-            byte_encoder: self.inner.byte_encoder.clone(),
-            special_tokens: self.inner.special_tokens.clone(),
-            special_tokens_sorted: self.inner.special_tokens_sorted.clone(),
-            normalized_tokens: self.inner.normalized_tokens.clone(),
-            added_render: self.inner.added_render.clone(),
-            special_skip_ids: self.inner.special_skip_ids.clone(),
-            pad_id: self.inner.pad_id,
-            unk_id: self.inner.unk_id,
-            bos_id: self.inner.bos_id,
-            eos_id: self.inner.eos_id,
-            add_bos: self.inner.add_bos,
-            add_eos: self.inner.add_eos,
-            ignore_merges: self.inner.ignore_merges,
-            pre_tokenize_mode: self.inner.pre_tokenize_mode.clone(),
-            nfc: self.inner.nfc,
-            max_seq_len: self.inner.max_seq_len,
-            cache: self.inner.cache.clone(),
-            newline_boundary: self.inner.newline_boundary.clone(),
-        }
-    }
-
     /// **Unstable**: clone tokenizer with a new max sequence length.
     pub fn with_max_seq_len(&self, max_seq_len: usize) -> Self {
-        let mut inner = self.rebuilt_inner();
-        inner.max_seq_len = max_seq_len;
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.clone().into_limited(max_seq_len)
+    }
+
+    pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self
     }
 
     /// **Unstable**: clone tokenizer with a different unknown token.
@@ -599,7 +536,7 @@ impl BpeTokenizer {
     }
 
     fn with_unk_id(&self, unk_id: Option<u32>) -> Self {
-        let mut inner = self.rebuilt_inner();
+        let mut inner = self.inner.as_ref().clone();
         inner.unk_id = unk_id;
         Self {
             inner: Arc::new(inner),
@@ -613,7 +550,7 @@ impl BpeTokenizer {
     /// learned summary representation. Without it, last-token pooling grabs
     /// a random content token, producing poorly discriminative embeddings.
     pub fn with_add_eos(self) -> Self {
-        let mut inner = self.rebuilt_inner();
+        let mut inner = self.inner.as_ref().clone();
         inner.add_eos = true;
         Self {
             inner: Arc::new(inner),
@@ -622,7 +559,7 @@ impl BpeTokenizer {
 
     #[cfg(test)]
     fn with_eos_id(self, eos_id: u32) -> Self {
-        let mut inner = self.rebuilt_inner();
+        let mut inner = self.inner.as_ref().clone();
         inner.eos_id = Some(eos_id);
         Self {
             inner: Arc::new(inner),
@@ -631,7 +568,7 @@ impl BpeTokenizer {
 
     #[cfg(test)]
     fn with_pre_tokenize_mode(self, mode: PreTokenizeMode) -> Self {
-        let mut inner = self.rebuilt_inner();
+        let mut inner = self.inner.as_ref().clone();
         inner.pre_tokenize_mode = mode;
         Self {
             inner: Arc::new(inner),
@@ -1165,7 +1102,7 @@ impl BpeTokenizer {
     }
 
     fn encode_piece_to_ids(&self, encoded: &str, out: &mut Vec<u32>) {
-        let merged = self.bpe_merge(encoded);
+        let merged = merge::apply(&self.inner.merges, encoded.chars().map(|ch| ch.to_string()));
         for token in merged {
             if let Some(&id) = self.inner.vocab.get(token.as_str()) {
                 out.push(id);
@@ -1205,134 +1142,21 @@ impl BpeTokenizer {
         }
         out
     }
-
-    fn merge_rank(&self, left: &str, right: &str) -> Option<usize> {
-        self.inner
-            .merges
-            .get(left)
-            .and_then(|inner| inner.get(right))
-            .copied()
-    }
-
-    fn push_candidate(&self, nodes: &[BpeNode], heap: &mut BinaryHeap<Candidate>, left: usize) {
-        let Some(right) = nodes[left].next else {
-            return;
-        };
-        if !nodes[left].alive || !nodes[right].alive {
-            return;
-        }
-        let Some(rank) = self.merge_rank(nodes[left].token.as_str(), nodes[right].token.as_str())
-        else {
-            return;
-        };
-        heap.push(Candidate {
-            rank,
-            left,
-            right,
-            left_version: nodes[left].version,
-            right_version: nodes[right].version,
-        });
-    }
-
-    fn bpe_merge(&self, encoded: &str) -> Vec<String> {
-        let mut nodes: Vec<BpeNode> = encoded
-            .chars()
-            .enumerate()
-            .map(|(idx, ch)| BpeNode {
-                token: ch.to_string(),
-                prev: idx.checked_sub(1),
-                next: None,
-                alive: true,
-                version: 0,
-            })
-            .collect();
-
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        for idx in 0..nodes.len().saturating_sub(1) {
-            nodes[idx].next = Some(idx + 1);
-        }
-
-        let mut heap = BinaryHeap::new();
-        for idx in 0..nodes.len().saturating_sub(1) {
-            self.push_candidate(&nodes, &mut heap, idx);
-        }
-
-        while let Some(candidate) = heap.pop() {
-            if candidate.left >= nodes.len() || candidate.right >= nodes.len() {
-                continue;
-            }
-            let left = &nodes[candidate.left];
-            let right = &nodes[candidate.right];
-            if !left.alive
-                || !right.alive
-                || left.next != Some(candidate.right)
-                || left.version != candidate.left_version
-                || right.version != candidate.right_version
-            {
-                continue;
-            }
-
-            let right_next = nodes[candidate.right].next;
-            let right_token = nodes[candidate.right].token.clone();
-            nodes[candidate.left].token.push_str(right_token.as_str());
-            nodes[candidate.left].version = nodes[candidate.left].version.wrapping_add(1);
-            nodes[candidate.left].next = right_next;
-
-            if let Some(next) = right_next {
-                nodes[next].prev = Some(candidate.left);
-                // NOTE: do NOT bump next.version here — its *token* hasn't changed,
-                // only its prev pointer.  Bumping it would invalidate still-valid
-                // candidates (next, next.next) already in the priority queue.
-            }
-
-            nodes[candidate.right].alive = false;
-            nodes[candidate.right].version = nodes[candidate.right].version.wrapping_add(1);
-
-            if let Some(prev) = nodes[candidate.left].prev {
-                self.push_candidate(&nodes, &mut heap, prev);
-            }
-            self.push_candidate(&nodes, &mut heap, candidate.left);
-        }
-
-        let mut first = 0usize;
-        while first < nodes.len() && !nodes[first].alive {
-            first += 1;
-        }
-        if first >= nodes.len() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        let mut current = Some(first);
-        while let Some(idx) = current {
-            if nodes[idx].alive {
-                out.push(nodes[idx].token.clone());
-            }
-            current = nodes[idx].next;
-        }
-        out
-    }
 }
 
 impl Tokenizer for BpeTokenizer {
     fn embedding_settings(&self) -> Option<Vec<(String, crate::common::TokenizerPolicyValue)>> {
-        use crate::common::{TokenizerPolicyValue as V, report_id, report_tokens};
-        let mut settings = vec![
-            (
-                "max_seq_len".into(),
-                V::Unsigned(self.inner.max_seq_len as u64),
-            ),
-            (
-                "vocab_size".into(),
-                V::Unsigned(self.inner.id_to_token.len() as u64),
-            ),
-            ("program".into(), V::String("bpe-single-v3".into())),
+        use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
+        let mut settings = base_settings(
+            self.inner.max_seq_len,
+            self.inner.id_to_token.len(),
+            "bpe-single-v3",
+        );
+        settings.extend([
             ("ignore_merges".into(), V::Boolean(self.inner.ignore_merges)),
             ("add_bos".into(), V::Boolean(self.inner.add_bos)),
             ("add_eos".into(), V::Boolean(self.inner.add_eos)),
-        ];
+        ]);
         for (key, id) in [
             ("pad", Some(self.inner.pad_id)),
             ("unk", self.inner.unk_id),
@@ -1463,9 +1287,7 @@ fn parse_merges_txt(text: &str) -> Vec<(String, String)> {
     merges
 }
 
-/// Shared with the additive Gemma BPE path (`tokenizer::gemma_bpe`), which
-/// parses the same `tokenizer.json` `model.merges` shape but builds its own
-/// merge-rank table and pretokenization pipeline; see ADR-082 G17.
+/// Qwen and Gemma build independent rank tables from the same ordered syntax (ADR-082 G17).
 pub(crate) fn parse_merges_json(
     value: &JsonValue,
 ) -> Result<Vec<(String, String)>, InferenceError> {
