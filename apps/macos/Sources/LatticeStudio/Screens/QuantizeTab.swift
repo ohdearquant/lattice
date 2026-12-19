@@ -25,7 +25,7 @@ struct QuantizeTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Make a smaller model").font(Theme.Fonts.screenTitle)
-                if let model = store.targetModel, model.format == .bf16, !model.isEmbedding {
+                if let model = store.targetModel, model.canQuantize {
                     setup(model)
                 } else {
                     ContentUnavailableView {

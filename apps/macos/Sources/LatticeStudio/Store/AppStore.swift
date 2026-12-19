@@ -58,6 +58,17 @@ final class AppStore {
                            prompt: embedImageMode ? embedPrompt : "", lastToken: embedImageMode && embedLastToken)
     }
     private let saveSession: Bool
+    private let archiveDirectory: URL?
+    /// True when runs.json exists but could not be read. The file is then left unchanged and
+    /// runs from this session are kept in memory only.
+    private(set) var runArchiveUnreadable = false
+    private var pplArchiveUnreadable = false
+
+    var runHistoryNotice: String? {
+        runArchiveUnreadable
+            ? "Saved run history could not be read. Studio leaves the file unchanged and keeps this session's runs in memory only."
+            : nil
+    }
     var quantMethod: QuantMethod = .q4
     var quantSeed = String(0xC0FFEE)
     // The RUN CONTROLS / Decode inspector starts OPEN: the approved chat mockup docks it as a
@@ -209,15 +220,22 @@ final class AppStore {
 
     init(restoringSession: Bool = true) {
         saveSession = restoringSession
+        archiveDirectory = restoringSession ? Self.appSupportDir : nil
         guard restoringSession else { return }
-        runs = Self.loadRunArchive()
-        measuredPPL = Self.loadPPLArchive()
+        restoreArchives()
         // Reap trainer processes orphaned by a previous app crash or force-quit.
         // Done synchronously at init so no orphan can race with an immediately-launched run.
         let reaped = RunRegistry.reapOrphans()
         if reaped > 0 {
             print("[AppStore] reaped \(reaped) orphaned trainer process(es) from previous session")
         }
+    }
+
+    /// A store that saves its history in `archiveDirectory` instead of Application Support.
+    init(archiveDirectory: URL) {
+        saveSession = true
+        self.archiveDirectory = archiveDirectory
+        restoreArchives()
     }
 
     func onAppear() {
@@ -245,24 +263,37 @@ final class AppStore {
         return dir
     }
 
-    /// URL of the on-disk runs.json archive in the app's Application Support directory.
-    private static var runsArchiveURL: URL? {
-        appSupportDir?.appendingPathComponent("runs.json")
+    /// URL of the on-disk runs.json archive.
+    private var runsArchiveURL: URL? {
+        archiveDirectory?.appendingPathComponent("runs.json")
     }
 
-    /// Decode the persisted run archive from disk. Returns an empty array on any failure
-    /// (missing file, corrupt JSON, schema mismatch) — honest empty, never fabricated.
-    private static func loadRunArchive() -> [RunRecord] {
-        guard let url = runsArchiveURL,
-              let data = try? Data(contentsOf: url) else { return [] }
+    /// Reads a saved archive. A missing file reads as `empty`. A file that exists but cannot be
+    /// read or decoded returns nil, so the caller leaves it on disk unchanged.
+    nonisolated static func readArchive<Value: Decodable>(at url: URL?, empty: Value, decoder: JSONDecoder) -> Value? {
+        guard let url, FileManager.default.fileExists(atPath: url.path) else { return empty }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? decoder.decode(Value.self, from: data)
+    }
+
+    private func restoreArchives() {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([RunRecord].self, from: data)) ?? []
+        if let saved = Self.readArchive(at: runsArchiveURL, empty: [RunRecord](), decoder: decoder) {
+            runs = saved
+        } else {
+            runArchiveUnreadable = true
+        }
+        if let saved = Self.readArchive(at: pplArchiveURL, empty: [String: MeasuredPPL](), decoder: JSONDecoder()) {
+            measuredPPL = saved
+        } else {
+            pplArchiveUnreadable = true
+        }
     }
 
     /// Atomically write the finished run archive to disk. Call only with completed records.
     private func persistRunArchive() {
-        guard let url = Self.runsArchiveURL else { return }
+        guard !runArchiveUnreadable, let url = runsArchiveURL else { return }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = .prettyPrinted
@@ -272,18 +303,12 @@ final class AppStore {
 
     // MARK: PPL archive persistence
 
-    private static var pplArchiveURL: URL? {
-        appSupportDir?.appendingPathComponent("ppl.json")
-    }
-
-    private static func loadPPLArchive() -> [String: MeasuredPPL] {
-        guard let url = pplArchiveURL,
-              let data = try? Data(contentsOf: url) else { return [:] }
-        return (try? JSONDecoder().decode([String: MeasuredPPL].self, from: data)) ?? [:]
+    private var pplArchiveURL: URL? {
+        archiveDirectory?.appendingPathComponent("ppl.json")
     }
 
     func persistPPLArchive() {
-        guard let url = Self.pplArchiveURL else { return }
+        guard !pplArchiveUnreadable, let url = pplArchiveURL else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .prettyPrinted
         guard let data = try? encoder.encode(measuredPPL) else { return }
@@ -349,6 +374,13 @@ final class AppStore {
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
         if model.imageAlignment != nil || model.canEmbedText { embedImageMode = model.imageAlignment != nil }
         if !model.isEmbedding { chatSelectedModelName = model.name }
+    }
+
+    /// The library model a command argument names: a case-insensitive exact name match wins,
+    /// otherwise the first model whose name contains the text.
+    func commandTarget(_ argument: String) -> ModelInfo? {
+        let query = argument.lowercased()
+        return models.first { $0.name.lowercased() == query } ?? models.first { $0.name.lowercased().contains(query) }
     }
 
     /// Hold `model` resident in GPU memory without sending a prompt — backs the sidebar "Load"
