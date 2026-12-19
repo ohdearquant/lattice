@@ -83,7 +83,12 @@ fn scales_start_at_their_identity() {
     assert_eq!(residual_std(0.02, 0), Err(InitError::NoLayers));
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX, MAX_STD * 2.0] {
         assert!(init_tensor("w", 1, 4, bad).is_err(), "{bad}");
+        assert!(
+            matches!(residual_std(bad, 10), Err(InitError::BadStd(_))),
+            "{bad}"
+        );
     }
+    assert_eq!(residual_std(MAX_STD, 1), Ok(MAX_STD / 2f64.sqrt()));
 }
 
 #[test]
