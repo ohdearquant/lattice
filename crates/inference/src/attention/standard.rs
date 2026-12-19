@@ -72,7 +72,7 @@ pub mod bench_support {
     pub fn multi_head_attention_batched(
         hidden_states: &[f32],
         layer_weights: &TransformerLayerWeights<'_>,
-        fused_qkv_weight: &[f32],
+        fused_qkv_weight: &lattice_compute::forward::cpu::ProjectionWeight,
         fused_qkv_bias: &[f32],
         cu_seqlens: &[usize],
         hidden_size: usize,

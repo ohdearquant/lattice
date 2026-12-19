@@ -347,7 +347,9 @@ fn long_mask_is_rejected() {
 }
 
 /// The all-heads order: every head's scaled scores first, then the key mask
-/// and softmax over all heads in one call, then each head's context.
+/// and softmax over all heads in one call, then each head's context. The fused
+/// projection is the kernel's own; `ProjectionWeight`'s tests compare it with
+/// `matmul_bt`.
 ///
 /// With `strided`, the per-head products are issued as the macOS kernel issues
 /// them (strided BLAS over the fused rows, context written into its columns);
@@ -355,7 +357,7 @@ fn long_mask_is_rejected() {
 #[allow(clippy::too_many_arguments)]
 fn all_heads_reference(
     input: &[f32],
-    fused_weight: &[f32],
+    fused_weight: &ProjectionWeight,
     fused_bias: &[f32],
     output_weight: &[f32],
     output_bias: &[f32],
@@ -368,14 +370,7 @@ fn all_heads_reference(
 ) -> Vec<f32> {
     let row_width = 3 * hidden_size;
     let mut qkv = vec![0.0; seq_len * row_width];
-    matmul_bt(
-        input,
-        fused_weight,
-        &mut qkv,
-        seq_len,
-        hidden_size,
-        row_width,
-    );
+    fused_weight.matmul(input, &mut qkv, seq_len);
     add_bias(&mut qkv, fused_bias, row_width);
 
     let square = seq_len * seq_len;
@@ -527,6 +522,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
     };
     let fused_weight = weights[..3].concat();
     let fused_bias = biases[..3].concat();
+    let fused_projection = ProjectionWeight::from_rows(fused_weight, 3 * hidden_size, hidden_size);
 
     let max_seq_len = 37;
     let hidden: Vec<f32> = (0..max_seq_len * hidden_size)
@@ -548,7 +544,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         multi_head_attention_in_place(
             input,
             &layer,
-            &fused_weight,
+            &fused_projection,
             &fused_bias,
             &mask,
             seq_len,
@@ -561,7 +557,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         );
         let expected = all_heads_reference(
             input,
-            &fused_weight,
+            &fused_projection,
             &fused_bias,
             &weights[3],
             &biases[3],
@@ -583,7 +579,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         // bounds the kernel's products against plain contiguous ones.
         let plain = all_heads_reference(
             input,
-            &fused_weight,
+            &fused_projection,
             &fused_bias,
             &weights[3],
             &biases[3],
@@ -665,6 +661,8 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
     fused_qkv_bias.extend_from_slice(&query_bias_v);
     fused_qkv_bias.extend_from_slice(&key_bias_v);
     fused_qkv_bias.extend_from_slice(&value_bias_v);
+    let fused_qkv_projection =
+        ProjectionWeight::from_rows(fused_qkv_weight.clone(), 3 * hidden_size, hidden_size);
 
     let layer = AttentionProjections {
         query_weight: Tensor2D {
@@ -735,7 +733,7 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
     multi_head_attention_batched_fused_qkv(
         &hidden_states_packed,
         &layer,
-        &fused_qkv_weight,
+        &fused_qkv_projection,
         &fused_qkv_bias,
         &cu_seqlens,
         hidden_size,
@@ -856,7 +854,7 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
         multi_head_attention_batched_fused_qkv(
             inputs,
             &layer,
-            &fused_qkv_weight,
+            &fused_qkv_projection,
             &fused_qkv_bias,
             offsets,
             hidden_size,
@@ -952,6 +950,8 @@ fn nan_in_one_packed_segment_does_not_leak_into_a_sibling_segment() {
         .copied()
         .collect();
     let fused_qkv_bias: Vec<f32> = vec![0.0; 3 * hidden_size];
+    let fused_qkv_weight =
+        ProjectionWeight::from_rows(fused_qkv_weight, 3 * hidden_size, hidden_size);
 
     let layer = AttentionProjections {
         query_weight: Tensor2D {
