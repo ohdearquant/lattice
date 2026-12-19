@@ -188,6 +188,13 @@ pub(super) struct StepProfile {
     pub(super) gpu_gdn_mixer_us: u128,
     pub(super) gpu_gqa_attn_us: u128,
     pub(super) gpu_mlp_us: u128,
+    // GPU-side spans (GPUStartTime to GPUEndTime) of the same per-group command buffers, in
+    // milliseconds. Unlike the fields above they exclude commit and completion latency.
+    pub(super) gpu_span_gdn_mixer_ms: f64,
+    pub(super) gpu_span_gqa_attn_ms: f64,
+    pub(super) gpu_span_mlp_ms: f64,
+    pub(super) gpu_span_lm_head_ms: f64,
+    pub(super) gpu_span_buffers: usize,
 }
 
 #[cfg(test)]

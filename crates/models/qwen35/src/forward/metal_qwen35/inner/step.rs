@@ -321,9 +321,14 @@ impl MetalQwen35State {
         let queue = self.engine.queue.clone();
 
         if decode_profiling {
+            let gpu_span_ms = |command: &metal::CommandBufferRef| {
+                lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(command)
+                    .unwrap_or(f64::NAN)
+            };
             // Per-group command-buffer split path (LATTICE_DECODE_PROFILE=1).
             // Each layer gets its own command buffer committed and waited before the next.
-            // GPU time = Instant::now() wraps commit()+wait_until_completed() per layer.
+            // GPU time = Instant::now() wraps commit()+wait_until_completed() per layer;
+            // the span table reads each buffer's own GPU start and end times instead.
             // This serializes cross-kernel GPU pipelining; absolute throughput is lower
             // than the fused path.
             for layer_i in 0..cfg.num_hidden_layers {
@@ -374,6 +379,8 @@ impl MetalQwen35State {
                         layer_cmd.wait_until_completed();
                     }
                     prof.gpu_gdn_mixer_us += t_mixer.elapsed().as_micros();
+                    prof.gpu_span_gdn_mixer_ms += gpu_span_ms(layer_cmd);
+                    prof.gpu_span_buffers += 1;
                 } else {
                     // Attn-only (no MLP): measures pure GQA attention cost.
                     self.encode_gqa_layer(
@@ -406,10 +413,14 @@ impl MetalQwen35State {
                         layer_cmd.wait_until_completed();
                     }
                     prof.gpu_gqa_attn_us += t_attn.elapsed().as_micros();
+                    prof.gpu_span_gqa_attn_ms += gpu_span_ms(layer_cmd);
+                    prof.gpu_span_buffers += 1;
                 }
                 let mut mlp_cmd = queue.new_command_buffer();
                 let mlp_enc = mlp_cmd.new_compute_command_encoder();
                 let mut norm_gpu_us = 0;
+                let mut norm_span_ms = 0.0f64;
+                let mut norm_buffers = 0usize;
                 let mlp_enc = self.encode_mlp_block(
                     mlp_enc,
                     compact_idx,
@@ -436,6 +447,8 @@ impl MetalQwen35State {
                             mlp_cmd.wait_until_completed();
                         }
                         norm_gpu_us += t_norm.elapsed().as_micros();
+                        norm_span_ms += gpu_span_ms(mlp_cmd);
+                        norm_buffers += 1;
                         let next_cmd = queue.new_command_buffer();
                         mlp_cmd = next_cmd;
                         next_cmd.new_compute_command_encoder()
@@ -458,6 +471,8 @@ impl MetalQwen35State {
                     mlp_cmd.wait_until_completed();
                 }
                 prof.gpu_mlp_us += norm_gpu_us + t_mlp.elapsed().as_micros();
+                prof.gpu_span_mlp_ms += norm_span_ms + gpu_span_ms(mlp_cmd);
+                prof.gpu_span_buffers += norm_buffers + 1;
                 // Keep legacy aggregates for backward compat with existing tooling.
                 prof.gpu_gdn_us = prof.gpu_gdn_mixer_us;
                 prof.gpu_gqa_us = prof.gpu_gqa_attn_us;
@@ -489,6 +504,8 @@ impl MetalQwen35State {
                 head_cmd.wait_until_completed();
             }
             prof.gpu_lm_head_us += t_gpu.elapsed().as_micros();
+            prof.gpu_span_lm_head_ms += gpu_span_ms(head_cmd);
+            prof.gpu_span_buffers += 1;
             // SAFETY: every command buffer of this token has completed.
             unsafe { publish_moe_device_routes() };
 
@@ -526,6 +543,33 @@ impl MetalQwen35State {
             );
             eprintln!(
                 "  NOTE: GPU time under serialized per-group command buffers (2 buffers per dense layer, 3 per MoE layer, plus 1 for lm_head). Absolute throughput is lower than the fused path."
+            );
+            let span_us = |ms: f64| ms * 1_000.0;
+            eprintln!(
+                "[DECODE_PROFILE] step {position}: gpu_span_us={:.1} command_buffers={} [GPU start to end of each buffer, without commit or completion latency]",
+                span_us(
+                    prof.gpu_span_gdn_mixer_ms
+                        + prof.gpu_span_gqa_attn_ms
+                        + prof.gpu_span_mlp_ms
+                        + prof.gpu_span_lm_head_ms
+                ),
+                prof.gpu_span_buffers
+            );
+            eprintln!(
+                "  gdn_mixer_span: {:>10.1} µs",
+                span_us(prof.gpu_span_gdn_mixer_ms)
+            );
+            eprintln!(
+                "  gqa_attn_span:  {:>10.1} µs",
+                span_us(prof.gpu_span_gqa_attn_ms)
+            );
+            eprintln!(
+                "  mlp_span:       {:>10.1} µs",
+                span_us(prof.gpu_span_mlp_ms)
+            );
+            eprintln!(
+                "  lm_head_span:   {:>10.1} µs",
+                span_us(prof.gpu_span_lm_head_ms)
             );
 
             debug_assert_eq!(
