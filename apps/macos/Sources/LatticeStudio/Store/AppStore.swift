@@ -376,6 +376,13 @@ final class AppStore {
         if !model.isEmbedding { chatSelectedModelName = model.name }
     }
 
+    /// The library model a command argument names: a case-insensitive exact name match wins,
+    /// otherwise the first model whose name contains the text.
+    func commandTarget(_ argument: String) -> ModelInfo? {
+        let query = argument.lowercased()
+        return models.first { $0.name.lowercased() == query } ?? models.first { $0.name.lowercased().contains(query) }
+    }
+
     /// Hold `model` resident in GPU memory without sending a prompt — backs the sidebar "Load"
     /// pill. Forces GPU + flips the Chat target so the runtime pill, sidebar dot, and Chat all
     /// reflect the newly-resident model. No-op if a session for this exact model is already warm.

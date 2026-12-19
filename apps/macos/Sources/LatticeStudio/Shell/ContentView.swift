@@ -47,8 +47,8 @@ struct ContentView: View {
     // working model first, so `chat qwen3` opens Chat already pointed at that model.
     private func handleCommand(_ cmd: String, _ args: [String]) {
         func retarget() {
-            guard let arg = args.first(where: { !$0.isEmpty })?.lowercased() else { return }
-            if let m = store.models.first(where: { $0.name.lowercased().contains(arg) }) {
+            guard let arg = args.first(where: { !$0.isEmpty }) else { return }
+            if let m = store.commandTarget(arg) {
                 store.selectSidebarModel(m)
             }
         }
