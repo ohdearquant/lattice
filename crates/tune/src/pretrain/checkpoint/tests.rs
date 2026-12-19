@@ -199,9 +199,11 @@ fn save<const S: usize>(
         run,
         trainer,
         &cursor,
+        bound.split(),
         serving(&run.shape),
         TOKENIZER,
     )
+    .map(|saved| saved.dir)
 }
 
 /// A parent holding one generation saved after three of the small run's updates,
@@ -704,7 +706,9 @@ fn save_refuses_before_writing_anything() {
     ] {
         assert!(
             matches!(
-                save_checkpoint(&parent, name, &run, &trainer, &cursor, CONFIG, TOKENIZER),
+                save_checkpoint(
+                    &parent, name, &run, &trainer, &cursor, &split, CONFIG, TOKENIZER
+                ),
                 Err(CheckpointError::BadName(_))
             ),
             "{name:?}"
@@ -715,29 +719,35 @@ fn save_refuses_before_writing_anything() {
     earlier.next = 0;
     earlier.committed_labels = 9;
     assert!(matches!(
-        save_checkpoint(&parent, "g", &run, &trainer, &earlier, CONFIG, TOKENIZER),
+        save_checkpoint(&parent, "g", &run, &trainer, &earlier, &split, CONFIG, TOKENIZER),
         Err(CheckpointError::Mismatch(m)) if m.contains("cursor")
     ));
     let mut other = run.clone();
     other.train.clip = 0.06;
     assert!(matches!(
-        save_checkpoint(&parent, "g", &other, &trainer, &cursor, CONFIG, TOKENIZER),
+        save_checkpoint(
+            &parent, "g", &other, &trainer, &cursor, &split, CONFIG, TOKENIZER
+        ),
         Err(CheckpointError::Mismatch("the optimizer settings"))
     ));
     let mut other = run.clone();
     other.windows = 4;
     assert!(matches!(
-        save_checkpoint(&parent, "g", &other, &trainer, &cursor, CONFIG, TOKENIZER),
+        save_checkpoint(
+            &parent, "g", &other, &trainer, &cursor, &split, CONFIG, TOKENIZER
+        ),
         Err(CheckpointError::Mismatch("the sampler"))
     ));
     assert!(matches!(
-        save_checkpoint(&parent, "g", &run, &trainer, &cursor, CONFIG, b"{}"),
+        save_checkpoint(&parent, "g", &run, &trainer, &cursor, &split, CONFIG, b"{}"),
         Err(CheckpointError::Mismatch("the tokenizer"))
     ));
     let mut other = run.clone();
     other.config_sha256 = sha256(b"{}");
     assert!(matches!(
-        save_checkpoint(&parent, "g", &other, &trainer, &cursor, CONFIG, TOKENIZER),
+        save_checkpoint(
+            &parent, "g", &other, &trainer, &cursor, &split, CONFIG, TOKENIZER
+        ),
         Err(CheckpointError::Mismatch("the serving configuration"))
     ));
     for config in [&b"[]"[..], b"{", b"\"text\"", b""] {
@@ -745,7 +755,9 @@ fn save_refuses_before_writing_anything() {
         other.config_sha256 = sha256(config);
         assert!(
             matches!(
-                save_checkpoint(&parent, "g", &other, &trainer, &cursor, config, TOKENIZER),
+                save_checkpoint(
+                    &parent, "g", &other, &trainer, &cursor, &split, config, TOKENIZER
+                ),
                 Err(CheckpointError::Malformed(
                     "config.json is not a JSON object"
                 ))
@@ -755,10 +767,15 @@ fn save_refuses_before_writing_anything() {
     }
     assert!(entries(&parent).is_empty());
 
-    save_checkpoint(&parent, "g", &run, &trainer, &cursor, CONFIG, TOKENIZER).expect("save");
+    save_checkpoint(
+        &parent, "g", &run, &trainer, &cursor, &split, CONFIG, TOKENIZER,
+    )
+    .expect("save");
     let before = entries(&parent);
     assert!(matches!(
-        save_checkpoint(&parent, "g", &run, &trainer, &cursor, CONFIG, TOKENIZER),
+        save_checkpoint(
+            &parent, "g", &run, &trainer, &cursor, &split, CONFIG, TOKENIZER
+        ),
         Err(CheckpointError::Exists(_))
     ));
     assert_eq!(entries(&parent), before);
@@ -866,7 +883,9 @@ fn a_serving_configuration_that_does_not_describe_the_model_is_refused() {
     let attempt = |name: &str, config: &[u8]| {
         let mut other = run.clone();
         other.config_sha256 = sha256(config);
-        save_checkpoint(&parent, name, &other, &trainer, &cursor, config, TOKENIZER)
+        save_checkpoint(
+            &parent, name, &other, &trainer, &cursor, &split, config, TOKENIZER,
+        )
     };
 
     // The control: the fixture rendered again with nothing changed is accepted.
@@ -980,6 +999,95 @@ fn a_serving_configuration_that_does_not_describe_the_model_is_refused() {
 }
 
 #[test]
+fn a_save_hashes_every_shard_again_and_reports_the_time() {
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    let run = small_run(&split);
+    let (mut bound, mut trainer) = start::<4>(&split, &run);
+    assert_eq!(advance(&mut trainer, &mut bound, Some(1)).len(), 1);
+    let cursor = bound.cursor(run.train.budget).expect("cursor");
+    let parent = dir.path().join("checkpoints");
+    fs::create_dir(&parent).expect("parent");
+
+    let saved = save_checkpoint(
+        &parent, "g", &run, &trainer, &cursor, &split, CONFIG, TOKENIZER,
+    )
+    .expect("save");
+    assert_eq!(saved.dir, parent.join("g"));
+    assert_eq!(saved.shards_verified, split.len());
+    assert!(split.len() > 1);
+
+    // A split that is not the cursor's, here one shard short, is refused first.
+    assert!(matches!(
+        save_checkpoint(
+            &parent,
+            "h",
+            &run,
+            &trainer,
+            &cursor,
+            &split[1..],
+            CONFIG,
+            TOKENIZER
+        ),
+        Err(CheckpointError::Mismatch("the shards"))
+    ));
+    assert!(!parent.join("h").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shard_changed_after_it_was_opened_refuses_the_save() {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let split = fixture(dir.path());
+    let run = small_run(&split);
+    let (mut bound, mut trainer) = start::<4>(&split, &run);
+    assert_eq!(advance(&mut trainer, &mut bound, Some(1)).len(), 1);
+    let cursor = bound.cursor(run.train.budget).expect("cursor");
+    let parent = dir.path().join("checkpoints");
+    fs::create_dir(&parent).expect("parent");
+
+    // Rewrite one byte of the last shard's payload in place; the mapping sees it.
+    let changed = split.last().expect("a shard");
+    let path = changed.path().to_path_buf();
+    let len = fs::metadata(&path).expect("metadata").len();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("writable");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("open");
+    let at = len - 33;
+    file.seek(SeekFrom::Start(at)).expect("seek");
+    let mut byte = [0u8; 1];
+    std::io::Read::read_exact(&mut file, &mut byte).expect("read");
+    file.seek(SeekFrom::Start(at)).expect("seek");
+    file.write_all(&[byte[0] ^ 0x01]).expect("write");
+    file.sync_all().expect("sync");
+    drop(file);
+
+    let expected = hex(&changed.shard_sha256());
+    match save_checkpoint(
+        &parent, "g", &run, &trainer, &cursor, &split, CONFIG, TOKENIZER,
+    ) {
+        Err(CheckpointError::ShardChanged {
+            path: named,
+            expected: e,
+            found,
+        }) => {
+            assert_eq!(named, path);
+            assert_eq!(e, expected);
+            assert_ne!(found, expected);
+            assert_eq!(found.len(), 64);
+        }
+        other => panic!("expected a changed shard, got {other:?}"),
+    }
+    assert!(entries(&parent).is_empty());
+}
+
+#[test]
 fn per_layer_lists_of_another_length_are_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let split = fixture(dir.path());
@@ -992,7 +1100,9 @@ fn per_layer_lists_of_another_length_are_refused() {
     let attempt = |name: &str, config: &[u8]| {
         let mut other = run.clone();
         other.config_sha256 = sha256(config);
-        save_checkpoint(&parent, name, &other, &trainer, &cursor, config, TOKENIZER)
+        save_checkpoint(
+            &parent, name, &other, &trainer, &cursor, &split, config, TOKENIZER,
+        )
     };
 
     // The control: a mask with one kept entry per layer is accepted.
