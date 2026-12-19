@@ -317,6 +317,27 @@ fn finite_inputs_whose_gradient_overflows_are_refused() {
     assert!(grads.d_h.iter().chain(&grads.d_w).all(|v| v.is_finite()));
 }
 
+#[test]
+fn a_large_logit_keeps_its_normalization_term() {
+    let h = [1.0e8f32];
+    let w = [1.0f32, 1.0];
+    let grads = chunked_cross_entropy(&h, &w, &[0], &[true], 1, 1, 2, Tile { rows: 1, cols: 1 })
+        .expect("finite");
+    let ln2 = std::f32::consts::LN_2;
+    assert!(
+        (grads.nll_sum - ln2).abs() <= 1e-6,
+        "loss {}",
+        grads.nll_sum
+    );
+    assert!(grads.d_h[0].abs() <= 1e-6, "d_h {}", grads.d_h[0]);
+    for (got, want) in grads.d_w.iter().zip([-5.0e7f32, 5.0e7]) {
+        assert!(
+            (got - want).abs() <= 5.0e7 * 1e-6,
+            "d_w {got} against {want}"
+        );
+    }
+}
+
 const R: usize = 4;
 const D_IN: usize = 5;
 const D_OUT: usize = 6;
