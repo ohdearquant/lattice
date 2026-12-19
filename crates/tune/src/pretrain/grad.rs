@@ -39,13 +39,13 @@ pub enum GradError {
 struct Partial {
     grad: Vec<f32>,
     loss: f32,
-    valid: u64,
 }
 
 /// The summed partials of one update.
 #[derive(Debug, Clone)]
 pub struct GradAccumulator {
     len: usize,
+    valid: u64,
     partials: BTreeMap<u64, Partial>,
 }
 
@@ -65,6 +65,7 @@ impl GradAccumulator {
     pub fn new(len: usize) -> Self {
         Self {
             len,
+            valid: 0,
             partials: BTreeMap::new(),
         }
     }
@@ -98,15 +99,13 @@ impl GradAccumulator {
         if !raw_grad.iter().all(|value| value.is_finite()) {
             return Err(GradError::NonFinite("a gradient"));
         }
-        self.valid()?
-            .checked_add(valid)
-            .ok_or(GradError::Overflow)?;
+        let total = self.valid.checked_add(valid).ok_or(GradError::Overflow)?;
+        self.valid = total;
         self.partials.insert(
             ordinal,
             Partial {
                 grad: raw_grad.to_vec(),
                 loss: loss_sum,
-                valid,
             },
         );
         Ok(())
@@ -114,10 +113,7 @@ impl GradAccumulator {
 
     /// The scored targets added so far.
     pub fn valid(&self) -> Result<u64, GradError> {
-        self.partials
-            .values()
-            .try_fold(0u64, |total, partial| total.checked_add(partial.valid))
-            .ok_or(GradError::Overflow)
+        Ok(self.valid)
     }
 
     /// Fold the partials in ordinal order and divide by the scored targets.
