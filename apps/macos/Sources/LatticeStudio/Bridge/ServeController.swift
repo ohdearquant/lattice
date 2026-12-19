@@ -186,6 +186,11 @@ final class ServeController {
             onChange?()
             return false
         }
+        if let refusal = LatticeBridge.generationRefusal(for: model.path) {
+            lastError = refusal
+            onChange?()
+            return false
+        }
         stop()
         let args = arguments(for: model, embedding: embedding)
         guard let (h, spec) = launch(args) else {
