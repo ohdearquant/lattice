@@ -109,6 +109,14 @@ fn documents_round_trip_with_their_separators() {
 }
 
 #[test]
+fn the_finished_shard_is_read_only_for_its_owner_alone() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (path, _) = build(dir.path(), "mode", &[&[10, 11]]);
+    let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+    assert_eq!(mode & 0o777, 0o400);
+}
+
+#[test]
 fn every_truncation_and_appended_junk_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
     let (path, reader) = build(dir.path(), "whole", &[&[10, 11, 12, 13, 14, 15]]);
