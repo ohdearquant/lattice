@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I would like that to remain open source.” — project owner
+Requirement: the pretraining work stays open source.
 
 The [pretraining plan](INDEX.md#pretraining-plan-labels) §2a requires human clearance before training. A reversible token file can expose a whole book. Review the text, tokenizer, weights, samples and data release separately from the Rust code.
 

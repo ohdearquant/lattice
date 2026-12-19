@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I would like us to have the pre-training infrastructure though. I kind of want everything we need in order to build that in future.” — project owner
+Requirement: pretraining infrastructure in Rust inside lattice, built before any training run.
 
 D6 and K1 need random windows over a corpus larger than a minibatch. A shuffled read must detect a bad index or a different tokenizer before any optimizer update.
 

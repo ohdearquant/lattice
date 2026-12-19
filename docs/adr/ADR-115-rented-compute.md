@@ -6,7 +6,7 @@
 
 ## Context
 
-> “we can add cuda backend as needed for pre-training, since those almost always rely on renting for time being” — project owner
+Requirement: a CUDA backend may be added where pretraining needs it, because pretraining runs on rented GPUs for now.
 
 The first model must prove a reusable rental path. A peak FLOP rate omits small products, replay, masks, memory traffic and host synchronization. A standalone WGPU GEMM allocates and reads back buffers. The GPU AdamW entry reports missing bindings.
 

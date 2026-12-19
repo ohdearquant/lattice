@@ -146,6 +146,8 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 
 ## pretraining (ADR-108 to ADR-117)
 
+These ADRs cover pretraining only. Post-training and RL infrastructure are separate, later ADR sets.
+
 | ADR                                  | Title                                                     | Status                | Relates to                |
 | ------------------------------------ | --------------------------------------------------------- | --------------------- | ------------------------- |
 | [108](ADR-108-corpus-rights.md)      | Rights review for the English prose corpus                | Proposed (2026-12-19) |                           |

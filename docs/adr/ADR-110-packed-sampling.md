@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I want to add pre-training, post-training and rl infra into lattice” — project owner
+Requirement: pretraining, post-training and RL infrastructure in lattice. This ADR covers the pretraining part only; post-training and RL are separate, later ADR sets.
 
 D12 defines which positions are served. The trainer also needs a label count and a restart point that survives worker replacement.
 

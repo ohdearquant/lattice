@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I would like us to have the pre-training infrastructure though.” — project owner
+Requirement: pretraining infrastructure in Rust inside lattice, built before any training run.
 
 K1 must preserve long documents and consume T1’s exact encoding. The supervised `load_jsonl` tokenizes fields separately, appends EOS and skips overlength examples [1]. That changes D12 coverage.
 

@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I would like us to have the pre-training infrastructure though. I kind of want everything we need in order to build that in future.” — project owner
+Requirement: pretraining infrastructure in Rust inside lattice, built before any training run.
 
 The LoRA optimizer corrects bias per key. Scratch training can share a clock only while every physical tensor participates in every committed update.
 

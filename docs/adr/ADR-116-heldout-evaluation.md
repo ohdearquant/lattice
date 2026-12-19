@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I would like that to remain open source.” — project owner
+Requirement: the pretraining work stays open source.
 
 A falling batch loss cannot establish that a model learned held-out prose, survives restart or serves through the Mac loader. Freeze the evaluation plan, reference models and data identities before the first update.
 

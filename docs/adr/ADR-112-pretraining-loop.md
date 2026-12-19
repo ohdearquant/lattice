@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I want to add pre-training, post-training and rl infra into lattice” — project owner
+Requirement: pretraining, post-training and RL infrastructure in lattice. This ADR covers the pretraining part only; post-training and RL are separate, later ADR sets.
 
 The LoRA loop updates one sample at a time. Its attention backward omits base-weight gradients. Scratch training needs all weights at one version across uneven batches.
 

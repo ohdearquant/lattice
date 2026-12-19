@@ -6,7 +6,7 @@
 
 ## Context
 
-> “I would like us to have the pre-training infrastructure though. I kind of want everything we need in order to build that in future.” — project owner
+Requirement: pretraining infrastructure in Rust inside lattice, built before any training run.
 
 A saved model can serve while its next training update is irreproducible. The existing adapter state binds data, configuration and adapter bytes. Full training also requires the exact sampler position and numerical execution plan.
 
