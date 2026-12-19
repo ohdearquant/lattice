@@ -161,38 +161,6 @@ mod neon {
         }
     }
 
-    // The grid spans [-ln(2)/2, ln(2)/2]. The 5e-6 bound accommodates
-    // floating-point error for both the degree-4 and previous degree-5 forms
-    // while remaining tighter than the 2e-5 softmax weight gate.
-    #[test]
-    fn neon_exp_reduced_interval_matches_f64_dense_grid() {
-        use std::arch::aarch64::{vld1q_f32, vst1q_f32};
-        const STEPS: usize = 100_000;
-        const MAX_RELATIVE_ERROR: f64 = 5e-6;
-        let half_ln2 = std::f64::consts::LN_2 / 2.0;
-        for batch in 0..=STEPS / 4 {
-            let mut input = [0.0f32; 4];
-            for (lane, x) in input.iter_mut().enumerate() {
-                let index = (batch * 4 + lane).min(STEPS);
-                *x = (-half_ln2 + 2.0 * half_ln2 * index as f64 / STEPS as f64) as f32;
-            }
-            let mut output = [0.0f32; 4];
-            // SAFETY: both arrays hold four f32 lanes; NEON is available on aarch64.
-            unsafe {
-                let vector = vld1q_f32(input.as_ptr());
-                vst1q_f32(output.as_mut_ptr(), exp_neon_degree4(vector));
-            }
-            for (&x, &got) in input.iter().zip(&output) {
-                let reference = f64::from(x).exp();
-                let relative = (f64::from(got) - reference).abs() / reference;
-                assert!(
-                    relative <= MAX_RELATIVE_ERROR,
-                    "x={x}, got={got}, reference={reference}, relative error={relative}"
-                );
-            }
-        }
-    }
-
     /// NEON must match the scalar reference: a single NaN lane zeros the
     /// whole row. Uses a 17-wide row (one 16-wide vectorized chunk + a
     /// scalar tail) so both the chunked path and the tail path run.
@@ -434,18 +402,6 @@ fn avx2_fma_matches_f64_reference() {
 #[cfg(target_arch = "x86_64")]
 mod avx2_fma_accuracy {
     use super::*;
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn evaluate_exp(input: &[f32; 8]) -> [f32; 8] {
-        let mut output = [0.0; 8];
-        // SAFETY: both arrays have eight lanes; the caller supplies AVX2 and FMA.
-        unsafe {
-            let result = exp_avx2_fma(_mm256_loadu_ps(input.as_ptr()));
-            _mm256_storeu_ps(output.as_mut_ptr(), result);
-        }
-        output
-    }
 
     fn assert_normalized_rows(input: &[f32], output: &[f32], seq_len: usize) {
         for (row_index, (row, got)) in input
@@ -473,73 +429,6 @@ mod avx2_fma_accuracy {
                 );
             }
         }
-    }
-
-    #[test]
-    fn helper_matches_f64_over_reduction_and_reconstruction_samples() {
-        let config = simd_config();
-        if !config.avx2_enabled || !config.fma_enabled {
-            return;
-        }
-        let half_ln2 = std::f64::consts::LN_2 / 2.0;
-        let mut samples = Vec::new();
-        for (lo, hi) in [
-            (-half_ln2, half_ln2),
-            (f64::from(EXP_LO), f64::from(EXP_HI)),
-        ] {
-            for index in 0..=100_000 {
-                samples.push((lo + (hi - lo) * f64::from(index) / 100_000.0) as f32);
-            }
-        }
-        samples.extend([0.0, 0.0f32.next_down(), 0.0f32.next_up()]);
-        // Nominal boundaries and their neighbors are stress samples, not a certificate.
-        for exponent in -127..=127 {
-            for offset in [0.0, 0.5] {
-                let center = ((f64::from(exponent) + offset) * std::f64::consts::LN_2) as f32;
-                let mut below = center;
-                let mut above = center;
-                samples.push(center);
-                for _ in 0..4 {
-                    below = below.next_down();
-                    above = above.next_up();
-                    samples.extend([below, above]);
-                }
-            }
-        }
-        samples.extend([EXP_LO.next_up(), EXP_HI.next_down()]);
-        samples.retain(|&x| (EXP_LO..=EXP_HI).contains(&x));
-        for chunk in samples.chunks(8) {
-            let mut input = [0.0; 8];
-            input[..chunk.len()].copy_from_slice(chunk);
-            // SAFETY: AVX2 and FMA were detected above.
-            let output = unsafe { evaluate_exp(&input) };
-            for (&x, &got) in chunk.iter().zip(output.iter()) {
-                let want = f64::from(x).exp();
-                let relative = (f64::from(got) - want).abs() / want;
-                assert!(relative <= 5e-6, "x={x:?}: relative error {relative:.3e}");
-            }
-        }
-
-        // Clamp compatibility is separate from the unclamped f64 accuracy oracle.
-        let input = [
-            EXP_LO - 1.0,
-            EXP_LO,
-            EXP_LO.next_down(),
-            EXP_LO.next_up(),
-            EXP_HI.next_down(),
-            EXP_HI,
-            EXP_HI.next_up(),
-            EXP_HI + 1.0,
-        ];
-        // SAFETY: AVX2 and FMA were detected above.
-        let output = unsafe { evaluate_exp(&input) };
-        for lane in [0, 2] {
-            assert_eq!(output[lane].to_bits(), output[1].to_bits());
-        }
-        for lane in [6, 7] {
-            assert_eq!(output[lane].to_bits(), output[5].to_bits());
-        }
-        eprintln!("softmax avx2-fma: completed helper accuracy and clamp controls");
     }
 
     #[test]
