@@ -503,6 +503,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_inside_the_rows_scored_together_returns_the_stop_and_no_scores() {
+        let model =
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
+        assert_eq!(model.config().num_hidden_layers, 4);
+        let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
+        // One check before the preparation, one per layer of the shared prefix
+        // (calls 2 to 5), one before the single scoring call (6), then one per
+        // layer of the rows scored together: the eighth call falls inside it.
+        let calls = Cell::new(0);
+        let mut runtime = QwenCpuRuntime::new(&model);
+        assert_eq!(
+            score_rows_within(&mut runtime, &shared, None, &mut hang_up_on(8, &calls)),
+            ScoreEnd::HungUp
+        );
+        assert_eq!(calls.get(), 8);
+        let limit = Duration::from_millis(500);
+        let calls = Cell::new(0);
+        let mut runtime = QwenCpuRuntime::new(&model);
+        let end = score_rows_within(&mut runtime, &shared, Some(limit), &mut || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 8 {
+                std::thread::sleep(limit + Duration::from_millis(100));
+            }
+            false
+        });
+        assert_eq!(end, ScoreEnd::TimeLimit(limit));
+        assert_eq!(calls.get(), 8);
+    }
+
+    #[test]
     fn a_prefix_the_model_refuses_fails_the_request() {
         let model =
             lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
