@@ -68,6 +68,15 @@ pub enum DataError {
     /// A cursor does not belong to this sampler and split.
     #[error("the cursor's {0} does not match")]
     CursorMismatch(&'static str),
+    /// The position is past the windows the label budget assigns, so no cursor is
+    /// written for it.
+    #[error("run window {run_window} is past the {budget_windows} windows the budget assigns")]
+    PastBudget {
+        /// The run-wide window number `eM + q` of the position.
+        run_window: u128,
+        /// The windows the budget assigns, `ceil(T / (S - 1))`.
+        budget_windows: u64,
+    },
 }
 
 /// The permutation of `windows` window indices served in `epoch`.
@@ -374,8 +383,18 @@ impl<const S: usize> BoundSampler<'_, S> {
         Ok(after - before)
     }
 
-    /// The cursor at the current position under a budget of `budget` labels.
+    /// The cursor at the current position under a budget of `budget` labels. A
+    /// position past the windows the budget assigns is refused, the same bound
+    /// [`PackedSampler::resume`] checks, so every cursor written here resumes.
     pub fn cursor(&self, budget: u64) -> Result<SamplerCursor, DataError> {
+        let budget_windows = self.budget_windows(budget)?;
+        let run_window = self.global(self.cursor)?;
+        if run_window > u128::from(budget_windows) {
+            return Err(DataError::PastBudget {
+                run_window,
+                budget_windows,
+            });
+        }
         Ok(SamplerCursor {
             version: ORDER_VERSION,
             shards: self.split.iter().map(ShardReader::shard_sha256).collect(),
