@@ -217,6 +217,50 @@ fn every_flagged_pair_needs_exactly_one_kind_of_decision() {
         ),
         Err(FamilyError::BadExclusion("e1".to_owned()))
     );
+    assert_eq!(
+        families(
+            &LINKED,
+            &found,
+            &[
+                Review {
+                    first: "f1",
+                    second: "f2",
+                    exclude: Some("f1"),
+                },
+                Review {
+                    first: "f2",
+                    second: "f1",
+                    exclude: Some("f2"),
+                },
+            ],
+        ),
+        Err(FamilyError::DuplicateReview(
+            "f1".to_owned(),
+            "f2".to_owned()
+        ))
+    );
+    assert_eq!(
+        families(
+            &LINKED,
+            &found,
+            &[
+                Review {
+                    first: "f1",
+                    second: "f2",
+                    exclude: None,
+                },
+                Review {
+                    first: "f1",
+                    second: "f2",
+                    exclude: None,
+                },
+            ],
+        ),
+        Err(FamilyError::DuplicateReview(
+            "f1".to_owned(),
+            "f2".to_owned()
+        ))
+    );
 }
 
 #[test]

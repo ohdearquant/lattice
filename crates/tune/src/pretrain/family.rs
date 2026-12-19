@@ -60,6 +60,9 @@ pub enum FamilyError {
     /// A review decision for a pair the screen did not flag.
     #[error("the pair {0:?} and {1:?} was not flagged")]
     NotFlagged(String, String),
+    /// A flagged pair has more than one review decision.
+    #[error("the flagged pair {0:?} and {1:?} has more than one review decision")]
+    DuplicateReview(String, String),
     /// A review excludes a document outside its pair.
     #[error("a review of a pair excludes {0:?}, which is not in the pair")]
     BadExclusion(String),
@@ -237,8 +240,9 @@ pub fn screen(documents: &[Document<'_>]) -> Result<Screen, FamilyError> {
 }
 
 /// Join `documents` into families by shared link keys, exact duplicates and the
-/// near pairs `reviews` keep together. Every pair `found` flagged needs exactly the
-/// decisions in `reviews`; a decision for an unflagged pair is refused.
+/// near pairs `reviews` keep together. Every pair `found` flagged needs exactly one
+/// decision in `reviews`; a decision for an unflagged pair, or a second decision
+/// for one pair, is refused.
 pub fn families(
     documents: &[Document<'_>],
     found: &Screen,
@@ -299,7 +303,12 @@ pub fn families(
                 pair.1.to_owned(),
             ));
         }
-        reviewed.insert(pair);
+        if !reviewed.insert(pair) {
+            return Err(FamilyError::DuplicateReview(
+                pair.0.to_owned(),
+                pair.1.to_owned(),
+            ));
+        }
         let (a, b) = (lookup(pair.0)?, lookup(pair.1)?);
         match review.exclude {
             None => union.join(a, b),
