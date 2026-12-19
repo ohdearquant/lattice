@@ -6,6 +6,7 @@
 //! - [`gdn`]: GatedDeltaNet forward with saved state and its backward, including LoRA gradients
 //!   for the five GDN projections.
 //! - [`gradcheck`]: a tiny all-GQA model and a finite-difference gradient check over the chain.
+//! - [`seq`]: sequence-level linear backward and the tiled tied-head cross entropy for pre-training.
 //! - `dispatch`: test helpers, built for this crate's tests and under the `test-utils` feature.
 //!
 //! The CPU kernels come from `lattice-compute` and the Qwen3.5 configuration from `lattice-arch`.
@@ -17,4 +18,5 @@ pub mod dispatch;
 pub mod gdn;
 pub mod gradcheck;
 pub mod ops;
+pub mod seq;
 pub mod tape;
