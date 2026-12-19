@@ -151,21 +151,79 @@ fn an_oversized_first_document_gets_its_own_shard() {
 }
 
 #[test]
+fn a_document_whose_sum_overflows_a_full_shard_starts_the_next_shard() {
+    let mut packer = Packer::new(u64::MAX).expect("cap");
+    assert_eq!(packer.place(u64::MAX - 1), Ok(0));
+    assert_eq!(packer.place(1), Ok(1));
+    assert_eq!(packer.place(3), Ok(1));
+}
+
+#[test]
 fn finished_documents_are_released_in_ordinal_order() {
     let mut queue = Reorder::new(2);
     assert_eq!(queue.push(2, "c"), Ok(vec![]));
     assert_eq!(queue.push(1, "b"), Ok(vec![]));
-    assert_eq!(queue.push(3, "d"), Err(EncodeError::QueueFull(2)));
+    assert_eq!(
+        queue.push(3, "d"),
+        Err(Refused {
+            error: EncodeError::QueueFull(2),
+            item: "d"
+        })
+    );
     assert_eq!(queue.push(0, "a"), Ok(vec!["a", "b", "c"]));
     assert_eq!(queue.next_ordinal(), 3);
     assert_eq!(
         queue.push(1, "again"),
-        Err(EncodeError::DuplicateOrdinal(1))
+        Err(Refused {
+            error: EncodeError::DuplicateOrdinal(1),
+            item: "again"
+        })
     );
     assert_eq!(queue.push(4, "e"), Ok(vec![]));
-    assert_eq!(queue.push(4, "e"), Err(EncodeError::DuplicateOrdinal(4)));
+    assert_eq!(
+        queue.push(4, "e2"),
+        Err(Refused {
+            error: EncodeError::DuplicateOrdinal(4),
+            item: "e2"
+        })
+    );
     assert_eq!(queue.waiting(), 1);
     assert_eq!(queue.push(3, "d"), Ok(vec!["d", "e"]));
+}
+
+#[test]
+fn a_document_refused_by_a_full_queue_comes_back_and_lands_when_handed_in_again() {
+    let mut queue = Reorder::new(1);
+    assert_eq!(queue.push(2, String::from("c")), Ok(vec![]));
+    let refused = queue
+        .push(1, String::from("b"))
+        .expect_err("the queue is full");
+    assert_eq!(refused.error, EncodeError::QueueFull(1));
+    assert_eq!(refused.item, "b");
+    assert_eq!(queue.waiting(), 1);
+    assert_eq!(
+        queue.push(0, String::from("a")),
+        Ok(vec![String::from("a")])
+    );
+    assert_eq!(
+        queue.push(1, refused.item),
+        Ok(vec![String::from("b"), String::from("c")])
+    );
+    assert_eq!(queue.waiting(), 0);
+}
+
+#[test]
+fn the_last_ordinal_is_refused_with_its_item() {
+    let mut queue = Reorder::new(4);
+    assert_eq!(
+        queue.push(u64::MAX, 7u8),
+        Err(Refused {
+            error: EncodeError::Overflow,
+            item: 7
+        })
+    );
+    assert_eq!(queue.waiting(), 0);
+    assert_eq!(queue.push(0, 1u8), Ok(vec![1]));
 }
 
 #[test]

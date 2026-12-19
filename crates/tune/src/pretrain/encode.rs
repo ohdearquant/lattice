@@ -233,16 +233,26 @@ impl Packer {
     /// index of its shard.
     pub fn place(&mut self, ordinary_ids: u64) -> Result<u64, EncodeError> {
         let need = ordinary_ids.checked_add(1).ok_or(EncodeError::Overflow)?;
-        if self.used > 0 {
-            let total = self.used.checked_add(need).ok_or(EncodeError::Overflow)?;
-            if total > self.cap {
-                self.shard = self.shard.checked_add(1).ok_or(EncodeError::Overflow)?;
-                self.used = 0;
-            }
+        let fits = self
+            .used
+            .checked_add(need)
+            .is_some_and(|total| total <= self.cap);
+        if self.used > 0 && !fits {
+            self.shard = self.shard.checked_add(1).ok_or(EncodeError::Overflow)?;
+            self.used = 0;
         }
         self.used = self.used.checked_add(need).ok_or(EncodeError::Overflow)?;
         Ok(self.shard)
     }
+}
+
+/// An item [`Reorder::push`] did not take, handed back with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused<T> {
+    /// Why the item was not taken.
+    pub error: EncodeError,
+    /// The item, unchanged, for the caller to keep or hand in again.
+    pub item: T,
 }
 
 /// Releases items handed in by ordinal in ordinal order, from zero.
@@ -264,18 +274,27 @@ impl<T> Reorder<T> {
     }
 
     /// Hand in the item for `ordinal` and return every item now ready, in order.
-    pub fn push(&mut self, ordinal: u64, item: T) -> Result<Vec<T>, EncodeError> {
-        if ordinal < self.next || self.waiting.contains_key(&ordinal) {
-            return Err(EncodeError::DuplicateOrdinal(ordinal));
-        }
-        if ordinal != self.next && self.waiting.len() >= self.limit {
-            return Err(EncodeError::QueueFull(self.limit));
+    /// A refused item comes back in the error, so a full queue loses nothing.
+    pub fn push(&mut self, ordinal: u64, item: T) -> Result<Vec<T>, Refused<T>> {
+        let error = if ordinal < self.next || self.waiting.contains_key(&ordinal) {
+            Some(EncodeError::DuplicateOrdinal(ordinal))
+        } else if ordinal == u64::MAX {
+            // The last ordinal is refused so that `next` can always move past a
+            // released item.
+            Some(EncodeError::Overflow)
+        } else if ordinal != self.next && self.waiting.len() >= self.limit {
+            Some(EncodeError::QueueFull(self.limit))
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(Refused { error, item });
         }
         self.waiting.insert(ordinal, item);
         let mut ready = Vec::new();
         while let Some(item) = self.waiting.remove(&self.next) {
             ready.push(item);
-            self.next = self.next.checked_add(1).ok_or(EncodeError::Overflow)?;
+            self.next += 1;
         }
         Ok(ready)
     }
