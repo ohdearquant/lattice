@@ -58,6 +58,7 @@ Bind the following in the manifest.
 ### Risks
 
 - Identical checkpoint bytes cannot ensure a deterministic GPU reduction.
+- The hashes detect corruption, truncation and a mismatched run, not deliberate modification: whoever can rewrite checkpoint storage can rewrite the manifest and `CURRENT` too. A checkpoint is restored only from storage the run controls. Restoring from storage another party can write needs a signature or MAC checked against a key kept outside that storage, which this ADR does not provide.
 
 ### Checks
 
