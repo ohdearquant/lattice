@@ -5,7 +5,11 @@
 //! `gemm_q8_tiled`), the staged Metal 4 Q8 probe, and two Metal 4 `matmul2d`
 //! kernels that read f16 or f32 operands straight from device memory and write
 //! f32. Each kernel's output is sampled at 64 positions against an f64
-//! reference computed on the CPU. The timing is the best and the median of
+//! reference computed on the CPU. A sampled output left unwritten fails the
+//! test, and the two f32 kernels are held to the f32 summation error bound.
+//! The f16 and Q8 kernels' errors are reported without a bound: the f16
+//! kernel's error also includes the rounding of its inputs to f16, and the Q8
+//! kernels are compared with the dequantized weights. The timing is the best and the median of
 //! three command buffers of ten dispatches each, measured on the CPU clock.
 //!
 //! Ignored by default. The test takes the shared GPU test lock itself, so it is
@@ -328,24 +332,44 @@ fn tensorops_gemm_timing() {
             fill(&marker, marker_len, 0.0);
             timed_dispatch(&queue, case, (m, n, k), 1);
             let out = read(&y, m * n);
+            // Summation of k f32 products in any order is within k * eps * sum|x*w| of the
+            // exact value; the f32 kernels read unrounded inputs, so they are held to it.
+            let gamma = k as f64 * f32::EPSILON as f64;
+            let mut unwritten = 0usize;
             let mut max_err = 0f64;
             let mut max_ref = 0f64;
+            let mut max_bound_ratio = 0f64;
             let mut s = 0x1234u64 ^ m as u64;
             for _ in 0..64 {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let i = (s >> 33) as usize % m;
                 let j = (s >> 13) as usize % n;
-                let r: f64 = (0..k)
-                    .map(|t| x[i * k + t] as f64 * wref[j * k + t] as f64)
-                    .sum();
-                max_err = max_err.max((out[i * n + j] as f64 - r).abs());
+                let (r, magnitude) = (0..k).fold((0f64, 0f64), |(sum, abs), t| {
+                    let p = x[i * k + t] as f64 * wref[j * k + t] as f64;
+                    (sum + p, abs + p.abs())
+                });
+                let got = out[i * n + j];
+                if !got.is_finite() {
+                    unwritten += 1;
+                    continue;
+                }
+                let err = (got as f64 - r).abs();
+                max_err = max_err.max(err);
                 max_ref = max_ref.max(r.abs());
+                max_bound_ratio = max_bound_ratio.max(err / (gamma * magnitude));
             }
-            assert!(
-                max_err.is_finite(),
-                "{}: a sampled output was not written",
+            assert_eq!(
+                unwritten, 0,
+                "{}: {unwritten} of 64 sampled outputs were not written",
                 case.label
             );
+            if case.label.starts_with("f32_") {
+                assert!(
+                    max_bound_ratio <= 1.0,
+                    "{}: sampled error {max_err:.3e} is {max_bound_ratio:.3} times the f32 summation bound",
+                    case.label
+                );
+            }
             let marker_msl = read(&marker, 1)[0];
             let reps = 10;
             let mut times: Vec<f64> = (0..3)
@@ -355,7 +379,8 @@ fn tensorops_gemm_timing() {
             println!(
                 "gemm kind={kind} M={m} N={n} K={k} kernel={} best_ms={:.3} median_ms={:.3} \
                  best_gflops={:.1} median_gflops={:.1} sample_max_abs_err={:.3e} \
-                 sample_max_abs_ref={:.3e} marker_msl={marker_msl}",
+                 sample_max_abs_ref={:.3e} sample_bound_ratio={max_bound_ratio:.3e} \
+                 marker_msl={marker_msl}",
                 case.label,
                 times[0] * 1e3,
                 times[1] * 1e3,
