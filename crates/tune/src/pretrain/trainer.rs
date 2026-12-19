@@ -149,6 +149,37 @@ pub fn updates_for_run(
         .ok_or(TrainError::Overflow("the update count"))
 }
 
+/// The run windows `eM + q` that the first `updates` updates of a run consume, under
+/// the rule of [`updates_for_run`] and capped at the budget's `ceil(T / (S - 1))`.
+pub fn consumed_windows(
+    updates: u64,
+    windows: u64,
+    group: u64,
+    budget: u64,
+    seq_len: u64,
+) -> Result<u64, TrainError> {
+    if group == 0 {
+        return Err(TrainError::BadConfig("the group must be positive"));
+    }
+    if seq_len < 2 {
+        return Err(TrainError::BadConfig("a window needs at least 2 ids"));
+    }
+    if windows == 0 {
+        return Err(DataError::EmptyEpoch.into());
+    }
+    let per_epoch = windows.div_ceil(group);
+    let epochs = updates / per_epoch;
+    let within = (updates % per_epoch)
+        .checked_mul(group)
+        .ok_or(TrainError::Overflow("the consumed window count"))?
+        .min(windows);
+    let consumed = epochs
+        .checked_mul(windows)
+        .and_then(|full| full.checked_add(within))
+        .ok_or(TrainError::Overflow("the consumed window count"))?;
+    Ok(consumed.min(budget.div_ceil(seq_len - 1)))
+}
+
 /// The model, its optimizer state and the run settings.
 #[derive(Debug, Clone)]
 pub struct Trainer {
@@ -234,19 +265,25 @@ impl Trainer {
         self.total
     }
 
+    /// The window length S.
+    pub fn seq_len(&self) -> u64 {
+        self.seq_len
+    }
+
+    /// The epoch's window count M.
+    pub fn windows(&self) -> u64 {
+        self.windows
+    }
+
     /// The run windows `eM + q` that the first `updates` updates consume.
     pub fn consumed_after(&self, updates: u64) -> Result<u64, TrainError> {
-        let per_epoch = self.windows.div_ceil(self.config.group);
-        let epochs = updates / per_epoch;
-        let within = (updates % per_epoch)
-            .checked_mul(self.config.group)
-            .ok_or(TrainError::Overflow("the consumed window count"))?
-            .min(self.windows);
-        let consumed = epochs
-            .checked_mul(self.windows)
-            .and_then(|full| full.checked_add(within))
-            .ok_or(TrainError::Overflow("the consumed window count"))?;
-        Ok(consumed.min(self.config.budget.div_ceil(self.seq_len - 1)))
+        consumed_windows(
+            updates,
+            self.windows,
+            self.config.group,
+            self.config.budget,
+            self.seq_len,
+        )
     }
 
     /// Run the next update on `sampler`'s next windows and commit it, or return `None`
