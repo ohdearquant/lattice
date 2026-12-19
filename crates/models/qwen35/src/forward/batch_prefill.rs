@@ -22,12 +22,19 @@ use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, silu_inplace};
 use lattice_compute::lora_hook::apply_lora_rows;
 use lattice_inference_core::InferenceError;
+use std::ops::Range;
 
 #[path = "batch_prefill_attention.rs"]
 mod blocked_attention;
 
 #[path = "batch_prefill_gdn_scan.rs"]
 mod gdn_scan;
+
+#[path = "batch_prefill_rows.rs"]
+mod packed_rows;
+#[cfg(test)]
+pub(crate) use packed_rows::packed_row_calls;
+pub(crate) use packed_rows::packed_rows_working_set;
 
 #[cfg(test)]
 #[path = "batch_prefill_attention_bench.rs"]
@@ -418,22 +425,13 @@ impl Qwen35Model {
 
         let mut linear_idx = 0usize;
         let mut full_idx = 0usize;
-        let token_hidden = seq_len * hidden;
 
         for layer_i in 0..cfg.num_hidden_layers {
             if should_cancel() {
                 return Ok(false);
             }
             let (attn_weights, common) = &self.weights.layers[layer_i];
-
-            // Pre-attention RMSNorm.
-            scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
-            qwen35_rms_norm(
-                &mut scratch.hidden[..token_hidden],
-                &common.input_layernorm,
-                hidden,
-                cfg.rms_norm_eps,
-            );
+            self.attention_input_norm(common, scratch, seq_len);
 
             // Batched attention / recurrent prefill.
             match attn_weights {
@@ -455,33 +453,67 @@ impl Qwen35Model {
                     full_idx += 1;
                 }
             }
-
-            // Residual add.
-            for i in 0..token_hidden {
-                scratch.hidden[i] = scratch.residual[i] + scratch.attn_out[i];
-            }
-
-            // Post-attention RMSNorm.
-            scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
-            qwen35_rms_norm(
-                &mut scratch.hidden[..token_hidden],
-                &common.post_attention_layernorm,
-                hidden,
-                cfg.rms_norm_eps,
-            );
-
-            // Batched FFN.
-            self.ffn_batch_from_hidden(common, scratch, seq_len, lora, layer_i)?;
-
-            // Residual add.
-            let ffn = scratch.phase.ffn();
-            for i in 0..token_hidden {
-                scratch.hidden[i] = scratch.residual[i] + ffn.ffn_batch[i];
-            }
+            self.finish_layer(common, scratch, seq_len, lora, layer_i)?;
         }
 
         kv_cache.seq_len = cached_len + seq_len;
         Ok(true)
+    }
+
+    /// The residual snapshot and pre-attention RMSNorm of `rows` hidden rows.
+    fn attention_input_norm(
+        &self,
+        common: &CommonLayerWeights,
+        scratch: &mut PrefillScratch,
+        rows: usize,
+    ) {
+        let hidden = self.config.hidden_size;
+        let token_hidden = rows * hidden;
+        scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
+        qwen35_rms_norm(
+            &mut scratch.hidden[..token_hidden],
+            &common.input_layernorm,
+            hidden,
+            self.config.rms_norm_eps,
+        );
+    }
+
+    /// The rest of a layer after its attention, over `rows` hidden rows: the
+    /// residual add, the post-attention RMSNorm, the FFN and its residual add.
+    fn finish_layer(
+        &self,
+        common: &CommonLayerWeights,
+        scratch: &mut PrefillScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) -> Result<(), InferenceError> {
+        let hidden = self.config.hidden_size;
+        let token_hidden = rows * hidden;
+
+        // Residual add.
+        for i in 0..token_hidden {
+            scratch.hidden[i] = scratch.residual[i] + scratch.attn_out[i];
+        }
+
+        // Post-attention RMSNorm.
+        scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
+        qwen35_rms_norm(
+            &mut scratch.hidden[..token_hidden],
+            &common.post_attention_layernorm,
+            hidden,
+            self.config.rms_norm_eps,
+        );
+
+        // Batched FFN.
+        self.ffn_batch_from_hidden(common, scratch, rows, lora, layer_idx)?;
+
+        // Residual add.
+        let ffn = scratch.phase.ffn();
+        for i in 0..token_hidden {
+            scratch.hidden[i] = scratch.residual[i] + ffn.ffn_batch[i];
+        }
+        Ok(())
     }
 
     /// The last-position logits of the hidden states [`Self::prefill_layers`]
@@ -596,12 +628,30 @@ impl Qwen35Model {
         gdn_states: &[GatedDeltaNetState],
         kv_cache: &mut KvCache,
     ) -> Result<PrefillScratch, InferenceError> {
+        let kv_dim = self.check_batched_state(prompt_ids.len(), gdn_states, kv_cache)?;
+        let total = kv_cache
+            .seq_len
+            .checked_add(prompt_ids.len())
+            .ok_or_else(prefill_shape_error)?;
+        kv_cache.reserve(total, kv_dim);
+        Ok(PrefillScratch::new(&self.config))
+    }
+
+    /// The checks of [`Self::prepare_batched_prefill`] for `tokens` new tokens
+    /// after the given state, which is only read. Returns the key and value
+    /// width of a full-attention layer.
+    fn check_batched_state(
+        &self,
+        tokens: usize,
+        gdn_states: &[GatedDeltaNetState],
+        kv_cache: &KvCache,
+    ) -> Result<usize, InferenceError> {
         if self.config.is_moe() {
             return Err(InferenceError::UnsupportedModel(
                 "MoE batch prefill is not yet implemented".into(),
             ));
         }
-        PhaseLayout::new(&self.config, prompt_ids.len())?;
+        PhaseLayout::new(&self.config, tokens)?;
         let kv_dim = self.config.checked_full_kv_dim()?;
         let cached = kv_cache
             .seq_len
@@ -623,12 +673,7 @@ impl Qwen35Model {
                 self.config.num_full_attention_layers()
             )));
         }
-        let total = kv_cache
-            .seq_len
-            .checked_add(prompt_ids.len())
-            .ok_or_else(prefill_shape_error)?;
-        kv_cache.reserve(total, kv_dim);
-        Ok(PrefillScratch::new(&self.config))
+        Ok(kv_dim)
     }
 
     /// Run one full-attention layer over the whole prompt at once.
@@ -647,76 +692,126 @@ impl Qwen35Model {
         let hidden = cfg.hidden_size;
         let q_dim = cfg.full_q_dim();
         let kv_dim = cfg.full_kv_dim();
-        let head_dim = cfg.head_dim;
-        let num_q_heads = cfg.num_attention_heads;
-        let num_kv_heads = cfg.num_key_value_heads;
-        let rope_dim = cfg.rope_dim();
-        let q_proj_dim = 2 * q_dim;
-        let q_stride = q_proj_dim;
-        let groups = num_q_heads / num_kv_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
 
         debug_assert_eq!(kv_cache.k[cache_idx].len(), cached_len * kv_dim);
         debug_assert_eq!(kv_cache.v[cache_idx].len(), cached_len * kv_dim);
 
-        let phase = scratch.phase.full();
+        let mut phase = scratch.phase.full();
+        self.full_attention_project(
+            weights,
+            &scratch.hidden[..seq_len * hidden],
+            &mut phase,
+            &mut scratch.bf16,
+            seq_len,
+            lora,
+            layer_idx,
+        );
+        self.full_attention_norm_rope(weights, &mut phase, 0..seq_len, cached_len);
+
+        // Cache all prompt K/V vectors in one append.
+        kv_cache.k[cache_idx].extend_from_slice(&phase.k_batch[..seq_len * kv_dim]);
+        kv_cache.v[cache_idx].extend_from_slice(&phase.v_batch[..seq_len * kv_dim]);
+
+        // Batched causal attention over every Q head, query tiles in parallel.
+        phase.context_batch[..seq_len * q_dim].fill(0.0);
+        self.full_attention_context(
+            &phase.q_batch[..seq_len * 2 * q_dim],
+            &kv_cache.k[cache_idx][..(cached_len + seq_len) * kv_dim],
+            &kv_cache.v[cache_idx][..(cached_len + seq_len) * kv_dim],
+            &mut phase.context_batch[..seq_len * q_dim],
+            seq_len,
+            cached_len,
+            &scratch.tiled_config,
+            &scratch.tiled_buffers,
+            &scratch.tiled_workers,
+        );
+
+        self.full_attention_output(
+            weights,
+            &mut phase,
+            &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.bf16,
+            seq_len,
+            lora,
+            layer_idx,
+        );
+    }
+
+    /// The q, k and v projections of `rows` normed hidden rows.
+    fn full_attention_project(
+        &self,
+        weights: &FullAttentionLayerWeights,
+        hidden_rows: &[f32],
+        phase: &mut FullPhase<'_>,
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let head_dim = cfg.head_dim;
+        let num_q_heads = cfg.num_attention_heads;
+        let q_proj_dim = 2 * q_dim;
 
         // Batched projections.
         weights.q_proj.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.q_batch[..seq_len * q_proj_dim],
-            seq_len,
+            hidden_rows,
+            &mut phase.q_batch[..rows * q_proj_dim],
+            rows,
             hidden,
             q_proj_dim,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "q_proj",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.q_batch[..seq_len * q_proj_dim],
+            hidden_rows,
+            &mut phase.q_batch[..rows * q_proj_dim],
             hidden,
             q_proj_dim,
         );
         weights.k_proj.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.k_batch[..seq_len * kv_dim],
-            seq_len,
+            hidden_rows,
+            &mut phase.k_batch[..rows * kv_dim],
+            rows,
             hidden,
             kv_dim,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "k_proj",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.k_batch[..seq_len * kv_dim],
+            hidden_rows,
+            &mut phase.k_batch[..rows * kv_dim],
             hidden,
             kv_dim,
         );
         weights.v_proj.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.v_batch[..seq_len * kv_dim],
-            seq_len,
+            hidden_rows,
+            &mut phase.v_batch[..rows * kv_dim],
+            rows,
             hidden,
             kv_dim,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "v_proj",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.v_batch[..seq_len * kv_dim],
+            hidden_rows,
+            &mut phase.v_batch[..rows * kv_dim],
             hidden,
             kv_dim,
         );
 
         // Unpack interleaved [Q_h, gate_h] blocks into compact Q rows plus a
         // separate gate buffer, matching the decode path exactly.
-        for t in 0..seq_len {
+        for t in 0..rows {
             let row = &mut phase.q_batch[t * q_proj_dim..(t + 1) * q_proj_dim];
             let gate_row = &mut phase.gate_z_batch[t * q_dim..(t + 1) * q_dim];
             for h in 0..num_q_heads {
@@ -729,10 +824,28 @@ impl Qwen35Model {
                 row.copy_within(src..src + head_dim, q_dst);
             }
         }
+    }
 
-        // Per-head Q/K RMSNorm and partial RoPE.
-        for t in 0..seq_len {
-            let position = cached_len + t;
+    /// Per-head Q/K RMSNorm and partial RoPE of the query and key rows in
+    /// `rows`, the first of which sits at `first_position`.
+    fn full_attention_norm_rope(
+        &self,
+        weights: &FullAttentionLayerWeights,
+        phase: &mut FullPhase<'_>,
+        rows: Range<usize>,
+        first_position: usize,
+    ) {
+        let cfg = &self.config;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let head_dim = cfg.head_dim;
+        let num_q_heads = cfg.num_attention_heads;
+        let num_kv_heads = cfg.num_key_value_heads;
+        let rope_dim = cfg.rope_dim();
+        let q_proj_dim = 2 * q_dim;
+
+        for (offset, t) in rows.enumerate() {
+            let position = first_position + offset;
             let q_row = &mut phase.q_batch[t * q_proj_dim..t * q_proj_dim + q_dim];
             for h in 0..num_q_heads {
                 let start = h * head_dim;
@@ -757,52 +870,81 @@ impl Qwen35Model {
                 self.apply_partial_rope(&mut k_row[start..start + head_dim], position, rope_dim);
             }
         }
+    }
 
-        // Cache all prompt K/V vectors in one append.
-        kv_cache.k[cache_idx].extend_from_slice(&phase.k_batch[..seq_len * kv_dim]);
-        kv_cache.v[cache_idx].extend_from_slice(&phase.v_batch[..seq_len * kv_dim]);
-
-        // Batched causal attention over every Q head, query tiles in parallel.
-        phase.context_batch[..seq_len * q_dim].fill(0.0);
+    /// Causal attention of `seq_len` query rows over `k` and `v`, which hold
+    /// `kv_prefix` earlier positions followed by the rows' own keys.
+    fn full_attention_context(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        context: &mut [f32],
+        seq_len: usize,
+        kv_prefix: usize,
+        config: &TiledAttentionConfig,
+        buffers: &TiledAttentionBuffers,
+        workers: &blocked_attention::WorkerTileBuffers,
+    ) {
+        let cfg = &self.config;
+        let q_dim = cfg.full_q_dim();
+        let head_dim = cfg.head_dim;
+        let num_q_heads = cfg.num_attention_heads;
         blocked_attention::causal_attention_rows(
-            &phase.q_batch[..seq_len * q_proj_dim],
-            &kv_cache.k[cache_idx][..(cached_len + seq_len) * kv_dim],
-            &kv_cache.v[cache_idx][..(cached_len + seq_len) * kv_dim],
-            &mut phase.context_batch[..seq_len * q_dim],
+            q,
+            k,
+            v,
+            context,
             seq_len,
-            cached_len,
-            q_stride,
-            kv_dim,
+            kv_prefix,
+            2 * q_dim,
+            cfg.full_kv_dim(),
             q_dim,
             num_q_heads,
-            groups,
+            num_q_heads / cfg.num_key_value_heads,
             head_dim,
-            scale,
-            &scratch.tiled_config,
-            &scratch.tiled_buffers,
-            &scratch.tiled_workers,
+            1.0 / (head_dim as f32).sqrt(),
+            config,
+            buffers,
+            workers,
         );
+    }
+
+    /// The output gate and output projection of `rows` attention rows.
+    fn full_attention_output(
+        &self,
+        weights: &FullAttentionLayerWeights,
+        phase: &mut FullPhase<'_>,
+        attn_out: &mut [f32],
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
 
         // Output gating.
-        for i in 0..seq_len * q_dim {
+        for i in 0..rows * q_dim {
             phase.context_batch[i] *= sigmoid(phase.gate_z_batch[i]);
         }
 
         // Batched output projection.
         weights.o_proj.matmul_bt(
-            &phase.context_batch[..seq_len * q_dim],
-            &mut scratch.attn_out[..seq_len * hidden],
-            seq_len,
+            &phase.context_batch[..rows * q_dim],
+            &mut attn_out[..rows * hidden],
+            rows,
             q_dim,
             hidden,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "o_proj",
-            &phase.context_batch[..seq_len * q_dim],
-            &mut scratch.attn_out[..seq_len * hidden],
+            &phase.context_batch[..rows * q_dim],
+            &mut attn_out[..rows * hidden],
             q_dim,
             hidden,
         );
@@ -825,82 +967,16 @@ impl Qwen35Model {
         let qkv_dim = cfg.linear_qkv_dim();
         let output_dim = cfg.linear_output_dim();
 
-        let phase = scratch.phase.gdn();
-
-        // Batched projections.
-        weights.in_proj_qkv.matmul_bt(
+        let mut phase = scratch.phase.gdn();
+        self.linear_attention_project(
+            weights,
             &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_qkv_batch[..seq_len * qkv_dim],
-            seq_len,
-            hidden,
-            qkv_dim,
+            &mut phase,
             &mut scratch.bf16,
-        );
-        apply_lora_rows(
-            lora,
-            layer_idx,
-            "in_proj_qkv",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_qkv_batch[..seq_len * qkv_dim],
-            hidden,
-            qkv_dim,
-        );
-        weights.in_proj_z.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_z_batch[..seq_len * output_dim],
             seq_len,
-            hidden,
-            output_dim,
-            &mut scratch.bf16,
-        );
-        apply_lora_rows(
             lora,
             layer_idx,
-            "in_proj_z",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_z_batch[..seq_len * output_dim],
-            hidden,
-            output_dim,
         );
-        matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &weights.in_proj_b,
-            &mut phase.gdn_beta_batch[..seq_len * value_heads],
-            seq_len,
-            hidden,
-            value_heads,
-        );
-        apply_lora_rows(
-            lora,
-            layer_idx,
-            "in_proj_b",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_beta_batch[..seq_len * value_heads],
-            hidden,
-            value_heads,
-        );
-        matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &weights.in_proj_a,
-            &mut phase.gdn_alpha_batch[..seq_len * value_heads],
-            seq_len,
-            hidden,
-            value_heads,
-        );
-        apply_lora_rows(
-            lora,
-            layer_idx,
-            "in_proj_a",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_alpha_batch[..seq_len * value_heads],
-            hidden,
-            value_heads,
-        );
-
-        // Sigmoid(beta) exactly as in the decode path.
-        for beta in &mut phase.gdn_beta_batch[..seq_len * value_heads] {
-            *beta = sigmoid(*beta);
-        }
 
         let work = gdn_scan::ScanWork {
             conv_token: &mut scratch.gdn_conv_token[..qkv_dim],
@@ -931,21 +1007,141 @@ impl Qwen35Model {
             &phase.gdn_out_batch[..seq_len * output_dim]
         };
 
-        // Shared batched output projection.
-        weights.out_proj.matmul_bt(
+        self.linear_attention_output(
+            weights,
             scan_out,
             &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.bf16,
             seq_len,
+            lora,
+            layer_idx,
+        );
+    }
+
+    /// The input projections of `rows` normed hidden rows of a GatedDeltaNet
+    /// layer, with the sigmoid applied to beta.
+    fn linear_attention_project(
+        &self,
+        weights: &GatedDeltaNetWeights,
+        hidden_rows: &[f32],
+        phase: &mut GdnPhase<'_>,
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let value_heads = cfg.linear_num_value_heads();
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+
+        // Batched projections.
+        weights.in_proj_qkv.matmul_bt(
+            hidden_rows,
+            &mut phase.gdn_qkv_batch[..rows * qkv_dim],
+            rows,
+            hidden,
+            qkv_dim,
+            bf16,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_qkv",
+            hidden_rows,
+            &mut phase.gdn_qkv_batch[..rows * qkv_dim],
+            hidden,
+            qkv_dim,
+        );
+        weights.in_proj_z.matmul_bt(
+            hidden_rows,
+            &mut phase.gdn_z_batch[..rows * output_dim],
+            rows,
+            hidden,
+            output_dim,
+            bf16,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_z",
+            hidden_rows,
+            &mut phase.gdn_z_batch[..rows * output_dim],
+            hidden,
+            output_dim,
+        );
+        matmul_bt(
+            hidden_rows,
+            &weights.in_proj_b,
+            &mut phase.gdn_beta_batch[..rows * value_heads],
+            rows,
+            hidden,
+            value_heads,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_b",
+            hidden_rows,
+            &mut phase.gdn_beta_batch[..rows * value_heads],
+            hidden,
+            value_heads,
+        );
+        matmul_bt(
+            hidden_rows,
+            &weights.in_proj_a,
+            &mut phase.gdn_alpha_batch[..rows * value_heads],
+            rows,
+            hidden,
+            value_heads,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_a",
+            hidden_rows,
+            &mut phase.gdn_alpha_batch[..rows * value_heads],
+            hidden,
+            value_heads,
+        );
+
+        // Sigmoid(beta) exactly as in the decode path.
+        for beta in &mut phase.gdn_beta_batch[..rows * value_heads] {
+            *beta = sigmoid(*beta);
+        }
+    }
+
+    /// The output projection of `rows` token-major GatedDeltaNet scan rows.
+    fn linear_attention_output(
+        &self,
+        weights: &GatedDeltaNetWeights,
+        scan_out: &[f32],
+        attn_out: &mut [f32],
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let output_dim = cfg.linear_output_dim();
+
+        // Shared batched output projection.
+        weights.out_proj.matmul_bt(
+            &scan_out[..rows * output_dim],
+            &mut attn_out[..rows * hidden],
+            rows,
             output_dim,
             hidden,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "out_proj",
-            scan_out,
-            &mut scratch.attn_out[..seq_len * hidden],
+            &scan_out[..rows * output_dim],
+            &mut attn_out[..rows * hidden],
             output_dim,
             hidden,
         );

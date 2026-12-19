@@ -851,7 +851,7 @@ fn standalone_unknown_gemma4_identity_valid_config() {
         UnknownConfig::Valid,
         UnknownTokenizer::Valid,
         &[],
-        "lattice_serve: config.json load failed: Inference error: invalid Qwen config.json: unknown variant \x60sliding_attention\x60, expected \x60linear_attention\x60 or \x60full_attention\x60 at line 83 column 25",
+        "lattice_serve: config.json load failed: Inference error: unsupported config.json: model_type \"gemma4\" is not a Qwen 3.5 checkpoint (supported: qwen3_5, qwen3_5_moe, qwen3_5_text, qwen3_5_moe_text)",
     );
 }
 
@@ -935,7 +935,7 @@ fn standalone_unknown_gemma4_valid_config_missing_tokenizer() {
         UnknownConfig::Valid,
         UnknownTokenizer::Missing,
         &[],
-        "lattice_serve: config.json load failed: Inference error: invalid Qwen config.json: unknown variant \x60sliding_attention\x60, expected \x60linear_attention\x60 or \x60full_attention\x60 at line 83 column 25",
+        "lattice_serve: config.json load failed: Inference error: unsupported config.json: model_type \"gemma4\" is not a Qwen 3.5 checkpoint (supported: qwen3_5, qwen3_5_moe, qwen3_5_text, qwen3_5_moe_text)",
     );
 }
 
@@ -947,7 +947,7 @@ fn standalone_unknown_gemma4_valid_config_unparseable_tokenizer() {
         UnknownConfig::Valid,
         UnknownTokenizer::Unparseable,
         &[],
-        "lattice_serve: config.json load failed: Inference error: invalid Qwen config.json: unknown variant \x60sliding_attention\x60, expected \x60linear_attention\x60 or \x60full_attention\x60 at line 83 column 25",
+        "lattice_serve: config.json load failed: Inference error: unsupported config.json: model_type \"gemma4\" is not a Qwen 3.5 checkpoint (supported: qwen3_5, qwen3_5_moe, qwen3_5_text, qwen3_5_moe_text)",
     );
 }
 
@@ -1007,7 +1007,7 @@ fn standalone_unknown_gemma4_valid_config_valid_tokenizer_zero_max_pending() {
         UnknownConfig::Valid,
         UnknownTokenizer::Valid,
         &["--max-pending", "0"],
-        "lattice_serve: config.json load failed: Inference error: invalid Qwen config.json: unknown variant \x60sliding_attention\x60, expected \x60linear_attention\x60 or \x60full_attention\x60 at line 83 column 25",
+        "lattice_serve: config.json load failed: Inference error: unsupported config.json: model_type \"gemma4\" is not a Qwen 3.5 checkpoint (supported: qwen3_5, qwen3_5_moe, qwen3_5_text, qwen3_5_moe_text)",
     );
 }
 
@@ -1019,7 +1019,7 @@ fn standalone_unknown_gemma4_valid_config_valid_tokenizer_preload_vision() {
         UnknownConfig::Valid,
         UnknownTokenizer::Valid,
         &["--preload-vision"],
-        "lattice_serve: config.json load failed: Inference error: invalid Qwen config.json: unknown variant \x60sliding_attention\x60, expected \x60linear_attention\x60 or \x60full_attention\x60 at line 83 column 25",
+        "lattice_serve: config.json load failed: Inference error: unsupported config.json: model_type \"gemma4\" is not a Qwen 3.5 checkpoint (supported: qwen3_5, qwen3_5_moe, qwen3_5_text, qwen3_5_moe_text)",
     );
 }
 
@@ -1098,7 +1098,7 @@ fn standalone_unclaimed_identity_falls_back_to_the_qwen_route() {
         &result,
         Some(dir.path()),
         Some(1),
-        "lattice_serve: safetensors load failed: Missing tensor: model.language_model.embed_tokens.weight",
+        "lattice_serve: config.json load failed: Inference error: unsupported config.json: model_type \"unregistered_architecture\" is not a Qwen 3.5 checkpoint (supported: qwen3_5, qwen3_5_moe, qwen3_5_text, qwen3_5_moe_text)",
         &[
             "[route] selected family=qwen35 backend=metal format=safetensors",
             "[lattice_serve] loading model from <TEMP> (bf16) ...",

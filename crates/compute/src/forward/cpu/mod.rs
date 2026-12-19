@@ -11,6 +11,7 @@ pub mod f16_matmul;
 mod gemm_validate;
 mod matmul;
 mod norm;
+mod projection;
 #[doc(hidden)]
 pub mod q8_matmul;
 pub mod q8_neon;
@@ -44,6 +45,7 @@ pub use matmul::observe_matmul_calls;
 pub use matmul::{MatmulBackendCounts, observe_matmul_backends, with_scalar_matmul_fallback};
 pub use matmul::{matmul, matmul_bt, matmul_into, matmul_scalar};
 pub use norm::{layer_norm, residual_add_layer_norm};
+pub use projection::ProjectionWeight;
 pub use simd::{SimdConfig, simd_config};
 pub use softmax::softmax_attention;
 
