@@ -1120,7 +1120,8 @@ fn bench_full_forward_pass(c: &mut Criterion) {
 /// `serial` encodes each input on its own; `packed` is `BertModel::encode_batch`,
 /// which runs two or more texts through one packed forward. Both read the same
 /// synthetic weights and inputs, and setup checks that they return the same
-/// embeddings. `packed` includes tokenization; `serial` starts from token ids.
+/// embeddings. Both arms tokenize their texts inside the timed loop, so the
+/// comparison isolates packed execution from per-text execution.
 fn bench_batch_encoding_throughput(c: &mut Criterion) {
     let fixture = model_fixture();
     let model = BertModel::from_bytes(
@@ -1176,8 +1177,11 @@ fn bench_batch_encoding_throughput(c: &mut Criterion) {
         group.throughput(Throughput::Elements(batch_size as u64));
         group.bench_function(BenchmarkId::new("serial", batch_size), |b| {
             b.iter(|| {
-                let outputs =
-                    encode_batch_with_weights(fixture, black_box(inputs.as_slice()), &mut buffers);
+                let inputs: Vec<SyntheticInput> = black_box(texts.as_slice())
+                    .iter()
+                    .map(|text| tokenized_input(model.tokenizer(), text))
+                    .collect();
+                let outputs = encode_batch_with_weights(fixture, &inputs, &mut buffers);
                 black_box(outputs);
             });
         });
