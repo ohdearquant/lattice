@@ -399,6 +399,33 @@ fn the_backward_refuses_a_rotary_table_other_than_the_forward_one() {
 }
 
 #[test]
+fn the_backward_refuses_weights_other_than_the_forward_ones() {
+    let x = values(T * D, 1, 1.0);
+    let dy = values(T * D, 99, 1.0);
+    let p = params();
+    let table = rope();
+    let (_, cache) = block_forward(&x, T, &SHAPE, &weights(&p), &table).expect("forward");
+    for part in 0..p.len() {
+        let mut other = p.clone();
+        other[part][0] += 0.25;
+        assert_eq!(
+            block_backward(&dy, &cache, &SHAPE, &weights(&other), &table).err(),
+            Some(SeqError::Shape("the weights differ from the forward pass")),
+            "weight {part}"
+        );
+    }
+    let copy = p.clone();
+    block_backward(&dy, &cache, &SHAPE, &weights(&copy), &table).expect("backward");
+}
+
+#[test]
+fn a_table_without_rotary_pairs_skips_the_positions() {
+    let table = RopeTable::new(0, usize::MAX, THETA).expect("table");
+    assert_eq!(table.positions(), usize::MAX);
+    assert!(table.cos().is_empty() && table.sin().is_empty());
+}
+
+#[test]
 fn bad_shapes_and_lengths_are_refused() {
     let x = values(T * D, 1, 1.0);
     let p = params();

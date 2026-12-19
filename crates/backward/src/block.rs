@@ -151,7 +151,7 @@ impl RopeTable {
         let len = product(positions, half)?;
         let mut cos = Vec::with_capacity(len);
         let mut sin = Vec::with_capacity(len);
-        for t in 0..positions {
+        for t in 0..if half == 0 { 0 } else { positions } {
             for i in 0..half {
                 let angle = t as f64 * theta.powf(-((2 * i) as f64) / rope_dim as f64);
                 if !angle.is_finite() {
@@ -190,6 +190,7 @@ impl RopeTable {
 pub struct BlockCache {
     rows: usize,
     shape: BlockShape,
+    weights: u64,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     x: Vec<f32>,
@@ -219,6 +220,33 @@ impl BlockCache {
     pub fn rows(&self) -> usize {
         self.rows
     }
+}
+
+/// A digest of every weight's bits in field order. A change to any one value
+/// always changes it, so [`block_backward`] can refuse weights other than the
+/// forward pass's.
+fn weights_digest(w: &BlockWeights<'_>) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [
+        w.attn_norm,
+        w.q_gate,
+        w.k,
+        w.v,
+        w.o,
+        w.q_norm,
+        w.k_norm,
+        w.ffn_norm,
+        w.gate,
+        w.up,
+        w.down,
+    ] {
+        for value in part {
+            h = (h ^ u64::from(value.to_bits())).wrapping_mul(PRIME);
+        }
+        h = (h ^ part.len() as u64).wrapping_mul(PRIME);
+    }
+    h
 }
 
 fn norm_scale(gamma: f32) -> f32 {
@@ -452,6 +480,7 @@ pub fn block_forward(
         BlockCache {
             rows,
             shape: *shape,
+            weights: weights_digest(w),
             rope_cos: rope_rows(&rope.cos, rows, rope.half)?.to_vec(),
             rope_sin: rope_rows(&rope.sin, rows, rope.half)?.to_vec(),
             x: x.to_vec(),
@@ -493,6 +522,9 @@ pub fn block_backward(
         return Err(SeqError::Shape(
             "the cache was made with another block shape",
         ));
+    }
+    if weights_digest(w) != cache.weights {
+        return Err(SeqError::Shape("the weights differ from the forward pass"));
     }
     let rows = cache.rows;
     check_len("dy", dy.len(), product(rows, shape.dim)?)?;
