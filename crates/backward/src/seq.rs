@@ -175,8 +175,10 @@ pub struct CrossEntropyGrads {
 ///
 /// `h` is `[rows, dim]`, `w` is `[vocab, dim]`, and the logits are `h wᵀ`. Rows
 /// where `mask` is false take no work and get a zero gradient. The first pass keeps
-/// each row's log-sum-exp across the vocabulary tiles; the second replays every tile
-/// for `softmax - one_hot` and folds it into `d_h` and `d_w`. The tile's two buffers
+/// each row's maximum logit and the log of its shifted exponential sum across the
+/// vocabulary tiles, apart, so a normalization term far smaller than the maximum is
+/// not rounded away; the second replays every tile for `softmax - one_hot` and folds
+/// it into `d_h` and `d_w`. The tile's two buffers
 /// are checked against [`TILE_BYTE_CAP`] before anything is allocated. Finite inputs
 /// can still sum to a gradient past the f32 range; that is refused like a non-finite
 /// loss, so a returned gradient is always finite.
@@ -264,14 +266,14 @@ pub fn chunked_cross_entropy(
             }
             start += width;
         }
-        let mut lse = Vec::with_capacity(block.len());
+        let mut log_sum = Vec::with_capacity(block.len());
         for i in 0..block.len() {
-            let value = max[i] + sum[i].ln();
-            if !value.is_finite() {
+            let value = sum[i].ln();
+            if !max[i].is_finite() || !value.is_finite() {
                 return Err(SeqError::NonFinite("a log-sum-exp"));
             }
-            nll_sum += value - target_logit[i];
-            lse.push(value);
+            nll_sum += (max[i] - target_logit[i]) + value;
+            log_sum.push(value);
         }
 
         start = 0;
@@ -281,7 +283,7 @@ pub fn chunked_cross_entropy(
             for (i, &r) in block.iter().enumerate() {
                 let t = targets[r] as usize;
                 for c in 0..width {
-                    let p = (logits[i * width + c] - lse[i]).exp();
+                    let p = ((logits[i * width + c] - max[i]) - log_sum[i]).exp();
                     grads[i * width + c] = if start + c == t { p - 1.0 } else { p };
                 }
             }
