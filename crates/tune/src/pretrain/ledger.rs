@@ -581,7 +581,9 @@ pub fn verify_source(
 /// Check that the ids of `row`'s document in `reader` are `encoded` followed by the
 /// separator. `encoded` is the text [`verify_source`] returns for this row, encoded
 /// by the tokenizer whose digest the shard header binds, so a pass binds the
-/// reviewed text to the ids a run trains on.
+/// reviewed text to the ids a run trains on. Only the ids before the separator are
+/// read here: [`ShardReader::open`] refuses a shard in which any document does not
+/// end with the end-of-text id, so every reader already holds that separator.
 pub fn verify_tokens(
     row: &LedgerRow,
     reader: &ShardReader,
