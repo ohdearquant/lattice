@@ -313,6 +313,9 @@ struct TrainTab: View {
 
     @ViewBuilder private var history: some View {
         let previous = store.runs.filter { $0.kind == .train && $0.startedAt != store.lastTrain?.startedAt }
+        if let notice = store.runHistoryNotice {
+            Label(notice, systemImage: "exclamationmark.triangle").foregroundStyle(Theme.Palette.inkDim)
+        }
         if !previous.isEmpty {
             Text("Training history").font(Theme.Fonts.bodyStrong)
             LazyVStack(spacing: 10) {
