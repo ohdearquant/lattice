@@ -7,8 +7,9 @@
 //! `decider_config.json`, tokenizer and label table) and submitted to the
 //! Metal serving worker the route uses (`ServingFactory::qwen_metal`,
 //! `WorkerClient::submit_score`). For a row count N, a request line's
-//! questions are repeated in order until the prepared prompt has at least N
-//! rows, and its first N rows are kept. Three arms per request, back to back:
+//! questions are repeated in order, each repeat under an id of its own
+//! (`<id>#<pass>`), until the prepared prompt has at least N rows, and its
+//! first N rows are kept. Three arms per request, back to back:
 //!
 //!   shared   one score request carrying all N rows: the worker prefills
 //!            their common prefix once and scores each row's tail after it.
@@ -31,7 +32,8 @@
 //! Env:
 //!   LATTICE_MODEL_DIR   decider checkpoint directory (required)
 //!   BENCH_REQUESTS      JSON Lines file, one request per line with `state`
-//!                       and `questions` (required)
+//!                       and `questions`, an object keyed by question id as
+//!                       the route takes it (required)
 //!   BENCH_ROW_COUNTS    comma-separated row counts (default `2,8,32`)
 //!   BENCH_LIMIT         request lines measured per row count, taken in file
 //!                       order (default 2)
@@ -184,12 +186,26 @@ fn run_metal() -> Result<(), String> {
             if taken == limit {
                 break;
             }
-            let Some(questions) = value["questions"].as_array().filter(|q| !q.is_empty()) else {
+            let Some(questions) = value["questions"].as_object().filter(|q| !q.is_empty()) else {
                 println!("SKIP line={line} rows={count} reason=no_questions");
                 continue;
             };
-            let repeated: Vec<serde_json::Value> =
-                questions.iter().cycle().take(count).cloned().collect();
+            // The route keys questions by id, so a repeat needs an id of its own.
+            let repeated: serde_json::Map<String, serde_json::Value> = questions
+                .iter()
+                .cycle()
+                .take(count)
+                .enumerate()
+                .map(|(index, (id, spec))| {
+                    let pass = index / questions.len();
+                    let id = if pass == 0 {
+                        id.clone()
+                    } else {
+                        format!("{id}#{pass}")
+                    };
+                    (id, spec.clone())
+                })
+                .collect();
             let body = serde_json::json!({
                 "model": "default",
                 "state": value["state"],
