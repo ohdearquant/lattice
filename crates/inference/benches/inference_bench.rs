@@ -6,7 +6,7 @@ use criterion::{
 };
 use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
-    add_bias, add_bias_gelu, gelu, layer_norm, matmul_bt, softmax_attention,
+    ProjectionWeight, add_bias, add_bias_gelu, gelu, layer_norm, matmul_bt, softmax_attention,
 };
 use lattice_compute::lora_hook::NoopLoraHook;
 use lattice_compute::pool::{l2_normalize, mean_pool};
@@ -56,13 +56,13 @@ struct ModelFixture {
 /// One layer's Q/K/V weights and biases concatenated once, as `BertModel` does at load time.
 #[derive(Debug)]
 struct FusedQkv {
-    weight: Vec<f32>,
+    weight: ProjectionWeight,
     bias: Vec<f32>,
 }
 
 impl FusedQkv {
     fn from_layer(layer: &TransformerLayerWeights<'_>) -> Self {
-        let weight = layer
+        let weight: Vec<f32> = layer
             .query_weight
             .data
             .iter()
@@ -78,6 +78,11 @@ impl FusedQkv {
             .chain(layer.value_bias.data.iter())
             .copied()
             .collect();
+        let weight = ProjectionWeight::from_rows(
+            weight,
+            layer.query_weight.rows + layer.key_weight.rows + layer.value_weight.rows,
+            layer.query_weight.cols,
+        );
         Self { weight, bias }
     }
 }
@@ -1075,7 +1080,11 @@ fn bench_attention_batched_kernel(c: &mut Criterion) {
         let (layer_weights, _layer_storage) =
             synthetic_layer_weights(HIDDEN_SIZE, INTERMEDIATE_SIZE);
         let layer = &layer_weights;
-        let fused_qkv_weight = random_vec_with_seed(3 * HIDDEN_SIZE * HIDDEN_SIZE, 0x4000_0001);
+        let fused_qkv_weight = ProjectionWeight::from_rows(
+            random_vec_with_seed(3 * HIDDEN_SIZE * HIDDEN_SIZE, 0x4000_0001),
+            3 * HIDDEN_SIZE,
+            HIDDEN_SIZE,
+        );
         let fused_qkv_bias = random_bias_with_seed(3 * HIDDEN_SIZE, 0x4000_0002);
 
         let mut group = c.benchmark_group("attention_batched_kernel");
@@ -1116,7 +1125,7 @@ fn bench_attention_batched_kernel(c: &mut Criterion) {
                     multi_head_attention_batched(
                         black_box(hidden_states.as_slice()),
                         layer,
-                        black_box(fused_qkv_weight.as_slice()),
+                        black_box(&fused_qkv_weight),
                         black_box(fused_qkv_bias.as_slice()),
                         black_box(cu_seqlens.as_slice()),
                         HIDDEN_SIZE,
