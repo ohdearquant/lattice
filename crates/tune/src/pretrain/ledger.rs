@@ -22,9 +22,9 @@
 //! only from storage the run controls, as a checkpoint is.
 //!
 //! [`check_shard`] reads no original file. A shard is admitted to a run only when
-//! [`check_shard`] passes and [`verify_source`] passes for every row against the
-//! originals and notices it names; preprocessing then tokenizes each cleaned text
-//! and compares it with the row's interval of shard ids.
+//! [`check_shard`] passes and, for every row, [`verify_source`] passes against the
+//! original and notice it names and [`verify_tokens`] passes for the cleaned text it
+//! returns, encoded by the tokenizer the shard header binds.
 
 use std::collections::BTreeSet;
 
@@ -294,6 +294,15 @@ pub enum RowFault {
         expected: (u64, u64),
         /// The row's interval.
         found: (u64, u64),
+    },
+    /// The shard has no document at the row's ordinal.
+    #[error("the shard holds no such document")]
+    NoDocument,
+    /// The shard's ids are not the encoded cleaned text.
+    #[error("the shard's ids differ from the encoded cleaned text at position {position}")]
+    ChangedIds {
+        /// The first shard position where they differ.
+        position: u64,
     },
 }
 
@@ -569,12 +578,50 @@ pub fn verify_source(
     Ok(cleaned)
 }
 
+/// Check that the ids of `row`'s document in `reader` are `encoded` followed by the
+/// separator. `encoded` is the text [`verify_source`] returns for this row, encoded
+/// by the tokenizer whose digest the shard header binds, so a pass binds the
+/// reviewed text to the ids a run trains on.
+pub fn verify_tokens(
+    row: &LedgerRow,
+    reader: &ShardReader,
+    encoded: &[u32],
+) -> Result<(), LedgerError> {
+    let Some(interval) = reader.document(row.ordinal) else {
+        return Err(row.fault(RowFault::NoDocument));
+    };
+    if (row.token_start, row.token_end) != (interval.start, interval.end) {
+        return Err(row.fault(RowFault::Interval {
+            expected: (interval.start, interval.end),
+            found: (row.token_start, row.token_end),
+        }));
+    }
+    let body = usize::try_from(interval.end.saturating_sub(interval.start + 1))
+        .map_err(|_| LedgerError::Field("token_end"))?;
+    let mut ids = vec![0u32; body];
+    reader
+        .copy_tokens(interval.start, &mut ids)
+        .map_err(|_| row.fault(RowFault::NoDocument))?;
+    let differs = ids
+        .iter()
+        .zip(encoded)
+        .position(|(found, expected)| found != expected)
+        .or_else(|| (ids.len() != encoded.len()).then(|| ids.len().min(encoded.len())));
+    if let Some(offset) = differs {
+        return Err(row.fault(RowFault::ChangedIds {
+            position: interval.start + offset as u64,
+        }));
+    }
+    Ok(())
+}
+
 /// Resolve every document of `reader` to exactly one admitted row of `ledger`: the
 /// header binds this ledger, the rows run over the documents in order with no gap or
 /// repeat, each row's token interval is its document's, each row is in `split` and
 /// passes [`check_row`], and no edition appears twice. It reads no original file:
 /// success means the ledger is consistent with the shard and the policy, not that
-/// the sources still match; admission also runs [`verify_source`] on every row.
+/// the sources still match; admission also runs [`verify_source`] and
+/// [`verify_tokens`] on every row.
 pub fn check_shard(
     ledger: &Ledger,
     name: &str,

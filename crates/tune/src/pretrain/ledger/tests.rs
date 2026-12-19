@@ -300,6 +300,51 @@ fn changed_bytes_and_a_stale_notice_are_refused() {
 }
 
 #[test]
+fn the_shard_ids_must_be_the_encoded_cleaned_text() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ledger = ledger("s0", ["e0", "e1"]);
+    let reader = write_shard(dir.path(), "s0.tok", &ledger, DOCS);
+    for (row, encoded) in ledger.rows.iter().zip(DOCS) {
+        verify_tokens(row, &reader, encoded).expect("ids");
+    }
+    let second = &ledger.rows[1];
+    let mut changed = DOCS[1].to_vec();
+    changed[2] = 26;
+    assert_eq!(
+        row_fault(verify_tokens(second, &reader, &changed)),
+        RowFault::ChangedIds { position: 9 }
+    );
+    assert_eq!(
+        row_fault(verify_tokens(second, &reader, &DOCS[1][..5])),
+        RowFault::ChangedIds { position: 12 }
+    );
+    let longer: Vec<u32> = DOCS[1].iter().copied().chain([26]).collect();
+    assert_eq!(
+        row_fault(verify_tokens(second, &reader, &longer)),
+        RowFault::ChangedIds { position: 13 }
+    );
+    assert_eq!(
+        row_fault(verify_tokens(&ledger.rows[0], &reader, DOCS[1])),
+        RowFault::ChangedIds { position: 0 }
+    );
+    let mut shifted = second.clone();
+    shifted.token_end = 13;
+    assert_eq!(
+        row_fault(verify_tokens(&shifted, &reader, DOCS[1])),
+        RowFault::Interval {
+            expected: (7, 14),
+            found: (7, 13)
+        }
+    );
+    let mut missing = second.clone();
+    missing.ordinal = 2;
+    assert_eq!(
+        row_fault(verify_tokens(&missing, &reader, DOCS[1])),
+        RowFault::NoDocument
+    );
+}
+
+#[test]
 fn every_document_resolves_to_exactly_one_row() {
     let dir = tempfile::tempdir().expect("dir");
     let run = policy();
