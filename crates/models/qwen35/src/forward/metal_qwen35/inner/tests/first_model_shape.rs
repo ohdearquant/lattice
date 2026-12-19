@@ -11,7 +11,8 @@
 //! The batched prefill is held to `PREFILL_MAX_LOGPROB_GAP`: on this checkpoint, after a
 //! 300-token prompt, its first step measured 0.041 nats at head size 64 and 0.071 at head
 //! size 256, and its worst step at head size 64 0.065, while token-by-token decode at head
-//! size 64 measured at most 0.033.
+//! size 64 measured at most 0.033. The prefill bound guards against regression and is not a
+//! target; the batched prefill accumulation gap it leaves open is tracked in issue #3525.
 
 use super::*;
 use crate::model::qwen35::first_model_fixture::{HEAD_DIM, write_first_model_checkpoint_with};
