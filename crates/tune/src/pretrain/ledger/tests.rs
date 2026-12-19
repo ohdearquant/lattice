@@ -75,7 +75,7 @@ fn row(ordinal: u64, edition: &str, body: &str, interval: (u64, u64)) -> LedgerR
         exclusions: strings(&["the edition's preamble and closing lines"]),
         findings: Vec::new(),
         reviewer: "reviewer-1".to_owned(),
-        signed_on: "2026-12-02".to_owned(),
+        attested_on: "2026-12-02".to_owned(),
         family: format!("family-{edition}"),
         split: Split::Train,
         token_start: interval.0,
@@ -135,7 +135,7 @@ fn shard_fault(result: Result<(), LedgerError>) -> ShardFault {
 }
 
 #[test]
-fn a_signed_public_domain_fixture_is_admitted() {
+fn an_attested_public_domain_fixture_is_admitted() {
     let dir = tempfile::tempdir().expect("dir");
     let ledger = ledger("s0", ["e0", "e1"]);
     let reader = write_shard(dir.path(), "s0.tok", &ledger, DOCS);
@@ -148,7 +148,9 @@ fn a_signed_public_domain_fixture_is_admitted() {
     let bytes = ledger.to_bytes();
     let text = std::str::from_utf8(&bytes).expect("utf8");
     assert!(
-        text.starts_with("{\"rows\":[{\"acquired_on\":\"2026-12-01\",\"author\":\"A. Writer\",")
+        text.starts_with(
+            "{\"rows\":[{\"acquired_on\":\"2026-12-01\",\"attested_on\":\"2026-12-02\",\"author\":\"A. Writer\","
+        )
     );
     assert!(text.ends_with("\"uses\":[\"tokenizer-fitting\",\"training\",\"evaluation\",\"redistribution\"]}],\"schema\":\"lattice-pretrain-ledger/1\",\"shard\":\"s0\"}\n"));
     assert!(text.contains("\"retained_ranges\":[[41,82]],"));
@@ -164,17 +166,17 @@ fn a_row_the_review_did_not_clear_is_refused() {
         (
             "no reviewer",
             edit(|r, _| r.reviewer.clear()),
-            RowFault::Unsigned,
+            RowFault::Unattested,
         ),
         (
-            "no sign-off date",
-            edit(|r, _| r.signed_on.clear()),
-            RowFault::Unsigned,
+            "no attestation date",
+            edit(|r, _| r.attested_on.clear()),
+            RowFault::Unattested,
         ),
         (
-            "an impossible sign-off date",
-            edit(|r, _| r.signed_on = "2026-02-29".to_owned()),
-            RowFault::BadDate("signed_on"),
+            "an impossible attestation date",
+            edit(|r, _| r.attested_on = "2026-02-29".to_owned()),
+            RowFault::BadDate("attested_on"),
         ),
         (
             "a reformatted acquisition date",
@@ -515,7 +517,10 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
     let parent = dir.path().join("checkpoints");
     std::fs::create_dir(&parent).expect("parent");
     let cursor = bound.cursor(train.budget).expect("cursor");
-    save_checkpoint(&parent, "g1", &run, &trainer, &cursor, SERVING, TOKENIZER).expect("save");
+    save_checkpoint(
+        &parent, "g1", &run, &trainer, &cursor, &split, SERVING, TOKENIZER,
+    )
+    .expect("save");
     let restored = load_checkpoint(&parent, &run).expect("load");
 
     let shards = [

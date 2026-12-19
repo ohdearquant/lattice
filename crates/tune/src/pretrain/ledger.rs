@@ -2,10 +2,10 @@
 //!
 //! Every shard carries an ordered ledger: one row per document, in document order,
 //! recording where the text came from, which byte ranges of the original were kept,
-//! the rights decision and who signed it, and the document's token interval in the
+//! the rights decision and who attested it, and the document's token interval in the
 //! shard. The shard header binds the SHA-256 of the ledger's canonical bytes.
 //!
-//! [`check_row`] admits a row only when it is signed, its rights basis is one the run
+//! [`check_row`] admits a row only when it names a reviewer and a date, its rights basis is one the run
 //! accepts, the uses and jurisdictions it records cover the run's, and the reviewer
 //! recorded no finding against it. [`verify_source`] checks a row against the original
 //! file and the notice it was reviewed against, and rebuilds the cleaned text.
@@ -16,7 +16,7 @@
 //! These checks enforce what the review recorded. They do not make the rights
 //! decision, and a row that passes them is only as sound as the review behind it.
 //!
-//! The `reviewer` and `signed_on` fields record who signed and when; nothing here
+//! The `reviewer` and `attested_on` fields record who attested the review and when; nothing here
 //! authenticates them. The ledger's integrity rests on the shard header binding its
 //! SHA-256 and on the run pinning each shard's trailer digest, so a ledger is trusted
 //! only from storage the run controls, as a checkpoint is.
@@ -39,6 +39,7 @@ pub const LEDGER_SCHEMA: &str = "lattice-pretrain-ledger/1";
 const LEDGER_KEYS: [&str; 3] = ["rows", "schema", "shard"];
 const ROW_KEYS: [&str; 24] = [
     "acquired_on",
+    "attested_on",
     "author",
     "cleaned_sha256",
     "collection_revision",
@@ -54,7 +55,6 @@ const ROW_KEYS: [&str; 24] = [
     "retained_ranges",
     "reviewer",
     "rights_basis",
-    "signed_on",
     "source_url",
     "split",
     "title",
@@ -161,10 +161,10 @@ pub struct LedgerRow {
     pub exclusions: Vec<String>,
     /// Problems the reviewer recorded; any finding refuses the row.
     pub findings: Vec<String>,
-    /// Who signed the review.
+    /// Who attested the review.
     pub reviewer: String,
-    /// The sign-off date, `YYYY-MM-DD`.
-    pub signed_on: String,
+    /// The attestation date, `YYYY-MM-DD`.
+    pub attested_on: String,
     /// The family the edition was grouped into.
     pub family: String,
     /// The family's split.
@@ -235,9 +235,9 @@ pub enum RowFault {
     /// A required field is empty.
     #[error("{0} is empty")]
     Empty(&'static str),
-    /// The review is not signed.
-    #[error("the review is not signed")]
-    Unsigned,
+    /// The review records no reviewer or attestation date.
+    #[error("the review records no reviewer or attestation date")]
+    Unattested,
     /// A date is not a calendar date.
     #[error("{0} is not a calendar date YYYY-MM-DD")]
     BadDate(&'static str),
@@ -335,6 +335,7 @@ impl LedgerRow {
             .collect();
         Canon::object([
             ("acquired_on", Canon::str(&self.acquired_on)),
+            ("attested_on", Canon::str(&self.attested_on)),
             ("author", Canon::str(&self.author)),
             ("cleaned_sha256", Canon::hex(&self.cleaned_sha256)),
             ("collection_revision", Canon::str(&self.collection_revision)),
@@ -353,7 +354,6 @@ impl LedgerRow {
             ("retained_ranges", Canon::List(ranges)),
             ("reviewer", Canon::str(&self.reviewer)),
             ("rights_basis", Canon::str(self.rights_basis.as_str())),
-            ("signed_on", Canon::str(&self.signed_on)),
             ("source_url", Canon::str(&self.source_url)),
             ("split", Canon::str(self.split.as_str())),
             ("title", Canon::str(&self.title)),
@@ -398,7 +398,7 @@ impl LedgerRow {
             exclusions: row.strs("exclusions")?,
             findings: row.strs("findings")?,
             reviewer: row.str("reviewer")?.to_owned(),
-            signed_on: row.str("signed_on")?.to_owned(),
+            attested_on: row.str("attested_on")?.to_owned(),
             family: row.str("family")?.to_owned(),
             split: Split::parse(row.str("split")?).ok_or(LedgerError::Field("an unknown split"))?,
             token_start: row.int("token_start")?,
@@ -453,7 +453,7 @@ impl Ledger {
     }
 }
 
-/// Admit one row under `policy`: signed, every required field present, a basis the
+/// Admit one row under `policy`: attested, every required field present, a basis the
 /// run accepts, no finding, every use and jurisdiction the run needs, and the run's
 /// transformation.
 pub fn check_row(row: &LedgerRow, policy: &AdmissionPolicy) -> Result<(), LedgerError> {
@@ -470,14 +470,14 @@ pub fn check_row(row: &LedgerRow, policy: &AdmissionPolicy) -> Result<(), Ledger
     if let Some((name, _)) = required.iter().find(|(_, value)| value.trim().is_empty()) {
         return Err(row.fault(RowFault::Empty(name)));
     }
-    if row.reviewer.trim().is_empty() || row.signed_on.trim().is_empty() {
-        return Err(row.fault(RowFault::Unsigned));
+    if row.reviewer.trim().is_empty() || row.attested_on.trim().is_empty() {
+        return Err(row.fault(RowFault::Unattested));
     }
     if !is_date(&row.acquired_on) {
         return Err(row.fault(RowFault::BadDate("acquired_on")));
     }
-    if !is_date(&row.signed_on) {
-        return Err(row.fault(RowFault::BadDate("signed_on")));
+    if !is_date(&row.attested_on) {
+        return Err(row.fault(RowFault::BadDate("attested_on")));
     }
     if !policy.bases.contains(&row.rights_basis) {
         return Err(row.fault(RowFault::Basis(row.rights_basis.as_str())));
