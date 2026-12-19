@@ -853,6 +853,7 @@ fn score_option_letters_refuses_bad_input_before_any_forward_pass() {
 }
 
 mod bf16_store_tests;
+mod packed_rows_tests;
 mod readout_tests;
 
 fn serial_and_batched(
