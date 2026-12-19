@@ -276,6 +276,10 @@ struct GenConfig {
 
     var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
 
+    func launchError(in models: [ModelInfo]) -> String? {
+        modelDir.flatMap(LatticeBridge.generationRefusal(for:)) ?? adapterError(in: models)
+    }
+
     func adapterError(in models: [ModelInfo]) -> String? {
         guard let adapter else { return nil }
         let name = adapter.weightFile?.lastPathComponent ?? adapter.name
@@ -660,7 +664,7 @@ extension AppStore {
     func runGenerate(_ config: GenConfig) -> LiveRun {
         let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
         let modelName = config.modelDir?.lastPathComponent ?? config.model ?? binary.binName
-        if let error = config.adapterError(in: models) {
+        if let error = config.launchError(in: models) {
             let run = LiveRun(kind: .chat, modelName: modelName)
             run.status = .failed
             run.failureReason = error

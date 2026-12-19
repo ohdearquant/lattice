@@ -428,6 +428,16 @@ enum LatticeBridge {
 
     static func readConfig(_ url: URL) -> [String: Any]? { readJSON(url) as? [String: Any] }
 
+    /// Read the folder's config.json now, so a file replaced since the last scan counts.
+    static func generationRefusal(for dir: URL) -> String? {
+        guard let root = readConfig(dir.appendingPathComponent("config.json")) else { return nil }
+        let types = [root["model_type"], (root["text_config"] as? [String: Any])?["model_type"]]
+        guard types.contains(where: { ["inkling2_loop", "inkling2_loop_text"].contains($0 as? String ?? "") }) else {
+            return nil
+        }
+        return "\(dir.lastPathComponent) is an Inkling 2 model, which Chat and Serve can’t run yet. Choose a different model."
+    }
+
     static func readJSON(_ url: URL) -> Any? {
         guard isFile(url) else { return nil }
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
