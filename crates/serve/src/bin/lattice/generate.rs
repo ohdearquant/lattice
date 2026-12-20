@@ -40,7 +40,7 @@ pub(super) struct Args {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Family {
+pub(super) enum Family {
     Gemma4,
     Qwen35,
 }
@@ -219,7 +219,7 @@ fn validate(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn family(model: &Path) -> Result<Family, String> {
+pub(super) fn family(model: &Path) -> Result<Family, String> {
     let path = model.join("config.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
@@ -233,7 +233,7 @@ fn family_from_config(text: &str) -> Result<Family, String> {
         Some("gemma4") => Ok(Family::Gemma4),
         Some("qwen3_5") => Ok(Family::Qwen35),
         Some(other) => Err(format!(
-            "model_type {other:?} is not supported; generate runs gemma4 and qwen3_5 checkpoints"
+            "model_type {other:?} is not supported; generate and score run gemma4 and qwen3_5 checkpoints"
         )),
         None => Err("no model_type field".into()),
     }

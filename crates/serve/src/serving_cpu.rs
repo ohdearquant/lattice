@@ -48,6 +48,18 @@ use lattice_inference::model::qwen35::Qwen35Model;
 use lattice_inference::tokenizer::gemma_bpe::GemmaBpeTokenizer;
 use std::path::Path;
 
+/// Scores of fixed choices that continue one prompt, from
+/// [`GemmaCpuServing::score_choices`] or [`QwenCpuText::score_choices`].
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChoiceScores {
+    /// Token count of the prompt the choices continue.
+    pub prompt_tokens: usize,
+    /// One score per choice, in the order given: the sum over the choice's
+    /// tokens of the natural-log probability the model gives each token.
+    pub scores: Vec<f64>,
+}
+
 /// A loaded Gemma 4 E2B text checkpoint, ready to serve on the CPU.
 #[doc(hidden)]
 pub struct GemmaCpuServing {
@@ -284,6 +296,55 @@ impl GemmaCpuServing {
         self.render_within_window(&[ChatMessage::user(text)], cfg)
     }
 
+    /// Render `text` as one user turn with the checkpoint's chat template,
+    /// ending where the model's reply begins. Nothing is checked against the
+    /// context window.
+    ///
+    /// # Errors
+    /// `invalid_messages` for text holding U+FDD0 or U+FDD1.
+    pub fn render_user(&self, text: &str) -> Result<String, ApiError> {
+        self.adapter.render(&[NormalizedChatMessage {
+            role: NormalizedChatRole::User,
+            content: text.to_owned(),
+            image: None,
+        }])
+    }
+
+    /// Score each of `choices` as the text that follows a rendered `prompt`.
+    ///
+    /// The prompt is tokenized as generation tokenizes it. Each choice is
+    /// tokenized on its own as plain text, with no BOS and no added-token
+    /// matching, and nothing is inserted between prompt and choice, so a
+    /// leading space written in a choice is part of its first token. See
+    /// [`Gemma4Model::score_continuations`] for how a score is formed.
+    ///
+    /// # Errors
+    /// The refusals of [`Gemma4Model::score_continuations`], among them a
+    /// prompt and choice that together exceed the context window.
+    pub fn score_choices(
+        &self,
+        prompt: &str,
+        choices: &[String],
+    ) -> Result<ChoiceScores, InferenceError> {
+        let prompt_ids = self.adapter.prompt_token_ids(&self.tokenizer, prompt);
+        let continuations: Vec<Vec<u32>> = choices
+            .iter()
+            .map(|choice| {
+                lattice_tokenizer::__internal::encode_gemma_text_without_added_tokens(
+                    &self.tokenizer,
+                    choice,
+                )
+            })
+            .collect();
+        let scores = self
+            .model
+            .score_continuations(&prompt_ids, &continuations)?;
+        Ok(ChoiceScores {
+            prompt_tokens: prompt_ids.len(),
+            scores,
+        })
+    }
+
     /// Prompt token ids for a rendered prompt, refusing one longer than the
     /// context window.
     fn prompt_ids(&self, prompt: &str) -> Result<Vec<u32>, InferenceError> {
@@ -397,6 +458,51 @@ impl QwenCpuText {
         cfg: &GenerateConfig,
     ) -> Result<GenerateOutput, InferenceError> {
         self.model.generate(prompt, cfg)
+    }
+
+    /// Score each of `choices` as the text that follows `prompt`.
+    ///
+    /// The prompt and each choice are tokenized on their own, as generation
+    /// tokenizes a prompt (an added-token spelling becomes its token), and
+    /// nothing is inserted between them, so a leading space written in a
+    /// choice is part of its first token. See
+    /// [`Qwen35Model::score_continuations`] for how a score is formed.
+    ///
+    /// # Errors
+    /// Fails when the prompt or a choice is longer than the tokenizer window,
+    /// and with the refusals of [`Qwen35Model::score_continuations`], among
+    /// them a prompt and choice that together exceed the context window.
+    pub fn score_choices(
+        &self,
+        prompt: &str,
+        choices: &[String],
+    ) -> Result<ChoiceScores, InferenceError> {
+        let prompt_ids = self.token_ids(prompt)?;
+        let continuations = choices
+            .iter()
+            .map(|choice| self.token_ids(choice))
+            .collect::<Result<Vec<_>, _>>()?;
+        let scores = self
+            .model
+            .score_continuations(&prompt_ids, &continuations)?;
+        Ok(ChoiceScores {
+            prompt_tokens: prompt_ids.len(),
+            scores,
+        })
+    }
+
+    /// Token ids of `text` as generation tokenizes a prompt, refusing text
+    /// the tokenizer would truncate.
+    fn token_ids(&self, text: &str) -> Result<Vec<u32>, InferenceError> {
+        use lattice_inference::Tokenizer as _;
+        let input = self.model.tokenizer().tokenize(text);
+        if input.pre_truncation_len > input.real_length {
+            return Err(InferenceError::InvalidInput(format!(
+                "text of {} tokens exceeds the tokenizer window ({})",
+                input.pre_truncation_len, input.real_length
+            )));
+        }
+        Ok(input.input_ids[..input.real_length].to_vec())
     }
 }
 
