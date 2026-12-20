@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lattice_inference::{GenerateConfig, GenerateOutput, StopReason};
@@ -23,9 +23,15 @@ pub(super) struct Args {
     #[arg(long, value_name = "U64")]
     pub(super) seed: Option<u64>,
     /// Use the prompt as given instead of wrapping it in the checkpoint's chat
-    /// template as one user turn. Required for Qwen3.5 checkpoints.
+    /// template as one user turn. Required for Qwen3.5 checkpoints. A Gemma 4
+    /// instruct checkpoint given an untemplated prompt may answer nothing.
     #[arg(long)]
     pub(super) raw: bool,
+    /// Read the prompt file as JSON lines, one {"prompt": "..."} object per
+    /// line, and write one JSON object per input line to stdout. The model
+    /// loads once for all of them.
+    #[arg(long)]
+    pub(super) jsonl: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,11 +49,12 @@ pub(super) fn run(args: &Args) -> Result<(), String> {
                 .into(),
         );
     }
+    if args.jsonl {
+        return run_jsonl(args, family);
+    }
     let prompt = read_prompt(&args.prompt_file, io::stdin().lock())?;
-    let output = match family {
-        Family::Gemma4 => generate_gemma(args, &prompt)?,
-        Family::Qwen35 => generate_qwen(args, &prompt)?,
-    };
+    let engine = Engine::load(family, args)?;
+    let output = engine.generate(&prompt)?;
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     write_text(&output.text, &mut stdout)?;
@@ -55,9 +62,117 @@ pub(super) fn run(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// One stderr line a script can split on spaces and `=`.
-fn summary_line(output: &GenerateOutput) -> String {
-    let stop_reason = match output.stop_reason {
+fn run_jsonl(args: &Args, family: Family) -> Result<(), String> {
+    let input: Box<dyn BufRead> = if args.prompt_file == Path::new("-") {
+        Box::new(io::stdin().lock())
+    } else {
+        let file = std::fs::File::open(&args.prompt_file)
+            .map_err(|error| format!("failed to read {}: {error}", args.prompt_file.display()))?;
+        Box::new(BufReader::new(file))
+    };
+    let engine = Engine::load(family, args)?;
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
+    let tally = generate_lines(input, &mut stdout, |prompt| engine.generate(prompt))?;
+    eprintln!(
+        "generate: prompts={} failed={}",
+        tally.prompts, tally.failed
+    );
+    if tally.prompts == 0 {
+        return Err(format!(
+            "{} holds no prompt lines",
+            args.prompt_file.display()
+        ));
+    }
+    if tally.failed > 0 {
+        return Err(format!(
+            "{} of {} prompts failed; each has an error line on stdout",
+            tally.failed, tally.prompts
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Tally {
+    prompts: usize,
+    failed: usize,
+}
+
+/// Generate for each line of `input` and write exactly one JSON line per input
+/// line to `output`, in order, flushing after each. A line that is not a valid
+/// request, or whose generation fails, gets an `error` object and the lines
+/// after it still run.
+fn generate_lines(
+    mut input: impl BufRead,
+    output: &mut impl Write,
+    mut generate: impl FnMut(&str) -> Result<GenerateOutput, String>,
+) -> Result<Tally, String> {
+    let mut tally = Tally {
+        prompts: 0,
+        failed: 0,
+    };
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = input
+            .read_until(b'\n', &mut line)
+            .map_err(|error| format!("failed to read the prompt lines: {error}"))?;
+        if read == 0 {
+            return Ok(tally);
+        }
+        tally.prompts += 1;
+        let number = tally.prompts;
+        let value = match parse_request(&line).and_then(|prompt| generate(&prompt)) {
+            Ok(result) => serde_json::json!({
+                "line": number,
+                "text": result.text,
+                "prompt_tokens": result.prompt_tokens,
+                "generated_tokens": result.generated_tokens,
+                "stop_reason": stop_reason_name(result.stop_reason),
+            }),
+            Err(error) => {
+                tally.failed += 1;
+                serde_json::json!({ "line": number, "error": error })
+            }
+        };
+        let mut encoded = value.to_string().into_bytes();
+        encoded.push(b'\n');
+        output
+            .write_all(&encoded)
+            .map_err(|error| format!("failed to write result line {number}: {error}"))?;
+        output
+            .flush()
+            .map_err(|error| format!("failed to flush result line {number}: {error}"))?;
+    }
+}
+
+/// The prompt of one request line: a JSON object whose only field is a
+/// non-empty string `prompt`.
+fn parse_request(line: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(line).map_err(|error| format!("not a JSON object: {error}"))?;
+    let serde_json::Value::Object(mut fields) = value else {
+        return Err("not a JSON object".into());
+    };
+    let prompt = match fields.remove("prompt") {
+        Some(serde_json::Value::String(prompt)) => prompt,
+        Some(_) => return Err("field `prompt` is not a string".into()),
+        None => return Err("missing field `prompt`".into()),
+    };
+    if let Some(name) = fields.keys().next() {
+        return Err(format!(
+            "unknown field {name:?}: a request line holds only `prompt`"
+        ));
+    }
+    if prompt.is_empty() {
+        return Err("field `prompt` is empty".into());
+    }
+    Ok(prompt)
+}
+
+fn stop_reason_name(stop_reason: Option<StopReason>) -> &'static str {
+    match stop_reason {
         Some(StopReason::Eos) => "eos",
         Some(StopReason::Length) => "length",
         Some(StopReason::Grammar) => "grammar",
@@ -65,10 +180,16 @@ fn summary_line(output: &GenerateOutput) -> String {
         Some(StopReason::Interrupt) => "interrupt",
         Some(_) => "other",
         None => "none",
-    };
+    }
+}
+
+/// One stderr line a script can split on spaces and `=`.
+fn summary_line(output: &GenerateOutput) -> String {
     format!(
-        "generate: prompt_tokens={} generated_tokens={} stop_reason={stop_reason}",
-        output.prompt_tokens, output.generated_tokens
+        "generate: prompt_tokens={} generated_tokens={} stop_reason={}",
+        output.prompt_tokens,
+        output.generated_tokens,
+        stop_reason_name(output.stop_reason)
     )
 }
 
@@ -140,54 +261,92 @@ fn decoding(mut cfg: GenerateConfig, args: &Args) -> GenerateConfig {
     cfg
 }
 
-fn generate_gemma(args: &Args, prompt: &str) -> Result<GenerateOutput, String> {
-    let serving = GemmaCpuServing::load(&args.model)
-        .map_err(|error| format!("failed to load model: {error}"))?;
-    let base = serving.lattice_generate_config(
-        args.max_tokens,
-        args.temperature,
-        1.0,
-        args.seed,
-        Vec::new(),
-        None,
-        None,
-    );
-    let cfg = decoding(base, args);
-    let prompt = if args.raw {
-        validate_context_window_with_budget(
-            serving.tokenize_len(prompt),
-            cfg.max_new_tokens,
-            None,
-            serving.max_context(),
-        )
-        .map_err(|error| error.message().to_owned())?;
-        prompt.to_owned()
-    } else {
-        serving
-            .render_user_within_window(prompt, &cfg)
-            .map_err(|error| error.message().to_owned())?
-            .0
-    };
-    let (output, _evidence) = serving
-        .generate(&prompt, &cfg)
-        .map_err(|error| format!("generation failed: {error}"))?;
-    Ok(output)
+/// A loaded checkpoint with the command's decoding settings, reused for every
+/// prompt.
+enum Engine {
+    Gemma {
+        serving: GemmaCpuServing,
+        cfg: GenerateConfig,
+        raw: bool,
+    },
+    Qwen {
+        model: QwenCpuText,
+        cfg: GenerateConfig,
+    },
 }
 
-fn generate_qwen(args: &Args, prompt: &str) -> Result<GenerateOutput, String> {
-    let model =
-        QwenCpuText::load(&args.model).map_err(|error| format!("failed to load model: {error}"))?;
-    let cfg = decoding(GenerateConfig::default(), args);
-    validate_context_window_with_budget(
-        model.prompt_len(prompt),
-        cfg.max_new_tokens,
-        None,
-        model.max_context(),
-    )
-    .map_err(|error| error.message().to_owned())?;
-    model
-        .generate(prompt, &cfg)
-        .map_err(|error| format!("generation failed: {error}"))
+impl Engine {
+    fn load(family: Family, args: &Args) -> Result<Self, String> {
+        match family {
+            Family::Gemma4 => {
+                let serving = GemmaCpuServing::load(&args.model)
+                    .map_err(|error| format!("failed to load model: {error}"))?;
+                let base = serving.lattice_generate_config(
+                    args.max_tokens,
+                    args.temperature,
+                    1.0,
+                    args.seed,
+                    Vec::new(),
+                    None,
+                    None,
+                );
+                let cfg = decoding(base, args);
+                Ok(Self::Gemma {
+                    serving,
+                    cfg,
+                    raw: args.raw,
+                })
+            }
+            Family::Qwen35 => {
+                let model = QwenCpuText::load(&args.model)
+                    .map_err(|error| format!("failed to load model: {error}"))?;
+                Ok(Self::Qwen {
+                    model,
+                    cfg: decoding(GenerateConfig::default(), args),
+                })
+            }
+        }
+    }
+
+    /// Check `prompt` against the context window, then generate. Nothing is
+    /// truncated: a prompt that does not fit with the token budget is refused.
+    fn generate(&self, prompt: &str) -> Result<GenerateOutput, String> {
+        match self {
+            Self::Gemma { serving, cfg, raw } => {
+                let prompt = if *raw {
+                    validate_context_window_with_budget(
+                        serving.tokenize_len(prompt),
+                        cfg.max_new_tokens,
+                        None,
+                        serving.max_context(),
+                    )
+                    .map_err(|error| error.message().to_owned())?;
+                    prompt.to_owned()
+                } else {
+                    serving
+                        .render_user_within_window(prompt, cfg)
+                        .map_err(|error| error.message().to_owned())?
+                        .0
+                };
+                let (output, _evidence) = serving
+                    .generate(&prompt, cfg)
+                    .map_err(|error| format!("generation failed: {error}"))?;
+                Ok(output)
+            }
+            Self::Qwen { model, cfg } => {
+                validate_context_window_with_budget(
+                    model.prompt_len(prompt),
+                    cfg.max_new_tokens,
+                    None,
+                    model.max_context(),
+                )
+                .map_err(|error| error.message().to_owned())?;
+                model
+                    .generate(prompt, cfg)
+                    .map_err(|error| format!("generation failed: {error}"))
+            }
+        }
+    }
 }
 
 fn write_text(text: &str, output: &mut impl Write) -> Result<(), String> {
@@ -236,14 +395,16 @@ mod tests {
         assert_eq!(args.temperature.to_bits(), 0.0_f32.to_bits());
         assert_eq!(args.seed, None);
         assert!(!args.raw);
+        assert!(!args.jsonl);
     }
 
     #[test]
     fn parser_reads_sampling_and_raw_flags() {
-        let args = parse(&["--temperature", "0.8", "--seed", "7", "--raw"]);
+        let args = parse(&["--temperature", "0.8", "--seed", "7", "--raw", "--jsonl"]);
         assert_eq!(args.temperature.to_bits(), 0.8_f32.to_bits());
         assert_eq!(args.seed, Some(7));
         assert!(args.raw);
+        assert!(args.jsonl);
     }
 
     #[test]
@@ -412,6 +573,183 @@ mod tests {
                 summary_line(&finished(reason)),
                 format!("generate: prompt_tokens=1234 generated_tokens=3 stop_reason={name}")
             );
+        }
+    }
+
+    fn echo(prompt: &str) -> Result<GenerateOutput, String> {
+        let mut output = finished(Some(StopReason::Eos));
+        output.text = format!("<{prompt}>");
+        output.prompt_tokens = prompt.len();
+        Ok(output)
+    }
+
+    fn result_lines(output: &[u8]) -> Vec<serde_json::Value> {
+        std::str::from_utf8(output)
+            .expect("result lines are UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("each result line is JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn jsonl_writes_one_result_line_per_prompt_in_order() {
+        let input = concat!(
+            r#"{"prompt":"first"}"#,
+            "\r\n",
+            r#"{"prompt":" two\nlines "}"#,
+            "\n",
+            r#"{"prompt":"third"}"#,
+        );
+        let mut seen = Vec::new();
+        let mut output = Vec::new();
+        let tally = generate_lines(input.as_bytes(), &mut output, |prompt| {
+            seen.push(prompt.to_owned());
+            echo(prompt)
+        })
+        .expect("lines should run");
+        assert_eq!(
+            tally,
+            Tally {
+                prompts: 3,
+                failed: 0
+            }
+        );
+        assert_eq!(seen, ["first", " two\nlines ", "third"]);
+        let lines = result_lines(&output);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["line"], 1);
+        assert_eq!(
+            lines[1],
+            serde_json::json!({
+                "line": 2,
+                "text": "< two\nlines >",
+                "prompt_tokens": 11,
+                "generated_tokens": 3,
+                "stop_reason": "eos",
+            })
+        );
+        assert_eq!(lines[2]["text"], "<third>");
+    }
+
+    #[test]
+    fn jsonl_answers_each_bad_line_with_an_error_and_keeps_going() {
+        let requests: [&[u8]; 9] = [
+            b"not json",
+            b"",
+            br#"["prompt"]"#,
+            br#"{"text":"x"}"#,
+            br#"{"prompt":7}"#,
+            br#"{"prompt":""}"#,
+            br#"{"prompt":"x","temperature":1}"#,
+            b"{\"prompt\":\"\xff\"}",
+            br#"{"prompt":"ok"}"#,
+        ];
+        let mut input = Vec::new();
+        for request in requests {
+            input.extend_from_slice(request);
+            input.push(b'\n');
+        }
+        let mut calls = 0;
+        let mut output = Vec::new();
+        let tally = generate_lines(&input[..], &mut output, |prompt| {
+            calls += 1;
+            echo(prompt)
+        })
+        .expect("bad lines are answered, not fatal");
+        assert_eq!(
+            tally,
+            Tally {
+                prompts: 9,
+                failed: 8
+            }
+        );
+        assert_eq!(calls, 1);
+        let lines = result_lines(&output);
+        assert_eq!(lines.len(), 9);
+        for (index, line) in lines[..8].iter().enumerate() {
+            assert_eq!(line["line"], index + 1, "{line}");
+            assert!(line["error"].is_string(), "{line}");
+            assert!(line.get("text").is_none(), "{line}");
+        }
+        assert!(
+            lines[6]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("temperature")),
+            "{}",
+            lines[6]
+        );
+        assert_eq!(lines[8]["text"], "<ok>");
+    }
+
+    #[test]
+    fn jsonl_reports_a_failed_generation_on_its_line_and_continues() {
+        let input = concat!(
+            r#"{"prompt":"a"}"#,
+            "\n",
+            r#"{"prompt":"too long"}"#,
+            "\n",
+            r#"{"prompt":"b"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+        let tally = generate_lines(input.as_bytes(), &mut output, |prompt| {
+            if prompt == "too long" {
+                Err("the prompt does not fit the context window".into())
+            } else {
+                echo(prompt)
+            }
+        })
+        .expect("a failed generation is answered");
+        assert_eq!(
+            tally,
+            Tally {
+                prompts: 3,
+                failed: 1
+            }
+        );
+        let lines = result_lines(&output);
+        assert_eq!(
+            lines[1],
+            serde_json::json!({ "line": 2, "error": "the prompt does not fit the context window" })
+        );
+        assert_eq!(lines[2]["text"], "<b>");
+    }
+
+    #[test]
+    fn jsonl_with_no_lines_runs_nothing() {
+        let mut output = Vec::new();
+        let tally = generate_lines(
+            &b""[..],
+            &mut output,
+            |_| -> Result<GenerateOutput, String> { panic!("no prompt to generate for") },
+        )
+        .expect("empty input reads");
+        assert_eq!(
+            tally,
+            Tally {
+                prompts: 0,
+                failed: 0
+            }
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn jsonl_stops_at_a_failed_write_or_flush() {
+        for (stage, context) in [
+            (FailureStage::Text, "write"),
+            (FailureStage::Flush, "flush"),
+        ] {
+            let mut calls = 0;
+            let input = concat!(r#"{"prompt":"a"}"#, "\n", r#"{"prompt":"b"}"#, "\n");
+            let error = generate_lines(input.as_bytes(), &mut FailingWriter(stage), |prompt| {
+                calls += 1;
+                echo(prompt)
+            })
+            .expect_err("a failed output is fatal");
+            assert!(error.contains(context), "{error}");
+            assert!(error.contains("result line 1"), "{error}");
+            assert_eq!(calls, 1);
         }
     }
 
