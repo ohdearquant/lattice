@@ -164,8 +164,8 @@ written in it stays text; a Qwen3.5 prompt's added-token spellings become
 their tokens.
 Decoding is greedy by default: no top-k, top-p or min-p filter and no
 repetition penalty. Sampling with --temperature above 0 requires --seed.
-stdout carries the generated text and one newline. stderr carries one line,
-`generate: prompt_tokens=N generated_tokens=N stop_reason=R`, where R is eos,
+stdout carries the generated text and one newline. On success stderr carries
+one line, `generate: prompt_tokens=N generated_tokens=N stop_reason=R`, where R is eos,
 length, grammar, kv_full, interrupt, other or none. A prompt that
 does not fit the context window with --max-tokens exits nonzero before
 generating, with nothing on stdout. A Gemma 4 instruct checkpoint given an
@@ -175,9 +175,11 @@ With --jsonl the model loads once and each line of the prompt file is a
 request, {"prompt": "..."}. stdout carries one JSON line per input line, in
 order: {"line", "text", "prompt_tokens", "generated_tokens", "stop_reason"},
 or {"line", "error"} for a line that is not a valid request or whose prompt
-does not fit; later lines still run. stderr carries one line,
-`generate: prompts=N failed=N`, and the exit status is nonzero when any line
-failed or the file held none."#)]
+does not fit; later lines still run. On stderr the line starting `generate:`
+is the tally, `generate: prompts=N failed=N`. The exit status is nonzero when
+any line failed or the file held none, and then an `Error:` line follows the
+tally. A model that fails to load, an unreadable prompt file or a failed write
+to stdout stops the run with an error and no tally."#)]
     Generate {
         #[command(flatten)]
         args: generate::Args,

@@ -79,15 +79,23 @@ fn run_jsonl(args: &Args, family: Family) -> Result<(), String> {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let tally = generate_lines(input, &mut stdout, |prompt| engine.generate(prompt))?;
-    eprintln!(
+    eprintln!("{}", tally_line(&tally));
+    jsonl_status(&tally, &args.prompt_file)
+}
+
+/// The tally a script reads from stderr: the line starting `generate:`.
+fn tally_line(tally: &Tally) -> String {
+    format!(
         "generate: prompts={} failed={}",
         tally.prompts, tally.failed
-    );
+    )
+}
+
+/// The outcome of a `--jsonl` run: an error when the input held no lines or
+/// any line failed, so the exit status is nonzero.
+fn jsonl_status(tally: &Tally, source: &Path) -> Result<(), String> {
     if tally.prompts == 0 {
-        return Err(format!(
-            "{} holds no prompt lines",
-            args.prompt_file.display()
-        ));
+        return Err(format!("{} holds no prompt lines", source.display()));
     }
     if tally.failed > 0 {
         return Err(format!(
@@ -464,6 +472,33 @@ mod tests {
         args.max_tokens = 0;
         let error = validate(&args).expect_err("zero budget");
         assert!(error.contains("--max-tokens"));
+    }
+
+    #[test]
+    fn jsonl_tally_line_and_exit_status_follow_the_counts() {
+        let source = Path::new("prompts.jsonl");
+        let clean = Tally {
+            prompts: 3,
+            failed: 0,
+        };
+        assert_eq!(tally_line(&clean), "generate: prompts=3 failed=0");
+        assert_eq!(jsonl_status(&clean, source), Ok(()));
+        let failed = Tally {
+            prompts: 3,
+            failed: 2,
+        };
+        assert_eq!(tally_line(&failed), "generate: prompts=3 failed=2");
+        let error = jsonl_status(&failed, source).expect_err("a failed line fails the run");
+        assert!(error.contains("2 of 3 prompts failed"), "{error}");
+        let empty = Tally {
+            prompts: 0,
+            failed: 0,
+        };
+        let error = jsonl_status(&empty, source).expect_err("no lines fails the run");
+        assert!(
+            error.contains("prompts.jsonl holds no prompt lines"),
+            "{error}"
+        );
     }
 
     #[test]
