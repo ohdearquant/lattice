@@ -162,7 +162,7 @@ fn metal_generate_self_spec_excludes_stop_token() {
         let (cfg, weights) = tiny_hybrid_fixture();
         let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
         assert!(
-            state.session.gdn_checkpoints.is_some(),
+            state.session.gdn_checkpoint_tokens.is_some(),
             "LATTICE_SELF_SPEC must be observed at construction time so \
                      generate() actually takes the self-spec branch"
         );
@@ -324,8 +324,8 @@ fn self_spec_checkpoint_pool_allocated_when_env_set() {
     });
 
     assert!(
-        state.session.gdn_checkpoints.is_some(),
-        "gdn_checkpoints must be allocated when LATTICE_SELF_SPEC is set"
+        state.session.gdn_checkpoint_tokens.is_some(),
+        "a session built with LATTICE_SELF_SPEC set must be able to checkpoint"
     );
 }
 
@@ -2496,11 +2496,12 @@ fn self_spec_pool_holds_one_slot_per_verify_token_plus_base() {
         return;
     };
 
-    let state = with_self_spec_env(|| {
+    let mut state = with_self_spec_env(|| {
         let (cfg, weights) = tiny_hybrid_fixture();
         MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture")
     });
 
+    assert!(state.ensure_gdn_checkpoints());
     let pool = state
         .session
         .gdn_checkpoints

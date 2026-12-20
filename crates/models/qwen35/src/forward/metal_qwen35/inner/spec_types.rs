@@ -84,7 +84,6 @@ pub(crate) struct MetalMtpSession {
 ///
 /// Stores up to `max_tokens + 1` snapshots (slot 0 = base, slot k = after k tokens).
 pub(crate) struct MetalGdnCheckpointPool {
-    pub(super) max_tokens: usize,
     pub(super) conv_slots: Vec<Vec<Buffer>>, // [slot][linear_layer]
     pub(super) s_slots: Vec<Vec<Buffer>>,    // [slot][linear_layer]
     pub(super) active_base_seq_len: Option<usize>,
@@ -130,7 +129,6 @@ impl MetalGdnCheckpointPool {
             })
             .collect();
         Self {
-            max_tokens,
             conv_slots,
             s_slots,
             active_base_seq_len: None,

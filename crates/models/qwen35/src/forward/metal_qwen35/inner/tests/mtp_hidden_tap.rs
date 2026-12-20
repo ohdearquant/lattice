@@ -2393,10 +2393,8 @@ fn verify_tokens_rejects_batch_exceeding_gdn_pool_capacity_before_dispatch() {
 
     let pool_capacity = state
         .session
-        .gdn_checkpoints
-        .as_ref()
-        .expect("self-spec pool must be allocated")
-        .max_tokens;
+        .gdn_checkpoint_tokens
+        .expect("self-spec session must be able to checkpoint");
     // One more token than the pool holds: `checkpoint_gdn_to_slot` would index
     // past the pool's allocated slots partway through this batch if dispatched.
     let too_many: Vec<u32> = (0..(pool_capacity as u32 + 1)).map(|i| i % 2).collect();

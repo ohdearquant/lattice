@@ -1135,7 +1135,7 @@ impl MetalQwen35State {
         check_gdn_pool: bool,
     ) -> Result<(), lattice_inference_core::InferenceError> {
         let gdn_pool_capacity = if check_gdn_pool {
-            self.session.gdn_checkpoints.as_ref().map(|p| p.max_tokens)
+            self.session.gdn_checkpoint_tokens
         } else {
             None
         };

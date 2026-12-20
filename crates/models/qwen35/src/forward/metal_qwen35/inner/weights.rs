@@ -2,12 +2,11 @@ use super::{
     EmbeddingTable, GDN_CHUNK_SIZE, GatedDeltaNetFusedScratch, GatedDeltaNetState, GdnChunkScratch,
     GpuTopkRoute, InferenceSession, METAL_FLASH_PARTITION_TOKENS, MTP_VERIFY_MAX_TOKENS,
     MetalCommonLayerWeights, MetalCrossTurnPrefixCache, MetalFfnWeights, MetalFullLayerWeights,
-    MetalGdnCheckpointPool, MetalGdnLayerWeights, MetalGdnState, MetalKvCache,
-    MetalLayerAttnWeights, MetalMtpActivations, MetalMtpCache, MetalMtpDenseMlpWeights,
-    MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights, MetalQwen35Activations,
-    MetalQwen35Engine, MetalQwen35State, MoeMetalBuffers, MtpHiddenTap, MtpLoadErr,
-    MtpQ4LoadResult, MtpTensorSource, PathProofCounters, Q4Embedding, Q4WeightBuf, QuantFormat,
-    Qwen35Config, RoutedExpertStorage, SELF_SPEC_MAX_DRAFT, active_gdn_layer_indices,
+    MetalGdnLayerWeights, MetalGdnState, MetalKvCache, MetalLayerAttnWeights, MetalMtpActivations,
+    MetalMtpCache, MetalMtpDenseMlpWeights, MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights,
+    MetalQwen35Activations, MetalQwen35Engine, MetalQwen35State, MoeMetalBuffers, MtpHiddenTap,
+    MtpLoadErr, MtpQ4LoadResult, MtpTensorSource, PathProofCounters, Q4Embedding, Q4WeightBuf,
+    QuantFormat, Qwen35Config, RoutedExpertStorage, SELF_SPEC_MAX_DRAFT, active_gdn_layer_indices,
     build_pipelines, build_rope_interleaved, derive_has_moe_layer, make_buffer, make_buffer_f16,
     make_zero_buffer, make_zero_byte_buffer, mmap_q4_weight, resolve_mtp_norm,
     resolve_mtp_projection, validate_flash_decode_shape,
@@ -1437,15 +1436,7 @@ impl MetalQwen35State {
         } else {
             1 + SELF_SPEC_MAX_DRAFT
         };
-        let gdn_checkpoints = if need_checkpoints {
-            Some(MetalGdnCheckpointPool::new(
-                &device,
-                checkpoint_max_tokens,
-                &gdn_gpu_state,
-            ))
-        } else {
-            None
-        };
+        let gdn_checkpoint_tokens = need_checkpoints.then_some(checkpoint_max_tokens);
 
         let quarot_rotation = if mtp_weights_opt.is_some() {
             match quarot_seed_opt {
@@ -1498,7 +1489,8 @@ impl MetalQwen35State {
                 mtp: mtp_session,
                 mtp_active: false,
                 speculative_route: None,
-                gdn_checkpoints,
+                gdn_checkpoint_tokens,
+                gdn_checkpoints: None,
                 last_pre_final_hidden: vec![0.0f32; hidden],
                 last_hidden_cursor: None,
                 mtp_prefill_hidden: Vec::new(),

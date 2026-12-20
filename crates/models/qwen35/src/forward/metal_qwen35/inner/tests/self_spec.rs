@@ -33,7 +33,7 @@ fn self_spec_round_respects_room_and_returns_next_at_committed_boundary() {
                 .expect("self-spec fixture must construct");
             let mut reference = MetalQwen35State::new(&weights, &cfg, 16)
                 .expect("reference fixture must construct");
-            assert!(state.session.gdn_checkpoints.is_some());
+            assert!(state.session.gdn_checkpoint_tokens.is_some());
             let pos = state.session.kv_cache.seq_len;
             let mut reference_tokens = Vec::new();
             let mut reference_next = Vec::new();
@@ -104,7 +104,7 @@ fn self_spec_accepted_stop_restores_committed_kv_and_gdn_state() {
             MetalQwen35State::new(&weights, &cfg, 16).expect("self-spec fixture must construct");
         let mut reference =
             MetalQwen35State::new(&weights, &cfg, 16).expect("reference fixture must construct");
-        assert!(state.session.gdn_checkpoints.is_some());
+        assert!(state.session.gdn_checkpoint_tokens.is_some());
         state.try_forward_step(4, 0).expect("state prefill");
         reference.try_forward_step(4, 0).expect("reference prefill");
         let pos = state.session.kv_cache.seq_len;
@@ -1112,4 +1112,41 @@ fn scores_after_a_prefix_on_the_chunk_grid_equal_the_whole_prompt_on_the_real_ch
         after, whole,
         "a prefix ending off the grid moves the suffix's chunks"
     );
+}
+
+#[test]
+fn gdn_checkpoint_pool_is_allocated_on_the_first_verify_not_at_load() {
+    let _gpu = gpu_test_lock();
+    Device::system_default().expect("Metal device required for the checkpoint pool witness");
+    with_self_spec_env(|| {
+        let (cfg, weights) = tiny_hybrid_fixture();
+        let mut state =
+            MetalQwen35State::new(&weights, &cfg, 16).expect("self-spec fixture must construct");
+        assert_eq!(
+            state.session.gdn_checkpoint_tokens,
+            Some(1 + SELF_SPEC_MAX_DRAFT),
+            "a session built with LATTICE_SELF_SPEC set must be able to checkpoint"
+        );
+        assert!(
+            state.session.gdn_checkpoints.is_none(),
+            "a loaded session must not hold the checkpoint pool"
+        );
+        state.reset_state();
+        assert!(
+            state.session.gdn_checkpoints.is_none(),
+            "a reset must not allocate the checkpoint pool"
+        );
+
+        state
+            .verify_tokens_batched(&[0], 0)
+            .expect("verify from an empty cache");
+        let pool = state
+            .session
+            .gdn_checkpoints
+            .as_ref()
+            .expect("the first verify must allocate the checkpoint pool");
+        assert_eq!(pool.conv_slots.len(), 2 + SELF_SPEC_MAX_DRAFT);
+        assert_eq!(pool.s_slots.len(), 2 + SELF_SPEC_MAX_DRAFT);
+        assert_eq!(pool.active_base_seq_len, Some(0));
+    });
 }

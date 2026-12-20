@@ -86,7 +86,7 @@ impl MetalQwen35State {
         );
         let use_self_spec = !use_mtp
             && super::self_spec_route_active(
-                self.session.gdn_checkpoints.is_some(),
+                self.session.gdn_checkpoint_tokens.is_some(),
                 lattice_model_io::env_switch_enabled("LATTICE_SELF_SPEC"),
                 gen_cfg,
                 route.use_compact,

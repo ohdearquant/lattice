@@ -57,7 +57,8 @@ impl MetalQwen35State {
     /// committed tokens go through the shared speculative driver.
     ///
     /// Activated by `LATTICE_SELF_SPEC=1`. Requires greedy decode (temperature <= 0,
-    /// top_k <= 1). Requires `gdn_checkpoints` to be allocated in the session.
+    /// top_k <= 1). Requires a session that can checkpoint GDN state
+    /// (`gdn_checkpoint_tokens`); the pool is allocated on the first round.
     pub(super) fn generate_greedy_self_spec(
         &mut self,
         prefill_logits: &[f32],
@@ -135,6 +136,7 @@ impl MetalQwen35State {
         room: usize,
         is_stop: &dyn Fn(u32) -> bool,
     ) -> crate::decoder::VerifiedRound {
+        self.ensure_gdn_checkpoints();
         match metrics {
             SpeculativeMetrics::Mtp(m) => self.mtp_sequential_round(m, pending, room, is_stop),
             SpeculativeMetrics::SelfSpec(m) => self.self_spec_round(m, pending, room, is_stop),
@@ -602,6 +604,7 @@ impl MetalQwen35State {
         tokenizer: &BpeTokenizer,
         gen_cfg: &GenerateConfig,
     ) -> GenerateOutput {
+        self.ensure_gdn_checkpoints();
         self.record_speculative_route(
             SpeculativeRoute::MtpBatchGemmLegacy,
             crate::decoder::SpeculativeTrace::default(),

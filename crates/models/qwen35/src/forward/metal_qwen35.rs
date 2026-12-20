@@ -100,13 +100,13 @@ pub(crate) fn mtp_route_active(
 /// returns `token_logprobs: vec![]`.
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 pub(crate) fn self_spec_route_active(
-    gdn_checkpoints_present: bool,
+    gdn_checkpoints_capable: bool,
     self_spec_env_set: bool,
     gen_cfg: &crate::generation::GenerateConfig,
     use_compact: bool,
     num_active_linear_attention_layers: usize,
 ) -> bool {
-    gdn_checkpoints_present
+    gdn_checkpoints_capable
         && self_spec_env_set
         && gen_cfg.top_k <= 1
         && gen_cfg.temperature <= 0.0

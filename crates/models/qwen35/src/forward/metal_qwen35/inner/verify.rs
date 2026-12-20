@@ -16,6 +16,7 @@ impl MetalQwen35State {
         slot: usize,
         _traffic_scope: GdnStateTrafficScope,
     ) -> Result<(), lattice_inference_core::InferenceError> {
+        self.ensure_gdn_checkpoints();
         objc::rc::autoreleasepool(|| self.checkpoint_gdn_to_slot_dispatch(slot, _traffic_scope))
     }
 
@@ -224,7 +225,7 @@ impl MetalQwen35State {
     ) -> Result<MetalVerifyOutput, lattice_inference_core::InferenceError> {
         self.check_forward_range_capacity(start_pos, tokens.len(), true)?;
         self.check_live_cursor("verify_tokens_batched", start_pos)?;
-        if self.session.gdn_checkpoints.is_none() {
+        if !self.ensure_gdn_checkpoints() {
             return Err(lattice_inference_core::InferenceError::Inference(
                 "GDN checkpoint pool required for verify_tokens_batched".into(),
             ));
@@ -311,7 +312,7 @@ impl MetalQwen35State {
             )));
         }
         self.check_forward_range_capacity(start_pos, n, false)?;
-        if self.session.gdn_checkpoints.is_none() {
+        if !self.ensure_gdn_checkpoints() {
             return Err(lattice_inference_core::InferenceError::Inference(
                 "GDN checkpoint pool required for verify_tokens_batch_gemm".into(),
             ));

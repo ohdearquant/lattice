@@ -364,7 +364,7 @@ impl<'state> QwenMetalSession<'state> {
                 route.use_compact,
             ),
             self_spec_route_active(
-                state.session.gdn_checkpoints.is_some(),
+                state.session.gdn_checkpoint_tokens.is_some(),
                 lattice_model_io::env_switch_enabled("LATTICE_SELF_SPEC"),
                 gen_cfg,
                 route.use_compact,

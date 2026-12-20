@@ -143,6 +143,12 @@ pub struct InferenceSession {
     /// [`SpeculativeRoute::MtpBatchGemmLegacy`], which is how it is told apart from
     /// shared-route coverage.
     pub(crate) speculative_route: Option<SpeculativeRouteRecord>,
+    /// Pool size, in verify tokens, of a session that may speculate (MTP weights loaded
+    /// or `LATTICE_SELF_SPEC` set at construction); `None` when it cannot. Route
+    /// selection reads this as the speculative capability. The pool itself is
+    /// `gdn_checkpoints`, allocated by `ensure_gdn_checkpoints` on the first
+    /// speculative use, so a session that never speculates never holds it.
+    pub(crate) gdn_checkpoint_tokens: Option<usize>,
     pub(crate) gdn_checkpoints: Option<MetalGdnCheckpointPool>,
     pub(crate) last_pre_final_hidden: Vec<f32>,
     /// Cursor value (`kv_cache.seq_len`) at which `last_pre_final_hidden` was last
@@ -853,15 +859,7 @@ impl MetalQwen35Engine {
         } else {
             1 + SELF_SPEC_MAX_DRAFT
         };
-        let gdn_checkpoints = if need_checkpoints {
-            Some(MetalGdnCheckpointPool::new(
-                device,
-                checkpoint_max_tokens,
-                &gdn_gpu_state,
-            ))
-        } else {
-            None
-        };
+        let gdn_checkpoint_tokens = need_checkpoints.then_some(checkpoint_max_tokens);
 
         Ok(InferenceSession {
             activations,
@@ -877,7 +875,8 @@ impl MetalQwen35Engine {
             mtp,
             mtp_active: false,
             speculative_route: None,
-            gdn_checkpoints,
+            gdn_checkpoint_tokens,
+            gdn_checkpoints: None,
             last_pre_final_hidden: vec![0.0f32; hidden],
             last_hidden_cursor: None,
             mtp_prefill_hidden: Vec::new(),
@@ -952,6 +951,22 @@ impl MetalQwen35State {
     /// a seed is never treated as unrotated.
     pub(super) fn checkpoint_is_rotated(&self) -> bool {
         self.engine.base_quarot_seed.is_some() || self.engine.quarot_rotation.is_some()
+    }
+
+    /// Allocates the GDN checkpoint pool on the first speculative use and reports
+    /// whether the session holds one. A session that cannot speculate
+    /// (`gdn_checkpoint_tokens` is `None`) never allocates it.
+    pub(super) fn ensure_gdn_checkpoints(&mut self) -> bool {
+        if self.session.gdn_checkpoints.is_none()
+            && let Some(max_tokens) = self.session.gdn_checkpoint_tokens
+        {
+            self.session.gdn_checkpoints = Some(MetalGdnCheckpointPool::new(
+                &self.engine.device,
+                max_tokens,
+                &self.session.gdn_gpu_state,
+            ));
+        }
+        self.session.gdn_checkpoints.is_some()
     }
 
     /// **Unstable**: reset recurrent state; state buffer layout may change.
