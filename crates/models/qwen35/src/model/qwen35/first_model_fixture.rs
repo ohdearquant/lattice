@@ -58,6 +58,16 @@ fn splitmix64(state: &mut u64) -> u64 {
 
 /// Writes config, vocabulary and F32 weights; returns the number of parameters written.
 pub(crate) fn write_first_model_checkpoint(dir: &Path) -> std::io::Result<usize> {
+    write_first_model_checkpoint_with(dir, &|_| {})
+}
+
+/// As [`write_first_model_checkpoint`], with `round` applied to every matrix (not to the
+/// norm scales) before it is written, so a test can hand the CPU forward the weight values a
+/// quantized backend computes with.
+pub(crate) fn write_first_model_checkpoint_with(
+    dir: &Path,
+    round: &dyn Fn(&mut [f32]),
+) -> std::io::Result<usize> {
     let layer_types = ["\"full_attention\""; LAYERS].join(",");
     let layer_mask = ["true"; LAYERS].join(",");
     let config = format!(
@@ -117,13 +127,20 @@ pub(crate) fn write_first_model_checkpoint(dir: &Path) -> std::io::Result<usize>
         parameters += numel;
         let start = data.len();
         let is_norm = name.ends_with("norm.weight");
-        for _ in 0..numel {
-            let value = if is_norm {
-                1.0f32
-            } else {
-                let unit = (splitmix64(&mut rng) >> 40) as f32 / (1u64 << 24) as f32;
-                (2.0 * unit - 1.0) * half_width
-            };
+        let mut values: Vec<f32> = (0..numel)
+            .map(|_| {
+                if is_norm {
+                    1.0f32
+                } else {
+                    let unit = (splitmix64(&mut rng) >> 40) as f32 / (1u64 << 24) as f32;
+                    (2.0 * unit - 1.0) * half_width
+                }
+            })
+            .collect();
+        if !is_norm {
+            round(&mut values);
+        }
+        for value in values {
             data.extend_from_slice(&value.to_le_bytes());
         }
         let end = data.len();
