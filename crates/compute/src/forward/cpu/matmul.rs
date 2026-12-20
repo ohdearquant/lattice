@@ -192,10 +192,12 @@ const DOT_LANES: usize = 16;
 /// products grow with rows times weight size and pay a fixed cost to use the pool. Measured
 /// on Apple silicon at 384, 768 and 1024 hidden sizes, the dot products were faster from 2
 /// rows up to one row per 2^19 weight elements and slower on every smaller weight. A call
-/// already running on a pool thread, or a single-thread pool, keeps Accelerate.
+/// already running on a pool thread, or a single-thread pool, keeps Accelerate, and so does
+/// a weight of at most `DOT_ROWS_PER_TASK` rows, which would run as a single task.
 #[cfg(target_os = "macos")]
 pub(super) fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
     (2..=DOT_MAX_M).contains(&m)
+        && n > DOT_ROWS_PER_TASK
         && n.saturating_mul(k) >= m * DOT_MIN_WEIGHT_PER_ROW
         && rayon::current_thread_index().is_none()
         && rayon::current_num_threads() > 1
@@ -908,6 +910,18 @@ mod tests {
                 let want = if dot { &by_dot } else { &by_accelerate };
                 assert_eq!(bits(&got), bits(want), "m={m}: expected the dot path {dot}");
             }
+        }
+
+        #[test]
+        fn dot_path_needs_more_weight_rows_than_one_task_holds() {
+            let pooled = rayon::current_num_threads() > 1;
+            assert!(!dot_path_applies(2, 1 << 20, 1));
+            assert!(!dot_path_applies(2, 1 << 14, DOT_ROWS_PER_TASK));
+            assert_eq!(
+                dot_path_applies(2, 1 << 13, 2 * DOT_ROWS_PER_TASK),
+                pooled,
+                "two tasks of a large enough weight take the dot path on a pool"
+            );
         }
 
         #[test]
