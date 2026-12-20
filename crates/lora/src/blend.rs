@@ -133,10 +133,9 @@ fn blend_slice<T: Factor>(
 
     let mut b_blend = vec![0.0f32; b_buf_len];
     let mut col_offset = 0usize;
-    for (idx, entry) in entries.iter().enumerate() {
+    for entry in entries {
         let (_, b, r_e, eff_weight) = entry.parts();
         if r_e != 0 {
-            let mut non_finite = false;
             // Validated lengths give exactly d_out rows on both sides; the
             // checked rank sum bounds each destination column slice.
             for (dst, src) in b_blend
@@ -144,18 +143,32 @@ fn blend_slice<T: Factor>(
                 .zip(b.chunks_exact(r_e))
             {
                 for (output, value) in dst[col_offset..col_offset + r_e].iter_mut().zip(src) {
-                    let weighted = eff_weight * *value;
-                    non_finite |= !weighted.is_finite();
-                    *output = weighted;
+                    *output = eff_weight * *value;
                 }
             }
-            if non_finite {
+        }
+        col_offset += r_e;
+    }
+
+    // One contiguous pass keeps the copy loop free of per-element checks.
+    if !b_blend.iter().fold(true, |ok, v| ok & v.is_finite()) {
+        let column = b_blend
+            .iter()
+            .position(|v| !v.is_finite())
+            .map_or(0, |pos| pos % rank_total);
+        let mut start = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
+            let (_, _, r_e, eff_weight) = entry.parts();
+            if column < start + r_e {
                 return Err(LoraError::Validation(format!(
                     "{ctx}: entry {idx} weight {eff_weight} times its B factor is not finite"
                 )));
             }
+            start += r_e;
         }
-        col_offset += r_e;
+        return Err(LoraError::Validation(format!(
+            "{ctx}: blended B factor is not finite"
+        )));
     }
 
     Ok(LoraLayer {
