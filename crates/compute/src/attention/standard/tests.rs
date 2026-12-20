@@ -314,6 +314,33 @@ fn standard_no_overflow_rejects_wrapping_product() {
     assert_standard_no_overflow(1usize << 32, 2, 2, 1);
 }
 
+#[test]
+fn head_copy_scratch_is_held_only_where_the_copy_path_runs() {
+    let (max_seq_len, hidden_size, num_heads) = (128, 768, 12);
+    let head_dim = hidden_size / num_heads;
+    let buffers = AttentionBuffers::new(max_seq_len, hidden_size, num_heads, 3072);
+    let lens = [
+        buffers.q_head.len(),
+        buffers.k_head.len(),
+        buffers.v_all_t.len(),
+        buffers.context_head.len(),
+    ];
+    if cfg!(target_os = "macos") {
+        assert_eq!(lens, [0; 4]);
+    } else {
+        assert_eq!(
+            lens,
+            [
+                max_seq_len * head_dim,
+                max_seq_len * head_dim,
+                hidden_size * max_seq_len,
+                max_seq_len * head_dim,
+            ]
+        );
+    }
+    assert_eq!(buffers.scores_head.len(), max_seq_len * max_seq_len);
+}
+
 fn run_with_mask(mask: &[u32]) {
     let layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
     let hidden_states = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -347,11 +374,18 @@ fn long_mask_is_rejected() {
 }
 
 /// The all-heads order: every head's scaled scores first, then the key mask
-/// and softmax over all heads in one call, then each head's context.
+/// and softmax over all heads in one call, then each head's context. The fused
+/// projection is the kernel's own; `ProjectionWeight`'s tests compare it with
+/// `matmul_bt`.
+///
+/// With `as_kernel` on macOS, the per-head products are issued as the macOS
+/// kernel issues them (strided BLAS over the fused rows, context written into
+/// its columns). Otherwise each head is copied out and multiplied with
+/// `matmul_bt`, which is also what the kernel does off macOS.
 #[allow(clippy::too_many_arguments)]
 fn all_heads_reference(
     input: &[f32],
-    fused_weight: &[f32],
+    fused_weight: &ProjectionWeight,
     fused_bias: &[f32],
     output_weight: &[f32],
     output_bias: &[f32],
@@ -360,17 +394,12 @@ fn all_heads_reference(
     hidden_size: usize,
     num_heads: usize,
     head_dim: usize,
+    as_kernel: bool,
 ) -> Vec<f32> {
+    let strided = as_kernel && cfg!(target_os = "macos");
     let row_width = 3 * hidden_size;
     let mut qkv = vec![0.0; seq_len * row_width];
-    matmul_bt(
-        input,
-        fused_weight,
-        &mut qkv,
-        seq_len,
-        hidden_size,
-        row_width,
-    );
+    fused_weight.matmul(input, &mut qkv, seq_len);
     add_bias(&mut qkv, fused_bias, row_width);
 
     let square = seq_len * seq_len;
@@ -380,13 +409,32 @@ fn all_heads_reference(
     let mut k_head = vec![0.0; seq_len * head_dim];
     let mut head = vec![0.0; square];
     for h in 0..num_heads {
-        let lanes = h * head_dim..(h + 1) * head_dim;
-        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
-            q_head[i * head_dim..(i + 1) * head_dim].copy_from_slice(&row[lanes.clone()]);
-            k_head[i * head_dim..(i + 1) * head_dim]
-                .copy_from_slice(&row[hidden_size..][lanes.clone()]);
+        if strided {
+            #[cfg(target_os = "macos")]
+            // SAFETY: `qkv` holds `seq_len` rows of `row_width` floats; the Q and K
+            // head blocks lie inside every row, and `head` holds `seq_len^2` floats.
+            unsafe {
+                crate::forward::cpu::sgemm_bt_strided(
+                    qkv.as_ptr().add(h * head_dim),
+                    row_width,
+                    qkv.as_ptr().add(hidden_size + h * head_dim),
+                    row_width,
+                    head.as_mut_ptr(),
+                    seq_len,
+                    seq_len,
+                    seq_len,
+                    head_dim,
+                );
+            }
+        } else {
+            let lanes = h * head_dim..(h + 1) * head_dim;
+            for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+                q_head[i * head_dim..(i + 1) * head_dim].copy_from_slice(&row[lanes.clone()]);
+                k_head[i * head_dim..(i + 1) * head_dim]
+                    .copy_from_slice(&row[hidden_size..][lanes.clone()]);
+            }
+            matmul_bt(&q_head, &k_head, &mut head, seq_len, head_dim, seq_len);
         }
-        matmul_bt(&q_head, &k_head, &mut head, seq_len, head_dim, seq_len);
         for (score, &raw) in scores[h * square..(h + 1) * square].iter_mut().zip(&head) {
             *score = raw * scale;
         }
@@ -406,22 +454,43 @@ fn all_heads_reference(
     let mut v_head_t = vec![0.0; head_dim * seq_len];
     let mut context = vec![0.0; seq_len * head_dim];
     for h in 0..num_heads {
-        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
-            for d in 0..head_dim {
-                v_head_t[d * seq_len + i] = row[2 * hidden_size + h * head_dim + d];
+        if strided {
+            #[cfg(target_os = "macos")]
+            // SAFETY: the head's score block holds `seq_len^2` floats; the V head
+            // block lies inside every `qkv` row, and the head's columns lie inside
+            // every `concat` row.
+            unsafe {
+                crate::forward::cpu::sgemm_nn_strided(
+                    scores[h * square..].as_ptr(),
+                    seq_len,
+                    qkv.as_ptr().add(2 * hidden_size + h * head_dim),
+                    row_width,
+                    concat.as_mut_ptr().add(h * head_dim),
+                    hidden_size,
+                    seq_len,
+                    head_dim,
+                    seq_len,
+                );
             }
-        }
-        matmul_bt(
-            &scores[h * square..(h + 1) * square],
-            &v_head_t,
-            &mut context,
-            seq_len,
-            seq_len,
-            head_dim,
-        );
-        for i in 0..seq_len {
-            let dst = i * hidden_size + h * head_dim;
-            concat[dst..dst + head_dim].copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
+        } else {
+            for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+                for d in 0..head_dim {
+                    v_head_t[d * seq_len + i] = row[2 * hidden_size + h * head_dim + d];
+                }
+            }
+            matmul_bt(
+                &scores[h * square..(h + 1) * square],
+                &v_head_t,
+                &mut context,
+                seq_len,
+                seq_len,
+                head_dim,
+            );
+            for i in 0..seq_len {
+                let dst = i * hidden_size + h * head_dim;
+                concat[dst..dst + head_dim]
+                    .copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
+            }
         }
     }
 
@@ -478,6 +547,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
     };
     let fused_weight = weights[..3].concat();
     let fused_bias = biases[..3].concat();
+    let fused_projection = ProjectionWeight::from_rows(fused_weight, 3 * hidden_size, hidden_size);
 
     let max_seq_len = 37;
     let hidden: Vec<f32> = (0..max_seq_len * hidden_size)
@@ -499,8 +569,9 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         multi_head_attention_in_place(
             input,
             &layer,
-            &fused_weight,
+            &fused_projection,
             &fused_bias,
+            None,
             &mask,
             seq_len,
             hidden_size,
@@ -512,7 +583,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
         );
         let expected = all_heads_reference(
             input,
-            &fused_weight,
+            &fused_projection,
             &fused_bias,
             &weights[3],
             &biases[3],
@@ -521,6 +592,7 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
             hidden_size,
             num_heads,
             head_dim,
+            true,
         );
         let got: Vec<u32> = buffers.temp[..seq_len * hidden_size]
             .iter()
@@ -528,6 +600,33 @@ fn per_head_attention_matches_all_heads_order_bit_for_bit() {
             .collect();
         let expected: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, expected, "seq_len {seq_len}, masked keys {masked:?}");
+
+        // On macOS the copied-head reference shares no per-head call with the
+        // kernel, so it bounds the kernel's strided products against plain
+        // contiguous ones.
+        let plain = all_heads_reference(
+            input,
+            &fused_projection,
+            &fused_bias,
+            &weights[3],
+            &biases[3],
+            &mask,
+            seq_len,
+            hidden_size,
+            num_heads,
+            head_dim,
+            false,
+        );
+        for (i, (&g, &p)) in buffers.temp[..seq_len * hidden_size]
+            .iter()
+            .zip(&plain)
+            .enumerate()
+        {
+            assert!(
+                (g - p).abs() <= 1e-5 * p.abs().max(1.0),
+                "seq_len {seq_len}, element {i}: kernel {g} vs copied-head reference {p}"
+            );
+        }
     }
 }
 
@@ -589,6 +688,8 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
     fused_qkv_bias.extend_from_slice(&query_bias_v);
     fused_qkv_bias.extend_from_slice(&key_bias_v);
     fused_qkv_bias.extend_from_slice(&value_bias_v);
+    let fused_qkv_projection =
+        ProjectionWeight::from_rows(fused_qkv_weight.clone(), 3 * hidden_size, hidden_size);
 
     let layer = AttentionProjections {
         query_weight: Tensor2D {
@@ -659,8 +760,9 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
     multi_head_attention_batched_fused_qkv(
         &hidden_states_packed,
         &layer,
-        &fused_qkv_weight,
+        &fused_qkv_projection,
         &fused_qkv_bias,
+        None,
         &cu_seqlens,
         hidden_size,
         num_heads,
@@ -780,8 +882,9 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
         multi_head_attention_batched_fused_qkv(
             inputs,
             &layer,
-            &fused_qkv_weight,
+            &fused_qkv_projection,
             &fused_qkv_bias,
+            None,
             offsets,
             hidden_size,
             num_heads,
@@ -876,6 +979,8 @@ fn nan_in_one_packed_segment_does_not_leak_into_a_sibling_segment() {
         .copied()
         .collect();
     let fused_qkv_bias: Vec<f32> = vec![0.0; 3 * hidden_size];
+    let fused_qkv_weight =
+        ProjectionWeight::from_rows(fused_qkv_weight, 3 * hidden_size, hidden_size);
 
     let layer = AttentionProjections {
         query_weight: Tensor2D {
@@ -936,6 +1041,7 @@ fn nan_in_one_packed_segment_does_not_leak_into_a_sibling_segment() {
         &layer,
         &fused_qkv_weight,
         &fused_qkv_bias,
+        None,
         &cu_seqlens,
         hidden_size,
         num_heads,

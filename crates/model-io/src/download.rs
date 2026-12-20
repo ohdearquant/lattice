@@ -493,16 +493,19 @@ impl Snapshot {
             }
             Err(e) => return Err(e.into()),
         };
-        let invalid = |file: &Path| {
+        // A download never replaces an existing directory, so every refusal names
+        // the change that lets the snapshot verify or download again.
+        let invalid = |file: &Path, repair: String| {
             InferenceError::Download(format!(
-                "unexpected snapshot entry for {} at revision {}: {}",
+                "unexpected snapshot entry for {} at revision {}: {}; {repair}",
                 self.repo,
                 self.revision,
                 file.display()
             ))
         };
+        let redownload = || format!("remove {} to download it again", dir.display());
         if !meta.is_dir() {
-            return Err(invalid(dir));
+            return Err(invalid(dir, redownload()));
         }
         // An extra single-file checkpoint can take precedence over a pinned shard index.
         for entry in dir.read_dir()? {
@@ -514,16 +517,27 @@ impl Snapshot {
                 continue;
             }
             if !self.files.iter().any(|(pin, _, _)| name == *pin) {
-                return Err(invalid(&entry.path()));
+                return Err(invalid(
+                    &entry.path(),
+                    format!(
+                        "it is not one of the {} pinned files: remove it, or {}",
+                        self.files.len(),
+                        redownload()
+                    ),
+                ));
             }
         }
         for &(filename, size, sha256) in self.files {
             let path = dir.join(filename);
             let meta = path.symlink_metadata().map_err(|e| {
-                InferenceError::Download(format!("cannot verify {}: {e}", path.display()))
+                InferenceError::Download(format!(
+                    "cannot verify {}: {e}; {}",
+                    path.display(),
+                    redownload()
+                ))
             })?;
             if !meta.is_file() || meta.len() != size {
-                return Err(invalid(&path));
+                return Err(invalid(&path, redownload()));
             }
             verify_file_checksum(&path, sha256, ChecksumFailureAction::Preserve)?;
         }
@@ -1010,7 +1024,7 @@ fn create_model_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn sha256_hex(path: &Path) -> Result<String, InferenceError> {
-    use sha2::{Digest, Sha256};
+    use sha2_11::{Digest, Sha256};
     use std::io::Read;
 
     let mut file = std::fs::File::open(path)?;

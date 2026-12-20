@@ -19,7 +19,7 @@ mod generation;
 mod generation_setup;
 mod loading;
 mod model;
-mod moe;
+pub(crate) mod moe;
 mod norm;
 pub(crate) mod q8_conversion;
 mod rerank;
@@ -35,7 +35,8 @@ mod weights;
 
 pub use embed::HiddenPooling;
 pub use eval::{
-    PerplexityConfig, PerplexityReport, PrefillInput, ScoringPrefix, shared_scoring_prefix_len,
+    PACKED_SCORING_MAX_BYTES, PerplexityConfig, PerplexityReport, PrefillInput, ScoringPrefix,
+    shared_scoring_prefix_len,
 };
 /// Re-exported for the Metal Q4 perplexity harness in
 /// [`crate::forward::metal_qwen35`]; the CPU forward path consumes them
@@ -45,6 +46,9 @@ pub(crate) use eval::{log_softmax_nll, run_strided_perplexity};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod first_model_fixture;
 
 /// Test-only tiny zero-weight model construction (ADR-080 C2), gated behind
 /// the `test-utils` Cargo feature (for `crates/serve/src/bin/lattice/main.rs`'s
@@ -111,11 +115,11 @@ pub(crate) use norm::qwen35_rms_norm;
 pub(crate) use sampling::sample_token;
 pub(crate) use weights::{
     AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
-    FullAttentionLayerWeights,
+    FullAttentionLayerWeights, MoeLayerWeights,
 };
 
 #[cfg(test)]
-pub(crate) use weights::{MoeLayerWeights, MoeRouter, RoutedExperts, SharedExpert};
+pub(crate) use weights::{MoeRouter, RoutedExperts, SharedExpert};
 
 #[cfg(test)]
 pub use lattice_tokenizer::__internal::bytes_to_unicode;

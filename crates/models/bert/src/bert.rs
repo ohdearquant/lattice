@@ -6,7 +6,7 @@
 
 use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
-    add_bias, add_bias_gelu, layer_norm, matmul_bt, residual_add_layer_norm,
+    ProjectionWeight, add_bias, add_bias_gelu, layer_norm, matmul_bt, residual_add_layer_norm,
 };
 use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
 use lattice_compute::pool::{BertPooling, cls_pool, l2_normalize, mean_pool};
@@ -15,7 +15,7 @@ use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{
     EmbeddingTokenCounts, Tokenizer, load_tokenizer, load_tokenizer_capped_by_config,
 };
-use lattice_weights::{BertWeights, SafetensorsFile, TransformerLayerWeights};
+use lattice_weights::{BertWeights, SafetensorsFile, Tensor2D, TransformerLayerWeights};
 use std::fs;
 use std::path::Path;
 use tracing::warn;
@@ -52,7 +52,7 @@ pub mod load_report;
 /// change). See `lattice_compute::attention::standard::multi_head_attention_in_place`'s
 /// doc comment and PR #678.
 struct LayerFusedQkv {
-    weight: Vec<f32>,
+    weight: ProjectionWeight,
     bias: Vec<f32>,
 }
 
@@ -62,7 +62,9 @@ impl LayerFusedQkv {
     /// bias), enabling one `matmul_bt` call per layer instead of three
     /// (#674). Building this once per layer at load time, rather than per
     /// forward call, keeps the perf win: the concat cost is amortized over
-    /// every subsequent `encode`/`encode_batch` call for this model.
+    /// every subsequent `encode`/`encode_batch` call for this model. The weight
+    /// is an owned copy either way, so holding it in the platform's faster
+    /// layout ([`ProjectionWeight`]) costs no extra memory.
     fn build(layer: &TransformerLayerWeights<'_>) -> Self {
         let mut weight = Vec::with_capacity(
             layer.query_weight.data.len()
@@ -72,6 +74,11 @@ impl LayerFusedQkv {
         weight.extend_from_slice(layer.query_weight.data);
         weight.extend_from_slice(layer.key_weight.data);
         weight.extend_from_slice(layer.value_weight.data);
+        let weight = ProjectionWeight::from_rows(
+            weight,
+            layer.query_weight.rows + layer.key_weight.rows + layer.value_weight.rows,
+            layer.query_weight.cols,
+        );
 
         let mut bias = Vec::with_capacity(
             layer.query_bias.data.len() + layer.key_bias.data.len() + layer.value_bias.data.len(),
@@ -81,6 +88,51 @@ impl LayerFusedQkv {
         bias.extend_from_slice(layer.value_bias.data);
 
         Self { weight, bias }
+    }
+}
+
+/// One layer's attention-output and feed-forward weights, copied out of the mapped checkpoint
+/// into [`ProjectionWeight`]s by [`BertModel::with_owned_projection_weights`].
+struct LayerProjectionCopies {
+    attn_output: ProjectionWeight,
+    ffn_intermediate: ProjectionWeight,
+    ffn_output: ProjectionWeight,
+}
+
+impl LayerProjectionCopies {
+    fn build(layer: &TransformerLayerWeights<'_>) -> Self {
+        Self {
+            attn_output: owned_projection(layer.attn_output_weight),
+            ffn_intermediate: owned_projection(layer.ffn_intermediate_weight),
+            ffn_output: owned_projection(layer.ffn_output_weight),
+        }
+    }
+}
+
+/// Largest product, in rows, that reads the owned copies; larger products read the mapped rows.
+///
+/// Measured on an Apple M6 with 12 layers' weights cold between products, as in a forward pass:
+/// Accelerate's untransposed product is faster for every projection up to 16 rows, then steps
+/// up in cost before 20 rows and is up to 37% slower on the feed-forward intermediate weight.
+const OWNED_PROJECTION_MAX_ROWS: usize = 16;
+
+fn owned_projection(weight: Tensor2D<'_>) -> ProjectionWeight {
+    ProjectionWeight::from_rows(weight.data.to_vec(), weight.rows, weight.cols)
+}
+
+/// `c = a · Wᵀ` from the owned copy when there is one, and from the mapped rows otherwise.
+fn project(
+    copy: Option<&ProjectionWeight>,
+    rows: &[f32],
+    a: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
+    match copy {
+        Some(weight) => weight.matmul(a, c, m),
+        None => matmul_bt(a, rows, c, m, k, n),
     }
 }
 
@@ -244,6 +296,8 @@ pub struct BertModel {
     /// `weights`/`_safetensors` pair above: this is owned, copied data, so it
     /// carries no lifetime/drop-order constraint.
     fused_qkv: Vec<LayerFusedQkv>,
+    /// Empty unless [`BertModel::with_owned_projection_weights`] built one entry per layer.
+    projection_copies: Vec<LayerProjectionCopies>,
     load_report: Option<load_report::BertLoadReport>,
 }
 
@@ -426,6 +480,7 @@ impl BertModel {
             _safetensors: safetensors,
             pooling: BertPooling::default(),
             fused_qkv,
+            projection_copies: Vec::new(),
             load_report: None,
         })
     }
@@ -526,6 +581,76 @@ impl BertModel {
     /// **Unstable**: pooling strategy accessor for testing.
     pub fn pooling(&self) -> BertPooling {
         self.pooling
+    }
+
+    /// **Unstable**: hold an owned copy of every layer's attention-output and feed-forward
+    /// weights in the layout this platform's matrix multiply reads fastest, and use the copies
+    /// for inputs of up to 16 tokens.
+    ///
+    /// By default these weights are read in place from the memory-mapped checkpoint. On macOS
+    /// this method copies them, transposed, into [`ProjectionWeight`]s, which costs 4 bytes per
+    /// weight of those three projections on top of the mapping: about 64 MB for a 384-wide,
+    /// 12-layer encoder such as bge-small and about 255 MB for a 768-wide one such as BERT-base.
+    /// The mapped weights stay in place, and products of more than 16 rows (a longer input, or a
+    /// packed batch of more than 16 tokens in total) keep reading them, because the copied layout
+    /// is slower there.
+    ///
+    /// Measured on an Apple M6 with a bge-small-shaped encoder, a forward pass over 2, 8 or 16
+    /// tokens took 20% to 26% less time with the copies; from 24 tokens up the two agreed within
+    /// 0.4%.
+    ///
+    /// For inputs of two or more tokens the embeddings are bit-identical to the default in the
+    /// 384-wide and 768-wide shapes tested; a one-token input may differ in the last bits. On
+    /// other platforms the model is returned unchanged.
+    #[must_use]
+    pub fn with_owned_projection_weights(mut self) -> Self {
+        if cfg!(target_os = "macos") && self.projection_copies.is_empty() {
+            self.projection_copies = self
+                .weights
+                .layers
+                .iter()
+                .map(LayerProjectionCopies::build)
+                .collect();
+        }
+        self
+    }
+
+    /// The owned copies a product of `rows` rows in layer `layer_idx` reads, if any.
+    fn projection_copies_for(
+        &self,
+        layer_idx: usize,
+        rows: usize,
+    ) -> Option<&LayerProjectionCopies> {
+        if rows <= OWNED_PROJECTION_MAX_ROWS {
+            self.projection_copies.get(layer_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Bytes of weight data this model holds outside the mapped checkpoint.
+    #[cfg(test)]
+    pub(crate) fn owned_weight_bytes(&self) -> usize {
+        let fused: usize = self
+            .fused_qkv
+            .iter()
+            .map(|layer| {
+                layer.weight.out_features() * layer.weight.in_features() + layer.bias.len()
+            })
+            .sum();
+        let copies: usize = self
+            .projection_copies
+            .iter()
+            .flat_map(|layer| {
+                [
+                    &layer.attn_output,
+                    &layer.ffn_intermediate,
+                    &layer.ffn_output,
+                ]
+            })
+            .map(|weight| weight.out_features() * weight.in_features())
+            .sum();
+        (fused + copies) * std::mem::size_of::<f32>()
     }
 
     /// **Stable**: single-text encoding entry point; consumed by `lattice-embed`.
@@ -804,12 +929,14 @@ impl BertModel {
         for layer_idx in 0..self.config.num_hidden_layers {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
+            let copies = self.projection_copies_for(layer_idx, seq_len);
 
             lattice_compute::__internal::multi_head_attention_in_place(
                 &hidden,
                 &bert_attention_projections(layer),
                 &fused.weight,
                 &fused.bias,
+                copies.map(|layer| &layer.attn_output),
                 attention_mask,
                 seq_len,
                 hidden_size,
@@ -835,9 +962,10 @@ impl BertModel {
             let used_intermediate = seq_len * intermediate_size;
             {
                 let ffn_intermediate = &mut buffers.ffn_intermediate[..used_intermediate];
-                matmul_bt(
-                    &hidden,
+                project(
+                    copies.map(|layer| &layer.ffn_intermediate),
                     layer.ffn_intermediate_weight.data,
+                    &hidden,
                     ffn_intermediate,
                     seq_len,
                     hidden_size,
@@ -864,9 +992,10 @@ impl BertModel {
             {
                 let ffn_intermediate = &buffers.ffn_intermediate[..used_intermediate];
                 let temp = &mut buffers.temp[..used_hidden];
-                matmul_bt(
-                    ffn_intermediate,
+                project(
+                    copies.map(|layer| &layer.ffn_output),
                     layer.ffn_output_weight.data,
+                    ffn_intermediate,
                     temp,
                     seq_len,
                     intermediate_size,
@@ -981,15 +1110,19 @@ impl BertModel {
             .map(|pair| pair[1] - pair[0])
             .max()
             .unwrap_or(0);
-        let mut q_head = vec![0.0f32; max_seq_len * head_dim];
-        let mut k_head = vec![0.0f32; max_seq_len * head_dim];
-        let mut v_all_t = vec![0.0f32; hidden_size * max_seq_len];
+        // On macOS the strided path reads Q, K and V in place and never touches
+        // the per-head copy scratch, so those four stay empty there.
+        let copy_len = |len: usize| if cfg!(target_os = "macos") { 0 } else { len };
+        let mut q_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
+        let mut k_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
+        let mut v_all_t = vec![0.0f32; copy_len(hidden_size * max_seq_len)];
         let mut scores_head = vec![0.0f32; max_seq_len * max_seq_len];
-        let mut context_head = vec![0.0f32; max_seq_len * head_dim];
+        let mut context_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
 
         for layer_idx in 0..self.config.num_hidden_layers {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
+            let copies = self.projection_copies_for(layer_idx, total);
 
             let (qkv, concat) = work[..4 * used_hidden].split_at_mut(3 * used_hidden);
             lattice_compute::__internal::multi_head_attention_batched_fused_qkv(
@@ -997,6 +1130,7 @@ impl BertModel {
                 &bert_attention_projections(layer),
                 &fused.weight,
                 &fused.bias,
+                copies.map(|layer| &layer.attn_output),
                 cu_seqlens,
                 hidden_size,
                 num_heads,
@@ -1023,9 +1157,10 @@ impl BertModel {
             );
 
             let intermediate = &mut work[..used_intermediate];
-            matmul_bt(
-                &hidden,
+            project(
+                copies.map(|layer| &layer.ffn_intermediate),
                 layer.ffn_intermediate_weight.data,
+                &hidden,
                 intermediate,
                 total,
                 hidden_size,
@@ -1046,9 +1181,10 @@ impl BertModel {
                 intermediate_size,
             );
 
-            matmul_bt(
-                intermediate,
+            project(
+                copies.map(|layer| &layer.ffn_output),
                 layer.ffn_output_weight.data,
+                intermediate,
                 &mut temp,
                 total,
                 intermediate_size,
@@ -1492,6 +1628,9 @@ mod managed_tokenizer_tests;
 /// Checks the order of the two fields in the source declaration of `BertModel`.
 #[cfg(test)]
 mod drop_order_tests;
+
+#[cfg(test)]
+mod projection_copies_tests;
 
 #[cfg(test)]
 mod padded_reference;

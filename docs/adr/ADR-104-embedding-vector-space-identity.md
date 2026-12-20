@@ -581,12 +581,25 @@ pairs during rollback. Unsupported schemas and modes remain unsupported.
   when practical comparability is unchanged.
 - Header opt-in trades away detection of header-preserving weight-value edits.
 - Strict consumers refuse Unavailable results, including otherwise usable opaque producers.
-- Full content hashing adds load cost. Measured for BGE-small-en-v1.5 on an x86-64 Linux host
-  (Intel i9-13900HX): one SHA-256 over the 133,466,304-byte `model.safetensors` per load adds
-  about 46 ms (median 126 ms to 172 ms for a load plus one short embed through the `embed` CLI,
-  10 processes per arm in ABBA order, quiet host). It is paid once per model load, not per
-  embedding, and grows with checkpoint size. Not yet measured: the Apple silicon macOS host,
-  explicit Header, and other model families. No negligible-overhead claim is made.
+- Full content hashing adds load cost. It is paid once per model load, not per embedding, and
+  grows with checkpoint size. Measured:
+  - BGE-small-en-v1.5 on an x86-64 Linux host (Intel i9-13900HX): one SHA-256 over the
+    133,466,304-byte `model.safetensors` per load adds about 46 ms (median 126 ms to 172 ms for
+    a load plus one short embed through the `embed` CLI, 10 processes per arm in ABBA order,
+    quiet host).
+  - Qwen3-Embedding-0.6B on an Apple M4 macOS host, single 1,191,586,416-byte
+    `model.safetensors`: a Full load takes a median 2,395 ms against 384 ms for explicit Header
+    (the `identity_load_time` example timing the load alone, six alternating pairs of fresh
+    processes, idle 93.0% before and 92.2% after). Five Full loads fall between 2,382 ms and
+    2,406 ms; the sixth, 3,815 ms, is the first read of the file after the build. Header loads
+    fall between 382 ms and 388 ms. Header loads this family through the plain loader, so the
+    difference covers the weight digest together with the rest of the Full load report.
+  - On aarch64 the `sha2` 0.10 crate uses its portable implementation unless its `asm` feature
+    is enabled, and this workspace does not enable it; on x86 and x86-64 it selects the SHA
+    extensions at run time when the processor has them. The Apple silicon figure therefore
+    reflects the portable implementation.
+  - Not yet measured: a larger or sharded checkpoint, explicit Header for BGE-small, and other
+    model families. No negligible-overhead claim is made.
 
 ### Risks
 

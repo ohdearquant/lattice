@@ -198,19 +198,23 @@ fn test_quantize_matrix_preserves_zero_dimensional_geometries() {
 }
 
 #[test]
-fn test_quantize_matrix_rejects_scale_underflow() {
-    let w = [f32::from_bits(1)];
-    match quantize_matrix(&w, 1, 1) {
-        Err(InferenceError::InvalidInput(msg)) => {
-            assert!(
-                msg.contains("non-positive scale 0"),
-                "error must describe the underflowed scale; got: {msg}"
-            );
-            assert!(msg.contains("row 0"), "wrong attribution: {msg}");
-        }
-        Err(e) => panic!("expected InvalidInput for scale underflow, got: {e}"),
-        Ok(_) => panic!("expected Err for scale underflow, got Ok"),
+fn test_quantize_matrix_keeps_tiny_rows_with_a_positive_scale() {
+    let cases: [(f32, [i8; 5]); 4] = [
+        (f32::from_bits(1 << 20), [127, 64, -32, 7, 0]),
+        (f32::from_bits(1), [63, -32, 1, 0, -1]),
+        (f32::from_bits(2), [95, -90, 70, 0, -1]),
+        (0.5, [127, -64, 32, 0, 1]),
+    ];
+    let w: Vec<f32> = cases
+        .iter()
+        .flat_map(|&(scale, codes)| codes.map(|code| f32::from(code) * scale))
+        .collect();
+    let q = quantize_matrix(&w, cases.len(), 5).expect("tiny finite rows must quantize");
+    for (row, &(scale, codes)) in cases.iter().enumerate() {
+        assert_eq!(q.scales[row].to_bits(), scale.to_bits(), "row {row} scale");
+        assert_eq!(q.data[row * 5..(row + 1) * 5], codes, "row {row} codes");
     }
+    assert_eq!(dequantize_matrix(&q), w);
 }
 
 /// Reference two-pass implementation predating the ingress fusion: a full

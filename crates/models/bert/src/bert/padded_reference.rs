@@ -1,6 +1,6 @@
 //! Test-only padded batched attention reference for the BERT packed-batch parity test.
 
-use lattice_compute::forward::cpu::{add_bias, matmul_bt, softmax_attention};
+use lattice_compute::forward::cpu::{ProjectionWeight, add_bias, matmul_bt, softmax_attention};
 use lattice_compute::lora_hook::{LoraHook, apply_lora_rows};
 use lattice_weights::TransformerLayerWeights;
 
@@ -17,7 +17,7 @@ use lattice_weights::TransformerLayerWeights;
 pub(crate) fn multi_head_attention_batched_padded_reference(
     hidden_states: &[f32],
     layer_weights: &TransformerLayerWeights<'_>,
-    fused_qkv_weight: &[f32],
+    fused_qkv_weight: &ProjectionWeight,
     fused_qkv_bias: &[f32],
     attention_mask: &[u32],
     batch: usize,
@@ -78,14 +78,7 @@ pub(crate) fn multi_head_attention_batched_padded_reference(
 
     {
         let qkv = &mut qkv[..used_hidden * 3];
-        matmul_bt(
-            hidden_states,
-            fused_qkv_weight,
-            qkv,
-            rows,
-            hidden_size,
-            3 * hidden_size,
-        );
+        fused_qkv_weight.matmul(hidden_states, qkv, rows);
         add_bias(qkv, fused_qkv_bias, 3 * hidden_size);
 
         for r in 0..rows {
