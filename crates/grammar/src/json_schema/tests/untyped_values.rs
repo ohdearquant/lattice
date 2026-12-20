@@ -1,5 +1,5 @@
 //! An untyped subschema (`{}` or `true`) accepts any JSON value, containers
-//! included, up to `UNTYPED_VALUE_NESTING` nested containers.
+//! included, nested to any depth the matcher's stack holds.
 
 use super::*;
 use serde_json::json;
@@ -74,18 +74,33 @@ fn every_untyped_position_accepts_containers() {
 }
 
 #[test]
-fn nesting_past_the_bound_admits_only_empty_containers() {
-    let grammar = grammar(&json!({}));
+fn untyped_values_nest_to_any_depth() {
+    let root = grammar(&json!({}));
+    let property = grammar(&json!({"type":"object","properties":{"meta":{}},"required":["meta"]}));
     for (open, close) in [("[", "]"), ("{\"k\":", "}")] {
-        let n = UNTYPED_VALUE_NESTING;
-        for (input, accepted) in [
-            (nested(n, open, "1", close), true),
-            (nested(n, open, "[]", close), true),
-            (nested(n, open, "{}", close), true),
-            (nested(n + 1, open, "1", close), false),
-            (nested(n, open, "[1]", close), false),
-        ] {
-            assert_eq!(accepts(&grammar, input.as_bytes()), accepted, "{input}");
+        for depth in [9, 64, 512] {
+            for inner in ["1", "[]", "{}", "[1,{\"a\":null}]"] {
+                let value = nested(depth, open, inner, close);
+                assert!(
+                    accepts(&root, value.as_bytes()),
+                    "refused {depth} levels of {open} around {inner}"
+                );
+                let wrapped = format!("{{\"meta\":{value}}}");
+                assert!(
+                    accepts(&property, wrapped.as_bytes()),
+                    "property refused {depth} levels of {open} around {inner}"
+                );
+            }
+            let extra_close = format!("{}1{}", open.repeat(depth), close.repeat(depth + 1));
+            assert!(
+                rejects(&root, extra_close.as_bytes()),
+                "accepted {depth} levels with an extra close"
+            );
+            let unclosed = format!("{}1{}", open.repeat(depth), close.repeat(depth - 1));
+            assert!(
+                rejects(&root, unclosed.as_bytes()),
+                "accepted {depth} levels with one left open"
+            );
         }
     }
 }

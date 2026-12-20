@@ -96,10 +96,6 @@ const MAX_OBJECT_PROPERTIES: usize = 4096;
 /// instead of aborting the process, mirroring `MAX_OBJECT_PROPERTIES`.
 const MAX_TRIE_DEPTH: usize = 1024;
 
-/// Containers an untyped subschema (`{}` or `true`) may nest. Past this depth
-/// only scalars and empty containers remain, so deep output ends at a closed
-/// mask instead of at the parser's stack limit.
-const UNTYPED_VALUE_NESTING: usize = 8;
 // DoS bound: cap the number of distinct string literals a single trie may hold.
 const MAX_STRING_LITERALS: usize = 4096;
 // DoS bound: cap the total encoded byte length across all literals in a single trie.
@@ -2363,65 +2359,60 @@ impl<'a> CompileCtx<'a> {
         }
     }
 
-    /// Returns alternatives for "any JSON value" (used when no type is given).
+    /// Returns alternatives for "any JSON value" (used when no type is given):
+    /// every scalar, plus objects and arrays whose members are the shared
+    /// recursive `untyped_value` rule, so containers nest to any depth. Depth is
+    /// bounded only by the matcher's stack (`MAX_PDA_DEPTH` frames), where a
+    /// step reports a stack limit rather than a rejection.
     fn any_value_alts(&mut self) -> Result<Vec<Alt>, SchemaError> {
-        self.any_value_alts_at(UNTYPED_VALUE_NESTING)
-    }
-
-    /// Any JSON value holding at most `levels` nested containers: every
-    /// scalar, plus objects and arrays whose members are any value with one
-    /// level fewer. At zero levels only the empty object and the empty array
-    /// remain.
-    fn any_value_alts_at(&mut self, levels: usize) -> Result<Vec<Alt>, SchemaError> {
         let Some(ws_id) = self.builder.rule_id("ws") else {
             return Ok(vec![]);
         };
+        let member_id = match self.builder.rule_id("untyped_value") {
+            Some(id) => id,
+            None => {
+                let id = self.builder.reserve("untyped_value");
+                let alts = self.any_value_alts_with(id, ws_id)?;
+                self.builder.set_alts(id, alts)?;
+                id
+            }
+        };
+        self.any_value_alts_with(member_id, ws_id)
+    }
+
+    /// Every scalar, plus objects and arrays whose members are `member_id`.
+    fn any_value_alts_with(
+        &mut self,
+        member_id: usize,
+        ws_id: usize,
+    ) -> Result<Vec<Alt>, SchemaError> {
         let mut alts: Vec<Alt> = ["json_string", "json_number", "json_boolean", "json_null"]
             .iter()
             .filter_map(|name| self.builder.rule_id(name))
             .map(|id| vec![Symbol::NonTerminal(id)])
             .collect();
-        let Some(levels) = levels.checked_sub(1) else {
-            alts.push(empty_container(ws_id, *b"{}"));
-            alts.push(empty_container(ws_id, *b"[]"));
-            return Ok(alts);
-        };
-        let member_id = self.any_value_rule(levels)?;
         let key_id = self
             .builder
             .rule_id("json_string")
             .ok_or_else(|| SchemaError("builtin json_string missing".into()))?;
-        alts.push(self.any_container_alt(levels, [b'{', b'}'], Some(key_id), member_id, ws_id)?);
-        alts.push(self.any_container_alt(levels, [b'[', b']'], None, member_id, ws_id)?);
+        alts.push(self.any_container_alt([b'{', b'}'], Some(key_id), member_id, ws_id)?);
+        alts.push(self.any_container_alt([b'[', b']'], None, member_id, ws_id)?);
         Ok(alts)
-    }
-
-    /// The rule for any JSON value holding at most `levels` nested
-    /// containers, built once per level and shared by every untyped site.
-    fn any_value_rule(&mut self, levels: usize) -> Result<usize, SchemaError> {
-        let name = format!("any_value_{levels}");
-        if let Some(id) = self.builder.rule_id(&name) {
-            return Ok(id);
-        }
-        let id = self.builder.reserve(&name);
-        let alts = self.any_value_alts_at(levels)?;
-        self.builder.set_alts(id, alts)?;
-        Ok(id)
     }
 
     /// `open ws body ws close`, where `body` is empty or one member followed
     /// by any number of `ws , ws member`. A member is `member_id`, preceded by
-    /// `key_id ws : ws` when `key_id` is given (an object).
+    /// `key_id ws : ws` when `key_id` is given (an object). The body and tail
+    /// rules are built once and shared: `member_id` is always `untyped_value`.
     fn any_container_alt(
         &mut self,
-        levels: usize,
         [open, close]: [u8; 2],
         key_id: Option<usize>,
         member_id: usize,
         ws_id: usize,
     ) -> Result<Alt, SchemaError> {
         let kind = if key_id.is_some() { "obj" } else { "arr" };
-        let body_name = format!("any_{kind}_{levels}_body");
+        let body_name = format!("untyped_{kind}_body");
         let body_id = match self.builder.rule_id(&body_name) {
             Some(id) => id,
             None => {
@@ -2435,7 +2426,7 @@ impl<'a> CompileCtx<'a> {
                     ]);
                 }
                 member.push(Symbol::NonTerminal(member_id));
-                let tail_id = self.builder.reserve(&format!("any_{kind}_{levels}_tail"));
+                let tail_id = self.builder.reserve(&format!("untyped_{kind}_tail"));
                 let mut next: Alt = vec![
                     Symbol::NonTerminal(ws_id),
                     Symbol::Terminal(b','),
