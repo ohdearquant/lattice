@@ -153,3 +153,14 @@ registered thresholds and were not adopted: holding the weights as bf16 on Metal
 a 0.75 threshold), loading the weight tile straight from device memory (0.99, against 0.80), and a single kernel that
 skips padding rows at every row count, which missed the 2% limit at 532 rows with or without a separate loop for full
 tiles.
+
+**Measured against point 4 (2026-12-20).** `bench_metal` on an Apple M4, 3 rounds, ran the change on top of #3547
+against main; main's rows came within 1% of the figures #3547 was measured against. The 3-token row went from 31.0 to
+23.8 ms (23% faster), the 137- and 532-token rows stayed within 2% (88.6 and 312.6 ms against 90 and 313), and cosine
+stayed 1.000000 on every row. The 39-token row went from 35.4 to 41.6 ms, 17.6% slower against the 2% limit, so the
+change stopped: it was reverted on #3547, `gemm_f32_sg` alone multiplies the projections, and `gemm_f32_sg_live` is not
+in the code. Points 1 and 3 still state what a variant must satisfy. A variant may set the threshold of point 2 below
+the row tile, at a row count chosen from a paired sweep over row counts with a stated margin below the crossover; it
+keeps the equality test of point 3 for every row count up to its threshold and for 127, 128, 129 and 532, and the
+thresholds of point 4. If the sweep shows no row range where the short kernel is faster by more than the run-to-run
+spread on every projection shape, no variant is adopted, and this amendment records that.
