@@ -577,6 +577,7 @@ impl MetalQwen35State {
         // defense-in-depth; the unconditional clear here is the actual
         // correctness mechanism.
         self.cross_turn_prefix_cache.clear();
+        self.cross_turn_prefix_cache.prompt_checkpoints.clear();
 
         Ok(())
     }
@@ -660,8 +661,9 @@ impl MetalQwen35State {
         self.lora = None;
         // See the matching comment in
         // `load_lora_adapter` — any adapter identity change must
-        // invalidate the retained cross-turn entry.
+        // invalidate the retained cross-turn entry and every prompt checkpoint.
         self.cross_turn_prefix_cache.clear();
+        self.cross_turn_prefix_cache.prompt_checkpoints.clear();
     }
 
     /// Returns true if a LoRA adapter is currently loaded.
