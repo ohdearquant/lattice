@@ -48,6 +48,16 @@ def member(directory, name):
     return full
 
 
+def member_file(directory, name):
+    """The regular file `name` of `directory`; a link, a directory, a pipe or
+    any other special file is refused, so reading it cannot leave the
+    directory or block."""
+    full = member(directory, name)
+    if not full.is_file():
+        sys.exit(f"{directory}: {name!r} is not a regular file")
+    return full
+
+
 def listed_cases(cases_dir):
     manifest = cases_dir / MANIFEST
     if not manifest.is_file():
@@ -55,8 +65,11 @@ def listed_cases(cases_dir):
     case_dirs = []
     for name in manifest.read_text().split():
         case_dir = member(cases_dir, name)
-        if not (case_dir / "meta.json").is_file():
+        if not case_dir.is_dir():
+            sys.exit(f"case {name} is listed in {MANIFEST} but is not a directory")
+        if not (case_dir / "meta.json").exists():
             sys.exit(f"case {name} is listed in {MANIFEST} but has no meta.json")
+        member_file(case_dir, "meta.json")
         case_dirs.append(case_dir)
     return case_dirs
 
@@ -198,11 +211,11 @@ def normwise(lattice, reference):
 
 
 def run_case(case_dir, tol, mutate):
-    meta = json.loads((case_dir / "meta.json").read_text())
+    meta = json.loads(member_file(case_dir, "meta.json").read_text())
     forward = FORWARDS[meta["op"]]
     tensors = {}
     for name, spec in meta["inputs"].items():
-        raw = load(member(case_dir, spec["file"]), spec["dtype"]).reshape(spec["shape"])
+        raw = load(member_file(case_dir, spec["file"]), spec["dtype"]).reshape(spec["shape"])
         if spec["dtype"] == "f32":
             tensors[name] = torch.tensor(raw.astype(np.float64), requires_grad=True)
         else:
@@ -213,7 +226,7 @@ def run_case(case_dir, tol, mutate):
     if meta["upstream"] is None:
         loss = out
     else:
-        up = load(member(case_dir, meta["upstream"]["file"])).reshape(meta["upstream"]["shape"])
+        up = load(member_file(case_dir, meta["upstream"]["file"])).reshape(meta["upstream"]["shape"])
         loss = (out * torch.tensor(up.astype(np.float64))).sum()
     loss.backward()
 
@@ -222,7 +235,7 @@ def run_case(case_dir, tol, mutate):
     rows = []
     for name, tensor, file in targets:
         reference = tensor.grad.detach().numpy().reshape(-1)
-        got = load(member(case_dir, file)).astype(np.float64)
+        got = load(member_file(case_dir, file)).astype(np.float64)
         if got.size != reference.size:
             rows.append((case_dir.name, name, float("nan"), "SIZE", False))
             continue
