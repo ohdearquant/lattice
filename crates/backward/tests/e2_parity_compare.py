@@ -10,9 +10,10 @@ gradient added on the Rust side is compared here without any change.
 Usage:
     python3 e2_parity_compare.py CASES_DIR [--tol 1e-4] [--mutate]
 
-Only the case directories listed in CASES_DIR/cases.txt (written by the dump)
-are compared, and every file a case names must be a plain file name inside its
-own case directory; anything else stops the run.
+Only the case directories listed in CASES_DIR/cases.txt (written by the dump
+once every case is written) are compared. The list must be a regular file, not
+a link, and every file a case names must be a plain file name inside its own
+case directory; anything else stops the run.
 
 `--mutate` negates every lattice gradient before comparing; in that mode each
 row must fail, which shows the comparison can fail on this run's data.
@@ -60,8 +61,9 @@ def member_file(directory, name):
 
 def listed_cases(cases_dir):
     manifest = cases_dir / MANIFEST
-    if not manifest.is_file():
+    if not manifest.exists() and not manifest.is_symlink():
         sys.exit(f"{manifest} is missing; write the cases with e2_parity_dump first")
+    manifest = member_file(cases_dir, MANIFEST)
     case_dirs = []
     for name in manifest.read_text().split():
         case_dir = member(cases_dir, name)

@@ -12,8 +12,12 @@
 //!
 //! The run also writes `cases.txt`, one case directory per line, and the
 //! comparison reads only the cases listed there, so a case directory left in the
-//! output directory by an earlier run is not compared. A case directory of the
-//! same name from an earlier run is removed before it is written again.
+//! output directory by an earlier run is not compared. The list is written under
+//! a temporary name and moved into place only after every case is written, so an
+//! interrupted run leaves no list and the comparison refuses to start. A case
+//! directory of the same name from an earlier run is removed before it is written
+//! again, but only when it carries the marker file this dump writes into every
+//! case; any other directory of that name stops the run.
 //!
 //! Run:
 //!
@@ -37,6 +41,11 @@ use lattice_compute::attention::gdn::GatedDeltaNetWeights;
 
 /// The list of the case directories one run wrote, in the output directory.
 const MANIFEST: &str = "cases.txt";
+/// The list while the run is still writing cases.
+const PARTIAL_MANIFEST: &str = "cases.txt.partial";
+/// Written into every case directory this dump creates, and required before
+/// a directory of the same name is removed.
+const CASE_MARKER: &str = ".e2_parity_case";
 
 struct Rng(u64);
 
@@ -83,15 +92,18 @@ fn write_f32(path: PathBuf, data: &[f32]) {
 impl Case {
     fn new(root: &std::path::Path, name: &str, op: &'static str) -> Self {
         let dir = root.join(name);
-        if dir.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            let marked = meta.is_dir()
+                && fs::symlink_metadata(dir.join(CASE_MARKER)).is_ok_and(|m| m.is_file());
             assert!(
-                dir.join("meta.json").is_file(),
-                "{} exists and is not a parity case; choose an empty output directory",
+                marked,
+                "{} exists and was not written by this dump; choose an empty output directory",
                 dir.display()
             );
             fs::remove_dir_all(&dir).expect("clear the previous case directory");
         }
-        fs::create_dir_all(&dir).expect("create case directory");
+        fs::create_dir(&dir).expect("create case directory");
+        fs::write(dir.join(CASE_MARKER), b"").expect("write the case marker");
         Self {
             dir,
             op,
@@ -204,7 +216,7 @@ impl Case {
             .dir
             .parent()
             .expect("case directory has a parent")
-            .join(MANIFEST);
+            .join(PARTIAL_MANIFEST);
         let mut list = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -584,9 +596,11 @@ fn dump_gdn(root: &std::path::Path, rng: &mut Rng) {
 fn dump_backward_parity_cases() {
     let root = output_root();
     fs::create_dir_all(&root).expect("create output root");
-    let manifest = root.join(MANIFEST);
-    if manifest.exists() {
-        fs::remove_file(&manifest).expect("remove the previous case list");
+    for list in [MANIFEST, PARTIAL_MANIFEST] {
+        let path = root.join(list);
+        if fs::symlink_metadata(&path).is_ok() {
+            fs::remove_file(&path).expect("remove the previous case list");
+        }
     }
     let mut rng = Rng::new(20_261_219);
     dump_linear(&root, &mut rng);
@@ -597,5 +611,56 @@ fn dump_backward_parity_cases() {
     dump_cross_entropy(&root, &mut rng);
     dump_gqa(&root, &mut rng);
     dump_gdn(&root, &mut rng);
+    fs::rename(root.join(PARTIAL_MANIFEST), root.join(MANIFEST)).expect("publish the case list");
     println!("e2 parity cases written to {}", root.display());
+}
+
+fn scratch_root(test: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("e2_parity_dump_tests")
+        .join(test);
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("clear the scratch root");
+    }
+    fs::create_dir_all(&root).expect("create the scratch root");
+    root
+}
+
+#[test]
+fn a_directory_the_dump_did_not_write_is_left_in_place() {
+    let root = scratch_root("foreign");
+    let foreign = root.join("linear");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(foreign.join("meta.json"), b"{}").unwrap();
+    fs::write(foreign.join("notes.txt"), b"keep").unwrap();
+    let attempt = std::panic::catch_unwind(|| Case::new(&root, "linear", "linear"));
+    assert!(attempt.is_err(), "an unmarked directory must stop the run");
+    assert_eq!(fs::read(foreign.join("notes.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_case_directory_from_an_earlier_run_is_replaced() {
+    let root = scratch_root("rerun");
+    let first = Case::new(&root, "linear", "linear");
+    fs::write(first.dir.join("stale.f32"), b"old").unwrap();
+    let second = Case::new(&root, "linear", "linear");
+    assert!(!second.dir.join("stale.f32").exists());
+    assert!(second.dir.join(CASE_MARKER).is_file());
+}
+
+#[test]
+fn a_finished_case_is_listed_only_under_the_temporary_name() {
+    let root = scratch_root("partial");
+    let mut case = Case::new(&root, "linear", "linear");
+    case.input("x", &[1.0, 2.0], &[2]);
+    case.grad("x", &[0.5, 0.5]);
+    case.finish();
+    assert!(
+        !root.join(MANIFEST).exists(),
+        "an unfinished run must leave no case list"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(PARTIAL_MANIFEST)).unwrap(),
+        "linear\n"
+    );
 }
