@@ -10,6 +10,11 @@
 //! autograd leaf, so checking a further gradient (a weight gradient, for
 //! example) is one more `Case::grad` call here and needs no change there.
 //!
+//! The run also writes `cases.txt`, one case directory per line, and the
+//! comparison reads only the cases listed there, so a case directory left in the
+//! output directory by an earlier run is not compared. A case directory of the
+//! same name from an earlier run is removed before it is written again.
+//!
 //! Run:
 //!
 //! ```text
@@ -18,6 +23,7 @@
 //! ```
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use lattice_arch::qwen35_config::Qwen35Config;
@@ -28,6 +34,9 @@ use lattice_backward::ops::{
 };
 use lattice_backward::tape::{rms_norm_forward, swiglu_forward};
 use lattice_compute::attention::gdn::GatedDeltaNetWeights;
+
+/// The list of the case directories one run wrote, in the output directory.
+const MANIFEST: &str = "cases.txt";
 
 struct Rng(u64);
 
@@ -74,6 +83,14 @@ fn write_f32(path: PathBuf, data: &[f32]) {
 impl Case {
     fn new(root: &std::path::Path, name: &str, op: &'static str) -> Self {
         let dir = root.join(name);
+        if dir.exists() {
+            assert!(
+                dir.join("meta.json").is_file(),
+                "{} exists and is not a parity case; choose an empty output directory",
+                dir.display()
+            );
+            fs::remove_dir_all(&dir).expect("clear the previous case directory");
+        }
         fs::create_dir_all(&dir).expect("create case directory");
         Self {
             dir,
@@ -178,6 +195,22 @@ impl Case {
             self.intermediates.join(", "),
         );
         fs::write(self.dir.join("meta.json"), meta).expect("write meta.json");
+        let name = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("case directory name");
+        let manifest = self
+            .dir
+            .parent()
+            .expect("case directory has a parent")
+            .join(MANIFEST);
+        let mut list = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest)
+            .expect("open the case list");
+        writeln!(list, "{name}").expect("write the case list");
     }
 }
 
@@ -551,6 +584,10 @@ fn dump_gdn(root: &std::path::Path, rng: &mut Rng) {
 fn dump_backward_parity_cases() {
     let root = output_root();
     fs::create_dir_all(&root).expect("create output root");
+    let manifest = root.join(MANIFEST);
+    if manifest.exists() {
+        fs::remove_file(&manifest).expect("remove the previous case list");
+    }
     let mut rng = Rng::new(20_261_219);
     dump_linear(&root, &mut rng);
     dump_lora(&root, &mut rng);

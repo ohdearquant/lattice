@@ -10,6 +10,10 @@ gradient added on the Rust side is compared here without any change.
 Usage:
     python3 e2_parity_compare.py CASES_DIR [--tol 1e-4] [--mutate]
 
+Only the case directories listed in CASES_DIR/cases.txt (written by the dump)
+are compared, and every file a case names must be a plain file name inside its
+own case directory; anything else stops the run.
+
 `--mutate` negates every lattice gradient before comparing; in that mode each
 row must fail, which shows the comparison can fail on this run's data.
 Exit status is 0 when every row has the expected outcome and at least one row
@@ -26,10 +30,35 @@ import numpy as np
 import torch
 
 DTYPES = {"f32": "<f4", "u32": "<u4"}
+MANIFEST = "cases.txt"
 
 
 def load(path, dtype="f32"):
     return np.fromfile(path, dtype=DTYPES[dtype])
+
+
+def member(directory, name):
+    """The entry `name` of `directory`, refusing anything but a plain name in it."""
+    path = Path(name)
+    if path.is_absolute() or len(path.parts) != 1 or path.name in (".", ".."):
+        sys.exit(f"{directory}: {name!r} is not a plain name inside the directory")
+    full = directory / path
+    if full.is_symlink():
+        sys.exit(f"{directory}: {name!r} is a symbolic link")
+    return full
+
+
+def listed_cases(cases_dir):
+    manifest = cases_dir / MANIFEST
+    if not manifest.is_file():
+        sys.exit(f"{manifest} is missing; write the cases with e2_parity_dump first")
+    case_dirs = []
+    for name in manifest.read_text().split():
+        case_dir = member(cases_dir, name)
+        if not (case_dir / "meta.json").is_file():
+            sys.exit(f"case {name} is listed in {MANIFEST} but has no meta.json")
+        case_dirs.append(case_dir)
+    return case_dirs
 
 
 def linear(t, p):
@@ -173,7 +202,7 @@ def run_case(case_dir, tol, mutate):
     forward = FORWARDS[meta["op"]]
     tensors = {}
     for name, spec in meta["inputs"].items():
-        raw = load(case_dir / spec["file"], spec["dtype"]).reshape(spec["shape"])
+        raw = load(member(case_dir, spec["file"]), spec["dtype"]).reshape(spec["shape"])
         if spec["dtype"] == "f32":
             tensors[name] = torch.tensor(raw.astype(np.float64), requires_grad=True)
         else:
@@ -184,7 +213,7 @@ def run_case(case_dir, tol, mutate):
     if meta["upstream"] is None:
         loss = out
     else:
-        up = load(case_dir / meta["upstream"]["file"]).reshape(meta["upstream"]["shape"])
+        up = load(member(case_dir, meta["upstream"]["file"])).reshape(meta["upstream"]["shape"])
         loss = (out * torch.tensor(up.astype(np.float64))).sum()
     loss.backward()
 
@@ -193,7 +222,7 @@ def run_case(case_dir, tol, mutate):
     rows = []
     for name, tensor, file in targets:
         reference = tensor.grad.detach().numpy().reshape(-1)
-        got = load(case_dir / file).astype(np.float64)
+        got = load(member(case_dir, file)).astype(np.float64)
         if got.size != reference.size:
             rows.append((case_dir.name, name, float("nan"), "SIZE", False))
             continue
@@ -213,7 +242,7 @@ def main():
     parser.add_argument("--mutate", action="store_true")
     args = parser.parse_args()
 
-    case_dirs = sorted(d for d in args.cases_dir.iterdir() if (d / "meta.json").is_file())
+    case_dirs = listed_cases(args.cases_dir)
     print(f"torch {torch.__version__}, cases {len(case_dirs)}, tol {args.tol}, mutate {args.mutate}")
     rows = []
     for case_dir in case_dirs:
