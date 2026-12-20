@@ -668,10 +668,22 @@ fn decode_attention_partition_sweep_dispatch(
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
+            if cmd.status() != metal::MTLCommandBufferStatus::Completed {
+                return Err(format!(
+                    "partition {partition_tokens}: check command buffer ended as {:?}",
+                    cmd.status()
+                ));
+            }
             // SAFETY: the command buffer completed above, and out_buf holds q_dim
             // f32 values written by the reduce kernel.
-            unsafe { read_buffer(&out_buf, q_dim as usize) }
-        });
+            Ok(unsafe { read_buffer(&out_buf, q_dim as usize) })
+        })?;
+        if let Some(lane) = out.iter().position(|value| !value.is_finite()) {
+            return Err(format!(
+                "partition {partition_tokens}: output lane {lane} is not finite ({})",
+                out[lane]
+            ));
+        }
         let max_abs_diff_vs_cpu = out
             .iter()
             .zip(&reference)
