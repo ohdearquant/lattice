@@ -18,6 +18,7 @@ GATE_NAMES = (
     "EXIT_NOT_MEASURABLE",
     "EXIT_REGRESSION",
     "FAIL_PCT",
+    "INFO_ORDER_BIAS",
     "MACHINE_STATE_SCHEMA",
     "PROVENANCE_FIELDS",
     "REQUIRED_AMBIENT_PHASES",
@@ -85,6 +86,7 @@ def run_selftest() -> int:
     """
     import contextlib
     import io
+    import math
     import os
     import subprocess
     import tempfile
@@ -177,6 +179,88 @@ def run_selftest() -> int:
             f"a FAIL: point={balanced_regression.point_pct:+.2f}%, "
             f"bound=[{balanced_regression.ci_low_pct:+.2f}%, "
             f"{balanced_regression.ci_high_pct:+.2f}%]"
+        )
+
+    # lattice#1837: the ABBA bound is widened by the order-bias envelope, so a
+    # bound that excludes zero implies a log-space source effect larger than
+    # that envelope. Percent columns are not symmetric (a -10.21% effect beside
+    # a +11.09% bias is a log effect of 0.1077 beside a log bias of 0.1052), so
+    # the property is asserted on log1p of both.
+    resolved_grid_rows = 0
+    grid_points = (-0.12, -0.06, -0.02, 0.0, 0.02, 0.06, 0.12)
+    for f_point in grid_points:
+        for r_point in grid_points:
+            for half_width in (0.002, 0.01, 0.03):
+                grid_pair = order_balance_pair(
+                    BenchResult(
+                        name="order_bias_grid", point=f_point,
+                        ci_low=f_point - half_width, ci_high=f_point + half_width,
+                        new_ns=100.0, old_ns=100.0,
+                    ),
+                    BenchResult(
+                        name="order_bias_grid", point=r_point,
+                        ci_low=r_point - half_width, ci_high=r_point + half_width,
+                        new_ns=100.0, old_ns=100.0,
+                    ),
+                )
+                if grid_pair.ci_low <= 0.0 <= grid_pair.ci_high:
+                    continue
+                resolved_grid_rows += 1
+                effect_log = abs(math.log1p(grid_pair.point))
+                bias_log = math.log1p(grid_pair.order_bias_bound or 0.0)
+                if effect_log <= bias_log:
+                    failures.append(
+                        "order-balance: a bound excluding zero kept a source "
+                        f"effect no larger than its order bias (forward "
+                        f"{f_point:+.2f}, reverse {r_point:+.2f}, half-width "
+                        f"{half_width:.3f}: log effect {effect_log:.4f}, log "
+                        f"bias {bias_log:.4f})"
+                    )
+    if resolved_grid_rows == 0:
+        failures.append("order-balance: the grid resolved no row, so it asserted nothing")
+
+    # lattice#1837: an informational control row whose strata disagree by more
+    # than the fail margin must not render a would-be WIN. The drifting fixture
+    # has the shape of an identical-source A/A row (-10.21%, bound excluding
+    # zero, order bias 11.09%); the quiet row beside it keeps its WIN, so the
+    # withholding is keyed on the bias and not on the target.
+    control_target = "lattice-embed:simd"
+    drifting_control = BenchResult(
+        name="simd_dot_product/scalar/768", point=-0.1021,
+        ci_low=-0.1920, ci_high=-0.0021, new_ns=89.79, old_ns=100.0,
+        order_bias_bound=0.1109,
+    )
+    quiet_control = BenchResult(
+        name="simd_dot_product/simd/384", point=-0.0400,
+        ci_low=-0.0480, ci_high=-0.0320, new_ns=96.0, old_ns=100.0,
+        order_bias_bound=0.0065,
+    )
+    control_report = render_report(
+        [drifting_control, quiet_control], "selftest-order-bias",
+        control_target, control_target, resolution="quick",
+    )
+    control_rows = {
+        name: [
+            line for line in control_report.splitlines()
+            if f"`{name}`" in line and "(informational)" in line
+        ]
+        for name in (drifting_control.name, quiet_control.name)
+    }
+    drifting_rows = control_rows[drifting_control.name]
+    quiet_rows = control_rows[quiet_control.name]
+    if (
+        len(drifting_rows) != 1
+        or INFO_ORDER_BIAS not in drifting_rows[0]
+        or "WIN" in drifting_rows[0]
+    ):
+        failures.append(
+            "informational order bias: a control row with order bias above the "
+            f"fail margin did not withhold its verdict: {drifting_rows!r}"
+        )
+    if len(quiet_rows) != 1 or "🚀 WIN (informational)" not in quiet_rows[0]:
+        failures.append(
+            "informational order bias: a control row with a small order bias "
+            f"lost its would-be verdict: {quiet_rows!r}"
         )
 
     with tempfile.TemporaryDirectory() as td:
@@ -1535,6 +1619,7 @@ def run_selftest() -> int:
           "slash-bearing group, demoted target informational, non-demoted target gated), "
           "require-measurements (empty root, gating pass, explicit informational target, "
           "mismatch refusal, partial-run refusal), ABBA directional-drift correction, "
+          "order-bias-widened bounds and withheld informational verdicts, "
           "malformed reverse-number refusal, selected-baseline completeness, provenance "
           "v1/v2 compatibility, and stale-head freshness all correct")
     return 0
