@@ -23,7 +23,8 @@ mod inner {
     const MSL_TEMPLATE: &str = lattice_metal_runtime::concat_msl!(
         lattice_metal_runtime::msl::RMS_REDUCE,
         lattice_metal_runtime::msl::FLASH_ATTENTION,
-        lattice_metal_runtime::msl::GEMM_F32_SG
+        lattice_metal_runtime::msl::GEMM_F32_SG,
+        lattice_metal_runtime::msl::GEMM_F32_SG_LIVE
     );
 
     // ---------------------------------------------------------------------------
@@ -162,6 +163,51 @@ mod inner {
             .replace("__FUSED_C_THREADS__", &threads.to_string())
     }
 
+    /// Rows of the output one `gemm_f32_sg` threadgroup covers (the kernel's `BM`). Below this many
+    /// rows every dispatch is one partial row tile, and `dispatch_matmul` runs `gemm_f32_sg_live`,
+    /// which skips the 8-row blocks past `m` and writes the same bits as `gemm_f32_sg`
+    /// (ADR-107 Amendment 2).
+    const MATRIX_ROW_TILE: u32 = 64;
+
+    /// The simdgroup-matrix projection kernels, built together where the device has simdgroup
+    /// matrices (Apple7 or later).
+    struct MatrixMatmul {
+        /// `gemm_f32_sg`.
+        full: ComputePipelineState,
+        /// `gemm_f32_sg_live`, dispatched below [`MATRIX_ROW_TILE`] rows.
+        short: ComputePipelineState,
+    }
+
+    /// Encodes `c = a . b^T` on one of the [`MatrixMatmul`] kernels. Both take the same buffers
+    /// and the same grid.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_matrix_matmul(
+        enc: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineState,
+        a: &Buffer,
+        b: &WeightView,
+        c: &Buffer,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) {
+        enc.set_compute_pipeline_state(pipeline);
+        enc.set_buffer(0, Some(a), 0);
+        enc.set_buffer(1, Some(&b.buffer), b.offset);
+        enc.set_buffer(2, Some(c), 0);
+        enc.set_bytes(3, 4, &m as *const u32 as *const _);
+        enc.set_bytes(4, 4, &n as *const u32 as *const _);
+        enc.set_bytes(5, 4, &k as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                u64::from(n).div_ceil(32),
+                u64::from(m).div_ceil(u64::from(MATRIX_ROW_TILE)),
+                1,
+            ),
+            MTLSize::new(32, 4, 1),
+        );
+    }
+
     /// Direct Metal forward pass for Qwen3-Embedding.
     ///
     /// All weight buffers are persistent in unified memory (`StorageModeShared`).
@@ -175,8 +221,7 @@ mod inner {
         device: Device,
         queue: CommandQueue,
         matmul_pipeline: ComputePipelineState,
-        /// `gemm_f32_sg`, built where the device has simdgroup matrices (Apple7 or later).
-        matrix_matmul_pipeline: Option<ComputePipelineState>,
+        matrix_matmul: Option<MatrixMatmul>,
         rms_norm_pipeline: ComputePipelineState,
         fused_attention_pipeline: ComputePipelineState,
         fused_qk_norm_rope_pipeline: ComputePipelineState,
@@ -506,10 +551,14 @@ mod inner {
             };
 
             let matmul_pipeline = make_pipeline("matmul_bt")?;
-            let matrix_matmul_pipeline = if device.supports_family(MTLGPUFamily::Apple7)
+            let matrix_matmul = if device.supports_family(MTLGPUFamily::Apple7)
                 && library.get_function("gemm_f32_sg", None).is_ok()
+                && library.get_function("gemm_f32_sg_live", None).is_ok()
             {
-                Some(make_pipeline("gemm_f32_sg")?)
+                Some(MatrixMatmul {
+                    full: make_pipeline("gemm_f32_sg")?,
+                    short: make_pipeline("gemm_f32_sg_live")?,
+                })
             } else {
                 None
             };
@@ -568,7 +617,7 @@ mod inner {
                 device,
                 queue,
                 matmul_pipeline,
-                matrix_matmul_pipeline,
+                matrix_matmul,
                 rms_norm_pipeline,
                 fused_attention_pipeline,
                 fused_qk_norm_rope_pipeline,
@@ -857,26 +906,24 @@ mod inner {
             n: u32,
             k: u32,
         ) {
-            // The simdgroup-matrix kernel stages operands as float4, so it needs k to be a
-            // multiple of 4 and a 16-byte aligned weight offset. The choice depends on the
-            // device and the weight only, never on m, so a sequence gets the same arithmetic
-            // whether it runs alone or packed with others.
+            // The simdgroup-matrix kernels stage operands as float4, so they need k to be a
+            // multiple of 4 and a 16-byte aligned weight offset. Whether they run depends on the
+            // device and the weight only. Which of the two runs depends on m, and they write the
+            // same bits: below one row tile `gemm_f32_sg_live` skips the 8-row blocks past m and
+            // computes every written element from the same staged operands in the same order as
+            // `gemm_f32_sg`. So a sequence gets the same arithmetic whether it runs alone or
+            // packed with others (ADR-107 Amendment 2).
             if let Some(matrix) = self
-                .matrix_matmul_pipeline
+                .matrix_matmul
                 .as_ref()
                 .filter(|_| k.is_multiple_of(4) && b.offset.is_multiple_of(16))
             {
-                enc.set_compute_pipeline_state(matrix);
-                enc.set_buffer(0, Some(a), 0);
-                enc.set_buffer(1, Some(&b.buffer), b.offset);
-                enc.set_buffer(2, Some(c), 0);
-                enc.set_bytes(3, 4, &m as *const u32 as *const _);
-                enc.set_bytes(4, 4, &n as *const u32 as *const _);
-                enc.set_bytes(5, 4, &k as *const u32 as *const _);
-                enc.dispatch_thread_groups(
-                    MTLSize::new((n as u64).div_ceil(32), (m as u64).div_ceil(64), 1),
-                    MTLSize::new(32, 4, 1),
-                );
+                let pipeline = if m < MATRIX_ROW_TILE {
+                    &matrix.short
+                } else {
+                    &matrix.full
+                };
+                encode_matrix_matmul(enc, pipeline, a, b, c, m, n, k);
                 return;
             }
             enc.set_compute_pipeline_state(&self.matmul_pipeline);
@@ -1421,7 +1468,7 @@ mod inner {
                 return;
             };
             assert_eq!(
-                pass.matrix_matmul_pipeline.is_some(),
+                pass.matrix_matmul.is_some(),
                 device.supports_family(MTLGPUFamily::Apple7)
             );
             for (m, n, k) in [(3, 48, 32), (70, 40, 32), (21, 33, 68), (5, 17, 30)] {
@@ -1457,6 +1504,69 @@ mod inner {
                     bits(&alone),
                     "rows at {start}"
                 );
+            }
+        }
+
+        /// `gemm_f32_sg_live` writes the same bits as `gemm_f32_sg` at every row count from 1 to
+        /// 65 and at 127, 128, 129 and 532, on the q and down projection shapes of
+        /// Qwen3-Embedding-0.6B. `dispatch_matmul` picks between the two by row count, so this
+        /// equality is what keeps a sequence's result the same whether it runs alone or packed
+        /// with others (ADR-107 Amendment 2).
+        #[test]
+        fn short_matrix_kernel_matches_the_full_kernel_bit_for_bit() {
+            let _lock = gpu_test_lock();
+            let context = "short_matrix_kernel";
+            if metal_test_device(context).is_none() {
+                return;
+            }
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x0A7E_5EED);
+            let weights = owner.assemble_borrowed_weights();
+            let Some(pass) = pass_or_skip(context, MetalForwardPass::new(&config, &weights, 8))
+            else {
+                return;
+            };
+            let Some(matrix) = pass.matrix_matmul.as_ref() else {
+                eprintln!("[METAL_TEST_SKIP] context={context} reason=no_simdgroup_matrices");
+                return;
+            };
+            let rows: Vec<usize> = (1..=65).chain([127, 128, 129, 532]).collect();
+            let max_rows = 532;
+            for (n, k) in [(2048, 1024), (1024, 3072)] {
+                let a_all = seeded(0x6000 + k as u64, max_rows * k);
+                let w = seeded(0x7000 + n as u64, n * k);
+                let w_view = WeightView::copied(&pass.device, &w, "test_w");
+                for &m in &rows {
+                    let a_buf = make_buffer(&pass.device, &a_all[..m * k], "test_a");
+                    let run = |pipeline: &ComputePipelineState| {
+                        let c_buf = make_zero_buffer(&pass.device, m * n, "test_c");
+                        let cb = pass.queue.new_command_buffer();
+                        let enc = cb.new_compute_command_encoder();
+                        let (m, n, k) = (m as u32, n as u32, k as u32);
+                        encode_matrix_matmul(enc, pipeline, &a_buf, &w_view, &c_buf, m, n, k);
+                        enc.end_encoding();
+                        cb.commit();
+                        cb.wait_until_completed();
+                        let len = (m * n) as usize;
+                        // SAFETY: `c_buf` holds `m * n` f32 values and the command buffer has
+                        // completed.
+                        unsafe { std::slice::from_raw_parts(c_buf.contents() as *const f32, len) }
+                            .to_vec()
+                    };
+                    let full = run(&matrix.full);
+                    let short = run(&matrix.short);
+                    let differing = full
+                        .iter()
+                        .zip(&short)
+                        .filter(|(x, y)| x.to_bits() != y.to_bits())
+                        .count();
+                    assert_eq!(
+                        differing,
+                        0,
+                        "n={n} k={k} m={m}: {differing} of {} elements differ",
+                        m * n
+                    );
+                }
             }
         }
 
@@ -1544,9 +1654,11 @@ mod inner {
                     .unwrap_or_else(|e| panic!("kernel '{name}' missing from library: {e}"));
             }
             if device.supports_family(MTLGPUFamily::Apple7) {
-                library
-                    .get_function("gemm_f32_sg", None)
-                    .unwrap_or_else(|e| panic!("kernel 'gemm_f32_sg' missing from library: {e}"));
+                for name in ["gemm_f32_sg", "gemm_f32_sg_live"] {
+                    library
+                        .get_function(name, None)
+                        .unwrap_or_else(|e| panic!("kernel '{name}' missing from library: {e}"));
+                }
             }
             // ADR-080 C1 (#791): attn_scores/attn_softmax/attn_context were dead
             // code (no `make_pipeline` call referenced them, and the dead
