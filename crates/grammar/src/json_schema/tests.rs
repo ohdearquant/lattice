@@ -2622,6 +2622,7 @@ mod member_paths;
 mod prefix_min_items;
 mod typed_literals;
 mod untyped_const_enum;
+mod untyped_values;
 
 fn assert_unsatisfiable_typed_schema(schema_json: &str) {
     let schema: Value = serde_json::from_str(schema_json).unwrap();
