@@ -3,9 +3,10 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 // Y[M,N] = X[M,K] . W[N,K]^T, all f32: gemm_f32_sg where each simdgroup skips the operand loads
-// and multiply-accumulates of any 8-row block whose first row is at or past M. The skip is
-// uniform across a simdgroup. A block that runs sees the same operands in the same order as in
-// gemm_f32_sg, so the output is bit for bit gemm_f32_sg's.
+// and multiply-accumulates of any 8-row block whose first row is at or past M. A simdgroup whose
+// four blocks are all inside M runs gemm_f32_sg's loop unchanged. Every choice is uniform across
+// a simdgroup, and a block that runs sees the same operands in the same order as in gemm_f32_sg,
+// so the output is bit for bit gemm_f32_sg's.
 // Requires K % 4 == 0 (vector staging).
 kernel void gemm_f32_sg_live(
     device const float* X   [[buffer(0)]],
@@ -55,7 +56,25 @@ kernel void gemm_f32_sg_live(
             Wtg[kb4 * 4 + 2][ni] = v.z; Wtg[kb4 * 4 + 3][ni] = v.w;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (live0) {
+        if (live3) {
+            for (uint kk = 0; kk < BK; kk += 8) {
+                simdgroup_float8x8 a0, a1, a2, a3, b0, b1;
+                simdgroup_load(a0, &Xtg[sg_m_base + 0][kk], BK);
+                simdgroup_load(a1, &Xtg[sg_m_base + 8][kk], BK);
+                simdgroup_load(a2, &Xtg[sg_m_base + 16][kk], BK);
+                simdgroup_load(a3, &Xtg[sg_m_base + 24][kk], BK);
+                simdgroup_load(b0, &Wtg[kk][sg_n_base + 0], BN_PAD);
+                simdgroup_load(b1, &Wtg[kk][sg_n_base + 8], BN_PAD);
+                simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+                simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+                simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+                simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+                simdgroup_multiply_accumulate(acc20, a2, b0, acc20);
+                simdgroup_multiply_accumulate(acc21, a2, b1, acc21);
+                simdgroup_multiply_accumulate(acc30, a3, b0, acc30);
+                simdgroup_multiply_accumulate(acc31, a3, b1, acc31);
+            }
+        } else if (live0) {
             for (uint kk = 0; kk < BK; kk += 8) {
                 simdgroup_float8x8 a, b0, b1;
                 simdgroup_load(b0, &Wtg[kk][sg_n_base + 0], BN_PAD);
