@@ -158,10 +158,15 @@ followed by a newline on stdout."#)]
 Runs a local Gemma 4 E2B or Qwen3.5 safetensors checkpoint on the CPU and never
 downloads. The prompt becomes one user turn in the checkpoint's chat template;
 --raw passes it unchanged, with no BOS token, and Qwen3.5 requires --raw.
+The Gemma 4 template trims the prompt's leading and trailing white space.
+Under --raw a Gemma 4 prompt is tokenized as plain text, so a turn marker
+written in it stays text; a Qwen3.5 prompt's added-token spellings become
+their tokens.
 Decoding is greedy by default: no top-k, top-p or min-p filter and no
 repetition penalty. Sampling with --temperature above 0 requires --seed.
 stdout carries the generated text and one newline. stderr carries one line,
-`generate: prompt_tokens=N generated_tokens=N stop_reason=R`. A prompt that
+`generate: prompt_tokens=N generated_tokens=N stop_reason=R`, where R is eos,
+length, grammar, kv_full, interrupt, other or none. A prompt that
 does not fit the context window with --max-tokens exits nonzero before
 generating, with nothing on stdout. A Gemma 4 instruct checkpoint given an
 untemplated prompt under --raw may answer nothing.

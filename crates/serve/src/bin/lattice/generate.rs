@@ -10,7 +10,9 @@ pub(super) struct Args {
     /// Local Gemma 4 E2B or Qwen3.5 safetensors checkpoint directory
     #[arg(long, value_name = "DIR")]
     pub(super) model: PathBuf,
-    /// File holding the prompt, read as UTF-8 without trimming. Use - for stdin.
+    /// File holding the prompt, read as UTF-8. Use - for stdin. --raw passes it
+    /// on unchanged; the Gemma 4 chat template trims leading and trailing
+    /// white space.
     #[arg(long, value_name = "PATH")]
     pub(super) prompt_file: PathBuf,
     /// Maximum tokens to generate
@@ -24,7 +26,10 @@ pub(super) struct Args {
     pub(super) seed: Option<u64>,
     /// Use the prompt as given instead of wrapping it in the checkpoint's chat
     /// template as one user turn. Required for Qwen3.5 checkpoints. A Gemma 4
-    /// instruct checkpoint given an untemplated prompt may answer nothing.
+    /// instruct checkpoint given an untemplated prompt may answer nothing, and
+    /// a Gemma 4 prompt is tokenized as plain text, so a turn marker written
+    /// in it stays text; a Qwen3.5 prompt's added-token spellings become
+    /// their tokens.
     #[arg(long)]
     pub(super) raw: bool,
     /// Read the prompt file as JSON lines, one {"prompt": "..."} object per
@@ -258,6 +263,7 @@ fn decoding(mut cfg: GenerateConfig, args: &Args) -> GenerateConfig {
     cfg.repetition_penalty = 1.0;
     cfg.enable_thinking = false;
     cfg.reasoning_budget = None;
+    cfg.enable_mtp = Some(false);
     cfg
 }
 
@@ -465,6 +471,12 @@ mod tests {
         let mut base = GenerateConfig::default();
         base.stop_token_ids = vec![1, 106];
         base.reasoning_budget = Some(32);
+        base.top_k = 40;
+        base.top_p = 0.9;
+        base.min_p = 0.05;
+        base.repetition_penalty = 1.1;
+        base.enable_thinking = true;
+        base.enable_mtp = Some(true);
         let cfg = decoding(base, &parse(&["--seed", "9"]));
         assert_eq!(cfg.max_new_tokens, 64);
         assert_eq!(cfg.temperature.to_bits(), 0.0_f32.to_bits());
@@ -475,6 +487,7 @@ mod tests {
         assert_eq!(cfg.repetition_penalty.to_bits(), 1.0_f32.to_bits());
         assert!(!cfg.enable_thinking);
         assert_eq!(cfg.reasoning_budget, None);
+        assert_eq!(cfg.enable_mtp, Some(false));
         assert_eq!(cfg.stop_token_ids, vec![1, 106]);
     }
 
