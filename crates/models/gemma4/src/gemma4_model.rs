@@ -1717,15 +1717,26 @@ mod tests {
             Err(InferenceError::InvalidInput(message)) => message,
             other => panic!("expected InvalidInput, got {other:?}"),
         };
-        assert!(refusal(&[], &[vec![1]]).contains("prompt_ids must not be empty"));
-        assert!(refusal(&[1], &[]).contains("continuations must not be empty"));
-        assert!(refusal(&[1], &[vec![2], vec![]]).contains("continuations[1] must not be empty"));
-        assert!(refusal(&[16], &[vec![1]]).contains("prompt_ids[0]=16 out of range"));
-        assert!(refusal(&[1], &[vec![2, 16]]).contains("continuations[0][1]=16 out of range"));
-        let long_prompt = vec![3_u32; model.config.max_position_embeddings - 1];
-        assert!(
-            refusal(&long_prompt, &[vec![1], vec![1, 2]]).contains("continuations[1]: the prompt")
-        );
+        let ((), projections) = with_projection_count(&model, || {
+            assert!(refusal(&[], &[vec![1]]).contains("prompt_ids must not be empty"));
+            assert!(refusal(&[1], &[]).contains("continuations must not be empty"));
+            assert!(
+                refusal(&[1], &[vec![2], vec![]]).contains("continuations[1] must not be empty")
+            );
+            assert!(refusal(&[16], &[vec![1]]).contains("prompt_ids[0]=16 out of range"));
+            assert!(refusal(&[1], &[vec![2, 16]]).contains("continuations[0][1]=16 out of range"));
+            let long_prompt = vec![3_u32; model.config.max_position_embeddings - 1];
+            assert!(
+                refusal(&long_prompt, &[vec![1], vec![1, 2]])
+                    .contains("continuations[1]: the prompt")
+            );
+        });
+        assert_eq!(projections, 0, "a refused request ran a forward pass");
+        let (scores, projections) = with_projection_count(&model, || {
+            model.score_continuations(&[1], &[vec![2]]).unwrap()
+        });
+        assert_eq!(scores.len(), 1);
+        assert!(projections > 0, "the counter sees a scored request");
     }
 
     #[test]

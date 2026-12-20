@@ -142,9 +142,9 @@ pub fn token_log_prob(logits: &[f32], target: u32) -> Result<f64, InferenceError
             "option scoring: logits[{index}]={bad} is not finite"
         )));
     }
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f64 = logits.iter().map(|&l| f64::from(l - max).exp()).sum();
-    Ok(f64::from(value - max) - sum.ln())
+    let max = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let sum: f64 = logits.iter().map(|&l| (f64::from(l) - max).exp()).sum();
+    Ok(f64::from(value) - max - sum.ln())
 }
 
 /// **Unstable**: resolve the first `k` option letters (`A`, `B`, ...) to token ids.

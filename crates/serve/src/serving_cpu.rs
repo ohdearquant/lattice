@@ -432,9 +432,13 @@ impl QwenCpuText {
     /// # Errors
     /// Fails when the directory is not a loadable Qwen3.5 checkpoint.
     pub fn load(dir: &Path) -> Result<Self, InferenceError> {
-        let mut model = Qwen35Model::from_safetensors(dir)?;
+        Ok(Self::from_model(Qwen35Model::from_safetensors(dir)?))
+    }
+
+    /// Wrap a loaded model, bounding its tokenizer by the model's context window.
+    pub fn from_model(mut model: Qwen35Model) -> Self {
         model.ensure_tokenizer_max_seq_len(model.max_context());
-        Ok(Self { model })
+        Self { model }
     }
 
     /// The checkpoint's context window in tokens.

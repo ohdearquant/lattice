@@ -134,6 +134,19 @@ fn token_log_prob_is_stable_for_large_logits() {
 }
 
 #[test]
+fn token_log_prob_is_finite_across_the_whole_f32_range() {
+    let logits = [f32::MAX, -f32::MAX];
+    let low = token_log_prob(&logits, 1).expect("valid row");
+    let expected = -2.0 * f64::from(f32::MAX);
+    assert!(low.is_finite(), "{low}");
+    assert!(
+        ((low - expected) / expected).abs() < 1e-12,
+        "{low} vs {expected}"
+    );
+    assert_eq!(token_log_prob(&logits, 0).expect("valid row"), 0.0);
+}
+
+#[test]
 fn token_log_prob_refuses_an_out_of_range_target_and_a_non_finite_row() {
     let logits = row(8);
     match token_log_prob(&logits, 8) {

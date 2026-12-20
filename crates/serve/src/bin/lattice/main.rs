@@ -210,8 +210,9 @@ and a space under --raw.
 
 stdout carries one JSON line per input line, in order:
 {"line", "prompt_tokens", "scores"}, the scores in choice order, or
-{"line", "error"} for a line that is not a valid request or whose prompt and
-longest choice do not fit the context window; later lines still run. On
+{"line", "error"} for a line that is not a valid request (a blank line is one
+and counts as a failed request) or whose prompt and longest choice do not fit
+the context window; later lines still run. On
 stderr the line starting `score:` is the tally, `score: prompts=N failed=N`.
 The exit status is nonzero when any line failed or the file held none, and
 then an `Error:` line follows the tally. A model that fails to load, an

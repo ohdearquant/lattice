@@ -1480,7 +1480,18 @@ fn score_continuations_matches_a_serial_pass_over_prompt_and_continuation() {
 
 #[test]
 fn score_continuations_refuses_bad_input_before_any_forward_pass() {
-    let model = build_model(test_config(), 0x5c0f);
+    struct CountingHook(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl lattice_compute::lora_hook::LoraHook for CountingHook {
+        fn apply(&self, _layer: usize, _module: &str, _x: &[f32], _output: &mut [f32]) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let projections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut model = build_model(test_config(), 0x5c0f);
+    model
+        .set_lora(Box::new(CountingHook(std::sync::Arc::clone(&projections))))
+        .expect("counting hook");
+    let projected = || projections.load(std::sync::atomic::Ordering::Relaxed);
     let refusal = |prompt: &[u32], continuations: &[Vec<u32>]| match model
         .score_continuations(prompt, continuations)
     {
@@ -1493,4 +1504,9 @@ fn score_continuations_refuses_bad_input_before_any_forward_pass() {
     assert!(refusal(&[1], &[vec![97]]).contains("continuations[0][0]=97 out of range"));
     let long_prompt = vec![3_u32; model.max_context() - 1];
     assert!(refusal(&long_prompt, &[vec![1], vec![1, 2]]).contains("continuations[1]: the prompt"));
+    assert_eq!(projected(), 0, "a refused request ran a forward pass");
+    model
+        .score_continuations(&[1], &[vec![2]])
+        .expect("valid request");
+    assert!(projected() > 0, "the hook sees a scored request");
 }

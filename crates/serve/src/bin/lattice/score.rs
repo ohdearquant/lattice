@@ -390,6 +390,71 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_line_is_a_failed_request() {
+        let mut output = Vec::new();
+        let tally = score_lines("\n".as_bytes(), &mut output, |_| {
+            panic!("a blank line is never scored")
+        })
+        .expect("lines should run");
+        assert_eq!(
+            tally,
+            Tally {
+                prompts: 1,
+                failed: 1
+            }
+        );
+        let lines = result_lines(&output);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["line"], 1);
+        assert!(
+            lines[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not a JSON object")
+        );
+    }
+
+    fn tiny_qwen_engine() -> Engine {
+        Engine::Qwen(QwenCpuText::from_model(
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64),
+        ))
+    }
+
+    #[test]
+    fn engine_scores_a_request_and_maps_a_refusal_to_its_reason() {
+        // Zero weights give zero logits over the 97-id vocabulary, so every
+        // token scores -ln(97) and a choice scores that times its length.
+        let engine = tiny_qwen_engine();
+        let per_token = -(97_f64.ln());
+        let request = Request {
+            prompt: "ab".into(),
+            choices: vec!["c".into(), "dde".into()],
+        };
+        let result = engine.score(&request).expect("valid request");
+        assert_eq!(result.prompt_tokens, 2);
+        assert_eq!(result.scores.len(), 2);
+        assert!(
+            (result.scores[0] - per_token).abs() < 1e-9,
+            "{:?}",
+            result.scores
+        );
+        assert!(
+            (result.scores[1] - 3.0 * per_token).abs() < 1e-9,
+            "{:?}",
+            result.scores
+        );
+        let too_long = Request {
+            prompt: "a".repeat(60),
+            choices: vec!["b".into(), "c".repeat(8)],
+        };
+        let error = engine
+            .score(&too_long)
+            .expect_err("over the context window");
+        assert!(error.starts_with("scoring failed: "), "{error}");
+        assert!(error.contains("exceed"), "{error}");
+    }
+
+    #[test]
     fn qwen_without_raw_is_refused_before_the_request_file_is_read() {
         let dir = tempfile::tempdir().expect("temp dir");
         std::fs::write(
