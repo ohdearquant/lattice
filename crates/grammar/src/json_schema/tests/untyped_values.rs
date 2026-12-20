@@ -104,3 +104,43 @@ fn untyped_values_nest_to_any_depth() {
         }
     }
 }
+
+/// Past the matcher's stack, generation ends with an error from both
+/// `mask_logits` and `advance`: the limit is never reported as a rejection,
+/// and no mask is produced for a state the matcher cannot classify.
+#[test]
+fn nesting_past_the_matcher_stack_is_an_error_not_a_rejection() {
+    use crate::{GrammarEngine, GrammarSpec};
+
+    let vocab = vec![b"[".to_vec(), b"]".to_vec(), b"1".to_vec()];
+    let engine = GrammarEngine::new(&GrammarSpec::JsonSchema(json!({})), vocab)
+        .unwrap_or_else(|error| panic!("`{{}}` must build an engine: {error}"));
+    let mut state = engine.initial_state();
+    let mut depth = 0usize;
+    let (last_good, error) = loop {
+        let before = state.clone();
+        match engine.advance(&mut state, 0) {
+            Ok(true) => depth += 1,
+            Ok(false) => panic!("`[` rejected after {depth} levels"),
+            Err(error) => break (before, error),
+        }
+        assert!(
+            depth <= crate::pda::MAX_PDA_DEPTH,
+            "no limit after {depth} levels"
+        );
+    };
+    assert!(depth >= 4_000, "limit reached after only {depth} levels");
+    assert!(
+        error.to_string().contains("too deeply nested"),
+        "advance: {error}"
+    );
+
+    let mut state = last_good;
+    let mut logits = vec![0.0f32; 3];
+    let mask = engine.mask_logits(&mut state, &mut logits);
+    assert!(
+        mask.as_ref()
+            .is_err_and(|error| error.to_string().contains("too deeply nested")),
+        "mask at {depth} levels: {mask:?}"
+    );
+}
