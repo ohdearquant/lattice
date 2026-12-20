@@ -5,7 +5,7 @@
 // matching central finite differences.
 
 use crate::{
-    attention_gqa::{gqa_backward, gqa_forward_with_cache},
+    attention_gqa::{gqa_backward_with_norm_eps, gqa_forward_with_cache},
     ops::{linear_vjp, rmsnorm_backward, swiglu_backward},
     tape::{rms_norm_forward, swiglu_forward},
 };
@@ -499,7 +499,7 @@ pub fn gradcheck_lora(seq: &[u32], target: u32, cfg: &TinyConfig, fd_eps: f32, t
     let mut d_prefix_out = d_post_attn.clone(); // residual branch
 
     // pre_attn_norm backward + attn backward
-    let attn_grads = gqa_backward(
+    let attn_grads = gqa_backward_with_norm_eps(
         &d_attn_out,
         &attn_cache,
         &lw.w_q,
@@ -514,6 +514,7 @@ pub fn gradcheck_lora(seq: &[u32], target: u32, cfg: &TinyConfig, fd_eps: f32, t
         Some(&weights.lora_b_v),
         cfg.lora_rank,
         lora_scale,
+        cfg.eps,
     );
 
     // pre_attn_norm backward (from attn dx) → prefix_out
@@ -662,6 +663,20 @@ mod tests {
         let target = 100u32;
         let passed = gradcheck_lora(&seq, target, &cfg, 1e-3, 5e-2);
         assert!(passed, "end-to-end LoRA gradcheck failed");
+    }
+
+    #[test]
+    fn end_to_end_lora_gradcheck_with_large_norm_eps() {
+        let cfg = TinyConfig {
+            eps: 0.1,
+            ..TinyConfig::default()
+        };
+        let seq = vec![1u32, 42, 7, 0];
+        let target = 100u32;
+        // A large norm epsilon shrinks the normed Q signal, so the central
+        // difference needs a larger step to stay above f32 rounding.
+        let passed = gradcheck_lora(&seq, target, &cfg, 1e-2, 5e-2);
+        assert!(passed, "end-to-end LoRA gradcheck failed at eps 0.1");
     }
 
     #[test]

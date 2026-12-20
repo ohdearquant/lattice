@@ -694,6 +694,12 @@ mod tests {
         run_gqa_lora_gradcheck_with_eps(false, Some(0.1), 1e-2);
     }
 
+    /// The forced scalar backward also takes the forward's norm epsilon.
+    #[test]
+    fn forced_gqa_lora_gradcheck_with_large_norm_eps() {
+        run_gqa_lora_gradcheck_with_eps(true, Some(0.1), 1e-2);
+    }
+
     fn run_gqa_lora_gradcheck(forced: bool) {
         run_gqa_lora_gradcheck_with_eps(forced, None, 1e-3);
     }
@@ -852,7 +858,7 @@ mod tests {
             let dispatch = force_scalar();
             let (scalar, calls) = lattice_compute::forward::cpu::observe_matmul_calls(|| {
                 dispatch
-                    .gqa_backward(
+                    .gqa_backward_with_norm_eps(
                         &dy,
                         &cache,
                         &w_q,
@@ -867,6 +873,7 @@ mod tests {
                         Some(&lora_b_v),
                         lora_rank,
                         lora_scale,
+                        eps_norm,
                     )
                     .unwrap()
             });
