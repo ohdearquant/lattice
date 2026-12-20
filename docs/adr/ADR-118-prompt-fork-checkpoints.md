@@ -30,7 +30,9 @@ Restoring a checkpoint copies its rows back into the live KV buffers, restores t
 
 ### Key Design Choices
 
-**Lookup.** A request names no checkpoint. The session finds the longest stored checkpoint whose token ids are a prefix of the request's ids, comparing ids exactly (a hash only narrows the search). A request that matches none runs as today.
+**Lookup.** A request names no checkpoint. The session finds the longest stored checkpoint whose token ids are a strict prefix of the request's ids, comparing ids exactly (a hash only narrows the search). A checkpoint keeps no logits, and the existing prefill refuses an empty suffix, so a request must have at least one token after the checkpoint; a request exactly equal to a checkpoint uses the next shorter one or misses. A request that matches none runs as today.
+
+**Multi-token prediction.** A request that will draft with the MTP head does not look up checkpoints in this version. That path rebuilds the draft head's KV cache from the hidden state of every prompt position (`mtp_prefill` over the full prompt), and a checkpoint does not keep those rows. The decision is made before any live state changes. Storing the draft head's rows in the checkpoint can be added later with its own acceptance run.
 
 **Budget.** The store has a byte budget set by the caller, zero by default, so behavior is unchanged until a caller opts in. Each checkpoint is charged its exact allocation length. Inserting past the budget evicts least-recently-restored checkpoints; a checkpoint larger than the whole budget is not stored. On Qwen3.5-0.8B (6 full-attention layers, `kv_dim` 512, 18 GDN layers) a checkpoint costs `len × 24,576` bytes of f32 KV (`len × 12,288` with f16 KV) plus 20,201,472 bytes of GDN state, so an 8,192-token document costs about 211 MiB in f32.
 
@@ -38,7 +40,7 @@ Restoring a checkpoint copies its rows back into the live KV buffers, restores t
 
 **Where the checkpoint is taken.** An explicit call prefills a prefix and stores it. The cross-turn path does not create checkpoints implicitly; implicit insertion can come later, once the explicit path is measured.
 
-**Speculative decoding.** A restore happens before any draft or verify step of the request, so the GDN checkpoint pool used by speculation (allocated on first use) is untouched.
+**Self-speculative decoding.** A restore happens before any draft or verify step of the request, so the GDN checkpoint pool used by speculation (allocated on first use) is untouched.
 
 ### Alternatives Considered
 
@@ -59,6 +61,8 @@ Measured on Apple silicon with Qwen3.5-0.8B, with a document of 8,192 tokens and
 4. **Memory.** The store's charged bytes equal the sum of its allocation lengths, and the budget is never exceeded.
 
 A test with the restore disabled must fail check 1 or check 2, so the measurement shows the checkpoint is doing the work.
+
+Three tests go with the implementation. The first stores a checkpoint for document A, runs a request over document B, then restores A and compares against full prefill, which shows the checkpoint owns its rows rather than borrowing the live ones. The second checks that the restore and miss counters and the charged bytes match the requests made. The third reports how far the logits move when the checkpoint boundary does not fall on the prefill chunk grid: off-grid boundaries can change the last bits of scores without changing tokens, and check 1 is on tokens.
 
 ## Consequences
 
