@@ -21,7 +21,9 @@ fn generate_with_lora_mixture_rejects_empty_inner_slice_without_unloading() {
 
     let tokenizer = single_char_vocab_tokenizer();
     let (cfg, weights) = tiny_metal_qwen35_fixture();
-    let mut state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
+    // A window wide enough for the prompt and the decode cap, so the request
+    // passes the context preflight and reaches the blend.
+    let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny fixture");
 
     state
         .load_lora_adapter(vec![make_valid_layer(cfg.hidden_size, 1)], 1.0, None)
@@ -51,15 +53,124 @@ fn generate_with_lora_mixture_rejects_empty_inner_slice_without_unloading() {
     };
 
     let empty: &[LoraLayerData] = &[];
-    let result = state.generate_with_lora_mixture(&[(empty, 1.0)], "a", &tokenizer, &gen_cfg);
+    let error = state
+        .generate_with_lora_mixture(&[(empty, 1.0)], "a", &tokenizer, &gen_cfg)
+        .expect_err("an empty inner layer slice must be rejected");
     assert!(
-        result.is_err(),
-        "an empty inner layer slice must be rejected"
+        error.to_string().contains("empty layer slice"),
+        "the refusal must come from the empty-slice check: {error}"
     );
     assert!(
         state.has_lora_adapter(),
         "the previously loaded adapter must survive a rejected request, \
                  not be destroyed by the unconditional unload before blending"
+    );
+}
+
+/// A state on the tiny hybrid fixture holding a loaded adapter and a
+/// retained cross-turn prefix entry made under it.
+fn state_with_adapter_and_retained_prefix(
+    weights: &ModelWeights,
+    cfg: &Qwen35Config,
+    tokenizer: &lattice_tokenizer::bpe::BpeTokenizer,
+) -> MetalQwen35State {
+    let mut state = MetalQwen35State::new(weights, cfg, 64).expect("tiny hybrid fixture");
+    // The fixture's only FullAttention layer is index 3.
+    let mut layer = make_valid_layer(cfg.hidden_size, 2);
+    layer.layer_idx = 3;
+    state
+        .load_lora_adapter(vec![layer], 1.0, None)
+        .expect("valid LoRA adapter loads");
+    state
+        .generate_streaming_with_prefix_cache(
+            lattice_compute::kv_cache::CrossTurnSlotId::DEFAULT,
+            "ab",
+            tokenizer,
+            &cross_turn_test_gen_cfg(9, 2),
+            |_, _| true,
+        )
+        .expect("save call under LoRA must succeed");
+    assert!(state.has_lora_adapter(), "precondition: adapter loaded");
+    assert!(
+        state.cross_turn_prefix_cache.entry.is_some(),
+        "precondition: a prefix entry is retained"
+    );
+    state
+}
+
+#[test]
+fn a_mixture_the_blend_refuses_keeps_the_adapter_and_the_prefix_cache() {
+    let Some(_dev) = metal::Device::system_default() else {
+        return;
+    };
+    let _gpu_guard = gpu_test_lock();
+
+    let tokenizer = single_char_vocab_tokenizer();
+    let (mut cfg, weights) = tiny_hybrid_fixture();
+    cfg.eos_token_id = u32::MAX;
+    let mut state = state_with_adapter_and_retained_prefix(&weights, &cfg, &tokenizer);
+
+    let mut layer = make_valid_layer(cfg.hidden_size, 2);
+    layer.layer_idx = 3;
+    let layers = [layer];
+    let error = state
+        .generate_with_lora_mixture(
+            &[(&layers[..], f32::NAN)],
+            "ab",
+            &tokenizer,
+            &cross_turn_test_gen_cfg(9, 2),
+        )
+        .expect_err("a non-finite mixture weight must be refused");
+    assert!(
+        error.to_string().contains("blend_lora_layer_data"),
+        "the refusal must come from the blend: {error}"
+    );
+    assert!(
+        state.has_lora_adapter(),
+        "a mixture the blend refuses must leave the loaded adapter in place"
+    );
+    assert!(
+        state.cross_turn_prefix_cache.entry.is_some(),
+        "a mixture the blend refuses must leave the retained prefix entry in place"
+    );
+}
+
+#[test]
+fn a_mixture_the_load_refuses_keeps_the_adapter_and_the_prefix_cache() {
+    let Some(_dev) = metal::Device::system_default() else {
+        return;
+    };
+    let _gpu_guard = gpu_test_lock();
+
+    let tokenizer = single_char_vocab_tokenizer();
+    let (mut cfg, weights) = tiny_hybrid_fixture();
+    cfg.eos_token_id = u32::MAX;
+    let mut state = state_with_adapter_and_retained_prefix(&weights, &cfg, &tokenizer);
+
+    // The blend accepts a layer index the model does not have; the load
+    // refuses it.
+    let mut layer = make_valid_layer(cfg.hidden_size, 2);
+    layer.layer_idx = 99;
+    let layers = [layer];
+    let error = state
+        .generate_with_lora_mixture(
+            &[(&layers[..], 1.0)],
+            "ab",
+            &tokenizer,
+            &cross_turn_test_gen_cfg(9, 2),
+        )
+        .expect_err("a layer index past the model must be refused");
+    assert!(
+        error.to_string().contains("load_lora_adapter"),
+        "the refusal must come from the load: {error}"
+    );
+    assert!(
+        state.has_lora_adapter(),
+        "a mixture the load refuses must put the previous adapter back"
+    );
+    assert!(
+        state.cross_turn_prefix_cache.entry.is_some(),
+        "a mixture the load refuses must leave the retained prefix entry in place"
     );
 }
 
