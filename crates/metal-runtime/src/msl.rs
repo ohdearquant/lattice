@@ -18,6 +18,11 @@ pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 /// or later and needs `K % 4 == 0`; callers check for the function before using it.
 pub const GEMM_F32_SG: &str = include_str!("../shaders/gemm_f32_sg.metal");
 
+/// `gemm_f32_sg_wd`: `gemm_f32_sg` with the weight operand loaded straight from device memory
+/// into the simdgroup matrices, so its output is bit for bit `gemm_f32_sg`'s. Same MSL 3.0
+/// guard; needs `N % 32 == 0` and `K % 32 == 0`.
+pub const GEMM_F32_SG_WD: &str = include_str!("../shaders/gemm_f32_sg_wd.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {
@@ -93,5 +98,6 @@ mod tests {
         assert!(super::ERNIE45_ROPE.contains("kernel void ernie45_rope("));
         assert!(super::FLASH_ATTENTION.contains("kernel void matmul_bt("));
         assert!(super::GEMM_F32_SG.contains("kernel void gemm_f32_sg("));
+        assert!(super::GEMM_F32_SG_WD.contains("kernel void gemm_f32_sg_wd("));
     }
 }
