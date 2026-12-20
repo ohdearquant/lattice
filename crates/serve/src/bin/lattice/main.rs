@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! lattice chat --model /path/to/model [--prompt "Hello"] [--max-tokens 256] [--temperature 0.7]
-//! lattice generate --model /path/to/model --prompt-file prompt.txt --max-tokens 256 [--raw]
+//! lattice generate --model /path/to/model --prompt-file prompt.txt --max-tokens 256 [--raw] [--jsonl]
 //! lattice serve --model /path/to/model [--host 127.0.0.1] [--port 8080] [--max-tokens 256]
 //! lattice doctor --model /path/to/model [--context 4096]
 //! lattice forecast --model /path/to/reverso [--input series.jsonl] [--output forecasts.jsonl]
@@ -153,16 +153,33 @@ followed by a newline on stdout."#)]
     #[command(after_help = r#"Examples:
   lattice generate --model /models/gemma-4-e2b-it --prompt-file prompt.txt --max-tokens 256
   cat prompt.txt | lattice generate --model /models/gemma-4-e2b-it --prompt-file - --max-tokens 256
+  lattice generate --model /models/gemma-4-e2b-it --prompt-file prompts.jsonl --jsonl --max-tokens 64
 
 Runs a local Gemma 4 E2B or Qwen3.5 safetensors checkpoint on the CPU and never
 downloads. The prompt becomes one user turn in the checkpoint's chat template;
 --raw passes it unchanged, with no BOS token, and Qwen3.5 requires --raw.
+The Gemma 4 template trims the prompt's leading and trailing white space.
+Under --raw a Gemma 4 prompt is tokenized as plain text, so a turn marker
+written in it stays text; a Qwen3.5 prompt's added-token spellings become
+their tokens.
 Decoding is greedy by default: no top-k, top-p or min-p filter and no
 repetition penalty. Sampling with --temperature above 0 requires --seed.
-stdout carries the generated text and one newline. stderr carries one line,
-`generate: prompt_tokens=N generated_tokens=N stop_reason=R`. A prompt that
+stdout carries the generated text and one newline. On success stderr carries
+one line, `generate: prompt_tokens=N generated_tokens=N stop_reason=R`, where R is eos,
+length, grammar, kv_full, interrupt, other or none. A prompt that
 does not fit the context window with --max-tokens exits nonzero before
-generating, with nothing on stdout."#)]
+generating, with nothing on stdout. A Gemma 4 instruct checkpoint given an
+untemplated prompt under --raw may answer nothing.
+
+With --jsonl the model loads once and each line of the prompt file is a
+request, {"prompt": "..."}. stdout carries one JSON line per input line, in
+order: {"line", "text", "prompt_tokens", "generated_tokens", "stop_reason"},
+or {"line", "error"} for a line that is not a valid request or whose prompt
+does not fit; later lines still run. On stderr the line starting `generate:`
+is the tally, `generate: prompts=N failed=N`. The exit status is nonzero when
+any line failed or the file held none, and then an `Error:` line follows the
+tally. A model that fails to load, an unreadable prompt file or a failed write
+to stdout stops the run with an error and no tally."#)]
     Generate {
         #[command(flatten)]
         args: generate::Args,
