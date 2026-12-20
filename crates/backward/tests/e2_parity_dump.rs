@@ -89,10 +89,13 @@ impl Case {
     fn new(root: &std::path::Path, name: &str, op: &'static str) -> Self {
         let dir = root.join(name);
         if let Err(error) = fs::create_dir(&dir) {
-            panic!(
-                "cannot create case directory {}: {error}; the dump removes nothing, so point E2_PARITY_OUT at a new or empty directory",
-                dir.display()
-            );
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                panic!(
+                    "case directory {} already exists; the dump removes nothing, so point E2_PARITY_OUT at a new or empty directory",
+                    dir.display()
+                );
+            }
+            panic!("cannot create case directory {}: {error}", dir.display());
         }
         Self {
             dir,
