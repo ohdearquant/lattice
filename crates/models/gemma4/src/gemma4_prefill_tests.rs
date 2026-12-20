@@ -501,6 +501,7 @@ fn controller_pair(
     model: &Gemma4Model,
     prompt: &[u32],
     abs_logits: f32,
+    logits_relative: f32,
     abs_cache: f32,
     relative: f32,
     cache_global_relative: f32,
@@ -519,7 +520,12 @@ fn controller_pair(
             .forward_step(token, index, &mut expected_cache, &mut expected, &[])
             .unwrap();
     }
-    close(&actual.logits, &expected.logits, abs_logits, relative);
+    close(
+        &actual.logits,
+        &expected.logits,
+        abs_logits,
+        logits_relative,
+    );
     assert_eq!(
         super::super::argmax(&actual.logits),
         super::super::argmax(&expected.logits)
@@ -547,7 +553,12 @@ fn controller_pair(
                 &[],
             )
             .unwrap();
-        close(&actual.logits, &expected.logits, abs_logits, relative);
+        close(
+            &actual.logits,
+            &expected.logits,
+            abs_logits,
+            logits_relative,
+        );
         assert_eq!(
             super::super::argmax(&actual.logits),
             super::super::argmax(&expected.logits)
@@ -567,7 +578,7 @@ fn controller_pair(
 fn gemma_batched_prefill_controller_matches_scalar_across_chunk_boundaries() {
     let model = fixture();
     for length in [1, 63, 64, 65, 127, 128, 129] {
-        controller_pair(&model, &ids(length, 2), ABS, ABS, REL, REL);
+        controller_pair(&model, &ids(length, 2), ABS, REL, ABS, REL, REL);
     }
 }
 
@@ -1052,6 +1063,8 @@ fn gemma_chunk_attention_matches_per_row_attention() {
         (2, 1, 2, 5, 6, Some(3)),
         (2, 2, 5, 6, 3, None),
         (4, 2, 3, 64, 11, Some(5)),
+        (2, 1, 3, 1, 4, Some(3)),
+        (2, 1, 4, 6, 3, Some(32)),
     ];
     for (seed, &(heads, kv_heads, head, rows, prefix, window)) in shapes.iter().enumerate() {
         let shape = AttentionShape {
@@ -1080,33 +1093,38 @@ fn gemma_chunk_attention_matches_per_row_attention() {
 fn gemma_chunk_attention_keeps_unseen_nonfinite_values_out_of_rows() {
     // Row 0 reads positions 1..3, row 1 reads 2..4 and row 2 reads 3..5, so
     // position 1 has left every window but row 0's and position 4 is row 2's own.
-    let shape = AttentionShape {
-        rows: 3,
-        heads: 2,
-        kv_heads: 1,
-        head: 2,
-        prefix: 2,
-        window: Some(2),
-    };
-    for poisoned in [1usize, 4] {
-        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let q = pattern(3 * 2 * 2, 5);
-            let k = pattern(5 * 2, 6);
-            let mut v = pattern(5 * 2, 7);
-            v[poisoned * 2] = value;
-            let actual = chunk_attention(&q, &k, &v, shape);
-            let expected = per_row_attention(&q, &k, &v, shape);
-            assert_eq!(
-                actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                "position {poisoned} holding {value}"
-            );
-            for row in 0..3 {
-                if !shape.visible(row).contains(&poisoned) {
-                    assert!(
-                        actual[row * 4..(row + 1) * 4].iter().all(|x| x.is_finite()),
-                        "row {row} does not read position {poisoned}"
-                    );
+    // With two KV heads only the second holds the poisoned value, so that head takes the
+    // per-row path at a nonzero offset and the first stays batched.
+    for kv_heads in [1usize, 2] {
+        let shape = AttentionShape {
+            rows: 3,
+            heads: 2,
+            kv_heads,
+            head: 2,
+            prefix: 2,
+            window: Some(2),
+        };
+        let kv_dim = kv_heads * 2;
+        for poisoned in [1usize, 4] {
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let q = pattern(3 * 2 * 2, 5);
+                let k = pattern(5 * kv_dim, 6);
+                let mut v = pattern(5 * kv_dim, 7);
+                v[poisoned * kv_dim + (kv_heads - 1) * 2] = value;
+                let actual = chunk_attention(&q, &k, &v, shape);
+                let expected = per_row_attention(&q, &k, &v, shape);
+                assert_eq!(
+                    actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "{kv_heads} KV heads, position {poisoned} holding {value}"
+                );
+                for row in 0..3 {
+                    if !shape.visible(row).contains(&poisoned) {
+                        assert!(
+                            actual[row * 4..(row + 1) * 4].iter().all(|x| x.is_finite()),
+                            "{kv_heads} KV heads: row {row} does not read position {poisoned}"
+                        );
+                    }
                 }
             }
         }
@@ -1220,7 +1238,7 @@ fn real_controller_parity(lengths: &[usize]) {
         assert!(case.input_ids.len() + 2 <= model.config.max_position_embeddings);
     }
     println!(
-        "GEMMA_PREFILL_PARITY corpus_sha256={:x} model_dir={model_dir:?} config_sha256={:x} logits_abs=0.01 cache_abs=0.001 relative=0.002 cache_global_relative=0.02 decode_steps=2",
+        "GEMMA_PREFILL_PARITY corpus_sha256={:x} model_dir={model_dir:?} config_sha256={:x} logits_abs=0.01 logits_relative=0 cache_abs=0.001 cache_sliding_relative=0.002 cache_global_relative=0.02 decode_steps=2",
         Sha256::digest(&bytes),
         Sha256::digest(std::fs::read(model_dir.join("config.json")).unwrap())
     );
@@ -1244,16 +1262,18 @@ fn real_controller_parity(lengths: &[usize]) {
                 case.name,
                 digest.finalize()
             );
-            // Every cache slot gets a relative term beside the absolute 1e-3. Both paths accumulate
-            // in f32 in different orders, and the difference grows with depth and attended length.
-            // Against an f64-accumulated matmul reference at 2512 tokens, the scalar path's deepest
-            // full-attention V is 2.9e-3 away and the batched path's 2.8e-3. Measured against the
+            // Every cache slot gets a relative term beside the absolute 1e-3; logits get none. The
+            // per-token path and chunked prefill accumulate in f32 in different orders, and the
+            // difference grows with depth and attended length. Against an f64-accumulated matmul
+            // reference at 2512 tokens, the per-token path's deepest full-attention V is 2.9e-3
+            // away and chunked prefill with per-row attention 2.8e-3. Measured against the
             // per-token path with `gemma_batched_prefill_real_cache_distance_by_layer` on this
-            // corpus, the chunked prefill this path replaces already needed a relative 3.7e-4 in a
-            // sliding slot and 1.1e-3 in a full-attention slot; the batched path needs 9.7e-4 and
-            // 8.4e-3, with its largest absolute distance 1.5x the replaced path's. 2e-3 and 2e-2
-            // keep 2x headroom over those. Logits and argmax remain the semantic check.
-            controller_pair(&model, &case.input_ids, 1e-2, 1e-3, 2e-3, 2e-2);
+            // corpus, chunked prefill with per-row attention already needed a relative 3.7e-4 in a
+            // sliding slot and 1.1e-3 in a full-attention slot; with matrix-product attention it
+            // needs 9.7e-4 and 8.4e-3, its largest absolute distance 1.5x the per-row form's.
+            // 2e-3 and 2e-2 keep 2x headroom over those. Logits stayed within 2e-4 of the per-token
+            // path, so they keep an absolute 1e-2 with no relative term, and argmax must match.
+            controller_pair(&model, &case.input_ids, 1e-2, 0.0, 1e-3, 2e-3, 2e-2);
         }
     }
     println!("GEMMA_PREFILL_PARITY_COMPLETE lengths={lengths:?}");
