@@ -773,16 +773,20 @@ kernel void gemv_q4_decode(
         for (uint row = 0; row < NR; row++) {
             uint r = first_row + row;
             if (r >= N) continue;
+            // Every block starts 4-byte aligned (20-byte blocks after a payload offset
+            // of 20 + 8 * ndim), so scale+bias and each lane's 4 packed bytes are
+            // single 32-bit loads.
             device const uchar* base = (device const uchar*)(qweight + r * row_bytes + ib * 20);
-            float d = float(*((device const half*)base));         // scale
-            float b = float(*((device const half*)(base + 2)));   // bias (min)
-            device const uchar* qs = base + 4 + il * 4;  // 4 bytes = 8 nibbles
+            half2 db = *((device const half2*)base);
+            float d = float(db.x);   // scale
+            float b = float(db.y);   // bias (min)
+            uint qs = *((device const uint*)(base + 4 + il * 4));  // 8 nibbles, little-endian
 
             // Asymmetric dequant: w = nibble * d + b. The bias contribution
             // factors out of the inner loop: sum(nibble*x)*d + sum(x)*b.
             float sumq_dot = 0.0f;
             for (uint i = 0; i < 4; i++) {
-                uchar byte_val = qs[i];
+                uint byte_val = (qs >> (8 * i)) & 0xFFu;
                 float n0 = float(byte_val & 0xF);
                 float n1 = float(byte_val >> 4);
                 sumq_dot += n0 * yl[i * 2] + n1 * yl[i * 2 + 1];
