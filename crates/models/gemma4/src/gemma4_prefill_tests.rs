@@ -243,7 +243,7 @@ impl WorkObserver for Observed {
     }
 }
 
-fn buffers(s: &Gemma4PrefillScratch) -> [&Vec<f32>; 20] {
+fn buffers(s: &Gemma4PrefillScratch) -> [&Vec<f32>; 24] {
     [
         &s.hidden,
         &s.residual,
@@ -263,6 +263,10 @@ fn buffers(s: &Gemma4PrefillScratch) -> [&Vec<f32>; 20] {
         &s.cos_global,
         &s.sin_global,
         &s.scores,
+        &s.attn_query,
+        &s.attn_keys,
+        &s.attn_values,
+        &s.attn_context,
         &s.v_norm_ones,
         &s.final_logits,
     ]
@@ -275,7 +279,7 @@ fn storage(s: &Gemma4PrefillScratch) -> Vec<(usize, usize, usize)> {
         .collect()
 }
 
-fn layout(s: &Gemma4PrefillScratch) -> [usize; 12] {
+fn layout(s: &Gemma4PrefillScratch) -> [usize; 15] {
     let l = &s.layout;
     [
         l.rows,
@@ -288,6 +292,9 @@ fn layout(s: &Gemma4PrefillScratch) -> [usize; 12] {
         l.local_rope_len,
         l.global_rope_len,
         l.scores_len,
+        l.attn_query_len,
+        l.attn_kv_len,
+        l.attn_context_len,
         l.v_norm_len,
         l.logits_len,
     ]
@@ -320,6 +327,10 @@ fn poison(s: &mut Gemma4PrefillScratch) {
         &mut s.cos_global,
         &mut s.sin_global,
         &mut s.scores,
+        &mut s.attn_query,
+        &mut s.attn_keys,
+        &mut s.attn_values,
+        &mut s.attn_context,
         &mut s.v_norm_ones,
         &mut s.final_logits,
     ] {
@@ -687,7 +698,9 @@ fn gemma_batched_prefill_prepare_refuses_geometry_before_mutation() {
     scratch.prepare(&model.config, 7, 29).unwrap();
     assert_eq!(
         layout(&scratch),
-        [7, 84, 224, 112, 154, 21, 168, 28, 56, 29, 8, 29]
+        [
+            7, 84, 224, 112, 154, 21, 168, 28, 56, 203, 56, 232, 56, 8, 29
+        ]
     );
     poison(&mut scratch);
     let before = (layout(&scratch), storage(&scratch), bits(&scratch));
@@ -972,6 +985,131 @@ fn gemma_batched_prefill_attention_preserves_visible_nonfinite_policy() {
             context[0].is_nan(),
             "visible zero-weight nonfinite product must be evaluated"
         );
+    }
+}
+
+fn chunk_attention(q: &[f32], k: &[f32], v: &[f32], shape: AttentionShape) -> Vec<f32> {
+    let total = shape.prefix + shape.rows;
+    let mut query = vec![f32::NAN; shape.rows * shape.head];
+    let mut keys = vec![f32::NAN; total * shape.head];
+    let mut values = vec![f32::NAN; total * shape.head];
+    let mut scores = vec![f32::NAN; shape.rows * total];
+    let mut head_context = vec![f32::NAN; shape.rows * shape.head];
+    let mut context = vec![f32::NAN; shape.rows * shape.heads * shape.head];
+    assert!(attention_chunk(
+        q,
+        k,
+        v,
+        shape,
+        AttentionWork {
+            query: &mut query,
+            keys: &mut keys,
+            values: &mut values,
+            scores: &mut scores,
+            context: &mut head_context,
+        },
+        &mut context,
+        &|| false,
+    ));
+    context
+}
+
+fn per_row_attention(q: &[f32], k: &[f32], v: &[f32], shape: AttentionShape) -> Vec<f32> {
+    let q_dim = shape.heads * shape.head;
+    let kv_dim = shape.kv_heads * shape.head;
+    let groups = shape.heads / shape.kv_heads;
+    let mut context = vec![f32::NAN; shape.rows * q_dim];
+    let mut scores = vec![f32::NAN; shape.prefix + shape.rows];
+    for row in 0..shape.rows {
+        let end = shape.prefix + row + 1;
+        let begin = match shape.window {
+            Some(window) => end.saturating_sub(window),
+            None => 0,
+        };
+        for qh in 0..shape.heads {
+            let at = row * q_dim + qh * shape.head;
+            attention_row(
+                &q[at..at + shape.head],
+                k,
+                v,
+                kv_dim,
+                (qh / groups) * shape.head,
+                begin..end,
+                &mut scores[..end - begin],
+                &mut context[at..at + shape.head],
+            );
+        }
+    }
+    context
+}
+
+#[test]
+fn gemma_chunk_attention_matches_per_row_attention() {
+    let shapes = [
+        // (heads, kv_heads, head, rows, prefix, window)
+        (2, 1, 3, 7, 5, Some(4)),
+        (4, 1, 4, 9, 0, None),
+        (2, 1, 2, 5, 6, Some(3)),
+        (2, 2, 5, 6, 3, None),
+        (4, 2, 3, 64, 11, Some(5)),
+    ];
+    for (seed, &(heads, kv_heads, head, rows, prefix, window)) in shapes.iter().enumerate() {
+        let shape = AttentionShape {
+            rows,
+            heads,
+            kv_heads,
+            head,
+            prefix,
+            window,
+        };
+        let total = prefix + rows;
+        let seed = seed as u32;
+        let q = pattern(rows * heads * head, 100 + seed);
+        let k = pattern(total * kv_heads * head, 200 + seed);
+        let v = pattern(total * kv_heads * head, 300 + seed);
+        close(
+            &chunk_attention(&q, &k, &v, shape),
+            &per_row_attention(&q, &k, &v, shape),
+            ABS,
+            REL,
+        );
+    }
+}
+
+#[test]
+fn gemma_chunk_attention_keeps_unseen_nonfinite_values_out_of_rows() {
+    // Row 0 reads positions 1..3, row 1 reads 2..4 and row 2 reads 3..5, so
+    // position 1 has left every window but row 0's and position 4 is row 2's own.
+    let shape = AttentionShape {
+        rows: 3,
+        heads: 2,
+        kv_heads: 1,
+        head: 2,
+        prefix: 2,
+        window: Some(2),
+    };
+    for poisoned in [1usize, 4] {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let q = pattern(3 * 2 * 2, 5);
+            let k = pattern(5 * 2, 6);
+            let mut v = pattern(5 * 2, 7);
+            v[poisoned * 2] = value;
+            let actual = chunk_attention(&q, &k, &v, shape);
+            let expected = per_row_attention(&q, &k, &v, shape);
+            assert_eq!(
+                actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "position {poisoned} holding {value}"
+            );
+            for row in 0..3 {
+                if !shape.visible(row).contains(&poisoned) {
+                    assert!(
+                        actual[row * 4..(row + 1) * 4].iter().all(|x| x.is_finite()),
+                        "row {row} does not read position {poisoned}"
+                    );
+                }
+            }
+        }
     }
 }
 

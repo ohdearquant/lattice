@@ -1,6 +1,7 @@
-//! Bounded Gemma prompt chunks with scalar, per-query attention reductions.
+//! Bounded Gemma prompt chunks; attention runs as matrix products over the chunk's rows.
 
 use super::*;
+use lattice_compute::forward::cpu::matmul_into;
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -15,6 +16,9 @@ struct PrefillLayout {
     local_rope_len: usize,
     global_rope_len: usize,
     scores_len: usize,
+    attn_query_len: usize,
+    attn_kv_len: usize,
+    attn_context_len: usize,
     v_norm_len: usize,
     logits_len: usize,
 }
@@ -128,7 +132,14 @@ impl PrefillLayout {
             ple_len: checked_product(rows, ple, "PLE scratch")?,
             local_rope_len: checked_product(rows, cfg.head_dim, "local RoPE scratch")?,
             global_rope_len: checked_product(rows, cfg.global_head_dim, "global RoPE scratch")?,
-            scores_len: checked_len(max_context, "score scratch")?,
+            scores_len: checked_product(rows, max_context, "score scratch")?,
+            attn_query_len: checked_product(rows, head, "attention query scratch")?,
+            attn_kv_len: if cfg.num_key_value_heads > 1 {
+                checked_product(max_context, head, "attention KV scratch")?
+            } else {
+                0
+            },
+            attn_context_len: checked_product(rows, head, "attention context scratch")?,
             v_norm_len: checked_len(head, "V normalization scratch")?,
             logits_len: checked_len(cfg.vocab_size, "logit scratch")?,
         })
@@ -156,6 +167,10 @@ pub(super) struct Gemma4PrefillScratch {
     cos_global: Vec<f32>,
     sin_global: Vec<f32>,
     scores: Vec<f32>,
+    attn_query: Vec<f32>,
+    attn_keys: Vec<f32>,
+    attn_values: Vec<f32>,
+    attn_context: Vec<f32>,
     v_norm_ones: Vec<f32>,
     final_logits: Vec<f32>,
 }
@@ -192,6 +207,10 @@ impl Gemma4PrefillScratch {
         grow(&mut self.cos_global, layout.global_rope_len);
         grow(&mut self.sin_global, layout.global_rope_len);
         grow(&mut self.scores, layout.scores_len);
+        grow(&mut self.attn_query, layout.attn_query_len);
+        grow(&mut self.attn_keys, layout.attn_kv_len);
+        grow(&mut self.attn_values, layout.attn_kv_len);
+        grow(&mut self.attn_context, layout.attn_context_len);
         grow(&mut self.v_norm_ones, layout.v_norm_len);
         grow(&mut self.final_logits, layout.logits_len);
         self.v_norm_ones[..layout.v_norm_len].fill(1.0);
@@ -422,6 +441,145 @@ fn attention_row(
         }
         context[d] = sum;
     }
+}
+
+/// The query rows of one prompt chunk and the published positions they read.
+#[derive(Clone, Copy, Debug)]
+struct AttentionShape {
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    head: usize,
+    prefix: usize,
+    window: Option<usize>,
+}
+
+impl AttentionShape {
+    /// The published positions row `row` attends to.
+    fn visible(&self, row: usize) -> Range<usize> {
+        let end = self.prefix + row + 1;
+        let begin = self.window.map_or(0, |window| end.saturating_sub(window));
+        begin..end
+    }
+}
+
+struct AttentionWork<'a> {
+    query: &'a mut [f32],
+    keys: &'a mut [f32],
+    values: &'a mut [f32],
+    scores: &'a mut [f32],
+    context: &'a mut [f32],
+}
+
+/// Causal attention for every row of a chunk. Per query head, one product
+/// scores all rows against the positions any row of the chunk reads, each
+/// row's softmax runs over its own visible range with zero weight elsewhere,
+/// and one product against the values gives the row contexts. A zero weight
+/// still multiplies its value, so a KV head whose values in that range hold a
+/// non-finite entry is computed row by row through [`attention_row`], which
+/// reads only visible positions. Returns `false` when cancelled.
+fn attention_chunk(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    shape: AttentionShape,
+    work: AttentionWork<'_>,
+    context: &mut [f32],
+    cancel: &dyn Cancellation,
+) -> bool {
+    let AttentionShape {
+        rows,
+        heads,
+        kv_heads,
+        head,
+        ..
+    } = shape;
+    let q_dim = heads * head;
+    let kv_dim = kv_heads * head;
+    let groups = heads / kv_heads;
+    let begin = shape.visible(0).start;
+    let end = shape.prefix + rows;
+    let span = end - begin;
+    let AttentionWork {
+        query,
+        keys,
+        values,
+        scores,
+        context: head_context,
+    } = work;
+    for kv_head in 0..kv_heads {
+        let offset = kv_head * head;
+        let (head_keys, head_values): (&[f32], &[f32]) = if kv_heads == 1 {
+            (
+                &k[begin * kv_dim..end * kv_dim],
+                &v[begin * kv_dim..end * kv_dim],
+            )
+        } else {
+            for (index, position) in (begin..end).enumerate() {
+                let source = position * kv_dim + offset;
+                keys[index * head..(index + 1) * head].copy_from_slice(&k[source..source + head]);
+                values[index * head..(index + 1) * head].copy_from_slice(&v[source..source + head]);
+            }
+            (&keys[..span * head], &values[..span * head])
+        };
+        let batched = head_values.iter().all(|value| value.is_finite());
+        for group in 0..groups {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let query_head = kv_head * groups + group;
+            if !batched {
+                for row in 0..rows {
+                    let at = row * q_dim + query_head * head;
+                    let visible = shape.visible(row);
+                    let width = visible.len();
+                    attention_row(
+                        &q[at..at + head],
+                        k,
+                        v,
+                        kv_dim,
+                        offset,
+                        visible,
+                        &mut scores[..width],
+                        &mut context[at..at + head],
+                    );
+                }
+                continue;
+            }
+            for row in 0..rows {
+                let at = row * q_dim + query_head * head;
+                query[row * head..(row + 1) * head].copy_from_slice(&q[at..at + head]);
+            }
+            matmul_bt(
+                &query[..rows * head],
+                head_keys,
+                &mut scores[..rows * span],
+                rows,
+                head,
+                span,
+            );
+            for row in 0..rows {
+                let visible = shape.visible(row);
+                let line = &mut scores[row * span..(row + 1) * span];
+                line[..visible.start - begin].fill(0.0);
+                softmax_row_fail_closed(&mut line[visible.start - begin..visible.end - begin]);
+                line[visible.end - begin..].fill(0.0);
+            }
+            matmul_into(
+                &scores[..rows * span],
+                head_values,
+                &mut head_context[..rows * head],
+                rows,
+                span,
+                head,
+            );
+            for row in 0..rows {
+                let at = row * q_dim + query_head * head;
+                context[at..at + head].copy_from_slice(&head_context[row * head..(row + 1) * head]);
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn forward_chunk(
@@ -666,30 +824,30 @@ pub(super) fn forward_chunk_with_observer<O: WorkObserver>(
         let published_len = checked_product(published, kv_dim, "published donor KV")?;
         require_len("published donor K", k_view.len(), published_len)?;
         require_len("published donor V", v_view.len(), published_len)?;
-        let groups = cfg.num_attention_heads / cfg.num_key_value_heads;
-        for row in 0..rows {
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
-            let end = prefix + row + 1;
-            let begin = if cfg.is_global_layer(layer) {
-                0
-            } else {
-                end.saturating_sub(cfg.sliding_window)
-            };
-            for qh in 0..cfg.num_attention_heads {
-                let offset = row * q_dim + qh * head;
-                attention_row(
-                    &scratch.q[offset..offset + head],
-                    k_view,
-                    v_view,
-                    kv_dim,
-                    (qh / groups) * head,
-                    begin..end,
-                    &mut scratch.scores[..end - begin],
-                    &mut scratch.context[offset..offset + head],
-                );
-            }
+        let shape = AttentionShape {
+            rows,
+            heads: cfg.num_attention_heads,
+            kv_heads: cfg.num_key_value_heads,
+            head,
+            prefix,
+            window: (!cfg.is_global_layer(layer)).then_some(cfg.sliding_window),
+        };
+        if !attention_chunk(
+            &scratch.q[..q_len],
+            k_view,
+            v_view,
+            shape,
+            AttentionWork {
+                query: &mut scratch.attn_query,
+                keys: &mut scratch.attn_keys,
+                values: &mut scratch.attn_values,
+                scores: &mut scratch.scores,
+                context: &mut scratch.attn_context,
+            },
+            &mut scratch.context[..q_len],
+            cancel,
+        ) {
+            return Ok(false);
         }
 
         project(
