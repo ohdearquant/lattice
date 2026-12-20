@@ -1437,3 +1437,76 @@ fn a_moe_prefill_asks_to_cancel_before_each_layer() {
     assert!(scored.is_none());
     assert_eq!(calls.get(), 2, "no layer runs after the cancel");
 }
+
+/// The log-probability of `continuation` after `prompt` from one serial pass over both.
+fn serial_continuation_log_prob(model: &Qwen35Model, prompt: &[u32], continuation: &[u32]) -> f64 {
+    let ids = [prompt, continuation].concat();
+    let nlls = model.compute_token_nlls(&ids).expect("serial pass");
+    nlls[prompt.len() - 1..]
+        .iter()
+        .map(|&nll| -f64::from(nll))
+        .sum()
+}
+
+#[test]
+fn score_continuations_matches_a_serial_pass_over_prompt_and_continuation() {
+    let model = build_model(test_config(), 0x5c0e);
+    let continuations = vec![vec![11], vec![40, 3], vec![7, 7, 52, 90, 1]];
+    for prompt in [vec![5_u32], vec![2, 9, 31, 64, 17, 8, 44, 60, 3]] {
+        let scores = model
+            .score_continuations(&prompt, &continuations)
+            .expect("score");
+        assert_eq!(scores.len(), continuations.len());
+        for (continuation, &score) in continuations.iter().zip(&scores) {
+            let expected = serial_continuation_log_prob(&model, &prompt, continuation);
+            let tolerance = 1e-4 * continuation.len() as f64;
+            assert!(
+                (score - expected).abs() < tolerance,
+                "prompt {} continuation {continuation:?}: {score} vs {expected}",
+                prompt.len()
+            );
+            assert!(score < 0.0);
+            let alone = model
+                .score_continuations(&prompt, std::slice::from_ref(continuation))
+                .expect("score alone");
+            assert_eq!(
+                alone[0].to_bits(),
+                score.to_bits(),
+                "a continuation's score does not depend on the others"
+            );
+        }
+    }
+}
+
+#[test]
+fn score_continuations_refuses_bad_input_before_any_forward_pass() {
+    struct CountingHook(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl lattice_compute::lora_hook::LoraHook for CountingHook {
+        fn apply(&self, _layer: usize, _module: &str, _x: &[f32], _output: &mut [f32]) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let projections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut model = build_model(test_config(), 0x5c0f);
+    model
+        .set_lora(Box::new(CountingHook(std::sync::Arc::clone(&projections))))
+        .expect("counting hook");
+    let projected = || projections.load(std::sync::atomic::Ordering::Relaxed);
+    let refusal = |prompt: &[u32], continuations: &[Vec<u32>]| match model
+        .score_continuations(prompt, continuations)
+    {
+        Err(InferenceError::InvalidInput(message)) => message,
+        other => panic!("expected InvalidInput, got {other:?}"),
+    };
+    assert!(refusal(&[], &[vec![1]]).contains("prompt_ids must not be empty"));
+    assert!(refusal(&[1], &[]).contains("continuations must not be empty"));
+    assert!(refusal(&[1], &[vec![2], vec![]]).contains("continuations[1] must not be empty"));
+    assert!(refusal(&[1], &[vec![97]]).contains("continuations[0][0]=97 out of range"));
+    let long_prompt = vec![3_u32; model.max_context() - 1];
+    assert!(refusal(&long_prompt, &[vec![1], vec![1, 2]]).contains("continuations[1]: the prompt"));
+    assert_eq!(projected(), 0, "a refused request ran a forward pass");
+    model
+        .score_continuations(&[1], &[vec![2]])
+        .expect("valid request");
+    assert!(projected() > 0, "the hook sees a scored request");
+}
