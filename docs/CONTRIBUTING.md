@@ -89,6 +89,17 @@ cargo fmt --all --check && cargo clippy --workspace -- -D warnings
 5. Update `docs/` if the change affects a public API, a supported model, or a benchmark.
 6. Squash fixup commits before requesting review.
 
+### Studio checks on integration branches
+
+[Integration CI](../.github/workflows/integration-ci.yml) runs when a PR targeting `integration/**` opens, updates its head
+or reopens. This includes drafts. Linux compares the merge commit with its first parent. Any change under `apps/macos/`
+selects the Swift release build and test suite on a Mac.
+
+A second Mac job follows the suite if a file matching `apps/macos/Tests/arms/*.tsv` is added, modified or changes type.
+For each selected file, the [control script](../scripts/swift-line-removal-controls.sh) builds again and checks that every
+named test passes. Each edit must then build and fail the named test with an assertion. The script restores the source
+and verifies its checksum after each edit.
+
 ## Adding a New SIMD Kernel
 
 SIMD kernels live in:

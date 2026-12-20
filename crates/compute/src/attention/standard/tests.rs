@@ -1,6 +1,8 @@
 use super::*;
+use crate::__internal::multi_head_attention_batched_fused_qkv;
 use crate::lora_hook::NoopLoraHook;
 use lattice_weights::f32_weights::{Tensor1D, Tensor2D};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct RowShapeHook {
@@ -13,6 +15,76 @@ impl LoraHook for RowShapeHook {
         assert_eq!(x.len(), self.row_width);
         assert_eq!(output.len(), self.row_width);
         self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct PackedLoraTrace(Mutex<Vec<(usize, Option<u32>)>>);
+
+impl PackedLoraTrace {
+    fn projection(module: &str) -> usize {
+        match module {
+            "query" => 0,
+            "key" => 1,
+            "value" => 2,
+            "attn_output" => 3,
+            _ => panic!("unexpected projection {module}"),
+        }
+    }
+}
+
+impl LoraHook for PackedLoraTrace {
+    fn is_active(&self, layer_idx: usize, module: &str) -> bool {
+        assert_eq!(layer_idx, 4);
+        let projection = Self::projection(module);
+        self.0.lock().unwrap().push((projection, None));
+        projection != 1
+    }
+
+    fn apply(&self, layer_idx: usize, module: &str, x: &[f32], output: &mut [f32]) {
+        assert_eq!(layer_idx, 4);
+        assert_eq!(x.len(), 8);
+        assert_eq!(output.len(), 8);
+        let projection = Self::projection(module);
+        self.0
+            .lock()
+            .unwrap()
+            .push((projection, Some(x[0].to_bits())));
+        for (value, &input) in output.iter_mut().zip(x) {
+            *value += (projection + 1) as f32 * input * 0.0625;
+        }
+    }
+}
+
+const IDENTITY_2X2: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const IDENTITY_4X4: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, // row 0
+    0.0, 1.0, 0.0, 0.0, // row 1
+    0.0, 0.0, 1.0, 0.0, // row 2
+    0.0, 0.0, 0.0, 1.0, // row 3
+];
+
+fn identity_projections<'a>(identity: &'a [f32], zeros: &'a [f32]) -> AttentionProjections<'a> {
+    let n = zeros.len();
+    assert_eq!(identity.len(), n * n);
+    let weight = || Tensor2D {
+        data: identity,
+        rows: n,
+        cols: n,
+    };
+    let bias = || Tensor1D {
+        data: zeros,
+        len: n,
+    };
+    AttentionProjections {
+        query_weight: weight(),
+        query_bias: bias(),
+        key_weight: weight(),
+        key_bias: bias(),
+        value_weight: weight(),
+        value_bias: bias(),
+        output_weight: weight(),
+        output_bias: bias(),
     }
 }
 
@@ -29,56 +101,10 @@ fn test_attention_simd_matches_expected() {
     // hidden_states: 2 tokens, each of dim 4
     let hidden_states = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
 
-    // Use identity weight matrices (4x4) so Q=K=V=hidden_states (before bias).
-    let identity_4x4: Vec<f32> = vec![
-        1.0, 0.0, 0.0, 0.0, // row 0
-        0.0, 1.0, 0.0, 0.0, // row 1
-        0.0, 0.0, 1.0, 0.0, // row 2
-        0.0, 0.0, 0.0, 1.0, // row 3
-    ];
-    let zero_bias_4: Vec<f32> = vec![0.0; 4];
-
     // `AttentionBuffers` also sizes an FFN scratch, which attention does not use.
     let intermediate_size = hidden_size;
 
-    let layer = AttentionProjections {
-        query_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        query_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-        key_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        key_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-        value_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        value_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-        output_weight: Tensor2D {
-            data: &identity_4x4,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        output_bias: Tensor1D {
-            data: &zero_bias_4,
-            len: hidden_size,
-        },
-    };
+    let layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
 
     let attention_mask = vec![1u32; seq_len];
     let mut buffers = AttentionBuffers::new(seq_len, hidden_size, num_heads, intermediate_size);
@@ -138,49 +164,9 @@ fn test_attention_mask_suppresses_tokens() {
 
     let hidden_states = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
-    let identity_2x2: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
-    let zero_bias_2: Vec<f32> = vec![0.0; 2];
-
     let intermediate_size = hidden_size;
 
-    let layer = AttentionProjections {
-        query_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        query_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        key_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        key_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        value_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        value_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        output_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        output_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-    };
+    let layer = identity_projections(&IDENTITY_2X2, &[0.0; 2]);
 
     // Mask out the third token
     let mask_all = vec![1u32, 1, 1];
@@ -226,13 +212,39 @@ fn test_attention_mask_suppresses_tokens() {
 }
 
 #[test]
+fn mixed_and_dense_key_masks_apply_to_every_head_on_reuse() {
+    let mut layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
+    // Equal logits make each output the exact mean of the unmasked rows.
+    layer.query_weight.data = &[0.0; 16];
+    let hidden = [
+        1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0, 7.0, 8.0, 7.0, 8.0, 9.0, 10.0,
+    ];
+    let mut buffers = AttentionBuffers::new(5, 4, 2, 4);
+    for (mask, expected) in [
+        ([u32::MAX, 0, 2, 0], [3.0_f32, 4.0, 5.0, 6.0]),
+        ([1; 4], [4.0, 5.0, 6.0, 7.0]),
+        ([0; 4], [0.0; 4]),
+        ([0, 0, 0, 2], [7.0, 8.0, 9.0, 10.0]),
+    ] {
+        let output = multi_head_attention(
+            &hidden,
+            &layer,
+            &mask,
+            4,
+            4,
+            2,
+            2,
+            &mut buffers,
+            &NoopLoraHook,
+            0,
+        );
+        assert_eq!(output, expected.repeat(4), "mask {mask:?}");
+    }
+}
+
+#[test]
 fn masked_token_value_does_not_leak_when_valid_score_below_sentinel() {
-    // #361 live-path (standard.rs) regression. A masked key is excluded with -inf,
-    // not a finite sentinel. Construct a row whose only VALID score sits below where
-    // the old -10_000 sentinel lived: with the finite sentinel the masked key becomes
-    // the softmax row max and its (large) value leaks into the output; with -inf the
-    // valid key dominates and the masked value is suppressed. Reverting line 258 to
-    // `-10_000.0` makes this fail (row-0 output jumps to the masked token's value).
+    // A finite sentinel would give the masked token all the weight (#361).
     let seq_len = 2;
     let num_heads = 1;
     let head_dim = 2;
@@ -244,50 +256,11 @@ fn masked_token_value_does_not_leak_when_valid_score_below_sentinel() {
 
     // Distinct Q/K projections drive score[0][0] = Q_0·K_0·scale below -10_000:
     // Q_0 = [200,0], K_0 = [-100,0] -> -20000 * (1/sqrt(2)) ≈ -14142.
-    let query_w: Vec<f32> = vec![200.0, 0.0, 0.0, 0.0];
-    let key_w: Vec<f32> = vec![-100.0, 0.0, 0.0, 0.0];
-    let identity_2x2: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
-    let zero_bias_2: Vec<f32> = vec![0.0; 2];
     let intermediate_size = hidden_size;
 
-    let layer = AttentionProjections {
-        query_weight: Tensor2D {
-            data: &query_w,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        query_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        key_weight: Tensor2D {
-            data: &key_w,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        key_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        value_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        value_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-        output_weight: Tensor2D {
-            data: &identity_2x2,
-            rows: hidden_size,
-            cols: hidden_size,
-        },
-        output_bias: Tensor1D {
-            data: &zero_bias_2,
-            len: hidden_size,
-        },
-    };
+    let mut layer = identity_projections(&IDENTITY_2X2, &[0.0; 2]);
+    layer.query_weight.data = &[200.0, 0.0, 0.0, 0.0];
+    layer.key_weight.data = &[-100.0, 0.0, 0.0, 0.0];
 
     // Mask token 1 (the large-value token) for every query row.
     let mask = vec![1u32, 0];
@@ -341,7 +314,224 @@ fn standard_no_overflow_rejects_wrapping_product() {
     assert_standard_no_overflow(1usize << 32, 2, 2, 1);
 }
 
-/// Weights-free parity check between the packed `multi_head_attention_batched`
+fn run_with_mask(mask: &[u32]) {
+    let layer = identity_projections(&IDENTITY_4X4, &[0.0; 4]);
+    let hidden_states = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let mut buffers = AttentionBuffers::new(3, 4, 2, 4);
+    multi_head_attention(
+        &hidden_states,
+        &layer,
+        mask,
+        2,
+        4,
+        2,
+        2,
+        &mut buffers,
+        &NoopLoraHook,
+        0,
+    );
+}
+
+#[test]
+#[should_panic(expected = "attention_mask length must equal seq_len")]
+fn short_mask_is_rejected_before_any_key_is_scored() {
+    // The masking loop zips each score row with the mask, so a short mask
+    // would leave the trailing keys unmasked if it ever reached that loop.
+    run_with_mask(&[1, 0][..1]);
+}
+
+#[test]
+#[should_panic(expected = "attention_mask length must equal seq_len")]
+fn long_mask_is_rejected() {
+    run_with_mask(&[1, 0, 0]);
+}
+
+/// The all-heads order: every head's scaled scores first, then the key mask
+/// and softmax over all heads in one call, then each head's context.
+#[allow(clippy::too_many_arguments)]
+fn all_heads_reference(
+    input: &[f32],
+    fused_weight: &[f32],
+    fused_bias: &[f32],
+    output_weight: &[f32],
+    output_bias: &[f32],
+    mask: &[u32],
+    seq_len: usize,
+    hidden_size: usize,
+    num_heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let row_width = 3 * hidden_size;
+    let mut qkv = vec![0.0; seq_len * row_width];
+    matmul_bt(
+        input,
+        fused_weight,
+        &mut qkv,
+        seq_len,
+        hidden_size,
+        row_width,
+    );
+    add_bias(&mut qkv, fused_bias, row_width);
+
+    let square = seq_len * seq_len;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut scores = vec![0.0; num_heads * square];
+    let mut q_head = vec![0.0; seq_len * head_dim];
+    let mut k_head = vec![0.0; seq_len * head_dim];
+    let mut head = vec![0.0; square];
+    for h in 0..num_heads {
+        let lanes = h * head_dim..(h + 1) * head_dim;
+        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+            q_head[i * head_dim..(i + 1) * head_dim].copy_from_slice(&row[lanes.clone()]);
+            k_head[i * head_dim..(i + 1) * head_dim]
+                .copy_from_slice(&row[hidden_size..][lanes.clone()]);
+        }
+        matmul_bt(&q_head, &k_head, &mut head, seq_len, head_dim, seq_len);
+        for (score, &raw) in scores[h * square..(h + 1) * square].iter_mut().zip(&head) {
+            *score = raw * scale;
+        }
+    }
+    if mask.contains(&0) {
+        for row in scores.chunks_exact_mut(seq_len) {
+            for (score, &key) in row.iter_mut().zip(mask) {
+                if key == 0 {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+        }
+    }
+    softmax_attention(&mut scores, seq_len, num_heads);
+
+    let mut concat = vec![0.0; seq_len * hidden_size];
+    let mut v_head_t = vec![0.0; head_dim * seq_len];
+    let mut context = vec![0.0; seq_len * head_dim];
+    for h in 0..num_heads {
+        for (i, row) in qkv.chunks_exact(row_width).enumerate() {
+            for d in 0..head_dim {
+                v_head_t[d * seq_len + i] = row[2 * hidden_size + h * head_dim + d];
+            }
+        }
+        matmul_bt(
+            &scores[h * square..(h + 1) * square],
+            &v_head_t,
+            &mut context,
+            seq_len,
+            seq_len,
+            head_dim,
+        );
+        for i in 0..seq_len {
+            let dst = i * hidden_size + h * head_dim;
+            concat[dst..dst + head_dim].copy_from_slice(&context[i * head_dim..(i + 1) * head_dim]);
+        }
+    }
+
+    let mut output = vec![0.0; seq_len * hidden_size];
+    matmul_bt(
+        &concat,
+        output_weight,
+        &mut output,
+        seq_len,
+        hidden_size,
+        hidden_size,
+    );
+    add_bias(&mut output, output_bias, hidden_size);
+    output
+}
+
+/// Running one head at a time through a single score scratch must give the
+/// same bits as the all-heads order, with and without masked keys, a fully
+/// masked input, and buffers reused across lengths.
+#[test]
+fn per_head_attention_matches_all_heads_order_bit_for_bit() {
+    let (hidden_size, num_heads, head_dim) = (24, 3, 8);
+    let mut state = 0x2545_f491_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    let weights: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..hidden_size * hidden_size).map(|_| next()).collect())
+        .collect();
+    let biases: Vec<Vec<f32>> = (0..4)
+        .map(|_| (0..hidden_size).map(|_| next()).collect())
+        .collect();
+    let weight = |i: usize| Tensor2D {
+        data: &weights[i],
+        rows: hidden_size,
+        cols: hidden_size,
+    };
+    let bias = |i: usize| Tensor1D {
+        data: &biases[i],
+        len: hidden_size,
+    };
+    let layer = AttentionProjections {
+        query_weight: weight(0),
+        query_bias: bias(0),
+        key_weight: weight(1),
+        key_bias: bias(1),
+        value_weight: weight(2),
+        value_bias: bias(2),
+        output_weight: weight(3),
+        output_bias: bias(3),
+    };
+    let fused_weight = weights[..3].concat();
+    let fused_bias = biases[..3].concat();
+
+    let max_seq_len = 37;
+    let hidden: Vec<f32> = (0..max_seq_len * hidden_size)
+        .map(|_| next() * 4.0)
+        .collect();
+    let mut buffers = AttentionBuffers::new(max_seq_len, hidden_size, num_heads, hidden_size);
+    for (seq_len, masked) in [
+        (37, &[3, 36][..]),
+        (37, &[][..]),
+        (20, &[0, 19][..]),
+        (5, &[0, 1, 2, 3, 4][..]),
+        (1, &[][..]),
+    ] {
+        let mut mask = vec![1u32; seq_len];
+        for &i in masked {
+            mask[i] = 0;
+        }
+        let input = &hidden[..seq_len * hidden_size];
+        multi_head_attention_in_place(
+            input,
+            &layer,
+            &fused_weight,
+            &fused_bias,
+            &mask,
+            seq_len,
+            hidden_size,
+            num_heads,
+            head_dim,
+            &mut buffers,
+            &NoopLoraHook,
+            0,
+        );
+        let expected = all_heads_reference(
+            input,
+            &fused_weight,
+            &fused_bias,
+            &weights[3],
+            &biases[3],
+            &mask,
+            seq_len,
+            hidden_size,
+            num_heads,
+            head_dim,
+        );
+        let got: Vec<u32> = buffers.temp[..seq_len * hidden_size]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let expected: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, expected, "seq_len {seq_len}, masked keys {masked:?}");
+    }
+}
+
+/// Weights-free parity check between the packed `multi_head_attention_batched_fused_qkv`
 /// (#677) and the single-sequence `multi_head_attention` path, run over
 /// synthetic (no model file) inputs so it exercises in default CI.
 ///
@@ -356,18 +546,9 @@ fn standard_no_overflow_rejects_wrapping_product() {
 /// entry by `+1` (so its window silently absorbs one of sequence 0's rows)
 /// makes the parity assertion fail.
 ///
-/// Q, K, and V use DISTINCT scaled-identity weights and distinct per-dim
-/// biases (not a shared identity block): with Q == K == V, a swapped or
-/// shifted QKV split offset keeps
-/// the fused split self-consistent with the reference path, since both
-/// sides read the same values regardless of which third of `qkv` each
-/// buffer actually came from. With distinct Q/K/V this test additionally
-/// asserts the produced `q`/`k`/`v` scratch against an INDEPENDENT
-/// reference computed via a separate `matmul_bt` + `add_bias` per tensor
-/// (i.e. not through the fused split at all), which does catch that
-/// class: swapping the Q/K split offsets or shifting the V split by one
-/// hidden block flips the corresponding scratch buffer against a
-/// differently-scaled/biased reference and fails the assertion below.
+/// Q, K and V use distinct scaled-identity weights and per-dimension biases.
+/// This keeps errors in the plane offsets observable against independently
+/// computed projections even when the shape of all three projections matches.
 #[test]
 fn batched_attention_matches_single_sequence_per_row_packed() {
     let hidden_size = 8;
@@ -467,9 +648,6 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
     let total = *cu_seqlens.last().unwrap();
 
     let used_hidden = total * hidden_size;
-    let mut q = vec![0.0f32; used_hidden];
-    let mut k = vec![0.0f32; used_hidden];
-    let mut v = vec![0.0f32; used_hidden];
     let mut qkv = vec![0.0f32; 3 * used_hidden];
     let mut concat = vec![0.0f32; used_hidden];
     let mut output = vec![0.0f32; used_hidden];
@@ -478,7 +656,7 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
         calls: AtomicUsize::new(0),
     };
 
-    multi_head_attention_batched(
+    multi_head_attention_batched_fused_qkv(
         &hidden_states_packed,
         &layer,
         &fused_qkv_weight,
@@ -487,12 +665,14 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
         hidden_size,
         num_heads,
         head_dim,
-        &mut q,
-        &mut k,
-        &mut v,
         &mut qkv,
         &mut concat,
         &mut output,
+        &mut [0.0; 12],
+        &mut [0.0; 12],
+        &mut [0.0; 24],
+        &mut [0.0; 9],
+        &mut [0.0; 12],
         &lora,
         0,
     );
@@ -506,64 +686,33 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
         );
     }
 
-    // Independent reference for the fused split: compute Q/K/V via a
-    // separate matmul_bt + add_bias per tensor (bypassing the fused
-    // matmul + split entirely) and compare against the scratch buffers
-    // multi_head_attention_batched actually produced. This is
-    // mutation-sensitive to the split offsets themselves -- swapping the
-    // Q/K split range, or shifting the V split by one hidden block,
-    // makes one of these three comparisons fail even though Q, K, and V
-    // share the same identity-derived shape, because their scale and
-    // bias differ.
-    let mut expected_q = vec![0.0f32; used_hidden];
-    matmul_bt(
-        &hidden_states_packed,
-        &query_w,
-        &mut expected_q,
-        total,
-        hidden_size,
-        hidden_size,
-    );
-    add_bias(&mut expected_q, &query_bias_v, hidden_size);
-    for (i, (&got, &exp)) in q.iter().zip(expected_q.iter()).enumerate() {
-        assert!(
-            (got - exp).abs() <= 1e-5,
-            "q scratch element {i} mismatch: batched={got} independent={exp}"
+    // Independent projections detect a shifted or permuted plane before attention.
+    for (plane, (weight, bias)) in [
+        (&query_w, &query_bias_v),
+        (&key_w, &key_bias_v),
+        (&value_w, &value_bias_v),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut expected = vec![0.0; used_hidden];
+        matmul_bt(
+            &hidden_states_packed,
+            weight,
+            &mut expected,
+            total,
+            hidden_size,
+            hidden_size,
         );
-    }
-
-    let mut expected_k = vec![0.0f32; used_hidden];
-    matmul_bt(
-        &hidden_states_packed,
-        &key_w,
-        &mut expected_k,
-        total,
-        hidden_size,
-        hidden_size,
-    );
-    add_bias(&mut expected_k, &key_bias_v, hidden_size);
-    for (i, (&got, &exp)) in k.iter().zip(expected_k.iter()).enumerate() {
-        assert!(
-            (got - exp).abs() <= 1e-5,
-            "k scratch element {i} mismatch: batched={got} independent={exp}"
-        );
-    }
-
-    let mut expected_v = vec![0.0f32; used_hidden];
-    matmul_bt(
-        &hidden_states_packed,
-        &value_w,
-        &mut expected_v,
-        total,
-        hidden_size,
-        hidden_size,
-    );
-    add_bias(&mut expected_v, &value_bias_v, hidden_size);
-    for (i, (&got, &exp)) in v.iter().zip(expected_v.iter()).enumerate() {
-        assert!(
-            (got - exp).abs() <= 1e-5,
-            "v scratch element {i} mismatch: batched={got} independent={exp}"
-        );
+        add_bias(&mut expected, bias, hidden_size);
+        for (i, value) in expected.into_iter().enumerate() {
+            let offset = (i / hidden_size * 3 + plane) * hidden_size + i % hidden_size;
+            let got = qkv[offset];
+            assert!(
+                (got - value).abs() <= 1e-5,
+                "plane {plane} element {i}: {got} vs {value}"
+            );
+        }
     }
 
     // Sequence 0: compare the first 2 (real) rows of the batched output
@@ -612,6 +761,86 @@ fn batched_attention_matches_single_sequence_per_row_packed() {
             (g - e).abs() <= 1e-6,
             "seq1 row element {i} mismatch: batched={g} single={e}"
         );
+    }
+
+    // Exercise active adapters over leading, intermediate and trailing empty segments.
+    let inputs: Vec<_> = hidden_states_packed
+        .iter()
+        .map(|value| value * 0.002)
+        .collect();
+    for offsets in [&[0, 0, 2, 2, 5, 5][..], &[0, 0, 0][..]] {
+        let total = offsets.last().copied().unwrap();
+        let used = total * hidden_size;
+        let inputs = &inputs[..used];
+        let fused_lora = PackedLoraTrace::default();
+        let sentinel = -101.0;
+        let mut fused_qkv = vec![sentinel; 3 * used + 1];
+        let mut fused_concat = vec![sentinel; used + 1];
+        let mut fused_output = vec![sentinel; used + 1];
+        multi_head_attention_batched_fused_qkv(
+            inputs,
+            &layer,
+            &fused_qkv_weight,
+            &fused_qkv_bias,
+            offsets,
+            hidden_size,
+            num_heads,
+            head_dim,
+            &mut fused_qkv,
+            &mut fused_concat,
+            &mut fused_output,
+            &mut [0.0; 12],
+            &mut [0.0; 12],
+            &mut [0.0; 24],
+            &mut [0.0; 9],
+            &mut [0.0; 12],
+            &fused_lora,
+            4,
+        );
+
+        let fused_calls = fused_lora.0.into_inner().unwrap();
+        let mut expected_calls = Vec::new();
+        for (projection, rows) in [
+            (0, inputs),
+            (1, &[]),
+            (2, inputs),
+            (3, &fused_concat[..used]),
+        ] {
+            expected_calls.push((projection, None));
+            expected_calls.extend(
+                rows.chunks_exact(hidden_size)
+                    .map(|row| (projection, Some(row[0].to_bits()))),
+            );
+        }
+        assert_eq!(fused_calls, expected_calls);
+        let mut pre_lora = vec![sentinel; 3 * used + 1];
+        matmul_bt(
+            inputs,
+            &fused_qkv_weight,
+            &mut pre_lora[..3 * used],
+            total,
+            hidden_size,
+            3 * hidden_size,
+        );
+        add_bias(&mut pre_lora[..3 * used], &fused_qkv_bias, 3 * hidden_size);
+        for row in 0..total {
+            for d in 0..hidden_size {
+                let i = row * hidden_size + d;
+                for (plane, scale) in [1.0, 0.0, 3.0].into_iter().enumerate() {
+                    let offset = (3 * row + plane) * hidden_size + d;
+                    let expected = pre_lora[offset] + scale * inputs[i] * 0.0625;
+                    assert_eq!(fused_qkv[offset].to_bits(), expected.to_bits());
+                }
+                // The output projection is the identity, followed by the fourth hook.
+                assert_eq!(
+                    fused_output[i],
+                    fused_concat[i] + 4.0 * fused_concat[i] * 0.0625
+                );
+            }
+        }
+        assert_eq!(fused_qkv[3 * used], sentinel);
+        assert_eq!(fused_concat[used], sentinel);
+        assert_eq!(fused_output[used], sentinel);
     }
 }
 
@@ -698,14 +927,11 @@ fn nan_in_one_packed_segment_does_not_leak_into_a_sibling_segment() {
     let total = 6;
     let used_hidden = total * hidden_size;
 
-    let mut q = vec![0.0f32; used_hidden];
-    let mut k = vec![0.0f32; used_hidden];
-    let mut v = vec![0.0f32; used_hidden];
     let mut qkv = vec![0.0f32; 3 * used_hidden];
     let mut concat = vec![0.0f32; used_hidden];
     let mut output = vec![0.0f32; used_hidden];
 
-    multi_head_attention_batched(
+    multi_head_attention_batched_fused_qkv(
         &hidden_states,
         &layer,
         &fused_qkv_weight,
@@ -714,12 +940,14 @@ fn nan_in_one_packed_segment_does_not_leak_into_a_sibling_segment() {
         hidden_size,
         num_heads,
         head_dim,
-        &mut q,
-        &mut k,
-        &mut v,
         &mut qkv,
         &mut concat,
         &mut output,
+        &mut [0.0; 12],
+        &mut [0.0; 12],
+        &mut [0.0; 24],
+        &mut [0.0; 9],
+        &mut [0.0; 12],
         &NoopLoraHook,
         0,
     );

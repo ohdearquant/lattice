@@ -191,6 +191,57 @@ pub fn load_decider_config(checkpoint_dir: &Path) -> Result<DeciderConfig, Syste
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lattice_tokenizer::TokenizedInput;
+
+    /// Keeps route and scoring tests independent of a checkpoint's vocabulary.
+    pub(super) struct ByteTokenizer;
+
+    impl Tokenizer for ByteTokenizer {
+        fn tokenize(&self, text: &str) -> TokenizedInput {
+            let ids: Vec<u32> = text.bytes().map(u32::from).collect();
+            let length = ids.len();
+            TokenizedInput {
+                input_ids: ids,
+                attention_mask: vec![1; length],
+                token_type_ids: vec![0; length],
+                real_length: length,
+                pre_truncation_len: length,
+            }
+        }
+
+        fn tokenize_batch(&self, texts: &[&str]) -> Vec<TokenizedInput> {
+            texts.iter().map(|text| self.tokenize(text)).collect()
+        }
+
+        fn vocab_size(&self) -> usize {
+            4096
+        }
+
+        fn max_seq_len(&self) -> usize {
+            usize::MAX
+        }
+    }
+
+    pub(super) fn config(temperature: f64) -> DeciderConfig {
+        DeciderConfig {
+            version: "0.8b-v1".to_string(),
+            temperature,
+            max_state_tokens: 32768,
+            max_options: 255,
+            isolated_levels: true,
+        }
+    }
+
+    pub(super) fn table(entries: usize) -> DecisionLabelTable {
+        DecisionLabelTable {
+            labels: (0..entries).map(|index| format!("L{index}")).collect(),
+            ids: (0..entries).map(|index| 1000 + index as u32).collect(),
+            open_ids: vec![10, 40],
+        }
+    }
+
+    pub(super) const ONE_CHOICE: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}}}"#;
+    pub(super) const TWO_CHOICES: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}, "size": {"type": "choice", "instructions": "Pick the size.", "criteria": ["small", "large"]}}}"#;
 
     #[test]
     fn response_keyword_is_derived_from_the_version() {

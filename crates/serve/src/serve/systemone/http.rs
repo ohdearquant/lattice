@@ -9,7 +9,7 @@
 //! host as one scoring job: a worker-backed host scores them in one queued
 //! request, the shared CPU host on a blocking task. Either stops once the
 //! caller hangs up or once the job has scored for longer than the route's
-//! time limit. The answers are built by [`score_prepared`].
+//! time limit. The route builds answers directly from the returned logits.
 //!
 //! Refusals follow the reference server: HTTP 422 with a `detail` message. A
 //! row whose assembled prompt is longer than the context window the model
@@ -32,7 +32,7 @@ use lattice_inference::option_scoring::DecisionLabelTable;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_tokenizer::Tokenizer;
 
-use super::score::{ScoreFailure, score_prepared};
+use super::score::{ScoreFailure, response_from_logits, row_labels};
 use super::{DeciderConfig, SystemOneError, load_decider_config, prepare_request, resolve_labels};
 use crate::serve::ApiError;
 use crate::serving_host::ServingHandle;
@@ -95,6 +95,10 @@ impl DeciderServing {
             })?
             .with_max_seq_len(usize::MAX);
         let labels = resolve_labels(&tokenizer, config.max_options)?;
+        eprintln!(
+            "[systemone] temperature={} from decider_config.json",
+            config.temperature
+        );
         Ok(Some(Self::from_parts(Arc::new(tokenizer), labels, config)))
     }
 
@@ -194,18 +198,15 @@ async fn systemone(State(state): State<RouteState>, body: Bytes) -> Response {
                 row.ids.len()
             )));
         }
-        let Some(row_labels) = prepared.label_ids.get(..row.nopts) else {
-            return refused(SystemOneError::Refused(format!(
-                "row {index} has {} options, the label table holds {}",
-                row.nopts,
-                prepared.label_ids.len()
-            )));
+        let labels = match row_labels(&prepared.label_ids, index, row.nopts) {
+            Ok(labels) => labels,
+            Err(error) => return refused(error),
         };
-        // The ids move to the worker: scoring below reads only the logits it
-        // returned, and the response's token count was fixed at preparation.
+        // The worker can take the ids. Preparation saved the token count, and reply
+        // validation only needs the option count from each row.
         rows.push(ScoreRow {
             ids: std::mem::take(&mut row.ids),
-            labels: row_labels.to_vec(),
+            labels: labels.to_vec(),
         });
     }
 
@@ -232,28 +233,30 @@ async fn systemone(State(state): State<RouteState>, body: Bytes) -> Response {
         Err(_) => return internal("the inference worker stopped before replying"),
     };
 
-    // The worker's reply is checked against what was sent before scoring: a
-    // row of the wrong length, a non-finite logit, or more rows than were
-    // sent is the server's fault, so it answers 500 rather than refusing the
-    // caller's request.
+    // Malformed worker replies are server errors. Check each width before
+    // calibration, and report surplus rows only after the expected rows pass.
     let mut rows = logits.into_iter();
-    let scored = score_prepared(&prepared, |_, labels| {
-        let row = rows
+    let prompts = prepared.prompt.rows.iter().enumerate();
+    let checked = prompts.map(|(row, prompt)| {
+        let failed = |error| ScoreFailure::Scorer { row, error };
+        let logits = rows
             .next()
-            .ok_or_else(|| "the worker returned fewer rows than were sent".to_string())?;
-        if row.len() != labels.len() {
-            return Err(format!(
+            .ok_or_else(|| failed("the worker returned fewer rows than were sent".to_string()))?;
+        if logits.len() != prompt.nopts {
+            return Err(failed(format!(
                 "the worker returned {} logits for a row with {} options",
-                row.len(),
-                labels.len()
-            ));
+                logits.len(),
+                prompt.nopts
+            )));
         }
-        if let Some(value) = row.iter().find(|value| !value.is_finite()) {
-            return Err(format!("the worker returned a non-finite logit ({value})"));
+        if let Some(value) = logits.iter().find(|value| !value.is_finite()) {
+            return Err(failed(format!(
+                "the worker returned a non-finite logit ({value})"
+            )));
         }
-        Ok(row)
+        Ok(logits)
     });
-    match scored {
+    match response_from_logits(&prepared, checked) {
         Ok(_) if rows.next().is_some() => internal("the worker returned more rows than were sent"),
         Ok(response) => Json(response.to_serde_json()).into_response(),
         Err(ScoreFailure::Refused(error)) => refused(error),

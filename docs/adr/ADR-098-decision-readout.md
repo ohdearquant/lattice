@@ -9,7 +9,8 @@ reference server's shared-prefix path. Decision 7 also records the repeat of the
 the comparison's result against them); 2026-11-18 (decision 2 and the Consequences record the path the `/v1/systemone`
 route ships with); 2026-11-18 (decision 2 records the paired measurement of the CPU host's shared-state prefill against
 per-row scoring); 2026-11-25 (accepted: decision 7 records the 2,000-request sample result and the precision of each
-reference answer set, and decision 8 points at the latency table)\
+reference answer set, and decision 8 points at the latency table); 2026-12-16 (decision 7 records the comparison the
+Metal worker's Q8_0 read-out is held to)\
 **Extends**: ADR-097\
 **Crate**: lattice-inference
 
@@ -130,6 +131,7 @@ Metal prefill problem, and the public benchmark measures exactly that.
    layer applies the temperature the checkpoint publishes (one value, or one per question kind) before the softmax
    and reports the value it used. This is the checkpoint's own calibration, not a lattice-fitted one; ADR-097
    decision 6 (no content-free prior division) is unchanged.
+   After the letter table resolves, the server logs the temperature and its source file to stderr once per load.
 6. **The wire layer is `/v1/systemone`, format-compatible with the public benchmark.** Request `{model, state,
    questions}` with kinds `choice` (2-255 options, each with criteria text), `noul` (yes/no), `score` (2-10 ordered
    levels); response `answers{key:{type, choice, probabilities}}` and `usage.input_tokens`. The prompt rendering for
@@ -162,6 +164,19 @@ Metal prefill problem, and the public benchmark measures exactly that.
    differences are within 0.5 points; the bootstrap standard error is 1.37, so the bound holds but is below what the
    sample can resolve. On the 204 re-scored rows, lattice and the float32 re-score agree on all 2,173 questions with a
    choice, max |delta p| 1e-4.
+
+   The Metal worker holds this checkpoint's weights as Q8_0. Compared on one Apple M4 host with the CPU host's float32
+   read-out of the same prompts, it chose the same option on a ten-option question but differed by up to 2.8e-3 in
+   probability, six of the ten options over 1e-3, and on a one-option slot its logit differed by 0.160. A CPU model
+   built from the exact Q8_0 values the Metal worker holds, dequantized to float32, agreed with the Metal worker on
+   the same two slots to 1.3e-4 in probability and 2.2e-3 in logit (1.3e-4 is the largest of the ten options on one
+   run, against a bound of 1e-3 in probability), and differed from the float32 CPU model by as much as the Metal worker
+   did (2.75e-3 in probability, 0.160 in logit). On this run the difference followed the weights: it stayed when only
+   the weights changed to Q8_0 on the CPU, and it was absent between the CPU and the Metal worker once both held the
+   same Q8_0 values. The Metal worker's agreement check therefore compares it with the CPU model built from the same
+   dequantized Q8_0 weights, at this decision's 1e-3 bound. The distance between the Q8_0 and float32 read-outs is
+   reported beside it as a measured property of the quantized weights, never as a pass. The attribution rests on one
+   run of two slots; the other prefix cases of that comparison have not been run on the Q8_0-dequantized CPU model.
 8. **Latency is reported per request beside the reference on the same host class**, binned by input tokens, and a
    serving bench target covers the path so later prefill work has a paired A/B. No throughput claim without it.
    ADR-097 decision 8 applies: the question and option text are part of the prefill and part of the quoted length.

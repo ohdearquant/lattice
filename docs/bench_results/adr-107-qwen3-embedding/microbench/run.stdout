@@ -1,0 +1,40 @@
+[bench-supervision] Run conditions: cargo target protection {"status": "marked", "directory": "<redacted>"}
+[quiet] bf16-proj: before: idle 98.3% (floor 70.0%) ok | top: WindowServer 3.2%, bluetoothd 0.2%, sharingd 0.1%, ControlCenter 0.1%
+@@config reps=30 warmup=5 bf16_tile_rows=1024 rows=[8, 32, 128, 512]
+@@check m=8 proj=qkv max_abs_diff=0e0 max_abs_f32=2.2019815e0
+@@row m=8 proj=qkv n=4096 k=1024 f32_median_ns=452812 f32_min_ns=385084 bf16_median_ns=622645 bf16_min_ns=582208 ratio=1.3751
+@@check m=8 proj=o max_abs_diff=0e0 max_abs_f32=2.8961399e0
+@@row m=8 proj=o n=1024 k=2048 f32_median_ns=207187 f32_min_ns=182500 bf16_median_ns=315999 bf16_min_ns=284042 ratio=1.5252
+@@check m=8 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.4277418e0
+@@row m=8 proj=gate_up n=6144 k=1024 f32_median_ns=736416 f32_min_ns=687583 bf16_median_ns=909270 bf16_min_ns=870000 ratio=1.2347
+@@check m=8 proj=down max_abs_diff=0e0 max_abs_f32=3.520253e0
+@@row m=8 proj=down n=1024 k=3072 f32_median_ns=358083 f32_min_ns=316375 bf16_median_ns=476896 bf16_min_ns=433292 ratio=1.3318
+@@sum m=8 f32_ns=1754498 bf16_ns=2324810 ratio=1.3251
+@@check m=32 proj=qkv max_abs_diff=0e0 max_abs_f32=2.2232745e0
+@@row m=32 proj=qkv n=4096 k=1024 f32_median_ns=443937 f32_min_ns=393125 bf16_median_ns=653667 bf16_min_ns=621667 ratio=1.4724
+@@check m=32 proj=o max_abs_diff=0e0 max_abs_f32=3.2835426e0
+@@row m=32 proj=o n=1024 k=2048 f32_median_ns=210583 f32_min_ns=201625 bf16_median_ns=311687 bf16_min_ns=294792 ratio=1.4801
+@@check m=32 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.5876174e0
+@@row m=32 proj=gate_up n=6144 k=1024 f32_median_ns=722666 f32_min_ns=697541 bf16_median_ns=952604 bf16_min_ns=931583 ratio=1.3182
+@@check m=32 proj=down max_abs_diff=0e0 max_abs_f32=4.0198627e0
+@@row m=32 proj=down n=1024 k=3072 f32_median_ns=363479 f32_min_ns=310708 bf16_median_ns=530750 bf16_min_ns=442917 ratio=1.4602
+@@sum m=32 f32_ns=1740665 bf16_ns=2448708 ratio=1.4068
+@@check m=128 proj=qkv max_abs_diff=0e0 max_abs_f32=2.6861687e0
+@@row m=128 proj=qkv n=4096 k=1024 f32_median_ns=952521 f32_min_ns=844459 bf16_median_ns=1225500 bf16_min_ns=1176917 ratio=1.2866
+@@check m=128 proj=o max_abs_diff=0e0 max_abs_f32=3.6022966e0
+@@row m=128 proj=o n=1024 k=2048 f32_median_ns=476125 f32_min_ns=454458 bf16_median_ns=586604 bf16_min_ns=547292 ratio=1.2320
+@@check m=128 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.7339332e0
+@@row m=128 proj=gate_up n=6144 k=1024 f32_median_ns=1270209 f32_min_ns=1186584 bf16_median_ns=1820229 bf16_min_ns=1763291 ratio=1.4330
+@@check m=128 proj=down max_abs_diff=0e0 max_abs_f32=4.386588e0
+@@row m=128 proj=down n=1024 k=3072 f32_median_ns=763104 f32_min_ns=705125 bf16_median_ns=898312 bf16_min_ns=832125 ratio=1.1772
+@@sum m=128 f32_ns=3461959 bf16_ns=4530645 ratio=1.3087
+@@check m=512 proj=qkv max_abs_diff=0e0 max_abs_f32=2.788726e0
+@@row m=512 proj=qkv n=4096 k=1024 f32_median_ns=2690375 f32_min_ns=2596959 bf16_median_ns=3685229 bf16_min_ns=3551417 ratio=1.3698
+@@check m=512 proj=o max_abs_diff=0e0 max_abs_f32=3.6965115e0
+@@row m=512 proj=o n=1024 k=2048 f32_median_ns=1383334 f32_min_ns=1299416 bf16_median_ns=1496917 bf16_min_ns=1457958 ratio=1.0821
+@@check m=512 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.6807728e0
+@@row m=512 proj=gate_up n=6144 k=1024 f32_median_ns=3557833 f32_min_ns=3437208 bf16_median_ns=5562667 bf16_min_ns=5439417 ratio=1.5635
+@@check m=512 proj=down max_abs_diff=0e0 max_abs_f32=4.5415344e0
+@@row m=512 proj=down n=1024 k=3072 f32_median_ns=1907937 f32_min_ns=1873959 bf16_median_ns=2156104 bf16_min_ns=2103000 ratio=1.1301
+@@sum m=512 f32_ns=9539479 bf16_ns=12900917 ratio=1.3524
+[quiet] bf16-proj: after: idle 98.7% (floor 70.0%) ok | top: WindowServer 2.8%, fseventsd 0.6%, bluetoothd 0.5%, searchpartyd 0.2%

@@ -27,7 +27,6 @@ pub struct AttentionBuffers {
     pub q: Vec<f32>,
     pub k: Vec<f32>,
     pub v: Vec<f32>,
-    pub scores: Vec<f32>,
     pub context: Vec<f32>,
     pub concat: Vec<f32>,
     pub ffn_intermediate: Vec<f32>,
@@ -69,7 +68,6 @@ impl AttentionBuffers {
             q: vec![0.0; max_seq_len * hidden_size],
             k: vec![0.0; max_seq_len * hidden_size],
             v: vec![0.0; max_seq_len * hidden_size],
-            scores: vec![0.0; num_heads * max_seq_len * max_seq_len],
             context: vec![0.0; num_heads * max_seq_len * head_dim],
             concat: vec![0.0; max_seq_len * hidden_size],
             ffn_intermediate: vec![0.0; max_seq_len * intermediate_size],
@@ -95,7 +93,6 @@ impl AttentionBuffers {
         self.q.len()
             + self.k.len()
             + self.v.len()
-            + self.scores.len()
             + self.context.len()
             + self.concat.len()
             + self.ffn_intermediate.len()
@@ -244,7 +241,6 @@ pub(crate) fn multi_head_attention_in_place(
     );
 
     let used_hidden = seq_len * hidden_size;
-    let used_scores = num_heads * seq_len * seq_len;
 
     // Fused Q/K/V projection (#674): one matmul_bt against the layer's
     // [3*hidden, hidden] fused weight, instead of three separate [hidden,
@@ -303,73 +299,6 @@ pub(crate) fn multi_head_attention_in_place(
 
     let scale = 1.0 / (head_dim as f32).sqrt();
 
-    // Q*K^T via SIMD matmul_bt.
-    //
-    // Q and K are stored as [seq_len, hidden_size] with heads interleaved.
-    // For each head we reshape into contiguous [seq_len, head_dim] buffers,
-    // call matmul_bt (which computes A @ B^T), then scale and write back.
-    {
-        let (q_buf, rest) = buffers.q.split_at(used_hidden);
-        // We need mutable access to scores, q_head, k_head, and scores_head
-        // but they are all on `buffers`.  Split borrows through indexing:
-        // q is read-only, k is read-only.  The reshape buffers and scores
-        // are disjoint fields so we access them via `buffers` directly.
-        let _ = rest; // suppress unused
-
-        for h in 0..num_heads {
-            let head_offset = h * head_dim;
-
-            // Reshape Q for this head into contiguous q_head[seq_len, head_dim]
-            for i in 0..seq_len {
-                let src_start = i * hidden_size + head_offset;
-                let dst_start = i * head_dim;
-                buffers.q_head[dst_start..dst_start + head_dim]
-                    .copy_from_slice(&q_buf[src_start..src_start + head_dim]);
-            }
-
-            // Reshape K for this head into contiguous k_head[seq_len, head_dim]
-            for i in 0..seq_len {
-                let src_start = i * hidden_size + head_offset;
-                let dst_start = i * head_dim;
-                buffers.k_head[dst_start..dst_start + head_dim]
-                    .copy_from_slice(&buffers.k[src_start..src_start + head_dim]);
-            }
-
-            // matmul_bt: scores_head[seq_len, seq_len] = q_head[seq_len, head_dim] @ k_head[seq_len, head_dim]^T
-            let q_head = &buffers.q_head[..seq_len * head_dim];
-            let k_head = &buffers.k_head[..seq_len * head_dim];
-            let scores_head = &mut buffers.scores_head[..seq_len * seq_len];
-            matmul_bt(q_head, k_head, scores_head, seq_len, head_dim, seq_len);
-
-            // Scale and copy into the full scores array at head h's offset
-            let scores_offset = h * seq_len * seq_len;
-            for (idx, &score) in scores_head.iter().enumerate() {
-                buffers.scores[scores_offset + idx] = score * scale;
-            }
-        }
-    }
-
-    {
-        let scores = &mut buffers.scores[..used_scores];
-        for h in 0..num_heads {
-            for i in 0..seq_len {
-                let row = &mut scores[(h * seq_len + i) * seq_len..(h * seq_len + i + 1) * seq_len];
-                for j in 0..seq_len {
-                    if attention_mask[j] == 0 {
-                        // Mask structurally with -inf, not a finite sentinel. A finite
-                        // sentinel can be *exceeded* by a valid logit that sits below it,
-                        // which would make the masked key the softmax row max and hand it
-                        // dominant probability (the #361 leakage mode, fixed in flash.rs;
-                        // standard.rs is the live materialized CPU path). softmax_attention
-                        // zeros an all-masked row via its max-finiteness guard.
-                        row[j] = f32::NEG_INFINITY;
-                    }
-                }
-            }
-        }
-        softmax_attention(scores, seq_len, num_heads);
-    }
-
     // Transpose V once per layer (#673 acceptable-minimum): a single
     // [hidden_size, seq_len] transpose instead of `num_heads` separate
     // [head_dim, seq_len] transposes. Total elements moved is identical
@@ -387,36 +316,71 @@ pub(crate) fn multi_head_attention_in_place(
         }
     }
 
-    // scores*V context aggregation via SIMD matmul_bt, writing directly into
-    // `concat`'s final interleaved position (#673): this removes the
-    // intermediate `context` buffer and its extra full-hidden-size copy pass
-    // that a separate "collect all heads, then interleave into concat" step
-    // used to require.
+    // Per-head score/softmax/context, the same fusion the packed batch path
+    // uses (#1480): one head's scores are computed, scaled, masked, softmaxed
+    // and multiplied by V before the next head starts, so a single
+    // `[seq_len, seq_len]` scratch is live instead of `num_heads` of them, and
+    // each Q*K^T product lands in that reused scratch. Every element sees the
+    // same operations in the same order as the all-heads version:
+    // `softmax_attention` works per row with no cross-head coupling, so a
+    // one-head call over this scratch matches that head's rows of a
+    // `num_heads` call.
     //
-    // For each head we need: context[seq_len, head_dim] = scores[seq_len, seq_len] @ V_head[seq_len, head_dim]
-    //
-    // matmul_bt computes A @ B^T, so v_all_t's per-head slice (already
-    // transposed above) serves directly as B in matmul_bt(scores, v_head_t, ...),
-    // giving scores @ v_head_t^T = scores @ V_head.
+    // Q and K are stored as [seq_len, hidden_size] with heads interleaved and
+    // are reshaped per head into contiguous [seq_len, head_dim] buffers.
+    // matmul_bt computes A @ B^T, so v_all_t's per-head slice (transposed
+    // above) serves directly as B, giving scores @ V_head, which is written
+    // into `concat`'s interleaved position (#673).
     {
+        // BERT normally passes just the real prefix. Finding a zero also
+        // guarantees a nonempty mask before splitting the scores into rows.
+        let mask_has_zero = attention_mask.contains(&0);
         let AttentionBuffers {
-            scores,
+            q,
+            k,
+            q_head,
+            k_head,
             v_all_t,
+            scores_head,
             context_head,
             concat,
             ..
         } = &mut *buffers;
+        let q = &q[..used_hidden];
+        let k = &k[..used_hidden];
+        let q_head = &mut q_head[..seq_len * head_dim];
+        let k_head = &mut k_head[..seq_len * head_dim];
+        let scores_head = &mut scores_head[..seq_len * seq_len];
+        let context_head = &mut context_head[..seq_len * head_dim];
         let concat = &mut concat[..used_hidden];
         for h in 0..num_heads {
             let head_offset = h * head_dim;
 
-            let scores_offset = h * seq_len * seq_len;
-            let scores_head = &scores[scores_offset..scores_offset + seq_len * seq_len];
-            let v_head_t = &v_all_t[head_offset * seq_len..(head_offset + head_dim) * seq_len];
-            let context_head = &mut context_head[..seq_len * head_dim];
+            for i in 0..seq_len {
+                let src = i * hidden_size + head_offset;
+                let dst = i * head_dim;
+                q_head[dst..dst + head_dim].copy_from_slice(&q[src..src + head_dim]);
+                k_head[dst..dst + head_dim].copy_from_slice(&k[src..src + head_dim]);
+            }
 
-            // matmul_bt: context_head[seq_len, head_dim] = scores[seq_len, seq_len] @ v_head_t[head_dim, seq_len]^T
-            //          = scores @ V_head
+            matmul_bt(q_head, k_head, scores_head, seq_len, head_dim, seq_len);
+            for score in scores_head.iter_mut() {
+                *score *= scale;
+            }
+            if mask_has_zero {
+                for row in scores_head.chunks_exact_mut(seq_len) {
+                    for (score, &key) in row.iter_mut().zip(attention_mask) {
+                        if key == 0 {
+                            // A finite sentinel can beat a valid logit (#361).
+                            // Softmax zeros a row of negative infinities.
+                            *score = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
+            softmax_attention(scores_head, seq_len, 1);
+
+            let v_head_t = &v_all_t[head_offset * seq_len..(head_offset + head_dim) * seq_len];
             matmul_bt(
                 scores_head,
                 v_head_t,
@@ -458,6 +422,32 @@ pub(crate) fn multi_head_attention_in_place(
     }
 }
 
+pub(crate) struct BatchedHeadScratch<'a> {
+    pub(crate) q_head: &'a mut [f32],
+    pub(crate) k_head: &'a mut [f32],
+    pub(crate) v_all_t: &'a mut [f32],
+    pub(crate) scores_head: &'a mut [f32],
+    pub(crate) context_head: &'a mut [f32],
+}
+
+fn apply_lora_fused_qkv_rows(
+    lora: &dyn LoraHook,
+    layer_idx: usize,
+    hidden_states: &[f32],
+    qkv: &mut [f32],
+    hidden_size: usize,
+) {
+    // The hook sees consecutive H-wide outputs of the same projection in token order.
+    for (plane, module) in ["query", "key", "value"].into_iter().enumerate() {
+        if lora.is_active(layer_idx, module) {
+            let rows = qkv.chunks_exact_mut(hidden_size).skip(plane).step_by(3);
+            for (input, output) in hidden_states.chunks_exact(hidden_size).zip(rows) {
+                lora.apply(layer_idx, module, input, output);
+            }
+        }
+    }
+}
+
 /// Fused batched multi-head attention for a packed (padding-free) `[total, hidden]`
 /// tensor (#677).
 ///
@@ -494,54 +484,6 @@ pub(crate) fn multi_head_attention_in_place(
 /// `multi_head_attention_in_place` writes into `buffers.temp` (bias-added,
 /// LoRA-applied); callers add the residual and run `layer_norm` themselves, exactly
 /// as the single-sequence path does.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn multi_head_attention_batched(
-    hidden_states: &[f32],
-    projections: &AttentionProjections<'_>,
-    fused_qkv_weight: &[f32],
-    fused_qkv_bias: &[f32],
-    cu_seqlens: &[usize],
-    hidden_size: usize,
-    num_heads: usize,
-    head_dim: usize,
-    q: &mut [f32],
-    k: &mut [f32],
-    v: &mut [f32],
-    qkv: &mut [f32],
-    concat: &mut [f32],
-    output: &mut [f32],
-    lora: &dyn LoraHook,
-    layer_idx: usize,
-) {
-    multi_head_attention_batched_inner(
-        hidden_states,
-        projections,
-        fused_qkv_weight,
-        fused_qkv_bias,
-        cu_seqlens,
-        hidden_size,
-        num_heads,
-        head_dim,
-        q,
-        k,
-        v,
-        qkv,
-        concat,
-        output,
-        lora,
-        layer_idx,
-        None,
-    );
-}
-
-pub(crate) struct BatchedHeadScratch<'a> {
-    pub(crate) q_head: &'a mut [f32],
-    pub(crate) k_head: &'a mut [f32],
-    pub(crate) v_all_t: &'a mut [f32],
-    pub(crate) scores_head: &'a mut [f32],
-    pub(crate) context_head: &'a mut [f32],
-}
-
 pub(crate) fn multi_head_attention_batched_inner(
     hidden_states: &[f32],
     projections: &AttentionProjections<'_>,
@@ -551,15 +493,12 @@ pub(crate) fn multi_head_attention_batched_inner(
     hidden_size: usize,
     num_heads: usize,
     head_dim: usize,
-    q: &mut [f32],
-    k: &mut [f32],
-    v: &mut [f32],
     qkv: &mut [f32],
     concat: &mut [f32],
     output: &mut [f32],
     lora: &dyn LoraHook,
     layer_idx: usize,
-    mut head_scratch: Option<BatchedHeadScratch<'_>>,
+    head_scratch: BatchedHeadScratch<'_>,
 ) {
     assert!(
         cu_seqlens.len() >= 2,
@@ -585,9 +524,6 @@ pub(crate) fn multi_head_attention_batched_inner(
         used_hidden,
         "standard: hidden_states length must equal total * hidden_size"
     );
-    assert!(q.len() >= used_hidden, "standard: q scratch too small");
-    assert!(k.len() >= used_hidden, "standard: k scratch too small");
-    assert!(v.len() >= used_hidden, "standard: v scratch too small");
     assert!(
         concat.len() >= used_hidden,
         "standard: concat scratch too small"
@@ -597,76 +533,33 @@ pub(crate) fn multi_head_attention_batched_inner(
         "standard: output scratch too small"
     );
     assert!(
-        qkv.len() >= used_hidden * 3,
+        hidden_size <= usize::MAX / 3 && used_hidden <= qkv.len() / 3,
         "standard: qkv scratch too small"
     );
 
-    // Fused Q/K/V projection (#674): one matmul_bt call across every row in
-    // the packed batch against the layer's [3*hidden, hidden] fused weight,
-    // instead of three separate [hidden, hidden] projections. The interleaved
-    // [total, 3*hidden] result is split into plain contiguous q/k/v buffers in
-    // one pass so each projected row can be passed to LoraHook::apply as a
-    // contiguous slice. This step is row-independent: it does not need
-    // `cu_seqlens` at all, only the total row count.
-    {
-        let qkv = &mut qkv[..used_hidden * 3];
-        matmul_bt(
-            hidden_states,
-            fused_qkv_weight,
-            qkv,
-            total,
-            hidden_size,
-            3 * hidden_size,
-        );
-        add_bias(qkv, fused_qkv_bias, 3 * hidden_size);
+    // One fused projection across the packed batch (#674). Each H-wide
+    // projection remains contiguous per row even at a stride of 3H.
+    let row_width = 3 * hidden_size;
+    let qkv = &mut qkv[..used_hidden * 3];
+    matmul_bt(
+        hidden_states,
+        fused_qkv_weight,
+        qkv,
+        total,
+        hidden_size,
+        row_width,
+    );
+    add_bias(qkv, fused_qkv_bias, row_width);
 
-        for r in 0..total {
-            let src = r * 3 * hidden_size;
-            q[r * hidden_size..(r + 1) * hidden_size].copy_from_slice(&qkv[src..src + hidden_size]);
-            k[r * hidden_size..(r + 1) * hidden_size]
-                .copy_from_slice(&qkv[src + hidden_size..src + 2 * hidden_size]);
-            v[r * hidden_size..(r + 1) * hidden_size]
-                .copy_from_slice(&qkv[src + 2 * hidden_size..src + 3 * hidden_size]);
-        }
-    }
-    apply_lora_rows(
-        lora,
-        layer_idx,
-        "query",
-        hidden_states,
-        &mut q[..used_hidden],
-        hidden_size,
-        hidden_size,
-    );
-    apply_lora_rows(
-        lora,
-        layer_idx,
-        "key",
-        hidden_states,
-        &mut k[..used_hidden],
-        hidden_size,
-        hidden_size,
-    );
-    apply_lora_rows(
-        lora,
-        layer_idx,
-        "value",
-        hidden_states,
-        &mut v[..used_hidden],
-        hidden_size,
-        hidden_size,
-    );
+    apply_lora_fused_qkv_rows(lora, layer_idx, hidden_states, qkv, hidden_size);
 
     let scale = 1.0 / (head_dim as f32).sqrt();
-    let q = &q[..used_hidden];
-    let k = &k[..used_hidden];
-    let v = &v[..used_hidden];
     let concat = &mut concat[..used_hidden];
 
     // Per-sequence score/softmax/context. This loop runs serially, one sequence
     // at a time; each `cu_seqlens[b]..cu_seqlens[b+1]` region of `concat` is
     // written by exactly one iteration, over disjoint slices of the shared
-    // read-only `q`/`k`/`v` buffers. Every row in a sequence's region is real
+    // read-only fused QKV rows. Every row in a sequence's region is real
     // (packing removed padding entirely), so there is no mask to apply here.
     for b in 0..batch {
         let start = cu_seqlens[b];
@@ -688,48 +581,25 @@ pub(crate) fn multi_head_attention_batched_inner(
         assert_standard_no_overflow(seq_len, hidden_size, num_heads, head_dim);
 
         let row_start = start * hidden_size;
+        let fused = &qkv[start * row_width..end * row_width];
         let concat_b = &mut concat[row_start..row_start + seq_len * hidden_size];
 
-        let mut owned_q_head;
-        let mut owned_k_head;
-        let mut owned_v_all_t;
-        let mut owned_scores_head;
-        let mut owned_context_head;
-        let (q_head, k_head, v_all_t, scores_head, context_head) =
-            if let Some(scratch) = head_scratch.as_mut() {
-                (
-                    &mut scratch.q_head[..seq_len * head_dim],
-                    &mut scratch.k_head[..seq_len * head_dim],
-                    &mut scratch.v_all_t[..hidden_size * seq_len],
-                    &mut scratch.scores_head[..seq_len * seq_len],
-                    &mut scratch.context_head[..seq_len * head_dim],
-                )
-            } else {
-                owned_q_head = vec![0.0f32; seq_len * head_dim];
-                owned_k_head = vec![0.0f32; seq_len * head_dim];
-                owned_v_all_t = vec![0.0f32; hidden_size * seq_len];
-                owned_scores_head = vec![0.0f32; seq_len * seq_len];
-                owned_context_head = vec![0.0f32; seq_len * head_dim];
-                (
-                    &mut owned_q_head[..],
-                    &mut owned_k_head[..],
-                    &mut owned_v_all_t[..],
-                    &mut owned_scores_head[..],
-                    &mut owned_context_head[..],
-                )
-            };
+        let q_head = &mut head_scratch.q_head[..seq_len * head_dim];
+        let k_head = &mut head_scratch.k_head[..seq_len * head_dim];
+        let v_all_t = &mut head_scratch.v_all_t[..hidden_size * seq_len];
+        let scores_head = &mut head_scratch.scores_head[..seq_len * seq_len];
+        let context_head = &mut head_scratch.context_head[..seq_len * head_dim];
 
         // Transpose V once for this sequence (#673 acceptable-minimum), ahead
         // of the fused per-head loop below: one [hidden_size, seq_len]
         // transpose instead of `num_heads` separate [head_dim, seq_len]
         // transposes; identical element count moved, one loop instead of
         // `num_heads` smaller loops. Moving it ahead of the head loop doesn't
-        // change what it computes: it reads only from `v` and writes only to
+        // change what it computes: it reads only from the V slice and writes only to
         // `v_all_t`, independent of `scores_head`.
-        for i in 0..seq_len {
-            let v_row_start = row_start + i * hidden_size;
-            for d in 0..hidden_size {
-                v_all_t[d * seq_len + i] = v[v_row_start + d];
+        for (i, row) in fused.chunks_exact(row_width).enumerate() {
+            for (d, &value) in row[2 * hidden_size..].iter().enumerate() {
+                v_all_t[d * seq_len + i] = value;
             }
         }
 
@@ -752,17 +622,11 @@ pub(crate) fn multi_head_attention_batched_inner(
         for h in 0..num_heads {
             let head_offset = h * head_dim;
 
-            for i in 0..seq_len {
-                let src_start = row_start + i * hidden_size + head_offset;
-                let dst_start = i * head_dim;
-                q_head[dst_start..dst_start + head_dim]
-                    .copy_from_slice(&q[src_start..src_start + head_dim]);
-            }
-            for i in 0..seq_len {
-                let src_start = row_start + i * hidden_size + head_offset;
-                let dst_start = i * head_dim;
-                k_head[dst_start..dst_start + head_dim]
-                    .copy_from_slice(&k[src_start..src_start + head_dim]);
+            for (i, row) in fused.chunks_exact(row_width).enumerate() {
+                let dst = i * head_dim..(i + 1) * head_dim;
+                let src = head_offset..head_offset + head_dim;
+                q_head[dst.clone()].copy_from_slice(&row[src.clone()]);
+                k_head[dst].copy_from_slice(&row[hidden_size..][src]);
             }
 
             matmul_bt(
@@ -824,54 +688,11 @@ pub(crate) fn multi_head_attention_batched_inner(
 // Bench-only support module
 // -----------------------------------------------------------------------
 
-/// Bench-only re-export of [`multi_head_attention_batched`], which stays
-/// `pub(crate)` outside `bench-internals` builds. Same visibility discipline
-/// as `weights::bench_support` and `forward::neon_forward::bench_support`:
-/// the default public API is unchanged, and only a `--features
-/// bench-internals` build can reach the packed-batch attention path directly
-/// from a Criterion bench.
+/// Bench-only path to the packed kernel. The implementation stays behind
+/// the same hidden bridge that BERT uses outside `bench-internals` builds.
 #[cfg(feature = "bench-internals")]
 pub mod bench_support {
-    use super::*;
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn multi_head_attention_batched(
-        hidden_states: &[f32],
-        projections: &AttentionProjections<'_>,
-        fused_qkv_weight: &[f32],
-        fused_qkv_bias: &[f32],
-        cu_seqlens: &[usize],
-        hidden_size: usize,
-        num_heads: usize,
-        head_dim: usize,
-        q: &mut [f32],
-        k: &mut [f32],
-        v: &mut [f32],
-        qkv: &mut [f32],
-        concat: &mut [f32],
-        output: &mut [f32],
-        lora: &dyn LoraHook,
-        layer_idx: usize,
-    ) {
-        super::multi_head_attention_batched(
-            hidden_states,
-            projections,
-            fused_qkv_weight,
-            fused_qkv_bias,
-            cu_seqlens,
-            hidden_size,
-            num_heads,
-            head_dim,
-            q,
-            k,
-            v,
-            qkv,
-            concat,
-            output,
-            lora,
-            layer_idx,
-        )
-    }
+    pub use crate::__internal::multi_head_attention_batched_fused_qkv as multi_head_attention_batched;
 }
 
 #[cfg(test)]

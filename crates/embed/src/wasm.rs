@@ -4,6 +4,7 @@
 //! runtime: callers must provide model bytes in memory, and native download/cache paths do not
 //! apply. This module runs synchronously. See `docs/design.md` for the WebAssembly boundary.
 
+use crate::service::{EmbeddingSpaceIdentity, identify_bytes};
 use lattice_compute::pool::BertPooling;
 use lattice_model_bert::BertModel;
 use wasm_bindgen::prelude::*;
@@ -14,6 +15,28 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(js_name = initPanicHook)]
 pub fn init_panic_hook() {
     console_error_panic_hook::set_once();
+}
+
+/// One vector and the identity of its in-memory producer, if known.
+#[wasm_bindgen]
+pub struct IdentifiedEmbedding {
+    embedding: Vec<f32>,
+    identity: Option<String>,
+}
+
+#[wasm_bindgen]
+impl IdentifiedEmbedding {
+    /// An independent copy of the normalized vector.
+    #[wasm_bindgen(getter)]
+    pub fn embedding(&self) -> Vec<f32> {
+        self.embedding.clone()
+    }
+
+    /// Canonical Full ID, absent on an ordinary unreported load.
+    #[wasm_bindgen(getter)]
+    pub fn identity(&self) -> Option<String> {
+        self.identity.clone()
+    }
 }
 
 /// An in-memory BERT-family embedding model for browser use.
@@ -35,13 +58,41 @@ impl LatticeEmbedder {
         config_bytes: &[u8],
         tokenizer_bytes: &[u8],
     ) -> Result<LatticeEmbedder, JsValue> {
+        Self::load(model_bytes, config_bytes, tokenizer_bytes, false)
+    }
+
+    /// Like the constructor, with a Full digest of the consumed inputs at load time.
+    #[wasm_bindgen(js_name = withIdentity)]
+    pub fn with_identity(
+        model_bytes: &[u8],
+        config_bytes: &[u8],
+        tokenizer_bytes: &[u8],
+    ) -> Result<LatticeEmbedder, JsValue> {
+        Self::load(model_bytes, config_bytes, tokenizer_bytes, true)
+    }
+
+    fn load(
+        model_bytes: &[u8],
+        config_bytes: &[u8],
+        tokenizer_bytes: &[u8],
+        identify: bool,
+    ) -> Result<Self, JsValue> {
         let config_json = std::str::from_utf8(config_bytes)
             .map_err(|e| JsValue::from_str(&format!("config.json is not valid UTF-8: {e}")))?;
         let tokenizer_json = std::str::from_utf8(tokenizer_bytes)
             .map_err(|e| JsValue::from_str(&format!("tokenizer.json is not valid UTF-8: {e}")))?;
 
-        let model = BertModel::from_bytes(model_bytes.to_vec(), config_json, tokenizer_json)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let model = if identify {
+            BertModel::from_bytes_with_report(
+                model_bytes.to_vec(),
+                config_json,
+                tokenizer_json,
+                &mut |_| {},
+            )
+        } else {
+            BertModel::from_bytes(model_bytes.to_vec(), config_json, tokenizer_json)
+        }
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         Ok(LatticeEmbedder { model })
     }
@@ -69,6 +120,21 @@ impl LatticeEmbedder {
         self.model
             .encode(text)
             .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Embed raw text once, using the current pooling and resolved input limit.
+    #[wasm_bindgen(js_name = embedWithIdentity)]
+    pub fn embed_with_identity(&self, text: &str) -> Result<IdentifiedEmbedding, JsValue> {
+        let embedding = self.embed(text)?;
+        let identity =
+            match identify_bytes(&self.model).map_err(|error| JsValue::from_str(&error))? {
+                EmbeddingSpaceIdentity::Known(id) => Some(id.to_string()),
+                EmbeddingSpaceIdentity::Unavailable => None,
+            };
+        Ok(IdentifiedEmbedding {
+            embedding,
+            identity,
+        })
     }
 
     /// The embedding dimensionality of the loaded model.

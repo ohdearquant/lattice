@@ -347,18 +347,18 @@ fn owned_views_survive_source_drop_and_alias_one_fused_copy() {
         );
     }
 }
-#[test]
-fn single_file_owner_takes_every_bf16_conversion_and_aliases_fused() {
-    let entries: Vec<Entry> = tensors()
-        .into_iter()
-        .map(|tensor| Entry {
-            dtype: "BF16",
-            ..tensor
-        })
-        .collect();
-    let checkpoint = Checkpoint::new(&entries);
-    let mut source = checkpoint.single();
-    let owner = read_owned_weights(&mut source, 2, 2, 3, 1, 1, 3).unwrap();
+
+fn bf16_tensors() -> Vec<Entry> {
+    let mut entries = tensors();
+    for tensor in &mut entries {
+        tensor.dtype = "BF16";
+    }
+    entries
+}
+
+fn single_owner(mut source: SafetensorsFile, direct: bool) -> OwnedQwenWeights {
+    assert_eq!(source.direct_bf16(), direct);
+    let (owner, _) = read_owned_weights(&mut source, 2, 2, 3, 1, 1, 3).unwrap();
     assert_eq!(
         lattice_weights::__internal::safetensors_cached_f32_tensor_count(&source),
         0
@@ -367,15 +367,58 @@ fn single_file_owner_takes_every_bf16_conversion_and_aliases_fused() {
     let weights = owner.assemble_borrowed_weights();
     assert_literal_weights(&weights);
     assert_projection_views_alias_fused(&weights);
-    assert_bf16_table_held_once(&owner, &weights);
-    let sharded_owner = owned(&mut checkpoint.sharded()).unwrap();
+    owner
+}
+
+#[test]
+fn single_file_owner_takes_every_bf16_conversion_and_aliases_fused() {
+    let checkpoint = Checkpoint::new(&bf16_tensors());
+    let owner = single_owner(checkpoint.single(), true);
+    assert_bf16_table_held_once(&owner, &owner.assemble_borrowed_weights());
+    let mut shards = checkpoint.sharded();
+    assert!(!shards.direct_bf16());
+    let sharded_owner = owned(&mut shards).unwrap();
     let sharded = sharded_owner.assemble_borrowed_weights();
     assert_literal_weights(&sharded);
     assert_bf16_table_held_once(&sharded_owner, &sharded);
 }
+
+#[test]
+fn projection_fallback_preserves_mixed_f32_and_cached_weights() {
+    let mut mixed = bf16_tensors();
+    mixed[1].dtype = "F32";
+    for (entries, cached) in [(tensors(), false), (mixed, false), (bf16_tensors(), true)] {
+        let checkpoint = Checkpoint::new(&entries);
+        let source = checkpoint.single();
+        if cached {
+            source.get_f32_tensor(&entries[2].name).unwrap();
+        }
+        single_owner(source, false);
+    }
+}
+
+#[test]
+fn direct_bf16_checks_values_before_shape_or_next_projection() {
+    for i in [0, 3, 5] {
+        let mut entries = bf16_tensors();
+        entries[2].shape = vec![6];
+        entries[2].values[i] = f32::INFINITY;
+        entries.remove(3);
+        let checkpoint = Checkpoint::new(&entries);
+        let error = read_owned_weights(&mut checkpoint.single(), 2, 2, 3, 1, 1, 3).unwrap_err();
+        assert!(
+            matches!(error, InferenceError::InvalidSafetensors(ref message)
+            if message.contains("layers.0.self_attn.q_proj.weight") && message.contains(&format!("element index {i} of 6"))),
+            "{error:?}"
+        );
+    }
+}
+
 struct Bf16EmbeddingSource {
     table: Option<lattice_weights::Bf16Bits>,
 }
+
+impl ProjectionSource for Bf16EmbeddingSource {}
 
 impl TensorSource for Bf16EmbeddingSource {
     fn has_tensor(&mut self, name: &str) -> Result<bool, InferenceError> {
@@ -696,7 +739,69 @@ fn rank_zero_embedding_is_a_shape_error_in_every_loader() {
     for error in [
         borrowed(&source).unwrap_err(),
         owned(&mut sharded).unwrap_err(),
+        bf16_store(&mut sharded).err().unwrap(),
     ] {
         assert_shape(error, "embed_tokens.weight", &[0, 2], &[]);
+    }
+}
+
+fn bf16_store<S: TensorSource + ?Sized>(
+    source: &mut S,
+) -> Result<(Bf16StoreWeights, CpuWeightLoadReport), InferenceError> {
+    read_bf16_store_weights(source, 2, 2, 3, 1, 1, 3)
+}
+
+#[test]
+fn bf16_store_holds_a_group_as_bits_only_when_every_part_is_bf16() {
+    use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
+
+    let mut entries = bf16_tensors();
+    for tensor in &mut entries {
+        if tensor.name == "layers.0.self_attn.k_proj.weight" {
+            tensor.dtype = "F32";
+        }
+    }
+    let checkpoint = Checkpoint::new(&entries);
+    let reference = owned(&mut checkpoint.sharded()).unwrap();
+    let reference = reference.assemble_borrowed_weights();
+    let single = bf16_store(&mut checkpoint.single()).unwrap();
+    let sharded = bf16_store(&mut checkpoint.sharded()).unwrap();
+    for (weights, report) in [single, sharded] {
+        let held: Vec<bool> = weights
+            .projections
+            .iter()
+            .flat_map(|p| {
+                [
+                    p.qkv.is_bf16(),
+                    p.o.is_bf16(),
+                    p.gate_up.is_bf16(),
+                    p.down.is_bf16(),
+                ]
+            })
+            .collect();
+        assert_eq!(held, [false, true, true, true, true, true, true, true]);
+        for (p, layer) in weights.projections.iter().zip(&reference.layers) {
+            assert_eq!(*p.qkv.to_f32(), *layer.fused_qkv);
+            assert_eq!(*p.o.to_f32(), *layer.o_proj_weight.data);
+            assert_eq!(*p.gate_up.to_f32(), *layer.fused_gate_up);
+            assert_eq!(*p.down.to_f32(), *layer.down_proj_weight.data);
+        }
+        for (i, layer) in reference.layers.iter().enumerate() {
+            assert_eq!(weights.q_norm[i], layer.q_norm_weight.data);
+            assert_eq!(weights.k_norm[i], layer.k_norm_weight.data);
+            assert_eq!(weights.input_ln[i], layer.input_layernorm_weight.data);
+            assert_eq!(
+                weights.post_ln[i],
+                layer.post_attention_layernorm_weight.data
+            );
+        }
+        assert_eq!(
+            weights.embed_tokens().to_f32_vec(),
+            reference.embed_tokens.to_f32_vec()
+        );
+        assert_eq!(weights.final_norm(), reference.norm_weight.data);
+        assert_eq!(report.count("F32", CpuWeightStore::F32), 1);
+        assert_eq!(report.count("BF16", CpuWeightStore::F32), 11);
+        assert_eq!(report.count("BF16", CpuWeightStore::Bf16), 12);
     }
 }

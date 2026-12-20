@@ -2,59 +2,9 @@ use super::*;
 use crate::model::ModelConfig;
 use std::path::Path;
 
-fn write_shard(path: &Path, seed: f32) {
-    let mut header = serde_json::Map::new();
-    let mut data = Vec::new();
-    for (name, shape, n) in [
-        ("embed_tokens.weight", vec![6, 32], 192usize),
-        ("norm.weight", vec![32], 32usize),
-    ] {
-        let start = data.len();
-        for i in 0..n {
-            let value = if name == "norm.weight" {
-                1.0 + seed * 0.01
-            } else {
-                ((i % 17) as f32 - 8.0) * 0.03 + seed * 0.02
-            };
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        header.insert(
-            name.into(),
-            serde_json::json!({"dtype":"F32","shape":shape,"data_offsets":[start,data.len()]}),
-        );
-    }
-    let mut json = serde_json::to_vec(&header).unwrap();
-    while !json.len().is_multiple_of(8) {
-        json.push(b' ');
-    }
-    let mut file = (json.len() as u64).to_le_bytes().to_vec();
-    file.extend_from_slice(&json);
-    file.extend_from_slice(&data);
-    std::fs::write(path, file).unwrap();
-}
-
-fn checkpoint(dir: &Path, swapped: bool) {
-    std::fs::write(dir.join("config.json"), br#"{"vocab_size":6,"hidden_size":32,"num_hidden_layers":0,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":32,"intermediate_size":32,"max_position_embeddings":8}"#).unwrap();
-    std::fs::write(
-        dir.join("vocab.txt"),
-        "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\na\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join("inference_config.json"), br#"{"eos_token_id":3}"#).unwrap();
-    write_shard(&dir.join("a.safetensors"), 1.0);
-    write_shard(&dir.join("b.safetensors"), 2.0);
-    let (a, b) = if swapped {
-        ("b.safetensors", "a.safetensors")
-    } else {
-        ("a.safetensors", "b.safetensors")
-    };
-    let index = serde_json::json!({"weight_map":{"embed_tokens.weight":a,"norm.weight":b}});
-    std::fs::write(
-        dir.join("model.safetensors.index.json"),
-        serde_json::to_vec(&index).unwrap(),
-    )
-    .unwrap();
-}
+#[path = "qwen_fixture.rs"]
+mod fixture;
+use fixture::{checkpoint, write_shard};
 
 fn service(dir: &Path, mode: IdentityMode) -> NativeEmbeddingService {
     let config = ModelConfig::try_new(EmbeddingModel::Qwen3Embedding0_6B, Some(32)).unwrap();
@@ -281,9 +231,13 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
 
     let service = service(checkpoint_dir.path(), IdentityMode::Header);
     let config = service.model_config;
-    let loaded =
-        super::super::load_qwen_model(config, IdentityMode::Header, Some(checkpoint_dir.path()))
-            .unwrap();
+    let loaded = super::super::load_qwen_model(
+        config,
+        IdentityMode::Header,
+        Some(checkpoint_dir.path()),
+        true,
+    )
+    .unwrap();
     let LoadedModel::Qwen { model, .. } = &loaded else {
         panic!("fixture must load Qwen");
     };
@@ -304,9 +258,13 @@ fn qwen_service_save_and_reload_share_the_loaded_config_path() {
             .to_string_lossy()
             .starts_with("embed_qwen3-embedding-0.6b_32d_")
     );
-    let restored =
-        super::super::load_qwen_model(config, IdentityMode::Header, Some(checkpoint_dir.path()))
-            .unwrap();
+    let restored = super::super::load_qwen_model(
+        config,
+        IdentityMode::Header,
+        Some(checkpoint_dir.path()),
+        true,
+    )
+    .unwrap();
     let LoadedModel::Qwen { model, .. } = restored else {
         panic!("fixture must load Qwen");
     };

@@ -168,6 +168,16 @@ reference input limit is below its loaded length calls `limitInputTokens`. Inval
 the JSON inputs, model parsing failures, and unsupported BERT configuration become JavaScript
 exceptions through `wasm-bindgen`.
 
+For a vector with evidence of the loaded inputs, use
+`LatticeEmbedder.withIdentity(modelBytes, configBytes, tokenizerBytes)` and
+`embedWithIdentity(text)`. The returned `IdentifiedEmbedding` has a read-only
+`embedding` (a copy) and `identity` (the canonical Full ID). Read both, then
+call `free()` on the result. The ordinary constructor skips identity hashing.
+Its `embedWithIdentity` returns the same vector with `identity === undefined`.
+Compare only two defined IDs. A change to pooling or the effective input cap
+changes the ID. The raw text family uses no role prefixes. See
+[ADR-104](../../../docs/adr/ADR-104-embedding-vector-space-identity.md#e4-in-memory-bert-text-embeddings).
+
 The module also exports dot product, squared Euclidean distance, cosine similarity, and
 in-place normalization. These call the Rust SIMD API rather than a separate JavaScript loop.
 SIMD128 is a compile-time property on wasm, not a runtime CPU probe. The

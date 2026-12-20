@@ -835,10 +835,9 @@ cargo run --release -p lattice-inference --features f16,metal-gpu \
   --bin bench_lora_mixture
 ```
 
-Set `LATTICE_MODEL_DIR` to a Q4 model directory to request its optional GPU-decode half. The
-current GPU half has a known Qwen3.5 hybrid-layer bug documented in
-[`cli-tools.md`](cli-tools.md#common-failure-modes-including-one-confirmed-bug-not-fixed-here);
-the CPU blend measurements still exercise the weighted rank-sum operation.
+For the optional GPU decode benchmark, set `LATTICE_MODEL_DIR` to a Q4 folder with
+`config.json` and `tokenizer.json`. The CPU benchmark measures the weighted rank sum.
+See [LoRA mixture benchmark](cli-tools.md#bench_lora_mixture) for layer selection and setup.
 
 #### Router refits are caller-managed
 

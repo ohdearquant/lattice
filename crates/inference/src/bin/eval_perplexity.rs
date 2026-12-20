@@ -88,7 +88,7 @@
 //! - `--max-cache-len <USIZE>`: Metal modes only (`--metal-model-dir`,
 //!   `--q4-dir`, `--quarot-q4-dir`). KV-cache capacity passed to the Metal
 //!   state constructor. Must be `>= window`. Default: `max(window, 4096)`.
-//! - `--delta-threshold <F64>`: dual-Q4 mode only. PPL delta threshold for
+//! - `--delta-threshold <F64>`: dual-Q4 mode only. Finite PPL delta threshold for
 //!   the ADR-044 acceptance gate. Default `0.5`. Exit code `1` if the
 //!   measured `quarot - unrotated` delta meets or exceeds this value.
 //! - `--random-lora-rank <N>`: Metal modes only (`--metal-model-dir`,
@@ -283,7 +283,8 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
                     return Err("--delta-threshold requires an argument".to_string());
                 };
                 delta_threshold = Some(match v.parse::<f64>() {
-                    Ok(n) => n,
+                    Ok(n) if n.is_finite() => n,
+                    Ok(_) => return Err("--delta-threshold must be finite".to_string()),
                     Err(e) => return Err(format!("--delta-threshold: invalid f64: {e}")),
                 });
             }
@@ -991,7 +992,7 @@ options:
                            --quarot-q4-dir). KV-cache capacity passed to the
                            Metal state constructor. Must be >= --window.
                            Default max(window, 4096).
-  --delta-threshold <F64>  Dual-Q4 mode only. PPL delta acceptance threshold.
+  --delta-threshold <F64>  Dual-Q4 mode only. Finite PPL delta threshold.
                            Default 0.5. Exit 1 if measured delta >= threshold.
   --random-lora-rank <N>   Metal modes only (--metal-model-dir, --q4-dir,
                            --quarot-q4-dir). Generate a random synthetic LoRA
@@ -1132,6 +1133,30 @@ mod tests {
         match parse_args(&argv(pieces)) {
             Err(e) => e,
             Ok(outcome) => panic!("expected Err for {pieces:?}, got Ok({outcome:?})"),
+        }
+    }
+
+    #[test]
+    fn delta_threshold_accepts_only_finite_values() {
+        let dual = |threshold| {
+            [
+                "--q4-dir",
+                "u",
+                "--quarot-q4-dir",
+                "r",
+                "--tokenizer-dir",
+                "t",
+                "--corpus-file",
+                "c",
+                "--delta-threshold",
+                threshold,
+            ]
+        };
+        for value in ["inf", "-inf", "NaN", "1e9999"] {
+            assert_eq!(expect_err(&dual(value)), "--delta-threshold must be finite");
+        }
+        for (value, expected) in [("0.5", 0.5), ("0", 0.0), ("-1", -1.0)] {
+            assert_eq!(expect_args(&dual(value)).delta_threshold, Some(expected));
         }
     }
 

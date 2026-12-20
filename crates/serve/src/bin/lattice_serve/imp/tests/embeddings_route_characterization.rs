@@ -8,6 +8,39 @@ use lattice_serve::serve::embeddings::{MAX_EMBEDDINGS_BATCH_SIZE, MAX_EMBEDDINGS
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[path = "../../../../../tests/support/embedding_identity.rs"]
+mod identity;
+
+#[tokio::test]
+async fn text_identity_binds_the_whole_batch_to_one_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path(), "bge-identity-fixture");
+    let app = |identify| {
+        let embedding = load_text_embedder(&path, None, identify).unwrap();
+        router(test_app_state_with_embedding(embedding))
+    };
+    let ids = identity::compare(
+        &app(false),
+        &app(true),
+        json!({"input": INPUTS}),
+        INPUTS.len(),
+    )
+    .await;
+    assert!(ids.len() > 1);
+    assert!(ids.iter().all(|id| *id == ids[0]));
+
+    std::fs::rename(path.join("config.json"), path.join("saved-config")).unwrap();
+    let (status, bytes) = identity::request(&app(true), &json!({"input": INPUTS}), &["v1"]).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let rows = body["data"].as_array().unwrap();
+    assert_eq!(rows.len(), INPUTS.len());
+    for row in rows {
+        assert_eq!(row["space"], json!({"status": "unavailable"}));
+        assert_eq!(row["backend"], "cpu");
+    }
+}
+
 async fn response_value(response: Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -34,7 +67,7 @@ async fn assert_response(response: Response, status: StatusCode, body: Value) {
     assert_eq!(actual_body, body);
 }
 
-fn hold_all_embedding_permits(
+pub(super) fn hold_all_embedding_permits(
     embedding: &Arc<EmbeddingState>,
 ) -> Vec<tokio::sync::OwnedSemaphorePermit> {
     (0..EMBEDDING_MAX_CONCURRENT_JOBS)
@@ -195,6 +228,7 @@ async fn embedding_route_admission_follows_request_validation() {
     let embedding = load_embedding_state(&path, None).expect("fixture checkpoint must load");
     let reference_model = BertModel::from_directory(&path).expect("fixture model must load");
     let _permits = hold_all_embedding_permits(&embedding);
+    identity::check_busy(&router(test_app_state_with_embedding(embedding.clone()))).await;
 
     assert_response(
         request_json(Some(embedding.clone()), json!({"input": "hello"})).await,

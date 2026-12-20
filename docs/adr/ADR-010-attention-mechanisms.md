@@ -18,7 +18,7 @@ The crate supports three distinct attention algorithms, each suited to different
 - Used by BERT encoder models.
 - Bidirectional: no causal mask.
 - Equal Q, K, V head counts.
-- Pre-allocated `AttentionBuffers` (q/k/v/scores/context/concat/ffn_intermediate + per-head reshape buffers).
+- Pre-allocated `AttentionBuffers` (q/k/v/context/concat/ffn_intermediate + per-head reshape buffers, including one `seq_len x seq_len` score buffer that each head reuses in turn).
 - Original decision: padding positions masked with `-10,000.0`; the implementation correction above documents the shipped `-inf` mask and all-masked-row guard.
 - Matmul convention: `matmul_bt` (computes A @ B^T; B is stored row-major, transposed logically).
 
@@ -73,6 +73,24 @@ Implement **four attention variants** (MHA, GQA, CPU flash/tiled, GatedDeltaNet)
 7. **GatedDeltaNet as a separate module**: Linear attention has a completely different computation graph (recurrent update, no scores matrix, no softmax). It cannot share the flash or GQA scaffolding. The `gated_delta_net_step()` function processes one token at a time (autoregressive); a future CUDA/Metal path would require a different algorithm for parallel prefill.
 
 ---
+
+### Packed BERT projection storage (2026-12-12)
+
+For packed BERT batches, standard MHA gathers each head directly from the
+token-major fused projection. Each token stores Q, K and V consecutively.
+Apply LoRA to the corresponding contiguous slices in projection order before
+gathering. Keep the existing conservative batch budget and chunk boundaries
+so the matrix shapes and accumulation order stay the same.
+
+Use one packed kernel for BERT and the attention benchmark. Retire the hidden
+separate-plane entry points and their three full-size scratch arguments.
+The benchmark supplies the same fused QKV, concatenation, output and per-head
+scratch as the model. Under `bench-internals`, the two facade paths and
+the compute path for `bench_support::multi_head_attention_batched` remain
+as recorded in ADR-103 amendment 19. Their scratch arguments change to
+fused QKV, concatenation, output, head Q, head K, transposed V, head scores
+and head context. The non-batched `AttentionBuffers` contract is unchanged.
+The model still selects the attention algorithm at the call site under choice 1.
 
 ## Alternatives Considered
 

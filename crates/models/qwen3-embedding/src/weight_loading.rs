@@ -1,5 +1,6 @@
 //! Qwen3 weight assembly over neutral safetensors reads.
 
+use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
 use lattice_inference_core::InferenceError;
 use lattice_weights::{
     EmbeddingTable, QwenLayerWeights, QwenWeights, SafetensorsFile, ShardedSafetensors, Tensor1D,
@@ -8,10 +9,13 @@ use lattice_weights::{
 use std::borrow::Cow;
 
 mod aligned;
+mod bf16_store;
 
 pub(crate) use aligned::ProjectionStorage;
 #[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
 pub(crate) use aligned::drop_log;
+pub use bf16_store::CpuWeightLoadReport;
+pub(crate) use bf16_store::{Bf16StoreWeights, read_bf16_store_weights};
 
 /// **Unstable**: assemble Qwen3 weights borrowing from a single safetensors file.
 ///
@@ -398,15 +402,38 @@ pub fn load_owned_weights(
         head_dim,
         intermediate_size,
     )
+    .map(|(owner, _)| owner)
 }
 
-/// Read a Qwen3 checkpoint from any tensor source into an independent owner.
-///
-/// Each projection is copied into page-aligned storage, Q/K/V and gate/up into
-/// one fused buffer per layer, and its source allocation is released before the
-/// next tensor is read. Q/K/V and gate/up are held once, and a Metal device can
-/// wrap every projection in place.
-pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
+/// Single-file sources can validate BF16 directly in the mapping. A sharded
+/// source must still open and report shards in recipe order.
+pub(crate) trait ProjectionSource: TensorSource {
+    fn single_file(&self) -> Option<&SafetensorsFile> {
+        None
+    }
+
+    fn direct_bf16(&self) -> bool {
+        self.single_file().is_some_and(|file| {
+            lattice_weights::__internal::safetensors_cached_f32_tensor_count(file) == 0
+                && file
+                    .tensor_names_iter()
+                    .all(|name| file.tensor_dtype(name) == Some("BF16"))
+        })
+    }
+}
+
+impl ProjectionSource for ShardedSafetensors {}
+impl ProjectionSource for SafetensorsFile {
+    fn single_file(&self) -> Option<&SafetensorsFile> {
+        Some(self)
+    }
+}
+
+/// Read each projection into its final page-aligned slot. Q/K/V and gate/up
+/// share one buffer per group. A previously converted source still transfers
+/// its cached allocations one tensor at a time. The report records each tensor
+/// as it is read.
+pub(crate) fn read_owned_weights<S: ProjectionSource + ?Sized>(
     source: &mut S,
     num_layers: usize,
     hidden_size: usize,
@@ -414,33 +441,33 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
     num_kv_heads: usize,
     head_dim: usize,
     intermediate_size: usize,
-) -> Result<OwnedQwenWeights, InferenceError> {
+) -> Result<(OwnedQwenWeights, CpuWeightLoadReport), InferenceError> {
+    let mut report = CpuWeightLoadReport::new(CpuWeightStore::F32);
     let q_dim = num_heads * head_dim;
     let kv_dim = num_kv_heads * head_dim;
     let qkv_out_dim = q_dim + 2 * kv_dim;
     let gate_up_out_dim = 2 * intermediate_size;
 
-    // --- Load global tensors ---
     // A BF16 token table keeps its bits; one row is widened per token at lookup.
+    let embed_dtype = source.tensor_dtype("embed_tokens.weight")?;
     let (embed_data, embed_bf16, embed_shape) =
         match source.get_bf16_bits_owned("embed_tokens.weight")? {
-            Some((bits, shape)) => (Vec::new(), Some(bits), shape),
+            Some((bits, shape)) => {
+                report.record(embed_dtype, CpuWeightStore::Bf16);
+                (Vec::new(), Some(bits), shape)
+            }
             None => {
                 let (data, shape) = source.get_f32_tensor_owned("embed_tokens.weight")?;
+                report.record(embed_dtype, CpuWeightStore::F32);
                 (data, None, shape)
             }
         };
-    if embed_shape.len() != 2 || embed_shape[1] != hidden_size {
-        return Err(InferenceError::ShapeMismatch {
-            name: "embed_tokens.weight".into(),
-            expected: vec![
-                embed_shape.first().copied().unwrap_or_default(),
-                hidden_size,
-            ],
-            actual: embed_shape,
-        });
-    }
-    let embed_vocab = embed_shape[0];
+    let embed_vocab = embed_shape.first().copied().unwrap_or_default();
+    check_shape(
+        "embed_tokens.weight",
+        &embed_shape,
+        &[embed_vocab, hidden_size],
+    )?;
     if let Some(bits) = &embed_bf16
         && embed_vocab.checked_mul(hidden_size) != Some(bits.len())
     {
@@ -450,187 +477,65 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
         )));
     }
 
-    let (norm_data, norm_shape) = source.get_f32_tensor_owned("norm.weight")?;
-    if norm_shape != [hidden_size] {
-        return Err(InferenceError::ShapeMismatch {
-            name: "norm.weight".into(),
-            expected: vec![hidden_size],
-            actual: norm_shape,
-        });
-    }
-
-    // --- Load per-layer tensors ---
-    let mut fused_qkv_vecs = Vec::with_capacity(num_layers);
-    let mut o_proj_vecs = Vec::with_capacity(num_layers);
-    let mut q_norm_vecs = Vec::with_capacity(num_layers);
-    let mut k_norm_vecs = Vec::with_capacity(num_layers);
-    let mut input_ln_vecs = Vec::with_capacity(num_layers);
-    let mut fused_gate_up_vecs = Vec::with_capacity(num_layers);
-    let mut down_proj_vecs = Vec::with_capacity(num_layers);
-    let mut post_ln_vecs = Vec::with_capacity(num_layers);
-
-    for i in 0..num_layers {
-        let p = format!("layers.{i}");
-
-        let (q, qs) = source.get_f32_tensor_owned(&format!("{p}.self_attn.q_proj.weight"))?;
-        if qs != [q_dim, hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.self_attn.q_proj.weight"),
-                expected: vec![q_dim, hidden_size],
-                actual: qs,
-            });
-        }
-        let q_len = q_dim * hidden_size;
-        let kv_len = kv_dim * hidden_size;
-        let mut fused_qkv = ProjectionStorage::zeroed(q_len + 2 * kv_len)?;
-        copy_into(
-            &mut fused_qkv[..q_len],
-            &q,
-            &format!("{p}.self_attn.q_proj.weight"),
-        )?;
-        drop(q);
-
-        let (k, ks) = source.get_f32_tensor_owned(&format!("{p}.self_attn.k_proj.weight"))?;
-        if ks != [kv_dim, hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.self_attn.k_proj.weight"),
-                expected: vec![kv_dim, hidden_size],
-                actual: ks,
-            });
-        }
-        copy_into(
-            &mut fused_qkv[q_len..q_len + kv_len],
-            &k,
-            &format!("{p}.self_attn.k_proj.weight"),
-        )?;
-        drop(k);
-
-        let (v, vs) = source.get_f32_tensor_owned(&format!("{p}.self_attn.v_proj.weight"))?;
-        if vs != [kv_dim, hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.self_attn.v_proj.weight"),
-                expected: vec![kv_dim, hidden_size],
-                actual: vs,
-            });
-        }
-        copy_into(
-            &mut fused_qkv[q_len + kv_len..],
-            &v,
-            &format!("{p}.self_attn.v_proj.weight"),
-        )?;
-        drop(v);
-        fused_qkv_vecs.push(fused_qkv);
-
-        let (o, os) = source.get_f32_tensor_owned(&format!("{p}.self_attn.o_proj.weight"))?;
-        if os != [hidden_size, q_dim] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.self_attn.o_proj.weight"),
-                expected: vec![hidden_size, q_dim],
-                actual: os,
-            });
-        }
-        o_proj_vecs.push(aligned_copy(o)?);
-
-        let (qn, qns) = source.get_f32_tensor_owned(&format!("{p}.self_attn.q_norm.weight"))?;
-        if qns != [head_dim] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.self_attn.q_norm.weight"),
-                expected: vec![head_dim],
-                actual: qns,
-            });
-        }
-        q_norm_vecs.push(qn);
-
-        let (kn, kns) = source.get_f32_tensor_owned(&format!("{p}.self_attn.k_norm.weight"))?;
-        if kns != [head_dim] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.self_attn.k_norm.weight"),
-                expected: vec![head_dim],
-                actual: kns,
-            });
-        }
-        k_norm_vecs.push(kn);
-
-        let (iln, ilns) = source.get_f32_tensor_owned(&format!("{p}.input_layernorm.weight"))?;
-        if ilns != [hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.input_layernorm.weight"),
-                expected: vec![hidden_size],
-                actual: ilns,
-            });
-        }
-        input_ln_vecs.push(iln);
-
-        let (g, gs) = source.get_f32_tensor_owned(&format!("{p}.mlp.gate_proj.weight"))?;
-        if gs != [intermediate_size, hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.mlp.gate_proj.weight"),
-                expected: vec![intermediate_size, hidden_size],
-                actual: gs,
-            });
-        }
-        let gate_len = intermediate_size * hidden_size;
-        let mut fused_gate_up = ProjectionStorage::zeroed(2 * gate_len)?;
-        copy_into(
-            &mut fused_gate_up[..gate_len],
-            &g,
-            &format!("{p}.mlp.gate_proj.weight"),
-        )?;
-        drop(g);
-
-        let (u, us) = source.get_f32_tensor_owned(&format!("{p}.mlp.up_proj.weight"))?;
-        if us != [intermediate_size, hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.mlp.up_proj.weight"),
-                expected: vec![intermediate_size, hidden_size],
-                actual: us,
-            });
-        }
-        copy_into(
-            &mut fused_gate_up[gate_len..],
-            &u,
-            &format!("{p}.mlp.up_proj.weight"),
-        )?;
-        drop(u);
-        fused_gate_up_vecs.push(fused_gate_up);
-
-        let (d, ds) = source.get_f32_tensor_owned(&format!("{p}.mlp.down_proj.weight"))?;
-        if ds != [hidden_size, intermediate_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.mlp.down_proj.weight"),
-                expected: vec![hidden_size, intermediate_size],
-                actual: ds,
-            });
-        }
-        down_proj_vecs.push(aligned_copy(d)?);
-
-        let (pln, plns) =
-            source.get_f32_tensor_owned(&format!("{p}.post_attention_layernorm.weight"))?;
-        if plns != [hidden_size] {
-            return Err(InferenceError::ShapeMismatch {
-                name: format!("{p}.post_attention_layernorm.weight"),
-                expected: vec![hidden_size],
-                actual: plns,
-            });
-        }
-        post_ln_vecs.push(pln);
-    }
-
-    let backing = QwenBacking {
+    let mut b = QwenBacking {
         embed_tokens: embed_data,
-        norm_weight: norm_data,
-        fused_qkv: fused_qkv_vecs,
-        o_proj: o_proj_vecs,
-        q_norm: q_norm_vecs,
-        k_norm: k_norm_vecs,
-        input_ln: input_ln_vecs,
-        fused_gate_up: fused_gate_up_vecs,
-        down_proj: down_proj_vecs,
-        post_ln: post_ln_vecs,
+        norm_weight: bf16_store::norm(source, &mut report, "norm.weight", hidden_size)?,
+        fused_qkv: Vec::with_capacity(num_layers),
+        o_proj: Vec::with_capacity(num_layers),
+        q_norm: Vec::with_capacity(num_layers),
+        k_norm: Vec::with_capacity(num_layers),
+        input_ln: Vec::with_capacity(num_layers),
+        fused_gate_up: Vec::with_capacity(num_layers),
+        down_proj: Vec::with_capacity(num_layers),
+        post_ln: Vec::with_capacity(num_layers),
     };
 
-    Ok(OwnedQwenWeights {
-        backing,
+    let direct = source.direct_bf16();
+    for i in 0..num_layers {
+        let p = format!("layers.{i}");
+        let group =
+            |src: &mut S, report: &mut CpuWeightLoadReport, cols, parts: &[(&str, usize)]| {
+                projection_group(src, report, direct, &p, cols, parts)
+            };
+        let norm = |src: &mut S, report: &mut CpuWeightLoadReport, part: &str, len| {
+            bf16_store::norm(src, report, &format!("{p}.{part}.weight"), len)
+        };
+
+        let qkv = [
+            ("self_attn.q_proj", q_dim),
+            ("self_attn.k_proj", kv_dim),
+            ("self_attn.v_proj", kv_dim),
+        ];
+        let output = [("self_attn.o_proj", hidden_size)];
+        b.fused_qkv
+            .push(group(source, &mut report, hidden_size, &qkv)?);
+        b.o_proj.push(group(source, &mut report, q_dim, &output)?);
+        b.q_norm
+            .push(norm(source, &mut report, "self_attn.q_norm", head_dim)?);
+        b.k_norm
+            .push(norm(source, &mut report, "self_attn.k_norm", head_dim)?);
+        b.input_ln
+            .push(norm(source, &mut report, "input_layernorm", hidden_size)?);
+
+        let gate_up = [
+            ("mlp.gate_proj", intermediate_size),
+            ("mlp.up_proj", intermediate_size),
+        ];
+        let down = [("mlp.down_proj", hidden_size)];
+        b.fused_gate_up
+            .push(group(source, &mut report, hidden_size, &gate_up)?);
+        b.down_proj
+            .push(group(source, &mut report, intermediate_size, &down)?);
+        b.post_ln.push(norm(
+            source,
+            &mut report,
+            "post_attention_layernorm",
+            hidden_size,
+        )?);
+    }
+
+    let owner = OwnedQwenWeights {
+        backing: b,
         embed_bf16: embed_bf16.unwrap_or_default(),
         num_layers,
         hidden_size,
@@ -641,28 +546,96 @@ pub(crate) fn read_owned_weights<S: TensorSource + ?Sized>(
         qkv_out_dim,
         gate_up_out_dim,
         embed_vocab,
-    })
+    };
+    Ok((owner, report))
 }
 
-/// Copy a tensor into its slot of a fused buffer; the shape check before it
-/// fixes both lengths, so a mismatch means the source broke its own shape.
-fn copy_into(dst: &mut [f32], src: &[f32], name: &str) -> Result<(), InferenceError> {
-    if dst.len() != src.len() {
-        return Err(InferenceError::InvalidSafetensors(format!(
-            "tensor {name} holds {} values where its shape gives {}",
-            src.len(),
-            dst.len()
-        )));
+fn check_shape(name: &str, shape: &[usize], expected: &[usize]) -> Result<(), InferenceError> {
+    if shape != expected {
+        return Err(InferenceError::ShapeMismatch {
+            name: name.into(),
+            expected: expected.to_vec(),
+            actual: shape.to_vec(),
+        });
     }
-    dst.copy_from_slice(src);
     Ok(())
 }
 
-/// Move a tensor into page-aligned storage, releasing the source allocation.
-fn aligned_copy(src: Vec<f32>) -> Result<ProjectionStorage, InferenceError> {
-    let mut dst = ProjectionStorage::zeroed(src.len())?;
-    dst.copy_from_slice(&src);
-    Ok(dst)
+fn read_norm<S: TensorSource + ?Sized>(
+    source: &mut S,
+    name: &str,
+    len: usize,
+) -> Result<Vec<f32>, InferenceError> {
+    let (data, shape) = source.get_f32_tensor_owned(name)?;
+    check_shape(name, &shape, &[len])?;
+    Ok(data)
+}
+
+fn projection_group<S: ProjectionSource + ?Sized>(
+    source: &mut S,
+    report: &mut CpuWeightLoadReport,
+    direct: bool,
+    layer: &str,
+    cols: usize,
+    parts: &[(&str, usize)],
+) -> Result<ProjectionStorage, InferenceError> {
+    enum Matrix<'a> {
+        Bf16(&'a [u8]),
+        F32(Vec<f32>),
+    }
+
+    let total = parts
+        .iter()
+        .try_fold(0usize, |n, &(_, r)| n.checked_add(r))
+        .and_then(|n| n.checked_mul(cols));
+    let mut storage: Option<ProjectionStorage> = None;
+    let mut offset = 0;
+    for &(part, rows) in parts {
+        let name = format!("{layer}.{part}.weight");
+        report.record(source.tensor_dtype(&name)?, CpuWeightStore::F32);
+        let matrix = if direct && let Some(file) = source.single_file() {
+            let bytes = lattice_weights::__internal::safetensors_bf16_payload(file, &name)?;
+            check_shape(&name, require_shape(file, &name)?, &[rows, cols])?;
+            Matrix::Bf16(bytes)
+        } else {
+            let (data, shape) = source.get_f32_tensor_owned(&name)?;
+            check_shape(&name, &shape, &[rows, cols])?;
+            Matrix::F32(data)
+        };
+        let len = match &matrix {
+            Matrix::Bf16(bytes) => bytes.len() / 2,
+            Matrix::F32(data) => data.len(),
+        };
+        if rows.checked_mul(cols) != Some(len) {
+            return Err(InferenceError::InvalidSafetensors(format!(
+                "tensor {name} holds {len} values for shape [{rows}, {cols}]"
+            )));
+        }
+        // Check the first source before allocating the fused destination.
+        let out = match storage {
+            Some(ref mut out) => out,
+            None => {
+                let total = total.ok_or_else(|| {
+                    InferenceError::InvalidSafetensors(format!(
+                        "projection size overflow at {name}"
+                    ))
+                })?;
+                storage.insert(ProjectionStorage::zeroed(total)?)
+            }
+        };
+        let slot = &mut out[offset..offset + len];
+        match matrix {
+            Matrix::Bf16(bytes) => {
+                for (value, pair) in slot.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                    *value =
+                        lattice_weights::half_bits::bf16_bits_to_f32(u16::from_le_bytes(*pair));
+                }
+            }
+            Matrix::F32(data) => slot.copy_from_slice(&data),
+        }
+        offset += len;
+    }
+    storage.ok_or_else(|| InferenceError::InvalidSafetensors("empty projection group".into()))
 }
 
 fn require_shape<'a>(

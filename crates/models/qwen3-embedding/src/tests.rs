@@ -1156,11 +1156,12 @@ fn build_cache_test_model(inference_config: ModelInferenceConfig, dim: usize) ->
         tokenizer: Box::new(NullTokenizer),
         rope,
         output_dim: None,
-        buffers: Mutex::new(ForwardBuffers::new()),
+        buffers: Mutex::default(),
         cache: Mutex::new(HashMap::new()),
         metal: None,
-        weights: ManuallyDrop::new(weights),
+        weights: ManuallyDrop::new(ModelWeights::F32(weights)),
         _storage: ManuallyDrop::new(None),
+        cpu_weight_load_report: CpuWeightLoadReport::default(),
     }
 }
 
@@ -1177,7 +1178,7 @@ fn build_rope_capacity_test_model() -> QwenModel {
         2,
     );
     model.tokenizer = Box::new(TwoTokenTokenizer);
-    model.weights = ManuallyDrop::new(QwenWeights {
+    model.weights = ManuallyDrop::new(ModelWeights::F32(QwenWeights {
         embed_tokens: lattice_weights::Tensor2D {
             data: &EMBED_TOKENS,
             rows: 2,
@@ -1189,7 +1190,7 @@ fn build_rope_capacity_test_model() -> QwenModel {
             len: 2,
         },
         layers: Vec::new(),
-    });
+    }));
     model
 }
 
@@ -1734,11 +1735,11 @@ fn build_forward_test_model() -> QwenModel {
     };
     model.rope = RopeTable::new(2, 8, 10_000.0);
     model.tokenizer = Box::new(ForwardFixtureTokenizer);
-    model.weights = ManuallyDrop::new(QwenWeights {
+    model.weights = ManuallyDrop::new(ModelWeights::F32(QwenWeights {
         embed_tokens: tensor(&EMBEDDINGS, 4, 4).into(),
         norm_weight: norm(&NORM),
         layers: vec![layer.clone(), layer],
-    });
+    }));
     model
 }
 
@@ -2049,26 +2050,21 @@ fn profiled_forward_matches_base_ordinary_bits() {
     }
 }
 
+mod forward_buffers;
+
 #[test]
 fn profiled_short_prefill_ignores_retained_buffer_tails() {
     let model = build_forward_test_model();
     let (long_ids, long_len) = model.tokenize_for_embedding("four").unwrap();
     model.forward_profiled(&long_ids, long_len, &mut ProfileTimings::default());
-    {
-        let mut buffers = model.buffers.lock().unwrap();
-        buffers.hidden[4..].fill(f32::NAN);
-        buffers.residual[4..].fill(f32::NAN);
-        buffers.qkv_buf[8..].fill(f32::NAN);
-        buffers.q_buf[4..].fill(f32::NAN);
-        buffers.k_buf[2..].fill(f32::NAN);
-        buffers.v_buf[2..].fill(f32::NAN);
-        buffers.attn_out[4..].fill(f32::NAN);
-        buffers.gate_up_buf[12..].fill(f32::NAN);
-        buffers.gate_buf[6..].fill(f32::NAN);
-        buffers.up_buf[6..].fill(f32::NAN);
-        buffers.ffn_out[4..].fill(f32::NAN);
-    }
     for text in ["one", "two", "one"] {
+        {
+            let mut buffers = model.buffers.lock().unwrap();
+            buffers.hidden[4..].fill(f32::NAN);
+            buffers.residual[4..].fill(f32::NAN);
+            buffers.projected.fill(f32::NAN);
+            buffers.scattered.fill(f32::NAN);
+        }
         let (ids, seq_len) = model.tokenize_for_embedding(text).unwrap();
         let expected = forward_reference(text);
         assert_eq!(ids.as_slice(), expected.ids);
@@ -2078,6 +2074,12 @@ fn profiled_short_prefill_ignores_retained_buffer_tails() {
         assert_matches_reference(&actual, expected.final_hidden);
         assert_same_bits(&actual, &build_forward_test_model().forward(&ids, seq_len));
         assert_eq!(layers.len(), 2);
+        let buffers = model.buffers.lock().unwrap();
+        for work in [&buffers.projected, &buffers.scattered] {
+            let (active, tail) = work.split_at(seq_len * 12);
+            assert!(active.iter().all(|x| x.is_finite()));
+            assert!(tail.iter().all(|x| x.is_nan()), "retained tail");
+        }
     }
 }
 
@@ -2229,6 +2231,8 @@ fn identified_full_metal_reports_actual_backend() {
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod drop_order;
+
+mod cpu_weight_store;
 
 mod cache_identity {
     use super::*;
@@ -2969,6 +2973,7 @@ fn single_file_load_holds_one_copy_of_fused_projections() {
     std::fs::write(root.join("model.safetensors"), bytes).unwrap();
 
     let model = QwenModel::from_directory(root).unwrap();
-    assert_eq!(model.weights.layers.len(), 1);
-    crate::weight_loading::tests::assert_projection_views_alias_fused(&model.weights);
+    let weights = model.weights().unwrap();
+    assert_eq!(weights.layers.len(), 1);
+    crate::weight_loading::tests::assert_projection_views_alias_fused(weights);
 }

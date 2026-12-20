@@ -87,6 +87,12 @@ divergence.rs, barycenter.rs, online_drift.rs, etc.). The embedding crate (`crat
 not import `crates/transport/`; wiring drift detection into the embedding pipeline remains
 a future step.
 
+## Implementation status (2026-12-15)
+
+The embedding crate lists `lattice-transport` as a [development dependency](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/Cargo.toml#L106-L120). Its [drift test](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/tests/embed_drift_baseline.rs#L28-L58) calls `detect_drift_records` on reference and current records.
+
+The sharded LRU cache [takes a write lock on lookup](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/cache.rs#L59-L65) to update recency.
+
 ## Consequences
 
 - `ml/embed` is the only crate that imports `ml/inference`.

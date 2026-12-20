@@ -10,6 +10,8 @@
 //! - Regularization configuration
 //! - Metrics tracking
 
+use std::sync::mpsc::{self, Receiver, Sender};
+
 use lattice_tune::{
     Checkpoint, Dataset, DatasetConfig, EarlyStopping, EpochMetrics, IntentLabels, LRSchedule,
     LoggingCallback, OptimizerConfig, RegularizationConfig, TrainingCallback, TrainingConfig,
@@ -126,12 +128,20 @@ fn test_training_basic_execution_fails_closed() {
 
 #[test]
 fn test_training_empty_dataset_fails() {
-    let config = TrainingConfig::quick();
-    let mut trainer = TrainingLoop::new(config).unwrap();
-    let mut dataset = Dataset::new();
-
-    let result = trainer.train(&mut dataset);
-    assert!(result.is_err());
+    let validation_only = TrainingConfig::quick().val_split(1.0);
+    for (config, mut data) in [
+        (TrainingConfig::quick(), Dataset::new()),
+        (TrainingConfig::default(), make_dataset(1, 3, 64)),
+        (validation_only, make_dataset(2, 3, 64)),
+    ] {
+        let mut trainer = TrainingLoop::new(config).unwrap();
+        let events = record_callbacks(&mut trainer);
+        let error = trainer.train(&mut data).unwrap_err();
+        assert!(matches!(error, TuneError::Dataset(_)));
+        assert!(events.try_recv().is_err());
+        assert_eq!(trainer.state().global_step, 0);
+        assert!(trainer.metrics().history.is_empty());
+    }
 }
 
 #[test]
@@ -331,52 +341,41 @@ fn test_checkpoint_resume() {
 // Callback Tests
 // ============================================================================
 
-/// Custom callback for testing
-struct TestCallback {
-    train_start_called: bool,
-    train_end_called: bool,
-    epochs_started: usize,
-    epochs_ended: usize,
-    batches_started: usize,
-    batches_ended: usize,
+struct Recorder(Sender<&'static str>);
+
+fn record_callbacks(trainer: &mut TrainingLoop) -> Receiver<&'static str> {
+    let (sender, events) = mpsc::channel();
+    trainer.add_callback(Box::new(Recorder(sender)));
+    events
 }
 
-impl TestCallback {
-    fn new() -> Self {
-        Self {
-            train_start_called: false,
-            train_end_called: false,
-            epochs_started: 0,
-            epochs_ended: 0,
-            batches_started: 0,
-            batches_ended: 0,
-        }
-    }
-}
-
-impl TrainingCallback for TestCallback {
-    fn on_train_start(&mut self, _config: &TrainingConfig) {
-        self.train_start_called = true;
+impl TrainingCallback for Recorder {
+    fn on_train_start(&mut self, _: &TrainingConfig) {
+        self.0.send("train_start").unwrap();
     }
 
-    fn on_train_end(&mut self, _metrics: &TrainingMetrics) {
-        self.train_end_called = true;
+    fn on_train_end(&mut self, _: &TrainingMetrics) {
+        self.0.send("train_end").unwrap();
     }
 
-    fn on_epoch_start(&mut self, _epoch: usize) {
-        self.epochs_started += 1;
+    fn on_epoch_start(&mut self, _: usize) {
+        self.0.send("epoch_start").unwrap();
     }
 
-    fn on_epoch_end(&mut self, _epoch: usize, _metrics: &EpochMetrics) {
-        self.epochs_ended += 1;
+    fn on_epoch_end(&mut self, _: usize, _: &EpochMetrics) {
+        self.0.send("epoch_end").unwrap();
     }
 
-    fn on_batch_start(&mut self, _batch_idx: usize) {
-        self.batches_started += 1;
+    fn on_batch_start(&mut self, _: usize) {
+        self.0.send("batch_start").unwrap();
     }
 
-    fn on_batch_end(&mut self, _batch_idx: usize, _loss: f32) {
-        self.batches_ended += 1;
+    fn on_batch_end(&mut self, _: usize, _: f32) {
+        self.0.send("batch_end").unwrap();
+    }
+
+    fn on_checkpoint(&mut self, _: &Checkpoint) {
+        self.0.send("checkpoint").unwrap();
     }
 }
 
@@ -384,15 +383,12 @@ impl TrainingCallback for TestCallback {
 fn test_callback_invocation() {
     let config = TrainingConfig::quick().epochs(2).batch_size(10);
     let mut trainer = TrainingLoop::new(config).unwrap();
-
-    let callback = Box::new(TestCallback::new());
-    trainer.add_callback(callback);
+    let events = record_callbacks(&mut trainer);
 
     let mut dataset = make_dataset(30, 3, 64);
     assert_training_unimplemented(trainer.train(&mut dataset));
-
-    // Verify callbacks were called (we can't access internal state,
-    // but this verifies no panics during callback invocation)
+    let expected = ["train_start", "epoch_start", "batch_start"];
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);
 }
 
 #[test]

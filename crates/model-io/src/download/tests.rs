@@ -59,6 +59,29 @@ fn cache_presence_requires_each_models_tokenizer() {
             has_cached_model_files(&directory),
             "{name}: correct tokenizer alone"
         );
+        for file in ["model.safetensors", required] {
+            let marker = directory.join(file);
+            std::fs::remove_file(&marker).unwrap();
+            std::fs::create_dir(&marker).unwrap();
+            assert!(
+                !has_cached_model_files(&directory),
+                "{name}: {file} is a directory"
+            );
+            assert!(matches!(
+                ensure_model_files_inner(name, root.path(), true),
+                Err(InferenceError::ModelNotFound(_))
+            ));
+            std::fs::remove_dir(&marker).unwrap();
+            std::fs::write(&marker, []).unwrap();
+            assert!(has_cached_model_files(&directory), "{name}: empty {file}");
+            #[cfg(unix)]
+            {
+                let target = marker.with_extension("target");
+                std::fs::rename(&marker, &target).unwrap();
+                std::os::unix::fs::symlink(&target, &marker).unwrap();
+                assert!(has_cached_model_files(&directory), "{name}: linked {file}");
+            }
+        }
         std::fs::remove_file(directory.join("model.safetensors")).unwrap();
         assert!(
             !has_cached_model_files(&directory),
@@ -682,6 +705,34 @@ fn partial_cache_rejects_corrupt_model_before_tokenizer_fetch() {
     assert!(!model_path.exists());
     assert!(!model_dir.join("vocab.txt").exists());
     assert_download_entries(&model_dir, &[download_lock_path(&model_path).unwrap()]);
+}
+
+#[cfg(all(feature = "download", not(target_arch = "wasm32")))]
+#[test]
+fn partial_cache_rejects_non_files_before_repair() {
+    let name = "all-minilm-l6-v2";
+    for (invalid, other) in [
+        ("vocab.txt", "model.safetensors"),
+        ("model.safetensors", "vocab.txt"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(name);
+        let marker = dir.join(invalid);
+        let peer = dir.join(other);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(&peer, b"corrupt").unwrap();
+        let before = sha256_hex(&peer).unwrap();
+        let mut called = false;
+        let result = ensure_partial_cache_with(name, &dir, fixture_checksums(), |_, _, _| {
+            called = true;
+            Ok(())
+        });
+        assert!(!called, "repair started with a directory at {invalid}");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&marker.display().to_string()), "{error}");
+        assert!(marker.is_dir());
+        assert_eq!(sha256_hex(&peer).unwrap(), before);
+    }
 }
 
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
@@ -1888,6 +1939,58 @@ const FIXTURE_SNAPSHOT: Snapshot = Snapshot {
 };
 
 #[test]
+fn snapshot_presence_requires_every_pinned_file() {
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    for snapshot in SNAPSHOTS {
+        let slug = snapshot.slug;
+        let dir = root.path().join(slug);
+        fs::create_dir(&dir).unwrap();
+        for &(name, _, _) in snapshot.files {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        assert!(has_cached_model_files(&dir), "{slug}");
+        assert_eq!(pinned_tokenizer_filename(&dir), None);
+        assert!(canonical_model_name(slug).is_err());
+        let extra = dir.join("extra.part");
+        fs::write(&extra, []).unwrap();
+        assert!(has_cached_model_files(&dir), "{slug} with extra file");
+        for &(name, _, _) in snapshot.files {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} missing {name}");
+            fs::create_dir(&path).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} directory {name}");
+            fs::remove_dir(&path).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let marker = dir.join("config.json");
+            fs::remove_file(&marker).unwrap();
+            std::os::unix::fs::symlink("extra.part", marker).unwrap();
+            assert!(has_cached_model_files(&dir), "{slug} file link");
+            fs::remove_file(&extra).unwrap();
+            assert!(!has_cached_model_files(&dir), "{slug} broken link");
+            fs::write(extra, []).unwrap();
+        }
+        let copy = root.path().join(format!("{slug}-copy"));
+        fs::rename(&dir, &copy).unwrap();
+        assert!(!has_cached_model_files(&copy));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = slug.as_bytes().to_vec();
+            name.push(0xff);
+            let path = root.path().join(std::ffi::OsString::from_vec(name));
+            fs::rename(copy, &path).unwrap();
+            assert!(!has_cached_model_files(&path));
+        }
+    }
+}
+
+#[test]
 fn snapshot_catalog_is_closed() {
     for slug in [
         "",
@@ -1902,6 +2005,10 @@ fn snapshot_catalog_is_closed() {
             ensure_pinned_snapshot(slug),
             Err(InferenceError::UnsupportedModel(_))
         ));
+        assert!(matches!(
+            cached_pinned_snapshot(slug),
+            Err(InferenceError::UnsupportedModel(_))
+        ));
     }
     let mut slugs = std::collections::HashSet::new();
     for model in SNAPSHOTS {
@@ -1912,6 +2019,9 @@ fn snapshot_catalog_is_closed() {
         for &(name, bytes, digest) in model.files {
             assert!(files.insert(name));
             assert_eq!(Path::new(name).file_name().unwrap(), name);
+            if name.ends_with(".safetensors") {
+                assert!(!name.contains(['/', '\\']), "{name}");
+            }
             assert!(bytes > 0);
             assert_eq!(digest.len(), 64);
             assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -1966,6 +2076,7 @@ fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
     std::fs::write(&model, MODEL_FIXTURE).unwrap();
     assert!(FIXTURE_SNAPSHOT.cached(&dir, true).is_err());
     std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
     assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
 
     let finder = dir.join(".DS_Store");
@@ -2230,52 +2341,82 @@ fn snapshot_redirects_are_checked_before_connecting() {
         run(url, "never", false);
     }
     let cdn = "https://us.aws.cdn.hf.co/file";
-    for ip in [
-        "10.0.0.1",
-        "100.64.0.1",
-        "172.31.255.255",
-        "::ffff:127.0.0.1",
-        "::127.0.0.1",
-        "64:ff9b::7f00:1",
-        "64:ff9b:1:101::1",
-        "64:ff9b:1::808:808",
-        "2002:a00:1::",
-        "fc00::1",
-        "::",
-        "::1",
-        "ff02::1",
-        "fe80::1",
-        "192.0.0.8",
-        "192.0.2.1",
-        "192.88.99.2",
-        "169.254.0.1",
-        "198.18.0.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "224.0.0.1",
-        "0.0.0.0",
-        "2001:db8::1",
-        "2001:1::4",
-        "2001:2::1",
-        "3fff:fff::1",
-        "8.8.8.8 127.0.0.1",
-    ] {
-        run(cdn, ip, false);
+    // IANA IPv4 and IPv6 Special-Purpose Address Space, snapshot 2026-12-14.
+    // Test the enclosing blocks outside their exceptions. Retired blocks and
+    // Teredo have no affirmative global flag and stay excluded.
+    let registry = [
+        ("0.0.0.1", false),            // 0.0.0.0/8 Current network (RFC 791)
+        ("0.0.0.0", false),            // 0.0.0.0/32 Current host (RFC 1122)
+        ("10.0.0.1", false),           // 10.0.0.0/8 Private (RFC 1918)
+        ("100.64.0.1", false),         // 100.64.0.0/10 Shared (RFC 6598)
+        ("127.0.0.1", false),          // 127.0.0.0/8 Loopback (RFC 1122)
+        ("169.254.0.1", false),        // 169.254.0.0/16 Link local (RFC 3927)
+        ("172.31.255.255", false),     // 172.16.0.0/12 Private (RFC 1918)
+        ("192.0.0.11", false),         // 192.0.0.0/24 IETF protocols (RFC 6890)
+        ("192.0.0.1", false),          // 192.0.0.0/29 Service continuity (RFC 7335)
+        ("192.0.0.8", false),          // 192.0.0.8/32 Dummy address (RFC 7600)
+        ("192.0.0.9", true),           // 192.0.0.9/32 PCP anycast (RFC 7723)
+        ("192.0.0.10", true),          // 192.0.0.10/32 TURN anycast (RFC 8155)
+        ("192.0.0.170", false),        // 192.0.0.170/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.0.171", false),        // 192.0.0.171/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.2.1", false),          // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+        ("192.31.196.1", true),        // 192.31.196.0/24 AS112 (RFC 7535)
+        ("192.52.193.1", true),        // 192.52.193.0/24 AMT (RFC 7450)
+        ("192.88.99.1", false),        // 192.88.99.0/24 Retired 6to4 relay (RFC 7526)
+        ("192.88.99.2", false),        // 192.88.99.2/32 6a44 relay (RFC 6751)
+        ("192.168.0.1", false),        // 192.168.0.0/16 Private (RFC 1918)
+        ("192.175.48.1", true),        // 192.175.48.0/24 AS112 delegation (RFC 7534)
+        ("198.18.0.1", false),         // 198.18.0.0/15 Benchmarking (RFC 2544)
+        ("198.51.100.1", false),       // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+        ("203.0.113.1", false),        // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
+        ("240.0.0.1", false),          // 240.0.0.0/4 Reserved (RFC 1112)
+        ("255.255.255.255", false),    // 255.255.255.255/32 Limited broadcast (RFC 8190, 919)
+        ("::1", false),                // ::1/128 Loopback (RFC 4291)
+        ("::", false),                 // ::/128 Unspecified (RFC 4291)
+        ("64:ff9b:1:101::1", false),   // 64:ff9b:1::/48 Local translation (RFC 8215)
+        ("64:ff9b:1::808:808", false), // A public tail cannot identify the translation prefix.
+        ("100::1", false),             // 100::/64 Discard (RFC 6666)
+        ("100:0:0:1::1", false),       // 100:0:0:1::/64 Dummy prefix (RFC 9780)
+        ("2001:1::4", false),          // 2001::/23 IETF protocols (RFC 2928)
+        ("2001::1", false),            // 2001::/32 Teredo (RFC 4380, 8190)
+        ("2001:1::1", true),           // 2001:1::1/128 PCP anycast (RFC 7723)
+        ("2001:1::2", true),           // 2001:1::2/128 TURN anycast (RFC 8155)
+        ("2001:1::3", true),           // 2001:1::3/128 DNS-SD anycast (RFC 9665)
+        ("2001:2::1", false),          // 2001:2::/48 Benchmarking (RFC 5180, erratum 1752)
+        ("2001:3::1", true),           // 2001:3::/32 AMT (RFC 7450)
+        ("2001:4:112::1", true),       // 2001:4:112::/48 AS112 (RFC 7535)
+        ("2001:10::1", false),         // 2001:10::/28 Retired ORCHID (RFC 4843)
+        ("2001:20::1", true),          // 2001:20::/28 ORCHIDv2 (RFC 7343)
+        ("2001:3f::1", true),          // 2001:30::/28 Drone IDs (RFC 9374)
+        ("2001:db8::1", false),        // 2001:db8::/32 Documentation (RFC 3849)
+        ("2620:4f:8000::1", true),     // 2620:4f:8000::/48 AS112 delegation (RFC 7534)
+        ("3fff:fff::1", false),        // 3fff::/20 Documentation (RFC 9637)
+        ("5f00::1", false),            // 5f00::/16 SRv6 (RFC 9602)
+        ("fc00::1", false),            // fc00::/7 Unique local (RFC 4193, 8190)
+        ("fe80::1", false),            // fe80::/10 Link local (RFC 4291)
+    ];
+    // ADR-103 uses the embedded IPv4 decision even when the outer flag is
+    // false (mapped), true (well-known NAT64) or unspecified (6to4).
+    // The compatible form is covered by the same rule outside the registry.
+    let embedded = [
+        ("::ffff:127.0.0.1", false), // ::ffff:0:0/96 IPv4-mapped (RFC 4291)
+        ("::ffff:8.8.8.8", true),
+        ("::127.0.0.1", false), // ::/96 IPv4-compatible (RFC 4291)
+        ("::8.8.8.8", true),
+        ("64:ff9b::7f00:1", false), // 64:ff9b::/96 NAT64 (RFC 6052)
+        ("64:ff9b::808:808", true),
+        ("2002:a00:1::", false), // 2002::/16 6to4 (RFC 3056)
+        ("2002:808:808::", true),
+    ];
+    for (ip, allowed) in registry.into_iter().chain(embedded) {
+        assert_eq!(global_unicast(ip.parse().unwrap()), allowed, "{ip}");
+        run(cdn, ip, allowed);
     }
-    for ip in [
-        "1.1.1.1",
-        "::ffff:8.8.8.8",
-        "::8.8.8.8",
-        "2002:808:808::",
-        "64:ff9b::808:808",
-        "192.0.0.9",
-        "2606:4700:4700::1111",
-        "2001:3::1",
-        "2001:20::1",
-        "2001:3f::1",
-    ] {
-        run(cdn, ip, true);
-    }
+    run(cdn, "224.0.0.1", false);
+    run(cdn, "ff02::1", false);
+    run(cdn, "8.8.8.8 127.0.0.1", false);
+    run(cdn, "1.1.1.1", true);
+    run(cdn, "2606:4700:4700::1111", true);
     run("https://HF.CO:443/file", "8.8.8.8", true);
     run("https://cdn.huggingface.co/file", "1.1.1.1", true);
 }

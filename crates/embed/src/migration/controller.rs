@@ -53,40 +53,33 @@ impl MigrationController {
         }
     }
 
-    /// Record that `newly_processed` embeddings were completed.
+    /// Record completed embeddings, retaining any representable overshoot.
+    ///
+    /// Returns [`MigrationError::InvalidTransition`] outside `InProgress` or
+    /// [`MigrationError::ProgressOverflow`] if the sum would overflow.
     pub fn record_progress(&mut self, newly_processed: usize) -> Result<(), MigrationError> {
-        match &self.state {
-            MigrationState::InProgress {
-                processed,
-                total,
-                skipped,
-            } => {
-                let new_processed = processed + newly_processed;
-                let effective_total = total.saturating_sub(*skipped);
-                if new_processed >= effective_total {
-                    let duration = self
-                        .started_at
-                        .map(|s| s.elapsed().as_secs_f64())
-                        .unwrap_or(0.0);
-                    self.state = MigrationState::Completed {
-                        processed: new_processed,
-                        skipped: *skipped,
-                        duration_secs: duration,
-                    };
-                } else {
-                    self.state = MigrationState::InProgress {
-                        processed: new_processed,
-                        total: *total,
-                        skipped: *skipped,
-                    };
-                }
-                Ok(())
-            }
-            other => Err(MigrationError::InvalidTransition {
-                from: format!("{other:?}"),
+        let MigrationState::InProgress {
+            processed,
+            total,
+            skipped,
+        } = &mut self.state
+        else {
+            return Err(MigrationError::InvalidTransition {
+                from: format!("{:?}", self.state),
                 to: "InProgress (progress)".to_string(),
-            }),
+            });
+        };
+        *processed = super::checked_progress(*processed, newly_processed)?;
+        if *processed >= total.saturating_sub(*skipped) {
+            self.state = MigrationState::Completed {
+                processed: *processed,
+                skipped: *skipped,
+                duration_secs: self
+                    .started_at
+                    .map_or(0.0, |start| start.elapsed().as_secs_f64()),
+            };
         }
+        Ok(())
     }
 
     /// Record a non-fatal error during processing.
