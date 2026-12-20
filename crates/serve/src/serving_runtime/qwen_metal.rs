@@ -323,13 +323,28 @@ impl ServingRuntime for QwenMetalRuntime {
 /// whole row. On the batched prefill a prefix ending off the model's chunk grid, or a
 /// one-token continuation, can change the scores by rounding; a model that steps every
 /// token, one with MoE layers and an active adapter, scores the same either way.
+///
+/// The prefix is kept only when it spares the rows after the first at least
+/// `MIN_SCORING_PREFIX_SAVING` prefill tokens in total; below that, the separate
+/// prefix prefill and the state snapshot and restore it needs cost more than the
+/// tokens it saves, and every row is prefilled whole.
 fn kept_scoring_prefix_len(shared: usize, alignment: usize, row_lens: &[usize]) -> usize {
     let mut kept = shared - shared % alignment;
     while kept > 0 && row_lens.contains(&(kept + 1)) {
         kept -= alignment;
     }
+    let saved = kept.saturating_mul(row_lens.len().saturating_sub(1));
+    if saved < MIN_SCORING_PREFIX_SAVING {
+        return 0;
+    }
     kept
 }
+
+/// Measured on an Apple M4 with a 0.8B decider: a 32-token prefix shared by two
+/// rows (32 tokens saved) made the request 2.8% slower than prefilling both rows
+/// whole, while 64 or more saved tokens made it faster at every row count and
+/// prefix length measured.
+const MIN_SCORING_PREFIX_SAVING: usize = 64;
 
 #[cfg(test)]
 mod tests {
@@ -339,10 +354,20 @@ mod tests {
     fn the_kept_scoring_prefix_ends_on_the_grid_and_leaves_no_one_token_row() {
         assert_eq!(kept_scoring_prefix_len(70, 32, &[100, 90]), 64);
         assert_eq!(kept_scoring_prefix_len(64, 32, &[64, 80]), 64);
-        assert_eq!(kept_scoring_prefix_len(70, 32, &[65, 90]), 32);
-        assert_eq!(kept_scoring_prefix_len(33, 32, &[33, 40]), 0);
+        assert_eq!(kept_scoring_prefix_len(70, 32, &[65, 90, 80]), 32);
+        assert_eq!(kept_scoring_prefix_len(33, 32, &[33, 40, 50]), 0);
         assert_eq!(kept_scoring_prefix_len(31, 32, &[40, 50]), 0);
         assert_eq!(kept_scoring_prefix_len(0, 32, &[1, 2]), 0);
+    }
+
+    #[test]
+    fn a_kept_prefix_that_saves_fewer_than_64_tokens_is_dropped() {
+        assert_eq!(kept_scoring_prefix_len(40, 32, &[45, 50]), 0);
+        assert_eq!(kept_scoring_prefix_len(70, 32, &[65, 90]), 0);
+        assert_eq!(kept_scoring_prefix_len(40, 32, &[45, 50, 60]), 32);
+        assert_eq!(kept_scoring_prefix_len(64, 32, &[70, 80]), 64);
+        assert_eq!(kept_scoring_prefix_len(251, 32, &[260, 270]), 224);
+        assert_eq!(kept_scoring_prefix_len(64, 32, &[70]), 0);
     }
 
     #[test]
