@@ -4,11 +4,12 @@ use syn::visit::{self, Visit};
 use syn::{Expr, Item, Meta, Pat, Stmt};
 
 const SOURCE: &str = include_str!("../examples/bench_gemm_shapes.rs");
-const HELPERS: [&str; 5] = [
+const HELPERS: [&str; 6] = [
     "clock_warmup",
     "run_matmul_bt",
     "run_q4_tiled",
     "run_f32_sg",
+    "run_live_pair",
     "run_attention",
 ];
 
@@ -111,10 +112,10 @@ struct Audit {
     nested_fn: usize,
     error: bool,
     run_calls: usize,
-    helpers: [usize; 5],
-    closures: [usize; 5],
-    timings: [usize; 5],
-    dispatches: [usize; 5],
+    helpers: [usize; 6],
+    closures: [usize; 6],
+    timings: [usize; 6],
+    dispatches: [usize; 6],
     // new buffer, new encoder, callback, end, commit, wait
     timed_work: [usize; 6],
 }
@@ -396,10 +397,10 @@ fn check(source: &str) -> Result<(), &'static str> {
     }
     if audit.error
         || audit.run_calls != 1
-        || audit.helpers != [1, 1, 1, 1, 1]
-        || audit.closures != [1, 1, 1, 1, 1]
-        || audit.timings != [1, 2, 2, 2, 2]
-        || audit.dispatches != [1, 1, 1, 1, 1]
+        || audit.helpers != [1, 1, 1, 1, 1, 1]
+        || audit.closures != [1, 1, 1, 1, 1, 1]
+        || audit.timings != [1, 2, 2, 2, 2, 2]
+        || audit.dispatches != [1, 1, 1, 1, 1, 1]
         || audit.timed_work != [1, 1, 1, 1, 1, 1]
     {
         return Err("work chain");
