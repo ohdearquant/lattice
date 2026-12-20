@@ -27,6 +27,7 @@ use crate::model::qwen35::{
 };
 use crate::weights::q8_weights::{validate_cfg_len, validate_gdn_shapes};
 use lattice_arch::qwen35_config::Qwen35Config;
+use lattice_compute::forward::cpu::q8_neon::Q8Activation;
 use lattice_compute::forward::cpu::{elementwise_mul, silu_inplace};
 use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
@@ -433,38 +434,27 @@ fn gdn_step_q8_neon(
 
     gdn_scratch.ensure_capacity(qkv_dim, output_dim, value_heads, key_dim, value_dim);
 
-    // 1. Projections (Q8 NEON) — zero allocations after warmup
-    matmul_q8_neon_into(
-        input,
+    assert_eq!(input.len(), hidden, "x.len() must equal k");
+    let activation = Q8Activation::quantize(input, x_q_scratch);
+    activation.project(
         &weights.in_proj_qkv_packed,
         qkv_dim,
-        hidden,
-        &mut gdn_scratch.qkv_proj[..qkv_dim],
-        x_q_scratch,
+        &mut gdn_scratch.qkv_proj,
     );
-    matmul_q8_neon_into(
-        input,
+    activation.project(
         &weights.in_proj_z_packed,
         output_dim,
-        hidden,
-        &mut gdn_scratch.z_proj[..output_dim],
-        x_q_scratch,
+        &mut gdn_scratch.z_proj,
     );
-    matmul_q8_neon_into(
-        input,
+    activation.project(
         &weights.in_proj_b_packed,
         value_heads,
-        hidden,
-        &mut gdn_scratch.beta_proj[..value_heads],
-        x_q_scratch,
+        &mut gdn_scratch.beta_proj,
     );
-    matmul_q8_neon_into(
-        input,
+    activation.project(
         &weights.in_proj_a_packed,
         value_heads,
-        hidden,
-        &mut gdn_scratch.alpha_proj[..value_heads],
-        x_q_scratch,
+        &mut gdn_scratch.alpha_proj,
     );
 
     // sigmoid(beta) in place
@@ -622,14 +612,8 @@ fn full_attention_step_q8_neon(
 
     // Q projection produces [Q, gate] interleaved per head
     let q_proj_dim = 2 * q_dim;
-    matmul_q8_neon_into(
-        &scratch.input_tmp[..hidden],
-        &weights.q_proj_packed,
-        q_proj_dim,
-        hidden,
-        &mut scratch.q_and_gate[..q_proj_dim],
-        &mut scratch.x_q_scratch,
-    );
+    let activation = Q8Activation::quantize(&scratch.input_tmp[..hidden], &mut scratch.x_q_scratch);
+    activation.project(&weights.q_proj_packed, q_proj_dim, &mut scratch.q_and_gate);
 
     // Scatter per-head: each head has [Q_h, gate_h] of size head_dim*2
     for h in 0..num_q_heads {
@@ -641,23 +625,8 @@ fn full_attention_step_q8_neon(
             .copy_from_slice(&scratch.q_and_gate[src + head_dim..src + head_dim * 2]);
     }
 
-    // K and V projections — write directly into scratch buffers
-    matmul_q8_neon_into(
-        &scratch.input_tmp[..hidden],
-        &weights.k_proj_packed,
-        kv_dim,
-        hidden,
-        &mut scratch.k_buf[..kv_dim],
-        &mut scratch.x_q_scratch,
-    );
-    matmul_q8_neon_into(
-        &scratch.input_tmp[..hidden],
-        &weights.v_proj_packed,
-        kv_dim,
-        hidden,
-        &mut scratch.v_buf[..kv_dim],
-        &mut scratch.x_q_scratch,
-    );
+    activation.project(&weights.k_proj_packed, kv_dim, &mut scratch.k_buf);
+    activation.project(&weights.v_proj_packed, kv_dim, &mut scratch.v_buf);
 
     // Per-head QK-norm (Qwen3.5 RMSNorm: 1 + gamma, f32 norms)
     for h in 0..num_q_heads {
@@ -801,23 +770,9 @@ fn full_attention_step_q8_neon(
 fn ffn_step_q8_neon(common: &Q8NeonCommonWeights, scratch: &mut ForwardScratch, hidden: usize) {
     let inter = common.gate_proj_rows;
 
-    // gate and up projections — write directly into scratch, reuse x_q_scratch
-    matmul_q8_neon_into(
-        &scratch.ffn_out[..hidden],
-        &common.gate_proj_packed,
-        inter,
-        hidden,
-        &mut scratch.gate_buf[..inter],
-        &mut scratch.x_q_scratch,
-    );
-    matmul_q8_neon_into(
-        &scratch.ffn_out[..hidden],
-        &common.up_proj_packed,
-        inter,
-        hidden,
-        &mut scratch.up_buf[..inter],
-        &mut scratch.x_q_scratch,
-    );
+    let activation = Q8Activation::quantize(&scratch.ffn_out[..hidden], &mut scratch.x_q_scratch);
+    activation.project(&common.gate_proj_packed, inter, &mut scratch.gate_buf);
+    activation.project(&common.up_proj_packed, inter, &mut scratch.up_buf);
 
     // SwiGLU: silu(gate) * up
     silu_inplace(&mut scratch.gate_buf[..inter]);
