@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! lattice chat --model /path/to/model [--prompt "Hello"] [--max-tokens 256] [--temperature 0.7]
+//! lattice generate --model /path/to/model --prompt-file prompt.txt --max-tokens 256 [--raw]
 //! lattice serve --model /path/to/model [--host 127.0.0.1] [--port 8080] [--max-tokens 256]
 //! lattice doctor --model /path/to/model [--context 4096]
 //! lattice forecast --model /path/to/reverso [--input series.jsonl] [--output forecasts.jsonl]
@@ -25,6 +26,7 @@ mod diagnostics;
 mod doctor;
 mod embed;
 mod forecast;
+mod generate;
 mod list;
 mod prune_score;
 mod router;
@@ -146,6 +148,24 @@ followed by a newline on stdout."#)]
     Embed {
         #[command(flatten)]
         args: embed::Args,
+    },
+    /// Generate one response offline and write only its text to stdout
+    #[command(after_help = r#"Examples:
+  lattice generate --model /models/gemma-4-e2b-it --prompt-file prompt.txt --max-tokens 256
+  cat prompt.txt | lattice generate --model /models/gemma-4-e2b-it --prompt-file - --max-tokens 256
+
+Runs a local Gemma 4 E2B or Qwen3.5 safetensors checkpoint on the CPU and never
+downloads. The prompt becomes one user turn in the checkpoint's chat template;
+--raw passes it unchanged, with no BOS token, and Qwen3.5 requires --raw.
+Decoding is greedy by default: no top-k, top-p or min-p filter and no
+repetition penalty. Sampling with --temperature above 0 requires --seed.
+stdout carries the generated text and one newline. stderr carries one line,
+`generate: prompt_tokens=N generated_tokens=N stop_reason=R`. A prompt that
+does not fit the context window with --max-tokens exits nonzero before
+generating, with nothing on stdout."#)]
+    Generate {
+        #[command(flatten)]
+        args: generate::Args,
     },
     /// Start HTTP server with OpenAI-compatible API
     #[command(after_help = r#"Examples:
@@ -695,6 +715,7 @@ async fn main() {
             );
         }
         Command::Embed { args } => embed::run(&args).unwrap_or_else(|e| fail(&e)),
+        Command::Generate { args } => generate::run(&args).unwrap_or_else(|e| fail(&e)),
         Command::Serve {
             model,
             host,
