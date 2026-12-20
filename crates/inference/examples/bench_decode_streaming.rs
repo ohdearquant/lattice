@@ -21,6 +21,8 @@
 //!   BENCH_N                   completion tokens requested per run (default 128)
 //!   BENCH_RUNS                measured repetitions per arm (default 5)
 //!   BENCH_LONG_PROMPT_TOKENS  long-prompt length in tokens (default 1024)
+//!   BENCH_MAX_CACHE           KV cache capacity in tokens (default 4096); must
+//!                             hold the long prompt plus BENCH_N
 //!   BENCH_EXPECT_COMPACT      when set to 1 or 0, requires
 //!                             LATTICE_METAL_PATH_PROOF=1 and refuses any run
 //!                             whose decode readbacks contradict it
@@ -86,6 +88,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let n = env_usize("BENCH_N", 128)?;
     let runs = env_usize("BENCH_RUNS", 5)?;
     let long_prompt_tokens = env_usize("BENCH_LONG_PROMPT_TOKENS", 1024)?;
+    let max_cache = env_usize("BENCH_MAX_CACHE", 4096)?;
+    if long_prompt_tokens.saturating_add(n) > max_cache {
+        return Err(format!(
+            "BENCH_LONG_PROMPT_TOKENS={long_prompt_tokens} plus BENCH_N={n} exceeds \
+             BENCH_MAX_CACHE={max_cache}"
+        )
+        .into());
+    }
     let expect_compact = match std::env::var("BENCH_EXPECT_COMPACT").as_deref() {
         Err(_) => None,
         Ok("1") => Some(true),
@@ -110,13 +120,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut metal = match format {
         ModelFormat::Q4 => {
             let cfg = Qwen35Config::from_model_dir(dir)?;
-            MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, 4096)
+            MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, max_cache)
                 .map_err(|e| format!("Metal Q4 init: {e}"))?
         }
         ModelFormat::Safetensors => {
             let model = Qwen35Model::from_safetensors(dir)?;
             let cfg = model.config().clone();
-            MetalQwen35State::new(model.weights(), &cfg, 4096)
+            MetalQwen35State::new(model.weights(), &cfg, max_cache)
                 .map_err(|e| format!("Metal init: {e}"))?
         }
         _ => {
