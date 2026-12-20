@@ -191,3 +191,83 @@ fn b_rows_match_original_scalar_loop_at_small_and_large_ranks() {
         );
     }
 }
+
+#[test]
+fn a_weighted_b_entry_that_overflows_is_refused_on_every_entry_point() {
+    let a = [0.125_f32];
+    let b = [2.0_f32];
+    let layer = LoraLayer {
+        a: a.to_vec(),
+        b: b.to_vec(),
+        rank: 1,
+        d_in: 1,
+        d_out: 1,
+    };
+    let data = LoraLayerData {
+        layer_idx: 0,
+        module: "q_proj".into(),
+        a: a.to_vec(),
+        b: b.to_vec(),
+        rank: 1,
+        d_in: 1,
+        d_out: 1,
+    };
+    for weight in [f32::MAX, -f32::MAX] {
+        let expected = format!("fixture: entry 0 weight {weight} times its B factor is not finite");
+        let entries = [(&a[..], &b[..], 1, weight)];
+        assert_eq!(
+            blend_effective_weights("fixture", entries.into_iter(), 1, 1, 1)
+                .unwrap_err()
+                .message(),
+            expected
+        );
+        assert_eq!(
+            blend_layer_effective_weights("fixture", &[(&layer, weight)], 1, 1, 1)
+                .unwrap_err()
+                .message(),
+            expected
+        );
+        assert_eq!(
+            blend_layer_data_effective_weights("fixture", &[(&data, weight)], 1, 1, 1)
+                .unwrap_err()
+                .message(),
+            expected
+        );
+    }
+    let entries = [(&a[..], &b[..], 1, f32::MAX / 2.0)];
+    let half = blend_effective_weights("fixture", entries.into_iter(), 1, 1, 1).unwrap();
+    assert_eq!(half.b, [f32::MAX]);
+}
+
+#[test]
+fn the_refusal_names_the_entry_whose_weighted_b_overflows() {
+    let a0 = [1.0_f32];
+    let b0 = [1.0_f32, 1.0];
+    let a1 = [1.0_f32];
+    let b1 = [1.0_f32, 4.0];
+    let entries = [
+        (&a0[..], &b0[..], 1, 1.0),
+        (&a1[..], &b1[..], 1, f32::MAX / 2.0),
+    ];
+    let err = blend_effective_weights("fixture", entries.into_iter(), 2, 1, 2).unwrap_err();
+    assert!(
+        err.message().starts_with("fixture: entry 1 weight "),
+        "{}",
+        err.message()
+    );
+}
+
+#[test]
+fn a_non_finite_b_factor_is_refused() {
+    for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let a = [1.0_f32];
+        let b = [value];
+        let entries = [(&a[..], &b[..], 1, 1.0)];
+        let err = blend_effective_weights("fixture", entries.into_iter(), 1, 1, 1).unwrap_err();
+        assert!(
+            err.message().ends_with("is not finite"),
+            "{}",
+            err.message()
+        );
+    }
+}

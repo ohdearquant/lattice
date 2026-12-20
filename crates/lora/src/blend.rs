@@ -16,8 +16,10 @@ use crate::{
 /// # Errors
 ///
 /// Returns a validation error for rank overflow, rank-cap violations,
-/// disagreement with `rank_total`, invalid source lengths, or allocation
-/// size overflow. The caller retains its own grouping and dimension checks.
+/// disagreement with `rank_total`, invalid source lengths, allocation size
+/// overflow, or a weighted `B` entry that is not finite (a finite weight and a
+/// finite factor can still overflow). The caller retains its own grouping and
+/// dimension checks.
 pub fn blend_effective_weights<'a, I>(
     ctx: &str,
     entries: I,
@@ -131,9 +133,10 @@ fn blend_slice<T: Factor>(
 
     let mut b_blend = vec![0.0f32; b_buf_len];
     let mut col_offset = 0usize;
-    for entry in entries {
+    for (idx, entry) in entries.iter().enumerate() {
         let (_, b, r_e, eff_weight) = entry.parts();
         if r_e != 0 {
+            let mut non_finite = false;
             // Validated lengths give exactly d_out rows on both sides; the
             // checked rank sum bounds each destination column slice.
             for (dst, src) in b_blend
@@ -141,8 +144,15 @@ fn blend_slice<T: Factor>(
                 .zip(b.chunks_exact(r_e))
             {
                 for (output, value) in dst[col_offset..col_offset + r_e].iter_mut().zip(src) {
-                    *output = eff_weight * *value;
+                    let weighted = eff_weight * *value;
+                    non_finite |= !weighted.is_finite();
+                    *output = weighted;
                 }
+            }
+            if non_finite {
+                return Err(LoraError::Validation(format!(
+                    "{ctx}: entry {idx} weight {eff_weight} times its B factor is not finite"
+                )));
             }
         }
         col_offset += r_e;
