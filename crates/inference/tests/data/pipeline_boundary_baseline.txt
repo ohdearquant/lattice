@@ -6,6 +6,7 @@
 ../serve:src/bin/lattice/main.rs	../models/qwen35:crate::model::qwen35::test_support::tiny_zero_model_with_context
 ../serve:src/bin/lattice/prune_score.rs	../models/qwen35:crate::forward::metal_qwen35::MetalQwen35State
 ../serve:src/bin/lattice/prune_score.rs	../models/qwen35:crate::model::qwen35::eval::PerplexityConfig
+../serve:src/bin/lattice/score.rs	../models/qwen35:crate::model::qwen35::test_support::tiny_zero_model_with_context
 ../serve:src/bin/lattice/serve.rs	../models/qwen35:crate::forward::metal_qwen35::ChatMessage
 ../serve:src/bin/lattice/serve.rs	../models/qwen35:crate::forward::metal_qwen35::format_chat_template
 ../serve:src/serve/lora_registry.rs	../models/qwen35:crate::forward::metal_qwen35::blend_lora_layer_data
