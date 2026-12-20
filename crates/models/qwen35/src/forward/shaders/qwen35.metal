@@ -289,11 +289,14 @@ kernel void per_head_rms_norm(
 // Single-pass online softmax. One threadgroup per KV head processes all query heads in the
 // GQA group simultaneously. QK computed once per (query_head, cache_tile), scores stored in
 // threadgroup memory and reused for V accumulation. Q loaded once into threadgroup memory.
-// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1] — one thread per output dimension.
+// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1] — one thread per cache token in a tile,
+// and one thread per output dimension for the first HD threads.
 //
 // KVT is the KV cache element type (float for f32 path, half for f16 path).
 // float(...) casts are no-ops for float and widen half→float for the f16 path.
-#define DEFINE_DECODE_ATTENTION(NAME, KVT) \
+// HD is the head size (256 or 64). At 256 every thread owns an output dimension and the
+// `HEAD_DIM < TILE_TOKENS` guards fold away at compile time.
+#define DEFINE_DECODE_ATTENTION(NAME, KVT, HD) \
 kernel void NAME( \
     device const float* q        [[buffer(0)]], \
     device const KVT*   k_cache  [[buffer(1)]], \
@@ -311,9 +314,10 @@ kernel void NAME( \
     uint tgs  [[threads_per_threadgroup]]) \
 { \
     if (cache_len == 0) return; \
-    constexpr uint HEAD_DIM    = 256; \
+    constexpr uint HEAD_DIM    = HD; \
     constexpr uint MAX_GRP     = 8; \
     constexpr uint TILE_TOKENS = 256; \
+    static_assert(HEAD_DIM <= TILE_TOKENS, "one thread per output dimension"); \
     if (head_dim != HEAD_DIM || num_kv_heads == 0) return; \
     const uint kvh = gid; \
     if (kvh >= num_kv_heads) return; \
@@ -388,15 +392,18 @@ kernel void NAME( \
         for (uint qi = 0; qi < group_size; qi++) { \
             acc[qi] *= alpha_s[qi]; \
         } \
-        const uint d = lid; \
-        for (uint local_t = 0; local_t < tile_count; local_t++) { \
-            const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+        if (!(HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM)) { \
+            const uint d = lid; \
+            for (uint local_t = 0; local_t < tile_count; local_t++) { \
+                const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
+                for (uint qi = 0; qi < group_size; qi++) { \
+                    acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+                } \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
+    if (HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM) return; \
     for (uint qi = 0; qi < group_size; qi++) { \
         const uint qh  = qh_base + qi; \
         const float dn = l_s[qi]; \
@@ -404,8 +411,10 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_DECODE_ATTENTION(decode_attention,     float)
-DEFINE_DECODE_ATTENTION(decode_attention_f16, half)
+DEFINE_DECODE_ATTENTION(decode_attention,          float, 256)
+DEFINE_DECODE_ATTENTION(decode_attention_f16,      half,  256)
+DEFINE_DECODE_ATTENTION(decode_attention_hd64,     float, 64)
+DEFINE_DECODE_ATTENTION(decode_attention_f16_hd64, half,  64)
 
 // ===== Partitioned flash decode — partial kernel (H3) =====
 // One threadgroup per (KV head, partition). Runs the same tiled online-softmax as
@@ -416,7 +425,8 @@ DEFINE_DECODE_ATTENTION(decode_attention_f16, half)
 // Grid: [num_kv_heads, num_partitions, 1].  Threads: [256, 1, 1].
 //
 // KVT is the KV cache element type (float for f32 path, half for f16 path).
-#define DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(NAME, KVT, GROUP_CAP) \
+// HD is the head size, as in DEFINE_DECODE_ATTENTION.
+#define DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(NAME, KVT, GROUP_CAP, HD) \
 kernel void NAME( \
     device const float* q           [[buffer(0)]], \
     device const KVT*   k_cache     [[buffer(1)]], \
@@ -434,10 +444,11 @@ kernel void NAME( \
     uint3 lid3  [[thread_position_in_threadgroup]], \
     uint3 tgs3  [[threads_per_threadgroup]]) \
 { \
-    constexpr uint HEAD_DIM    = 256; \
+    constexpr uint HEAD_DIM    = HD; \
     constexpr uint MAX_GRP     = GROUP_CAP; \
     constexpr uint TILE_TOKENS = 256; \
     constexpr uint STRIDE      = HEAD_DIM + 2; \
+    static_assert(HEAD_DIM <= TILE_TOKENS, "one thread per output dimension"); \
     const uint lid          = lid3.x; \
     const uint tgs          = tgs3.x; \
     const uint kvh          = gid3.x; \
@@ -516,15 +527,18 @@ kernel void NAME( \
             threadgroup_barrier(mem_flags::mem_threadgroup); \
         } \
         for (uint qi = 0; qi < group_size; qi++) acc[qi] *= alpha_s[qi]; \
-        const uint d = lid; \
-        for (uint local_t = 0; local_t < tile_count; local_t++) { \
-            const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+        if (!(HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM)) { \
+            const uint d = lid; \
+            for (uint local_t = 0; local_t < tile_count; local_t++) { \
+                const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
+                for (uint qi = 0; qi < group_size; qi++) { \
+                    acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+                } \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
+    if (HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM) return; \
     const uint d = lid; \
     for (uint qi = 0; qi < group_size; qi++) { \
         const uint qh   = qh_base + qi; \
@@ -537,70 +551,76 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial,           float, 8)
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16,       half, 8)
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_gqa4,      float, 4)
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_gqa4,   half, 4)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial,                float, 8, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16,            half,  8, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_gqa4,           float, 4, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_gqa4,       half,  4, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_hd64,           float, 8, 64)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_hd64,       half,  8, 64)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_gqa4_hd64,      float, 4, 64)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_gqa4_hd64,  half,  4, 64)
 
 // ===== Partitioned flash decode — reduce kernel (H3) =====
 // Combines partition partial states into the final attention output.
 // Each thread lid owns output dimension d=lid; iterates over partitions in registers.
 // No threadgroup memory needed — all accumulation is per-thread.
-// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1].
-kernel void decode_attention_flash_reduce(
-    device const float* attn_partials [[buffer(0)]],
-    device float* out                 [[buffer(1)]],
-    constant uint& num_q_heads        [[buffer(2)]],
-    constant uint& num_kv_heads       [[buffer(3)]],
-    constant uint& num_partitions     [[buffer(4)]],
-    uint gid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]])
-{
-    constexpr uint HEAD_DIM = 256;
-    constexpr uint MAX_GRP  = 8;
-    constexpr uint STRIDE   = HEAD_DIM + 2; // m + l + acc[256]
-
-    if (num_kv_heads == 0) return;
-    const uint kvh = gid;
-    if (kvh >= num_kv_heads) return;
-    if ((num_q_heads % num_kv_heads) != 0) return;
-    const uint group_size = num_q_heads / num_kv_heads;
-    if (group_size == 0 || group_size > MAX_GRP) return;
-    const uint qh_base = kvh * group_size;
-    const uint d = lid; // output dimension owned by this thread
-
-    float m_acc[MAX_GRP], l_acc[MAX_GRP], acc[MAX_GRP];
-    for (uint qi = 0; qi < group_size; qi++) {
-        m_acc[qi] = -INFINITY;
-        l_acc[qi] = 0.0f;
-        acc[qi]   = 0.0f;
-    }
-
-    // Combine partitions using the same online recurrence
-    for (uint p = 0; p < num_partitions; p++) {
-        for (uint qi = 0; qi < group_size; qi++) {
-            const uint qh     = qh_base + qi;
-            const uint base   = (p * num_q_heads + qh) * STRIDE;
-            const float m_p   = attn_partials[base + 0];
-            const float l_p   = attn_partials[base + 1];
-            const float acc_d = attn_partials[base + 2 + d];
-
-            if (!isfinite(m_p)) continue; // empty partition
-
-            const float m_new = max(m_acc[qi], m_p);
-            const float a_acc = isfinite(m_acc[qi]) ? exp(m_acc[qi] - m_new) : 0.0f;
-            const float a_p   = exp(m_p - m_new);
-            l_acc[qi]  = a_acc * l_acc[qi]  + a_p * l_p;
-            acc[qi]    = a_acc * acc[qi]     + a_p * acc_d;
-            m_acc[qi]  = m_new;
-        }
-    }
-
-    for (uint qi = 0; qi < group_size; qi++) {
-        const uint qh = qh_base + qi;
-        out[qh * HEAD_DIM + d] = l_acc[qi] > 0.0f ? acc[qi] / l_acc[qi] : 0.0f;
-    }
+// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1]; threads at or past HD have no
+// output dimension and return.
+#define DEFINE_DECODE_ATTENTION_FLASH_REDUCE(NAME, HD) \
+kernel void NAME( \
+    device const float* attn_partials [[buffer(0)]], \
+    device float* out                 [[buffer(1)]], \
+    constant uint& num_q_heads        [[buffer(2)]], \
+    constant uint& num_kv_heads       [[buffer(3)]], \
+    constant uint& num_partitions     [[buffer(4)]], \
+    uint gid [[threadgroup_position_in_grid]], \
+    uint lid [[thread_position_in_threadgroup]]) \
+{ \
+    constexpr uint HEAD_DIM = HD; \
+    constexpr uint MAX_GRP  = 8; \
+    constexpr uint STRIDE   = HEAD_DIM + 2; /* m + l + acc[HEAD_DIM] */ \
+    constexpr uint THREADS  = 256; \
+    static_assert(HEAD_DIM <= THREADS, "one thread per output dimension"); \
+    if (HEAD_DIM < THREADS && lid >= HEAD_DIM) return; \
+    if (num_kv_heads == 0) return; \
+    const uint kvh = gid; \
+    if (kvh >= num_kv_heads) return; \
+    if ((num_q_heads % num_kv_heads) != 0) return; \
+    const uint group_size = num_q_heads / num_kv_heads; \
+    if (group_size == 0 || group_size > MAX_GRP) return; \
+    const uint qh_base = kvh * group_size; \
+    const uint d = lid; /* output dimension owned by this thread */ \
+    float m_acc[MAX_GRP], l_acc[MAX_GRP], acc[MAX_GRP]; \
+    for (uint qi = 0; qi < group_size; qi++) { \
+        m_acc[qi] = -INFINITY; \
+        l_acc[qi] = 0.0f; \
+        acc[qi]   = 0.0f; \
+    } \
+    /* Combine partitions using the same online recurrence */ \
+    for (uint p = 0; p < num_partitions; p++) { \
+        for (uint qi = 0; qi < group_size; qi++) { \
+            const uint qh     = qh_base + qi; \
+            const uint base   = (p * num_q_heads + qh) * STRIDE; \
+            const float m_p   = attn_partials[base + 0]; \
+            const float l_p   = attn_partials[base + 1]; \
+            const float acc_d = attn_partials[base + 2 + d]; \
+            if (!isfinite(m_p)) continue; /* empty partition */ \
+            const float m_new = max(m_acc[qi], m_p); \
+            const float a_acc = isfinite(m_acc[qi]) ? exp(m_acc[qi] - m_new) : 0.0f; \
+            const float a_p   = exp(m_p - m_new); \
+            l_acc[qi]  = a_acc * l_acc[qi]  + a_p * l_p; \
+            acc[qi]    = a_acc * acc[qi]     + a_p * acc_d; \
+            m_acc[qi]  = m_new; \
+        } \
+    } \
+    for (uint qi = 0; qi < group_size; qi++) { \
+        const uint qh = qh_base + qi; \
+        out[qh * HEAD_DIM + d] = l_acc[qi] > 0.0f ? acc[qi] / l_acc[qi] : 0.0f; \
+    } \
 }
+
+DEFINE_DECODE_ATTENTION_FLASH_REDUCE(decode_attention_flash_reduce,      256)
+DEFINE_DECODE_ATTENTION_FLASH_REDUCE(decode_attention_flash_reduce_hd64, 64)
 
 // ===== Output gating: out[i] *= sigmoid(gate[i]) =====
 kernel void sigmoid_gate(
