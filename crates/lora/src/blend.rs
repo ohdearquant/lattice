@@ -150,13 +150,8 @@ fn blend_slice<T: Factor>(
         col_offset += r_e;
     }
 
-    // One contiguous pass keeps the copy loop free of per-element checks. Every
-    // infinity and NaN has magnitude bits at or above the infinity pattern, and
-    // an integer max reduction vectorizes where a boolean fold does not.
-    let max_magnitude = b_blend
-        .iter()
-        .fold(0u32, |max, v| max.max(v.to_bits() & 0x7fff_ffff));
-    if max_magnitude >= 0x7f80_0000 {
+    // One contiguous pass keeps the copy loop free of per-element checks.
+    if !b_blend.iter().fold(true, |ok, v| ok & v.is_finite()) {
         let column = b_blend
             .iter()
             .position(|v| !v.is_finite())
