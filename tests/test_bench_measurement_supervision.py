@@ -934,7 +934,11 @@ class InventoryContract(unittest.TestCase):
             contract["rust_inventory_limitation"],
             "does not discover Rust tests, except the one tracked entry point below",
         )
-        confirmed_outside = {"crates/tune/tests/bench_backward_737.rs"}
+        confirmed_outside = {
+            "crates/embed/examples/identity_load_time.rs",
+            "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
+            "crates/tune/tests/bench_backward_737.rs",
+        }
         self.assertEqual(
             set(contract["confirmed_outside_rust_inventory"]), confirmed_outside
         )

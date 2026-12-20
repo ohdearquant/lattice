@@ -109,6 +109,15 @@ pub(crate) trait ServingRuntime {
         Some(Ok(()))
     }
 
+    /// Whether [`Self::score_option_rows`] is handed every row of a request in
+    /// one call, so the runtime can run the rows together. The default is
+    /// false: the host hands one row per call and checks for a stop between
+    /// rows. A runtime that answers true is asked to check `hung_up` itself
+    /// while it scores, since the host checks only before the call.
+    fn scores_all_rows_in_one_call(&self) -> bool {
+        false
+    }
+
     /// Score option rows: for each row, return the raw logits at the last
     /// position of its ids for its label ids, in order, as if the row were
     /// prefilled from a fresh state. A runtime may ask `hung_up` while it
@@ -147,11 +156,13 @@ impl ScoreEnd {
 }
 
 /// Score `rows` on `runtime` the way every serving host does: prepare the
-/// state the rows share once, then score one row at a time. The run stops when
-/// the caller hangs up or once `time_limit`, counted from this call, has
-/// passed. Both are checked before the preparation and before each row, and
-/// the check is handed to the runtime, which may ask it inside either. A run
-/// that stops is reported on standard error with the rows it scored.
+/// state the rows share once, then score one row at a time, or every row in
+/// one call when [`ServingRuntime::scores_all_rows_in_one_call`] says so. The
+/// run stops when the caller hangs up or once `time_limit`, counted from this
+/// call, has passed. Both are checked before the preparation and before each
+/// call, and the check is handed to the runtime, which may ask it inside
+/// either. A run that stops is reported on standard error with the rows it
+/// scored.
 pub(crate) fn score_rows_within(
     runtime: &mut dyn ServingRuntime,
     rows: &[ScoreRow],
@@ -241,6 +252,18 @@ fn score_rows_until_stopped(
     if let Err(error) = runtime.begin_option_rows(rows, stop)? {
         return Some(Err(error));
     }
+    if runtime.scores_all_rows_in_one_call() {
+        if stop() {
+            return None;
+        }
+        let logits = match runtime.score_option_rows(rows, stop)? {
+            Ok(logits) => logits,
+            Err(error) => return Some(Err(error)),
+        };
+        scored.rows = rows.len();
+        scored.tokens = rows.iter().map(|row| row.ids.len()).sum();
+        return Some(Ok(logits));
+    }
     let mut logits = Vec::with_capacity(rows.len());
     for row in rows {
         if stop() {
@@ -287,7 +310,9 @@ mod tests {
     struct SteppedRuntime {
         per_row: Duration,
         clock: Arc<std::sync::Mutex<Duration>>,
+        all_rows_in_one_call: bool,
         began: usize,
+        calls: usize,
         scored: usize,
     }
 
@@ -328,12 +353,17 @@ mod tests {
             Some(Ok(()))
         }
 
+        fn scores_all_rows_in_one_call(&self) -> bool {
+            self.all_rows_in_one_call
+        }
+
         fn score_option_rows(
             &mut self,
             rows: &[ScoreRow],
             _hung_up: &mut dyn FnMut() -> bool,
         ) -> Option<ScoreOutcome> {
             *self.clock.lock().expect("clock lock") += self.per_row;
+            self.calls += 1;
             self.scored += rows.len();
             Some(Ok(rows
                 .iter()
@@ -358,7 +388,37 @@ mod tests {
             score_rows_within(&mut runtime, &rows(3), None, &mut || false),
             ScoreEnd::Scored(Ok(vec![vec![0.0], vec![1.0], vec![2.0]]))
         );
-        assert_eq!((runtime.began, runtime.scored), (1, 3));
+        assert_eq!((runtime.began, runtime.calls, runtime.scored), (1, 3, 3));
+    }
+
+    #[test]
+    fn a_runtime_that_scores_rows_together_gets_every_row_in_one_call() {
+        let mut runtime = SteppedRuntime {
+            all_rows_in_one_call: true,
+            ..SteppedRuntime::default()
+        };
+        assert_eq!(
+            score_rows_within(&mut runtime, &rows(3), None, &mut || false),
+            ScoreEnd::Scored(Ok(vec![vec![0.0], vec![1.0], vec![2.0]]))
+        );
+        assert_eq!((runtime.began, runtime.calls, runtime.scored), (1, 1, 3));
+    }
+
+    #[test]
+    fn a_hang_up_after_the_preparation_stops_a_together_runtime_before_its_call() {
+        let mut runtime = SteppedRuntime {
+            all_rows_in_one_call: true,
+            ..SteppedRuntime::default()
+        };
+        let checks = std::cell::Cell::new(0);
+        // The first check runs before the preparation; the second, before the
+        // one scoring call, finds the caller gone.
+        let end = score_rows_within(&mut runtime, &rows(3), None, &mut || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 2
+        });
+        assert_eq!(end, ScoreEnd::HungUp);
+        assert_eq!((runtime.began, runtime.calls, runtime.scored), (1, 0, 0));
     }
 
     #[test]

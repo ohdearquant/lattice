@@ -11,19 +11,22 @@
 //!            request has more than one row and they share a prefix, and each
 //!            row that continues it is scored from a copy
 //!            (`score_option_letters_after_prefix`); any other row is scored
-//!            alone (`score_option_letters_batched`). A model the batched
-//!            prefill does not run (mixture-of-experts) builds no prefix, and
-//!            every row is scored alone, as the host does.
+//!            alone (`score_option_letters_batched`).
 //!   perrow   every row scored alone (`score_option_letters_batched`), the
 //!            path before the shared prefix.
 //!   perrow2  the same as `perrow`, run again: the control for the spread two
 //!            identical arms show on this machine.
+//!   packed   the prefix of `shared`, then every row that continues it scored
+//!            together in one call
+//!            (`score_option_rows_after_prefix_with_cancel`) and any other row
+//!            scored alone, as the CPU runtime scores a request.
 //!
-//! The three arms of one request run adjacent in time, and their order rotates
+//! The four arms of one request run adjacent in time, and their order rotates
 //! with the round, so slow drift lands on every arm. Every arm's logits are
 //! kept: each row's logits are compared across rounds bit for bit (is the arm
-//! run-to-run identical?) and between `shared` and `perrow` (largest absolute
-//! difference).
+//! run-to-run identical?), between `shared` and `perrow`, and between `shared`
+//! and `packed` (largest absolute difference, and rows whose chosen option
+//! differs).
 //!
 //! The model is loaded at the window `lattice serve` serves by default
 //! (`from_safetensors_with_options` with `DEFAULT_SERVE_MAX_CONTEXT`, or the
@@ -44,9 +47,9 @@
 //!   BENCH_MAX_ROW_TOKENS    skip a request whose rows sum to more tokens than
 //!                           this (default 16384); skipped requests are printed
 //!   BENCH_ROUNDS            measured rounds after one untimed warmup round
-//!                           (default 3); each arm takes each position in a
+//!                           (default 4); each arm takes each position in a
 //!                           request's order equally often only when this is
-//!                           a multiple of 3
+//!                           a multiple of 4
 //!   BENCH_MIN_ROWS          skip a request with fewer rows than this (default 1;
 //!                           2 keeps only requests the shared prefill can act on)
 //!   BENCH_CPU_WEIGHT_STORE  `f32` (default) or `bf16`: the store the model is
@@ -59,7 +62,7 @@
 //!   REQ req=<i> line=<n> rows=<n> shared_prefix=<n> row_tokens=<n>
 //!     input_tokens=<n> (shared_prefix is 0 for a one-row request, which the
 //!     shared arm scores alone)
-//!   RESULT round=<r> req=<i> arm=<shared|perrow|perrow2> order=<k> ms=<f>
+//!   RESULT round=<r> req=<i> arm=<shared|perrow|perrow2|packed> order=<k> ms=<f>
 //!     start_unix_ms=<n>
 //!   CHECK req=<i> shared_identical=<0|1> perrow_identical=<0|1>
 //!     perrow2_identical=<0|1> perrow_vs_perrow2_identical=<0|1>
@@ -67,14 +70,15 @@
 //!     argmax_disagree=<rows that pick a different option under `shared` than
 //!     under `perrow`>/<rows> shared_bits=<hex> perrow_bits=<hex> (FNV-1a over
 //!     the logit bits of round 0, the untimed warmup, to compare two builds bit
-//!     for bit)
+//!     for bit) packed_identical=<0|1> shared_vs_packed_max_abs=<f>
+//!     packed_argmax_disagree=<rows that pick a different option under `packed`
+//!     than under `shared`>/<rows> packed_bits=<hex>
 //!   END requests=<n> rounds=<n>
 
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use lattice_inference::InferenceError;
-use lattice_inference::model::qwen35::{Qwen35Model, shared_scoring_prefix_len};
+use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix, shared_scoring_prefix_len};
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions};
 use lattice_serve::serve::systemone::{load_decider_config, prepare_request, resolve_labels};
@@ -85,6 +89,7 @@ enum Arm {
     Shared,
     PerRow,
     PerRow2,
+    Packed,
 }
 
 impl Arm {
@@ -93,6 +98,7 @@ impl Arm {
             Self::Shared => "shared",
             Self::PerRow => "perrow",
             Self::PerRow2 => "perrow2",
+            Self::Packed => "packed",
         }
     }
 }
@@ -120,7 +126,7 @@ fn env_usize(name: &str, default: usize) -> Result<usize, String> {
 }
 
 fn score(model: &Qwen35Model, rows: &[Row], arm: Arm) -> Result<Logits, String> {
-    let prefix = if arm == Arm::Shared {
+    let prefix = if matches!(arm, Arm::Shared | Arm::Packed) {
         let pairs: Vec<(&[u32], &[u32])> = rows
             .iter()
             .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
@@ -130,7 +136,6 @@ fn score(model: &Qwen35Model, rows: &[Row], arm: Arm) -> Result<Logits, String> 
             Some(first) if rows.len() > 1 && shared > 0 => {
                 match model.prefill_scoring_prefix(&first.ids[..shared]) {
                     Ok(prefix) => Some(prefix),
-                    Err(InferenceError::UnsupportedModel(_)) => None,
                     Err(error) => return Err(format!("prefix: {error}")),
                 }
             }
@@ -139,6 +144,9 @@ fn score(model: &Qwen35Model, rows: &[Row], arm: Arm) -> Result<Logits, String> 
     } else {
         None
     };
+    if let (Arm::Packed, Some(prefix)) = (arm, &prefix) {
+        return score_packed(model, rows, prefix);
+    }
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
@@ -153,6 +161,43 @@ fn score(model: &Qwen35Model, rows: &[Row], arm: Arm) -> Result<Logits, String> 
             scores
                 .map(|scores| scores.logits)
                 .map_err(|error| format!("row {index}: {error}"))
+        })
+        .collect()
+}
+
+/// The rows that continue `prefix` scored together in one call, every other row
+/// scored alone, the logits in row order.
+fn score_packed(
+    model: &Qwen35Model,
+    rows: &[Row],
+    prefix: &ScoringPrefix,
+) -> Result<Logits, String> {
+    let continues =
+        |row: &Row| row.ids.len() > prefix.ids().len() && row.ids.starts_with(prefix.ids());
+    let pairs: Vec<(&[u32], &[u32])> = rows
+        .iter()
+        .filter(|row| continues(row))
+        .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
+        .collect();
+    let mut packed = model
+        .score_option_rows_after_prefix_with_cancel(prefix, &pairs, &mut || false)
+        .map_err(|error| format!("packed rows: {error}"))?
+        .ok_or("packed rows: cancelled with no cancel check")?
+        .into_iter();
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            if continues(row) {
+                packed
+                    .next()
+                    .map(|scores| scores.logits)
+                    .ok_or_else(|| format!("row {index}: the packed call returned too few rows"))
+            } else {
+                model
+                    .score_option_letters_batched(&row.ids, &row.labels)
+                    .map(|scores| scores.logits)
+                    .map_err(|error| format!("row {index}: {error}"))
+            }
         })
         .collect()
 }
@@ -269,7 +314,7 @@ fn run() -> Result<(), String> {
         PathBuf::from(std::env::var("BENCH_REQUESTS").map_err(|_| "BENCH_REQUESTS is required")?);
     let limit = env_usize("BENCH_LIMIT", 4)?;
     let max_row_tokens = env_usize("BENCH_MAX_ROW_TOKENS", 16384)?;
-    let rounds = env_usize("BENCH_ROUNDS", 3)?;
+    let rounds = env_usize("BENCH_ROUNDS", 4)?;
     let min_rows = env_usize("BENCH_MIN_ROWS", 1)?;
     if limit == 0 || rounds == 0 {
         return Err("BENCH_LIMIT and BENCH_ROUNDS must be at least 1".to_string());
@@ -332,9 +377,10 @@ fn run() -> Result<(), String> {
         );
     }
 
-    let arms = [Arm::Shared, Arm::PerRow, Arm::PerRow2];
-    let mut first: Vec<[Option<Logits>; 3]> = requests.iter().map(|_| [None, None, None]).collect();
-    let mut identical: Vec<[bool; 3]> = requests.iter().map(|_| [true; 3]).collect();
+    let arms = [Arm::Shared, Arm::PerRow, Arm::PerRow2, Arm::Packed];
+    let mut first: Vec<[Option<Logits>; 4]> =
+        requests.iter().map(|_| [None, None, None, None]).collect();
+    let mut identical: Vec<[bool; 4]> = requests.iter().map(|_| [true; 4]).collect();
     for round in 0..=rounds {
         for (index, request) in requests.iter().enumerate() {
             for order in 0..arms.len() {
@@ -362,7 +408,7 @@ fn run() -> Result<(), String> {
         }
     }
     for (index, kept) in first.iter().enumerate() {
-        let [Some(shared), Some(perrow), Some(perrow2)] = kept else {
+        let [Some(shared), Some(perrow), Some(perrow2), Some(packed)] = kept else {
             return Err(format!("req {index}: an arm kept no logits"));
         };
         let disagree = shared
@@ -370,10 +416,17 @@ fn run() -> Result<(), String> {
             .zip(perrow)
             .filter(|(a, b)| argmax(a) != argmax(b))
             .count();
+        let packed_disagree = shared
+            .iter()
+            .zip(packed)
+            .filter(|(a, b)| argmax(a) != argmax(b))
+            .count();
         println!(
             "CHECK req={index} shared_identical={} perrow_identical={} perrow2_identical={} \
              perrow_vs_perrow2_identical={} shared_vs_perrow_max_abs={:e} \
-             argmax_disagree={disagree}/{} shared_bits={:016x} perrow_bits={:016x}",
+             argmax_disagree={disagree}/{} shared_bits={:016x} perrow_bits={:016x} \
+             packed_identical={} shared_vs_packed_max_abs={:e} \
+             packed_argmax_disagree={packed_disagree}/{} packed_bits={:016x}",
             u8::from(identical[index][0]),
             u8::from(identical[index][1]),
             u8::from(identical[index][2]),
@@ -382,6 +435,10 @@ fn run() -> Result<(), String> {
             perrow.len(),
             bits_hash(shared),
             bits_hash(perrow),
+            u8::from(identical[index][3]),
+            max_abs(shared, packed),
+            packed.len(),
+            bits_hash(packed),
         );
     }
     println!("END requests={} rounds={rounds}", requests.len());

@@ -477,6 +477,15 @@ pub(super) fn build_trie_node(
 /// a narrower known limitation: `10` is over-rejected by the no-rewind PDA
 /// (the same safe direction as before).
 pub(super) fn compile_enum(values: &[Value]) -> Result<Vec<Alt>, SchemaError> {
+    check_enum_caps(values)?;
+    compile_enum_members(values)
+}
+
+/// Bound a mixed or non-string `enum` by its raw member count and encoded
+/// byte total before any member is compiled. A caller that narrows the enum
+/// still checks the whole member list here, so the caps apply to the schema
+/// as written, the rule the string paths follow as well.
+pub(super) fn check_enum_caps(values: &[Value]) -> Result<(), SchemaError> {
     // All-string enums are handled upstream via compile_string_type, which
     // trie-compiles the alternatives to avoid PDA ambiguity.  This path is
     // reached only for mixed-type or non-string enum values (e.g., const
@@ -515,11 +524,16 @@ pub(super) fn compile_enum(values: &[Value]) -> Result<Vec<Alt>, SchemaError> {
             )));
         }
     }
-    let alts = values
-        .iter()
-        .map(json_value_to_alt)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(alts)
+    Ok(())
+}
+
+/// Compile enum members whose whole enum already passed [`check_enum_caps`].
+/// A caller that narrows an enum passes only the surviving members, so a
+/// dropped member is never expanded into grammar symbols.
+pub(super) fn compile_enum_members<'a>(
+    members: impl IntoIterator<Item = &'a Value>,
+) -> Result<Vec<Alt>, SchemaError> {
+    members.into_iter().map(json_value_to_alt).collect()
 }
 
 /// Compile a `const` schema (a single fixed JSON value).

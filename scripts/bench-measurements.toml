@@ -18,7 +18,11 @@ rust_inventory_limitation = "does not discover Rust tests, except the one tracke
 # grammar above, Rust test targets are not globbed wholesale (most are
 # correctness, not measurement), so a test-directory measurement path is
 # tracked here by hand until it is reachable through a bounded glob.
-confirmed_outside_rust_inventory = ["crates/tune/tests/bench_backward_737.rs"]
+confirmed_outside_rust_inventory = [
+    "crates/embed/examples/identity_load_time.rs",
+    "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
+    "crates/tune/tests/bench_backward_737.rs",
+]
 
 # The exclusions below are exact for rust_inventory_grammar rather than glob
 # waivers. A new matching path fails the scan until it is classified as either
@@ -97,6 +101,7 @@ paths = [
     "crates/inference/examples/bench_qwen35_image_embed_paths.rs",
     "crates/serve/examples/bench_serve_http.rs",
     "crates/serve/examples/bench_serve_prepare.rs",
+    "crates/serve/examples/bench_systemone_metal.rs",
     "crates/serve/examples/bench_systemone_scoring.rs",
     "crates/inference/examples/bench_simdgroup.rs",
     "crates/inference/examples/bench_stability.rs",

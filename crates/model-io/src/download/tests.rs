@@ -907,6 +907,31 @@ fn loopback_reply(status: &str, body: &[u8]) -> Vec<u8> {
     reply
 }
 
+#[test]
+fn file_checksum_matches_sha2_0_10_and_the_fips_180_2_vector() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let abc = dir.path().join("abc");
+    std::fs::write(&abc, b"abc").unwrap();
+    assert_eq!(
+        sha256_hex(&abc).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // Around the block and padding boundaries and the 64 KiB read buffer.
+    for len in [
+        0usize, 1, 55, 56, 63, 64, 65, 65_535, 65_536, 65_537, 200_003,
+    ] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        let path = dir.path().join(format!("f{len}"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            sha256_hex(&path).unwrap(),
+            format!("{:x}", Sha256::digest(&bytes)),
+            "length {len}"
+        );
+    }
+}
+
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn fixture_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -2100,6 +2125,57 @@ fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
     }
     assert_eq!(std::fs::read(finder).unwrap(), b"finder");
     assert_eq!(std::fs::read(meta.join("state")).unwrap(), b"cache");
+}
+
+/// A cache left by an earlier download with files outside the pinned set, or with
+/// a damaged pinned file, is refused with the change that repairs it, and making
+/// that change repairs it.
+#[test]
+fn snapshot_refusals_name_the_repair_and_the_repair_works() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("model.safetensors");
+    std::fs::write(&model, MODEL_FIXTURE).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    let old = dir.join("vocab.json");
+    std::fs::write(&old, b"{}").unwrap();
+
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    let redownload = format!("remove {} to download it again", dir.display());
+    assert!(error.contains("unexpected snapshot entry"), "{error}");
+    assert!(error.contains(&old.display().to_string()), "{error}");
+    assert!(
+        error.contains(&format!(
+            "it is not one of the 2 pinned files: remove it, or {redownload}"
+        )),
+        "{error}"
+    );
+    std::fs::remove_file(&old).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+
+    std::fs::write(&model, b"truncated").unwrap();
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&model.display().to_string()), "{error}");
+    assert!(error.ends_with(&redownload), "{error}");
+    std::fs::remove_file(&model).unwrap();
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("cannot verify {}: ", model.display())),
+        "{error}"
+    );
+    assert!(error.ends_with(&redownload), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
 }
 
 #[test]

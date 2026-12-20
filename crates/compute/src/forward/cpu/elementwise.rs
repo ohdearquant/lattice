@@ -233,51 +233,10 @@ unsafe fn rms_norm_neon(x: &mut [f32], gamma: &[f32], hidden: usize, eps: f32) {
     }
 }
 
-/// NEON polynomial exp approximation.
-///
-/// Accuracy: max ~10-15 ULP error over the clamped input range `[-87.33, 88.0]`.
-///
-/// Upper clamp is 88.0 (not 88.72) to keep the biased exponent `n + 127 <= 255`,
-/// avoiding the infinity exponent that occurs when `n = 128` at x = 88.72.
-/// Lower clamp of -87.33 matches the smallest normal f32 exponent.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-unsafe fn neon_exp_f32(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
-    use std::arch::aarch64::*;
-
-    const LOG2E: f32 = std::f32::consts::LOG2_E;
-    const LN2_HI: f32 = 0.693_145_75_f32;
-    const LN2_LO: f32 = 1.428_606_8e-6_f32;
-
-    let x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.0)), vdupq_n_f32(-87.33));
-
-    // Range reduction: x = n*ln(2) + r, |r| <= ln(2)/2
-    // Round to nearest via magic-number trick (avoids unstable intrinsics)
-    let magic = vdupq_n_f32(12_582_912.0); // 1.5 * 2^23
-    let biased = vaddq_f32(vmulq_f32(x, vdupq_n_f32(LOG2E)), magic);
-    let n = vsubq_f32(biased, magic);
-    let n_int = vcvtq_s32_f32(n);
-
-    let r = vfmsq_f32(vfmsq_f32(x, n, vdupq_n_f32(LN2_HI)), n, vdupq_n_f32(LN2_LO));
-
-    // exp(r) via Horner: 1 + r*(1 + r*(1/2 + r*(1/6 + r*(1/24 + r*(1/120 + r/720)))))
-    let p = vdupq_n_f32(1.0 / 720.0);
-    let p = vfmaq_f32(vdupq_n_f32(1.0 / 120.0), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(1.0 / 24.0), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(1.0 / 6.0), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(0.5), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(1.0), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(1.0), p, r);
-
-    // Reconstruct: exp(x) = 2^n * exp(r)
-    let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n_int, vdupq_n_s32(127))));
-    vmulq_f32(p, pow2n)
-}
-
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn silu_inplace_neon(x: &mut [f32]) {
+    use super::exp::taylor6_neon;
     use std::arch::aarch64::*;
 
     let n = x.len();
@@ -295,10 +254,10 @@ unsafe fn silu_inplace_neon(x: &mut [f32]) {
         let v2 = vld1q_f32(ptr.add(base + 8) as *const f32);
         let v3 = vld1q_f32(ptr.add(base + 12) as *const f32);
 
-        let e0 = neon_exp_f32(vnegq_f32(v0));
-        let e1 = neon_exp_f32(vnegq_f32(v1));
-        let e2 = neon_exp_f32(vnegq_f32(v2));
-        let e3 = neon_exp_f32(vnegq_f32(v3));
+        let e0 = taylor6_neon(vnegq_f32(v0));
+        let e1 = taylor6_neon(vnegq_f32(v1));
+        let e2 = taylor6_neon(vnegq_f32(v2));
+        let e3 = taylor6_neon(vnegq_f32(v3));
 
         let s0 = vdivq_f32(vone, vaddq_f32(vone, e0));
         let s1 = vdivq_f32(vone, vaddq_f32(vone, e1));
@@ -317,7 +276,7 @@ unsafe fn silu_inplace_neon(x: &mut [f32]) {
     for c in 0..simd_tail {
         let off = remaining + c * 4;
         let v = vld1q_f32(ptr.add(off) as *const f32);
-        let sig = vdivq_f32(vone, vaddq_f32(vone, neon_exp_f32(vnegq_f32(v))));
+        let sig = vdivq_f32(vone, vaddq_f32(vone, taylor6_neon(vnegq_f32(v))));
         vst1q_f32(ptr.add(off), vmulq_f32(v, sig));
     }
 
