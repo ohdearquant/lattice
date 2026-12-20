@@ -9,6 +9,7 @@
 //! normal Rayon dependency. Other consumers can enable the feature again.
 
 pub mod bpe;
+pub mod bpe_train;
 pub mod common;
 mod detokenize;
 pub mod gemma_bpe;
@@ -16,6 +17,7 @@ pub mod sentencepiece;
 pub mod wordpiece;
 
 pub use self::bpe::BpeTokenizer;
+pub use self::bpe_train::{BpeTrainer, SpecialTokens, TrainError, check_byte_bpe_v1, train_bpe};
 pub use self::common::{EmbeddingTokenCounts, load_tokenizer, tokenizer_from_json_str};
 pub use self::gemma_bpe::{
     GEMMA4_AUDIO_FRAME_LENGTH_SAMPLES, GEMMA4_AUDIO_HOP_LENGTH_SAMPLES,
