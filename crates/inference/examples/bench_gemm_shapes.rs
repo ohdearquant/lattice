@@ -23,6 +23,13 @@
 //!   It is compiled like `gemm_q4_tiled` (Metal 3.0, Apple7 family); buffers
 //!   0/1/2 are X, W, Y, constants 3/4/5 are M, N, K, and the grid and
 //!   threadgroup size are `gemm_q4_tiled`'s.
+//! - `gemm_bf16w_sg` (`bf16w_sg`) is `gemm_f32_sg` with W held as bf16 bits and
+//!   widened to f32 as it is staged. It runs as a pair with `gemm_f32_sg` given
+//!   the widened W, both in one process with their repetitions interleaved
+//!   (the order alternates per repetition). Each prints an `@@gemm` line, an
+//!   `@@ratio` line gives the bf16w median over the f32 median, and an
+//!   `@@identity` line counts output elements whose bits differ between the
+//!   two; any difference exits nonzero. `bf16w_sg` is not part of `all`.
 //! - `eg2_attention_hd64` (`attn_vec`) and `eg2_attention_sg_hd64` (`attn_sg`):
 //!   bidirectional attention without a window over `[seq, 12, 64]` queries,
 //!   keys and values with scale 1, the vision encoder's geometry. Both are
@@ -66,7 +73,7 @@
 //!
 //! CLI: `--shape MxNxK` (repeatable; defaults to 2304x768x768, 2304x3072x768,
 //! 2304x768x3072, 2304x2304x64),
-//! `--kernel matmul_bt|q4_tiled|f32_sg|attn_vec|attn_sg|all` (default all),
+//! `--kernel matmul_bt|q4_tiled|f32_sg|bf16w_sg|attn_vec|attn_sg|all` (default all),
 //! `--attn-seq N` (repeatable; defaults to 2304 and 2394), `--reps N` (default
 //! 20), `--warmup N` (default 3).
 
@@ -107,6 +114,13 @@ fn run() -> Result<(), String> {
         KernelSelection::F32Sg | KernelSelection::All => Some(build_f32_sg_pipeline(&device)?),
         _ => None,
     };
+    let bf16w_pair = match options.kernel {
+        KernelSelection::Bf16wSg => Some((
+            build_f32_sg_pipeline(&device)?,
+            build_bf16w_sg_pipeline(&device)?,
+        )),
+        _ => None,
+    };
     let attention = match options.kernel {
         KernelSelection::AttnVec | KernelSelection::AttnSg | KernelSelection::All => {
             Some(build_attention_pipelines(&device)?)
@@ -130,6 +144,18 @@ fn run() -> Result<(), String> {
         }
         if let Some(pipeline) = f32_sg.as_ref()
             && !run_f32_sg(&device, &queue, pipeline, *shape, &options)?
+        {
+            failed = true;
+        }
+        if let Some((f32_pipeline, bf16w_pipeline)) = bf16w_pair.as_ref()
+            && !run_bf16w_pair(
+                &device,
+                &queue,
+                f32_pipeline,
+                bf16w_pipeline,
+                *shape,
+                &options,
+            )?
         {
             failed = true;
         }
@@ -167,7 +193,7 @@ fn run() -> Result<(), String> {
     }
     if failed {
         return Err(
-            "a sampled output exceeded its kernel's relative-error bound or was not finite"
+            "a sampled output exceeded its kernel's relative-error bound, was not finite, or bf16w_sg differed from f32_sg"
                 .to_string(),
         );
     }
@@ -180,6 +206,7 @@ enum KernelSelection {
     MatmulBt,
     Q4Tiled,
     F32Sg,
+    Bf16wSg,
     AttnVec,
     AttnSg,
     All,
@@ -295,18 +322,19 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
             }
             "--kernel" => {
                 let value = args.next().ok_or(
-                    "--kernel needs matmul_bt, q4_tiled, f32_sg, attn_vec, attn_sg or all",
+                    "--kernel needs matmul_bt, q4_tiled, f32_sg, bf16w_sg, attn_vec, attn_sg or all",
                 )?;
                 options.kernel = match value.as_str() {
                     "matmul_bt" => KernelSelection::MatmulBt,
                     "q4_tiled" => KernelSelection::Q4Tiled,
                     "f32_sg" => KernelSelection::F32Sg,
+                    "bf16w_sg" => KernelSelection::Bf16wSg,
                     "attn_vec" => KernelSelection::AttnVec,
                     "attn_sg" => KernelSelection::AttnSg,
                     "all" => KernelSelection::All,
                     other => {
                         return Err(format!(
-                            "--kernel must be matmul_bt, q4_tiled, f32_sg, attn_vec, attn_sg or all, got {other}"
+                            "--kernel must be matmul_bt, q4_tiled, f32_sg, bf16w_sg, attn_vec, attn_sg or all, got {other}"
                         ));
                     }
                 };
@@ -456,6 +484,29 @@ fn build_f32_sg_pipeline(device: &metal::Device) -> Result<metal::ComputePipelin
     device
         .new_compute_pipeline_state_with_function(&function)
         .map_err(|error| format!("gemm_f32_sg pipeline failed: {error}"))
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn build_bf16w_sg_pipeline(device: &metal::Device) -> Result<metal::ComputePipelineState, String> {
+    use metal::{CompileOptions, MTLGPUFamily, MTLLanguageVersion};
+
+    if !device.supports_family(MTLGPUFamily::Apple7) {
+        return Err(
+            "gemm_bf16w_sg needs the Apple7 GPU family (simdgroup matrix operations)".to_string(),
+        );
+    }
+    let options = CompileOptions::new();
+    options.set_language_version(MTLLanguageVersion::V3_0);
+    options.set_fast_math_enabled(false);
+    let library = device
+        .new_library_with_source(lattice_metal_runtime::msl::GEMM_BF16W_SG, &options)
+        .map_err(|error| format!("gemm_bf16w_sg shader compilation failed: {error}"))?;
+    let function = library
+        .get_function("gemm_bf16w_sg", None)
+        .map_err(|error| format!("gemm_bf16w_sg kernel missing: {error}"))?;
+    device
+        .new_compute_pipeline_state_with_function(&function)
+        .map_err(|error| format!("gemm_bf16w_sg pipeline failed: {error}"))
 }
 
 /// Deterministic 64-bit counter RNG (SplitMix64), so every buffer and every
@@ -869,6 +920,135 @@ fn run_f32_sg(
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Round an f32 to the nearest bf16 (ties to even) and return its 16 bits. The
+/// inputs here are finite, so the NaN case does not arise.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let rounded = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+    (rounded >> 16) as u16
+}
+
+/// Time `gemm_f32_sg` on the widened weights against `gemm_bf16w_sg` on their
+/// bf16 bits, repetitions interleaved with the order alternating, then require
+/// the two outputs to be bit identical and check the f32 output against the
+/// host reference.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn run_bf16w_pair(
+    device: &metal::Device,
+    queue: &metal::CommandQueue,
+    f32_pipeline: &metal::ComputePipelineState,
+    bf16w_pipeline: &metal::ComputePipelineState,
+    shape: Shape,
+    options: &Options,
+) -> Result<bool, String> {
+    if !shape.k.is_multiple_of(4) {
+        let k = shape.k;
+        return Err(format!(
+            "bf16w_sg needs K divisible by 4 (vector staging), got K={k}"
+        ));
+    }
+    let m = u32::try_from(shape.m).map_err(|_| "M exceeds u32 indexing".to_string())?;
+    let n = u32::try_from(shape.n).map_err(|_| "N exceeds u32 indexing".to_string())?;
+    let k = u32::try_from(shape.k).map_err(|_| "K exceeds u32 indexing".to_string())?;
+
+    let x_values = activation(0x1111_2222_3333_4444, shape.m * shape.k);
+    let w_bits: Vec<u16> = activation(0x5555_6666_7777_8888, shape.n * shape.k)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let w_widened: Vec<f32> = w_bits
+        .iter()
+        .map(|&bits| f32::from_bits(u32::from(bits) << 16))
+        .collect();
+    let w_bytes: Vec<u8> = w_bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+    let x_buffer = shared_buffer(device, shape.m * shape.k * 4);
+    let w_f32_buffer = shared_buffer(device, shape.n * shape.k * 4);
+    let w_bf16_buffer = shared_buffer(device, shape.n * shape.k * 2);
+    let y_f32_buffer = shared_buffer(device, shape.m * shape.n * 4);
+    let y_bf16_buffer = shared_buffer(device, shape.m * shape.n * 4);
+    write_slice(&x_buffer, &x_values);
+    write_slice(&w_f32_buffer, &w_widened);
+    write_bytes(&w_bf16_buffer, &w_bytes);
+
+    // Which arm the next dispatch runs. Dispatch `i` belongs to pair `i / 2`;
+    // even pairs run f32 then bf16w, odd pairs bf16w then f32.
+    let bf16w_arm = std::cell::Cell::new(false);
+    let arm_of = |dispatch: usize| (dispatch % 2 == 1) != ((dispatch / 2) % 2 == 1);
+    let encode = |encoder: &metal::ComputeCommandEncoderRef| {
+        let (pipeline, w_buffer, y_buffer) = if bf16w_arm.get() {
+            (bf16w_pipeline, &w_bf16_buffer, &y_bf16_buffer)
+        } else {
+            (f32_pipeline, &w_f32_buffer, &y_f32_buffer)
+        };
+        encoder.set_compute_pipeline_state(pipeline);
+        encoder.set_buffer(0, Some(&x_buffer), 0);
+        encoder.set_buffer(1, Some(w_buffer), 0);
+        encoder.set_buffer(2, Some(y_buffer), 0);
+        encoder.set_bytes(3, 4, std::ptr::from_ref(&m).cast());
+        encoder.set_bytes(4, 4, std::ptr::from_ref(&n).cast());
+        encoder.set_bytes(5, 4, std::ptr::from_ref(&k).cast());
+        encoder.dispatch_thread_groups(
+            metal::MTLSize::new(u64::from(n).div_ceil(32), u64::from(m).div_ceil(64), 1),
+            metal::MTLSize::new(32, 4, 1),
+        );
+    };
+
+    for dispatch in 0..options.warmup * 2 {
+        bf16w_arm.set(arm_of(dispatch));
+        timed_dispatch(queue, encode)?;
+    }
+    let mut f32_spans = Vec::with_capacity(options.reps);
+    let mut bf16w_spans = Vec::with_capacity(options.reps);
+    for dispatch in 0..options.reps * 2 {
+        let bf16w = arm_of(dispatch);
+        bf16w_arm.set(bf16w);
+        let span = timed_dispatch(queue, encode)?;
+        if bf16w {
+            bf16w_spans.push(span);
+        } else {
+            f32_spans.push(span);
+        }
+    }
+    summary("f32_sg", shape, &f32_spans)?;
+    summary("bf16w_sg", shape, &bf16w_spans)?;
+    let (f32_median, _, _) = span_stats(&f32_spans)?;
+    let (bf16w_median, _, _) = span_stats(&bf16w_spans)?;
+    let ratio = if f32_median > 0.0 {
+        bf16w_median / f32_median
+    } else {
+        0.0
+    };
+    println!(
+        "@@ratio m={m} n={n} k={k} f32_median_us={f32_median:.3} bf16w_median_us={bf16w_median:.3} bf16w_over_f32={ratio:.4}"
+    );
+
+    let y_f32 = read_slice(&y_f32_buffer, shape.m * shape.n);
+    let y_bf16w = read_slice(&y_bf16_buffer, shape.m * shape.n);
+    let mismatches = y_f32
+        .iter()
+        .zip(&y_bf16w)
+        .filter(|(left, right)| left.to_bits() != right.to_bits())
+        .count();
+    let elements = y_f32.len();
+    println!(
+        "@@identity kernel=bf16w_sg m={m} n={n} k={k} elements={elements} mismatches={mismatches}"
+    );
+    let (max_abs, max_rel) = matmul_reference_error(&x_values, &w_widened, &y_f32, shape);
+    report_check("f32_sg", shape, max_abs, max_rel);
+    let mut ok = true;
+    if mismatches > 0 {
+        eprintln!("bf16w_sg {m}x{n}x{k}: {mismatches} of {elements} outputs differ from f32_sg");
+        ok = false;
+    }
+    if max_rel > F32_SG_REL_BOUND {
+        let bound = F32_SG_REL_BOUND;
+        eprintln!("f32_sg {m}x{n}x{k} relative error {max_rel:.6e} exceeds {bound:.1e}");
+        ok = false;
+    }
+    Ok(ok)
 }
 
 /// Reference dot product for `matmul_bt`: f32 inputs, the f32 products summed in
