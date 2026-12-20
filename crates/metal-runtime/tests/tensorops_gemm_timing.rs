@@ -32,7 +32,7 @@ use std::time::Instant;
 const Q8_TILED: &str = include_str!("../../models/qwen35/src/forward/shaders/gemm_q8_tiled.metal");
 const Q8_TENSOROPS: &str =
     include_str!("../../models/qwen35/src/forward/metal_qwen35/inner/tests/q8_tensorops.metal");
-const F32_SG: &str = include_str!("../../models/embeddinggemma2/shaders/gemm_f32_sg.metal");
+const F32_SG: &str = include_str!("../shaders/gemm_f32_sg.metal");
 
 const TENSOROPS_DIRECT: &str = r#"
 #include <metal_stdlib>

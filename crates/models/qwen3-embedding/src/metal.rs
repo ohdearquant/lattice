@@ -22,7 +22,8 @@ mod inner {
     // translation unit).
     const MSL_TEMPLATE: &str = lattice_metal_runtime::concat_msl!(
         lattice_metal_runtime::msl::RMS_REDUCE,
-        lattice_metal_runtime::msl::FLASH_ATTENTION
+        lattice_metal_runtime::msl::FLASH_ATTENTION,
+        lattice_metal_runtime::msl::GEMM_F32_SG
     );
 
     // ---------------------------------------------------------------------------
@@ -174,6 +175,8 @@ mod inner {
         device: Device,
         queue: CommandQueue,
         matmul_pipeline: ComputePipelineState,
+        /// `gemm_f32_sg`, built where the device has simdgroup matrices (Apple7 or later).
+        matrix_matmul_pipeline: Option<ComputePipelineState>,
         rms_norm_pipeline: ComputePipelineState,
         fused_attention_pipeline: ComputePipelineState,
         fused_qk_norm_rope_pipeline: ComputePipelineState,
@@ -503,6 +506,13 @@ mod inner {
             };
 
             let matmul_pipeline = make_pipeline("matmul_bt")?;
+            let matrix_matmul_pipeline = if device.supports_family(MTLGPUFamily::Apple7)
+                && library.get_function("gemm_f32_sg", None).is_ok()
+            {
+                Some(make_pipeline("gemm_f32_sg")?)
+            } else {
+                None
+            };
             let rms_norm_pipeline = make_pipeline("rms_norm")?;
             let fused_attention_pipeline = make_pipeline("fused_attention")?;
             let fused_qk_norm_rope_pipeline = make_pipeline("fused_qk_norm_rope")?;
@@ -558,6 +568,7 @@ mod inner {
                 device,
                 queue,
                 matmul_pipeline,
+                matrix_matmul_pipeline,
                 rms_norm_pipeline,
                 fused_attention_pipeline,
                 fused_qk_norm_rope_pipeline,
@@ -846,9 +857,28 @@ mod inner {
             n: u32,
             k: u32,
         ) {
-            // On Metal 4 (macOS 26+), the basic 16x16 tiled GEMM is 4.7x faster than
-            // rect GEMM variants for small M. The rect kernels suffer from poor occupancy
-            // on Metal 4's scheduler. Use matmul_bt for all shapes.
+            // The simdgroup-matrix kernel stages operands as float4, so it needs k to be a
+            // multiple of 4 and a 16-byte aligned weight offset. The choice depends on the
+            // device and the weight only, never on m, so a sequence gets the same arithmetic
+            // whether it runs alone or packed with others.
+            if let Some(matrix) = self
+                .matrix_matmul_pipeline
+                .as_ref()
+                .filter(|_| k.is_multiple_of(4) && b.offset.is_multiple_of(16))
+            {
+                enc.set_compute_pipeline_state(matrix);
+                enc.set_buffer(0, Some(a), 0);
+                enc.set_buffer(1, Some(&b.buffer), b.offset);
+                enc.set_buffer(2, Some(c), 0);
+                enc.set_bytes(3, 4, &m as *const u32 as *const _);
+                enc.set_bytes(4, 4, &n as *const u32 as *const _);
+                enc.set_bytes(5, 4, &k as *const u32 as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize::new((n as u64).div_ceil(32), (m as u64).div_ceil(64), 1),
+                    MTLSize::new(32, 4, 1),
+                );
+                return;
+            }
             enc.set_compute_pipeline_state(&self.matmul_pipeline);
             enc.set_buffer(0, Some(a), 0);
             enc.set_buffer(1, Some(&b.buffer), b.offset);
@@ -1340,6 +1370,96 @@ mod inner {
             assert_eq!(bits(&actual), bits(&expected));
         }
 
+        /// `c = a . w^T` through [`MetalForwardPass::dispatch_matmul`].
+        fn run_matmul(
+            pass: &MetalForwardPass,
+            a: &[f32],
+            w: &[f32],
+            m: usize,
+            n: usize,
+            k: usize,
+        ) -> Vec<f32> {
+            let a_buf = make_buffer(&pass.device, a, "test_a");
+            let w_view = WeightView::copied(&pass.device, w, "test_w");
+            let c_buf = make_zero_buffer(&pass.device, m * n, "test_c");
+            let cb = pass.queue.new_command_buffer();
+            let enc = cb.new_compute_command_encoder();
+            pass.dispatch_matmul(enc, &a_buf, &w_view, &c_buf, m as u32, n as u32, k as u32);
+            enc.end_encoding();
+            cb.commit();
+            cb.wait_until_completed();
+            // SAFETY: `c_buf` holds `m * n` f32 values and the command buffer has completed.
+            unsafe { std::slice::from_raw_parts(c_buf.contents() as *const f32, m * n) }.to_vec()
+        }
+
+        fn seeded(seed: u64, len: usize) -> Vec<f32> {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+                })
+                .collect()
+        }
+
+        /// The projection matmul matches an f64 reference on every row and column, on
+        /// partial tiles in both dimensions and on the `k % 4 != 0` fallback, and a row's
+        /// bits do not depend on its position among the rows. Devices with simdgroup
+        /// matrices run the matrix kernel here.
+        #[test]
+        fn projection_matmul_matches_reference_and_is_row_position_independent() {
+            let _lock = gpu_test_lock();
+            let context = "projection_matmul";
+            let Some(device) = metal_test_device(context) else {
+                return;
+            };
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x0A7E_5EED);
+            let weights = owner.assemble_borrowed_weights();
+            let Some(pass) = pass_or_skip(context, MetalForwardPass::new(&config, &weights, 8))
+            else {
+                return;
+            };
+            assert_eq!(
+                pass.matrix_matmul_pipeline.is_some(),
+                device.supports_family(MTLGPUFamily::Apple7)
+            );
+            for (m, n, k) in [(3, 48, 32), (70, 40, 32), (21, 33, 68), (5, 17, 30)] {
+                let a = seeded(0x1000 + m as u64, m * k);
+                let w = seeded(0x2000 + n as u64, n * k);
+                let c = run_matmul(&pass, &a, &w, m, n, k);
+                for row in 0..m {
+                    for col in 0..n {
+                        let want: f64 = (0..k)
+                            .map(|i| f64::from(a[row * k + i]) * f64::from(w[col * k + i]))
+                            .sum();
+                        let got = f64::from(c[row * n + col]);
+                        assert!(
+                            (got - want).abs() <= 1e-5 * (1.0 + want.abs()),
+                            "m={m} n={n} k={k} row={row} col={col}: {got} vs {want}"
+                        );
+                    }
+                }
+            }
+            let (n, k) = (40, 32);
+            let w = seeded(0x3000, n * k);
+            let alone_rows = seeded(0x4000, 5 * k);
+            let alone = run_matmul(&pass, &alone_rows, &w, 5, n, k);
+            let mut packed_rows = seeded(0x5000, 70 * k);
+            for start in [16, 60] {
+                packed_rows[start * k..(start + 5) * k].copy_from_slice(&alone_rows);
+            }
+            let packed = run_matmul(&pass, &packed_rows, &w, 70, n, k);
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            for start in [16, 60] {
+                assert_eq!(
+                    bits(&packed[start * n..(start + 5) * n]),
+                    bits(&alone),
+                    "rows at {start}"
+                );
+            }
+        }
+
         #[test]
         fn validate_fused_kernel_shape_rejects_head_dim_other_than_128() {
             let mut config = QwenConfig {
@@ -1395,8 +1515,9 @@ mod inner {
             // Representative Qwen3-Embedding dims (head_dim=128, gqa_groups=2).
             let msl = msl_source_for(128, 2);
             // Every injected placeholder must be substituted — no token may leak into MSL.
+            // `__METAL_VERSION__` is the compiler's own macro, read by the matrix GEMM's guard.
             assert!(
-                !msl.contains("__"),
+                !msl.replace("__METAL_VERSION__", "").contains("__"),
                 "unsubstituted placeholder token remains in assembled MSL"
             );
             // Compile the assembled shader and confirm every pipeline function resolves.
@@ -1421,6 +1542,11 @@ mod inner {
                 library
                     .get_function(name, None)
                     .unwrap_or_else(|e| panic!("kernel '{name}' missing from library: {e}"));
+            }
+            if device.supports_family(MTLGPUFamily::Apple7) {
+                library
+                    .get_function("gemm_f32_sg", None)
+                    .unwrap_or_else(|e| panic!("kernel 'gemm_f32_sg' missing from library: {e}"));
             }
             // ADR-080 C1 (#791): attn_scores/attn_softmax/attn_context were dead
             // code (no `make_pipeline` call referenced them, and the dead

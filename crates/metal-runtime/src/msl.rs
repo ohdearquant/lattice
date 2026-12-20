@@ -14,6 +14,10 @@ pub const FLASH_ATTENTION: &str = include_str!("../shaders/flash_attention.metal
 /// The rotary-embedding kernel over compact cosine and sine tables.
 pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 
+/// The f32 simdgroup-matrix GEMM `gemm_f32_sg` (`Y = X . W^T`). It compiles only under MSL 3.0
+/// or later and needs `K % 4 == 0`; callers check for the function before using it.
+pub const GEMM_F32_SG: &str = include_str!("../shaders/gemm_f32_sg.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {
@@ -88,5 +92,6 @@ mod tests {
         assert!(super::RMS_REDUCE.contains("rms_inv_from_local_sum("));
         assert!(super::ERNIE45_ROPE.contains("kernel void ernie45_rope("));
         assert!(super::FLASH_ATTENTION.contains("kernel void matmul_bt("));
+        assert!(super::GEMM_F32_SG.contains("kernel void gemm_f32_sg("));
     }
 }
