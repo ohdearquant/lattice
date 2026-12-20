@@ -232,6 +232,10 @@ path = "crates/serve/src/bin/lattice/generate.rs"
 reason = "`lattice generate` product subcommand: greedy CPU text generation from a local checkpoint, writing the text and token counts, then exiting. Generated text and counts only; no timing, no Criterion, no Metal dispatch."
 
 [[non_measurement_surface]]
+path = "crates/serve/src/bin/lattice/score.rs"
+reason = "`lattice score` product subcommand: scores fixed choices after each prompt with a local checkpoint on the CPU, writing log-probabilities and token counts, then exiting. Scores and counts only; no timing, no Criterion, no Metal dispatch."
+
+[[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice_serve/main.rs"
 reason = "Long-running server process; process-lifetime, not a finite measurement harness (see metal_measurement_lock_contract.rs long-running exemptions)."
 

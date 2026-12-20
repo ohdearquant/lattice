@@ -5,6 +5,7 @@
 //! ```text
 //! lattice chat --model /path/to/model [--prompt "Hello"] [--max-tokens 256] [--temperature 0.7]
 //! lattice generate --model /path/to/model --prompt-file prompt.txt --max-tokens 256 [--raw] [--jsonl]
+//! lattice score --model /path/to/model --prompt-file requests.jsonl [--raw]
 //! lattice serve --model /path/to/model [--host 127.0.0.1] [--port 8080] [--max-tokens 256]
 //! lattice doctor --model /path/to/model [--context 4096]
 //! lattice forecast --model /path/to/reverso [--input series.jsonl] [--output forecasts.jsonl]
@@ -30,6 +31,7 @@ mod generate;
 mod list;
 mod prune_score;
 mod router;
+mod score;
 mod serve;
 
 #[derive(Parser)]
@@ -183,6 +185,42 @@ to stdout stops the run with an error and no tally."#)]
     Generate {
         #[command(flatten)]
         args: generate::Args,
+    },
+    /// Score fixed answers to each prompt offline instead of generating
+    #[command(after_help = r#"Examples:
+  lattice score --model /models/gemma-4-e2b-it --prompt-file requests.jsonl
+  cat requests.jsonl | lattice score --model /models/qwen3.5-0.8b --prompt-file - --raw
+
+Runs a local Gemma 4 E2B or Qwen3.5 safetensors checkpoint on the CPU and never
+downloads. Each line of the prompt file is a request,
+{"prompt": "...", "choices": ["...", "..."]}, with 2 to 16 non-empty choices.
+The model loads once. For each line it reads the prompt once and scores every
+choice as the text that follows it; nothing is generated. A choice's score is
+the sum over its tokens of the natural-log probability the model gives each
+token, so it is at most 0 and a choice of more tokens tends to score lower.
+
+The prompt becomes one user turn in the checkpoint's chat template, so a
+choice is scored as the start of the model's reply; --raw passes the prompt
+unchanged, with no BOS token, and Qwen3.5 requires --raw. The prompt and each
+choice are tokenized separately, exactly as written, and nothing is put
+between them. A leading space is therefore part of a choice's first token and
+changes its score: write "Paris" for a reply that starts with the word, as
+after the chat template, and " Paris" for a word that follows prompt text
+and a space under --raw.
+
+stdout carries one JSON line per input line, in order:
+{"line", "prompt_tokens", "scores"}, the scores in choice order, or
+{"line", "error"} for a line that is not a valid request (a blank line is one
+and counts as a failed request) or whose prompt and longest choice do not fit
+the context window; later lines still run. On
+stderr the line starting `score:` is the tally, `score: prompts=N failed=N`.
+The exit status is nonzero when any line failed or the file held none, and
+then an `Error:` line follows the tally. A model that fails to load, an
+unreadable prompt file or a failed write to stdout stops the run with an error
+and no tally."#)]
+    Score {
+        #[command(flatten)]
+        args: score::Args,
     },
     /// Start HTTP server with OpenAI-compatible API
     #[command(after_help = r#"Examples:
@@ -733,6 +771,7 @@ async fn main() {
         }
         Command::Embed { args } => embed::run(&args).unwrap_or_else(|e| fail(&e)),
         Command::Generate { args } => generate::run(&args).unwrap_or_else(|e| fail(&e)),
+        Command::Score { args } => score::run(&args).unwrap_or_else(|e| fail(&e)),
         Command::Serve {
             model,
             host,
