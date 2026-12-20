@@ -194,7 +194,7 @@ const DOT_LANES: usize = 16;
 /// rows up to one row per 2^19 weight elements and slower on every smaller weight. A call
 /// already running on a pool thread, or a single-thread pool, keeps Accelerate.
 #[cfg(target_os = "macos")]
-fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
+pub(super) fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
     (2..=DOT_MAX_M).contains(&m)
         && n.saturating_mul(k) >= m * DOT_MIN_WEIGHT_PER_ROW
         && rayon::current_thread_index().is_none()
