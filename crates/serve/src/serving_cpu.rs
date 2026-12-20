@@ -272,6 +272,18 @@ impl GemmaCpuServing {
         Ok((prompt, prompt_len))
     }
 
+    /// [`Self::render_within_window`] for a single user message holding `text`.
+    ///
+    /// # Errors
+    /// As [`Self::render_within_window`].
+    pub fn render_user_within_window(
+        &self,
+        text: &str,
+        cfg: &GenerateConfig,
+    ) -> Result<(String, usize), ApiError> {
+        self.render_within_window(&[ChatMessage::user(text)], cfg)
+    }
+
     /// Prompt token ids for a rendered prompt, refusing one longer than the
     /// context window.
     fn prompt_ids(&self, prompt: &str) -> Result<Vec<u32>, InferenceError> {
@@ -334,6 +346,57 @@ impl GemmaCpuServing {
             should_cancel,
         )
         .map(|(output, trace)| (output, DriverEvidence::from_trace(trace)))
+    }
+}
+
+/// A loaded Qwen3.5 text checkpoint for one-shot CPU generation, its
+/// tokenizer bounded by the checkpoint's context window so a prompt is never
+/// truncated below it.
+#[doc(hidden)]
+pub struct QwenCpuText {
+    model: Qwen35Model,
+}
+
+impl std::fmt::Debug for QwenCpuText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QwenCpuText")
+            .field("max_context", &self.model.max_context())
+            .finish_non_exhaustive()
+    }
+}
+
+impl QwenCpuText {
+    /// Load the safetensors checkpoint in `dir`.
+    ///
+    /// # Errors
+    /// Fails when the directory is not a loadable Qwen3.5 checkpoint.
+    pub fn load(dir: &Path) -> Result<Self, InferenceError> {
+        let mut model = Qwen35Model::from_safetensors(dir)?;
+        model.ensure_tokenizer_max_seq_len(model.max_context());
+        Ok(Self { model })
+    }
+
+    /// The checkpoint's context window in tokens.
+    pub fn max_context(&self) -> usize {
+        self.model.max_context()
+    }
+
+    /// Token count of `prompt` as generation tokenizes it, before any truncation.
+    pub fn prompt_len(&self, prompt: &str) -> usize {
+        use lattice_inference::Tokenizer as _;
+        self.model.tokenizer().tokenize(prompt).pre_truncation_len
+    }
+
+    /// [`Qwen35Model::generate`] on `prompt` as given, with no chat template.
+    ///
+    /// # Errors
+    /// Propagates tokenizer and generation failures.
+    pub fn generate(
+        &self,
+        prompt: &str,
+        cfg: &GenerateConfig,
+    ) -> Result<GenerateOutput, InferenceError> {
+        self.model.generate(prompt, cfg)
     }
 }
 

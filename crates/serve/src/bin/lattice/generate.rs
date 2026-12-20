@@ -1,11 +1,9 @@
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use lattice_inference::forward::metal_qwen35::ChatMessage;
-use lattice_inference::model::qwen35::Qwen35Model;
 use lattice_inference::{GenerateConfig, GenerateOutput, StopReason};
 use lattice_serve::serve::contract::validate_context_window_with_budget;
-use lattice_serve::serving_cpu::GemmaCpuServing;
+use lattice_serve::serving_cpu::{GemmaCpuServing, QwenCpuText};
 
 #[derive(clap::Args, Debug)]
 pub(super) struct Args {
@@ -166,7 +164,7 @@ fn generate_gemma(args: &Args, prompt: &str) -> Result<GenerateOutput, String> {
         prompt.to_owned()
     } else {
         serving
-            .render_within_window(&[ChatMessage::user(prompt)], &cfg)
+            .render_user_within_window(prompt, &cfg)
             .map_err(|error| error.message().to_owned())?
             .0
     };
@@ -177,14 +175,11 @@ fn generate_gemma(args: &Args, prompt: &str) -> Result<GenerateOutput, String> {
 }
 
 fn generate_qwen(args: &Args, prompt: &str) -> Result<GenerateOutput, String> {
-    use lattice_inference::Tokenizer;
-
-    let mut model = Qwen35Model::from_safetensors(&args.model)
-        .map_err(|error| format!("failed to load model: {error}"))?;
-    model.ensure_tokenizer_max_seq_len(model.max_context());
+    let model =
+        QwenCpuText::load(&args.model).map_err(|error| format!("failed to load model: {error}"))?;
     let cfg = decoding(GenerateConfig::default(), args);
     validate_context_window_with_budget(
-        model.tokenizer().tokenize(prompt).pre_truncation_len,
+        model.prompt_len(prompt),
         cfg.max_new_tokens,
         None,
         model.max_context(),
