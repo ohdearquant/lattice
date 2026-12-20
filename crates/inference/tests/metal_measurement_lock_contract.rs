@@ -537,6 +537,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
         "src/metal.rs::rms_norm_matches_pre_854_oracle_on_finite_input",
     ),
     (
+        "../models/qwen3-embedding",
+        "src/metal.rs::short_matrix_kernel_matches_the_full_kernel_bit_for_bit",
+    ),
+    (
         "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests.rs::test_gemv_decode_numerical",
     ),
