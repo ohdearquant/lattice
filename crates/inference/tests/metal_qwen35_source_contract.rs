@@ -187,7 +187,7 @@ const OWNERS: &[OwnerSpec] = &[
     ),
     function(
         "partition_sweep",
-        "crate::forward::metal_qwen35::inner::bench_support::decode_attention_partition_sweep",
+        "crate::forward::metal_qwen35::inner::bench_support::decode_attention_partition_sweep_dispatch",
     ),
     trait_method("drop", SESSION, "std::ops::Drop", "drop"),
     trait_method(

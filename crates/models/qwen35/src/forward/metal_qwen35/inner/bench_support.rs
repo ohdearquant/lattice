@@ -492,6 +492,18 @@ pub fn decode_attention_partition_sweep(
     partitions: &[u32],
     rounds: usize,
 ) -> Result<Vec<DecodeAttnPartitionResult>, String> {
+    objc::rc::autoreleasepool(|| {
+        decode_attention_partition_sweep_dispatch(cfg, cache_len, kv_f16, partitions, rounds)
+    })
+}
+
+fn decode_attention_partition_sweep_dispatch(
+    cfg: &Qwen35Config,
+    cache_len: u32,
+    kv_f16: bool,
+    partitions: &[u32],
+    rounds: usize,
+) -> Result<Vec<DecodeAttnPartitionResult>, String> {
     let to_u32 = |value: usize, name: &str| {
         u32::try_from(value).map_err(|_| format!("{name} {value} does not fit u32"))
     };
@@ -649,15 +661,17 @@ pub fn decode_attention_partition_sweep(
     let mut results = Vec::with_capacity(partitions.len());
     let mut first_out: Option<Vec<f32>> = None;
     for &partition_tokens in partitions {
-        let cmd = queue.new_command_buffer();
-        let enc = cmd.new_compute_command_encoder();
-        encode(enc, &kv_bufs[0].0, &kv_bufs[0].1, partition_tokens);
-        enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
-        // SAFETY: the command buffer completed above, and out_buf holds q_dim
-        // f32 values written by the reduce kernel.
-        let out = unsafe { read_buffer(&out_buf, q_dim as usize) };
+        let out = objc::rc::autoreleasepool(|| {
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            encode(enc, &kv_bufs[0].0, &kv_bufs[0].1, partition_tokens);
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            // SAFETY: the command buffer completed above, and out_buf holds q_dim
+            // f32 values written by the reduce kernel.
+            unsafe { read_buffer(&out_buf, q_dim as usize) }
+        });
         let max_abs_diff_vs_cpu = out
             .iter()
             .zip(&reference)
@@ -687,16 +701,18 @@ pub fn decode_attention_partition_sweep(
         for offset in 0..partitions.len() {
             let index = (round + offset) % partitions.len();
             let partition_tokens = partitions[index];
-            let cmd = queue.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
-            for (k_buf, v_buf) in &kv_bufs {
-                encode(enc, k_buf, v_buf, partition_tokens);
-            }
-            enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-            let ms = lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(cmd)
-                .map_err(|e| e.to_string())?;
+            let ms = objc::rc::autoreleasepool(|| {
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                for (k_buf, v_buf) in &kv_bufs {
+                    encode(enc, k_buf, v_buf, partition_tokens);
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(cmd)
+                    .map_err(|e| e.to_string())
+            })?;
             results[index].gpu_ms.push(ms);
         }
     }
