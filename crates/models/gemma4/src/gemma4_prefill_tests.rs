@@ -1220,7 +1220,7 @@ fn real_controller_parity(lengths: &[usize]) {
         assert!(case.input_ids.len() + 2 <= model.config.max_position_embeddings);
     }
     println!(
-        "GEMMA_PREFILL_PARITY corpus_sha256={:x} model_dir={model_dir:?} config_sha256={:x} logits_abs=0.01 cache_abs=0.001 relative=0 decode_steps=2",
+        "GEMMA_PREFILL_PARITY corpus_sha256={:x} model_dir={model_dir:?} config_sha256={:x} logits_abs=0.01 cache_abs=0.001 relative=0.002 cache_global_relative=0.02 decode_steps=2",
         Sha256::digest(&bytes),
         Sha256::digest(std::fs::read(model_dir.join("config.json")).unwrap())
     );
@@ -1244,15 +1244,16 @@ fn real_controller_parity(lengths: &[usize]) {
                 case.name,
                 digest.finalize()
             );
-            // Full-attention cache slots get a relative term. Both paths accumulate in f32 in
-            // different orders, and the difference grows with depth and attended length. Against an
-            // f64-accumulated matmul reference at 2512 tokens, the scalar path's deepest
-            // full-attention V is 2.9e-3 away and the batched path's 2.8e-3, past an absolute 1e-3.
-            // In every full-attention slot the batched path stays within 1.5x of the scalar path's
-            // distance from that reference. The largest relative term needed on this corpus was
-            // 5.0e-3, so 1e-2 keeps 2x headroom; sliding-window slots needed none. Logits and
-            // argmax remain the semantic check.
-            controller_pair(&model, &case.input_ids, 1e-2, 1e-3, 0.0, 1e-2);
+            // Every cache slot gets a relative term beside the absolute 1e-3. Both paths accumulate
+            // in f32 in different orders, and the difference grows with depth and attended length.
+            // Against an f64-accumulated matmul reference at 2512 tokens, the scalar path's deepest
+            // full-attention V is 2.9e-3 away and the batched path's 2.8e-3. Measured against the
+            // per-token path with `gemma_batched_prefill_real_cache_distance_by_layer` on this
+            // corpus, the chunked prefill this path replaces already needed a relative 3.7e-4 in a
+            // sliding slot and 1.1e-3 in a full-attention slot; the batched path needs 9.7e-4 and
+            // 8.4e-3, with its largest absolute distance 1.5x the replaced path's. 2e-3 and 2e-2
+            // keep 2x headroom over those. Logits and argmax remain the semantic check.
+            controller_pair(&model, &case.input_ids, 1e-2, 1e-3, 2e-3, 2e-2);
         }
     }
     println!("GEMMA_PREFILL_PARITY_COMPLETE lengths={lengths:?}");
@@ -1268,4 +1269,115 @@ fn gemma_batched_prefill_real_controller_matches_scalar_at_511_512_513() {
 #[ignore = "real checkpoint and explicit 2512-token real corpus case required; selected invocation fails closed"]
 fn gemma_batched_prefill_real_controller_matches_scalar_at_2512() {
     real_controller_parity(&[2512]);
+}
+
+/// The largest absolute difference between two cache views with the position
+/// and dimension it sits at, and the smallest relative term [`close`] would
+/// need beside an absolute 1e-3 to accept every value.
+fn view_distance(actual: &[f32], expected: &[f32], width: usize) -> (f32, usize, usize, f32) {
+    assert_eq!(actual.len(), expected.len(), "different active lengths");
+    let mut worst = (0.0_f32, 0, 0, 0.0_f32);
+    for (index, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        assert!(a.is_finite() && e.is_finite(), "index {index}: {a} vs {e}");
+        let difference = (a - e).abs();
+        if difference > worst.0 {
+            worst = (difference, index / width, index % width, worst.3);
+        }
+        let magnitude = a.abs().max(e.abs());
+        if difference > 1e-3 && magnitude > 0.0 {
+            worst.3 = worst.3.max((difference - 1e-3) / magnitude);
+        }
+    }
+    worst
+}
+
+/// Prints, for every cache slot of every corpus case, how far the chunked
+/// prefill's keys and values sit from the per-token path's. It asserts only
+/// that every value is finite, so the same lines can be read on any revision
+/// that has both paths and compared layer by layer.
+#[test]
+#[ignore = "real checkpoint and explicit real token-ID corpus required; prints a measurement"]
+fn gemma_batched_prefill_real_cache_distance_by_layer() {
+    let corpus_path = PathBuf::from(
+        std::env::var_os("LATTICE_GEMMA4_BENCH_CORPUS")
+            .expect("the measurement requires an explicit real token-ID corpus"),
+    );
+    let bytes = std::fs::read(&corpus_path).expect("read real token-ID corpus");
+    let corpus: RealCorpus =
+        serde_json::from_slice(&bytes).expect("strict real token-ID corpus JSON");
+    let model_dir = PathBuf::from(
+        std::env::var_os("LATTICE_GEMMA4_MODEL_DIR")
+            .expect("the measurement requires a real model directory"),
+    )
+    .canonicalize()
+    .expect("existing real Gemma checkpoint directory");
+    let model = Gemma4Model::from_safetensors(&model_dir).expect("load real Gemma checkpoint");
+    let cfg = &model.config;
+    println!(
+        "GEMMA_PREFILL_DISTANCE corpus_sha256={:x} config_sha256={:x}",
+        Sha256::digest(&bytes),
+        Sha256::digest(std::fs::read(model_dir.join("config.json")).unwrap())
+    );
+    for case in &corpus.cases {
+        let prompt = &case.input_ids;
+        assert!(!prompt.is_empty() && prompt.len() <= cfg.max_position_embeddings);
+        let mut cache = model.new_cache(prompt.len()).unwrap();
+        let mut expected_cache = model.new_cache(prompt.len()).unwrap();
+        let mut actual = Gemma4Scratch::new(cfg);
+        let mut expected = Gemma4Scratch::new(cfg);
+        let mut position = 0;
+        model
+            .prefill_prompt(prompt, &mut position, &mut cache, &mut actual, &|| false)
+            .unwrap();
+        for (index, &token) in prompt.iter().enumerate() {
+            model
+                .forward_step(token, index, &mut expected_cache, &mut expected, &[])
+                .unwrap();
+        }
+        let logits = view_distance(&actual.logits, &expected.logits, actual.logits.len());
+        println!(
+            "GEMMA_PREFILL_DISTANCE case={:?} tokens={} logits_abs={:.3e} argmax_equal={}",
+            case.name,
+            prompt.len(),
+            logits.0,
+            super::super::argmax(&actual.logits) == super::super::argmax(&expected.logits)
+        );
+        for layer in 0..cfg.num_hidden_layers {
+            if cache.layer_slot(layer).unwrap() != layer {
+                continue;
+            }
+            let rows = cache.seq_len(layer).unwrap();
+            let keys = cache.k_view(layer).unwrap();
+            assert!(rows > 0 && keys.len().is_multiple_of(rows));
+            let width = keys.len() / rows;
+            let k = view_distance(keys, expected_cache.k_view(layer).unwrap(), width);
+            let v = view_distance(
+                cache.v_view(layer).unwrap(),
+                expected_cache.v_view(layer).unwrap(),
+                width,
+            );
+            println!(
+                "GEMMA_PREFILL_DISTANCE case={:?} tokens={} layer={layer} attention={} k_abs={:.3e} k_at={}:{} k_rel_needed={:.3e} v_abs={:.3e} v_at={}:{} v_rel_needed={:.3e}",
+                case.name,
+                prompt.len(),
+                if cfg.is_global_layer(layer) {
+                    "global"
+                } else {
+                    "sliding"
+                },
+                k.0,
+                k.1,
+                k.2,
+                k.3,
+                v.0,
+                v.1,
+                v.2,
+                v.3
+            );
+        }
+    }
+    println!(
+        "GEMMA_PREFILL_DISTANCE_COMPLETE cases={}",
+        corpus.cases.len()
+    );
 }
