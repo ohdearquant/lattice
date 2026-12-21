@@ -1303,7 +1303,7 @@ kernel void gdn_recurrence_fused_q36(
     output[h * vd + tid] = normed * silu_z;
 }
 
-// ===== GDN H1+H3: Three-kernel sharded path for Qwen3.6-27B =====
+// ===== GDN H1+H3: Three-kernel sharded decode path for 128-wide heads =====
 // H3: gdn_precompute_keys dispatches per VALUE head (num_value_heads TGs × 128 threads).
 //     Scratch uses a split layout (floats):
 //       Key section:   key_stride = 2*kd+1; key_base(kh) = kh * key_stride
@@ -1311,7 +1311,8 @@ kernel void gdn_recurrence_fused_q36(
 //       Value section: value_base = num_key_heads * key_stride; stride = 2
 //                      [beta | g]  — one slot per value head
 //       Total size: num_key_heads * (2*kd+1) + num_value_heads * 2
-// H1: gdn_recurrence_sharded expands from 48 TG/layer to 1536 TG/layer (32x48).
+// H1: gdn_recurrence_sharded runs vd/4 TGs per value head instead of one (32x48 at
+//     Qwen3.6-27B, 32x16 at Qwen3.5-0.8B).
 //     Each TG owns 4 S-rows x 32 key lanes; simd_sum reduces kv/old_q within a row.
 // gdn_norm_silu: RMSNorm + SiLU gate on raw_out, writes result to gdn_qkvz for output proj.
 
@@ -1330,7 +1331,7 @@ kernel void gdn_precompute_keys(
     uint sgitg     [[simdgroup_index_in_threadgroup]])
 {
     constexpr uint kd = 128;
-    constexpr uint hd = 5120;
+    const uint hd = p.hidden_size;
 
     if (h >= p.num_value_heads) return;
     uint ratio  = p.num_value_heads / p.num_key_heads;

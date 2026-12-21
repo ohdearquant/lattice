@@ -35,7 +35,7 @@ const QWEN2_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N
 /// The `Split` pattern `qwen35_pretokenize` implements by hand, as Qwen3.5-family
 /// `tokenizer.json` files declare it: the Qwen2 pattern with combining marks counted as
 /// part of a word.
-const QWEN35_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+pub(crate) const QWEN35_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Debug, Clone)]
 enum PreTokenizeMode {
@@ -873,6 +873,41 @@ impl BpeTokenizer {
         scratch.ids
     }
 
+    /// **Unstable**: the ids of `text` encoded as ordinary text, checked against `text`.
+    ///
+    /// The ids are those of the uncapped path that matches no added token: an added
+    /// token's spelling inside `text` becomes the ids of its characters, no begin- or
+    /// end-of-sequence id is added and nothing is truncated. Every id must spell bytes,
+    /// so a special, unknown or out-of-range id is an error, and the bytes of the ids
+    /// together must equal `text`, so a normalizing or lossy tokenizer is refused rather
+    /// than answered with ids that do not reproduce the input. For a
+    /// `lattice-byte-bpe-v1` file every returned id is at least 4.
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, InferenceError> {
+        let ids = self.encode_text_without_added_tokens(text);
+        let byte_decoder = byte_decoder();
+        let mut bytes = Vec::with_capacity(text.len());
+        for &id in &ids {
+            if !self.append_token_bytes(id, &byte_decoder, &mut bytes) {
+                return Err(InferenceError::Tokenizer(format!(
+                    "ordinary text encoded to id {id}, which spells no bytes"
+                )));
+            }
+        }
+        if bytes != text.as_bytes() {
+            return Err(InferenceError::Tokenizer(
+                "the ordinary ids do not spell the input text".into(),
+            ));
+        }
+        Ok(ids)
+    }
+
+    /// The ids of one already-split piece, with no further splitting.
+    pub(crate) fn encode_piece(&self, piece: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        self.encode_piece_to_ids(&self.byte_encode(piece), &mut ids);
+        ids
+    }
+
     /// The added tokens the file does not mark special, as `(spelling, id)` pairs, without those
     /// whose spelling is in `excluded`, longest spelling first.
     pub(crate) fn non_special_added_tokens(&self, excluded: &[&str]) -> Vec<(String, u32)> {
@@ -1330,7 +1365,7 @@ pub(crate) fn parse_merges_json(
     clippy::expect_used,
     reason = "the byte-to-unicode table is built from a fixed list of valid scalar values"
 )]
-fn bytes_to_unicode() -> Vec<char> {
+pub(crate) fn bytes_to_unicode() -> Vec<char> {
     let mut bs = Vec::new();
     bs.extend(33u16..=126);
     bs.extend(161u16..=172);
@@ -1749,7 +1784,7 @@ fn gpt4_regex_pretokenize(text: &str) -> Vec<String> {
     split_words(text, is_regex_letter)
 }
 
-fn qwen35_pretokenize(text: &str) -> Vec<String> {
+pub(crate) fn qwen35_pretokenize(text: &str) -> Vec<String> {
     split_words(text, is_regex_letter_or_mark)
 }
 
