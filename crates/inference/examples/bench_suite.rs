@@ -14,10 +14,15 @@
 //! exercise the wrapper must not read as "no metric changed". `--refusals` additionally runs each
 //! standalone wrapper's refusal controls after its timed loop and prints one `REFUSAL` line per
 //! control; a control that does not return its exact expected message also exits 2.
+//! `--llm --wrapper q8_neon --q8-08b --refusals` uses local 0.8B weights
+//! and emits Q8RUN on stdout. Both CPU Q8 arms default to 2B, disable EOS and
+//! stop IDs, and check for 20 new tokens.
 #![allow(clippy::field_reassign_with_default)]
 // A test build replaces `main` with the harness, so everything only `main` reaches looks unused.
 #![cfg_attr(test, allow(dead_code))]
 
+use lattice_arch::generation::{GenerateConfig, GenerateOutput};
+use lattice_inference_core::InferenceError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -43,13 +48,28 @@ static SKIP_SEEN: AtomicBool = AtomicBool::new(false);
 static REFUSAL_MISMATCH: AtomicBool = AtomicBool::new(false);
 static WRAPPER_MEASURED: AtomicBool = AtomicBool::new(false);
 
+const Q8_SMALL: &str = "--q8-08b";
+
+fn q8_evidence(line: &str) {
+    if std::env::args_os().any(|arg| arg == Q8_SMALL) {
+        println!("Q8RUN {line}");
+    }
+}
+
+fn marker(line: &str) {
+    println!("{line}");
+    q8_evidence(line);
+}
+
 fn emit_route(wrapper: &str, func: &str, calls: usize) {
-    println!("ROUTE wrapper={wrapper} fn={func} calls={calls}");
+    marker(&format!("ROUTE wrapper={wrapper} fn={func} calls={calls}"));
     ROUTE_SEEN.store(true, Ordering::Relaxed);
 }
 
 fn emit_skip(wrapper: &str, func: &str, model_dir: &str) {
-    println!("SKIP wrapper={wrapper} fn={func} reason=checkpoint_not_found path={model_dir}");
+    marker(&format!(
+        "SKIP wrapper={wrapper} fn={func} reason=checkpoint_not_found path={model_dir}"
+    ));
     SKIP_SEEN.store(true, Ordering::Relaxed);
 }
 
@@ -116,12 +136,11 @@ fn certification_refusal(wrapper: Option<&str>) -> Option<&'static str> {
 /// One control a standalone wrapper must refuse, and the exact `InvalidInput` text it returns.
 struct RefusalControl {
     name: &'static str,
-    apply: fn(&mut lattice_arch::generation::GenerateConfig),
+    apply: fn(&mut GenerateConfig),
     message: &'static str,
 }
 
 fn refusal_controls() -> [RefusalControl; 4] {
-    use lattice_arch::generation::GenerateConfig;
     use lattice_grammar::{GrammarEngine, GrammarSpec};
 
     [
@@ -165,16 +184,8 @@ fn refusal_controls() -> [RefusalControl; 4] {
 /// every control came back as an `InvalidInput` carrying exactly its expected message.
 fn run_refusal_arm(
     wrapper: &str,
-    call: &dyn Fn(
-        &lattice_arch::generation::GenerateConfig,
-    ) -> Result<
-        lattice_arch::generation::GenerateOutput,
-        lattice_inference_core::InferenceError,
-    >,
+    call: &dyn Fn(&GenerateConfig) -> Result<GenerateOutput, InferenceError>,
 ) -> bool {
-    use lattice_arch::generation::GenerateConfig;
-    use lattice_inference_core::InferenceError;
-
     let mut all_matched = true;
     for control in refusal_controls() {
         let mut gen_cfg = GenerateConfig::default();
@@ -184,11 +195,11 @@ fn run_refusal_arm(
             call(&gen_cfg),
             Err(InferenceError::InvalidInput(message)) if message == control.message
         );
-        println!(
+        marker(&format!(
             "REFUSAL wrapper={wrapper} control={} matched={}",
             control.name,
             u8::from(matched)
-        );
+        ));
         all_matched &= matched;
     }
     all_matched
@@ -543,186 +554,139 @@ fn bench_llm_f16(refusals: bool) -> Vec<Metric> {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// Q8 LLM benchmark (Qwen3.5-2B with INT8 quantized weights)
-// ---------------------------------------------------------------------------
-
-fn bench_llm_q8(refusals: bool) -> Vec<Metric> {
-    let home = std::env::var("HOME").unwrap();
-    let model_dir = format!("{home}/.lattice/models/qwen3.5-2b");
-    let dir = std::path::Path::new(&model_dir);
-
-    if !dir.join("model.safetensors").exists() {
-        eprintln!("[bench_suite] Qwen3.5-2B model not found, skipping Q8 LLM bench");
-        emit_skip("q8", "generate_q8", &model_dir);
-        return vec![];
+fn q8_size(args: &[String], wrapper: Option<&str>) -> Result<&'static str, &'static str> {
+    let mut flags = args.iter().filter(|s| s.starts_with("--q8-"));
+    let Some(flag) = flags.next() else {
+        return Ok("2b");
+    };
+    if flag != Q8_SMALL
+        || flags.next().is_some()
+        || !matches!(wrapper, Some("q8" | "q8_neon"))
+        || !args.iter().any(|s| s == "--llm")
+        || args.iter().filter(|s| *s == "--wrapper").count() != 1
+    {
+        return Err("use --q8-08b once with --llm --wrapper q8 or q8_neon");
     }
-
-    use lattice_arch::generation::GenerateConfig;
-    use lattice_arch::qwen35_config::Qwen35Config;
-    use lattice_compute::rope::RopeTable;
-    use lattice_model_qwen35::forward::cpu_q8::{generate_q8, quantize_from_model};
-    use lattice_model_qwen35::model::qwen35::Qwen35Model;
-    use lattice_tokenizer::BpeTokenizer;
-
-    // Load f32 model first, then quantize
-    let model = Qwen35Model::from_safetensors(dir).expect("failed to load Qwen3.5-2B");
-    let cfg = Qwen35Config::qwen35_2b();
-    let tokenizer = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
-        .expect("failed to load tokenizer");
-    let rope_dim = cfg.rope_dim();
-    let rope_max = cfg.max_position_embeddings.min(8192);
-    let rope = RopeTable::new(rope_dim, rope_max, cfg.rope_theta);
-
-    let t_quant = Instant::now();
-    let q8_weights = quantize_from_model(&model).expect("Q8 quantization failed");
-    let quant_ms = t_quant.elapsed().as_millis() as f64;
-
-    // Drop the f32 model to free memory
-    drop(model);
-
-    let mut gen_cfg = GenerateConfig::default();
-    gen_cfg.max_new_tokens = 20;
-    gen_cfg.temperature = 0.0;
-    gen_cfg.top_k = 1;
-    gen_cfg.seed = Some(42);
-
-    // Warmup
-    let _ = generate_q8(&q8_weights, &cfg, &tokenizer, &rope, "Hello", &gen_cfg);
-
-    let short_prompt = "The capital of France is";
-    let n_runs = 3;
-    let mut total_tok = 0usize;
-    let mut total_ms = 0f64;
-
-    for _ in 0..n_runs {
-        let t0 = Instant::now();
-        let result = generate_q8(&q8_weights, &cfg, &tokenizer, &rope, short_prompt, &gen_cfg)
-            .expect("q8 generate failed");
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        total_tok += result.generated_tokens;
-        total_ms += elapsed_ms;
-    }
-
-    emit_route("q8", "generate_q8", n_runs);
-
-    if refusals {
-        let all_matched = run_refusal_arm("q8", &|refusal_cfg| {
-            generate_q8(&q8_weights, &cfg, &tokenizer, &rope, "Hello", refusal_cfg)
-        });
-        record_refusal_arm(all_matched);
-    }
-
-    let tok_per_sec = total_tok as f64 / (total_ms / 1000.0);
-    let avg_ms = total_ms / n_runs as f64;
-
-    vec![
-        Metric {
-            name: "q8_quant_ms",
-            value: quant_ms,
-            unit: "ms",
-        },
-        Metric {
-            name: "q8_tok_per_sec",
-            value: tok_per_sec,
-            unit: "tok/s",
-        },
-        Metric {
-            name: "q8_total_ms_20tok",
-            value: avg_ms,
-            unit: "ms",
-        },
-    ]
+    Ok("0.8b")
 }
 
-// ---------------------------------------------------------------------------
-// Q8 NEON LLM benchmark (Qwen3.5-2B on native NEON int8)
-// ---------------------------------------------------------------------------
+fn bench_llm_q8(wrapper: &str, size: &str, refusals: bool) -> Vec<Metric> {
+    use lattice_compute::rope::RopeTable;
+    use lattice_model_qwen35::forward::{cpu_q8, neon_forward};
+    use lattice_model_qwen35::model::qwen35::Qwen35Model;
 
-fn bench_llm_q8_neon(refusals: bool) -> Vec<Metric> {
-    let home = std::env::var("HOME").unwrap();
-    let model_dir = format!("{home}/.lattice/models/qwen3.5-2b");
-    let dir = std::path::Path::new(&model_dir);
-
-    if !dir.join("model.safetensors").exists() {
-        eprintln!("[bench_suite] Qwen3.5-2B model not found, skipping Q8 NEON bench");
-        emit_skip("q8_neon", "generate_q8_neon", &model_dir);
+    let (func, names) = match wrapper {
+        "q8" => (
+            "generate_q8",
+            ["q8_quant_ms", "q8_tok_per_sec", "q8_total_ms_20tok"],
+        ),
+        "q8_neon" => (
+            "generate_q8_neon",
+            [
+                "q8_neon_quant_ms",
+                "q8_neon_tok_per_sec",
+                "q8_neon_total_ms_20tok",
+            ],
+        ),
+        _ => panic!("invalid Q8 wrapper {wrapper}"),
+    };
+    let home = std::env::var("HOME").expect("HOME not set");
+    let path = format!("{home}/.lattice/models/qwen3.5-{size}");
+    let dir = std::path::Path::new(&path);
+    if !dir.join("model.safetensors").is_file()
+        && !dir.join("model.safetensors.index.json").is_file()
+    {
+        emit_skip(wrapper, func, &path);
         return vec![];
     }
+    let mut model = Qwen35Model::from_safetensors(dir).expect("failed to load Qwen3.5");
+    model.set_eos_token_id(u32::MAX);
+    let cfg = model.config().clone();
+    let tokenizer = model.tokenizer().clone();
+    let rope = RopeTable::new(
+        cfg.rope_dim(),
+        cfg.max_position_embeddings.min(8192),
+        cfg.rope_theta,
+    );
+    let start = Instant::now();
+    let metrics = if wrapper == "q8" {
+        let weights = cpu_q8::quantize_from_model(&model).expect("Q8 quantization failed");
+        let ms = start.elapsed().as_millis() as f64;
+        drop(model);
+        time_q8(wrapper, func, names, ms, refusals, |prompt, gen_cfg| {
+            cpu_q8::generate_q8(&weights, &cfg, &tokenizer, &rope, prompt, gen_cfg)
+        })
+    } else {
+        let weights =
+            neon_forward::quantize_model(model.weights(), &cfg).expect("Q8_0 quantization failed");
+        let ms = start.elapsed().as_millis() as f64;
+        drop(model);
+        time_q8(wrapper, func, names, ms, refusals, |prompt, gen_cfg| {
+            neon_forward::generate_q8_neon(&weights, &cfg, &tokenizer, &rope, prompt, gen_cfg)
+        })
+    };
+    q8_evidence(&format!(
+        "MODEL wrapper={wrapper} path={path} hidden={} layers={} vocab={}",
+        cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size
+    ));
+    metrics
+}
 
-    use lattice_arch::generation::GenerateConfig;
-    use lattice_arch::qwen35_config::Qwen35Config;
-    use lattice_compute::rope::RopeTable;
-    use lattice_model_qwen35::forward::neon_forward::{generate_q8_neon, quantize_model};
-    use lattice_model_qwen35::model::qwen35::Qwen35Model;
-    use lattice_tokenizer::BpeTokenizer;
+fn time_q8(
+    wrapper: &str,
+    func: &str,
+    names: [&'static str; 3],
+    quant_ms: f64,
+    refusals: bool,
+    generate: impl Fn(&str, &GenerateConfig) -> Result<GenerateOutput, InferenceError>,
+) -> Vec<Metric> {
+    use lattice_arch::stop_reason::StopReason;
+    let mut cfg = GenerateConfig::default();
+    cfg.max_new_tokens = 20;
+    cfg.stop_token_ids.clear();
+    cfg.temperature = 0.0;
+    cfg.top_k = 1;
+    cfg.seed = Some(42);
 
-    let model = Qwen35Model::from_safetensors(dir).expect("failed to load Qwen3.5-2B");
-    let cfg = Qwen35Config::qwen35_2b();
-    let tokenizer = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
-        .expect("failed to load tokenizer");
-    let rope_dim = cfg.rope_dim();
-    let rope_max = cfg.max_position_embeddings.min(8192);
-    let rope = RopeTable::new(rope_dim, rope_max, cfg.rope_theta);
-
-    let t_quant = Instant::now();
-    let q8_model = quantize_model(model.weights(), &cfg).expect("quantize_model failed");
-    let quant_ms = t_quant.elapsed().as_millis() as f64;
-
-    drop(model);
-
-    let mut gen_cfg = GenerateConfig::default();
-    gen_cfg.max_new_tokens = 20;
-    gen_cfg.temperature = 0.0;
-    gen_cfg.top_k = 1;
-    gen_cfg.seed = Some(42);
-
-    // Warmup
-    let _ = generate_q8_neon(&q8_model, &cfg, &tokenizer, &rope, "Hello", &gen_cfg);
-
-    let short_prompt = "The capital of France is";
-    let n_runs = 3;
-    let mut total_tok = 0usize;
-    let mut total_ms = 0f64;
-
-    for _ in 0..n_runs {
-        let t0 = Instant::now();
-        let result = generate_q8_neon(&q8_model, &cfg, &tokenizer, &rope, short_prompt, &gen_cfg)
-            .expect("q8_neon generate failed");
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        total_tok += result.generated_tokens;
-        total_ms += elapsed_ms;
+    let checked = |prompt: &str| {
+        let start = Instant::now();
+        let out = generate(prompt, &cfg).expect("Q8 generation failed");
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(out.prompt_tokens > 0 && !out.stopped);
+        assert_eq!(out.stop_reason, Some(StopReason::Length));
+        assert_eq!(out.generated_tokens, 20);
+        assert_eq!(out.token_ids.len(), 20);
+        (ms, out)
+    };
+    checked("Hello");
+    let runs = [(); 3].map(|_| checked("The capital of France is"));
+    for (index, (ms, out)) in runs.iter().enumerate() {
+        assert_eq!(out.token_ids, runs[0].1.token_ids, "{wrapper} IDs differ");
+        q8_evidence(&format!(
+            "RUN wrapper={wrapper} run={} ms={ms:.6} prompt={} ids={:?}",
+            index + 1,
+            out.prompt_tokens,
+            out.token_ids
+        ));
     }
-
-    emit_route("q8_neon", "generate_q8_neon", n_runs);
-
+    let total_ms: f64 = runs.iter().map(|run| run.0).sum();
+    assert!(total_ms > 0.0);
+    emit_route(wrapper, func, runs.len());
     if refusals {
-        let all_matched = run_refusal_arm("q8_neon", &|refusal_cfg| {
-            generate_q8_neon(&q8_model, &cfg, &tokenizer, &rope, "Hello", refusal_cfg)
-        });
-        record_refusal_arm(all_matched);
+        record_refusal_arm(run_refusal_arm(wrapper, &|config| {
+            generate("Hello", config)
+        }));
     }
-
-    let tok_per_sec = total_tok as f64 / (total_ms / 1000.0);
-    let avg_ms = total_ms / n_runs as f64;
-
-    vec![
-        Metric {
-            name: "q8_neon_quant_ms",
-            value: quant_ms,
-            unit: "ms",
-        },
-        Metric {
-            name: "q8_neon_tok_per_sec",
-            value: tok_per_sec,
-            unit: "tok/s",
-        },
-        Metric {
-            name: "q8_neon_total_ms_20tok",
-            value: avg_ms,
-            unit: "ms",
-        },
-    ]
+    let avg_ms = total_ms / runs.len() as f64;
+    let tok_s = 20_000.0 / avg_ms;
+    q8_evidence(&format!(
+        "SUMMARY wrapper={wrapper} quant_ms={quant_ms} avg_ms={avg_ms:.6} tok_s={tok_s:.6}"
+    ));
+    names
+        .into_iter()
+        .zip([(quant_ms, "ms"), (tok_s, "tok/s"), (avg_ms, "ms")])
+        .map(|(name, (value, unit))| Metric { name, value, unit })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,6 +1038,10 @@ fn main() {
             }
         },
     };
+    let size = q8_size(&args, wrapper_filter).unwrap_or_else(|message| {
+        eprintln!("[bench_suite] {message}");
+        std::process::exit(2);
+    });
     let run_wrapper = |name: &str| wrapper_filter.is_none_or(|w| w == name);
     let refusals = args.iter().any(|a| a == "--refusals");
 
@@ -1099,16 +1067,11 @@ fn main() {
             collect_wrapper_metrics(&mut metrics, bench_llm_f16(refusals));
         }
 
-        if run_wrapper("q8") {
-            eprintln!("[bench_suite] Running Q8 LLM benchmark (Qwen3.5-2B)...");
-            collect_wrapper_metrics(&mut metrics, bench_llm_q8(refusals));
+        for wrapper in ["q8", "q8_neon"] {
+            if run_wrapper(wrapper) {
+                collect_wrapper_metrics(&mut metrics, bench_llm_q8(wrapper, size, refusals));
+            }
         }
-
-        if run_wrapper("q8_neon") {
-            eprintln!("[bench_suite] Running Q8 NEON LLM benchmark (Qwen3.5-2B)...");
-            collect_wrapper_metrics(&mut metrics, bench_llm_q8_neon(refusals));
-        }
-
         #[cfg(feature = "metal-gpu")]
         if run_wrapper("metal") {
             eprintln!("[bench_suite] Running Metal GPU LLM benchmark (Qwen3.5-2B)...");
@@ -1148,6 +1111,30 @@ mod tests {
     use lattice_arch::qwen35_config::Qwen35Config;
     use lattice_compute::rope::RopeTable;
     use lattice_tokenizer::BpeTokenizer;
+
+    #[test]
+    fn small_checkpoint_requires_one_named_cpu_q8_arm() {
+        let parse = |line: &str, wrapper| {
+            let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+            q8_size(&args, wrapper)
+        };
+        assert_eq!(parse("--llm", None), Ok("2b"));
+        for name in ["q8", "q8_neon"] {
+            let flags = format!("--llm --wrapper {name}");
+            assert_eq!(parse(&flags, Some(name)), Ok("2b"));
+            let small = format!("{flags} --q8-08b");
+            assert_eq!(
+                parse(&format!("{small} --refusals"), Some(name)),
+                Ok("0.8b")
+            );
+            for suffix in [" --q8-08b", "=x", " --wrapper q8"] {
+                assert!(parse(&format!("{small}{suffix}"), Some(name)).is_err());
+            }
+        }
+        assert!(parse("--llm --q8-08b", None).is_err());
+        assert!(parse("--wrapper q8 --q8-08b", Some("q8")).is_err());
+        assert!(parse("--llm --wrapper f16 --q8-08b", Some("f16")).is_err());
+    }
 
     #[test]
     fn named_wrapper_that_skips_is_not_certified() {
