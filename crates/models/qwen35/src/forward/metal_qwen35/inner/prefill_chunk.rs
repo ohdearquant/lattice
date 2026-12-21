@@ -198,21 +198,24 @@ impl MetalQwen35State {
         // so this read must land before that dispatch runs — hence ending and
         // committing the layer-loop's command buffer here instead of after the
         // tail. `mtp_prefill` (called from `generate()`) drains the accumulated
-        // rows to rebuild the MTP draft head's KV cache from the prompt. Gated
-        // on `mtp.is_some()` so a session without an MTP head pays nothing extra
-        // — the pre-existing single-command-buffer path below is untouched.
+        // rows to rebuild the MTP draft head's KV cache from the prompt. The
+        // split is gated on `mtp.is_some()`, so a session without an MTP head
+        // pays nothing extra — the pre-existing single-command-buffer path below
+        // is untouched — and every request on an MTP session keeps the
+        // cancellation check before logits. The read itself is gated on
+        // `mtp_active`, so a request that did not choose MTP copies no rows.
         let (cmd, enc) = if self.session.mtp.is_some() {
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
-            // SAFETY: the command buffer just completed; `hidden` (the
-            // activations buffer, not the local `hidden: usize` row-length) is
-            // StorageModeShared and the layer loop above wrote exactly `n`
-            // valid rows into it.
-            let raw_hidden = unsafe { read_buffer(&self.session.activations.hidden, n * hidden) };
-            self.session
-                .mtp_prefill_hidden
-                .extend_from_slice(&raw_hidden);
+            if self.session.mtp_active {
+                // SAFETY: the command buffer just completed; `hidden` (the
+                // activations buffer, not the local `hidden: usize` row-length) is
+                // StorageModeShared and the layer loop above wrote exactly `n`
+                // valid rows into it.
+                let rows = unsafe { read_buffer(&self.session.activations.hidden, n * hidden) };
+                self.session.mtp_prefill_hidden.extend_from_slice(&rows);
+            }
 
             if !emit_logits {
                 self.session.set_position(start_pos + n);
