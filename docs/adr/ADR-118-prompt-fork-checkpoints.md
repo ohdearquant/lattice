@@ -52,12 +52,12 @@ Restoring a checkpoint copies its rows back into the live KV buffers, restores t
 
 ### Alternatives Considered
 
-| Alternative | Pros | Cons | Why Not |
-| --- | --- | --- | --- |
-| Keep the single slot-keyed entry | No new memory | Misses other slots; lost after any other request | Does not serve the workload |
-| Key the single entry by content, still borrowing live rows | Small change | Still lost after any interleaved request | Same failure as today when requests interleave |
-| Paged KV with copy-on-write prefix pages (ADR-047) | No copy on restore; sharing between concurrent sequences | Block-table kernels for every attention path; touches decode, prefill, speculation | Much larger change; can replace this later behind the same lookup |
-| Re-prefill every request | Nothing to build | Prefill cost grows with document length on every request | The cost this ADR removes |
+| Alternative                                                | Pros                                                     | Cons                                                                               | Why Not                                                           |
+| ---------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Keep the single slot-keyed entry                           | No new memory                                            | Misses other slots; lost after any other request                                   | Does not serve the workload                                       |
+| Key the single entry by content, still borrowing live rows | Small change                                             | Still lost after any interleaved request                                           | Same failure as today when requests interleave                    |
+| Paged KV with copy-on-write prefix pages (ADR-047)         | No copy on restore; sharing between concurrent sequences | Block-table kernels for every attention path; touches decode, prefill, speculation | Much larger change; can replace this later behind the same lookup |
+| Re-prefill every request                                   | Nothing to build                                         | Prefill cost grows with document length on every request                           | The cost this ADR removes                                         |
 
 ## Acceptance
 
