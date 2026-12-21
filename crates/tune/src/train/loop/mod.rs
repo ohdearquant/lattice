@@ -14,7 +14,7 @@ pub use checkpoint::Checkpoint;
 pub use metrics::{EpochMetrics, TrainingMetrics};
 pub use state::TrainingState;
 
-use super::config::{EarlyStopping, TrainingConfig};
+use super::config::TrainingConfig;
 use crate::data::{Batch, Dataset};
 use crate::error::{Result, TuneError};
 
@@ -35,9 +35,6 @@ pub struct TrainingLoop {
 
     /// Callbacks
     callbacks: Vec<Box<dyn TrainingCallback>>,
-
-    /// Early stopping tracker
-    early_stopping: Option<EarlyStopping>,
 }
 
 impl TrainingLoop {
@@ -45,10 +42,12 @@ impl TrainingLoop {
     pub fn new(config: TrainingConfig) -> Result<Self> {
         config.validate()?;
 
-        let state = TrainingState::new(config.optimizer.learning_rate);
+        let mut state = TrainingState::new(config.optimizer.learning_rate);
+        if matches!(&config.early_stopping, Some(es) if es.mode_max) {
+            state.best_metric = f32::NEG_INFINITY;
+        }
 
         Ok(Self {
-            early_stopping: config.early_stopping.clone(),
             config,
             state,
             metrics: TrainingMetrics::default(),
@@ -76,31 +75,29 @@ impl TrainingLoop {
         &self.metrics
     }
 
-    /// Train on a dataset
-    ///
-    /// This returns a training error because CPU optimizer integration is not
-    /// implemented. Use the `train_grad_full` binary for LoRA SFT.
+    /// Returns `TuneError::Dataset` before callbacks if no training examples remain.
+    /// CPU batches return `TuneError::Training`. Use `train_grad_full` for LoRA SFT.
     pub fn train(&mut self, dataset: &mut Dataset) -> Result<TrainingMetrics> {
         if dataset.is_empty() {
             return Err(TuneError::Dataset("Dataset is empty".to_string()));
         }
 
-        // Split into train/val if configured
         let (mut train_data, val_data) = if self.config.val_split > 0.0 {
             let (train, val) = dataset.split(1.0 - self.config.val_split)?;
+            if train.is_empty() {
+                return Err(TuneError::Dataset("Empty training split".into()));
+            }
             (train, Some(val))
         } else {
             (dataset.clone(), None)
         };
 
-        // Configure dataset batching
         train_data.set_config(
             crate::data::DatasetConfig::with_batch_size(self.config.batch_size)
                 .shuffle(true)
                 .seed(self.config.seed.unwrap_or(42)),
         )?;
 
-        // Notify callbacks
         for cb in &mut self.callbacks {
             cb.on_train_start(&self.config);
         }
@@ -147,7 +144,7 @@ impl TrainingLoop {
             }
 
             // Check early stopping
-            if let Some(ref es) = self.early_stopping
+            if let Some(es) = &self.config.early_stopping
                 && let Some(metric_val) = epoch_metrics.get_metric(&es.monitor)
             {
                 if es.is_improvement(metric_val, self.state.best_metric) {
@@ -246,6 +243,7 @@ impl TrainingLoop {
 mod tests {
     use super::*;
     use crate::data::{IntentLabels, TrainingExample};
+    use crate::train::EarlyStopping;
 
     fn make_dataset(size: usize) -> Dataset {
         let examples: Vec<TrainingExample> = (0..size)
@@ -291,6 +289,15 @@ mod tests {
         let (loss, accuracy) = trainer.validate(&dataset).unwrap();
         assert_eq!(loss, 0.0);
         assert_eq!(accuracy, 0.0);
+    }
+
+    #[test]
+    fn first_score_improves_in_both_early_stopping_modes() {
+        for es in [EarlyStopping::val_accuracy(5), EarlyStopping::val_loss(5)] {
+            let config = TrainingConfig::default().early_stopping(es.clone());
+            let trainer = TrainingLoop::new(config).unwrap();
+            assert!(es.is_improvement(0.0, trainer.state().best_metric));
+        }
     }
 
     #[test]

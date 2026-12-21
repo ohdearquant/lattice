@@ -11,6 +11,25 @@ struct GetModelsSheet: View {
         case all = "All models", chat = "Chat", embed = "Embed", local = "On this Mac"
     }
 
+    /// Every word of the query must appear in `terms`; a word ending in "s" also matches without it.
+    nonisolated static func matches(_ query: String, _ terms: String) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).allSatisfy { word in
+            terms.localizedCaseInsensitiveContains(String(word))
+                || (word.count > 3 && word.lowercased().hasSuffix("s")
+                    && terms.localizedCaseInsensitiveContains(String(word.dropLast())))
+        }
+    }
+
+    nonisolated static func terms(_ entry: CuratedModel) -> String {
+        ([entry.repo, entry.title, entry.detail] + entry.taskWords).joined(separator: " ")
+    }
+
+    nonisolated static func terms(_ model: ModelInfo) -> String {
+        let entry = model.catalogEntry
+        return ([model.name, model.format.rawValue, entry?.repo ?? "", entry?.title ?? "", entry?.detail ?? ""]
+            + model.taskWords).joined(separator: " ")
+    }
+
     var offline = offlineMode(ProcessInfo.processInfo.environment["LATTICE_OFFLINE"])
 
     static func offlineMode(_ value: String?) -> Bool {
@@ -21,61 +40,75 @@ struct GetModelsSheet: View {
     struct LocalMatch: Identifiable {
         let model: ModelInfo
         let entry: CuratedModel?
+        let setup: Screen?
         var id: String { model.id }
+
+        @MainActor
+        func open(in store: AppStore, on screen: Screen?) {
+            if screen == .train && store.lastTrain?.isActive == true {
+                store.selection = .train
+            } else if let screen {
+                store.use(model, on: screen)
+            } else {
+                store.selectSidebarModel(model)
+                store.selection = model.canEmbedText ? .embed : model.canServe ? .chat : .inspect
+            }
+        }
     }
 
-    private static let actions = Screen.allCases.map(\.rawValue) + ["compare", "image", "encoder", "host", "embeddings"]
-    private static let byName = Dictionary(uniqueKeysWithValues: curatedCatalog.map { ($0.id, $0) })
+    private static let actions = Set(curatedCatalog.flatMap(\.taskWords) + ["inspect"])
 
     static func search(_ query: String, in models: [ModelInfo], filter: Filter = .all)
         -> (local: [LocalMatch], catalog: [CuratedModel]) {
         let words = query.split(whereSeparator: \.isWhitespace).map { word in
-            let key = word.lowercased()
-            return (text: String(word), key: key, prefixes: key.count == 1 ? [] : actions.filter { $0.hasPrefix(key) })
+            var key = word.lowercased()
+            if key.hasSuffix("s"), actions.contains(String(key.dropLast())) { key.removeLast() }
+            let prefixes = actions.filter { key.count > 1 && $0.hasPrefix(key) }
+            return (text: String(word), key: key, prefixes: prefixes)
         }
         let serving = words.contains { $0.key == "serve" }
+        let train = words.contains { ModelInfo.trainingWords.contains($0.key) }
+        let quantize = words.contains { ModelInfo.quantizationWords.contains($0.key) }
+        let setup: Screen? = switch (serving, train, quantize) {
+        case (true, false, false): .serve
+        case (false, true, false): .train
+        case (false, false, true): .quantize
+        default: nil
+        }
 
-        func matches(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
+        func includes(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
             let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
-            let embedding = task == .embed
             guard filter == .all || filter == .local || (filter == .embed ? task == .embed : task == .chat) else { return false }
             if words.isEmpty { return true }
-            let images = model.map { $0.imageEncoder != nil } ?? !embedding
-            lazy var servesText = model?.canServeEmbeddings ?? (entry?.purpose == .bert)
-            lazy var encoder = model?.canEmbedText ?? embedding
-            lazy var text = [model?.name, model?.format.rawValue, entry?.title, entry?.detail,
-                             entry?.source == nil ? nil : entry?.repo].compactMap { $0 }.joined(separator: " ")
-            func supports(_ key: String) -> Bool? {
+            let available = model?.taskWords ?? entry?.taskWords ?? []
+            lazy var text = model.map { terms($0) } ?? entry.map { terms($0) } ?? ""
+            func supports(_ key: String) -> Bool {
                 switch key {
-                case "chat", "host": model?.canServe ?? !embedding
-                case "train": model?.canTrain ?? !embedding
-                case "quantize": !embedding && (model?.format ?? .bf16) == .bf16
-                case "serve": (model?.canServe ?? !embedding) || servesText
-                case "encoder", "text": encoder
-                case "image", "images": !serving && images
-                case "embed", "embedding", "embeddings", "compare", "comparison":
-                    serving ? servesText : images || encoder
                 case "inspect": true
-                default: nil
+                case "encoder": available.contains("text")
+                case "image": !serving && available.contains(key)
+                case "embed", "embedding", "compare", "comparison":
+                    serving ? available.contains("encoder") : available.contains("compare")
+                default: available.contains(key)
                 }
             }
             return words.allSatisfy { word in
-                if let supported = supports(word.key) { return supported }
-                return word.prefixes.contains { supports($0) == true } || text.localizedCaseInsensitiveContains(word.text)
+                if actions.contains(word.key) { return supports(word.key) }
+                return word.prefixes.contains(where: supports) || matches(word.text, text)
             }
         }
 
         let local = models.compactMap { model -> LocalMatch? in
-            let entry = byName[model.name].flatMap { model.libraryTask == $0.libraryTask ? $0 : nil }
-            return matches(entry, model) ? LocalMatch(model: model, entry: entry) : nil
+            let entry = model.catalogEntry
+            return includes(entry, model) ? LocalMatch(model: model, entry: entry, setup: setup) : nil
         }.sorted {
             let a = $0.model, b = $1.model
             if a.isEmbedding != b.isEmbedding { return !a.isEmbedding }
             return (a.sizeBytes, a.name) < (b.sizeBytes, b.name)
         }
         if filter == .local { return (local, []) }
-        let present = Set(models.map(\.name))
-        return (local, curatedCatalog.filter { !present.contains($0.id) && matches($0) })
+        let present = Set(models.map { $0.name.lowercased() })
+        return (local, curatedCatalog.filter { !present.contains($0.id) && includes($0) })
     }
 
     var body: some View {
@@ -122,7 +155,7 @@ struct GetModelsSheet: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(results.local) { row($0.entry, $0.model) }
+                    ForEach(results.local) { row($0.entry, $0) }
                     ForEach(results.catalog) { row($0, nil) }
                 }
                 .padding(.horizontal, 22)
@@ -147,7 +180,29 @@ struct GetModelsSheet: View {
         .tint(Theme.Palette.signal)
     }
 
-    private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
+    private func openButton(_ local: LocalMatch, on screen: Screen?) -> some View {
+        let run = screen == .train ? store.lastTrain : nil
+        let serving = screen == .serve && store.serveDisplayRunning
+        let status = run?.isActive == true
+        let title: String
+        if serving { title = "Server status" }
+        else if status { title = "Status" }
+        else if run?.modelName == local.model.name { title = "Results" }
+        else if screen == .train { title = "LoRA…" }
+        else { title = screen.map { $0.title + "…" } ?? "Open" }
+        let active = serving ? store.serveDisplayServingModel : (status ? run?.modelName : nil)
+        let name = active ?? local.model.name
+        return Button {
+            local.open(in: store, on: screen)
+            dismiss()
+        } label: {
+            Label(title, systemImage: screen?.symbol ?? "checkmark.circle.fill")
+        }
+        .accessibilityLabel(Text("\(title) · \(name)"))
+    }
+
+    private func row(_ entry: CuratedModel?, _ local: LocalMatch?) -> some View {
+        let model = local?.model
         let id = entry?.id ?? model?.name ?? ""
         let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
         let color = task == .embed ? Theme.Palette.signal : Color.teal
@@ -184,14 +239,8 @@ struct GetModelsSheet: View {
                             ProgressView().controlSize(.small).accessibilityLabel("Downloading and verifying \(id)")
                             Button("Cancel") { transfer.stop() }
                         }
-                    } else if let model {
-                        Button {
-                            store.selectSidebarModel(model)
-                            store.selection = model.canEmbedText ? .embed : model.canServe ? .chat : .inspect
-                            dismiss()
-                        } label: {
-                            Label("Open", systemImage: "checkmark.circle.fill")
-                        }
+                    } else if let local {
+                        openButton(local, on: local.setup)
                     } else if let entry {
                         Button { store.downloadModel(entry) } label: {
                             Label(store.downloadErrors[id] == nil ? "Download" : "Retry", systemImage: "arrow.down.circle")
@@ -211,7 +260,13 @@ struct GetModelsSheet: View {
                             NSPasteboard.general.setString(url.absoluteString, forType: .string)
                         }
                     }
-                    if let model {
+                    if let local, let model {
+                        if local.setup != nil { openButton(local, on: nil) }
+                        if local.setup != .serve && (model.canServe || model.canServeEmbeddings) {
+                            openButton(local, on: .serve)
+                        }
+                        if model.canTrain && local.setup != .train { openButton(local, on: .train) }
+                        if model.canQuantize && local.setup != .quantize { openButton(local, on: .quantize) }
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
                         if model.imageEncoder != nil {
                             Button("Compare images") {

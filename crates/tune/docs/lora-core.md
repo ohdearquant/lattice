@@ -498,12 +498,12 @@ trainer with one added switch. With `train_gdn: false` it reproduces
 `train_micro_lora` exactly, including RNG stream position — GDN LoRA slot
 initialization must not consume from the shared RNG in that mode, or GQA A
 factors would diverge between the two entry points for identical inputs.
-With `train_gdn: true`, every GDN layer inside the trainable window
-(`config.first_layer..=last_layer`) also gets a slot: the five
-[`GdnLoraParams`](#gdnloraparams) projections are initialized (A random, B
-zero, same rationale as the GQA slots), trained through the same forward/
-backward/Adam loop via `apply_gdn_adam_updates`, and surfaced in the
-returned adapter's `target_modules` and layers. `train_micro_lora` has no
+With `train_gdn: true`, each GDN layer in `config.first_layer..=last_layer`
+gets a [`GdnLoraParams`](#gdnloraparams) slot with five projections (random A,
+zero B). The default `GdnModuleSelection::Served` trains and returns
+`in_proj_qkv`, `in_proj_z` and `out_proj`. For all five, pass
+`GdnModuleSelection::All` to `train_micro_lora_with_gdn_modules`. Metal
+cannot load `in_proj_b` or `in_proj_a`. `train_micro_lora` has no
 config field for this switch — a separate function avoids a breaking
 addition to the publicly, exhaustively constructible `MicroLoraConfig`
 (`cargo-semver-checks`'s `constructible_struct_adds_field` gate covers this
@@ -608,12 +608,11 @@ SwiGLU branch and post-mixer RMSNorm into the residual, then the saved GQA or
 GDN mixer, then the pre-mixer RMSNorm into the previous residual. Both
 residual joins add their incoming derivatives.
 
-The result contains one GQA gradient container per GQA slot and one
-`GdnLoraParams` container per GDN slot. A GQA slot has four arrays for Q/V A
-and B; a GDN slot has ten arrays for five projection factors. Either set may
-be empty when the materialized suffix has no slots of that mixer kind. GDN
-Adam updates use distinct projection-specific parameter keys for all ten
-arrays, preserving the per-tensor timestep invariant.
+Each GQA gradient slot holds four arrays for Q and V. Each GDN slot holds
+ten arrays in `GdnLoraParams`. Either list can be empty if its mixer is
+absent from the suffix. `apply_gdn_adam_updates` updates six arrays per GDN
+slot with `Served` and all ten with `All`. Each updated array has its own
+Adam key and timestep.
 
 ## Adapter validation
 

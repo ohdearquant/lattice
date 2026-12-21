@@ -12,9 +12,12 @@
 //! output before downstream processing, while inactive projections skip the row loop.
 
 use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeights, sigmoid, softplus};
+use crate::model::qwen35::moe::{
+    expert_weights, renormalize, router_softmax, select_top_k_of, shared_expert_gate,
+};
 use crate::model::qwen35::{
     AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
-    FullAttentionLayerWeights, KvCache, Qwen35Model, qwen35_rms_norm, resize,
+    FullAttentionLayerWeights, KvCache, MoeLayerWeights, Qwen35Model, qwen35_rms_norm, resize,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_compute::attention::flash::{TiledAttentionBuffers, TiledAttentionConfig};
@@ -22,12 +25,21 @@ use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, silu_inplace};
 use lattice_compute::lora_hook::apply_lora_rows;
 use lattice_inference_core::InferenceError;
+use std::ops::Range;
 
 #[path = "batch_prefill_attention.rs"]
 mod blocked_attention;
 
 #[path = "batch_prefill_gdn_scan.rs"]
 mod gdn_scan;
+
+#[path = "batch_prefill_rows.rs"]
+mod packed_rows;
+pub(crate) use packed_rows::PackedRowsShape;
+#[cfg(test)]
+pub(crate) use packed_rows::packed_row_calls;
+#[cfg(test)]
+pub(crate) use packed_rows::packed_rows_working_set;
 
 #[cfg(test)]
 #[path = "batch_prefill_attention_bench.rs"]
@@ -38,6 +50,10 @@ struct PhaseLayout {
     full: [usize; 5],
     gdn: [usize; 5],
     ffn: [usize; 3],
+    /// The mixture-of-experts part of the FFN phase, after `ffn`: router
+    /// probabilities, the rows routed to one expert, and that expert's output.
+    /// Empty for a dense config.
+    moe: [usize; 3],
     len: usize,
 }
 
@@ -99,11 +115,29 @@ impl PhaseLayout {
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
             checked_prefill_product(seq_len, output_dim)?,
         ];
+        // A mixture-of-experts layer runs its routed and shared experts through the
+        // same gate and up rows, so they hold the widest of the three FFN widths.
+        let ffn_inter = if cfg.is_moe() {
+            cfg.intermediate_size
+                .max(cfg.moe_intermediate_size())
+                .max(cfg.shared_expert_intermediate_size())
+        } else {
+            cfg.intermediate_size
+        };
         let ffn = [
-            checked_prefill_product(seq_len, cfg.intermediate_size)?,
-            checked_prefill_product(seq_len, cfg.intermediate_size)?,
+            checked_prefill_product(seq_len, ffn_inter)?,
+            checked_prefill_product(seq_len, ffn_inter)?,
             checked_prefill_product(seq_len, cfg.hidden_size)?,
         ];
+        let moe = if cfg.is_moe() {
+            [
+                checked_prefill_product(seq_len, cfg.num_experts.unwrap_or(0))?,
+                checked_prefill_product(seq_len, cfg.hidden_size)?,
+                checked_prefill_product(seq_len, cfg.hidden_size)?,
+            ]
+        } else {
+            [0; 3]
+        };
         // These allocations remain independent of the mutually exclusive phases.
         for len in [
             cfg.vocab_size,
@@ -117,11 +151,15 @@ impl PhaseLayout {
         }
         let len = checked_phase_sum(&full)?
             .max(checked_phase_sum(&gdn)?)
-            .max(checked_phase_sum(&ffn)?);
+            .max(checked_phase_sum(&[
+                checked_phase_sum(&ffn)?,
+                checked_phase_sum(&moe)?,
+            ])?);
         Ok(Self {
             full,
             gdn,
             ffn,
+            moe,
             len,
         })
     }
@@ -152,6 +190,9 @@ struct FfnPhase<'a> {
     gate_batch: &'a mut [f32],
     up_batch: &'a mut [f32],
     ffn_batch: &'a mut [f32],
+    router_batch: &'a mut [f32],
+    expert_in_batch: &'a mut [f32],
+    expert_out_batch: &'a mut [f32],
 }
 
 impl PhaseArena {
@@ -196,13 +237,20 @@ impl PhaseArena {
 
     fn ffn(&mut self) -> FfnPhase<'_> {
         let [gate, up, out] = self.layout.ffn;
+        let [router, expert_in, expert_out] = self.layout.moe;
         let (gate_batch, rest) = self.values.split_at_mut(gate);
         let (up_batch, rest) = rest.split_at_mut(up);
-        let (ffn_batch, _) = rest.split_at_mut(out);
+        let (ffn_batch, rest) = rest.split_at_mut(out);
+        let (router_batch, rest) = rest.split_at_mut(router);
+        let (expert_in_batch, rest) = rest.split_at_mut(expert_in);
+        let (expert_out_batch, _) = rest.split_at_mut(expert_out);
         FfnPhase {
             gate_batch,
             up_batch,
             ffn_batch,
+            router_batch,
+            expert_in_batch,
+            expert_out_batch,
         }
     }
 }
@@ -231,8 +279,6 @@ struct PrefillScratch {
     /// Tile buffers for the parallel query tiles, one per pool thread.
     tiled_workers: blocked_attention::WorkerTileBuffers,
 
-    /// Logits for the last prompt token only: `[vocab_size]`.
-    logits: Vec<f32>,
     /// Tile scratch for weight matrices held as bf16.
     bf16: Bf16MatmulScratch,
 
@@ -255,6 +301,13 @@ struct PrefillScratch {
     /// One causal-conv accumulator row per conv block:
     /// `[gdn_scan::CONV_BLOCKS * qkv_dim]`.
     gdn_conv_acc: Vec<f32>,
+
+    /// Each row's routed experts and their weights: `[seq_len, top_k]`.
+    moe_routes: Vec<(usize, f32)>,
+    /// `(row, weight)` for every routed row, grouped by expert.
+    moe_slots: Vec<(usize, f32)>,
+    /// Where each expert's group starts in `moe_slots`: `[num_experts + 1]`.
+    moe_offsets: Vec<usize>,
 }
 
 impl PrefillScratch {
@@ -272,7 +325,6 @@ impl PrefillScratch {
             ),
             tiled_buffers: TiledAttentionBuffers::default(),
             tiled_workers: blocked_attention::WorkerTileBuffers::default(),
-            logits: Vec::new(),
             bf16: Bf16MatmulScratch::default(),
             gdn_conv_token: Vec::new(),
             gdn_output_heads: Vec::new(),
@@ -282,6 +334,9 @@ impl PrefillScratch {
             gdn_delta: Vec::new(),
             gdn_conv_history: Vec::new(),
             gdn_conv_acc: Vec::new(),
+            moe_routes: Vec::new(),
+            moe_slots: Vec::new(),
+            moe_offsets: Vec::new(),
         }
     }
 
@@ -313,7 +368,6 @@ impl PrefillScratch {
         resize(&mut self.attn_out, token_hidden);
         resize(&mut self.phase.values, layout.len);
         self.phase.layout = layout;
-        resize(&mut self.logits, cfg.vocab_size);
 
         resize(&mut self.gdn_conv_token, qkv_dim);
         resize(&mut self.gdn_output_heads, output_dim);
@@ -422,22 +476,13 @@ impl Qwen35Model {
 
         let mut linear_idx = 0usize;
         let mut full_idx = 0usize;
-        let token_hidden = seq_len * hidden;
 
         for layer_i in 0..cfg.num_hidden_layers {
             if should_cancel() {
                 return Ok(false);
             }
             let (attn_weights, common) = &self.weights.layers[layer_i];
-
-            // Pre-attention RMSNorm.
-            scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
-            qwen35_rms_norm(
-                &mut scratch.hidden[..token_hidden],
-                &common.input_layernorm,
-                hidden,
-                cfg.rms_norm_eps,
-            );
+            self.attention_input_norm(common, scratch, seq_len);
 
             // Batched attention / recurrent prefill.
             match attn_weights {
@@ -459,33 +504,67 @@ impl Qwen35Model {
                     full_idx += 1;
                 }
             }
-
-            // Residual add.
-            for i in 0..token_hidden {
-                scratch.hidden[i] = scratch.residual[i] + scratch.attn_out[i];
-            }
-
-            // Post-attention RMSNorm.
-            scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
-            qwen35_rms_norm(
-                &mut scratch.hidden[..token_hidden],
-                &common.post_attention_layernorm,
-                hidden,
-                cfg.rms_norm_eps,
-            );
-
-            // Batched FFN.
-            self.ffn_batch_from_hidden(common, scratch, seq_len, lora, layer_i)?;
-
-            // Residual add.
-            let ffn = scratch.phase.ffn();
-            for i in 0..token_hidden {
-                scratch.hidden[i] = scratch.residual[i] + ffn.ffn_batch[i];
-            }
+            self.finish_layer(common, scratch, seq_len, lora, layer_i)?;
         }
 
         kv_cache.seq_len = cached_len + seq_len;
         Ok(true)
+    }
+
+    /// The residual snapshot and pre-attention RMSNorm of `rows` hidden rows.
+    fn attention_input_norm(
+        &self,
+        common: &CommonLayerWeights,
+        scratch: &mut PrefillScratch,
+        rows: usize,
+    ) {
+        let hidden = self.config.hidden_size;
+        let token_hidden = rows * hidden;
+        scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
+        qwen35_rms_norm(
+            &mut scratch.hidden[..token_hidden],
+            &common.input_layernorm,
+            hidden,
+            self.config.rms_norm_eps,
+        );
+    }
+
+    /// The rest of a layer after its attention, over `rows` hidden rows: the
+    /// residual add, the post-attention RMSNorm, the FFN and its residual add.
+    fn finish_layer(
+        &self,
+        common: &CommonLayerWeights,
+        scratch: &mut PrefillScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) -> Result<(), InferenceError> {
+        let hidden = self.config.hidden_size;
+        let token_hidden = rows * hidden;
+
+        // Residual add.
+        for i in 0..token_hidden {
+            scratch.hidden[i] = scratch.residual[i] + scratch.attn_out[i];
+        }
+
+        // Post-attention RMSNorm.
+        scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
+        qwen35_rms_norm(
+            &mut scratch.hidden[..token_hidden],
+            &common.post_attention_layernorm,
+            hidden,
+            self.config.rms_norm_eps,
+        );
+
+        // Batched FFN.
+        self.ffn_batch_from_hidden(common, scratch, rows, lora, layer_idx)?;
+
+        // Residual add.
+        let ffn = scratch.phase.ffn();
+        for i in 0..token_hidden {
+            scratch.hidden[i] = scratch.residual[i] + ffn.ffn_batch[i];
+        }
+        Ok(())
     }
 
     /// The last-position logits of the hidden states [`Self::prefill_layers`]
@@ -501,30 +580,30 @@ impl Qwen35Model {
             hidden,
             cfg.rms_norm_eps,
         );
+        let mut logits = vec![0.0; cfg.vocab_size];
         self.weights.logits_weight().matmul_bt(
             last_hidden,
-            &mut scratch.logits[..cfg.vocab_size],
+            &mut logits,
             1,
             hidden,
             cfg.vocab_size,
             &mut scratch.bf16,
         );
-        scratch.logits[..cfg.vocab_size].to_vec()
+        logits
     }
 
     /// Batched-prefill entry point for the public `generate` / `generate_streaming`
     /// prefill phase (ADR: public-prefill-delegation).
     ///
-    /// Delegates to [`Self::prefill_prompt`] for dense (non-MoE) configs, filling
-    /// `gdn_states` and `kv_cache` for the whole prompt in one batched pass and
-    /// returning the logits for the final prompt position — the same value the
-    /// serial `prefill_tokens` loop leaves in `scratch.logits` after its last
+    /// Delegates to [`Self::prefill_prompt`], filling `gdn_states` and
+    /// `kv_cache` for the whole prompt in one batched pass and returning the
+    /// logits for the final prompt position — the same value the serial
+    /// `prefill_tokens` loop leaves in `scratch.logits` after its last
     /// iteration (see `prefill_prompt`'s doc comment for why the last-position
     /// projection is equivalent).
     ///
-    /// Returns `Err(InferenceError::UnsupportedModel(_))` for MoE configs
-    /// *before* mutating `gdn_states` or `kv_cache` (the `is_moe()` check runs
-    /// first), so callers can fall back to the serial path with untouched state.
+    /// The shape and state checks run *before* `gdn_states` or `kv_cache` is
+    /// mutated, so a refused call leaves the state untouched.
     ///
     /// A non-empty `kv_cache` (with `gdn_states` advanced to the same position)
     /// is continued: the prompt's tokens take the positions after the cached
@@ -589,7 +668,7 @@ impl Qwen35Model {
     }
 
     /// The checks and allocations every batched prefill entry makes before it
-    /// touches `gdn_states` or `kv_cache`. A MoE config is refused first, and a
+    /// touches `gdn_states` or `kv_cache`. A
     /// cache whose layers do not all hold `kv_cache.seq_len` positions, or a
     /// state count that is not the model's linear-attention layer count, is
     /// refused rather than continued.
@@ -599,12 +678,25 @@ impl Qwen35Model {
         gdn_states: &[GatedDeltaNetState],
         kv_cache: &mut KvCache,
     ) -> Result<PrefillScratch, InferenceError> {
-        if self.config.is_moe() {
-            return Err(InferenceError::UnsupportedModel(
-                "MoE batch prefill is not yet implemented".into(),
-            ));
-        }
-        PhaseLayout::new(&self.config, prompt_ids.len())?;
+        let kv_dim = self.check_batched_state(prompt_ids.len(), gdn_states, kv_cache)?;
+        let total = kv_cache
+            .seq_len
+            .checked_add(prompt_ids.len())
+            .ok_or_else(prefill_shape_error)?;
+        kv_cache.reserve(total, kv_dim);
+        Ok(PrefillScratch::new(&self.config))
+    }
+
+    /// The checks of [`Self::prepare_batched_prefill`] for `tokens` new tokens
+    /// after the given state, which is only read. Returns the key and value
+    /// width of a full-attention layer.
+    fn check_batched_state(
+        &self,
+        tokens: usize,
+        gdn_states: &[GatedDeltaNetState],
+        kv_cache: &KvCache,
+    ) -> Result<usize, InferenceError> {
+        PhaseLayout::new(&self.config, tokens)?;
         let kv_dim = self.config.checked_full_kv_dim()?;
         let cached = kv_cache
             .seq_len
@@ -626,12 +718,7 @@ impl Qwen35Model {
                 self.config.num_full_attention_layers()
             )));
         }
-        let total = kv_cache
-            .seq_len
-            .checked_add(prompt_ids.len())
-            .ok_or_else(prefill_shape_error)?;
-        kv_cache.reserve(total, kv_dim);
-        Ok(PrefillScratch::new(&self.config))
+        Ok(kv_dim)
     }
 
     /// Run one full-attention layer over the whole prompt at once.
@@ -650,76 +737,126 @@ impl Qwen35Model {
         let hidden = cfg.hidden_size;
         let q_dim = cfg.full_q_dim();
         let kv_dim = cfg.full_kv_dim();
-        let head_dim = cfg.head_dim;
-        let num_q_heads = cfg.num_attention_heads;
-        let num_kv_heads = cfg.num_key_value_heads;
-        let rope_dim = cfg.rope_dim();
-        let q_proj_dim = 2 * q_dim;
-        let q_stride = q_proj_dim;
-        let groups = num_q_heads / num_kv_heads;
-        let scale = 1.0 / (head_dim as f32).sqrt();
 
         debug_assert_eq!(kv_cache.k[cache_idx].len(), cached_len * kv_dim);
         debug_assert_eq!(kv_cache.v[cache_idx].len(), cached_len * kv_dim);
 
-        let phase = scratch.phase.full();
+        let mut phase = scratch.phase.full();
+        self.full_attention_project(
+            weights,
+            &scratch.hidden[..seq_len * hidden],
+            &mut phase,
+            &mut scratch.bf16,
+            seq_len,
+            lora,
+            layer_idx,
+        );
+        self.full_attention_norm_rope(weights, &mut phase, 0..seq_len, cached_len);
+
+        // Cache all prompt K/V vectors in one append.
+        kv_cache.k[cache_idx].extend_from_slice(&phase.k_batch[..seq_len * kv_dim]);
+        kv_cache.v[cache_idx].extend_from_slice(&phase.v_batch[..seq_len * kv_dim]);
+
+        // Batched causal attention over every Q head, query tiles in parallel.
+        phase.context_batch[..seq_len * q_dim].fill(0.0);
+        self.full_attention_context(
+            &phase.q_batch[..seq_len * 2 * q_dim],
+            &kv_cache.k[cache_idx][..(cached_len + seq_len) * kv_dim],
+            &kv_cache.v[cache_idx][..(cached_len + seq_len) * kv_dim],
+            &mut phase.context_batch[..seq_len * q_dim],
+            seq_len,
+            cached_len,
+            &scratch.tiled_config,
+            &scratch.tiled_buffers,
+            &scratch.tiled_workers,
+        );
+
+        self.full_attention_output(
+            weights,
+            &mut phase,
+            &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.bf16,
+            seq_len,
+            lora,
+            layer_idx,
+        );
+    }
+
+    /// The q, k and v projections of `rows` normed hidden rows.
+    fn full_attention_project(
+        &self,
+        weights: &FullAttentionLayerWeights,
+        hidden_rows: &[f32],
+        phase: &mut FullPhase<'_>,
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let head_dim = cfg.head_dim;
+        let num_q_heads = cfg.num_attention_heads;
+        let q_proj_dim = 2 * q_dim;
 
         // Batched projections.
         weights.q_proj.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.q_batch[..seq_len * q_proj_dim],
-            seq_len,
+            hidden_rows,
+            &mut phase.q_batch[..rows * q_proj_dim],
+            rows,
             hidden,
             q_proj_dim,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "q_proj",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.q_batch[..seq_len * q_proj_dim],
+            hidden_rows,
+            &mut phase.q_batch[..rows * q_proj_dim],
             hidden,
             q_proj_dim,
         );
         weights.k_proj.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.k_batch[..seq_len * kv_dim],
-            seq_len,
+            hidden_rows,
+            &mut phase.k_batch[..rows * kv_dim],
+            rows,
             hidden,
             kv_dim,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "k_proj",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.k_batch[..seq_len * kv_dim],
+            hidden_rows,
+            &mut phase.k_batch[..rows * kv_dim],
             hidden,
             kv_dim,
         );
         weights.v_proj.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.v_batch[..seq_len * kv_dim],
-            seq_len,
+            hidden_rows,
+            &mut phase.v_batch[..rows * kv_dim],
+            rows,
             hidden,
             kv_dim,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "v_proj",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.v_batch[..seq_len * kv_dim],
+            hidden_rows,
+            &mut phase.v_batch[..rows * kv_dim],
             hidden,
             kv_dim,
         );
 
         // Unpack interleaved [Q_h, gate_h] blocks into compact Q rows plus a
         // separate gate buffer, matching the decode path exactly.
-        for t in 0..seq_len {
+        for t in 0..rows {
             let row = &mut phase.q_batch[t * q_proj_dim..(t + 1) * q_proj_dim];
             let gate_row = &mut phase.gate_z_batch[t * q_dim..(t + 1) * q_dim];
             for h in 0..num_q_heads {
@@ -732,10 +869,28 @@ impl Qwen35Model {
                 row.copy_within(src..src + head_dim, q_dst);
             }
         }
+    }
 
-        // Per-head Q/K RMSNorm and partial RoPE.
-        for t in 0..seq_len {
-            let position = cached_len + t;
+    /// Per-head Q/K RMSNorm and partial RoPE of the query and key rows in
+    /// `rows`, the first of which sits at `first_position`.
+    fn full_attention_norm_rope(
+        &self,
+        weights: &FullAttentionLayerWeights,
+        phase: &mut FullPhase<'_>,
+        rows: Range<usize>,
+        first_position: usize,
+    ) {
+        let cfg = &self.config;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let head_dim = cfg.head_dim;
+        let num_q_heads = cfg.num_attention_heads;
+        let num_kv_heads = cfg.num_key_value_heads;
+        let rope_dim = cfg.rope_dim();
+        let q_proj_dim = 2 * q_dim;
+
+        for (offset, t) in rows.enumerate() {
+            let position = first_position + offset;
             let q_row = &mut phase.q_batch[t * q_proj_dim..t * q_proj_dim + q_dim];
             for h in 0..num_q_heads {
                 let start = h * head_dim;
@@ -760,52 +915,81 @@ impl Qwen35Model {
                 self.apply_partial_rope(&mut k_row[start..start + head_dim], position, rope_dim);
             }
         }
+    }
 
-        // Cache all prompt K/V vectors in one append.
-        kv_cache.k[cache_idx].extend_from_slice(&phase.k_batch[..seq_len * kv_dim]);
-        kv_cache.v[cache_idx].extend_from_slice(&phase.v_batch[..seq_len * kv_dim]);
-
-        // Batched causal attention over every Q head, query tiles in parallel.
-        phase.context_batch[..seq_len * q_dim].fill(0.0);
+    /// Causal attention of `seq_len` query rows over `k` and `v`, which hold
+    /// `kv_prefix` earlier positions followed by the rows' own keys.
+    fn full_attention_context(
+        &self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        context: &mut [f32],
+        seq_len: usize,
+        kv_prefix: usize,
+        config: &TiledAttentionConfig,
+        buffers: &TiledAttentionBuffers,
+        workers: &blocked_attention::WorkerTileBuffers,
+    ) {
+        let cfg = &self.config;
+        let q_dim = cfg.full_q_dim();
+        let head_dim = cfg.head_dim;
+        let num_q_heads = cfg.num_attention_heads;
         blocked_attention::causal_attention_rows(
-            &phase.q_batch[..seq_len * q_proj_dim],
-            &kv_cache.k[cache_idx][..(cached_len + seq_len) * kv_dim],
-            &kv_cache.v[cache_idx][..(cached_len + seq_len) * kv_dim],
-            &mut phase.context_batch[..seq_len * q_dim],
+            q,
+            k,
+            v,
+            context,
             seq_len,
-            cached_len,
-            q_stride,
-            kv_dim,
+            kv_prefix,
+            2 * q_dim,
+            cfg.full_kv_dim(),
             q_dim,
             num_q_heads,
-            groups,
+            num_q_heads / cfg.num_key_value_heads,
             head_dim,
-            scale,
-            &scratch.tiled_config,
-            &scratch.tiled_buffers,
-            &scratch.tiled_workers,
+            1.0 / (head_dim as f32).sqrt(),
+            config,
+            buffers,
+            workers,
         );
+    }
+
+    /// The output gate and output projection of `rows` attention rows.
+    fn full_attention_output(
+        &self,
+        weights: &FullAttentionLayerWeights,
+        phase: &mut FullPhase<'_>,
+        attn_out: &mut [f32],
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
 
         // Output gating.
-        for i in 0..seq_len * q_dim {
+        for i in 0..rows * q_dim {
             phase.context_batch[i] *= sigmoid(phase.gate_z_batch[i]);
         }
 
         // Batched output projection.
         weights.o_proj.matmul_bt(
-            &phase.context_batch[..seq_len * q_dim],
-            &mut scratch.attn_out[..seq_len * hidden],
-            seq_len,
+            &phase.context_batch[..rows * q_dim],
+            &mut attn_out[..rows * hidden],
+            rows,
             q_dim,
             hidden,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "o_proj",
-            &phase.context_batch[..seq_len * q_dim],
-            &mut scratch.attn_out[..seq_len * hidden],
+            &phase.context_batch[..rows * q_dim],
+            &mut attn_out[..rows * hidden],
             q_dim,
             hidden,
         );
@@ -828,82 +1012,16 @@ impl Qwen35Model {
         let qkv_dim = cfg.linear_qkv_dim();
         let output_dim = cfg.linear_output_dim();
 
-        let phase = scratch.phase.gdn();
-
-        // Batched projections.
-        weights.in_proj_qkv.matmul_bt(
+        let mut phase = scratch.phase.gdn();
+        self.linear_attention_project(
+            weights,
             &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_qkv_batch[..seq_len * qkv_dim],
-            seq_len,
-            hidden,
-            qkv_dim,
+            &mut phase,
             &mut scratch.bf16,
-        );
-        apply_lora_rows(
-            lora,
-            layer_idx,
-            "in_proj_qkv",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_qkv_batch[..seq_len * qkv_dim],
-            hidden,
-            qkv_dim,
-        );
-        weights.in_proj_z.matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_z_batch[..seq_len * output_dim],
             seq_len,
-            hidden,
-            output_dim,
-            &mut scratch.bf16,
-        );
-        apply_lora_rows(
             lora,
             layer_idx,
-            "in_proj_z",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_z_batch[..seq_len * output_dim],
-            hidden,
-            output_dim,
         );
-        matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &weights.in_proj_b,
-            &mut phase.gdn_beta_batch[..seq_len * value_heads],
-            seq_len,
-            hidden,
-            value_heads,
-        );
-        apply_lora_rows(
-            lora,
-            layer_idx,
-            "in_proj_b",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_beta_batch[..seq_len * value_heads],
-            hidden,
-            value_heads,
-        );
-        matmul_bt(
-            &scratch.hidden[..seq_len * hidden],
-            &weights.in_proj_a,
-            &mut phase.gdn_alpha_batch[..seq_len * value_heads],
-            seq_len,
-            hidden,
-            value_heads,
-        );
-        apply_lora_rows(
-            lora,
-            layer_idx,
-            "in_proj_a",
-            &scratch.hidden[..seq_len * hidden],
-            &mut phase.gdn_alpha_batch[..seq_len * value_heads],
-            hidden,
-            value_heads,
-        );
-
-        // Sigmoid(beta) exactly as in the decode path.
-        for beta in &mut phase.gdn_beta_batch[..seq_len * value_heads] {
-            *beta = sigmoid(*beta);
-        }
 
         let work = gdn_scan::ScanWork {
             conv_token: &mut scratch.gdn_conv_token[..qkv_dim],
@@ -934,21 +1052,141 @@ impl Qwen35Model {
             &phase.gdn_out_batch[..seq_len * output_dim]
         };
 
-        // Shared batched output projection.
-        weights.out_proj.matmul_bt(
+        self.linear_attention_output(
+            weights,
             scan_out,
             &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.bf16,
             seq_len,
+            lora,
+            layer_idx,
+        );
+    }
+
+    /// The input projections of `rows` normed hidden rows of a GatedDeltaNet
+    /// layer, with the sigmoid applied to beta.
+    fn linear_attention_project(
+        &self,
+        weights: &GatedDeltaNetWeights,
+        hidden_rows: &[f32],
+        phase: &mut GdnPhase<'_>,
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let value_heads = cfg.linear_num_value_heads();
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+
+        // Batched projections.
+        weights.in_proj_qkv.matmul_bt(
+            hidden_rows,
+            &mut phase.gdn_qkv_batch[..rows * qkv_dim],
+            rows,
+            hidden,
+            qkv_dim,
+            bf16,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_qkv",
+            hidden_rows,
+            &mut phase.gdn_qkv_batch[..rows * qkv_dim],
+            hidden,
+            qkv_dim,
+        );
+        weights.in_proj_z.matmul_bt(
+            hidden_rows,
+            &mut phase.gdn_z_batch[..rows * output_dim],
+            rows,
+            hidden,
+            output_dim,
+            bf16,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_z",
+            hidden_rows,
+            &mut phase.gdn_z_batch[..rows * output_dim],
+            hidden,
+            output_dim,
+        );
+        matmul_bt(
+            hidden_rows,
+            &weights.in_proj_b,
+            &mut phase.gdn_beta_batch[..rows * value_heads],
+            rows,
+            hidden,
+            value_heads,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_b",
+            hidden_rows,
+            &mut phase.gdn_beta_batch[..rows * value_heads],
+            hidden,
+            value_heads,
+        );
+        matmul_bt(
+            hidden_rows,
+            &weights.in_proj_a,
+            &mut phase.gdn_alpha_batch[..rows * value_heads],
+            rows,
+            hidden,
+            value_heads,
+        );
+        apply_lora_rows(
+            lora,
+            layer_idx,
+            "in_proj_a",
+            hidden_rows,
+            &mut phase.gdn_alpha_batch[..rows * value_heads],
+            hidden,
+            value_heads,
+        );
+
+        // Sigmoid(beta) exactly as in the decode path.
+        for beta in &mut phase.gdn_beta_batch[..rows * value_heads] {
+            *beta = sigmoid(*beta);
+        }
+    }
+
+    /// The output projection of `rows` token-major GatedDeltaNet scan rows.
+    fn linear_attention_output(
+        &self,
+        weights: &GatedDeltaNetWeights,
+        scan_out: &[f32],
+        attn_out: &mut [f32],
+        bf16: &mut Bf16MatmulScratch,
+        rows: usize,
+        lora: &dyn lattice_compute::lora_hook::LoraHook,
+        layer_idx: usize,
+    ) {
+        let cfg = &self.config;
+        let hidden = cfg.hidden_size;
+        let output_dim = cfg.linear_output_dim();
+
+        // Shared batched output projection.
+        weights.out_proj.matmul_bt(
+            &scan_out[..rows * output_dim],
+            &mut attn_out[..rows * hidden],
+            rows,
             output_dim,
             hidden,
-            &mut scratch.bf16,
+            bf16,
         );
         apply_lora_rows(
             lora,
             layer_idx,
             "out_proj",
-            scan_out,
-            &mut scratch.attn_out[..seq_len * hidden],
+            &scan_out[..rows * output_dim],
+            &mut attn_out[..rows * hidden],
             output_dim,
             hidden,
         );
@@ -968,10 +1206,158 @@ impl Qwen35Model {
                 self.dense_ffn_batch_from_hidden(dense, scratch, seq_len, lora, layer_idx);
                 Ok(())
             }
-            FeedForwardWeights::Moe(_) => Err(InferenceError::UnsupportedModel(
-                "MoE batch prefill is not yet implemented".into(),
-            )),
+            FeedForwardWeights::Moe(moe) => self.moe_ffn_batch_from_hidden(moe, scratch, seq_len),
         }
+    }
+
+    /// Batched mixture-of-experts FFN for all prompt positions in a layer.
+    ///
+    /// Every row is routed as the token step routes one token. The rows are
+    /// then grouped by expert, so each selected expert's matrices are read once
+    /// for all the rows routed to it, and the shared expert runs over every row
+    /// at once. A row adds its routed outputs in expert order where the token
+    /// step adds them in rank order, so the two agree within rounding.
+    fn moe_ffn_batch_from_hidden(
+        &self,
+        moe: &MoeLayerWeights,
+        scratch: &mut PrefillScratch,
+        rows: usize,
+    ) -> Result<(), InferenceError> {
+        let hidden = self.config.hidden_size;
+        let num_experts = moe.router.num_experts;
+        let top_k = moe.router.num_experts_per_tok;
+        let inter = moe.experts.intermediate_size;
+        let shared_inter = moe.shared_expert.intermediate_size;
+        let token_hidden = rows * hidden;
+        let PrefillScratch {
+            hidden: input,
+            phase,
+            moe_routes,
+            moe_slots,
+            moe_offsets,
+            ..
+        } = scratch;
+        let phase = phase.ffn();
+        let probs_len = checked_prefill_product(rows, num_experts)?;
+        let inter_len = checked_prefill_product(rows, inter.max(shared_inter))?;
+        if phase.router_batch.len() < probs_len
+            || phase.gate_batch.len() < inter_len
+            || phase.up_batch.len() < inter_len
+            || phase.expert_in_batch.len() < token_hidden
+            || phase.expert_out_batch.len() < token_hidden
+        {
+            return Err(prefill_shape_error());
+        }
+        let input = &input[..token_hidden];
+
+        moe_routes.clear();
+        moe_routes.resize(checked_prefill_product(rows, top_k)?, (usize::MAX, 0.0));
+        if num_experts > 0 && top_k > 0 {
+            let probs = &mut phase.router_batch[..probs_len];
+            // One row at a time, the call the token step makes: a router whose
+            // probabilities sit close together turns a rounding difference in
+            // its logits into a different expert choice.
+            for ((row_input, row_probs), selected) in input
+                .chunks_exact(hidden)
+                .zip(probs.chunks_exact_mut(num_experts))
+                .zip(moe_routes.chunks_exact_mut(top_k))
+            {
+                matmul_bt(
+                    row_input,
+                    &moe.router.gate,
+                    row_probs,
+                    1,
+                    hidden,
+                    num_experts,
+                );
+                router_softmax(row_probs);
+                select_top_k_of(row_probs, selected);
+                renormalize(selected);
+            }
+        }
+
+        // Group the routes by expert, rows ascending within each group. A rank
+        // the router left unfilled names no expert, and a rank it gave no
+        // weight adds nothing; both are skipped, as the token step skips them,
+        // so a non-finite expert output never reaches a row through a zero weight.
+        moe_offsets.clear();
+        moe_offsets.resize(num_experts + 1, 0);
+        for &(expert_id, weight) in moe_routes.iter() {
+            if expert_id < num_experts && weight != 0.0 {
+                moe_offsets[expert_id + 1] += 1;
+            }
+        }
+        for expert_id in 0..num_experts {
+            moe_offsets[expert_id + 1] += moe_offsets[expert_id];
+        }
+        moe_slots.clear();
+        moe_slots.resize(moe_offsets[num_experts], (0, 0.0));
+        for (route, &(expert_id, weight)) in moe_routes.iter().enumerate() {
+            if expert_id < num_experts && weight != 0.0 {
+                moe_slots[moe_offsets[expert_id]] = (route / top_k, weight);
+                moe_offsets[expert_id] += 1;
+            }
+        }
+        for expert_id in (1..=num_experts).rev() {
+            moe_offsets[expert_id] = moe_offsets[expert_id - 1];
+        }
+        moe_offsets[0] = 0;
+
+        let out = &mut phase.ffn_batch[..token_hidden];
+        out.fill(0.0);
+        for expert_id in 0..num_experts {
+            let slots = &moe_slots[moe_offsets[expert_id]..moe_offsets[expert_id + 1]];
+            if slots.is_empty() {
+                continue;
+            }
+            let count = slots.len();
+            for (dst, &(row, _)) in phase.expert_in_batch.chunks_exact_mut(hidden).zip(slots) {
+                dst.copy_from_slice(&input[row * hidden..(row + 1) * hidden]);
+            }
+            let (gate_w, up_w, down_w) = expert_weights(moe, expert_id);
+            let expert_in = &phase.expert_in_batch[..count * hidden];
+            let gate = &mut phase.gate_batch[..count * inter];
+            let up = &mut phase.up_batch[..count * inter];
+            matmul_bt(expert_in, gate_w, gate, count, hidden, inter);
+            matmul_bt(expert_in, up_w, up, count, hidden, inter);
+            silu_inplace(gate);
+            elementwise_mul(gate, up);
+            let expert_out = &mut phase.expert_out_batch[..count * hidden];
+            matmul_bt(gate, down_w, expert_out, count, inter, hidden);
+            for (src, &(row, weight)) in expert_out.chunks_exact(hidden).zip(slots) {
+                for (o, &v) in out[row * hidden..(row + 1) * hidden].iter_mut().zip(src) {
+                    *o += weight * v;
+                }
+            }
+        }
+
+        let shared = &moe.shared_expert;
+        let gate = &mut phase.gate_batch[..rows * shared_inter];
+        let up = &mut phase.up_batch[..rows * shared_inter];
+        matmul_bt(input, &shared.gate_proj, gate, rows, hidden, shared_inter);
+        matmul_bt(input, &shared.up_proj, up, rows, hidden, shared_inter);
+        silu_inplace(gate);
+        elementwise_mul(gate, up);
+        let shared_out = &mut phase.expert_out_batch[..token_hidden];
+        matmul_bt(
+            gate,
+            &shared.down_proj,
+            shared_out,
+            rows,
+            shared_inter,
+            hidden,
+        );
+        for ((o_row, s_row), x_row) in out
+            .chunks_exact_mut(hidden)
+            .zip(shared_out.chunks_exact(hidden))
+            .zip(input.chunks_exact(hidden))
+        {
+            let shared_gate = shared_expert_gate(x_row, &shared.shared_expert_gate);
+            for (o, &v) in o_row.iter_mut().zip(s_row) {
+                *o += shared_gate * v;
+            }
+        }
+        Ok(())
     }
 
     /// Batched dense SwiGLU FFN for all prompt positions in a layer.
@@ -1233,30 +1619,186 @@ mod tests {
         assert_allclose("untied_lm_head_logits", &seq_logits, &batch_logits, 1e-5);
     }
 
-    #[test]
-    fn test_batch_prefill_rejects_moe_without_panic() {
+    /// [`build_random_model`] with every layer's FFN replaced by `experts`
+    /// routed experts, `per_token` of them per token, beside a shared expert.
+    fn build_random_moe_model(
+        seed: u64,
+        experts: usize,
+        per_token: usize,
+        inter: usize,
+    ) -> Qwen35Model {
+        use crate::model::qwen35::{MoeRouter, RoutedExperts, SharedExpert};
         let mut cfg = tiny_test_config();
-        cfg.num_experts = Some(2);
-        cfg.num_experts_per_tok = Some(1);
-        cfg.moe_intermediate_size = Some(32);
-        cfg.shared_expert_intermediate_size = Some(32);
-        assert!(cfg.is_moe());
+        cfg.num_experts = Some(experts);
+        cfg.num_experts_per_tok = Some(per_token);
+        cfg.moe_intermediate_size = Some(inter);
+        cfg.shared_expert_intermediate_size = Some(inter);
+        let mut model = build_random_model(cfg, seed);
+        let h = model.config.hidden_size;
+        let mut rng = seed.rotate_left(29) | 1;
+        for (_, common) in &mut model.weights.layers {
+            common.ffn = FeedForwardWeights::Moe(MoeLayerWeights {
+                router: MoeRouter::new(
+                    random_vec(&mut rng, experts * h, 0.5),
+                    experts,
+                    per_token,
+                    h,
+                )
+                .expect("router"),
+                experts: RoutedExperts::new(
+                    random_vec(&mut rng, experts * 2 * inter * h, 0.05),
+                    random_vec(&mut rng, experts * h * inter, 0.05),
+                    experts,
+                    h,
+                    inter,
+                )
+                .expect("experts"),
+                shared_expert: SharedExpert::new(
+                    random_vec(&mut rng, inter * h, 0.05),
+                    random_vec(&mut rng, inter * h, 0.05),
+                    random_vec(&mut rng, h * inter, 0.05),
+                    random_vec(&mut rng, h, 0.5),
+                    h,
+                    inter,
+                )
+                .expect("shared expert"),
+            });
+        }
+        model
+    }
 
-        let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
-            .map(|_| GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&cfg)))
-            .collect();
-        let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        let model = build_random_model(cfg, 0xfeed_face_cafe_beef);
-        let err = model
-            .prefill_tokens_batched_for_generate(&[1], &mut gdn_states, &mut kv_cache)
-            .expect_err("MoE batch prefill should return UnsupportedModel");
+    #[test]
+    fn moe_batched_ffn_matches_the_token_step_row_by_row() {
+        let (experts, per_token, inter) = (8, 2, 48);
+        let model = build_random_moe_model(0x0E0E_1234_5678_9ABC, experts, per_token, inter);
+        let cfg = &model.config;
+        let hidden = cfg.hidden_size;
+        let rows = 37;
+        let (_, common) = &model.weights.layers[0];
+        let FeedForwardWeights::Moe(moe) = &common.ffn else {
+            panic!("fixture uses MoE FFNs")
+        };
+        let mut scratch = PrefillScratch::new(cfg);
+        scratch.ensure_capacity(cfg, rows).expect("capacity");
+        let input = random_vec(&mut 0x7777_1234_u64, rows * hidden, 1.0);
+        scratch.hidden[..rows * hidden].copy_from_slice(&input);
+        model
+            .ffn_batch_from_hidden(common, &mut scratch, rows, model.lora.as_ref(), 0)
+            .expect("MoE FFN");
+        let batched = scratch.phase.ffn().ffn_batch[..rows * hidden].to_vec();
+        let routes = scratch.moe_routes.clone();
 
+        let mut used = BTreeSet::new();
+        let mut token = ForwardScratch::new();
+        for row in 0..rows {
+            token.ffn_out = input[row * hidden..(row + 1) * hidden].to_vec();
+            token.input_tmp = vec![0.0; hidden];
+            token.expert_out = vec![0.0; hidden];
+            token.gate_buf = vec![0.0; inter];
+            token.up_buf = vec![0.0; inter];
+            token.down_input = vec![0.0; inter];
+            crate::model::qwen35::moe::moe_ffn_step(moe, &mut token, hidden);
+            used.extend(token.router_selected[..per_token].iter().map(|&(id, _)| id));
+            let route_bits = |routes: &[(usize, f32)]| -> Vec<(usize, u32)> {
+                routes.iter().map(|&(id, w)| (id, w.to_bits())).collect()
+            };
+            assert_eq!(
+                route_bits(&token.router_selected[..per_token]),
+                route_bits(&routes[row * per_token..(row + 1) * per_token]),
+                "row {row}: the batched router must choose and weigh like the token step"
+            );
+            assert_allclose(
+                &format!("row {row}"),
+                &token.ffn_out[..hidden],
+                &batched[row * hidden..(row + 1) * hidden],
+                1e-6,
+            );
+        }
         assert!(
-            matches!(err, InferenceError::UnsupportedModel(msg) if msg == "MoE batch prefill is not yet implemented")
+            used.len() > per_token,
+            "the rows must spread over several experts, used {used:?}"
         );
-        assert_eq!(kv_cache.seq_len, 0);
-        assert!(kv_cache.k.iter().all(Vec::is_empty));
-        assert!(kv_cache.v.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn moe_batched_prefill_matches_sequential() {
+        let model = build_random_moe_model(0xfeed_face_cafe_beef, 6, 2, 40);
+        assert!(model.config.is_moe());
+        for len in [1, 9, 70] {
+            let prompt: Vec<u32> = (0..len)
+                .map(|index| ((index * 11 + 5) % model.config.vocab_size) as u32)
+                .collect();
+            let (seq_logits, seq_states, seq_kv) = run_sequential_prefill(&model, &prompt);
+            let (batch_logits, batch_states, batch_kv) = run_batched_prefill(&model, &prompt);
+            assert_eq!(batch_kv.seq_len, len);
+            assert!(seq_logits.iter().any(|value| value.abs() > 1e-8));
+            assert_allclose("moe logits", &seq_logits, &batch_logits, 1e-5);
+            for i in 0..seq_kv.k.len() {
+                assert_allclose("moe kv.k", &seq_kv.k[i], &batch_kv.k[i], 1e-5);
+                assert_allclose("moe kv.v", &seq_kv.v[i], &batch_kv.v[i], 1e-5);
+            }
+            for i in 0..seq_states.len() {
+                assert_allclose(
+                    "moe gdn state",
+                    &seq_states[i].s_matrices,
+                    &batch_states[i].s_matrices,
+                    1e-5,
+                );
+                assert_allclose(
+                    "moe gdn convolution",
+                    &seq_states[i].conv_buffer,
+                    &batch_states[i].conv_buffer,
+                    1e-5,
+                );
+            }
+        }
+    }
+
+    /// A router whose logits are all non-finite drops the routed experts for
+    /// that token and keeps the shared expert, in the batch as in the token step.
+    #[test]
+    fn moe_batched_prefill_drops_the_routed_experts_of_a_non_finite_router_row() {
+        let mut model = build_random_moe_model(0x0BAD_2047_1357_9BDF, 4, 2, 32);
+        let FeedForwardWeights::Moe(moe) = &mut model.weights.layers[1].1.ffn else {
+            panic!("fixture uses MoE FFNs")
+        };
+        moe.router.gate.fill(f32::NAN);
+        let prompt = [1, 7, 3, 9, 4, 2, 5];
+        let (seq_logits, _, _) = run_sequential_prefill(&model, &prompt);
+        let (batch_logits, _, _) = run_batched_prefill(&model, &prompt);
+        assert_allclose("non-finite router logits", &seq_logits, &batch_logits, 1e-5);
+    }
+
+    /// A router row that fails closed gives every route zero weight, and a
+    /// route with no weight is skipped: a non-finite routed expert behind it
+    /// leaves the logits exactly as finite experts do, in the batch as in the
+    /// token step.
+    #[test]
+    fn moe_prefill_skips_a_non_finite_expert_behind_a_zero_weight_route() {
+        let build = |experts: Option<f32>| {
+            let mut model = build_random_moe_model(0x0BAD_2047_1357_9BDF, 4, 2, 32);
+            let FeedForwardWeights::Moe(moe) = &mut model.weights.layers[1].1.ffn else {
+                panic!("fixture uses MoE FFNs")
+            };
+            moe.router.gate.fill(f32::NAN);
+            if let Some(value) = experts {
+                moe.experts.gate_up_proj.fill(value);
+                moe.experts.down_proj.fill(value);
+            }
+            model
+        };
+        let prompt = [1, 7, 3, 9, 4, 2, 5];
+        let finite = build(None);
+        let (expected_batch, _, _) = run_batched_prefill(&finite, &prompt);
+        let (expected_seq, _, _) = run_sequential_prefill(&finite, &prompt);
+        assert!(expected_batch.iter().all(|value| value.is_finite()));
+        for poison in [f32::NAN, f32::INFINITY] {
+            let poisoned = build(Some(poison));
+            let (batch, _, _) = run_batched_prefill(&poisoned, &prompt);
+            let (seq, _, _) = run_sequential_prefill(&poisoned, &prompt);
+            assert_eq!(batch, expected_batch, "batched prefill, experts {poison}");
+            assert_eq!(seq, expected_seq, "token step, experts {poison}");
+        }
     }
 
     /// A non-trivial LoRA hook that adds a fixed delta to a specific (layer, module) pair.

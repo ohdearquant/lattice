@@ -54,7 +54,7 @@ pub struct TrainingConfig {
     /// Checkpoint directory
     pub checkpoint_dir: Option<String>,
 
-    /// Save checkpoint every N epochs
+    /// Epochs between checkpoint callbacks. Must be positive when a directory is set.
     pub checkpoint_interval: usize,
 
     /// Log metrics every N steps
@@ -297,6 +297,12 @@ impl TrainingConfig {
             ));
         }
 
+        if self.checkpoint_dir.is_some() && self.checkpoint_interval == 0 {
+            return Err(TuneError::InvalidConfig(
+                "checkpoint_interval must be > 0 when checkpoint_dir is set".into(),
+            ));
+        }
+
         self.optimizer.validate()?;
         self.regularization.validate()?;
         self.lr_schedule.validate()?;
@@ -347,6 +353,22 @@ mod tests {
 
         config.val_split = 1.5;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn checkpoint_interval_must_be_positive_only_when_enabled() {
+        let mut config = TrainingConfig {
+            checkpoint_interval: 0,
+            ..TrainingConfig::default()
+        };
+        assert!(config.validate().is_ok());
+        config = config.checkpoint_dir("checkpoints");
+        assert!(matches!(
+            config.validate(),
+            Err(TuneError::InvalidConfig(message)) if message.contains("checkpoint_interval")
+        ));
+        config.checkpoint_interval = 1;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

@@ -24,7 +24,7 @@ use super::types::{BackfillConfig, EmbeddingRoute, EmbeddingRoutingConfig, Routi
 pub struct BackfillCoordinator {
     pub(super) config: BackfillConfig,
     pub(super) controller: MigrationController,
-    /// Count accumulated by `record_batch` calls.
+    /// Sum of representable batch reports, including invalid transitions.
     backfilled_count: usize,
     /// Timestamp when cutover occurred (for rollback window tracking).
     pub(super) cutover_at: Option<Instant>,
@@ -82,29 +82,20 @@ impl BackfillCoordinator {
         }
     }
 
-    /// Route a query request (which model's embeddings to search against).
-    ///
-    /// Returns [`EmbeddingRoute::Target`] once migration is complete, or
-    /// once progress exceeds [`BackfillConfig::target_query_threshold`]
-    /// during an active migration. Otherwise returns [`EmbeddingRoute::Legacy`].
+    /// Search the target after completion, or during an active dual-write
+    /// migration once raw progress reaches [`BackfillConfig::target_query_threshold`].
     pub fn route_query(&self) -> EmbeddingRoute {
-        match self.controller.state() {
-            MigrationState::Completed { .. } => EmbeddingRoute::Target,
-            MigrationState::InProgress {
-                processed, total, ..
-            } => {
-                let progress = if *total == 0 {
-                    1.0
-                } else {
-                    *processed as f64 / *total as f64
-                };
-                if progress >= self.config.target_query_threshold {
-                    EmbeddingRoute::Target
-                } else {
-                    EmbeddingRoute::Legacy
-                }
-            }
-            _ => EmbeddingRoute::Legacy,
+        let state = self.state();
+        if matches!(state, MigrationState::Completed { .. })
+            || (self.config.dual_write
+                && state.is_active()
+                && state
+                    .progress()
+                    .is_some_and(|p| p >= self.config.target_query_threshold))
+        {
+            EmbeddingRoute::Target
+        } else {
+            EmbeddingRoute::Legacy
         }
     }
 
@@ -114,16 +105,14 @@ impl BackfillCoordinator {
     ///
     /// # Errors
     ///
-    /// Returns [`MigrationError::InvalidTransition`] outside `InProgress`.
+    /// [`MigrationError::ProgressOverflow`] leaves both counters unchanged.
+    /// Otherwise the batch counts even on [`MigrationError::InvalidTransition`].
     ///
     /// See [`docs/backfill.md`](../../docs/backfill.md#backfillcoordinatorrecord_batch) for accounting and cutover timing.
     pub fn record_batch(&mut self, count: usize) -> Result<(), MigrationError> {
-        let was_in_progress = matches!(self.controller.state(), MigrationState::InProgress { .. });
-        self.backfilled_count += count;
+        self.backfilled_count = crate::migration::checked_progress(self.backfilled_count, count)?;
         self.controller.record_progress(count)?;
-
-        // Track cutover time when transitioning to Completed
-        if was_in_progress && matches!(self.controller.state(), MigrationState::Completed { .. }) {
+        if matches!(self.state(), MigrationState::Completed { .. }) {
             self.cutover_at = Some(Instant::now());
         }
 
@@ -259,7 +248,7 @@ impl BackfillCoordinator {
         &self.config
     }
 
-    /// Get the total count accumulated by `record_batch` calls.
+    /// Total reported by `record_batch`, including invalid transitions but excluding overflow.
     #[inline]
     pub fn backfilled_count(&self) -> usize {
         self.backfilled_count

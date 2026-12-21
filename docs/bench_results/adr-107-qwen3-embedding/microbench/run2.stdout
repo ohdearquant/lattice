@@ -1,0 +1,40 @@
+[bench-supervision] Run conditions: cargo target protection {"status": "marked", "directory": "<redacted>"}
+[quiet] bf16-proj: before: idle 98.5% (floor 70.0%) ok | top: WindowServer 3.6%, bluetoothd 0.6%, com.apple.DriverKit-AppleBCMWLAN 0.2%, sharingd 0.1%
+@@config reps=30 warmup=5 bf16_tile_rows=1024 rows=[8, 32, 128, 512]
+@@check m=8 proj=qkv max_abs_diff=0e0 max_abs_f32=2.2019815e0
+@@row m=8 proj=qkv n=4096 k=1024 f32_median_ns=446729 f32_min_ns=386458 bf16_median_ns=618874 bf16_min_ns=580333 ratio=1.3853
+@@check m=8 proj=o max_abs_diff=0e0 max_abs_f32=2.8961399e0
+@@row m=8 proj=o n=1024 k=2048 f32_median_ns=207437 f32_min_ns=179916 bf16_median_ns=315521 bf16_min_ns=282417 ratio=1.5210
+@@check m=8 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.4277418e0
+@@row m=8 proj=gate_up n=6144 k=1024 f32_median_ns=724541 f32_min_ns=690833 bf16_median_ns=906541 bf16_min_ns=867542 ratio=1.2512
+@@check m=8 proj=down max_abs_diff=0e0 max_abs_f32=3.520253e0
+@@row m=8 proj=down n=1024 k=3072 f32_median_ns=362604 f32_min_ns=312459 bf16_median_ns=476833 bf16_min_ns=435209 ratio=1.3150
+@@sum m=8 f32_ns=1741311 bf16_ns=2317769 ratio=1.3310
+@@check m=32 proj=qkv max_abs_diff=0e0 max_abs_f32=2.2232745e0
+@@row m=32 proj=qkv n=4096 k=1024 f32_median_ns=444313 f32_min_ns=397750 bf16_median_ns=644375 bf16_min_ns=620334 ratio=1.4503
+@@check m=32 proj=o max_abs_diff=0e0 max_abs_f32=3.2835426e0
+@@row m=32 proj=o n=1024 k=2048 f32_median_ns=211500 f32_min_ns=203916 bf16_median_ns=309937 bf16_min_ns=295042 ratio=1.4654
+@@check m=32 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.5876174e0
+@@row m=32 proj=gate_up n=6144 k=1024 f32_median_ns=718542 f32_min_ns=696916 bf16_median_ns=951187 bf16_min_ns=929917 ratio=1.3238
+@@check m=32 proj=down max_abs_diff=0e0 max_abs_f32=4.0198627e0
+@@row m=32 proj=down n=1024 k=3072 f32_median_ns=366166 f32_min_ns=307375 bf16_median_ns=508875 bf16_min_ns=440750 ratio=1.3897
+@@sum m=32 f32_ns=1740521 bf16_ns=2414374 ratio=1.3872
+@@check m=128 proj=qkv max_abs_diff=0e0 max_abs_f32=2.6861687e0
+@@row m=128 proj=qkv n=4096 k=1024 f32_median_ns=939520 f32_min_ns=855875 bf16_median_ns=1223625 bf16_min_ns=1174959 ratio=1.3024
+@@check m=128 proj=o max_abs_diff=0e0 max_abs_f32=3.6022966e0
+@@row m=128 proj=o n=1024 k=2048 f32_median_ns=475291 f32_min_ns=457333 bf16_median_ns=583291 bf16_min_ns=551292 ratio=1.2272
+@@check m=128 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.7339332e0
+@@row m=128 proj=gate_up n=6144 k=1024 f32_median_ns=1269292 f32_min_ns=1181375 bf16_median_ns=1815937 bf16_min_ns=1761417 ratio=1.4307
+@@check m=128 proj=down max_abs_diff=0e0 max_abs_f32=4.386588e0
+@@row m=128 proj=down n=1024 k=3072 f32_median_ns=763812 f32_min_ns=709541 bf16_median_ns=895958 bf16_min_ns=830084 ratio=1.1730
+@@sum m=128 f32_ns=3447915 bf16_ns=4518811 ratio=1.3106
+@@check m=512 proj=qkv max_abs_diff=0e0 max_abs_f32=2.788726e0
+@@row m=512 proj=qkv n=4096 k=1024 f32_median_ns=2709874 f32_min_ns=2599667 bf16_median_ns=3680812 bf16_min_ns=3564875 ratio=1.3583
+@@check m=512 proj=o max_abs_diff=0e0 max_abs_f32=3.6965115e0
+@@row m=512 proj=o n=1024 k=2048 f32_median_ns=1385958 f32_min_ns=1309208 bf16_median_ns=1509042 bf16_min_ns=1476416 ratio=1.0888
+@@check m=512 proj=gate_up max_abs_diff=0e0 max_abs_f32=2.6807728e0
+@@row m=512 proj=gate_up n=6144 k=1024 f32_median_ns=3564479 f32_min_ns=3438500 bf16_median_ns=5603563 bf16_min_ns=5460791 ratio=1.5721
+@@check m=512 proj=down max_abs_diff=0e0 max_abs_f32=4.5415344e0
+@@row m=512 proj=down n=1024 k=3072 f32_median_ns=1907583 f32_min_ns=1872625 bf16_median_ns=2145874 bf16_min_ns=2107167 ratio=1.1249
+@@sum m=512 f32_ns=9567894 bf16_ns=12939291 ratio=1.3524
+[quiet] bf16-proj: after: idle 98.5% (floor 70.0%) ok | top: WindowServer 2.3%, ControlCenter 0.1%, clocksyncd 0.1%, python3.12 0.0%

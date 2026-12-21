@@ -7,8 +7,8 @@
 //! tokens each family wraps around a sequence, not from the service under test. The
 //! BERT-family sequence limits are written in this file.
 //!
-//! Each test needs checkpoint files under `~/.lattice/models/` (or the service's own
-//! override variables). A missing checkpoint records `LATTICE_TOKEN_REPORT_SKIPPED` on
+//! Snapshot overrides take precedence over `LATTICE_MODEL_CACHE`, which defaults to
+//! `~/.lattice/models/`. A missing checkpoint records `LATTICE_TOKEN_REPORT_SKIPPED` on
 //! standard error and returns, so the run reports which families were never exercised.
 //! Set `LATTICE_TOKEN_REPORT_ENFORCE` to turn a missing checkpoint into a failure.
 //!
@@ -38,17 +38,11 @@ fn skip(test: &str, what: &str) {
     eprintln!("LATTICE_TOKEN_REPORT_SKIPPED test={test} reason=missing_weights what={what}");
 }
 
-fn models_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join(".lattice")
-        .join("models")
-}
-
 /// The checkpoint directory the service would load, when its weights are present.
 fn checkpoint(env_override: Option<&str>, slug: &str) -> Option<PathBuf> {
     let dir = match env_override.and_then(|name| std::env::var(name).ok()) {
         Some(dir) => PathBuf::from(dir),
-        None => models_dir().join(slug),
+        None => lattice_model_io::default_cache_dir().ok()?.join(slug),
     };
     let has_weights =
         dir.join("model.safetensors").exists() || dir.join("model.safetensors.index.json").exists();
@@ -80,24 +74,22 @@ impl Reference {
     }
 }
 
-/// The sequence limit the native service embeds each BERT-family model at, written here
-/// rather than read from a tokenizer: a checkpoint directory may hold only `vocab.txt` or
-/// `tokenizer.json`, and neither carries the reference's limit. Each value is the
-/// `max_seq_length` of the model's sentence-transformers configuration.
-fn bert_limit(model: EmbeddingModel) -> usize {
-    match model {
-        EmbeddingModel::BgeSmallEnV15 | EmbeddingModel::MultilingualE5Small => 512,
-        EmbeddingModel::AllMiniLmL6V2 => 256,
-        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => 128,
-        other => panic!("no BERT-family sequence limit is recorded for {other:?}"),
-    }
-}
-
 fn bert_reference(dir: &std::path::Path, model: EmbeddingModel) -> Reference {
-    let tokenizer = load_tokenizer(dir).expect("tokenizer loads");
+    // The tokenizer files alone do not specify the sentence-transformers
+    // max_seq_length. Keep it independent of the service. Managed WordPiece
+    // models pin vocab.txt even when a stray tokenizer.json is present.
+    let (limit, vocab_only) = match model {
+        EmbeddingModel::BgeSmallEnV15 => (512, true),
+        EmbeddingModel::MultilingualE5Small => (512, false),
+        EmbeddingModel::AllMiniLmL6V2 => (256, true),
+        EmbeddingModel::ParaphraseMultilingualMiniLmL12V2 => (128, false),
+        other => panic!("no BERT-family sequence limit is recorded for {other:?}"),
+    };
+    let tokenizer = lattice_tokenizer::common::load_tokenizer_capped_by_config(dir, vocab_only)
+        .expect("tokenizer loads");
     Reference {
         overhead: 2,
-        limit: bert_limit(model),
+        limit,
         length: Box::new(move |text| tokenizer.tokenize(text).pre_truncation_len),
     }
     .calibrated()

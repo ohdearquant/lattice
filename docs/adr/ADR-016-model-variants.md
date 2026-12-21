@@ -117,6 +117,12 @@ with the download URL.
 | One struct per model                          | Fully typed, no match arms               | 10 structs with identical interfaces; no enum for switch dispatch                   | Enum unifies the dispatch surface; struct-per-model adds no expressiveness  |
 | Separate `InstructionTemplate` enum           | Cleaner separation of instruction logic  | More types; instruction is always 1:1 with model                                    | `const fn` returning `Option<&'static str>` is simpler and covers all cases |
 
+## Implementation status (2026-12-15)
+
+The [registry](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/model.rs#L138-L150) lists eleven variants. [Configurable output dimensions](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/model.rs#L306-L315) apply to both Qwen3 embedding models and `EmbeddingGemma2`.
+
+EmbeddingGemma 2 uses distinct [query](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/model.rs#L231-L239) and [document](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/model.rs#L253-L260) instructions. The query starts with `task: search result | query:` and the document with `title: none | text:`, each followed by a space.
+
 ## Consequences
 
 ### Positive

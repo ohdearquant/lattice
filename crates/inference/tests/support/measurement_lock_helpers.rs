@@ -2,7 +2,12 @@ use super::*;
 
 const MEASUREMENT_WORKER_SOURCE: (&str, &str) = ("../serve", "src/serving_worker.rs");
 const MEASUREMENT_WORKER_COMPAT_SOURCE: (&str, &str) = ("../serve", "src/serve/metal_worker.rs");
-const MEASUREMENT_WORKER_CALLER: (&str, &str) = ("../serve", "examples/bench_serve_prepare.rs");
+/// Measurement targets whose Metal constructors run inside the measurement
+/// worker's loader; the first is also the key the caller fixtures parse under.
+const MEASUREMENT_WORKER_CALLERS: &[(&str, &str)] = &[
+    ("../serve", "examples/bench_serve_prepare.rs"),
+    ("../serve", "examples/bench_systemone_metal.rs"),
+];
 const MEASUREMENT_WORKER_ENTRY: &str =
     "lattice_serve::serve::metal_worker::bench_support::spawn_with_measurement_lock";
 
@@ -94,10 +99,16 @@ fn combined_measurement_worker_source() -> String {
 pub(super) fn measurement_worker_lock_covers_factory_and_runtime() {
     let packages = scanned_packages();
     let worker = combined_measurement_worker_source();
-    let caller = read_scanned_source(&packages, MEASUREMENT_WORKER_CALLER);
     validate_measurement_worker(&worker).expect("measurement worker must retain its shared lock");
-    validate_measurement_worker_caller(&caller)
-        .expect("exempt constructors must execute through the measurement worker");
+    for &caller in MEASUREMENT_WORKER_CALLERS {
+        let source = read_scanned_source(&packages, caller);
+        validate_measurement_worker_caller_at(caller, &source).unwrap_or_else(|reason| {
+            panic!(
+                "{}: exempt constructors must execute through the measurement worker: {reason}",
+                package_path_key(caller.0, caller.1)
+            )
+        });
+    }
 }
 
 #[test]
@@ -618,11 +629,11 @@ fn validate_measurement_worker(source: &str) -> Result<(), String> {
 }
 
 fn validate_measurement_worker_caller(source: &str) -> Result<(), String> {
-    let parsed = StructuredSource::parse(
-        &package_path_key(MEASUREMENT_WORKER_CALLER.0, MEASUREMENT_WORKER_CALLER.1),
-        source,
-        false,
-    )?;
+    validate_measurement_worker_caller_at(MEASUREMENT_WORKER_CALLERS[0], source)
+}
+
+fn validate_measurement_worker_caller_at(caller: (&str, &str), source: &str) -> Result<(), String> {
+    let parsed = StructuredSource::parse(&package_path_key(caller.0, caller.1), source, false)?;
     let syntax = syn::parse_file(source).map_err(|reason| reason.to_string())?;
     let caller = worker_function(&parsed, &syntax, "run_metal")?;
     let spawn = worker_top_call(caller, MEASUREMENT_WORKER_ENTRY)?;
@@ -752,11 +763,10 @@ const BIN_LIBRARY_LOADER_ROOTS: &[(&str, &str, &str, &str)] = &[
 #[test]
 fn fixed_measurement_sources_name_scanned_packages() {
     let packages = scanned_packages();
-    for (owner, _) in [
-        MEASUREMENT_WORKER_SOURCE,
-        MEASUREMENT_WORKER_COMPAT_SOURCE,
-        MEASUREMENT_WORKER_CALLER,
-    ] {
+    for (owner, _) in [MEASUREMENT_WORKER_SOURCE, MEASUREMENT_WORKER_COMPAT_SOURCE]
+        .into_iter()
+        .chain(MEASUREMENT_WORKER_CALLERS.iter().copied())
+    {
         require_package(&packages, owner);
     }
     for (owner, _, _, _) in BIN_LIBRARY_LOADER_ROOTS {

@@ -600,6 +600,21 @@ fn test_matmul_ternary_dispatch() {
     }
 }
 
+#[test]
+fn tiny_q8_bitnet_activation_preserves_nonzero_scale() {
+    let input = [
+        f32::from_bits(63),
+        -f32::from_bits(32),
+        0.0,
+        f32::from_bits(1),
+    ];
+    let (packed, alphas) = pack_ternary(&[1.0; 4], 1, input.len()).unwrap();
+    assert_eq!(
+        matmul_ternary(&input, &packed, &alphas, 1, input.len()),
+        [f32::from_bits(32)]
+    );
+}
+
 // -------------------------------------------------------------------
 // validate_ternary_matvec_args: release-active rejection (ADR-080 C4 held finding —
 // the scalar path previously silently truncated a too-short `x`/`x_q` via

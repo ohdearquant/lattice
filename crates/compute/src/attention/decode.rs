@@ -378,10 +378,10 @@ unsafe fn softmax_decode_neon(
             max_val = max_val.max(s);
         }
 
-        // Fail closed on a non-finite row max (e.g. a `+inf` score). The fast-exp
-        // path turns `finite - inf = -inf` into a tiny positive value and
-        // `inf - inf = NaN` into 0, so `sum` stays small-but-finite-positive and
-        // the normalizer would hand all probability mass to finite losers. Emit a
+        // Fail closed on a non-finite row max (e.g. a `+inf` score). The former
+        // bit trick turned `finite - inf = -inf` into a tiny positive value and
+        // `inf - inf = NaN` into 0. Normalization then gave finite losers all
+        // the mass. The minimax path also needs a finite maximum. Emit a
         // zero row instead, matching the scalar `softmax_decode_scores` behavior
         // (`l > 0.0` is false for a non-finite normalizer → `row.fill(0.0)`).
         if !max_val.is_finite() {
@@ -410,22 +410,22 @@ unsafe fn softmax_decode_neon(
             let e0 = vbslq_f32(
                 vceqq_f32(raw0, neg_inf),
                 zero,
-                crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw0, vmax_bcast)),
+                crate::forward::cpu::exp::minimax_neon(vsubq_f32(raw0, vmax_bcast)),
             );
             let e1 = vbslq_f32(
                 vceqq_f32(raw1, neg_inf),
                 zero,
-                crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw1, vmax_bcast)),
+                crate::forward::cpu::exp::minimax_neon(vsubq_f32(raw1, vmax_bcast)),
             );
             let e2 = vbslq_f32(
                 vceqq_f32(raw2, neg_inf),
                 zero,
-                crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw2, vmax_bcast)),
+                crate::forward::cpu::exp::minimax_neon(vsubq_f32(raw2, vmax_bcast)),
             );
             let e3 = vbslq_f32(
                 vceqq_f32(raw3, neg_inf),
                 zero,
-                crate::forward::cpu::exp_neon_degree4(vsubq_f32(raw3, vmax_bcast)),
+                crate::forward::cpu::exp::minimax_neon(vsubq_f32(raw3, vmax_bcast)),
             );
             vst1q_f32(ptr.add(base), e0);
             vst1q_f32(ptr.add(base + 4), e1);
@@ -873,11 +873,11 @@ mod tests {
         decode_attention(&q, &[], &[], &mut out, &mut scores, 0, cfg, 1);
     }
 
-    /// FP-NEON-SOFTMAX: NEON decode path (Schraudolph fast_exp) vs scalar path parity.
+    /// FP-NEON-SOFTMAX: NEON decode vs scalar path parity.
     ///
-    /// The NEON softmax uses the Schraudolph bit-trick exp (~5% per-element error).
-    /// Bias cancels approximately in normalization, so the final attention output
-    /// should agree with the scalar path within 5% relative tolerance.
+    /// The former Schraudolph approximation needed a 5% tolerance because
+    /// its input-dependent errors did not cancel during normalization.
+    /// The shared minimax polynomial permits a tighter end-to-end check.
     ///
     /// Tested with adversarial score patterns: uniform, monotonic ramp, one-hot spike.
     #[cfg(target_arch = "aarch64")]
@@ -905,9 +905,9 @@ mod tests {
         };
 
         // Adversarial score patterns: uniform, monotonic ramp, one-hot spike.
-        let kv_seq_lens: &[(usize, &str)] = &[(16, "uniform"), (32, "ramp"), (8, "one-hot")];
+        let kv_seq_lens = [(16, "uniform"), (32, "ramp"), (8, "one-hot"), (17, "ramp")];
 
-        for &(kv_seq_len, pattern_name) in kv_seq_lens {
+        for (kv_seq_len, pattern_name) in kv_seq_lens {
             let q = lcg_data(cfg.q_dim(), 42);
             let v = lcg_data(kv_seq_len * cfg.kv_dim(), 44);
 
@@ -975,15 +975,13 @@ mod tests {
                 kv_seq_len,
             );
 
-            // Assert outputs match within a mixed tolerance budget:
-            //   atol=5e-3 (absolute floor; Schraudolph fast_exp ~5% error on [-1, 1] weights
-            //              contributes an absolute error floor ≈ max_weight * 5%)
-            //   rtol=0.05 (5% relative, accounting for Schraudolph fast_exp error)
+            // Include rounding in the QK and V reductions as well as the
+            // softmax. The ramp covers full chunks and a scalar tail.
             //
             // We use |a-b| <= atol + rtol * max(|a|, |b|) which avoids division-by-zero
             // instability when both values are near zero (e.g. tail positions after softmax).
-            let atol = 5e-3f32;
-            let rtol = 0.05f32;
+            let atol = 1e-6f32;
+            let rtol = 2e-5f32;
             for (i, (&n, &s)) in out_neon.iter().zip(out_scalar.iter()).enumerate() {
                 assert!(
                     n.is_finite() && s.is_finite(),
@@ -1001,7 +999,7 @@ mod tests {
     }
 
     /// A `+inf` score must fail closed (zero row), matching the scalar path,
-    /// rather than letting finite-loser fast-exp mass win the softmax. Uses
+    /// preventing clamped finite losers from winning the softmax. Uses
     /// `kv_seq_len=16` so the NEON path exercises its chunked max-reduction.
     #[test]
     fn test_decode_softmax_pos_inf_score_fails_closed() {

@@ -97,6 +97,34 @@ fn bf16_store_readout_matches_the_f32_store_on_the_same_values() {
 }
 
 #[test]
+fn bf16_store_packed_rows_match_each_row_scored_alone() {
+    let (_, bf16_model) = f32_and_bf16_models(0x5eed_0003);
+    let state = [1_u32, 5, 2, 6, 3, 4, 6, 1, 2, 3];
+    let prompts = [
+        [&state[..], &[4]].concat(),
+        [&state[..], &[5, 6, 1]].concat(),
+        [&state[..], &[2, 2]].concat(),
+    ];
+    let letters = [1_u32, 2, 3];
+    let rows: Vec<(&[u32], &[u32])> = prompts
+        .iter()
+        .map(|p| (p.as_slice(), &letters[..]))
+        .collect();
+    let prefix = bf16_model.prefill_scoring_prefix(&state).expect("prefix");
+    let packed = bf16_model
+        .score_option_rows_after_prefix_with_cancel(&prefix, &rows, &mut || false)
+        .expect("packed")
+        .expect("not cancelled");
+    for (row, ((prompt_ids, letter_ids), scores)) in rows.iter().zip(&packed).enumerate() {
+        let alone = bf16_model
+            .score_option_letters_after_prefix(&prefix, prompt_ids, letter_ids)
+            .expect("alone");
+        let diff = compare(&format!("packed row {row}"), &alone.logits, &scores.logits);
+        assert!(diff <= 1e-4 * scale(&alone.logits), "row {row}: {diff:e}");
+    }
+}
+
+#[test]
 fn bf16_store_option_scores_match_the_f32_store_on_the_same_values() {
     let (f32_model, bf16_model) = f32_and_bf16_models(0x5eed_0002);
     let first = [1_u32, 5, 2, 6, 3, 4, 6, 1];

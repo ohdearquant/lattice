@@ -405,7 +405,7 @@ All local, all load from HuggingFace safetensors. Downloaded on first use to
 | `MultilingualE5Small`               | BERT encoder       | 384        | 512    | SentencePiece |
 | `MultilingualE5Base`                | BERT encoder       | 768        | 512    | SentencePiece |
 | `AllMiniLmL6V2`                     | BERT encoder       | 384        | 256    | WordPiece     |
-| `ParaphraseMultilingualMiniLmL12V2` | BERT encoder       | 384        | 128    | WordPiece     |
+| `ParaphraseMultilingualMiniLmL12V2` | BERT encoder       | 384        | 128    | SentencePiece |
 | `Qwen3Embedding0_6B`                | Decoder (GQA+RoPE) | 1024       | 2048   | BPE           |
 | `Qwen3Embedding4B`                  | Decoder (GQA+RoPE) | 2560       | 2048   | BPE           |
 

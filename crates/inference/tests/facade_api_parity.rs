@@ -2369,7 +2369,7 @@ mod attention_standard_parity {
             let _: fn(
                 &[f32],
                 &TransformerLayerWeights<'_>,
-                &[f32],
+                &lattice_compute::forward::cpu::ProjectionWeight,
                 &[f32],
                 &[usize],
                 usize,

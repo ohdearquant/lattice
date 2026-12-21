@@ -26,6 +26,10 @@ test-utils = []
 image = { workspace = true, optional = true }
 lattice-inference-core = { version = "0.21.0", path = "../inference-core" }
 sha2.workspace = true
+# Whole-file checksums only: sha2 0.11 selects the ARMv8 SHA-2 instructions at run
+# time on aarch64 with no crate feature, where 0.10 needs its `asm` feature and an
+# assembly build for them. The rest of the workspace stays on 0.10 for now.
+sha2_11 = { package = "sha2", version = "0.11" }
 tracing.workspace = true
 
 # `download` (ureq -> rustls -> ring) is gated to non-wasm targets. ring does not

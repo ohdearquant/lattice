@@ -15,8 +15,8 @@
 //!   DUMP_OUT=./emb_main.json \
 //!   cargo run -p lattice-embed --example dump_parity_embeddings --release
 //!
-//! The Qwen3-embedding-0.6b fixture is intentionally skipped (known forward
-//! divergence, lattice#103).
+//! The Qwen3-embedding-0.6b fixture is skipped: this dump covers the
+//! BERT-class models only.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

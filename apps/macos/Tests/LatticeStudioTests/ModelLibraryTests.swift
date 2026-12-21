@@ -151,7 +151,7 @@ final class ModelLibraryTests: XCTestCase {
         let chat = curatedCatalog.filter { !$0.isEmbedding }.map(\.id)
         let text = curatedCatalog.filter(\.isEmbedding).map(\.id)
         let bert = curatedCatalog.filter { $0.purpose == .bert }.map(\.id)
-        for query in ["Train", "Trai", "Quan", "QUANTIZE", "  compare\nIMAGES", "image comparison", "image", "Serve host", "Chat Serve"] {
+        for query in ["Train", "Trai", "LoRA", "Micro-LoRA", "Quan", "QUANTIZE", "  compare\nIMAGES", "image comparison", "image", "Serve host", "Chat Serve"] {
             XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), chat, query)
         }
         for query in ["Serve encoder", "Embeddings serve", "Serve Embed"] {
@@ -165,6 +165,85 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(GetModelsSheet.search("serve images", in: []).catalog.isEmpty)
         XCTAssertTrue(GetModelsSheet.search("Train impossible", in: []).catalog.isEmpty)
         XCTAssertTrue(GetModelsSheet.search("", in: [], filter: .local).catalog.isEmpty)
+    }
+
+    @MainActor
+    func testLibrarySetupUsesLocalCapabilitiesAndNeverStartsAJob() throws {
+        let config = #"{"model_type":"qwen3_5","num_hidden_layers":24}"#
+        let base = try inspect("renamed", config)
+        let other = try inspect("qwen3.5-2b", config.replacingOccurrences(of: "24", with: "32"))
+        let encoder = try inspect("lora-quantize", #"{"model_type":"bert"}"#)
+        let store = AppStore(restoringSession: false)
+        store.models = [base, other, encoder]
+        store.selectSidebarModel(other)
+        store.training.rank = 16
+        let saved = store.training
+        for word in ["Train", "Training", "LoRA", "Micro-LoRA", "micro lora", "microLoRA"] {
+            let rows = GetModelsSheet.search(word, in: store.models).local
+            XCTAssertEqual(rows.map(\.id), [base.id], word)
+            let match = try XCTUnwrap(rows.first)
+            XCTAssertEqual(match.setup, .train, word)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .train)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertEqual(store.chatSelectedModelName, other.name)
+            XCTAssertEqual(store.training, saved)
+            XCTAssertNil(store.liveRun)
+        }
+        for query in ["quantize 2b", "quantization 2b"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first)
+            XCTAssertEqual(match.setup, .quantize)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .quantize)
+            XCTAssertEqual(store.targetModel, other)
+            XCTAssertNil(store.liveRun)
+        }
+        for query in ["renamed", "train quantize", "Trai"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: [base]).local.first)
+            XCTAssertNil(match.setup)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .chat)
+            XCTAssertEqual(store.chatSelectedModelName, base.name)
+        }
+        let row = try XCTUnwrap(GetModelsSheet.search("renamed", in: [base]).local.first)
+        for screen in [Screen.train, .quantize] {
+            row.open(in: store, on: screen)
+            XCTAssertEqual(store.selection, screen)
+            XCTAssertNil(store.liveRun)
+        }
+    }
+
+    @MainActor
+    func testLibraryKeepsTrainingStatusAndCompletedHistory() throws {
+        let config = #"{"model_type":"qwen3_5","num_hidden_layers":24}"#
+        let first = try inspect("first", config)
+        let next = try inspect("next", config)
+        let store = AppStore(restoringSession: false)
+        store.models = [first, next]
+        store.selectSidebarModel(first)
+        let run = LiveRun(kind: .train, modelName: first.name)
+        run.train = store.training
+        XCTAssertTrue(store.begin(run))
+        store.lastTrain = run
+        let match = try XCTUnwrap(GetModelsSheet.search("lora next", in: store.models).local.first)
+        let tab = TrainTab(store: store)
+        for status in [RunStatus.running, .paused] {
+            run.status = status
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .train)
+            XCTAssertEqual(store.targetModel, first)
+            XCTAssertTrue(tab.displayedRun === run)
+            XCTAssertTrue(store.liveRun === run)
+            XCTAssertEqual(run.status, status)
+        }
+        store.finish(run, code: 0)
+        match.open(in: store, on: match.setup)
+        XCTAssertEqual(store.targetModel, next)
+        XCTAssertNil(tab.displayedRun)
+        XCTAssertTrue(store.lastTrain === run)
+        XCTAssertEqual(store.runs.map(\.model), [first.name])
+        store.selectSidebarModel(first)
+        XCTAssertTrue(tab.displayedRun === run)
     }
 
     @MainActor
@@ -304,6 +383,62 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(chat.canTrain)
         XCTAssertFalse(chat.canEmbedText)
         XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"))
+    }
+
+    func testLibraryRowKeepsTheLocalTaskWhenTheFolderIsNamedAfterTheOtherKind() throws {
+        let qwen = #"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let bert = #"{"model_type":"bert"}"#
+        for name in ["multilingual-e5-small", "all-minilm-l6-v2", "bge-small-en-v1.5"] {
+            let chat = try inspect(name, qwen)
+            XCTAssertFalse(chat.isEmbedding, name)
+            XCTAssertNil(chat.catalogEntry, name)
+        }
+        let encoder = try inspect("qwen3.5-0.8b", bert)
+        XCTAssertTrue(encoder.isEmbedding)
+        XCTAssertNil(encoder.catalogEntry)
+        XCTAssertEqual(try inspect("multilingual-e5-small", bert).catalogEntry?.title, "Multilingual E5 Small")
+        XCTAssertEqual(try inspect("qwen3.5-0.8b", qwen).catalogEntry?.title, "Qwen3.5 · 0.8B")
+    }
+
+    func testLibrarySearchFindsModelsByTheTaskStudioOffers() throws {
+        func catalog(_ query: String) -> Set<String> {
+            Set(curatedCatalog.filter { GetModelsSheet.matches(query, GetModelsSheet.terms($0)) }.map(\.id))
+        }
+        let chat: Set = ["qwen3.5-0.8b", "qwen3.5-2b"]
+        let encoders = Set(curatedCatalog.filter(\.isEmbedding).map(\.id))
+        XCTAssertEqual(encoders.count, 10)
+        for query in ["Train", "Quantize", "chat", "Serve host", "image comparison"] {
+            XCTAssertEqual(catalog(query), chat, query)
+        }
+        XCTAssertTrue(encoders.isSubset(of: catalog("Embed")))
+        XCTAssertEqual(catalog("Serve encoder"), Set(curatedCatalog.filter { $0.purpose == .bert }.map(\.id)))
+        XCTAssertEqual(catalog("Embed MiniLM"), ["all-minilm-l6-v2", "paraphrase-multilingual-minilm-l12-v2"])
+        XCTAssertEqual(catalog("images"), catalog("image"))
+
+        func local(_ model: ModelInfo, _ query: String) -> Bool {
+            GetModelsSheet.matches(query, GetModelsSheet.terms(model))
+        }
+        let layers24 = #"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let host = try inspect("my-chat", layers24)
+        let encoder = try inspect("all-minilm-l6-v2", nil, tokenizer: "vocab.txt")
+        for query in ["Train", "Quantize", "Serve host", "chat"] {
+            XCTAssertTrue(local(host, query), query)
+            XCTAssertFalse(local(encoder, query), query)
+        }
+        for query in ["Embed MiniLM", "Serve encoder", "sentence-transformers/all-MiniLM-L6-v2"] {
+            XCTAssertTrue(local(encoder, query), query)
+            XCTAssertFalse(local(host, query), query)
+        }
+        let small = try inspect("small-chat", layers24.replacingOccurrences(of: "24", with: "12"))
+        XCTAssertFalse(local(small, "Train"))
+        XCTAssertTrue(local(small, "Quantize"))
+        let vision = try inspect("vision-chat", #"""
+        {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24},
+         "vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#)
+        XCTAssertTrue(local(vision, "images"))
+        XCTAssertFalse(local(host, "image"))
     }
 
     func testChatInBGEFolderUsesTokenizerJSON() throws {

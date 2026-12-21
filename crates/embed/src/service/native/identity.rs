@@ -19,9 +19,6 @@ use lattice_model_bert::BertModel;
 use lattice_weights::consumed::WeightDigestMode;
 use sha2::{Digest, Sha256};
 
-/// Revision of BERT native output semantics not already distinguished by inputs.
-const OUTPUT_REVISION: &str = "bert-native-output-v2";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IdentityFamily {
     BertSmall,
@@ -75,13 +72,6 @@ pub(super) const fn weight_mode(mode: IdentityMode) -> WeightDigestMode {
     }
 }
 
-const fn identity_mode(mode: WeightDigestMode) -> IdentityMode {
-    match mode {
-        WeightDigestMode::Full => IdentityMode::Full,
-        WeightDigestMode::Header => IdentityMode::Header,
-    }
-}
-
 const _: () = {
     assert!(IdentityMode::Header.tag() == 0);
     assert!(IdentityMode::Full.tag() == 1);
@@ -92,14 +82,6 @@ const _: () = {
     assert!(matches!(
         weight_mode(IdentityMode::Header),
         WeightDigestMode::Header
-    ));
-    assert!(matches!(
-        identity_mode(WeightDigestMode::Full),
-        IdentityMode::Full
-    ));
-    assert!(matches!(
-        identity_mode(WeightDigestMode::Header),
-        IdentityMode::Header
     ));
 };
 
@@ -237,135 +219,15 @@ impl NativeEmbeddingService {
 }
 
 fn descriptor(model: &BertModel, mode: IdentityMode) -> Option<EmbeddingSpaceDescriptor> {
-    bert_descriptor(
-        model,
+    let family = EmbeddingModel::BgeSmallEnV15;
+    model.embedding_space_descriptor(
         mode,
         "bge-small-native-v1",
-        Some(EmbeddingModel::BgeSmallEnV15),
+        Some((
+            family.query_instruction().unwrap_or_default(),
+            family.document_instruction().unwrap_or_default(),
+        )),
     )
-}
-
-fn bert_descriptor(
-    model: &BertModel,
-    mode: IdentityMode,
-    family: &str,
-    roles: Option<EmbeddingModel>,
-) -> Option<EmbeddingSpaceDescriptor> {
-    let report = model.load_report()?;
-    if report.weights().mode() != weight_mode(mode) {
-        return None;
-    }
-    let mut artifacts = vec![
-        Artifact {
-            role: ArtifactRole::Config,
-            logical_identifier: "config.json".into(),
-            file_size: report.config().size(),
-            recipe_digest: report.config().digest(),
-        },
-        Artifact {
-            role: ArtifactRole::Safetensors,
-            logical_identifier: "model.safetensors".into(),
-            file_size: report.weights().file_size(),
-            recipe_digest: report.weights().recipe_digest(),
-        },
-    ];
-    artifacts.extend(report.tokenizer().iter().map(|(name, input)| Artifact {
-        role: ArtifactRole::Tokenizer,
-        logical_identifier: name.clone(),
-        file_size: input.size(),
-        recipe_digest: input.digest(),
-    }));
-    let config = model.config();
-    let mut policy = Vec::new();
-    let mut add = |key: &str, value| {
-        policy.push(PolicyEntry {
-            key: key.into(),
-            value,
-        })
-    };
-    for (key, value) in [
-        ("config.vocab_size", config.vocab_size),
-        ("config.hidden_size", config.hidden_size),
-        ("config.num_hidden_layers", config.num_hidden_layers),
-        ("config.num_attention_heads", config.num_attention_heads),
-        ("config.intermediate_size", config.intermediate_size),
-        (
-            "config.max_position_embeddings",
-            config.max_position_embeddings,
-        ),
-        ("config.type_vocab_size", config.type_vocab_size),
-        (
-            "input.max_tokens",
-            model.tokenizer().max_seq_len().min(config.max_positions()),
-        ),
-        ("output.dimension", model.dimensions()),
-    ] {
-        add(key, PolicyValue::Unsigned(value as u64));
-    }
-    // Only RoBERTa-family checkpoints carry an offset; recording it for them alone
-    // leaves every other BERT model's identity unchanged.
-    if config.position_offset != 0 {
-        add(
-            "config.position_offset",
-            PolicyValue::Unsigned(config.position_offset as u64),
-        );
-    }
-    add(
-        "config.layer_norm_eps",
-        PolicyValue::F32(config.layer_norm_eps),
-    );
-    let pooling = model.pooling().name();
-    for (key, value) in [
-        ("pooling", pooling),
-        ("normalization", "l2"),
-        ("tokenizer.format", report.tokenizer_format()),
-        ("tokenizer.program", "lattice-tokenizer-v2"),
-        ("input.truncation_side", "right"),
-        ("input.program", "single-sequence-special-tokens-v1"),
-        ("role.generic", ""),
-        (
-            "role.query",
-            roles
-                .and_then(|family| family.query_instruction())
-                .unwrap_or(""),
-        ),
-        (
-            "role.passage",
-            roles
-                .and_then(|family| family.document_instruction())
-                .unwrap_or(""),
-        ),
-        (
-            "role.compatibility",
-            if roles.is_some() {
-                "paired-query-passage;generic-unprefixed;text-only"
-            } else {
-                "generic-unprefixed;text-only"
-            },
-        ),
-        ("precision", "f32"),
-        ("adapter", "none"),
-        ("vision", "unsupported"),
-    ] {
-        add(key, PolicyValue::String(value.into()));
-    }
-    for (key, value) in report.tokenizer_settings() {
-        use lattice_tokenizer::common::TokenizerPolicyValue as V;
-        let value = match value {
-            V::Boolean(value) => PolicyValue::Boolean(*value),
-            V::Unsigned(value) => PolicyValue::Unsigned(*value),
-            V::String(value) => PolicyValue::String(value.clone()),
-            V::F32(value) => PolicyValue::F32(*value),
-        };
-        add(&format!("tokenizer.effective.{key}"), value);
-    }
-    Some(EmbeddingSpaceDescriptor {
-        mode,
-        output_revision: OUTPUT_REVISION.into(),
-        producer_family: family.into(),
-        artifacts,
-        policy,
-    })
 }
 
 pub(super) fn identify(
@@ -379,8 +241,7 @@ pub(super) fn identify(
 pub(crate) fn identify_bytes(
     model: &BertModel,
 ) -> std::result::Result<EmbeddingSpaceIdentity, String> {
-    digest_descriptor(bert_descriptor(
-        model,
+    digest_descriptor(model.embedding_space_descriptor(
         IdentityMode::Full,
         "bert-bytes-generic-v1",
         None,

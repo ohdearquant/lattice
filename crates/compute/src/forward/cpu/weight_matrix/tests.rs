@@ -50,7 +50,8 @@ fn weight_matrix_multiplies_either_store_and_leaves_the_scratch_alone_at_f32() {
     let mut got_b = [f32::NAN; 4];
     WeightMatrix::Bf16(bits(&w)).matmul_bt(&a, &mut got_b, m, k, n, &mut scratch);
     assert_eq!(got_b, want);
-    assert!(scratch.held_elements() > 0);
+    // Two rows take the bf16 dot-product path, which reads the bits directly.
+    assert_eq!(scratch.held_elements(), 0);
 }
 
 #[test]

@@ -1484,7 +1484,7 @@ pub(crate) fn read_q4_payload_bounded(
 /// SHA-256 of `bytes`, formatted as lowercase hex. Mirrors
 /// `model::qwen::embedding_cache_sha256_hex` / `download::sha256_hex`.
 pub(crate) fn q4_sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
+    use sha2_11::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();

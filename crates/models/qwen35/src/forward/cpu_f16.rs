@@ -659,7 +659,9 @@ fn moe_ffn_step_f16(moe: &F16MoeLayerWeights, scratch: &mut ForwardScratch, hidd
         // way `expert_id * gate_up_stride` would overflow / OOB the `moe.experts`
         // slices below. Bound on the storage count `moe.experts.num_experts`,
         // matching the f32 sibling (qwen35/moe.rs::accumulate_routed_experts).
-        if expert_id >= moe.experts.num_experts {
+        // A route with no weight is skipped as there, so a fail-closed router
+        // row cannot carry a non-finite expert output into the token.
+        if expert_id >= moe.experts.num_experts || weight == 0.0 {
             continue;
         }
         debug_assert_ne!(expert_id, usize::MAX);

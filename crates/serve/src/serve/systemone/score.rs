@@ -1,17 +1,8 @@
-//! Row scoring: turn a prepared request into the wire response, given a scorer
-//! that reads one row's label logits.
-//!
-//! Each assembled row is scored on its own, as the reference does for its
-//! default one-question-per-prompt layout: the scorer runs the row's ids from a
-//! fresh state and returns the raw logits at the row's last position over the
-//! first `nopts` entries of the label table. This layer divides those logits by
-//! the checkpoint's published temperature and takes the softmax over the row's
-//! own options, which equals the reference's softmax over the whole label table
-//! with every entry past `nopts` masked out. The probabilities then go through
-//! [`assemble`] unchanged.
-//!
-//! The scorer is a parameter so that the same code serves the CPU and Metal
-//! backends and can be tested without a checkpoint.
+//! Calibrate the public scorer's or HTTP worker's raw logits one row at a time.
+//! The reference normally scores one question per prompt from a fresh state.
+//! Softmax over its first `nopts` temperature-scaled logits equals masking
+//! the remaining labels. Both paths pass the probabilities to [`assemble`]
+//! unchanged. A caller can supply a CPU, Metal or test scorer.
 
 use super::answer::assemble;
 use super::{PreparedSystemOne, SystemOneError, SystemOneResponse};
@@ -74,6 +65,15 @@ pub fn calibrated_probabilities(
     Ok(exps.into_iter().map(|value| value / sum).collect())
 }
 
+pub(super) fn row_labels(ids: &[u32], row: usize, nopts: usize) -> Result<&[u32], SystemOneError> {
+    ids.get(..nopts).ok_or_else(|| {
+        SystemOneError::Refused(format!(
+            "row {row} has {nopts} options, the label table holds {}",
+            ids.len()
+        ))
+    })
+}
+
 /// Score every row of a prepared request and build the response.
 ///
 /// `score_row(ids, label_ids)` must return one raw logit per label id, in the
@@ -97,31 +97,32 @@ pub fn score_prepared<E>(
     prepared: &PreparedSystemOne,
     mut score_row: impl FnMut(&[u32], &[u32]) -> Result<Vec<f32>, E>,
 ) -> Result<SystemOneResponse, ScoreFailure<E>> {
-    let mut probs = Vec::with_capacity(prepared.prompt.rows.len());
-    for (row_index, row) in prepared.prompt.rows.iter().enumerate() {
-        let label_ids = prepared.label_ids.get(..row.nopts).ok_or_else(|| {
-            SystemOneError::Refused(format!(
-                "row {row_index} has {} options, the label table holds {}",
-                row.nopts,
-                prepared.label_ids.len()
-            ))
-        })?;
-        let logits = score_row(&row.ids, label_ids).map_err(|error| ScoreFailure::Scorer {
-            row: row_index,
-            error,
-        })?;
-        if logits.len() != label_ids.len() {
+    let prompts = prepared.prompt.rows.iter().enumerate();
+    let logits = prompts.map(|(row, prompt)| {
+        let labels = row_labels(&prepared.label_ids, row, prompt.nopts)?;
+        let logits =
+            score_row(&prompt.ids, labels).map_err(|error| ScoreFailure::Scorer { row, error })?;
+        if logits.len() != labels.len() {
             return Err(SystemOneError::Refused(format!(
-                "the scorer returned {} logits for row {row_index}, which has {} options",
+                "the scorer returned {} logits for row {row}, which has {} options",
                 logits.len(),
-                label_ids.len()
+                labels.len()
             ))
             .into());
         }
-        probs.push(calibrated_probabilities(
-            &logits,
-            prepared.config.temperature,
-        )?);
+        Ok(logits)
+    });
+    response_from_logits(prepared, logits)
+}
+
+pub(super) fn response_from_logits<E>(
+    prepared: &PreparedSystemOne,
+    rows: impl ExactSizeIterator<Item = Result<Vec<f32>, ScoreFailure<E>>>,
+) -> Result<SystemOneResponse, ScoreFailure<E>> {
+    let temperature = prepared.config.temperature;
+    let mut probs = Vec::with_capacity(rows.len());
+    for logits in rows {
+        probs.push(calibrated_probabilities(&logits?, temperature)?);
     }
     let assembled = assemble(
         &prepared.rendered,

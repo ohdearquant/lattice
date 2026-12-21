@@ -34,14 +34,13 @@
 //!   in the target vocab, so once introduced they never re-merge.
 //! - `decoder`: `Sequence[Replace("▁" -> " "), ByteFallback, Fuse]`.
 
-use crate::bpe::parse_merges_json;
+use crate::bpe::{merge, parse_merges_json};
 use crate::common::{
     JsonValue, TokenizedInput, Tokenizer, invert_vocab, json_object_to_vocab, json_path,
     known_special_id, pad_ids, parse_added_tokens, parse_json, parse_rendered_added_tokens,
 };
 use lattice_inference_core::InferenceError;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -64,7 +63,7 @@ struct GemmaBpeInner {
     vocab: HashMap<String, u32>,
     id_to_token: Vec<String>,
     vocab_size: usize,
-    merges: HashMap<String, HashMap<String, usize>>,
+    merges: merge::Ranks,
     special_tokens: HashMap<String, u32>,
     special_token_trie: SpecialTokenTrie,
     /// Rendered decode text for added tokens with `special=false`. Empty for
@@ -150,40 +149,6 @@ impl SpecialTokenTrie {
             }
         }
         best
-    }
-}
-
-#[derive(Debug, Clone)]
-struct MergeNode {
-    token: String,
-    prev: Option<usize>,
-    next: Option<usize>,
-    alive: bool,
-    version: u64,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct MergeCandidate {
-    rank: usize,
-    left: usize,
-    right: usize,
-    left_version: u64,
-    right_version: u64,
-}
-
-impl Ord for MergeCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rank
-            .cmp(&self.rank)
-            .then_with(|| other.left.cmp(&self.left))
-            .then_with(|| other.right.cmp(&self.right))
-    }
-}
-
-impl PartialOrd for MergeCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -280,15 +245,7 @@ impl GemmaBpeTokenizer {
         let merges_value = json_path(root, &["model", "merges"]).ok_or_else(|| {
             InferenceError::Tokenizer("tokenizer.json missing model.merges".into())
         })?;
-        let merges_list = parse_merges_json(merges_value)?;
-        let mut merge_ranks: HashMap<String, HashMap<String, usize>> = HashMap::new();
-        for (rank, (left, right)) in merges_list.into_iter().enumerate() {
-            merge_ranks
-                .entry(left)
-                .or_default()
-                .entry(right)
-                .or_insert(rank);
-        }
+        let merge_ranks = merge::build_ranks(parse_merges_json(merges_value)?);
 
         let mut added = parse_added_tokens(root);
         added.retain(|name, _| !name.is_empty());
@@ -465,130 +422,14 @@ impl GemmaBpeTokenizer {
             symbols.push("<unk>".to_string());
         }
 
-        for token in self.bpe_merge(symbols) {
+        // A byte fallback such as <0xA9> is one symbol even though it spans several characters.
+        for token in merge::apply(&self.inner.merges, symbols) {
             if let Some(&id) = self.inner.vocab.get(token.as_str()) {
                 out.push(id);
             } else if let Some(unk_id) = self.inner.unk_id {
                 out.push(unk_id);
             }
         }
-    }
-
-    fn merge_rank(&self, left: &str, right: &str) -> Option<usize> {
-        self.inner
-            .merges
-            .get(left)
-            .and_then(|inner| inner.get(right))
-            .copied()
-    }
-
-    fn push_candidate(
-        &self,
-        nodes: &[MergeNode],
-        heap: &mut BinaryHeap<MergeCandidate>,
-        left: usize,
-    ) {
-        let Some(right) = nodes[left].next else {
-            return;
-        };
-        if !nodes[left].alive || !nodes[right].alive {
-            return;
-        }
-        let Some(rank) = self.merge_rank(nodes[left].token.as_str(), nodes[right].token.as_str())
-        else {
-            return;
-        };
-        heap.push(MergeCandidate {
-            rank,
-            left,
-            right,
-            left_version: nodes[left].version,
-            right_version: nodes[right].version,
-        });
-    }
-
-    /// Same rank-priority-queue merge algorithm as
-    /// [`crate::bpe::BpeTokenizer::bpe_merge`], adapted to merge
-    /// pre-built symbol strings (chars or `<0xXX>` byte-fallback tokens)
-    /// instead of `chars()` of a byte-remapped word — Gemma's vocab holds
-    /// literal UTF-8 pieces, not GPT-2 byte-remapped ones, so a byte
-    /// fallback symbol is multiple bytes wide and can't be a `char`.
-    fn bpe_merge(&self, symbols: Vec<String>) -> Vec<String> {
-        let mut nodes: Vec<MergeNode> = symbols
-            .into_iter()
-            .enumerate()
-            .map(|(idx, token)| MergeNode {
-                token,
-                prev: idx.checked_sub(1),
-                next: None,
-                alive: true,
-                version: 0,
-            })
-            .collect();
-
-        if nodes.is_empty() {
-            return Vec::new();
-        }
-        for idx in 0..nodes.len().saturating_sub(1) {
-            nodes[idx].next = Some(idx + 1);
-        }
-
-        let mut heap = BinaryHeap::new();
-        for idx in 0..nodes.len().saturating_sub(1) {
-            self.push_candidate(&nodes, &mut heap, idx);
-        }
-
-        while let Some(candidate) = heap.pop() {
-            if candidate.left >= nodes.len() || candidate.right >= nodes.len() {
-                continue;
-            }
-            let left = &nodes[candidate.left];
-            let right = &nodes[candidate.right];
-            if !left.alive
-                || !right.alive
-                || left.next != Some(candidate.right)
-                || left.version != candidate.left_version
-                || right.version != candidate.right_version
-            {
-                continue;
-            }
-
-            let right_next = nodes[candidate.right].next;
-            let right_token = nodes[candidate.right].token.clone();
-            nodes[candidate.left].token.push_str(right_token.as_str());
-            nodes[candidate.left].version = nodes[candidate.left].version.wrapping_add(1);
-            nodes[candidate.left].next = right_next;
-
-            if let Some(next) = right_next {
-                nodes[next].prev = Some(candidate.left);
-            }
-
-            nodes[candidate.right].alive = false;
-            nodes[candidate.right].version = nodes[candidate.right].version.wrapping_add(1);
-
-            if let Some(prev) = nodes[candidate.left].prev {
-                self.push_candidate(&nodes, &mut heap, prev);
-            }
-            self.push_candidate(&nodes, &mut heap, candidate.left);
-        }
-
-        let mut first = 0usize;
-        while first < nodes.len() && !nodes[first].alive {
-            first += 1;
-        }
-        if first >= nodes.len() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        let mut current = Some(first);
-        while let Some(idx) = current {
-            if nodes[idx].alive {
-                out.push(nodes[idx].token.clone());
-            }
-            current = nodes[idx].next;
-        }
-        out
     }
 
     /// Appends the decoded text for one non-fallback token (`id`) to `out`,

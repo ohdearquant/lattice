@@ -1,5 +1,6 @@
 use super::*;
 use crate::serve::systemone::MAX_ROWS_PER_REQUEST;
+use crate::serve::systemone::tests::{ByteTokenizer, ONE_CHOICE, TWO_CHOICES, config, table};
 use crate::serving_runtime::ScoreEnd;
 use crate::serving_runtime_contract::WorkerFailure;
 use crate::serving_worker::{
@@ -8,59 +9,15 @@ use crate::serving_worker::{
 use axum::body::Body;
 use axum::http::Request;
 use lattice_inference::generation::GenerateOutput;
-use lattice_tokenizer::TokenizedInput;
 use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt as _;
-
-/// A byte-level tokenizer, so the route runs without a checkpoint.
-struct ByteTokenizer;
-
-impl Tokenizer for ByteTokenizer {
-    fn tokenize(&self, text: &str) -> TokenizedInput {
-        let ids: Vec<u32> = text.bytes().map(u32::from).collect();
-        let length = ids.len();
-        TokenizedInput {
-            input_ids: ids,
-            attention_mask: vec![1; length],
-            token_type_ids: vec![0; length],
-            real_length: length,
-            pre_truncation_len: length,
-        }
-    }
-
-    fn tokenize_batch(&self, texts: &[&str]) -> Vec<TokenizedInput> {
-        texts.iter().map(|text| self.tokenize(text)).collect()
-    }
-
-    fn vocab_size(&self) -> usize {
-        4096
-    }
-
-    fn max_seq_len(&self) -> usize {
-        usize::MAX
-    }
-}
 
 fn decider() -> Arc<DeciderServing> {
     Arc::new(unshared_decider())
 }
 
 fn unshared_decider() -> DeciderServing {
-    DeciderServing::from_parts(
-        Arc::new(ByteTokenizer),
-        DecisionLabelTable {
-            labels: (0..255).map(|index| format!("L{index}")).collect(),
-            ids: (0..255).map(|index| 1000 + index as u32).collect(),
-            open_ids: vec![10, 40],
-        },
-        DeciderConfig {
-            version: "0.8b-v1".to_string(),
-            temperature: 1.0,
-            max_state_tokens: 32768,
-            max_options: 255,
-            isolated_levels: true,
-        },
-    )
+    DeciderServing::from_parts(Arc::new(ByteTokenizer), table(255), config(1.0))
 }
 
 /// A served route whose worker answers every row with `logits(row)`.
@@ -158,8 +115,6 @@ async fn post_body(app: Router, body: &str) -> (StatusCode, serde_json::Value) {
     (status, serde_json::from_slice(&bytes).expect("json body"))
 }
 
-const ONE_CHOICE: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}}}"#;
-
 #[tokio::test]
 async fn a_request_is_scored_by_the_worker_and_answered() {
     let (app, _worker) = served(4, |rows| {
@@ -171,8 +126,11 @@ async fn a_request_is_scored_by_the_worker_and_answered() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["model"], "decider-0.8b-v1");
     assert_eq!(body["answers"]["colour"]["choice"], "green", "{body}");
-    assert!(body["usage"]["input_tokens"].as_u64().expect("count") > 0);
-    assert_eq!(body["usage"]["output_tokens"], 0);
+    let usage = &body["usage"];
+    assert!(usage["input_tokens"].as_u64().expect("usage.input_tokens") > 0);
+    assert_eq!(usage["output_tokens"], 0, "usage.output_tokens");
+    assert_eq!(usage.as_object().expect("usage").len(), 2, "{body}");
+    assert_eq!(body.as_object().expect("response").len(), 3, "{body}");
 }
 
 #[tokio::test]
@@ -263,6 +221,25 @@ async fn a_worker_row_of_the_wrong_length_is_a_server_error() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["error"]["type"], "server_error", "{body}");
     assert_eq!(body["error"]["code"], "internal_error", "{body}");
+}
+
+#[tokio::test]
+async fn worker_width_error_precedes_non_finite_logits_and_extra_rows() {
+    let (app, _worker) = served(4, |rows| {
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| !row.ids.is_empty()));
+        assert_eq!(rows[0].labels, [1000, 1001, 1002]);
+        assert_eq!(rows[1].labels, [1000, 1001]);
+        Ok(vec![vec![0.0, 3.0, 1.0], vec![f32::NAN], vec![0.0]])
+    });
+    let (status, body) = post_body(app, TWO_CHOICES).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"]["type"], "server_error", "{body}");
+    assert_eq!(body["error"]["code"], "internal_error", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        "row 1: the worker returned 1 logits for a row with 2 options"
+    );
 }
 
 #[tokio::test]

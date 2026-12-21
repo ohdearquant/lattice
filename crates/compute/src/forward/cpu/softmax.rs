@@ -81,152 +81,6 @@ pub fn softmax_attention_scalar(x: &mut [f32], seq_len: usize, num_heads: usize)
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const E_LN2H: f32 = 0.693_145_75_f32;
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const E_LN2L: f32 = 1.428_606_8e-6_f32;
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const EXP_HI: f32 = 88.0;
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const EXP_LO: f32 = -87.33;
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-const EXP_MAGIC: f32 = 12_582_912.0;
-
-#[cfg(target_arch = "x86_64")]
-const EXP_C5: f32 = 1.0 / 120.0;
-
-#[cfg(target_arch = "x86_64")]
-const EXP_C4: f32 = 1.0 / 24.0;
-
-#[cfg(target_arch = "x86_64")]
-const EXP_C3: f32 = 1.0 / 6.0;
-
-#[cfg(target_arch = "x86_64")]
-const EXP_C2: f32 = 0.5;
-
-#[cfg(target_arch = "x86_64")]
-const EXP_C01: f32 = 1.0;
-
-/// AVX2 degree-5 Taylor exp after reduction to `|r| <= ln(2)/2`.
-///
-/// Coefficients are `1/k!`, for `k = 0..=5`. The real-arithmetic relative
-/// remainder is below `sqrt(2) * (ln(2)/2)^6 / 720 < 3.404e-6`.
-/// The clamped binary32 implementation still requires numerical validation.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-
-    let x = _mm256_max_ps(
-        _mm256_min_ps(x, _mm256_set1_ps(EXP_HI)),
-        _mm256_set1_ps(EXP_LO),
-    );
-
-    // Round x*log2(e) to the nearest integer with the 1.5 * 2^23 magic number.
-    let magic = _mm256_set1_ps(EXP_MAGIC);
-    let biased = _mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(EXP_LOG2E)), magic);
-    let n = _mm256_sub_ps(biased, magic);
-    let n_int = _mm256_cvtps_epi32(n);
-
-    let r = _mm256_sub_ps(
-        _mm256_sub_ps(x, _mm256_mul_ps(n, _mm256_set1_ps(E_LN2H))),
-        _mm256_mul_ps(n, _mm256_set1_ps(E_LN2L)),
-    );
-
-    let p = _mm256_set1_ps(EXP_C5);
-    let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(EXP_C4));
-    let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(EXP_C3));
-    let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(EXP_C2));
-    let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(EXP_C01));
-    let p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(EXP_C01));
-
-    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
-        n_int,
-        _mm256_set1_epi32(127),
-    )));
-    _mm256_mul_ps(p, pow2n)
-}
-
-// Keep range selection identical to the AVX2-only arm; fuse reduction and Horner.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn exp_avx2_fma(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-
-    let x = _mm256_max_ps(
-        _mm256_min_ps(x, _mm256_set1_ps(EXP_HI)),
-        _mm256_set1_ps(EXP_LO),
-    );
-
-    // Round x*log2(e) to the nearest integer with the 1.5 * 2^23 magic number.
-    let magic = _mm256_set1_ps(EXP_MAGIC);
-    let biased = _mm256_add_ps(_mm256_mul_ps(x, _mm256_set1_ps(EXP_LOG2E)), magic);
-    let n = _mm256_sub_ps(biased, magic);
-    let n_int = _mm256_cvtps_epi32(n);
-
-    let r = _mm256_fnmadd_ps(
-        n,
-        _mm256_set1_ps(E_LN2L),
-        _mm256_fnmadd_ps(n, _mm256_set1_ps(E_LN2H), x),
-    );
-
-    // Relative-error minimax coefficients on |r| <= ln(2)/2 (see #2514).
-    let p = _mm256_set1_ps(0.041_458_607);
-    let p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.167_909_07));
-    let p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.500_043_6));
-    let p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.999_963_4));
-    let p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.999_999_3));
-
-    let pow2n = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
-        n_int,
-        _mm256_set1_epi32(127),
-    )));
-    _mm256_mul_ps(p, pow2n)
-}
-
-// NEON and AVX2+FMA use degree-4 minimax coefficients; AVX2 without FMA retains
-// the degree-5 Taylor EXP_C* coefficients. Keep these separate from SiLU's
-// degree-six helper.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[inline]
-pub(crate) unsafe fn exp_neon_degree4(
-    x: std::arch::aarch64::float32x4_t,
-) -> std::arch::aarch64::float32x4_t {
-    use std::arch::aarch64::*;
-
-    let x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(EXP_HI)), vdupq_n_f32(EXP_LO));
-
-    // Range reduction: x = n*ln(2) + r, |r| <= ln(2)/2
-    // Round to nearest via magic-number trick (avoids unstable intrinsics)
-    let magic = vdupq_n_f32(EXP_MAGIC); // 1.5 * 2^23
-    let biased = vaddq_f32(vmulq_f32(x, vdupq_n_f32(EXP_LOG2E)), magic);
-    let n = vsubq_f32(biased, magic);
-    let n_int = vcvtq_s32_f32(n);
-
-    let r = vfmsq_f32(vfmsq_f32(x, n, vdupq_n_f32(E_LN2H)), n, vdupq_n_f32(E_LN2L));
-
-    // Relative-error minimax on |r| <= ln(2)/2; see #2514.
-    let p = vdupq_n_f32(0.041_458_607);
-    let p = vfmaq_f32(vdupq_n_f32(0.167_909_07), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(0.500_043_6), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(0.999_963_4), p, r);
-    let p = vfmaq_f32(vdupq_n_f32(0.999_999_3), p, r);
-
-    // Reconstruct: exp(x) = 2^n * exp(r)
-    let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(n_int, vdupq_n_s32(127))));
-    vmulq_f32(p, pow2n)
-}
-
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn softmax_attention_neon(x: &mut [f32], seq_len: usize, num_heads: usize) {
@@ -296,7 +150,7 @@ unsafe fn softmax_attention_neon(x: &mut [f32], seq_len: usize, num_heads: usize
 
             // --- Step 2: Subtract max + exp + accumulate sum ---
             // A structurally-masked `-inf` lane must produce exact `0.0`, not the
-            // small nonzero value `exp_neon_degree4`'s finite-floor clamp would otherwise
+            // small nonzero value `super::exp::minimax_neon`'s finite-floor clamp would otherwise
             // produce (#740); `vceqq_f32(v, neg_inf)` + `vbslq_f32` blends that lane
             // to exact zero without a scalar fallback.
             let vmax_val = vdupq_n_f32(max_val);
@@ -315,22 +169,22 @@ unsafe fn softmax_attention_neon(x: &mut [f32], seq_len: usize, num_heads: usize
                 let e0 = vbslq_f32(
                     vceqq_f32(raw0, neg_inf),
                     zero,
-                    exp_neon_degree4(vsubq_f32(raw0, vmax_val)),
+                    super::exp::minimax_neon(vsubq_f32(raw0, vmax_val)),
                 );
                 let e1 = vbslq_f32(
                     vceqq_f32(raw1, neg_inf),
                     zero,
-                    exp_neon_degree4(vsubq_f32(raw1, vmax_val)),
+                    super::exp::minimax_neon(vsubq_f32(raw1, vmax_val)),
                 );
                 let e2 = vbslq_f32(
                     vceqq_f32(raw2, neg_inf),
                     zero,
-                    exp_neon_degree4(vsubq_f32(raw2, vmax_val)),
+                    super::exp::minimax_neon(vsubq_f32(raw2, vmax_val)),
                 );
                 let e3 = vbslq_f32(
                     vceqq_f32(raw3, neg_inf),
                     zero,
-                    exp_neon_degree4(vsubq_f32(raw3, vmax_val)),
+                    super::exp::minimax_neon(vsubq_f32(raw3, vmax_val)),
                 );
                 vst1q_f32(ptr.add(base), e0);
                 vst1q_f32(ptr.add(base + 4), e1);
@@ -451,7 +305,7 @@ unsafe fn softmax_attention_avx2_rows(
 
             // --- Step 2: Subtract max + exp + accumulate sum (all SIMD) ---
             // A structurally-masked `-inf` lane must produce exact `0.0`, not the
-            // small nonzero value `exp_avx2`'s finite-floor clamp would
+            // small nonzero value `super::exp::taylor5_avx2`'s finite-floor clamp would
             // otherwise produce (#740); blend that lane to exact zero via the
             // NaN-free-style ordered-equal compare against `-inf`.
             let vmax_val = _mm256_set1_ps(max_val);
@@ -498,13 +352,13 @@ unsafe fn softmax_attention_avx2_rows(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn softmax_attention_avx2(x: &mut [f32], seq_len: usize, num_heads: usize) {
-    softmax_attention_avx2_rows(x, seq_len, num_heads, |v| exp_avx2(v));
+    softmax_attention_avx2_rows(x, seq_len, num_heads, |v| super::exp::taylor5_avx2(v));
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn softmax_attention_avx2_fma(x: &mut [f32], seq_len: usize, num_heads: usize) {
-    softmax_attention_avx2_rows(x, seq_len, num_heads, |v| exp_avx2_fma(v));
+    softmax_attention_avx2_rows(x, seq_len, num_heads, |v| super::exp::minimax_avx2_fma(v));
 }
 
 #[cfg(test)]

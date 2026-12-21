@@ -233,8 +233,8 @@ fn packed_batch_allocates_no_separate_query_key_value_buffers() {
     for _ in 0..2 {
         drop(black_box(model.encode_batch(texts).unwrap()));
     }
-    for _ in 0..3 {
-        let (result, counts) = count_allocations(packed_hidden_bytes, || {
+    let count = |width: usize| {
+        let (result, counts) = count_allocations(width * packed_hidden_bytes, || {
             black_box(model.encode_batch(black_box(texts)))
         });
         let embeddings = result.unwrap();
@@ -246,11 +246,10 @@ fn packed_batch_allocates_no_separate_query_key_value_buffers() {
             embeddings.windows(2).all(|pair| pair[0] != pair[1]),
             "fixture must distinguish packed sequences"
         );
-        // Hidden, concatenation, attention output, intermediate, and temporary
-        // buffers each have this size. Fused QKV occupies one allocation at 3x.
-        assert_eq!(
-            counts.matching_zeroed, 5,
-            "packed batch allocated an unexpected number of {packed_hidden_bytes}-byte zeroed buffers"
-        );
+        counts.matching_zeroed
+    };
+    // Two H buffers stay live. QKV and concat share one 4H allocation.
+    for _ in 0..3 {
+        assert_eq!([1, 3, 4].map(count), [2, 0, 1]);
     }
 }

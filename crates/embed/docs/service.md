@@ -215,7 +215,7 @@ One native service is intentionally single-model. `embed` first compares the req
 with the service configuration and rejects a mismatch. Applications that serve several models
 should construct separate services (and separate compatible vector-index namespaces) rather
 than relying on an implicit concurrent model switch. `supports_model` reports this same
-single-model condition.
+single-model condition for local models only. A matching remote model is unsupported.
 
 ### Lazy, cancellation-safe loading
 

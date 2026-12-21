@@ -134,13 +134,7 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
     ) -> Result<EmbeddingsWithReport> {
         let token_counts = self.inner.count_tokens(texts, model, role).await?;
         let embeddings = self.embed_with_role(texts, model, role).await?;
-        if token_counts.len() != embeddings.len() {
-            return Err(crate::error::EmbedError::InferenceFailed(format!(
-                "embedding service returned {} token counts for {} inputs",
-                token_counts.len(),
-                embeddings.len()
-            )));
-        }
+        check_count("token counts", token_counts.len(), embeddings.len())?;
         Ok(EmbeddingsWithReport::new(embeddings, token_counts))
     }
 
@@ -157,6 +151,15 @@ impl<S: EmbeddingService + 'static> EmbeddingService for CachedEmbeddingService<
     }
 }
 
+fn check_count(kind: &str, actual: usize, expected: usize) -> Result<()> {
+    if actual != expected {
+        return Err(crate::error::EmbedError::InferenceFailed(format!(
+            "embedding service returned {actual} {kind} for {expected} inputs"
+        )));
+    }
+    Ok(())
+}
+
 impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
     async fn vectors(
         &self,
@@ -165,10 +168,13 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
         role: EmbeddingRole,
     ) -> Result<Vec<Vec<f32>>> {
         if !self.cache.is_enabled() {
-            return self
+            let expected = texts.len();
+            let rows = self
                 .inner
                 .embed_with_role_prevalidated(texts, model, role)
-                .await;
+                .await?;
+            check_count("vectors", rows.len(), expected)?;
+            return Ok(rows);
         }
         Ok(Box::pin(self.cache_and_embed(texts, model, role, false))
             .await?
@@ -191,8 +197,6 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
         role: EmbeddingRole,
         identified: bool,
     ) -> Result<EmbeddingsWithIdentity> {
-        use crate::error::EmbedError;
-
         // Fast path: bypass cache entirely when disabled (no key computation, no locking)
         if identified && !self.cache.is_enabled() {
             return self.delegate(texts, model, role, true).await;
@@ -231,15 +235,6 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
                 .delegate(texts.borrowed_subset(&subset), model, role, identified)
                 .await?;
 
-            // FP-035: validate count before zipping — a count mismatch would silently
-            // drop slots via zip() and return fewer embeddings than requested.
-            if fresh.embeddings.len() != misses.len() {
-                return Err(EmbedError::InferenceFailed(format!(
-                    "embedding service returned {} vectors for {} inputs",
-                    fresh.embeddings.len(),
-                    misses.len()
-                )));
-            }
             for ((index, key), row) in misses.into_iter().zip(fresh.embeddings) {
                 self.cache
                     .put_entry(key, row.as_slice(), fresh.identity.clone());
@@ -271,19 +266,23 @@ impl<S: EmbeddingService + 'static> CachedEmbeddingService<S> {
         role: EmbeddingRole,
         identified: bool,
     ) -> Result<EmbeddingsWithIdentity> {
-        if identified {
-            return self
-                .inner
+        let expected = texts.len();
+        let output = if identified {
+            self.inner
                 .embed_with_identity_prevalidated(texts, model, role)
-                .await;
-        }
-        Ok(EmbeddingsWithIdentity {
-            embeddings: self
-                .inner
-                .embed_with_role_prevalidated(texts, model, role)
-                .await?,
-            identity: BatchIdentity::Unavailable,
-        })
+                .await?
+        } else {
+            EmbeddingsWithIdentity {
+                embeddings: self
+                    .inner
+                    .embed_with_role_prevalidated(texts, model, role)
+                    .await?,
+                identity: BatchIdentity::Unavailable,
+            }
+        };
+        // FP-035: check before zip can drop a row or leave a miss unfilled.
+        check_count("vectors", output.embeddings.len(), expected)?;
+        Ok(output)
     }
 }
 

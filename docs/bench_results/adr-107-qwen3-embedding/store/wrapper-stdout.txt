@@ -1,0 +1,3 @@
+[bench-supervision] Run conditions: cargo target protection {"status": "marked", "directory": "<redacted>"}
+[quiet] adr107-store: before: idle 94.8% (floor 70.0%) ok | top: cloudd 14.4%, com.apple.DriverKit-AppleBCMWLAN 9.8%, WindowServer 3.4%, trustd 0.7%
+[quiet] adr107-store: after: idle 93.3% (floor 70.0%) ok | top: fileproviderd 18.6%, cloudd 15.1%, trustd 4.5%, bird 4.5%

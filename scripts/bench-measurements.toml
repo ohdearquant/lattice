@@ -18,7 +18,11 @@ rust_inventory_limitation = "does not discover Rust tests, except the one tracke
 # grammar above, Rust test targets are not globbed wholesale (most are
 # correctness, not measurement), so a test-directory measurement path is
 # tracked here by hand until it is reachable through a bounded glob.
-confirmed_outside_rust_inventory = ["crates/tune/tests/bench_backward_737.rs"]
+confirmed_outside_rust_inventory = [
+    "crates/embed/examples/identity_load_time.rs",
+    "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
+    "crates/tune/tests/bench_backward_737.rs",
+]
 
 # The exclusions below are exact for rust_inventory_grammar rather than glob
 # waivers. A new matching path fails the scan until it is classified as either
@@ -71,6 +75,7 @@ family = "inference-bench-prefix-examples"
 tracking_issue = "#1273"
 reason = "Rust examples whose basenames match bench*.rs are outside this local script supervisor."
 paths = [
+    "crates/inference/examples/bench_bf16_projection_shapes.rs",
     "crates/inference/examples/bench_concurrent.rs",
     "crates/inference/examples/bench_decode_streaming.rs",
     "crates/inference/examples/bench_dispatch.rs",
@@ -96,6 +101,7 @@ paths = [
     "crates/inference/examples/bench_qwen35_image_embed_paths.rs",
     "crates/serve/examples/bench_serve_http.rs",
     "crates/serve/examples/bench_serve_prepare.rs",
+    "crates/serve/examples/bench_systemone_metal.rs",
     "crates/serve/examples/bench_systemone_scoring.rs",
     "crates/inference/examples/bench_simdgroup.rs",
     "crates/inference/examples/bench_stability.rs",
@@ -220,6 +226,14 @@ reason = "`lattice prune-score` subcommand module of the long-running product CL
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/router.rs"
 reason = "`lattice router` subcommand module of the product CLI; `router init` provisions a router state directory once and exits, loading the embedding model only to measure the gate's input width through the serving path's own loader. No timing, no Criterion, no Metal dispatch."
+
+[[non_measurement_surface]]
+path = "crates/serve/src/bin/lattice/generate.rs"
+reason = "`lattice generate` product subcommand: greedy CPU text generation from a local checkpoint, writing the text and token counts, then exiting. Generated text and counts only; no timing, no Criterion, no Metal dispatch."
+
+[[non_measurement_surface]]
+path = "crates/serve/src/bin/lattice/score.rs"
+reason = "`lattice score` product subcommand: scores fixed choices after each prompt with a local checkpoint on the CPU, writing log-probabilities and token counts, then exiting. Scores and counts only; no timing, no Criterion, no Metal dispatch."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice_serve/main.rs"

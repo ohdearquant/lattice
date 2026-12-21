@@ -30,6 +30,9 @@
 //! x_q[i] = clamp(round(x[i] / gamma), -127, 127) as i8
 //! ```
 //!
+//! For tiny nonzero inputs whose reciprocal scale would overflow, `gamma` is
+//! rounded upward when necessary before dividing.
+//!
 //! The symmetric range avoids dequantization asymmetry (`-128` has no
 //! positive counterpart). Since `gamma = max(|x|) / 127`, the scaled
 //! values are mathematically bounded to `[-127, 127]` before rounding,
@@ -188,7 +191,9 @@ pub fn unpack_weight(packed: &[u8], k: usize, row_idx: usize, col_idx: usize) ->
 ///
 /// Quantize an f32 activation vector to int8 with absmax scaling.
 ///
-/// Returns `(x_quantized, gamma)` where `gamma = max(|x|) / 127`.
+/// Returns `(x_quantized, gamma)` using `gamma = max(|x|) / 127`.
+/// If the reciprocal overflows for a tiny finite vector, the scale is rounded
+/// up when needed to cover the maximum magnitude.
 /// Reconstruction: `x[i] ~ x_q[i] as f32 * gamma`.
 ///
 /// Uses the symmetric `[-127, 127]` range matching NEON and Metal Q8_0
