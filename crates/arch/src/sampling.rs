@@ -58,8 +58,7 @@ pub struct SamplingConfig {
     pub top_p: f32,
     /// Min-p: keep tokens with probability at least `min_p * max_probability`,
     /// applied before top-p. 0.0 or NaN = disabled; other values clamp to
-    /// `[0.0, 1.0]`. Read by [`Sampler::new`], which seeds its own out-of-band
-    /// state from this field; [`Sampler::with_min_p`] overrides it afterward.
+    /// `[0.0, 1.0]`. [`Sampler::with_min_p`] can override this value.
     pub min_p: f32,
     /// Repetition penalty multiplier. 1.0 = no penalty.
     pub repetition_penalty: f32,
@@ -518,13 +517,6 @@ impl Rng {
 /// **Unstable**: stateful sampler; implementation and state fields may change.
 pub struct Sampler {
     config: SamplingConfig,
-    /// Min-p: keep tokens with probability at least `min_p * max_probability`.
-    /// 0.0 or NaN = disabled; all other values clamp to `[0.0, 1.0]`. Seeded
-    /// from `config.min_p` at construction; [`with_min_p`](Self::with_min_p)
-    /// overrides it afterward. Kept as its own field (rather than reading
-    /// `self.config.min_p` at every `sample` call) so `with_min_p` can diverge
-    /// from the config without mutating it.
-    min_p: f32,
     /// Top-n-sigma: mask logits below `max_logit - top_n_sigma *
     /// population_stddev` before candidate selection. 0.0, negative, or
     /// non-finite = disabled. Unlike `min_p`, `SamplingConfig`/`GenerateConfig`
@@ -535,14 +527,7 @@ pub struct Sampler {
     /// Token IDs seen since the last `reset`: prompt tokens (from `seed_history`)
     /// followed by all generated tokens.  Full history is retained for repetition penalty.
     recent_tokens: Vec<u32>,
-    /// Reused dedup set for penalty application; cleared at the start of each use.
-    penalty_seen: std::collections::HashSet<u32>,
-    /// Reused candidate buffer; avoids 1.9 MB alloc per call at vocab=248,320.
-    candidate_scratch: Vec<Candidate>,
-    /// Reused probability buffer for min-p/top-p softmax.
-    prob_scratch: Vec<f32>,
-    /// Reused f32 scratch for adjusted logits; avoids 993 KB alloc per call.
-    logit_scratch: Vec<f32>,
+    scratch: FullLogitScratch,
 }
 
 impl Sampler {
@@ -556,17 +541,12 @@ impl Sampler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x853c_49e6_748f_ea9b);
-        let min_p = config.min_p;
         Self {
             config,
-            min_p,
             top_n_sigma: 0.0,
             rng: Rng::new(seed),
             recent_tokens: Vec::new(),
-            penalty_seen: std::collections::HashSet::new(),
-            candidate_scratch: Vec::new(),
-            prob_scratch: Vec::new(),
-            logit_scratch: Vec::new(),
+            scratch: FullLogitScratch::default(),
         }
     }
 
@@ -578,7 +558,7 @@ impl Sampler {
 
     /// **Unstable**: set min-p (relative-probability floor). 0.0 = disabled.
     pub fn with_min_p(mut self, min_p: f32) -> Self {
-        self.min_p = min_p;
+        self.config.min_p = min_p;
         self
     }
 
@@ -602,130 +582,19 @@ impl Sampler {
     /// `logits` is the raw output from the model's final linear layer,
     /// shape `[vocab_size]`.
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        // Greedy fast path: skip the full-vocab clone when argmax is not penalized.
-        // A repetition penalty >= 1.0 only lowers penalized tokens, so argmax(raw) ==
-        // argmax(penalized) whenever the raw argmax token is not in recent_tokens. In the
-        // common case (recent_tokens empty or raw argmax not recently generated) this
-        // avoids the 993 KB extend_from_slice entirely. A penalty in (0, 1) BOOSTS recent
-        // tokens, so it must fall through to the re-scan even when raw_best is not recent.
-        //
-        // A degenerate temperature (non-finite, <= 0, or finite-but-tiny so that its
-        // reciprocal overflows) carries no valid scaling and is routed here to the same
-        // deterministic argmax as the t -> 0+ limit. See `temperature_degenerate`.
-        if temperature_degenerate(self.config.temperature) || self.config.top_k == 1 {
-            let raw_best = argmax_f32(logits);
-            // Conservative sufficient gate (not maximal): take the shortcut when the
-            // penalty cannot promote a non-argmax token above raw_best. That holds when
-            // the penalty is inactive (a no-op in `penalized_logit`), or it only demotes
-            // (> 1.0) AND raw_best is not itself penalized. A penalty in (0, 1) divides a
-            // positive logit by < 1, boosting recent tokens, so a non-recent raw_best can
-            // be overtaken by a boosted recent token — that case must re-scan.
-            //
-            // One always-safe case is intentionally left to the re-scan for simplicity:
-            // (0, 1) penalty where raw_best is ITSELF recent. `penalized_logit` is monotone,
-            // so boosting raw_best keeps it >= every non-recent logit and preserves order
-            // against other recent logits, leaving it the argmax. Shortcutting it would
-            // need an extra `contains` probe on the hot path to save a rare clone, so we
-            // fall through instead — correct, just not maximal.
-            let penalty = self.config.repetition_penalty;
-            let penalty_inactive = penalty == 1.0 || !penalty.is_finite() || penalty <= 0.0;
-            if penalty_inactive || (penalty > 1.0 && !self.recent_tokens.contains(&raw_best)) {
-                self.push_token(raw_best);
-                return raw_best;
-            }
-            // raw argmax would change once the penalty is applied — clone + re-scan.
-            self.logit_scratch.clear();
-            self.logit_scratch.extend_from_slice(logits);
-            // Penalize each unique id exactly once (HF gather-once semantics).
-            self.apply_penalty_to_logit_scratch(penalty);
-            let token = argmax_f32(&self.logit_scratch);
-            self.push_token(token);
-            return token;
-        }
-
-        // Non-greedy path: clone logits for in-place penalty + fused top-k.
-        self.logit_scratch.clear();
-        self.logit_scratch.extend_from_slice(logits);
-
-        if self.config.repetition_penalty != 1.0 {
-            let penalty = self.config.repetition_penalty;
-            // Penalize each unique id exactly once (HF gather-once semantics).
-            self.apply_penalty_to_logit_scratch(penalty);
-        }
-
-        // Top-n-sigma masks logits below `max - n * sigma` ahead of the fused
-        // top-k, so a masked token can never enter the candidate set. The
-        // greedy fast path above returns before this point: masking strictly
-        // below the max cannot change an argmax, so the filter would be a
-        // no-op there at the cost of two full-vocabulary passes.
-        let top_n_sigma_enabled = top_n_sigma_active(self.top_n_sigma);
-        if top_n_sigma_enabled {
-            apply_top_n_sigma(&mut self.logit_scratch, self.top_n_sigma);
-        }
-
-        let (has_nan, max_logit) = scan_nan_or_nonfinite_max(&self.logit_scratch);
-        if has_nan || !max_logit.is_finite() {
-            let token = argmax_f32(&self.logit_scratch);
-            self.push_token(token);
-            return token;
-        }
-
-        // Centering is applied only when `inv_temp > 1.0` (see `select_top_k`'s
-        // doc comment for the full reasoning), so no logit overflows to +inf in
-        // that regime, without introducing a new downward overflow when it isn't.
-        let inv_temp = if self.config.temperature != 1.0 {
-            1.0 / self.config.temperature
-        } else {
-            1.0
-        };
-        let center = if inv_temp > 1.0 { max_logit } else { 0.0 };
-
-        // Streaming min-heap top-k with fused temperature scaling.
-        // ~95% of vocab elements are skipped by the NEON threshold gate.
-        select_top_k(
-            &self.logit_scratch,
-            self.config.top_k,
-            inv_temp,
-            center,
-            &mut self.candidate_scratch,
+        let token = self.scratch.sample(
+            logits,
+            &self.config,
+            &self.recent_tokens,
+            self.top_n_sigma,
+            || self.rng.next_f32(),
         );
-        if top_n_sigma_enabled {
-            // `select_top_k` can seed its heap with masked entries when fewer
-            // than `top_k` logits survive the filter; drop them so the softmax
-            // below only sees survivors.
-            self.candidate_scratch
-                .retain(|candidate| candidate.logit != f32::NEG_INFINITY);
-        }
-        let mut cs = CandidateSet {
-            candidates: std::mem::take(&mut self.candidate_scratch),
-        };
-        let r = self.rng.next_f32();
-        let token = cs.sample_min_p_top_p_with_scratch(
-            self.min_p,
-            self.config.top_p,
-            r,
-            &mut self.prob_scratch,
-        );
-        self.candidate_scratch = cs.candidates; // restore scratch capacity
         self.push_token(token);
         token
     }
 
     fn push_token(&mut self, token: u32) {
         self.recent_tokens.push(token);
-    }
-
-    /// Apply `penalty` in-place to `logit_scratch` for every unique token id in
-    /// `recent_tokens`, penalizing each id exactly once (HF gather-once semantics).
-    /// `penalty_seen` is cleared first so capacity is retained across calls.
-    fn apply_penalty_to_logit_scratch(&mut self, penalty: f32) {
-        self.penalty_seen.clear();
-        for &tok in &self.recent_tokens {
-            let idx = tok as usize;
-            if idx < self.logit_scratch.len() && self.penalty_seen.insert(tok) {
-                self.logit_scratch[idx] = penalized_logit(self.logit_scratch[idx], penalty);
-            }
-        }
     }
 
     /// **Unstable**: reset sampler state for a new generation sequence.
@@ -744,9 +613,10 @@ thread_local! {
     /// per-call so vocab-sized buffers are allocated once per thread and
     /// reused across every decode step, not just within one generation.
     static FULL_LOGIT_SCRATCH: std::cell::RefCell<FullLogitScratch> =
-        std::cell::RefCell::new(FullLogitScratch::new());
+        std::cell::RefCell::new(FullLogitScratch::default());
 }
 
+#[derive(Default)]
 struct FullLogitScratch {
     logit_scratch: Vec<f32>,
     candidate_scratch: Vec<Candidate>,
@@ -755,92 +625,53 @@ struct FullLogitScratch {
 }
 
 impl FullLogitScratch {
-    fn new() -> Self {
-        Self {
-            logit_scratch: Vec::new(),
-            candidate_scratch: Vec::new(),
-            prob_scratch: Vec::new(),
-            penalty_seen: std::collections::HashSet::new(),
-        }
-    }
-}
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        cfg: &SamplingConfig,
+        previous_ids: &[u32],
+        top_n_sigma: f32,
+        draw: impl FnOnce() -> f32,
+    ) -> u32 {
+        let greedy = temperature_degenerate(cfg.temperature) || cfg.top_k == 1;
+        let penalty = cfg.repetition_penalty;
+        let penalize = !previous_ids.is_empty() && repetition_penalty_active(penalty);
+        let filter = !greedy && top_n_sigma_active(top_n_sigma);
 
-/// Shared full-logit sampling engine for callers that receive the full token
-/// history and RNG state as plain arguments each step (rather than owning a
-/// [`Sampler`]). Implements the same pipeline as `Sampler::sample`'s non-greedy
-/// path: apply repetition penalty once per unique previously-seen id, check
-/// the degenerate-temperature greedy short-circuit, then a single fused
-/// temperature-scale + partial top-k select feeding a min-p/top-p softmax draw.
-///
-/// This replaces, at each of its two call sites, a per-call
-/// `CandidateSet::from_full_logits` (materializes every vocabulary entry as a
-/// `Candidate` before any filtering) plus a per-candidate repetition-penalty
-/// scan (`previous_ids.contains(&c.token_id)`, O(vocab * history length)) with:
-/// - repetition penalty applied only at the indices named by the unique ids in
-///   `previous_ids` (a context-id set, O(unique history length));
-/// - `select_top_k`'s streaming min-heap partial selection, so the top-p
-///   softmax below only ever runs over the surviving `k` candidates, never the
-///   full vocabulary;
-/// - thread-local `logit_scratch` / `candidate_scratch` / `prob_scratch` /
-///   `penalty_seen` buffers reused across decode steps instead of a fresh
-///   vocab-sized allocation per token.
-#[doc(hidden)]
-pub fn sample_full_logits(
-    logits: &[f32],
-    cfg: &GenerateConfig,
-    previous_ids: &[u32],
-    rng_state: &mut u64,
-    min_p: f32,
-    top_n_sigma: f32,
-) -> u32 {
-    FULL_LOGIT_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let FullLogitScratch {
-            logit_scratch,
-            candidate_scratch,
-            prob_scratch,
-            penalty_seen,
-        } = &mut *scratch;
-
-        logit_scratch.clear();
-        logit_scratch.extend_from_slice(logits);
-
-        if cfg.repetition_penalty != 1.0 {
-            // Penalize each unique previously-seen id exactly once (HF
-            // gather-once semantics), matching `Sampler::apply_penalty_to_logit_scratch`.
-            penalty_seen.clear();
-            for &tok in previous_ids {
-                let idx = tok as usize;
-                if idx < logit_scratch.len() && penalty_seen.insert(tok) {
-                    logit_scratch[idx] =
-                        penalized_logit(logit_scratch[idx], cfg.repetition_penalty);
-                }
+        // Demoting other tokens cannot change the first maximum. A penalty
+        // below one can instead promote a recent token past the raw winner.
+        if greedy && penalize && penalty > 1.0 {
+            let best = argmax_f32(logits);
+            if !previous_ids.contains(&best) {
+                return best;
             }
         }
 
-        // A degenerate temperature (non-finite, <= 0, or finite-but-tiny so its
-        // reciprocal overflows) carries no valid scaling; the t -> 0+ limit is
-        // greedy argmax over the already-penalized logits. `top_k == 1` keeps only
-        // the largest logit, so it takes the same argmax as `Sampler::sample`:
-        // scaling first could round two nearly equal logits to one value and
-        // leave the pick to token order.
-        if temperature_degenerate(cfg.temperature) || cfg.top_k == 1 {
-            return argmax_f32(logit_scratch);
-        }
-
-        // Top-n-sigma runs after the argmax returns above: masking strictly below
-        // the max cannot change an argmax, so there the filter would spend two
-        // full-vocabulary passes to produce the token those paths already produce.
-        let top_n_sigma_enabled = top_n_sigma_active(top_n_sigma);
-        if top_n_sigma_enabled {
-            apply_top_n_sigma(logit_scratch, top_n_sigma);
-        }
-
-        let inv_temp = if cfg.temperature != 1.0 {
-            1.0 / cfg.temperature
+        let logits = if penalize || filter {
+            self.logit_scratch.clear();
+            self.logit_scratch.extend_from_slice(logits);
+            if penalize {
+                self.penalty_seen.clear();
+                for &id in previous_ids {
+                    if let Some(v) = self.logit_scratch.get_mut(id as usize)
+                        && self.penalty_seen.insert(id)
+                    {
+                        *v = penalized_logit(*v, penalty);
+                    }
+                }
+            }
+            if filter {
+                apply_top_n_sigma(&mut self.logit_scratch, top_n_sigma);
+            }
+            self.logit_scratch.as_slice()
         } else {
-            1.0
+            logits
         };
+
+        // A scaled top-k of one can round distinct logits into a tie.
+        if greedy {
+            return argmax_f32(logits);
+        }
 
         // Fail-closed guard: `select_top_k`'s scalar/NEON seed phases rewrite a
         // NaN scaled logit to NEG_INFINITY so the min-heap root is never NaN
@@ -869,34 +700,62 @@ pub fn sample_full_logits(
         // trade that away for a downward overflow instead. That preserves
         // NaN-ness and, when centering applies, maps the maximum to exactly 0.0,
         // so the scaled maximum stays finite and scanning before the fused
-        // top-k scale is equivalent to scanning after it.
-        let (has_nan, max_logit) = scan_nan_or_nonfinite_max(logit_scratch);
+        // top-k scale is equivalent to scanning after it. A poisoned
+        // distribution consumes no draw.
+        let (has_nan, max_logit) = scan_nan_or_nonfinite_max(logits);
         if has_nan || !max_logit.is_finite() {
-            return argmax_f32(logit_scratch);
+            return argmax_f32(logits);
         }
+        let inv_temp = 1.0 / cfg.temperature;
         let center = if inv_temp > 1.0 { max_logit } else { 0.0 };
-
-        // Streaming min-heap top-k with fused temperature scaling — the softmax
-        // draw below runs only over these k survivors, never the full vocabulary.
         select_top_k(
-            logit_scratch,
+            logits,
             cfg.top_k,
             inv_temp,
             center,
-            candidate_scratch,
+            &mut self.candidate_scratch,
         );
-        if top_n_sigma_enabled {
-            // Same masked-survivor cleanup as `Sampler::sample`.
-            candidate_scratch.retain(|candidate| candidate.logit != f32::NEG_INFINITY);
+        if filter {
+            // There may be fewer survivors than heap slots.
+            self.candidate_scratch
+                .retain(|c| c.logit != f32::NEG_INFINITY);
         }
 
-        let mut cs = CandidateSet {
-            candidates: std::mem::take(candidate_scratch),
-        };
-        let r = uniform_f32_from_u64(xorshift64_next(rng_state));
-        let token = cs.sample_min_p_top_p_with_scratch(min_p, cfg.top_p, r, prob_scratch);
-        *candidate_scratch = cs.candidates; // restore scratch capacity
+        let mut cs = CandidateSet::from_candidates(std::mem::take(&mut self.candidate_scratch));
+        let token = cs.sample_min_p_top_p_with_scratch(
+            cfg.min_p,
+            cfg.top_p,
+            draw(),
+            &mut self.prob_scratch,
+        );
+        self.candidate_scratch = cs.candidates;
         token
+    }
+}
+
+/// Sample a dense row using the caller's history and RNG state. CPU and
+/// Metal callers reuse thread-local buffers across steps. Only an active
+/// penalty with history or a non-greedy sigma filter needs a writable copy.
+#[doc(hidden)]
+pub fn sample_full_logits(
+    logits: &[f32],
+    cfg: &GenerateConfig,
+    previous_ids: &[u32],
+    rng_state: &mut u64,
+    min_p: f32,
+    top_n_sigma: f32,
+) -> u32 {
+    let config = SamplingConfig {
+        temperature: cfg.temperature,
+        top_k: cfg.top_k,
+        top_p: cfg.top_p,
+        min_p,
+        repetition_penalty: cfg.repetition_penalty,
+    };
+    FULL_LOGIT_SCRATCH.with_borrow_mut(|scratch| {
+        scratch.sample(logits, &config, previous_ids, top_n_sigma, || {
+            uniform_f32_from_u64(xorshift64_next(rng_state))
+        })
     })
 }
 
@@ -942,13 +801,18 @@ pub fn temperature_degenerate(temperature: f32) -> bool {
     !inv_temp.is_finite() || inv_temp > f32::MAX / MAX_PLAUSIBLE_ABS_LOGIT
 }
 
+#[inline]
+fn repetition_penalty_active(penalty: f32) -> bool {
+    penalty.is_finite() && penalty > 0.0 && penalty != 1.0
+}
+
 /// Apply repetition penalty to one logit. A penalty of 1.0, or any non-finite
 /// or non-positive value, is treated as "no penalty" so an invalid config can
 /// never flip a logit's sign or produce an infinity.
 #[inline(always)]
 #[doc(hidden)]
 pub fn penalized_logit(logit: f32, penalty: f32) -> f32 {
-    if penalty == 1.0 || !penalty.is_finite() || penalty <= 0.0 {
+    if !repetition_penalty_active(penalty) {
         return logit;
     }
     if logit > 0.0 {
