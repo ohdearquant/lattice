@@ -76,6 +76,9 @@ pub(super) fn build_pipelines(
 ) -> Result<MetalQwen35Pipelines, String> {
     let prefill_grp_suffix =
         prefill_maxgrp_suffix(cfg.num_attention_heads / cfg.num_key_value_heads)?;
+    // The attention kernels are compiled per head size; `validate_flash_decode_shape`
+    // refuses any size other than 256 and 64 before a state is built.
+    let hd = if cfg.head_dim == 64 { "_hd64" } else { "" };
 
     let opts = CompileOptions::new();
     let library = device
@@ -147,7 +150,7 @@ pub(super) fn build_pipelines(
         rms_norm: make_pipeline("rms_norm_qwen35")?,
         partial_rope: make_pipeline("partial_rope_interleaved")?,
         per_head_rms_norm: make_pipeline("per_head_rms_norm")?,
-        decode_attention: make_pipeline("decode_attention")?,
+        decode_attention: make_pipeline(&format!("decode_attention{hd}"))?,
         sigmoid_gate: make_pipeline("sigmoid_gate")?,
         scatter_q_gate: make_pipeline("scatter_q_gate")?,
         silu_mul: make_pipeline("silu_mul")?,
@@ -190,9 +193,11 @@ pub(super) fn build_pipelines(
         argmax_merge: make_pipeline("logits_argmax_merge")?,
         topk_select50_first: make_pipeline("logits_topk_select50_first")?,
         topk_select50_merge: make_pipeline("logits_topk_select50_merge")?,
-        decode_attn_partial: make_pipeline("decode_attention_flash_partial")?,
-        decode_attn_partial_gqa4: make_pipeline("decode_attention_flash_partial_gqa4")?,
-        decode_attn_reduce: make_pipeline("decode_attention_flash_reduce")?,
+        decode_attn_partial: make_pipeline(&format!("decode_attention_flash_partial{hd}"))?,
+        decode_attn_partial_gqa4: make_pipeline(&format!(
+            "decode_attention_flash_partial_gqa4{hd}"
+        ))?,
+        decode_attn_reduce: make_pipeline(&format!("decode_attention_flash_reduce{hd}"))?,
         lora_gemv_a: make_pipeline("lora_gemv_a")?,
         lora_gemv_b_accum: make_pipeline("lora_gemv_b_accum")?,
         lora_gemm_a_rows: make_pipeline("lora_gemm_a_rows")?,
@@ -211,15 +216,17 @@ pub(super) fn build_pipelines(
         partial_rope_batch: make_pipeline("partial_rope_batch")?,
         copy_kv_cache_batch: make_pipeline("copy_kv_cache_batch")?,
         prefill_attention_batched: make_pipeline(&format!(
-            "prefill_attention_batched_causal_{prefill_grp_suffix}"
+            "prefill_attention_batched_causal_{prefill_grp_suffix}{hd}"
         ))?,
         copy_offset_f16: make_pipeline("copy_buf_offset_f16")?,
         copy_kv_cache_batch_f16: make_pipeline("copy_kv_cache_batch_f16")?,
-        decode_attention_f16: make_pipeline("decode_attention_f16")?,
-        decode_attn_partial_f16: make_pipeline("decode_attention_flash_partial_f16")?,
-        decode_attn_partial_f16_gqa4: make_pipeline("decode_attention_flash_partial_f16_gqa4")?,
+        decode_attention_f16: make_pipeline(&format!("decode_attention_f16{hd}"))?,
+        decode_attn_partial_f16: make_pipeline(&format!("decode_attention_flash_partial_f16{hd}"))?,
+        decode_attn_partial_f16_gqa4: make_pipeline(&format!(
+            "decode_attention_flash_partial_f16_gqa4{hd}"
+        ))?,
         prefill_attention_batched_f16: make_pipeline(&format!(
-            "prefill_attention_batched_causal_{prefill_grp_suffix}_f16"
+            "prefill_attention_batched_causal_{prefill_grp_suffix}_f16{hd}"
         ))?,
         lm_head_block_topk_q4: make_lm_head_block_pipelines(
             device,

@@ -21,10 +21,12 @@
 use super::cache::{ForwardScratch, KvCache};
 use super::model::Qwen35Model;
 use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
-use crate::forward::batch_prefill::{not_cancelled, packed_rows_working_set};
+use crate::forward::batch_prefill::{PackedRowsShape, not_cancelled};
 use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
-use lattice_compute::option_scoring::{OptionScores, check_letter_ids, option_scores_from_logits};
+use lattice_compute::option_scoring::{
+    OptionScores, check_letter_ids, option_scores_from_logits, token_log_prob,
+};
 use lattice_inference_core::InferenceError;
 
 /// **Unstable**: input for [`Qwen35Model::prefill_readout`].
@@ -241,9 +243,7 @@ impl Qwen35Model {
     /// The batched prefill runs each projection over the whole prompt as one matrix-matrix
     /// product instead of one matrix-vector product per token. Its last-position
     /// logits match the serial path's within floating-point rounding, not bit for bit, because
-    /// the products accumulate in a different order. A configuration the batched prefill does
-    /// not support (mixture-of-experts) takes the serial path, so the result then equals
-    /// [`Self::score_option_letters`] exactly. Every call builds its own state.
+    /// the products accumulate in a different order. Every call builds its own state.
     ///
     /// The batched prefill holds the whole prompt's activations at once, so its scratch memory
     /// grows linearly with the prompt length.
@@ -266,7 +266,7 @@ impl Qwen35Model {
 
     /// **Unstable**: [`Self::score_option_letters_batched`], asking `should_cancel` before each
     /// layer of the batched prefill. `Ok(None)` means it returned true and the row was not
-    /// scored. The serial path a mixture-of-experts config takes does not ask it.
+    /// scored.
     ///
     /// # Errors
     ///
@@ -284,16 +284,14 @@ impl Qwen35Model {
             .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
             .collect();
         let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        let logits = match self.prefill_tokens_batched_for_generate_with_cancel(
+        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
             prompt_ids,
             &mut gdn_states,
             &mut kv_cache,
             should_cancel,
-        ) {
-            Ok(Some(logits)) => logits,
-            Ok(None) => return Ok(None),
-            Err(InferenceError::UnsupportedModel(_)) => self.forward_prompt_debug(prompt_ids)?,
-            Err(error) => return Err(error),
+        )?
+        else {
+            return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
     }
@@ -307,8 +305,7 @@ impl Qwen35Model {
     ///
     /// `InvalidInput` for an empty prefix, a token outside the vocabulary, or
     /// a prefix that leaves no position within the RoPE capacity for a
-    /// continuation. `UnsupportedModel` for a mixture-of-experts config, which
-    /// the batched prefill does not run.
+    /// continuation.
     pub fn prefill_scoring_prefix(
         &self,
         prefix_ids: &[u32],
@@ -317,7 +314,7 @@ impl Qwen35Model {
     }
 
     /// **Unstable**: [`Self::prefill_scoring_prefix`], asking `should_cancel` before each layer
-    /// of the prefill. `Ok(None)` means it returned true and no prefix was built.
+    /// of the batched prefill. `Ok(None)` means it returned true and no prefix was built.
     ///
     /// # Errors
     ///
@@ -382,8 +379,8 @@ impl Qwen35Model {
     }
 
     /// **Unstable**: [`Self::score_option_letters_after_prefix`], asking `should_cancel`
-    /// before each layer of the prefill. `Ok(None)` means it returned true and the row was not
-    /// scored; `prefix` is unchanged either way.
+    /// before each layer of the batched prefill. `Ok(None)` means it returned true and the row
+    /// was not scored; `prefix` is unchanged either way.
     ///
     /// # Errors
     ///
@@ -409,6 +406,74 @@ impl Qwen35Model {
             return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
+    }
+
+    /// **Unstable**: the summed log-probability of each continuation as the tokens that
+    /// follow `prompt_ids`.
+    ///
+    /// The prompt runs once through the batched prefill that `generate` uses. Each continuation
+    /// is then fed one token at a time from its own copy of that state, as `generate` decodes,
+    /// and its score is the sum over its tokens of the natural-log probability the
+    /// full-vocabulary softmax gives each token at its position; the first token is read from
+    /// the prompt's last-position logits. Scores come back in continuation order, and no
+    /// continuation sees another.
+    ///
+    /// # Errors
+    ///
+    /// [`InferenceError::InvalidInput`] before any forward pass for an empty prompt, no
+    /// continuations, an empty continuation, a token outside the vocabulary, or a prompt and
+    /// continuation longer together than [`Self::max_context`]. [`InferenceError::Inference`]
+    /// when a logit row a score reads holds a non-finite value.
+    pub fn score_continuations(
+        &self,
+        prompt_ids: &[u32],
+        continuations: &[Vec<u32>],
+    ) -> Result<Vec<f64>, InferenceError> {
+        self.check_prompt_ids("score_continuations: prompt_ids", prompt_ids)?;
+        if continuations.is_empty() {
+            return Err(InferenceError::InvalidInput(
+                "score_continuations: continuations must not be empty".into(),
+            ));
+        }
+        for (index, continuation) in continuations.iter().enumerate() {
+            let label = format!("score_continuations: continuations[{index}]");
+            self.check_prompt_ids(&label, continuation)?;
+            if prompt_ids.len() + continuation.len() > self.max_context() {
+                return Err(InferenceError::InvalidInput(format!(
+                    "{label}: the prompt ({}) and continuation ({}) exceed RoPE capacity ({})",
+                    prompt_ids.len(),
+                    continuation.len(),
+                    self.max_context()
+                )));
+            }
+        }
+        let cfg = &self.config;
+        let vocab = cfg.vocab_size;
+        let kv_dim = cfg.checked_full_kv_dim()?;
+        let gdn_geometry = qwen35_gdn_geometry(cfg)?;
+        let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
+            .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
+            .collect();
+        let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
+        let prompt_logits =
+            self.prefill_tokens_batched_for_generate(prompt_ids, &mut gdn_states, &mut kv_cache)?;
+        let mut scratch = ForwardScratch::new();
+        let mut scores = Vec::with_capacity(continuations.len());
+        for continuation in continuations {
+            let mut score = token_log_prob(&prompt_logits[..vocab], continuation[0])?;
+            if continuation.len() > 1 {
+                let mut states = gdn_states.clone();
+                let mut cache = kv_cache.fork(prompt_ids.len() + continuation.len(), kv_dim);
+                for pair in continuation.windows(2) {
+                    let position = cache.seq_len;
+                    self.forward_step(pair[0], position, &mut states, &mut cache, &mut scratch);
+                    cache.seq_len += 1;
+                    score += token_log_prob(&scratch.logits[..vocab], pair[1])?;
+                }
+            }
+            scores.push(score);
+        }
+        Ok(scores)
     }
 
     /// The tokens of `prompt_ids` after `prefix`, once the row passes the checks of
@@ -441,8 +506,7 @@ impl Qwen35Model {
     /// in batches whose working set, counted before any buffer is made, stays within
     /// [`PACKED_SCORING_MAX_BYTES`]. A batch of one row, which is a request of one
     /// row or a row too large to share a batch, is scored by
-    /// [`Self::score_option_letters_after_prefix`], as is every row of a
-    /// mixture-of-experts config.
+    /// [`Self::score_option_letters_after_prefix`].
     ///
     /// `should_cancel` is asked before each layer. `Ok(None)` means it returned
     /// true and no scores are returned; `prefix` is unchanged either way.
@@ -481,13 +545,18 @@ impl Qwen35Model {
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
-            while end < rows.len()
-                && packed_rows_working_set(&self.config, cached_len, &lens[start..=end])
-                    .is_some_and(|bytes| bytes <= max_batch_bytes)
-            {
+            let mut shape = PackedRowsShape::of_row(lens[start]);
+            while let Some(grown) = lens.get(end).and_then(|&len| shape.with_row(len)) {
+                if grown
+                    .working_set(&self.config, cached_len)
+                    .is_none_or(|bytes| bytes > max_batch_bytes)
+                {
+                    break;
+                }
+                shape = grown;
                 end += 1;
             }
-            if end - start == 1 || self.config.is_moe() {
+            if end - start == 1 {
                 for (prompt_ids, letter_ids) in &rows[start..end] {
                     let Some(row) = self.score_option_letters_after_prefix_with_cancel(
                         prefix,
@@ -535,9 +604,7 @@ impl Qwen35Model {
     /// rounding.
     ///
     /// With a single row, or rows that share no prefix, each row is scored by
-    /// [`Self::score_option_letters_batched`]. A mixture-of-experts config,
-    /// which the batched prefill does not run, scores each row with the serial
-    /// [`Self::score_option_letters`].
+    /// [`Self::score_option_letters_batched`].
     ///
     /// # Errors
     ///
@@ -555,10 +622,6 @@ impl Qwen35Model {
                 rows,
                 &mut || false,
             )?),
-            None if self.config.is_moe() => rows
-                .iter()
-                .map(|(prompt_ids, letter_ids)| self.score_option_letters(prompt_ids, letter_ids))
-                .collect(),
             None => rows
                 .iter()
                 .map(|(prompt_ids, letter_ids)| {
@@ -574,9 +637,8 @@ impl Qwen35Model {
     /// share is prefilled once with [`Self::prefill_scoring_prefix_with_cancel`].
     ///
     /// `Ok(Some(Some(prefix)))` holds that prefix, which every row continues by at
-    /// least one token. `Ok(Some(None))` means nothing is shared: a single row, rows
-    /// that share no prefix, or a mixture-of-experts config, which the batched
-    /// prefill does not run. Each row is then scored alone. `Ok(None)` means
+    /// least one token. `Ok(Some(None))` means nothing is shared: a single row, or
+    /// rows that share no prefix. Each row is then scored alone. `Ok(None)` means
     /// `should_cancel` returned true during the prefill.
     ///
     /// # Errors
@@ -591,7 +653,7 @@ impl Qwen35Model {
             self.check_option_scoring_input(prompt_ids, letter_ids)?;
         }
         let shared = shared_scoring_prefix_len(rows);
-        if self.config.is_moe() || rows.len() < 2 || shared == 0 {
+        if rows.len() < 2 || shared == 0 {
             return Ok(Some(None));
         }
         Ok(self

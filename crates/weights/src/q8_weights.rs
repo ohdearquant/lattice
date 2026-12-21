@@ -45,6 +45,10 @@ pub struct Q8Matrix {
 /// For each row `i`:
 /// - `scale[i] = max(abs(row)) / 127.0`
 /// - if the row is all zeros, `scale[i] = 1.0`
+/// - if that scale is so small its reciprocal overflows (a largest magnitude
+///   below about 3.7e-37) and `127 * scale[i]` falls short of the largest
+///   magnitude, `scale[i]` is raised by one representable step, so a tiny
+///   nonzero row keeps a positive scale and its largest value maps to 127
 /// - `q[i, j] = clamp(round(w[i, j] / scale[i]), -128, 127)`
 ///
 /// Returns `Err(InvalidInput)` if the declared geometry overflows or does not
@@ -120,7 +124,12 @@ pub fn quantize_named_matrix(
             }
         }
 
-        let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+        let mut scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
+        // The nearest scale of a tiny row can round down to zero or leave the
+        // peak above 127 steps. Compare exactly before moving up one step.
+        if scale.recip().is_infinite() && f64::from(scale) * 127.0 < f64::from(max_abs) {
+            scale = scale.next_up();
+        }
         scales.push(scale);
 
         for &v in row {

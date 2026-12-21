@@ -118,6 +118,19 @@ fn a_narrowed_enum_holds_in_nested_positions() {
 }
 
 #[test]
+fn a_const_does_not_lift_the_enum_member_cap() {
+    let members: Vec<Value> = (0..=MAX_STRING_LITERALS).map(Value::from).collect();
+    for schema in [
+        json!({"const": 0, "enum": members}),
+        json!({"type": "integer", "const": 0, "enum": members}),
+        json!({"type": ["integer", "null"], "const": 0, "enum": members}),
+    ] {
+        let error = compile(&schema).expect_err("the cap applies to the enum as written");
+        assert!(error.0.contains("enum value count"), "{error}");
+    }
+}
+
+#[test]
 fn an_untyped_enum_without_a_const_is_unchanged() {
     check(
         &json!({"enum": [1, "a", null, true]}),

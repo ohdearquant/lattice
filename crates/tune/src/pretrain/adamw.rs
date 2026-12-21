@@ -144,6 +144,10 @@ impl ParamLayout {
             });
             offset = next;
         }
+        // A complete layout must fit both f32 moment planes in one encoded Vec.
+        if offset > (isize::MAX as usize - ADAM_HEADER) / 8 {
+            return Err(OptimError::Overflow("the moment file length"));
+        }
         Ok(Self {
             tensors: slots,
             scalars: offset,
@@ -160,6 +164,10 @@ impl ParamLayout {
         self.scalars
     }
 
+    fn moment_bytes(&self) -> usize {
+        ADAM_HEADER + 8 * self.scalars
+    }
+
     /// Pack named tensors into one plane. Every tensor of the layout must be given
     /// exactly once with its full length, and nothing else; an explicit zero counts.
     pub fn flatten(&self, tensors: &[(&str, &[f32])]) -> Result<Vec<f32>, OptimError> {
@@ -169,7 +177,7 @@ impl ParamLayout {
                 return Err(OptimError::DuplicateTensor(name.to_owned()));
             }
         }
-        let mut plane = Vec::with_capacity(self.scalars);
+        let mut ordered = Vec::with_capacity(self.tensors.len());
         for slot in &self.tensors {
             let values = given
                 .remove(slot.name.as_str())
@@ -181,10 +189,14 @@ impl ParamLayout {
                     found: values.len(),
                 });
             }
-            plane.extend_from_slice(values);
+            ordered.push(values);
         }
         if let Some(name) = given.keys().next() {
             return Err(OptimError::UnknownTensor((*name).to_owned()));
+        }
+        let mut plane = Vec::with_capacity(self.scalars);
+        for values in ordered {
+            plane.extend_from_slice(values);
         }
         Ok(plane)
     }
@@ -333,6 +345,10 @@ impl FlatAdamW {
                 v[i] = beta2 * v[i] + (1.0 - beta2) * g * g;
                 let m_hat = m[i] / bc1;
                 let v_hat = v[i] / bc2;
+                // An infinite denominator can silently turn a finite update into zero.
+                if !v_hat.is_finite() {
+                    return Err(OptimError::NonFinite("the corrected second moment"));
+                }
                 if weight_decay != 0.0 {
                     params[i] -= lr * weight_decay * params[i];
                 }
@@ -352,7 +368,7 @@ impl FlatAdamW {
 
     /// Encode the moments and the completed-update count, bound to `layout_sha256`.
     pub fn to_bytes(&self, layout_sha256: [u8; 32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(ADAM_HEADER + 8 * self.layout.scalars);
+        let mut out = Vec::with_capacity(self.layout.moment_bytes());
         out.extend_from_slice(&ADAM_MAGIC);
         out.extend_from_slice(&self.step.to_le_bytes());
         out.extend_from_slice(&(self.layout.scalars as u64).to_le_bytes());
@@ -393,12 +409,7 @@ impl FlatAdamW {
         if bytes[24..56] != layout_sha256 {
             return Err(OptimError::LayoutMismatch);
         }
-        let expected = layout
-            .scalars
-            .checked_mul(8)
-            .and_then(|body| body.checked_add(ADAM_HEADER))
-            .ok_or(OptimError::Overflow("the moment file length"))?;
-        if bytes.len() != expected {
+        if bytes.len() != layout.moment_bytes() {
             return Err(OptimError::BadState("the length is not 56 + 8N"));
         }
         let floats = |start: usize| -> Vec<f32> {
