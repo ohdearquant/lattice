@@ -1489,7 +1489,7 @@ impl MetalQwen35State {
     /// Zero-copy greedy argmax: run forward pass then scan GPU shared buffer
     /// directly for the argmax token ID, avoiding 993KB allocation+copy.
     pub(crate) fn forward_step_greedy_argmax(&mut self, token_id: u32, position: usize) -> u32 {
-        let cfg = self.engine.config.clone();
+        let vocab_size = self.engine.config.vocab_size;
         // Binding (not discarding) the returned guard keeps `decode.step`
         // alive through the host-read/argmax scan below, matching its
         // documented span (through logits/top-k readback) — the scan is
@@ -1515,22 +1515,11 @@ impl MetalQwen35State {
         );
         let _signpost_sample =
             crate::forward::signpost::interval(crate::forward::signpost::Label::DecodeSample);
-        // SAFETY: GPU completed (wait_until_completed called in forward_step_inner).
-        // logits buffer is StorageModeShared — CPU can read it directly.
-        unsafe {
-            let ptr = self.session.activations.logits.contents() as *const f32;
-            let vocab_size = cfg.vocab_size;
-            let mut best_id = 0u32;
-            let mut best_val = f32::NEG_INFINITY;
-            for i in 0..vocab_size {
-                let v = *ptr.add(i);
-                if v > best_val {
-                    best_val = v;
-                    best_id = i as u32;
-                }
-            }
-            best_id
-        }
+        let ptr = self.session.activations.logits.contents().cast::<f32>();
+        // SAFETY: The completed full-logit step wrote vocab_size f32 values to
+        // this shared buffer. No GPU write overlaps the borrowed scan.
+        let logits = unsafe { std::slice::from_raw_parts(ptr, vocab_size) };
+        crate::sampling::argmax_f32_first_wins(logits)
     }
 
     // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
