@@ -93,6 +93,7 @@ paths = [
     "crates/inference/examples/bench_metal_forward_allocation.rs",
     "crates/inference/examples/bench_mps_gemm.rs",
     "crates/inference/examples/bench_persistent_state.rs",
+    "crates/inference/examples/bench_prefill_attention_tile.rs",
     "crates/inference/examples/bench_profile.rs",
     "crates/inference/examples/bench_pruning.rs",
     "crates/inference/examples/bench_q4_prefill.rs",

@@ -1,5 +1,11 @@
 use super::*;
 
+/// Separate libraries for the current and experimental prefill attention kernels.
+pub const PREFILL_ATTENTION_SOURCES: [&str; 2] = [
+    MSL_SOURCE,
+    include_str!("../../shaders/qwen35_prefill_tile.metal"),
+];
+
 #[derive(Clone, Copy, Debug)]
 pub enum LmHeadBenchRoute {
     Full,

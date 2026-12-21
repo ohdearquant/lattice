@@ -391,3 +391,205 @@ fn metal_qwen35_prefill_all_logits_long_prompt_no_longer_panics() {
         "argmax mismatch between step loop and all-logits final row"
     );
 }
+
+fn prefill_tile_reference(q: &[f32], k: &[f32], v: &[f32], base: usize, total: usize) -> Vec<f64> {
+    // Bounded inputs give |dot / sqrt(256)| <= 16. Sum unshifted f64
+    // exponentials to avoid reproducing either kernel's online recurrence.
+    let mut result = vec![0.0; q.len()];
+    for (head, (query, dst)) in q
+        .chunks_exact(256)
+        .zip(result.chunks_exact_mut(256))
+        .enumerate()
+    {
+        let visible = total.min(base + head / 8 + 1);
+        if visible == 0 {
+            continue;
+        }
+        let mut norm = 0.0;
+        for t in 0..visible {
+            let start = t * 512 + (head % 8 / 4) * 256;
+            let dot: f64 = query
+                .iter()
+                .zip(&k[start..])
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let weight = (dot / 16.0).exp();
+            norm += weight;
+            for (x, &y) in dst.iter_mut().zip(&v[start..]) {
+                *x += weight * f64::from(y);
+            }
+        }
+        for x in dst {
+            *x /= norm;
+        }
+    }
+    result
+}
+
+#[test]
+fn prefill_shared_kv_tile_matches_current_and_f64() {
+    use super::rms_reduce_854_parity::{f32_buf, read_f32};
+    use lattice_metal_runtime::{bind, scalar};
+
+    let _guard = gpu_test_lock();
+    let Some(device) = Device::system_default() else {
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "Metal prefill tile test requires a device"
+        );
+        eprintln!("skipping prefill tile comparison without Metal");
+        return;
+    };
+    let queue = device.new_command_queue();
+    let compile = |source: &str| {
+        device
+            .new_library_with_source(source, &CompileOptions::new())
+            .unwrap()
+    };
+    let current = compile(MSL_SOURCE);
+    let tiled = compile(include_str!("../../../shaders/qwen35_prefill_tile.metal"));
+    let pairs = ["", "_f16"].map(|suffix| {
+        let build = |lib: &metal::Library, name: &str| {
+            let f = lib.get_function(&format!("{name}{suffix}"), None).unwrap();
+            device.new_compute_pipeline_state_with_function(&f).unwrap()
+        };
+        let a = build(&current, "prefill_attention_batched_causal_g4");
+        let b = build(&tiled, "prefill_attention_tile_g4");
+        eprintln!("prefill tile kv={} threadExecutionWidth={} maxTotalThreadsPerThreadgroup={} staticThreadgroupMemoryLength={}",
+            if suffix.is_empty() { "f32" } else { "f16" }, b.thread_execution_width(),
+            b.max_total_threads_per_threadgroup(), b.static_threadgroup_memory_length());
+        (a, b)
+    });
+    for (_, pipe) in &pairs {
+        assert_eq!(pipe.thread_execution_width(), 32);
+        assert!(pipe.max_total_threads_per_threadgroup() >= 256);
+        assert!(pipe.static_threadgroup_memory_length() <= device.max_threadgroup_memory_length());
+    }
+
+    // Exactly representable in both KV formats. Include extra readable keys
+    // past the clamp and output space for all seven possible padding rows.
+    let mut seed = 42_u32;
+    let mut data = |n: usize| {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as i8 as f32 / 128.0
+            })
+            .collect::<Vec<_>>()
+    };
+    for (base, rows, total) in [
+        (0, 7, 0),
+        (0, 7, 7),
+        (0, 8, 8),
+        (0, 9, 9),
+        (1, 15, 16),
+        (0, 16, 16),
+        (0, 17, 17),
+        (253, 9, 257),
+        (510, 3, 513),
+        (0, 511, 1),
+        (0, 512, 17),
+        (512, 1, 513),
+        (32768, 1, 32769),
+    ] {
+        let mut q = data(rows * 2048);
+        let mut k = data((base + rows) * 512);
+        if rows == 17 {
+            // The last key raises the maximum across a tile boundary.
+            q[16 * 2048..].fill(1.0);
+            k[16 * 512..].fill(0.5);
+        }
+        let query = f32_buf(&device, &q);
+        let mut v = data(k.len());
+        let mut before = [Vec::new(), Vec::new()];
+        for changed in 0..=usize::from(base == 253) {
+            if changed == 1 {
+                v[256 * 512..257 * 512].fill(2.0);
+            }
+            let expected = prefill_tile_reference(&q, &k, &v, base, total);
+            for (mode, (current, tile)) in pairs.iter().enumerate() {
+                let upload = if mode == 0 {
+                    make_buffer
+                } else {
+                    make_buffer_f16
+                };
+                let key = upload(&device, &k, "k");
+                let value = upload(&device, &v, "v");
+                let precision = if mode == 0 { "f32" } else { "f16" };
+                let len = q.len() + 7 * 2048;
+                let outputs: [_; 2] =
+                    std::array::from_fn(|_| f32_buf(&device, &vec![f32::NAN; len]));
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                for (pipe, height, out) in [(current, 1, &outputs[0]), (tile, 8, &outputs[1])] {
+                    enc.set_compute_pipeline_state(pipe);
+                    for (i, buf) in [&query, &key, &value, out].into_iter().enumerate() {
+                        bind(enc, i as u64, buf);
+                    }
+                    let args = [base, rows, total, 256, 8, 2, 2048, 512];
+                    for (i, arg) in args.into_iter().enumerate() {
+                        scalar(enc, 4 + i as u64, &(arg as u32));
+                    }
+                    scalar(enc, 12, &0.0625_f32);
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(2, rows.div_ceil(height) as u64, 1),
+                        MTLSize::new(256, 1, 1),
+                    );
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
+                let [a, b] = outputs.map(|out| {
+                    let mut result = read_f32(&out, len);
+                    assert!(
+                        result[q.len()..]
+                            .iter()
+                            .all(|x| x.to_bits() == f32::NAN.to_bits())
+                    );
+                    result.truncate(q.len());
+                    result
+                });
+                let mut errors = [0.0_f64; 3];
+                for (i, &want) in expected.iter().enumerate() {
+                    let (x, y) = (f64::from(a[i]), f64::from(b[i]));
+                    let dx = (x - want).abs();
+                    let dy = (y - want).abs();
+                    assert!(
+                        x.is_finite() && y.is_finite() && dx < 2e-6 && dy < 2e-6,
+                        "kv={precision} base={base} rows={rows} total={total} index={i}: current={x} tile={y} reference={want}"
+                    );
+                    if total == 0 {
+                        assert_eq!((x, y), (0.0, 0.0));
+                    }
+                    errors[0] = errors[0].max(dx);
+                    errors[1] = errors[1].max(dy);
+                    errors[2] = errors[2].max((x - y).abs());
+                }
+                eprintln!(
+                    "prefill kv={precision} base={base} rows={rows} total={total} changed={changed} max_abs current/f64={} tile/f64={} current/tile={}",
+                    errors[0], errors[1], errors[2]
+                );
+                if base == 253 {
+                    if changed == 0 {
+                        before[mode] = b;
+                    } else {
+                        let split = 3 * 2048;
+                        assert!(
+                            b[..split]
+                                .iter()
+                                .zip(&before[mode])
+                                .all(|(x, y)| x.to_bits() == y.to_bits())
+                        );
+                        assert!(
+                            b[split..]
+                                .chunks_exact(2048)
+                                .zip(before[mode][split..].chunks_exact(2048))
+                                .all(|(x, y)| x != y)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
