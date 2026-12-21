@@ -1172,12 +1172,12 @@ fn test_sampler_reset() {
 
 fn check_argmax_parity(logits: &[f32]) {
     let scalar = argmax_f32_scalar(logits);
-    let dispatch = argmax_f32(logits);
+    let len = logits.len();
+    assert_eq!(argmax_f32(logits), scalar, "dispatch for len={len}");
     assert_eq!(
+        argmax_f32_first_wins(logits),
         scalar,
-        dispatch,
-        "argmax_f32 dispatch differs from scalar for len={}",
-        logits.len()
+        "shared for len={len}"
     );
 }
 
@@ -1204,6 +1204,18 @@ fn test_argmax_lower_id_tie_wins() {
     logits[5] = 5.0;
     assert_eq!(argmax_f32_scalar(&logits), 2, "scalar tie");
     assert_eq!(argmax_f32(&logits), 2, "dispatch tie");
+}
+
+#[test]
+fn test_argmax_ties_across_lanes_and_tail() {
+    let mut logits = [f32::NAN; 11];
+    logits[1] = -0.0;
+    logits[4..].fill(0.0);
+    for len in 8..=11 {
+        assert_eq!(argmax_f32_first_wins(&logits[..len]), 1);
+    }
+    logits[9..].fill(f32::INFINITY);
+    assert_eq!(argmax_f32_first_wins(&logits), 9);
 }
 
 #[test]

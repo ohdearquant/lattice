@@ -21,10 +21,10 @@ use crate::generation::{GenerateConfig, TopLogprob};
 /// `NEG_INFINITY`) input — the dense-array form of the engine-wide
 /// fail-closed-to-first-in-set contract, never a panic.
 ///
-/// Scalar sampling and Metal decoding share this first-wins implementation.
+/// Dense sampling and Metal decoding share this first-wins implementation.
 #[doc(hidden)]
 pub fn argmax_f32_first_wins(logits: &[f32]) -> u32 {
-    argmax_f32_first_wins_usize(logits) as u32
+    argmax_f32(logits)
 }
 
 /// **Unstable**: index of the first maximum, retaining the full slice index width.
@@ -1233,17 +1233,16 @@ unsafe fn scan_nan_or_nonfinite_max_neon(logits: &[f32]) -> (bool, f32) {
 
 fn argmax_f32(logits: &[f32]) -> u32 {
     #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: NEON is runtime-detected above; only loads aligned 4-f32 chunks.
-            return unsafe { argmax_f32_neon(logits) };
-        }
+    // Compare full indices before narrowing if a lane index could wrap.
+    if u32::try_from(logits.len()).is_ok() && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON is available and each load stays within the slice.
+        return unsafe { argmax_f32_neon(logits) };
     }
     argmax_f32_scalar(logits)
 }
 
 fn argmax_f32_scalar(logits: &[f32]) -> u32 {
-    argmax_f32_first_wins(logits)
+    argmax_f32_first_wins_usize(logits) as u32
 }
 
 /// NEON 4-wide f32 argmax.  Strict `>` means NaN always loses; ties keep the lowest token id.
