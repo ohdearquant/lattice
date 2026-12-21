@@ -5,6 +5,8 @@
 ///   LATTICE_MODEL_DIR=~/.lattice/models/qwen3.6-27b-q4 \
 ///   LATTICE_TOKENIZER_DIR=~/.lattice/models/qwen3.6-27b \
 ///   cargo run --release --example bench_q4_prefill -p lattice-inference --features "f16,metal-gpu"
+/// Add `bench-internals` and set BENCH_PREFILL_GROUPS=1 for paired 0.8B Q4
+/// traces at BENCH_SEQ_LEN=512, 513, 1024, or 4096.
 fn main() {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
@@ -39,6 +41,10 @@ fn run() {
     let t0 = Instant::now();
     let mut state = MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, 4096)
         .expect("from_q4_dir failed — MSL compile or weight load error");
+    #[cfg(feature = "bench-internals")]
+    if state.bench_prefill_groups().expect("Q4 prefill groups") {
+        return;
+    }
     eprintln!("[bench] Model loaded in {:.1}s", t0.elapsed().as_secs_f64());
 
     // Synthetic token IDs cycling through mid-vocabulary (stable, repeatable).
