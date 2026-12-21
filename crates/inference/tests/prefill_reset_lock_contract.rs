@@ -53,6 +53,69 @@ fn expected_metal_cfg(attrs: &[syn::Attribute]) -> bool {
 
 type Work = lock_contract::Work<StatePolicy>;
 
+#[derive(Default)]
+struct DriftCalls {
+    deferred: usize,
+    calls: Vec<(syn::Ident, usize)>,
+}
+
+impl lock_contract::WorkPolicy for DriftCalls {
+    fn deferred(&mut self) -> &mut usize {
+        &mut self.deferred
+    }
+
+    fn macro_action(&mut self, _: &syn::Macro) -> lock_contract::MacroAction {
+        lock_contract::MacroAction::Walk
+    }
+
+    fn expr_method_call(&mut self, call: &syn::ExprMethodCall) {
+        if self.deferred == 0
+            && call.attrs.is_empty()
+            && call.turbofish.is_none()
+            && path_is(&call.receiver, &["state"])
+        {
+            self.calls.push((call.method.clone(), call.args.len()));
+        }
+    }
+}
+
+fn check_drift(stmts: &[Stmt]) -> Result<(), String> {
+    let branch = stmts
+        .iter()
+        .find_map(|stmt| match stmt {
+            Stmt::Expr(Expr::If(branch), _) => Some(branch),
+            _ => None,
+        })
+        .ok_or("missing direct drift branch")?;
+    if !matches!(branch.cond.as_ref(), Expr::Binary(test)
+        if path_is(&test.left, &["drift"]) && matches!(test.op, syn::BinOp::Eq(_))
+            && matches!(test.right.as_ref(), Expr::Lit(lit)
+                if matches!(&lit.lit, syn::Lit::Str(s) if s.value() == "1")))
+    {
+        return Err("drift mode changed".into());
+    }
+    let mut work = lock_contract::Work::<DriftCalls>::default();
+    work.visit_block(&branch.then_branch);
+    let expected = [
+        ("path_proof_snapshot", 0),
+        ("reset_state", 0),
+        ("try_forward_prefill", 1),
+        ("try_forward_step", 2),
+        ("reset_state", 0),
+        ("try_forward_step", 2),
+    ];
+    if work.calls.len() != expected.len()
+        || work
+            .calls
+            .iter()
+            .zip(expected)
+            .any(|((method, arity), (name, n))| *method != name || *arity != n)
+    {
+        return Err("unreviewed drift state calls".into());
+    }
+    Ok(())
+}
+
 fn check(source: &str, constructor: &str, args: usize) -> Result<(), String> {
     let file = lock_contract::check(source)?;
     let find_fn = |name: &str| {
@@ -128,6 +191,12 @@ fn check(source: &str, constructor: &str, args: usize) -> Result<(), String> {
     if all.bad || inside.bad {
         return Err("unreviewed guard, state, work, or entrypoint use".into());
     }
+    // StatePolicy counts the infallible prefill only. Audit the fallible calls separately.
+    let (receivers, resets) = if constructor == "new" {
+        (10, 4)
+    } else {
+        (4, 2)
+    };
     lock_contract::check_counts(&[
         ("inside.attributes", inside.attributes, 0),
         ("all.guard_calls", all.guard_calls, 1),
@@ -135,18 +204,22 @@ fn check(source: &str, constructor: &str, args: usize) -> Result<(), String> {
         ("inside.guard_bindings", inside.guard_bindings, 1),
         ("all.state_bindings", all.state_bindings, 1),
         ("inside.state_bindings", inside.state_bindings, 1),
-        ("all.receiver_paths", all.receiver_paths, 4),
-        ("inside.receiver_paths", inside.receiver_paths, 4),
+        ("all.receiver_paths", all.receiver_paths, receivers),
+        ("inside.receiver_paths", inside.receiver_paths, receivers),
         ("all.prefill", all.prefill, 2),
         ("inside.prefill", inside.prefill, 2),
-        ("all.reset", all.reset, 2),
-        ("inside.reset", inside.reset, 2),
+        ("all.reset", all.reset, resets),
+        ("inside.reset", inside.reset, resets),
+        ("before.receiver_paths", before.receiver_paths, 0),
         ("before.prefill", before.prefill, 0),
         ("before.reset", before.reset, 0),
         ("before.state_bindings", before.state_bindings, 0),
         ("all.run_calls", all.run_calls, 1),
         ("entry.run_calls", entry.run_calls, 1),
     ])?;
+    if constructor == "new" {
+        check_drift(&run.block.stmts[*state_index + 1..])?;
+    }
     Ok(())
 }
 
@@ -160,7 +233,18 @@ fn q4_and_q8_prefill_resets_keep_the_measurement_guard() {
 fn prefill_contract_rejects_real_source_mutations() {
     for (source, constructor, args) in [(Q4, "from_q4_dir", 4), (Q8, "new", 3)] {
         let guard = "    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n";
-        let reset = "        state.reset_state();";
+        let reset = "\n        state.reset_state();";
+        let (missing_reset, double_reset) = if constructor == "new" {
+            (
+                "all.receiver_paths: observed 9, expected 10",
+                "all.receiver_paths: observed 11, expected 10",
+            )
+        } else {
+            (
+                "all.receiver_paths: observed 3, expected 4",
+                "all.receiver_paths: observed 5, expected 4",
+            )
+        };
         let prefill = "        let _ = state.forward_prefill(&prompt_ids);";
         for (name, anchor) in [
             ("guard", guard),
@@ -209,12 +293,12 @@ fn prefill_contract_rejects_real_source_mutations() {
             (
                 "removed reset",
                 source.replacen(reset, "", 1),
-                "all.receiver_paths: observed 3, expected 4",
+                missing_reset,
             ),
             (
                 "duplicated reset",
                 source.replacen(reset, &format!("{reset}\n{reset}"), 1),
-                "all.receiver_paths: observed 5, expected 4",
+                double_reset,
             ),
             (
                 "other prefill receiver",
@@ -259,6 +343,48 @@ fn prefill_contract_rejects_real_source_mutations() {
             assert_eq!(error, expected, "{name}");
         }
     }
+}
+
+#[test]
+fn drift_calls_are_direct_and_ordered() {
+    let reject = |old: &str, new: &str, reason: &str| {
+        let mutated = Q8.replacen(old, new, 1);
+        assert_ne!(mutated, Q8, "missing {old}");
+        assert!(syn::parse_file(&mutated).is_ok(), "{old} must parse");
+        assert_eq!(check(&mutated, "new", 3).unwrap_err(), reason, "{old}");
+    };
+    let calls = "unreviewed drift state calls";
+    let missing = "all.receiver_paths: observed 9, expected 10";
+    let reset = "state.reset_state();";
+    let forced = "state.try_forward_step(id, len + i)";
+    let replay = "state.try_forward_step(id, pos)";
+    reject(
+        "if drift == \"1\"",
+        "if drift == \"0\"",
+        "drift mode changed",
+    );
+    reject("path_proof_snapshot()", "other_snapshot()", calls);
+    reject(
+        "try_forward_prefill(&ids[..len])",
+        "try_forward_step(id, pos)",
+        calls,
+    );
+    reject(forced, &format!("(|| {forced})()"), calls);
+    reject(replay, "state.try_forward_step(id)", calls);
+    reject(replay, "other.try_forward_step(id, pos)", missing);
+    reject(reset, "", missing);
+    reject(
+        reset,
+        &format!("{reset} {reset}"),
+        "all.receiver_paths: observed 11, expected 10",
+    );
+
+    let snapshot = "let kv_f16 = state.path_proof_snapshot().kv_f16;";
+    let reordered = Q8
+        .replacen(snapshot, "", 1)
+        .replacen(reset, &format!("{reset} {snapshot}"), 1);
+    assert!(syn::parse_file(&reordered).is_ok());
+    assert_eq!(check(&reordered, "new", 3).unwrap_err(), calls);
 }
 
 #[test]
