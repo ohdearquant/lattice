@@ -243,6 +243,10 @@ name = "bench_metal"
 required-features = ["f16", "metal-gpu", "qwen3", "test-utils"]
 
 [[example]]
+name = "bench_decode_partition_sweep"
+required-features = ["metal-gpu", "bench-internals", "qwen35"]
+
+[[example]]
 name = "bench_decode_streaming"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
