@@ -334,6 +334,18 @@ fn check_wrappers(x: &[f32], weights: &[u8], n: usize) {
     assert_eq!(&output[..2], &[12345.25; 2]);
     assert_eq!(&output[n + 2..], &[12345.25; 2]);
     assert_eq!(scratch, x_q);
+
+    // Project the suffix first so a prefix overrun corrupts a checked result.
+    let split = n / 2;
+    let (first, last) = weights.split_at(split * (k / QK8_0) * Q8_0_BLOCK_BYTES);
+    output[2..n + 2].fill(f32::NAN);
+    scratch.fill(99);
+    let activation = Q8Activation::quantize(x, &mut scratch);
+    activation.project(last, n - split, &mut output[2 + split..]);
+    activation.project(first, split, &mut output[2..]);
+    assert_same_floats(&output[2..n + 2], &expected);
+    assert_eq!(&output[n + 2..], &[12345.25; 2]);
+    assert_eq!(scratch, x_q);
     assert_eq!(scratch.as_ptr(), pointer);
     assert_eq!(scratch.capacity(), capacity);
 }
