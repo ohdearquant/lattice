@@ -222,6 +222,83 @@ fn token_counts_follow_text_order_and_report_only_real_cuts() {
 }
 
 #[test]
+fn vectors_file_holds_every_row_in_input_order() {
+    use serde_json::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    qwen_fixture::checkpoint(dir.path(), false);
+    let texts = ["a", "a a a", "a a a a a a"];
+    let command = || {
+        let mut cmd = embed_cmd();
+        cmd.env("LATTICE_OFFLINE", "1")
+            .env("LATTICE_NO_GPU", "1")
+            .env("LATTICE_QWEN_MODEL_DIR", dir.path())
+            .env("HOME", dir.path())
+            .args(["--model", "qwen3-embedding-0.6b", "--json"]);
+        cmd
+    };
+    let with_texts = || {
+        let mut cmd = command();
+        for text in texts {
+            cmd.args(["--text", text]);
+        }
+        cmd
+    };
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let mut event: Value =
+            serde_json::from_str(stdout.strip_prefix("@@lattice ").unwrap()).unwrap();
+        event["ms"] = 0.into();
+        (event, stderr)
+    };
+
+    let rows_path = dir.path().join("rows.jsonl");
+    let (plain, plain_log) = run(&mut with_texts());
+    assert!(plain_log.contains("Pairwise cosine similarity") && !rows_path.exists());
+
+    let (event, log) = run(with_texts().arg("--vectors").arg(&rows_path));
+    assert_eq!(event, plain);
+    assert!(log.contains("Vectors: 3 rows written") && !log.contains("Pairwise"));
+    let written = std::fs::read_to_string(&rows_path).unwrap();
+    let rows: Vec<Vec<f32>> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), texts.len());
+    let preview: Vec<Vec<f32>> = serde_json::from_value(event["preview"].clone()).unwrap();
+    assert_eq!(preview.len(), rows.len());
+    let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (row, head) in rows.iter().zip(&preview) {
+        assert_eq!(Some(row.len() as u64), event["dims"].as_u64());
+        assert_eq!(bits(&row[..row.len().min(8)]), bits(head));
+    }
+
+    let from_input = dir.path().join("from_input.jsonl");
+    run(command()
+        .args(["--input-json", "--vectors"])
+        .arg(&from_input)
+        .stdin(json_stdin(&serde_json::to_vec(&texts).unwrap())));
+    assert_eq!(std::fs::read_to_string(&from_input).unwrap(), written);
+
+    let refused = dir.path().join("refused.jsonl");
+    let out = command()
+        .args(["--download-only", "--vectors"])
+        .arg(&refused)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(
+        error.starts_with("ERROR: --vectors cannot be used with --download-only"),
+        "{error}"
+    );
+    assert!(!refused.exists());
+}
+
+#[test]
 fn image_and_text_are_mutually_exclusive() {
     let output = embed_cmd()
         .args(["--image", "x.png", "--text", "hello"])
