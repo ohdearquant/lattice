@@ -32,8 +32,8 @@ lattice-lora.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-rand = { version = "0.8", features = ["small_rng"] }
-rand_distr = "0.4"
+rand = { version = "0.8", default-features = false, features = ["small_rng", "getrandom"] }
+rand_distr = { version = "0.4", default-features = false, features = ["std_math"] }
 
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
