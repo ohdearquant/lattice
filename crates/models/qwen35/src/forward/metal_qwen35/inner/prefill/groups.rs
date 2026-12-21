@@ -2,7 +2,7 @@ use super::super::MetalMtpSession;
 use super::{MetalQwen35State, QuantFormat};
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms;
-use metal::{CommandBufferRef, CommandQueueRef, ComputeCommandEncoderRef};
+use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 use std::cell::Cell;
 use std::time::Instant;
 
@@ -39,15 +39,18 @@ impl Drop for Trace {
 }
 
 pub(in super::super) struct Chunk<'a> {
-    queue: &'a CommandQueueRef,
+    next_command: &'a dyn Fn() -> &'a CommandBufferRef,
     pub(in super::super) command: &'a CommandBufferRef,
     active: bool,
 }
 
 impl<'a> Chunk<'a> {
-    pub(in super::super) fn new(queue: &'a CommandQueueRef, command: &'a CommandBufferRef) -> Self {
+    pub(in super::super) fn new(
+        next_command: &'a dyn Fn() -> &'a CommandBufferRef,
+        command: &'a CommandBufferRef,
+    ) -> Self {
         Self {
-            queue,
+            next_command,
             command,
             active: TRACE.get().is_some(),
         }
@@ -65,7 +68,7 @@ impl<'a> Chunk<'a> {
         self.command.commit();
         self.command.wait_until_completed();
         self.record(group);
-        let next = self.queue.new_command_buffer();
+        let next = (self.next_command)();
         self.command = next;
         next.new_compute_command_encoder()
     }

@@ -154,8 +154,11 @@ impl MetalQwen35State {
         let mut enc = cmd.new_compute_command_encoder();
         #[cfg(feature = "bench-internals")]
         use super::prefill::groups::{Chunk, Group};
+        // The borrowed command and encoder outlive each split, so keep them in the chunk's pool.
         #[cfg(feature = "bench-internals")]
-        let mut spans = Chunk::new(&self.engine.queue, cmd);
+        let next_command = || self.engine.queue.new_command_buffer();
+        #[cfg(feature = "bench-internals")]
+        let mut spans = Chunk::new(&next_command, cmd);
 
         for layer_i in 0..cfg.num_hidden_layers {
             if !cfg.is_layer_active(layer_i) {

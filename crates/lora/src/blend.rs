@@ -16,8 +16,10 @@ use crate::{
 /// # Errors
 ///
 /// Returns a validation error for rank overflow, rank-cap violations,
-/// disagreement with `rank_total`, invalid source lengths, or allocation
-/// size overflow. The caller retains its own grouping and dimension checks.
+/// disagreement with `rank_total`, invalid source lengths, allocation size
+/// overflow, or a weighted `B` entry that is not finite (a finite weight and a
+/// finite factor can still overflow). The caller retains its own grouping and
+/// dimension checks.
 pub fn blend_effective_weights<'a, I>(
     ctx: &str,
     entries: I,
@@ -146,6 +148,27 @@ fn blend_slice<T: Factor>(
             }
         }
         col_offset += r_e;
+    }
+
+    // One contiguous pass keeps the copy loop free of per-element checks.
+    if !b_blend.iter().fold(true, |ok, v| ok & v.is_finite()) {
+        let column = b_blend
+            .iter()
+            .position(|v| !v.is_finite())
+            .map_or(0, |pos| pos % rank_total);
+        let mut start = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
+            let (_, _, r_e, eff_weight) = entry.parts();
+            if column < start + r_e {
+                return Err(LoraError::Validation(format!(
+                    "{ctx}: entry {idx} weight {eff_weight} times its B factor is not finite"
+                )));
+            }
+            start += r_e;
+        }
+        return Err(LoraError::Validation(format!(
+            "{ctx}: blended B factor is not finite"
+        )));
     }
 
     Ok(LoraLayer {
