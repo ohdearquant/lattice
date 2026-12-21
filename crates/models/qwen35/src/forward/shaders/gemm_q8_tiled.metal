@@ -24,74 +24,73 @@ kernel void gemm_q8_tiled(
     constexpr uint BM = 64;
     constexpr uint BN = 32;
     constexpr uint BK = 32;
-    constexpr uint BN_PAD = 40;
-    constexpr uint THREADS = 128;
-    const uint m0 = tg.y * BM;
-    const uint n0 = tg.x * BN;
-    const uint nb = K / 32;
-    const uint row_bytes = nb * 34;
-    // Complete X fragments load directly. Only the last partial group of eight needs padding.
+    const uint m0 = tg.y * BM, n0 = tg.x * BN;
+    const uint start = m0 + sg * 16;
     threadgroup float Xtail[8][32];
-    threadgroup float Wtg[32][40];
-    threadgroup float Ytg[32][16];
-    const uint sg_m_base = (sg / 2) * 32;
-    const uint sg_n_base = (sg % 2) * 16;
+    threadgroup float tile[BN * BK];
     const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc00 = zero, acc01 = zero, acc10 = zero, acc11 = zero;
-    simdgroup_float8x8 acc20 = zero, acc21 = zero, acc30 = zero, acc31 = zero;
+    simdgroup_float8x8 top[4], bottom[4];
+    [[unroll]]
+    for (uint j = 0; j < 4; ++j) {
+        top[j] = zero;
+        bottom[j] = zero;
+    }
     for (uint k0 = 0; k0 < K; k0 += BK) {
-        const uint kb = k0 / 32;
         if (M % 8 != 0 && tg.y == M / BM && tid < 64) {
             uint r = tid / 8, c = (tid % 8) * 4, gm = M / 8 * 8 + r;
             float4 v = gm < M ? *((device const float4*)(X + ulong(gm)*K + k0 + c)) : float4(0.0f);
             Xtail[r][c] = v.x; Xtail[r][c+1] = v.y;
             Xtail[r][c+2] = v.z; Xtail[r][c+3] = v.w;
         }
-        for (uint i = tid; i < BN * BK; i += THREADS) {
-            uint ni = i / BK, ki = i % BK, gn = n0 + ni;
-            float w = 0.0f;
-            if (gn < N) {
-                device const char* block = QW + ulong(gn) * row_bytes + kb * 34;
-                ushort sb = ushort(block[0] & 0xff) | (ushort(block[1] & 0xff) << 8);
-                w = float(block[2 + ki]) * float(as_type<half>(sb));
-            }
-            Wtg[ki][ni] = w;
+        // Four lanes share a block. Its 34-byte stride need not align to char4.
+        const uint gn = n0 + tid / 4;
+        float4 lo = float4(0.0f), hi = float4(0.0f);
+        if (gn < N) {
+            const ulong index = ulong(gn) * (K / BK) + k0 / BK;
+            device const char* block = QW + index * 34;
+            ushort sb = ushort(block[0] & 0xff) | (ushort(block[1] & 0xff) << 8);
+            float d = float(as_type<half>(sb));
+            device const packed_char4* q = (device const packed_char4*)(block + 2 + (tid % 4) * 8);
+            lo = float4(char4(q[0])) * d;
+            hi = float4(char4(q[1])) * d;
         }
-        for (uint i = tid; i < BK*8; i += THREADS) {
-            uint kk=i/8; uint pn=BN+(i%8); Wtg[kk][pn]=0.0f; }
+        threadgroup packed_float4* dst = (threadgroup packed_float4*)(tile + tid * 8);
+        dst[0] = packed_float4(lo);
+        dst[1] = packed_float4(hi);
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Each group owns all 32 columns, so no other group reloads its X rows.
         [[unroll]]
         for (uint kk = 0; kk < BK; kk += 8) {
-            simdgroup_float8x8 a0,a1,a2,a3,b0,b1;
-            const uint start = m0 + sg_m_base;
-            load_q8_x(a0, X, &Xtail[0][0], start,      k0+kk, M, K);
-            load_q8_x(a1, X, &Xtail[0][0], start + 8,  k0+kk, M, K);
-            load_q8_x(a2, X, &Xtail[0][0], start + 16, k0+kk, M, K);
-            load_q8_x(a3, X, &Xtail[0][0], start + 24, k0+kk, M, K);
-            simdgroup_load(b0,&Wtg[kk][sg_n_base+0],BN_PAD);
-            simdgroup_load(b1,&Wtg[kk][sg_n_base+8],BN_PAD);
-            simdgroup_multiply_accumulate(acc00,a0,b0,acc00);
-            simdgroup_multiply_accumulate(acc01,a0,b1,acc01);
-            simdgroup_multiply_accumulate(acc10,a1,b0,acc10);
-            simdgroup_multiply_accumulate(acc11,a1,b1,acc11);
-            simdgroup_multiply_accumulate(acc20,a2,b0,acc20);
-            simdgroup_multiply_accumulate(acc21,a2,b1,acc21);
-            simdgroup_multiply_accumulate(acc30,a3,b0,acc30);
-            simdgroup_multiply_accumulate(acc31,a3,b1,acc31); }
+            simdgroup_float8x8 a, b;
+            load_q8_x(a, X, &Xtail[0][0], start,     k0 + kk, M, K);
+            load_q8_x(b, X, &Xtail[0][0], start + 8, k0 + kk, M, K);
+            [[unroll]]
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_float8x8 w;
+                simdgroup_load(w, tile + 8 * j * BK + kk, BK, ulong2(0), true);
+                simdgroup_multiply_accumulate(top[j], a, w, top[j]);
+                simdgroup_multiply_accumulate(bottom[j], b, w, bottom[j]);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint ssg = 0; ssg < 4; ssg++) {
-        if (sg == ssg) {
-            simdgroup_store(acc00,&Ytg[ 0][0],16); simdgroup_store(acc01,&Ytg[ 0][8],16);
-            simdgroup_store(acc10,&Ytg[ 8][0],16); simdgroup_store(acc11,&Ytg[ 8][8],16);
-            simdgroup_store(acc20,&Ytg[16][0],16); simdgroup_store(acc21,&Ytg[16][8],16);
-            simdgroup_store(acc30,&Ytg[24][0],16); simdgroup_store(acc31,&Ytg[24][8],16); }
+
+    // The last K barrier frees the weight tile for two 16x32 results at a time.
+    for (uint pair = 0; pair < 2; ++pair) {
+        if (sg / 2 == pair) {
+            threadgroup float* out = tile + (sg % 2) * 16 * BN;
+            [[unroll]]
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_store(top[j], out + j * 8, BN);
+                simdgroup_store(bottom[j], out + 8 * BN + j * 8, BN);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint smb=(ssg/2)*32; uint snb=(ssg%2)*16;
-        for (uint i = tid; i < 512; i += THREADS) {
-            uint lm=i/16; uint ln=i%16;
-            uint gm=m0+smb+lm; uint gn=n0+snb+ln;
-            if(gm<M&&gn<N){Y[gm*N+gn]=Ytg[lm][ln];} }
+        for (uint i = tid; i < 32 * BN; i += 128) {
+            uint r = m0 + pair * 32 + i / BN, c = n0 + i % BN;
+            if (r < M && c < N) Y[ulong(r) * N + c] = tile[i];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
