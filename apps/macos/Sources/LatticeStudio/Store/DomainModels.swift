@@ -183,12 +183,15 @@ struct ModelInfo: Identifiable, Equatable {
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
     var canQuantize: Bool { format == .bf16 && !isEmbedding }
 
+    static let trainingWords = ["train", "training", "lora", "micro-lora", "microlora"]
+    static let quantizationWords = ["quantize", "quantization"]
+
     /// Model library search words for the Studio actions detected in this folder.
     var taskWords: [String] {
         var words = encoder?.taskWords ?? []
         if canServe { words += ["chat", "serve", "host"] }
-        if canTrain { words += ["train", "training"] }
-        if canQuantize { words += ["quantize", "quantization"] }
+        if canTrain { words += Self.trainingWords }
+        if canQuantize { words += Self.quantizationWords }
         if imageEncoder != nil { words += ["image", "compare", "comparison"] }
         return words
     }
@@ -293,8 +296,8 @@ struct CuratedModel: Identifiable {
     /// Model library search words for the Studio actions this download offers once installed.
     var taskWords: [String] {
         switch purpose {
-        case .chat: ["chat", "serve", "host", "train", "training", "quantize", "quantization",
-                     "image", "compare", "comparison"]
+        case .chat: ["chat", "serve", "host", "image", "compare", "comparison"]
+            + ModelInfo.trainingWords + ModelInfo.quantizationWords
         case .bert: ["embed", "embedding", "text", "compare", "comparison", "serve", "encoder"]
         case .text: ["embed", "embedding", "text", "compare", "comparison"]
         }

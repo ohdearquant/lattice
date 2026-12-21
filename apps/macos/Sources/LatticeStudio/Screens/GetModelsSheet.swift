@@ -40,7 +40,20 @@ struct GetModelsSheet: View {
     struct LocalMatch: Identifiable {
         let model: ModelInfo
         let entry: CuratedModel?
+        let setup: Screen?
         var id: String { model.id }
+
+        @MainActor
+        func open(in store: AppStore, on screen: Screen?) {
+            if screen == .train && store.lastTrain?.isActive == true {
+                store.selection = .train
+            } else if let screen {
+                store.use(model, on: screen)
+            } else {
+                store.selectSidebarModel(model)
+                store.selection = model.canEmbedText ? .embed : model.canServe ? .chat : .inspect
+            }
+        }
     }
 
     private static let actions = Set(curatedCatalog.flatMap(\.taskWords) + ["inspect"])
@@ -54,6 +67,9 @@ struct GetModelsSheet: View {
             return (text: String(word), key: key, prefixes: prefixes)
         }
         let serving = words.contains { $0.key == "serve" }
+        let train = words.contains { ModelInfo.trainingWords.contains($0.key) }
+        let quantize = words.contains { ModelInfo.quantizationWords.contains($0.key) }
+        let setup: Screen? = train == quantize ? nil : train ? .train : .quantize
 
         func includes(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
             let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
@@ -79,7 +95,7 @@ struct GetModelsSheet: View {
 
         let local = models.compactMap { model -> LocalMatch? in
             let entry = model.catalogEntry
-            return includes(entry, model) ? LocalMatch(model: model, entry: entry) : nil
+            return includes(entry, model) ? LocalMatch(model: model, entry: entry, setup: setup) : nil
         }.sorted {
             let a = $0.model, b = $1.model
             if a.isEmbedding != b.isEmbedding { return !a.isEmbedding }
@@ -134,7 +150,7 @@ struct GetModelsSheet: View {
             Divider()
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(results.local) { row($0.entry, $0.model) }
+                    ForEach(results.local) { row($0.entry, $0) }
                     ForEach(results.catalog) { row($0, nil) }
                 }
                 .padding(.horizontal, 22)
@@ -159,7 +175,26 @@ struct GetModelsSheet: View {
         .tint(Theme.Palette.signal)
     }
 
-    private func row(_ entry: CuratedModel?, _ model: ModelInfo?) -> some View {
+    private func openButton(_ local: LocalMatch, on screen: Screen?) -> some View {
+        let run = screen == .train ? store.lastTrain : nil
+        let status = run?.isActive == true
+        let title: String
+        if status { title = "Status" }
+        else if run?.modelName == local.model.name { title = "Results" }
+        else if screen == .train { title = "LoRA…" }
+        else { title = screen.map { $0.title + "…" } ?? "Open" }
+        let name = status ? (run?.modelName ?? local.model.name) : local.model.name
+        return Button {
+            local.open(in: store, on: screen)
+            dismiss()
+        } label: {
+            Label(title, systemImage: screen?.symbol ?? "checkmark.circle.fill")
+        }
+        .accessibilityLabel(Text("\(title) · \(name)"))
+    }
+
+    private func row(_ entry: CuratedModel?, _ local: LocalMatch?) -> some View {
+        let model = local?.model
         let id = entry?.id ?? model?.name ?? ""
         let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
         let color = task == .embed ? Theme.Palette.signal : Color.teal
@@ -196,14 +231,8 @@ struct GetModelsSheet: View {
                             ProgressView().controlSize(.small).accessibilityLabel("Downloading and verifying \(id)")
                             Button("Cancel") { transfer.stop() }
                         }
-                    } else if let model {
-                        Button {
-                            store.selectSidebarModel(model)
-                            store.selection = model.canEmbedText ? .embed : model.canServe ? .chat : .inspect
-                            dismiss()
-                        } label: {
-                            Label("Open", systemImage: "checkmark.circle.fill")
-                        }
+                    } else if let local {
+                        openButton(local, on: local.setup)
                     } else if let entry {
                         Button { store.downloadModel(entry) } label: {
                             Label(store.downloadErrors[id] == nil ? "Download" : "Retry", systemImage: "arrow.down.circle")
@@ -223,7 +252,10 @@ struct GetModelsSheet: View {
                             NSPasteboard.general.setString(url.absoluteString, forType: .string)
                         }
                     }
-                    if let model {
+                    if let local, let model {
+                        if local.setup != nil { openButton(local, on: nil) }
+                        if model.canTrain && local.setup != .train { openButton(local, on: .train) }
+                        if model.canQuantize && local.setup != .quantize { openButton(local, on: .quantize) }
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
                         if model.imageEncoder != nil {
                             Button("Compare images") {

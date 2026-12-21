@@ -15,11 +15,17 @@ struct TrainTab: View {
     @State private var scrub: Int?
     @State private var advanced = false
 
+    var displayedRun: LiveRun? {
+        guard let run = store.lastTrain else { return nil }
+        if !run.isActive, let target = store.targetModel, target.canTrain, target.name != run.modelName { return nil }
+        return run
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Create a LoRA").font(Theme.Fonts.screenTitle)
-                if let run = store.lastTrain, let config = run.train {
+                if let run = displayedRun, let config = run.train {
                     progress(run, config)
                 } else if let model = store.targetModel, model.canTrain {
                     setup(model)
@@ -339,7 +345,8 @@ struct TrainTab: View {
     }
 
     @ViewBuilder private var history: some View {
-        let previous = store.runs.filter { $0.kind == .train && $0.startedAt != store.lastTrain?.startedAt }
+        let shown = displayedRun?.startedAt
+        let previous = store.runs.filter { $0.kind == .train && $0.startedAt != shown }
         if !previous.isEmpty {
             Text("Training history").font(Theme.Fonts.bodyStrong)
             LazyVStack(spacing: 10) {

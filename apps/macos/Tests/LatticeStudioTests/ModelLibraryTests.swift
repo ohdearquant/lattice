@@ -151,7 +151,7 @@ final class ModelLibraryTests: XCTestCase {
         let chat = curatedCatalog.filter { !$0.isEmbedding }.map(\.id)
         let text = curatedCatalog.filter(\.isEmbedding).map(\.id)
         let bert = curatedCatalog.filter { $0.purpose == .bert }.map(\.id)
-        for query in ["Train", "Trai", "Quan", "QUANTIZE", "  compare\nIMAGES", "image comparison", "image", "Serve host", "Chat Serve"] {
+        for query in ["Train", "Trai", "LoRA", "Micro-LoRA", "Quan", "QUANTIZE", "  compare\nIMAGES", "image comparison", "image", "Serve host", "Chat Serve"] {
             XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), chat, query)
         }
         for query in ["Serve encoder", "Embeddings serve", "Serve Embed"] {
@@ -165,6 +165,85 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(GetModelsSheet.search("serve images", in: []).catalog.isEmpty)
         XCTAssertTrue(GetModelsSheet.search("Train impossible", in: []).catalog.isEmpty)
         XCTAssertTrue(GetModelsSheet.search("", in: [], filter: .local).catalog.isEmpty)
+    }
+
+    @MainActor
+    func testLibrarySetupUsesLocalCapabilitiesAndNeverStartsAJob() throws {
+        let config = #"{"model_type":"qwen3_5","num_hidden_layers":24}"#
+        let base = try inspect("renamed", config)
+        let other = try inspect("qwen3.5-2b", config.replacingOccurrences(of: "24", with: "32"))
+        let encoder = try inspect("lora-quantize", #"{"model_type":"bert"}"#)
+        let store = AppStore(restoringSession: false)
+        store.models = [base, other, encoder]
+        store.selectSidebarModel(other)
+        store.training.rank = 16
+        let saved = store.training
+        for word in ["Train", "Training", "LoRA", "Micro-LoRA", "micro lora", "microLoRA"] {
+            let rows = GetModelsSheet.search(word, in: store.models).local
+            XCTAssertEqual(rows.map(\.id), [base.id], word)
+            let match = try XCTUnwrap(rows.first)
+            XCTAssertEqual(match.setup, .train, word)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .train)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertEqual(store.chatSelectedModelName, other.name)
+            XCTAssertEqual(store.training, saved)
+            XCTAssertNil(store.liveRun)
+        }
+        for query in ["quantize 2b", "quantization 2b"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first)
+            XCTAssertEqual(match.setup, .quantize)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .quantize)
+            XCTAssertEqual(store.targetModel, other)
+            XCTAssertNil(store.liveRun)
+        }
+        for query in ["renamed", "train quantize", "Trai"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: [base]).local.first)
+            XCTAssertNil(match.setup)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .chat)
+            XCTAssertEqual(store.chatSelectedModelName, base.name)
+        }
+        let row = try XCTUnwrap(GetModelsSheet.search("renamed", in: [base]).local.first)
+        for screen in [Screen.train, .quantize] {
+            row.open(in: store, on: screen)
+            XCTAssertEqual(store.selection, screen)
+            XCTAssertNil(store.liveRun)
+        }
+    }
+
+    @MainActor
+    func testLibraryKeepsTrainingStatusAndCompletedHistory() throws {
+        let config = #"{"model_type":"qwen3_5","num_hidden_layers":24}"#
+        let first = try inspect("first", config)
+        let next = try inspect("next", config)
+        let store = AppStore(restoringSession: false)
+        store.models = [first, next]
+        store.selectSidebarModel(first)
+        let run = LiveRun(kind: .train, modelName: first.name)
+        run.train = store.training
+        XCTAssertTrue(store.begin(run))
+        store.lastTrain = run
+        let match = try XCTUnwrap(GetModelsSheet.search("lora next", in: store.models).local.first)
+        let tab = TrainTab(store: store)
+        for status in [RunStatus.running, .paused] {
+            run.status = status
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .train)
+            XCTAssertEqual(store.targetModel, first)
+            XCTAssertTrue(tab.displayedRun === run)
+            XCTAssertTrue(store.liveRun === run)
+            XCTAssertEqual(run.status, status)
+        }
+        store.finish(run, code: 0)
+        match.open(in: store, on: match.setup)
+        XCTAssertEqual(store.targetModel, next)
+        XCTAssertNil(tab.displayedRun)
+        XCTAssertTrue(store.lastTrain === run)
+        XCTAssertEqual(store.runs.map(\.model), [first.name])
+        store.selectSidebarModel(first)
+        XCTAssertTrue(tab.displayedRun === run)
     }
 
     @MainActor
