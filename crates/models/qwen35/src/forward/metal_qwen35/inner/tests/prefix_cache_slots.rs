@@ -379,6 +379,16 @@ fn cross_turn_cache_invalidated_by_gdn_mode_flip() {
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
     let gen_cfg = cross_turn_test_gen_cfg(13, 2);
 
+    let other = "cde";
+    let ids = tokenizer.tokenize(other);
+    assert_eq!(ids.real_length, 3);
+    state.set_prompt_checkpoint_budget(usize::MAX);
+    assert!(
+        state
+            .store_prompt_checkpoint(&ids.input_ids[..2])
+            .expect("store prefix")
+    );
+
     let first = state
         .generate_streaming_with_prefix_cache(slot_id, "ab", &tokenizer, &gen_cfg, |_, _| true)
         .expect("cache-aware first turn must succeed");
@@ -391,7 +401,11 @@ fn cross_turn_cache_invalidated_by_gdn_mode_flip() {
 
     // Re-asserting the CURRENT mode is a no-op and must keep the entry.
     let current_mode = state.use_gdn_chunked;
+    let stored = state.prompt_checkpoint_stats();
+    assert_eq!(stored.checkpoints, 1);
+    assert!(stored.charged_bytes > 0);
     state.set_gdn_chunked(current_mode);
+    assert_eq!(state.prompt_checkpoint_stats(), stored);
     assert!(
         state.cross_turn_prefix_cache.entry.is_some(),
         "setting the already-active GDN mode must not evict the cache entry"
@@ -399,6 +413,9 @@ fn cross_turn_cache_invalidated_by_gdn_mode_flip() {
 
     // Flipping the mode must evict it outright.
     state.set_gdn_chunked(!current_mode);
+    let cleared = state.prompt_checkpoint_stats();
+    assert_eq!((cleared.checkpoints, cleared.charged_bytes), (0, 0));
+    assert_eq!(cleared.budget_bytes, stored.budget_bytes);
     assert!(
         state.cross_turn_prefix_cache.entry.is_none(),
         "flipping the GDN prefill mode must clear the retained cross-turn entry"
@@ -421,6 +438,14 @@ fn cross_turn_cache_invalidated_by_gdn_mode_flip() {
         lattice_compute::kv_cache::PrefixReuseMode::ExactAppend,
         "an entry saved under the other GDN prefill mode must never be restored via ExactAppend"
     );
+
+    let before = state.prompt_checkpoint_stats();
+    state
+        .generate_streaming(other, &tokenizer, &gen_cfg, |_, _| true)
+        .expect("the old prefix must be prefilled under the new scan");
+    let after = state.prompt_checkpoint_stats();
+    assert_eq!(after.restores, before.restores);
+    assert_eq!(after.misses, before.misses + 1);
 }
 
 /// #462 serve-wiring correctness gate for
