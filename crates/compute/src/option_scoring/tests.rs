@@ -106,6 +106,65 @@ fn single_letter_has_probability_one() {
     assert_eq!(scores.probs, vec![1.0]);
 }
 
+#[test]
+fn token_log_prob_is_the_log_of_the_full_vocabulary_softmax() {
+    let logits = row(40);
+    let reference = reference_softmax(&logits);
+    for target in [0_u32, 7, 23, 39] {
+        let value = token_log_prob(&logits, target).expect("valid row");
+        let expected = reference[target as usize].ln();
+        assert!(
+            (value - expected).abs() < 1e-12,
+            "target {target}: {value} vs {expected}"
+        );
+        assert!(value < 0.0);
+    }
+    let uniform = vec![2.5_f32; 32];
+    let value = token_log_prob(&uniform, 5).expect("valid row");
+    assert!((value + 32_f64.ln()).abs() < 1e-12, "{value}");
+}
+
+#[test]
+fn token_log_prob_is_stable_for_large_logits() {
+    let logits = [1.0e4_f32, 1.0e4 - 1.0, -1.0e4];
+    let top = token_log_prob(&logits, 0).expect("valid row");
+    let expected = -(1.0 + (-1.0_f64).exp()).ln();
+    assert!((top - expected).abs() < 1e-12, "{top} vs {expected}");
+    assert!(token_log_prob(&logits, 2).expect("valid row").is_finite());
+}
+
+#[test]
+fn token_log_prob_is_finite_across_the_whole_f32_range() {
+    let logits = [f32::MAX, -f32::MAX];
+    let low = token_log_prob(&logits, 1).expect("valid row");
+    let expected = -2.0 * f64::from(f32::MAX);
+    assert!(low.is_finite(), "{low}");
+    assert!(
+        ((low - expected) / expected).abs() < 1e-12,
+        "{low} vs {expected}"
+    );
+    assert_eq!(token_log_prob(&logits, 0).expect("valid row"), 0.0);
+}
+
+#[test]
+fn token_log_prob_refuses_an_out_of_range_target_and_a_non_finite_row() {
+    let logits = row(8);
+    match token_log_prob(&logits, 8) {
+        Err(InferenceError::InvalidInput(message)) => assert!(message.contains("out of range")),
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut poisoned = row(8);
+        poisoned[6] = bad;
+        match token_log_prob(&poisoned, 1) {
+            Err(InferenceError::Inference(message)) => {
+                assert!(message.contains("logits[6]"), "{message}");
+            }
+            other => panic!("expected Inference for {bad}, got {other:?}"),
+        }
+    }
+}
+
 fn assert_invalid_input(result: Result<OptionScores, InferenceError>, needle: &str) {
     match result {
         Err(InferenceError::InvalidInput(message)) => {

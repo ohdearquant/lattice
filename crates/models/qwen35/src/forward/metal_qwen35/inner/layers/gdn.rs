@@ -79,7 +79,7 @@ impl MetalQwen35State {
             );
         }
         if let Some(t0) = proj_t0 {
-            prof.projection_us += t0.elapsed().as_micros();
+            prof.projection_ns += t0.elapsed().as_nanos();
         }
 
         // LoRA for in_proj_qkv: accumulates into QKV portion (offset 0) of gdn_qkvz.
@@ -263,7 +263,7 @@ impl MetalQwen35State {
             }
         }
         if let Some(t0) = gdn_t0 {
-            prof.gdn_recurrence_us += t0.elapsed().as_micros();
+            prof.gdn_recurrence_ns += t0.elapsed().as_nanos();
         }
 
         // Output projection — reads norm output from Z portion of fused buffer.
@@ -284,7 +284,7 @@ impl MetalQwen35State {
             );
         }
         if let Some(t0) = out_proj_t0 {
-            prof.projection_us += t0.elapsed().as_micros();
+            prof.projection_ns += t0.elapsed().as_nanos();
         }
 
         // LoRA for out_proj: x is the Z-normed portion of gdn_qkvz (at qkv_d * 4 bytes),

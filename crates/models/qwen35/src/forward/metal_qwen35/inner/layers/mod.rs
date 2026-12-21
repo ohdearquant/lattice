@@ -250,7 +250,7 @@ impl MetalQwen35State {
             hidden as u32,
         );
         if let Some(t0) = mlp_t0 {
-            prof.mlp_us += t0.elapsed().as_micros();
+            prof.mlp_ns += t0.elapsed().as_nanos();
         }
         enc
     }

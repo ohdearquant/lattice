@@ -87,7 +87,7 @@ fn project(
     n: usize,
 ) {
     match copy {
-        Some(weight) => weight.matmul(a, c, m),
+        Some(weight) => weight.matmul_or_rows(rows, a, c, m),
         None => matmul_bt(a, rows, c, m, k, n),
     }
 }
