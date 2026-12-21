@@ -205,6 +205,14 @@ const GENERATE_WORK_TARGETS: &[GenerateWorkTarget] = &[
     },
     GenerateWorkTarget {
         package: ".",
+        path: "examples/bench_prompt_checkpoints.rs",
+        owner: "run",
+        receiver: "metal",
+        method: "generate_streaming_with_cancel",
+        calls: 1,
+    },
+    GenerateWorkTarget {
+        package: ".",
         path: "src/bin/bench_decode_slopefit.rs",
         owner: "run",
         receiver: "metal",
@@ -465,6 +473,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_mps_gemm.rs"),
     (".", "examples/bench_persistent_state.rs"),
     (".", "examples/bench_profile.rs"),
+    (".", "examples/bench_prompt_checkpoints.rs"),
     (".", "examples/bench_pruning.rs"),
     (".", "examples/bench_q4_prefill.rs"),
     (".", "examples/bench_q8_prefill.rs"),

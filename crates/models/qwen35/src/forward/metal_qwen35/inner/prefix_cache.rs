@@ -98,6 +98,9 @@ pub(super) struct MetalCrossTurnPrefixCache {
     /// How the prefix-cache chat entry points render past reasoning blocks. A
     /// setting, not cached state: dropping the entry or the scoring prefix keeps it.
     pub(super) history_reasoning: ChatHistoryReasoning,
+    /// Owned prompt checkpoints (ADR-118). They copy their KV rows, so the
+    /// clears above leave them alone; only an adapter change drops them.
+    pub(super) prompt_checkpoints: super::prompt_checkpoints::PromptCheckpointStore,
 }
 
 /// A prompt prefix prefilled once for several option-scoring prompts: its

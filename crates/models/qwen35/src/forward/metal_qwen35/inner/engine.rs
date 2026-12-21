@@ -1022,13 +1022,14 @@ impl MetalQwen35State {
     /// `false` = serial per-token. Construction reads `LATTICE_GDN_CHUNKED`; this lets
     /// callers (benchmarks, A/B tests) flip the path on a live state without rebuilding.
     ///
-    /// Flipping the mode invalidates any retained cross-turn cache entry: the two
-    /// scans are not bit-exact (measured logit drift up to ~2e-1 at chunk boundaries),
+    /// Switching scans invalidates the cross-turn entry and all owned prompt
+    /// checkpoints. The scans differ numerically (logit drift up to ~2e-1 at chunk boundaries),
     /// so a snapshot produced under one mode must not seed a prefix that the current
     /// mode's full-refill reference would have prefilled differently.
     pub fn set_gdn_chunked(&mut self, enabled: bool) {
         if self.use_gdn_chunked != enabled {
             self.cross_turn_prefix_cache.clear();
+            self.clear_prompt_checkpoints();
         }
         self.use_gdn_chunked = enabled;
     }

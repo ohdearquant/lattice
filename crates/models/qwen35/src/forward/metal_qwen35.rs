@@ -762,6 +762,7 @@ mod inner {
     mod prefill_chunk;
     mod prefix_cache;
     mod prefix_generation;
+    mod prompt_checkpoints;
     mod sampling;
     mod spec_types;
     mod speculative;
@@ -847,6 +848,7 @@ mod inner {
     use prefix_cache::MetalCrossTurnPrefixCache;
     use prefix_cache::MetalGdnCheckpoint;
     pub use prefix_cache::{CachedChatCompletionOutput, CachedGenerateOutput, CrossTurnCacheStats};
+    pub use prompt_checkpoints::{PromptCheckpointRestore, PromptCheckpointStats};
     pub(crate) use sampling::{
         GpuTopkRoute, LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, SamplingRouteEnvironment,
         SamplingRoutePlan, apply_sampling_route_plan, plan_sampling_route, sample_decode_traced,
@@ -2103,8 +2105,8 @@ mod gdn_state_traffic_tests;
 pub use inner::{
     ChatCompletionOutput, HiddenReadbackPathProofSnapshot, LayerImportanceScore, LayerPruningPlan,
     LogitReadbackPathProofSnapshot, LoraLayerData, MetalQwen35State, MoeRoutingTraceRecord,
-    PathProofSnapshot, arm_moe_routing_trace, blend_lora_layer_data, dump_moe_routing_trace_jsonl,
-    take_moe_routing_trace,
+    PathProofSnapshot, PromptCheckpointRestore, PromptCheckpointStats, arm_moe_routing_trace,
+    blend_lora_layer_data, dump_moe_routing_trace_jsonl, take_moe_routing_trace,
 };
 
 /// Existing prefix-cache result used by the version-coupled serving operations.

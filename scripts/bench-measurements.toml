@@ -95,6 +95,7 @@ paths = [
     "crates/inference/examples/bench_mps_gemm.rs",
     "crates/inference/examples/bench_persistent_state.rs",
     "crates/inference/examples/bench_profile.rs",
+    "crates/inference/examples/bench_prompt_checkpoints.rs",
     "crates/inference/examples/bench_pruning.rs",
     "crates/inference/examples/bench_q4_prefill.rs",
     "crates/inference/examples/bench_q8_prefill.rs",

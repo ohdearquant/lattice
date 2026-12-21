@@ -216,6 +216,12 @@ const RECORDS: &[Record] = &[
     },
     Record {
         package: ".",
+        path: "examples/bench_prompt_checkpoints.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Generate]),
+    },
+    Record {
+        package: ".",
         path: "examples/bench_pruning.rs",
         standalone: Some("pruning_lock_contract"),
         status: Status::Selected(&[Owner::State]),
