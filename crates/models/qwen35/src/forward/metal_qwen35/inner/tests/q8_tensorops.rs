@@ -244,3 +244,151 @@ fn gemm_q8_tensorops_model_free_probe() {
     }
     eprintln!("Q8_TENSOROPS_PROBE_PASS cases=14");
 }
+
+// Pre-attention K projection shape of the ten-layer fixture. A signed extremum
+// in each block makes packing recover exactly the chosen half scale and bytes.
+#[test]
+#[ignore = "#3525 compare one Q8 projection on Apple7+ without a checkpoint"]
+fn q8_projection_staging_precision() {
+    use super::super::{build_pipelines, f16_to_f32, f32_to_f16, make_buffer_q8_0};
+    use lattice_arch::qwen35_config::Qwen35Config;
+    use lattice_metal_runtime::scalar;
+
+    const N: usize = 128;
+    const K: usize = 256;
+    const TOL: f32 = 1e-5;
+    let _gpu_guard = gpu_test_lock();
+    let device = Device::system_default().expect("Metal device required");
+    let pipelines = build_pipelines(&device, &Qwen35Config::qwen35_0_8b()).unwrap();
+    let tiled = pipelines.gemm_q8_tiled.as_ref().expect("tiled Q8 required");
+    let queue = device.new_command_queue();
+    eprintln!(
+        "q8_projection device={} scratch={} width={} max_threads={}",
+        device.name(),
+        tiled.static_threadgroup_memory_length(),
+        tiled.thread_execution_width(),
+        tiled.max_total_threads_per_threadgroup()
+    );
+
+    let half = |x| f16_to_f32(f32_to_f16(x));
+    let mut seed = 3525_u32;
+    let mut draw = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 16) % 255) as f32 - 127.0
+    };
+    let x: Vec<_> = (0..K).map(|_| draw() / 73.0).collect();
+    let mut q: Vec<_> = (0..N * K).map(|_| draw()).collect();
+    for q in q.iter_mut().step_by(32) {
+        *q = 127.0_f32.copysign(*q);
+    }
+
+    let (mut full_path, mut half_path) = (true, true);
+    for exact_w in [false, true] {
+        let mut weights = q.clone();
+        for (i, block) in weights.chunks_exact_mut(32).enumerate() {
+            let offset = if exact_w { 0 } else { 1 + i * 47 % 127 };
+            let scale = f16_to_f32(0x0c00 + offset as u16);
+            for w in block {
+                *w *= scale;
+            }
+        }
+        let qw = make_buffer_q8_0(&device, &weights, "q8 projection").unwrap();
+        for exact_x in [false, true] {
+            let value = |x, round| if round { half(x) } else { x };
+            let row: Vec<_> = x.iter().map(|&x| value(x, exact_x)).collect();
+            let reference = |hx, hw| {
+                let dot = |w: &[f32]| {
+                    row.iter()
+                        .zip(w)
+                        .map(|(&a, &b)| f64::from(value(a, hx)) * f64::from(value(b, hw)))
+                        .sum::<f64>() as f32
+                };
+                weights.chunks_exact(K).map(dot).collect::<Vec<_>>()
+            };
+            let reference = [
+                reference(false, false),
+                reference(true, false),
+                reference(false, true),
+                reference(true, true),
+            ];
+            assert!(reference.iter().flatten().all(|x| x.is_finite()));
+            let full = &reference[0];
+            for (rounded, exact) in [(&reference[1], exact_x), (&reference[2], exact_w)] {
+                assert_eq!(max_abs_diff(full, rounded) == 0.0, exact);
+            }
+            // Negate every row except the last so an in-bounds wrong row fails too.
+            let run = |pipeline: &ComputePipelineState, m: usize, tile: bool| {
+                assert_eq!(pipeline.thread_execution_width(), 32);
+                assert!(pipeline.max_total_threads_per_threadgroup() >= 128);
+                let mut x = row.repeat(m);
+                for v in &mut x[..(m - 1) * K] {
+                    *v = -*v;
+                }
+                let input = f32_buf(&device, &x);
+                let init = guarded_output(m, N, N);
+                let output = f32_buf(&device, &init);
+                let command = queue.new_command_buffer();
+                let enc = command.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(pipeline);
+                let (a, b) = if tile { (&qw, &input) } else { (&input, &qw) };
+                enc.set_buffer(0, Some(a), 0);
+                enc.set_buffer(1, Some(b), 0);
+                enc.set_buffer(2, Some(&output), (PREFIX * 4) as u64);
+                let (cols, rows) = if tile { (32, 64) } else { (2, 4) };
+                let arg = if m == 1 {
+                    3
+                } else {
+                    scalar(enc, 3, &(m as u32));
+                    4
+                };
+                scalar(enc, arg, &(N as u32));
+                scalar(enc, arg + 1, &(K as u32));
+                enc.dispatch_thread_groups(
+                    MTLSize::new(N.div_ceil(cols) as u64, m.div_ceil(rows) as u64, 1),
+                    MTLSize::new(32, 4, 1),
+                );
+                enc.end_encoding();
+                command.commit();
+                command.wait_until_completed();
+                assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
+                let storage = read_f32(&output, init.len());
+                assert_output_guards(&storage, m, N, N);
+                let y = &storage[PREFIX..PREFIX + m * N];
+                assert!(y.iter().all(|v| v.is_finite()));
+                let (other, last) = y.split_at((m - 1) * N);
+                for prev in other.chunks_exact(N) {
+                    assert!(
+                        prev.iter().zip(last).all(|(a, b)| a + b == 0.0),
+                        "wrong row at M={m}"
+                    );
+                }
+                last.to_vec()
+            };
+            let gemv = run(&pipelines.gemv_q8, 1, false);
+            assert!(max_abs_diff(&gemv, full) < TOL);
+            let [partial, complete] = [511, 512].map(|m| {
+                let naive = run(&pipelines.gemm_q8, m, false);
+                let tile = run(tiled, m, true);
+                let gaps = reference.each_ref().map(|r| max_abs_diff(&tile, r));
+                let [raw, x16, w16, both] = gaps;
+                let mv = max_abs_diff(&tile, &gemv);
+                let mm = max_abs_diff(&tile, &naive);
+                let control = max_abs_diff(&naive, &gemv);
+                eprintln!(
+                    "q8_row m={m} exact_x={exact_x} exact_w={exact_w} \
+                     raw={raw:.9e} x16={x16:.9e} w16={w16:.9e} both={both:.9e} \
+                     gemv={mv:.9e} naive={mm:.9e} control={control:.9e}"
+                );
+                assert!(control < TOL && max_abs_diff(&naive, full) < TOL);
+                full_path &= raw < TOL && mv < TOL && mm < TOL;
+                half_path &= both < TOL;
+                tile
+            });
+            let cross = max_abs_diff(&partial, &complete);
+            eprintln!("q8_cross exact_x={exact_x} exact_w={exact_w} max={cross:.9e}");
+            assert!(cross < TOL);
+        }
+    }
+    assert_ne!(full_path, half_path, "one consistent staging mode required");
+    eprintln!("q8_projection full={full_path} half={half_path}");
+}
