@@ -10,6 +10,14 @@
 //! autograd leaf, so checking a further gradient (a weight gradient, for
 //! example) is one more `Case::grad` call here and needs no change there.
 //!
+//! The run also writes `cases.txt`, one case directory per line, and the
+//! comparison reads only the cases listed there. The list is written under a
+//! temporary name and moved into place only after every case is written, so an
+//! interrupted run leaves no list and the comparison refuses to start. The
+//! output directory must be new or empty: the dump removes and overwrites
+//! nothing, and an existing entry there stops the run before any case is
+//! written.
+//!
 //! Run:
 //!
 //! ```text
@@ -18,6 +26,7 @@
 //! ```
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use lattice_arch::qwen35_config::Qwen35Config;
@@ -28,6 +37,11 @@ use lattice_backward::ops::{
 };
 use lattice_backward::tape::{rms_norm_forward, swiglu_forward};
 use lattice_compute::attention::gdn::GatedDeltaNetWeights;
+
+/// The list of the case directories one run wrote, in the output directory.
+const MANIFEST: &str = "cases.txt";
+/// The list while the run is still writing cases.
+const PARTIAL_MANIFEST: &str = "cases.txt.partial";
 
 struct Rng(u64);
 
@@ -74,7 +88,15 @@ fn write_f32(path: PathBuf, data: &[f32]) {
 impl Case {
     fn new(root: &std::path::Path, name: &str, op: &'static str) -> Self {
         let dir = root.join(name);
-        fs::create_dir_all(&dir).expect("create case directory");
+        if let Err(error) = fs::create_dir(&dir) {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                panic!(
+                    "case directory {} already exists; the dump removes nothing, so point E2_PARITY_OUT at a new or empty directory",
+                    dir.display()
+                );
+            }
+            panic!("cannot create case directory {}: {error}", dir.display());
+        }
         Self {
             dir,
             op,
@@ -178,6 +200,22 @@ impl Case {
             self.intermediates.join(", "),
         );
         fs::write(self.dir.join("meta.json"), meta).expect("write meta.json");
+        let name = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("case directory name");
+        let manifest = self
+            .dir
+            .parent()
+            .expect("case directory has a parent")
+            .join(PARTIAL_MANIFEST);
+        let mut list = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest)
+            .expect("open the case list");
+        writeln!(list, "{name}").expect("write the case list");
     }
 }
 
@@ -551,6 +589,7 @@ fn dump_gdn(root: &std::path::Path, rng: &mut Rng) {
 fn dump_backward_parity_cases() {
     let root = output_root();
     fs::create_dir_all(&root).expect("create output root");
+    require_empty(&root);
     let mut rng = Rng::new(20_261_219);
     dump_linear(&root, &mut rng);
     dump_lora(&root, &mut rng);
@@ -560,5 +599,84 @@ fn dump_backward_parity_cases() {
     dump_cross_entropy(&root, &mut rng);
     dump_gqa(&root, &mut rng);
     dump_gdn(&root, &mut rng);
+    fs::rename(root.join(PARTIAL_MANIFEST), root.join(MANIFEST)).expect("publish the case list");
     println!("e2 parity cases written to {}", root.display());
+}
+
+/// Stops the run when `root` already holds anything, so no earlier file is
+/// ever replaced or mixed with this run's cases.
+fn require_empty(root: &std::path::Path) {
+    let entry = fs::read_dir(root)
+        .expect("read the output directory")
+        .next();
+    assert!(
+        entry.is_none(),
+        "{} is not empty; the dump writes only into a new or empty directory and removes nothing",
+        root.display()
+    );
+}
+
+fn scratch_root(test: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("e2_parity_dump_tests")
+        .join(test);
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("clear the scratch root");
+    }
+    fs::create_dir_all(&root).expect("create the scratch root");
+    root
+}
+
+#[test]
+fn an_existing_directory_stops_the_run_and_keeps_its_contents() {
+    let root = scratch_root("foreign");
+    let foreign = root.join("linear");
+    fs::create_dir(&foreign).unwrap();
+    // No file inside a directory can show who created it, so none is trusted.
+    fs::write(foreign.join(".e2_parity_case"), b"").unwrap();
+    fs::write(foreign.join("meta.json"), b"{}").unwrap();
+    fs::write(foreign.join("notes.txt"), b"keep").unwrap();
+    let attempt = std::panic::catch_unwind(|| Case::new(&root, "linear", "linear"));
+    assert!(attempt.is_err(), "an existing directory must stop the run");
+    assert_eq!(fs::read(foreign.join("notes.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read(foreign.join("meta.json")).unwrap(), b"{}");
+}
+
+#[test]
+fn a_case_directory_from_an_earlier_run_is_not_replaced() {
+    let root = scratch_root("rerun");
+    let first = Case::new(&root, "linear", "linear");
+    fs::write(first.dir.join("stale.f32"), b"old").unwrap();
+    let attempt = std::panic::catch_unwind(|| Case::new(&root, "linear", "linear"));
+    assert!(
+        attempt.is_err(),
+        "a second case of the same name must stop the run"
+    );
+    assert_eq!(fs::read(first.dir.join("stale.f32")).unwrap(), b"old");
+}
+
+#[test]
+fn a_non_empty_output_directory_stops_the_run() {
+    let root = scratch_root("nonempty");
+    fs::write(root.join("cases.txt"), b"keep\n").unwrap();
+    assert!(std::panic::catch_unwind(|| require_empty(&root)).is_err());
+    assert_eq!(fs::read(root.join("cases.txt")).unwrap(), b"keep\n");
+    require_empty(&scratch_root("empty"));
+}
+
+#[test]
+fn a_finished_case_is_listed_only_under_the_temporary_name() {
+    let root = scratch_root("partial");
+    let mut case = Case::new(&root, "linear", "linear");
+    case.input("x", &[1.0, 2.0], &[2]);
+    case.grad("x", &[0.5, 0.5]);
+    case.finish();
+    assert!(
+        !root.join(MANIFEST).exists(),
+        "an unfinished run must leave no case list"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(PARTIAL_MANIFEST)).unwrap(),
+        "linear\n"
+    );
 }
