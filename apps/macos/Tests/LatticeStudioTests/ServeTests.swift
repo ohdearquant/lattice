@@ -95,6 +95,103 @@ private class LocalProtocol: URLProtocol {
                   dtype: "F32", sizeBytes: 1, fileCount: 2, hasTokenizer: true, isEmbedding: true)
     }
 
+    private func openServe(_ query: String, in store: AppStore) throws {
+        let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first, query)
+        XCTAssertEqual(match.setup, .serve, query)
+        match.open(in: store, on: match.setup)
+        XCTAssertEqual(store.selection, .serve, query)
+    }
+
+    func testServeSearchSelectsLocalEncoderWithoutStarting() throws {
+        let store = AppStore(restoringSession: false)
+        let bert = encoder("bge-small-en-v1.5")
+        store.models = [base, encoder("embeddinggemma-2"), bert]
+        store.serve = ServeController(environment: ["LATTICE_SERVE_EMBEDDING_MODEL": "other"]) { _ in
+            XCTFail("Opening setup must not launch a server")
+            return nil
+        }
+        for query in ["SERVE encoder", "embeddings serve", "Serve BGE"] {
+            store.serveEncoderID = nil
+            try openServe(query, in: store)
+            let tab = ServeTab(store: store)
+            XCTAssertEqual(tab.encoder, bert)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertNil(tab.setupIssue)
+        }
+        for query in ["Serv", "Embed", "Serve Quantize"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first, query)
+            XCTAssertNil(match.setup, query)
+        }
+        XCTAssertTrue(GetModelsSheet.search("serve embeddinggemma", in: store.models).local.isEmpty)
+    }
+
+    private var otherChat: ModelInfo {
+        var other = base
+        other.name = "other"
+        other.path = URL(fileURLWithPath: "/tmp/other")
+        return other
+    }
+
+    func testServeEncoderKeepsTheWorkingOrLastChatModel() throws {
+        let store = AppStore(restoringSession: false)
+        let other = otherChat
+        let bert = encoder("multilingual-e5-small")
+        store.models = [base, other, bert]
+        store.selectSidebarModel(other)
+        store.use(base, on: .inspect)
+        try openServe("serve e5", in: store)
+        XCTAssertEqual(store.targetModel, base)
+        XCTAssertEqual(store.chatSelectedModelName, other.name)
+        store.selectSidebarModel(bert)
+        try openServe("serve e5", in: store)
+        XCTAssertEqual(store.targetModel, other)
+        try openServe("serve qwen", in: store)
+        XCTAssertEqual(store.targetModel, base)
+        XCTAssertEqual(store.serveEncoderID, bert.id)
+    }
+
+    func testServeSearchShowsStatusWhileStartingOrReady() throws {
+        let child = RunHandle()
+        let serve = daemon(child)
+        defer { serve.stop() }
+        let store = AppStore(restoringSession: false)
+        let original = encoder("bge-small-en-v1.5")
+        store.models = [base, otherChat, original, encoder("multilingual-e5-base")]
+        store.serve = serve
+        store.serveEncoderID = original.id
+        XCTAssertTrue(serve.start(model: base, embedding: original))
+        for ready in [false, true] {
+            if ready { child.onEvent?(.ready) }
+            try openServe("serve e5", in: store)
+            try openServe("serve other", in: store)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertTrue(serve.isRunning)
+            XCTAssertEqual(serve.isReady, ready)
+            XCTAssertEqual(serve.servingModelPath, base.path)
+            XCTAssertEqual(serve.servingEncoderPath, original.path)
+            XCTAssertEqual(store.serveEncoderID, original.id)
+        }
+    }
+
+    func testServeSetupExplainsMissingChatModelAndMissingEncoder() throws {
+        let store = AppStore(restoringSession: false)
+        let bert = encoder("all-minilm-l6-v2")
+        store.models = [bert]
+        try openServe("serve", in: store)
+        let tab = ServeTab(store: store)
+        XCTAssertEqual(tab.encoder, bert)
+        XCTAssertEqual(tab.setupIssue, "Add a chat model from the model library to start.")
+        store.models = [base, bert]
+        XCTAssertNil(tab.setupIssue)
+        store.models[1].hasTokenizer = false
+        XCTAssertNil(tab.encoder)
+        XCTAssertTrue(try XCTUnwrap(tab.setupIssue).contains("unavailable"))
+        store.models = [base]
+        XCTAssertNotNil(tab.setupIssue)
+        store.serveEncoderID = nil
+        XCTAssertNil(tab.setupIssue)
+    }
+
     func testOnlyLocalBertEncodersLaunchOnLoopback() {
         let embedding = encoder("bge-small-en-v1.5")
         let decoders = ["embeddinggemma-2", "qwen3-embedding-0.6b", "qwen3-embedding-4b"]

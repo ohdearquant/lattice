@@ -76,6 +76,7 @@ final class AppStore {
     /// and shared here so SwiftUI surfaces — runtime telemetry, the Serve tab — observe its
     /// live state. Wired in ContentView.onAppear; nil until then.
     var serve: ServeController?
+    var serveEncoderID: String?
 
     var modelCachePath: String { LatticeBridge.modelCacheDir.path }
     var repoRootPath: String? { LatticeBridge.repoRoot?.path }
@@ -360,10 +361,17 @@ final class AppStore {
     // The effective target a screen should drive: explicit working model, else the default.
     var targetModel: ModelInfo? { workingModel ?? defaultModel }
 
-    /// Navigate to `screen` with `model` pre-selected as the working target.
     func use(_ model: ModelInfo, on screen: Screen) {
-        workingModel = model
-        selection = screen
+        defer { selection = screen }
+        if screen == .serve && serveDisplayRunning { return }
+        if screen == .serve && model.canServeEmbeddings {
+            serveEncoderID = model.id
+            if workingModel?.canServe != true {
+                workingModel = models.first { $0.name == chatSelectedModelName && $0.canServe }
+            }
+        } else {
+            workingModel = model
+        }
     }
 
     /// Keep the working model and Chat target in sync when the model supports Chat.

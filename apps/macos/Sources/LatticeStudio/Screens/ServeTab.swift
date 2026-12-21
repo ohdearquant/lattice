@@ -13,7 +13,6 @@ import AppKit
 struct ServeTab: View {
     @Bindable var store: AppStore
 
-    @State private var encoderID: String?
     @State private var route: ServeRoute = .health
     @State private var prompt = "What makes an embedding useful?"
     @State private var yesNo = false
@@ -26,8 +25,21 @@ struct ServeTab: View {
         return target
     }
 
-    private var encoders: [ModelInfo] { store.models.filter(\.canServeEmbeddings) }
-    private var encoder: ModelInfo? { encoders.first { $0.id == encoderID } }
+    var encoder: ModelInfo? {
+        guard let id = store.serveEncoderID else { return nil }
+        return store.models.first { $0.id == id && $0.canServeEmbeddings }
+    }
+
+    var setupIssue: String? {
+        if store.serveEncoderID != nil && encoder == nil {
+            return "The selected encoder is unavailable. Choose another option under Embeddings."
+        }
+        guard selected == nil else { return nil }
+        return store.models.contains(where: \.canServe)
+            ? "Choose a chat model in the sidebar to start."
+            : "Add a chat model from the model library to start."
+    }
+
     private var adapters: [AdapterInfo] {
         store.models.first { $0.path == store.serve?.servingModelPath }?.chatAdapters ?? []
     }
@@ -120,9 +132,6 @@ struct ServeTab: View {
             adapterID = nil
             residentID = nil
         }
-        .onChange(of: encoders.map(\.id)) { _, ids in
-            if let encoderID, !ids.contains(encoderID) { self.encoderID = nil }
-        }
         .onChange(of: store.serve?.residents) { _, _ in residentID = nil }
     }
 
@@ -193,25 +202,31 @@ struct ServeTab: View {
             } else {
                 if let selected {
                     Label(selected.name, systemImage: "cube")
-                } else {
-                    Text("Choose a chat model in the sidebar to start.")
                 }
-                Picker("Embeddings", selection: $encoderID) {
+                if let issue = setupIssue {
+                    Text(issue)
+                    if selected == nil { Button("Open model library") { store.getModelsPresented = true } }
+                }
+                let encoders = store.models.filter(\.canServeEmbeddings)
+                Picker("Embeddings", selection: $store.serveEncoderID) {
+                    if let id = store.serveEncoderID, encoder == nil {
+                        Text("Unavailable").tag(Optional(id))
+                    }
                     Text(store.serve?.environmentEncoder.map { "Environment · \($0)" } ?? "Off").tag(String?.none)
                     ForEach(encoders) { Text($0.name).tag(Optional($0.id)) }
                 }
-                .disabled(encoders.isEmpty)
-                if encoderID == nil, store.serve?.environmentEncoder != nil {
+                .disabled(encoders.isEmpty && store.serveEncoderID == nil)
+                if store.serveEncoderID == nil, store.serve?.environmentEncoder != nil {
                     Text("Using LATTICE_SERVE_EMBEDDING_MODEL. Choose a local encoder to override it.")
                         .foregroundStyle(Theme.Palette.textTertiary)
-                } else if encoders.isEmpty {
+                } else if encoders.isEmpty && selected != nil {
                     Button("Get a BERT encoder") { store.getModelsPresented = true }
                 }
                 Button("Start Server") {
-                    if let selected { store.serve?.start(model: selected, embedding: encoder) }
+                    if let selected, setupIssue == nil { store.serve?.start(model: selected, embedding: encoder) }
                 }
                 .buttonStyle(LatticePrimaryButtonStyle())
-                .disabled(selected == nil || store.serve == nil || (encoderID != nil && encoder == nil))
+                .disabled(setupIssue != nil || store.serve == nil)
                 if let error = store.serve?.lastError {
                     Text(verbatim: error).foregroundStyle(Theme.Palette.crimson).textSelection(.enabled)
                 }

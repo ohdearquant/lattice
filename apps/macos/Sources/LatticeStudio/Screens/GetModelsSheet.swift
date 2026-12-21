@@ -69,7 +69,12 @@ struct GetModelsSheet: View {
         let serving = words.contains { $0.key == "serve" }
         let train = words.contains { ModelInfo.trainingWords.contains($0.key) }
         let quantize = words.contains { ModelInfo.quantizationWords.contains($0.key) }
-        let setup: Screen? = train == quantize ? nil : train ? .train : .quantize
+        let setup: Screen? = switch (serving, train, quantize) {
+        case (true, false, false): .serve
+        case (false, true, false): .train
+        case (false, false, true): .quantize
+        default: nil
+        }
 
         func includes(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
             let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
@@ -177,13 +182,16 @@ struct GetModelsSheet: View {
 
     private func openButton(_ local: LocalMatch, on screen: Screen?) -> some View {
         let run = screen == .train ? store.lastTrain : nil
+        let serving = screen == .serve && store.serveDisplayRunning
         let status = run?.isActive == true
         let title: String
-        if status { title = "Status" }
+        if serving { title = "Server status" }
+        else if status { title = "Status" }
         else if run?.modelName == local.model.name { title = "Results" }
         else if screen == .train { title = "LoRA…" }
         else { title = screen.map { $0.title + "…" } ?? "Open" }
-        let name = status ? (run?.modelName ?? local.model.name) : local.model.name
+        let active = serving ? store.serveDisplayServingModel : (status ? run?.modelName : nil)
+        let name = active ?? local.model.name
         return Button {
             local.open(in: store, on: screen)
             dismiss()
@@ -254,6 +262,9 @@ struct GetModelsSheet: View {
                     }
                     if let local, let model {
                         if local.setup != nil { openButton(local, on: nil) }
+                        if local.setup != .serve && (model.canServe || model.canServeEmbeddings) {
+                            openButton(local, on: .serve)
+                        }
                         if model.canTrain && local.setup != .train { openButton(local, on: .train) }
                         if model.canQuantize && local.setup != .quantize { openButton(local, on: .quantize) }
                         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.path]) }
