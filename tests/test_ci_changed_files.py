@@ -1389,12 +1389,9 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertCountEqual(output.splitlines(), [f"code={code}", f"harness={harness}"])
             base = head
-
         self._git("mv", runbook, "docs/moved.md")
         self._git("commit", "-qm", "move runbook")
-        result, output = self._run_filter(
-            _CI_WORKFLOW, base, self._git("rev-parse", "HEAD"), event="merge_group"
-        )
+        result, output = self._run_filter(_CI_WORKFLOW, base, self._git("rev-parse", "HEAD"), event="merge_group")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertCountEqual(output.splitlines(), ["code=false", "harness=true"])
         head = self._commit("src/lib.rs", "mixed change")
@@ -2295,10 +2292,7 @@ class RequiredGateSelectorTests(unittest.TestCase):
         job = "decode-harness-unit-tests"
         spec = yaml.safe_load(_CI_WORKFLOW.read_text())["jobs"][job]
         self.assertEqual(spec["needs"], "changes")
-        self.assertEqual(
-            spec["if"],
-            "needs.changes.outputs.code == 'true' || needs.changes.outputs.harness == 'true'",
-        )
+        self.assertEqual(spec["if"], "needs.changes.outputs.code == 'true' || needs.changes.outputs.harness == 'true'")
         for code in ("true", "false"):
             for harness in ("true", "false"):
                 selectors = {"code": code, "harness": harness}
@@ -2309,9 +2303,7 @@ class RequiredGateSelectorTests(unittest.TestCase):
                         passes = status == "success" or (not required and status == "skipped")
                         self.assertEqual(result.returncode == 0, passes)
                 if code == "false":
-                    result = _run_required_gate(
-                        _CI_WORKFLOW, "ci-gate", selectors, {"docs-lint": "skipped"}
-                    )
+                    result = _run_required_gate(_CI_WORKFLOW, "ci-gate", selectors, {"docs-lint": "skipped"})
                     self.assertNotEqual(result.returncode, 0)
 
     def test_required_gates_reject_missing_selector_outputs(self) -> None:
