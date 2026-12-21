@@ -17,7 +17,7 @@
 use crate::attention::gdn::{
     GatedDeltaNetState, GatedDeltaNetWeights, gated_rms_norm, l2_normalize_vec, sigmoid, softplus,
 };
-use crate::attention::gdn_fused::GatedDeltaNetFusedScratch;
+use crate::attention::gdn_fused::{GatedDeltaNetFusedScratch, conv1d_silu_fused};
 use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace};
 use crate::forward::neon::{matmul_q8_neon_into, pack_weights_q8};
 use crate::generation::{GenerateConfig, GenerateOutput};
@@ -473,28 +473,14 @@ fn gdn_step_q8_neon(
     }
 
     // 2. Causal depthwise conv1d + SiLU
-    let conv_dim = weights.conv_dim;
-    let buf_len = kernel_size - 1;
-    for ch in 0..conv_dim {
-        let qkv_ch = gdn_scratch.qkv_proj[ch];
-        let buf_start = ch * buf_len;
-        for j in 0..buf_len.saturating_sub(1) {
-            state.conv_buffer[buf_start + j] = state.conv_buffer[buf_start + j + 1];
-        }
-        if buf_len > 0 {
-            state.conv_buffer[buf_start + buf_len - 1] = qkv_ch;
-        }
-
-        let mut acc =
-            gdn_scratch.qkv_proj[ch] * weights.conv1d_weight[ch * kernel_size + kernel_size - 1];
-        for k in 0..buf_len {
-            acc += state.conv_buffer[buf_start + k] * weights.conv1d_weight[ch * kernel_size + k];
-        }
-
-        // SiLU
-        let sig = 1.0 / (1.0 + (-acc).exp());
-        gdn_scratch.conv_output[ch] = acc * sig;
-    }
+    conv1d_silu_fused(
+        &gdn_scratch.qkv_proj[..qkv_dim],
+        &mut state.conv_buffer,
+        &weights.conv1d_weight,
+        &mut gdn_scratch.conv_output[..qkv_dim],
+        weights.conv_dim,
+        kernel_size,
+    );
 
     // 3-7. Per-head recurrence — no local Vec allocations
     let q_total = num_heads * key_dim;
