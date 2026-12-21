@@ -1,3 +1,4 @@
+use super::step::DecodeEncoder;
 use super::*;
 
 pub(super) fn decode_partial_uses_gqa4(num_q_heads: u32, num_kv_heads: u32) -> bool {
@@ -98,7 +99,7 @@ impl MetalQwen35State {
     /// Uses int8 × f32 direct multiply + simd_sum — no dequantization step.
     fn dispatch_matmul_q8(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,       // activation [M,K] float (M=1 for decode)
         qw: &Q4WeightBuf, // Q8_0 packed weights [N, K/32 * 34]
         y: &Buffer,       // output [M,N] float
@@ -122,7 +123,7 @@ impl MetalQwen35State {
     /// M=1 uses GEMV (decode hot path), M>1 uses GEMM (batch prefill).
     fn dispatch_gemm_q8(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         x_offset: u64, // byte offset into x
         qw: &Q4WeightBuf,
@@ -183,7 +184,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_matmul_q4(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,       // activation [1,K] float
         qw: &Q4WeightBuf, // Q4 packed weights [N, (K/32) * 20]; payload at qw.payload_offset
         y: &Buffer,       // output [1,N] float
@@ -205,7 +206,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_gemm_q4(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         x_offset: u64,
         qw: &Q4WeightBuf,
@@ -266,7 +267,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_matmul(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         qw: &Q4WeightBuf,
         y: &Buffer,
@@ -542,7 +543,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_gemm(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         x_offset: u64,
         qw: &Q4WeightBuf,
@@ -560,7 +561,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_rms_norm(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         gamma: &Buffer,
         row_len: u32,
@@ -579,7 +580,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_per_head_rms_norm(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         gamma: &Buffer,
         num_heads: u32,
@@ -606,7 +607,7 @@ impl MetalQwen35State {
     /// `cpu_f16::full_attention_step_f16`'s `mrope_cos_sin` parameter.
     pub(super) fn dispatch_partial_rope(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         num_heads: u32,
         head_dim: u32,
@@ -635,9 +636,9 @@ impl MetalQwen35State {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn dispatch_decode_attention(
+    pub(super) fn dispatch_decode_attention<E: DecodeEncoder>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: E,
         k_cache: &Buffer,
         v_cache: &Buffer,
         cache_len: u32,
@@ -663,7 +664,7 @@ impl MetalQwen35State {
         let kv_f16 = self.use_kv_f16;
 
         // Common buffer setup (same layout for both direct and partial kernels)
-        let set_common_bufs = |enc: &ComputeCommandEncoderRef, out_or_partials: &Buffer| {
+        let set_common_bufs = |enc: E, out_or_partials: &Buffer| {
             enc.set_buffer(0, Some(&self.session.activations.q_separated), 0);
             enc.set_buffer(1, Some(k_cache), 0);
             enc.set_buffer(2, Some(v_cache), 0);
@@ -743,7 +744,7 @@ impl MetalQwen35State {
         }
     }
 
-    pub(super) fn dispatch_sigmoid_gate(&self, enc: &ComputeCommandEncoderRef, count: u32) {
+    pub(super) fn dispatch_sigmoid_gate(&self, enc: impl DecodeEncoder, count: u32) {
         enc.set_compute_pipeline_state(&self.engine.pipelines.sigmoid_gate);
         enc.set_buffer(0, Some(&self.session.activations.attn_out), 0);
         enc.set_buffer(1, Some(&self.session.activations.gate_z), 0);
@@ -757,7 +758,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_scatter_q_gate(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         num_heads: u32,
         head_dim: u32,
     ) {
@@ -957,7 +958,7 @@ impl MetalQwen35State {
     // Dense decode fused: data[0..count] = silu(data[0..count]) * data[count..2*count]
     pub(super) fn dispatch_silu_mul_fused(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         data: &Buffer,
         count: u32,
     ) {
@@ -1140,7 +1141,7 @@ impl MetalQwen35State {
 
     pub(super) fn dispatch_copy(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         src: &Buffer,
         dst: &Buffer,
         count: u32,
@@ -1180,7 +1181,7 @@ impl MetalQwen35State {
     /// offset `dst_offset`. Selects the f16 narrowing kernel when `use_kv_f16` is set.
     pub(super) fn dispatch_copy_offset_kv(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         src: &Buffer,
         dst: &Buffer,
         count: u32,
@@ -1212,7 +1213,7 @@ impl MetalQwen35State {
     /// Replaces 4 dispatches (copy+add+copy+rms_norm) with 1.
     pub(super) fn dispatch_fused_residual_add_norm(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         base: &Buffer,
         delta: &Buffer,
         residual_out: &Buffer,
@@ -1237,7 +1238,7 @@ impl MetalQwen35State {
     /// and normalizes `src` in-place.  Replaces `dispatch_copy` + `dispatch_rms_norm`.
     pub(super) fn dispatch_copy_and_rms_norm(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         src: &Buffer,
         residual_out: &Buffer,
         gamma: &Buffer,
@@ -1309,7 +1310,7 @@ impl MetalQwen35State {
     /// Replaces `dispatch_add` + `dispatch_copy`.
     pub(super) fn dispatch_add_and_copy(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         src: &Buffer,
         residual: &Buffer,
         dst: &Buffer,
@@ -1358,7 +1359,7 @@ impl MetalQwen35State {
     /// Returns the candidate-group count (Stage 2's `candidate_groups`).
     pub(super) fn dispatch_lm_head_block_stage1_enc(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         cfg: &Qwen35Config,
         hidden_offset: u64,
         local_k: u32,
@@ -1420,7 +1421,7 @@ impl MetalQwen35State {
     /// `topk_scratch_a`, 1 for `topk_scratch_b`.
     pub(super) fn dispatch_block_topk_merge_enc(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         candidate_groups: u32,
         local_k: u32,
     ) -> u8 {
@@ -1476,12 +1477,7 @@ impl MetalQwen35State {
     ///
     /// Returns 0 if the final result is in `topk_scratch_a`, 1 for `topk_scratch_b`.
     /// The caller reads from that buffer after `wait_until_completed()`.
-    pub(super) fn dispatch_topk_enc(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        vocab_size: u32,
-        k: u32,
-    ) -> u8 {
+    pub(super) fn dispatch_topk_enc(&self, enc: impl DecodeEncoder, vocab_size: u32, k: u32) -> u8 {
         // compact_route must be set before dispatch; CpuFallback means compact_topk=0.
         debug_assert!(
             self.session.compact_route != GpuTopkRoute::CpuFallback,

@@ -1,3 +1,4 @@
+use super::super::step::DecodeEncoder;
 use super::super::*;
 
 impl MetalQwen35State {
@@ -9,7 +10,7 @@ impl MetalQwen35State {
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn encode_gqa_layer(
         &mut self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         compact_idx: usize,
         full_idx: usize,
         position: usize,

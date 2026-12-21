@@ -1053,6 +1053,29 @@ fn real_q4_scoring_state(context: &str) -> Option<MetalQwen35State> {
     )
 }
 
+#[test]
+#[ignore = "requires Metal and Qwen3.5-0.8B Q4, run with LATTICE_DECODE_PROFILE=1 and unset"]
+fn decode_profile_counts_one_full_logits_step() {
+    let _gpu = gpu_test_lock();
+    let mut state = real_q4_scoring_state("decode_profile_counts_one_full_logits_step")
+        .expect("needs Qwen3.5-0.8B Q4 and a Metal device");
+    state.session.mtp = None;
+    assert_eq!(state.engine.config.num_active_linear_attention_layers(), 18);
+    assert_eq!(state.engine.config.num_active_full_attention_layers(), 6);
+
+    // GDN: save/norm, QKVZ, conv, keys, sharded recurrence, norm/SiLU, output.
+    // GQA: save/norm, 3 projections, scatter, 2 norms, 2 RoPE, 2 KV writes,
+    // direct attention, gate, output projection, copy.
+    // Dense: residual/norm, gate/up, SiLU, down, add/copy. Head: norm, logits.
+    // Loaded MTP adds a hidden copy (339). Partitioned attention adds 6 reductions.
+    // Fused GDN replaces three kernels with one per linear layer, saving 36 dispatches.
+    const DISPATCHES: usize = 18 * 7 + 6 * 15 + 24 * 5 + 2;
+    let step = state.forward_step_inner(1, 0, false, crate::forward::signpost::Scope::Decode);
+    assert_eq!(step.logits.len(), state.engine.config.vocab_size);
+    let enabled = lattice_model_io::env_switch_enabled("LATTICE_DECODE_PROFILE");
+    assert_eq!(step.dispatches, enabled.then_some(DISPATCHES));
+}
+
 /// On the real checkpoint, whose linear-attention layers reach the logits, a row that
 /// continues a kept prefix ending on the chunk grid by two or more tokens gets the whole
 /// prompt's scores bit for bit, suffixes longer than a prefill chunk included; a prefix that

@@ -8,6 +8,47 @@ use super::{
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 use std::sync::atomic::Ordering;
 
+// The ordinary encoder stays a bare Metal reference. Only the split profile
+// path wraps it, so replacement encoders can share one tally for this step.
+pub(super) trait DecodeEncoder:
+    Copy + std::ops::Deref<Target = ComputeCommandEncoderRef>
+{
+    #[inline]
+    fn dispatch_target(&self) -> &ComputeCommandEncoderRef {
+        self
+    }
+
+    #[inline]
+    fn dispatch_threads(self, grid: MTLSize, group: MTLSize) {
+        ComputeCommandEncoderRef::dispatch_threads(self.dispatch_target(), grid, group);
+    }
+
+    #[inline]
+    fn dispatch_thread_groups(self, grid: MTLSize, group: MTLSize) {
+        ComputeCommandEncoderRef::dispatch_thread_groups(self.dispatch_target(), grid, group);
+    }
+}
+
+impl DecodeEncoder for &ComputeCommandEncoderRef {}
+
+#[derive(Clone, Copy)]
+struct ProfiledEncoder<'a>(&'a ComputeCommandEncoderRef, &'a std::cell::Cell<usize>);
+
+impl std::ops::Deref for ProfiledEncoder<'_> {
+    type Target = ComputeCommandEncoderRef;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl DecodeEncoder for ProfiledEncoder<'_> {
+    fn dispatch_target(&self) -> &ComputeCommandEncoderRef {
+        self.1.set(self.1.get() + 1);
+        self.0
+    }
+}
+
 impl MetalQwen35State {
     /// Internal single-token forward step.
     ///
@@ -321,6 +362,7 @@ impl MetalQwen35State {
         let queue = self.engine.queue.clone();
 
         if decode_profiling {
+            let dispatches = std::cell::Cell::new(0);
             // Per-group command-buffer split path (LATTICE_DECODE_PROFILE=1).
             // Each layer gets its own command buffer committed and waited before the next.
             // GPU time = Instant::now() wraps commit()+wait_until_completed() per layer.
@@ -341,7 +383,8 @@ impl MetalQwen35State {
                 let layer_cmd = unsafe {
                     &*(self.engine.queue.new_command_buffer() as *const metal::CommandBufferRef)
                 };
-                let layer_enc = layer_cmd.new_compute_command_encoder();
+                let layer_enc =
+                    ProfiledEncoder(layer_cmd.new_compute_command_encoder(), &dispatches);
                 if is_linear {
                     // Mixer-only (no MLP): measures pure GDN recurrence cost.
                     let gdn_dispatches_this_layer = self.encode_gdn_layer(
@@ -408,7 +451,7 @@ impl MetalQwen35State {
                     prof.gpu_gqa_attn_us += t_attn.elapsed().as_micros();
                 }
                 let mut mlp_cmd = queue.new_command_buffer();
-                let mlp_enc = mlp_cmd.new_compute_command_encoder();
+                let mlp_enc = ProfiledEncoder(mlp_cmd.new_compute_command_encoder(), &dispatches);
                 let mut norm_gpu_us = 0;
                 let mlp_enc = self.encode_mlp_block(
                     mlp_enc,
@@ -438,7 +481,7 @@ impl MetalQwen35State {
                         norm_gpu_us += t_norm.elapsed().as_micros();
                         let next_cmd = queue.new_command_buffer();
                         mlp_cmd = next_cmd;
-                        next_cmd.new_compute_command_encoder()
+                        ProfiledEncoder(next_cmd.new_compute_command_encoder(), &dispatches)
                     },
                 );
                 mlp_enc.end_encoding();
@@ -466,7 +509,7 @@ impl MetalQwen35State {
             let head_cmd = unsafe {
                 &*(self.engine.queue.new_command_buffer() as *const metal::CommandBufferRef)
             };
-            let head_enc = head_cmd.new_compute_command_encoder();
+            let head_enc = ProfiledEncoder(head_cmd.new_compute_command_encoder(), &dispatches);
             let topk_which_inner = if run_head {
                 self.encode_final_head(head_enc, &cfg, capture_hidden, &mut prof, profiling)
             } else {
@@ -503,7 +546,10 @@ impl MetalQwen35State {
                     v as f64 / total_gpu_us as f64 * 100.0
                 }
             };
-            eprintln!("[DECODE_PROFILE] step {position}: total_gpu_us={total_gpu_us}");
+            let dispatches = dispatches.get();
+            eprintln!(
+                "[DECODE_PROFILE] step {position}: total_gpu_us={total_gpu_us} dispatches={dispatches}"
+            );
             eprintln!(
                 "  gdn_mixer:   {:>8} µs  ({:5.1}%)  [18 GDN layers: norm+in_proj+conv1d+recurrence+out_proj (no MLP)]",
                 prof.gpu_gdn_mixer_us,
@@ -626,6 +672,8 @@ impl MetalQwen35State {
             self.session.kv_cache.seq_len += 1;
 
             return MetalStepOutput {
+                #[cfg(test)]
+                dispatches: Some(dispatches),
                 logits,
                 pre_final_hidden,
                 _signpost_step,
@@ -891,6 +939,8 @@ impl MetalQwen35State {
         self.session.kv_cache.seq_len += 1;
 
         MetalStepOutput {
+            #[cfg(test)]
+            dispatches: None,
             logits,
             pre_final_hidden,
             _signpost_step,
@@ -1560,7 +1610,7 @@ impl MetalQwen35State {
     /// zero on the single-token decode path.
     pub(super) fn encode_capture_final_hidden(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         src_row_offset_bytes: u64,
         hidden: usize,
     ) {
@@ -1599,7 +1649,7 @@ impl MetalQwen35State {
     /// Returns `Some(which)` when compact top-k is active, `None` otherwise.
     pub(super) fn encode_final_head(
         &mut self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         cfg: &Qwen35Config,
         capture_hidden: bool,
         prof: &mut StepProfile,

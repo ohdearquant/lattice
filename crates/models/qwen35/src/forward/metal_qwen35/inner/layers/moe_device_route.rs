@@ -8,6 +8,7 @@
 //! the current layer's norm output, and the routed work reads what they wrote.
 //! Nothing here reads device memory on the host.
 
+use super::super::step::DecodeEncoder;
 use super::super::*;
 
 /// Whether `moe` takes the device route for this token.
@@ -106,7 +107,7 @@ impl MetalQwen35State {
     /// stay in `MOE_DEVICE_ROUTE_PENDING` until the command has completed.
     pub(super) unsafe fn encode_moe_ffn_device(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         moe: &MoeMetalBuffers,
         layer_idx: usize,
         token_idx: usize,

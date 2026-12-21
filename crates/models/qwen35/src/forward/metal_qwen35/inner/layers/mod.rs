@@ -4,6 +4,7 @@ pub(super) mod moe_device_route;
 
 use moe_device_route::moe_device_route_applies;
 
+use super::step::DecodeEncoder;
 use super::*;
 
 impl MetalQwen35State {
@@ -17,7 +18,7 @@ impl MetalQwen35State {
     /// No-op if no adapter is loaded or no adapter exists for the given layer/module.
     pub(super) fn dispatch_lora_if_active(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         x: &Buffer,
         x_byte_offset: u64,
         y: &Buffer,
@@ -132,17 +133,17 @@ impl MetalQwen35State {
     ///
     /// # Postconditions
     /// - `self.session.activations.residual` and `.hidden` hold the post-FFN state.
-    pub(super) fn encode_mlp_block<'a>(
+    pub(super) fn encode_mlp_block<E: DecodeEncoder>(
         &mut self,
-        mut enc: &'a ComputeCommandEncoderRef,
+        mut enc: E,
         compact_idx: usize,
         layer_idx: usize,
         position: usize,
         cfg: &Qwen35Config,
         prof: &mut StepProfile,
         profiling: bool,
-        complete_norm: impl FnOnce(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
-    ) -> &'a ComputeCommandEncoderRef {
+        complete_norm: impl FnOnce(E) -> E,
+    ) -> E {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let (_, common_w) = &self.engine.layer_weights[compact_idx];
@@ -280,7 +281,7 @@ impl MetalQwen35State {
     /// buffer. The replacement encoder has not queued another write to hidden.
     unsafe fn encode_moe_ffn(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         moe: &MoeMetalBuffers,
         _cfg: &Qwen35Config,
         layer_idx: usize,

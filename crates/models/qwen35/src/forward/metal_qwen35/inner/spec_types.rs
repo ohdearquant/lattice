@@ -172,6 +172,8 @@ pub(super) struct MetalVerifyOutput {
 }
 
 pub(super) struct MetalStepOutput {
+    #[cfg(test)]
+    pub(super) dispatches: Option<usize>,
     pub(super) logits: Vec<f32>,
     pub(super) pre_final_hidden: Vec<f32>,
     // Kept alive by binding the returned struct (not discarding it),

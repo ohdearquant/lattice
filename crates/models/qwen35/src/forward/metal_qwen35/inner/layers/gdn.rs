@@ -1,3 +1,4 @@
+use super::super::step::DecodeEncoder;
 use super::super::*;
 
 impl MetalQwen35State {
@@ -8,7 +9,7 @@ impl MetalQwen35State {
     /// recurrence dispatch issued per GDN layer).
     pub(in super::super) fn encode_gdn_layer(
         &mut self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DecodeEncoder,
         compact_idx: usize,
         linear_idx: usize,
         layer_idx: usize,
