@@ -594,6 +594,14 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/mlp_q4_fusion.rs::dense_q4_epilogues_match_separate_dispatches",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/mlp_q4_fusion.rs::dense_q4_lora_precedes_each_epilogue",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/q4_signed_scale.rs::gemv_q4_decode_honours_negative_scales",
     ),
     (

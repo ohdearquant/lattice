@@ -11,6 +11,7 @@ mod layers;
 mod lm_head;
 mod lora;
 mod lora_prefusion;
+mod mlp_q4_fusion;
 mod moe;
 mod moe_device_route;
 mod mtp_hidden_tap;

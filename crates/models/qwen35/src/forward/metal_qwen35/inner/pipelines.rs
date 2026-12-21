@@ -143,6 +143,8 @@ pub(super) fn build_pipelines(
         gemv_decode: make_pipeline("gemv_decode_m1")?,
         gemv_q8: make_pipeline("gemv_q8_decode")?,
         gemv_q4: make_pipeline("gemv_q4_decode")?,
+        gemv_q4_decode_gate_up_silu: make_pipeline("gemv_q4_decode_gate_up_silu")?,
+        gemv_q4_decode_residual: make_pipeline("gemv_q4_decode_residual")?,
         gemm_q4: make_pipeline("gemm_q4")?,
         gemm_q4_tiled: make_optional_gemm_q4_tiled(),
         gemv_q3: make_pipeline("gemv_q3_decode")?,

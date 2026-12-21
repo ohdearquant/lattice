@@ -1105,6 +1105,8 @@ mod inner {
         copy: ComputePipelineState,
         copy_offset: ComputePipelineState,
         gemv_q4: ComputePipelineState,
+        gemv_q4_decode_gate_up_silu: ComputePipelineState,
+        gemv_q4_decode_residual: ComputePipelineState,
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
         gemv_q3: ComputePipelineState,

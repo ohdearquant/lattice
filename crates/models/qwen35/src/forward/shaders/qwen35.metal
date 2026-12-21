@@ -865,6 +865,110 @@ kernel void gemv_q4_decode(
     }
 }
 
+// Gate and up share an input vector but live in different halves of the packed matrix.
+// Preserve the decode GEMV's lane assignment and summation order for both epilogues.
+inline void q4_mlp_pair(
+    device const float* x, device const char* qweight, uint2 rows, uint N, uint K,
+    uint tiisg, uint sgitg, threadgroup float* partials)
+{
+    const uint NR = 2;
+    const uint NSG = 4;
+    const uint nb = K / 32;           // number of Q4 blocks per row
+    const uint row_bytes = nb * 20;   // 20 bytes per asymmetric block (scale + bias + 16 nibbles)
+    const uint ix = tiisg / 4;        // block sub-index (0..7)
+    const uint il = tiisg % 4;        // lane within block (0..3)
+
+    float sumf[NR] = {0.0f};
+    const uint ib_start = sgitg * 8 + ix;
+    const uint ib_stride = NSG * 8;
+
+    for (uint ib = ib_start; ib < nb; ib += ib_stride) {
+        device const float* yb = x + ib * 32 + il * 8;
+        float yl[8];
+        float yl_sum = 0.0f;
+        for (uint i = 0; i < 8; i++) { yl[i] = yb[i]; yl_sum += yb[i]; }
+
+        for (uint row = 0; row < NR; row++) {
+            uint r = rows[row];
+            if (r >= N) continue;
+            device const uchar* base = (device const uchar*)(qweight + r * row_bytes + ib * 20);
+            float d = float(*((device const half*)base));         // scale
+            float b = float(*((device const half*)(base + 2)));   // bias (min)
+            device const uchar* qs = base + 4 + il * 4;  // 4 bytes = 8 nibbles
+
+            // Asymmetric dequant: w = nibble * d + b. The bias contribution
+            // factors out of the inner loop: sum(nibble*x)*d + sum(x)*b.
+            float sumq_dot = 0.0f;
+            for (uint i = 0; i < 4; i++) {
+                uchar byte_val = qs[i];
+                float n0 = float(byte_val & 0xF);
+                float n1 = float(byte_val >> 4);
+                sumq_dot += n0 * yl[i * 2] + n1 * yl[i * 2 + 1];
+            }
+            sumf[row] += sumq_dot * d + b * yl_sum;
+        }
+    }
+
+    for (uint row = 0; row < NR; row++) sumf[row] = simd_sum(sumf[row]);
+
+    if (tiisg == 0) {
+        for (uint row = 0; row < NR; row++) partials[row * NSG + sgitg] = sumf[row];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline float q4_mlp_sum(threadgroup const float* row) {
+    return row[0] + row[1] + row[2] + row[3];
+}
+
+kernel void gemv_q4_decode_gate_up_silu(
+    device const float* x       [[buffer(0)]],
+    device const char* qweight  [[buffer(1)]],
+    device float* y             [[buffer(2)]],
+    constant uint& inter        [[buffer(3)]],
+    constant uint& K            [[buffer(4)]],
+    uint t     [[threadgroup_position_in_grid]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partials[8];
+    q4_mlp_pair(x, qweight, uint2(t, t + inter), 2 * inter, K, tiisg, sgitg, partials);
+    if (sgitg == 0 && tiisg == 0 && t < inter) {
+        float gate = q4_mlp_sum(partials);
+        float up = q4_mlp_sum(partials + 4);
+        float s = gate / (1.0f + exp(-gate));
+        y[t] = s * up;
+    }
+}
+
+kernel void gemv_q4_decode_residual(
+    device const float* x       [[buffer(0)]],
+    device const char* qweight  [[buffer(1)]],
+    device float* ffn_out       [[buffer(2)]],
+    constant uint& N            [[buffer(3)]],
+    constant uint& K            [[buffer(4)]],
+    device float* residual      [[buffer(5)]],
+    device float* hidden        [[buffer(6)]],
+    uint t     [[threadgroup_position_in_grid]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partials[8];
+    q4_mlp_pair(x, qweight, uint2(2 * t, 2 * t + 1), N, K, tiisg, sgitg, partials);
+    if (sgitg == 0 && tiisg == 0) {
+        for (uint row = 0; row < 2; row++) {
+            uint r = 2 * t + row;
+            if (r < N) {
+                float d = q4_mlp_sum(partials + 4 * row);
+                ffn_out[r] = d;
+                float r2 = residual[r] + d;
+                residual[r] = r2;
+                hidden[r] = r2;
+            }
+        }
+    }
+}
+
 // ===== Q3 GEMV Decode: 3-bit plane-split (2+1) x float32 with simd_sum reduction =====
 // Q3 block: [f16 scale (2B)][f16 bias/min (2B)][12 bytes packed 2+1 plane-split] = 16 bytes per 32 weights.
 // Plane-split layout (see weights/q3_weights.rs module docs):

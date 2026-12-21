@@ -7,6 +7,21 @@ use moe_device_route::moe_device_route_applies;
 use super::*;
 
 impl MetalQwen35State {
+    /// Gate and up share one epilogue. Down can fuse independently.
+    pub(super) fn dense_mlp_fusion(&self, layer_idx: usize) -> (bool, bool) {
+        if self.engine.quant_format != QuantFormat::Q4_0 {
+            return (false, false);
+        }
+        let Some(adapter) = &self.lora else {
+            return (true, true);
+        };
+        let active = |module: &str| adapter.get_projection(layer_idx, module).is_some();
+        (
+            !active("gate_proj") && !active("up_proj"),
+            !active("down_proj"),
+        )
+    }
+
     /// Dispatch LoRA GEMV for a single projection: y += scale * B @ (A @ x).
     ///
     /// `x_byte_offset` is the byte offset into `x` where the input vector starts (usually 0,
@@ -122,6 +137,9 @@ impl MetalQwen35State {
     /// Dispatches: fused residual-add-norm → gate_up_proj GEMV → LoRA(gate/up) →
     /// silu_mul → down_proj GEMV → LoRA(down) → residual-add-copy.
     ///
+    /// Each Q4 projection can include its epilogue only when the layer has no
+    /// corresponding LoRA delta to apply before that epilogue.
+    ///
     /// The caller completes the encoded norm before returning a fresh encoder
     /// from `complete_norm`; only MoE layers invoke that boundary.
     ///
@@ -167,64 +185,44 @@ impl MetalQwen35State {
         if matches!(&common_w.ffn, MetalFfnWeights::Moe(_)) && !device_route {
             enc = complete_norm(enc);
         }
-        // SAFETY: FFN weight buffers are live for the command buffer lifetime.
+        let mut residual_done = false;
         match &common_w.ffn {
             MetalFfnWeights::Dense {
                 gate_up_proj,
                 down_proj,
             } => {
-                let w_gate_up = gate_up_proj as *const Q4WeightBuf;
-                let w_down = down_proj as *const Q4WeightBuf;
-                unsafe {
-                    self.dispatch_matmul(
-                        enc,
-                        &self.session.activations.hidden,
-                        &*w_gate_up,
-                        &self.session.activations.gate,
-                        1,
-                        (2 * inter) as u32,
-                        hidden as u32,
-                    );
+                let (fuse_gate_up, fuse_down) = self.dense_mlp_fusion(layer_idx);
+                let act = &self.session.activations;
+                let (x, gate, out) = (&act.hidden, &act.gate, &act.ffn_out);
+                let (h, mid) = (hidden as u32, inter as u32);
+                let adapt = |src, dst, offset, module| {
+                    self.dispatch_lora_if_active(enc, src, 0, dst, offset, layer_idx, module);
+                };
+                if fuse_gate_up {
+                    self.dispatch_q4_gate_up_silu(enc, x, gate_up_proj, gate, mid, h);
+                } else {
+                    self.dispatch_matmul(enc, x, gate_up_proj, gate, 1, 2 * mid, h);
+                    adapt(x, gate, 0, "gate_proj");
+                    let up_offset = (inter * std::mem::size_of::<f32>()) as u64;
+                    adapt(x, gate, up_offset, "up_proj");
+                    self.dispatch_silu_mul_fused(enc, gate, mid);
                 }
-                self.dispatch_lora_if_active(
-                    enc,
-                    &self.session.activations.hidden,
-                    0,
-                    &self.session.activations.gate,
-                    0,
-                    layer_idx,
-                    "gate_proj",
-                );
-                self.dispatch_lora_if_active(
-                    enc,
-                    &self.session.activations.hidden,
-                    0,
-                    &self.session.activations.gate,
-                    (inter * std::mem::size_of::<f32>()) as u64,
-                    layer_idx,
-                    "up_proj",
-                );
-                self.dispatch_silu_mul_fused(enc, &self.session.activations.gate, inter as u32);
-                unsafe {
-                    self.dispatch_matmul(
+                if fuse_down {
+                    self.dispatch_q4_down_residual(
                         enc,
-                        &self.session.activations.gate,
-                        &*w_down,
-                        &self.session.activations.ffn_out,
-                        1,
-                        hidden as u32,
-                        inter as u32,
+                        gate,
+                        down_proj,
+                        out,
+                        &act.residual,
+                        x,
+                        h,
+                        mid,
                     );
+                    residual_done = true;
+                } else {
+                    self.dispatch_matmul(enc, gate, down_proj, out, 1, h, mid);
+                    adapt(gate, out, 0, "down_proj");
                 }
-                self.dispatch_lora_if_active(
-                    enc,
-                    &self.session.activations.gate,
-                    0,
-                    &self.session.activations.ffn_out,
-                    0,
-                    layer_idx,
-                    "down_proj",
-                );
             }
             MetalFfnWeights::Moe(moe_bufs) if device_route => {
                 let moe_ptr = moe_bufs.as_ref() as *const MoeMetalBuffers;
@@ -242,13 +240,10 @@ impl MetalQwen35State {
                 }
             }
         }
-        self.dispatch_add_and_copy(
-            enc,
-            &self.session.activations.ffn_out,
-            &self.session.activations.residual,
-            &self.session.activations.hidden,
-            hidden as u32,
-        );
+        if !residual_done {
+            let a = &self.session.activations;
+            self.dispatch_add_and_copy(enc, &a.ffn_out, &a.residual, &a.hidden, hidden as u32);
+        }
         if let Some(t0) = mlp_t0 {
             prof.mlp_ns += t0.elapsed().as_nanos();
         }

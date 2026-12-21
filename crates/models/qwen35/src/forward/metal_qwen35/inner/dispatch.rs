@@ -1555,4 +1555,47 @@ impl MetalQwen35State {
 
         which
     }
+
+    pub(super) fn dispatch_q4_gate_up_silu(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        qw: &Q4WeightBuf,
+        gate: &Buffer,
+        inter: u32,
+        k: u32,
+    ) {
+        enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q4_decode_gate_up_silu);
+        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(1, Some(&qw.buffer), qw.payload_offset);
+        enc.set_buffer(2, Some(gate), 0);
+        enc.set_bytes(3, 4, std::ptr::from_ref(&inter).cast());
+        enc.set_bytes(4, 4, std::ptr::from_ref(&k).cast());
+        enc.dispatch_thread_groups(MTLSize::new(u64::from(inter), 1, 1), MTLSize::new(32, 4, 1));
+    }
+
+    pub(super) fn dispatch_q4_down_residual(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate: &Buffer,
+        qw: &Q4WeightBuf,
+        ffn_out: &Buffer,
+        residual: &Buffer,
+        hidden: &Buffer,
+        n: u32,
+        k: u32,
+    ) {
+        enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q4_decode_residual);
+        enc.set_buffer(0, Some(gate), 0);
+        enc.set_buffer(1, Some(&qw.buffer), qw.payload_offset);
+        enc.set_buffer(2, Some(ffn_out), 0);
+        enc.set_bytes(3, 4, std::ptr::from_ref(&n).cast());
+        enc.set_bytes(4, 4, std::ptr::from_ref(&k).cast());
+        enc.set_buffer(5, Some(residual), 0);
+        enc.set_buffer(6, Some(hidden), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(n).div_ceil(2), 1, 1),
+            MTLSize::new(32, 4, 1),
+        );
+    }
 }
