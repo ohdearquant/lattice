@@ -14,7 +14,8 @@ const SHAPES: &[(&str, usize, usize)] = &[
     ("attn.o", 1024, 2048),
 ];
 
-const ROWS: [usize; 3] = [1, 64, 512];
+/// Both sides of the dot-product cut-off, plus the prefill sizes.
+const ROWS: [usize; 6] = [1, 4, FUSED_MAX_M, FUSED_MAX_M + 1, 64, 512];
 
 struct Lcg(u64);
 
@@ -129,14 +130,48 @@ fn matmul_bt_bf16_widens_bf16_bits_exactly() {
 }
 
 #[test]
+fn matmul_bt_bf16_stays_within_the_f32_error_bound_off_the_lane_and_block_sizes() {
+    // An inner dimension that is not a multiple of the 16 accumulator lanes and a column
+    // count that is not a multiple of the 64-row thread blocks, on both sides of the cut-off.
+    for &(k, n) in &[(37, 130), (15, 63), (1, 65)] {
+        for m in [1, 2, 5, FUSED_MAX_M, FUSED_MAX_M + 1] {
+            assert_within_f32_bound("ragged", 300 + (k * n) as u64, m, k, n);
+        }
+    }
+}
+
+#[test]
+fn matmul_bt_bf16_takes_the_dot_product_path_up_to_twelve_rows() {
+    let (k, n) = (32, 3 * BF16_TILE_ROWS + 5);
+    let bits = weight_bits(9, n * k);
+    for (m, uses_scratch) in [(1, false), (FUSED_MAX_M, false), (FUSED_MAX_M + 1, true)] {
+        let a = activations(10, m * k);
+        let mut c = vec![0.0f32; m * n];
+        let mut scratch = Bf16MatmulScratch::new();
+        matmul_bt_bf16(&a, &bits, &mut c, m, k, n, &mut scratch);
+        assert_eq!(scratch.held_elements() > 0, uses_scratch, "m={m}");
+    }
+    assert_eq!(
+        Bf16MatmulScratch::with_capacity(FUSED_MAX_M, k).held_elements(),
+        0
+    );
+}
+
+#[test]
 fn matmul_bt_bf16_places_every_tile_in_its_own_columns() {
     // Three full tiles and a partial one. Row j of B is (j % 256, j / 256, 1, 0), all exact in
-    // bf16, and the rows of A pick out its first three entries, so the first two output rows
-    // name the B row each column came from.
-    let (m, k) = (3, 4);
+    // bf16, and row r of A picks out entry r % 3, so the output rows name the B row each column
+    // came from. Three rows take the dot-product path, thirteen the widened tiles.
+    for m in [3, FUSED_MAX_M + 1] {
+        assert_columns_in_place(m);
+    }
+}
+
+fn assert_columns_in_place(m: usize) {
+    let k = 4;
     let n = 3 * BF16_TILE_ROWS + 5;
     let a: Vec<f32> = (0..m * k)
-        .map(|i| if i % k == i / k { 1.0 } else { 0.0 })
+        .map(|i| if i % k == (i / k) % 3 { 1.0 } else { 0.0 })
         .collect();
     let entry = |j: usize, col: usize| -> f32 {
         match col {
@@ -154,14 +189,14 @@ fn matmul_bt_bf16_places_every_tile_in_its_own_columns() {
     matmul_bt_bf16(&a, &bits, &mut c, m, k, n, &mut scratch);
     for r in 0..m {
         for j in 0..n {
-            assert_eq!(c[r * n + j], entry(j, r), "row {r} col {j}");
+            assert_eq!(c[r * n + j], entry(j, r % 3), "m={m} row {r} col {j}");
         }
     }
 }
 
 #[test]
 fn matmul_bt_bf16_reuses_a_scratch_sized_for_the_largest_product() {
-    let (max_m, max_k) = (8, 64);
+    let (max_m, max_k) = (FUSED_MAX_M + 1, 64);
     let mut scratch = Bf16MatmulScratch::with_capacity(max_m, max_k);
     let held = scratch.held_elements();
     let (b_ptr, c_ptr) = (scratch.b_tile.as_ptr(), scratch.c_tile.as_ptr());
