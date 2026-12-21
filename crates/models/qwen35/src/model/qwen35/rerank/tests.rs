@@ -376,7 +376,11 @@ fn rerank_order_sorts_descending_with_nan_last_and_stable_ties() {
 /// unconditionally (no feature gate), so this runs in every feature set.
 #[test]
 fn rerank_real_checkpoint_smoke_and_latency() {
-    let model_dir = std::path::Path::new(concat!(env!("HOME"), "/.lattice/models/qwen3.5-0.8b"));
+    let Some(home) = std::env::var_os("HOME") else {
+        eprintln!("SKIP: HOME unset; need Qwen3.5-0.8B locally");
+        return;
+    };
+    let model_dir = std::path::Path::new(&home).join(".lattice/models/qwen3.5-0.8b");
     if !model_dir.exists() {
         eprintln!(
             "SKIP: no checkpoint at {}; need Qwen3.5-0.8B locally",
@@ -384,7 +388,7 @@ fn rerank_real_checkpoint_smoke_and_latency() {
         );
         return;
     }
-    let model = Qwen35Model::from_safetensors(model_dir).expect("load real checkpoint");
+    let model = Qwen35Model::from_safetensors(&model_dir).expect("load real checkpoint");
 
     let query = "What is the boiling point of water at sea level?";
     let candidates = [

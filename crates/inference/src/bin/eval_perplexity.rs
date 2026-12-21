@@ -1027,10 +1027,11 @@ mod tests {
 
     #[test]
     fn tokenize_with_uncaps_long_corpus() {
-        let tok_path = Path::new(concat!(
-            env!("HOME"),
-            "/.lattice/models/qwen3.5-0.8b/tokenizer.json"
-        ));
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("SKIP: HOME unset; need Qwen3.5-0.8B locally");
+            return;
+        };
+        let tok_path = Path::new(&home).join(".lattice/models/qwen3.5-0.8b/tokenizer.json");
         if !tok_path.exists() {
             eprintln!(
                 "SKIP: tokenizer not at {}; need Qwen3.5-0.8B locally",
@@ -1038,7 +1039,7 @@ mod tests {
             );
             return;
         }
-        let tokenizer = BpeTokenizer::from_tokenizer_json(tok_path).unwrap();
+        let tokenizer = BpeTokenizer::from_tokenizer_json(&tok_path).unwrap();
         assert_eq!(
             tokenizer.max_seq_len(),
             4096,
@@ -1058,14 +1059,14 @@ mod tests {
 
     #[test]
     fn tokenize_with_respects_max_tokens_after_uncap() {
-        let tok_path = Path::new(concat!(
-            env!("HOME"),
-            "/.lattice/models/qwen3.5-0.8b/tokenizer.json"
-        ));
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let tok_path = Path::new(&home).join(".lattice/models/qwen3.5-0.8b/tokenizer.json");
         if !tok_path.exists() {
             return;
         }
-        let tokenizer = BpeTokenizer::from_tokenizer_json(tok_path).unwrap();
+        let tokenizer = BpeTokenizer::from_tokenizer_json(&tok_path).unwrap();
         let long_text = "a ".repeat(6000);
         let fake_path = Path::new("/tmp/test_corpus.txt");
         let tokens = tokenize_with(&tokenizer, &long_text, Some(100), fake_path).unwrap();
