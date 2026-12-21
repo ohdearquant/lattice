@@ -79,6 +79,11 @@ const RAW_HARNESS_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
         CallSelector::Path(&["run"]),
     ),
     (".", "examples/bench_mps_gemm.rs", DEVICE_SYSTEM_DEFAULT),
+    (
+        ".",
+        "examples/bench_prefill_attention_tile.rs",
+        CallSelector::Path(&["run"]),
+    ),
     (".", "examples/bench_simdgroup.rs", DEVICE_SYSTEM_DEFAULT),
     (
         ".",
@@ -459,6 +464,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_metal_forward_allocation.rs"),
     (".", "examples/bench_mps_gemm.rs"),
     (".", "examples/bench_persistent_state.rs"),
+    (".", "examples/bench_prefill_attention_tile.rs"),
     (".", "examples/bench_profile.rs"),
     (".", "examples/bench_pruning.rs"),
     (".", "examples/bench_q4_prefill.rs"),
@@ -539,6 +545,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     (
         "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests.rs::test_gemv_decode_numerical",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/chunked_prefill.rs::prefill_shared_kv_tile_matches_current_and_f64",
     ),
     (
         "../models/qwen35",

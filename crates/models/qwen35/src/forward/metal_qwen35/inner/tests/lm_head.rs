@@ -725,7 +725,8 @@ fn prefill_maxgrp_suffix_rounds_up_never_down() {
 /// computed value, only threadgroup-memory occupancy.
 ///
 /// qwen3.5-0.8b-q4 has group_size=4 (8 attention heads / 2 KV heads),
-/// so production loading now selects the g4 variant. This test builds
+/// so its regular pipeline selects g4. Disable the optional tile in both
+/// states to keep the g4 and g8 comparison live. This test builds
 /// a second, independently-loaded state and forces its prefill
 /// pipeline fields to the g8 variant (byte-for-byte equivalent to the
 /// pre-change `MAX_GRP=8` kernel) as a live in-session reference, then
@@ -765,16 +766,18 @@ fn prefill_g4_variant_matches_g8_reference_argmax_topk() {
     let _guard = gpu_test_lock();
     let max_cache_len = 1024usize;
 
-    // Path A: production selection — group_size=4 picks the g4 variant.
+    // Keep both regular kernels live even on devices that support the tile.
     let mut state_g4 =
         MetalQwen35State::from_q4_dir(&q4_dir, tokenizer_path.as_path(), &cfg, max_cache_len)
-            .expect("load qwen3.5-0.8b-q4 (g4 production selection)");
+            .expect("load qwen3.5-0.8b-q4 (g4 fallback)");
+    let tiles = state_g4.engine.pipelines.prefill_tiles.take();
 
     // Path B: independently-loaded state with its prefill pipelines
     // forced to the g8 (pre-change-equivalent) variant.
     let mut state_g8 =
         MetalQwen35State::from_q4_dir(&q4_dir, tokenizer_path.as_path(), &cfg, max_cache_len)
             .expect("load qwen3.5-0.8b-q4 (forced g8 reference)");
+    state_g8.engine.pipelines.prefill_tiles = None;
     state_g8.engine.pipelines.prefill_attention_batched = force_prefill_pipeline_variant(
         &state_g8.engine.device,
         "prefill_attention_batched_causal_g8",
@@ -826,6 +829,15 @@ fn prefill_g4_variant_matches_g8_reference_argmax_topk() {
         "g4 and g8 prefill attention variants must be BIT-IDENTICAL (pure occupancy \
                  change): max_abs_diff={max_abs_diff}"
     );
+
+    if tiles.is_some() {
+        state_g4.reset_state();
+        state_g4.engine.pipelines.prefill_tiles = tiles;
+        let logits = state_g4.forward_prefill(&tokens);
+        assert_eq!(logits.len(), cfg.vocab_size);
+        assert!(logits.iter().all(|x| x.is_finite()));
+        assert_eq!(cpu_topk_token_ids(&logits, 1)[0], top4_g4[0]);
+    }
 }
 
 /// Q4 counterpart of `lm_head_real_checkpoint_greedy_agreement_10k_positions`

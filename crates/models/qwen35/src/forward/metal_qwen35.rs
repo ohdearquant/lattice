@@ -1163,6 +1163,7 @@ mod inner {
         copy_kv_cache_batch: ComputePipelineState,
         // Win 2 batched causal prefill attention (ADR-126B)
         prefill_attention_batched: ComputePipelineState,
+        prefill_tiles: Option<[ComputePipelineState; 2]>,
         // f16 KV cache variants (#154): used when use_kv_f16 is true
         copy_offset_f16: ComputePipelineState,
         copy_kv_cache_batch_f16: ComputePipelineState,
