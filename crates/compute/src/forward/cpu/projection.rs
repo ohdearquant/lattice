@@ -58,8 +58,10 @@ impl ProjectionWeight {
     /// `c = a · Wᵀ` for `m` rows of `a` (`[m, in_features]`) into `c` (`[m, out_features]`).
     ///
     /// Matches `matmul_bt(a, rows, c, m, in_features, out_features)` with the rows this weight was
-    /// built from. On macOS a single row may differ from `matmul_bt` in the last bits. Pass `c` of
-    /// exactly `m * out_features` elements: a longer slice may have its tail overwritten.
+    /// built from. On macOS a single row may differ from `matmul_bt` in the last bits, and so may
+    /// a product that `matmul_bt` runs as dot products (a few rows of a large weight);
+    /// [`matmul_or_rows`](Self::matmul_or_rows) keeps the bits there. Pass `c` of exactly
+    /// `m * out_features` elements: a longer slice may have its tail overwritten.
     ///
     /// # Panics
     ///
@@ -69,6 +71,27 @@ impl ProjectionWeight {
         matmul_into(a, &self.data, c, m, self.in_features, self.out_features);
         #[cfg(not(target_os = "macos"))]
         matmul_bt(a, &self.data, c, m, self.in_features, self.out_features);
+    }
+
+    /// `c = a · Wᵀ` as [`matmul`](Self::matmul), except for a product that `matmul_bt` runs as
+    /// dot products: that one multiplies `rows`, the row-major `[out_features, in_features]` rows
+    /// this weight was built from, with `matmul_bt`. From two rows of `a` the result then has the
+    /// same bits as `matmul_bt(a, rows, c, m, in_features, out_features)` on every shape.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`matmul`](Self::matmul) does, and when `rows` is shorter than the weight.
+    pub fn matmul_or_rows(&self, rows: &[f32], a: &[f32], c: &mut [f32], m: usize) {
+        assert!(
+            rows.len() >= self.out_features * self.in_features,
+            "ProjectionWeight::matmul_or_rows: rows shorter than the weight"
+        );
+        #[cfg(target_os = "macos")]
+        if super::matmul::dot_path_applies(m, self.in_features, self.out_features) {
+            super::matmul::matmul_bt(a, rows, c, m, self.in_features, self.out_features);
+            return;
+        }
+        self.matmul(a, c, m);
     }
 }
 
@@ -161,6 +184,36 @@ mod tests {
                 assert!((x - y).abs() <= 1e-5, "m={m} n={n} k={k}: {x} vs {y}");
             }
         }
+    }
+
+    #[test]
+    fn matmul_or_rows_matches_matmul_bt_bits_where_it_takes_dot_products() {
+        // A 768-wide encoder's feed-forward shapes, which `matmul_bt` runs as dot products at
+        // two to four rows on macOS, and a 384-wide shape it never does.
+        for (n, k) in [(3072, 768), (768, 3072), (1536, 384)] {
+            let w = values(n * k, 9);
+            let projection = ProjectionWeight::from_rows(w.clone(), n, k);
+            for m in [2usize, 3, 4, 8, 16] {
+                let a = values(m * k, 13);
+                let want = reference(&a, &w, m, k, n);
+                let mut got = vec![0.0f32; m * n];
+                projection.matmul_or_rows(&w, &a, &mut got, m);
+                let mismatches = want
+                    .iter()
+                    .zip(&got)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count();
+                assert_eq!(mismatches, 0, "n={n} k={k} m={m}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "rows shorter than the weight")]
+    fn matmul_or_rows_refuses_short_rows() {
+        let projection = ProjectionWeight::from_rows(vec![0.0; 12], 3, 4);
+        let mut c = vec![0.0f32; 6];
+        projection.matmul_or_rows(&[0.0; 11], &[0.0; 8], &mut c, 2);
     }
 
     #[test]

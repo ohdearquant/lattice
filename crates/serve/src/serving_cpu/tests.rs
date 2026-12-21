@@ -147,6 +147,72 @@ fn qwen_traced_streaming_reports_the_drivers_own_counters() {
     assert!(deltas <= output.generated_tokens);
 }
 
+#[test]
+fn gemma_score_choices_tokenizes_each_choice_alone_and_sums_its_tokens() {
+    // Zero weights give zero logits over the model's vocabulary, so every
+    // token scores -ln(vocab) and a choice scores that times its token count.
+    let serving = serving();
+    let per_token = -(serving.model.config().vocab_size as f64).ln();
+    let prompt = serving.render_user("Capital of France?").expect("render");
+    let choices = vec!["Paris".to_owned(), " Lyon is far".to_owned()];
+    let result = serving
+        .score_choices(&prompt, &choices)
+        .expect("valid request");
+    assert_eq!(
+        result.prompt_tokens,
+        serving
+            .adapter
+            .prompt_token_ids(&serving.tokenizer, &prompt)
+            .len()
+    );
+    assert_eq!(result.scores.len(), choices.len());
+    for (choice, &score) in choices.iter().zip(&result.scores) {
+        let tokens = lattice_tokenizer::__internal::encode_gemma_text_without_added_tokens(
+            &serving.tokenizer,
+            choice,
+        )
+        .len();
+        assert!(tokens > 0, "{choice:?}");
+        let expected = per_token * tokens as f64;
+        assert!(
+            (score - expected).abs() < 1e-6 * tokens as f64,
+            "{choice:?}: {score} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn qwen_score_choices_refuses_text_the_tokenizer_would_truncate() {
+    use lattice_inference::Tokenizer as _;
+    let text = QwenCpuText::from_model(
+        lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64),
+    );
+    let long = "a ".repeat(100_000);
+    let tokenized = text.model.tokenizer().tokenize(&long);
+    assert!(
+        tokenized.pre_truncation_len > tokenized.real_length,
+        "the fixture must exceed the tokenizer window"
+    );
+    for (prompt, choices) in [
+        (long.as_str(), vec!["a".to_owned(), "b".to_owned()]),
+        ("a", vec!["b".to_owned(), long.clone()]),
+    ] {
+        match text.score_choices(prompt, &choices) {
+            Err(InferenceError::InvalidInput(message)) => {
+                assert!(
+                    message.contains("exceeds the tokenizer window"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a truncation refusal, got {other:?}"),
+        }
+    }
+    let scored = text
+        .score_choices("ab", &["c".to_owned(), "de".to_owned()])
+        .expect("a short request scores");
+    assert_eq!(scored.prompt_tokens, 2);
+}
+
 fn shared_route_assertion(marker: &str) -> Result<(), &'static str> {
     if marker.contains(" driver=shared ") {
         Ok(())

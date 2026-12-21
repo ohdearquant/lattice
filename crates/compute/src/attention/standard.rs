@@ -522,7 +522,7 @@ fn project_output(
                 (hidden_size, hidden_size),
                 "standard: output weight must be [hidden_size, hidden_size]"
             );
-            weight.matmul(concat, output, rows);
+            weight.matmul_or_rows(projections.output_weight.data, concat, output, rows);
         }
         None => matmul_bt(
             concat,

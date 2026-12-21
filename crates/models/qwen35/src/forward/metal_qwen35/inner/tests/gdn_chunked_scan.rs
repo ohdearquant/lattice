@@ -2024,8 +2024,8 @@ mod gdn_850_failclosed {
     }
 
     // --------------------------------------------------------------
-    // Kernel 3: gdn_precompute_keys. kd=128, hd=5120 are Metal
-    // `constexpr` (not shrinkable). Writes into a split key_scratch
+    // Kernel 3: gdn_precompute_keys. kd=128 is a Metal `constexpr`
+    // (not shrinkable); the hidden size comes from the params. Writes into a split key_scratch
     // buffer: [q_norm(128) | k_norm(128) | k_dot_q(1)] per key head,
     // then [beta | g] per value head.
     // --------------------------------------------------------------
@@ -2158,6 +2158,209 @@ mod gdn_850_failclosed {
                              bit-identical to the never-poisoned (explicit-zero-{label}) reference"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gdn_decode_sharded_gate_covers_every_128_wide_head_shape() {
+        use super::super::super::dispatch::gdn_decode_uses_sharded;
+        assert!(gdn_decode_uses_sharded(128, 128, 16, 16), "Qwen3.5-0.8B");
+        assert!(gdn_decode_uses_sharded(128, 128, 16, 48), "Qwen3.6-27B");
+        assert!(!gdn_decode_uses_sharded(64, 128, 16, 16));
+        assert!(!gdn_decode_uses_sharded(128, 64, 16, 16));
+        assert!(!gdn_decode_uses_sharded(128, 128, 16, 40));
+        assert!(!gdn_decode_uses_sharded(128, 128, 0, 16));
+        assert!(!gdn_decode_uses_sharded(128, 128, 16, 0));
+    }
+
+    // --------------------------------------------------------------
+    // Single-token decode runs the three sharded kernels for every
+    // 128-wide head shape, so together they must reproduce
+    // `gdn_recurrence_fused`: at the Qwen3.5-0.8B shape (hidden 1024,
+    // one value head per key head) and with two value heads per key
+    // head. The hidden and projection buffers are longer than
+    // `hidden_size` and their tails are not zero, so a kernel that
+    // reads past `hidden_size` gets a different beta and decay.
+    // --------------------------------------------------------------
+    struct GdnDecodeCase {
+        key_heads: u32,
+        value_heads: u32,
+        hidden: u32,
+    }
+
+    type GdnDecodeResult = (Vec<f32>, Vec<f32>);
+
+    fn gdn_decode_fused_and_sharded(
+        device: &Device,
+        queue: &CommandQueue,
+        lib: &Library,
+        case: &GdnDecodeCase,
+    ) -> (GdnDecodeResult, GdnDecodeResult) {
+        const KD: u32 = 128;
+        const VD: u32 = 128;
+        const PADDED_HIDDEN: u32 = 5120;
+        let nkh = case.key_heads;
+        let nvh = case.value_heads;
+        let q_total = nkh * KD;
+        let out_len = (nvh * VD) as usize;
+        let s_len = (nvh * VD * KD) as usize;
+
+        let conv_out = lcg_vec(31, (2 * q_total + nvh * VD) as usize);
+        let z_vals: Vec<f32> = lcg_vec(32, out_len).iter().map(|v| v + 0.5).collect();
+        let hidden_in = lcg_vec(33, PADDED_HIDDEN as usize);
+        let in_proj_b: Vec<f32> = lcg_vec(34, (nvh * PADDED_HIDDEN) as usize)
+            .iter()
+            .map(|v| v * 4.0)
+            .collect();
+        let in_proj_a: Vec<f32> = lcg_vec(35, (nvh * PADDED_HIDDEN) as usize)
+            .iter()
+            .map(|v| v * 4.0)
+            .collect();
+        let a_log: Vec<f32> = (0..nvh).map(|h| -1.0 + 0.25 * h as f32).collect();
+        let dt_bias: Vec<f32> = (0..nvh).map(|h| 0.1 * h as f32).collect();
+        let norm_w: Vec<f32> = lcg_vec(36, VD as usize).iter().map(|v| v + 1.0).collect();
+        let s_init = lcg_vec(37, s_len);
+
+        let params = TestGdnRecurParams {
+            key_dim: KD,
+            value_dim: VD,
+            num_key_heads: nkh,
+            num_value_heads: nvh,
+            hidden_size: case.hidden,
+            q_total,
+            v_offset: q_total * 2,
+            scale: 1.0 / (KD as f32).sqrt(),
+            eps: 1e-6,
+        };
+        let p_bytes = std::mem::size_of::<TestGdnRecurParams>() as u64;
+        let p_ptr = &params as *const TestGdnRecurParams as *const _;
+
+        let conv_buf = f32_buf(device, &conv_out, "conv_out");
+        let z_buf = f32_buf(device, &z_vals, "z_proj");
+        let hidden_buf = f32_buf(device, &hidden_in, "hidden_in");
+        let inb_buf = make_buffer_f16(device, &in_proj_b, "in_proj_b");
+        let ina_buf = make_buffer_f16(device, &in_proj_a, "in_proj_a");
+        let alog_buf = f32_buf(device, &a_log, "a_log");
+        let dtb_buf = f32_buf(device, &dt_bias, "dt_bias");
+        let normw_buf = f32_buf(device, &norm_w, "norm_w");
+
+        let fused = pipeline_for(device, lib, "gdn_recurrence_fused");
+        let precompute = pipeline_for(device, lib, "gdn_precompute_keys");
+        let sharded = pipeline_for(device, lib, "gdn_recurrence_sharded");
+        let norm_silu = pipeline_for(device, lib, "gdn_norm_silu");
+
+        let s_fused = f32_buf(device, &s_init, "S_fused");
+        let out_fused = make_zero_buffer(device, out_len, "output_fused");
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&fused);
+        enc.set_buffer(0, Some(&s_fused), 0);
+        enc.set_buffer(1, Some(&conv_buf), 0);
+        enc.set_buffer(2, Some(&z_buf), 0);
+        enc.set_buffer(3, Some(&hidden_buf), 0);
+        enc.set_buffer(4, Some(&inb_buf), 0);
+        enc.set_buffer(5, Some(&ina_buf), 0);
+        enc.set_buffer(6, Some(&alog_buf), 0);
+        enc.set_buffer(7, Some(&dtb_buf), 0);
+        enc.set_buffer(8, Some(&normw_buf), 0);
+        enc.set_buffer(9, Some(&out_fused), 0);
+        enc.set_bytes(10, p_bytes, p_ptr);
+        enc.dispatch_thread_groups(MTLSize::new(u64::from(nvh), 1, 1), MTLSize::new(128, 1, 1));
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        let s_sharded = f32_buf(device, &s_init, "S_sharded");
+        let scratch = make_zero_buffer(
+            device,
+            (nkh * (2 * KD + 1) + nvh * 2) as usize,
+            "key_scratch",
+        );
+        let raw_out = make_zero_buffer(device, out_len, "raw_out");
+        let out_sharded = make_zero_buffer(device, out_len, "output_sharded");
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&precompute);
+        enc.set_buffer(0, Some(&conv_buf), 0);
+        enc.set_buffer(1, Some(&hidden_buf), 0);
+        enc.set_buffer(2, Some(&inb_buf), 0);
+        enc.set_buffer(3, Some(&ina_buf), 0);
+        enc.set_buffer(4, Some(&alog_buf), 0);
+        enc.set_buffer(5, Some(&dtb_buf), 0);
+        enc.set_buffer(6, Some(&scratch), 0);
+        enc.set_bytes(7, p_bytes, p_ptr);
+        enc.dispatch_thread_groups(MTLSize::new(u64::from(nvh), 1, 1), MTLSize::new(128, 1, 1));
+        enc.set_compute_pipeline_state(&sharded);
+        enc.set_buffer(0, Some(&s_sharded), 0);
+        enc.set_buffer(1, Some(&conv_buf), 0);
+        enc.set_buffer(2, Some(&scratch), 0);
+        enc.set_buffer(3, Some(&raw_out), 0);
+        enc.set_bytes(4, p_bytes, p_ptr);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(VD).div_ceil(4), u64::from(nvh), 1),
+            MTLSize::new(32, 4, 1),
+        );
+        enc.set_compute_pipeline_state(&norm_silu);
+        enc.set_buffer(0, Some(&raw_out), 0);
+        enc.set_buffer(1, Some(&z_buf), 0);
+        enc.set_buffer(2, Some(&normw_buf), 0);
+        enc.set_buffer(3, Some(&out_sharded), 0);
+        enc.set_bytes(4, p_bytes, p_ptr);
+        enc.dispatch_thread_groups(MTLSize::new(u64::from(nvh), 1, 1), MTLSize::new(128, 1, 1));
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        (
+            (read_f32(&out_fused, out_len), read_f32(&s_fused, s_len)),
+            (read_f32(&out_sharded, out_len), read_f32(&s_sharded, s_len)),
+        )
+    }
+
+    #[test]
+    fn gdn_sharded_decode_matches_fused_kernel() {
+        let Some(device) = Device::system_default() else {
+            eprintln!("skipping gdn_sharded_decode_matches_fused_kernel: no Metal device");
+            return;
+        };
+        let _gpu = gpu_test_lock();
+        let lib = compile_msl(&device);
+        let queue = device.new_command_queue();
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        for case in [
+            GdnDecodeCase {
+                key_heads: 2,
+                value_heads: 2,
+                hidden: 1024,
+            },
+            GdnDecodeCase {
+                key_heads: 1,
+                value_heads: 2,
+                hidden: 1024,
+            },
+        ] {
+            let label = format!(
+                "{} key heads, {} value heads, hidden {}",
+                case.key_heads, case.value_heads, case.hidden
+            );
+            let ((out_f, s_f), (out_s, s_s)) =
+                gdn_decode_fused_and_sharded(&device, &queue, &lib, &case);
+            assert_no_nonfinite(&label, "fused output", &out_f);
+            assert_no_nonfinite(&label, "sharded output", &out_s);
+            assert!(
+                out_f.iter().any(|v| v.abs() > 1e-2),
+                "{label}: the fused output is near zero, so the comparison would test nothing"
+            );
+            let d_out = max_diff(&out_f, &out_s);
+            let d_state = max_diff(&s_f, &s_s);
+            assert!(d_out <= 1e-4, "{label}: outputs differ by up to {d_out}");
+            assert!(d_state <= 1e-5, "{label}: states differ by up to {d_state}");
         }
     }
 

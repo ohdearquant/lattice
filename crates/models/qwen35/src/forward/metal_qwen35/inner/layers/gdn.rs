@@ -79,7 +79,7 @@ impl MetalQwen35State {
             );
         }
         if let Some(t0) = proj_t0 {
-            prof.projection_us += t0.elapsed().as_micros();
+            prof.projection_ns += t0.elapsed().as_nanos();
         }
 
         // LoRA for in_proj_qkv: accumulates into QKV portion (offset 0) of gdn_qkvz.
@@ -169,10 +169,11 @@ impl MetalQwen35State {
                 );
             }
             // H1+H3 three-kernel path: use when all three sharded kernels compiled.
-            let use_h1h3 = use_q36
-                && self.engine.pipelines.gdn_precompute_keys.is_some()
-                && self.engine.pipelines.gdn_recurrence_sharded.is_some()
-                && self.engine.pipelines.gdn_norm_silu.is_some();
+            let use_h1h3 =
+                super::super::dispatch::gdn_decode_uses_sharded(key_d, val_d, num_h, num_vh)
+                    && self.engine.pipelines.gdn_precompute_keys.is_some()
+                    && self.engine.pipelines.gdn_recurrence_sharded.is_some()
+                    && self.engine.pipelines.gdn_norm_silu.is_some();
             if use_h1h3 {
                 let p_bytes = std::mem::size_of::<GdnRecurParams>() as u64;
                 let p_ptr = &params as *const GdnRecurParams as *const _;
@@ -262,7 +263,7 @@ impl MetalQwen35State {
             }
         }
         if let Some(t0) = gdn_t0 {
-            prof.gdn_recurrence_us += t0.elapsed().as_micros();
+            prof.gdn_recurrence_ns += t0.elapsed().as_nanos();
         }
 
         // Output projection — reads norm output from Z portion of fused buffer.
@@ -283,7 +284,7 @@ impl MetalQwen35State {
             );
         }
         if let Some(t0) = out_proj_t0 {
-            prof.projection_us += t0.elapsed().as_micros();
+            prof.projection_ns += t0.elapsed().as_nanos();
         }
 
         // LoRA for out_proj: x is the Z-normed portion of gdn_qkvz (at qkv_d * 4 bytes),
