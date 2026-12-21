@@ -16,7 +16,8 @@
 //! control; a control that does not return its exact expected message also exits 2.
 //! `--llm --wrapper q8_neon --q8-08b --refusals` uses local 0.8B weights
 //! and emits Q8RUN on stdout. Both CPU Q8 arms default to 2B, disable EOS and
-//! stop IDs, and check for 20 new tokens.
+//! stop IDs, and check for 20 new tokens. Add `--q8-lengths` to the
+//! 0.8B command with refusals to measure 5, 40 and 160 input tokens.
 #![allow(clippy::field_reassign_with_default)]
 // A test build replaces `main` with the harness, so everything only `main` reaches looks unused.
 #![cfg_attr(test, allow(dead_code))]
@@ -49,6 +50,7 @@ static REFUSAL_MISMATCH: AtomicBool = AtomicBool::new(false);
 static WRAPPER_MEASURED: AtomicBool = AtomicBool::new(false);
 
 const Q8_SMALL: &str = "--q8-08b";
+const Q8_LENGTHS: &str = "--q8-lengths";
 
 fn q8_evidence(line: &str) {
     if std::env::args_os().any(|arg| arg == Q8_SMALL) {
@@ -554,40 +556,39 @@ fn bench_llm_f16(refusals: bool) -> Vec<Metric> {
     ]
 }
 
-fn q8_size(args: &[String], wrapper: Option<&str>) -> Result<&'static str, &'static str> {
-    let mut flags = args.iter().filter(|s| s.starts_with("--q8-"));
-    let Some(flag) = flags.next() else {
-        return Ok("2b");
+fn q8_mode(args: &[String], wrapper: Option<&str>) -> Result<(&'static str, bool), &'static str> {
+    let flags: Vec<_> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with("--q8-"))
+        .collect();
+    let sweep = match flags.as_slice() {
+        [] => return Ok(("2b", false)),
+        [Q8_SMALL] => false,
+        [Q8_SMALL, Q8_LENGTHS] | [Q8_LENGTHS, Q8_SMALL]
+            if args.iter().any(|s| s == "--refusals") =>
+        {
+            true
+        }
+        _ => return Err("use --q8-08b once, optionally with --q8-lengths and --refusals"),
     };
-    if flag != Q8_SMALL
-        || flags.next().is_some()
-        || !matches!(wrapper, Some("q8" | "q8_neon"))
+    if !matches!(wrapper, Some("q8" | "q8_neon"))
         || !args.iter().any(|s| s == "--llm")
         || args.iter().filter(|s| *s == "--wrapper").count() != 1
     {
         return Err("use --q8-08b once with --llm --wrapper q8 or q8_neon");
     }
-    Ok("0.8b")
+    Ok(("0.8b", sweep))
 }
 
-fn bench_llm_q8(wrapper: &str, size: &str, refusals: bool) -> Vec<Metric> {
+fn bench_llm_q8(wrapper: &str, size: &str, refusals: bool, sweep: bool) -> Vec<Metric> {
     use lattice_compute::rope::RopeTable;
     use lattice_model_qwen35::forward::{cpu_q8, neon_forward};
     use lattice_model_qwen35::model::qwen35::Qwen35Model;
 
-    let (func, names) = match wrapper {
-        "q8" => (
-            "generate_q8",
-            ["q8_quant_ms", "q8_tok_per_sec", "q8_total_ms_20tok"],
-        ),
-        "q8_neon" => (
-            "generate_q8_neon",
-            [
-                "q8_neon_quant_ms",
-                "q8_neon_tok_per_sec",
-                "q8_neon_total_ms_20tok",
-            ],
-        ),
+    let func = match wrapper {
+        "q8" => "generate_q8",
+        "q8_neon" => "generate_q8_neon",
         _ => panic!("invalid Q8 wrapper {wrapper}"),
     };
     let home = std::env::var("HOME").expect("HOME not set");
@@ -613,7 +614,7 @@ fn bench_llm_q8(wrapper: &str, size: &str, refusals: bool) -> Vec<Metric> {
         let weights = cpu_q8::quantize_from_model(&model).expect("Q8 quantization failed");
         let ms = start.elapsed().as_millis() as f64;
         drop(model);
-        time_q8(wrapper, func, names, ms, refusals, |prompt, gen_cfg| {
+        time_q8(wrapper, func, ms, refusals, sweep, |prompt, gen_cfg| {
             cpu_q8::generate_q8(&weights, &cfg, &tokenizer, &rope, prompt, gen_cfg)
         })
     } else {
@@ -621,7 +622,7 @@ fn bench_llm_q8(wrapper: &str, size: &str, refusals: bool) -> Vec<Metric> {
             neon_forward::quantize_model(model.weights(), &cfg).expect("Q8_0 quantization failed");
         let ms = start.elapsed().as_millis() as f64;
         drop(model);
-        time_q8(wrapper, func, names, ms, refusals, |prompt, gen_cfg| {
+        time_q8(wrapper, func, ms, refusals, sweep, |prompt, gen_cfg| {
             neon_forward::generate_q8_neon(&weights, &cfg, &tokenizer, &rope, prompt, gen_cfg)
         })
     };
@@ -635,9 +636,9 @@ fn bench_llm_q8(wrapper: &str, size: &str, refusals: bool) -> Vec<Metric> {
 fn time_q8(
     wrapper: &str,
     func: &str,
-    names: [&'static str; 3],
     quant_ms: f64,
     refusals: bool,
+    sweep: bool,
     generate: impl Fn(&str, &GenerateConfig) -> Result<GenerateOutput, InferenceError>,
 ) -> Vec<Metric> {
     use lattice_arch::stop_reason::StopReason;
@@ -658,35 +659,73 @@ fn time_q8(
         assert_eq!(out.token_ids.len(), 20);
         (ms, out)
     };
+    let (quant, series) = if wrapper == "q8" {
+        (
+            "q8_quant_ms",
+            [
+                ("q8_tok_per_sec", "q8_total_ms_20tok"),
+                ("q8_tok_per_sec_40in", "q8_total_ms_20tok_40in"),
+                ("q8_tok_per_sec_160in", "q8_total_ms_20tok_160in"),
+            ],
+        )
+    } else {
+        (
+            "q8_neon_quant_ms",
+            [
+                ("q8_neon_tok_per_sec", "q8_neon_total_ms_20tok"),
+                ("q8_neon_tok_per_sec_40in", "q8_neon_total_ms_20tok_40in"),
+                ("q8_neon_tok_per_sec_160in", "q8_neon_total_ms_20tok_160in"),
+            ],
+        )
+    };
     checked("Hello");
-    let runs = [(); 3].map(|_| checked("The capital of France is"));
-    for (index, (ms, out)) in runs.iter().enumerate() {
-        assert_eq!(out.token_ids, runs[0].1.token_ids, "{wrapper} IDs differ");
-        q8_evidence(&format!(
-            "RUN wrapper={wrapper} run={} ms={ms:.6} prompt={} ids={:?}",
-            index + 1,
-            out.prompt_tokens,
-            out.token_ids
+    let metric = |name, value, unit| Metric { name, value, unit };
+    let mut metrics = vec![metric(quant, quant_ms, "ms")];
+    let mut summaries = Vec::new();
+    let mut calls = 0;
+    let lengths: &[usize] = if sweep { &[5, 40, 160] } else { &[5] };
+    for (&length, (rate, elapsed)) in lengths.iter().zip(series) {
+        let text = "The capital of France is ".repeat(length / 5);
+        let prompt = text.trim_end();
+        let runs = [(); 3].map(|_| checked(prompt));
+        for (index, (ms, out)) in runs.iter().enumerate() {
+            if sweep {
+                assert_eq!(out.prompt_tokens, length, "{wrapper} input length");
+            }
+            assert_eq!(out.token_ids, runs[0].1.token_ids, "{wrapper} IDs differ");
+            q8_evidence(&format!(
+                "RUN wrapper={wrapper} run={} ms={ms:.6} prompt={} ids={:?}",
+                index + 1,
+                out.prompt_tokens,
+                out.token_ids
+            ));
+        }
+        let total_ms: f64 = runs.iter().map(|run| run.0).sum();
+        assert!(total_ms > 0.0);
+        let avg_ms = total_ms / runs.len() as f64;
+        let tok_s = 20_000.0 / avg_ms;
+        let label = if sweep {
+            format!(" prompt={length}")
+        } else {
+            String::new()
+        };
+        summaries.push(format!(
+            "SUMMARY wrapper={wrapper} quant_ms={quant_ms} avg_ms={avg_ms:.6} tok_s={tok_s:.6}{label}"
         ));
+        metrics.push(metric(rate, tok_s, "tok/s"));
+        metrics.push(metric(elapsed, avg_ms, "ms"));
+        calls += runs.len();
     }
-    let total_ms: f64 = runs.iter().map(|run| run.0).sum();
-    assert!(total_ms > 0.0);
-    emit_route(wrapper, func, runs.len());
+    emit_route(wrapper, func, calls);
     if refusals {
         record_refusal_arm(run_refusal_arm(wrapper, &|config| {
             generate("Hello", config)
         }));
     }
-    let avg_ms = total_ms / runs.len() as f64;
-    let tok_s = 20_000.0 / avg_ms;
-    q8_evidence(&format!(
-        "SUMMARY wrapper={wrapper} quant_ms={quant_ms} avg_ms={avg_ms:.6} tok_s={tok_s:.6}"
-    ));
-    names
-        .into_iter()
-        .zip([(quant_ms, "ms"), (tok_s, "tok/s"), (avg_ms, "ms")])
-        .map(|(name, (value, unit))| Metric { name, value, unit })
-        .collect()
+    for summary in summaries {
+        q8_evidence(&summary);
+    }
+    metrics
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,7 +1077,7 @@ fn main() {
             }
         },
     };
-    let size = q8_size(&args, wrapper_filter).unwrap_or_else(|message| {
+    let (size, sweep) = q8_mode(&args, wrapper_filter).unwrap_or_else(|message| {
         eprintln!("[bench_suite] {message}");
         std::process::exit(2);
     });
@@ -1069,7 +1108,7 @@ fn main() {
 
         for wrapper in ["q8", "q8_neon"] {
             if run_wrapper(wrapper) {
-                collect_wrapper_metrics(&mut metrics, bench_llm_q8(wrapper, size, refusals));
+                collect_wrapper_metrics(&mut metrics, bench_llm_q8(wrapper, size, refusals, sweep));
             }
         }
         #[cfg(feature = "metal-gpu")]
@@ -1116,24 +1155,68 @@ mod tests {
     fn small_checkpoint_requires_one_named_cpu_q8_arm() {
         let parse = |line: &str, wrapper| {
             let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
-            q8_size(&args, wrapper)
+            q8_mode(&args, wrapper)
         };
-        assert_eq!(parse("--llm", None), Ok("2b"));
+        assert_eq!(parse("--llm", None), Ok(("2b", false)));
         for name in ["q8", "q8_neon"] {
             let flags = format!("--llm --wrapper {name}");
-            assert_eq!(parse(&flags, Some(name)), Ok("2b"));
+            assert_eq!(parse(&flags, Some(name)), Ok(("2b", false)));
             let small = format!("{flags} --q8-08b");
             assert_eq!(
                 parse(&format!("{small} --refusals"), Some(name)),
-                Ok("0.8b")
+                Ok(("0.8b", false))
             );
-            for suffix in [" --q8-08b", "=x", " --wrapper q8"] {
+            for mode in ["--q8-08b --q8-lengths", "--q8-lengths --q8-08b"] {
+                let cmd = format!("{flags} {mode} --refusals");
+                assert_eq!(parse(&cmd, Some(name)), Ok(("0.8b", true)));
+                assert!(parse(&format!("{cmd} --q8-lengths"), Some(name)).is_err());
+            }
+            assert!(parse(&format!("{flags} --q8-lengths --refusals"), Some(name)).is_err());
+            for suffix in [" --q8-08b", "=x", " --wrapper q8", " --q8-lengths"] {
                 assert!(parse(&format!("{small}{suffix}"), Some(name)).is_err());
             }
         }
         assert!(parse("--llm --q8-08b", None).is_err());
         assert!(parse("--wrapper q8 --q8-08b", Some("q8")).is_err());
         assert!(parse("--llm --wrapper f16 --q8-08b", Some("f16")).is_err());
+    }
+
+    #[test]
+    fn q8_lengths_measure_three_independent_triplets_and_keep_controls() {
+        let _guard = clean_state();
+        for (wrapper, sweep) in [("q8", false), ("q8", true), ("q8_neon", true)] {
+            let inputs = std::cell::RefCell::new(Vec::new());
+            let controls = std::cell::Cell::new(0usize);
+            let metrics = time_q8(wrapper, "fixture", 7.0, true, sweep, |prompt, cfg| {
+                if cfg.max_new_tokens == 1 {
+                    let i = controls.get();
+                    controls.set(i + 1);
+                    return Err(InferenceError::InvalidInput(
+                        refusal_controls()[i].message.into(),
+                    ));
+                }
+                assert_eq!(cfg.max_new_tokens, 20);
+                let n = prompt.split_whitespace().count();
+                inputs.borrow_mut().push(n);
+                Ok(GenerateOutput {
+                    text: String::new(),
+                    token_ids: vec![n as u32; 20],
+                    prompt_tokens: n,
+                    generated_tokens: 20,
+                    stopped: false,
+                    stop_reason: Some(lattice_arch::stop_reason::StopReason::Length),
+                    token_logprobs: Vec::new(),
+                })
+            });
+            let expected = [1, 5, 5, 5, 40, 40, 40, 160, 160, 160];
+            let count = if sweep { 10 } else { 4 };
+            assert_eq!(inputs.into_inner().as_slice(), &expected[..count]);
+            assert_eq!(controls.get(), 4);
+            assert!(!REFUSAL_MISMATCH.load(Ordering::Relaxed));
+            let names: std::collections::HashSet<_> = metrics.iter().map(|m| m.name).collect();
+            assert_eq!(names.len(), if sweep { 7 } else { 3 });
+            assert_eq!(names.len(), metrics.len());
+        }
     }
 
     #[test]
