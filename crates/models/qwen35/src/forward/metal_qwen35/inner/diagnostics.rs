@@ -172,12 +172,12 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// Per-phase timing accumulator for `forward_step_inner`.
 #[derive(Default)]
 pub(super) struct StepProfile {
-    pub(super) embedding_us: u128,
-    pub(super) projection_us: u128,
-    pub(super) gdn_recurrence_us: u128,
-    pub(super) gqa_attention_us: u128,
-    pub(super) mlp_us: u128,
-    pub(super) final_us: u128,
+    pub(super) embedding_ns: u128,
+    pub(super) projection_ns: u128,
+    pub(super) gdn_recurrence_ns: u128,
+    pub(super) gqa_attention_ns: u128,
+    pub(super) mlp_ns: u128,
+    pub(super) final_ns: u128,
     // GPU-time fields populated by LATTICE_DECODE_PROFILE per-group command-buffer split.
     // True GPU execution time measured as Instant::now() around commit()+wait_until_completed()
     // for serialized per-group command buffers. Zero when LATTICE_DECODE_PROFILE is not set.
