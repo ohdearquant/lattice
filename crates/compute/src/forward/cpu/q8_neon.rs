@@ -4,8 +4,9 @@
 //! - `x` is quantized to int8 with a single global scale
 //! - `W` is in Q8_0 format: blocks of `[f32_scale, 32×i8]` (36 bytes per 32 weights)
 //!
-//! Uses ARM NEON `vdotq_s32` to process 16 int8 elements per instruction
-//! WITHOUT converting to f32 first. This avoids the CPU format conversion trap
+//! On NEON, multiplies int8 codes into widened int16 products and accumulates
+//! them in int32 (`vmull_s8`, `vmlal_s8`, `vpadalq_s16`), WITHOUT converting
+//! to f32 first. This avoids the CPU format conversion trap
 //! that made dequant-then-BLAS slower than native f32.
 //!
 //! Projections of the same input can share a [`Q8Activation`]. The codes
