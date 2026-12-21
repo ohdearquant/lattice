@@ -209,6 +209,28 @@ fn option_scoring_state(context: &str) -> Option<MetalQwen35State> {
     )
 }
 
+#[test]
+fn decode_profile_splits_gdn_only_when_enabled() {
+    let _gpu = gpu_test_lock();
+    let Some(mut state) = option_scoring_state("decode_profile_splits_gdn_only_when_enabled")
+    else {
+        return;
+    };
+    let cfg = &state.engine.config;
+    assert!(cfg.num_active_linear_attention_layers() > 0);
+    // Each dense layer has three mixer buffers and one MLP buffer, plus one head per step.
+    let buffers = 4 * cfg.num_active_layers() + 1;
+    let step = state.forward_step_inner(2, 0, false, crate::forward::signpost::Scope::Decode);
+    let (count, parts, mixer) = step.decode_profile;
+    if lattice_model_io::env_switch_enabled("LATTICE_DECODE_PROFILE") {
+        assert_eq!(count, buffers);
+        assert!(parts.iter().all(|&ms| ms > 0.0));
+        assert!((parts.iter().sum::<f64>() - mixer).abs() < 1e-9);
+    } else {
+        assert_eq!((count, parts, mixer), (0, [0.0; 3], 0.0));
+    }
+}
+
 /// Leave the state mid-session: one KV row written and a non-initial GDN state.
 fn dirty_option_scoring_state(state: &mut MetalQwen35State) {
     use crate::speculative::MtpTargetVerifier as _;
