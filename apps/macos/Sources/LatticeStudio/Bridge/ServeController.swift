@@ -114,7 +114,7 @@ final class ServeController {
     }
 
     func send(_ route: ServeRoute, text: String = "", models: [ModelInfo] = [],
-              adapterID: String? = nil, residentID: UInt32? = nil) {
+              adapterID: String? = nil, residentID: UInt32? = nil, yesNo: Bool = false) {
         guard pending == nil, let child = handle, child.isRunning, isReady, let model = servingModelPath else { return }
         response = nil
         if route == .chat, let issue = chatOptions(in: models).issue {
@@ -133,7 +133,7 @@ final class ServeController {
                 guard current() else { return }
                 let request = try await Task.detached {
                     try route.request(model: model, encoder: encoder, text: text,
-                                      models: models, adapterID: adapterID, resident: resident)
+                                      models: models, adapterID: adapterID, resident: resident, yesNo: yesNo)
                 }.value
                 guard current() else { return }
                 if route == .load || route == .unload || route == .adapters { self.residents = nil }
@@ -329,6 +329,44 @@ enum ServeRoute: String, CaseIterable {
         static let scale: UInt32 = 1
         var label: String { "#\(id) · scale \(Self.scale) · \(name)" }
     }
+
+    enum Decision: Equatable {
+        case yes, no, unconfirmed
+
+        static let format: [String: Any] = [
+            "type": "json_schema",
+            "json_schema": [
+                "name": "result", "strict": true,
+                "schema": ["type": "object", "properties": ["ok": ["type": "boolean"]],
+                           "required": ["ok"], "additionalProperties": false]
+            ]
+        ]
+
+        static func read(request: Data?, response: Data) -> Self? {
+            guard let request,
+                  let body = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any],
+                  let format = body["response_format"] else { return nil }
+
+            struct Completion: Decodable {
+                struct Choice: Decodable { let message: [String: String] }
+                let constraint_applied: Bool
+                let choices: [Choice]
+            }
+            // NSDictionary equality can equate a numeric 1 with true.
+            let decoder = JSONDecoder()
+            guard let submitted = format as? [String: Any],
+                  let actual = try? JSONSerialization.data(withJSONObject: submitted, options: .sortedKeys),
+                  let expected = try? JSONSerialization.data(withJSONObject: Self.format, options: .sortedKeys),
+                  actual == expected,
+                  let result = try? decoder.decode(Completion.self, from: response),
+                  result.constraint_applied, result.choices.count == 1,
+                  let content = result.choices.first?.message["content"],
+                  let answer = try? decoder.decode([String: Bool].self, from: Data(content.utf8)),
+                  answer.count == 1, let ok = answer["ok"] else { return .unconfirmed }
+            return ok ? .yes : .no
+        }
+    }
+
     struct Reply {
         let route: ServeRoute
         let status: Int
@@ -337,12 +375,14 @@ enum ServeRoute: String, CaseIterable {
         let preview: String
         let payload: String?
         var chatWeights: String?
+        var decision: Decision?
         var adapters: [Adapter]?
         var acknowledged = false
         var confirmed: Bool {
             switch route {
             case .load, .unload: acknowledged
             case .adapters: adapters != nil
+            case .chat: success && decision != .unconfirmed
             default: success
             }
         }
@@ -356,7 +396,8 @@ enum ServeRoute: String, CaseIterable {
     }
 
     func request(model: URL, encoder: String?, text: String = "",
-                 models: [ModelInfo] = [], adapterID: String? = nil, resident: UInt32? = nil) throws -> URLRequest {
+                 models: [ModelInfo] = [], adapterID: String? = nil, resident: UInt32? = nil,
+                 yesNo: Bool = false) throws -> URLRequest {
         guard let url = URL(string: destination) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -368,6 +409,7 @@ enum ServeRoute: String, CaseIterable {
                     "messages": [["role": "user", "content": text]]]
             if self == .messages { body["thinking"] = ["type": "disabled"] }
             else { body["lora"] = resident.map { [["id": $0, "scale": Adapter.scale]] } ?? [] }
+            if self == .chat && yesNo { body["response_format"] = Decision.format }
         case .embed:
             guard let encoder else { throw Refusal("Restart with an embedding model selected.") }
             body = ["model": encoder, "input": text]
@@ -441,6 +483,8 @@ enum ServeRoute: String, CaseIterable {
                           payload: request.httpBody.map { String(decoding: $0, as: UTF8.self) })
         guard reply.success else { return reply }
         switch self {
+        case .chat:
+            reply.decision = Decision.read(request: request.httpBody, response: data)
         case .adapters:
             struct Index: Decodable { let adapters: [Adapter] }
             if let list = try? JSONDecoder().decode(Index.self, from: data).adapters,

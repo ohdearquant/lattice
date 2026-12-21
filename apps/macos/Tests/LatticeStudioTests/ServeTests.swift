@@ -3,6 +3,8 @@ import XCTest
 
 private final class RefreshedList: LocalProtocol {}
 private final class LongBody: LocalProtocol {}
+private class DecisionChat: LocalProtocol {}
+private final class RejectedDecision: DecisionChat {}
 private final class DuplicateIDs: LocalProtocol {}
 private final class AdapterChat: LocalProtocol {
     static let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".safetensors")
@@ -39,6 +41,9 @@ private class LocalProtocol: URLProtocol {
             {"adapters":[{"id":8,"name":"local","path":"/foreign.safetensors"},
                          {"id":7,"name":"local","path":\#(AdapterChat.path)},{"id":9,"name":"local"}]}
             """#
+        case "/v1/chat/completions" where self is DecisionChat:
+            if self is RejectedDecision { status = 422 }
+            body = #"{"constraint_applied":true,"choices":[{"message":{"role":"assistant","content":"{\"ok\":false}"}}]}"#
         case "/v1/chat/completions" where self is AdapterChat: body = "{}"
         case "/v1/messages" where self is AdapterChat: body = "{}"
         case "/v1/lora" where self is DuplicateIDs:
@@ -229,6 +234,96 @@ private class LocalProtocol: URLProtocol {
         XCTAssertEqual(ServeRoute.models.help, "See the running chat model's ID. This list omits the encoder.")
     }
 
+    func testYesNoChangesOnlyChatFormatAndPreservesWeights() throws {
+        let model = base.path
+        for resident in [nil, UInt32(7)] {
+            for route in [ServeRoute.chat, .messages, .embed] {
+                func fields(_ enabled: Bool) throws -> [String: Any] {
+                    let request = try route.request(model: model, encoder: "bge", text: "Is it local?",
+                                                    resident: resident, yesNo: enabled)
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+                }
+                let plain = try fields(false)
+                var preset = try fields(true)
+                XCTAssertNil(plain["response_format"])
+                if route == .chat {
+                    let format = try XCTUnwrap(preset.removeValue(forKey: "response_format"))
+                    let data = try JSONSerialization.data(withJSONObject: format, options: .sortedKeys)
+                    XCTAssertEqual(String(decoding: data, as: UTF8.self),
+                        #"{"json_schema":{"name":"result","schema":{"additionalProperties":false,"properties":{"ok":{"type":"boolean"}},"required":["ok"],"type":"object"},"strict":true},"type":"json_schema"}"#)
+                    XCTAssertEqual(plain["stream"] as? Bool, false)
+                    XCTAssertEqual(plain["lora"] as? [[String: Int]], resident == nil ? [] : [["id": 7, "scale": 1]])
+                }
+                XCTAssertEqual(try JSONSerialization.data(withJSONObject: plain, options: .sortedKeys),
+                               try JSONSerialization.data(withJSONObject: preset, options: .sortedKeys))
+            }
+        }
+    }
+
+    private func decision(marker: Any? = true, content: String = #"{"ok":true}"#) throws -> ServeRoute.Decision? {
+        let request = try ServeRoute.chat.request(model: base.path, encoder: nil, text: "Local?", yesNo: true)
+        var response: [String: Any] = ["choices": [["message": ["content": content]]]]
+        response["constraint_applied"] = marker
+        return ServeRoute.Decision.read(request: request.httpBody,
+                                        response: try JSONSerialization.data(withJSONObject: response))
+    }
+
+    func testYesNoRejectsMissingMarker() throws { XCTAssertEqual(try decision(marker: nil), .unconfirmed) }
+    func testYesNoRejectsFalseMarker() throws { XCTAssertEqual(try decision(marker: false), .unconfirmed) }
+    func testYesNoRejectsNumericMarker() throws { XCTAssertEqual(try decision(marker: 1), .unconfirmed) }
+    func testYesNoRejectsStringMarker() throws { XCTAssertEqual(try decision(marker: "true"), .unconfirmed) }
+
+    func testYesNoRejectsExtraField() throws {
+        XCTAssertEqual(try decision(content: #"{"ok":true,"extra":false}"#), .unconfirmed)
+    }
+
+    func testYesNoRequiresBooleanContent() throws {
+        XCTAssertEqual(try decision(), .yes)
+        XCTAssertEqual(try decision(content: #"{"ok":false}"#), .no)
+        for content in ["yes", "{}", "[]", #"{"other":true}"#, #"{"ok":1}"#, #"{"ok":"true"}"#] {
+            XCTAssertEqual(try decision(content: content), .unconfirmed, content)
+        }
+    }
+
+    func testYesNoChecksTheSubmittedRequestBeforeConfirming() async throws {
+        let child = RunHandle()
+        let serve = daemon(child) { DecisionChat.self }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        child.onEvent?(.ready)
+        serve.send(.chat, text: "Is it remote?", yesNo: true)
+        await serve.pending?.value
+        let reply = try XCTUnwrap(serve.response)
+        XCTAssertEqual(reply.decision, .no)
+        XCTAssertTrue(reply.confirmed)
+        XCTAssertEqual(reply.chatWeights, "Base model")
+
+        let config = configuration()
+        config.protocolClasses = [DecisionChat.self]
+        var request = try ServeRoute.chat.request(model: base.path, encoder: nil, text: "Local?")
+        let plain = try await ServeRoute.chat.send(request, configuration: config)
+        XCTAssertNil(plain.decision)
+        XCTAssertTrue(plain.confirmed)
+        request = try ServeRoute.chat.request(model: base.path, encoder: nil, text: "Local?", yesNo: true)
+        let refusal = configuration()
+        refusal.protocolClasses = [RejectedDecision.self]
+        let failed = try await ServeRoute.chat.send(request, configuration: refusal)
+        XCTAssertEqual(failed.status, 422)
+        XCTAssertNil(failed.decision)
+        XCTAssertFalse(failed.confirmed)
+
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        var format = try XCTUnwrap(fields["response_format"] as? [String: Any])
+        var schema = try XCTUnwrap(format["json_schema"] as? [String: Any])
+        schema.removeValue(forKey: "strict")
+        format["json_schema"] = schema
+        fields["response_format"] = format
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+        let missing = try await ServeRoute.chat.send(request, configuration: config)
+        XCTAssertEqual(missing.decision, .unconfirmed)
+        XCTAssertFalse(missing.confirmed)
+    }
+
     func testRetiredHandlesCannotActivateTheReplacement() throws {
         let first = RunHandle(), next = RunHandle()
         var handles = [first, next]
@@ -298,6 +393,15 @@ private class LocalProtocol: URLProtocol {
         serve.chatAdapter = nil
         XCTAssertEqual(serve.response?.chatWeights, "#7 · scale 1 · local")
         serve.chatAdapter = selected
+        serve.send(.chat, text: "Local?", models: [model], residentID: 8, yesNo: true)
+        await serve.pending?.value
+        let noMarker = try XCTUnwrap(serve.response)
+        XCTAssertEqual(noMarker.chatWeights, "#7 · scale 1 · local")
+        XCTAssertEqual(noMarker.decision, .unconfirmed)
+        XCTAssertFalse(noMarker.confirmed)
+        let payload = Data(try XCTUnwrap(noMarker.payload).utf8)
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        XCTAssertEqual(sent["lora"] as? [[String: Int]], [["id": 7, "scale": 1]])
         let messages = try await post(.messages, unloadID: 7)
         XCTAssertNil(messages["lora"])
         XCTAssertNil(serve.response?.chatWeights)

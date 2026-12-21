@@ -16,6 +16,8 @@ struct ServeTab: View {
     @State private var encoderID: String?
     @State private var route: ServeRoute = .health
     @State private var prompt = "What makes an embedding useful?"
+    @State private var yesNo = false
+    @State private var question = "Does this review recommend the product?\n“I use it every day and would buy it again.”"
     @State private var adapterID: String?
     @State private var residentID: UInt32?
 
@@ -333,6 +335,8 @@ struct ServeTab: View {
     }
 
     // MARK: - RIGHT panel
+    private var input: Binding<String> { route == .chat && yesNo ? $question : $prompt }
+
     private var instruction: String? {
         if !running { return "Start a local server to try this request." }
         if !ready { return "Waiting for the selected models to load." }
@@ -345,7 +349,7 @@ struct ServeTab: View {
             return "Request the adapter list first."
         case .unload where store.serve?.residents?.contains(where: { $0.id == residentID }) != true:
             return store.serve?.residents?.isEmpty == true ? "No adapters in memory." : "Choose a loaded adapter."
-        default: return route.inputIssue(prompt)
+        default: return route.inputIssue(input.wrappedValue)
         }
     }
 
@@ -365,9 +369,21 @@ struct ServeTab: View {
                     .disabled(store.serve?.pending != nil)
                     CopyButton(route.destination).help("Copy endpoint URL")
                 }
-                Text(route.help).fixedSize(horizontal: false, vertical: true)
+                if route == .chat {
+                    Picker("Reply format", selection: $yesNo) {
+                        Text("Text").tag(false)
+                        Text("Yes or no").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(store.serve?.pending != nil)
+                }
+                Text(route == .chat && yesNo
+                     ? "Ask a yes or no question. In the JSON reply, “ok” is true for yes and false for no."
+                     : route.help)
+                    .fixedSize(horizontal: false, vertical: true)
                 if route.needsText {
-                    TextField("Enter text", text: $prompt, axis: .vertical).lineLimit(2...5)
+                    TextField(route == .chat && yesNo ? "Question" : "Enter text", text: input, axis: .vertical)
+                        .lineLimit(2...5)
                 }
                 if let options, let serve = store.serve {
                     @Bindable var session = serve
@@ -404,8 +420,8 @@ struct ServeTab: View {
                         Button("Cancel request") { serve.cancelRequest() }
                     } else {
                         Button(actionTitle) {
-                            store.serve?.send(route, text: prompt, models: store.models,
-                                              adapterID: adapterID, residentID: residentID)
+                            store.serve?.send(route, text: input.wrappedValue, models: store.models,
+                                              adapterID: adapterID, residentID: residentID, yesNo: yesNo)
                         }
                         .buttonStyle(LatticePrimaryButtonStyle())
                         .disabled(hint != nil)
@@ -428,6 +444,7 @@ struct ServeTab: View {
         switch route {
         case .load: "Load adapter"
         case .unload: "Unload adapter"
+        case .chat where yesNo: "Ask question"
         case .chat, .messages: "Send message"
         case .embed: "Embed text"
         default: "Send GET"
@@ -484,6 +501,18 @@ private struct ServeReplyView: View {
                 .font(Theme.Fonts.codeFont).textSelection(.enabled)
             if let weights = reply.chatWeights {
                 Text(verbatim: "Requested weights · \(weights)").textSelection(.enabled)
+            }
+            if let decision = reply.decision {
+                if decision == .unconfirmed {
+                    Label("Couldn’t verify the yes or no format. Check the response below.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(Theme.Palette.crimson)
+                } else {
+                    HStack {
+                        Text(decision == .yes ? "Yes" : "No").font(Theme.Fonts.inspectorTitle)
+                        Label("JSON format verified", systemImage: "checkmark.seal")
+                            .foregroundStyle(Theme.Palette.success)
+                    }
+                }
             }
             if let payload = reply.payload {
                 DisclosureGroup("Request JSON") {
