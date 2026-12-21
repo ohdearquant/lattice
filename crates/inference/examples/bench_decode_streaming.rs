@@ -12,7 +12,8 @@
 //! each at prompt=short (one sentence) and prompt=long (padded to
 //! `BENCH_LONG_PROMPT_TOKENS`). Both samplers are eligible for the compact
 //! candidate readback, so `LATTICE_COMPACT_TOPK=1` versus unset selects the
-//! compact or the dense arm of every run.
+//! compact or the dense arm of every run. The model's end-of-sequence id is
+//! disabled, so every run decodes `BENCH_N` tokens whatever the prompt.
 //!
 //! Env:
 //!   LATTICE_MODEL_DIR         model dir, Q4 or safetensors
@@ -189,13 +190,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let load_start = Instant::now();
     let mut metal = match format {
         ModelFormat::Q4 => {
-            let cfg = Qwen35Config::from_model_dir(dir)?;
+            let mut cfg = Qwen35Config::from_model_dir(dir)?;
+            cfg.eos_token_id = u32::MAX;
             MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, max_cache)
                 .map_err(|e| format!("Metal Q4 init: {e}"))?
         }
         ModelFormat::Safetensors => {
             let model = Qwen35Model::from_safetensors(dir)?;
-            let cfg = model.config().clone();
+            let mut cfg = model.config().clone();
+            cfg.eos_token_id = u32::MAX;
             MetalQwen35State::new(model.weights(), &cfg, max_cache)
                 .map_err(|e| format!("Metal init: {e}"))?
         }
