@@ -43,7 +43,7 @@ enum SlotKind {
     Global,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Slot {
     kind: SlotKind,
     /// Per-position width: `num_key_value_heads * attn_head_dim(owner_layer)`.
@@ -182,7 +182,7 @@ impl Slot {
 /// against a validated (or test-constructed) [`Gemma4Config`]; write only
 /// non-shared layers via [`Self::append_kv`]; read any layer -- shared or
 /// not -- via [`Self::k_view`] / [`Self::v_view`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Gemma4KvCache {
     /// `layer_kv_slot[layer]` = slot index that layer reads from. For a
     /// non-shared layer this is its own (unique) slot; for a shared layer

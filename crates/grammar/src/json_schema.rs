@@ -95,6 +95,7 @@ const MAX_OBJECT_PROPERTIES: usize = 4096;
 /// recursion well below the stack limit and fails closed with a `SchemaError`
 /// instead of aborting the process, mirroring `MAX_OBJECT_PROPERTIES`.
 const MAX_TRIE_DEPTH: usize = 1024;
+
 // DoS bound: cap the number of distinct string literals a single trie may hold.
 const MAX_STRING_LITERALS: usize = 4096;
 // DoS bound: cap the total encoded byte length across all literals in a single trie.
@@ -548,7 +549,7 @@ impl<'a> CompileCtx<'a> {
                 return Ok(Err(path));
             }
             Some(Err(CompileError::Schema(error))) => return Err(error),
-            None => self.any_value_alts(),
+            None => self.any_value_alts()?,
         };
         self.builder.set_alts(id, alts)?;
         Ok(Ok(id))
@@ -917,7 +918,7 @@ impl<'a> CompileCtx<'a> {
             Some(other) => Err(SchemaError(format!("unsupported type: {other}")).into()),
             None => {
                 // No type: treat as any JSON value.
-                Ok(self.any_value_alts())
+                Ok(self.any_value_alts()?)
             }
         }
     }
@@ -2038,7 +2039,7 @@ impl<'a> CompileCtx<'a> {
         let any_id = if let Some(id) = self.builder.rule_id(any_val_rule) {
             id
         } else {
-            let any_alts = self.any_value_alts();
+            let any_alts = self.any_value_alts()?;
             self.builder.add_rule(any_val_rule, any_alts)
         };
 
@@ -2358,20 +2359,93 @@ impl<'a> CompileCtx<'a> {
         }
     }
 
-    /// Returns alternatives for "any JSON value" (used when no type is given).
-    fn any_value_alts(&mut self) -> Vec<Alt> {
+    /// Returns alternatives for "any JSON value" (used when no type is given):
+    /// every scalar, plus objects and arrays whose members are the shared
+    /// recursive `untyped_value` rule, so containers nest to any depth. Depth is
+    /// bounded only by the matcher's stack (`MAX_PDA_DEPTH` frames), where a
+    /// step reports a stack limit rather than a rejection.
+    fn any_value_alts(&mut self) -> Result<Vec<Alt>, SchemaError> {
         let Some(ws_id) = self.builder.rule_id("ws") else {
-            return vec![];
+            return Ok(vec![]);
         };
+        let member_id = match self.builder.rule_id("untyped_value") {
+            Some(id) => id,
+            None => {
+                let id = self.builder.reserve("untyped_value");
+                let alts = self.any_value_alts_with(id, ws_id)?;
+                self.builder.set_alts(id, alts)?;
+                id
+            }
+        };
+        self.any_value_alts_with(member_id, ws_id)
+    }
+
+    /// Every scalar, plus objects and arrays whose members are `member_id`.
+    fn any_value_alts_with(
+        &mut self,
+        member_id: usize,
+        ws_id: usize,
+    ) -> Result<Vec<Alt>, SchemaError> {
         let mut alts: Vec<Alt> = ["json_string", "json_number", "json_boolean", "json_null"]
             .iter()
             .filter_map(|name| self.builder.rule_id(name))
             .map(|id| vec![Symbol::NonTerminal(id)])
             .collect();
-        // Inline empty object and empty array for v0.
-        alts.push(empty_container(ws_id, *b"{}"));
-        alts.push(empty_container(ws_id, *b"[]"));
-        alts
+        let key_id = self
+            .builder
+            .rule_id("json_string")
+            .ok_or_else(|| SchemaError("builtin json_string missing".into()))?;
+        alts.push(self.any_container_alt([b'{', b'}'], Some(key_id), member_id, ws_id)?);
+        alts.push(self.any_container_alt([b'[', b']'], None, member_id, ws_id)?);
+        Ok(alts)
+    }
+
+    /// `open ws body ws close`, where `body` is empty or one member followed
+    /// by any number of `ws , ws member`. A member is `member_id`, preceded by
+    /// `key_id ws : ws` when `key_id` is given (an object). The body and tail
+    /// rules are built once and shared: `member_id` is always `untyped_value`.
+    fn any_container_alt(
+        &mut self,
+        [open, close]: [u8; 2],
+        key_id: Option<usize>,
+        member_id: usize,
+        ws_id: usize,
+    ) -> Result<Alt, SchemaError> {
+        let kind = if key_id.is_some() { "obj" } else { "arr" };
+        let body_name = format!("untyped_{kind}_body");
+        let body_id = match self.builder.rule_id(&body_name) {
+            Some(id) => id,
+            None => {
+                let mut member: Alt = Vec::new();
+                if let Some(key_id) = key_id {
+                    member.extend([
+                        Symbol::NonTerminal(key_id),
+                        Symbol::NonTerminal(ws_id),
+                        Symbol::Terminal(b':'),
+                        Symbol::NonTerminal(ws_id),
+                    ]);
+                }
+                member.push(Symbol::NonTerminal(member_id));
+                let tail_id = self.builder.reserve(&format!("untyped_{kind}_tail"));
+                let mut next: Alt = vec![
+                    Symbol::NonTerminal(ws_id),
+                    Symbol::Terminal(b','),
+                    Symbol::NonTerminal(ws_id),
+                ];
+                next.extend(member.iter().cloned());
+                next.push(Symbol::NonTerminal(tail_id));
+                self.builder.set_alts(tail_id, vec![next, vec![]])?;
+                member.push(Symbol::NonTerminal(tail_id));
+                self.builder.add_rule(&body_name, vec![member, vec![]])
+            }
+        };
+        Ok(vec![
+            Symbol::Terminal(open),
+            Symbol::NonTerminal(ws_id),
+            Symbol::NonTerminal(body_id),
+            Symbol::NonTerminal(ws_id),
+            Symbol::Terminal(close),
+        ])
     }
 
     /// Compile a set of prefix-free byte sequences into a trie of grammar

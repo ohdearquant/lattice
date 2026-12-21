@@ -309,7 +309,7 @@ impl MetalQwen35State {
         }
 
         if profiling {
-            prof.embedding_us += t0.elapsed().as_micros();
+            prof.embedding_ns += t0.elapsed().as_nanos();
         }
 
         let mut active_layer_idx = 0usize;
@@ -627,26 +627,28 @@ impl MetalQwen35State {
             );
 
             if profiling {
-                let total_us = step_start.elapsed().as_micros();
-                let accounted_us = prof.embedding_us
-                    + prof.projection_us
-                    + prof.gdn_recurrence_us
-                    + prof.gqa_attention_us
-                    + prof.mlp_us
-                    + prof.final_us;
-                let other_us = total_us.saturating_sub(accounted_us);
+                let us = |ns: u128| ns as f64 / 1_000.0;
+                let total_ns = step_start.elapsed().as_nanos();
+                let accounted_ns = prof.embedding_ns
+                    + prof.projection_ns
+                    + prof.gdn_recurrence_ns
+                    + prof.gqa_attention_ns
+                    + prof.mlp_ns
+                    + prof.final_ns;
+                let other_ns = total_ns.saturating_sub(accounted_ns);
                 eprintln!(
-                    "[PROFILE] step {position}: total_us={total_us} \
-                         embedding_us={} projection_us={} gdn_recurrence_us={} \
-                         gqa_attention_us={} mlp_us={} final_us={} other_us={} \
+                    "[PROFILE] step {position}: total_us={:.3} \
+                         embedding_us={:.3} projection_us={:.3} gdn_recurrence_us={:.3} \
+                         gqa_attention_us={:.3} mlp_us={:.3} final_us={:.3} other_us={:.3} \
                          gdn_gpu_dispatches={} expected_gdn_dispatches={} gdn_cpu_dispatches={}",
-                    prof.embedding_us,
-                    prof.projection_us,
-                    prof.gdn_recurrence_us,
-                    prof.gqa_attention_us,
-                    prof.mlp_us,
-                    prof.final_us,
-                    other_us,
+                    us(total_ns),
+                    us(prof.embedding_ns),
+                    us(prof.projection_ns),
+                    us(prof.gdn_recurrence_ns),
+                    us(prof.gqa_attention_ns),
+                    us(prof.mlp_ns),
+                    us(prof.final_ns),
+                    us(other_ns),
                     gdn_gpu_dispatches,
                     expected_gdn_dispatches,
                     gdn_cpu_dispatches,
@@ -723,6 +725,11 @@ impl MetalQwen35State {
             };
         }
 
+        let mut profile_gpu_ms = 0.0f64;
+        let mut profile_buffers = 0usize;
+        // Host time spent committing and waiting on the command buffers a MoE layer's CPU
+        // router completes early; it is wait time, not encode time.
+        let mut profile_split_wait_ns = 0u128;
         let mut cmd = queue.new_command_buffer();
         let mut enc = cmd.new_compute_command_encoder();
 
@@ -776,6 +783,7 @@ impl MetalQwen35State {
                 profiling,
                 |enc| {
                     enc.end_encoding();
+                    let split_commit_at = profiling.then(std::time::Instant::now);
                     {
                         let _signpost_commit = crate::forward::signpost::interval_in(
                             signpost_scope,
@@ -789,6 +797,17 @@ impl MetalQwen35State {
                             crate::forward::signpost::Label::DecodeCbWait,
                         );
                         cmd.wait_until_completed();
+                    }
+                    if let Some(at) = split_commit_at {
+                        profile_split_wait_ns += at.elapsed().as_nanos();
+                    }
+                    if profiling {
+                        profile_buffers += 1;
+                        profile_gpu_ms +=
+                            lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(
+                                cmd,
+                            )
+                            .unwrap_or(f64::NAN);
                     }
                     let next_cmd = queue.new_command_buffer();
                     cmd = next_cmd;
@@ -804,6 +823,7 @@ impl MetalQwen35State {
         };
 
         enc.end_encoding();
+        let commit_at = profiling.then(std::time::Instant::now);
         {
             let _signpost_commit = crate::forward::signpost::interval_in(
                 signpost_scope,
@@ -817,6 +837,13 @@ impl MetalQwen35State {
                 crate::forward::signpost::Label::DecodeCbWait,
             );
             cmd.wait_until_completed();
+        }
+        let completed_at = profiling.then(std::time::Instant::now);
+        if profiling {
+            profile_buffers += 1;
+            profile_gpu_ms +=
+                lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(cmd)
+                    .unwrap_or(f64::NAN);
         }
         // SAFETY: every command buffer of this token has completed.
         unsafe { publish_moe_device_routes() };
@@ -847,26 +874,43 @@ impl MetalQwen35State {
         );
 
         if profiling {
-            let total_us = step_start.elapsed().as_micros();
-            let accounted_us = prof.embedding_us
-                + prof.projection_us
-                + prof.gdn_recurrence_us
-                + prof.gqa_attention_us
-                + prof.mlp_us
-                + prof.final_us;
-            let other_us = total_us.saturating_sub(accounted_us);
+            let us = |ns: u128| ns as f64 / 1_000.0;
+            let total_ns = step_start.elapsed().as_nanos();
+            let accounted_ns = prof.embedding_ns
+                + prof.projection_ns
+                + prof.gdn_recurrence_ns
+                + prof.gqa_attention_ns
+                + prof.mlp_ns
+                + prof.final_ns;
+            let other_ns = total_ns.saturating_sub(accounted_ns);
+            let encode_ns = commit_at.map_or(0, |at| {
+                at.duration_since(step_start)
+                    .as_nanos()
+                    .saturating_sub(profile_split_wait_ns)
+            });
+            let wait_ns = profile_split_wait_ns
+                + match (commit_at, completed_at) {
+                    (Some(at), Some(done)) => done.duration_since(at).as_nanos(),
+                    _ => 0,
+                };
             eprintln!(
-                "[PROFILE] step {position}: total_us={total_us} \
-                     embedding_us={} projection_us={} gdn_recurrence_us={} \
-                     gqa_attention_us={} mlp_us={} final_us={} other_us={} \
+                "[PROFILE] step {position}: total_us={:.3} \
+                     embedding_us={:.3} projection_us={:.3} gdn_recurrence_us={:.3} \
+                     gqa_attention_us={:.3} mlp_us={:.3} final_us={:.3} other_us={:.3} \
+                     encode_us={:.3} wait_us={:.3} gpu_us={:.3} command_buffers={} \
                      gdn_gpu_dispatches={} expected_gdn_dispatches={} gdn_cpu_dispatches={}",
-                prof.embedding_us,
-                prof.projection_us,
-                prof.gdn_recurrence_us,
-                prof.gqa_attention_us,
-                prof.mlp_us,
-                prof.final_us,
-                other_us,
+                us(total_ns),
+                us(prof.embedding_ns),
+                us(prof.projection_ns),
+                us(prof.gdn_recurrence_ns),
+                us(prof.gqa_attention_ns),
+                us(prof.mlp_ns),
+                us(prof.final_ns),
+                us(other_ns),
+                us(encode_ns),
+                us(wait_ns),
+                profile_gpu_ms * 1_000.0,
+                profile_buffers,
                 gdn_gpu_dispatches,
                 expected_gdn_dispatches,
                 gdn_cpu_dispatches,
@@ -1693,7 +1737,7 @@ impl MetalQwen35State {
                 self.dispatch_lm_head_block_stage1_enc(enc, cfg, 0, local_k, slot);
             let which = self.dispatch_block_topk_merge_enc(enc, candidate_groups, local_k);
             if let Some(t0) = final_t0 {
-                prof.final_us += t0.elapsed().as_micros();
+                prof.final_ns += t0.elapsed().as_nanos();
             }
             return Some(which);
         }
@@ -1708,7 +1752,7 @@ impl MetalQwen35State {
             hidden as u32,
         );
         if let Some(t0) = final_t0 {
-            prof.final_us += t0.elapsed().as_micros();
+            prof.final_ns += t0.elapsed().as_nanos();
         }
 
         // If compact mode, append top-k kernels to the same encoder before commit.

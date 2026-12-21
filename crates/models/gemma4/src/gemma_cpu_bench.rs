@@ -1,7 +1,20 @@
 //! Manual real-checkpoint measurement of the production Gemma CPU session.
 //!
 //! Run the exact ignored test in release mode with one test thread, under
-//! `scripts/bench-command.sh --durable`. The model loads once outside sample
+//! `scripts/bench-command.sh --durable`. The module is compiled only with the
+//! `f16` feature, and `--exact` needs the full test path:
+//!
+//! ```text
+//! LATTICE_GEMMA4_MODEL_DIR=<checkpoint> scripts/bench-command.sh --label gemma-cpu --durable -- \
+//!   cargo test --locked --release -p lattice-model-gemma4 --features f16 --lib \
+//!   gemma_cpu::prefill_bench::bench_gemma_cpu_prefill_and_two_decode_steps \
+//!   -- --ignored --exact --nocapture --test-threads=1
+//! ```
+//!
+//! Without the feature, or with a shorter filter, the line runs no test and
+//! still exits 0, so check the output for `running 1 test`.
+//!
+//! The model loads once outside sample
 //! timers. Setup includes cloning prompt IDs and constructing fresh session
 //! cache/scratch; lazy allocations inside prefill remain charged to prefill.
 //! Selection, evidence scans and destruction are outside phase timers.
