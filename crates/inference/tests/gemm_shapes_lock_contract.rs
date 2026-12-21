@@ -7,7 +7,7 @@ const SOURCE: &str = include_str!("../examples/bench_gemm_shapes.rs");
 const HELPERS: [&str; 5] = [
     "clock_warmup",
     "run_matmul_bt",
-    "run_q4_tiled",
+    "run_q4",
     "run_f32_sg",
     "run_attention",
 ];

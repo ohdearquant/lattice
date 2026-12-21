@@ -878,7 +878,7 @@ mod inner {
     // translation unit). The batched prefill kernels continue the same unit
     // from `qwen35_prefill.metal`, which uses `qwen35.metal` definitions
     // (`gdn_softplus`, `GDN_QK_NORM_EPS`) and so follows it.
-    const MSL_SOURCE: &str = lattice_metal_runtime::concat_msl!(
+    pub(super) const MSL_SOURCE: &str = lattice_metal_runtime::concat_msl!(
         lattice_metal_runtime::msl::RMS_REDUCE,
         include_str!("shaders/qwen35.metal"),
         include_str!("shaders/qwen35_prefill.metal")
@@ -2486,3 +2486,8 @@ mod self_spec_eos_tests;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 #[doc(hidden)]
 pub const Q4_TILED_GEMM_SHADER_SOURCE: &str = inner::MSL_Q4_TILED_SOURCE;
+
+/// Q4 decode shader source for measurement targets. This is not a stable API.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[doc(hidden)]
+pub const Q4_GEMV_SHADER_SOURCE: &str = inner::MSL_SOURCE;
