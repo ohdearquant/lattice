@@ -68,12 +68,11 @@ impl MetalQwen35State {
         // [qkv_d..qkv_d+out_d) from z; output gdn_qkvz is (qkv_d+out_d) floats.
         let proj_t0 = profiling.then(std::time::Instant::now);
         unsafe {
-            self.dispatch_matmul(
+            self.dispatch_gdn_qkvz(
                 enc,
                 &self.session.activations.hidden,
                 &*w_in_proj_qkvz,
                 &self.session.activations.gdn_qkvz,
-                1,
                 (qkv_d + out_d) as u32,
                 hidden as u32,
             );

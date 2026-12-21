@@ -191,14 +191,51 @@ impl MetalQwen35State {
         n: u32,
         k: u32,
     ) {
-        enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q4);
+        Self::dispatch_q4_rows(enc, x, qw, y, n, k, &self.engine.pipelines.gemv_q4, 2);
+    }
+
+    pub(super) fn dispatch_gdn_qkvz(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        qw: &Q4WeightBuf,
+        y: &Buffer,
+        n: u32,
+        k: u32,
+    ) {
+        match self.engine.quant_format {
+            QuantFormat::Q8_0 => self.dispatch_matmul_q8(enc, x, qw, y, 1, n, k),
+            QuantFormat::Q4_0 => Self::dispatch_q4_rows(
+                enc,
+                x,
+                qw,
+                y,
+                n,
+                k,
+                &self.engine.pipelines.gemv_q4_gdn,
+                GDN_Q4_ROWS,
+            ),
+        }
+    }
+
+    fn dispatch_q4_rows(
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        qw: &Q4WeightBuf,
+        y: &Buffer,
+        n: u32,
+        k: u32,
+        pipeline: &ComputePipelineState,
+        rows: u32,
+    ) {
+        enc.set_compute_pipeline_state(pipeline);
         enc.set_buffer(0, Some(x), 0);
         enc.set_buffer(1, Some(&qw.buffer), qw.payload_offset);
         enc.set_buffer(2, Some(y), 0);
         enc.set_bytes(3, 4, &n as *const u32 as *const _);
         enc.set_bytes(4, 4, &k as *const u32 as *const _);
         enc.dispatch_thread_groups(
-            MTLSize::new(n.div_ceil(2) as u64, 1, 1), // gemv_q4_decode writes NR=2 rows/threadgroup
+            MTLSize::new(n.div_ceil(rows) as u64, 1, 1),
             MTLSize::new(32, 4, 1),
         );
     }
