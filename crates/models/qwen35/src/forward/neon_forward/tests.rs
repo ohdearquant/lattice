@@ -1835,6 +1835,12 @@ fn standalone_session_matches_recorded_outputs_seeded() {
 }
 
 #[test]
+fn standalone_skips_unread_prompt_logits() {
+    let f = SessionFixture::new();
+    parity::assert_unread_logits(f.standalone(), &f.cfg, &f.tokenizer, &f.rope);
+}
+
+#[test]
 fn standalone_session_logits_match_reference_replay() {
     let f = SessionFixture::new();
     parity::assert_logits_replay(

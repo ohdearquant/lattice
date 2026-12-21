@@ -23,7 +23,7 @@ use crate::forward::neon::{matmul_q8_neon_into, pack_weights_q8};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::{
     AttentionWeights, CommonLayerWeights, FeedForwardWeights, ForwardScratch,
-    FullAttentionLayerWeights, KvCache, ModelWeights, qwen35_rms_norm, resize,
+    FullAttentionLayerWeights, KvCache, ModelWeights, qwen35_rms_norm,
 };
 use crate::weights::q8_weights::{validate_cfg_len, validate_gdn_shapes};
 use lattice_arch::qwen35_config::Qwen35Config;
@@ -841,6 +841,30 @@ pub(crate) fn forward_step_q8_neon(
     kv_cache: &mut KvCache,
     scratch: &mut ForwardScratch,
 ) {
+    forward_step_q8_neon_hidden(
+        model, cfg, rope, token_id, position, gdn_states, kv_cache, scratch,
+    );
+    // Logits: hidden @ lm_head^T (Q8 NEON — biggest single matmul, write directly)
+    matmul_q8_neon_into(
+        &scratch.hidden[..cfg.hidden_size],
+        &model.lm_head_packed,
+        model.lm_head_rows,
+        model.lm_head_cols,
+        &mut scratch.logits[..cfg.vocab_size],
+        &mut scratch.x_q_scratch,
+    );
+}
+
+pub(crate) fn forward_step_q8_neon_hidden(
+    model: &Q8NeonModel,
+    cfg: &Qwen35Config,
+    rope: &RopeTable,
+    token_id: u32,
+    position: usize,
+    gdn_states: &mut [GatedDeltaNetState],
+    kv_cache: &mut KvCache,
+    scratch: &mut ForwardScratch,
+) {
     let hidden = cfg.hidden_size;
 
     scratch.ensure_capacity(cfg, kv_cache.seq_len + 1);
@@ -924,17 +948,6 @@ pub(crate) fn forward_step_q8_neon(
         &model.final_norm,
         hidden,
         cfg.rms_norm_eps,
-    );
-
-    // Logits: hidden @ lm_head^T (Q8 NEON — biggest single matmul, write directly)
-    resize(&mut scratch.logits, cfg.vocab_size);
-    matmul_q8_neon_into(
-        &scratch.hidden[..hidden],
-        &model.lm_head_packed,
-        model.lm_head_rows,
-        model.lm_head_cols,
-        &mut scratch.logits[..cfg.vocab_size],
-        &mut scratch.x_q_scratch,
     );
 }
 
