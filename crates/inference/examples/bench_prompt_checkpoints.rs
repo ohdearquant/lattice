@@ -23,8 +23,9 @@
 //! checkpoint ends three tokens before the document's end, off the prefill
 //! chunk grid.
 //!
-//! A token mismatch, a short generation, a restore against expectation or a
-//! budget overrun exits nonzero. Check 2 is reported and not enforced, so the
+//! The run fails on token mismatches, short generations, unexpected restores
+//! or misses, budget overruns and incomplete or non-finite logprob comparisons.
+//! Check 2 is reported separately from the failure count, so the
 //! `BENCH_DISABLE_RESTORE=1` control (nothing is stored) runs to the end and
 //! shows check 2 failing.
 //!
@@ -41,7 +42,8 @@
 //!   BENCH_DISABLE_RESTORE   1 = store no checkpoint (the check-2 control)
 //!
 //! Output: `DOCUMENT`, one `STORE` line per checkpoint stored, one `REQUEST`
-//! line per request, one `CHECK` line per acceptance item and a `SUMMARY`.
+//! line per request, one `CHECK` line per acceptance item and a `SUMMARY`
+//! distinguishing the timed full-prefill, restore and disabled-control runs.
 //!
 //! Takes the machine-wide GPU lock itself, so it cannot run under
 //! `scripts/bench-command.sh` without `--gpu-handoff`; hold the bench window and
@@ -202,6 +204,64 @@ impl Step {
     }
 }
 
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn request_tokenizer(
+    probe: &lattice_tokenizer::BpeTokenizer,
+    longest: usize,
+    n: usize,
+) -> Result<lattice_tokenizer::BpeTokenizer, &'static str> {
+    let max_cache = longest
+        .checked_add(n)
+        .and_then(|len| len.checked_add(16))
+        .and_then(|len| len.checked_next_multiple_of(256))
+        .ok_or("prompt and generation exceed the cache size range")?;
+    // Tokenization pads to this limit on every timed request.
+    Ok(probe.with_max_seq_len(max_cache))
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+const TOP_LOGPROBS: usize = 5;
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn compare_logprobs(
+    got: &[lattice_arch::generation::TokenLogprob],
+    want: &[lattice_arch::generation::TokenLogprob],
+    n: usize,
+) -> Result<(f32, usize), &'static str> {
+    if n == 0 || got.len() != n || want.len() != n {
+        return Err("incomplete per-token logprobs");
+    }
+    let mut max_delta = 0.0_f32;
+    let mut compared = 0;
+    let mut record = |a: f32, b: f32| {
+        let delta = (a - b).abs();
+        if !delta.is_finite() {
+            return Err("non-finite logprob difference");
+        }
+        max_delta = max_delta.max(delta);
+        compared += 1;
+        Ok(())
+    };
+    for (a, b) in got.iter().zip(want) {
+        if a.token_id != b.token_id || a.top.len() != TOP_LOGPROBS || b.top.len() != TOP_LOGPROBS {
+            return Err("different generated tokens or incomplete top logprobs");
+        }
+        record(a.logprob, b.logprob)?;
+        for (i, alt) in a.top.iter().enumerate() {
+            if a.top[..i].iter().any(|t| t.token_id == alt.token_id) {
+                return Err("duplicate top logprob token");
+            }
+            let other = b
+                .top
+                .iter()
+                .find(|t| t.token_id == alt.token_id)
+                .ok_or("different top logprob tokens")?;
+            record(alt.logprob, other.logprob)?;
+        }
+    }
+    Ok((max_delta, compared))
+}
+
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_arch::generation::{GenerateConfig, TokenLogprob};
@@ -244,9 +304,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer_dir_str =
         std::env::var("LATTICE_TOKENIZER_DIR").unwrap_or_else(|_| model_dir_str.clone());
     let tokenizer_path = std::path::Path::new(&tokenizer_dir_str).join("tokenizer.json");
-    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?.with_max_seq_len(1 << 22);
+    let probe = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?.with_max_seq_len(1 << 22);
 
-    let (document, doc_ids) = grow_to(&tokenizer, doc_tokens, |k| {
+    let (document, doc_ids) = grow_to(&probe, doc_tokens, |k| {
         format!(
             "Entry {k}. In year {} the ledger of the river towns records that the north gate \
              was rebuilt, the mill changed hands and the harvest came to {} bushels.\n",
@@ -254,7 +314,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             900 + 37 * k
         )
     })?;
-    let (document_b, _) = grow_to(&tokenizer, doc_b_tokens, |k| {
+    let (document_b, doc_b_ids) = grow_to(&probe, doc_b_tokens, |k| {
         format!(
             "Note {k}: on the east slope the orchard keeper counted {} apple trees and \
              {} pear trees, and wrote that the frost came late.\n",
@@ -273,10 +333,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
 
-    let mut longest = whole_ids(&tokenizer, &document_b)?.len();
+    let doc_b_len = doc_b_ids.len();
+    drop(doc_b_ids);
+    let mut longest = doc_b_len;
     let mut question_tokens = Vec::with_capacity(questions);
     for i in 0..questions {
-        let ids = whole_ids(&tokenizer, &question(i))?;
+        let ids = whole_ids(&probe, &question(i))?;
         if ids.len() <= doc_len || !ids.starts_with(&doc_ids) {
             return Err(format!(
                 "question {i}: its ids do not extend the document's ids, so no checkpoint of \
@@ -287,12 +349,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         question_tokens.push(ids.len() - doc_len);
         longest = longest.max(ids.len());
     }
-    let max_cache = (longest + n + 16).div_ceil(256) * 256;
+    let tokenizer = request_tokenizer(&probe, longest, n)?;
+    drop(probe);
+    let max_cache = tokenizer.max_seq_len();
     println!(
-        "DOCUMENT doc_tokens={doc_len} doc_b_tokens={} question_tokens_min={} \
+        "DOCUMENT doc_tokens={doc_len} doc_b_tokens={doc_b_len} question_tokens_min={} \
          question_tokens_max={} max_cache={max_cache} kv_f16={} disable_restore={} \
          budget_bytes={budget} n={n}",
-        whole_ids(&tokenizer, &document_b)?.len(),
         question_tokens.iter().min().copied().unwrap_or(0),
         question_tokens.iter().max().copied().unwrap_or(0),
         u8::from(kv_f16),
@@ -405,7 +468,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut restore_ms = Vec::new();
     let mut restore_bytes = 0usize;
     let mut max_charged = 0usize;
-    let mut logprob_delta: Option<(f32, usize)> = None;
+    let mut logprob_delta = Err("missing off-grid logprob comparison");
 
     for step in &steps {
         for action in &step.before {
@@ -439,7 +502,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut cfg = greedy.clone();
         if step.logprobs {
-            cfg.logprobs = Some(5);
+            cfg.logprobs = Some(TOP_LOGPROBS);
         }
         let restores_before = metal.prompt_checkpoint_stats().restores;
         let start = Instant::now();
@@ -522,19 +585,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             && let Some(reference) = &step.reference
             && let Some((_, want)) = outputs.get(reference)
         {
-            let mut max_delta = 0.0f32;
-            let mut compared = 0usize;
-            for (got, want) in output.token_logprobs.iter().zip(want) {
-                max_delta = max_delta.max((got.logprob - want.logprob).abs());
-                compared += 1;
-                for alt in &got.top {
-                    if let Some(other) = want.top.iter().find(|w| w.token_id == alt.token_id) {
-                        max_delta = max_delta.max((alt.logprob - other.logprob).abs());
-                        compared += 1;
-                    }
-                }
-            }
-            logprob_delta = Some((max_delta, compared));
+            logprob_delta = compare_logprobs(&output.token_logprobs, want, n);
         }
 
         if step.label.starts_with("full_q") && !step.logprobs {
@@ -572,11 +623,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    if let Err(reason) = logprob_delta {
+        failures.push((1, format!("off_grid_q0: {reason}")));
+    }
     let failed = |check: u8| failures.iter().filter(|(c, _)| *c == check).count();
     let verdict = |check: u8| if failed(check) == 0 { "pass" } else { "FAIL" };
     let full_median = median(&full_ttft).unwrap_or(f64::NAN);
     let restore_median = median(&restore_ttft).unwrap_or(f64::NAN);
     let ratio = restore_median / full_median;
+    let ttft = if ratio <= 0.10 { "pass" } else { "FAIL" };
+    let comparison = if disable_restore {
+        "restore_disabled"
+    } else {
+        "restore"
+    };
     println!(
         "CHECK 1 same_tokens={} compared={} kv_f16={}",
         verdict(1),
@@ -584,9 +644,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         u8::from(kv_f16)
     );
     println!(
-        "CHECK 2 ttft={} full_median_ms={full_median:.3} restore_median_ms={restore_median:.3} \
-         ratio={ratio:.4} bound=0.10",
-        if ratio <= 0.10 { "pass" } else { "FAIL" }
+        "CHECK 2 ttft={ttft} full_median_ms={full_median:.3} restore_median_ms={restore_median:.3} \
+         ratio={ratio:.4} bound=0.10"
     );
     println!(
         "CHECK 3 restore_median_ms={:.3} restore_bytes={restore_bytes} restores={}",
@@ -603,19 +662,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("CHECK 6 near_miss={}", verdict(6));
     println!("CHECK 7 whole_request={}", verdict(7));
     match logprob_delta {
-        Some((delta, compared)) => println!(
+        Ok((delta, compared)) => println!(
             "OFFGRID boundary={off_grid} max_abs_logprob_delta={delta:.6} compared={compared}"
         ),
-        None => println!("OFFGRID boundary={off_grid} not_compared"),
+        Err(_) => println!("OFFGRID boundary={off_grid} not_compared"),
     }
     let stats = metal.prompt_checkpoint_stats();
     println!(
-        "SUMMARY failures={} restores={} misses={} checkpoints={} charged_bytes={}",
+        "SUMMARY failures={} restores={} misses={} checkpoints={} charged_bytes={} \
+         full_requests={} comparison={comparison} comparison_requests={} comparison_restores={} \
+         ttft={ttft} kv_f16={}",
         failures.len(),
         stats.restores,
         stats.misses,
         stats.checkpoints,
-        stats.charged_bytes
+        stats.charged_bytes,
+        full_ttft.len(),
+        restore_ttft.len(),
+        restore_ms.len(),
+        u8::from(kv_f16),
     );
     if failures.is_empty() {
         return Ok(());
@@ -624,4 +689,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("FAILURE check={check} {failure}");
     }
     Err(format!("{} acceptance failures", failures.len()).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lattice_arch::generation::{TokenLogprob, TopLogprob};
+    use lattice_tokenizer::{BpeTokenizer, Tokenizer};
+
+    #[test]
+    fn timed_tokenizer_pads_to_the_checked_cache_size() {
+        let probe = BpeTokenizer::from_vocab_and_merges([("a".into(), 0)].into(), vec![])
+            .unwrap()
+            .with_max_seq_len(1 << 16);
+        let timed = request_tokenizer(&probe, 8192, 64).unwrap();
+        assert_eq!(probe.max_seq_len(), 1 << 16);
+        assert_eq!(timed.max_seq_len(), 8448);
+        assert_eq!(timed.tokenize("a").input_ids.len(), 8448);
+        assert_eq!(
+            request_tokenizer(&probe, 239, 1).unwrap().max_seq_len(),
+            256
+        );
+        for longest in [usize::MAX, usize::MAX - 1, usize::MAX - 17] {
+            assert!(request_tokenizer(&probe, longest, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn off_grid_requires_finite_scores_for_the_same_tokens() {
+        let want = [TokenLogprob {
+            token_id: 0,
+            logprob: -1.0,
+            top: (0..5)
+                .map(|token_id| TopLogprob {
+                    token_id,
+                    logprob: -1.0 - token_id as f32,
+                })
+                .collect(),
+        }];
+        let mut got = want.clone();
+        got[0].top[1].logprob -= 0.25;
+        got[0].top.reverse();
+        assert_eq!(compare_logprobs(&got, &want, 1), Ok((0.25, 6)));
+        assert!(compare_logprobs(&[], &[], 0).is_err());
+        assert!(compare_logprobs(&got, &[], 1).is_err());
+        assert!(compare_logprobs(&got, &want, 2).is_err());
+        let reject = |edit: fn(&mut TokenLogprob)| {
+            let mut bad = want.clone();
+            edit(&mut bad[0]);
+            assert!(compare_logprobs(&bad, &want, 1).is_err());
+            assert!(compare_logprobs(&want, &bad, 1).is_err());
+        };
+        reject(|t| t.token_id = 1);
+        reject(|t| t.logprob = f32::NAN);
+        reject(|t| t.top.clear());
+        reject(|t| t.top[1].token_id = 0);
+        reject(|t| t.top[1].token_id = 5);
+        reject(|t| t.top[1].logprob = f32::NAN);
+        reject(|t| t.top[1].logprob = f32::NEG_INFINITY);
+    }
 }
