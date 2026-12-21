@@ -70,6 +70,61 @@ fn make_lm_head_block_pipelines(
     })
 }
 
+fn prefill_tiles(device: &Device, cfg: &Qwen35Config) -> Option<[ComputePipelineState; 2]> {
+    // The regular g4 kernel also serves groups of three. The tile needs exactly four.
+    if cfg.head_dim != 256
+        || cfg.num_key_value_heads.checked_mul(4) != Some(cfg.num_attention_heads)
+    {
+        return None;
+    }
+    let library = device
+        .new_library_with_source(
+            include_str!("../../shaders/qwen35_prefill_tile.metal"),
+            &CompileOptions::new(),
+        )
+        .ok()?;
+    let build = |name: &str| {
+        let func = library.get_function(name, None).ok()?;
+        let pipe = device
+            .new_compute_pipeline_state_with_function(&func)
+            .ok()?;
+        (pipe.thread_execution_width() == 32
+            && pipe.max_total_threads_per_threadgroup() >= 256
+            && pipe.static_threadgroup_memory_length() <= device.max_threadgroup_memory_length())
+        .then_some(pipe)
+    };
+    Some([
+        build("prefill_attention_tile_g4")?,
+        build("prefill_attention_tile_g4_f16")?,
+    ])
+}
+
+impl MetalQwen35Pipelines {
+    pub(super) fn prefill_attention_route(
+        &self,
+        half: bool,
+        head_dim: u32,
+        heads: u32,
+        kv_heads: u32,
+        rows: u32,
+    ) -> (&ComputePipelineState, u32) {
+        if rows >= 8
+            && head_dim == 256
+            && kv_heads != 0
+            && kv_heads.checked_mul(4) == Some(heads)
+            && let Some(tiles) = &self.prefill_tiles
+        {
+            return (&tiles[usize::from(half)], rows.div_ceil(8));
+        }
+        let current = if half {
+            &self.prefill_attention_batched_f16
+        } else {
+            &self.prefill_attention_batched
+        };
+        (current, rows)
+    }
+}
+
 pub(super) fn build_pipelines(
     device: &Device,
     cfg: &Qwen35Config,
@@ -215,6 +270,7 @@ pub(super) fn build_pipelines(
         per_head_rms_norm_batch: make_pipeline("per_head_rms_norm_batch")?,
         partial_rope_batch: make_pipeline("partial_rope_batch")?,
         copy_kv_cache_batch: make_pipeline("copy_kv_cache_batch")?,
+        prefill_tiles: prefill_tiles(device, cfg),
         prefill_attention_batched: make_pipeline(&format!(
             "prefill_attention_batched_causal_{prefill_grp_suffix}{hd}"
         ))?,
