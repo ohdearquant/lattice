@@ -293,12 +293,12 @@ class SlopefitMainFailureTest(unittest.TestCase):
     def setUpClass(cls):
         cls.slopefit = _load_slopefit()
 
-    def _assert_failure(self, records, expected, output):
+    def _assert_failure(self, records, expected, output, env=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(sys, "argv", ["bench_decode_slopefit.py", "--out", str(output)]),
             mock.patch.object(sys, "stdin", io.StringIO("\n".join(records) + "\n")),
-            mock.patch.dict(os.environ, {"SLOPEFIT_FULL": "0"}),
+            mock.patch.dict(os.environ, env or {}, clear=True),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
             self.assertRaises(SystemExit) as caught,
@@ -345,12 +345,25 @@ class SlopefitMainFailureTest(unittest.TestCase):
     def test_one_token_run_failure_emits_error_json_before_fitting(self):
         records = _complete_records()
         records[records.index(_prefill1(64, 0))] = _prefill1(64, 0, tokens=2)
+        smoke = {"error": "one-token run produced 2 tokens: ctx=64 rep=0"}
+        full = {
+            "error": "fewer than 3 repeats per context in production mode",
+            "ctx": 64,
+            "n_repeats": 2,
+        }
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.json"
-            self._assert_failure(
-                records, {"error": "one-token run produced 2 tokens: ctx=64 rep=0"}, output
-            )
-            self.assertFalse(output.exists())
+            for env, expected in (
+                ({}, smoke),
+                ({"BENCH_SLOPEFIT_FULL": "1"}, full),
+                ({"SLOPEFIT_FULL": "1"}, full),
+                ({"BENCH_SLOPEFIT_FULL": "1", "SLOPEFIT_FULL": "0"}, full),
+                ({"BENCH_SLOPEFIT_FULL": "0", "SLOPEFIT_FULL": "1"}, smoke),
+                ({"BENCH_SLOPEFIT_FULL": "", "SLOPEFIT_FULL": "1"}, smoke),
+            ):
+                with self.subTest(env=env):
+                    self._assert_failure(records, expected, output, env)
+                    self.assertFalse(output.exists())
 
     def test_one_token_full_run_emits_error_json(self):
         records = _complete_records()

@@ -266,7 +266,7 @@ def main() -> None:
     parser.add_argument("--out", type=str, default=None)
     args = parser.parse_args()
 
-    is_full = os.environ.get("SLOPEFIT_FULL", "") == "1"
+    is_full = os.environ.get("BENCH_SLOPEFIT_FULL", os.environ.get("SLOPEFIT_FULL")) == "1"
 
     try:
         raw, tokens_by_ctx, meta_ctx, meta_run, paired = parse_stream(sys.stdin)

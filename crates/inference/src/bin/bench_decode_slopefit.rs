@@ -6,19 +6,10 @@
 //!
 //! # Determinism
 //!
-//! `MetalQwen35State::generate()` (not `chat_completion`) is called with a raw
-//! continuation prompt — no chat template — so the model is never in a completed
-//! conversation state and won't emit `<|im_end|>` naturally.  We additionally
-//! set `stop_token_ids: vec![]` and accept that `eos_token_id` (248044) remains
-//! a stop condition built into `generate()`.  In practice, at all grid points
-//! {64, 256, 512} the greedy continuation of a padded filler text reaches
-//! `max_new_tokens` before EOS (verified in smoke run).  If EOS fires early at
-//! a specific context, the actual token count is reported and the post-processor
-//! uses it, so measurements remain comparable on a per-token basis.
-//!
-//! Forcing decode past EOS would require modifying the forward hot path, which
-//! is forbidden by issue #168 hard constraints.  Honest-nil applies: CI will be
-//! wider where EOS fires, and the fit notes the actual token counts.
+//! Greedy generation uses a raw continuation prompt with no stop tokens or
+//! strings. Both model loaders disable EOS in the benchmark's session config
+//! so each timed run can reach its requested length. The report records the
+//! actual token count for every repeat.
 //!
 //! # Dispatch / command-buffer counters
 //!
@@ -243,8 +234,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut metal: MetalQwen35State;
 
     if is_q4 {
-        let cfg =
+        let mut cfg =
             Qwen35Config::from_model_dir(dir).map_err(|e| format!("config.json load: {e}"))?;
+        cfg.eos_token_id = u32::MAX;
         metal = MetalQwen35State::from_q4_dir(
             dir,
             &tokenizer_dir.join("tokenizer.json"),
@@ -254,14 +246,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("Metal Q4 init: {e}"))?;
     } else {
         let model = Qwen35Model::from_safetensors(dir).map_err(|e| format!("load model: {e}"))?;
-        let cfg = model.config().clone();
+        let mut cfg = model.config().clone();
+        cfg.eos_token_id = u32::MAX;
         metal = MetalQwen35State::new(model.weights(), &cfg, cache_len)
             .map_err(|e| format!("init metal: {e}"))?;
     }
 
-    // Greedy, stop_token_ids empty — EOS token (248044) still stops generation
-    // via the hard-coded path in generate().  The prompt design above avoids
-    // natural EOS in the first 256 tokens on the 0.8B model (verified empirically).
     let make_cfg = |n_tokens: usize| {
         let mut cfg = GenerateConfig::default();
         cfg.max_new_tokens = n_tokens;
