@@ -38,13 +38,13 @@ impl Bf16MatmulScratch {
         Self::default()
     }
 
-    /// **Unstable**: scratch for products with at most `max_m` rows of `A` and an inner
-    /// dimension of at most `max_k`. Empty when `max_m` is 12 or fewer, since those products
-    /// do not use it.
+    /// **Unstable**: scratch for up to `max_m` rows of `A` and inner dimension up to `max_k`.
+    /// For `max_m <= 12`, returns empty without computing either tile size, for any `max_k`.
     ///
     /// # Panics
     ///
-    /// When `max_m * BF16_TILE_ROWS` or `BF16_TILE_ROWS * max_k` overflows `usize`.
+    /// For `max_m > 12`, panics if `BF16_TILE_ROWS * max_k` or `max_m * BF16_TILE_ROWS`
+    /// overflows `usize`.
     pub fn with_capacity(max_m: usize, max_k: usize) -> Self {
         if max_m <= FUSED_MAX_M {
             return Self::default();
