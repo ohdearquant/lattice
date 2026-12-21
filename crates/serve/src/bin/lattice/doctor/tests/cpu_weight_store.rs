@@ -61,6 +61,8 @@ fn bf16_store_report_names_the_store_and_lowers_the_weight_estimate() {
     assert!(f32_store.is_ready(), "{:?}", f32_store.blocking_reasons);
     assert!(bf16_store.is_ready(), "{:?}", bf16_store.blocking_reasons);
     assert!(bf16_store.weight_bytes < f32_store.weight_bytes);
+    assert_eq!(f32_store.kv_bytes_per_token, 24_576);
+    assert_eq!(bf16_store.kv_bytes_per_token, 24_576);
     assert!(bf16_store.max_context_len >= f32_store.max_context_len);
     assert_eq!(bf16_store.cpu_weight_store, CpuWeightStore::Bf16);
     let line = "CPU weight store: bf16";
