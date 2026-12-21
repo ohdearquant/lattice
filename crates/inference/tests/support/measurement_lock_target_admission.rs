@@ -94,7 +94,7 @@ const RECORDS: &[Record] = &[
         package: ".",
         path: "benches/mtp_decode.rs",
         standalone: None,
-        status: Status::Selected(&[Owner::Bench]),
+        status: Status::Selected(&[Owner::Bench, Owner::Raw]),
     },
     Record {
         package: ".",
