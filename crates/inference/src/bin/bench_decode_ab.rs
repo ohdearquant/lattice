@@ -10,7 +10,9 @@
 //! Env:
 //!   LATTICE_MODEL_DIR   model dir (default ~/.lattice/models/qwen3.5-0.8b)
 //!   BENCH_N             generated tokens for this run (required)
-//!   BENCH_RUNS          repetitions (default 5); median reported by harness
+//!   BENCH_RUNS          repetitions (default 5), median reported by harness
+//!   BENCH_PROMPT_TOKENS minimum user-text length (default one paragraph)
+//! The templated prompt plus BENCH_N must fit the 4,096-token cache.
 //!
 //! Output (one line per run, stderr-free for easy parsing):
 //!   RESULT n_req=<N> completion=<actual> total_ms=<f>
@@ -36,6 +38,45 @@ fn main() {
     }
 }
 
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+const CACHE_LEN: usize = 4096;
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn user_prompt(
+    base: &str,
+    target: usize,
+    n: usize,
+    tokenize: impl Fn(&str) -> lattice_tokenizer::TokenizedInput,
+) -> Result<(String, usize), String> {
+    let budget = CACHE_LEN
+        .checked_sub(n)
+        .filter(|&b| n > 0 && b > 0 && target <= b)
+        .ok_or_else(|| {
+            format!("BENCH_PROMPT_TOKENS={target} and BENCH_N={n} must fit {CACHE_LEN} tokens")
+        })?;
+    let mut prompt = String::new();
+    let mut previous = 0;
+    for _ in 0..target.max(1) {
+        prompt.push_str(base);
+        let input = tokenize(&prompt);
+        let len = input.pre_truncation_len;
+        if len <= previous {
+            return Err(format!("prompt padding stalled at {len} tokens"));
+        }
+        if len > budget || len != input.real_length {
+            return Err(format!(
+                "padded user prompt has {len} tokens (kept {}), budget {budget}",
+                input.real_length
+            ));
+        }
+        if len >= target {
+            return Ok((prompt, len));
+        }
+        previous = len;
+    }
+    Err(format!("could not build {target} prompt tokens"))
+}
+
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_arch::generation::GenerateConfig;
@@ -53,9 +94,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::Path::new(&model_dir_str);
 
     let n: usize = std::env::var("BENCH_N")
-        .expect("BENCH_N required")
+        .map_err(|_| "BENCH_N required")?
+        .parse()?;
+    let target = std::env::var("BENCH_PROMPT_TOKENS")
+        .as_deref()
+        .unwrap_or("0")
         .parse()
-        .expect("BENCH_N must be a positive integer");
+        .map_err(|_| "BENCH_PROMPT_TOKENS must be a non-negative integer")?;
     let runs: usize = std::env::var("BENCH_RUNS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -81,24 +126,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if is_q4 { "Q4" } else { "safetensors" }
     );
 
-    // Two ownership paths: Q4 owns a separately-loaded tokenizer; safetensors
-    // borrows the tokenizer from Qwen35Model. We materialize a single owned
-    // BpeTokenizer either way to keep the rest of the bench branch-free.
-    let mut metal: MetalQwen35State;
-    let tokenizer: BpeTokenizer;
+    let tokenizer_path = tokenizer_dir.join("tokenizer.json");
+    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;
+    let base = "The quick brown fox jumps over the lazy dog. \
+                Once upon a time in a land far away, there lived a wise old owl \
+                who knew many secrets. Every morning the sun rose over the \
+                mountains and cast long shadows across the quiet valley. ";
+    let (prompt, prompt_tokens) = user_prompt(base, target, n, |s| tokenizer.tokenize(s))?;
+    eprintln!("[bench] prompt_tokens={prompt_tokens}");
+    let history = [ChatMessage::user(prompt)];
 
+    let mut metal: MetalQwen35State;
     if is_q4 {
         let cfg =
             Qwen35Config::from_model_dir(dir).map_err(|e| format!("config.json load: {e}"))?;
-        metal =
-            MetalQwen35State::from_q4_dir(dir, &tokenizer_dir.join("tokenizer.json"), &cfg, 4096)
-                .map_err(|e| format!("Metal Q4 init: {e}"))?;
-        tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_dir.join("tokenizer.json"))?;
+        metal = MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, CACHE_LEN)
+            .map_err(|e| format!("Metal Q4 init: {e}"))?;
     } else {
         let model = Qwen35Model::from_safetensors(dir).expect("load model");
         let cfg = model.config().clone();
-        metal = MetalQwen35State::new(model.weights(), &cfg, 4096).expect("init metal");
-        tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_dir.join("tokenizer.json"))?;
+        metal = MetalQwen35State::new(model.weights(), &cfg, CACHE_LEN).expect("init metal");
     }
 
     // Greedy, deterministic, no thinking — closest to raw continuation that
@@ -119,42 +166,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     gen_cfg.reasoning_budget = None;
     gen_cfg.logprobs = None;
 
-    // Same continuation prompt as the original bench, single user turn.
-    // Optionally pad to a target context length (BENCH_PROMPT_TOKENS) by
-    // repeating filler text, so we can measure decode at real context depth
-    // (agentic workload: long context + short response).
-    let base = "The quick brown fox jumps over the lazy dog. \
-                Once upon a time in a land far away, there lived a wise old owl \
-                who knew many secrets. Every morning the sun rose over the \
-                mountains and cast long shadows across the quiet valley. ";
-    let prompt: String = match std::env::var("BENCH_PROMPT_TOKENS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        Some(target) if target > 0 => {
-            let mut p = String::new();
-            while tokenizer.tokenize(&p).real_length < target {
-                p.push_str(base);
-            }
-            p
-        }
-        _ => base.to_string(),
-    };
-    eprintln!(
-        "[bench] prompt_tokens={}",
-        tokenizer.tokenize(&prompt).real_length
-    );
-    let history = vec![ChatMessage::user(&prompt)];
-
-    // One warmup (not recorded).
+    // The engine admits the complete template (including marker ids) before prefill.
     metal.reset_state();
-    let _ = metal.chat_completion(&history, &tokenizer, &gen_cfg)?;
+    let warmup_len = metal
+        .chat_completion(&history, &tokenizer, &gen_cfg)?
+        .prompt_tokens;
 
     for _ in 0..runs {
         metal.reset_state();
         let t = std::time::Instant::now();
         let result = metal.chat_completion(&history, &tokenizer, &gen_cfg)?;
         let total_ms = t.elapsed().as_secs_f64() * 1000.0;
+        if result.prompt_tokens != warmup_len {
+            return Err("templated prompt length changed after warmup".into());
+        }
         println!(
             "RESULT n_req={} completion={} total_ms={:.3}",
             n, result.completion_tokens, total_ms
@@ -162,4 +187,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[bench] engine_prompt_tokens={}", result.prompt_tokens);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CACHE_LEN, user_prompt};
+    use lattice_tokenizer::{BpeTokenizer, Tokenizer};
+
+    #[test]
+    fn padding_keeps_whole_paragraphs_and_reserves_completion() {
+        let bpe = BpeTokenizer::from_vocab_and_merges([("a".into(), 0)].into(), vec![]).unwrap();
+        let build = |target, n| user_prompt("aa", target, n, |s| bpe.tokenize(s));
+        assert_eq!(build(0, 1).unwrap(), ("aa".to_owned(), 2));
+        assert_eq!(build(5, CACHE_LEN - 6).unwrap(), ("aaaaaa".to_owned(), 6));
+        assert!(build(5, CACHE_LEN - 5).is_err());
+        assert!(build(1, 0).is_err());
+        for (target, n) in [(4097, 1), (32768, 1), (1, usize::MAX)] {
+            assert!(
+                user_prompt("a", target, n, |_| panic!(
+                    "impossible budget reached tokenizer"
+                ))
+                .is_err()
+            );
+        }
+        let clipped = bpe.with_max_seq_len(3);
+        assert!(user_prompt("aa", 4, 1, |s| clipped.tokenize(s)).is_err());
+        assert!(user_prompt("", 1, 1, |s| bpe.tokenize(s)).is_err());
+    }
 }
