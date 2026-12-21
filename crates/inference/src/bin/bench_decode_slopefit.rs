@@ -30,11 +30,14 @@
 //!
 //!   LATTICE_MODEL_DIR     model dir  (default ~/.lattice/models/qwen3.5-0.8b)
 //!   LATTICE_TOKENIZER_DIR tokenizer  (default LATTICE_MODEL_DIR)
-//!   SLOPEFIT_CONTEXTS     space-separated ctx values (default "64 256 512")
-//!   SLOPEFIT_WARMUP       warmup tokens per point    (default 32)
-//!   SLOPEFIT_MEASURE      measured tokens per point  (default 256)
-//!   SLOPEFIT_REPEATS      in-process repeats         (default 7)
-//!   SLOPEFIT_FULL         set to "1" to add `[1024,2048,4096,8192,16384]` to grid
+//!   BENCH_SLOPEFIT_CONTEXTS space-separated ctx values (default "64 256 512")
+//!   BENCH_SLOPEFIT_WARMUP   warmup tokens per point    (default 32)
+//!   BENCH_SLOPEFIT_MEASURE  measured tokens per point  (default 256)
+//!   BENCH_SLOPEFIT_REPEATS  in-process repeats         (default 7)
+//!   BENCH_SLOPEFIT_FULL     set to "1" to add `[1024,2048,4096,8192,16384]` to grid
+//!
+//!   Each knob also accepts its name without the `BENCH_` prefix, which is read
+//!   only when the prefixed name is unset.
 //!
 //! # Output (stdout)
 //!
@@ -159,29 +162,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| format!("{home}/.lattice/models/qwen3.5-0.8b"));
     let dir = std::path::Path::new(&model_dir_str);
 
-    let warmup_tokens: usize = std::env::var("SLOPEFIT_WARMUP")
-        .ok()
+    let knob = |name: &str| {
+        std::env::var(format!("BENCH_{name}"))
+            .or_else(|_| std::env::var(name))
+            .ok()
+    };
+    let warmup_tokens: usize = knob("SLOPEFIT_WARMUP")
         .and_then(|s| s.parse().ok())
         .unwrap_or(32);
-    let measure_tokens: usize = std::env::var("SLOPEFIT_MEASURE")
-        .ok()
+    let measure_tokens: usize = knob("SLOPEFIT_MEASURE")
         .and_then(|s| s.parse().ok())
         .unwrap_or(256);
-    let repeats: usize = std::env::var("SLOPEFIT_REPEATS")
-        .ok()
+    let repeats: usize = knob("SLOPEFIT_REPEATS")
         .and_then(|s| s.parse().ok())
         .unwrap_or(7);
 
     // Build the context grid.  Default is the smoke grid {64, 256, 512}.
-    // SLOPEFIT_FULL=1 appends the production tail {1024,2048,4096,8192,16384}.
-    let mut grid: Vec<usize> = if let Ok(v) = std::env::var("SLOPEFIT_CONTEXTS") {
+    // BENCH_SLOPEFIT_FULL=1 appends the production tail {1024,2048,4096,8192,16384}.
+    let mut grid: Vec<usize> = if let Some(v) = knob("SLOPEFIT_CONTEXTS") {
         v.split_whitespace()
             .filter_map(|s| s.parse().ok())
             .collect()
     } else {
         vec![64, 256, 512]
     };
-    if std::env::var("SLOPEFIT_FULL").as_deref() == Ok("1") {
+    if knob("SLOPEFIT_FULL").as_deref() == Some("1") {
         for &c in &[1024usize, 2048, 4096, 8192, 16384] {
             if !grid.contains(&c) {
                 grid.push(c);
