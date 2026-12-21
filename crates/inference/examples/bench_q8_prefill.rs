@@ -4,7 +4,8 @@ mod prefill;
 /// Benchmark: Qwen3.5-0.8B Q8 forward_prefill latency (512 tokens by default).
 /// Measures the gemm_q8_tiled simdgroup-matrix batch GEMM path on Q8_0 models.
 ///
-/// Set LATTICE_SEQ_LEN to characterize the prefill throughput curve across context lengths.
+/// Set BENCH_SEQ_LEN (fallback LATTICE_SEQ_LEN) to measure different context lengths.
+/// If both are set, they must specify the same length.
 /// Usage:
 ///   LATTICE_MODEL_DIR=~/.lattice/models/qwen3.5-0.8b \
 ///   cargo run --release --example bench_q8_prefill -p lattice-inference --features "f16,metal-gpu"

@@ -4,7 +4,8 @@ mod prefill;
 /// Benchmark: Qwen3.6-27B Q4 forward_prefill latency (512 tokens by default).
 /// Measures the gemm_q4 batch path introduced to eliminate the M-dispatch loop.
 ///
-/// Set LATTICE_SEQ_LEN to characterize the prefill throughput curve across context lengths.
+/// Set BENCH_SEQ_LEN (fallback LATTICE_SEQ_LEN) to measure different context lengths.
+/// If both are set, they must specify the same length.
 /// Usage:
 ///   LATTICE_MODEL_DIR=~/.lattice/models/qwen3.6-27b-q4 \
 ///   LATTICE_TOKENIZER_DIR=~/.lattice/models/qwen3.6-27b \

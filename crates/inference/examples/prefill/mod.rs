@@ -1,10 +1,16 @@
 use std::ffi::OsStr;
 
-fn lengths(raw: Option<&OsStr>, limit: usize) -> Option<(usize, usize)> {
-    let seq_len = match raw {
-        Some(value) => value.to_str()?.parse::<usize>().ok()?,
+fn lengths(bench: Option<&OsStr>, legacy: Option<&OsStr>, limit: usize) -> Option<(usize, usize)> {
+    let parse = |value: &OsStr| value.to_str()?.parse::<usize>().ok();
+    let seq_len = match bench.or(legacy) {
+        Some(value) => parse(value)?,
         None => 512,
     };
+    if let (Some(_), Some(other)) = (bench, legacy)
+        && parse(other)? != seq_len
+    {
+        return None;
+    }
     // Preserve the original cache footprint for short runs where the model permits it.
     let cache_len = seq_len.max(limit.min(4096));
     (1..=limit)
@@ -19,9 +25,13 @@ pub(super) fn setup(
     let cfg = lattice_arch::qwen35_config::Qwen35Config::from_model_dir(dir)
         .expect("load model config.json");
     let limit = cfg.max_position_embeddings;
-    let Some((seq_len, cache_len)) = lengths(std::env::var_os("LATTICE_SEQ_LEN").as_deref(), limit)
-    else {
-        eprintln!("[bench] LATTICE_SEQ_LEN must be an integer in 1..={limit} (default 512)");
+    let bench = std::env::var_os("BENCH_SEQ_LEN");
+    let legacy = std::env::var_os("LATTICE_SEQ_LEN");
+    let Some((seq_len, cache_len)) = lengths(bench.as_deref(), legacy.as_deref(), limit) else {
+        eprintln!(
+            "[bench] BENCH_SEQ_LEN and LATTICE_SEQ_LEN must be integers in 1..={limit} \
+             and agree when both are set (default 512)"
+        );
         std::process::exit(1);
     };
     // Synthetic token IDs cycling through mid-vocabulary (stable, repeatable).
@@ -53,21 +63,39 @@ pub(super) fn report(seq_len: usize, samples: &[f64]) {
 
 #[test]
 fn validates_sequence_and_cache_lengths() {
-    let plan = |s: &str| lengths(Some(s.as_ref()), 8192);
-    assert_eq!(lengths(None, 8192), Some((512, 4096)));
-    assert_eq!(lengths(None, 1024), Some((512, 1024)));
-    assert_eq!(lengths(None, 511), None);
-    assert_eq!(plan("18446744073709551616"), None);
+    let plan = |a: Option<&OsStr>, b: Option<&OsStr>| lengths(a, b, 8192);
+    let valid = Some(OsStr::new("4097"));
+    assert_eq!(plan(None, None), Some((512, 4096)));
+    assert_eq!(lengths(None, None, 1024), Some((512, 1024)));
+    assert_eq!(lengths(None, None, 511), None);
+    assert_eq!(plan(valid, Some(OsStr::new("4096"))), None);
+    assert_eq!(plan(valid, Some(OsStr::new("04097"))), Some((4097, 4097)));
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        assert_eq!(lengths(Some(OsStr::from_bytes(b"\xff")), 8192), None);
+        let invalid = Some(OsStr::from_bytes(b"\xff"));
+        assert_eq!(plan(invalid, None), None);
+        assert_eq!(plan(valid, invalid), None);
     }
-    assert_eq!(plan("1"), Some((1, 4096)));
-    for n in [4096, 4097, 4149, 8192] {
-        assert_eq!(plan(&n.to_string()), Some((n, n)));
+    for n in [1usize, 4096, 4097, 4149, 8192] {
+        let value = n.to_string();
+        let raw = Some(OsStr::new(&value));
+        for (a, b) in [(raw, None), (None, raw), (raw, raw)] {
+            assert_eq!(plan(a, b), Some((n, n.max(4096))));
+        }
     }
-    for s in ["", "0", "-1", "bad", "8193", "4294967297"] {
-        assert_eq!(plan(s), None);
+    for s in [
+        "",
+        "0",
+        "-1",
+        "bad",
+        "8193",
+        "4294967297",
+        "18446744073709551616",
+    ] {
+        let bad = Some(OsStr::new(s));
+        for (a, b) in [(bad, None), (None, bad), (bad, valid), (valid, bad)] {
+            assert_eq!(plan(a, b), None);
+        }
     }
 }
