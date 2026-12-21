@@ -136,6 +136,90 @@ fn first_model_shape_metal_prefill_then_decode_tracks_cpu() {
     metal_greedy_decode_tracks_cpu(300, true);
 }
 
+fn live_kv(state: &MetalQwen35State, guard: &[f32]) -> Vec<[Vec<f32>; 2]> {
+    use super::rms_reduce_854_parity::read_f32;
+
+    let kv = &state.session.kv_cache;
+    let live = state.session.position() * kv.kv_dim;
+    assert!(live < guard.len());
+    let read = |buf: &Buffer| {
+        // Forward work has completed before readback. Keep the two native
+        // half words in memory order, without arithmetic on the packed word.
+        let mut values = if state.use_kv_f16 {
+            assert_eq!(buf.length() as usize, guard.len() * 2);
+            read_f32(buf, guard.len() / 2)
+                .into_iter()
+                .flat_map(|word| {
+                    let [a, b, c, d] = word.to_ne_bytes();
+                    [[a, b], [c, d]].map(|pair| f16_to_f32(u16::from_ne_bytes(pair)))
+                })
+                .collect()
+        } else {
+            assert_eq!(buf.length() as usize, std::mem::size_of_val(guard));
+            read_f32(buf, guard.len())
+        };
+        assert!(
+            values[live..] == guard[live..],
+            "write beyond the KV cursor"
+        );
+        values.truncate(live);
+        assert!(
+            values
+                .iter()
+                .all(|x| x.is_finite() && !guard[..2].contains(x)),
+            "invalid or unwritten KV"
+        );
+        values
+    };
+    kv.k_bufs
+        .iter()
+        .zip(&kv.v_bufs)
+        .map(|(k, v)| [read(k), read(v)])
+        .collect()
+}
+
+fn report_kv_split(pair: &str, a: &[[Vec<f32>; 2]], b: &[[Vec<f32>; 2]], dim: usize) {
+    assert_eq!((a.len(), b.len()), (10, 10));
+    let summarize = |a: &[f32], b: &[f32]| {
+        let max = finite_vocab_gap(a, b, a.len()).expect("finite KV differences");
+        let changed = a
+            .chunks_exact(dim)
+            .zip(b.chunks_exact(dim))
+            .filter(|(x, y)| {
+                x.iter()
+                    .zip(y.iter())
+                    .any(|(u, v)| u.to_bits() != v.to_bits())
+            })
+            .count();
+        (max, changed)
+    };
+    let mut first = [None; 4];
+    for (layer, (left, right)) in a.iter().zip(b).enumerate() {
+        let gaps = [0_usize, 1].map(|i| {
+            assert_eq!((left[i].len(), right[i].len()), (512 * dim, 512 * dim));
+            let (a, x) = left[i].split_at(511 * dim);
+            let (b, y) = right[i].split_at(511 * dim);
+            [summarize(a, b), summarize(x, y)]
+        });
+        let [[(kp, pk), (kl, lk)], [(vp, pv), (vl, lv)]] = gaps;
+        let values = [kp, vp, kl, vl];
+        for (slot, gap) in first.iter_mut().zip(values) {
+            if gap > 0.0 && slot.is_none() {
+                *slot = Some(layer);
+            }
+        }
+        let max = values.into_iter().fold(0.0_f32, f32::max);
+        eprintln!(
+            "kv_split pair={pair} layer={layer} k1_511={kp:.9e} v1_511={vp:.9e} k512={kl:.9e} v512={vl:.9e} max={max:.9e} changed_rows={pk},{pv},{lk},{lv}"
+        );
+    }
+    let [kp, vp, kl, vl] = first;
+    let earliest = first.into_iter().flatten().min();
+    eprintln!(
+        "kv_first pair={pair} any={earliest:?} k1_511={kp:?} v1_511={vp:?} k512={kl:?} v512={vl:?}"
+    );
+}
+
 // Keep the token stream identical across all paths, including the overlap
 // between 511 + 2, 512 + 1 and 513 + 0 at the chunk boundary.
 #[test]
@@ -165,16 +249,28 @@ fn first_model_shape_fixed_prefix_trace() {
     let mut state = MetalQwen35State::new(model.weights(), cfg, tokens.len()).expect("Metal");
     assert_eq!(state.engine.quant_format, QuantFormat::Q8_0);
     assert_eq!(state.session.max_prefill, 512);
-    let check_kv = |state: &MetalQwen35State| {
-        let kv = &state.session.kv_cache;
-        let bytes = tokens.len() * cfg.full_kv_dim() * if state.use_kv_f16 { 2 } else { 4 };
+    let dim = cfg.full_kv_dim();
+    assert_eq!(dim, 128);
+    // Different adjacent sentinels also expose a swapped pair of half words.
+    let guard = [-32768.0_f32, 24576.0].repeat(tokens.len() * dim / 2);
+    let prepare_kv = |state: &mut MetalQwen35State| {
+        let kv = &mut state.session.kv_cache;
+        let bytes = guard.len() * if state.use_kv_f16 { 2 } else { 4 };
+        let upload = if state.use_kv_f16 {
+            make_buffer_f16
+        } else {
+            make_buffer
+        };
+        assert_eq!(kv.kv_dim, dim);
         assert_eq!(kv.k_bufs.len(), cfg.num_full_attention_layers());
         assert_eq!(kv.v_bufs.len(), kv.k_bufs.len());
-        for buf in kv.k_bufs.iter().chain(&kv.v_bufs) {
+        for buf in kv.k_bufs.iter_mut().chain(&mut kv.v_bufs) {
             assert_eq!(buf.length() as usize, bytes);
+            *buf = upload(&state.engine.device, &guard, "fixed-prefix KV guard");
         }
     };
-    check_kv(&state);
+    let mut captures = Vec::new();
+    prepare_kv(&mut state);
     state.path_proof_enabled = true;
     state.reset_path_proof_counters();
 
@@ -189,6 +285,9 @@ fn first_model_shape_fixed_prefix_trace() {
         let logits = state.forward_step(id, pos);
         let end = pos + 1;
         assert_eq!(state.session.position(), end);
+        if end == 512 {
+            captures.push((0, live_kv(&state, &guard)));
+        }
         if end == 5 || end == 300 || end == tokens.len() {
             let replay = model
                 .forward_prompt_debug(&tokens[..end])
@@ -216,8 +315,8 @@ fn first_model_shape_fixed_prefix_trace() {
     for n in starts {
         // A fresh cache prevents identical stale KV rows masking omitted writes.
         state.session = state.engine.new_session(tokens.len()).expect("fresh KV");
-        check_kv(&state);
         state.reset_state();
+        prepare_kv(&mut state);
         state.reset_path_proof_counters();
         let mut logits = state.forward_prefill(&tokens[..n]);
         let proof = state.path_proof_snapshot();
@@ -230,6 +329,12 @@ fn first_model_shape_fixed_prefix_trace() {
                 logits = state.forward_step(tokens[end - 1], end - 1);
             }
             assert_eq!(state.session.position(), end);
+            if step == 0 || end == 512 {
+                let kv = live_kv(&state, &guard);
+                if end == 512 {
+                    captures.push((n, kv));
+                }
+            }
             let (cpu, single, prior) = rows.get_mut(&end).expect("reference prefix");
             let batch = log_softmax(&logits);
             let gap = |a: &[f32], b: &[f32]| {
@@ -253,4 +358,10 @@ fn first_model_shape_fixed_prefix_trace() {
         }
     }
     assert_eq!(comparisons, 17);
+    let [(0, serial_kv), (511, split), (512, full)] = captures.as_slice() else {
+        panic!("missing KV snapshot at cursor 512");
+    };
+    report_kv_split("serial/511+1", serial_kv, split, dim);
+    report_kv_split("serial/512+0", serial_kv, full, dim);
+    report_kv_split("511+1/512+0", split, full, dim);
 }
