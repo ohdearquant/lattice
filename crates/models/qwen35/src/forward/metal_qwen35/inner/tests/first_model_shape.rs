@@ -14,6 +14,7 @@
 //! size 64 measured at most 0.033. The prefill bound guards against regression and is not a
 //! target; the batched prefill accumulation gap it leaves open is tracked in issue #3525.
 
+use super::lm_head::finite_vocab_gap;
 use super::*;
 use crate::model::qwen35::first_model_fixture::{HEAD_DIM, write_first_model_checkpoint_with};
 
@@ -35,7 +36,10 @@ fn q8_round_trip(values: &mut [f32]) {
 }
 
 fn log_softmax(logits: &[f32]) -> Vec<f32> {
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, |max, x| {
+        assert!(x.is_finite(), "non-finite logit before log-softmax");
+        max.max(x)
+    });
     let log_sum = logits.iter().map(|&x| (x - max).exp()).sum::<f32>().ln() + max;
     logits.iter().map(|&x| x - log_sum).collect()
 }
@@ -80,16 +84,8 @@ fn metal_greedy_decode_tracks_cpu(prompt_len: usize, batched_prefill: bool) {
     for step in 0..=NEW_TOKENS {
         let cpu = log_softmax(&model.forward_prompt_debug(&tokens).expect("CPU forward"));
         let metal = log_softmax(&metal_logits);
-        assert_eq!(metal.len(), vocab);
-        let gap = cpu
-            .iter()
-            .zip(&metal)
-            .map(|(c, m)| (c - m).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            gap.is_finite(),
-            "prompt {prompt_len} step {step}: non-finite log-probabilities"
-        );
+        let gap = finite_vocab_gap(&cpu, &metal, vocab)
+            .unwrap_or_else(|err| panic!("prompt {prompt_len} step {step}: {err}"));
         worst_gap = worst_gap.max(gap);
         let next = argmax_f32(&metal_logits);
         let cpu_best = cpu.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -116,6 +112,12 @@ fn metal_greedy_decode_tracks_cpu(prompt_len: usize, batched_prefill: bool) {
     eprintln!(
         "prompt {prompt_len} prefill {batched_prefill}: worst log-prob gap {worst_gap:.6} nats"
     );
+}
+
+#[test]
+#[should_panic(expected = "non-finite logit before log-softmax")]
+fn first_model_shape_rejects_nan_below_winner() {
+    let _ = log_softmax(&[1.0, 0.0, f32::NAN]);
 }
 
 #[test]
