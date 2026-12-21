@@ -49,10 +49,9 @@ pub(super) struct PromptCheckpoint {
 /// The session's prompt checkpoints, bounded by a caller-set byte budget
 /// (zero by default, which stores nothing).
 ///
-/// Unlike the cross-turn entry beside it, a checkpoint owns copies of its KV
-/// rows, so no mutation of the live buffers invalidates it. Only a change of
-/// the weights the rows were computed with does: every adapter load and
-/// unload clears the store.
+/// A checkpoint owns its KV rows, so changes to the live buffers leave it
+/// intact. Loading or unloading an adapter or switching the GDN prefill scan
+/// clears the store.
 #[derive(Default)]
 pub(super) struct PromptCheckpointStore {
     entries: Vec<PromptCheckpoint>,
@@ -156,11 +155,11 @@ impl MetalQwen35State {
     /// only the rest. Requests that draft with the MTP head do not look up
     /// checkpoints.
     ///
-    /// Returns `Ok(false)` without storing when the budget is zero, or when
-    /// the checkpoint costs more than the whole budget (the prefill still ran
-    /// in that case). Storing ids already held only marks that checkpoint used.
-    /// Inserting evicts least recently used checkpoints to fit the budget.
-    /// The live state afterwards holds the prefilled prefix.
+    /// A zero budget returns `Ok(false)`. A duplicate only updates recency
+    /// and returns `Ok(true)`. Neither changes the live state.
+    /// With a nonzero budget, a new prefix stays live after prefill. If it
+    /// exceeds the budget, the call returns `Ok(false)`. Otherwise insertion
+    /// evicts the least recently used checkpoints as needed.
     ///
     /// # Errors
     ///
