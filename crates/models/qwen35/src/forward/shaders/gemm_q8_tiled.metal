@@ -2,6 +2,13 @@
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 300)
 #include <metal_simdgroup_matrix>
 using namespace metal;
+inline void load_q8_x(thread simdgroup_float8x8& dst, device const float* x,
+                      const threadgroup float* tail, uint row, uint k, uint M, uint K) {
+    if (row / 8 < M / 8) simdgroup_load(dst, x + ulong(row) * K + k, K);
+    else if (row < M) simdgroup_load(dst, tail + k % 32, 32);
+    else dst = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+}
+
 kernel void gemm_q8_tiled(
     device const char* QW  [[buffer(0)]],
     device const float* X  [[buffer(1)]],
@@ -23,52 +30,44 @@ kernel void gemm_q8_tiled(
     const uint n0 = tg.x * BN;
     const uint nb = K / 32;
     const uint row_bytes = nb * 34;
-    threadgroup float Xtg[64][32];
-    threadgroup char Qraw[32][32];
-    threadgroup half Qscale[32];
+    // Complete X fragments load directly. Only the last partial group of eight needs padding.
+    threadgroup float Xtail[8][32];
     threadgroup float Wtg[32][40];
     threadgroup float Ytg[32][16];
-    threadgroup float Zero[8][8];
-    if (tid < 64) { Zero[tid / 8][tid % 8] = 0.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint sg_m_base = (sg / 2) * 32;
     const uint sg_n_base = (sg % 2) * 16;
-    simdgroup_float8x8 acc00,acc01,acc10,acc11,acc20,acc21,acc30,acc31;
-    simdgroup_load(acc00,&Zero[0][0],8); simdgroup_load(acc01,&Zero[0][0],8);
-    simdgroup_load(acc10,&Zero[0][0],8); simdgroup_load(acc11,&Zero[0][0],8);
-    simdgroup_load(acc20,&Zero[0][0],8); simdgroup_load(acc21,&Zero[0][0],8);
-    simdgroup_load(acc30,&Zero[0][0],8); simdgroup_load(acc31,&Zero[0][0],8);
+    const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc00 = zero, acc01 = zero, acc10 = zero, acc11 = zero;
+    simdgroup_float8x8 acc20 = zero, acc21 = zero, acc30 = zero, acc31 = zero;
     for (uint k0 = 0; k0 < K; k0 += BK) {
         const uint kb = k0 / 32;
-        for (uint j = tid; j < BM*(BK/4); j += THREADS) {
-            uint mi=j/(BK/4); uint kb4=j%(BK/4); uint gm=m0+mi; uint gk4=k0+kb4*4;
-            float4 v=(gm<M)?*((device const float4*)(X+gm*K+gk4)):float4(0.0f);
-            Xtg[mi][kb4*4+0]=v.x; Xtg[mi][kb4*4+1]=v.y;
-            Xtg[mi][kb4*4+2]=v.z; Xtg[mi][kb4*4+3]=v.w; }
-        for (uint i = tid; i < BN; i += THREADS) {
-            uint gn = n0 + i;
-            if (gn < N) {
-                ushort sb = ushort(QW[gn*row_bytes+kb*34+0]&0xff) | (ushort(QW[gn*row_bytes+kb*34+1]&0xff)<<8);
-                Qscale[i] = as_type<half>(sb);
-            } else { Qscale[i] = half(0.0f); }
+        if (M % 8 != 0 && tg.y == M / BM && tid < 64) {
+            uint r = tid / 8, c = (tid % 8) * 4, gm = M / 8 * 8 + r;
+            float4 v = gm < M ? *((device const float4*)(X + ulong(gm)*K + k0 + c)) : float4(0.0f);
+            Xtail[r][c] = v.x; Xtail[r][c+1] = v.y;
+            Xtail[r][c+2] = v.z; Xtail[r][c+3] = v.w;
         }
-        for (uint i = tid; i < BN*BK; i += THREADS) {
-            uint ni=i/BK; uint ki=i%BK; uint gn=n0+ni;
-            Qraw[ni][ki] = (gn<N) ? QW[gn*row_bytes+kb*34+2+ki] : char(0); }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < BN*BK; i += THREADS) {
-            uint ni=i/BK; uint ki=i%BK;
-            Wtg[ki][ni] = float(Qraw[ni][ki]) * float(Qscale[ni]); }
+        for (uint i = tid; i < BN * BK; i += THREADS) {
+            uint ni = i / BK, ki = i % BK, gn = n0 + ni;
+            float w = 0.0f;
+            if (gn < N) {
+                device const char* block = QW + ulong(gn) * row_bytes + kb * 34;
+                ushort sb = ushort(block[0] & 0xff) | (ushort(block[1] & 0xff) << 8);
+                w = float(block[2 + ki]) * float(as_type<half>(sb));
+            }
+            Wtg[ki][ni] = w;
+        }
         for (uint i = tid; i < BK*8; i += THREADS) {
             uint kk=i/8; uint pn=BN+(i%8); Wtg[kk][pn]=0.0f; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         [[unroll]]
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 a0,a1,a2,a3,b0,b1;
-            simdgroup_load(a0,&Xtg[sg_m_base+ 0][kk],BK);
-            simdgroup_load(a1,&Xtg[sg_m_base+ 8][kk],BK);
-            simdgroup_load(a2,&Xtg[sg_m_base+16][kk],BK);
-            simdgroup_load(a3,&Xtg[sg_m_base+24][kk],BK);
+            const uint start = m0 + sg_m_base;
+            load_q8_x(a0, X, &Xtail[0][0], start,      k0+kk, M, K);
+            load_q8_x(a1, X, &Xtail[0][0], start + 8,  k0+kk, M, K);
+            load_q8_x(a2, X, &Xtail[0][0], start + 16, k0+kk, M, K);
+            load_q8_x(a3, X, &Xtail[0][0], start + 24, k0+kk, M, K);
             simdgroup_load(b0,&Wtg[kk][sg_n_base+0],BN_PAD);
             simdgroup_load(b1,&Wtg[kk][sg_n_base+8],BN_PAD);
             simdgroup_multiply_accumulate(acc00,a0,b0,acc00);
