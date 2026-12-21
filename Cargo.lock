@@ -2094,6 +2094,7 @@ dependencies = [
  "lattice-fann",
  "lattice-inference",
  "lattice-lora",
+ "lattice-weights",
  "memmap2",
  "parking_lot",
  "proptest",
