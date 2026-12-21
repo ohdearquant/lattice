@@ -10,7 +10,9 @@ Reads stdout lines produced by the `bench_decode_slopefit` binary:
 Fits  per_tok_ms = intercept_ms + slope_ms_per_ctx_tok * ctx  via Theil-Sen
 (rank-based, outlier resistant) on the raw per-repeat pairs, then bootstraps a
 1-sided 95% CI (5th/95th percentile bounds) via 2000 resamples from the same
-raw pairs.
+raw pairs. Both series use the requested context as the fit axis. The repro
+section lists measured requests, their actual lengths and the source of each
+reported throughput point. FULL requires the long contexts even on custom grids.
 
 per_tok_ms is the decode cost per decode step. A full run of T tokens times the
 prefill plus T - 1 decode steps, and the one-token run timed beside it in the
@@ -62,7 +64,8 @@ PREFILL1_RE = re.compile(
 
 LEGACY_PREFIX = "legacy/prefill_inclusive/"
 
-REPORT_CTXS = [64, 256, 512, 1024, 2048, 4096, 8192, 16384]
+FULL_TAIL = (1024, 2048, 4096, 8192, 16384)
+REPORT_CTXS = [64, 256, 512, *FULL_TAIL]
 N_BOOT = 2000
 CI_LOW_PCT = 5.0
 CI_HIGH_PCT = 95.0
@@ -342,6 +345,9 @@ def main() -> None:
                     ctx=ctx,
                     n_repeats=len(ptm_list),
                 )
+        missing = [ctx for ctx in FULL_TAIL if ctx not in raw]
+        if missing:
+            fail("missing required contexts in production mode", missing_contexts=missing)
 
     try:
         decode_raw = decode_only_per_tok_ms(paired)
@@ -416,7 +422,13 @@ def main() -> None:
             "arch_source": arch_source,
             "timing_mode": "WallClock",
             "timer": "std::time::Instant",
+            "fit_axis": "requested_context_tokens",
             "contexts": ctx_vals,
+            "tok_s_source_by_context": {
+                ctx: "measured" if ctx in raw else "projected"
+                for ctx in REPORT_CTXS
+                if f"decode/tok_s/{ctx}" in benches
+            },
             "actual_prompt_tokens": meta_ctx,
             "generated_tokens_by_repeat": {
                 ctx: [runs[rep]["tokens"] for rep in sorted(runs)]

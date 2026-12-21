@@ -60,9 +60,9 @@ def _prefill1(ctx, rep, tokens=1, measure_ms=19.0, order=None):
     )
 
 
-def _complete_records(repeats=2):
+def _complete_records(repeats=2, contexts=(64, 256, 512)):
     records = [_run_record(repeats)]
-    for ctx in (64, 256, 512):
+    for ctx in contexts:
         records.append(_context_record(ctx))
         for rep in range(repeats):
             records.append(_measurement(ctx, rep))
@@ -377,20 +377,15 @@ class SlopefitMainTest(unittest.TestCase):
             }, output)
             self.assertFalse(output.exists())
 
-    def test_success_records_only_observed_measurements(self):
-        records = [_run_record(measure=20)]
-        for ctx in (64, 256, 512):
-            records.append(_context_record(ctx))
-            for rep in (1, 0):
-                records.extend((_measurement(ctx, rep, tokens=19 + rep), _prefill1(ctx, rep)))
-
+    def _success_report(self, records, **flags):
         stdout = io.StringIO()
-        env = {"BENCH_SLOPEFIT_ARCH": "m4-metal", "SLOPEFIT_ARCH": "other"}
+        env = {"BENCH_SLOPEFIT_ARCH": "m4-metal", "SLOPEFIT_ARCH": "other", **flags}
+        points = {"decode/tok_s/64": {}, "decode/tok_s/16384": {}}
         with (
             mock.patch.dict(os.environ, env, clear=True),
             mock.patch.object(sys, "argv", ["bench_decode_slopefit.py"]),
             mock.patch.object(sys, "stdin", io.StringIO("\n".join(records))),
-            mock.patch.object(self.slopefit, "fit_benches", return_value={}),
+            mock.patch.object(self.slopefit, "fit_benches", return_value=points),
             mock.patch.object(
                 self.slopefit, "np", types.SimpleNamespace(mean=lambda xs: sum(xs) / len(xs))
             ),
@@ -399,7 +394,16 @@ class SlopefitMainTest(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             self.slopefit.main()
-        result = json.loads(stdout.getvalue())
+        return json.loads(stdout.getvalue())
+
+    def test_success_records_only_observed_measurements(self):
+        records = [_run_record(measure=20)]
+        for ctx in (64, 256, 512):
+            records.append(_context_record(ctx))
+            for rep in (1, 0):
+                records.extend((_measurement(ctx, rep, tokens=19 + rep), _prefill1(ctx, rep)))
+
+        result = self._success_report(records)
         self.assertEqual(result["arch"], "m4-metal")
         self.assertIsNone(result["kernel_metrics"][0]["gpu_ns_total"])
         self.assertEqual(result["raw_kernel_events_jsonl"], [])
@@ -416,9 +420,34 @@ class SlopefitMainTest(unittest.TestCase):
         self.assertEqual(repro["arch_source"], "BENCH_SLOPEFIT_ARCH")
         self.assertEqual(repro["timing_mode"], "WallClock")
         self.assertEqual(repro["timer"], "std::time::Instant")
+        self.assertEqual(repro["fit_axis"], "requested_context_tokens")
         self.assertEqual(repro["contexts"], [64, 256, 512])
+        self.assertEqual(repro["tok_s_source_by_context"], {"64": "measured", "16384": "projected"})
         self.assertEqual(repro["actual_prompt_tokens"], {"64": 70, "256": 262, "512": 518})
         self.assertEqual(repro["generated_tokens_by_repeat"]["64"], [19, 20])
+
+    def test_full_grid_refuses_missing_tail_before_writing(self):
+        tail = [1024, 2048, 4096, 8192, 16384]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            output.write_bytes(b"previous")
+            for missing in [tail] + [[ctx] for ctx in tail]:
+                contexts = [64, 256, 512] + [ctx for ctx in tail if ctx not in missing]
+                for name in ("BENCH_SLOPEFIT_FULL", "SLOPEFIT_FULL"):
+                    with self.subTest(name=name, missing=missing):
+                        self._assert_failure(_complete_records(3, contexts), {
+                            "error": "missing required contexts in production mode",
+                            "missing_contexts": missing,
+                        }, output, {name: "1"})
+                        self.assertEqual(output.read_bytes(), b"previous")
+
+    def test_full_grid_allows_custom_short_contexts(self):
+        contexts = [777, 1024, 2048, 4096, 8192, 16384]
+        report = self._success_report(_complete_records(3, contexts), BENCH_SLOPEFIT_FULL="1")
+        self.assertEqual(report["repro"]["contexts"], contexts)
+        self.assertEqual(
+            report["repro"]["tok_s_source_by_context"], {"64": "projected", "16384": "measured"}
+        )
 
     def test_measurement_host_is_declared_or_identified(self):
         with mock.patch.dict(os.environ, {"BENCH_SLOPEFIT_ARCH": " "}, clear=True):
