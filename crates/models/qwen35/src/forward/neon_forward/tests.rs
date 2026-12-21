@@ -1121,6 +1121,27 @@ fn make_nonzero_q8_neon_test_model() -> (Qwen35Config, Q8NeonModel, RopeTable) {
     (cfg, model, rope)
 }
 
+// The fixture's zero GDN norm masks convolution errors in the final logits.
+#[test]
+fn gdn_q8_neon_reads_oldest_tap_before_advancing() {
+    let (cfg, mut model, _) = make_nonzero_q8_neon_test_model();
+    let Q8NeonAttentionWeights::Linear(w) = &mut model.layers[0].0 else {
+        panic!("expected a GDN layer");
+    };
+    w.conv1d_weight[..4].copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
+    let mut state = GatedDeltaNetState::from_geometry(&require_qwen35_gdn_geometry(&cfg));
+    state.conv_buffer[..3].copy_from_slice(&[1.0, 2.0, 3.0]);
+    let mut buf = GatedDeltaNetFusedScratch::default();
+    let mut q = Vec::new();
+    let input = vec![0.0; cfg.hidden_size];
+    let mut out = vec![0.0; cfg.hidden_size];
+    for x in [1.0_f32, 2.0, 3.0, 0.0] {
+        gdn_step_q8_neon(&input, &mut state, w, &cfg, &mut buf, &mut q, &mut out);
+        let expected = x / (1.0 + (-x).exp());
+        assert!((buf.conv_output[0] - expected).abs() < 1e-6, "tap {x}");
+    }
+}
+
 #[test]
 fn test_forward_step_q8_neon_into_migration_preserves_nonzero_logits() {
     let (cfg, model, rope) = make_nonzero_q8_neon_test_model();
