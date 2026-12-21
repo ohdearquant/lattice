@@ -88,8 +88,8 @@ The MoE prefill refusal applies to the fallible request-facing paths. A single t
 LoRA adapter can select per-token forward steps instead; these exceptions do not establish
 full-checkpoint parity. The legacy infallible `forward_prefill` wrapper can still panic on an
 unsupported input. Backend restrictions are implemented in the
-[Metal runtime](../crates/inference/src/forward/metal_qwen35.rs),
-[Q8 conversion](../crates/inference/src/model/qwen35/q8_conversion.rs), and
+[Metal prefill](../crates/models/qwen35/src/forward/metal_qwen35/inner/prefill.rs),
+[Q8 conversion](../crates/models/qwen35/src/model/qwen35/q8_conversion.rs), and
 [QuaRot conversion](../crates/quant/src/quarot/convert.rs).
 
 **Image input for chat completions is a separate capability.** CPU HTTP chat routes reject
