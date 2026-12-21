@@ -404,16 +404,22 @@ common options:
             ));
         }
 
-        // Build NxN pairwise cosine matrix.
-        let cosine: Vec<Vec<_>> = embeddings
-            .iter()
-            .map(|a| {
-                embeddings
-                    .iter()
-                    .map(|b| lattice_embed::utils::cosine_similarity(a, b))
-                    .collect()
-            })
-            .collect();
+        // Build the NxN pairwise cosine matrix only where it is printed or returned: with
+        // --vectors and no --json nothing reads it, and its cost grows with the square of
+        // the batch.
+        let cosine: Vec<Vec<_>> = if output.vectors.is_none() || output.json {
+            embeddings
+                .iter()
+                .map(|a| {
+                    embeddings
+                        .iter()
+                        .map(|b| lattice_embed::utils::cosine_similarity(a, b))
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         eprintln!("=== Embedding Results ===");
         eprintln!("Dims:    {dims}");
