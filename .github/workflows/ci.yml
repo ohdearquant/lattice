@@ -77,6 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      harness: ${{ steps.filter.outputs.harness }}
       oslist: ${{ steps.oslist.outputs.oslist }}
       featureoslist: ${{ steps.oslist.outputs.featureoslist }}
     steps:
@@ -96,6 +97,7 @@ jobs:
           fi
           if [ "$CI_BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "harness=true" >> "$GITHUB_OUTPUT"
             echo "→ all-zero base revision: full matrix REQUIRED"
             exit 0
           fi
@@ -119,6 +121,21 @@ jobs:
           CHANGED=$(<"$CHANGED_FILE")
           echo "Changed files:"
           echo "$CHANGED"
+          # These files are read by the harness but do not require a Rust build.
+          harness=false
+          while IFS= read -r path; do
+            case "$path" in
+              .gitignore|docs/bench_results/context_scaling.tsv|docs/e2e-parity-frozen-reference.md)
+                harness=true
+                break
+                ;;
+            esac
+          done <<<"$CHANGED"
+          if [ "$harness" = true ]; then
+            echo "harness=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "harness=false" >> "$GITHUB_OUTPUT"
+          fi
           # Non-Rust set: **/*.md, docs/**, LICENSE*, .gitignore, and the
           # macOS Studio app (apps/macos/**). Everything else counts as code,
           # including workflow files, Cargo.*, Makefile*, and scripts/**.
@@ -2353,13 +2370,12 @@ jobs:
   # produced or validated by this job — reading it as bench evidence is
   # exactly the misread its old name ("bench-decode-harness-tests")
   # invited on the #813 migration PRs.
-  # Skipped on a docs-only change: the harness and its tests live under
-  # scripts/ and tests/, which the `changes` detector counts as code, so any
-  # change that can affect them still runs this job.
+  # The harness also reads the committed context table, parity runbook and
+  # ignore rules. Check changes to those inputs without building the engine.
   decode-harness-unit-tests:
     name: decode-harness-unit-tests (no engine)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.harness == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2661,6 +2677,7 @@ jobs:
         run: |
           CHANGES_RESULT="${{ needs.changes.result }}"
           CODE="${{ needs.changes.outputs.code }}"
+          HARNESS="${{ needs.changes.outputs.harness }}"
           CI_RESULT="${{ needs.ci.result }}"
           FEATURE_MATRIX_RESULT="${{ needs.feature-matrix.result }}"
           MSRV_RESULT="${{ needs.msrv.result }}"
@@ -2668,7 +2685,7 @@ jobs:
           SEMVER_RESULT="${{ needs.semver-checks.result }}"
           DECODE_HARNESS_RESULT="${{ needs.decode-harness-unit-tests.result }}"
           DOCS_LINT_RESULT="${{ needs.docs-lint.result }}"
-          echo "changes=$CHANGES_RESULT code=$CODE ci=$CI_RESULT feature-matrix=$FEATURE_MATRIX_RESULT msrv=$MSRV_RESULT ios-cross=$IOS_CROSS_RESULT semver-checks=$SEMVER_RESULT decode-harness-unit-tests=$DECODE_HARNESS_RESULT docs-lint=$DOCS_LINT_RESULT"
+          echo "changes=$CHANGES_RESULT code=$CODE harness=$HARNESS ci=$CI_RESULT feature-matrix=$FEATURE_MATRIX_RESULT msrv=$MSRV_RESULT ios-cross=$IOS_CROSS_RESULT semver-checks=$SEMVER_RESULT decode-harness-unit-tests=$DECODE_HARNESS_RESULT docs-lint=$DOCS_LINT_RESULT"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::change-detection did not succeed, failing closed."
             exit 1
@@ -2677,6 +2694,17 @@ jobs:
             echo "::error::code selector output is missing or invalid (value=$CODE)."
             exit 1
           fi
+          if [ "$HARNESS" != "true" ] && [ "$HARNESS" != "false" ]; then
+            echo "::error::harness selector output is missing or invalid (value=$HARNESS)."
+            exit 1
+          fi
+          case "$DECODE_HARNESS_RESULT:$CODE:$HARNESS" in
+            success:*|skipped:false:false) ;;
+            *)
+              echo "::error::decode-harness-unit-tests did not succeed (result=$DECODE_HARNESS_RESULT)."
+              exit 1
+              ;;
+          esac
           # docs-lint runs only on a docs-only change and is skipped otherwise,
           # so skipped is accepted here; any other non-success result refuses.
           if [ "$DOCS_LINT_RESULT" != "success" ] && [ "$DOCS_LINT_RESULT" != "skipped" ]; then
@@ -2688,12 +2716,8 @@ jobs:
               echo "::error::Docs-only change: docs-lint must run and succeed (result=$DOCS_LINT_RESULT)."
               exit 1
             fi
-            echo "Docs-only change, heavy compile jobs and harness unit tests not required; docs-lint PASSED."
+            echo "No Rust build required. Docs lint and any required harness checks PASSED."
             exit 0
-          fi
-          if [ "$DECODE_HARNESS_RESULT" != "success" ]; then
-            echo "::error::decode-harness-unit-tests did not succeed (result=$DECODE_HARNESS_RESULT)."
-            exit 1
           fi
           # Fail closed on drafts. The macOS leg of `feature-matrix`, which also
           # runs `scripts/ci.sh` on macOS, is dropped from the matrix while a PR

@@ -76,6 +76,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         *_BASE_FORMAT_BLOCK,
         f'if [ "$CI_BASE_SHA" = "{_ZERO_SHA}" ]; then',
         'echo "code=true" >> "$GITHUB_OUTPUT"',
+        'echo "harness=true" >> "$GITHUB_OUTPUT"',
         'echo "→ all-zero base revision: full matrix REQUIRED"',
         "exit 0",
         "fi",
@@ -169,6 +170,7 @@ _EXPECTED_CHANGE_JOB_NAMES = {
 _EXPECTED_CHANGE_JOB_OUTPUTS = {
     ".github/workflows/ci.yml": {
         "code": "${{ steps.filter.outputs.code }}",
+        "harness": "${{ steps.filter.outputs.harness }}",
         "oslist": "${{ steps.oslist.outputs.oslist }}",
         "featureoslist": "${{ steps.oslist.outputs.featureoslist }}",
     },
@@ -185,7 +187,7 @@ _EXPECTED_CHANGE_JOB_OUTPUTS = {
     },
 }
 _EXPECTED_SELECTOR_OUTPUTS = {
-    ".github/workflows/ci.yml": ("code",),
+    ".github/workflows/ci.yml": ("code", "harness"),
     ".github/workflows/cargo-audit.yml": ("deps",),
     ".github/workflows/app-binaries.yml": ("bins", "swift"),
     ".github/workflows/e2e-parity.yml": ("engine", "tune"),
@@ -1370,6 +1372,36 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
         contents = output.read_text(encoding="utf-8") if output.exists() else ""
         return result, contents
 
+    def test_harness_inputs_do_not_expand_the_rust_matrix(self) -> None:
+        base = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text())
+        runbook = "docs/e2e-parity-frozen-reference.md"
+        for path, code, harness in (
+            ("README.md", "false", "false"),
+            ("docs/bench_results/context_scaling.tsv.bak", "false", "false"),
+            ("scripts/bench.py", "true", "false"),
+            (".gitignore", "false", "true"),
+            ("docs/bench_results/context_scaling.tsv", "false", "true"),
+            (runbook, "false", "true"),
+        ):
+            head = self._commit(path, "example\n")
+            with self.subTest(path=path):
+                result, output = self._run_filter(_CI_WORKFLOW, base, head, event="pull_request")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertCountEqual(output.splitlines(), [f"code={code}", f"harness={harness}"])
+            base = head
+
+        self._git("mv", runbook, "docs/moved.md")
+        self._git("commit", "-qm", "move runbook")
+        result, output = self._run_filter(
+            _CI_WORKFLOW, base, self._git("rev-parse", "HEAD"), event="merge_group"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(output.splitlines(), ["code=false", "harness=true"])
+        head = self._commit("src/lib.rs", "mixed change")
+        result, output = self._run_filter(_CI_WORKFLOW, base, head, event="push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(output.splitlines(), ["code=true", "harness=true"])
+
     def _assert_base_detector_wins(
         self,
         workflow: Path,
@@ -2218,7 +2250,7 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
             "exit 29\n",
         )
         cases = (
-            (_CI_WORKFLOW, "push", ("code=true",)),
+            (_CI_WORKFLOW, "push", ("code=true", "harness=true")),
             (_CARGO_AUDIT_WORKFLOW, "pull_request", ("deps=true",)),
             (
                 _APP_BINARIES_WORKFLOW,
@@ -2249,7 +2281,7 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
 
 class RequiredGateSelectorTests(unittest.TestCase):
     _CASES = (
-        (_CI_WORKFLOW, "ci-gate", ("code",)),
+        (_CI_WORKFLOW, "ci-gate", ("code", "harness")),
         (_CARGO_AUDIT_WORKFLOW, "cargo-audit-gate", ("deps",)),
         (
             _APP_BINARIES_WORKFLOW,
@@ -2258,6 +2290,29 @@ class RequiredGateSelectorTests(unittest.TestCase):
         ),
         (_E2E_PARITY_WORKFLOW, "parity-gate", ("engine", "tune")),
     )
+
+    def test_harness_job_and_gate_agree_for_docs_and_code(self) -> None:
+        job = "decode-harness-unit-tests"
+        spec = yaml.safe_load(_CI_WORKFLOW.read_text())["jobs"][job]
+        self.assertEqual(spec["needs"], "changes")
+        self.assertEqual(
+            spec["if"],
+            "needs.changes.outputs.code == 'true' || needs.changes.outputs.harness == 'true'",
+        )
+        for code in ("true", "false"):
+            for harness in ("true", "false"):
+                selectors = {"code": code, "harness": harness}
+                required = "true" in selectors.values()
+                for status in ("success", "skipped", "failure", "cancelled"):
+                    with self.subTest(**selectors, status=status):
+                        result = _run_required_gate(_CI_WORKFLOW, "ci-gate", selectors, {job: status})
+                        passes = status == "success" or (not required and status == "skipped")
+                        self.assertEqual(result.returncode == 0, passes)
+                if code == "false":
+                    result = _run_required_gate(
+                        _CI_WORKFLOW, "ci-gate", selectors, {"docs-lint": "skipped"}
+                    )
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_required_gates_reject_missing_selector_outputs(self) -> None:
         for workflow, gate_id, selectors in self._CASES:
