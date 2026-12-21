@@ -634,6 +634,9 @@ impl MetalQwen35State {
 
         let mut profile_gpu_ms = 0.0f64;
         let mut profile_buffers = 0usize;
+        // Host time spent committing and waiting on the command buffers a MoE layer's CPU
+        // router completes early; it is wait time, not encode time.
+        let mut profile_split_wait_ns = 0u128;
         let mut cmd = queue.new_command_buffer();
         let mut enc = cmd.new_compute_command_encoder();
 
@@ -686,6 +689,7 @@ impl MetalQwen35State {
                 profiling,
                 |enc| {
                     enc.end_encoding();
+                    let split_commit_at = profiling.then(std::time::Instant::now);
                     {
                         let _signpost_commit = crate::forward::signpost::interval_in(
                             signpost_scope,
@@ -699,6 +703,9 @@ impl MetalQwen35State {
                             crate::forward::signpost::Label::DecodeCbWait,
                         );
                         cmd.wait_until_completed();
+                    }
+                    if let Some(at) = split_commit_at {
+                        profile_split_wait_ns += at.elapsed().as_nanos();
                     }
                     if profiling {
                         profile_buffers += 1;
@@ -782,11 +789,16 @@ impl MetalQwen35State {
                 + prof.mlp_ns
                 + prof.final_ns;
             let other_ns = total_ns.saturating_sub(accounted_ns);
-            let encode_ns = commit_at.map_or(0, |at| at.duration_since(step_start).as_nanos());
-            let wait_ns = match (commit_at, completed_at) {
-                (Some(at), Some(done)) => done.duration_since(at).as_nanos(),
-                _ => 0,
-            };
+            let encode_ns = commit_at.map_or(0, |at| {
+                at.duration_since(step_start)
+                    .as_nanos()
+                    .saturating_sub(profile_split_wait_ns)
+            });
+            let wait_ns = profile_split_wait_ns
+                + match (commit_at, completed_at) {
+                    (Some(at), Some(done)) => done.duration_since(at).as_nanos(),
+                    _ => 0,
+                };
             eprintln!(
                 "[PROFILE] step {position}: total_us={:.3} \
                      embedding_us={:.3} projection_us={:.3} gdn_recurrence_us={:.3} \
