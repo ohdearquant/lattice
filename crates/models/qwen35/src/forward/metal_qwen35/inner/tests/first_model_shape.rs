@@ -135,3 +135,122 @@ fn first_model_shape_metal_prefill_then_decode_tracks_cpu() {
     metal_greedy_decode_tracks_cpu(5, true);
     metal_greedy_decode_tracks_cpu(300, true);
 }
+
+// Keep the token stream identical across all paths, including the overlap
+// between 511 + 2, 512 + 1 and 513 + 0 at the chunk boundary.
+#[test]
+#[ignore = "#3525 fixed-prefix diagnostic on Metal, run separately for f32 and f16 KV"]
+fn first_model_shape_fixed_prefix_trace() {
+    use crate::model::qwen35::{ForwardScratch, KvCache, Qwen35Model};
+
+    let _gpu = gpu_test_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_first_model_checkpoint_with(dir.path(), &q8_round_trip).expect("write checkpoint");
+    let model = Qwen35Model::from_safetensors(dir.path()).expect("first-model checkpoint");
+    let cfg = model.config();
+    assert_eq!(cfg.num_linear_attention_layers(), 0);
+    assert_eq!(
+        (
+            cfg.head_dim,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads
+        ),
+        (64, 4, 2)
+    );
+    let vocab = cfg.vocab_size;
+    let starts = [5_usize, 300, 511, 512, 513];
+    let tokens: Vec<u32> = (0..513 + NEW_TOKENS)
+        .map(|i| ((i * 7919 + 17) % vocab) as u32)
+        .collect();
+    let mut state = MetalQwen35State::new(model.weights(), cfg, tokens.len()).expect("Metal");
+    assert_eq!(state.engine.quant_format, QuantFormat::Q8_0);
+    assert_eq!(state.session.max_prefill, 512);
+    let check_kv = |state: &MetalQwen35State| {
+        let kv = &state.session.kv_cache;
+        let bytes = tokens.len() * cfg.full_kv_dim() * if state.use_kv_f16 { 2 } else { 4 };
+        assert_eq!(kv.k_bufs.len(), cfg.num_full_attention_layers());
+        assert_eq!(kv.v_bufs.len(), kv.k_bufs.len());
+        for buf in kv.k_bufs.iter().chain(&kv.v_bufs) {
+            assert_eq!(buf.length() as usize, bytes);
+        }
+    };
+    check_kv(&state);
+    state.path_proof_enabled = true;
+    state.reset_path_proof_counters();
+
+    // The fixture has no recurrent layers. Advance the CPU cursor exactly
+    // once between inputs, as in forward_prompt_debug.
+    let mut cache = KvCache::new(cfg.num_full_attention_layers());
+    let mut scratch = ForwardScratch::new();
+    let mut rows = std::collections::BTreeMap::new();
+    for (pos, &id) in tokens.iter().enumerate() {
+        cache.seq_len = pos;
+        model.forward_step(id, pos, &mut [], &mut cache, &mut scratch);
+        let logits = state.forward_step(id, pos);
+        let end = pos + 1;
+        assert_eq!(state.session.position(), end);
+        if end == 5 || end == 300 || end == tokens.len() {
+            let replay = model
+                .forward_prompt_debug(&tokens[..end])
+                .expect("CPU replay");
+            assert_eq!(finite_vocab_gap(&scratch.logits, &replay, vocab), Ok(0.0));
+        }
+        if starts.iter().any(|&n| (n..=n + NEW_TOKENS).contains(&end)) {
+            rows.insert(
+                end,
+                (
+                    log_softmax(&scratch.logits),
+                    log_softmax(&logits),
+                    Vec::<(usize, Vec<f32>)>::new(),
+                ),
+            );
+        }
+    }
+    assert_eq!(rows.len(), 23);
+    let serial = state.path_proof_snapshot();
+    assert_eq!(serial.prefill_attn_batched, 0);
+    assert!(serial.decode_attn_direct > 0 || serial.decode_attn_split_partial > 0);
+    eprintln!("fixed_prefix serial={serial:?}");
+
+    let mut comparisons = 0;
+    for n in starts {
+        // A fresh cache prevents identical stale KV rows masking omitted writes.
+        state.session = state.engine.new_session(tokens.len()).expect("fresh KV");
+        check_kv(&state);
+        state.reset_state();
+        state.reset_path_proof_counters();
+        let mut logits = state.forward_prefill(&tokens[..n]);
+        let proof = state.path_proof_snapshot();
+        assert_eq!(proof.kv_f16, serial.kv_f16);
+        assert!(proof.prefill_kv_batch > 0 && proof.prefill_attn_batched > 0);
+        eprintln!("fixed_prefix n={n} prefill={proof:?}");
+        for step in 0..=NEW_TOKENS {
+            let end = n + step;
+            if step > 0 {
+                logits = state.forward_step(tokens[end - 1], end - 1);
+            }
+            assert_eq!(state.session.position(), end);
+            let (cpu, single, prior) = rows.get_mut(&end).expect("reference prefix");
+            let batch = log_softmax(&logits);
+            let gap = |a: &[f32], b: &[f32]| {
+                finite_vocab_gap(a, b, vocab).expect("complete finite log probabilities")
+            };
+            let cpu_step = gap(cpu, single);
+            let cpu_batch = gap(cpu, &batch);
+            let step_batch = gap(single, &batch);
+            eprintln!(
+                "fixed_prefix n={n} step={step} end={end} id={} cpu_step={cpu_step:.8} cpu_batch={cpu_batch:.8} step_batch={step_batch:.8}",
+                tokens[end - 1]
+            );
+            for (from, previous) in prior.iter() {
+                let delta = gap(previous, &batch);
+                eprintln!("fixed_split from={from} to={n} end={end} max_abs={delta:.8}");
+                comparisons += 1;
+            }
+            if (511..513).contains(&n) {
+                prior.push((n, batch));
+            }
+        }
+    }
+    assert_eq!(comparisons, 17);
+}
