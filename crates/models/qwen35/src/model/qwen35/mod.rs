@@ -34,6 +34,8 @@ pub(crate) mod stop_strings {
 mod weights;
 
 pub use embed::HiddenPooling;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub(crate) use eval::{OPTION_PROMPT_LABEL, SCORING_PREFIX_LABEL, check_scoring_prompt};
 pub use eval::{
     PACKED_SCORING_MAX_BYTES, PerplexityConfig, PerplexityReport, PrefillInput, ScoringPrefix,
     shared_scoring_prefix_len,
