@@ -57,7 +57,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [025](ADR-025-gpu-backend.md)           | GPU Backend               |
 | [026](ADR-026-training-loop.md)         | Training Loop             |
 
-## lattice-tune (ADR-027 to ADR-034, ADR-054, ADR-056 to ADR-057)
+## lattice-tune (ADR-027 to ADR-034, ADR-054, ADR-056 to ADR-057, ADR-120)
 
 | ADR                                          | Title                                 |
 | -------------------------------------------- | ------------------------------------- |
@@ -72,6 +72,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [054](ADR-054-rolora-rotation-aware-lora.md) | Rotation-Aware LoRA Training (RoLoRA) |
 | [056](ADR-056-lora-tuning-pipeline.md)       | LoRA Tuning Pipeline                  |
 | [057](ADR-057-lora-consumer-api.md)          | LoRA Full-Lifecycle Consumer API      |
+| [120](ADR-120-checked-fann-edit.md)          | A checked edit to one FANN weight     |
 
 ## lattice-transport (ADR-035 to ADR-039, ADR-055)
 
