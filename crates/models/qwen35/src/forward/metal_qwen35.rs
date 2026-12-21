@@ -1282,8 +1282,35 @@ mod inner {
     // and 1024 after a 2065-token prompt, and within 1.5% of the fastest after
     // 145- and 529-token prompts.
     const METAL_FLASH_PARTITION_TOKENS: usize = 128;
+    // From a 32K cache on, 256-token partitions halve the partials the reduce
+    // pass reads. At a 32,768-token cache over six full-attention layers with
+    // an f32 cache, decode attention took 12.2 ms per step at 256 against
+    // 15.4 ms at 128.
+    const METAL_FLASH_LONG_PARTITION_TOKENS: usize = 256;
+    const METAL_FLASH_LONG_CACHE: usize = 32_768;
     // A cache that fits in one partition needs no reduce pass.
     const METAL_FLASH_DIRECT_MAX_TOKENS: usize = METAL_FLASH_PARTITION_TOKENS;
+
+    fn flash_partition_tokens(cache_len: u32) -> u32 {
+        if cache_len as usize >= METAL_FLASH_LONG_CACHE {
+            METAL_FLASH_LONG_PARTITION_TOKENS as u32
+        } else {
+            METAL_FLASH_PARTITION_TOKENS as u32
+        }
+    }
+
+    fn flash_partition_capacity(max_cache_len: usize) -> usize {
+        // The live count drops from 256 to 128 at 32K. Keep room for both regimes.
+        max_cache_len
+            .min(METAL_FLASH_LONG_CACHE - 1)
+            .div_ceil(METAL_FLASH_PARTITION_TOKENS)
+            .max(max_cache_len.div_ceil(METAL_FLASH_LONG_PARTITION_TOKENS))
+    }
+
+    fn flash_partials(device: &Device, cfg: &Qwen35Config, max_cache_len: usize) -> Buffer {
+        let rows = flash_partition_capacity(max_cache_len) * cfg.num_attention_heads;
+        make_zero_buffer(device, rows * (cfg.head_dim + 2), "attn_partials")
+    }
 
     fn validate_flash_decode_shape(
         head_dim: usize,

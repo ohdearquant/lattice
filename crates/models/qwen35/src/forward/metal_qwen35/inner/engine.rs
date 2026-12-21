@@ -783,15 +783,7 @@ impl MetalQwen35Engine {
                 let groups = cfg.vocab_size.div_ceil(1024);
                 make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
             },
-            attn_partials: {
-                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
-                let stride = cfg.head_dim + 2;
-                make_zero_buffer(
-                    device,
-                    max_partitions * cfg.num_attention_heads * stride,
-                    "attn_partials",
-                )
-            },
+            attn_partials: flash_partials(device, cfg, max_cache_len),
             pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
             final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
             verify_logits: make_zero_buffer(
