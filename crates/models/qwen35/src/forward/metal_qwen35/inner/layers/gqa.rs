@@ -3,13 +3,17 @@ use super::super::*;
 impl MetalQwen35State {
     /// Encode all Metal commands for a single GQA (full-attention) layer.
     ///
-    /// All commands are appended to the already-open encoder `enc`; no new
-    /// command buffer is created here.
+    /// Commands are appended to `enc`; no command buffer is created here. `split` is called
+    /// twice, after the KV cache write and after the output gate, and the encoder it returns
+    /// receives the following commands. The fused path passes the encoder through unchanged;
+    /// the decode profile uses the two calls to time the projections, the attention and the
+    /// output projection in separate command buffers. Returns the encoder holding the last
+    /// commands.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    pub(in super::super) fn encode_gqa_layer(
+    pub(in super::super) fn encode_gqa_layer<'a>(
         &mut self,
-        enc: &ComputeCommandEncoderRef,
+        mut enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         full_idx: usize,
         position: usize,
@@ -19,7 +23,8 @@ impl MetalQwen35State {
         prof: &mut StepProfile,
         profiling: bool,
         mrope_override: Option<(&Buffer, &Buffer)>,
-    ) {
+        mut split: impl FnMut(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
+    ) -> &'a ComputeCommandEncoderRef {
         let hidden = cfg.hidden_size;
         let (w_q_proj, w_k_proj, w_v_proj, w_o_proj, w_q_norm, w_k_norm) = {
             let MetalLayerAttnWeights::Full(full_w) = &self.engine.layer_weights[compact_idx].0
@@ -182,6 +187,8 @@ impl MetalQwen35State {
             kv_cache_offset,
         );
 
+        enc = split(enc);
+
         // Decode attention + gating + O projection
         let gqa_attn_t0 = profiling.then(std::time::Instant::now);
         self.dispatch_decode_attention(
@@ -200,6 +207,7 @@ impl MetalQwen35State {
         if let Some(t0) = gqa_attn_t0 {
             prof.gqa_attention_ns += t0.elapsed().as_nanos();
         }
+        enc = split(enc);
         // SAFETY: The O-projection buffer pointer is live for the command
         // buffer and dimensions match [hidden, q_dim].
         let gqa_oproj_t0 = profiling.then(std::time::Instant::now);
@@ -233,5 +241,6 @@ impl MetalQwen35State {
         if let Some(t0) = gqa_oproj_t0 {
             prof.projection_ns += t0.elapsed().as_nanos();
         }
+        enc
     }
 }

@@ -2,7 +2,9 @@
 ///
 /// Sets `LATTICE_DECODE_PROFILE=1` and runs `n_steps` decode steps. For each step
 /// the library prints a `[DECODE_PROFILE]` table to stderr with true GPU execution
-/// time (commit+wait) per kernel group: gdn_layer, gqa_layer, lm_head.
+/// time (commit+wait) per kernel group: gdn_layer, gqa_layer, lm_head. A second table gives
+/// each group's GPU span (the buffers' GPU start to end times), which leaves out the commit
+/// and completion latency the first table includes.
 ///
 /// Model format is auto-detected from the directory: `.q4` files → Q4 weights,
 /// `model.safetensors` → f16 weights.
