@@ -124,7 +124,7 @@ impl MetalQwen35State {
             "v_proj",
         );
         if let Some(t0) = gqa_proj_t0 {
-            prof.projection_us += t0.elapsed().as_micros();
+            prof.projection_ns += t0.elapsed().as_nanos();
         }
         self.dispatch_scatter_q_gate(enc, num_q_heads as u32, head_dim as u32);
         // SAFETY: Q/K norm buffers are live layer-owned buffers and the
@@ -198,7 +198,7 @@ impl MetalQwen35State {
         );
         self.dispatch_sigmoid_gate(enc, q_dim as u32);
         if let Some(t0) = gqa_attn_t0 {
-            prof.gqa_attention_us += t0.elapsed().as_micros();
+            prof.gqa_attention_ns += t0.elapsed().as_nanos();
         }
         // SAFETY: The O-projection buffer pointer is live for the command
         // buffer and dimensions match [hidden, q_dim].
@@ -231,7 +231,7 @@ impl MetalQwen35State {
             hidden as u32,
         );
         if let Some(t0) = gqa_oproj_t0 {
-            prof.projection_us += t0.elapsed().as_micros();
+            prof.projection_ns += t0.elapsed().as_nanos();
         }
     }
 }

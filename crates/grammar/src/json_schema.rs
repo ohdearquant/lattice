@@ -38,13 +38,14 @@ mod productivity;
 mod schema_compilation;
 
 use schema_compilation::{
-    RefStr, StrClass, build_trie_node, check_one_of_exclusivity, combine_ref_str, compile_const,
-    compile_enum, empty_container, extract_ref_name, flatten_any_of_branches, fold_literals_into,
-    fold_string_members, guard_literal_bytes, guard_schema_string_bytes, intersect_narrowing,
-    intersect_property_schemas, json_string_literal, literal_list_contains, literal_values_equal,
-    node_string_narrowing, ref_sub_forces_string, ref_terminal_string_class_of,
-    ref_type_array_permits_string, register_builtins, schema_type_names, string_class_of,
-    unrepresentable_ref_narrowing, value_matches_type,
+    RefStr, StrClass, build_trie_node, check_enum_caps, check_one_of_exclusivity, combine_ref_str,
+    compile_const, compile_enum, compile_enum_members, empty_container, extract_ref_name,
+    flatten_any_of_branches, fold_literals_into, fold_string_members, guard_literal_bytes,
+    guard_schema_string_bytes, intersect_narrowing, intersect_property_schemas,
+    json_string_literal, literal_list_contains, literal_values_equal, node_string_narrowing,
+    ref_sub_forces_string, ref_terminal_string_class_of, ref_type_array_permits_string,
+    register_builtins, schema_type_names, string_class_of, unrepresentable_ref_narrowing,
+    value_matches_type,
 };
 
 /// Maximum array cardinality (`minItems` / `maxItems`) the compiler will
@@ -94,6 +95,7 @@ const MAX_OBJECT_PROPERTIES: usize = 4096;
 /// recursion well below the stack limit and fails closed with a `SchemaError`
 /// instead of aborting the process, mirroring `MAX_OBJECT_PROPERTIES`.
 const MAX_TRIE_DEPTH: usize = 1024;
+
 // DoS bound: cap the number of distinct string literals a single trie may hold.
 const MAX_STRING_LITERALS: usize = 4096;
 // DoS bound: cap the total encoded byte length across all literals in a single trie.
@@ -177,8 +179,61 @@ pub struct SchemaError(pub String);
 const UNSATISFIABLE_TYPED_LITERAL: &str = "unsatisfiable typed non-string literal intersection";
 
 enum CompileError {
-    EmptyLiteralIntersection,
+    EmptyLiteralIntersection(EmptyPath),
     Schema(SchemaError),
+}
+
+/// Where a schema that accepts no value sits below the schema being compiled,
+/// innermost segment first: each object or array adds its own segment as the
+/// error leaves it.
+#[derive(Default)]
+struct EmptyPath(Vec<PathSegment>);
+
+enum PathSegment {
+    Property(String),
+    Position(usize),
+}
+
+impl EmptyPath {
+    fn within(mut self, segment: PathSegment) -> Self {
+        self.0.push(segment);
+        self
+    }
+
+    /// `referenced` names the `$ref` target the path is relative to.
+    fn describe(&self, referenced: Option<&str>) -> String {
+        if self.0.is_empty() {
+            return UNSATISFIABLE_TYPED_LITERAL.to_string();
+        }
+        let mut path = String::from("$");
+        for segment in self.0.iter().rev() {
+            match segment {
+                PathSegment::Property(name) if is_plain_property_name(name) => {
+                    path.push('.');
+                    path.push_str(name);
+                }
+                PathSegment::Property(name) => {
+                    path.push('[');
+                    path.push_str(&Value::String(name.clone()).to_string());
+                    path.push(']');
+                }
+                PathSegment::Position(index) => path.push_str(&format!("[{index}]")),
+            }
+        }
+        match referenced {
+            Some(target) => format!(
+                "unsatisfiable schema: `{path}` accepts no value (`$` is the schema at `{target}`)"
+            ),
+            None => format!("unsatisfiable schema: `{path}` accepts no value"),
+        }
+    }
+}
+
+fn is_plain_property_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 impl From<SchemaError> for CompileError {
@@ -190,7 +245,7 @@ impl From<SchemaError> for CompileError {
 impl From<CompileError> for SchemaError {
     fn from(error: CompileError) -> Self {
         match error {
-            CompileError::EmptyLiteralIntersection => Self(UNSATISFIABLE_TYPED_LITERAL.to_string()),
+            CompileError::EmptyLiteralIntersection(path) => Self(path.describe(None)),
             CompileError::Schema(error) => error,
         }
     }
@@ -276,24 +331,19 @@ fn compile_typed_non_string_enum(
     schema: &Value,
     type_name: &str,
 ) -> Result<Vec<Alt>, CompileError> {
-    let alts = compile_enum(values)?;
+    check_enum_caps(values)?;
     let const_value = schema.get("const");
     for value in values {
         if const_value.is_none_or(|constant| literal_values_equal(value, constant)) {
             ensure_representable_integer_literal(value, type_name)?;
         }
     }
-    let surviving: Vec<Alt> = values
-        .iter()
-        .zip(alts)
-        .filter(|(value, _)| {
-            value_matches_type(value, type_name)
-                && const_value.is_none_or(|constant| literal_values_equal(value, constant))
-        })
-        .map(|(_, alt)| alt)
-        .collect();
+    let surviving = compile_enum_members(values.iter().filter(|value| {
+        value_matches_type(value, type_name)
+            && const_value.is_none_or(|constant| literal_values_equal(value, constant))
+    }))?;
     if surviving.is_empty() {
-        return Err(CompileError::EmptyLiteralIntersection);
+        return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
     }
     Ok(surviving)
 }
@@ -304,16 +354,15 @@ fn compile_typed_non_string_enum(
 /// the schema as unsatisfiable.
 #[inline(never)]
 fn compile_untyped_enum(values: &[Value], schema: &Value) -> Result<Vec<Alt>, CompileError> {
-    let alts = compile_enum(values)?;
     let Some(constant) = schema.get("const") else {
-        return Ok(alts);
+        return Ok(compile_enum(values)?);
     };
-    Ok(values
-        .iter()
-        .zip(alts)
-        .filter(|(value, _)| literal_values_equal(value, constant))
-        .map(|(_, alt)| alt)
-        .collect())
+    check_enum_caps(values)?;
+    Ok(compile_enum_members(
+        values
+            .iter()
+            .filter(|value| literal_values_equal(value, constant)),
+    )?)
 }
 
 #[inline(never)]
@@ -322,13 +371,13 @@ fn compile_literal_const(value: &Value, schema: &Value) -> Result<Vec<Alt>, Comp
     if let Some(type_name) = non_string_literal_type(schema) {
         ensure_representable_integer_literal(value, type_name)?;
         if !value_matches_type(value, type_name) {
-            return Err(CompileError::EmptyLiteralIntersection);
+            return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
         }
     }
     if schema.get("type").and_then(Value::as_str) == Some("string")
         && !value_matches_type(value, "string")
     {
-        return Err(CompileError::EmptyLiteralIntersection);
+        return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
     }
     if let Some(types) = schema.get("type").and_then(Value::as_array) {
         let type_names = literal_array_type_names(types)?;
@@ -339,7 +388,7 @@ fn compile_literal_const(value: &Value, schema: &Value) -> Result<Vec<Alt>, Comp
             .iter()
             .any(|name| value_matches_type(value, name))
         {
-            return Err(CompileError::EmptyLiteralIntersection);
+            return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
         }
     }
     Ok(alts)
@@ -489,19 +538,21 @@ impl<'a> CompileCtx<'a> {
         &mut self,
         name: &str,
         schema: Option<&'a Value>,
-    ) -> Result<Option<usize>, SchemaError> {
+    ) -> Result<Result<usize, EmptyPath>, SchemaError> {
         let id = self.builder.reserve(name);
         // Omit an impossible member before building the tail. Still compile
         // every sibling. Zero alternatives and one epsilon alternative differ.
         let alts = match schema.map(|sub| self.compile_schema(sub)) {
-            Some(Ok(alts)) => Some(alts),
-            Some(Err(CompileError::EmptyLiteralIntersection)) => None,
+            Some(Ok(alts)) => alts,
+            Some(Err(CompileError::EmptyLiteralIntersection(path))) => {
+                self.builder.set_alts(id, Vec::new())?;
+                return Ok(Err(path));
+            }
             Some(Err(CompileError::Schema(error))) => return Err(error),
-            None => Some(self.any_value_alts()),
+            None => self.any_value_alts()?,
         };
-        let member = alts.as_ref().map(|_| id);
-        self.builder.set_alts(id, alts.unwrap_or_default())?;
-        Ok(member)
+        self.builder.set_alts(id, alts)?;
+        Ok(Ok(id))
     }
 
     /// Lower an `anyOf` / `oneOf` to a list of alternatives.
@@ -708,14 +759,14 @@ impl<'a> CompileCtx<'a> {
         for sub in other_subs {
             match self.compile_schema(sub) {
                 Ok(alts) => merged.extend(alts),
-                Err(CompileError::EmptyLiteralIntersection) => {
+                Err(CompileError::EmptyLiteralIntersection(_)) => {
                     dropped_unsatisfiable = true;
                 }
                 Err(error) => return Err(error),
             }
         }
         if merged.is_empty() && dropped_unsatisfiable {
-            return Err(CompileError::EmptyLiteralIntersection);
+            return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
         }
         Ok(merged)
     }
@@ -727,13 +778,13 @@ impl<'a> CompileCtx<'a> {
         schema: &Value,
         types: &[Value],
     ) -> Result<Vec<Alt>, CompileError> {
-        let alts = compile_enum(values)?;
+        check_enum_caps(values)?;
         let type_names = literal_array_type_names(types)?;
         let const_value = schema.get("const");
         let require_integer_range =
             type_names.contains(&"integer") && !type_names.contains(&"number");
-        let mut surviving = Vec::new();
-        for (value, alt) in values.iter().zip(alts) {
+        let mut kept = Vec::new();
+        for value in values {
             if const_value.is_some_and(|constant| !literal_values_equal(value, constant)) {
                 continue;
             }
@@ -745,9 +796,10 @@ impl<'a> CompileCtx<'a> {
                     .iter()
                     .any(|name| value_matches_type(value, name))
             {
-                surviving.push(alt);
+                kept.push(value);
             }
         }
+        let mut surviving = compile_enum_members(kept)?;
         if type_names.contains(&"string") {
             // Preserve the shared-prefix string trie while non-string literals stay disjoint.
             let mut strings = self.compile_string_type(schema)?;
@@ -755,7 +807,7 @@ impl<'a> CompileCtx<'a> {
             surviving = strings;
         }
         if surviving.is_empty() {
-            return Err(CompileError::EmptyLiteralIntersection);
+            return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
         }
         Ok(surviving)
     }
@@ -765,7 +817,7 @@ impl<'a> CompileCtx<'a> {
         // or refused like any other member with no value. `true` reaches the
         // untyped arm below and accepts any value.
         if schema == &Value::Bool(false) {
-            return Err(CompileError::EmptyLiteralIntersection);
+            return Err(CompileError::EmptyLiteralIntersection(EmptyPath::default()));
         }
         // Handle `$ref` siblings before keyword dispatch: object-field
         // conjunctions are merged, while unrepresentable supported narrowing
@@ -866,7 +918,7 @@ impl<'a> CompileCtx<'a> {
             Some(other) => Err(SchemaError(format!("unsupported type: {other}")).into()),
             None => {
                 // No type: treat as any JSON value.
-                Ok(self.any_value_alts())
+                Ok(self.any_value_alts()?)
             }
         }
     }
@@ -1237,8 +1289,15 @@ impl<'a> CompileCtx<'a> {
             }
         }
 
+        // The merged object validates the same instance as the target, so a
+        // member path is relative to it, as in `compile_ref`.
         self.compile_object_fields(properties, required)
-            .map_err(Into::into)
+            .map_err(|error| match error {
+                CompileError::EmptyLiteralIntersection(path) => {
+                    SchemaError(path.describe(Some(ref_str)))
+                }
+                CompileError::Schema(error) => error,
+            })
     }
 
     /// Resolve `ref_str` through any chain of pure `$ref` indirections to the
@@ -1310,8 +1369,14 @@ impl<'a> CompileCtx<'a> {
 
         // Reserve the rule (handles recursive references).
         let id = self.builder.reserve(&rule_name);
-        // Compile the target and set alts.
-        let alts = self.compile_schema(target)?;
+        // Compile the target and set alts. A path to a member with no value is
+        // relative to the target, so the message names the target.
+        let alts = self.compile_schema(target).map_err(|error| match error {
+            CompileError::EmptyLiteralIntersection(path) => {
+                SchemaError(path.describe(Some(ref_str)))
+            }
+            CompileError::Schema(error) => error,
+        })?;
         self.builder.set_alts(id, alts)?;
         Ok(vec![vec![Symbol::NonTerminal(id)]])
     }
@@ -1505,7 +1570,7 @@ impl<'a> CompileCtx<'a> {
                 // mirroring the enum/anyOf cumulative guards (issue #474).
                 // saturating_add keeps the running sum from wrapping past the cap.
                 let mut key_bytes_total: usize = 0;
-                let mut missing_required = false;
+                let mut missing_required: Option<EmptyPath> = None;
                 for (key_str, val_schema) in &props {
                     let key_str = *key_str;
                     let is_req = required.contains(&key_str);
@@ -1528,9 +1593,15 @@ impl<'a> CompileCtx<'a> {
 
                     // Compile the value schema into a named rule.
                     let val_rule_name = format!("prop_val_{obj_idx}_{key_str}");
-                    let Some(val_id) = self.compile_member(&val_rule_name, *val_schema)? else {
-                        missing_required |= is_req;
-                        continue;
+                    let val_id = match self.compile_member(&val_rule_name, *val_schema)? {
+                        Ok(val_id) => val_id,
+                        Err(path) => {
+                            if is_req && missing_required.is_none() {
+                                missing_required =
+                                    Some(path.within(PathSegment::Property(key_str.to_string())));
+                            }
+                            continue;
+                        }
                     };
 
                     // Build: `"key" ws ":" ws value`
@@ -1545,8 +1616,8 @@ impl<'a> CompileCtx<'a> {
                     props_info.push((pair_id, val_id, key_bytes, is_req));
                 }
 
-                if missing_required {
-                    return Err(CompileError::EmptyLiteralIntersection);
+                if let Some(path) = missing_required {
+                    return Err(CompileError::EmptyLiteralIntersection(path));
                 }
 
                 // Reorder: required properties first, optional properties after.
@@ -1849,9 +1920,12 @@ impl<'a> CompileCtx<'a> {
                     ))
                     .into());
                 }
-                if min_items > p {
+                // Without `items` the array closes after the prefix, so it cannot
+                // reach a `minItems` above the prefix length.
+                let items_schema = schema.get("items");
+                if min_items > p && items_schema.is_none() {
                     return Err(SchemaError(format!(
-                        "array minItems ({min_items}) > prefixItems length ({p}) is not supported with prefixItems"
+                        "array minItems ({min_items}) > prefixItems length ({p}) needs an `items` schema for the elements after the prefix"
                     )).into());
                 }
 
@@ -1859,11 +1933,19 @@ impl<'a> CompileCtx<'a> {
                 let mut alt = vec![Symbol::Terminal(b'['), Symbol::NonTerminal(ws_id)];
                 let mut optional = Vec::new();
                 let mut emitted = 0;
+                // The first position the array cannot fill, if any.
+                let mut gap: Option<EmptyPath> = None;
                 // Compile each positional item schema into a named rule.
                 for (i, pos_schema) in prefix_schemas.iter().enumerate() {
                     let pos_rule = format!("arr_{n}_prefix_{i}");
-                    let Some(pid) = self.compile_member(&pos_rule, Some(pos_schema))? else {
-                        continue;
+                    let pid = match self.compile_member(&pos_rule, Some(pos_schema))? {
+                        Ok(pid) => pid,
+                        Err(path) => {
+                            if i == emitted && gap.is_none() {
+                                gap = Some(path.within(PathSegment::Position(i)));
+                            }
+                            continue;
+                        }
                     };
                     // A gap blocks all later positions, but their errors still matter.
                     if i != emitted {
@@ -1881,22 +1963,37 @@ impl<'a> CompileCtx<'a> {
                     emitted += 1;
                 }
 
-                // If `items` is also present, append a bounded uniform tail.
-                // p prefix items already emitted; max >= p validated above.
+                // If `items` is also present, append the elements `minItems`
+                // still requires after the prefix, then a bounded uniform tail.
+                // max >= max(p, minItems) validated above.
                 // slack = None → unbounded; slack = Some(0) → epsilon (no extra items).
-                if let Some(items_schema) = schema.get("items") {
+                if let Some(items_schema) = items_schema {
                     let item = self.compile_member(&format!("arr_{n}_item"), Some(items_schema))?;
-                    if let Some(item_id) = item
-                        && emitted == p
-                    {
-                        // depth=1: leading-comma continuation after the fixed prefix.
-                        let slack = max_items.map(|m| m - p);
-                        let tail_id = self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
-                        alt.push(Symbol::NonTerminal(tail_id));
+                    if emitted == p {
+                        match item {
+                            Err(path) => gap = Some(path.within(PathSegment::Position(p))),
+                            Ok(item_id) => {
+                                let required = min_items.saturating_sub(p);
+                                for _ in 0..required {
+                                    alt.push(Symbol::Terminal(b','));
+                                    alt.push(Symbol::NonTerminal(ws_id));
+                                    alt.push(Symbol::NonTerminal(item_id));
+                                    alt.push(Symbol::NonTerminal(ws_id));
+                                }
+                                emitted += required;
+                                // depth=1: leading-comma continuation after the required elements.
+                                let slack = max_items.map(|m| m - p - required);
+                                let tail_id =
+                                    self.build_bounded_tail(n, 1, slack, item_id, ws_id)?;
+                                alt.push(Symbol::NonTerminal(tail_id));
+                            }
+                        }
                     }
                 }
                 if emitted < min_items {
-                    return Err(CompileError::EmptyLiteralIntersection);
+                    return Err(CompileError::EmptyLiteralIntersection(
+                        gap.unwrap_or_default(),
+                    ));
                 }
 
                 // Each continuation owns its separator and the entire remaining suffix.
@@ -1923,11 +2020,14 @@ impl<'a> CompileCtx<'a> {
             self.array_counter += 1;
 
             let item_rule = format!("arr_{n}_item");
-            let Some(item_id) = self.compile_member(&item_rule, Some(items_schema))? else {
-                if min_items == 0 {
-                    return Ok(vec![empty_container(ws_id, *b"[]")]);
+            let item_id = match self.compile_member(&item_rule, Some(items_schema))? {
+                Ok(item_id) => item_id,
+                Err(_) if min_items == 0 => return Ok(vec![empty_container(ws_id, *b"[]")]),
+                Err(path) => {
+                    return Err(CompileError::EmptyLiteralIntersection(
+                        path.within(PathSegment::Position(0)),
+                    ));
                 }
-                return Err(CompileError::EmptyLiteralIntersection);
             };
 
             let alt = self.build_cardinality_array_alt(n, item_id, ws_id, min_items, max_items)?;
@@ -1939,7 +2039,7 @@ impl<'a> CompileCtx<'a> {
         let any_id = if let Some(id) = self.builder.rule_id(any_val_rule) {
             id
         } else {
-            let any_alts = self.any_value_alts();
+            let any_alts = self.any_value_alts()?;
             self.builder.add_rule(any_val_rule, any_alts)
         };
 
@@ -2259,20 +2359,93 @@ impl<'a> CompileCtx<'a> {
         }
     }
 
-    /// Returns alternatives for "any JSON value" (used when no type is given).
-    fn any_value_alts(&mut self) -> Vec<Alt> {
+    /// Returns alternatives for "any JSON value" (used when no type is given):
+    /// every scalar, plus objects and arrays whose members are the shared
+    /// recursive `untyped_value` rule, so containers nest to any depth. Depth is
+    /// bounded only by the matcher's stack (`MAX_PDA_DEPTH` frames), where a
+    /// step reports a stack limit rather than a rejection.
+    fn any_value_alts(&mut self) -> Result<Vec<Alt>, SchemaError> {
         let Some(ws_id) = self.builder.rule_id("ws") else {
-            return vec![];
+            return Ok(vec![]);
         };
+        let member_id = match self.builder.rule_id("untyped_value") {
+            Some(id) => id,
+            None => {
+                let id = self.builder.reserve("untyped_value");
+                let alts = self.any_value_alts_with(id, ws_id)?;
+                self.builder.set_alts(id, alts)?;
+                id
+            }
+        };
+        self.any_value_alts_with(member_id, ws_id)
+    }
+
+    /// Every scalar, plus objects and arrays whose members are `member_id`.
+    fn any_value_alts_with(
+        &mut self,
+        member_id: usize,
+        ws_id: usize,
+    ) -> Result<Vec<Alt>, SchemaError> {
         let mut alts: Vec<Alt> = ["json_string", "json_number", "json_boolean", "json_null"]
             .iter()
             .filter_map(|name| self.builder.rule_id(name))
             .map(|id| vec![Symbol::NonTerminal(id)])
             .collect();
-        // Inline empty object and empty array for v0.
-        alts.push(empty_container(ws_id, *b"{}"));
-        alts.push(empty_container(ws_id, *b"[]"));
-        alts
+        let key_id = self
+            .builder
+            .rule_id("json_string")
+            .ok_or_else(|| SchemaError("builtin json_string missing".into()))?;
+        alts.push(self.any_container_alt([b'{', b'}'], Some(key_id), member_id, ws_id)?);
+        alts.push(self.any_container_alt([b'[', b']'], None, member_id, ws_id)?);
+        Ok(alts)
+    }
+
+    /// `open ws body ws close`, where `body` is empty or one member followed
+    /// by any number of `ws , ws member`. A member is `member_id`, preceded by
+    /// `key_id ws : ws` when `key_id` is given (an object). The body and tail
+    /// rules are built once and shared: `member_id` is always `untyped_value`.
+    fn any_container_alt(
+        &mut self,
+        [open, close]: [u8; 2],
+        key_id: Option<usize>,
+        member_id: usize,
+        ws_id: usize,
+    ) -> Result<Alt, SchemaError> {
+        let kind = if key_id.is_some() { "obj" } else { "arr" };
+        let body_name = format!("untyped_{kind}_body");
+        let body_id = match self.builder.rule_id(&body_name) {
+            Some(id) => id,
+            None => {
+                let mut member: Alt = Vec::new();
+                if let Some(key_id) = key_id {
+                    member.extend([
+                        Symbol::NonTerminal(key_id),
+                        Symbol::NonTerminal(ws_id),
+                        Symbol::Terminal(b':'),
+                        Symbol::NonTerminal(ws_id),
+                    ]);
+                }
+                member.push(Symbol::NonTerminal(member_id));
+                let tail_id = self.builder.reserve(&format!("untyped_{kind}_tail"));
+                let mut next: Alt = vec![
+                    Symbol::NonTerminal(ws_id),
+                    Symbol::Terminal(b','),
+                    Symbol::NonTerminal(ws_id),
+                ];
+                next.extend(member.iter().cloned());
+                next.push(Symbol::NonTerminal(tail_id));
+                self.builder.set_alts(tail_id, vec![next, vec![]])?;
+                member.push(Symbol::NonTerminal(tail_id));
+                self.builder.add_rule(&body_name, vec![member, vec![]])
+            }
+        };
+        Ok(vec![
+            Symbol::Terminal(open),
+            Symbol::NonTerminal(ws_id),
+            Symbol::NonTerminal(body_id),
+            Symbol::NonTerminal(ws_id),
+            Symbol::Terminal(close),
+        ])
     }
 
     /// Compile a set of prefix-free byte sequences into a trie of grammar

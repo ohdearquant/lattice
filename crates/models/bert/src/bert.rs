@@ -131,7 +131,7 @@ fn project(
     n: usize,
 ) {
     match copy {
-        Some(weight) => weight.matmul(a, c, m),
+        Some(weight) => weight.matmul_or_rows(rows, a, c, m),
         None => matmul_bt(a, rows, c, m, k, n),
     }
 }
@@ -1110,11 +1110,14 @@ impl BertModel {
             .map(|pair| pair[1] - pair[0])
             .max()
             .unwrap_or(0);
-        let mut q_head = vec![0.0f32; max_seq_len * head_dim];
-        let mut k_head = vec![0.0f32; max_seq_len * head_dim];
-        let mut v_all_t = vec![0.0f32; hidden_size * max_seq_len];
+        // On macOS the strided path reads Q, K and V in place and never touches
+        // the per-head copy scratch, so those four stay empty there.
+        let copy_len = |len: usize| if cfg!(target_os = "macos") { 0 } else { len };
+        let mut q_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
+        let mut k_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
+        let mut v_all_t = vec![0.0f32; copy_len(hidden_size * max_seq_len)];
         let mut scores_head = vec![0.0f32; max_seq_len * max_seq_len];
-        let mut context_head = vec![0.0f32; max_seq_len * head_dim];
+        let mut context_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
 
         for layer_idx in 0..self.config.num_hidden_layers {
             let layer = &self.weights.layers[layer_idx];

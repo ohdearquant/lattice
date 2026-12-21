@@ -99,35 +99,59 @@ impl ServingRuntime for QwenCpuRuntime<'_> {
         }
     }
 
+    fn scores_all_rows_in_one_call(&self) -> bool {
+        true
+    }
+
+    /// The rows that continue the shared prefix are scored together from it;
+    /// every other row is scored alone. The logits come back in row order.
     fn score_option_rows(
         &mut self,
         rows: &[ScoreRow],
         hung_up: &mut dyn FnMut() -> bool,
     ) -> Option<ScoreOutcome> {
-        let mut logits = Vec::with_capacity(rows.len());
-        for row in rows {
-            let scores = match &self.prefix {
-                Some(prefix) if continues(prefix.ids(), &row.ids) => {
-                    self.model.score_option_letters_after_prefix_with_cancel(
-                        prefix,
-                        &row.ids,
-                        &row.labels,
-                        hung_up,
-                    )
+        let mut logits: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
+        if let Some(prefix) = &self.prefix {
+            let indices: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| continues(prefix.ids(), &row.ids))
+                .map(|(index, _)| index)
+                .collect();
+            let pairs: Vec<(&[u32], &[u32])> = indices
+                .iter()
+                .map(|&index| (rows[index].ids.as_slice(), rows[index].labels.as_slice()))
+                .collect();
+            if !pairs.is_empty() {
+                match self
+                    .model
+                    .score_option_rows_after_prefix_with_cancel(prefix, &pairs, hung_up)
+                {
+                    Ok(Some(scores)) => {
+                        for (index, scores) in indices.into_iter().zip(scores) {
+                            logits[index] = Some(scores.logits);
+                        }
+                    }
+                    Ok(None) => return None,
+                    Err(error) => return Some(Err(error.to_string())),
                 }
-                _ => self.model.score_option_letters_batched_with_cancel(
-                    &row.ids,
-                    &row.labels,
-                    hung_up,
-                ),
-            };
-            match scores {
-                Ok(Some(scores)) => logits.push(scores.logits),
+            }
+        }
+        for (slot, row) in logits.iter_mut().zip(rows) {
+            if slot.is_some() {
+                continue;
+            }
+            match self.model.score_option_letters_batched_with_cancel(
+                &row.ids,
+                &row.labels,
+                hung_up,
+            ) {
+                Ok(Some(scores)) => *slot = Some(scores.logits),
                 Ok(None) => return None,
                 Err(error) => return Some(Err(error.to_string())),
             }
         }
-        Some(Ok(logits))
+        Some(Ok(logits.into_iter().flatten().collect()))
     }
 }
 
@@ -429,6 +453,83 @@ mod tests {
                 "row {index}: logits differ by {diff} at scale {scale}"
             );
         }
+    }
+
+    #[test]
+    fn rows_inside_and_outside_the_shared_prefix_come_back_in_row_order() {
+        let model = lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
+            256,
+            0x0A71_2872,
+        );
+        let state: Vec<u32> = (0..24).map(|i| (i * 5 % 80 + 1) as u32).collect();
+        let row = |ids: Vec<u32>, labels: &[u32]| ScoreRow {
+            ids,
+            labels: labels.to_vec(),
+        };
+        // The second and fourth rows do not continue the 24-token state, so
+        // they are scored alone between rows that are scored together.
+        let mixed = vec![
+            row([state.as_slice(), &[11, 3]].concat(), &[33, 8, 90]),
+            row(vec![7, 7, 7, 7], &[1, 2]),
+            row([state.as_slice(), &[23, 5, 61, 9, 40]].concat(), &[64, 65]),
+            row(state[..10].to_vec(), &[2, 3, 4, 5]),
+            row([state.as_slice(), &[2]].concat(), &[12, 13, 14]),
+        ];
+        let mut runtime = QwenCpuRuntime::new(&model);
+        assert!(runtime.scores_all_rows_in_one_call());
+        runtime.prefix = Some(
+            model
+                .prefill_scoring_prefix(&state)
+                .expect("the state prefills"),
+        );
+        let together = score(&mut runtime, &mixed).expect("scores");
+        assert_eq!(together.len(), mixed.len());
+        for (index, (row, together_row)) in mixed.iter().zip(&together).enumerate() {
+            let alone =
+                score(&mut QwenCpuRuntime::new(&model), std::slice::from_ref(row)).expect("scores");
+            let alone_row = &alone[0];
+            assert_eq!(together_row.len(), row.labels.len(), "row {index}");
+            let scale = alone_row.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            assert!(scale > 0.0, "row {index}: the seeded model scores non-zero");
+            let diff = together_row
+                .iter()
+                .zip(alone_row)
+                .fold(0.0_f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                diff <= 1e-4 * scale,
+                "row {index}: logits differ by {diff} at scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_inside_the_rows_scored_together_returns_the_stop_and_no_scores() {
+        let model =
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
+        assert_eq!(model.config().num_hidden_layers, 4);
+        let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
+        // One check before the preparation, one per layer of the shared prefix
+        // (calls 2 to 5), one before the single scoring call (6), then one per
+        // layer of the rows scored together: the eighth call falls inside it.
+        let calls = Cell::new(0);
+        let mut runtime = QwenCpuRuntime::new(&model);
+        assert_eq!(
+            score_rows_within(&mut runtime, &shared, None, &mut hang_up_on(8, &calls)),
+            ScoreEnd::HungUp
+        );
+        assert_eq!(calls.get(), 8);
+        let limit = Duration::from_millis(500);
+        let calls = Cell::new(0);
+        let mut runtime = QwenCpuRuntime::new(&model);
+        let end = score_rows_within(&mut runtime, &shared, Some(limit), &mut || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 8 {
+                std::thread::sleep(limit + Duration::from_millis(100));
+            }
+            false
+        });
+        assert_eq!(end, ScoreEnd::TimeLimit(limit));
+        assert_eq!(calls.get(), 8);
     }
 
     #[test]

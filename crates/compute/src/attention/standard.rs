@@ -48,7 +48,7 @@ pub struct AttentionBuffers {
     // Reshape buffers for SIMD matmul in attention scoring and context
     // aggregation.  Allocated once per model lifetime, reused every layer.
     // On macOS the strided BLAS path reads Q, K and V in place, so only
-    // `scores_head` is used there (#702).
+    // `scores_head` is used there (#702) and the other four stay empty.
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     q_head: Vec<f32>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -84,11 +84,11 @@ impl AttentionBuffers {
             qkv: vec![0.0; max_seq_len * 3 * hidden_size],
 
             // Per-head reshape buffers for SIMD matmul
-            q_head: vec![0.0; max_seq_len * head_dim],
-            k_head: vec![0.0; max_seq_len * head_dim],
-            v_all_t: vec![0.0; hidden_size * max_seq_len],
+            q_head: head_copy_scratch(max_seq_len * head_dim),
+            k_head: head_copy_scratch(max_seq_len * head_dim),
+            v_all_t: head_copy_scratch(hidden_size * max_seq_len),
             scores_head: vec![0.0; max_seq_len * max_seq_len],
-            context_head: vec![0.0; max_seq_len * head_dim],
+            context_head: head_copy_scratch(max_seq_len * head_dim),
         }
     }
 
@@ -111,6 +111,16 @@ impl AttentionBuffers {
             + self.v_all_t.len()
             + self.scores_head.len()
             + self.context_head.len()
+    }
+}
+
+/// Scratch that only the per-head copy path reads: `len` floats where that path
+/// runs, none on macOS, where the strided BLAS calls read Q, K and V in place.
+fn head_copy_scratch(len: usize) -> Vec<f32> {
+    if cfg!(target_os = "macos") {
+        Vec::new()
+    } else {
+        vec![0.0; len]
     }
 }
 
@@ -512,7 +522,7 @@ fn project_output(
                 (hidden_size, hidden_size),
                 "standard: output weight must be [hidden_size, hidden_size]"
             );
-            weight.matmul(concat, output, rows);
+            weight.matmul_or_rows(projections.output_weight.data, concat, output, rows);
         }
         None => matmul_bt(
             concat,
