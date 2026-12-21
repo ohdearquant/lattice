@@ -173,6 +173,80 @@ pub fn matmul_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: u
     matmul_scalar(a, b, c, m, k, n);
 }
 
+/// Largest row count of `A` that macOS `matmul_bt` runs as dot products.
+#[cfg(target_os = "macos")]
+const DOT_MAX_M: usize = 8;
+/// Weight elements (`n * k`) required per row of `A` for the dot-product path.
+#[cfg(target_os = "macos")]
+const DOT_MIN_WEIGHT_PER_ROW: usize = 1 << 19;
+/// Rows of `B` per parallel task on the dot-product path.
+#[cfg(target_os = "macos")]
+const DOT_ROWS_PER_TASK: usize = 64;
+#[cfg(target_os = "macos")]
+const DOT_LANES: usize = 16;
+
+/// Whether a macOS `matmul_bt` of this shape runs as dot products across the rayon pool.
+///
+/// Accelerate is fastest at one row, and from two rows its time on a product with few
+/// rows stays close to flat in the row count and grows with the weight size. Dot
+/// products grow with rows times weight size and pay a fixed cost to use the pool. Measured
+/// on Apple silicon at 384, 768 and 1024 hidden sizes, the dot products were faster from 2
+/// rows up to one row per 2^19 weight elements and slower on every smaller weight. A call
+/// already running on a pool thread, or a single-thread pool, keeps Accelerate.
+#[cfg(target_os = "macos")]
+pub(super) fn dot_path_applies(m: usize, k: usize, n: usize) -> bool {
+    (2..=DOT_MAX_M).contains(&m)
+        && n.saturating_mul(k) >= m * DOT_MIN_WEIGHT_PER_ROW
+        && rayon::current_thread_index().is_none()
+        && rayon::current_num_threads() > 1
+}
+
+#[cfg(target_os = "macos")]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; DOT_LANES];
+    let mut a_lanes = a.chunks_exact(DOT_LANES);
+    let mut b_lanes = b.chunks_exact(DOT_LANES);
+    for (x, y) in (&mut a_lanes).zip(&mut b_lanes) {
+        for lane in 0..DOT_LANES {
+            acc[lane] += x[lane] * y[lane];
+        }
+    }
+    let mut tail = 0.0f32;
+    for (x, y) in a_lanes.remainder().iter().zip(b_lanes.remainder()) {
+        tail += x * y;
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+/// `C = A @ B^T` for `m` rows of `A` as one dot product per output, over blocks of
+/// `DOT_ROWS_PER_TASK` rows of `B` run in parallel. Each output's summation order depends
+/// only on `k`, so the result does not depend on the thread count.
+#[cfg(target_os = "macos")]
+fn matmul_bt_dot(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    use rayon::prelude::*;
+
+    let blocks: Vec<Vec<f32>> = b
+        .par_chunks(DOT_ROWS_PER_TASK * k)
+        .map(|block| {
+            let rows = block.len() / k;
+            let mut out = vec![0.0f32; m * rows];
+            for (j, b_row) in block.chunks_exact(k).enumerate() {
+                for (i, a_row) in a.chunks_exact(k).enumerate() {
+                    out[i * rows + j] = dot_f32(a_row, b_row);
+                }
+            }
+            out
+        })
+        .collect();
+    for (index, out) in blocks.iter().enumerate() {
+        let col = index * DOT_ROWS_PER_TASK;
+        let rows = out.len() / m;
+        for i in 0..m {
+            c[i * n + col..i * n + col + rows].copy_from_slice(&out[i * rows..(i + 1) * rows]);
+        }
+    }
+}
+
 /// **Unstable**: matmul C = A @ B^T; primary inference kernel, dispatch strategy evolving.
 ///
 /// Matrix multiply with transposed B: C = A @ B^T.
@@ -189,6 +263,10 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
     // CPU path only — Accelerate AMX on macOS, SIMD/scalar elsewhere.
     #[cfg(target_os = "macos")]
     {
+        if dot_path_applies(m, k, n) {
+            matmul_bt_dot(&a[..m * k], &b[..n * k], c, m, k, n);
+            return;
+        }
         accelerate_matmul_bt(a, b, c, m, n, k);
     }
 
@@ -752,6 +830,103 @@ mod tests {
             matmul_bt_scalar(&a, &b, &mut want, m, k, n);
             for (idx, (g, w)) in got.iter().zip(&want).enumerate() {
                 assert!((g - w).abs() < 1e-4, "m={m} idx={idx}: got {g}, want {w}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod dot_path {
+        use super::*;
+        use rayon::prelude::*;
+
+        fn values(len: usize, seed: u32) -> Vec<f32> {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+                })
+                .collect()
+        }
+
+        fn bits(v: &[f32]) -> Vec<u32> {
+            v.iter().map(|x| x.to_bits()).collect()
+        }
+
+        #[test]
+        fn dot_products_stay_within_the_f32_error_bound_off_the_lane_and_block_sizes() {
+            for (k, n) in [(37usize, 130usize), (15, 63), (1, 65), (1024, 200)] {
+                let b = values(n * k, 0x0B01 + k as u32);
+                for m in [2usize, 3, 8] {
+                    let a = values(m * k, 0x0A01 + m as u32);
+                    let mut got = vec![f32::NAN; m * n];
+                    matmul_bt_dot(&a, &b, &mut got, m, k, n);
+                    for i in 0..m {
+                        for j in 0..n {
+                            let (a_row, b_row) = (&a[i * k..(i + 1) * k], &b[j * k..(j + 1) * k]);
+                            let want: f64 = a_row
+                                .iter()
+                                .zip(b_row)
+                                .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                                .sum();
+                            let size: f64 = a_row
+                                .iter()
+                                .zip(b_row)
+                                .map(|(x, y)| f64::from((x * y).abs()))
+                                .sum();
+                            let bound = k as f64 * f64::from(f32::EPSILON) * size;
+                            let error = (f64::from(got[i * n + j]) - want).abs();
+                            assert!(
+                                error <= bound,
+                                "k={k} n={n} m={m} ({i},{j}): error {error} over bound {bound}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn matmul_bt_takes_the_dot_path_from_two_rows_while_the_weight_is_large_enough() {
+            let (k, n) = (1024usize, 1024usize);
+            assert_eq!(n * k, 2 * DOT_MIN_WEIGHT_PER_ROW);
+            let pooled = rayon::current_num_threads() > 1;
+            let b = values(n * k, 0x0B02);
+            for (m, dot) in [(1usize, false), (2, pooled), (3, false)] {
+                let a = values(m * k, 0x0A02 + m as u32);
+                let mut got = vec![0.0f32; m * n];
+                let mut by_dot = vec![0.0f32; m * n];
+                let mut by_accelerate = vec![0.0f32; m * n];
+                matmul_bt(&a, &b, &mut got, m, k, n);
+                matmul_bt_dot(&a, &b, &mut by_dot, m, k, n);
+                accelerate_matmul_bt(&a, &b, &mut by_accelerate, m, n, k);
+                assert_ne!(
+                    bits(&by_dot),
+                    bits(&by_accelerate),
+                    "m={m}: the paths must be distinguishable"
+                );
+                let want = if dot { &by_dot } else { &by_accelerate };
+                assert_eq!(bits(&got), bits(want), "m={m}: expected the dot path {dot}");
+            }
+        }
+
+        #[test]
+        fn matmul_bt_keeps_accelerate_on_a_pool_thread() {
+            let (m, k, n) = (2usize, 1024usize, 1024usize);
+            let a = values(m * k, 0x0A03);
+            let b = values(n * k, 0x0B03);
+            let mut want = vec![0.0f32; m * n];
+            accelerate_matmul_bt(&a, &b, &mut want, m, n, k);
+            let got: Vec<Vec<f32>> = (0..2)
+                .into_par_iter()
+                .map(|_| {
+                    let mut c = vec![0.0f32; m * n];
+                    matmul_bt(&a, &b, &mut c, m, k, n);
+                    c
+                })
+                .collect();
+            for c in got {
+                assert_eq!(bits(&c), bits(&want));
             }
         }
     }
