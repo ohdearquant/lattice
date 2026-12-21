@@ -98,6 +98,11 @@ const ADDITIONAL_GUARDED_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
         "examples/bench_metal.rs",
         CallSelector::Path(&["QwenModel", "from_directory"]),
     ),
+    (
+        ".",
+        "examples/bench_decode_partition_sweep.rs",
+        CallSelector::Path(&["decode_attention_partition_sweep"]),
+    ),
 ];
 /// Methods that drive Metal GPU work directly on an already-constructed
 /// `MetalQwen35State`, with no raw selector (`RAW_GPU_SELECTORS`) and no
@@ -513,6 +518,7 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "benches/quarot_hadamard_bench.rs"),
     (".", "benches/tokenizer_bench.rs"),
     (".", "examples/bench_bf16_projection_shapes.rs"),
+    (".", "examples/bench_decode_partition_sweep.rs"),
     (".", "examples/bench_gdn.rs"),
     (".", "examples/bench_qwen35_image_embed_paths.rs"),
     ("../serve", "examples/bench_serve_http.rs"),

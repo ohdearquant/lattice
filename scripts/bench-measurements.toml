@@ -77,6 +77,7 @@ reason = "Rust examples whose basenames match bench*.rs are outside this local s
 paths = [
     "crates/inference/examples/bench_bf16_projection_shapes.rs",
     "crates/inference/examples/bench_concurrent.rs",
+    "crates/inference/examples/bench_decode_partition_sweep.rs",
     "crates/inference/examples/bench_decode_streaming.rs",
     "crates/inference/examples/bench_dispatch.rs",
     "crates/inference/examples/bench_dispatch2.rs",

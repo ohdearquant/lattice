@@ -185,6 +185,10 @@ const OWNERS: &[OwnerSpec] = &[
         "bench_preflight",
         "crate::forward::metal_qwen35::inner::bench_support::preflight_bench_prefill",
     ),
+    function(
+        "partition_sweep",
+        "crate::forward::metal_qwen35::inner::bench_support::decode_attention_partition_sweep_dispatch",
+    ),
     trait_method("drop", SESSION, "std::ops::Drop", "drop"),
     trait_method(
         "finish",
@@ -212,6 +216,7 @@ const SAMPLING_CALLS: &[CallSpec] = &[
 const PIPELINE_CALLS: &[CallSpec] = &[
     call("engine_new", "pipelines", 1),
     call("q4", "pipelines", 1),
+    call("partition_sweep", "pipelines", 1),
 ];
 const ROUTE_CALLS: &[CallSpec] = &[
     call("generate_prepared", "plan", 1),
@@ -752,7 +757,7 @@ fn metal_constructors_share_one_pipeline_builder() {
             visit::visit_expr_struct(self, expr);
         }
     }
-    for owner in ["engine_new", "q4"] {
+    for owner in ["engine_new", "q4", "partition_sweep"] {
         let block = body(&population, owner);
         let mut private = PrivateBuilder::default();
         private.visit_block(&block);

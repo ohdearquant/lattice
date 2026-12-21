@@ -110,6 +110,12 @@ const RECORDS: &[Record] = &[
     },
     Record {
         package: ".",
+        path: "examples/bench_decode_partition_sweep.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Additional]),
+    },
+    Record {
+        package: ".",
         path: "examples/bench_decode_streaming.rs",
         standalone: None,
         status: Status::Selected(&[Owner::Generate]),
