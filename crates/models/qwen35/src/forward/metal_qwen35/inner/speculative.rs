@@ -136,7 +136,6 @@ impl MetalQwen35State {
         room: usize,
         is_stop: &dyn Fn(u32) -> bool,
     ) -> crate::decoder::VerifiedRound {
-        self.ensure_gdn_checkpoints();
         match metrics {
             SpeculativeMetrics::Mtp(m) => self.mtp_sequential_round(m, pending, room, is_stop),
             SpeculativeMetrics::SelfSpec(m) => self.self_spec_round(m, pending, room, is_stop),
@@ -427,6 +426,7 @@ impl MetalQwen35State {
         // model from the *pre-draft* base). We do NOT take a `batch_repair_token`
         // shortcut here: that path replays only the pending token on rejection,
         // leaving GDN state inconsistent with the KV cache after partial acceptance.
+        self.ensure_gdn_checkpoints();
         if let Some(ref mut p) = self.session.gdn_checkpoints {
             p.active_base_seq_len = Some(pos);
             p.mtp_base_seq_len = None;
@@ -604,7 +604,6 @@ impl MetalQwen35State {
         tokenizer: &BpeTokenizer,
         gen_cfg: &GenerateConfig,
     ) -> GenerateOutput {
-        self.ensure_gdn_checkpoints();
         self.record_speculative_route(
             SpeculativeRoute::MtpBatchGemmLegacy,
             crate::decoder::SpeculativeTrace::default(),

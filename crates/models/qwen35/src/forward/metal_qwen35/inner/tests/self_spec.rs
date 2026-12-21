@@ -1150,3 +1150,47 @@ fn gdn_checkpoint_pool_is_allocated_on_the_first_verify_not_at_load() {
         assert_eq!(pool.active_base_seq_len, Some(0));
     });
 }
+
+#[test]
+fn self_spec_round_without_room_leaves_the_checkpoint_pool_unallocated() {
+    let _gpu = gpu_test_lock();
+    Device::system_default().expect("Metal device required for the checkpoint pool witness");
+    with_self_spec_env(|| {
+        let (cfg, weights) = tiny_hybrid_fixture();
+        let max_cache = 16;
+        let mut state = MetalQwen35State::new(&weights, &cfg, max_cache)
+            .expect("self-spec fixture must construct");
+        let full_from = max_cache - SELF_SPEC_MAX_DRAFT - 1;
+        for position in 0..full_from {
+            state
+                .try_forward_step(0, position)
+                .expect("plain decode fills the cache");
+        }
+        assert_eq!(state.session.kv_cache.seq_len, full_from);
+        assert!(
+            state.session.gdn_checkpoints.is_none(),
+            "plain decode must not allocate the checkpoint pool"
+        );
+
+        let mut metrics = SpeculativeMetrics::self_spec();
+        let round = state.speculative_round(&mut metrics, 0, 4, &|_| false);
+        assert!(
+            round.cache_full,
+            "a round without room for its drafts must report a full cache"
+        );
+        assert_eq!(round.committed, [0]);
+        assert!(
+            state.session.gdn_checkpoints.is_none(),
+            "a round that cannot draft must not allocate the checkpoint pool"
+        );
+
+        state.reset_state();
+        let mut metrics = SpeculativeMetrics::self_spec();
+        let round = state.speculative_round(&mut metrics, 0, 4, &|_| false);
+        assert!(!round.cache_full);
+        assert!(
+            state.session.gdn_checkpoints.is_some(),
+            "a round with room must allocate the checkpoint pool"
+        );
+    });
+}
