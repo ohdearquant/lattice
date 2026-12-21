@@ -63,6 +63,11 @@ const RAW_HARNESS_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
     ),
     (
         ".",
+        "benches/mtp_decode.rs",
+        CallSelector::Path(&["bench_arms"]),
+    ),
+    (
+        ".",
         "benches/topk_readback.rs",
         CallSelector::Path(&["bench_topk_parity"]),
     ),
@@ -355,17 +360,17 @@ const BENCH_HARNESSES: &[BenchHarness] = &[
         registered: &["bench_locked_mtp_decode"],
         calls: &[
             BenchHarnessCall {
-                selector: CallSelector::Path(&["bench_baseline"]),
+                selector: CallSelector::Path(&["bench_arms"]),
                 callers: &["bench_locked_mtp_decode"],
                 guarded: true,
             },
             BenchHarnessCall {
-                selector: CallSelector::Path(&["bench_mtp"]),
-                callers: &["bench_locked_mtp_decode"],
-                guarded: true,
+                selector: CallSelector::Path(&["measure"]),
+                callers: &["bench_arms"],
+                guarded: false,
             },
         ],
-        constructions: &[("bench_baseline", MTP_LOAD), ("bench_mtp", MTP_LOAD)],
+        constructions: &[("measure", MTP_LOAD)],
     },
     BenchHarness {
         package: ".",
