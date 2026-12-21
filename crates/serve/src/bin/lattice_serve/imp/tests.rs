@@ -492,30 +492,17 @@ fn test_app_state_with_embedding(embedding: Arc<EmbeddingState>) -> AppState {
     state
 }
 
-/// Loads a real embedding model for the `embeddings_*` route tests
-/// below, from `LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR`. Mirrors
-/// `crate::model::bert`'s own
-/// `test_from_bytes_matches_from_directory` convention (an env var
-/// pointing at a real downloaded model directory, `None` early-return
-/// when unset) rather than a synthetic in-memory fixture:
-/// `BertModel` has no all-zero-weight test constructor the way
-/// `Qwen35Model`'s `test-utils` feature exposes one for the chat
-/// model, and hand-building a synthetic safetensors byte buffer with
-/// every tensor `BertWeights::load` requires (~16 tensors per layer)
-/// is exactly the kind of unverifiable-in-this-environment risk this
-/// route's tests are already carrying -- better to
-/// reuse the repo's own established real-model convention than add a
-/// second, novel, equally-unrun fixture-construction path.
+/// The opt-in tests use a fixed response ID regardless of the checkpoint folder.
 #[cfg(all(feature = "metal-gpu", feature = "test-utils"))]
-fn test_embedding_state() -> Option<Arc<EmbeddingState>> {
-    let dir = std::env::var("LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR").ok()?;
-    let plan = serving_provider::plan_text_embeddings(std::path::Path::new(&dir), None).ok()?;
-    let service = plan.load().ok()?;
-    Some(Arc::new(EmbeddingState {
-        service,
-        model_id: Arc::from("test-embedding-model"),
-        admission: Arc::new(Semaphore::new(EMBEDDING_MAX_CONCURRENT_JOBS)),
-    }))
+fn test_embedding_state() -> Arc<EmbeddingState> {
+    let dir = std::env::var_os("LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR")
+        .filter(|dir| !dir.is_empty())
+        .expect("set LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR to a BERT checkpoint");
+    let service = serving_provider::plan_text_embeddings(std::path::Path::new(&dir), None)
+        .expect("test checkpoint must resolve to a text provider")
+        .load()
+        .expect("test embedding checkpoint must load");
+    embedding_state(std::path::Path::new("test-embedding-model"), service)
 }
 
 #[cfg(all(feature = "metal-gpu", feature = "test-utils"))]
@@ -576,10 +563,11 @@ async fn error_code_of(response: Response) -> (StatusCode, String) {
 // no-model-loaded test need no `BertModel` at all: they return from
 // `embeddings` before `s.embedding` is ever dereferenced for
 // anything but its `is_some()`-equivalent check, so `test_app_state()`
-// (`embedding: None`) is a faithful stand-in. The model-mismatch and
-// success-path tests genuinely need a loaded model and are
-// `#[ignore]`d behind `LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR` (see
-// `test_embedding_state`'s doc comment).
+// (`embedding: None`) is a faithful stand-in. The model-mismatch,
+// token-budget and success-path tests genuinely need a loaded model and
+// are `#[ignore]`d behind `LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR`;
+// `test_embedding_state` panics when it is unset or empty, or when the
+// checkpoint does not resolve or load.
 
 // ── `/v1/lora/*` tests (runtime adapter load, Ocean 2026-09-16) ──
 //
@@ -844,8 +832,7 @@ fn try_acquire_embedding_slot_rejects_once_cap_reached() {
 /// unbounded concurrent jobs past [`EMBEDDING_MAX_CONCURRENT_JOBS`].
 /// Exercises [`run_embedding_encode`] directly (the same helper
 /// [`embeddings`] calls) rather than the full HTTP handler:
-/// `BertModel` has no synthetic/mock constructor (see
-/// `test_embedding_state`'s doc comment above), so there is no way
+/// `BertModel` has no synthetic/mock constructor, so there is no way
 /// to give the real handler an artificially slow `encode_batch`
 /// without a downloaded model directory. `run_embedding_encode` is
 /// generic over the blocking closure, so a deterministic
@@ -881,7 +868,7 @@ async fn embedding_permit_survives_dropped_request_future() {
         release_rx
             .recv()
             .expect("release_tx must not be dropped before sending");
-        Ok(Vec::new())
+        Ok(())
     }));
 
     started_rx
@@ -925,24 +912,36 @@ async fn embedding_permit_survives_dropped_request_future() {
 #[tokio::test]
 #[ignore = "requires LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR"]
 async fn embeddings_total_token_budget_exceeded_400() {
-    use lattice_serve::serve::embeddings::MAX_EMBEDDINGS_TOTAL_TOKENS;
-    let Some(embedding) = test_embedding_state() else {
-        return;
+    use lattice_serve::serve::embeddings::{
+        MAX_EMBEDDINGS_BATCH_SIZE, MAX_EMBEDDINGS_TOTAL_TOKENS,
     };
-    // Repeated single-character words tokenize to roughly one real
-    // token each for a typical BPE vocabulary; comfortably above
-    // the budget regardless of the loaded checkpoint's exact
-    // tokenization, without needing to know its vocabulary.
-    let over_budget_text = "a ".repeat(MAX_EMBEDDINGS_TOTAL_TOKENS + 1000);
-    let body = Body::from(serde_json::json!({ "input": over_budget_text }).to_string());
-    let response = embeddings(
-        State(test_app_state_with_embedding(embedding)),
-        test_json_headers(),
-        body,
-    )
-    .await;
+
+    let embedding = test_embedding_state();
+    let mut inputs = vec!["a ".repeat(14); 2047];
+    inputs.push("a ".repeat(15));
+    assert_eq!(inputs.len(), MAX_EMBEDDINGS_BATCH_SIZE);
+    let window = embedding.service.max_context();
+    assert!(window >= 17, "test checkpoint needs a 17-token window");
+    let counts = embedding.service.count_batch(&inputs);
+    assert_eq!(counts.len(), inputs.len());
+    for (index, item) in counts.iter().enumerate() {
+        let expected = if index + 1 == inputs.len() { 17 } else { 16 };
+        assert_eq!(item.pre_truncation, expected, "item {index}");
+        assert_eq!(item.embedded, expected, "item {index}");
+        assert!(check_embeddings_item_fits_window(index, item.pre_truncation, window).is_ok());
+    }
+    let total: usize = counts.iter().map(|item| item.embedded).sum();
+    assert_eq!(total, MAX_EMBEDDINGS_TOTAL_TOKENS + 1);
+
+    // A missed budget check must stop at admission before a large forward.
+    let _permits = embeddings_route_characterization::hold_all_embedding_permits(&embedding);
+    assert_eq!(embedding.admission.available_permits(), 0);
+    let response =
+        bert_pooling_tests::request_json(Some(embedding), serde_json::json!({"input": inputs}))
+            .await;
     let (status, code) = error_code_of(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_ne!(code, "context_length_exceeded");
     assert_eq!(code, "batch_token_budget_exceeded");
 }
 
@@ -950,9 +949,7 @@ async fn embeddings_total_token_budget_exceeded_400() {
 #[tokio::test]
 #[ignore = "requires LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR"]
 async fn embeddings_wrong_model_name_400() {
-    let Some(embedding) = test_embedding_state() else {
-        return;
-    };
+    let embedding = test_embedding_state();
     let body = Body::from(r#"{"input":"hello","model":"not-the-loaded-model"}"#.to_string());
     let response = embeddings(
         State(test_app_state_with_embedding(embedding)),
@@ -975,9 +972,7 @@ async fn embeddings_item_over_context_window_400() {
 #[tokio::test]
 #[ignore = "requires LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR"]
 async fn embeddings_single_string_200_response_shape() {
-    let Some(embedding) = test_embedding_state() else {
-        return;
-    };
+    let embedding = test_embedding_state();
     let dimensions = embedding.service.representation().dimensions;
     let body = Body::from(r#"{"input":"hello world"}"#.to_string());
     let response = embeddings(
@@ -1016,9 +1011,7 @@ async fn embeddings_single_string_200_response_shape() {
 #[tokio::test]
 #[ignore = "requires LATTICE_SERVE_EMBEDDING_TEST_MODEL_DIR"]
 async fn embeddings_array_input_preserves_index_order() {
-    let Some(embedding) = test_embedding_state() else {
-        return;
-    };
+    let embedding = test_embedding_state();
     let body = Body::from(r#"{"input":["alpha","beta","gamma"]}"#.to_string());
     let response = embeddings(
         State(test_app_state_with_embedding(embedding)),

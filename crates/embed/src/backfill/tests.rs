@@ -3,7 +3,7 @@
 use crate::backfill::{
     BackfillConfig, BackfillCoordinator, EmbeddingRoute, EmbeddingRoutingConfig, RoutingPhase,
 };
-use crate::migration::{MigrationPlan, MigrationState, SkipReason};
+use crate::migration::{MigrationError, MigrationPlan, MigrationState, SkipReason};
 use crate::model::EmbeddingModel;
 
 fn test_plan() -> MigrationPlan {
@@ -15,6 +15,18 @@ fn test_plan() -> MigrationPlan {
         batch_size: 100,
         created_at: "2026-01-27T00:00:00Z".to_string(),
     }
+}
+
+fn active(total: usize, dual_write: bool) -> BackfillCoordinator {
+    let mut plan = test_plan();
+    plan.total_embeddings = total;
+    let config = BackfillConfig {
+        dual_write,
+        ..BackfillConfig::default()
+    };
+    let mut coord = BackfillCoordinator::new(plan, config);
+    coord.start().unwrap();
+    coord
 }
 
 #[test]
@@ -40,14 +52,19 @@ fn test_route_request_legacy_for_existing_docs_during_migration() {
 
 #[test]
 fn test_route_request_no_dual_write_when_disabled() {
-    let config = BackfillConfig {
-        dual_write: false,
-        ..BackfillConfig::default()
-    };
-    let mut coord = BackfillCoordinator::new(test_plan(), config);
-    coord.start().unwrap();
-    // Even new docs go to Legacy when dual_write is disabled
+    let coord = active(1000, false);
     assert_eq!(coord.route_request(true), EmbeddingRoute::Legacy);
+}
+
+#[test]
+fn test_route_query_stays_legacy_without_dual_writes() {
+    let mut coord = active(1000, false);
+    coord.record_batch(900).unwrap();
+    assert_eq!(coord.route_request(true), EmbeddingRoute::Legacy);
+    assert_eq!(coord.route_query(), EmbeddingRoute::Legacy);
+    assert_eq!(coord.routing_config().query_model, coord.source_model());
+    coord.record_batch(100).unwrap();
+    assert_eq!(coord.route_query(), EmbeddingRoute::Target);
 }
 
 #[test]
@@ -77,10 +94,17 @@ fn test_route_query_legacy_during_early_migration() {
 
 #[test]
 fn test_route_query_target_when_above_threshold() {
-    let mut coord = BackfillCoordinator::with_defaults(test_plan());
+    let config = BackfillConfig {
+        dual_write: true,
+        ..BackfillConfig::default()
+    };
+    let mut coord = BackfillCoordinator::new(test_plan(), config);
     coord.start().unwrap();
-    coord.record_batch(800).unwrap(); // 80% progress >= 80% threshold
+    coord.record_batch(799).unwrap();
+    assert_eq!(coord.route_query(), EmbeddingRoute::Legacy);
+    coord.record_batch(1).unwrap();
     assert_eq!(coord.route_query(), EmbeddingRoute::Target);
+    assert_eq!(coord.routing_config().query_model, coord.source_model());
 }
 
 #[test]
@@ -99,10 +123,13 @@ fn test_route_query_legacy_when_planned() {
 
 #[test]
 fn test_route_query_legacy_when_paused() {
-    let mut coord = BackfillCoordinator::with_defaults(test_plan());
-    coord.start().unwrap();
-    coord.record_batch(900).unwrap(); // 90% but paused
+    let mut coord = active(1000, true);
+    coord.record_batch(900).unwrap();
     coord.pause("stop").unwrap();
+    assert_eq!(coord.route_query(), EmbeddingRoute::Legacy);
+    coord.resume().unwrap();
+    assert_eq!(coord.route_query(), EmbeddingRoute::Target);
+    coord.controller.fail("retry").unwrap();
     assert_eq!(coord.route_query(), EmbeddingRoute::Legacy);
 }
 
@@ -129,6 +156,36 @@ fn test_record_batch_updates_progress() {
     coord.record_batch(150).unwrap();
     assert_eq!(coord.backfilled_count(), 400);
     assert_eq!(coord.state().processed(), 400);
+}
+
+#[test]
+fn test_record_batch_preserves_attempts_and_cutover_on_overflow() {
+    let mut plan = test_plan();
+    plan.total_embeddings = 10;
+    let mut coord = BackfillCoordinator::with_defaults(plan);
+    assert!(matches!(
+        coord.record_batch(7),
+        Err(MigrationError::InvalidTransition { .. })
+    ));
+    coord.start().unwrap();
+
+    let count = usize::MAX - 6;
+    assert!(matches!(coord.record_batch(count),
+        Err(MigrationError::ProgressOverflow { current: 7, increment }) if increment == count));
+    assert_eq!(coord.backfilled_count(), 7);
+    assert_eq!(coord.state().processed(), 0);
+    assert!(coord.cutover_at.is_none());
+
+    coord.record_batch(10).unwrap();
+    assert_eq!(coord.backfilled_count(), 17);
+    assert_eq!(coord.state().processed(), 10);
+    let cutover = coord.cutover_at.unwrap();
+    assert!(matches!(
+        coord.record_batch(1),
+        Err(MigrationError::InvalidTransition { .. })
+    ));
+    assert_eq!(coord.backfilled_count(), 18);
+    assert_eq!(coord.cutover_at, Some(cutover));
 }
 
 #[test]
@@ -284,18 +341,32 @@ fn test_backfill_config_serialization() {
 
 #[test]
 fn test_zero_total_embeddings() {
-    let plan = MigrationPlan {
-        id: "empty-mig".to_string(),
-        source_model: EmbeddingModel::BgeSmallEnV15,
-        target_model: EmbeddingModel::BgeBaseEnV15,
-        total_embeddings: 0,
-        batch_size: 100,
-        created_at: "2026-01-27T00:00:00Z".to_string(),
-    };
-    let mut coord = BackfillCoordinator::with_defaults(plan);
-    coord.start().unwrap();
-    // total=0 with 0 processed: progress = 1.0 (vacuously complete)
-    // So query routing should go to Target
+    for dual_write in [false, true] {
+        let mut coord = active(0, dual_write);
+        let expected = if dual_write {
+            EmbeddingRoute::Target
+        } else {
+            EmbeddingRoute::Legacy
+        };
+        assert_eq!(coord.route_query(), expected);
+        coord.record_batch(0).unwrap();
+        assert!(coord.state().is_terminal());
+        assert_eq!(coord.route_query(), EmbeddingRoute::Target);
+    }
+}
+
+#[test]
+fn test_route_query_uses_raw_progress_after_skips() {
+    let mut coord = active(10, true);
+    for _ in 0..2 {
+        coord
+            .controller
+            .record_skip(SkipReason::ContentDeleted)
+            .unwrap();
+    }
+    coord.record_batch(7).unwrap();
+    assert_eq!(coord.route_query(), EmbeddingRoute::Legacy);
+    coord.record_batch(1).unwrap();
     assert_eq!(coord.route_query(), EmbeddingRoute::Target);
 }
 
@@ -363,12 +434,7 @@ fn test_routing_config_during_migration() {
 
 #[test]
 fn test_routing_config_during_migration_no_dual_write() {
-    let config = BackfillConfig {
-        dual_write: false,
-        ..BackfillConfig::default()
-    };
-    let mut coord = BackfillCoordinator::new(test_plan(), config);
-    coord.start().unwrap();
+    let coord = active(1000, false);
     let routing = coord.routing_config();
 
     // With dual_write disabled, only source model in write_models

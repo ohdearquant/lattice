@@ -109,8 +109,8 @@ pub mod metal_worker;
 mod messages;
 /// In-process Prometheus text-format metrics registry (issue #583), shared
 /// by any binary that calls [`metrics::ServeMetrics`]'s recording methods
-/// from its own request-completion hook (currently `lattice_serve.rs`'s
-/// `emit_serve_event`).
+/// from its own request-completion hook. The standalone server and its
+/// Messages handler share the same request event and counters.
 pub mod metrics;
 #[doc(hidden)]
 pub use messages::messages;
@@ -1655,6 +1655,25 @@ pub const CHAT_COMPLETIONS_PARITY_CASES: &[ParityCase] = &[
             code: "invalid_top_p",
         },
         divergence_reason: None,
+    },
+    ParityCase {
+        name: "wrong_model_and_conflicting_token_limits",
+        method: "POST",
+        path: "/v1/chat/completions",
+        body: CaseBody::Fixed(
+            r#"{"model":"wrong-model","messages":[{"role":"user","content":"hi"}],"max_tokens":10,"max_completion_tokens":20}"#,
+        ),
+        lattice: ExpectedResponse::Error {
+            status: 400,
+            code: "model_not_found",
+        },
+        lattice_serve: ExpectedResponse::Error {
+            status: 400,
+            code: "invalid_request",
+        },
+        divergence_reason: Some(
+            "The unified server checks the model first. The standalone server checks conflicting token limits first.",
+        ),
     },
 ];
 

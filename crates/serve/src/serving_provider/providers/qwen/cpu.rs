@@ -1,128 +1,24 @@
-use crate::serve::ApiError;
-use crate::serve::contract::{
-    ChatRequest, GenerationDefaults, ServeProfile, ValidatedChatRequest, normalize_request,
-};
-use crate::serve::prepare::PreparedChatRequest;
 use crate::serving_cpu_host::{CpuRuntimeSource, SharedCpuHandle};
-use crate::serving_preparation::{PreparationHandle, RequestPreparation};
-use lattice_inference::generation::GenerateConfig;
+use crate::serving_preparation::PreparationHandle;
+use crate::serving_provider::CheckpointEvidence;
+use crate::serving_runtime::{QwenCpuRuntime, ServingRuntime};
 use lattice_inference::model::qwen35::Qwen35Model;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions};
 use std::sync::Arc;
 
-use super::{build_cfg, lattice_gen_cfg, prepare_chat_request, prepare_standalone_chat_request};
-use crate::serving_provider::CheckpointEvidence;
-use crate::serving_runtime::{QwenCpuRuntime, ServingRuntime};
-
-struct QwenCpuPreparation {
+pub(super) struct QwenCpuSource {
     model: Arc<Qwen35Model>,
 }
 
-impl RequestPreparation for QwenCpuPreparation {
-    fn tokenize_len(&self, prompt: &str) -> usize {
-        super::framed::framed_prompt_ids(self.model.tokenizer(), prompt).len()
+impl QwenCpuSource {
+    pub(super) fn tokenizer(&self) -> &BpeTokenizer {
+        self.model.tokenizer()
     }
 
-    fn max_context(&self) -> usize {
+    pub(super) fn max_context(&self) -> usize {
         self.model.max_context()
     }
-
-    fn tokenizer(&self) -> Option<&BpeTokenizer> {
-        Some(self.model.tokenizer())
-    }
-
-    fn messages_history(&self) -> Option<bool> {
-        Some(false)
-    }
-
-    fn prepare_lattice_with_thinking(
-        &self,
-        req: &ChatRequest,
-        model_id: &str,
-        defaults: GenerationDefaults,
-        max_tokens_cap: usize,
-        _vision_supported: bool,
-    ) -> Result<(PreparedChatRequest, bool), ApiError> {
-        prepare_chat_request(
-            req,
-            model_id,
-            defaults,
-            max_tokens_cap,
-            false,
-            |prompt| self.tokenize_len(prompt),
-            || self.max_context(),
-        )
-    }
-
-    fn normalize_standalone(
-        &self,
-        req: &ChatRequest,
-        defaults: GenerationDefaults,
-        model_id: &str,
-        vision_supported: bool,
-    ) -> Result<ValidatedChatRequest, ApiError> {
-        normalize_request(
-            req,
-            defaults,
-            ServeProfile::lattice_serve(model_id, self.model.max_context())
-                .with_vision_support(vision_supported),
-        )
-    }
-
-    fn standalone_generate_config(&self, req: &ValidatedChatRequest) -> GenerateConfig {
-        build_cfg(req)
-    }
-
-    fn prepare_standalone(
-        &self,
-        req: &ChatRequest,
-        defaults: GenerationDefaults,
-        model_id: &str,
-        vision_supported: bool,
-    ) -> Result<(ValidatedChatRequest, GenerateConfig), ApiError> {
-        prepare_standalone_chat_request(
-            req,
-            defaults,
-            ServeProfile::lattice_serve(model_id, self.model.max_context())
-                .with_vision_support(vision_supported),
-        )
-    }
-
-    fn lattice_generate_config(
-        &self,
-        max_tokens: usize,
-        temperature: f32,
-        top_p: f32,
-        seed: Option<u64>,
-        stop_strings: Vec<String>,
-        reasoning_budget: Option<usize>,
-        logprobs: Option<usize>,
-        enable_thinking: bool,
-    ) -> GenerateConfig {
-        lattice_gen_cfg(
-            max_tokens,
-            temperature,
-            top_p,
-            seed,
-            stop_strings,
-            reasoning_budget,
-            logprobs,
-            enable_thinking,
-        )
-    }
-
-    fn refuse_standalone_unsupported(&self, _req: &ChatRequest) -> Result<(), ApiError> {
-        Ok(())
-    }
-
-    fn supports_adapters(&self) -> bool {
-        false
-    }
-}
-
-struct QwenCpuSource {
-    model: Arc<Qwen35Model>,
 }
 
 impl CpuRuntimeSource for QwenCpuSource {
@@ -176,7 +72,7 @@ pub(crate) fn from_model(mut model: Qwen35Model) -> SharedCpuHandle {
 }
 
 pub(crate) fn preparation(model: Arc<Qwen35Model>) -> PreparationHandle {
-    PreparationHandle::new(Arc::new(QwenCpuPreparation { model }))
+    PreparationHandle::qwen_cpu(QwenCpuSource { model })
 }
 
 #[cfg(test)]
@@ -188,6 +84,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::contract::ChatRequest;
     use crate::serving_provider::providers::framed_prompt::template_text;
 
     #[test]
@@ -362,5 +259,40 @@ mod tests {
                 .is_err(),
             "the default window refuses a prompt plus {over_default} new tokens"
         );
+    }
+
+    #[test]
+    fn cpu_preparation_refuses_reserved_characters_only_on_the_chat_path() {
+        use crate::serve::ApiError;
+        use crate::serve::contract::GenerationDefaults;
+
+        let model =
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(4096);
+        let host = from_model(model);
+        for content in ["a\u{FDD0}b", "a\u{FDD1}b"] {
+            let req: ChatRequest = serde_json::from_value(serde_json::json!({
+                "model": "served-model",
+                "messages": [{"role": "user", "content": content}],
+                "max_tokens": 5,
+            }))
+            .expect("chat request");
+            match host.prepare(&req, "served-model", 64, 4096) {
+                Err(ApiError::BadRequest { code, .. }) => assert_eq!(code, "invalid_messages"),
+                Err(other) => panic!("unexpected refusal: {other:?}"),
+                Ok(_) => panic!("the chat path must refuse a reserved character"),
+            }
+            let preparation = host.preparation();
+            assert!(preparation.refuse_standalone_unsupported(&req).is_ok());
+            assert!(
+                preparation
+                    .prepare_standalone(
+                        &req,
+                        GenerationDefaults::standard(64),
+                        "served-model",
+                        false
+                    )
+                    .is_ok()
+            );
+        }
     }
 }

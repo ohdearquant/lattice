@@ -183,7 +183,7 @@ enum LatticeBridge {
         let resolvedFolder = source.resolvingSymlinksInPath().standardizedFileURL
         let root = cache.resolvingSymlinksInPath().standardizedFileURL
         let name = source.lastPathComponent
-        let slug = curatedCatalog.first { $0.id == name.lowercased() }?.id ?? name
+        let slug = curatedByID[name.lowercased()]?.id ?? name
         let dest = root.appendingPathComponent(slug, isDirectory: true)
         func invalid(_ message: String) -> NSError {
             NSError(domain: "Lattice.ModelImport", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -325,7 +325,7 @@ enum LatticeBridge {
 
         let name = dir.lastPathComponent
         let lower = name.lowercased()
-        let curated = curatedCatalog.first { $0.id == lower }
+        let curated = curatedByID[lower]
         let config = dir.appendingPathComponent("config.json")
         let rawCfg = readConfig(config)
         let inkling = isInkling(rawCfg)
@@ -474,6 +474,18 @@ enum LatticeBridge {
     }
 
     static func readConfig(_ url: URL) -> [String: Any]? { readJSON(url) as? [String: Any] }
+
+    /// Read the folder's config.json now, so a file replaced since the last scan counts.
+    static func generationRefusal(for dir: URL, includeTextTower: Bool = true) -> String? {
+        guard let root = readConfig(dir.appendingPathComponent("config.json")) else { return nil }
+        if !isInkling(root) {
+            guard includeTextTower else { return nil }
+            let text = (root["text_config"] as? [String: Any])?["model_type"] as? String
+            guard root["model_type"] as? String == "inkling2_loop_text"
+                || text == "inkling2_loop" || text == "inkling2_loop_text" else { return nil }
+        }
+        return "\(dir.lastPathComponent) is an Inkling 2 model, which Chat and Serve can’t run yet. Choose a different model."
+    }
 
     static func readJSON(_ url: URL) -> Any? {
         guard isFile(url) else { return nil }

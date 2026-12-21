@@ -1272,8 +1272,8 @@ mod inner {
     // Helpers
     // ---------------------------------------------------------------------------
 
-    // Flash decode shape invariants: HEAD_DIM=256, GQA group ∈ [1,8].
-    const METAL_FLASH_HEAD_DIM: usize = 256;
+    // Flash decode shape invariants: HEAD_DIM ∈ {256, 64}, GQA group ∈ [1,8].
+    const METAL_FLASH_HEAD_DIMS: [usize; 2] = [256, 64];
     const METAL_FLASH_MAX_GQA_GROUP: usize = 8;
     // More, smaller partitions keep the GPU busy when a few KV heads share a
     // long cache. On a two-KV-head model, 128 decoded fastest of 64, 128, 256
@@ -1290,9 +1290,9 @@ mod inner {
         q_dim: usize,
         kv_dim: usize,
     ) -> Result<(), String> {
-        if head_dim != METAL_FLASH_HEAD_DIM {
+        if !METAL_FLASH_HEAD_DIMS.contains(&head_dim) {
             return Err(format!(
-                "Metal FlashAttention decode supports head_dim={METAL_FLASH_HEAD_DIM} only; got {head_dim}"
+                "Metal FlashAttention decode supports head_dim 256 or 64 only; got {head_dim}"
             ));
         }
         if num_q_heads == 0 || num_kv_heads == 0 {

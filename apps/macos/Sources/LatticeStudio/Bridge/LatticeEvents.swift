@@ -112,12 +112,16 @@ enum LatticeEvent: Equatable {
     //
     // `dims` and `count` are required. `cosine` and `preview` carry the payload
     // matrices; both may be absent for very large batches to keep the line bounded.
+    // With `--token-counts` (text only) the event also carries
+    //   "token_counts":[{"before_truncation":12,"embedded":12}, ...]
+    // one row per text in input order, counting special tokens. A row whose `embedded` is
+    // smaller than `before_truncation` was cut to the model's length limit.
+    struct TokenCount: Codable, Equatable {
+        var before_truncation: Int
+        var embedded: Int
+    }
+
     struct EmbedDone: Codable, Equatable {
-        struct TokenCount: Codable, Equatable {
-            let before_truncation: Int
-            let embedded: Int
-        }
-        var token_counts: [TokenCount]?
         var space: [String: String]?
         /// Model identifier as reported by the binary (e.g. "bge-small-en-v1.5").
         var model: String?
@@ -132,6 +136,8 @@ enum LatticeEvent: Equatable {
         var preview: [[Double]]?
         /// Wall-clock milliseconds for this batch.
         var ms: Double?
+        /// Input and embedded token counts per text, present when requested with `--token-counts`.
+        var token_counts: [TokenCount]?
     }
 
     // MARK: - DownloadDone event (embed --download-only --json)
@@ -152,15 +158,17 @@ enum LatticeEvent: Equatable {
     //
     // CONTRACT:
     //   @@lattice {"ev":"http_request","method":"POST","route":"/v1/chat/completions",
-    //              "status":200,"tokens":926,"dur_ms":8432.5,"stream":true}
+    //              "status":200,"tokens":926,"prompt_tokens":38,"dur_ms":8432.5,"stream":true}
     //
     // Emitted once per HTTP request after the response (including full SSE stream) is complete.
-    // `tokens` is null for non-generating routes (GET /health, GET /v1/models, GET /).
+    // `tokens` counts output tokens and is null for routes that generate nothing (GET /health,
+    // GET /v1/models, GET /, POST /v1/embeddings). `prompt_tokens` counts input tokens where the
+    // route measured them; an embeddings request can carry it on a refusal too.
     struct HttpRequest: Codable, Equatable {
         var method: String
         var route: String
         var status: Int
-        var tokens: Int?    // nil for non-generating routes
+        var tokens: Int?    // output tokens; nil for routes that generate nothing
         var prompt_tokens: Int?
         var dur_ms: Double
         var stream: Bool

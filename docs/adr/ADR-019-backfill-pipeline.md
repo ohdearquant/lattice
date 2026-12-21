@@ -52,9 +52,10 @@ not data in the atoms themselves. The routing matrix is:
 | Completed (stable)            | Target        | Target             | Target                                     |
 | Failed / Cancelled            | Legacy        | Legacy             | Legacy                                     |
 
-`route_query()` switches to `EmbeddingRoute::Target` during `InProgress` once
-`processed / total >= config.target_query_threshold` (default 0.8). This allows
-query re-routing before full backfill completion.
+During `InProgress`, `route_query()` switches to `EmbeddingRoute::Target` only when
+`dual_write` is enabled and `processed / total >= config.target_query_threshold`
+(default 0.8). A zero total counts as 1.0. With dual writes off, new documents
+reach only the legacy index, so queries stay there until completion.
 
 **`EmbeddingRoutingConfig` for rollback-safe write routing**
 
@@ -87,10 +88,11 @@ This gives a clean "are we done" signal to the caller's batch loop.
 
 **Cutover timestamp via `Instant`**
 
-When `record_batch()` causes `processed == total` and the state transitions to `Completed`,
-`cutover_at = Some(Instant::now())` is recorded. `in_rollback_window()` checks
-`cutover_at.elapsed() < rollback_window`. `Instant` is not serializable, so the rollback
-window resets on process restart — this is intentional and accepted.
+When `record_batch()` reaches or passes `total - skipped`, the coordinator records
+`cutover_at = Some(Instant::now())` on completion. If the addition would overflow
+`usize`, `MigrationError::ProgressOverflow` preserves both counters and the cutover
+time. The rollback window lasts while `cutover_at.elapsed() < rollback_window`.
+The process-local timestamp is lost on restart.
 
 ### Alternatives Considered
 
@@ -118,7 +120,7 @@ window resets on process restart — this is intentional and accepted.
 ### Risks
 
 - `DualWrite` routing during `InProgress` writes to both indexes for every new document. If the target model is slow (e.g., Qwen3-4B), write latency doubles. The caller should detect high-latency target embeddings and either pause the migration or switch `dual_write=false`.
-- `target_query_threshold=0.8` means 20% of the index is still unbackfilled when queries switch to the new model. Near-duplicate documents for items in that 20% will be missed until backfill completes. For most workloads this is acceptable; latency-critical or high-recall use cases should set the threshold to 1.0.
+- With dual writes enabled, switching at 80% can leave up to 20% of historical records out of early target queries. Set `target_query_threshold` to 1.0 to wait for full raw progress.
 
 ## References
 

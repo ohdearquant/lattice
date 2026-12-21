@@ -169,22 +169,35 @@ struct ModelInfo: Identifiable, Equatable {
         return file.flatMap(LatticeBridge.readConfig)
     }
 
+    /// The catalog entry the Model library shows for this folder: the one its name matches,
+    /// unless the folder holds a model of the other task.
+    var catalogEntry: CuratedModel? {
+        guard let entry = curatedByID[name.lowercased()], entry.libraryTask == libraryTask else { return nil }
+        return entry
+    }
+
     var canServe: Bool { supportsChat(useGPU: true) }
     enum LibraryTask { case chat, embed, inspect }
     var libraryTask: LibraryTask { isEmbedding ? .embed : canServe ? .chat : .inspect }
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
+    var canQuantize: Bool { format == .bf16 && !isEmbedding }
 
-    var embedPickerTitle: String { catalogMatch?.title ?? name }
-
-    private var catalogMatch: CuratedModel? {
-        let slug = name.lowercased()
-        return curatedCatalog.first { $0.id == slug && $0.isEmbedding == isEmbedding }
+    /// Model library search words for the Studio actions detected in this folder.
+    var taskWords: [String] {
+        var words = encoder?.taskWords ?? []
+        if canServe { words += ["chat", "serve", "host"] }
+        if canTrain { words += ["train", "training"] }
+        if canQuantize { words += ["quantize", "quantization"] }
+        if imageEncoder != nil { words += ["image", "compare", "comparison"] }
+        return words
     }
+
+    var embedPickerTitle: String { catalogEntry?.title ?? name }
 
     private var encoder: CuratedModel? {
         guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
-        return catalogMatch
+        return catalogEntry
     }
 }
 
@@ -277,6 +290,16 @@ struct CuratedModel: Identifiable {
     var isEmbedding: Bool { purpose != .chat }
     var libraryTask: ModelInfo.LibraryTask { isEmbedding ? .embed : .chat }
 
+    /// Model library search words for the Studio actions this download offers once installed.
+    var taskWords: [String] {
+        switch purpose {
+        case .chat: ["chat", "serve", "host", "train", "training", "quantize", "quantization",
+                     "image", "compare", "comparison"]
+        case .bert: ["embed", "embedding", "text", "compare", "comparison", "serve", "encoder"]
+        case .text: ["embed", "embedding", "text", "compare", "comparison"]
+        }
+    }
+
     init(_ repo: String, _ title: String, _ detail: String, _ megabytes: Int,
          _ purpose: Purpose = .text, requiresConfig: Bool = false) {
         self.repo = repo
@@ -306,6 +329,8 @@ let curatedCatalog: [CuratedModel] = [
     if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
     return ($0.megabytes, $0.id) < ($1.megabytes, $1.id)
 }
+
+let curatedByID = Dictionary(uniqueKeysWithValues: curatedCatalog.map { ($0.id, $0) })
 
 // MARK: - Chat domain models (owned by AppStore; moved here from ChatScreen so the store can persist them)
 
@@ -473,6 +498,7 @@ final class LiveRun {
     // Embed (embed --json mode)
     // Exactly one embed_done event is expected per run (batch mode: all texts in one call).
     var embedConfig: EmbedConfig?
+    var expectsTokenCounts = false
     var embed: LatticeEvent.EmbedDone? = nil
 
     // Completion hook — fired by AppStore.finish() after status and RunRecord are set.

@@ -140,11 +140,12 @@ fn write_safetensors(dir: &std::path::Path, tensors: Vec<Tensor>) {
 }
 
 /// A checkpoint whose pair working set is over the cap at its tokenizer limit:
-/// 256 heads at a 2048-token pair limit need 257 score planes of 2048 x 2048 f32,
-/// more than 4 GiB before any other buffer.
+/// a 2048-token pair limit with a 524288-wide intermediate layer needs 4 GiB of
+/// f32 intermediate activations before any other buffer.
 #[test]
 fn from_directory_refuses_a_pair_working_set_over_the_cap() {
-    const WIDE: usize = 256;
+    const WIDE: usize = 8;
+    const INTERMEDIATE: usize = 524_288;
     const POSITIONS: usize = 2048;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -159,7 +160,7 @@ fn from_directory_refuses_a_pair_working_set_over_the_cap() {
             "hidden_size": WIDE,
             "num_hidden_layers": 1,
             "num_attention_heads": WIDE,
-            "intermediate_size": WIDE,
+            "intermediate_size": INTERMEDIATE,
             "max_position_embeddings": POSITIONS,
             "type_vocab_size": 2,
             "layer_norm_eps": 1e-5
@@ -183,22 +184,22 @@ fn from_directory_refuses_a_pair_working_set_over_the_cap() {
         filled("classifier.weight", &[1, WIDE], 0.0),
         filled("classifier.bias", &[1], 0.0),
     ];
-    for module in [
-        "attention.self.query",
-        "attention.self.key",
-        "attention.self.value",
-        "attention.output.dense",
-        "intermediate.dense",
-        "output.dense",
+    for (module, rows, cols) in [
+        ("attention.self.query", WIDE, WIDE),
+        ("attention.self.key", WIDE, WIDE),
+        ("attention.self.value", WIDE, WIDE),
+        ("attention.output.dense", WIDE, WIDE),
+        ("intermediate.dense", INTERMEDIATE, WIDE),
+        ("output.dense", WIDE, INTERMEDIATE),
     ] {
         tensors.push(filled(
             &format!("encoder.layer.0.{module}.weight"),
-            &[WIDE, WIDE],
+            &[rows, cols],
             0.0,
         ));
         tensors.push(filled(
             &format!("encoder.layer.0.{module}.bias"),
-            &[WIDE],
+            &[rows],
             0.0,
         ));
     }
@@ -221,7 +222,7 @@ fn from_directory_refuses_a_pair_working_set_over_the_cap() {
         .expect("a pair working set over the cap must be refused at load")
         .to_string();
     assert!(error.contains("seq_len=2048"), "{error}");
-    assert!(error.contains("num_attention_heads=256"), "{error}");
+    assert!(error.contains("intermediate_size=524288"), "{error}");
     assert!(error.contains("cap_bytes=4294967296"), "{error}");
 }
 

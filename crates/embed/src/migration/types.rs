@@ -271,6 +271,14 @@ pub enum MigrationError {
         /// State being transitioned to.
         to: String,
     },
+    /// Adding a batch would overflow the progress counter.
+    ProgressOverflow {
+        /// `BackfillCoordinator::record_batch` reports items attempted before this batch.
+        /// A direct `MigrationController::record_progress` reports items processed so far.
+        current: usize,
+        /// Number of items in the rejected batch.
+        increment: usize,
+    },
 }
 
 impl std::fmt::Display for MigrationError {
@@ -278,6 +286,9 @@ impl std::fmt::Display for MigrationError {
         match self {
             MigrationError::InvalidTransition { from, to } => {
                 write!(f, "invalid migration transition from {from} to {to}")
+            }
+            Self::ProgressOverflow { current, increment } => {
+                write!(f, "progress overflow adding {increment} to {current}")
             }
         }
     }

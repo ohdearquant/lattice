@@ -1,6 +1,6 @@
 //! ADR-063 D6. Only the wire format differs from the shared Qwen text path.
 use super::contract::{self, ChatRequest, MAX_MESSAGE_COUNT, MAX_STOPS, Message, MessageContent};
-use super::metrics::ServeMetrics;
+use super::metrics::{ServeMetrics, emit_serve_event};
 use super::prepare::PreparationHandle;
 use super::{ApiError, REQUEST_BODY_LIMIT_BYTES, cancel_pair, require_json_content_type};
 use crate::serving_host::ServingHandle;
@@ -290,20 +290,20 @@ struct RequestLog {
 }
 
 impl RequestLog {
-    fn record(&self, status: StatusCode, usage: Option<(usize, usize)>, error: Option<&Failure>) {
+    fn record(&self, status: StatusCode, stream: bool, usage: Result<(usize, usize), &Failure>) {
         if let Some(metrics) = &self.metrics {
-            metrics.record_request(
+            let (input, output) = usage.ok().unzip();
+            emit_serve_event(
+                metrics,
                 "POST",
                 "/v1/messages",
                 status.as_u16(),
-                self.start.elapsed().as_secs_f64(),
+                input,
+                output,
+                self.start.elapsed().as_secs_f64() * 1000.0,
+                stream,
+                usage.err().map(|failure| failure.1),
             );
-            if let Some((input, output)) = usage {
-                metrics.record_tokens(input, output);
-            }
-            if let Some(e) = error {
-                metrics.record_error(e.1);
-            }
         }
     }
 }
@@ -334,7 +334,7 @@ pub async fn messages(
     {
         Ok(response) => response,
         Err(error) => {
-            log.record(error.0, None, Some(&error));
+            log.record(error.0, false, Err(&error));
             (error.0, Json(error.body())).into_response()
         }
     }
@@ -402,7 +402,7 @@ async fn run(
         let Part::End(end) = first else {
             return Err(UNAVAILABLE);
         };
-        log.record(StatusCode::OK, Some((input, end.tokens)), None);
+        log.record(StatusCode::OK, false, Ok((input, end.tokens)));
         message["content"] = json!([{"type":"text","text":end.text}]);
         message["stop_reason"] = json!(end.reason);
         message["stop_sequence"] = json!(end.sequence);
@@ -455,7 +455,7 @@ fn events(
                     ));
                 }
                 Ok(Part::End(end)) if end.text == text => {
-                    log.record(StatusCode::OK, Some((input, end.tokens)), None);
+                    log.record(StatusCode::OK, true, Ok((input, end.tokens)));
                     let tail = [
                         event("content_block_stop", json!({"index":0})),
                         event(
@@ -472,7 +472,7 @@ fn events(
                 Ok(Part::End(_)) => UNAVAILABLE,
                 Err(error) => error,
             };
-            log.record(StatusCode::OK, None, Some(&error));
+            log.record(StatusCode::OK, true, Err(&error));
             Some((
                 stream::iter([event("error", error.body())]).left_stream(),
                 None,

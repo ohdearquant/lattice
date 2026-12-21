@@ -80,7 +80,7 @@ impl CrossEncoderModel {
     /// The constructor bounds the attention working set at the tokenizer's pair limit.
     pub fn score(&self, query: &str, document: &str) -> f32 {
         let input = self.bert.tokenizer().tokenize_pair(query, document);
-        let seq_len = input.real_length;
+        let seq_len = self.bert.usable_len(&input);
         if seq_len == 0 {
             return 0.5;
         }
@@ -156,7 +156,7 @@ impl CrossEncoderModel {
         lora: &dyn LoraHook,
     ) -> Result<f32, InferenceError> {
         let input = self.bert.tokenizer().tokenize_pair(query, document);
-        let seq_len = input.real_length;
+        let seq_len = self.bert.usable_len(&input);
         if seq_len == 0 {
             return Ok(0.5);
         }

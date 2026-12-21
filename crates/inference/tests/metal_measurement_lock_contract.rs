@@ -16,6 +16,7 @@ mod measurement_lock_analyzer;
 mod measurement_lock_bench_harness;
 #[path = "support/measurement_lock_construction.rs"]
 mod measurement_lock_construction;
+use measurement_lock_construction::CONSTRUCTION_EXEMPTIONS;
 #[path = "support/measurement_lock_generate.rs"]
 mod measurement_lock_generate;
 #[path = "support/measurement_lock_helpers.rs"]
@@ -464,6 +465,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_q8_prefill.rs"),
     (".", "examples/bench_quality.rs"),
     ("../serve", "examples/bench_serve_prepare.rs"),
+    ("../serve", "examples/bench_systemone_metal.rs"),
     (".", "examples/bench_simdgroup.rs"),
     (".", "examples/bench_stability.rs"),
     (".", "examples/bench_suite.rs"),
@@ -510,6 +512,7 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "benches/pruning_bench.rs"),
     (".", "benches/quarot_hadamard_bench.rs"),
     (".", "benches/tokenizer_bench.rs"),
+    (".", "examples/bench_bf16_projection_shapes.rs"),
     (".", "examples/bench_gdn.rs"),
     (".", "examples/bench_qwen35_image_embed_paths.rs"),
     ("../serve", "examples/bench_serve_http.rs"),
@@ -603,103 +606,12 @@ const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     CallSelector::Path(&["MetalErnie45State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
-    // QwenModel::from_directory attempts MetalForwardPass::new internally
-    // (crates/models/qwen3-embedding/src/lib.rs) whenever Metal is available, so
-    // every caller of it is a helper-mediated Metal construction site (#1274).
+    // QwenModel::from_directory and from_directory_with_cpu_weight_store attempt
+    // MetalForwardPass::new internally (crates/models/qwen3-embedding/src/lib.rs) whenever
+    // Metal is available, so every caller is a helper-mediated Metal construction site (#1274).
     CallSelector::Path(&["QwenModel", "from_directory"]),
+    CallSelector::Path(&["QwenModel", "from_directory_with_cpu_weight_store"]),
 ];
-/// A construction site exempted from the live shared-lock requirement.
-///
-/// `site` is a stable key built from the enclosing `mod`/`impl`/`fn` path and
-/// the constructed selector (see `StructuredSource::stable_construction_key`),
-/// not from source line/column, so edits that shift line numbers without
-/// changing what is constructed or where it sits in the program structure do
-/// not invalidate the entry (#1357). `recorded_position` is a line:column
-/// snapshot taken when the entry was authored, kept only as a tripwire: if a
-/// site's current position no longer matches it, the site has moved and is
-/// worth a human look, even though its stable key still matches.
-struct ConstructionExemption {
-    package: &'static str,
-    site: &'static str,
-    recorded_position: &'static str,
-    reason: &'static str,
-}
-
-const CONSTRUCTION_EXEMPTIONS: &[ConstructionExemption] = &[
-    ConstructionExemption {
-        package: ".",
-        site: "example:bench_concurrent:examples/bench_concurrent.rs=>examples/bench_concurrent.rs::run::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "examples/bench_concurrent.rs:444:27",
-        reason: "run state1 construction is reached only below main's checked live guard; arbitrary call-graph proof is outside this lexical contract",
-    },
-    ConstructionExemption {
-        package: ".",
-        site: "example:bench_concurrent:examples/bench_concurrent.rs=>examples/bench_concurrent.rs::run::MetalQwen35State::from_q4_dir()#2",
-        recorded_position: "examples/bench_concurrent.rs:474:27",
-        reason: "run state2 construction is reached only below main's checked live guard; arbitrary call-graph proof is outside this lexical contract",
-    },
-    ConstructionExemption {
-        package: ".",
-        site: "example:bench_embed_quality:examples/bench_embed_quality.rs=>examples/bench_embed_quality.rs::run_bench::QwenModel::from_directory()#1",
-        recorded_position: "examples/bench_embed_quality.rs:136:52",
-        reason: "run_bench QwenModel::from_directory is reached only below main's checked live guard; arbitrary call-graph proof is outside this lexical contract",
-    },
-    ConstructionExemption {
-        package: "../serve",
-        site: "example:bench_serve_prepare:examples/bench_serve_prepare.rs=>examples/bench_serve_prepare.rs::run_metal::MetalQwen35State::new()#1",
-        recorded_position: "examples/bench_serve_prepare.rs:741:47",
-        reason: "run_metal constructs the state inside the worker loader closure; the shared lock is acquired on the worker thread before construction by bench_support::spawn_with_measurement_lock, so no caller-side lexical binding encloses this site",
-    },
-    ConstructionExemption {
-        package: "../serve",
-        site: "example:bench_serve_prepare:examples/bench_serve_prepare.rs=>examples/bench_serve_prepare.rs::run_metal::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "examples/bench_serve_prepare.rs:751:47",
-        reason: "run_metal constructs the state inside the worker loader closure; the shared lock is acquired on the worker thread before construction by bench_support::spawn_with_measurement_lock, so no caller-side lexical binding encloses this site",
-    },
-    ConstructionExemption {
-        package: ".",
-        site: "bin:backfill_qwen3:src/bin/backfill_qwen3.rs=>src/bin/backfill_qwen3.rs::main::QwenModel::from_directory()#1",
-        recorded_position: "src/bin/backfill_qwen3.rs:37:28",
-        reason: "one-time DB embedding migration over an unbounded row count belongs to a long-running batch process outside the bounded measurement-harness contract",
-    },
-    ConstructionExemption {
-        package: ".",
-        site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/bin/chat_metal.rs:474:39",
-        reason: "run Q4 initialization belongs to a long-running interactive process outside the bounded measurement-harness contract",
-    },
-    ConstructionExemption {
-        package: ".",
-        site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::new()#1",
-        recorded_position: "src/bin/chat_metal.rs:499:39",
-        reason: "run safetensors initialization belongs to a long-running interactive process outside the bounded measurement-harness contract",
-    },
-    ConstructionExemption {
-        package: "../serve",
-        site: "bin:lattice:src/bin/lattice/main.rs=>src/bin/lattice/chat.rs::MetalChatBackend::load::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/bin/lattice/chat.rs:53:81",
-        reason: "MetalChatBackend::load belongs to an interactive or one-shot product process outside the measurement-harness contract",
-    },
-    ConstructionExemption {
-        package: "../serve",
-        site: "bin:lattice:src/bin/lattice/main.rs=>src/serving_provider/providers/qwen/lattice_worker.rs::open::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/serving_provider/providers/qwen/lattice_worker.rs:64:47",
-        reason: "the Qwen lattice worker initializes a long-running server worker outside the bounded measurement-harness contract",
-    },
-    ConstructionExemption {
-        package: "../serve",
-        site: "bin:lattice_serve:src/bin/lattice_serve/main.rs=>src/serving_provider/providers/qwen/worker.rs::load_model::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/serving_provider/providers/qwen/worker.rs:39:43",
-        reason: "load_model Q4 initialization belongs to a long-running server outside the bounded measurement-harness contract",
-    },
-    ConstructionExemption {
-        package: "../serve",
-        site: "bin:lattice_serve:src/bin/lattice_serve/main.rs=>src/serving_provider/providers/qwen/worker.rs::load_model::MetalQwen35State::new()#1",
-        recorded_position: "src/serving_provider/providers/qwen/worker.rs:58:43",
-        reason: "load_model safetensors initialization belongs to a long-running server outside the bounded measurement-harness contract",
-    },
-];
-
 fn assert_construction_inventory_classified(
     discovered: &BTreeSet<String>,
     classified: &BTreeSet<String>,

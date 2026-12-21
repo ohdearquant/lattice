@@ -306,6 +306,62 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertNil(try scan(name, config, tokenizer: "vocab.txt"))
     }
 
+    func testLibraryRowKeepsTheLocalTaskWhenTheFolderIsNamedAfterTheOtherKind() throws {
+        let qwen = #"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let bert = #"{"model_type":"bert"}"#
+        for name in ["multilingual-e5-small", "all-minilm-l6-v2", "bge-small-en-v1.5"] {
+            let chat = try inspect(name, qwen)
+            XCTAssertFalse(chat.isEmbedding, name)
+            XCTAssertNil(chat.catalogEntry, name)
+        }
+        let encoder = try inspect("qwen3.5-0.8b", bert)
+        XCTAssertTrue(encoder.isEmbedding)
+        XCTAssertNil(encoder.catalogEntry)
+        XCTAssertEqual(try inspect("multilingual-e5-small", bert).catalogEntry?.title, "Multilingual E5 Small")
+        XCTAssertEqual(try inspect("qwen3.5-0.8b", qwen).catalogEntry?.title, "Qwen3.5 · 0.8B")
+    }
+
+    func testLibrarySearchFindsModelsByTheTaskStudioOffers() throws {
+        func catalog(_ query: String) -> Set<String> {
+            Set(curatedCatalog.filter { GetModelsSheet.matches(query, GetModelsSheet.terms($0)) }.map(\.id))
+        }
+        let chat: Set = ["qwen3.5-0.8b", "qwen3.5-2b"]
+        let encoders = Set(curatedCatalog.filter(\.isEmbedding).map(\.id))
+        XCTAssertEqual(encoders.count, 10)
+        for query in ["Train", "Quantize", "chat", "Serve host", "image comparison"] {
+            XCTAssertEqual(catalog(query), chat, query)
+        }
+        XCTAssertTrue(encoders.isSubset(of: catalog("Embed")))
+        XCTAssertEqual(catalog("Serve encoder"), Set(curatedCatalog.filter { $0.purpose == .bert }.map(\.id)))
+        XCTAssertEqual(catalog("Embed MiniLM"), ["all-minilm-l6-v2", "paraphrase-multilingual-minilm-l12-v2"])
+        XCTAssertEqual(catalog("images"), catalog("image"))
+
+        func local(_ model: ModelInfo, _ query: String) -> Bool {
+            GetModelsSheet.matches(query, GetModelsSheet.terms(model))
+        }
+        let layers24 = #"{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24}}"#
+        let host = try inspect("my-chat", layers24)
+        let encoder = try inspect("all-minilm-l6-v2", nil, tokenizer: "vocab.txt")
+        for query in ["Train", "Quantize", "Serve host", "chat"] {
+            XCTAssertTrue(local(host, query), query)
+            XCTAssertFalse(local(encoder, query), query)
+        }
+        for query in ["Embed MiniLM", "Serve encoder", "sentence-transformers/all-MiniLM-L6-v2"] {
+            XCTAssertTrue(local(encoder, query), query)
+            XCTAssertFalse(local(host, query), query)
+        }
+        let small = try inspect("small-chat", layers24.replacingOccurrences(of: "24", with: "12"))
+        XCTAssertFalse(local(small, "Train"))
+        XCTAssertTrue(local(small, "Quantize"))
+        let vision = try inspect("vision-chat", #"""
+        {"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24},
+         "vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#)
+        XCTAssertTrue(local(vision, "images"))
+        XCTAssertFalse(local(host, "image"))
+    }
+
     func testChatInBGEFolderUsesTokenizerJSON() throws {
         let config = #"{"model_type":"gemma4"}"#
         for name in ["bge-base-en-v1.5", "bge-small-en-v1.5", "bge-large-en-v1.5"] {

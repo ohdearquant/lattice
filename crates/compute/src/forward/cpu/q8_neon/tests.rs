@@ -19,6 +19,55 @@ fn test_quantize_vec_roundtrip() {
     }
 }
 
+fn tiny_q8_cases() -> [(f32, [i8; 5]); 4] {
+    [
+        (f32::from_bits(1 << 20), [127, 64, -32, 7, 0]),
+        (f32::from_bits(1), [63, -32, 1, 0, -1]),
+        (f32::from_bits(2), [95, -90, 70, 0, -1]),
+        (0.0, [0; 5]),
+    ]
+}
+
+#[test]
+fn tiny_q8_activation_preserves_ratios_and_reuses_scratch() {
+    let identity = raw_blocks(5, QK8_0, |_, _| 1.0, |r, _, c| i8::from(r == c));
+    let mut scratch = vec![99; QK8_0];
+    for (scale, codes) in tiny_q8_cases() {
+        let expected = codes.map(|code| f32::from(code) * scale);
+        assert_eq!(quantize_vec_q8_into(&expected, &mut scratch), scale);
+        assert_eq!(scratch, codes);
+        let mut input = [0.0; QK8_0];
+        input[..expected.len()].copy_from_slice(&expected);
+        assert_eq!(matmul_q8_neon(&input, &identity, 5, QK8_0), expected);
+        check_wrappers(&input, &identity, 5);
+    }
+}
+
+#[test]
+fn tiny_q8_blocks_reconstruct_from_encoded_scales() {
+    let cases = tiny_q8_cases();
+    let mut input = [0.0; 4 * QK8_0];
+    for (block, (scale, codes)) in input.chunks_exact_mut(QK8_0).zip(cases) {
+        block[..codes.len()].copy_from_slice(&codes.map(|code| f32::from(code) * scale));
+    }
+    let packed = pack_weights_q8(&input, 1, input.len()).unwrap();
+    assert_eq!(
+        packed,
+        raw_blocks(
+            1,
+            input.len(),
+            |_, b| cases[b].0,
+            |_, b, i| { cases[b].1.get(i).copied().unwrap_or(0) }
+        )
+    );
+    for index in [1, QK8_0 + 1, 2 * QK8_0 + 2] {
+        let mut x = [0.0; 4 * QK8_0];
+        x[index] = 1.0;
+        x[input.len() - 1] = 127.0;
+        assert_eq!(matmul_q8_neon(&x, &packed, 1, x.len()), [input[index]]);
+    }
+}
+
 #[test]
 fn test_pack_weights_roundtrip() {
     let n = 4;

@@ -168,7 +168,7 @@ pub fn apply_sigmoid_gate_scalar(context: &mut [f32], gate: &[f32]) {
 
 /// **Unstable**: NEON sigmoid gate; dispatch via [`apply_sigmoid_gate_fast`].
 ///
-/// Uses the Schraudolph fast-exp bit trick (same as `softmax.rs`) for the
+/// Uses the fast tier’s Schraudolph bit trick for the
 /// sigmoid denominator. Accuracy: ~5-6% relative error on the sigmoid, which
 /// is sufficient for gating.
 ///
@@ -200,7 +200,7 @@ pub unsafe fn apply_sigmoid_gate_neon(context: &mut [f32], gate: &[f32]) {
 
         // sigmoid(g) = 1 / (1 + exp(-g))
         let neg_g = vnegq_f32(g);
-        let exp_neg_g = fast_exp_neon(neg_g);
+        let exp_neg_g = crate::forward::cpu::exp::fast_neon(neg_g);
         let denom = vaddq_f32(ones, exp_neg_g);
         // reciprocal estimate (good enough — same approach as softmax inv_sum)
         let sig = vdivq_f32(ones, denom);
@@ -215,18 +215,6 @@ pub unsafe fn apply_sigmoid_gate_neon(context: &mut [f32], gate: &[f32]) {
         let sig = 1.0 / (1.0 + (-g).exp());
         *ctx_ptr.add(i) *= sig;
     }
-}
-
-/// NEON fast-exp approximation (Schraudolph bit trick), 4 lanes.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn fast_exp_neon(x: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
-    use std::arch::aarch64::*;
-    let x = vmaxq_f32(x, vdupq_n_f32(-87.0));
-    let x = vminq_f32(x, vdupq_n_f32(88.0));
-    let t = vfmaq_f32(vdupq_n_f32(1_065_353_216.0), x, vdupq_n_f32(12_102_203.0));
-    vreinterpretq_f32_s32(vcvtq_s32_f32(t))
 }
 
 // ===================================================================
@@ -265,7 +253,7 @@ pub unsafe fn apply_sigmoid_gate_avx2(context: &mut [f32], gate: &[f32]) {
 
         // sigmoid(g) = 1 / (1 + exp(-g))
         let neg_g = _mm256_sub_ps(_mm256_setzero_ps(), g);
-        let exp_neg_g = fast_exp_avx2(neg_g);
+        let exp_neg_g = crate::forward::cpu::exp::fast_avx2(neg_g);
         let denom = _mm256_add_ps(ones, exp_neg_g);
         // Use reciprocal approximation + Newton-Raphson for accuracy
         let rcp = _mm256_rcp_ps(denom);
@@ -284,20 +272,6 @@ pub unsafe fn apply_sigmoid_gate_avx2(context: &mut [f32], gate: &[f32]) {
         let sig = 1.0 / (1.0 + (-g).exp());
         *ctx_ptr.add(i) *= sig;
     }
-}
-
-/// AVX2 fast-exp approximation (Schraudolph bit trick), 8 lanes.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2")]
-unsafe fn fast_exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    let x = _mm256_max_ps(x, _mm256_set1_ps(-87.0));
-    let x = _mm256_min_ps(x, _mm256_set1_ps(88.0));
-    let scale = _mm256_set1_ps(12_102_203.0);
-    let bias = _mm256_set1_ps(1_065_353_216.0);
-    let t = _mm256_add_ps(_mm256_mul_ps(x, scale), bias);
-    _mm256_castsi256_ps(_mm256_cvtps_epi32(t))
 }
 
 // ===================================================================

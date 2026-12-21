@@ -146,21 +146,20 @@ pub fn compare_embeddings(
 /// Run one fixture against the currently provisioned model checkpoint.
 pub async fn check_baseline(baseline: &BaselineFixture) -> Result<ModelDriftOutcome> {
     let model = EmbeddingModel::from_str(&baseline.model).map_err(EmbedError::InvalidInput)?;
-    let weights = model_weights_path(model)?;
+    let (service, weights) = baseline_model(model)?;
     if !weights.is_file() {
         return Ok(ModelDriftOutcome::WeightsAbsent {
             model: baseline.model.clone(),
         });
     }
 
-    let service = NativeEmbeddingService::with_model(model);
     let current = service.embed(&baseline.texts, model).await?;
     compare_embeddings(baseline, &current)
 }
 
 /// Regenerate one fixture from a provisioned model checkpoint and input corpus.
 pub async fn generate_baseline(model: EmbeddingModel, texts: &[String]) -> Result<BaselineFixture> {
-    let weights = model_weights_path(model)?;
+    let (service, weights) = baseline_model(model)?;
     if !weights.is_file() {
         return Err(EmbedError::ModelNotLoaded(format!(
             "weights missing for {model} at {}",
@@ -173,7 +172,6 @@ pub async fn generate_baseline(model: EmbeddingModel, texts: &[String]) -> Resul
         ));
     }
 
-    let service = NativeEmbeddingService::with_model(model);
     let embeddings = service.embed(texts, model).await?;
     Ok(BaselineFixture {
         model: model.to_string(),
@@ -182,10 +180,38 @@ pub async fn generate_baseline(model: EmbeddingModel, texts: &[String]) -> Resul
     })
 }
 
-fn model_weights_path(model: EmbeddingModel) -> Result<PathBuf> {
+fn baseline_model(model: EmbeddingModel) -> Result<(NativeEmbeddingService, PathBuf)> {
     if !model.is_local() {
         return Err(EmbedError::UnsupportedModel(model.to_string()));
     }
+    if matches!(
+        model,
+        EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B
+    ) {
+        let dir = match std::env::var("LATTICE_QWEN_MODEL_DIR") {
+            Ok(path) => PathBuf::from(path),
+            Err(_) => model_weights_path(model)?,
+        };
+        let single = dir.join("model.safetensors");
+        let index = dir.join("model.safetensors.index.json");
+        let marker = if !single.is_file() && index.is_file() {
+            index
+        } else {
+            single
+        };
+        // A saved vector can outlive the code whose drift we want to measure.
+        let service =
+            NativeEmbeddingService::with_model_directory(model, dir).without_saved_embeddings()?;
+        Ok((service, marker))
+    } else {
+        Ok((
+            NativeEmbeddingService::with_model(model),
+            model_weights_path(model)?.join("model.safetensors"),
+        ))
+    }
+}
+
+fn model_weights_path(model: EmbeddingModel) -> Result<PathBuf> {
     let root = match std::env::var_os("LATTICE_MODEL_CACHE") {
         Some(path) => PathBuf::from(path),
         None => {
@@ -197,7 +223,7 @@ fn model_weights_path(model: EmbeddingModel) -> Result<PathBuf> {
             PathBuf::from(home).join(".lattice").join("models")
         }
     };
-    Ok(root.join(model.to_string()).join("model.safetensors"))
+    Ok(root.join(model.to_string()))
 }
 
 /// Cosine similarity for the drift comparison, with zero/near-zero norms

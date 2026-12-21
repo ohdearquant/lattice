@@ -2,7 +2,8 @@
 
 **Status**: Proposed\
 **Date**: 2026-11-26\
-**Crates**: lattice-compute, lattice-model-qwen35, lattice-serve\
+**Crates**: lattice-compute, lattice-model-qwen35, lattice-serve, lattice-model-qwen3-embedding (Amendments 1 and 2),
+lattice-metal-runtime (Amendment 2)\
 **Depends on**: ADR-098
 
 ## Context
@@ -72,3 +73,94 @@ costs is the widening work on every product, and that cost has to be measured be
   packed copy beside the model's bf16 matrices. The memory saving is the f32 CPU forward's alone.
 - `WeightMatrix` replaces `Vec<f32>` as the field type of the matrices it covers. Callers that read a matrix as a
   slice use `as_f32()` (f32 store only) or `to_f32()` (either store).
+
+## Amendment 1 (2026-12-17): the Qwen3-Embedding CPU path
+
+Qwen3-Embedding-0.6B's published checkpoint stores its matrices as BF16. The CPU loader widens the projection matrices
+into one f32 owner, and resident memory after load is about 2,420,356 KiB, or 2.3 GiB (#2796), close to four bytes
+per parameter. The token table is already held as its bf16 bits and widened one row per token.
+
+1. `CpuWeightStore` becomes a load option of `QwenModel` (lattice-model-qwen3-embedding). The default is `F32`;
+   `from_directory` and every existing constructor keep it. The option is selected in the model crate only: nothing in
+   lattice-embed or a service configuration selects `Bf16` in this change. Exposing it there is a later change, made
+   after the numbers in point 5, with its own amendment line.
+2. Under `Bf16`, the four projection matrices of each layer that the CPU forward multiplies (fused Q/K/V, output, fused
+   gate/up, down) are held as bf16 bits when the checkpoint stores them as BF16, and their products run through
+   `matmul_bt_bf16` with scratch owned by the forward buffers. Norms stay f32. The token table keeps its current
+   handling under both stores.
+3. `Bf16` is a CPU-only store. A load under `Bf16` that would build the Metal forward pass refuses with an error that
+   names the f32 store and `LATTICE_NO_GPU`, and a WGPU forward built from such a model refuses the same way. On a Mac
+   this means a build with Metal support refuses `Bf16` unless `LATTICE_NO_GPU` is set, because that build otherwise
+   runs the layers on Metal; set `LATTICE_NO_GPU=1` or use a build without Metal support to load `Bf16`. Neither
+   backend is skipped silently or fed weights widened at upload; widening at upload needs its own amendment and
+   measurements.
+4. The load reports what it held, in the line form of decision 5.
+5. These thresholds were registered before any measurement. The shape microbench (`bench_bf16_projection_shapes`) on
+   the benchmark host continues the work only if the bf16 sum over the four products is at most 1.5 times the f32 sum
+   at 32 rows. Before the option merges: resident memory after load, in fresh processes in interleaved order on the
+   published 0.6B checkpoint, at least 40% lower under `Bf16` than under `F32`; embeddings within the bound the
+   existing Qwen3-Embedding parity tests use (bit identity is observed, not promised, as in decision 7); and the encode
+   time from a paired run quoted beside the memory figure. The raw rows of each of these measurements are committed
+   under `docs/bench_results/adr-107-qwen3-embedding/`, with the change that cites them.
+
+**Measured (2026-12-17).** These figures are from an Apple M4 with the published Qwen3-Embedding-0.6B checkpoint; the
+method and raw records are in `docs/bench_results/adr-107-qwen3-embedding/`. The shape microbench put the bf16 sum at
+32 rows at 1.387 to 1.407 times the f32 sum over three runs, inside the 1.5 limit. Over six interleaved pairs in fresh
+processes:
+
+- Resident memory after load was 40.6% lower under `Bf16` than under `F32`. The median reduction was 0.40577 against
+  the registered 0.40, a margin of 0.006.
+- The embeddings were bit-identical to those of the `F32` store.
+- Encoding was 22% slower (median ratio 1.220).
+- The load peak fell by 26%, from 3.36 GB to 2.48 GB. Under both stores it stayed 1.19 GB above the settled figure.
+
+A caller choosing `Bf16` gives up about a fifth of CPU encode throughput for about two fifths of the settled weight
+memory. The 40% threshold passes with little room, so a later change that adds resident f32 state under `Bf16` has to
+measure against it again.
+
+## Amendment 2 (2026-12-20): the Qwen3-Embedding Metal projections at short inputs
+
+The Metal forward multiplies each layer's seven projections with `gemm_f32_sg` (#3547), which computes its output in
+tiles of 64 rows. A 3-token input fills 3 rows of one tile, and the simdgroups still run every multiply-accumulate for
+the other 61. On an Apple M4 the seven projections take about 1.03 ms per layer at 3 rows when timed alone, about 29 ms
+over 28 layers, against 31.0 ms for a whole 3-token encode.
+
+1. **A second kernel, `gemm_f32_sg_live`, skips padding rows.** It is `gemm_f32_sg` with each simdgroup skipping the
+   operand loads and multiply-accumulates of any 8-row block whose first row is at or past the row count. The staging
+   of operands into threadgroup memory, the order of the k steps and the order of the multiply-accumulates into each
+   accumulator are those of `gemm_f32_sg`, so every output element of a real row is computed from the same operands in
+   the same order, and only rows that are never written are skipped. The two kernels are therefore equal bit for bit at
+   every row count by construction; the test in point 3 checks that property, it does not establish it.
+2. **One dispatch function chooses between them by row count.** The projections dispatch `gemm_f32_sg_live` when the
+   row count is below the row tile and `gemm_f32_sg` otherwise. The threshold is a named constant equal to the row tile
+   size (64), defined beside the tile constants it follows, and no call site carries its own condition. Because the two
+   kernels are equal, the choice cannot change any output, so packed batching (#3529) keeps its bit identity with
+   per-text encoding whichever kernel a pack reaches.
+3. **Equality is tested across the switch.** A test asserts 0 differing output elements between the two kernels for
+   every row count from 1 through 65 and for 127, 128, 129 and 532, on at least two of the projection K/N shapes, beside
+   the packed-batch identity test. A mutant that changes the accumulation order of one block in `gemm_f32_sg_live` must
+   fail it.
+4. **These thresholds were registered before measuring.** On the benchmark host, `bench_metal` paired against #3547's
+   head: the 3-token row at least 10% faster; the 39-, 137- and 532-token rows no more than 2% slower (39 tokens runs
+   the new kernel, so its row is a measured arm, not a control); cosine 1.000000 against the current path. A miss on any
+   of them stops the change.
+
+**Measured before this amendment (2026-12-20).** A paired microbench on an Apple M4, 3 rounds of 50 repetitions with
+the kernels interleaved on the same inputs, put the seven-projection sum at 3 rows at 0.776, 0.782 and 0.791 of
+`gemm_f32_sg`'s, with 0 differing elements at every shape measured. At 532 rows the same kernel was 1.23 to 1.24 times
+slower, which is why it is chosen only below one row tile. Three other attempts at the 3-row cost missed their
+registered thresholds and were not adopted: holding the weights as bf16 on Metal (0.97 to 0.98 of the f32 sum, against
+a 0.75 threshold), loading the weight tile straight from device memory (0.99, against 0.80), and a single kernel that
+skips padding rows at every row count, which missed the 2% limit at 532 rows with or without a separate loop for full
+tiles.
+
+**Measured against point 4 (2026-12-20).** `bench_metal` on an Apple M4, 3 rounds, ran the change on top of #3547
+against main; main's rows came within 1% of the figures #3547 was measured against. The 3-token row went from 31.0 to
+23.8 ms (23% faster), the 137- and 532-token rows stayed within 2% (88.6 and 312.6 ms against 90 and 313), and cosine
+stayed 1.000000 on every row. The 39-token row went from 35.4 to 41.6 ms, 17.6% slower against the 2% limit, so the
+change stopped: it was reverted on #3547, `gemm_f32_sg` alone multiplies the projections, and `gemm_f32_sg_live` is not
+in the code. Points 1 and 3 still state what a variant must satisfy. A variant may set the threshold of point 2 below
+the row tile, at a row count chosen from a paired sweep over row counts with a stated margin below the crossover; it
+keeps the equality test of point 3 for every row count up to its threshold and for 127, 128, 129 and 532, and the
+thresholds of point 4. If the sweep shows no row range where the short kernel is faster by more than the run-to-run
+spread on every projection shape, no variant is adopted, and this amendment records that.

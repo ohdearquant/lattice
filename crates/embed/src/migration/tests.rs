@@ -62,6 +62,44 @@ fn test_auto_complete_overshoot() {
 }
 
 #[test]
+fn test_progress_overflow_is_retryable() {
+    let mut plan = test_plan();
+    plan.total_embeddings = 10;
+    let mut ctrl = MigrationController::new(plan);
+    ctrl.start().unwrap();
+    ctrl.record_progress(1).unwrap();
+    let before = ctrl.state().clone();
+    let error = ctrl.record_progress(usize::MAX).unwrap_err();
+    assert!(matches!(
+        error,
+        MigrationError::ProgressOverflow {
+            current: 1,
+            increment: usize::MAX
+        }
+    ));
+    assert_eq!(
+        error.to_string(),
+        format!("progress overflow adding {} to 1", usize::MAX)
+    );
+    assert_eq!(ctrl.state(), &before);
+    ctrl.record_progress(9).unwrap();
+    assert!(ctrl.state().is_terminal());
+    assert_eq!(ctrl.state().processed(), 10);
+}
+
+#[test]
+fn test_progress_accepts_largest_representable_count() {
+    let mut plan = test_plan();
+    plan.total_embeddings = usize::MAX;
+    let mut ctrl = MigrationController::new(plan);
+    ctrl.start().unwrap();
+    ctrl.record_progress(1).unwrap();
+    ctrl.record_progress(usize::MAX - 1).unwrap();
+    assert_eq!(ctrl.state().processed(), usize::MAX);
+    assert!(ctrl.state().is_terminal());
+}
+
+#[test]
 fn test_pause_resume() {
     let mut ctrl = MigrationController::new(test_plan());
     ctrl.start().unwrap();

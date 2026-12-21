@@ -109,9 +109,8 @@ pub trait Tokenizer: Send + Sync {
 
     /// Non-panicking variant of [`tokenize_pair`](Self::tokenize_pair).
     ///
-    /// Returns `Err(InferenceError::UnsupportedOperation)` when the tokenizer
-    /// does not support pair encoding.  Implementors that support pair
-    /// encoding should override both this method and `tokenize_pair`.
+    /// Returns [`InferenceError::Tokenizer`] when pair encoding is unsupported.
+    /// Tokenizers that support pairs should override both methods.
     fn try_tokenize_pair(
         &self,
         query: &str,
@@ -517,13 +516,11 @@ fn load_tokenizer_recording(
     if !wordpiece_vocab_only && tokenizer_json.exists() {
         let text = read_text("tokenizer.json", observe)?;
         let root = parse_json(&text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
+        let model_type = tokenizer_type(&root);
         let max_seq_len =
             infer_model_max_seq_len_with_inputs(model_dir, length_files, 512, observe);
 
-        if let Some(loaded) = json_tokenizer(model_type, &text, max_seq_len)? {
+        if let Some(loaded) = json_tokenizer(model_type, &root, max_seq_len)? {
             return Ok(loaded);
         }
         if !model_type.is_empty() {
@@ -547,7 +544,7 @@ fn load_tokenizer_recording(
                 let merges = read_text("merges.txt", observe)?;
                 let tokenizer = BpeTokenizer::from_vocab_texts(&vocab, &merges, format)?;
                 return Ok((
-                    Box::new(tokenizer.with_max_seq_len(max_seq_len)),
+                    Box::new(tokenizer.into_limited(max_seq_len)),
                     TokenizerFormat::BpeVocab(format),
                 ));
             }
@@ -556,7 +553,7 @@ fn load_tokenizer_recording(
     if wordpiece_vocab_only || model_dir.join("vocab.txt").exists() {
         let vocab = read_text("vocab.txt", observe)?;
         return Ok((
-            Box::new(WordPieceTokenizer::from_str(&vocab)?.with_max_seq_len(max_seq_len)),
+            Box::new(WordPieceTokenizer::from_str(&vocab)?.into_limited(max_seq_len)),
             TokenizerFormat::WordPieceVocab,
         ));
     }
@@ -568,9 +565,7 @@ fn load_tokenizer_recording(
         })?;
         observe("tokenizer.model", &bytes);
         return Ok((
-            Box::new(
-                SentencePieceTokenizer::from_model_bytes(&bytes)?.with_max_seq_len(max_seq_len),
-            ),
+            Box::new(SentencePieceTokenizer::from_model_bytes(&bytes)?.into_limited(max_seq_len)),
             TokenizerFormat::SentencePieceModel,
         ));
     }
@@ -611,11 +606,9 @@ pub fn tokenizer_from_json_str_with_format(
     max_seq_len: usize,
 ) -> Result<(Box<dyn Tokenizer>, &'static str), InferenceError> {
     let root = parse_json(tokenizer_json)?;
-    let model_type = json_path(&root, &["model", "type"])
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
+    let model_type = tokenizer_type(&root);
 
-    json_tokenizer(model_type, tokenizer_json, max_seq_len)?
+    json_tokenizer(model_type, &root, max_seq_len)?
         .map(|(tokenizer, format)| (tokenizer, format.name()))
         .ok_or_else(|| {
             InferenceError::UnsupportedModel(format!(
@@ -624,27 +617,40 @@ pub fn tokenizer_from_json_str_with_format(
         })
 }
 
+fn tokenizer_type(root: &JsonValue) -> &str {
+    json_path(root, &["model", "type"])
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+}
+
+pub(super) fn parse_typed_json(text: &str, expected: &str) -> Result<JsonValue, InferenceError> {
+    let root = parse_json(text)?;
+    let found = tokenizer_type(&root);
+    let alias = expected == "Unigram" && found == "SentencePieceUnigram";
+    if found != expected && !alias {
+        return Err(InferenceError::Tokenizer(format!(
+            "expected {expected} tokenizer.json model type, found {found:?}"
+        )));
+    }
+    Ok(root)
+}
+
 fn json_tokenizer(
     model_type: &str,
-    text: &str,
+    root: &JsonValue,
     max_seq_len: usize,
 ) -> Result<Option<LoadedTokenizer>, InferenceError> {
     let loaded: LoadedTokenizer = match model_type {
         "WordPiece" => (
-            Box::new(
-                WordPieceTokenizer::from_tokenizer_json_str(text)?.with_max_seq_len(max_seq_len),
-            ),
+            Box::new(WordPieceTokenizer::from_json(root)?.into_limited(max_seq_len)),
             TokenizerFormat::WordPieceJson,
         ),
         "BPE" => (
-            Box::new(BpeTokenizer::from_tokenizer_json_str(text)?.with_max_seq_len(max_seq_len)),
+            Box::new(BpeTokenizer::from_json(root)?.into_limited(max_seq_len)),
             TokenizerFormat::BpeJson,
         ),
         "Unigram" | "SentencePieceUnigram" => (
-            Box::new(
-                SentencePieceTokenizer::from_tokenizer_json_str(text)?
-                    .with_max_seq_len(max_seq_len),
-            ),
+            Box::new(SentencePieceTokenizer::from_json(root)?.into_limited(max_seq_len)),
             TokenizerFormat::SentencePieceJson,
         ),
         _ => return Ok(None),

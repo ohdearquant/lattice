@@ -5,10 +5,13 @@ mod bert_policy;
 pub mod bf16_matmul;
 mod blas;
 mod elementwise;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) mod exp;
 pub mod f16_matmul;
 mod gemm_validate;
 mod matmul;
 mod norm;
+mod projection;
 #[doc(hidden)]
 pub mod q8_matmul;
 pub mod q8_neon;
@@ -42,11 +45,9 @@ pub use matmul::observe_matmul_calls;
 pub use matmul::{MatmulBackendCounts, observe_matmul_backends, with_scalar_matmul_fallback};
 pub use matmul::{matmul, matmul_bt, matmul_into, matmul_scalar};
 pub use norm::{layer_norm, residual_add_layer_norm};
+pub use projection::ProjectionWeight;
 pub use simd::{SimdConfig, simd_config};
 pub use softmax::softmax_attention;
-
-#[cfg(target_arch = "aarch64")]
-pub(crate) use softmax::exp_neon_degree4;
 
 #[cfg(test)]
 pub use activation::{add_bias_gelu_scalar, fast_tanh, gelu_scalar};

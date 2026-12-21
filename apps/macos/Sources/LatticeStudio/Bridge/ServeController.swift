@@ -5,20 +5,34 @@ import Observation
 
 /// One row in the live request log. Stamped with wall-clock time on receipt.
 struct ServeLogEntry: Identifiable, Equatable {
-    let id = UUID()
-    let clock: String
-    let request: LatticeEvent.HttpRequest
+    let id: UUID
+    let clock: String   // "HH:mm:ss" local time, stamped when the event arrives
+    let method: String
+    let route: String
+    let status: Int
+    let tokens: Int?    // output tokens; nil for routes that generate nothing
+    let promptTokens: Int?
+    let durMs: Double
+    let stream: Bool
 
-    var tokenDisplay: (text: String, label: String) {
-        let missing = ("—", "Token count unavailable")
-        guard request.method == "POST", request.status == 200,
-              let route = ServeRoute(rawValue: request.route) else { return missing }
-
+    /// The TOKENS column: output tokens for a reply, input tokens for a successful embeddings
+    /// request, and nothing for any other row.
+    private var shownCount: (text: String, label: String, input: Bool)? {
+        guard method == "POST", (200..<300).contains(status),
+              let route = ServeRoute(rawValue: self.route) else { return nil }
         let input = route == .embed
         guard input || route == .chat || route == .messages,
-              let count = input ? request.prompt_tokens : request.tokens, count >= 0 else { return missing }
+              let count = input ? promptTokens : tokens, count >= 0 else { return nil }
         let unit = count == 1 ? "token" : "tokens"
-        return (String(count), input ? "\(count) input \(unit) for the batch" : "\(count) output \(unit)")
+        return (String(count), "\(count) \(input ? "input" : "output") \(unit)", input)
+    }
+
+    var tokenText: String { shownCount?.text ?? "—" }
+    var tokenAccessibilityLabel: String { shownCount?.label ?? "No token count" }
+
+    var tokenDisplay: (text: String, label: String) {
+        guard let count = shownCount else { return ("—", "Token count unavailable") }
+        return (count.text, count.input ? count.label + " for the batch" : count.label)
     }
 }
 
@@ -170,7 +184,12 @@ final class ServeController {
     /// Report an unsuitable choice, missing binary or launch failure in `lastError`.
     @discardableResult
     func start(model: ModelInfo, embedding: ModelInfo? = nil) -> Bool {
-        let inkling = LatticeBridge.isInkling(in: model.path) || LatticeBridge.isInkling(in: embedding?.path)
+        if let refusal = LatticeBridge.generationRefusal(for: model.path) {
+            lastError = refusal
+            onChange?()
+            return false
+        }
+        let inkling = LatticeBridge.isInkling(in: embedding?.path)
         guard !inkling, model.canServe, embedding?.canServeEmbeddings != false else {
             lastError = inkling ? "Studio can only inspect Inkling 2. Refresh the model library."
                                 : "Select a chat model and an optional local BERT encoder."
@@ -202,7 +221,18 @@ final class ServeController {
                 self.onChange?()
             case .httpRequest(let r):
                 let clock = ServeController.clockFormatter.string(from: Date())
-                self.requestLog.append(ServeLogEntry(clock: clock, request: r))
+                let entry = ServeLogEntry(
+                    id: UUID(),
+                    clock: clock,
+                    method: r.method,
+                    route: r.route,
+                    status: r.status,
+                    tokens: r.tokens,
+                    promptTokens: r.prompt_tokens,
+                    durMs: r.dur_ms,
+                    stream: r.stream
+                )
+                self.requestLog.append(entry)
                 if self.requestLog.count > 200 {
                     self.requestLog.removeFirst(self.requestLog.count - 200)
                 }

@@ -85,6 +85,12 @@ This avoids cross-shard contention on the counter updates — there is no shared
 | Hash-map without LRU          | O(1) insert/lookup                          | No eviction — memory grows unbounded                                                 | Must bound memory usage; LRU eviction is the correct policy  |
 | Shard by model                | Natural isolation per model                 | No load balance if only one model is active; adds model comparison on hot path       | Shard by key hash is always balanced regardless of model mix |
 
+## Implementation status (2026-12-15)
+
+A [zero-capacity cache](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/cache.rs#L129-L141) lets the [ordinary](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/cached.rs#L161-L172) and [identified](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/service/cached.rs#L192-L214) service paths delegate before computing cache keys.
+
+Calling [`get_many` directly](https://github.com/ohdearquant/lattice/blob/32a1415b42db71fa900e9a4c90bac762f7443aa2/crates/embed/src/cache.rs#L232-L237) still builds a vector with one `None` per key, so a nonempty lookup allocates even when caching is disabled.
+
 ## Consequences
 
 ### Positive

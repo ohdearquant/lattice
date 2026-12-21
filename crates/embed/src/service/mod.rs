@@ -346,10 +346,11 @@ pub trait EmbeddingService: Send + Sync {
     ///
     /// This is a convenience method that calls `embed` with a single-element slice.
     async fn embed_one(&self, text: &str, model: EmbeddingModel) -> Result<Vec<f32>> {
-        let texts = vec![text.to_string()];
-        let mut embeddings = self.embed(&texts, model).await?;
-        embeddings
-            .pop()
+        let mut rows = self.embed(&[text.to_owned()], model).await?;
+        if rows.len() > 1 {
+            return Err(EmbedError::Internal("expected one embedding".into()));
+        }
+        rows.pop()
             .ok_or_else(|| EmbedError::Internal("no embedding generated".into()))
     }
 

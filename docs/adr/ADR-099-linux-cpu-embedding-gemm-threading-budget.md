@@ -315,8 +315,8 @@ lengths and simultaneously active heads. The current packed BERT arrays alone co
 tokens, `H` hidden width, `I` FFN width). Active attention score matrices add
 `4*sum(s_i*s_i)` bytes over active head tasks, plus their Q/K/context and transpose
 buffers. Derive the final estimator from actual buffer lifetimes. The single-sequence
-`AttentionBuffers` currently retains additional full-head score storage and must have
-its own estimate. Reuse bounded workspaces rather than growing them inside layer loops.
+`AttentionBuffers` holds one `seq_len*seq_len` score plane that each head reuses in turn,
+and its estimate counts that one plane. Reuse bounded workspaces rather than growing them inside layer loops.
 [Packed buffers](https://github.com/ohdearquant/lattice/blob/61f5f25e89f5cff14b904f2cc62a4eb1377ed7f0/crates/inference/src/model/bert.rs#L782),
 [single-sequence buffers](https://github.com/ohdearquant/lattice/blob/61f5f25e89f5cff14b904f2cc62a4eb1377ed7f0/crates/inference/src/attention/standard.rs#L41).
 

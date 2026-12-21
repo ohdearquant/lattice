@@ -5,8 +5,8 @@
 //! performs Viterbi decoding with optional byte fallback.
 
 use crate::common::{
-    JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, json_path, known_special_id, pad_ids,
-    parse_added_tokens, parse_json, parse_post_processor_flags, push_eos_preserving_limit,
+    JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, json_path, pad_ids,
+    parse_added_tokens, parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
 };
 use lattice_inference_core::InferenceError;
 use std::collections::HashMap;
@@ -64,11 +64,10 @@ struct BestPathNode {
     id: Option<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SentencePieceInner {
     normalizer: Option<Arc<precompiled::Pipeline>>,
     pieces: Arc<[SentencePieceEntry]>,
-    id_to_piece: Arc<[String]>,
     vocab_size: usize,
     trie: Arc<ByteTrie>,
     min_score: f32,
@@ -246,17 +245,11 @@ impl SentencePieceTokenizer {
     ///
     /// Load from a Hugging Face `tokenizer.json` payload.
     pub fn from_tokenizer_json_str(text: &str) -> Result<Self, InferenceError> {
-        let root = parse_json(text)?;
-        let model_type = json_path(&root, &["model", "type"])
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        if model_type != "Unigram" && model_type != "SentencePieceUnigram" {
-            return Err(InferenceError::Tokenizer(format!(
-                "expected Unigram tokenizer.json model type, found {model_type:?}"
-            )));
-        }
+        Self::from_json(&parse_typed_json(text, "Unigram")?)
+    }
 
-        let vocab_entries = json_path(&root, &["model", "vocab"])
+    pub(super) fn from_json(root: &JsonValue) -> Result<Self, InferenceError> {
+        let vocab_entries = json_path(root, &["model", "vocab"])
             .and_then(JsonValue::as_array)
             .ok_or_else(|| {
                 InferenceError::Tokenizer("tokenizer.json missing model.vocab".into())
@@ -268,7 +261,7 @@ impl SentencePieceTokenizer {
         // it true; some recovery paths omit it). Only an explicit `false`
         // suppresses inference — so a model that genuinely declares no byte
         // fallback keeps a literal `<0xNN>` text token as Normal (#255).
-        let byte_fallback_enabled = json_path(&root, &["model", "byte_fallback"])
+        let byte_fallback_enabled = json_path(root, &["model", "byte_fallback"])
             .and_then(JsonValue::as_bool)
             != Some(false);
 
@@ -306,38 +299,39 @@ impl SentencePieceTokenizer {
             });
         }
 
-        let mut vocab_map = HashMap::new();
-        for (idx, piece) in pieces.iter().enumerate() {
-            vocab_map.insert(piece.piece.clone(), idx as u32);
-        }
-
-        let unk_id = json_path(&root, &["model", "unk_id"])
+        // Prefer the first alias, but the last row for a repeated piece, as in the trie.
+        let special_id = |names: &[&str]| {
+            names.iter().find_map(|&name| {
+                pieces
+                    .iter()
+                    .rposition(|p| p.piece == name)
+                    .map(|i| i as u32)
+            })
+        };
+        let unk_id = json_path(root, &["model", "unk_id"])
             .and_then(JsonValue::as_u64)
             .map(|value| checked_special_id(value, "unk_id"))
             .transpose()?
-            .or_else(|| known_special_id(&vocab_map, &["<unk>"]));
-        let bos_id = known_special_id(&vocab_map, &["<bos>", "<s>"]);
-        let eos_id = known_special_id(&vocab_map, &["<eos>", "</s>"]);
-        let pad_id = known_special_id(&vocab_map, &["<pad>"]);
+            .or_else(|| special_id(&["<unk>"]));
 
-        let pp = parse_post_processor_flags(&root);
+        let pp = parse_post_processor_flags(root);
+        // The template names its own special tokens, which can differ from <s>/</s> in the vocabulary.
+        let bos_id = pp.bos_id.or_else(|| special_id(&["<bos>", "<s>"]));
+        let eos_id = pp.eos_id.or_else(|| special_id(&["<eos>", "</s>"]));
+        let pad_id = special_id(&["<pad>"]);
         let model = ParsedSentencePieceModel {
-            normalizer: precompiled::Pipeline::from_json(&root)?.map(Arc::new),
+            normalizer: precompiled::Pipeline::from_json(root)?.map(Arc::new),
             pieces,
             unk_id,
-            // TemplateProcessing IDs are authoritative when present — the template
-            // declares its own special tokens (which may be e.g. [CLS]/[SEP] even when
-            // <s>/</s> also exist in vocab). Only fall back to vocab-name guesses
-            // when the template did not supply explicit IDs.
-            bos_id: pp.bos_id.or(bos_id),
-            eos_id: pp.eos_id.or(eos_id),
+            bos_id,
+            eos_id,
             pad_id,
             add_bos: pp.add_bos,
             add_eos: pp.add_eos,
             dummy_prefix: true,
             remove_extra_whitespaces: true,
             escape_whitespaces: true,
-            added_tokens: parse_added_tokens(&root),
+            added_tokens: parse_added_tokens(root),
         };
 
         Self::from_parsed_model(
@@ -357,14 +351,8 @@ impl SentencePieceTokenizer {
         })?;
         let pad_id = model.pad_id.unwrap_or(unk_id);
 
-        // A malformed tokenizer.json (`model.unk_id`) or native `.model` trainer_spec
-        // (unk/bos/eos/pad fields) can declare a special-token id past the end of the
-        // vocabulary even when it fits in u32. viterbi_encode emits `unk_id` directly
-        // for unmatched input, and bos/eos are
-        // prepended/appended, so an out-of-range id flows straight into the model's
-        // embedding gather (out-of-bounds read) or `id_to_piece` lookup. Reject the
-        // malformed model at construction rather than emit an invalid token id (mirrors
-        // the BPE/WordPiece malformed-tokenizer guards).
+        // These IDs can be emitted without a trie match. Bound them to the base
+        // pieces before a malformed JSON or protobuf ID reaches the embedding table.
         let vocab_len = model.pieces.len() as u32;
         for (name, id) in [
             ("unk_id", Some(unk_id)),
@@ -416,11 +404,9 @@ impl SentencePieceTokenizer {
         added_tokens_sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         let mut trie_entries = Vec::with_capacity(model.pieces.len());
         let mut byte_fallback_ids = vec![None; 256];
-        let mut id_to_piece = Vec::with_capacity(model.pieces.len());
 
         for (idx, piece) in model.pieces.iter().enumerate() {
             let id = idx as u32;
-            id_to_piece.push(piece.piece.clone());
             match piece.kind {
                 SentencePieceType::Normal | SentencePieceType::UserDefined => {
                     trie_entries.push((piece.piece.as_str(), id));
@@ -442,7 +428,6 @@ impl SentencePieceTokenizer {
         let inner = SentencePieceInner {
             normalizer: model.normalizer,
             pieces: model.pieces.into(),
-            id_to_piece: id_to_piece.into(),
             vocab_size,
             trie: Arc::new(trie),
             min_score,
@@ -497,31 +482,12 @@ impl SentencePieceTokenizer {
     ///
     /// Override the configured maximum sequence length.
     pub fn with_max_seq_len(&self, max_seq_len: usize) -> Self {
-        let inner = SentencePieceInner {
-            normalizer: self.inner.normalizer.clone(),
-            pieces: self.inner.pieces.clone(),
-            id_to_piece: self.inner.id_to_piece.clone(),
-            vocab_size: self.inner.vocab_size,
-            trie: self.inner.trie.clone(),
-            min_score: self.inner.min_score,
-            unk_id: self.inner.unk_id,
-            pad_id: self.inner.pad_id,
-            bos_id: self.inner.bos_id,
-            eos_id: self.inner.eos_id,
-            add_bos: self.inner.add_bos,
-            add_eos: self.inner.add_eos,
-            max_seq_len,
-            dummy_prefix: self.inner.dummy_prefix,
-            remove_extra_whitespaces: self.inner.remove_extra_whitespaces,
-            escape_whitespaces: self.inner.escape_whitespaces,
-            byte_fallback_ids: self.inner.byte_fallback_ids.clone(),
-            added_tokens: self.inner.added_tokens.clone(),
-            added_tokens_sorted: self.inner.added_tokens_sorted.clone(),
-            cache: self.inner.cache.clone(),
-        };
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.clone().into_limited(max_seq_len)
+    }
+
+    pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
+        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self
     }
 
     /// **Unstable**: vocabulary size accessor; count may shift with special-token handling.
@@ -538,11 +504,9 @@ impl SentencePieceTokenizer {
         self.inner.max_seq_len
     }
 
-    /// **Unstable**: reverse lookup for debugging; id_to_piece table layout may change.
-    ///
-    /// Reverse lookup for debugging.
+    /// **Unstable**. Returns the piece text for IDs in the base vocabulary.
     pub fn token_for_id(&self, id: u32) -> Option<&str> {
-        self.inner.id_to_piece.get(id as usize).map(String::as_str)
+        self.inner.pieces.get(id as usize).map(|p| p.piece.as_str())
     }
 
     fn normalize(&self, text: &str) -> String {
@@ -826,9 +790,7 @@ impl SentencePieceTokenizer {
         {
             out.push(id);
         } else if self
-            .inner
-            .id_to_piece
-            .get(self.inner.unk_id as usize)
+            .token_for_id(self.inner.unk_id)
             .is_some_and(|piece| piece.as_bytes() == bytes)
         {
             out.push(self.inner.unk_id);
@@ -853,7 +815,7 @@ impl Tokenizer for SentencePieceTokenizer {
         use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
         let mut settings = base_settings(
             self.inner.max_seq_len,
-            self.inner.id_to_piece.len(),
+            self.inner.pieces.len(),
             "sentencepiece-single-v2",
         );
         settings.push(("min_score".into(), V::F32(self.inner.min_score)));

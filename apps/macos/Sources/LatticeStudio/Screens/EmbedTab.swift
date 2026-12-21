@@ -47,7 +47,8 @@ struct EmbedTab: View {
                         }
                     } else if request == submitted {
                         if let result = run.embed, run.status == .done {
-                            Comparison(result: result, labels: submitted.labels).id(run.startedAt)
+                            Comparison(result: result, labels: submitted.labels,
+                                       notice: submitted.truncationNotice(result)).id(run.startedAt)
                         } else {
                             Text(run.failureReason ?? run.log.last ?? "Check the model files and try again.")
                                 .foregroundStyle(run.cancelled ? Theme.Palette.inkDim : Theme.Palette.error)
@@ -174,6 +175,7 @@ extension LatticeEvent.EmbedDone {
 private struct Comparison: View {
     let result: LatticeEvent.EmbedDone
     let labels: [String]
+    let notice: String?
     @State private var selected: (Int, Int)?
     @State private var showTokenCounts = false
 
@@ -202,18 +204,19 @@ private struct Comparison: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    cutNotice(for: pair)
+                    cutNotice(result.cutNotice(for: pair))
                     matrix(scores, pair)
                     Text("Select a cell to inspect two items. Scores near 1 mean more alike. Zero means the vectors are perpendicular. Negative scores point in opposing directions. Compare within this run.")
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    cutNotice()
+                    cutNotice(notice ?? result.cutNotice())
                     Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
                 }
                 if let counts = result.token_counts {
                     Toggle("Show token counts", isOn: $showTokenCounts).toggleStyle(.checkbox)
                     if showTokenCounts {
                         VStack(alignment: .leading, spacing: 4) {
+                            if labels.count > 2 { cutNotice(notice) }
                             ForEach(counts.indices, id: \.self) { i in
                                 Text("Item \(i + 1) used \(counts[i].embedded) of \(counts[i].before_truncation) tokens")
                             }
@@ -238,10 +241,13 @@ private struct Comparison: View {
     }
 
     @ViewBuilder
-    private func cutNotice(for pair: (Int, Int)? = nil) -> some View {
-        if let notice = result.cutNotice(for: pair) {
-            Label(notice, systemImage: "scissors")
-                .fixedSize(horizontal: false, vertical: true)
+    private func cutNotice(_ message: String?) -> some View {
+        if let message {
+            Label {
+                Text(message).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "scissors").foregroundStyle(Theme.Palette.amber)
+            }
         }
     }
 

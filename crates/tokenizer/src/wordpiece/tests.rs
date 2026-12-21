@@ -383,6 +383,20 @@ fn wordpiece_word_length_limit_counts_unicode_characters() {
 }
 
 #[test]
+fn initial_limit_reuses_state_and_same_limit_copy_resets_cache() {
+    let vocab = "[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\na";
+    let fresh = WordPieceTokenizer::from_str_with_cache_capacity(vocab, 3).unwrap();
+    let state = Arc::as_ptr(&fresh.inner);
+    let loaded = fresh.into_limited(3);
+    assert_eq!(Arc::as_ptr(&loaded.inner), state);
+    assert_eq!(loaded.tokenize("a a").input_ids, [2, 5, 3]);
+    let copy = loaded.with_max_seq_len(3);
+    assert!(loaded.inner.cache.get(&"a".to_owned()).is_some());
+    assert!(copy.inner.cache.get(&"a".to_owned()).is_none());
+    assert_eq!(copy.inner.cache.capacity(), 3);
+}
+
+#[test]
 fn wordpiece_over_limit_words_do_not_enter_cache() {
     let json = r###"{"model":{"type":"WordPiece","max_input_chars_per_word":3,"vocab":{"[PAD]":0,"[UNK]":1,"[CLS]":2,"[SEP]":3,"[MASK]":4,"a":5,"##a":6,"я":7,"##я":8}}}"###;
     let tokenizer = WordPieceTokenizer::from_tokenizer_json_str(json).unwrap();
@@ -674,99 +688,94 @@ fn test_wordpiece_cache_hits() {
 
 // --- cross-encoder pair tokenization tests ---
 
+fn pair_tokenizer() -> WordPieceTokenizer {
+    WordPieceTokenizer::from_str(&synthetic_spec_vocab()).unwrap()
+}
+
 #[test]
 fn test_tokenize_pair_layout() {
-    let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab()).unwrap();
-    let input = tokenizer.tokenize_pair("hello", "world");
-    // Expected: [CLS](101) hello(7592) [SEP](102) world(2088) [SEP](102)
+    let input = pair_tokenizer().tokenize_pair("hello", "world");
     assert_eq!(input.real_length, 5);
-    assert_eq!(input.input_ids[0], 101); // [CLS]
-    assert_eq!(input.input_ids[1], 7592); // hello
-    assert_eq!(input.input_ids[2], 102); // first [SEP]
-    assert_eq!(input.input_ids[3], 2088); // world
-    assert_eq!(input.input_ids[4], 102); // final [SEP]
+    assert_eq!(&input.input_ids[..5], &[101, 7592, 102, 2088, 102]);
 }
 
 #[test]
 fn test_tokenize_pair_token_type_ids() {
-    let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab()).unwrap();
-    let input = tokenizer.tokenize_pair("hello", "world");
-    // Segment 0: [CLS], hello, first [SEP] → type 0
-    // Segment 1: world, final [SEP] → type 1
-    assert_eq!(
-        &input.token_type_ids[..input.real_length],
-        &[0u32, 0, 0, 1, 1]
-    );
-    // Padding positions must also be type 0
-    for i in input.real_length..input.input_ids.len() {
-        assert_eq!(
-            input.token_type_ids[i], 0,
-            "padding at position {i} must have token_type_id 0"
-        );
-    }
+    let input = pair_tokenizer().tokenize_pair("hello", "world");
+    assert_eq!(input.token_type_ids.len(), input.input_ids.len());
+    let (real, padding) = input.token_type_ids.split_at(input.real_length);
+    assert_eq!(real, &[0, 0, 0, 1, 1]);
+    assert!(padding.iter().all(|&id| id == 0));
 }
 
 #[test]
 fn test_tokenize_pair_doc_truncated_before_query() {
-    // max_seq_len=6: payload_budget=3, query "hello world"=2 tokens → doc_budget=1
-    // doc "is the world" → 3 tokens, truncated to 1 → [is(2003)]
-    // Expected: [CLS(101), hello(7592), world(2088), SEP(102), is(2003), SEP(102)]
-    let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab())
-        .unwrap()
-        .with_max_seq_len(6);
+    let tokenizer = pair_tokenizer().with_max_seq_len(6);
     let input = tokenizer.tokenize_pair("hello world", "is the world");
     assert_eq!(input.real_length, 6);
-    assert_eq!(input.input_ids[0], 101); // [CLS]
-    assert_eq!(input.input_ids[1], 7592); // hello
-    assert_eq!(input.input_ids[2], 2088); // world
-    assert_eq!(input.input_ids[3], 102); // first [SEP]
-    assert_eq!(input.input_ids[4], 2003); // is (doc, truncated to 1 token)
-    assert_eq!(input.input_ids[5], 102); // final [SEP]
-    assert_eq!(&input.token_type_ids[..6], &[0u32, 0, 0, 0, 1, 1]);
+    assert_eq!(input.input_ids, [101, 7592, 2088, 102, 2003, 102]);
+    assert_eq!(input.token_type_ids, [0, 0, 0, 0, 1, 1]);
 }
 
 #[test]
 fn test_tokenize_pair_query_truncated_drops_doc() {
-    // max_seq_len=4: payload_budget=1, query "hello world"=2 > 1
-    // → query truncated to [hello(7592)], doc cleared
-    // Expected: [CLS(101), hello(7592), SEP(102), SEP(102)]
-    let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab())
-        .unwrap()
-        .with_max_seq_len(4);
+    let tokenizer = pair_tokenizer().with_max_seq_len(4);
     let input = tokenizer.tokenize_pair("hello world", "is");
     assert_eq!(input.real_length, 4);
-    assert_eq!(input.input_ids[0], 101); // [CLS]
-    assert_eq!(input.input_ids[1], 7592); // hello (only query token kept)
-    assert_eq!(input.input_ids[2], 102); // first [SEP]
-    assert_eq!(input.input_ids[3], 102); // final [SEP]
-    // token_type_ids: CLS=0, hello=0, first SEP=0, final SEP=1
-    assert_eq!(&input.token_type_ids[..4], &[0u32, 0, 0, 1]);
+    assert_eq!(input.input_ids, [101, 7592, 102, 102]);
+    assert_eq!(input.token_type_ids, [0, 0, 0, 1]);
 }
 
 #[test]
 fn test_tokenize_pair_supports_pair_tokenization() {
-    let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab()).unwrap();
-    assert!(tokenizer.supports_pair_tokenization());
+    assert!(pair_tokenizer().supports_pair_tokenization());
 }
 
 #[test]
 fn test_tokenize_pair_padding_attention_mask() {
-    // With large max_seq_len, positions past real_length must have attention_mask=0
-    let tokenizer = WordPieceTokenizer::from_str(&synthetic_spec_vocab())
-        .unwrap()
-        .with_max_seq_len(16);
+    let tokenizer = pair_tokenizer().with_max_seq_len(16);
     let input = tokenizer.tokenize_pair("hello", "world");
     assert_eq!(input.real_length, 5);
-    for i in 0..5 {
-        assert_eq!(
-            input.attention_mask[i], 1,
-            "real token at {i} must be unmasked"
-        );
+    assert_eq!(&input.attention_mask[..5], &[1; 5]);
+    assert_eq!(&input.attention_mask[5..], &[0; 11]);
+    assert_eq!(&input.token_type_ids[5..], &[0; 11]);
+}
+
+#[test]
+fn test_tokenize_pair_fallible() {
+    let base = WordPieceTokenizer::from_tokenizer_json_str(CONTINUATION_PREFIX_JSON).unwrap();
+    let full_ids = [2, 5, 6, 3, 8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let full_segments = [0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let attention = [1u32, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for cap in [0, 1, 2, 3, 4, 5, 6, 7, 16] {
+        let (ids, segments): (&[u32], &[u32]) = match cap {
+            0..=3 => (&[2, 3, 3][..cap], &[0, 0, 1][..cap]),
+            4 => (&[2, 5, 3, 3], &[0, 0, 0, 1]),
+            5 => (&[2, 5, 6, 3, 3], &[0, 0, 0, 0, 1]),
+            _ => (&full_ids[..cap], &full_segments[..cap]),
+        };
+        let tokenizer: &dyn Tokenizer = &base.with_max_seq_len(cap);
+        assert!(tokenizer.supports_pair_tokenization());
+        let input = tokenizer.try_tokenize_pair("ab", "b").unwrap();
+        assert_eq!(input.input_ids, ids, "cap {cap}");
+        assert_eq!(input.token_type_ids, segments, "cap {cap}");
+        assert_eq!(input.attention_mask, &attention[..cap], "cap {cap}");
+        assert_eq!(input.real_length, cap.min(6), "cap {cap}");
+        assert_eq!(input.pre_truncation_len, 6, "cap {cap}");
+        assert_eq!(input, tokenizer.tokenize_pair("ab", "b"), "cap {cap}");
     }
-    for i in 5..16 {
-        assert_eq!(input.attention_mask[i], 0, "padding at {i} must be masked");
-        assert_eq!(input.token_type_ids[i], 0, "padding type at {i} must be 0");
-    }
+}
+
+#[test]
+fn test_tokenize_pair_unsupported() {
+    let json = r#"{"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[]}}"#;
+    let tokenizer = crate::tokenizer_from_json_str(json, 16).unwrap();
+    assert!(!tokenizer.supports_pair_tokenization());
+    assert!(matches!(
+        tokenizer.try_tokenize_pair("ab", "b"),
+        Err(InferenceError::Tokenizer(message))
+            if message == "tokenize_pair is not implemented for this tokenizer"
+    ));
 }
 
 const CONTINUATION_PREFIX_JSON: &str = r###"{"model":{"type":"WordPiece","continuing_subword_prefix":"@@","vocab":{"[PAD]":0,"[UNK]":1,"[CLS]":2,"[SEP]":3,"[MASK]":4,"a":5,"@@b":6,"##b":7,"b":8}}}"###;

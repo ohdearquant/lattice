@@ -907,6 +907,31 @@ fn loopback_reply(status: &str, body: &[u8]) -> Vec<u8> {
     reply
 }
 
+#[test]
+fn file_checksum_matches_sha2_0_10_and_the_fips_180_2_vector() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let abc = dir.path().join("abc");
+    std::fs::write(&abc, b"abc").unwrap();
+    assert_eq!(
+        sha256_hex(&abc).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    // Around the block and padding boundaries and the 64 KiB read buffer.
+    for len in [
+        0usize, 1, 55, 56, 63, 64, 65, 65_535, 65_536, 65_537, 200_003,
+    ] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        let path = dir.path().join(format!("f{len}"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            sha256_hex(&path).unwrap(),
+            format!("{:x}", Sha256::digest(&bytes)),
+            "length {len}"
+        );
+    }
+}
+
 #[cfg(all(feature = "download", not(target_arch = "wasm32")))]
 fn fixture_digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -2102,6 +2127,57 @@ fn snapshot_cache_rechecks_pins_even_offline_and_preserves_existing_entries() {
     assert_eq!(std::fs::read(meta.join("state")).unwrap(), b"cache");
 }
 
+/// A cache left by an earlier download with files outside the pinned set, or with
+/// a damaged pinned file, is refused with the change that repairs it, and making
+/// that change repairs it.
+#[test]
+fn snapshot_refusals_name_the_repair_and_the_repair_works() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(FIXTURE_SNAPSHOT.slug);
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("model.safetensors");
+    std::fs::write(&model, MODEL_FIXTURE).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), TOKENIZER_FIXTURE).unwrap();
+    let old = dir.join("vocab.json");
+    std::fs::write(&old, b"{}").unwrap();
+
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    let redownload = format!("remove {} to download it again", dir.display());
+    assert!(error.contains("unexpected snapshot entry"), "{error}");
+    assert!(error.contains(&old.display().to_string()), "{error}");
+    assert!(
+        error.contains(&format!(
+            "it is not one of the 2 pinned files: remove it, or {redownload}"
+        )),
+        "{error}"
+    );
+    std::fs::remove_file(&old).unwrap();
+    assert!(FIXTURE_SNAPSHOT.cached(&dir, true).unwrap());
+
+    std::fs::write(&model, b"truncated").unwrap();
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&model.display().to_string()), "{error}");
+    assert!(error.ends_with(&redownload), "{error}");
+    std::fs::remove_file(&model).unwrap();
+    let error = FIXTURE_SNAPSHOT
+        .cached(&dir, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("cannot verify {}: ", model.display())),
+        "{error}"
+    );
+    assert!(error.ends_with(&redownload), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!FIXTURE_SNAPSHOT.cached(&dir, false).unwrap());
+}
+
 #[test]
 fn snapshot_metadata_exceptions_require_the_expected_kind() {
     let root = tempfile::tempdir().unwrap();
@@ -2341,52 +2417,82 @@ fn snapshot_redirects_are_checked_before_connecting() {
         run(url, "never", false);
     }
     let cdn = "https://us.aws.cdn.hf.co/file";
-    for ip in [
-        "10.0.0.1",
-        "100.64.0.1",
-        "172.31.255.255",
-        "::ffff:127.0.0.1",
-        "::127.0.0.1",
-        "64:ff9b::7f00:1",
-        "64:ff9b:1:101::1",
-        "64:ff9b:1::808:808",
-        "2002:a00:1::",
-        "fc00::1",
-        "::",
-        "::1",
-        "ff02::1",
-        "fe80::1",
-        "192.0.0.8",
-        "192.0.2.1",
-        "192.88.99.2",
-        "169.254.0.1",
-        "198.18.0.1",
-        "198.51.100.1",
-        "203.0.113.1",
-        "224.0.0.1",
-        "0.0.0.0",
-        "2001:db8::1",
-        "2001:1::4",
-        "2001:2::1",
-        "3fff:fff::1",
-        "8.8.8.8 127.0.0.1",
-    ] {
-        run(cdn, ip, false);
+    // IANA IPv4 and IPv6 Special-Purpose Address Space, snapshot 2026-12-14.
+    // Test the enclosing blocks outside their exceptions. Retired blocks and
+    // Teredo have no affirmative global flag and stay excluded.
+    let registry = [
+        ("0.0.0.1", false),            // 0.0.0.0/8 Current network (RFC 791)
+        ("0.0.0.0", false),            // 0.0.0.0/32 Current host (RFC 1122)
+        ("10.0.0.1", false),           // 10.0.0.0/8 Private (RFC 1918)
+        ("100.64.0.1", false),         // 100.64.0.0/10 Shared (RFC 6598)
+        ("127.0.0.1", false),          // 127.0.0.0/8 Loopback (RFC 1122)
+        ("169.254.0.1", false),        // 169.254.0.0/16 Link local (RFC 3927)
+        ("172.31.255.255", false),     // 172.16.0.0/12 Private (RFC 1918)
+        ("192.0.0.11", false),         // 192.0.0.0/24 IETF protocols (RFC 6890)
+        ("192.0.0.1", false),          // 192.0.0.0/29 Service continuity (RFC 7335)
+        ("192.0.0.8", false),          // 192.0.0.8/32 Dummy address (RFC 7600)
+        ("192.0.0.9", true),           // 192.0.0.9/32 PCP anycast (RFC 7723)
+        ("192.0.0.10", true),          // 192.0.0.10/32 TURN anycast (RFC 8155)
+        ("192.0.0.170", false),        // 192.0.0.170/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.0.171", false),        // 192.0.0.171/32 NAT64 discovery (RFC 8880, 7050)
+        ("192.0.2.1", false),          // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+        ("192.31.196.1", true),        // 192.31.196.0/24 AS112 (RFC 7535)
+        ("192.52.193.1", true),        // 192.52.193.0/24 AMT (RFC 7450)
+        ("192.88.99.1", false),        // 192.88.99.0/24 Retired 6to4 relay (RFC 7526)
+        ("192.88.99.2", false),        // 192.88.99.2/32 6a44 relay (RFC 6751)
+        ("192.168.0.1", false),        // 192.168.0.0/16 Private (RFC 1918)
+        ("192.175.48.1", true),        // 192.175.48.0/24 AS112 delegation (RFC 7534)
+        ("198.18.0.1", false),         // 198.18.0.0/15 Benchmarking (RFC 2544)
+        ("198.51.100.1", false),       // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+        ("203.0.113.1", false),        // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
+        ("240.0.0.1", false),          // 240.0.0.0/4 Reserved (RFC 1112)
+        ("255.255.255.255", false),    // 255.255.255.255/32 Limited broadcast (RFC 8190, 919)
+        ("::1", false),                // ::1/128 Loopback (RFC 4291)
+        ("::", false),                 // ::/128 Unspecified (RFC 4291)
+        ("64:ff9b:1:101::1", false),   // 64:ff9b:1::/48 Local translation (RFC 8215)
+        ("64:ff9b:1::808:808", false), // A public tail cannot identify the translation prefix.
+        ("100::1", false),             // 100::/64 Discard (RFC 6666)
+        ("100:0:0:1::1", false),       // 100:0:0:1::/64 Dummy prefix (RFC 9780)
+        ("2001:1::4", false),          // 2001::/23 IETF protocols (RFC 2928)
+        ("2001::1", false),            // 2001::/32 Teredo (RFC 4380, 8190)
+        ("2001:1::1", true),           // 2001:1::1/128 PCP anycast (RFC 7723)
+        ("2001:1::2", true),           // 2001:1::2/128 TURN anycast (RFC 8155)
+        ("2001:1::3", true),           // 2001:1::3/128 DNS-SD anycast (RFC 9665)
+        ("2001:2::1", false),          // 2001:2::/48 Benchmarking (RFC 5180, erratum 1752)
+        ("2001:3::1", true),           // 2001:3::/32 AMT (RFC 7450)
+        ("2001:4:112::1", true),       // 2001:4:112::/48 AS112 (RFC 7535)
+        ("2001:10::1", false),         // 2001:10::/28 Retired ORCHID (RFC 4843)
+        ("2001:20::1", true),          // 2001:20::/28 ORCHIDv2 (RFC 7343)
+        ("2001:3f::1", true),          // 2001:30::/28 Drone IDs (RFC 9374)
+        ("2001:db8::1", false),        // 2001:db8::/32 Documentation (RFC 3849)
+        ("2620:4f:8000::1", true),     // 2620:4f:8000::/48 AS112 delegation (RFC 7534)
+        ("3fff:fff::1", false),        // 3fff::/20 Documentation (RFC 9637)
+        ("5f00::1", false),            // 5f00::/16 SRv6 (RFC 9602)
+        ("fc00::1", false),            // fc00::/7 Unique local (RFC 4193, 8190)
+        ("fe80::1", false),            // fe80::/10 Link local (RFC 4291)
+    ];
+    // ADR-103 uses the embedded IPv4 decision even when the outer flag is
+    // false (mapped), true (well-known NAT64) or unspecified (6to4).
+    // The compatible form is covered by the same rule outside the registry.
+    let embedded = [
+        ("::ffff:127.0.0.1", false), // ::ffff:0:0/96 IPv4-mapped (RFC 4291)
+        ("::ffff:8.8.8.8", true),
+        ("::127.0.0.1", false), // ::/96 IPv4-compatible (RFC 4291)
+        ("::8.8.8.8", true),
+        ("64:ff9b::7f00:1", false), // 64:ff9b::/96 NAT64 (RFC 6052)
+        ("64:ff9b::808:808", true),
+        ("2002:a00:1::", false), // 2002::/16 6to4 (RFC 3056)
+        ("2002:808:808::", true),
+    ];
+    for (ip, allowed) in registry.into_iter().chain(embedded) {
+        assert_eq!(global_unicast(ip.parse().unwrap()), allowed, "{ip}");
+        run(cdn, ip, allowed);
     }
-    for ip in [
-        "1.1.1.1",
-        "::ffff:8.8.8.8",
-        "::8.8.8.8",
-        "2002:808:808::",
-        "64:ff9b::808:808",
-        "192.0.0.9",
-        "2606:4700:4700::1111",
-        "2001:3::1",
-        "2001:20::1",
-        "2001:3f::1",
-    ] {
-        run(cdn, ip, true);
-    }
+    run(cdn, "224.0.0.1", false);
+    run(cdn, "ff02::1", false);
+    run(cdn, "8.8.8.8 127.0.0.1", false);
+    run(cdn, "1.1.1.1", true);
+    run(cdn, "2606:4700:4700::1111", true);
     run("https://HF.CO:443/file", "8.8.8.8", true);
     run("https://cdn.huggingface.co/file", "1.1.1.1", true);
 }

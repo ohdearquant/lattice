@@ -21,7 +21,7 @@ fn test_max_text_chars_deprecated_alias_matches() {
 
 #[tokio::test]
 async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects() {
-    struct Override(std::sync::atomic::AtomicUsize);
+    struct Override(std::sync::atomic::AtomicUsize, EmbeddingModel);
     use std::sync::atomic::Ordering::Relaxed;
     #[async_trait]
     impl EmbeddingService for Override {
@@ -36,7 +36,7 @@ async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects()
         ) -> Result<Vec<Vec<f32>>> {
             self.0.fetch_add(1, Relaxed);
             assert_eq!(role, EmbeddingRole::Query);
-            assert_eq!(model, EmbeddingModel::MultilingualE5Small);
+            assert_eq!(model, self.1);
             validate_texts(texts)?;
             assert_eq!(texts, ["raw"]);
             Ok(vec![vec![3.]])
@@ -48,22 +48,66 @@ async fn identity_default_preserves_role_overrides_and_errors_on_trait_objects()
             "role override"
         }
     }
-    let probe = Override(Default::default());
-    let service: &dyn EmbeddingService = &probe;
-    let model = EmbeddingModel::MultilingualE5Small;
-    let query = EmbeddingRole::Query;
-    let batch = service
-        .embed_with_identity(&["raw".into()], model, query)
-        .await
-        .unwrap();
-    assert_eq!(batch.embeddings, [vec![3.]]);
-    assert!(matches!(batch.identity, BatchIdentity::Unavailable));
-    assert!(!batch.identity.known_match(&batch.identity));
-    assert!(matches!(
-        service.embed_with_identity(&[], model, query).await,
-        Err(EmbedError::InvalidInput(_))
-    ));
-    assert_eq!(probe.0.load(Relaxed), 2);
+    for &model in EmbeddingModel::ALL {
+        let probe = Override(Default::default(), model);
+        let service: &dyn EmbeddingService = &probe;
+        let query = EmbeddingRole::Query;
+        let batch = service
+            .embed_with_identity(&["raw".into()], model, query)
+            .await
+            .unwrap();
+        assert_eq!(batch.embeddings, [vec![3.]]);
+        assert!(matches!(batch.identity, BatchIdentity::Unavailable));
+        assert!(!batch.identity.known_match(&batch.identity));
+        assert!(matches!(
+            service.embed_with_identity(&[], model, query).await,
+            Err(EmbedError::InvalidInput(_))
+        ));
+        assert_eq!(probe.0.load(Relaxed), 2);
+    }
+}
+
+#[tokio::test]
+async fn embed_one_requires_exactly_one_row() {
+    const TEXT: &str = "  café  ";
+    const MODEL: EmbeddingModel = EmbeddingModel::MultilingualE5Small;
+    type Rows = Result<Vec<Vec<f32>>>;
+    struct Reply(std::sync::Mutex<Option<Rows>>);
+
+    #[async_trait]
+    impl EmbeddingService for Reply {
+        async fn embed(&self, texts: &[String], model: EmbeddingModel) -> Rows {
+            assert_eq!(texts, [TEXT]);
+            assert_eq!(model, MODEL);
+            self.0.lock().unwrap().take().unwrap()
+        }
+        fn supports_model(&self, _: EmbeddingModel) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "reply"
+        }
+    }
+
+    async fn one(rows: Rows) -> Result<Vec<f32>> {
+        let reply = Reply(std::sync::Mutex::new(Some(rows)));
+        let service: &dyn EmbeddingService = &reply;
+        let result = service.embed_one(TEXT, MODEL).await;
+        assert!(reply.0.into_inner().unwrap().is_none());
+        result
+    }
+
+    assert_eq!(one(Ok(vec![vec![3., -1.]])).await.unwrap(), [3., -1.]);
+    assert!(one(Ok(vec![vec![]])).await.unwrap().is_empty());
+    let missing = one(Ok(vec![])).await;
+    assert!(matches!(missing, Err(EmbedError::Internal(s)) if s == "no embedding generated"));
+    let error = one(Err(EmbedError::InvalidInput("inner".into()))).await;
+    assert!(matches!(error, Err(EmbedError::InvalidInput(s)) if s == "inner"));
+    let got = one(Ok(vec![vec![1.], vec![9.]])).await;
+    assert!(
+        matches!(got, Err(EmbedError::Internal(_))),
+        "two rows returned {got:?}"
+    );
 }
 
 /// An implementor that overrides only the required methods.
@@ -142,27 +186,26 @@ mod native_tests {
     use super::*;
     use crate::{EmbeddingModel, ModelConfig};
 
-    /// Default service loads BgeSmallEnV15 — only that model is supported.
     #[test]
     fn test_native_service_supports_only_loaded_model() {
         let service = NativeEmbeddingService::default();
-        assert!(service.supports_model(EmbeddingModel::BgeSmallEnV15));
-        // All other models must be rejected even if they are local.
-        assert!(!service.supports_model(EmbeddingModel::BgeBaseEnV15));
-        assert!(!service.supports_model(EmbeddingModel::BgeLargeEnV15));
-        assert!(!service.supports_model(EmbeddingModel::MultilingualE5Small));
-        assert!(!service.supports_model(EmbeddingModel::MultilingualE5Base));
-        assert!(!service.supports_model(EmbeddingModel::Qwen3Embedding0_6B));
-        assert!(!service.supports_model(EmbeddingModel::Qwen3Embedding4B));
-        assert!(!service.supports_model(EmbeddingModel::TextEmbedding3Small));
+        let default = EmbeddingModel::BgeSmallEnV15;
+        for &model in EmbeddingModel::ALL {
+            assert_eq!(service.supports_model(model), model == default, "{model:?}");
+        }
     }
 
-    /// with_model() constructor — only the selected model is supported.
     #[test]
     fn test_native_service_with_model_supports_only_that_model() {
-        let service = NativeEmbeddingService::with_model(EmbeddingModel::MultilingualE5Small);
-        assert!(service.supports_model(EmbeddingModel::MultilingualE5Small));
-        assert!(!service.supports_model(EmbeddingModel::BgeSmallEnV15));
+        for &configured in EmbeddingModel::ALL {
+            let service = std::sync::Arc::new(NativeEmbeddingService::with_model(configured));
+            let cached = CachedEmbeddingService::new(service.clone(), 1);
+            for &model in EmbeddingModel::ALL {
+                let expected = configured == model && !model.is_remote();
+                let answers = [service.supports_model(model), cached.supports_model(model)];
+                assert_eq!(answers, [expected; 2], "{configured:?} / {model:?}");
+            }
+        }
     }
 
     #[test]
@@ -208,106 +251,98 @@ mod native_tests {
         assert_eq!(returned.dimensions(), 768);
     }
 
-    // Mutex to serialize all tests that read or write LATTICE_EMBED_DIM.
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn with_dimension(case: &str, input: Option<&str>, check: impl FnOnce()) {
+        const DIM: &str = "LATTICE_EMBED_DIM";
+        const CHILD: &str = "LATTICE_TEST_DIM_CASE";
 
-    /// LATTICE_EMBED_DIM absent → with_model_from_env returns native dim (2560 for 4B).
-    #[test]
-    fn test_with_model_from_env_absent_returns_native_dim() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: ENV_MUTEX serialises all env-var mutations in this test binary.
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        let svc =
-            NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding4B).unwrap();
-        assert_eq!(
-            svc.model_config(EmbeddingModel::Qwen3Embedding4B)
-                .output_dim,
-            None
-        );
-        assert_eq!(
-            svc.model_config(EmbeddingModel::Qwen3Embedding4B)
-                .dimensions(),
-            2560
-        );
+        let before = std::env::var_os(DIM);
+        let receipt = format!("checked {case}");
+        if let Some(marker) = std::env::var_os(CHILD) {
+            assert_eq!(marker.to_str(), Some(case), "wrong dimension test child");
+            assert_eq!(before.as_deref(), input.map(std::ffi::OsStr::new));
+            check();
+            println!("\n{receipt}");
+            return;
+        }
+
+        // Other threads may read the environment without taking a test lock.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        let (_, module) = module_path!().split_once("::").unwrap();
+        cmd.args(["--exact", "--nocapture"])
+            .arg(format!("{module}::{case}"))
+            .env(CHILD, case)
+            .env_remove(DIM);
+        if let Some(raw) = input {
+            cmd.env(DIM, raw);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(std::env::var_os(DIM), before);
+        assert!(out.status.success(), "{out:?}");
+        // A filter that matches no tests also exits successfully.
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let count = stdout.lines().filter(|&line| line == receipt).count();
+        assert_eq!(count, 1, "child confirmation for {case}: {out:?}");
     }
 
-    /// LATTICE_EMBED_DIM=1024 → with_model_from_env stores output_dim=Some(1024).
-    #[test]
-    fn test_with_model_from_env_dim_1024() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialised by ENV_MUTEX.
-        unsafe { std::env::set_var("LATTICE_EMBED_DIM", "1024") };
-        let result = NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding4B);
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        let svc = result.unwrap();
-        let cfg = svc.model_config(EmbeddingModel::Qwen3Embedding4B);
-        assert_eq!(cfg.output_dim, Some(1024));
-        assert_eq!(cfg.dimensions(), 1024);
+    macro_rules! dimension_test {
+        ($name:ident, $raw:expr, $model:ident, $expected:pat) => {
+            #[test]
+            fn $name() {
+                with_dimension(stringify!($name), $raw, || {
+                    let model = EmbeddingModel::$model;
+                    let actual =
+                        NativeEmbeddingService::with_model_from_env(model).map(|service| {
+                            let cfg = service.model_config(model);
+                            (cfg.output_dim, cfg.dimensions())
+                        });
+                    assert!(matches!(actual, $expected), "{actual:?}");
+                });
+            }
+        };
     }
 
-    /// LATTICE_EMBED_DIM=512 → Qwen3Embedding0_6B works (512 < 1024 native).
-    #[test]
-    fn test_with_model_from_env_qwen_06b_dim_512() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialised by ENV_MUTEX.
-        unsafe { std::env::set_var("LATTICE_EMBED_DIM", "512") };
-        let result =
-            NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding0_6B);
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        let svc = result.unwrap();
-        let cfg = svc.model_config(EmbeddingModel::Qwen3Embedding0_6B);
-        assert_eq!(cfg.output_dim, Some(512));
-        assert_eq!(cfg.dimensions(), 512);
-    }
-
-    /// LATTICE_EMBED_DIM=not_a_number → error.
-    #[test]
-    fn test_with_model_from_env_invalid_value_returns_error() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialised by ENV_MUTEX.
-        unsafe { std::env::set_var("LATTICE_EMBED_DIM", "not_a_number") };
-        let result = NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding4B);
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        assert!(result.is_err(), "non-numeric LATTICE_EMBED_DIM must fail");
-    }
-
-    /// LATTICE_EMBED_DIM=16 → error because 16 < MIN_MRL_OUTPUT_DIM (32).
-    #[test]
-    fn test_with_model_from_env_dim_below_minimum_returns_error() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialised by ENV_MUTEX.
-        unsafe { std::env::set_var("LATTICE_EMBED_DIM", "16") };
-        let result = NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding4B);
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        assert!(result.is_err(), "dim < 32 must be rejected");
-    }
-
-    /// LATTICE_EMBED_DIM=9999 → error because 9999 > 2560 (native dim for 4B).
-    #[test]
-    fn test_with_model_from_env_dim_above_native_returns_error() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialised by ENV_MUTEX.
-        unsafe { std::env::set_var("LATTICE_EMBED_DIM", "9999") };
-        let result = NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding4B);
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        assert!(result.is_err(), "dim > native must be rejected");
-    }
-
-    /// LATTICE_EMBED_DIM="" (empty string) → treated as absent → native dim.
-    #[test]
-    fn test_with_model_from_env_empty_string_treated_as_absent() {
-        let _g = ENV_MUTEX.lock().unwrap();
-        // SAFETY: serialised by ENV_MUTEX.
-        unsafe { std::env::set_var("LATTICE_EMBED_DIM", "") };
-        let result = NativeEmbeddingService::with_model_from_env(EmbeddingModel::Qwen3Embedding4B);
-        unsafe { std::env::remove_var("LATTICE_EMBED_DIM") };
-        let svc = result.unwrap();
-        assert_eq!(
-            svc.model_config(EmbeddingModel::Qwen3Embedding4B)
-                .output_dim,
-            None
-        );
-    }
+    dimension_test!(
+        test_with_model_from_env_absent_returns_native_dim,
+        None,
+        Qwen3Embedding4B,
+        Ok((None, 2560))
+    );
+    dimension_test!(
+        test_with_model_from_env_dim_1024,
+        Some("1024"),
+        Qwen3Embedding4B,
+        Ok((Some(1024), 1024))
+    );
+    dimension_test!(
+        test_with_model_from_env_qwen_06b_dim_512,
+        Some("512"),
+        Qwen3Embedding0_6B,
+        Ok((Some(512), 512))
+    );
+    dimension_test!(
+        test_with_model_from_env_invalid_value_returns_error,
+        Some("not_a_number"),
+        Qwen3Embedding4B,
+        Err(EmbedError::InvalidInput(_))
+    );
+    dimension_test!(
+        test_with_model_from_env_dim_below_minimum_returns_error,
+        Some("16"),
+        Qwen3Embedding4B,
+        Err(EmbedError::InvalidInput(_))
+    );
+    dimension_test!(
+        test_with_model_from_env_dim_above_native_returns_error,
+        Some("9999"),
+        Qwen3Embedding4B,
+        Err(EmbedError::InvalidInput(_))
+    );
+    dimension_test!(
+        test_with_model_from_env_empty_string_treated_as_absent,
+        Some(""),
+        Qwen3Embedding4B,
+        Ok((None, 2560))
+    );
 
     /// embed() must return an error when the requested model differs from the loaded one.
     #[tokio::test]

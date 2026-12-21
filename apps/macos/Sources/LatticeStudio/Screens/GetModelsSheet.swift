@@ -11,6 +11,25 @@ struct GetModelsSheet: View {
         case all = "All models", chat = "Chat", embed = "Embed", local = "On this Mac"
     }
 
+    /// Every word of the query must appear in `terms`; a word ending in "s" also matches without it.
+    nonisolated static func matches(_ query: String, _ terms: String) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).allSatisfy { word in
+            terms.localizedCaseInsensitiveContains(String(word))
+                || (word.count > 3 && word.lowercased().hasSuffix("s")
+                    && terms.localizedCaseInsensitiveContains(String(word.dropLast())))
+        }
+    }
+
+    nonisolated static func terms(_ entry: CuratedModel) -> String {
+        ([entry.repo, entry.title, entry.detail] + entry.taskWords).joined(separator: " ")
+    }
+
+    nonisolated static func terms(_ model: ModelInfo) -> String {
+        let entry = model.catalogEntry
+        return ([model.name, model.format.rawValue, entry?.repo ?? "", entry?.title ?? "", entry?.detail ?? ""]
+            + model.taskWords).joined(separator: " ")
+    }
+
     var offline = offlineMode(ProcessInfo.processInfo.environment["LATTICE_OFFLINE"])
 
     static func offlineMode(_ value: String?) -> Bool {
@@ -24,58 +43,51 @@ struct GetModelsSheet: View {
         var id: String { model.id }
     }
 
-    private static let actions = Screen.allCases.map(\.rawValue) + ["compare", "image", "encoder", "host", "embeddings"]
-    private static let byName = Dictionary(uniqueKeysWithValues: curatedCatalog.map { ($0.id, $0) })
+    private static let actions = Set(curatedCatalog.flatMap(\.taskWords) + ["inspect"])
 
     static func search(_ query: String, in models: [ModelInfo], filter: Filter = .all)
         -> (local: [LocalMatch], catalog: [CuratedModel]) {
         let words = query.split(whereSeparator: \.isWhitespace).map { word in
-            let key = word.lowercased()
-            return (text: String(word), key: key, prefixes: key.count == 1 ? [] : actions.filter { $0.hasPrefix(key) })
+            var key = word.lowercased()
+            if key.hasSuffix("s"), actions.contains(String(key.dropLast())) { key.removeLast() }
+            let prefixes = actions.filter { key.count > 1 && $0.hasPrefix(key) }
+            return (text: String(word), key: key, prefixes: prefixes)
         }
         let serving = words.contains { $0.key == "serve" }
 
-        func matches(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
+        func includes(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
             let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
-            let embedding = task == .embed
             guard filter == .all || filter == .local || (filter == .embed ? task == .embed : task == .chat) else { return false }
             if words.isEmpty { return true }
-            let images = model.map { $0.imageEncoder != nil } ?? !embedding
-            lazy var servesText = model?.canServeEmbeddings ?? (entry?.purpose == .bert)
-            lazy var encoder = model?.canEmbedText ?? embedding
-            lazy var text = [model?.name, model?.format.rawValue, entry?.title, entry?.detail,
-                             entry?.source == nil ? nil : entry?.repo].compactMap { $0 }.joined(separator: " ")
-            func supports(_ key: String) -> Bool? {
+            let available = model?.taskWords ?? entry?.taskWords ?? []
+            lazy var text = model.map { terms($0) } ?? entry.map { terms($0) } ?? ""
+            func supports(_ key: String) -> Bool {
                 switch key {
-                case "chat", "host": model?.canServe ?? !embedding
-                case "train": model?.canTrain ?? !embedding
-                case "quantize": !embedding && (model?.format ?? .bf16) == .bf16
-                case "serve": (model?.canServe ?? !embedding) || servesText
-                case "encoder", "text": encoder
-                case "image", "images": !serving && images
-                case "embed", "embedding", "embeddings", "compare", "comparison":
-                    serving ? servesText : images || encoder
                 case "inspect": true
-                default: nil
+                case "encoder": available.contains("text")
+                case "image": !serving && available.contains(key)
+                case "embed", "embedding", "compare", "comparison":
+                    serving ? available.contains("encoder") : available.contains("compare")
+                default: available.contains(key)
                 }
             }
             return words.allSatisfy { word in
-                if let supported = supports(word.key) { return supported }
-                return word.prefixes.contains { supports($0) == true } || text.localizedCaseInsensitiveContains(word.text)
+                if actions.contains(word.key) { return supports(word.key) }
+                return word.prefixes.contains(where: supports) || matches(word.text, text)
             }
         }
 
         let local = models.compactMap { model -> LocalMatch? in
-            let entry = byName[model.name].flatMap { model.libraryTask == $0.libraryTask ? $0 : nil }
-            return matches(entry, model) ? LocalMatch(model: model, entry: entry) : nil
+            let entry = model.catalogEntry
+            return includes(entry, model) ? LocalMatch(model: model, entry: entry) : nil
         }.sorted {
             let a = $0.model, b = $1.model
             if a.isEmbedding != b.isEmbedding { return !a.isEmbedding }
             return (a.sizeBytes, a.name) < (b.sizeBytes, b.name)
         }
         if filter == .local { return (local, []) }
-        let present = Set(models.map(\.name))
-        return (local, curatedCatalog.filter { !present.contains($0.id) && matches($0) })
+        let present = Set(models.map { $0.name.lowercased() })
+        return (local, curatedCatalog.filter { !present.contains($0.id) && includes($0) })
     }
 
     var body: some View {

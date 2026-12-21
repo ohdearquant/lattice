@@ -228,6 +228,7 @@ pub struct NativeEmbeddingService {
     identity_mode: IdentityMode,
     initialization_started: AtomicBool,
     model_directory: Option<std::path::PathBuf>,
+    restore_saved_embeddings: bool,
 }
 
 impl Default for NativeEmbeddingService {
@@ -268,6 +269,35 @@ impl NativeEmbeddingService {
         Self::from_config(ModelConfig::new(model_type))
     }
 
+    /// **Unstable**: lazily load the requested model from this exact directory.
+    ///
+    /// Construction skips environment lookup. Qwen can still restore saved
+    /// embeddings for the checkpoint revision, but never a legacy cache.
+    pub fn with_model_directory(
+        model: EmbeddingModel,
+        directory: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            model_directory: Some(directory.into()),
+            ..Self::with_model(model)
+        }
+    }
+
+    /// **Unstable**: skip persistent Qwen cache restoration on load.
+    ///
+    /// In-memory reuse and explicit [`Self::save_cache`] remain available.
+    /// Returns [`EmbedError::InvalidInput`] if loading has started, even if
+    /// the caller cancelled its wait or loading failed.
+    pub fn without_saved_embeddings(mut self) -> Result<Self> {
+        if self.initialization_started.load(Ordering::Acquire) || self.model.get().is_some() {
+            return Err(EmbedError::InvalidInput(
+                "saved embeddings must be disabled before loading".into(),
+            ));
+        }
+        self.restore_saved_embeddings = false;
+        Ok(self)
+    }
+
     fn from_config(model_config: ModelConfig) -> Self {
         Self {
             model: Arc::new(OnceLock::new()),
@@ -275,6 +305,7 @@ impl NativeEmbeddingService {
             identity_mode: IdentityMode::Full,
             initialization_started: AtomicBool::new(false),
             model_directory: None,
+            restore_saved_embeddings: true,
         }
     }
 
@@ -355,11 +386,17 @@ impl NativeEmbeddingService {
         let model_config = self.model_config;
         let identity_mode = self.identity_mode;
         let model_directory = self.model_directory.clone();
+        let restore_saved_embeddings = self.restore_saved_embeddings;
 
         tokio::task::spawn_blocking(move || {
             // Serialize initialization on the blocking thread pool.
             model_lock.get_or_init(|| {
-                load_model_sync(model_config, identity_mode, model_directory.as_deref())
+                load_model_sync(
+                    model_config,
+                    identity_mode,
+                    model_directory.as_deref(),
+                    restore_saved_embeddings,
+                )
             });
         })
         .await
@@ -445,7 +482,14 @@ fn load_model_sync(
     model_config: ModelConfig,
     mode: IdentityMode,
     directory: Option<&std::path::Path>,
+    restore_saved_embeddings: bool,
 ) -> std::result::Result<LoadedModel, String> {
+    if matches!(
+        model_config.model,
+        EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B
+    ) {
+        return load_qwen_model(model_config, mode, directory, restore_saved_embeddings);
+    }
     load_model_sync_with_bert_acquisition(
         model_config,
         mode,
@@ -554,9 +598,6 @@ fn load_model_sync_with_bert_acquisition(
                 identity,
             })
         }
-        EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B => {
-            load_qwen_model(model_config, mode, directory)
-        }
         EmbeddingModel::EmbeddingGemma2 => {
             load_embeddinggemma2_model(model_config, mode, directory)
         }
@@ -568,6 +609,7 @@ fn load_qwen_model(
     model_config: ModelConfig,
     mode: IdentityMode,
     directory: Option<&std::path::Path>,
+    restore_saved_embeddings: bool,
 ) -> std::result::Result<LoadedModel, String> {
     model_config.validate().map_err(|e| e.to_string())?;
     let model_type = model_config.model;
@@ -588,17 +630,31 @@ fn load_qwen_model(
     }
     .map_err(|e| e.to_string())?;
     model.set_output_dim(model_config.output_dim);
+    if restore_saved_embeddings {
+        restore_qwen_cache(
+            &model,
+            &model_name,
+            allow_legacy_cache(directory, env_override),
+        );
+    }
+    let identity = identity::identify_qwen(&model, model_type, mode);
+    Ok(LoadedModel::Qwen {
+        model: Arc::new(model),
+        identity,
+    })
+}
+
+fn restore_qwen_cache(model: &QwenModel, model_name: &str, managed: bool) {
     let config = model.effective_inference_config();
     match qwen_persistent_cache_path(
-        &model_name,
+        model_name,
         model.dimensions(),
         &config.base_model_rev,
         &config.tokenizer_rev,
     ) {
         Ok(cache_path) => {
-            let managed = allow_legacy_cache(directory, env_override);
             let legacy =
-                managed.then(|| legacy_embedding_cache_path(&model_name, model.dimensions()));
+                managed.then(|| legacy_embedding_cache_path(model_name, model.dimensions()));
             match restore_embedding_cache(&cache_path, legacy.as_deref(), |path| {
                 model.cache_load(path)
             }) {
@@ -619,11 +675,6 @@ fn load_qwen_model(
         }
         Err(reason) => warn!("persistent Qwen cache not restored: {reason}"),
     }
-    let identity = identity::identify_qwen(&model, model_type, mode);
-    Ok(LoadedModel::Qwen {
-        model: Arc::new(model),
-        identity,
-    })
 }
 
 fn load_embeddinggemma2_model(
@@ -870,7 +921,7 @@ impl EmbeddingService for NativeEmbeddingService {
     }
 
     fn supports_model(&self, model: EmbeddingModel) -> bool {
-        model == self.model_config.model
+        model == self.model_config.model && model.is_local()
     }
 
     fn name(&self) -> &'static str {
@@ -885,6 +936,136 @@ mod pooling_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod qwen_fixture {
+        include!("native/identity/qwen_fixture.rs");
+    }
+
+    fn assert_restore_frozen(service: NativeEmbeddingService) {
+        assert!(matches!(
+            service.without_saved_embeddings(),
+            Err(EmbedError::InvalidInput(message)) if message == "saved embeddings must be disabled before loading"
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_directory_can_skip_saved_qwen_embeddings() {
+        const CHILD: &str = "LATTICE_SAVED_EMBEDDINGS_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD) else {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().to_str().unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("explicit_directory_can_skip_saved_qwen_embeddings")
+                .env(CHILD, home)
+                .env("HOME", home)
+                .env("LATTICE_NO_GPU", "1")
+                .env("LATTICE_QWEN_MODEL_DIR", root.path().join("missing"))
+                .env("LATTICE_MODEL_CACHE", root.path().join("unrelated"))
+                .env(LATTICE_EMBED_DIM, "invalid")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return;
+        };
+        assert_eq!(std::env::var_os("HOME"), Some(home));
+
+        let model = EmbeddingModel::Qwen3Embedding0_6B;
+        let original = tempfile::tempdir().unwrap();
+        let swapped = tempfile::tempdir().unwrap();
+        // Keep the cache key fixed while changing the expected forward result.
+        for (dir, swap) in [(original.path(), false), (swapped.path(), true)] {
+            qwen_fixture::checkpoint(dir, swap);
+            std::fs::write(
+                dir.join("inference_config.json"),
+                br#"{"eos_token_id":3,"base_model_rev":"fixture","tokenizer_rev":"fixture"}"#,
+            )
+            .unwrap();
+        }
+        let input = ["a".to_owned()];
+        let seed = NativeEmbeddingService::with_model_directory(model, original.path());
+        let saved = seed.embed(&input, model).await.unwrap();
+        assert_eq!(seed.save_cache().unwrap(), 1);
+        let open = || NativeEmbeddingService::with_model_directory(model, swapped.path());
+        let restored = open();
+        restored.ensure_loaded().await.unwrap();
+        assert_eq!(restored.cache_size(), 1);
+        assert_eq!(restored.embed(&input, model).await.unwrap(), saved);
+        assert_restore_frozen(restored);
+
+        let fresh = open().without_saved_embeddings().unwrap();
+        fresh.ensure_loaded().await.unwrap();
+        assert_eq!(fresh.cache_size(), 0);
+        let computed = fresh.embed(&input, model).await.unwrap();
+        assert_eq!(computed[0].len(), 32);
+        assert!(computed[0].iter().all(|x| x.is_finite()));
+        assert_ne!(computed, saved);
+        assert_eq!(fresh.cache_size(), 1);
+
+        let name = model.to_string();
+        let current = embedding_cache_path(&name, 32, "fixture");
+        std::fs::rename(&current, legacy_embedding_cache_path(&name, 32)).unwrap();
+        let explicit = open();
+        explicit.ensure_loaded().await.unwrap();
+        assert_eq!(explicit.cache_size(), 0);
+        assert_eq!(explicit.embed(&input, model).await.unwrap(), computed);
+        assert!(!current.exists());
+        assert_eq!(fresh.save_cache().unwrap(), 1);
+    }
+
+    #[test]
+    fn saved_embeddings_freeze_after_cancelled_load() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        ready.recv().unwrap();
+
+        let empty = tempfile::tempdir().unwrap();
+        let service = NativeEmbeddingService::with_model_directory(
+            EmbeddingModel::Qwen3Embedding0_6B,
+            empty.path(),
+        );
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = service.ensure_loaded() => panic!("load should still be queued"),
+                _ = std::future::ready(()) => {}
+            }
+        });
+        assert!(service.model.get().is_none());
+        assert_restore_frozen(service);
+        release.send(()).unwrap();
+        runtime.block_on(blocker).unwrap();
+        drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn saved_embeddings_freeze_after_load_failure_or_a_filled_cell() {
+        let empty = tempfile::tempdir().unwrap();
+        let failed = NativeEmbeddingService::with_model_directory(
+            EmbeddingModel::Qwen3Embedding0_6B,
+            empty.path(),
+        );
+        assert!(matches!(
+            failed.ensure_loaded().await,
+            Err(EmbedError::ModelInitialization(_))
+        ));
+        assert_restore_frozen(failed);
+
+        let service = NativeEmbeddingService::new();
+        assert!(service.model.set(Err("failed load".into())).is_ok());
+        assert_restore_frozen(service);
+    }
 
     #[test]
     fn snapshot_paths_prefer_explicit_directories_over_the_cache() {

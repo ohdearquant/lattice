@@ -132,3 +132,38 @@ fn baseline_update_refuses_environment_enforcement() {
             .contains("--update-baseline cannot be combined with --enforce")
     );
 }
+
+#[path = "../src/service/native/identity/qwen_fixture.rs"]
+mod qwen_fixture;
+
+#[test]
+fn sharded_qwen_drift_checks_the_selected_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("qwen3-embedding-4b");
+    std::fs::create_dir(&dir).unwrap();
+    qwen_fixture::checkpoint(&dir, false);
+    std::fs::write(
+        root.path().join("qwen3_embedding_4b.json"),
+        br#"{"model":"qwen3-embedding-4b","texts":["a"],"embeddings":[]}"#,
+    )
+    .unwrap();
+
+    let run = |flag: &str, code| {
+        let output = drift_command(root.path())
+            .env("HOME", root.path())
+            .env("LATTICE_DRIFT_BASELINE_DIR", root.path())
+            .env("LATTICE_NO_GPU", "1")
+            .env("LATTICE_OFFLINE", "1")
+            .env_remove("LATTICE_DRIFT_GATE_ENFORCE")
+            .env_remove("LATTICE_QWEN_MODEL_DIR")
+            .args(["--model", "qwen3-embedding-4b", flag])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        json_event(&output.stdout)
+    };
+    assert_eq!(run("--update-baseline", 0)["updated"], 1);
+    assert_eq!(run("--enforce", 0)["checked"], 1);
+    qwen_fixture::checkpoint(&dir, true);
+    assert_eq!(run("--enforce", 1)["results"][0]["verdict"], "drift");
+}

@@ -353,10 +353,16 @@ struct GenConfig {
 
     var weightsLabel: String { adapter.map { "LoRA · " + $0.name } ?? "Base" }
 
-    func adapterError(in models: [ModelInfo]) -> String? {
-        if let dir = modelDir,
-           models.contains(where: { $0.format == .inkling && $0.id == dir.path }) || LatticeBridge.isInkling(in: dir) {
-            return "Studio can only inspect Inkling 2. For safetensors, use lattice serve on CPU."
+    func launchError(in models: [ModelInfo]) -> String? {
+        adapterError(in: models, includeTextTower: true)
+    }
+
+    func adapterError(in models: [ModelInfo], includeTextTower: Bool = false) -> String? {
+        if let dir = modelDir {
+            if let refusal = LatticeBridge.generationRefusal(for: dir, includeTextTower: includeTextTower) { return refusal }
+            if models.contains(where: { $0.format == .inkling && $0.id == dir.path }) {
+                return "Studio can only inspect Inkling 2. For safetensors, use lattice serve on CPU."
+            }
         }
         guard let adapter else { return nil }
         let name = adapter.weightFile?.lastPathComponent ?? adapter.name
@@ -463,6 +469,7 @@ struct EvalConfig {
 /// Configuration for `embed` (batch text or image embedding with cosine similarity report).
 ///
 /// `--json` is always appended to emit the structured `@@lattice embed_done` event.
+/// Text runs request token counts when the engine advertises support.
 ///
 /// Image mode takes the original model directory. Gemma also requires its model identifier.
 struct EmbedConfig: Equatable {
@@ -527,17 +534,17 @@ struct EmbedConfig: Equatable {
         } else if !(texts + [prompt]).allSatisfy({ $0.utf8.allSatisfy { $0 < 128 } }) {
             throw InputError(errorDescription: "Update the embed tool to compare this text without changing it.")
         }
-        spec.arguments += arguments(useJSON: help.inputJSON)
-        if imageEncoder == nil, help.tokenCounts { spec.arguments.append("--token-counts") }
+        spec.arguments += arguments(useJSON: help.inputJSON, tokenCounts: help.tokenCounts)
         return spec
     }
 
-    var args: [String] { arguments(useJSON: false) }
+    var args: [String] { arguments(useJSON: false, tokenCounts: true) }
 
-    private func arguments(useJSON: Bool) -> [String] {
+    private func arguments(useJSON: Bool, tokenCounts: Bool) -> [String] {
         guard let imageEncoder else {
             let input = useJSON ? ["--input-json"] : texts.flatMap { ["--text", $0] }
-            return ["--model", model] + input + ["--json"]
+            let output = tokenCounts ? ["--json", "--token-counts"] : ["--json"]
+            return ["--model", model] + input + output
         }
         let files = images.flatMap { ["--image", $0.path] }
         let dir = ["--vision-model-dir", folder.path]
@@ -574,7 +581,7 @@ struct EmbedConfig: Equatable {
         return nil
     }
 
-    func accepts(_ result: LatticeEvent.EmbedDone) -> Bool {
+    func accepts(_ result: LatticeEvent.EmbedDone, requiringTokenCounts: Bool = true) -> Bool {
         let count = labels.count
         guard inputError == nil, result.count == count, result.dims > 0,
               imageEncoder != .gemma || result.space == ["status": "unavailable"],
@@ -586,9 +593,27 @@ struct EmbedConfig: Equatable {
         if let counts = result.token_counts {
             guard imageEncoder == nil, counts.count == count,
                   counts.allSatisfy({ $0.embedded > 0 && $0.embedded <= $0.before_truncation }) else { return false }
+        } else if imageEncoder == nil && requiringTokenCounts {
+            return false
         }
         return matrix.allSatisfy { $0.count == count && $0.allSatisfy { abs($0) <= 1.0001 } }
             && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
+    }
+
+    /// Names the texts the engine cut to the model's length limit, or nil when every text was embedded whole.
+    func truncationNotice(_ result: LatticeEvent.EmbedDone) -> String? {
+        guard imageEncoder == nil, let counts = result.token_counts, counts.count == labels.count else { return nil }
+        let cut = counts.indices.filter { counts[$0].embedded < counts[$0].before_truncation }
+        guard !cut.isEmpty else { return nil }
+        let limits = Set(cut.map { counts[$0].embedded })
+        if labels.count == 1 {
+            return "This text was cut to \(counts[0].embedded) tokens. Text beyond that limit isn't part of the embedding."
+        }
+        let names = cut.map { String($0 + 1) }
+        let list = names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        let subject = cut.count == 1 ? "Item \(list) was" : "Items \(list) were"
+        let limit = limits.count == 1 ? limits.first.map { "\($0) tokens" } : nil
+        return "\(subject) cut to \(limit ?? "the model's length limit"). Text beyond that limit didn't count toward these scores."
     }
 }
 
@@ -600,9 +625,16 @@ struct EmbedConfig: Equatable {
 /// on stdout, then exits 0 (success) or 1 (failure). No `--text` is needed.
 struct DownloadConfig {
     var canonicalName: String
+    /// The library folder Studio scans. The engine starts in another directory, so a relative
+    /// `LATTICE_MODEL_CACHE` would resolve to a different folder there.
+    var cache: URL = LatticeBridge.modelCacheDir
 
     var args: [String] {
         ["--model", canonicalName, "--download-only", "--json"]
+    }
+
+    var environment: [String: String] {
+        ["LATTICE_MODEL_CACHE": cache.absoluteURL.path]
     }
 
     func failure(_ receipt: LatticeEvent.DownloadDone?, exit: Int32) -> String? {
@@ -718,6 +750,8 @@ extension AppStore {
                     guard !run.cancelled else { throw CancellationError() }
                     let spec = try await config.prepare(base)
                     if !run.cancelled {
+                        // Only the negotiated flag can follow --json. Text arguments may themselves look like flags.
+                        run.expectsTokenCounts = spec.arguments.last == "--token-counts"
                         launch(.embed, args: spec.arguments, kind: .embed,
                                model: config.model, prepared: run, resolved: spec)
                         if run.status != .failed { return }
@@ -751,7 +785,7 @@ extension AppStore {
             if self.downloadErrors[id] == nil { self.refreshModels() }
         }
         do {
-            try transfer.start(spec, env: ["LATTICE_MODEL_CACHE": modelCachePath])
+            try transfer.start(spec, env: config.environment)
             downloads[id] = transfer
         } catch {
             downloadErrors[id] = error.localizedDescription
@@ -786,7 +820,7 @@ extension AppStore {
     func runGenerate(_ config: GenConfig) -> LiveRun {
         let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
         let modelName = config.modelDir?.lastPathComponent ?? config.model ?? binary.binName
-        if let error = config.adapterError(in: models) {
+        if let error = config.launchError(in: models) {
             let run = LiveRun(kind: .chat, modelName: modelName)
             run.status = .failed
             run.failureReason = error

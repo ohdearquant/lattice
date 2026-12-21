@@ -321,8 +321,8 @@ following 13 groups require explicit dispositions:
 | E7    | Pooled serving trait/handles in `crates/serve/src/serving_embeddings.rs` | Propagate the same identity through this abstraction independently of the embed trait. Loader format and dimensions are insufficient.                                                     |
 | E8    | Text serving trait/handles in `crates/serve/src/serving_embeddings.rs`   | Propagate the same identity through the separate text abstraction and its handles.                                                                                                        |
 | E9    | `serving_provider/providers/qwen/embedding.rs`                           | Cover directory/preloaded provenance, actual context/tokenizer cap and per-call pooling/fallback policy using the shared codec.                                                           |
-| E10   | Pooled HTTP in `serve/embeddings.rs`, `bin/lattice/serve.rs`             | Resolve default `mean_visual` and supported overrides first; derive identity from the service/request policy rather than echoed labels. Exact additive transport shape remains OPEN.      |
-| E11   | Text HTTP in `serve/embeddings.rs`, `bin/lattice_serve/main.rs`          | Cover distinct DTO, handler and construction arms. Unsupported dimensions stay rejected; ignored user/label metadata cannot forge identity.                                               |
+| E10   | Pooled HTTP in `serve/embeddings.rs`, `bin/lattice/serve.rs`             | Resolve default `mean_visual` and supported overrides first; derive identity from the service/request policy rather than echoed labels. Transport shape is in E10 and E11 below.          |
+| E11   | Text HTTP in `serve/embeddings.rs`, `bin/lattice_serve/main.rs`          | Cover distinct DTO, handler and construction arms. Unsupported dimensions stay rejected; ignored user/label metadata cannot forge identity. See E10 and E11 below.                        |
 | E12   | Direct family, forward and vision APIs                                   | OPEN declaration/configuration/report population. Account for all public embedding producers and any formats outside the safetensors recipe before claiming completion.                   |
 | E13   | Remote and third-party producers                                         | Explicit Unavailable unless an authoritative recipe can be established. Aliases, dimensions and shared sentinels are insufficient.                                                        |
 
@@ -429,6 +429,86 @@ loaded tokenizer's `embedding_settings()`, refreshed after a cap change.
 | `normalizer.kind`, `normalizer.i.kind`                                         | 3       | When a Unigram normalizer exists, `precompiled-sequence-v1` and each ordered step's `precompiled`, `replace-string` or `replace-regex`                               |
 | `normalizer.i.charsmap_sha256`, `normalizer.i.pattern`, `normalizer.i.content` | 3       | Unigram precompiled map digest or the replacement step's pattern and replacement text                                                                                |
 
+### E8 directory BERT text embeddings
+
+The text serving route accepts raw Generic strings. Use `bert-directory-generic-v1`
+with output revision `bert-native-output-v2`. This route claims no equality with
+`bert-bytes-generic-v1` or any registry family, even for the same files. A registry
+checkpoint served here remains Generic regardless of its name.
+
+Use the [E4 effective fields](#effective-fields-for-bert-bytes-generic-v1) with the
+resolved directory tokenizer and pooling. Keep all three role prefixes empty and
+`role.compatibility` set to `generic-unprefixed;text-only`. The directory basename
+can affect only the default pool. Apply any explicit override before recording the
+pool. Never hash the basename. With identical bytes and settings, different names
+that resolve to the same pool give the same ID. A change of pool changes the ID.
+
+Use `config.json` and `model.safetensors` for the model artifacts. Label each
+recorded tokenizer input `read.<index>/<filename>` in zero-based read order.
+Include length probes and repeated reads, even when the tokenizer also reads
+`config.json`. Record the selected parser in `tokenizer.format`. Directory loaders
+also support `wordpiece-vocab-txt`, `bpe-vocab-json`, `bpe-vocab-txt` and
+`sentencepiece-model`.
+
+`TextEmbeddingPlan::load()` keeps its cost. `load_identified()` reads the weights
+once more for Full evidence from the same open backing used to assemble the model.
+Never reopen the file by path for this pass. As D1 states, this pass does not guard
+against in-place modification of the open file.
+Bind one ID at load. A cloned handle retains that binding across path replacement.
+`TextEmbeddingHandle::encode_batch_identified` returns the ordered vectors from one
+batch call and one space identity.
+
+E8 narrows D5's per-vector reporting to one `Option<Backend>` per batch because
+all vectors in a call share the CPU backend of the directory loader. Return
+`Some(Backend::Cpu)` for a nonempty batch and `None` for an empty batch. A loader
+that can mix backends within a call must change this result shape before it ships.
+Keep the backend out of the ID.
+
+An ordinary load, missing evidence (including inferred config) or an empty result
+gives `Unavailable`. Propagate load, descriptor and inference errors. Share one BERT
+descriptor builder with native and E4 producers. Preserve their existing IDs and
+output revisions. The HTTP contract remains a separate decision.
+
+### E10 and E11 HTTP embedding identity
+
+On `lattice serve` and `lattice_serve`, `--embedding-identity` requests Full evidence at
+the selected embedding model's single load. Preserve ordinary startup cost without
+the flag and existing model selection and failure behavior with it.
+
+For `POST /v1/embeddings`, the operator flag alone changes no response bytes.
+A client opts in with one `Lattice-Embedding-Identity: v1` header. The name is
+case-insensitive. The sole accepted value is the case-sensitive ASCII token `v1`
+after HTTP whitespace handling. Reject empty, repeated, comma-joined or other
+values, including `v2`. A future server must answer a v1 request with v1 or
+reject it with 400. Never substitute another version. A missing field from an
+older server supplies no evidence.
+
+Preserve this order, stopping at the first error.
+
+1. Any deployment authentication runs upstream. Neither handler adds an auth check.
+2. Check content type, bounded body read and JSON decoding with the existing schemas.
+3. E10 resolves pooling (default `mean_visual` or explicit `mean_visual` or
+   `last_token`), normalizes input and checks for a loaded embedder. E11 checks
+   unsupported parameters including dimensions, parses text input, requires a
+   loaded embedder, checks the model name, then the item and total token limits.
+4. Validate the optional header. A malformed, duplicate or unsupported value
+   returns HTTP 400 `invalid_request` before taking an embedding permit.
+5. Admit work as today. E10 keeps its aggregate and per-item token checks inside
+   the admitted job. Preserve permits, error mapping, usage and request events.
+
+Without the header keep ordinary output byte-for-byte. With it, each successful
+`data[i]` adds E6's `space` object (known Full v1 ID or explicit `unavailable`)
+and, when reported, `backend` (`cpu` or `metal`) for the actual execution,
+including vision fallback. Preserve row order, indices, vectors and existing
+response fields. E10 binds each text or image row to its own E7 result under
+the resolved pooling. E11 binds each row to the one E8 batch after checking
+the count. Make no batch-level claim. Model labels and user metadata cannot
+supply evidence. Ordinary loads always answer `unavailable` under the header.
+Never reload, look up a path after encoding, run a second forward or return
+partial success.
+
+D9's separate plain-array CLI in `bin/lattice/embed.rs` is outside E10 and E11.
+
 ### D8: independent codec controls and successful-load controls
 
 Implementation validation must distinguish these witnesses:
@@ -501,12 +581,25 @@ pairs during rollback. Unsupported schemas and modes remain unsupported.
   when practical comparability is unchanged.
 - Header opt-in trades away detection of header-preserving weight-value edits.
 - Strict consumers refuse Unavailable results, including otherwise usable opaque producers.
-- Full content hashing adds load cost. Measured for BGE-small-en-v1.5 on an x86-64 Linux host
-  (Intel i9-13900HX): one SHA-256 over the 133,466,304-byte `model.safetensors` per load adds
-  about 46 ms (median 126 ms to 172 ms for a load plus one short embed through the `embed` CLI,
-  10 processes per arm in ABBA order, quiet host). It is paid once per model load, not per
-  embedding, and grows with checkpoint size. Not yet measured: the Apple silicon macOS host,
-  explicit Header, and other model families. No negligible-overhead claim is made.
+- Full content hashing adds load cost. It is paid once per model load, not per embedding, and
+  grows with checkpoint size. Measured:
+  - BGE-small-en-v1.5 on an x86-64 Linux host (Intel i9-13900HX): one SHA-256 over the
+    133,466,304-byte `model.safetensors` per load adds about 46 ms (median 126 ms to 172 ms for
+    a load plus one short embed through the `embed` CLI, 10 processes per arm in ABBA order,
+    quiet host).
+  - Qwen3-Embedding-0.6B on an Apple M4 macOS host, single 1,191,586,416-byte
+    `model.safetensors`: a Full load takes a median 2,395 ms against 384 ms for explicit Header
+    (the `identity_load_time` example timing the load alone, six alternating pairs of fresh
+    processes, idle 93.0% before and 92.2% after). Five Full loads fall between 2,382 ms and
+    2,406 ms; the sixth, 3,815 ms, is the first read of the file after the build. Header loads
+    fall between 382 ms and 388 ms. Header loads this family through the plain loader, so the
+    difference covers the weight digest together with the rest of the Full load report.
+  - On aarch64 the `sha2` 0.10 crate uses its portable implementation unless its `asm` feature
+    is enabled, and this workspace does not enable it; on x86 and x86-64 it selects the SHA
+    extensions at run time when the processor has them. The Apple silicon figure therefore
+    reflects the portable implementation.
+  - Not yet measured: a larger or sharded checkpoint, explicit Header for BGE-small, and other
+    model families. No negligible-overhead claim is made.
 
 ### Risks
 

@@ -122,6 +122,31 @@ pub fn option_scores_from_logits(
     })
 }
 
+/// **Unstable**: the natural-log probability the full-vocabulary softmax of `logits` gives
+/// `target`, the term a continuation score adds once per token.
+///
+/// # Errors
+///
+/// [`InferenceError::InvalidInput`] for a `target` at or beyond `logits.len()`.
+/// [`InferenceError::Inference`] when any value in the row is not finite: every entry enters the
+/// softmax, so one NaN or infinity anywhere makes the probability meaningless.
+pub fn token_log_prob(logits: &[f32], target: u32) -> Result<f64, InferenceError> {
+    let Some(&value) = logits.get(target as usize) else {
+        return Err(InferenceError::InvalidInput(format!(
+            "option scoring: token {target} out of range: the row holds {} logits",
+            logits.len()
+        )));
+    };
+    if let Some((index, &bad)) = logits.iter().enumerate().find(|&(_, v)| !v.is_finite()) {
+        return Err(InferenceError::Inference(format!(
+            "option scoring: logits[{index}]={bad} is not finite"
+        )));
+    }
+    let max = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let sum: f64 = logits.iter().map(|&l| (f64::from(l) - max).exp()).sum();
+    Ok(f64::from(value) - max - sum.ln())
+}
+
 /// **Unstable**: resolve the first `k` option letters (`A`, `B`, ...) to token ids.
 ///
 /// Each letter is encoded on its own with no leading space, which is where a letter lands when it

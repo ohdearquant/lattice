@@ -72,7 +72,10 @@ gate. Every result in
 an informational root is still measured and reported, but excluded from the
 FAIL/WARN verdict. Because the policy is target-wide, demoting the target empties
 the gated set: such a run exits 3 with its rows rendered beside the refusal, and
-never reports a pass. This classifier validates exact target identity; the caller
+never reports a pass. An informational row whose AB/BA order-bias bound exceeds
+the fail margin renders its would-be verdict as NOT MEASURABLE: a gated row with
+that bias suppresses the whole run, and the informational table withholds the
+same claim row by row. This classifier validates exact target identity; the caller
 owns the policy decision to withhold gating authority.
 
 Run provenance is schema-versioned. Version 3 carries all seven checkpoints
@@ -183,6 +186,12 @@ WARN_PCT = 3.0   # CI-lower above this => warning
 FAIL_PCT = 7.0   # CI-lower above this => FAIL
 CELEBRATE_PCT = -3.0  # point estimate below this AND CI-upper<0 => celebrate
 QUICK_UNATTRIBUTABLE = "UNATTRIBUTABLE (quick resolution)"
+# An informational row never votes, so its order bias cannot suppress the run
+# the way a gated row's does. Its would-be verdict is withheld instead when its
+# AB/BA order-bias bound exceeds FAIL_PCT: the two measurement-order strata
+# disagreed by more than the fail margin, so a FAIL, WARN or WIN on that row
+# would present arm-order drift as a source effect (lattice#1837).
+INFO_ORDER_BIAS = "NOT MEASURABLE (order bias)"
 
 EXIT_PASS = 0
 EXIT_REGRESSION = 1
@@ -1716,12 +1725,18 @@ def render_report(results: list[BenchResult], arch: str, target: str | None = No
             )
             for r in info_rows:
                 verdict = r.verdict(resolution)
+                if (
+                    r.order_bias_bound_pct is not None
+                    and r.order_bias_bound_pct > FAIL_PCT
+                ):
+                    verdict = INFO_ORDER_BIAS
                 icon = {
                     "FAIL": "❌",
                     "WARN": "⚠",
                     QUICK_UNATTRIBUTABLE: "◻",
                     "WIN": "🚀",
                     "PASS": "✅",
+                    INFO_ORDER_BIAS: "⏸",
                 }[verdict]
                 bias_cell = (
                     f"| {r.order_bias_bound_pct:+.2f}% "

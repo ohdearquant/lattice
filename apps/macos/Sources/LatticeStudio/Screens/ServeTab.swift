@@ -292,29 +292,33 @@ struct ServeTab: View {
     }
 
     private func logRowView(_ entry: ServeLogEntry) -> some View {
-        let request = entry.request
-        let durStr: String = request.dur_ms < 1_000
-            ? "\(Int(request.dur_ms))ms"
-            : String(format: "%.1fs", request.dur_ms / 1_000)
+        let durStr: String = entry.durMs < 1_000
+            ? "\(Int(entry.durMs))ms"
+            : String(format: "%.1fs", entry.durMs / 1_000)
+        let statusColor: Color = (200..<300).contains(entry.status)
+            ? Theme.Palette.success
+            : Theme.Palette.crimson
+        let methodColor: Color = entry.method == "GET"
+            ? Theme.Palette.textSecondary
+            : Theme.Palette.signal
         let tokens = entry.tokenDisplay
-        let success = (200..<300).contains(request.status)
 
         return HStack(spacing: 0) {
             Text(entry.clock)
                 .frame(width: 64, alignment: .leading)
                 .foregroundStyle(Theme.Palette.textTertiary)
-            Text(request.method)
+            Text(entry.method)
                 .frame(width: 62, alignment: .leading)
-                .foregroundStyle(request.method == "GET" ? Theme.Palette.textSecondary : Theme.Palette.signal)
-            Text(request.route)
-                .help(request.route)
+                .foregroundStyle(methodColor)
+            Text(entry.route)
+                .help(entry.route)
                 .frame(minWidth: 86, maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(Theme.Palette.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Text("\(request.status)")
+            Text("\(entry.status)")
                 .frame(width: 48, alignment: .trailing)
-                .foregroundStyle(success ? Theme.Palette.success : Theme.Palette.crimson)
+                .foregroundStyle(statusColor)
             Text(tokens.text)
                 .frame(width: 52, alignment: .trailing)
                 .help(tokens.label)

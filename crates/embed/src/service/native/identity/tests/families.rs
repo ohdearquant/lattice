@@ -132,6 +132,13 @@ async fn bge_variant_missing_config_returns_unavailable() {
     let dir = parent.path().join("checkpoint");
     write_checkpoint(&dir).unwrap();
     std::fs::remove_file(dir.join("config.json")).unwrap();
+    for mode in [WeightDigestMode::Full, WeightDigestMode::Header] {
+        let mut requests = 0;
+        let model =
+            BertModel::from_directory_with_digest_mode(&dir, mode, &mut |_| requests += 1).unwrap();
+        assert!(model.load_report().is_none());
+        assert_eq!(requests, 0, "{mode:?}");
+    }
     for family in [EmbeddingModel::BgeBaseEnV15, EmbeddingModel::BgeLargeEnV15] {
         let model = bge_variant_service(&dir, family, IdentityMode::Full);
         let output = variant_result(&model, family, EmbeddingRole::Generic).await;

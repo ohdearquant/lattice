@@ -101,18 +101,14 @@ configuration rather than treating this single route as a complete write plan.
 
 ### Query routing and the threshold
 
-<code>route_query</code> chooses the target only after completion or while an active
-migration has reached <code>target_query_threshold</code>. Its in-progress calculation is:
+<code>route_query</code> returns the target after completion. During
+<code>InProgress</code>, early target queries require both dual writes and progress
+at or above <code>target_query_threshold</code>. With dual writes off, new documents
+exist only in the source index, so queries stay there until completion. Planned,
+paused, failed and cancelled migrations also use the source.
 
-    processed / total
-
-When <code>total</code> is zero, it treats progress as 1.0 and returns the target route.
-Every non-active state, including <code>Paused</code> and <code>Failed</code>, returns the
-legacy route regardless of any prior progress.
-
-The threshold comparison uses the raw processed and total counts, not effective coverage
-after permanent skips. If skips matter to an application's cutover policy, it must inspect
-the migration progress itself and choose a threshold policy deliberately.
+Progress is <code>processed / total</code>, or 1.0 for an empty plan. Permanent skips
+reduce the work needed for completion but leave this denominator unchanged.
 
 ### Full read/write configuration
 
@@ -132,6 +128,13 @@ The rollback-window row always writes both models; it does not depend on the
 <code>dual_write</code> setting that applies during <code>InProgress</code>. That preserves
 all documents created after query cutover in both indexes, allowing a caller to restore
 source queries without losing those newly written records.
+
+During <code>InProgress</code> this configuration keeps the source as its query model even
+when <code>route_query</code> already returns <code>Target</code> above the threshold. The
+early query cutover is offered only through <code>route_query</code>; the configuration
+names the target as its query model once the migration completes. An application that
+wants the early cutover takes queries from <code>route_query</code> and writes from this
+configuration.
 
 <code>RoutingPhase::Stable</code> describes the current routing arrangement, not necessarily
 a successful completed migration. It is also returned for planned, paused, failed, and
@@ -174,12 +177,9 @@ or equivalent claim mechanism; otherwise retries can embed or count the same rec
 than once. It must report only records that have reached the application's intended durable
 write boundary.
 
-<code>record_batch(count)</code> adds <code>count</code> to
-<code>backfilled_count</code> and delegates to the controller's
-<code>record_progress</code>. It also records the cutover timestamp if that progress call
-transitions from active to completed. The count is incremented before the delegated call can
-return an invalid-transition error, so callers should invoke it only while active and should
-not use it as a transactional acknowledgement of storage work.
+Report completed batches only while active. The coordinator counts representable
+attempts even if the controller rejects a state transition. An arithmetic overflow
+leaves both counts and cutover unchanged. See [batch accounting](#backfillcoordinatorrecord_batch).
 
 The underlying migration state supports permanently skipped entries, and
 <code>next_batch_size</code> accounts for their count. The public coordinator facade does
@@ -209,13 +209,13 @@ state. An application rollback procedure must supply those storage and serving a
 
 <code>BackfillConfig::default()</code> uses the following policy:
 
-| Field                               | Default | Meaning                                                                    |
-| ----------------------------------- | ------: | -------------------------------------------------------------------------- |
-| <code>batch_size</code>             |     100 | Maximum entries suggested by <code>next_batch_size</code>.                 |
-| <code>max_concurrent</code>         |       4 | Concurrency budget for the caller to enforce.                              |
-| <code>dual_write</code>             |    true | Dual-write new documents while active.                                     |
-| <code>target_query_threshold</code> |     0.8 | Raw progress fraction at which <code>route_query</code> may choose target. |
-| <code>rollback_window_secs</code>   |  86,400 | Time to retain source writes after completed cutover.                      |
+| Field                               | Default | Meaning                                                                |
+| ----------------------------------- | ------: | ---------------------------------------------------------------------- |
+| <code>batch_size</code>             |     100 | Maximum entries suggested by <code>next_batch_size</code>.             |
+| <code>max_concurrent</code>         |       4 | Concurrency budget for the caller to enforce.                          |
+| <code>dual_write</code>             |    true | Dual-write new documents while active.                                 |
+| <code>target_query_threshold</code> |     0.8 | Raw progress needed for early target queries with dual writes enabled. |
+| <code>rollback_window_secs</code>   |  86,400 | Time to retain source writes after completed cutover.                  |
 
 The configuration and full routing configuration are serializable with snake-case phase
 names. A serialized routing configuration includes concrete model selections and should be
@@ -260,17 +260,15 @@ read/write plan because it exposes both write models and the `RollbackWindow` ph
 
 ## BackfillCoordinator::record_batch
 
-Call `record_batch(count)` only after the caller has completed the storage work it intends to
-claim. The coordinator adds `count` to its independent `backfilled_count`, then delegates to
-the migration controller's `record_progress(count)`. The counter update happens before the
-delegated operation can return an invalid-transition error, so this method is not a
-transactional acknowledgement and a failed call does not roll that counter back.
+Call `record_batch(count)` after the storage work succeeds. The coordinator adds
+`count` to `backfilled_count` before calling `record_progress(count)`. An
+`InvalidTransition` leaves the attempt in that counter and leaves the controller's
+processed count alone. Use the storage system to track durable work.
 
-If the delegated progress call changes the controller from `InProgress` to `Completed`, the
-coordinator records a process-local `Instant` as `cutover_at`. That timestamp enables the
-rollback-window policy; it is not a durable or externally meaningful cutover record. Directly
-changing lifecycle state through another path cannot set this timestamp, so the coordinator
-only recognises cutover that it observed through this method.
+If the sum cannot fit in `usize`, `ProgressOverflow` reports the current count and
+rejected increment. Both counts and `cutover_at` stay unchanged. A smaller batch
+can still succeed. Only a successful transition to `Completed` starts the
+process-local rollback window at `cutover_at`.
 
 ## BackfillCoordinator::next_batch_size
 

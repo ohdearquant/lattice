@@ -889,6 +889,67 @@ fn identified_provider_agrees_with_the_library_recipe() {
 }
 
 #[test]
+fn pooled_plan_identifies_only_the_opt_in_load() {
+    use crate::serving_embeddings::PooledEmbeddingService;
+    use crate::serving_provider::plan_pooled_embeddings;
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_tiny_vlm_checkpoint(tmp.path(), 512);
+    let plan = || plan_pooled_embeddings(tmp.path()).unwrap();
+    let plain = plan().load().unwrap();
+    let handle = plan().load_identified().unwrap();
+    let clone = handle.clone();
+    let service: &dyn PooledEmbeddingService = &clone;
+    let model = EmbeddingModel::from_directory_identified(tmp.path()).unwrap();
+    let text = "abcd";
+    let pool = PoolingStrategy::MeanVisualTokens;
+
+    let (vector, space, backend) = model.embed_text_identified(text, pool).unwrap();
+    for (actual, identity, used) in [
+        handle.embed_text_identified(text, pool).unwrap(),
+        service.embed_text_identified(text, pool).unwrap(),
+    ] {
+        assert_eq!(actual, vector);
+        assert!(identity.known_match(&space));
+        assert_eq!(used, backend);
+    }
+    let (ordinary, missing, used) = plain.embed_text_identified(text, pool).unwrap();
+    assert_eq!(ordinary, vector);
+    assert!(matches!(missing, EmbeddingSpaceIdentity::Unavailable));
+    assert_eq!(used, backend);
+    let (_, last, _) = service
+        .embed_text_identified(text, PoolingStrategy::LastToken)
+        .unwrap();
+    assert!(matches!(last, EmbeddingSpaceIdentity::Known(_)) && !last.known_match(&space));
+    let long = "a".repeat(handle.max_context() + 1);
+    assert!(matches!(
+        service.embed_text_identified(&long, pool),
+        Err(InferenceError::InvalidInput(msg)) if msg.contains("513 tokens before truncation")
+    ));
+
+    #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+    {
+        let image = decode_inline_image(&tiny_png_data_uri(0)).unwrap();
+        let (vector, image_space, backend) = model
+            .embed_image_best_effort_identified(&image, pool)
+            .unwrap();
+        assert!(!image_space.known_match(&space));
+        for (actual, identity, used) in [
+            handle.embed_image_identified(&image, pool).unwrap(),
+            service.embed_image_identified(&image, pool).unwrap(),
+        ] {
+            assert_eq!(actual, vector);
+            assert!(identity.known_match(&image_space));
+            assert_eq!(used, backend);
+        }
+        let (ordinary, missing, used) = plain.embed_image_identified(&image, pool).unwrap();
+        assert_eq!(ordinary, vector);
+        assert!(matches!(missing, EmbeddingSpaceIdentity::Unavailable));
+        assert_eq!(used, backend);
+    }
+}
+
+#[test]
 fn identified_provider_admits_before_truncation_or_forwarding() {
     let pool = PoolingStrategy::LastToken;
     let narrow = context_window_above_tokenizer_cap_model();
@@ -902,10 +963,17 @@ fn identified_provider_admits_before_truncation_or_forwarding() {
     write_tiny_vlm_checkpoint(tmp.path(), 4);
     let model = EmbeddingModel::from_directory_identified(tmp.path()).unwrap();
     let image = decode_inline_image(&tiny_png_data_uri(0)).unwrap();
-    let err = model
-        .embed_image_best_effort_identified(&image, pool)
-        .unwrap_err();
-    assert!(
-        matches!(err,InferenceError::InvalidInput(msg) if msg.contains("6 tokens before truncation"))
-    );
+    let handle = crate::serving_provider::plan_pooled_embeddings(tmp.path())
+        .unwrap()
+        .load_identified()
+        .unwrap();
+    for result in [
+        model.embed_image_best_effort_identified(&image, pool),
+        handle.embed_image_identified(&image, pool),
+    ] {
+        assert!(matches!(
+            result,
+            Err(InferenceError::InvalidInput(msg)) if msg.contains("6 tokens before truncation")
+        ));
+    }
 }

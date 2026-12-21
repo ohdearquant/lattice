@@ -70,9 +70,9 @@ active throughput, optional estimated remaining seconds, and a count of non-fata
 <code>record_error</code> only increments that error count; it does not change lifecycle
 state or retain an error message.
 
-<code>MigrationError</code> currently reports an attempted invalid state transition, with
-debug-formatted source and destination descriptions. It is also non-exhaustive, so callers
-must not assume this is the only possible error category.
+<code>MigrationError</code> is non-exhaustive. <code>InvalidTransition</code> names
+the source and attempted destination. <code>ProgressOverflow</code> records the
+current count and the increment that would overflow it.
 
 ## State machine
 
@@ -136,13 +136,13 @@ report must display the original or effective work budget.
 
 ### Completion rule
 
-<code>record_progress(newly_processed)</code> updates:
+<code>record_progress</code> adds the batch size to the processed count. If the sum
+would overflow <code>usize</code>, the controller returns <code>ProgressOverflow</code>
+without changing state. A smaller report can still succeed.
 
-    new_processed = processed + newly_processed
-
-It completes when <code>new_processed >= total - skipped</code>. Completion stores the
-reported processed count, skipped count, and elapsed duration. Reporting an oversized final
-batch is therefore accepted and retains the oversized processed value.
+The controller completes at <code>new_processed >= total - skipped</code>. It keeps
+the full representable count even when the last batch overshoots, along with the
+skipped count and elapsed duration.
 
 <code>record_skip</code> never completes a migration by itself. It is accepted only while:
 
@@ -193,14 +193,11 @@ checkpoint.
 
 ## Relationship to backfill routing
 
-The controller knows nothing about source versus target index aliases. It can reach
-<code>Completed</code> without changing which model handles a request. The backfill
-coordinator is the layer that:
-
-1. dual-writes newly created documents while historical records receive target embeddings;
-2. chooses a target query route at a configured coverage threshold;
-3. records a cutover moment when it observes completion; and
-4. keeps source writes alive during a post-cutover rollback window.
+The controller tracks completion independently of the indexes used for requests.
+The backfill coordinator can dual-write new documents while migrating historical
+records. Only active dual writes allow queries to switch early at the configured
+raw progress threshold. On completion the coordinator records the cutover time
+and keeps source writes alive during the rollback window.
 
 This division prevents migration accounting from being coupled to one storage topology, but
 it also means a successful controller state alone is not proof that target data is queryable.

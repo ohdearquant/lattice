@@ -218,6 +218,11 @@ final class AppStore {
         }
     }
 
+    /// A store that saves its history in `archiveDirectory` instead of Application Support.
+    convenience init(archiveDirectory: URL) {
+        self.init(historyFolder: archiveDirectory)
+    }
+
     func onAppear() {
         refreshModels()
         binariesReady = LatticeBridge.prebuiltBinary(.lattice) != nil
@@ -243,16 +248,17 @@ final class AppStore {
         return dir
     }
 
-    private enum Archive: String, CaseIterable { case runs = "runs.json", ppl = "ppl.json" }
+    private enum Archive: String { case runs = "runs.json", ppl = "ppl.json" }
     private let historyFolder: URL?
     private var historyErrors: [Archive: String] = [:]
 
+    var runHistoryNotice: String? {
+        historyErrors[.runs].map { "\($0) New run records last only until you quit." }
+    }
+
     var historyNotices: [String] {
-        Archive.allCases.compactMap { file in
-            guard let error = historyErrors[file] else { return nil }
-            let records = file == .runs ? "New run records" : "New perplexity measurements"
-            return "\(error) \(records) last only until you quit."
-        }
+        let ppl = historyErrors[.ppl].map { "\($0) New perplexity measurements last only until you quit." }
+        return [runHistoryNotice, ppl].compactMap { $0 }
     }
 
     init(historyFolder: URL?, saveSession: Bool = true) {
@@ -369,6 +375,13 @@ final class AppStore {
         // Embedding models aren't chat targets; keep the last valid chat model so switching to
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
         if model.canServe { chatSelectedModelName = model.name }
+    }
+
+    /// The library model a command argument names: a case-insensitive exact name match wins,
+    /// otherwise the first model whose name contains the text.
+    func commandTarget(_ argument: String) -> ModelInfo? {
+        let query = argument.lowercased()
+        return models.first { $0.name.lowercased() == query } ?? models.first { $0.name.lowercased().contains(query) }
     }
 
     /// Hold `model` resident in GPU memory without sending a prompt — backs the sidebar "Load"
@@ -548,7 +561,9 @@ final class AppStore {
         if run.kind == .embed {
             if run.cancelled {
                 run.failureReason = "Comparison stopped."
-            } else if code == 0, run.embed.flatMap({ run.embedConfig?.accepts($0) }) != true {
+            } else if code == 0, run.embed.flatMap({
+                run.embedConfig?.accepts($0, requiringTokenCounts: run.expectsTokenCounts)
+            }) != true {
                 run.failureReason = "The engine returned an incomplete or mismatched result. Check the model and try again."
             }
             if code != 0 || run.failureReason != nil { run.embed = nil }
@@ -674,7 +689,7 @@ final class AppStore {
     /// Returns true when a live session is available; on failure sets `chatLoadError` and returns false.
     @MainActor
     private func spawnChatSession(_ config: GenConfig, turn: LiveRun?) -> Bool {
-        chatLoadError = config.adapterError(in: models)
+        chatLoadError = config.launchError(in: models)
         guard chatLoadError == nil else { return false }
 
         // Tear down the existing session if the model, tokenizer or adapter has changed.

@@ -2616,8 +2616,13 @@ fn string_literal_small_set_compiles() {
     assert!(rejects(&g, b"\"delta\""));
 }
 
+mod boolean_schemas;
 mod cardinality_caps;
+mod member_paths;
+mod prefix_min_items;
 mod typed_literals;
+mod untyped_const_enum;
+mod untyped_values;
 
 fn assert_unsatisfiable_typed_schema(schema_json: &str) {
     let schema: Value = serde_json::from_str(schema_json).unwrap();
@@ -2766,17 +2771,25 @@ fn empty_non_string_typed_members_keep_sibling_errors() {
         }
     }
     let object = json!({"type":"object","properties":{"d":dead},"required":["d"]});
-    for target in [
-        object,
-        json!({"type":"array","items":dead,"minItems":1}),
-        json!({"type":"array","minItems":1,"prefixItems":[dead]}),
+    for (target, path) in [
+        (object, "$.d"),
+        (json!({"type":"array","items":dead,"minItems":1}), "$[0]"),
+        (
+            json!({"type":"array","minItems":1,"prefixItems":[dead]}),
+            "$[0]",
+        ),
     ] {
         for branches in [
             json!([{"$ref":"#/$defs/D"},{"const":7}]),
             json!([{"const":7},{"$ref":"#/$defs/D"}]),
         ] {
             let schema = json!({"$defs":{"D":target},"anyOf":branches});
-            assert_eq!(compile(&schema).unwrap_err().0, UNSATISFIABLE_TYPED_LITERAL);
+            assert_eq!(
+                compile(&schema).unwrap_err().0,
+                format!(
+                    "unsatisfiable schema: `{path}` accepts no value (`$` is the schema at `#/$defs/D`)"
+                )
+            );
         }
     }
     let key = "\n".repeat(MAX_STRING_LITERAL_BYTES / 2);
