@@ -3,6 +3,7 @@ use super::{
     MetalLayerAttnWeights, MetalQwen35State, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QK4_0, QK8_0,
     QuantFormat, Qwen35Config, div_ceil,
 };
+use crate::model::qwen35::{OPTION_PROMPT_LABEL, SCORING_PREFIX_LABEL, check_scoring_prompt};
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 
 impl MetalQwen35State {
@@ -149,11 +150,7 @@ impl MetalQwen35State {
         Option<lattice_compute::option_scoring::OptionScores>,
         lattice_inference_core::InferenceError,
     > {
-        if prompt_ids.is_empty() {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                "score_option_letters: prompt_ids must not be empty".into(),
-            ));
-        }
+        check_scoring_prompt(OPTION_PROMPT_LABEL, prompt_ids)?;
         lattice_compute::option_scoring::check_letter_ids(
             self.engine.config.vocab_size,
             letter_ids,
@@ -195,11 +192,7 @@ impl MetalQwen35State {
         prefix_ids: &[u32],
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<bool, lattice_inference_core::InferenceError> {
-        if prefix_ids.is_empty() {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                "prefill_scoring_prefix: prefix_ids must not be empty".into(),
-            ));
-        }
+        check_scoring_prompt(SCORING_PREFIX_LABEL, prefix_ids)?;
         self.check_forward_token_ids("prefill_scoring_prefix", prefix_ids)?;
         self.check_forward_range_capacity(0, prefix_ids.len() + 1, false)?;
         self.check_prefill_moe_batched_unsupported("prefill_scoring_prefix", prefix_ids.len())?;
