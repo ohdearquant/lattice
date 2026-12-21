@@ -912,11 +912,14 @@ impl MetalQwen35State {
         let cache_len_total = base_pos.checked_add(num_tokens).ok_or_else(|| {
             "prefill_attention_batched: base_pos + num_tokens overflow".to_string()
         })?;
-        if self.use_kv_f16 {
-            enc.set_compute_pipeline_state(&self.engine.pipelines.prefill_attention_batched_f16);
-        } else {
-            enc.set_compute_pipeline_state(&self.engine.pipelines.prefill_attention_batched);
-        }
+        let (pipeline, groups) = self.engine.pipelines.prefill_attention_route(
+            self.use_kv_f16,
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            num_tokens,
+        );
+        enc.set_compute_pipeline_state(pipeline);
         enc.set_buffer(0, Some(&self.session.activations.q_separated), 0);
         enc.set_buffer(1, Some(k_cache), 0);
         enc.set_buffer(2, Some(v_cache), 0);
@@ -931,7 +934,7 @@ impl MetalQwen35State {
         enc.set_bytes(11, 4, &kv_dim as *const u32 as *const _);
         enc.set_bytes(12, 4, &scale as *const f32 as *const _);
         enc.dispatch_thread_groups(
-            MTLSize::new(num_kv_heads as u64, num_tokens as u64, 1),
+            MTLSize::new(num_kv_heads as u64, groups as u64, 1),
             MTLSize::new(256, 1, 1),
         );
         if self.path_proof_enabled {

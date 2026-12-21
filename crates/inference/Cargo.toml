@@ -279,6 +279,10 @@ name = "layer_sweep"
 required-features = ["f16", "qwen3"]
 
 [[example]]
+name = "bench_prefill_attention_tile"
+required-features = ["metal-gpu", "bench-internals", "qwen35"]
+
+[[example]]
 name = "bench_q4_prefill"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
