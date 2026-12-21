@@ -4,6 +4,21 @@ pub(super) fn decode_partial_uses_gqa4(num_q_heads: u32, num_kv_heads: u32) -> b
     num_kv_heads != 0 && num_kv_heads.checked_mul(4) == Some(num_q_heads)
 }
 
+/// The sharded decode recurrence kernels fix 128-wide key and value heads and map
+/// value heads onto key heads by a whole ratio; any other shape keeps the fused kernel.
+pub(super) fn gdn_decode_uses_sharded(
+    key_dim: usize,
+    value_dim: usize,
+    num_key_heads: usize,
+    num_value_heads: usize,
+) -> bool {
+    key_dim == 128
+        && value_dim == 128
+        && num_key_heads != 0
+        && num_value_heads != 0
+        && num_value_heads.is_multiple_of(num_key_heads)
+}
+
 pub(super) fn select_decode_partial<'a, T: ?Sized>(
     kv_f16: bool,
     num_q_heads: u32,

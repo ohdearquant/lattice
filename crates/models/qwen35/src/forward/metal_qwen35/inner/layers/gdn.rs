@@ -169,10 +169,11 @@ impl MetalQwen35State {
                 );
             }
             // H1+H3 three-kernel path: use when all three sharded kernels compiled.
-            let use_h1h3 = use_q36
-                && self.engine.pipelines.gdn_precompute_keys.is_some()
-                && self.engine.pipelines.gdn_recurrence_sharded.is_some()
-                && self.engine.pipelines.gdn_norm_silu.is_some();
+            let use_h1h3 =
+                super::super::dispatch::gdn_decode_uses_sharded(key_d, val_d, num_h, num_vh)
+                    && self.engine.pipelines.gdn_precompute_keys.is_some()
+                    && self.engine.pipelines.gdn_recurrence_sharded.is_some()
+                    && self.engine.pipelines.gdn_norm_silu.is_some();
             if use_h1h3 {
                 let p_bytes = std::mem::size_of::<GdnRecurParams>() as u64;
                 let p_ptr = &params as *const GdnRecurParams as *const _;
