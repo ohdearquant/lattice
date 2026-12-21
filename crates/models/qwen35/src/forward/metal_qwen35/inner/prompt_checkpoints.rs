@@ -290,6 +290,7 @@ impl MetalQwen35State {
     ///
     /// # Errors
     ///
+    /// `UnsupportedModel` before lookup for a multi-token MoE prompt without LoRA.
     /// `PrefixCache` when the matching checkpoint was copied from a KV cache
     /// of another element type or layer count, or its GDN state does not fit
     /// this session. The checkpoint stays stored.
@@ -299,10 +300,12 @@ impl MetalQwen35State {
     ) -> Result<usize, lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
 
-        let store = &mut self.cross_turn_prefix_cache.prompt_checkpoints;
-        if store.budget_bytes == 0 {
+        if self.cross_turn_prefix_cache.prompt_checkpoints.budget_bytes == 0 {
             return Ok(0);
         }
+        // A one-token suffix would bypass the full prompt's batched MoE check.
+        self.check_prefill_moe_batched_unsupported("try_forward_prefill", prompt_ids.len())?;
+        let store = &mut self.cross_turn_prefix_cache.prompt_checkpoints;
         let Some(index) = store.longest_strict_prefix(prompt_ids) else {
             store.misses += 1;
             return Ok(0);

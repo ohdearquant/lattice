@@ -104,6 +104,47 @@ fn prompt_checkpoint_survives_an_interleaved_request() {
 }
 
 #[test]
+fn prompt_checkpoint_cannot_bypass_moe_prefill_rejection() {
+    use lattice_inference_core::InferenceError::UnsupportedModel;
+
+    with_moe_prefill_state(32, |_cfg, state| {
+        let tokenizer = single_char_vocab_tokenizer();
+        let prompt = "ab";
+        let ids = prompt_ids(&tokenizer, prompt);
+        assert_eq!(ids.len(), 2);
+        let mut gen_cfg = cross_turn_test_gen_cfg(7, 4);
+        gen_cfg.enable_mtp = Some(false);
+        let reject = |state: &mut MetalQwen35State| {
+            let direct = state
+                .generate(prompt, &tokenizer, &gen_cfg)
+                .expect_err("direct MoE prefill");
+            let stream = state
+                .generate_streaming(prompt, &tokenizer, &gen_cfg, |_, _| true)
+                .expect_err("streaming MoE prefill");
+            let (UnsupportedModel(a), UnsupportedModel(b)) = (direct, stream) else {
+                panic!("both entry points must reject batched MoE prefill");
+            };
+            assert!(a.contains("MoE"));
+            assert_eq!(a, b);
+            a
+        };
+
+        let expected = reject(state);
+        state.set_prompt_checkpoint_budget(usize::MAX);
+        assert_eq!(reject(state), expected);
+        assert!(
+            state
+                .store_prompt_checkpoint(&ids[..1])
+                .expect("store one token")
+        );
+        assert_eq!(reject(state), expected);
+        let stats = state.prompt_checkpoint_stats();
+        assert_eq!((stats.checkpoints, stats.restores, stats.misses), (1, 0, 0));
+        assert!(state.last_prompt_checkpoint_restore().is_none());
+    });
+}
+
+#[test]
 fn prompt_checkpoint_near_miss_prefills_in_full() {
     with_checkpoint_sessions(usize::MAX, |state, reference, tokenizer, gen_cfg| {
         assert!(
