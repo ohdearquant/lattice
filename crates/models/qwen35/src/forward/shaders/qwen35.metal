@@ -794,8 +794,8 @@ kernel void copy_buf_offset_f16(
 // ===== Q4 GEMV Decode: asymmetric 4-bit x float32 with simd_sum reduction =====
 // Q4 block: [f16 scale (2B)][f16 bias/min (2B)][16 bytes packed 4-bit] = 20 bytes per 32 weights.
 // Packed nibbles are unsigned sequential pairs: real_value = nibble * scale + bias.
-// NR=2 output rows per threadgroup, 4 simdgroups of 32 = 128 threads.
-// Dispatch: threadgroups=(ceil(N/2), 1, 1), threads=(32, 4, 1)
+// Dispatch ceil(N/NR) groups of (32, 4, 1). NR changes only the rows sharing x.
+template<uint NR>
 kernel void gemv_q4_decode(
     device const float* x        [[buffer(0)]],
     device const char*  qweight  [[buffer(1)]],
@@ -806,7 +806,6 @@ kernel void gemv_q4_decode(
     uint  tiisg [[thread_index_in_simdgroup]],
     uint  sgitg [[simdgroup_index_in_threadgroup]])
 {
-    const uint NR = 2;
     const uint NSG = 4;
     const uint nb = K / 32;           // number of Q4 blocks per row
     const uint row_bytes = nb * 20;   // 20 bytes per asymmetric block (scale + bias + 16 nibbles)
@@ -864,6 +863,13 @@ kernel void gemv_q4_decode(
         }
     }
 }
+
+template [[host_name("gemv_q4_decode")]] kernel void gemv_q4_decode<2>(
+    device const float*, device const char*, device float*,
+    constant uint&, constant uint&, uint3, uint, uint);
+template [[host_name("gemv_q4_decode_gdn_4")]] kernel void gemv_q4_decode<4>(
+    device const float*, device const char*, device float*,
+    constant uint&, constant uint&, uint3, uint, uint);
 
 // ===== Q3 GEMV Decode: 3-bit plane-split (2+1) x float32 with simd_sum reduction =====
 // Q3 block: [f16 scale (2B)][f16 bias/min (2B)][12 bytes packed 2+1 plane-split] = 16 bytes per 32 weights.

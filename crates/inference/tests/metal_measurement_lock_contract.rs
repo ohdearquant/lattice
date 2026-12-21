@@ -600,6 +600,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
         "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/q4_signed_scale.rs::lm_head_block_topk_q4_honours_negative_scales",
     ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/lm_head.rs::q4_decode_rows_match_two_on_real_checkpoint",
+    ),
 ];
 const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     CallSelector::Path(&["MetalEmbeddingGemma2State", "new"]),

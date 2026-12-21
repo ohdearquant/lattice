@@ -655,6 +655,123 @@ fn load_real_qwen35_0_8b_q4_dir_or_skip() -> Option<(std::path::PathBuf, Qwen35C
     Some((q4_dir, cfg))
 }
 
+/// Compare every dense decode GEMV shape with the two-row kernel on real Q4 payloads.
+#[test]
+fn q4_decode_rows_match_two_on_real_checkpoint() {
+    use super::super::{
+        GDN_Q4_ROWS, MetalFfnWeights, MetalLayerAttnWeights, Q4_0_BLOCK_SIZE, QK4_0, QuantFormat,
+    };
+    use super::rms_reduce_854_parity::{f32_buf, read_f32};
+
+    let _guard = gpu_test_lock();
+    let (dir, cfg) = if let Some(path) = std::env::var_os("LATTICE_TEST_Q4_DIR") {
+        let dir = std::path::PathBuf::from(path);
+        let cfg = Qwen35Config::from_model_dir(&dir).expect("read requested Q4 config");
+        (dir, cfg)
+    } else {
+        let Some((dir, cfg)) = load_real_qwen35_0_8b_q4_dir_or_skip() else {
+            return;
+        };
+        if Device::system_default().is_none() {
+            eprintln!("skipping Q4 decode parity without a Metal device");
+            return;
+        }
+        (dir, cfg)
+    };
+    let state = MetalQwen35State::from_q4_dir(&dir, &dir.join("tokenizer.json"), &cfg, 128)
+        .expect("load Q4 checkpoint for row parity");
+    let engine = &state.engine;
+    assert_eq!(engine.quant_format, QuantFormat::Q4_0);
+
+    let gdn = engine
+        .layer_weights
+        .iter()
+        .find_map(|(attention, _)| match attention {
+            MetalLayerAttnWeights::Linear(w) => Some(w),
+            _ => None,
+        })
+        .expect("GDN weights");
+    let gqa = engine
+        .layer_weights
+        .iter()
+        .find_map(|(attention, _)| match attention {
+            MetalLayerAttnWeights::Full(w) => Some(w),
+            _ => None,
+        })
+        .expect("GQA weights");
+    let MetalFfnWeights::Dense {
+        gate_up_proj,
+        down_proj,
+    } = &engine.layer_weights[0].1.ffn
+    else {
+        panic!("expected dense Q4");
+    };
+
+    let h = cfg.hidden_size;
+    let v = cfg.linear_output_dim();
+    let q = cfg.full_q_dim();
+    let kv = cfg.full_kv_dim();
+    let f = cfg.intermediate_size;
+    let nr = GDN_Q4_ROWS as usize;
+    for (name, w, k, rows) in [
+        ("gdn_qkvz", &gdn.in_proj_qkvz, h, cfg.linear_qkv_dim() + v),
+        ("gdn_out", &gdn.out_proj, v, h),
+        ("gqa_q", &gqa.q_proj, h, 2 * q),
+        ("gqa_k", &gqa.k_proj, h, kv),
+        ("gqa_v", &gqa.v_proj, h, kv),
+        ("gqa_out", &gqa.o_proj, q, h),
+        ("gate_up", gate_up_proj, h, 2 * f),
+        ("down", down_proj, f, h),
+        ("lm_head", &engine.embed_tokens_q8, h, cfg.vocab_size),
+    ] {
+        assert!(k.is_multiple_of(QK4_0) && rows >= nr);
+        let bytes = (rows * (k / QK4_0) * Q4_0_BLOCK_SIZE) as u64;
+        assert!(
+            bytes <= w.buffer.length() - w.payload_offset,
+            "{name} Q4 payload"
+        );
+        let input: Vec<_> = (0..k)
+            .map(|i| ((i * 73 % 509) as f32 - 254.0) / 257.0)
+            .collect();
+        let x = f32_buf(&engine.device, &input);
+        let k = u32::try_from(k).unwrap();
+        let poison = vec![f32::NAN; rows + nr];
+        for n in [rows, rows - 1, rows - (nr - 1)] {
+            let count = u32::try_from(n).unwrap();
+            let reference = f32_buf(&engine.device, &poison);
+            let variant = f32_buf(&engine.device, &poison);
+            let cmd = engine.queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            state.dispatch_gemm_q4(enc, &x, 0, w, &reference, 0, 1, count, k);
+            state.dispatch_gdn_qkvz(enc, &x, w, &variant, count, k);
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
+            let a = read_f32(&reference, poison.len());
+            let b = read_f32(&variant, poison.len());
+            for (i, (&expected, &actual)) in a.iter().zip(&b).enumerate() {
+                if i < n {
+                    assert!(expected.is_finite(), "{name} K={k} N={n} row={i} reference");
+                } else {
+                    assert_eq!(
+                        expected.to_bits(),
+                        poison[i].to_bits(),
+                        "{name} reference tail {i}"
+                    );
+                }
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{name} K={k} N={n} NR={nr} row={i}"
+                );
+            }
+            assert!(a[..n].iter().any(|&x| x != 0.0), "{name} empty signal");
+            eprintln!("[Q4_ROWS] {name} K={k} N={n} NR={nr} exact");
+        }
+    }
+}
+
 /// Test-only: recompile `MSL_SOURCE` and build the pipeline for a single
 /// named kernel, bypassing the group_size-based variant selection that
 /// `MetalQwen35Engine::new`/`from_q4_dir` perform at load time. Used to
