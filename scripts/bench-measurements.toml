@@ -20,6 +20,7 @@ rust_inventory_limitation = "does not discover Rust tests, except the one tracke
 # tracked here by hand until it is reachable through a bounded glob.
 confirmed_outside_rust_inventory = [
     "crates/embed/examples/identity_load_time.rs",
+    "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
     "crates/tune/tests/bench_backward_737.rs",
 ]
 
@@ -225,6 +226,14 @@ reason = "`lattice prune-score` subcommand module of the long-running product CL
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice/router.rs"
 reason = "`lattice router` subcommand module of the product CLI; `router init` provisions a router state directory once and exits, loading the embedding model only to measure the gate's input width through the serving path's own loader. No timing, no Criterion, no Metal dispatch."
+
+[[non_measurement_surface]]
+path = "crates/serve/src/bin/lattice/generate.rs"
+reason = "`lattice generate` product subcommand: greedy CPU text generation from a local checkpoint, writing the text and token counts, then exiting. Generated text and counts only; no timing, no Criterion, no Metal dispatch."
+
+[[non_measurement_surface]]
+path = "crates/serve/src/bin/lattice/score.rs"
+reason = "`lattice score` product subcommand: scores fixed choices after each prompt with a local checkpoint on the CPU, writing log-probabilities and token counts, then exiting. Scores and counts only; no timing, no Criterion, no Metal dispatch."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/lattice_serve/main.rs"

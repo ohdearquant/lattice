@@ -10,6 +10,7 @@
 //! to stdout in addition to the human-readable summary. Add `--identity` to
 //! request the declared space of this batch. Full verification can read all weights.
 //! For text, `--json --token-counts` reports input and embedded lengths in row order.
+//! `--vectors <PATH>` writes every embedding to a JSON Lines file, one row per input.
 //!
 //! This is a native terminal tool built on a multi-threaded async runtime
 //! (`#[tokio::main]`), which is categorically unsupported on
@@ -45,7 +46,7 @@ mod cli {
         format!(
             "\
 usage: embed [--model <NAME>] (--text <TEXT> [--text <TEXT> ...] | --input-json)
-             [--json [--identity | --token-counts]]
+             [--json [--identity | --token-counts]] [--vectors <PATH>]
        embed --model <NAME> --download-only [--json]
        embed --image <PATH> [--image <PATH> ...] --vision-model-dir <DIR>
              [--prompt <TEXT> | --input-json] [--pooling mean_visual|last_token] [--metal] [--json [--identity]]
@@ -90,6 +91,9 @@ common options:
   --json           Emit a structured @@lattice {{\"ev\":\"embed_done\",...}} line to stdout.
   --identity       With --json, include the batch space (Full v1 or unavailable).
                    May read all weights. Not valid with --download-only.
+  --vectors <PATH> Write every embedding to PATH as JSON Lines: line n is the array
+                   of floats for input n. The pairwise similarity table is then
+                   not printed. Not valid with --download-only.
   -h, --help       Print this help and exit.
 "
         )
@@ -101,6 +105,7 @@ common options:
         identity: bool,
         space: Option<EmbeddingSpaceIdentity>,
         counts: Option<Vec<lattice_embed::TokenCount>>,
+        vectors: Option<std::path::PathBuf>,
     }
 
     impl Output {
@@ -189,6 +194,7 @@ common options:
                 "--json" => output.json = true,
                 "--identity" => output.identity = true,
                 "--token-counts" => token_counts = true,
+                "--vectors" => output.vectors = Some(value()?.into()),
                 "--download-only" => download_only = true,
                 "--help" | "-h" => {
                     eprintln!("{}", usage());
@@ -210,6 +216,9 @@ common options:
                  --download-only."
                     .into(),
             );
+        }
+        if output.vectors.is_some() && download_only {
+            return Err("--vectors cannot be used with --download-only".into());
         }
         if output.identity && (!output.json || download_only) {
             return Err(
@@ -380,33 +389,51 @@ common options:
         };
 
         let dims = first.len();
-        if (output.identity || output.counts.is_some())
+        if (output.identity || output.counts.is_some() || output.vectors.is_some())
             && (dims == 0 || embeddings.iter().any(|row| row.len() != dims))
         {
             return failure("inconsistent embedding dimensions");
         }
         let count = embeddings.len();
+        if let Some(path) = &output.vectors
+            && let Err(err) = write_vectors(path, embeddings)
+        {
+            return failure(format_args!(
+                "writing --vectors '{}': {err}",
+                path.display()
+            ));
+        }
 
-        // Build NxN pairwise cosine matrix.
-        let cosine: Vec<Vec<_>> = embeddings
-            .iter()
-            .map(|a| {
-                embeddings
-                    .iter()
-                    .map(|b| lattice_embed::utils::cosine_similarity(a, b))
-                    .collect()
-            })
-            .collect();
+        // Build the NxN pairwise cosine matrix only where it is printed or returned: with
+        // --vectors and no --json nothing reads it, and its cost grows with the square of
+        // the batch.
+        let cosine: Vec<Vec<_>> = if output.vectors.is_none() || output.json {
+            embeddings
+                .iter()
+                .map(|a| {
+                    embeddings
+                        .iter()
+                        .map(|b| lattice_embed::utils::cosine_similarity(a, b))
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         eprintln!("=== Embedding Results ===");
         eprintln!("Dims:    {dims}");
         eprintln!("Count:   {count}");
         eprintln!("Elapsed: {elapsed_ms}ms");
         eprintln!();
-        eprintln!("Pairwise cosine similarity:");
-        for (i, row) in cosine.iter().enumerate() {
-            let vals: Vec<String> = row.iter().map(|v| format!("{v:.4}")).collect();
-            eprintln!("  [{i}] {}", vals.join("  "));
+        if let Some(path) = &output.vectors {
+            eprintln!("Vectors: {count} rows written to {}", path.display());
+        } else {
+            eprintln!("Pairwise cosine similarity:");
+            for (i, row) in cosine.iter().enumerate() {
+                let vals: Vec<String> = row.iter().map(|v| format!("{v:.4}")).collect();
+                eprintln!("  [{i}] {}", vals.join("  "));
+            }
         }
 
         if output.json {
@@ -436,6 +463,25 @@ common options:
         }
 
         ExitCode::SUCCESS
+    }
+
+    /// One JSON array per line, in input order. A non-finite value is refused rather than
+    /// written, because JSON has no spelling for it.
+    fn write_vectors(path: &std::path::Path, rows: &[Vec<f32>]) -> std::io::Result<()> {
+        use std::io::Write;
+
+        if rows.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "an embedding holds a non-finite value",
+            ));
+        }
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        for row in rows {
+            serde_json::to_writer(&mut out, row)?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()
     }
 
     fn read_gemma_image(path: &str) -> Result<EmbeddingGemma2Rgb8Image, InferenceError> {
@@ -611,6 +657,37 @@ common options:
                 report("test", &rows, 0, false, request()),
                 ExitCode::FAILURE
             );
+        }
+    }
+
+    #[test]
+    fn vectors_round_trip_bit_for_bit_in_row_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.jsonl");
+        let rows = vec![
+            vec![1.0f32, -0.0, 3.0e-7, f32::MIN_POSITIVE],
+            vec![-2.5, 1.0 / 3.0, f32::MAX, 0.1],
+            vec![7.0, 6.0, 5.0, 4.0],
+        ];
+        write_vectors(&path, &rows).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.ends_with('\n'));
+        let read: Vec<Vec<f32>> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            rows.iter()
+                .map(|row| row.iter().map(|v| v.to_bits()).collect())
+                .collect()
+        };
+        assert_eq!(bits(&read), bits(&rows));
+
+        let refused = dir.path().join("refused.jsonl");
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = write_vectors(&refused, &[vec![1.0], vec![bad]]).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!refused.exists());
         }
     }
 }

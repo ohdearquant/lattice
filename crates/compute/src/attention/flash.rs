@@ -361,6 +361,15 @@ pub fn estimate_materialized_attention_buffer_bytes(
     intermediate_size: usize,
 ) -> usize {
     let head_dim = hidden_size / num_heads;
+    // On macOS the strided path reads Q, K and V in place and these stay empty.
+    let head_copies = if cfg!(target_os = "macos") {
+        0
+    } else {
+        max_seq_len * head_dim // q_head
+            + max_seq_len * head_dim // k_head
+            + hidden_size * max_seq_len // v_all_t
+            + max_seq_len * head_dim // context_head
+    };
     let floats = max_seq_len * hidden_size // q
         + max_seq_len * hidden_size // k
         + max_seq_len * hidden_size // v
@@ -369,11 +378,8 @@ pub fn estimate_materialized_attention_buffer_bytes(
         + max_seq_len * intermediate_size // ffn_intermediate
         + max_seq_len * hidden_size // temp
         + max_seq_len * 3 * hidden_size // qkv
-        + max_seq_len * head_dim // q_head
-        + max_seq_len * head_dim // k_head
-        + hidden_size * max_seq_len // v_all_t
         + max_seq_len * max_seq_len // scores_head
-        + max_seq_len * head_dim; // context_head
+        + head_copies;
     floats * size_of::<f32>()
 }
 

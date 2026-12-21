@@ -131,6 +131,22 @@ fn a_step_matches_adam_state_bit_for_bit() {
 }
 
 #[test]
+fn global_clipping_rounds_once_in_flat_order() {
+    let mut g = [1.0, 3.0];
+    let r = clip_grad_norm(&mut g, 1.0).expect("clip");
+    assert_eq!(r.to_bits(), 0x4009_4c58_3ada_5b53);
+    assert_eq!(g.map(f32::to_bits), [0x3ea1_e89b, 0x3f72_dce9]);
+
+    // Adding one to 2^54 rounds away, but eight ones summed first survive.
+    let mut ordered = [1.0; 9];
+    ordered[0] = 134_217_728.0;
+    assert_eq!(clip_grad_norm(&mut ordered, f32::MAX), Ok(134_217_728.0));
+    ordered.reverse();
+    let r = clip_grad_norm(&mut ordered, f32::MAX).expect("norm");
+    assert_eq!(r.to_bits(), 134_217_728.0f64.to_bits() + 1);
+}
+
+#[test]
 fn the_norm_is_clipped_once_over_the_plane() {
     let mut grads = [3.0, 4.0];
     assert_eq!(clip_grad_norm(&mut grads, 2.5), Ok(5.0));
@@ -161,12 +177,27 @@ fn the_norm_is_clipped_once_over_the_plane() {
     );
     assert_eq!(poisoned[0], 1.0);
     let mut huge = [f32::MAX, f32::MAX];
-    assert_eq!(clip_grad_norm(&mut huge, 1.0).map(f64::is_finite), Ok(true));
+    let r = clip_grad_norm(&mut huge, 1.0).expect("clip");
+    assert_eq!(r.to_bits(), 0x47f6_a09e_4fde_9d66);
+    assert_eq!(huge.map(f32::to_bits), [0x3f35_04f3; 2]);
     for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         let mut grads = [3.0, 4.0];
         assert!(clip_grad_norm(&mut grads, bad).is_err(), "{bad}");
         assert_eq!(grads, [3.0, 4.0]);
     }
+}
+
+#[test]
+fn a_finite_moment_can_overflow_during_bias_correction() {
+    let layout = ParamLayout::new([one("w", vec![1], DecayGroup::NoDecay)]).expect("layout");
+    let mut adam = FlatAdamW::new(layout, vec![2.0]).expect("state");
+    let before = adam.clone();
+    let g = 2.0f32.powi(64);
+    assert_eq!(
+        adam.step(&[g], &worked()),
+        Err(OptimError::NonFinite("the corrected second moment"))
+    );
+    assert_eq!(adam, before);
 }
 
 #[test]
@@ -302,6 +333,19 @@ fn the_layout_orders_by_name_and_checks_coverage() {
         Err(OptimError::EmptyTensor("x".to_owned()))
     );
     assert_eq!(ParamLayout::new(Vec::new()), Err(OptimError::NoTensors));
+}
+
+#[test]
+fn the_layout_must_fit_a_complete_moment_file() {
+    let max = (isize::MAX as usize - ADAM_HEADER) / 8;
+    let layout = |n| ParamLayout::new([one("w", vec![n], DecayGroup::Decay)]);
+    assert!(layout(max).is_ok());
+    for n in [max + 1, usize::MAX] {
+        assert_eq!(
+            layout(n),
+            Err(OptimError::Overflow("the moment file length"))
+        );
+    }
 }
 
 #[test]

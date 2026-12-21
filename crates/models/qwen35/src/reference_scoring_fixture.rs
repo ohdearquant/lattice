@@ -9,8 +9,8 @@ use lattice_arch::qwen35_config::{LayerType, Qwen35Config};
 /// self-speculative draft path (GDN-only forward) and verify path (full).
 pub(crate) fn tiny_hybrid_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::attention::gdn::GatedDeltaNetWeights;
-    // Metal FlashAttention decode requires head_dim=256 (see
-    // `validate_flash_decode_shape`). Hidden size = num_attention_heads * head_dim
+    // Metal FlashAttention decode supports head_dim 256 or 64 (see
+    // `validate_flash_decode_shape`); this fixture uses 256. Hidden size = num_attention_heads * head_dim
     // so the Q/K/V projections fit the per-head layout used by the decode kernel.
     let hidden = 512usize;
     let intermediate = 64usize;
