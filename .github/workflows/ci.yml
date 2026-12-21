@@ -260,15 +260,24 @@ jobs:
       # and macos-latest alike. The trailing `rg --version` is the assertion -- a
       # silent install failure would otherwise surface later as a lint error that
       # reads like a lint defect rather than a missing tool.
-      - name: Install ripgrep (source-marker lint dependency)
+      # Use Ubuntu's sources alone when available, preserving other cached lists.
+      - &install-ripgrep
+        name: Install ripgrep (source-marker lint dependency)
+        shell: bash
         run: |
           if command -v rg >/dev/null 2>&1; then
             rg --version
             exit 0
           fi
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update
-            sudo apt-get install -y ripgrep
+            ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+            options=()
+            if [ -s "$ubuntu" ]; then
+              options=(-o "Dir::Etc::SourceList=$ubuntu" -o Dir::Etc::SourceParts=/dev/null
+                       -o APT::Get::List-Cleanup=false)
+            fi
+            sudo apt-get "${options[@]}" update
+            sudo apt-get "${options[@]}" install -y ripgrep
           else
             brew install ripgrep
           fi
@@ -2615,15 +2624,7 @@ jobs:
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
-      # Same reason as the step of this name in `ci`: the source-marker lint
-      # scans with ripgrep and the runner image does not ship it.
-      - name: Install ripgrep (source-marker lint dependency)
-        run: |
-          if ! command -v rg >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y ripgrep
-          fi
-          rg --version
+      - *install-ripgrep
       - name: Doc lint
         env:
           LATTICE_REQUIRE_DENO: "1"

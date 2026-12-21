@@ -24,7 +24,9 @@ use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
 use crate::forward::batch_prefill::{PackedRowsShape, not_cancelled};
 use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
-use lattice_compute::option_scoring::{OptionScores, check_letter_ids, option_scores_from_logits};
+use lattice_compute::option_scoring::{
+    OptionScores, check_letter_ids, option_scores_from_logits, token_log_prob,
+};
 use lattice_inference_core::InferenceError;
 
 /// **Unstable**: input for [`Qwen35Model::prefill_readout`].
@@ -404,6 +406,74 @@ impl Qwen35Model {
             return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
+    }
+
+    /// **Unstable**: the summed log-probability of each continuation as the tokens that
+    /// follow `prompt_ids`.
+    ///
+    /// The prompt runs once through the batched prefill that `generate` uses. Each continuation
+    /// is then fed one token at a time from its own copy of that state, as `generate` decodes,
+    /// and its score is the sum over its tokens of the natural-log probability the
+    /// full-vocabulary softmax gives each token at its position; the first token is read from
+    /// the prompt's last-position logits. Scores come back in continuation order, and no
+    /// continuation sees another.
+    ///
+    /// # Errors
+    ///
+    /// [`InferenceError::InvalidInput`] before any forward pass for an empty prompt, no
+    /// continuations, an empty continuation, a token outside the vocabulary, or a prompt and
+    /// continuation longer together than [`Self::max_context`]. [`InferenceError::Inference`]
+    /// when a logit row a score reads holds a non-finite value.
+    pub fn score_continuations(
+        &self,
+        prompt_ids: &[u32],
+        continuations: &[Vec<u32>],
+    ) -> Result<Vec<f64>, InferenceError> {
+        self.check_prompt_ids("score_continuations: prompt_ids", prompt_ids)?;
+        if continuations.is_empty() {
+            return Err(InferenceError::InvalidInput(
+                "score_continuations: continuations must not be empty".into(),
+            ));
+        }
+        for (index, continuation) in continuations.iter().enumerate() {
+            let label = format!("score_continuations: continuations[{index}]");
+            self.check_prompt_ids(&label, continuation)?;
+            if prompt_ids.len() + continuation.len() > self.max_context() {
+                return Err(InferenceError::InvalidInput(format!(
+                    "{label}: the prompt ({}) and continuation ({}) exceed RoPE capacity ({})",
+                    prompt_ids.len(),
+                    continuation.len(),
+                    self.max_context()
+                )));
+            }
+        }
+        let cfg = &self.config;
+        let vocab = cfg.vocab_size;
+        let kv_dim = cfg.checked_full_kv_dim()?;
+        let gdn_geometry = qwen35_gdn_geometry(cfg)?;
+        let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
+            .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
+            .collect();
+        let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
+        let prompt_logits =
+            self.prefill_tokens_batched_for_generate(prompt_ids, &mut gdn_states, &mut kv_cache)?;
+        let mut scratch = ForwardScratch::new();
+        let mut scores = Vec::with_capacity(continuations.len());
+        for continuation in continuations {
+            let mut score = token_log_prob(&prompt_logits[..vocab], continuation[0])?;
+            if continuation.len() > 1 {
+                let mut states = gdn_states.clone();
+                let mut cache = kv_cache.fork(prompt_ids.len() + continuation.len(), kv_dim);
+                for pair in continuation.windows(2) {
+                    let position = cache.seq_len;
+                    self.forward_step(pair[0], position, &mut states, &mut cache, &mut scratch);
+                    cache.seq_len += 1;
+                    score += token_log_prob(&scratch.logits[..vocab], pair[1])?;
+                }
+            }
+            scores.push(score);
+        }
+        Ok(scores)
     }
 
     /// The tokens of `prompt_ids` after `prefix`, once the row passes the checks of
