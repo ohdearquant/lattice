@@ -207,7 +207,9 @@ impl MetalQwen35State {
 
         self.reset_state();
         self.try_forward_prefill(prompt_ids)?;
-        let mut checkpoint = self.capture_prompt_checkpoint(prompt_ids)?;
+        let Some(mut checkpoint) = self.capture_prompt_checkpoint(prompt_ids)? else {
+            return Ok(false);
+        };
         if checkpoint.charged_bytes > budget {
             return Ok(false);
         }
@@ -220,10 +222,11 @@ impl MetalQwen35State {
     }
 
     /// Copy the live KV rows `[0, prompt_ids.len())` and the GDN state.
-    fn capture_prompt_checkpoint(
+    /// A prefix whose payload cannot fit stays live without allocating a copy.
+    pub(super) fn capture_prompt_checkpoint(
         &self,
         prompt_ids: &[u32],
-    ) -> Result<PromptCheckpoint, lattice_inference_core::InferenceError> {
+    ) -> Result<Option<PromptCheckpoint>, lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
 
         let len = prompt_ids.len();
@@ -236,6 +239,25 @@ impl MetalQwen35State {
         }
         let elem = if self.use_kv_f16 { 2 } else { 4 };
         let row_bytes = len * kv.kv_dim * elem;
+        // Compare the payload to the entire budget since older entries can be evicted.
+        // The caller still checks actual allocation lengths before any eviction.
+        let budget = self.cross_turn_prefix_cache.prompt_checkpoints.budget_bytes;
+        let id_bytes = std::mem::size_of_val(prompt_ids);
+        let kv_bytes = std::iter::repeat_n(row_bytes, kv.k_bufs.len() + kv.v_bufs.len());
+        let gdn_bytes = self.session.gdn_gpu_state.layers().flat_map(|layer| {
+            [
+                layer.s_matrix().length() as usize,
+                layer.conv_buffer().length() as usize,
+            ]
+        });
+        if std::iter::once(id_bytes)
+            .chain(kv_bytes)
+            .chain(gdn_bytes)
+            .try_fold(budget, usize::checked_sub)
+            .is_none()
+        {
+            return Ok(None);
+        }
         let copy = |live: &Buffer, label: &str| -> Buffer {
             let owned = self
                 .engine
@@ -269,9 +291,8 @@ impl MetalQwen35State {
             .collect();
         let gdn = self.snapshot_gdn_states_checked()?;
         let buffer_bytes: usize = k.iter().chain(v.iter()).map(|b| b.length() as usize).sum();
-        let charged_bytes =
-            buffer_bytes + gdn_snapshot_bytes(&gdn) + std::mem::size_of_val(prompt_ids);
-        Ok(PromptCheckpoint {
+        let charged_bytes = buffer_bytes + gdn_snapshot_bytes(&gdn) + id_bytes;
+        Ok(Some(PromptCheckpoint {
             ids: prompt_ids.to_vec(),
             k,
             v,
@@ -279,7 +300,7 @@ impl MetalQwen35State {
             kv_f16: self.use_kv_f16,
             charged_bytes,
             last_use: 0,
-        })
+        }))
     }
 
     /// Restore the longest stored checkpoint that is a strict prefix of

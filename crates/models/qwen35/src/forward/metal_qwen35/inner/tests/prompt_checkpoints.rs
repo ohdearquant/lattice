@@ -194,7 +194,7 @@ fn prompt_checkpoint_whole_request_match_uses_a_shorter_one() {
 /// not the ids stores nothing.
 #[test]
 fn prompt_checkpoint_charge_counts_buffers_state_and_ids() {
-    with_checkpoint_sessions(usize::MAX, |state, _reference, tokenizer, _gen_cfg| {
+    with_checkpoint_sessions(usize::MAX, |state, reference, tokenizer, gen_cfg| {
         let ids = prompt_ids(tokenizer, DOCUMENT);
         assert!(state.store_prompt_checkpoint(&ids).expect("store"));
         let charged = state.prompt_checkpoint_stats().charged_bytes;
@@ -209,12 +209,41 @@ fn prompt_checkpoint_charge_counts_buffers_state_and_ids() {
             .map(|(s, conv)| 4 * (s.len() + conv.len()))
             .sum();
         let id_bytes = 4 * ids.len();
+        assert!(kv_bytes > 0 && gdn_bytes > 0);
         assert_eq!(charged, kv_bytes + gdn_bytes + id_bytes);
 
         state.clear_prompt_checkpoints();
         state.set_prompt_checkpoint_budget(kv_bytes + gdn_bytes);
         assert!(!state.store_prompt_checkpoint(&ids).expect("store"));
         assert_eq!(state.prompt_checkpoint_stats().checkpoints, 0);
+
+        state.set_prompt_checkpoint_budget(charged - 1);
+        let shorter = &ids[..12];
+        assert!(state.store_prompt_checkpoint(shorter).expect("shorter"));
+        let before = state.prompt_checkpoint_stats();
+        assert!(!state.store_prompt_checkpoint(&ids).expect("one byte short"));
+        assert_eq!(state.prompt_checkpoint_stats(), before);
+        assert_eq!(state.session.kv_cache.seq_len, ids.len());
+        // A late rejection gives the same public result after allocating the whole copy.
+        let capture = state.capture_prompt_checkpoint(&ids).expect("capture");
+        assert!(capture.is_none(), "oversized prefix reached the copy");
+
+        reference.try_forward_prefill(&ids).expect("full prefill");
+        let live = state
+            .try_forward_step(ids[0], ids.len())
+            .expect("live prefix");
+        let expected = reference
+            .try_forward_step(ids[0], ids.len())
+            .expect("reference");
+        assert_eq!(live, expected);
+        generate_both(state, reference, tokenizer, gen_cfg, DOCUMENT);
+        let restored = state.last_prompt_checkpoint_restore().expect("retained");
+        assert_eq!(restored.len, shorter.len());
+
+        state.set_prompt_checkpoint_budget(charged);
+        assert!(state.store_prompt_checkpoint(&ids).expect("exact fit"));
+        let after = state.prompt_checkpoint_stats();
+        assert_eq!((after.checkpoints, after.charged_bytes), (1, charged));
     });
 }
 
