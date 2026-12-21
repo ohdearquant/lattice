@@ -254,6 +254,12 @@ fn q8_projection_staging_precision() {
     use lattice_arch::qwen35_config::Qwen35Config;
     use lattice_metal_runtime::scalar;
 
+    enum Kernel {
+        Gemv,
+        Gemm,
+        Tiled,
+    }
+
     const N: usize = 128;
     const K: usize = 256;
     const TOL: f32 = 1e-5;
@@ -316,35 +322,52 @@ fn q8_projection_staging_precision() {
             for (rounded, exact) in [(&reference[1], exact_x), (&reference[2], exact_w)] {
                 assert_eq!(max_abs_diff(full, rounded) == 0.0, exact);
             }
-            // Negate every row except the last so an in-bounds wrong row fails too.
-            let run = |pipeline: &ComputePipelineState, m: usize, tile: bool| {
-                assert_eq!(pipeline.thread_execution_width(), 32);
-                assert!(pipeline.max_total_threads_per_threadgroup() >= 128);
+            let run = |kernel, m: usize, n: usize| {
+                // Preserve the original 128-column controls. Distinguish rows
+                // within each tail fragment without crossing the half normal range.
+                let gain = |r: usize| {
+                    if n == N {
+                        -1.0
+                    } else {
+                        -1.0 / (1_u32 << (r % 8)) as f32
+                    }
+                };
                 let mut x = row.repeat(m);
-                for v in &mut x[..(m - 1) * K] {
-                    *v = -*v;
+                for (r, prev) in x[..(m - 1) * K].chunks_exact_mut(K).enumerate() {
+                    for v in prev {
+                        *v *= gain(r);
+                    }
                 }
                 let input = f32_buf(&device, &x);
-                let init = guarded_output(m, N, N);
+                let (pipeline, a, b, cols, rows) = match kernel {
+                    Kernel::Gemv => (&pipelines.gemv_q8, &input, &qw, 2, 1),
+                    Kernel::Gemm => (&pipelines.gemm_q8, &input, &qw, 2, 4),
+                    Kernel::Tiled => (tiled, &qw, &input, 32, 64),
+                };
+                assert_eq!(pipeline.thread_execution_width(), 32);
+                assert!(pipeline.max_total_threads_per_threadgroup() >= 128);
+                let mut init = guarded_output(m, n, n);
+                init.resize(
+                    2 * PREFIX + m.next_multiple_of(64) * n.next_multiple_of(32),
+                    GUARD,
+                );
                 let output = f32_buf(&device, &init);
                 let command = queue.new_command_buffer();
                 let enc = command.new_compute_command_encoder();
                 enc.set_compute_pipeline_state(pipeline);
-                let (a, b) = if tile { (&qw, &input) } else { (&input, &qw) };
                 enc.set_buffer(0, Some(a), 0);
                 enc.set_buffer(1, Some(b), 0);
                 enc.set_buffer(2, Some(&output), (PREFIX * 4) as u64);
-                let (cols, rows) = if tile { (32, 64) } else { (2, 4) };
-                let arg = if m == 1 {
+                let arg = if matches!(kernel, Kernel::Gemv) {
                     3
                 } else {
                     scalar(enc, 3, &(m as u32));
                     4
                 };
-                scalar(enc, arg, &(N as u32));
+                scalar(enc, arg, &(n as u32));
                 scalar(enc, arg + 1, &(K as u32));
                 enc.dispatch_thread_groups(
-                    MTLSize::new(N.div_ceil(cols) as u64, m.div_ceil(rows) as u64, 1),
+                    MTLSize::new(n.div_ceil(cols) as u64, m.div_ceil(rows) as u64, 1),
                     MTLSize::new(32, 4, 1),
                 );
                 enc.end_encoding();
@@ -352,41 +375,61 @@ fn q8_projection_staging_precision() {
                 command.wait_until_completed();
                 assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
                 let storage = read_f32(&output, init.len());
-                assert_output_guards(&storage, m, N, N);
-                let y = &storage[PREFIX..PREFIX + m * N];
+                assert_output_guards(&storage, m, n, n);
+                let y = &storage[PREFIX..PREFIX + m * n];
                 assert!(y.iter().all(|v| v.is_finite()));
-                let (other, last) = y.split_at((m - 1) * N);
-                for prev in other.chunks_exact(N) {
+                let (other, last) = y.split_at((m - 1) * n);
+                for (r, prev) in other.chunks_exact(n).enumerate() {
                     assert!(
-                        prev.iter().zip(last).all(|(a, b)| a + b == 0.0),
-                        "wrong row at M={m}"
+                        prev.iter().zip(last).all(|(&a, &b)| a == gain(r) * b),
+                        "wrong row {r} at M={m} N={n}"
                     );
                 }
                 last.to_vec()
             };
-            let gemv = run(&pipelines.gemv_q8, 1, false);
+            let gemv = run(Kernel::Gemv, 1, N);
             assert!(max_abs_diff(&gemv, full) < TOL);
-            let [partial, complete] = [511, 512].map(|m| {
-                let naive = run(&pipelines.gemm_q8, m, false);
-                let tile = run(tiled, m, true);
-                let gaps = reference.each_ref().map(|r| max_abs_diff(&tile, r));
+            let mut check = |m, n| {
+                let naive = run(Kernel::Gemm, m, n);
+                let tile = run(Kernel::Tiled, m, n);
+                let gaps = reference.each_ref().map(|r| max_abs_diff(&tile, &r[..n]));
                 let [raw, x16, w16, both] = gaps;
-                let mv = max_abs_diff(&tile, &gemv);
+                let mv = max_abs_diff(&tile, &gemv[..n]);
                 let mm = max_abs_diff(&tile, &naive);
-                let control = max_abs_diff(&naive, &gemv);
-                eprintln!(
-                    "q8_row m={m} exact_x={exact_x} exact_w={exact_w} \
-                     raw={raw:.9e} x16={x16:.9e} w16={w16:.9e} both={both:.9e} \
-                     gemv={mv:.9e} naive={mm:.9e} control={control:.9e}"
-                );
-                assert!(control < TOL && max_abs_diff(&naive, full) < TOL);
+                let control = max_abs_diff(&naive, &gemv[..n]);
+                if n == N {
+                    eprintln!(
+                        "q8_row m={m} exact_x={exact_x} exact_w={exact_w} \
+                         raw={raw:.9e} x16={x16:.9e} w16={w16:.9e} both={both:.9e} \
+                         gemv={mv:.9e} naive={mm:.9e} control={control:.9e}"
+                    );
+                }
+                assert!(control < TOL && max_abs_diff(&naive, &full[..n]) < TOL);
                 full_path &= raw < TOL && mv < TOL && mm < TOL;
                 half_path &= both < TOL;
                 tile
-            });
+            };
+            let [partial, complete] = [511, 512].map(|m| check(m, N));
             let cross = max_abs_diff(&partial, &complete);
             eprintln!("q8_cross exact_x={exact_x} exact_w={exact_w} max={cross:.9e}");
             assert!(cross < TOL);
+            for (m, n) in [
+                (1, 1),
+                (7, 7),
+                (8, 8),
+                (9, 9),
+                (63, 15),
+                (64, 16),
+                (65, 17),
+                (70, 31),
+                (71, 33),
+                (72, 63),
+                (513, 127),
+            ] {
+                let gap = max_abs_diff(&check(m, n), &complete[..n]);
+                assert!(gap < TOL, "M={m} N={n} gap={gap}");
+                eprintln!("q8_tail m={m} n={n} exact_x={exact_x} exact_w={exact_w} max={gap:.9e}");
+            }
         }
     }
     assert_ne!(full_path, half_path, "one consistent staging mode required");
