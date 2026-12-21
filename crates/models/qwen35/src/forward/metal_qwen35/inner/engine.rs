@@ -154,11 +154,12 @@ pub struct InferenceSession {
     pub(crate) last_hidden_cursor: Option<usize>,
     /// Raw (pre-final-RMSNorm) target hidden states captured by
     /// `forward_prefill_batched_chunk` for every prompt position in the most
-    /// recent `forward_prefill`/`forward_prefill_all_logits` call, laid out as
-    /// `n * hidden_size` f32 values in prompt order (#1340). Cleared at the top
-    /// of `forward_prefill_impl` and drained by `mtp_prefill`, which rebuilds
-    /// the MTP draft head's KV cache from it so the first draft attends to the
-    /// prompt prefix instead of a single row.
+    /// recent `forward_prefill`/`forward_prefill_all_logits` call of a request
+    /// that uses MTP (`mtp_active`), laid out as `n * hidden_size` f32 values in
+    /// prompt order (#1340). Cleared at the top of `forward_prefill_impl` and
+    /// drained by `mtp_prefill`, which rebuilds the MTP draft head's KV cache
+    /// from it so the first draft attends to the prompt prefix instead of a
+    /// single row. A request that does not use MTP leaves it empty.
     pub(crate) mtp_prefill_hidden: Vec<f32>,
     /// Opt-in: when set, every forward path that applies the final RMSNorm
     /// also copies the last token's normed hidden state into
