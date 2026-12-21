@@ -289,11 +289,16 @@ kernel void per_head_rms_norm(
 // Single-pass online softmax. One threadgroup per KV head processes all query heads in the
 // GQA group simultaneously. QK computed once per (query_head, cache_tile), scores stored in
 // threadgroup memory and reused for V accumulation. Q loaded once into threadgroup memory.
-// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1] — one thread per output dimension.
+// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1], eight SIMD groups. A SIMD group scores one
+// cache token at a time, its lanes reading consecutive elements of the key; the softmax holds one
+// token per thread and reduces with SIMD max/sum; the value pass gives each SIMD group a share of
+// the tile's tokens and a slice of the output dimensions, and the groups' partial sums are added
+// once at the end. Every dispatch must use 256 threads.
 //
 // KVT is the KV cache element type (float for f32 path, half for f16 path).
 // float(...) casts are no-ops for float and widen half→float for the f16 path.
-#define DEFINE_DECODE_ATTENTION(NAME, KVT) \
+// HD is the head size (256 or 64).
+#define DEFINE_DECODE_ATTENTION(NAME, KVT, HD) \
 kernel void NAME( \
     device const float* q        [[buffer(0)]], \
     device const KVT*   k_cache  [[buffer(1)]], \
@@ -311,9 +316,10 @@ kernel void NAME( \
     uint tgs  [[threads_per_threadgroup]]) \
 { \
     if (cache_len == 0) return; \
-    constexpr uint HEAD_DIM    = 256; \
+    constexpr uint HEAD_DIM    = HD; \
     constexpr uint MAX_GRP     = 8; \
     constexpr uint TILE_TOKENS = 256; \
+    static_assert(HEAD_DIM <= TILE_TOKENS, "one thread per output dimension"); \
     if (head_dim != HEAD_DIM || num_kv_heads == 0) return; \
     const uint kvh = gid; \
     if (kvh >= num_kv_heads) return; \
@@ -321,91 +327,113 @@ kernel void NAME( \
     const uint group_size = num_q_heads / num_kv_heads; \
     if (group_size == 0 || group_size > MAX_GRP) return; \
     const uint qh_base = kvh * group_size; \
-    threadgroup float q_s    [MAX_GRP * HEAD_DIM]; \
+    constexpr uint SIMD_W   = 32; \
+    constexpr uint NSG      = TILE_TOKENS / SIMD_W; \
+    constexpr uint PER_LANE = HEAD_DIM / SIMD_W; \
+    static_assert(HEAD_DIM % SIMD_W == 0, "the head size splits evenly across a SIMD group"); \
+    if (tgs != TILE_TOKENS) return; \
+    const uint sg   = lid / SIMD_W; \
+    const uint lane = lid % SIMD_W; \
     threadgroup float score_s[MAX_GRP * TILE_TOKENS]; \
-    threadgroup float reduce_s[TILE_TOKENS]; \
-    threadgroup float m_s    [MAX_GRP]; \
-    threadgroup float l_s    [MAX_GRP]; \
-    threadgroup float alpha_s[MAX_GRP]; \
-    if (lid < group_size) { \
-        m_s[lid] = -INFINITY; \
-        l_s[lid] = 0.0f; \
+    threadgroup float max_s  [MAX_GRP * NSG]; \
+    threadgroup float sum_s  [MAX_GRP * NSG]; \
+    float q_r[MAX_GRP][PER_LANE]; \
+    float m_r[MAX_GRP]; \
+    float l_r[MAX_GRP]; \
+    constexpr uint PV_PER_LANE = PER_LANE < 4 ? PER_LANE : 4; \
+    constexpr uint DIM_PARTS   = PER_LANE / PV_PER_LANE; \
+    constexpr uint TOK_PARTS   = NSG / DIM_PARTS; \
+    static_assert(PER_LANE % PV_PER_LANE == 0 && NSG % DIM_PARTS == 0, "the value pass splits evenly"); \
+    static_assert(TOK_PARTS * HEAD_DIM <= MAX_GRP * TILE_TOKENS, "the value partials fit the score buffer"); \
+    const uint pv_dim0 = (sg % DIM_PARTS) * PV_PER_LANE; \
+    const uint pv_tok0 = sg / DIM_PARTS; \
+    float acc[MAX_GRP][PV_PER_LANE]; \
+    for (uint qi = 0; qi < MAX_GRP; qi++) { \
+        for (uint j = 0; j < PER_LANE; j++) { \
+            q_r[qi][j] = 0.0f; \
+            if (qi < group_size) q_r[qi][j] = q[(qh_base + qi) * HEAD_DIM + lane + j * SIMD_W]; \
+        } \
+        m_r[qi] = -INFINITY; \
+        l_r[qi] = 0.0f; \
+        for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] = 0.0f; \
     } \
-    for (uint idx = lid; idx < group_size * HEAD_DIM; idx += tgs) { \
-        q_s[idx] = q[qh_base * HEAD_DIM + idx]; \
-    } \
-    float acc[MAX_GRP]; \
-    for (uint qi = 0; qi < MAX_GRP; qi++) acc[qi] = 0.0f; \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint tile_start = 0; tile_start < cache_len; tile_start += TILE_TOKENS) { \
         const uint tile_count = min(TILE_TOKENS, cache_len - tile_start); \
-        if (lid < tile_count) { \
-            float dot[MAX_GRP]; \
-            for (uint qi = 0; qi < MAX_GRP; qi++) dot[qi] = 0.0f; \
-            const uint k_base = (tile_start + lid) * kv_dim + kvh * HEAD_DIM; \
-            for (uint d = 0; d < HEAD_DIM; d++) { \
-                const float kd = float(k_cache[k_base + d]); \
-                for (uint qi = 0; qi < group_size; qi++) { \
-                    dot[qi] += q_s[qi * HEAD_DIM + d] * kd; \
+        for (uint t = sg; t < tile_count; t += NSG) { \
+            const uint k_base = (tile_start + t) * kv_dim + kvh * HEAD_DIM + lane; \
+            float k_r[PER_LANE]; \
+            for (uint j = 0; j < PER_LANE; j++) k_r[j] = float(k_cache[k_base + j * SIMD_W]); \
+            for (uint qi = 0; qi < MAX_GRP; qi++) { \
+                if (qi < group_size) { \
+                    float dot = 0.0f; \
+                    for (uint j = 0; j < PER_LANE; j++) dot += q_r[qi][j] * k_r[j]; \
+                    dot = simd_sum(dot); \
+                    if (lane == 0) score_s[qi * TILE_TOKENS + t] = dot * scale; \
                 } \
-            } \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                score_s[qi * TILE_TOKENS + lid] = dot[qi] * scale; \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint qi = 0; qi < group_size; qi++) { \
-            reduce_s[lid] = (lid < tile_count) ? score_s[qi * TILE_TOKENS + lid] : -INFINITY; \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint s = tgs >> 1; s > 0; s >>= 1) { \
-                if (lid < s) reduce_s[lid] = max(reduce_s[lid], reduce_s[lid + s]); \
-                threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            const float tile_max = reduce_s[0]; \
-            if (lid == 0) { \
-                const float m_old = m_s[qi]; \
-                const float m_new = max(m_old, tile_max); \
-                alpha_s[qi] = isfinite(m_old) ? exp(m_old - m_new) : 0.0f; \
-                m_s[qi]     = m_new; \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            if (lid < tile_count) { \
-                score_s[qi * TILE_TOKENS + lid] = \
-                    exp(score_s[qi * TILE_TOKENS + lid] - m_s[qi]); \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            reduce_s[lid] = (lid < tile_count) ? score_s[qi * TILE_TOKENS + lid] : 0.0f; \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint s = tgs >> 1; s > 0; s >>= 1) { \
-                if (lid < s) reduce_s[lid] += reduce_s[lid + s]; \
-                threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            if (lid == 0) { \
-                l_s[qi] = alpha_s[qi] * l_s[qi] + reduce_s[0]; \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            const float s = lid < tile_count ? score_s[qi * TILE_TOKENS + lid] : -INFINITY; \
+            const float group_max = simd_max(s); \
+            if (lane == 0) max_s[qi * NSG + sg] = group_max; \
         } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float alpha[MAX_GRP]; \
         for (uint qi = 0; qi < group_size; qi++) { \
-            acc[qi] *= alpha_s[qi]; \
+            float tile_max = max_s[qi * NSG]; \
+            for (uint g = 1; g < NSG; g++) tile_max = max(tile_max, max_s[qi * NSG + g]); \
+            const float m_new = max(m_r[qi], tile_max); \
+            alpha[qi] = isfinite(m_r[qi]) ? exp(m_r[qi] - m_new) : 0.0f; \
+            m_r[qi] = m_new; \
+            float e = 0.0f; \
+            if (lid < tile_count) { \
+                e = exp(score_s[qi * TILE_TOKENS + lid] - m_new); \
+                score_s[qi * TILE_TOKENS + lid] = e; \
+            } \
+            const float group_sum = simd_sum(e); \
+            if (lane == 0) sum_s[qi * NSG + sg] = group_sum; \
         } \
-        const uint d = lid; \
-        for (uint local_t = 0; local_t < tile_count; local_t++) { \
-            const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint qi = 0; qi < MAX_GRP; qi++) { \
+            if (qi < group_size) { \
+                float tile_sum = 0.0f; \
+                for (uint g = 0; g < NSG; g++) tile_sum += sum_s[qi * NSG + g]; \
+                l_r[qi] = alpha[qi] * l_r[qi] + tile_sum; \
+                for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] *= alpha[qi]; \
+            } \
+        } \
+        for (uint t = pv_tok0; t < tile_count; t += TOK_PARTS) { \
+            const uint v_base = (tile_start + t) * kv_dim + kvh * HEAD_DIM + lane + pv_dim0 * SIMD_W; \
+            float v_r[PV_PER_LANE]; \
+            for (uint j = 0; j < PV_PER_LANE; j++) v_r[j] = float(v_cache[v_base + j * SIMD_W]); \
+            for (uint qi = 0; qi < MAX_GRP; qi++) { \
+                if (qi < group_size) { \
+                    const float p = score_s[qi * TILE_TOKENS + t]; \
+                    for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] += p * v_r[j]; \
+                } \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    for (uint qi = 0; qi < group_size; qi++) { \
-        const uint qh  = qh_base + qi; \
-        const float dn = l_s[qi]; \
-        out[qh * HEAD_DIM + lid] = dn > 0.0f ? acc[qi] / dn : 0.0f; \
+    for (uint qi = 0; qi < MAX_GRP; qi++) { \
+        if (qi >= group_size) break; \
+        for (uint j = 0; j < PV_PER_LANE; j++) score_s[pv_tok0 * HEAD_DIM + lane + (pv_dim0 + j) * SIMD_W] = acc[qi][j]; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (lid < HEAD_DIM) { \
+            float sum = 0.0f; \
+            for (uint g = 0; g < TOK_PARTS; g++) sum += score_s[g * HEAD_DIM + lid]; \
+            const float dn = l_r[qi]; \
+            out[(qh_base + qi) * HEAD_DIM + lid] = dn > 0.0f ? sum / dn : 0.0f; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
 }
 
-DEFINE_DECODE_ATTENTION(decode_attention,     float)
-DEFINE_DECODE_ATTENTION(decode_attention_f16, half)
+DEFINE_DECODE_ATTENTION(decode_attention,          float, 256)
+DEFINE_DECODE_ATTENTION(decode_attention_f16,      half,  256)
+DEFINE_DECODE_ATTENTION(decode_attention_hd64,     float, 64)
+DEFINE_DECODE_ATTENTION(decode_attention_f16_hd64, half,  64)
 
 // ===== Partitioned flash decode — partial kernel (H3) =====
 // One threadgroup per (KV head, partition). Runs the same tiled online-softmax as
@@ -416,7 +444,8 @@ DEFINE_DECODE_ATTENTION(decode_attention_f16, half)
 // Grid: [num_kv_heads, num_partitions, 1].  Threads: [256, 1, 1].
 //
 // KVT is the KV cache element type (float for f32 path, half for f16 path).
-#define DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(NAME, KVT, GROUP_CAP) \
+// HD is the head size, as in DEFINE_DECODE_ATTENTION.
+#define DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(NAME, KVT, GROUP_CAP, HD) \
 kernel void NAME( \
     device const float* q           [[buffer(0)]], \
     device const KVT*   k_cache     [[buffer(1)]], \
@@ -434,10 +463,11 @@ kernel void NAME( \
     uint3 lid3  [[thread_position_in_threadgroup]], \
     uint3 tgs3  [[threads_per_threadgroup]]) \
 { \
-    constexpr uint HEAD_DIM    = 256; \
+    constexpr uint HEAD_DIM    = HD; \
     constexpr uint MAX_GRP     = GROUP_CAP; \
     constexpr uint TILE_TOKENS = 256; \
     constexpr uint STRIDE      = HEAD_DIM + 2; \
+    static_assert(HEAD_DIM <= TILE_TOKENS, "one thread per output dimension"); \
     const uint lid          = lid3.x; \
     const uint tgs          = tgs3.x; \
     const uint kvh          = gid3.x; \
@@ -451,156 +481,183 @@ kernel void NAME( \
     const uint group_size = num_q_heads / num_kv_heads; \
     if (group_size == 0 || group_size > MAX_GRP) return; \
     const uint qh_base = kvh * group_size; \
-    threadgroup float q_s    [MAX_GRP * HEAD_DIM]; \
+    constexpr uint SIMD_W   = 32; \
+    constexpr uint NSG      = TILE_TOKENS / SIMD_W; \
+    constexpr uint PER_LANE = HEAD_DIM / SIMD_W; \
+    static_assert(HEAD_DIM % SIMD_W == 0, "the head size splits evenly across a SIMD group"); \
+    if (tgs != TILE_TOKENS) return; \
+    const uint sg   = lid / SIMD_W; \
+    const uint lane = lid % SIMD_W; \
     threadgroup float score_s[MAX_GRP * TILE_TOKENS]; \
-    threadgroup float reduce_s[TILE_TOKENS]; \
-    threadgroup float m_s    [MAX_GRP]; \
-    threadgroup float l_s    [MAX_GRP]; \
-    threadgroup float alpha_s[MAX_GRP]; \
-    if (lid < group_size) { \
-        m_s[lid] = -INFINITY; \
-        l_s[lid] = 0.0f; \
+    threadgroup float max_s  [MAX_GRP * NSG]; \
+    threadgroup float sum_s  [MAX_GRP * NSG]; \
+    float q_r[MAX_GRP][PER_LANE]; \
+    float m_r[MAX_GRP]; \
+    float l_r[MAX_GRP]; \
+    constexpr uint PV_PER_LANE = PER_LANE < 4 ? PER_LANE : 4; \
+    constexpr uint DIM_PARTS   = PER_LANE / PV_PER_LANE; \
+    constexpr uint TOK_PARTS   = NSG / DIM_PARTS; \
+    static_assert(PER_LANE % PV_PER_LANE == 0 && NSG % DIM_PARTS == 0, "the value pass splits evenly"); \
+    static_assert(TOK_PARTS * HEAD_DIM <= MAX_GRP * TILE_TOKENS, "the value partials fit the score buffer"); \
+    const uint pv_dim0 = (sg % DIM_PARTS) * PV_PER_LANE; \
+    const uint pv_tok0 = sg / DIM_PARTS; \
+    float acc[MAX_GRP][PV_PER_LANE]; \
+    for (uint qi = 0; qi < MAX_GRP; qi++) { \
+        for (uint j = 0; j < PER_LANE; j++) { \
+            q_r[qi][j] = 0.0f; \
+            if (qi < group_size) q_r[qi][j] = q[(qh_base + qi) * HEAD_DIM + lane + j * SIMD_W]; \
+        } \
+        m_r[qi] = -INFINITY; \
+        l_r[qi] = 0.0f; \
+        for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] = 0.0f; \
     } \
-    for (uint idx = lid; idx < group_size * HEAD_DIM; idx += tgs) { \
-        q_s[idx] = q[qh_base * HEAD_DIM + idx]; \
-    } \
-    float acc[MAX_GRP]; \
-    for (uint qi = 0; qi < MAX_GRP; qi++) acc[qi] = 0.0f; \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint tile_start = part_start; tile_start < part_end; tile_start += TILE_TOKENS) { \
         const uint tile_count = min(TILE_TOKENS, part_end - tile_start); \
-        if (lid < tile_count) { \
-            float dot[MAX_GRP]; \
-            for (uint qi = 0; qi < MAX_GRP; qi++) dot[qi] = 0.0f; \
-            const uint k_base = (tile_start + lid) * kv_dim + kvh * HEAD_DIM; \
-            for (uint d = 0; d < HEAD_DIM; d++) { \
-                const float kd = float(k_cache[k_base + d]); \
-                for (uint qi = 0; qi < group_size; qi++) { \
-                    dot[qi] += q_s[qi * HEAD_DIM + d] * kd; \
+        for (uint t = sg; t < tile_count; t += NSG) { \
+            const uint k_base = (tile_start + t) * kv_dim + kvh * HEAD_DIM + lane; \
+            float k_r[PER_LANE]; \
+            for (uint j = 0; j < PER_LANE; j++) k_r[j] = float(k_cache[k_base + j * SIMD_W]); \
+            for (uint qi = 0; qi < MAX_GRP; qi++) { \
+                if (qi < group_size) { \
+                    float dot = 0.0f; \
+                    for (uint j = 0; j < PER_LANE; j++) dot += q_r[qi][j] * k_r[j]; \
+                    dot = simd_sum(dot); \
+                    if (lane == 0) score_s[qi * TILE_TOKENS + t] = dot * scale; \
                 } \
-            } \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                score_s[qi * TILE_TOKENS + lid] = dot[qi] * scale; \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint qi = 0; qi < group_size; qi++) { \
-            reduce_s[lid] = (lid < tile_count) ? score_s[qi * TILE_TOKENS + lid] : -INFINITY; \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint s = tgs >> 1; s > 0; s >>= 1) { \
-                if (lid < s) reduce_s[lid] = max(reduce_s[lid], reduce_s[lid + s]); \
-                threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            const float tile_max = reduce_s[0]; \
-            if (lid == 0) { \
-                const float m_old = m_s[qi]; \
-                const float m_new = max(m_old, tile_max); \
-                alpha_s[qi] = isfinite(m_old) ? exp(m_old - m_new) : 0.0f; \
-                m_s[qi]     = m_new; \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            if (lid < tile_count) { \
-                score_s[qi * TILE_TOKENS + lid] = \
-                    exp(score_s[qi * TILE_TOKENS + lid] - m_s[qi]); \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            reduce_s[lid] = (lid < tile_count) ? score_s[qi * TILE_TOKENS + lid] : 0.0f; \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint s = tgs >> 1; s > 0; s >>= 1) { \
-                if (lid < s) reduce_s[lid] += reduce_s[lid + s]; \
-                threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            if (lid == 0) { \
-                l_s[qi] = alpha_s[qi] * l_s[qi] + reduce_s[0]; \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            const float s = lid < tile_count ? score_s[qi * TILE_TOKENS + lid] : -INFINITY; \
+            const float group_max = simd_max(s); \
+            if (lane == 0) max_s[qi * NSG + sg] = group_max; \
         } \
-        for (uint qi = 0; qi < group_size; qi++) acc[qi] *= alpha_s[qi]; \
-        const uint d = lid; \
-        for (uint local_t = 0; local_t < tile_count; local_t++) { \
-            const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float alpha[MAX_GRP]; \
+        for (uint qi = 0; qi < group_size; qi++) { \
+            float tile_max = max_s[qi * NSG]; \
+            for (uint g = 1; g < NSG; g++) tile_max = max(tile_max, max_s[qi * NSG + g]); \
+            const float m_new = max(m_r[qi], tile_max); \
+            alpha[qi] = isfinite(m_r[qi]) ? exp(m_r[qi] - m_new) : 0.0f; \
+            m_r[qi] = m_new; \
+            float e = 0.0f; \
+            if (lid < tile_count) { \
+                e = exp(score_s[qi * TILE_TOKENS + lid] - m_new); \
+                score_s[qi * TILE_TOKENS + lid] = e; \
+            } \
+            const float group_sum = simd_sum(e); \
+            if (lane == 0) sum_s[qi * NSG + sg] = group_sum; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint qi = 0; qi < MAX_GRP; qi++) { \
+            if (qi < group_size) { \
+                float tile_sum = 0.0f; \
+                for (uint g = 0; g < NSG; g++) tile_sum += sum_s[qi * NSG + g]; \
+                l_r[qi] = alpha[qi] * l_r[qi] + tile_sum; \
+                for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] *= alpha[qi]; \
+            } \
+        } \
+        for (uint t = pv_tok0; t < tile_count; t += TOK_PARTS) { \
+            const uint v_base = (tile_start + t) * kv_dim + kvh * HEAD_DIM + lane + pv_dim0 * SIMD_W; \
+            float v_r[PV_PER_LANE]; \
+            for (uint j = 0; j < PV_PER_LANE; j++) v_r[j] = float(v_cache[v_base + j * SIMD_W]); \
+            for (uint qi = 0; qi < MAX_GRP; qi++) { \
+                if (qi < group_size) { \
+                    const float p = score_s[qi * TILE_TOKENS + t]; \
+                    for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] += p * v_r[j]; \
+                } \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    const uint d = lid; \
-    for (uint qi = 0; qi < group_size; qi++) { \
-        const uint qh   = qh_base + qi; \
-        const uint base = (partition_id * num_q_heads + qh) * STRIDE; \
-        if (lid == 0) { \
-            attn_partials[base + 0] = m_s[qi]; \
-            attn_partials[base + 1] = l_s[qi]; \
+    for (uint qi = 0; qi < MAX_GRP; qi++) { \
+        if (qi >= group_size) break; \
+        for (uint j = 0; j < PV_PER_LANE; j++) score_s[pv_tok0 * HEAD_DIM + lane + (pv_dim0 + j) * SIMD_W] = acc[qi][j]; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (lid < HEAD_DIM) { \
+            const uint base = (partition_id * num_q_heads + qh_base + qi) * STRIDE; \
+            if (lid == 0) { \
+                attn_partials[base + 0] = m_r[qi]; \
+                attn_partials[base + 1] = l_r[qi]; \
+            } \
+            float sum = 0.0f; \
+            for (uint g = 0; g < TOK_PARTS; g++) sum += score_s[g * HEAD_DIM + lid]; \
+            attn_partials[base + 2 + lid] = sum; \
         } \
-        attn_partials[base + 2 + d] = acc[qi]; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
 }
 
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial,           float, 8)
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16,       half, 8)
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_gqa4,      float, 4)
-DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_gqa4,   half, 4)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial,                float, 8, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16,            half,  8, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_gqa4,           float, 4, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_gqa4,       half,  4, 256)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_hd64,           float, 8, 64)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_hd64,       half,  8, 64)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_gqa4_hd64,      float, 4, 64)
+DEFINE_DECODE_ATTENTION_FLASH_PARTIAL(decode_attention_flash_partial_f16_gqa4_hd64,  half,  4, 64)
 
 // ===== Partitioned flash decode — reduce kernel (H3) =====
 // Combines partition partial states into the final attention output.
 // Each thread lid owns output dimension d=lid; iterates over partitions in registers.
 // No threadgroup memory needed — all accumulation is per-thread.
-// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1].
-kernel void decode_attention_flash_reduce(
-    device const float* attn_partials [[buffer(0)]],
-    device float* out                 [[buffer(1)]],
-    constant uint& num_q_heads        [[buffer(2)]],
-    constant uint& num_kv_heads       [[buffer(3)]],
-    constant uint& num_partitions     [[buffer(4)]],
-    uint gid [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]])
-{
-    constexpr uint HEAD_DIM = 256;
-    constexpr uint MAX_GRP  = 8;
-    constexpr uint STRIDE   = HEAD_DIM + 2; // m + l + acc[256]
-
-    if (num_kv_heads == 0) return;
-    const uint kvh = gid;
-    if (kvh >= num_kv_heads) return;
-    if ((num_q_heads % num_kv_heads) != 0) return;
-    const uint group_size = num_q_heads / num_kv_heads;
-    if (group_size == 0 || group_size > MAX_GRP) return;
-    const uint qh_base = kvh * group_size;
-    const uint d = lid; // output dimension owned by this thread
-
-    float m_acc[MAX_GRP], l_acc[MAX_GRP], acc[MAX_GRP];
-    for (uint qi = 0; qi < group_size; qi++) {
-        m_acc[qi] = -INFINITY;
-        l_acc[qi] = 0.0f;
-        acc[qi]   = 0.0f;
-    }
-
-    // Combine partitions using the same online recurrence
-    for (uint p = 0; p < num_partitions; p++) {
-        for (uint qi = 0; qi < group_size; qi++) {
-            const uint qh     = qh_base + qi;
-            const uint base   = (p * num_q_heads + qh) * STRIDE;
-            const float m_p   = attn_partials[base + 0];
-            const float l_p   = attn_partials[base + 1];
-            const float acc_d = attn_partials[base + 2 + d];
-
-            if (!isfinite(m_p)) continue; // empty partition
-
-            const float m_new = max(m_acc[qi], m_p);
-            const float a_acc = isfinite(m_acc[qi]) ? exp(m_acc[qi] - m_new) : 0.0f;
-            const float a_p   = exp(m_p - m_new);
-            l_acc[qi]  = a_acc * l_acc[qi]  + a_p * l_p;
-            acc[qi]    = a_acc * acc[qi]     + a_p * acc_d;
-            m_acc[qi]  = m_new;
-        }
-    }
-
-    for (uint qi = 0; qi < group_size; qi++) {
-        const uint qh = qh_base + qi;
-        out[qh * HEAD_DIM + d] = l_acc[qi] > 0.0f ? acc[qi] / l_acc[qi] : 0.0f;
-    }
+// Grid: [num_kv_heads, 1, 1].  Threads: [256, 1, 1]; threads at or past HD have no
+// output dimension and return.
+#define DEFINE_DECODE_ATTENTION_FLASH_REDUCE(NAME, HD) \
+kernel void NAME( \
+    device const float* attn_partials [[buffer(0)]], \
+    device float* out                 [[buffer(1)]], \
+    constant uint& num_q_heads        [[buffer(2)]], \
+    constant uint& num_kv_heads       [[buffer(3)]], \
+    constant uint& num_partitions     [[buffer(4)]], \
+    uint gid [[threadgroup_position_in_grid]], \
+    uint lid [[thread_position_in_threadgroup]]) \
+{ \
+    constexpr uint HEAD_DIM = HD; \
+    constexpr uint MAX_GRP  = 8; \
+    constexpr uint STRIDE   = HEAD_DIM + 2; /* m + l + acc[HEAD_DIM] */ \
+    constexpr uint THREADS  = 256; \
+    static_assert(HEAD_DIM <= THREADS, "one thread per output dimension"); \
+    if (HEAD_DIM < THREADS && lid >= HEAD_DIM) return; \
+    if (num_kv_heads == 0) return; \
+    const uint kvh = gid; \
+    if (kvh >= num_kv_heads) return; \
+    if ((num_q_heads % num_kv_heads) != 0) return; \
+    const uint group_size = num_q_heads / num_kv_heads; \
+    if (group_size == 0 || group_size > MAX_GRP) return; \
+    const uint qh_base = kvh * group_size; \
+    const uint d = lid; /* output dimension owned by this thread */ \
+    float m_acc[MAX_GRP], l_acc[MAX_GRP], acc[MAX_GRP]; \
+    for (uint qi = 0; qi < group_size; qi++) { \
+        m_acc[qi] = -INFINITY; \
+        l_acc[qi] = 0.0f; \
+        acc[qi]   = 0.0f; \
+    } \
+    /* Combine partitions using the same online recurrence */ \
+    for (uint p = 0; p < num_partitions; p++) { \
+        for (uint qi = 0; qi < group_size; qi++) { \
+            const uint qh     = qh_base + qi; \
+            const uint base   = (p * num_q_heads + qh) * STRIDE; \
+            const float m_p   = attn_partials[base + 0]; \
+            const float l_p   = attn_partials[base + 1]; \
+            const float acc_d = attn_partials[base + 2 + d]; \
+            if (!isfinite(m_p)) continue; /* empty partition */ \
+            const float m_new = max(m_acc[qi], m_p); \
+            const float a_acc = isfinite(m_acc[qi]) ? exp(m_acc[qi] - m_new) : 0.0f; \
+            const float a_p   = exp(m_p - m_new); \
+            l_acc[qi]  = a_acc * l_acc[qi]  + a_p * l_p; \
+            acc[qi]    = a_acc * acc[qi]     + a_p * acc_d; \
+            m_acc[qi]  = m_new; \
+        } \
+    } \
+    for (uint qi = 0; qi < group_size; qi++) { \
+        const uint qh = qh_base + qi; \
+        out[qh * HEAD_DIM + d] = l_acc[qi] > 0.0f ? acc[qi] / l_acc[qi] : 0.0f; \
+    } \
 }
+
+DEFINE_DECODE_ATTENTION_FLASH_REDUCE(decode_attention_flash_reduce,      256)
+DEFINE_DECODE_ATTENTION_FLASH_REDUCE(decode_attention_flash_reduce_hd64, 64)
 
 // ===== Output gating: out[i] *= sigmoid(gate[i]) =====
 kernel void sigmoid_gate(
@@ -1246,7 +1303,7 @@ kernel void gdn_recurrence_fused_q36(
     output[h * vd + tid] = normed * silu_z;
 }
 
-// ===== GDN H1+H3: Three-kernel sharded path for Qwen3.6-27B =====
+// ===== GDN H1+H3: Three-kernel sharded decode path for 128-wide heads =====
 // H3: gdn_precompute_keys dispatches per VALUE head (num_value_heads TGs × 128 threads).
 //     Scratch uses a split layout (floats):
 //       Key section:   key_stride = 2*kd+1; key_base(kh) = kh * key_stride
@@ -1254,7 +1311,8 @@ kernel void gdn_recurrence_fused_q36(
 //       Value section: value_base = num_key_heads * key_stride; stride = 2
 //                      [beta | g]  — one slot per value head
 //       Total size: num_key_heads * (2*kd+1) + num_value_heads * 2
-// H1: gdn_recurrence_sharded expands from 48 TG/layer to 1536 TG/layer (32x48).
+// H1: gdn_recurrence_sharded runs vd/4 TGs per value head instead of one (32x48 at
+//     Qwen3.6-27B, 32x16 at Qwen3.5-0.8B).
 //     Each TG owns 4 S-rows x 32 key lanes; simd_sum reduces kv/old_q within a row.
 // gdn_norm_silu: RMSNorm + SiLU gate on raw_out, writes result to gdn_qkvz for output proj.
 
@@ -1273,7 +1331,7 @@ kernel void gdn_precompute_keys(
     uint sgitg     [[simdgroup_index_in_threadgroup]])
 {
     constexpr uint kd = 128;
-    constexpr uint hd = 5120;
+    const uint hd = p.hidden_size;
 
     if (h >= p.num_value_heads) return;
     uint ratio  = p.num_value_heads / p.num_key_heads;

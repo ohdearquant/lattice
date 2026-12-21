@@ -50,6 +50,8 @@ pub enum SeqError {
     },
     /// An input or a result is not finite.
     NonFinite(&'static str),
+    /// A shape is inconsistent.
+    Shape(&'static str),
 }
 
 impl fmt::Display for SeqError {
@@ -69,17 +71,18 @@ impl fmt::Display for SeqError {
                 write!(f, "row {row} targets {id}, outside a vocabulary of {vocab}")
             }
             Self::NonFinite(what) => write!(f, "{what} is not finite"),
+            Self::Shape(what) => f.write_str(what),
         }
     }
 }
 
 impl std::error::Error for SeqError {}
 
-fn product(a: usize, b: usize) -> Result<usize, SeqError> {
+pub(crate) fn product(a: usize, b: usize) -> Result<usize, SeqError> {
     a.checked_mul(b).ok_or(SeqError::Overflow)
 }
 
-fn check_len(what: &'static str, found: usize, expected: usize) -> Result<(), SeqError> {
+pub(crate) fn check_len(what: &'static str, found: usize, expected: usize) -> Result<(), SeqError> {
     if found == expected {
         Ok(())
     } else {

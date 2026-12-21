@@ -153,7 +153,8 @@ kernel void copy_kv_cache_batch_f16(
 // GRP is the compile-time MAX_GRP specialization (4/6/8) — see the Rust-side
 // `prefill_maxgrp_suffix` helper for how a loaded model's group_size selects
 // among the g4/g6/g8 instantiations below.
-#define DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(NAME, KVT, GRP) \
+// HD is the head size (256 or 64); at 256 the `HEAD_DIM < TILE_TOKENS` guards fold away.
+#define DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(NAME, KVT, GRP, HD) \
 kernel void NAME( \
     device const float* q          [[buffer(0)]], \
     device const KVT*   k_cache    [[buffer(1)]], \
@@ -172,9 +173,10 @@ kernel void NAME( \
     uint3 lid3 [[thread_position_in_threadgroup]], \
     uint3 tgs3 [[threads_per_threadgroup]]) \
 { \
-    constexpr uint HEAD_DIM    = 256; \
+    constexpr uint HEAD_DIM    = HD; \
     constexpr uint MAX_GRP     = GRP; \
     constexpr uint TILE_TOKENS = 256; \
+    static_assert(HEAD_DIM <= TILE_TOKENS, "one thread per output dimension"); \
     const uint lid = lid3.x; \
     const uint tgs = tgs3.x; \
     if (head_dim != HEAD_DIM || num_kv_heads == 0) return; \
@@ -187,6 +189,7 @@ kernel void NAME( \
     const uint qh_base = kvh * group_size; \
     const uint causal_len = min(cache_len_total, base_pos + qt + 1u); \
     if (causal_len == 0) { \
+        if (HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM) return; \
         for (uint qi = 0; qi < group_size; qi++) { \
             out[qt * q_dim + (qh_base + qi) * HEAD_DIM + lid] = 0.0f; \
         } \
@@ -260,15 +263,18 @@ kernel void NAME( \
         for (uint qi = 0; qi < group_size; qi++) { \
             acc[qi] *= alpha_s[qi]; \
         } \
-        const uint d = lid; \
-        for (uint local_t = 0; local_t < tile_count; local_t++) { \
-            const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+        if (!(HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM)) { \
+            const uint d = lid; \
+            for (uint local_t = 0; local_t < tile_count; local_t++) { \
+                const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
+                for (uint qi = 0; qi < group_size; qi++) { \
+                    acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+                } \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
+    if (HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM) return; \
     for (uint qi = 0; qi < group_size; qi++) { \
         const uint qh  = qh_base + qi; \
         const float dn = l_s[qi]; \
@@ -282,12 +288,18 @@ kernel void NAME( \
 // hardcode this replaces); g4/g6 trade unreachable-for-that-model MAX_GRP
 // rows for more threadgroup-memory occupancy (measured -17.4% TTFT@4096 on
 // the 0.8b model at MAX_GRP=4).
-DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4,     float, 4)
-DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4_f16, half,  4)
-DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6,     float, 6)
-DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6_f16, half,  6)
-DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g8,     float, 8)
-DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g8_f16, half,  8)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4,          float, 4, 256)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4_f16,      half,  4, 256)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6,          float, 6, 256)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6_f16,      half,  6, 256)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g8,          float, 8, 256)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g8_f16,      half,  8, 256)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4_hd64,     float, 4, 64)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4_f16_hd64, half,  4, 64)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6_hd64,     float, 6, 64)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6_f16_hd64, half,  6, 64)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g8_hd64,     float, 8, 64)
+DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g8_f16_hd64, half,  8, 64)
 
 // ===== GDN Chunked Prefill Scan (C=32 specialized) =====
 // Implements chunked-parallel WY/UT scan for GatedDeltaNet prefill.
