@@ -1281,8 +1281,9 @@ mod inner {
     // 145- and 529-token prompts.
     const METAL_FLASH_PARTITION_TOKENS: usize = 128;
     // From a 32K cache on, 256-token partitions halve the partials the reduce
-    // pass reads; after a 32,785-token prompt they cut about 3 ms from each
-    // decode step against 128.
+    // pass reads. At a 32,768-token cache over six full-attention layers with
+    // an f32 cache, decode attention took 12.2 ms per step at 256 against
+    // 15.4 ms at 128.
     const METAL_FLASH_LONG_PARTITION_TOKENS: usize = 256;
     const METAL_FLASH_LONG_CACHE: usize = 32_768;
     // A cache that fits in one partition needs no reduce pass.
