@@ -2353,8 +2353,13 @@ jobs:
   # produced or validated by this job — reading it as bench evidence is
   # exactly the misread its old name ("bench-decode-harness-tests")
   # invited on the #813 migration PRs.
+  # Skipped on a docs-only change: the harness and its tests live under
+  # scripts/ and tests/, which the `changes` detector counts as code, so any
+  # change that can affect them still runs this job.
   decode-harness-unit-tests:
     name: decode-harness-unit-tests (no engine)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2633,9 +2638,8 @@ jobs:
   # safe required context: a matrix job skipped at job level never creates
   # its per-combination check runs at all, and a plain gated job that skips
   # reports success even if `changes` itself blew up. This job passes when
-  # there is nothing to compile (docs-only), still requires the unconditional
-  # harness unit tests, and mirrors the other gated jobs'
-  # results when there is, exactly like `parity-gate` in e2e-parity.yml and
+  # there is nothing to compile (docs-only), and mirrors the other gated jobs'
+  # results, the harness unit tests included, when there is, exactly like `parity-gate` in e2e-parity.yml and
   # `app-binaries-gate` in app-binaries.yml.
   ci-gate:
     name: ci-gate
@@ -2669,10 +2673,6 @@ jobs:
             echo "::error::change-detection did not succeed, failing closed."
             exit 1
           fi
-          if [ "$DECODE_HARNESS_RESULT" != "success" ]; then
-            echo "::error::decode-harness-unit-tests did not succeed (result=$DECODE_HARNESS_RESULT)."
-            exit 1
-          fi
           if [ "$CODE" != "true" ] && [ "$CODE" != "false" ]; then
             echo "::error::code selector output is missing or invalid (value=$CODE)."
             exit 1
@@ -2688,8 +2688,12 @@ jobs:
               echo "::error::Docs-only change: docs-lint must run and succeed (result=$DOCS_LINT_RESULT)."
               exit 1
             fi
-            echo "Docs-only change, heavy compile jobs not required; docs-lint PASSED."
+            echo "Docs-only change, heavy compile jobs and harness unit tests not required; docs-lint PASSED."
             exit 0
+          fi
+          if [ "$DECODE_HARNESS_RESULT" != "success" ]; then
+            echo "::error::decode-harness-unit-tests did not succeed (result=$DECODE_HARNESS_RESULT)."
+            exit 1
           fi
           # Fail closed on drafts. The macOS leg of `feature-matrix`, which also
           # runs `scripts/ci.sh` on macOS, is dropped from the matrix while a PR
