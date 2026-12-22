@@ -1231,7 +1231,9 @@ impl MetalQwen35State {
     // GDN chunked-scan helpers (default ON; LATTICE_GDN_CHUNKED=0 opts out)
     // -----------------------------------------------------------------------
 
-    pub(super) fn supports_gdn_chunked_prefill(cfg: &Qwen35Config) -> bool {
+    /// Whether the chunked GDN scan supports this model's projection and convolution geometry.
+    #[doc(hidden)]
+    pub fn supports_gdn_chunked_prefill(cfg: &Qwen35Config) -> bool {
         cfg.hidden_size == 1024
             && cfg.linear_num_key_heads == 16
             && cfg.linear_num_value_heads() == 16
