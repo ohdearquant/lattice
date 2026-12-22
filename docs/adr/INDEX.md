@@ -32,18 +32,19 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [052](ADR-052-gdn-speculative-state.md)        | GDN State Management for Speculative Rollback                                                   |
 | [053](ADR-053-moe-metal-dispatch.md)           | MoE Metal Dispatch with Expert Coalescing                                                       |
 
-## lattice-embed (ADR-012 to ADR-019)
+## lattice-embed (ADR-012 to ADR-019, ADR-121)
 
-| ADR                                        | Title                                |
-| ------------------------------------------ | ------------------------------------ |
-| [012](ADR-012-simd-strategy.md)            | Runtime SIMD Detection Strategy      |
-| [013](ADR-013-simd-foundation.md)          | SIMD Foundation Layer                |
-| [014](ADR-014-embedding-service.md)        | Embedding Service                    |
-| [015](ADR-015-embedding-cache.md)          | Sharded LRU Embedding Cache          |
-| [016](ADR-016-model-variants.md)           | Embedding Model Variants             |
-| [017](ADR-017-native-embedding-service.md) | NativeEmbeddingService Orchestration |
-| [018](ADR-018-quantized-vectors.md)        | Quantized Vector Tiers               |
-| [019](ADR-019-backfill-pipeline.md)        | Backfill and Migration Pipeline      |
+| ADR                                               | Title                                |
+| ------------------------------------------------- | ------------------------------------ |
+| [012](ADR-012-simd-strategy.md)                   | Runtime SIMD Detection Strategy      |
+| [013](ADR-013-simd-foundation.md)                 | SIMD Foundation Layer                |
+| [014](ADR-014-embedding-service.md)               | Embedding Service                    |
+| [015](ADR-015-embedding-cache.md)                 | Sharded LRU Embedding Cache          |
+| [016](ADR-016-model-variants.md)                  | Embedding Model Variants             |
+| [017](ADR-017-native-embedding-service.md)        | NativeEmbeddingService Orchestration |
+| [018](ADR-018-quantized-vectors.md)               | Quantized Vector Tiers               |
+| [019](ADR-019-backfill-pipeline.md)               | Backfill and Migration Pipeline      |
+| [121](ADR-121-ordered-embedding-normalization.md) | Ordered binary64 normalization       |
 
 ## lattice-fann (ADR-020 to ADR-026)
 
@@ -57,7 +58,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [025](ADR-025-gpu-backend.md)           | GPU Backend               |
 | [026](ADR-026-training-loop.md)         | Training Loop             |
 
-## lattice-tune (ADR-027 to ADR-034, ADR-054, ADR-056 to ADR-057)
+## lattice-tune (ADR-027 to ADR-034, ADR-054, ADR-056 to ADR-057, ADR-120)
 
 | ADR                                          | Title                                 |
 | -------------------------------------------- | ------------------------------------- |
@@ -72,6 +73,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [054](ADR-054-rolora-rotation-aware-lora.md) | Rotation-Aware LoRA Training (RoLoRA) |
 | [056](ADR-056-lora-tuning-pipeline.md)       | LoRA Tuning Pipeline                  |
 | [057](ADR-057-lora-consumer-api.md)          | LoRA Full-Lifecycle Consumer API      |
+| [120](ADR-120-checked-fann-edit.md)          | A checked edit to one FANN weight     |
 
 ## lattice-transport (ADR-035 to ADR-039, ADR-055)
 
