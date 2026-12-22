@@ -2,16 +2,13 @@
 
 use crate::model::EmbeddingGemma2Model;
 use lattice_arch::__internal::encoder::{output_dimension, pair, usage};
-use lattice_arch::encoder::{
-    EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Normalization, Pooling,
-};
+use lattice_arch::encoder::{EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Pooling};
 use lattice_inference_core::InferenceError;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-/// An EmbeddingGemma 2 model behind [`Encoder`]: mean pooling, L2 normalized, truncated to the
-/// chosen output dimension and normalized again, one tokenization per input whose ids are the
-/// ones embedded.
+/// An EmbeddingGemma 2 model behind [`Encoder`]: mean pooling, truncation to
+/// the chosen output dimension and L2 normalization. Each input is tokenized once.
 pub struct EmbeddingGemma2Encoder {
     model: Arc<EmbeddingGemma2Model>,
     capabilities: EncoderCapabilities,
@@ -34,7 +31,7 @@ impl EmbeddingGemma2Encoder {
         let dimension = output_dimension(width, "the EmbeddingGemma 2 model")?;
         Ok(Self {
             capabilities: EncoderCapabilities::text(model.max_tokens().and_then(NonZeroUsize::new)),
-            identity: EncoderIdentity::new(Pooling::Mean, Normalization::L2, dimension)
+            identity: EncoderIdentity::new(Pooling::Mean, model.normalization(), dimension)
                 .with_variant("cpu f32"),
             model,
         })

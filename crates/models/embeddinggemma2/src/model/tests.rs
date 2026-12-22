@@ -297,6 +297,7 @@ fn fixture_from(cfg: EmbeddingGemma2Config, list: Vec<NamedTensor>) -> Fixture {
             vision: LazyVision::unavailable(),
             image_parts: None,
             load_report: None,
+            normalization: Normalization::L2,
         },
     }
 }
@@ -842,6 +843,60 @@ fn pooling_covers_every_token_including_the_prompt() {
         max_diff(&got, &without_prompt) > 1e-3,
         "the leading tokens must contribute to the pooled embedding"
     );
+}
+
+#[test]
+fn gemma_and_ordered_l2_match_on_the_measured_inputs() {
+    fn compare(case: &str, input: &[f32]) {
+        let mut native = input.to_vec();
+        let mut ordered = input.to_vec();
+        l2_normalize(&mut native).unwrap();
+        lattice_compute::pool::l2_normalize_ordered(&mut ordered).unwrap();
+        for (i, (&a, b)) in native.iter().zip(ordered).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{case} d={} index {i}: Gemma {a:?}, ordered {b:?}",
+                input.len()
+            );
+        }
+    }
+
+    compare("golden", &[1.0, 3.0, -0.0]);
+    let dense: [f32; 384] = std::array::from_fn(|i| ((1543 * i + 97) % 8191) as f32 - 4095.0);
+    compare("golden", &dense);
+    let sparse: [f32; 1024] = std::array::from_fn(|i| match i {
+        0 => 8.0,
+        1 => 1.0 / 512.0,
+        _ => ((73 * i % 509) as f32 - 254.0) / 4_294_967_296.0,
+    });
+    compare("golden", &sparse);
+    compare("rounding", &[1.0, 3.0, 0.0]);
+    compare("overflow", &[f32::MAX, 0.0]);
+    let full: [f32; 768] =
+        std::array::from_fn(|i| ((257 * i + 51) % 4093) as f32 / 131_072.0 - 0.015625);
+    for width in 1..=full.len() {
+        compare("prefix", &full[..width]);
+    }
+}
+
+#[test]
+fn gemma_preserves_its_original_f64_kernel_and_orders_only_the_prefix() {
+    let model = fixture().model;
+    let mut row = vec![0.0; model.cfg.embedding_dim];
+    row[..3].copy_from_slice(&[1.0, 3.0, 0.0]);
+    let native = model.pool_widths(&row, 1, &[3]).unwrap();
+    assert_eq!(native[0][1].to_bits(), 0x3f72dce9);
+    row[0] = f32::MAX;
+    row[1] = 0.0;
+    assert_eq!(model.pool_widths(&row, 1, &[2]).unwrap()[0], [1.0, 0.0]);
+
+    let model = model.with_ordered_l2();
+    row[..3].copy_from_slice(&[1.0, 3.0, f32::NAN]);
+    let prefix = model.pool_widths(&row, 1, &[2]).unwrap();
+    assert_eq!(prefix[0], native[0][..2]);
+    let error = model.pool_widths(&row, 1, &[3]).unwrap_err();
+    assert!(error.to_string().contains("index 2"));
 }
 
 #[test]

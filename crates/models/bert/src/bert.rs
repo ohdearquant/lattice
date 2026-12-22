@@ -4,12 +4,13 @@
 //! boxed `dyn Tokenizer`, allowing WordPiece, BPE, and SentencePiece tokenizers
 //! to share a single inference path.
 
+use lattice_arch::encoder::Normalization;
 use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
     ProjectionWeight, add_bias, add_bias_gelu, layer_norm, matmul_bt, residual_add_layer_norm,
 };
 use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
-use lattice_compute::pool::{BertPooling, cls_pool, l2_normalize, mean_pool};
+use lattice_compute::pool::{BertPooling, cls_pool, mean_pool, normalize_embedding};
 use lattice_inference_core::InferenceError;
 use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{
@@ -291,6 +292,7 @@ pub struct BertModel {
     /// Pooling strategy used to reduce hidden states to a single embedding vector.
     /// Defaults to `BertPooling::Mean` for backwards compatibility.
     pooling: BertPooling,
+    normalization: Normalization,
     /// Per-layer fused Q/K/V weight+bias (#674/#678), built once here at load
     /// time from `weights.layers`. Not part of the self-referential
     /// `weights`/`_safetensors` pair above: this is owned, copied data, so it
@@ -479,6 +481,7 @@ impl BertModel {
             weights,
             _safetensors: safetensors,
             pooling: BertPooling::default(),
+            normalization: Normalization::L2,
             fused_qkv,
             projection_copies: Vec::new(),
             load_report: None,
@@ -568,6 +571,17 @@ impl BertModel {
     /// **Stable**: embedding dimensionality; used by `lattice-embed` to size output buffers.
     pub fn dimensions(&self) -> usize {
         self.config.hidden_size
+    }
+
+    /// Selects ordered binary64 normalization before wrapping the loaded model.
+    pub fn with_ordered_l2(mut self) -> Self {
+        self.normalization = Normalization::L2OrderedF64V1;
+        self
+    }
+
+    /// Normalization used by this model and its embedding space identity.
+    pub fn normalization(&self) -> Normalization {
+        self.normalization
     }
 
     /// **Stable** (provisional): set the pooling strategy.
@@ -667,9 +681,7 @@ impl BertModel {
 
         let hidden_states = self.forward_tokenized(&input, &mut buffers);
 
-        let mut pooled = self.pool(&hidden_states, &input.attention_mask[..seq_len], seq_len);
-        l2_normalize(&mut pooled);
-        Ok(pooled)
+        self.pool(&hidden_states, &input.attention_mask[..seq_len], seq_len)
     }
 
     /// **Stable**: batch-encode entry point; consumed by `lattice-embed`.
@@ -743,7 +755,7 @@ impl BertModel {
                 max_seq_len = next_max;
                 end += 1;
             }
-            outputs.extend(self.encode_packed_chunk(&tokenized[start..end]));
+            outputs.extend(self.encode_packed_chunk(&tokenized[start..end])?);
             start = end;
         }
         Ok(outputs)
@@ -752,7 +764,7 @@ impl BertModel {
     fn encode_packed_chunk(
         &self,
         tokenized: &[lattice_tokenizer::TokenizedInput],
-    ) -> Vec<Vec<f32>> {
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let batch = tokenized.len();
         let hidden_size = self.config.hidden_size;
 
@@ -789,26 +801,27 @@ impl BertModel {
             let real_len = end - start;
             let hidden_b = &hidden[start * hidden_size..end * hidden_size];
             let mask_b = &ones_mask[..real_len];
-            let mut pooled = self.pool(hidden_b, mask_b, real_len);
-            l2_normalize(&mut pooled);
-            outputs.push(pooled);
+            outputs.push(self.pool(hidden_b, mask_b, real_len)?);
         }
 
-        outputs
+        Ok(outputs)
     }
 
-    /// Apply the configured pooling strategy to `hidden_states`.
-    ///
-    /// Both `encode` and `encode_batch` delegate here so the pooling branch
-    /// is in one place.  L2 normalization is applied by the caller.
-    fn pool(&self, hidden_states: &[f32], attention_mask: &[u32], seq_len: usize) -> Vec<f32> {
-        pool_hidden_states(
+    fn pool(
+        &self,
+        hidden_states: &[f32],
+        attention_mask: &[u32],
+        seq_len: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let mut pooled = pool_hidden_states(
             self.pooling,
             hidden_states,
             attention_mask,
             seq_len,
             self.config.hidden_size,
-        )
+        );
+        normalize_embedding(&mut pooled, self.normalization)?;
+        Ok(pooled)
     }
 
     /// Number of real tokens backed by position embeddings.
@@ -1261,9 +1274,7 @@ impl BertModel {
             let off = b * seq_len * hidden_size;
             let hidden_b = &hidden[off..off + seq_len * hidden_size];
             let mask_b = &attention_mask[b * seq_len..(b + 1) * seq_len];
-            let mut pooled = self.pool(hidden_b, mask_b, seq_len);
-            l2_normalize(&mut pooled);
-            outputs.push(pooled);
+            outputs.push(self.pool(hidden_b, mask_b, seq_len).unwrap());
         }
 
         outputs

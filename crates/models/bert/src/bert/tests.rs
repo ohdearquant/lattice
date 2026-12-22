@@ -339,6 +339,39 @@ fn assert_batch_matches_solo(model: &BertModel, texts: &[&str], case: &str) {
 }
 
 #[test]
+fn ordered_l2_matches_the_unnormalized_bert_pool_in_single_and_packed_calls() {
+    use lattice_arch::encoder::Encoder;
+    use lattice_compute::pool::l2_normalize_ordered;
+    let dir = tiny_bert_checkpoint();
+    let mut model = BertModel::from_directory(dir.path()).unwrap();
+    // Pin a one-ulp difference even when the forward backend changes.
+    model.weights.layers[0].ffn_layer_norm_weight.data = &[0.0; 4];
+    model.weights.layers[0].ffn_layer_norm_bias.data = &[1.0, 3.0, 0.0, 0.0];
+    let (input, mut buffers) = tokenize_and_buffers(&model, "hello");
+    let hidden = model.forward_tokenized(&input, &mut buffers);
+    let len = model.usable_len(&input);
+    let mut expected = mean_pool(
+        &hidden,
+        &input.attention_mask[..len],
+        len,
+        model.dimensions(),
+    );
+    assert_eq!(expected, [1.0, 3.0, 0.0, 0.0]);
+    l2_normalize_ordered(&mut expected).unwrap();
+    assert_eq!(expected[1].to_bits(), 0x3f72dce9);
+    assert_eq!(model.encode("hello").unwrap()[1].to_bits(), 0x3f72dce8);
+    let model = model.with_ordered_l2();
+    assert_eq!(model.encode("hello").unwrap(), expected);
+    let batch = model.encode_batch(&["hello", "foo bar"]).unwrap();
+    assert_eq!(batch, [expected.clone(), expected]);
+    let encoder = crate::BertEncoder::new(std::sync::Arc::new(model)).unwrap();
+    assert_eq!(
+        encoder.identity().normalization(),
+        Normalization::L2OrderedF64V1
+    );
+}
+
+#[test]
 fn tiny_batch_matches_scalar_for_all_pooling_modes() {
     let dir = checkpoint_support::tiny_bert_checkpoint(1, 2);
     let full = "bar ".repeat(30);

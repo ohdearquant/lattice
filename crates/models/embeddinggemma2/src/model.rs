@@ -21,6 +21,7 @@ use crate::image::{EmbeddingGemma2Rgb8Image, PreparedImage, prepare_image};
 use crate::metal::{MetalEmbeddingGemma2State, VisionTimings};
 use crate::storage::WeightStorage;
 use crate::vision::{LazyVision, VisionStages, VisionWeights};
+use lattice_arch::encoder::Normalization;
 use lattice_arch::multimodal::placeholder_scatter::scatter_rows;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, matmul_into};
 use lattice_compute::gemma_ops::{
@@ -870,9 +871,21 @@ pub struct EmbeddingGemma2Model {
     vision: LazyVision,
     image_parts: Option<ImagePartsConfig>,
     load_report: Option<EmbeddingGemma2LoadReport>,
+    normalization: Normalization,
 }
 
 impl EmbeddingGemma2Model {
+    /// Selects ordered binary64 normalization before wrapping the loaded model.
+    pub fn with_ordered_l2(mut self) -> Self {
+        self.normalization = Normalization::L2OrderedF64V1;
+        self
+    }
+
+    /// Normalization used by this model and its embedding space identity.
+    pub fn normalization(&self) -> Normalization {
+        self.normalization
+    }
+
     /// Loads `config.json`, `model.safetensors` and `tokenizer.json` from `dir`.
     ///
     /// Only text-tower tensors are read; vision and audio tensors in the same file are ignored.
@@ -968,6 +981,7 @@ impl EmbeddingGemma2Model {
             max_tokens: Some(EMBEDDINGGEMMA2_DEFAULT_MAX_TOKENS),
             vision,
             image_parts,
+            normalization: Normalization::L2,
             load_report: match (config_input, tokenizer_input, weights_input) {
                 (Some(config), Some(tokenizer), Some(weights)) => Some(EmbeddingGemma2LoadReport {
                     config,
@@ -1287,7 +1301,11 @@ impl EmbeddingGemma2Model {
             .iter()
             .map(|&width| {
                 let mut v = pooled[..width].to_vec();
-                l2_normalize(&mut v)?;
+                if self.normalization == Normalization::L2 {
+                    l2_normalize(&mut v)?;
+                } else {
+                    lattice_compute::pool::normalize_embedding(&mut v, self.normalization)?;
+                }
                 Ok(v)
             })
             .collect()

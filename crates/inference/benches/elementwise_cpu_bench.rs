@@ -1,17 +1,20 @@
 //! Criterion benches for CPU elementwise / norm / activation / softmax kernels.
 //!
-//! Gated by ADR-058 — used as the reference baseline for the perf-regression CI
-//! workflow. The bench list is intentionally narrow: only the ops that appear
-//! in the per-token decode CPU path on hidden sizes the Qwen3.5-0.8B uses.
+//! Covers Qwen3.5-0.8B CPU decode kernels (ADR-058) and the normalization
+//! of pooled embeddings at three output widths (ADR-121).
 //!
 //! Deterministic LCG inputs make run-to-run noise come from the runner, not
 //! from the data.
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{
+    BatchSize, Bencher, BenchmarkId, Criterion, Throughput, black_box, criterion_group,
+    criterion_main,
+};
 use lattice_compute::forward::cpu::{
     add_bias_gelu, elementwise_mul, gelu, layer_norm, residual_add_layer_norm, rms_norm,
     silu_inplace, softmax_attention,
 };
+use lattice_compute::pool::{L2Outcome, l2_normalize, l2_normalize_ordered};
 use std::time::Duration;
 
 struct Lcg(u64);
@@ -31,6 +34,35 @@ impl Lcg {
 fn random_vec(len: usize, seed: u64) -> Vec<f32> {
     let mut rng = Lcg::new(seed);
     (0..len).map(|_| rng.next_f32()).collect()
+}
+
+fn bench_l2_normalize(c: &mut Criterion) {
+    fn run(b: &mut Bencher, input: &[f32], normalize: impl Fn(&mut [f32])) {
+        // Give both kernels the same fresh input without timing the copy.
+        b.iter_batched_ref(
+            || input.to_vec(),
+            |row| {
+                normalize(black_box(row.as_mut_slice()));
+                black_box(row.as_slice());
+            },
+            BatchSize::LargeInput,
+        );
+    }
+
+    let mut group = c.benchmark_group("l2_normalize");
+    for width in [384usize, 1024, 4096] {
+        let input = random_vec(width, 13);
+        group.throughput(Throughput::Elements(width as u64));
+        group.bench_function(BenchmarkId::new("dispatched", width), |b| {
+            run(b, &input, l2_normalize);
+        });
+        group.bench_function(BenchmarkId::new("ordered_f64_v1", width), |b| {
+            run(b, &input, |row| {
+                assert_eq!(l2_normalize_ordered(row), Ok(L2Outcome::Normalized));
+            });
+        });
+    }
+    group.finish();
 }
 
 fn bench_rms_norm(c: &mut Criterion) {
@@ -224,5 +256,6 @@ criterion_group! {
         bench_softmax_attention,
         bench_elementwise_mul,
         bench_residual_add_layer_norm,
+        bench_l2_normalize,
 }
 criterion_main!(elementwise_cpu);

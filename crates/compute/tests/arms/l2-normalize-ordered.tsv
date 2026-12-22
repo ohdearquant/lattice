@@ -1,0 +1,2 @@
+crates/compute/src/pool.rs	sum += x * x;	sum = f64::from(sum as f32 + (x * x) as f32);	pool::ordered_tests::golden_384
+crates/compute/src/pool.rs	for (index, &value) in vector.iter().enumerate() {	for (index, &value) in vector.iter().enumerate().rev() {	pool::ordered_tests::golden_1024
