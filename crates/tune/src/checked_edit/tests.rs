@@ -1,5 +1,7 @@
 use super::{Role::*, *};
 
+mod rank_one;
+
 const fn case<'a>(role: Role, input: &'a [f32], expected: &'a [f32]) -> Case<'a> {
     Case {
         role,
