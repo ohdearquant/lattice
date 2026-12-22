@@ -99,6 +99,7 @@ paths = [
     "crates/inference/examples/bench_q8_prefill.rs",
     "crates/inference/examples/bench_quality.rs",
     "crates/inference/examples/bench_qwen35_image_embed_paths.rs",
+    "crates/serve/examples/bench_decider_pair.rs",
     "crates/serve/examples/bench_serve_http.rs",
     "crates/serve/examples/bench_serve_prepare.rs",
     "crates/serve/examples/bench_systemone_metal.rs",
