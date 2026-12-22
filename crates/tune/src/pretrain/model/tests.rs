@@ -3,27 +3,34 @@ use crate::pretrain::adamw::{AdamWConfig, FlatAdamW, clip_grad_norm};
 use crate::pretrain::grad::GradAccumulator;
 use crate::pretrain::init::init_tensor;
 
+pub(in crate::pretrain) const fn shape(vocab: usize, context: usize) -> ModelShape {
+    ModelShape {
+        vocab,
+        layers: 1,
+        block: BlockShape {
+            dim: 8,
+            q_heads: 4,
+            kv_heads: 2,
+            head_dim: 4,
+            rope_dim: 2,
+            ffn: 12,
+            eps: 1e-6,
+        },
+        context,
+        theta: 1e4,
+    }
+}
+
 const TINY: ModelShape = ModelShape {
-    vocab: 11,
     layers: 2,
-    block: BlockShape {
-        dim: 8,
-        q_heads: 4,
-        kv_heads: 2,
-        head_dim: 4,
-        rope_dim: 2,
-        ffn: 12,
-        eps: 1e-6,
-    },
-    context: 6,
-    theta: 1e4,
+    ..shape(11, 6)
 };
 const IDS: [u32; 5] = [3, 7, 1, 7, 9];
 const TARGETS: [u32; 5] = [7, 1, 7, 9, 4];
 const MASK: [bool; 5] = [true, false, true, true, true];
 const TILE: Tile = Tile { rows: 2, cols: 3 };
 
-const A1: ModelShape = ModelShape {
+pub(in crate::pretrain) const A1: ModelShape = ModelShape {
     vocab: 260,
     layers: 2,
     block: BlockShape {

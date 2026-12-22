@@ -1,9 +1,9 @@
 use super::*;
 use crate::pretrain::model::ModelShape;
+use crate::pretrain::model::tests::{A1, shape};
 use crate::pretrain::sampler::{BoundSampler, PackedSampler};
 use crate::pretrain::shard::{ShardReader, ShardSpec, ShardWriter};
 use crate::pretrain::trainer::StepReport;
-use lattice_backward::block::BlockShape;
 use lattice_backward::seq::Tile;
 
 const TOKENIZER: &[u8] = b"{\"model\":{\"type\":\"BPE\"}}\n";
@@ -15,37 +15,7 @@ const LEDGER: [u8; 32] = [2; 32];
 const SEED: u64 = 7;
 const STD: f64 = 0.02;
 
-const SHAPE: ModelShape = ModelShape {
-    vocab: 32,
-    layers: 1,
-    block: BlockShape {
-        dim: 8,
-        q_heads: 4,
-        kv_heads: 2,
-        head_dim: 4,
-        rope_dim: 2,
-        ffn: 12,
-        eps: 1e-6,
-    },
-    context: 4,
-    theta: 1e4,
-};
-
-const A1: ModelShape = ModelShape {
-    vocab: 260,
-    layers: 2,
-    block: BlockShape {
-        dim: 128,
-        q_heads: 4,
-        kv_heads: 2,
-        head_dim: 32,
-        rope_dim: 8,
-        ffn: 384,
-        eps: 1e-6,
-    },
-    context: 128,
-    theta: 1e7,
-};
+const SHAPE: ModelShape = shape(32, 4);
 
 fn shard(dir: &Path, name: &str, vocab: u32, eos: u32, docs: &[&[u32]]) -> ShardReader {
     let spec = ShardSpec {
