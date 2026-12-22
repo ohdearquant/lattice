@@ -89,6 +89,7 @@ jobs:
         env:
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+          CI_DRAFT: ${{ github.event.pull_request.draft }}
         shell: /usr/bin/env -u BASH_ENV -u ENV PATH=/usr/bin:/bin /bin/bash --noprofile --norc -e -u -o pipefail {0}
         run: |
           set -euo pipefail
@@ -128,6 +129,14 @@ jobs:
           CHANGED=$(<"$CHANGED_FILE")
           echo "Changed files:"
           echo "$CHANGED"
+          # Check the raw diff before any documentation exclusions. Only base code can opt out.
+          scope=full
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "${CI_DRAFT:-}" = false ]; then
+            scope=$(
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --no-replace-objects show "${CI_BASE_SHA}:scripts/ci-tune-scope.py" |
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -IS - "$CI_HEAD_SHA" "$CHANGED_FILE"
+            ) || scope=full
+          fi
           # Markdown is stripped BEFORE classification, and the reason is that
           # several alternations below are DIRECTORY PREFIXES rather than file
           # patterns: tests/fixtures/vision/, crates/embed/tests/wasm/,
@@ -182,7 +191,7 @@ jobs:
             echo "engine=false" >> "$GITHUB_OUTPUT"
             echo "→ no engine change: parity not required"
           fi
-          if grep -E '^crates/tune/(src|tests)/|^crates/tune/Cargo\.toml$|^Cargo\.lock$|^scripts/ci-changed-files\.sh$|^\.github/workflows/e2e-parity\.yml$|^\.github/actions/provision-qwen35-0-8b/|^\.github/actions/rust-setup/' <<<"$CHANGED" >/dev/null; then
+          if grep -E '^crates/tune/(src|tests)/|^crates/tune/Cargo\.toml$|^Cargo\.lock$|^scripts/ci-changed-files\.sh$|^\.github/workflows/e2e-parity\.yml$|^\.github/actions/provision-qwen35-0-8b/|^\.github/actions/rust-setup/' <<<"$CHANGED" >/dev/null && [ "$scope" != isolated ]; then
             echo "tune=true" >> "$GITHUB_OUTPUT"
             echo "→ tune training surface changed: layer-23 golden REQUIRED"
           else

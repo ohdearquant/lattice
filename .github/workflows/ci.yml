@@ -2326,6 +2326,8 @@ jobs:
         run: python3 tests/test_lint_docs_modes.py -v
       - name: merge-queue config tests
         run: python3 tests/test_ci_changed_files.py -v
+      - name: tune module scope tests
+        run: python3 tests/test_ci_tune_scope.py -v
       - name: post-merge benchmark progression tests
         run: python3 tests/test_perf_postmerge_base.py -v
       - name: post-merge perf workflow contract tests

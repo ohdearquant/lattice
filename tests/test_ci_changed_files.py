@@ -458,6 +458,8 @@ def _assert_filter_execution_envelope(contents: str, workflow: str) -> str:
         f"{workflow} filter environment",
     )
     expected_filter_environment = dict(_EXPECTED_FILTER_ENVIRONMENT)
+    if Path(contract_key).name in ("app-binaries.yml", "e2e-parity.yml"):
+        expected_filter_environment["CI_DRAFT"] = "${{ github.event.pull_request.draft }}"
     if step_environment != expected_filter_environment:
         raise AssertionError(
             f"{workflow} filter environment must be exactly "
