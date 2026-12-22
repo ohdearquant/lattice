@@ -32,3 +32,18 @@ Require zero writes on stale inputs and certified impossibility, exactly one pri
 ## Consequences and alternatives
 
 This proves behavior only on supplied examples. Verification costs model-sized work and two forward passes per case. A clone alone leaves the serialized result unchecked. In-place rollback exposes partial updates. Adapter blending can change many coefficients. A later projection ADR must define immutable base identity, projection layout, factor scaling, overlay identity and separate probes before any transformer edit.
+
+## Amendment 1. Checked rank-one replay on the same fixture
+
+Keep the single-weight operation and receipt unchanged. A separate CPU experiment lives entirely under `#[cfg(test)]` in `crates/tune/src/checked_edit/tests/rank_one.rs`. The approval, record and helpers are private to that module. No production changes, new crate-visible or public items, model writes, wire format, loader, serving or training.
+
+Retain the approval independently of the record. Bind the exact 45-byte base by SHA-256, layer 0, key `ffn_output`, linear 2×2 layout, f32, rank 1, α and scale ½, and the ordered row-major f32 bits of A (1×2) then B (2×1). Use the seven probes in source order and the case commitments defined above. The third and sixth preserve the baseline. The other five must change it. A private version-one record binds the approval, overlay execution mode, ordered commitments and all seven observed pairs of output bits.
+
+Before applying, check the fixture, layout, finite inputs, expectations, factors and scale. On replay also check version, mode, approval and ordered commitments against independently retained inputs. Run the base first, then apply the adapter once per probe to its rounded output. Require finite baseline, overlay and unloaded outputs. Compare expected and unloaded baseline bits exactly. Keep the model bytes unchanged on success and failure. Reject a nonfinite overlay before comparing its value. Recompute the entire record and require equality on replay. Return no record on failure.
+
+For A = [0, 2] and B = [3, 1]ᵀ the input (0, 2⁻²⁵) gives `(3f800001, bfffffff)`. Premerging gives `(3f800000, bfffffff)`. Keep this one-ULP witness and the following independent controls. Run one fault at a time. Each named test must fail with its fault and pass after restoration.
+
+- `replay_binds_factors` requires `Err(Replay)` before any application when substituting A = [0, 4] and B = [1.5, 0.5]ᵀ despite identical outputs. Erase both factors from the shared identity to admit the swap.
+- `premerge_refused_before_apply` requires `Err(Replay)` and zero adapter calls for a record marked premerged. Remove only the early mode check. The final comparison still refuses after seven calls, so the count must fail.
+- `overflow_is_nonfinite` requires `Err(NonFinite)` on probe two with A = [0, 2¹²⁷] and B = [3, 1]ᵀ × 2⁻¹²⁶. Remove the overlay finiteness check to observe `Err(Miss(1))` at zero-based index 1.
+- `replay_checks_output_bits` requires `Err(Replay)` after seven calls when the low bit of probe five's first recorded output is flipped. Skip the final comparison to accept the altered record.
