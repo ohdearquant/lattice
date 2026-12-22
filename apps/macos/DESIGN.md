@@ -154,6 +154,13 @@ Show the declared type for text weights when present and mark missing or
 contradictory fields as unknown. A configuration cannot verify the stored
 tensor types.
 
+For Q4, read the selected folder’s `quantize_index.json` off the UI thread.
+Let the user reload that record. Distinguish plain Q4, an unmeasured QuaRot
+copy and a missing or inconsistent record. Show both perplexities, the signed
+change and the strict upper limit only for a consistent saved comparison.
+The limit is exclusive. Keep the verdict specific to the recorded sample.
+Inspect does not load weights, run an evaluation or change the selected model.
+
 When `config.json` declares top-level `model_type` `inkling2_loop`, label a
 local model as Inkling 2 instead of assuming BF16. For a readable `text_config`,
 show a compact prelude, repeated core and coda using the declared boundaries,
