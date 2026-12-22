@@ -260,15 +260,24 @@ jobs:
       # and macos-latest alike. The trailing `rg --version` is the assertion -- a
       # silent install failure would otherwise surface later as a lint error that
       # reads like a lint defect rather than a missing tool.
-      - name: Install ripgrep (source-marker lint dependency)
+      # Use Ubuntu's sources alone when available, preserving other cached lists.
+      - &install-ripgrep
+        name: Install ripgrep (source-marker lint dependency)
+        shell: bash
         run: |
           if command -v rg >/dev/null 2>&1; then
             rg --version
             exit 0
           fi
           if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update
-            sudo apt-get install -y ripgrep
+            ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+            options=()
+            if [ -s "$ubuntu" ]; then
+              options=(-o "Dir::Etc::SourceList=$ubuntu" -o Dir::Etc::SourceParts=/dev/null
+                       -o APT::Get::List-Cleanup=false)
+            fi
+            sudo apt-get "${options[@]}" update
+            sudo apt-get "${options[@]}" install -y ripgrep
           else
             brew install ripgrep
           fi
@@ -1532,7 +1541,7 @@ jobs:
       # grammar steps' convention; the exact-count grep guards against a silently
       # zero-matching filter the same way those steps do. The gating command writes
       # its log directly (no pipe) so its exit status gates on its own.
-      # The count is 9: the three fail-closed regressions, the head_dim guard test
+      # The count is 12: the three fail-closed regressions, the head_dim guard test
       # validate_fused_kernel_shape_rejects_head_dim_other_than_128, the two
       # shared RMS-norm reduction tests
       # (flash_attention_rms_norm_uses_shared_reduction_helper,
@@ -1540,7 +1549,10 @@ jobs:
       # owned-weights tests
       # (owned_weights_pass_binds_every_projection_at_the_owner_memory,
       # owned_weights_pass_matches_the_copying_pass_bit_for_bit,
-      # wrap_turns_a_nil_answer_into_an_error) all live in this same
+      # wrap_turns_a_nil_answer_into_an_error) and the three packed-batch
+      # tests (packed_sequences_match_each_sequence_run_alone,
+      # a_tile_aligned_packed_sequence_matches_alone_bit_for_bit,
+      # packed_forward_refuses_empty_and_oversized_lists) all live in this same
       # module and match the filter. The module moved from lattice-inference's
       # `forward::metal::` to lattice-model-qwen3-embedding's `metal::`, so the step runs
       # that crate's lib tests. Adding or removing a test in that module
@@ -1557,7 +1569,7 @@ jobs:
             exit 1
           fi
           cat "$log"
-          grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          grep -Eq '^test result: ok\. 13 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       # #1263: `compact_metal_candidate_path_applies_min_p` lives in the
       # `#[cfg(all(target_os = "macos", feature = "metal-gpu"))] mod inner`
       # module of metal_qwen35.rs, so the macOS metal-gpu clippy/build legs
@@ -2612,15 +2624,7 @@ jobs:
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version: v2.x
-      # Same reason as the step of this name in `ci`: the source-marker lint
-      # scans with ripgrep and the runner image does not ship it.
-      - name: Install ripgrep (source-marker lint dependency)
-        run: |
-          if ! command -v rg >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y ripgrep
-          fi
-          rg --version
+      - *install-ripgrep
       - name: Doc lint
         env:
           LATTICE_REQUIRE_DENO: "1"

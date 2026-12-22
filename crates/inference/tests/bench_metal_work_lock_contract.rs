@@ -88,6 +88,8 @@ struct MetalPolicy {
     cache_clear_calls: usize,
     encode_calls: usize,
     encode_batch_calls: usize,
+    metal_cache_clear_calls: usize,
+    metal_encode_batch_calls: usize,
     metal_forward_calls: usize,
     guards: usize,
     guard_calls: usize,
@@ -178,8 +180,10 @@ impl lock_contract::WorkPolicy for MetalPolicy {
                 "prepare_cpu_embedding" => self.prepare_calls += 1,
                 "cache_size" => self.cache_size_calls += 1,
                 "cache_clear" if cpu => self.cache_clear_calls += 1,
+                "cache_clear" => self.metal_cache_clear_calls += 1,
                 "encode" if cpu => self.encode_calls += 1,
                 "encode_batch" if cpu => self.encode_batch_calls += 1,
+                "encode_batch" => self.metal_encode_batch_calls += 1,
                 "encode_identified_uncached" if cpu => self.cpu_forward_calls += 1,
                 "encode_identified_uncached" => self.metal_forward_calls += 1,
                 _ => self.bad = true,
@@ -300,7 +304,7 @@ fn check(source: &str) -> Result<(), String> {
         ("cpu_model_bindings", all.cpu_model_bindings, 1),
         ("metal_bindings", all.metal_bindings, 1),
         ("cpu_model_paths", all.cpu_model_paths, 9),
-        ("metal_paths", all.metal_paths, 5),
+        ("metal_paths", all.metal_paths, 7),
         ("has_gpu_calls", all.has_gpu_calls, 2),
         ("dimension_calls", all.dimension_calls, 2),
         ("prepare_calls", all.prepare_calls, 2),
@@ -308,6 +312,8 @@ fn check(source: &str) -> Result<(), String> {
         ("cache_clear_calls", all.cache_clear_calls, 1),
         ("encode_calls", all.encode_calls, 2),
         ("encode_batch_calls", all.encode_batch_calls, 1),
+        ("metal_cache_clear_calls", all.metal_cache_clear_calls, 1),
+        ("metal_encode_batch_calls", all.metal_encode_batch_calls, 1),
         ("cpu_forward_calls", all.cpu_forward_calls, 1),
         ("metal_forward_calls", all.metal_forward_calls, 1),
         ("cpu_model_constructors", all.cpu_model_constructors, 1),
@@ -427,7 +433,9 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
     let direct = "let (gpu, b) = metal.encode_identified_uncached(text).unwrap();";
     let encode = "let (cpu, a) = cpu_model.encode_identified_uncached(text).unwrap();";
     let batch = "let batch = cpu_model.encode_batch(&batch_refs).unwrap();";
+    let metal_batch = "let batch = metal.encode_batch(&batch_refs).unwrap();";
     for (name, anchor) in [
+        ("Metal batch", metal_batch),
         ("guard", guard),
         ("constructor", constructor),
         ("direct forward", direct),
@@ -502,7 +510,7 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
         (
             "missing token identity",
             SOURCE.replacen("let right = metal.prepare_cpu_embedding(text).unwrap();", "let right = left;", 1),
-            "metal_paths: observed 4, expected 5",
+            "metal_paths: observed 6, expected 7",
         ),
         (
             "other forward receiver",
@@ -525,12 +533,17 @@ fn metal_benchmark_contract_rejects_real_source_mutations() {
         (
             "removed forward",
             SOURCE.replacen(direct, "", 1),
-            "metal_paths: observed 4, expected 5",
+            "metal_paths: observed 6, expected 7",
         ),
         (
             "duplicated forward",
             SOURCE.replacen(direct, &format!("{direct}\n{direct}"), 1),
-            "metal_paths: observed 6, expected 5",
+            "metal_paths: observed 8, expected 7",
+        ),
+        (
+            "removed Metal batch",
+            SOURCE.replacen(metal_batch, "", 1),
+            "metal_paths: observed 6, expected 7",
         ),
         (
             "conditional forward",

@@ -39,6 +39,7 @@ use lattice_compute::gemma_ops::{
     gemma4_apply_rope, gemma4_geglu_mlp, gemma4_gelu_tanh, gemma4_logit_softcap, gemma4_rms_norm,
     gemma4_rope_cos_sin, gemma4_rope_inv_freq, gemma4_scaled_embedding,
 };
+use lattice_compute::option_scoring::token_log_prob;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::common::Tokenizer;
 use lattice_tokenizer::gemma_bpe::GemmaBpeTokenizer;
@@ -856,6 +857,87 @@ impl Gemma4Model {
         Ok((generated, final_logits, probe))
     }
 
+    /// **Unstable**: the summed log-probability of each continuation as the tokens that
+    /// follow `prompt_ids` (already tokenized, BOS included by the caller).
+    ///
+    /// The prompt runs once through `Self::prefill_prompt`. Each continuation is then fed one
+    /// token at a time through `Self::forward_step` from its own copy of the prompt's cache, as
+    /// decode does, and its score is the sum over its tokens of the natural-log probability the
+    /// full-vocabulary softmax of the soft-capped logits gives each token at its position; the
+    /// first token is read from the prompt's last-position logits. Scores come back in
+    /// continuation order, and no continuation sees another.
+    ///
+    /// # Errors
+    /// [`InferenceError::InvalidInput`] before any forward pass for an empty prompt, no
+    /// continuations, an empty continuation, a token outside the vocabulary, or a prompt and
+    /// continuation longer together than the configured `max_position_embeddings`;
+    /// [`InferenceError::Inference`] when a logit row a score reads holds a non-finite value;
+    /// and the per-token forward pass errors of [`Self::generate_greedy`].
+    pub fn score_continuations(
+        &self,
+        prompt_ids: &[u32],
+        continuations: &[Vec<u32>],
+    ) -> Result<Vec<f64>, InferenceError> {
+        let vocab = self.config.vocab_size;
+        let window = self.config.max_position_embeddings;
+        let check = |label: &str, ids: &[u32]| -> Result<(), InferenceError> {
+            if ids.is_empty() {
+                return Err(InferenceError::InvalidInput(format!(
+                    "{label} must not be empty"
+                )));
+            }
+            if let Some((index, &id)) = ids
+                .iter()
+                .enumerate()
+                .find(|&(_, &id)| id as usize >= vocab)
+            {
+                return Err(InferenceError::InvalidInput(format!(
+                    "{label}[{index}]={id} out of range: vocab_size is {vocab}"
+                )));
+            }
+            Ok(())
+        };
+        check("score_continuations: prompt_ids", prompt_ids)?;
+        if continuations.is_empty() {
+            return Err(InferenceError::InvalidInput(
+                "score_continuations: continuations must not be empty".into(),
+            ));
+        }
+        let mut longest = 0;
+        for (index, continuation) in continuations.iter().enumerate() {
+            let label = format!("score_continuations: continuations[{index}]");
+            check(&label, continuation)?;
+            if prompt_ids.len().saturating_add(continuation.len()) > window {
+                return Err(InferenceError::InvalidInput(format!(
+                    "{label}: the prompt ({}) and continuation ({}) exceed the context window ({window})",
+                    prompt_ids.len(),
+                    continuation.len()
+                )));
+            }
+            longest = longest.max(continuation.len());
+        }
+        let mut cache = self.new_cache(prompt_ids.len() + longest)?;
+        let mut scratch = Gemma4Scratch::new(&self.config);
+        let mut position = 0usize;
+        self.prefill_prompt(prompt_ids, &mut position, &mut cache, &mut scratch, &|| {
+            false
+        })?;
+        let prompt_logits = scratch.logits[..vocab].to_vec();
+        let mut scores = Vec::with_capacity(continuations.len());
+        for continuation in continuations {
+            let mut score = token_log_prob(&prompt_logits, continuation[0])?;
+            if continuation.len() > 1 {
+                let mut fork = cache.clone();
+                for (offset, pair) in continuation.windows(2).enumerate() {
+                    self.forward_step(pair[0], position + offset, &mut fork, &mut scratch, &[])?;
+                    score += token_log_prob(&scratch.logits[..vocab], pair[1])?;
+                }
+            }
+            scores.push(score);
+        }
+        Ok(scores)
+    }
+
     /// **Unstable**: autoregressive text generation with full sampling-policy
     /// support (temperature/top-k/top-p/min-p/seed), routed through the
     /// shared decoder driver (ADR-090 row R04). `prompt_ids` is already
@@ -1565,6 +1647,96 @@ mod tests {
                 assert_eq!(actual, expected, "len={len} budget={budget}");
             }
         }
+    }
+
+    /// The log-probability of `continuation` after `prompt` from one serial
+    /// forward pass over both with a fresh cache.
+    fn serial_continuation_log_prob(
+        model: &Gemma4Model,
+        prompt: &[u32],
+        continuation: &[u32],
+    ) -> f64 {
+        let ids = [prompt, continuation].concat();
+        let vocab = model.config.vocab_size;
+        let mut cache = model.new_cache(ids.len()).unwrap();
+        let mut scratch = Gemma4Scratch::new(&model.config);
+        let mut total = 0.0;
+        for (position, &id) in ids[..ids.len() - 1].iter().enumerate() {
+            model
+                .forward_step(id, position, &mut cache, &mut scratch, &[])
+                .unwrap();
+            if position + 1 >= prompt.len() {
+                total += token_log_prob(&scratch.logits[..vocab], ids[position + 1]).unwrap();
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn score_continuations_matches_a_serial_pass_over_prompt_and_continuation() {
+        let model = probe_prefill_model();
+        let vocab = model.config.vocab_size as u32;
+        let continuations = vec![vec![6], vec![8, 1], vec![3, 3, 7, 2, 6, 1, 9]];
+        for len in [1_usize, 6, PREFILL_CHUNK_TOKENS + 6] {
+            let prompt: Vec<u32> = (0..len as u32).map(|i| (i * 5 + 2) % vocab).collect();
+            let scores = model.score_continuations(&prompt, &continuations).unwrap();
+            assert_eq!(scores.len(), continuations.len());
+            for (continuation, &score) in continuations.iter().zip(&scores) {
+                let expected = serial_continuation_log_prob(&model, &prompt, continuation);
+                if len < PREFILL_CHUNK_TOKENS {
+                    assert_eq!(
+                        score.to_bits(),
+                        expected.to_bits(),
+                        "len={len} continuation {continuation:?}: {score} vs {expected}"
+                    );
+                } else {
+                    assert!(
+                        (score - expected).abs() < 1e-4 * continuation.len() as f64,
+                        "len={len} continuation {continuation:?}: {score} vs {expected}"
+                    );
+                }
+                assert!(score < 0.0);
+                let alone = model
+                    .score_continuations(&prompt, std::slice::from_ref(continuation))
+                    .unwrap();
+                assert_eq!(
+                    alone[0].to_bits(),
+                    score.to_bits(),
+                    "a continuation's score does not depend on the others"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn score_continuations_refuses_bad_input_before_any_forward_pass() {
+        let model = probe_prefill_model();
+        let refusal = |prompt: &[u32], continuations: &[Vec<u32>]| match model
+            .score_continuations(prompt, continuations)
+        {
+            Err(InferenceError::InvalidInput(message)) => message,
+            other => panic!("expected InvalidInput, got {other:?}"),
+        };
+        let ((), projections) = with_projection_count(&model, || {
+            assert!(refusal(&[], &[vec![1]]).contains("prompt_ids must not be empty"));
+            assert!(refusal(&[1], &[]).contains("continuations must not be empty"));
+            assert!(
+                refusal(&[1], &[vec![2], vec![]]).contains("continuations[1] must not be empty")
+            );
+            assert!(refusal(&[16], &[vec![1]]).contains("prompt_ids[0]=16 out of range"));
+            assert!(refusal(&[1], &[vec![2, 16]]).contains("continuations[0][1]=16 out of range"));
+            let long_prompt = vec![3_u32; model.config.max_position_embeddings - 1];
+            assert!(
+                refusal(&long_prompt, &[vec![1], vec![1, 2]])
+                    .contains("continuations[1]: the prompt")
+            );
+        });
+        assert_eq!(projections, 0, "a refused request ran a forward pass");
+        let (scores, projections) = with_projection_count(&model, || {
+            model.score_continuations(&[1], &[vec![2]]).unwrap()
+        });
+        assert_eq!(scores.len(), 1);
+        assert!(projections > 0, "the counter sees a scored request");
     }
 
     #[test]

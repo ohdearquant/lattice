@@ -175,6 +175,19 @@ fn run_bench() {
         batch_refs.len(),
         total / 10.
     );
+    let mut total = 0.;
+    for _ in 0..10 {
+        metal.cache_clear();
+        let start = Instant::now();
+        let batch = metal.encode_batch(&batch_refs).unwrap();
+        total += start.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(batch.len(), batch_refs.len());
+    }
+    println!(
+        "Auxiliary Metal encode_batch, empty cache, {} texts  {:.2}ms",
+        batch_refs.len(),
+        total / 10.
+    );
 
     // Cache hit speed
     let _ = cpu_model.encode("cached text").unwrap();
