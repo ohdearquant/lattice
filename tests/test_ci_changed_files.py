@@ -1052,14 +1052,22 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
     source = "let a = 0  // €\n    value = 12121\nlet b = 2"
     assertion = "Feature.swift:2: error: -[LatticeStudioTests.GateTests testFlag] : XCTAssertEqual failed: (0) != (1)"
 
-    def check(self, scenario, rows, ok=False):
+    def check(self, scenario, rows, ok=False, *, suite=False, extra=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / self.path
             source.write_text(self.source)
             original = hashlib.sha256(source.read_bytes()).digest()
             (root / "base").write_bytes(source.read_bytes())
-            (root / "control.tsv").write_text("# controls\n\n" + "\n".join(rows))
+            (root / "control.tsv").write_text("# controls\n\n" + "\n".join(rows or []))
+            files = ["control.tsv"] if rows is not None else []
+            if extra is not None:
+                files.append("second file.tsv")
+                (root / files[-1]).write_text(extra)
+            if suite:
+                files.insert(0, "--release-suite")
+            proof = root / "proof"
+            proof.touch()
             swift = root / "swift"
             swift.write_text(textwrap.dedent("""\
                 #!/bin/bash
@@ -1075,16 +1083,25 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
                     if [[ "$state:$scenario" == edited:interrupt ]]; then kill -TERM "$PPID"; fi
                     exit 0
                 fi
-                [[ "$kind" == test && "$*" == *"--filter GateTests/testFlag"* ]] || exit 81
+                [[ "$kind" == test ]] || exit 81
+                if [[ "$state:$EXPECT_FULL" == base:True ]]; then
+                    [[ "$*" != *--filter* ]] || exit 82
+                else
+                    [[ "$*" == *"--filter GateTests/testFlag"* ]] || exit 83
+                fi
                 pass="Test Case '-[LatticeStudioTests.GateTests testFlag]' passed (0.001 seconds)."
                 if [[ "$state" == base ]]; then
                     [[ "$scenario" != missing ]] || exit 0
-                    echo "$pass"
+                    echo "$pass" >&2
+                    if [[ "$scenario" == both ]]; then echo "${pass/testFlag/testFlagTwo}"; fi
                     [[ "$scenario" != base-test ]]
                     exit
                 fi
                 cat "Feature File.swift" >> edits
                 case "$scenario" in
+                    both)
+                        if [[ "$*" == *testFlagTwo ]]; then echo "${assertion/testFlag/testFlagTwo}"; else echo "$assertion"; fi
+                        ;;
                     survives) echo "$pass"; exit 0 ;;
                     different) echo "${assertion/testFlag/testOther}" ;;
                     crash) echo "unexpected signal" ;;
@@ -1096,13 +1113,20 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
             summary = root / "summary"
             summary.touch()
             result = subprocess.run(
-                ["/bin/bash", _ROOT / "scripts/swift-line-removal-controls.sh", "control.tsv"],
+                ["/bin/bash", _ROOT / "scripts/swift-line-removal-controls.sh", *files],
                 cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20,
                 env={"PATH": f"{root}:/usr/bin:/bin", "scenario": scenario,
-                     "assertion": self.assertion, "GITHUB_STEP_SUMMARY": str(summary)},
+                     "assertion": self.assertion, "GITHUB_STEP_SUMMARY": str(summary),
+                     "EXPECT_FULL": str(suite), "GITHUB_OUTPUT": str(proof)},
             )
             self.assertEqual(hashlib.sha256(source.read_bytes()).digest(), original)
             self.assertEqual(result.returncode == 0, ok, result.stdout)
+            expected = []
+            if suite and (ok or scenario == "survives"):
+                expected.append("baseline=passed")
+                if ok and rows:
+                    expected.append("controls=passed")
+            self.assertEqual(proof.read_text().splitlines(), expected)
             for name in ("calls", "edits"):
                 (root / name).touch()
             return result.stdout, (root / "calls").read_text(), (root / "edits").read_text(), summary.read_text()
@@ -1117,6 +1141,21 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
                 self.assertIn("base build", calls)
                 self.assertNotIn("edited", calls)
                 self.assertNotIn("KILLED", log)
+                if mode == "partial":
+                    self.assertIn("baseline did not pass GateTests/testFlagTwo", log)
+
+    def test_one_release_suite_precedes_all_edits(self):
+        _, calls, _, _ = self.check("kill", None, ok=True, suite=True)
+        self.assertEqual(calls.splitlines(), ["base build", "base test"])
+        _, calls, _, _ = self.check("both", [self.arm()], ok=True, suite=True, extra=self.arm() + "Two")
+        self.assertEqual(calls.splitlines(), ["base build", "base test"] + ["edited build", "edited test"] * 2)
+        self.check("survives", [self.arm()], suite=True)
+
+    def test_release_suite_refuses_incomplete_evidence_before_any_edit(self):
+        for mode, extra in (("base-test", None), ("missing", None), ("partial", self.arm() + "Two"), ("kill", "")):
+            with self.subTest(mode=mode):
+                log, calls, _, _ = self.check(mode, [self.arm()], suite=True, extra=extra)
+                self.assertNotIn("edited", calls)
                 if mode == "partial":
                     self.assertIn("baseline did not pass GateTests/testFlagTwo", log)
 
@@ -1214,37 +1253,41 @@ class MergeQueueWorkflowTests(unittest.TestCase):
         self.assertEqual(set(document["on"]), {"pull_request"})
         self.assertEqual(document["on"]["pull_request"]["branches"], ["integration/**"])
         jobs = document["jobs"]
-        self.assertEqual(set(jobs), {"linux", "swift", "controls", "summary"})
+        self.assertEqual(set(jobs), {"linux", "swift", "summary"})
         for job_id, job in jobs.items():
-            runner = "macos-latest" if job_id in ("swift", "controls") else "ubuntu-latest"
+            runner = "macos-latest" if job_id == "swift" else "ubuntu-latest"
             self.assertEqual(job["runs-on"], runner)
             name = job.get("name", job_id)
             self.assertNotIn("${{", name)
             for context in self._PROTECTED:
                 self.assertNotIn(context, name.casefold())
-        swift, controls = jobs["swift"], jobs["controls"]
+        swift = jobs["swift"]
         self.assertEqual(swift["needs"], "linux")
         self.assertEqual(swift["if"], "needs.linux.outputs.swift == 'true'")
-        self.assertEqual(controls["needs"], ["linux", "swift"])
-        self.assertEqual(controls["if"], "needs.linux.outputs.arms == 'true'")
-        self.assertEqual(jobs["summary"]["needs"], ["linux", "swift", "controls"])
+        self.assertEqual(swift["steps"][0]["with"]["fetch-depth"], 2)
+        suite = next(step for step in swift["steps"] if step.get("id") == "suite")
+        self.assertEqual(suite["env"]["ARMS"], "${{ needs.linux.outputs.arms }}")
+        save = swift["steps"][-1]
+        self.assertTrue(save["uses"].startswith("actions/cache/save@"))
+        self.assertIn("needs.linux.outputs.arms == 'false'", save["if"])
+        self.assertEqual(jobs["summary"]["needs"], ["linux", "swift"])
         self.assertEqual(jobs["summary"]["if"], "always()")
         step = jobs["summary"]["steps"][0]
-        for state in (
-            "false skipped false skipped", "true success false skipped", "true success true success",
-            "true skipped false skipped", "true failure false skipped", "true success true skipped",
-            "true success true failure", "false skipped true success", "bad skipped false skipped",
-            "true success bad skipped", "false success false skipped", "true success false success",
-        ):
+        for key in ("baseline", "controls"):
+            self.assertEqual(swift["outputs"][key], "${{ steps.suite.outputs." + key + " }}")
+            self.assertEqual(step["env"][key.upper()], "${{ needs.swift.outputs." + key + " }}")
+        passing = {"false:skipped::false:", "true:success:passed:false:", "true:success:passed:true:passed"}
+        for state in (*passing, "true:skipped::true:passed", "true:failure:passed:true:passed",
+                      "true:cancelled:passed:true:passed", "true:success::true:passed", "true:success:passed:true:",
+                      "true:success::false:", "false:skipped::true:", "bad:skipped::false:", "true:success:passed:bad:",
+                      "false:success::false:", "true:success:passed:false:passed"):
             with self.subTest(state=state):
-                env = dict(zip(("SWIFT", "BUILD", "ARMS", "CONTROLS"), state.split()))
+                env = dict(zip(("SWIFT", "BUILD", "BASELINE", "ARMS", "CONTROLS"), state.split(":")))
                 result = subprocess.run(
                     ["bash", "-e", "-c", step["run"]], capture_output=True,
                     env=dict(os.environ, RESULT="success", GITHUB_STEP_SUMMARY=os.devnull, **env),
                 )
-                self.assertEqual(result.returncode == 0, state in {
-                    "false skipped false skipped", "true success false skipped", "true success true success",
-                })
+                self.assertEqual(result.returncode == 0, state in passing)
 
     def test_every_required_workflow_listens_for_merge_group_checks(self) -> None:
         trigger = (
@@ -1292,7 +1335,7 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
         path = ".github/workflows/integration-ci.yml"
         contents = (_ROOT / path).read_text()
         select = _workflow_run_script_from_contents(contents, "linux", "studio", path)
-        run = _parse_workflow(contents, path)["jobs"]["controls"]["steps"][-1]["run"]
+        run = _workflow_run_script_from_contents(contents, "swift", "suite", path)
         output = self.repo / "output"
         env = dict(os.environ, GITHUB_OUTPUT=str(output), RUNNER_TEMP=str(self.repo))
 
@@ -1323,16 +1366,19 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
         check(["swift=true", "arms=true"])
         runner = self.repo / "scripts/swift-line-removal-controls.sh"
         runner.parent.mkdir()
-        runner.write_text("#!/bin/bash\nprintf '%s\\0' \"$1\" >> ran\n[[ \"$1\" != *'a file.tsv' ]]\n")
+        runner.write_text("#!/bin/bash\nprintf '%s\\0' \"$@\" >> ran\nexit 9\n")
         runner.chmod(0o755)
-        result = subprocess.run(["bash", "-e", "-c", run], cwd=self.repo, env=env)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.repo / "ran").read_text().split("\0"), [*arms, ""])
+        result = subprocess.run(["bash", "-e", "-c", run], cwd=self.repo, env=dict(env, ARMS="true"))
+        self.assertEqual(result.returncode, 9)
+        self.assertEqual((self.repo / "ran").read_text().split("\0"), ["--release-suite", *arms, ""])
         self._commit(arms[0], "edit")
         check(["swift=true", "arms=true"])
         self._git("rm", "-q", "--", *arms)
         self._git("commit", "-q", "-m", "remove controls")
         check(["swift=true", "arms=false"])
+        result = subprocess.run(["bash", "-e", "-c", run], cwd=self.repo, env=dict(env, ARMS="true"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / "ran").read_text().split("\0"), ["--release-suite", *arms, ""])
 
     def _run_filter(
         self,
