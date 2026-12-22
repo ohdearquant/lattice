@@ -47,8 +47,9 @@ struct EmbedTab: View {
                         }
                     } else if request == submitted {
                         if let result = run.embed, run.status == .done {
-                            Comparison(result: result, labels: submitted.labels,
-                                       notice: submitted.truncationNotice(result)).id(run.startedAt)
+                            Comparison(result: result, labels: submitted.labels) { pair in
+                                submitted.truncationNotice(result, excluding: pair)
+                            }.id(run.startedAt)
                         } else {
                             Text(run.failureReason ?? run.log.last ?? "Check the model files and try again.")
                                 .foregroundStyle(run.cancelled ? Theme.Palette.inkDim : Theme.Palette.error)
@@ -175,7 +176,7 @@ extension LatticeEvent.EmbedDone {
 private struct Comparison: View {
     let result: LatticeEvent.EmbedDone
     let labels: [String]
-    let notice: String?
+    let batchNotice: ((Int, Int)?) -> String?
     @State private var selected: (Int, Int)?
     @State private var showTokenCounts = false
 
@@ -206,17 +207,17 @@ private struct Comparison: View {
                     }
                     cutNotice(result.cutNotice(for: pair))
                     matrix(scores, pair)
+                    if labels.count > 2 { cutNotice(batchNotice(pair)) }
                     Text("Select a cell to inspect two items. Scores near 1 mean more alike. Zero means the vectors are perpendicular. Negative scores point in opposing directions. Compare within this run.")
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    cutNotice(notice ?? result.cutNotice())
+                    cutNotice(batchNotice(nil) ?? result.cutNotice())
                     Text("Add another item to see how similar their vectors are.").foregroundStyle(Theme.Palette.inkDim)
                 }
                 if let counts = result.token_counts {
                     Toggle("Show token counts", isOn: $showTokenCounts).toggleStyle(.checkbox)
                     if showTokenCounts {
                         VStack(alignment: .leading, spacing: 4) {
-                            if labels.count > 2 { cutNotice(notice) }
                             ForEach(counts.indices, id: \.self) { i in
                                 Text("Item \(i + 1) used \(counts[i].embedded) of \(counts[i].before_truncation) tokens")
                             }
