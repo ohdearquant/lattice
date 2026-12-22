@@ -131,6 +131,8 @@ fn project(
     k: usize,
     n: usize,
 ) {
+    #[cfg(test)]
+    cls_terminal_tests::observe(|t| t.products.push((m, k, n, copy.is_some())));
     match copy {
         Some(weight) => weight.matmul_or_rows(rows, a, c, m),
         None => matmul_bt(a, rows, c, m, k, n),
@@ -300,6 +302,28 @@ pub struct BertModel {
     /// Empty unless [`BertModel::with_owned_projection_weights`] built one entry per layer.
     projection_copies: Vec<LayerProjectionCopies>,
     load_report: Option<load_report::BertLoadReport>,
+}
+
+trait PackedPass {
+    type Output;
+    fn hook(&self) -> &dyn LoraHook;
+    fn finish(self, hidden: Vec<f32>) -> Self::Output;
+
+    fn compact(&self) -> bool {
+        false
+    }
+}
+
+impl PackedPass for &dyn LoraHook {
+    type Output = Vec<f32>;
+
+    fn hook(&self) -> &dyn LoraHook {
+        *self
+    }
+
+    fn finish(self, hidden: Vec<f32>) -> Self::Output {
+        hidden
+    }
 }
 
 impl BertModel {
@@ -684,8 +708,9 @@ impl BertModel {
     /// tokens, concatenated back to back, tracked by a `cu_seqlens` cumulative-offset
     /// index instead of a shared `batch * seq_len` padded stride. The position-wise
     /// stages (embedding lookup, Q/K/V projection, FFN, output projection) are each
-    /// one `matmul_bt`/`layer_norm` call over every real row -- no wasted rows for
-    /// padding. The O(seq_len^2) attention score/context step runs serially,
+    /// batched over real rows. For identified BGE-small-en-v1.5 on Apple silicon,
+    /// the final feed-forward step can operate on just the pooled CLS rows.
+    /// The O(seq_len^2) attention score/context step runs serially,
     /// one sequence at a time, over disjoint output slices. A batch
     /// whose working set exceeds the cap is encoded in consecutive sub-batches;
     /// only a single sequence over the cap is refused. The implementation detail
@@ -791,6 +816,16 @@ impl BertModel {
             cu_seqlens.push(input_ids.len());
         }
 
+        if let Some(pass) = cls_terminal::select(self.pooling, tokenized, &cu_seqlens, || {
+            cls_terminal::identified(self)
+        }) {
+            let cls_terminal::ClsRows(rows) =
+                self.packed_layers(&input_ids, &token_type_ids, &cu_seqlens, pass);
+            for (row, input) in rows.chunks_exact(hidden_size).zip(tokenized) {
+                outputs.push(self.normalized_pool(row, &input.attention_mask[..1]));
+            }
+            return;
+        }
         let hidden = self.forward_batch(&input_ids, &token_type_ids, &cu_seqlens, &NoopLoraHook);
 
         for (input, pair) in tokenized.iter().zip(cu_seqlens.windows(2)) {
@@ -1038,6 +1073,17 @@ impl BertModel {
         cu_seqlens: &[usize],
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
+        self.packed_layers(input_ids, token_type_ids, cu_seqlens, lora)
+    }
+
+    fn packed_layers<P: PackedPass>(
+        &self,
+        input_ids: &[u32],
+        token_type_ids: &[u32],
+        cu_seqlens: &[usize],
+        pass: P,
+    ) -> P::Output {
+        let lora = pass.hook();
         let hidden_size = self.config.hidden_size;
         let intermediate_size = self.config.intermediate_size;
         let num_heads = self.config.num_attention_heads;
@@ -1152,6 +1198,15 @@ impl BertModel {
                 self.config.layer_norm_eps,
             );
 
+            let (total, used_intermediate) =
+                if pass.compact() && layer_idx + 1 == self.config.num_hidden_layers {
+                    cls_terminal::gather(&mut hidden, cu_seqlens, hidden_size);
+                    temp.truncate(hidden.len());
+                    (batch, batch * intermediate_size)
+                } else {
+                    (total, used_intermediate)
+                };
+
             let intermediate = &mut work[..used_intermediate];
             project(
                 copies.map(|layer| &layer.ffn_intermediate),
@@ -1206,7 +1261,7 @@ impl BertModel {
             );
         }
 
-        hidden
+        pass.finish(hidden)
     }
 
     /// Pre-#677 padded batched-encode pipeline, preserved as a test-only reference.
@@ -1615,6 +1670,9 @@ mod tests;
 #[cfg(any(test, feature = "test-utils"))]
 mod tokenization_probe;
 
+mod cls_terminal;
+#[cfg(test)]
+mod cls_terminal_tests;
 #[cfg(test)]
 mod embedding_rows_tests;
 
