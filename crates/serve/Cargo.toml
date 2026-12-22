@@ -158,3 +158,8 @@ name = "bench_systemone_metal"
 name = "bench_serve_http"
 required-features = ["download"]
 test = true
+
+# Measure preparation capacity on the System One HTTP route without loading weights.
+[[example]]
+name = "bench_systemone_capacity"
+required-features = ["test-utils"]

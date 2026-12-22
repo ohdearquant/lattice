@@ -264,5 +264,32 @@ async fn systemone(State(state): State<RouteState>, body: Bytes) -> Response {
     }
 }
 
+/// Use the existing route with an observed admission limit and a model-free scorer.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn preparation_probe(
+    decider: Arc<DeciderServing>,
+    slots: Arc<tokio::sync::Semaphore>,
+    admission: Arc<tokio::sync::Semaphore>,
+    mut score: impl FnMut(&[ScoreRow]) -> crate::serving_worker::ScoreOutcome + Send + 'static,
+) -> (Router, std::thread::JoinHandle<()>) {
+    use crate::serving_runtime::ScoreEnd;
+    use crate::serving_runtime_contract::WorkerFailure;
+    use crate::serving_worker::{WorkerClient, control_unsupported, run_worker_loop_with_lora};
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = std::thread::spawn(move || {
+        run_worker_loop_with_lora(
+            rx,
+            |_, _, _, _, _, _, _| Err(WorkerFailure::Failed("scoring only".into())),
+            control_unsupported,
+            move |rows, _, _| ScoreEnd::Scored(score(rows)),
+        );
+    });
+    let client = WorkerClient::unattached_for_test(tx, admission);
+    let model = ServingHandle::affine_standalone(client);
+    (router_with_preparation(model, decider, slots), worker)
+}
+
 #[cfg(test)]
 mod tests;
