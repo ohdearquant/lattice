@@ -922,14 +922,15 @@ impl MetalQwen35State {
         }
     }
 
-    pub(super) fn encode_gdn_prefill_after_recurrence(
+    pub(super) fn encode_gdn_prefill_after_recurrence<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         cfg: &Qwen35Config,
         m: u32,
-    ) {
+        #[cfg(feature = "bench-internals")] spans: Option<&mut groups::Chunk<'a>>,
+    ) -> &'a ComputeCommandEncoderRef {
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
             unreachable!()
@@ -959,6 +960,8 @@ impl MetalQwen35State {
             layer_idx,
             "out_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = spans.map_or(enc, |s| s.split(enc, groups::Group::GdnOut));
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -967,12 +970,13 @@ impl MetalQwen35State {
             layer_idx,
             m,
         );
+        enc
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode_full_attention_prefill_layer(
+    pub(super) fn encode_full_attention_prefill_layer<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         full_idx: usize,
@@ -980,7 +984,8 @@ impl MetalQwen35State {
         n: usize,
         m: u32,
         start_pos: usize,
-    ) {
+        #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
+    ) -> &'a ComputeCommandEncoderRef {
         let hidden = cfg.hidden_size;
         let kv_dim = cfg.full_kv_dim();
         let q_dim = cfg.full_q_dim();
@@ -1074,6 +1079,10 @@ impl MetalQwen35State {
             "v_proj",
         );
 
+        #[cfg(feature = "bench-internals")]
+        let enc = spans
+            .as_deref_mut()
+            .map_or(enc, |s| s.split(enc, groups::Group::AttentionIn));
         let base_pos = start_pos as u32;
         let nqh = num_q_heads as u32;
         let nkh = num_kv_heads as u32;
@@ -1171,6 +1180,10 @@ impl MetalQwen35State {
         }
 
         self.dispatch_sigmoid_gate(enc, m * q_dim as u32);
+        #[cfg(feature = "bench-internals")]
+        let enc = spans
+            .as_deref_mut()
+            .map_or(enc, |s| s.split(enc, groups::Group::Attention));
         self.dispatch_gemm(
             enc,
             &self.session.activations.attn_out,
@@ -1196,6 +1209,8 @@ impl MetalQwen35State {
             layer_idx,
             "o_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = spans.map_or(enc, |s| s.split(enc, groups::Group::AttentionOut));
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -1204,8 +1219,14 @@ impl MetalQwen35State {
             layer_idx,
             m,
         );
+        enc
     }
+}
 
+#[cfg(feature = "bench-internals")]
+pub(super) mod groups;
+
+impl MetalQwen35State {
     // -----------------------------------------------------------------------
     // GDN chunked-scan helpers (default ON; LATTICE_GDN_CHUNKED=0 opts out)
     // -----------------------------------------------------------------------
