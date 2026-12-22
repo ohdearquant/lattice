@@ -108,11 +108,21 @@ fn result_digest_is_required() {
 fn replay_binds_independent_inputs_before_writing() {
     let b = base();
     let r = request(&b);
-    let (_, receipt) = checked_edit(&b, r, &CASES, None).unwrap();
+    let (edited, receipt) = checked_edit(&b, r, &CASES, None).unwrap();
+    reject(&edited, r, &CASES, Some(&receipt), Base, 0);
     let deny =
         |s, cases: &[Case<'_>], record: &Receipt| reject(&b, s, cases, Some(record), Replay, 0);
+    deny(Request { layer: 1, ..r }, &CASES, &receipt);
+    deny(Request { output: 1, ..r }, &CASES, &receipt);
+    for input in [Some(0), None] {
+        deny(Request { input, ..r }, &CASES, &receipt);
+    }
+    deny(Request { old: 0, ..r }, &CASES, &receipt);
     deny(Request { new: 0, ..r }, &CASES, &receipt);
     let mut altered = receipt.clone();
+    altered.request.base[0] ^= 1;
+    deny(r, &CASES, &altered);
+    altered.request = r;
     altered.version = 2;
     deny(r, &CASES, &altered);
     altered.version = 1;
