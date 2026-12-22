@@ -6,7 +6,7 @@
 ///   BENCH_PREFILL_LENS=145,289,529,1009 BENCH_RUNS=5 \
 ///   cargo run --release --example bench_gdn_prefill_ab -p lattice-inference --features "f16,metal-gpu"
 ///
-/// Usage (interleaved A/B — measures both paths back-to-back):
+/// Usage (interleaved A/B — requires chunked GDN to be enabled):
 ///   BENCH_INTERLEAVED_AB=1 BENCH_PREFILL_LENS=145,289,529,1009 BENCH_RUNS=5 \
 ///   cargo run --release --example bench_gdn_prefill_ab -p lattice-inference --features "f16,metal-gpu"
 fn main() {
@@ -27,6 +27,9 @@ fn run() {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    let interleaved = std::env::var_os("BENCH_INTERLEAVED_AB").is_some();
+    let setting = std::env::var("LATTICE_GDN_CHUNKED").ok();
+    let chunked = chunked_scan(interleaved, setting.as_deref()).expect("GDN benchmark mode");
     let home = std::env::var("HOME").expect("HOME not set");
     let model_dir = std::env::var("LATTICE_MODEL_DIR")
         .map(PathBuf::from)
@@ -38,16 +41,12 @@ fn run() {
         "need positive BENCH_RUNS and BENCH_PREFILL_LENS >= 2 with room for 64 extra positions",
     );
     let max_cache_len = parse_env_usize("BENCH_MAX_CACHE_LEN", default_cache).max(min_cache);
-    if std::env::var_os("BENCH_INTERLEAVED_AB").is_some() {
+    if interleaved {
         run_interleaved(&model_dir, &lens, runs, warmups, max_cache_len);
         return;
     }
 
-    let mode = match std::env::var("LATTICE_GDN_CHUNKED").as_deref() {
-        Ok("0") | Ok("false") => "serial",
-        _ => "chunked",
-    };
-
+    let mode = if chunked { "chunked" } else { "serial" };
     eprintln!("[bench_gdn_prefill_ab] mode={mode}");
     eprintln!("[bench_gdn_prefill_ab] model_dir={}", model_dir.display());
     eprintln!("[bench_gdn_prefill_ab] lens={lens:?} warmups={warmups} runs={runs}");
@@ -55,7 +54,7 @@ fn run() {
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
     let t_load = Instant::now();
     let model = Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
-    check_scan(model.config(), mode == "chunked").expect("GDN prefill measurement");
+    check_scan(model.config(), chunked).expect("GDN prefill measurement");
     let mut state =
         MetalQwen35State::new(model.weights(), model.config(), max_cache_len).expect("Metal state");
     eprintln!(
@@ -266,6 +265,15 @@ fn check_scan(
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+fn chunked_scan(interleaved: bool, setting: Option<&str>) -> Result<bool, &'static str> {
+    let enabled = !matches!(setting, Some("0" | "false"));
+    if interleaved && !enabled {
+        return Err("unset LATTICE_GDN_CHUNKED to compare both scans with BENCH_INTERLEAVED_AB");
+    }
+    Ok(enabled)
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
 fn cache_limits(lens: &[usize], runs: usize) -> Option<(usize, usize)> {
     // Zero tokens return empty-prompt logits and one token takes the single-step path.
     if runs == 0 || lens.iter().any(|&len| len < 2) {
@@ -296,6 +304,18 @@ fn parse_env_usize(name: &str, default: usize) -> usize {
                 .unwrap_or_else(|_| panic!("{name} must be usize, got {v}"))
         })
         .unwrap_or(default)
+}
+
+#[test]
+fn serial_opt_out_only_allows_a_single_scan() {
+    for setting in [Some("0"), Some("false")] {
+        assert_eq!(chunked_scan(false, setting), Ok(false));
+        assert!(chunked_scan(true, setting).is_err());
+    }
+    for setting in [None, Some("1")] {
+        assert_eq!(chunked_scan(false, setting), Ok(true));
+        assert_eq!(chunked_scan(true, setting), Ok(true));
+    }
 }
 
 #[test]
