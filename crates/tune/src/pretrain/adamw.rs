@@ -382,7 +382,7 @@ impl FlatAdamW {
     /// Decode a moment file written by [`FlatAdamW::to_bytes`] and reattach the masters
     /// `params`. Refuses a file written for another layout, any length but 56 + 8N, a
     /// nonfinite or negative second moment, nonzero moments before the first update,
-    /// and nonfinite masters.
+    /// nonfinite masters, and an update count above `i32::MAX`.
     pub fn from_bytes(
         bytes: &[u8],
         layout: ParamLayout,
@@ -399,7 +399,6 @@ impl FlatAdamW {
         if bytes[..8] != ADAM_MAGIC {
             return Err(OptimError::BadState("bad magic"));
         }
-        let step = u64_at(bytes, 8);
         let scalars = u64_at(bytes, 16);
         if scalars != layout.scalars as u64 {
             return Err(OptimError::BadState(
@@ -411,6 +410,10 @@ impl FlatAdamW {
         }
         if bytes.len() != layout.moment_bytes() {
             return Err(OptimError::BadState("the length is not 56 + 8N"));
+        }
+        let step = u64_at(bytes, 8);
+        if step > i32::MAX as u64 {
+            return Err(OptimError::StepOverflow);
         }
         let floats = |start: usize| -> Vec<f32> {
             bytes[start..start + 4 * layout.scalars]

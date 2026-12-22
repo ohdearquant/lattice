@@ -425,12 +425,23 @@ fn the_moment_file_round_trips_and_refuses_damage() {
 #[test]
 fn the_update_count_stays_in_the_i32_range() {
     let layout = ParamLayout::new([one("w", vec![1], DecayGroup::Decay)]).expect("layout");
+    let limit = i32::MAX as u64;
     let mut adam = FlatAdamW::new(layout.clone(), vec![1.0]).expect("state");
-    adam.step(&[1.0], &worked()).expect("step");
+    adam.step = limit - 1;
+    adam.step(&[1.0], &worked()).expect("last update");
+    assert_eq!(adam.completed_steps(), limit);
+
     let mut bytes = adam.to_bytes(HASH);
-    bytes[8..16].copy_from_slice(&(i32::MAX as u64).to_le_bytes());
-    let mut last = FlatAdamW::from_bytes(&bytes, layout, vec![1.0], HASH).expect("restore");
-    let before = last.clone();
+    let load = |b: &[u8]| FlatAdamW::from_bytes(b, layout.clone(), adam.params().to_vec(), HASH);
+    let mut last = load(&bytes).expect("restore the last update");
+    assert_eq!(last, adam);
     assert_eq!(last.step(&[1.0], &worked()), Err(OptimError::StepOverflow));
-    assert_eq!(last, before);
+    assert_eq!(last, adam);
+
+    for count in [limit + 1, u64::MAX] {
+        bytes[8..16].copy_from_slice(&count.to_le_bytes());
+        assert_eq!(load(&bytes), Err(OptimError::StepOverflow));
+    }
+    bytes[24] ^= 1;
+    assert_eq!(load(&bytes), Err(OptimError::LayoutMismatch));
 }
