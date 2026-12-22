@@ -297,6 +297,8 @@ fn changed_bytes_and_a_stale_notice_are_refused() {
     );
 
     assert_eq!(clean(b"a\r\nb\rc\r", &[(0, 7)]), Ok("a\nb\nc\n".to_owned()));
+    assert_eq!(clean(b"\rX\n", &[(0, 1), (2, 3)]), Ok("\n".to_owned()));
+    assert_eq!(clean(b"\r\r\n", &[(0, 2), (2, 3)]), Ok("\n\n".to_owned()));
     assert_eq!(clean(b"a\r\nb", &[(0, 2), (2, 4)]), Ok("a\nb".to_owned()));
     assert_eq!(clean(b"a \t b\n\n", &[(0, 7)]), Ok("a \t b\n\n".to_owned()));
     let accented = "caf\u{e9}".as_bytes();

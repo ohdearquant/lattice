@@ -532,7 +532,8 @@ fn check_ranges(ranges: &[(u64, u64)]) -> Result<(), RowFault> {
 pub fn clean(original: &[u8], ranges: &[(u64, u64)]) -> Result<String, RowFault> {
     check_ranges(ranges)?;
     let len = original.len() as u64;
-    let mut joined = String::new();
+    let mut cleaned = String::new();
+    let mut previous_cr = false;
     for &(start, end) in ranges {
         if end > len {
             return Err(RowFault::RangePastEnd(len));
@@ -540,18 +541,13 @@ pub fn clean(original: &[u8], ranges: &[(u64, u64)]) -> Result<String, RowFault>
         let piece = original
             .get(start as usize..end as usize)
             .ok_or(RowFault::RangePastEnd(len))?;
-        joined.push_str(std::str::from_utf8(piece).map_err(|_| RowFault::Utf8)?);
-    }
-    let mut cleaned = String::with_capacity(joined.len());
-    let mut chars = joined.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+        let text = std::str::from_utf8(piece).map_err(|_| RowFault::Utf8)?;
+        cleaned.reserve(text.len());
+        for ch in text.chars() {
+            if !(previous_cr && ch == '\n') {
+                cleaned.push(if ch == '\r' { '\n' } else { ch });
             }
-            cleaned.push('\n');
-        } else {
-            cleaned.push(ch);
+            previous_cr = ch == '\r';
         }
     }
     Ok(cleaned)
