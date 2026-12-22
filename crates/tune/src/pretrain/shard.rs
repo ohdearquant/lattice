@@ -368,6 +368,7 @@ pub struct ShardReader {
     tokens: u64,
     payload_start: usize,
     shard_sha256: [u8; 32],
+    ledger_sha256: [u8; 32],
 }
 
 impl ShardReader {
@@ -495,6 +496,7 @@ impl ShardReader {
             tokens: header.tokens,
             payload_start,
             shard_sha256: digest,
+            ledger_sha256: header.ledger_sha256,
         };
         reader.check_documents(spec)?;
         Ok(reader)
@@ -572,6 +574,11 @@ impl ShardReader {
     /// The trailer digest the shard was checked against.
     pub fn shard_sha256(&self) -> [u8; 32] {
         self.shard_sha256
+    }
+
+    /// The ledger digest the header binds.
+    pub fn ledger_sha256(&self) -> [u8; 32] {
+        self.ledger_sha256
     }
 
     /// The token range of document `document`, its separator included.
