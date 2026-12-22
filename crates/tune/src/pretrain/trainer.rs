@@ -395,7 +395,7 @@ impl Trainer {
 
 /// The next-id targets of a window and the mask scoring its first `quota` rows. The
 /// last row has no target; it holds 0 and is never scored.
-fn targets_and_mask(ids: &[u32], quota: u64) -> (Vec<u32>, Vec<bool>) {
+pub(super) fn targets_and_mask(ids: &[u32], quota: u64) -> (Vec<u32>, Vec<bool>) {
     let rows = ids.len();
     let mut targets = vec![0u32; rows];
     if rows > 1 {

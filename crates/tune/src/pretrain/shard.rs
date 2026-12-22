@@ -362,6 +362,7 @@ fn layout(documents: u64, tokens: u64) -> Option<(u64, u64, u64)> {
 /// A shard opened, mapped and checked in full.
 #[derive(Debug)]
 pub struct ShardReader {
+    spec: ShardSpec,
     map: Mmap,
     path: PathBuf,
     documents: u64,
@@ -490,6 +491,7 @@ impl ShardReader {
         }
 
         let reader = Self {
+            spec: spec.clone(),
             map,
             path: path.to_owned(),
             documents: header.documents,
@@ -498,7 +500,7 @@ impl ShardReader {
             shard_sha256: digest,
             ledger_sha256: header.ledger_sha256,
         };
-        reader.check_documents(spec)?;
+        reader.check_documents()?;
         Ok(reader)
     }
 
@@ -510,7 +512,12 @@ impl ShardReader {
         le_u32(&self.map, self.payload_start + 4 * position as usize)
     }
 
-    fn check_documents(&self, spec: &ShardSpec) -> Result<(), ShardError> {
+    pub(super) fn spec(&self) -> &ShardSpec {
+        &self.spec
+    }
+
+    fn check_documents(&self) -> Result<(), ShardError> {
+        let spec = &self.spec;
         let index_at = |index: u64| Some(HEADER as u64 + 8 * index);
         let id_at = |position: u64| Some(self.payload_start as u64 + 4 * position);
         let first = self.offset(0);

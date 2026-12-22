@@ -14,7 +14,7 @@ use std::ops::Range;
 use lattice_backward::block::{
     BlockCache, BlockShape, BlockWeights, RopeTable, block_backward, block_forward,
 };
-use lattice_backward::seq::{SeqError, Tile, chunked_cross_entropy};
+use lattice_backward::seq::{SeqError, Tile, chunked_cross_entropy, chunked_row_nll};
 
 use super::adamw::{DecayGroup, OptimError, ParamLayout};
 use super::init::{InitError, NormParam, TensorInit, init_tensors, residual_std};
@@ -343,6 +343,28 @@ impl PretrainModel {
     /// are their products with the table's rows.
     pub fn final_hidden(&self, params: &[f32], ids: &[u32]) -> Result<Vec<f32>, ModelError> {
         Ok(self.forward(params, ids)?.normed)
+    }
+
+    /// The scored rows of this window and their losses from the tied head, without backpropagation.
+    pub fn row_nll(
+        &self,
+        params: &[f32],
+        ids: &[u32],
+        targets: &[u32],
+        mask: &[bool],
+        tile: Tile,
+    ) -> Result<Vec<(usize, f32)>, ModelError> {
+        let hidden = self.final_hidden(params, ids)?;
+        Ok(chunked_row_nll(
+            &hidden,
+            &params[self.embed.clone()],
+            targets,
+            mask,
+            ids.len(),
+            self.shape.block.dim,
+            self.shape.vocab,
+            tile,
+        )?)
     }
 
     /// The loss of the window `ids` against `targets` on the rows `mask` scores, and

@@ -447,6 +447,18 @@ impl<const S: usize> BoundSampler<'_, S> {
             .ok_or(DataError::Overflow("the global window number"))
     }
 
+    /// Shard index and within-shard offset of an id in the unpermuted stream.
+    pub(super) fn locate(&self, position: u64) -> Result<(usize, u64), DataError> {
+        let index = self
+            .starts
+            .partition_point(|&start| start <= position)
+            .saturating_sub(1);
+        if index >= self.split.len() {
+            return Err(DataError::Overflow("the window position"));
+        }
+        Ok((index, position - self.starts[index]))
+    }
+
     /// The ids of source window `source`, read across shard boundaries.
     fn read(&self, source: u64) -> Result<[u32; S], DataError> {
         let mut out = [0u32; S];
@@ -455,20 +467,11 @@ impl<const S: usize> BoundSampler<'_, S> {
             .ok_or(DataError::Overflow("the window position"))?;
         let mut filled = 0usize;
         while filled < S {
-            let index = self
-                .starts
-                .partition_point(|&start| start <= position)
-                .saturating_sub(1);
-            let (Some(shard), Some(&start), Some(&end)) = (
-                self.split.get(index),
-                self.starts.get(index),
-                self.starts.get(index + 1),
-            ) else {
-                return Err(DataError::Overflow("the window position"));
-            };
-            let take = usize::try_from(end - position)
+            let (index, offset) = self.locate(position)?;
+            let shard = &self.split[index];
+            let take = usize::try_from(shard.tokens() - offset)
                 .map_or(S - filled, |available| available.min(S - filled));
-            shard.copy_tokens(position - start, &mut out[filled..filled + take])?;
+            shard.copy_tokens(offset, &mut out[filled..filled + take])?;
             filled += take;
             position += take as u64;
         }

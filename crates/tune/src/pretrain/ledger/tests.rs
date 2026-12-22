@@ -37,7 +37,7 @@ fn uses() -> Vec<String> {
     ])
 }
 
-fn policy() -> AdmissionPolicy {
+pub(in crate::pretrain) fn policy() -> AdmissionPolicy {
     AdmissionPolicy {
         bases: vec![RightsBasis::PublicDomain, RightsBasis::Cc0],
         uses: uses(),
@@ -50,7 +50,12 @@ fn original(body: &str) -> Vec<u8> {
     format!("{PREFIX}{body}{SUFFIX}").into_bytes()
 }
 
-fn row(ordinal: u64, edition: &str, body: &str, interval: (u64, u64)) -> LedgerRow {
+pub(in crate::pretrain) fn row(
+    ordinal: u64,
+    edition: &str,
+    body: &str,
+    interval: (u64, u64),
+) -> LedgerRow {
     let original = original(body);
     let start = PREFIX.len() as u64;
     let ranges = vec![(start, start + body.len() as u64)];
