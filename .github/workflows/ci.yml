@@ -405,6 +405,9 @@ jobs:
       - name: qwen35 — GDN state observer clippy (macOS)
         if: matrix.os == 'macos-latest'
         run: cargo clippy --locked -p lattice-model-qwen35 --features gdn-state-observer --lib -- -D warnings
+      - name: tune — pretraining checks
+        if: matrix.os == 'ubuntu-latest'
+        run: ./scripts/ci-pretrain.sh
       # The `--no-run` step compiles every test target under these features
       # (lib, integration tests, feature-gated bins) and executes none of them,
       # so a lib test that panicked on every run still passed it (#1375). Keep
