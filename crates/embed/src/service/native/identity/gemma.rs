@@ -67,7 +67,7 @@ pub(super) fn gemma_descriptor(
     }
     for (key, value) in [
         ("pooling", "mean-all-tokens"),
-        ("normalization", "l2-after-prefix-dimension"),
+        ("normalization", model.normalization().policy_name(true)),
         ("input.truncation_side", "right-preserve-bos-eos"),
         ("input.program", "gemma-bpe-text-bos-eos-v2"),
         ("role.generic", ""),
