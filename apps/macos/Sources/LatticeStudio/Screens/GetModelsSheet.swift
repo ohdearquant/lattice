@@ -69,12 +69,6 @@ struct GetModelsSheet: View {
         let serving = words.contains { $0.key == "serve" }
         let train = words.contains { ModelInfo.trainingWords.contains($0.key) }
         let quantize = words.contains { ModelInfo.quantizationWords.contains($0.key) }
-        let setup: Screen? = switch (serving, train, quantize) {
-        case (true, false, false): .serve
-        case (false, true, false): .train
-        case (false, false, true): .quantize
-        default: nil
-        }
 
         func includes(_ entry: CuratedModel?, _ model: ModelInfo? = nil) -> Bool {
             let task = model?.libraryTask ?? entry?.libraryTask ?? .chat
@@ -93,14 +87,23 @@ struct GetModelsSheet: View {
                 }
             }
             return words.allSatisfy { word in
-                if actions.contains(word.key) { return supports(word.key) }
+                if actions.contains(word.key) {
+                    return supports(word.key) || model.map { matches(word.text, $0.name) } == true
+                }
                 return word.prefixes.contains(where: supports) || matches(word.text, text)
             }
         }
 
         let local = models.compactMap { model -> LocalMatch? in
             let entry = model.catalogEntry
-            return includes(entry, model) ? LocalMatch(model: model, entry: entry, setup: setup) : nil
+            guard includes(entry, model) else { return nil }
+            let setup: Screen? = switch (serving, train, quantize) {
+            case (true, false, false) where model.canServe || model.canServeEmbeddings: .serve
+            case (false, true, false) where model.canTrain: .train
+            case (false, false, true) where model.canQuantize: .quantize
+            default: nil
+            }
+            return LocalMatch(model: model, entry: entry, setup: setup)
         }.sorted {
             let a = $0.model, b = $1.model
             if a.isEmbedding != b.isEmbedding { return !a.isEmbedding }

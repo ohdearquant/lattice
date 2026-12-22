@@ -457,6 +457,12 @@ final class EmbeddingTests: XCTestCase {
         XCTAssertEqual(run.truncationNotice(event([(400, 256), (5, 5), (300, 256)])), "Items 1 and 3 were cut to 256 tokens." + after)
         XCTAssertEqual(run.truncationNotice(event([(400, 256), (300, 255), (700, 256)])),
                        "Items 1, 2 and 3 were cut to the model's length limit." + after)
+        let matrix = event([(400, 256), (5, 5), (300, 256)])
+        XCTAssertEqual(run.truncationNotice(matrix, excluding: (0, 1)), "Item 3 was cut to 256 tokens." + after)
+        XCTAssertEqual(run.truncationNotice(matrix, excluding: (1, 2)), "Item 1 was cut to 256 tokens." + after)
+        XCTAssertNil(run.truncationNotice(matrix, excluding: (0, 2)))
+        XCTAssertEqual(run.truncationNotice(event([(5, 5), (5, 5), (300, 256)]), excluding: (0, 1)),
+                       "Item 3 was cut to 256 tokens." + after)
         XCTAssertNil(run.truncationNotice(event([(400, 256), (5, 5)])))
         let one = EmbedConfig(model: run.model, texts: ["a"], folder: folder)
         XCTAssertEqual(one.truncationNotice(event([(300, 256)])),

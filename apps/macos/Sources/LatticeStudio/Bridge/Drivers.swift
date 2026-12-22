@@ -600,10 +600,12 @@ struct EmbedConfig: Equatable {
             && preview.allSatisfy { $0.count == min(result.dims, 8) && $0.allSatisfy(\.isFinite) }
     }
 
-    /// Names the texts the engine cut to the model's length limit, or nil when every text was embedded whole.
-    func truncationNotice(_ result: LatticeEvent.EmbedDone) -> String? {
+    /// The selected pair already has a warning beside its score.
+    func truncationNotice(_ result: LatticeEvent.EmbedDone, excluding pair: (Int, Int)? = nil) -> String? {
         guard imageEncoder == nil, let counts = result.token_counts, counts.count == labels.count else { return nil }
-        let cut = counts.indices.filter { counts[$0].embedded < counts[$0].before_truncation }
+        let cut = counts.indices.filter {
+            $0 != pair?.0 && $0 != pair?.1 && counts[$0].embedded < counts[$0].before_truncation
+        }
         guard !cut.isEmpty else { return nil }
         let limits = Set(cut.map { counts[$0].embedded })
         if labels.count == 1 {

@@ -180,7 +180,8 @@ final class ModelLibraryTests: XCTestCase {
         let saved = store.training
         for word in ["Train", "Training", "LoRA", "Micro-LoRA", "micro lora", "microLoRA"] {
             let rows = GetModelsSheet.search(word, in: store.models).local
-            XCTAssertEqual(rows.map(\.id), [base.id], word)
+            XCTAssertEqual(rows.map(\.id), word == "LoRA" ? [base.id, encoder.id] : [base.id], word)
+            if word == "LoRA" { XCTAssertNil(rows.last?.setup) }
             let match = try XCTUnwrap(rows.first)
             XCTAssertEqual(match.setup, .train, word)
             match.open(in: store, on: match.setup)
@@ -211,6 +212,22 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertEqual(store.selection, screen)
             XCTAssertNil(store.liveRun)
         }
+    }
+
+    @MainActor
+    func testLocalNameMatchDoesNotOpenUnsupportedSetup() throws {
+        let model = try inspect("demo-serve-train-quantize", #"{"model_type":"inkling2_loop"}"#)
+        let store = AppStore(restoringSession: false)
+        store.models = [model]
+        for query in ["SERVE", "demo train", "Quantize"] {
+            let row = try XCTUnwrap(GetModelsSheet.search(query, in: [model], filter: .local).local.first)
+            XCTAssertNil(row.setup, query)
+            row.open(in: store, on: row.setup)
+            XCTAssertEqual(store.selection, .inspect)
+            XCTAssertNil(store.liveRun)
+        }
+        XCTAssertTrue(GetModelsSheet.search("serve other", in: [model]).local.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("serve", in: [model], filter: .chat).local.isEmpty)
     }
 
     @MainActor
@@ -277,14 +294,18 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(tasks, [.embed, .chat, .chat, .chat])
         for query in ["train", "compare images", "image", "images"] {
             let result = GetModelsSheet.search(query, in: models)
-            XCTAssertEqual(result.local.map(\.model.id), [base.id], query)
-            XCTAssertNil(result.local.first?.entry)
+            let expected = query == "compare images" ? [base.id] : [copy.id, base.id]
+            XCTAssertEqual(result.local.map(\.id), expected, query)
+            XCTAssertTrue(result.local.allSatisfy { $0.entry == nil })
+            XCTAssertNil(result.local.first { $0.id == copy.id }?.setup)
         }
         let wrong = GetModelsSheet.search("intfloat/multilingual-e5-small", in: models)
         XCTAssertTrue(wrong.local.isEmpty && wrong.catalog.isEmpty)
         XCTAssertEqual(GetModelsSheet.search("serve encoder", in: models).local.map(\.model.id), [encoder.id])
         XCTAssertEqual(GetModelsSheet.search("serve host", in: models).local.count, 3)
-        XCTAssertEqual(GetModelsSheet.search("quantize", in: models).local.count, 2)
+        let quantize = GetModelsSheet.search("quantize", in: models).local
+        XCTAssertEqual(quantize.map(\.id), [copy.id, other.id, base.id])
+        XCTAssertEqual(quantize.map(\.setup), [nil, .quantize, .quantize])
         XCTAssertEqual(GetModelsSheet.search("Q4", in: [copy]).local.first?.id, copy.id)
         XCTAssertEqual(GetModelsSheet.search("train-quantize", in: models).local.first?.id, copy.id)
         XCTAssertTrue(GetModelsSheet.search("Q4", in: [copy], filter: .embed).local.isEmpty)
@@ -513,7 +534,9 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertEqual(matches.map(\.id), [model.id])
             XCTAssertNil(try XCTUnwrap(matches.first).entry)
             for task in ["Chat", "Host", "Serve", "Embed", "Train", "Quantize", "Images", "Compare"] {
-                XCTAssertTrue(GetModelsSheet.search(task, in: [model]).local.isEmpty, task)
+                let rows = GetModelsSheet.search(task, in: [model]).local
+                XCTAssertEqual(rows.map(\.id), name == "demo-embedding" && task == "Embed" ? [model.id] : [], task)
+                XCTAssertNil(rows.first?.setup)
             }
             for filter in [GetModelsSheet.Filter.chat, .embed] {
                 XCTAssertTrue(GetModelsSheet.search("", in: [model], filter: filter).local.isEmpty)
