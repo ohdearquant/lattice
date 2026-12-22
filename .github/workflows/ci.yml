@@ -1566,7 +1566,7 @@ jobs:
             exit 1
           fi
           cat "$log"
-          grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       # #1263: `compact_metal_candidate_path_applies_min_p` lives in the
       # `#[cfg(all(target_os = "macos", feature = "metal-gpu"))] mod inner`
       # module of metal_qwen35.rs, so the macOS metal-gpu clippy/build legs
