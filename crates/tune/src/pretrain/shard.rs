@@ -579,10 +579,21 @@ impl ShardReader {
         (document < self.documents).then(|| self.offset(document)..self.offset(document + 1))
     }
 
+    /// The file the shard was opened from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The SHA-256 of the mapped bytes before the trailer, computed now.
+    pub fn mapped_sha256(&self) -> [u8; 32] {
+        let trailer_start = self.map.len().saturating_sub(DIGEST);
+        Sha256::digest(&self.map[..trailer_start]).into()
+    }
+
     /// Hash the mapped bytes again and compare them with the digest checked at open.
     pub fn verify(&self) -> Result<(), ShardError> {
         let trailer_start = self.map.len().saturating_sub(DIGEST);
-        let digest: [u8; 32] = Sha256::digest(&self.map[..trailer_start]).into();
+        let digest = self.mapped_sha256();
         if digest != self.shard_sha256 || self.map[trailer_start..] != digest {
             return Err(fail(
                 &self.path,

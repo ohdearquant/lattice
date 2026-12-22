@@ -401,6 +401,11 @@ impl<const S: usize> BoundSampler<'_, S> {
         Ok(after - before)
     }
 
+    /// The split this sampler reads, in order.
+    pub fn split(&self) -> &[ShardReader] {
+        self.split
+    }
+
     /// The cursor at the current position under a budget of `budget` labels. A
     /// position past the windows the budget assigns is refused, the same bound
     /// [`PackedSampler::resume`] checks, so every cursor written here resumes.
