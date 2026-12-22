@@ -8,6 +8,7 @@ const fn case<'a>(role: Role, input: &'a [f32], expected: &'a [f32]) -> Case<'a>
     }
 }
 
+const NON_FINITE: [f32; 3] = [f32::NEG_INFINITY, f32::INFINITY, f32::NAN];
 const CASES: [Case<'static>; 3] = [
     case(Target, &[2., 1.], &[7., 3.]),
     case(Target, &[0., -2.], &[-3., -8.]),
@@ -171,7 +172,7 @@ fn malformed_or_unaddressable_base_never_reaches_the_writer() {
     for bad in [&b[..44], trailing.as_slice(), &[]] {
         reject(bad, request(bad), &CASES, None, Layout, 0);
     }
-    for bits in [f32::INFINITY.to_bits(), f32::NAN.to_bits()] {
+    for bits in NON_FINITE.map(f32::to_bits) {
         reject(&b, Request { old: bits, ..r }, &CASES, None, NonFinite, 0);
         reject(&b, Request { new: bits, ..r }, &CASES, None, NonFinite, 0);
         for at in [21, 25, 41] {
@@ -191,14 +192,10 @@ fn roles_full_vectors_and_baseline_are_mandatory() {
     }
     before(&[case(Target, &[2.], &[7., 3.]), CASES[2]], Cases);
     before(&[case(Target, &[2., 1.], &[7.]), CASES[2]], Cases);
-    before(
-        &[case(Target, &[2., f32::INFINITY], &[7., 3.]), CASES[2]],
-        NonFinite,
-    );
-    before(
-        &[case(Target, &[2., 1.], &[7., f32::NAN]), CASES[2]],
-        NonFinite,
-    );
+    for x in NON_FINITE {
+        before(&[case(Target, &[2., x], &[7., 3.]), CASES[2]], NonFinite);
+        before(&[case(Target, &[2., 1.], &[7., x]), CASES[2]], NonFinite);
+    }
     before(
         &[case(Target, &[2., 1.], &[4., 3.]), CASES[2]],
         AlreadyMet(0),
@@ -286,28 +283,20 @@ fn address_crosses_a_leaky_layer_and_a_rectangular_row() {
         case(Target, &[-2., -1.], &[0., -1.]),
         case(Preserve, &[0., -1.], &[1., 1.]),
     ];
-    let r = Request {
+    let at = |bytes: &[u8]| Request {
         layer: 1,
         output: 1,
         input: Some(2),
-        ..request(&b)
+        ..request(bytes)
     };
-    let (edited, _) = checked_edit(&b, r, &cases, None).unwrap();
+    let (edited, _) = checked_edit(&b, at(&b), &cases, None).unwrap();
     let mut expected = b.clone();
     expected[90..94].copy_from_slice(&2f32.to_le_bytes());
     assert_eq!(edited, expected);
-    b[21..25].copy_from_slice(&f32::NAN.to_le_bytes());
-    reject(
-        &b,
-        Request {
-            base: request(&b).base,
-            ..r
-        },
-        &cases,
-        None,
-        NonFinite,
-        0,
-    );
+    for slope in NON_FINITE {
+        b[21..25].copy_from_slice(&slope.to_le_bytes());
+        reject(&b, at(&b), &cases, None, NonFinite, 0);
+    }
 }
 
 #[test]
