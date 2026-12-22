@@ -153,6 +153,10 @@ fn an_attested_public_domain_fixture_is_admitted() {
         assert_eq!(cleaned, CLEANED[index]);
     }
     let bytes = ledger.to_bytes();
+    assert_eq!(
+        crate::pretrain::canon::hex(&sha256(&bytes)),
+        "46e1c0cf41ad41fe8e011e066ce3af53fb4be307d2e9d9b698ccc8577b07a3b0"
+    );
     let text = std::str::from_utf8(&bytes).expect("utf8");
     assert!(
         text.starts_with(
@@ -447,7 +451,7 @@ fn the_ledger_has_one_byte_form() {
     let ledger = ledger("s0", ["e0", "e1"]);
     let text = String::from_utf8(ledger.to_bytes()).expect("utf8");
     assert_eq!(Ledger::parse(text.as_bytes()), Ok(ledger.clone()));
-    let digest = canon_hex(&ledger.rows[0].original_sha256);
+    let digest = crate::pretrain::canon::hex(&ledger.rows[0].original_sha256);
     let variants = [
         ("another schema", text.replace("ledger/1", "ledger/2")),
         (
@@ -493,10 +497,6 @@ fn the_ledger_has_one_byte_form() {
         assert_ne!(variant, &text, "{what} changed nothing");
         assert!(Ledger::parse(variant.as_bytes()).is_err(), "{what}");
     }
-}
-
-fn canon_hex(bytes: &[u8]) -> String {
-    crate::pretrain::canon::hex(bytes)
 }
 
 #[test]
