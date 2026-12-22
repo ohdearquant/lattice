@@ -76,6 +76,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         *_BASE_FORMAT_BLOCK,
         f'if [ "$CI_BASE_SHA" = "{_ZERO_SHA}" ]; then',
         'echo "code=true" >> "$GITHUB_OUTPUT"',
+        'echo "harness=true" >> "$GITHUB_OUTPUT"',
         'echo "→ all-zero base revision: full matrix REQUIRED"',
         "exit 0",
         "fi",
@@ -169,6 +170,7 @@ _EXPECTED_CHANGE_JOB_NAMES = {
 _EXPECTED_CHANGE_JOB_OUTPUTS = {
     ".github/workflows/ci.yml": {
         "code": "${{ steps.filter.outputs.code }}",
+        "harness": "${{ steps.filter.outputs.harness }}",
         "oslist": "${{ steps.oslist.outputs.oslist }}",
         "featureoslist": "${{ steps.oslist.outputs.featureoslist }}",
     },
@@ -185,7 +187,7 @@ _EXPECTED_CHANGE_JOB_OUTPUTS = {
     },
 }
 _EXPECTED_SELECTOR_OUTPUTS = {
-    ".github/workflows/ci.yml": ("code",),
+    ".github/workflows/ci.yml": ("code", "harness"),
     ".github/workflows/cargo-audit.yml": ("deps",),
     ".github/workflows/app-binaries.yml": ("bins", "swift"),
     ".github/workflows/e2e-parity.yml": ("engine", "tune"),
@@ -725,7 +727,7 @@ def _engine_change_pattern(contents: str) -> re.Pattern[str]:
     return re.compile(match.group(1))
 
 
-class ChangedFilesTests(unittest.TestCase):
+class _GitRepoTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tempdir = tempfile.TemporaryDirectory()
         self.repo = Path(self._tempdir.name)
@@ -755,6 +757,8 @@ class ChangedFilesTests(unittest.TestCase):
         self._git("commit", "-q", "-m", f"write {path}")
         return self._git("rev-parse", "HEAD")
 
+
+class ChangedFilesTests(_GitRepoTestCase):
     def _run(
         self,
         event: str,
@@ -1304,35 +1308,7 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 self.assertIn(trigger, contents)
 
 
-class ChangeDetectorWorkflowTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tempdir = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tempdir.name)
-        self._git("init", "-q", "-b", "main")
-        self._git("config", "user.name", "CI Test")
-        self._git("config", "user.email", "ci-test@example.invalid")
-
-    def tearDown(self) -> None:
-        self._tempdir.cleanup()
-
-    def _git(self, *args: str) -> str:
-        result = subprocess.run(
-            [*_GIT, *args],
-            cwd=self.repo,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return result.stdout.strip()
-
-    def _commit(self, path: str, contents: str) -> str:
-        target = self.repo / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(contents, encoding="utf-8")
-        self._git("add", path)
-        self._git("commit", "-q", "-m", f"write {path}")
-        return self._git("rev-parse", "HEAD")
-
+class ChangeDetectorWorkflowTests(_GitRepoTestCase):
     def test_studio_checks_follow_the_merge_diff(self):
         path = ".github/workflows/integration-ci.yml"
         contents = (_ROOT / path).read_text()
@@ -1417,6 +1393,38 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
         )
         contents = output.read_text(encoding="utf-8") if output.exists() else ""
         return result, contents
+
+    def test_harness_inputs_do_not_expand_the_rust_matrix(self) -> None:
+        base = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text())
+        runbook = "docs/e2e-parity-frozen-reference.md"
+        for path, code, harness in (
+            ("README.md", "false", "false"),
+            ("docs/bench_results/context_scaling.tsv.bak", "false", "false"),
+            ("Cargo.toml", "true", "false"),
+            ("scripts/bench.py", "true", "true"),
+            ("scripts/foo/README.md", "false", "true"),
+            ("scripts-old/README.md", "false", "false"),
+            (".gitignore", "false", "true"),
+            ("docs/bench_results/context_scaling.tsv", "false", "true"),
+            (runbook, "false", "true"),
+        ):
+            head = self._commit(path, "example\n")
+            with self.subTest(path=path):
+                result, output = self._run_filter(_CI_WORKFLOW, base, head, event="pull_request")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertCountEqual(output.splitlines(), [f"code={code}", f"harness={harness}"])
+            base = head
+        for source, dest in (("README.md", "docs/root.md"), (runbook, "docs/moved.md")):
+            base = self._git("rev-parse", "HEAD")
+            self._git("mv", source, dest)
+            self._git("commit", "-qm", f"move {source}")
+            result, output = self._run_filter(_CI_WORKFLOW, base, self._git("rev-parse", "HEAD"), event="merge_group")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertCountEqual(output.splitlines(), ["code=false", "harness=true"])
+        head = self._commit("src/lib.rs", "mixed change")
+        result, output = self._run_filter(_CI_WORKFLOW, base, head, event="push")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual(output.splitlines(), ["code=true", "harness=true"])
 
     def _assert_base_detector_wins(
         self,
@@ -2266,7 +2274,7 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
             "exit 29\n",
         )
         cases = (
-            (_CI_WORKFLOW, "push", ("code=true",)),
+            (_CI_WORKFLOW, "push", ("code=true", "harness=true")),
             (_CARGO_AUDIT_WORKFLOW, "pull_request", ("deps=true",)),
             (
                 _APP_BINARIES_WORKFLOW,
@@ -2297,7 +2305,7 @@ class ChangeDetectorWorkflowTests(unittest.TestCase):
 
 class RequiredGateSelectorTests(unittest.TestCase):
     _CASES = (
-        (_CI_WORKFLOW, "ci-gate", ("code",)),
+        (_CI_WORKFLOW, "ci-gate", ("code", "harness")),
         (_CARGO_AUDIT_WORKFLOW, "cargo-audit-gate", ("deps",)),
         (
             _APP_BINARIES_WORKFLOW,
@@ -2306,6 +2314,24 @@ class RequiredGateSelectorTests(unittest.TestCase):
         ),
         (_E2E_PARITY_WORKFLOW, "parity-gate", ("engine", "tune")),
     )
+
+    def test_harness_job_and_gate_agree_for_docs_and_code(self) -> None:
+        job = "decode-harness-unit-tests"
+        spec = yaml.safe_load(_CI_WORKFLOW.read_text())["jobs"][job]
+        self.assertEqual(spec["needs"], "changes")
+        self.assertEqual(spec["if"], "needs.changes.outputs.code == 'true' || needs.changes.outputs.harness == 'true'")
+        for code in ("true", "false"):
+            for harness in ("true", "false"):
+                selectors = {"code": code, "harness": harness}
+                required = "true" in selectors.values()
+                for status in ("success", "skipped", "failure", "cancelled"):
+                    with self.subTest(**selectors, status=status):
+                        result = _run_required_gate(_CI_WORKFLOW, "ci-gate", selectors, {job: status})
+                        passes = status == "success" or (not required and status == "skipped")
+                        self.assertEqual(result.returncode == 0, passes)
+                if code == "false":
+                    result = _run_required_gate(_CI_WORKFLOW, "ci-gate", selectors, {"docs-lint": "skipped"})
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_required_gates_reject_missing_selector_outputs(self) -> None:
         for workflow, gate_id, selectors in self._CASES:
@@ -2485,20 +2511,14 @@ class E2eReporterWorkflowTests(unittest.TestCase):
             reporter = _workflow_step(job, reporter_name)
             gate = _workflow_step(job, gate_name)
 
-            self.assertIn(
-                "if: github.event_name == 'pull_request' && always()",
-                reporter,
-            )
+            self.assertIn("if: github.event_name == 'pull_request' && always()", reporter)
             self.assertIn("continue-on-error: true", reporter)
             self.assertIn("marocchino/sticky-pull-request-comment@", reporter)
             self.assertIn(f"header: {header}", reporter)
 
             self.assertNotIn("continue-on-error:", gate)
             self.assertNotIn("|| true", gate)
-            self.assertRegex(
-                gate,
-                rf"(?m)^        run: {re.escape(command)}$",
-            )
+            self.assertRegex(gate, rf"(?m)^        run: {re.escape(command)}$")
 
     def _mutate_step(
         self,
@@ -2694,19 +2714,10 @@ class X86EmbedDriftWorkflowTests(unittest.TestCase):
         needs = yaml.safe_load(self.contents)["jobs"]["parity-gate"]["needs"]
         self.assertIn("embed-drift", needs)
         self.assertIn("embed-drift-x86", needs)
-        self.assertEqual(
-            needs[needs.index("embed-drift") + 1],
-            "embed-drift-x86",
-        )
-        self.assertIn(
-            'DRIFT_X86_RESULT="${{ needs.embed-drift-x86.result }}"',
-            parity_gate,
-        )
+        self.assertEqual(needs[needs.index("embed-drift") + 1], "embed-drift-x86")
+        self.assertIn('DRIFT_X86_RESULT="${{ needs.embed-drift-x86.result }}"', parity_gate)
         self.assertIn('if [ "$DRIFT_X86_RESULT" != "success" ]; then', parity_gate)
-        self.assertIn(
-            "Engine changed and embed-drift-x86 gate did not succeed",
-            parity_gate,
-        )
+        self.assertIn("Engine changed and embed-drift-x86 gate did not succeed", parity_gate)
 
 
 class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
@@ -2799,10 +2810,7 @@ class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
             "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             artifact_code,
         )
-        self.assertIn(
-            "name: quarot-q4-${{ github.run_id }}\n",
-            artifact_code,
-        )
+        self.assertIn("name: quarot-q4-${{ github.run_id }}\n", artifact_code)
         self.assertNotIn("github.run_attempt", artifact_code)
         self.assertIn("if-no-files-found: error", artifact_code)
         self.assertIn("retention-days: 1", artifact_code)
@@ -2817,10 +2825,7 @@ class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
             "9000827ccba6bdab643e8b6fd33ac0654aef8333",
             q4_metal_code,
         )
-        self.assertIn(
-            "name: quarot-q4-${{ github.run_id }}\n",
-            q4_metal_code,
-        )
+        self.assertIn("name: quarot-q4-${{ github.run_id }}\n", q4_metal_code)
         self.assertNotIn("github.run_attempt", q4_metal_code)
         self.assertIn("shasum -a 256 -c quarot-q4.tar.sha256", q4_metal_code)
         self.assertIn("-xf quarot-q4.tar", q4_metal_code)
@@ -2854,22 +2859,10 @@ class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
         needs = gate.split("    needs:\n", 1)[1].split("    if:", 1)[0]
         self.assertIn("        vision-cpu-gates,\n", needs)
         self.assertIn("        quarot-artifact,\n", needs)
-        self.assertIn(
-            'VISION_CPU_RESULT="${{ needs.vision-cpu-gates.result }}"',
-            gate,
-        )
-        self.assertIn(
-            'if [ "$VISION_CPU_RESULT" != "success" ]; then',
-            gate,
-        )
-        self.assertIn(
-            'QUAROT_ARTIFACT_RESULT="${{ needs.quarot-artifact.result }}"',
-            gate,
-        )
-        self.assertIn(
-            'if [ "$QUAROT_ARTIFACT_RESULT" != "success" ]; then',
-            gate,
-        )
+        self.assertIn('VISION_CPU_RESULT="${{ needs.vision-cpu-gates.result }}"', gate)
+        self.assertIn('if [ "$VISION_CPU_RESULT" != "success" ]; then', gate)
+        self.assertIn('QUAROT_ARTIFACT_RESULT="${{ needs.quarot-artifact.result }}"', gate)
+        self.assertIn('if [ "$QUAROT_ARTIFACT_RESULT" != "success" ]; then', gate)
 
     def test_portable_gates_are_arm_only_and_required(self) -> None:
         self._assert_split_is_fail_closed(self.workflow)
