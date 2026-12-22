@@ -192,37 +192,7 @@ pub fn chunked_cross_entropy(
     vocab: usize,
     tile: Tile,
 ) -> Result<CrossEntropyGrads, SeqError> {
-    check_len("h", h.len(), product(rows, dim)?)?;
-    check_len("w", w.len(), product(vocab, dim)?)?;
-    check_len("targets", targets.len(), rows)?;
-    check_len("mask", mask.len(), rows)?;
-    if tile.rows == 0 || tile.cols == 0 {
-        return Err(SeqError::EmptyTile);
-    }
-    let requested = tile.live_bytes()?;
-    if requested > TILE_BYTE_CAP {
-        return Err(SeqError::TileTooLarge {
-            bytes: requested,
-            cap: TILE_BYTE_CAP,
-        });
-    }
-    let scored: Vec<usize> = (0..rows).filter(|&r| mask[r]).collect();
-    for &r in &scored {
-        if targets[r] as usize >= vocab {
-            return Err(SeqError::Target {
-                row: r,
-                id: targets[r],
-                vocab,
-            });
-        }
-    }
-    if !h.iter().all(|value| value.is_finite()) {
-        return Err(SeqError::NonFinite("a hidden state"));
-    }
-    if !w.iter().all(|value| value.is_finite()) {
-        return Err(SeqError::NonFinite("a head weight"));
-    }
-
+    let scored = scored_rows(h, w, targets, mask, rows, dim, vocab, tile)?;
     let mut d_h = vec![0.0f32; h.len()];
     let mut d_w = vec![0.0f32; w.len()];
     if scored.is_empty() {
@@ -242,41 +212,19 @@ pub fn chunked_cross_entropy(
 
     let mut nll_sum = 0.0f32;
     for block in scored.chunks(tile_rows) {
-        let mut max = vec![f32::NEG_INFINITY; block.len()];
-        let mut sum = vec![0.0f32; block.len()];
-        let mut target_logit = vec![0.0f32; block.len()];
-        let mut start = 0;
-        while start < vocab {
-            let width = tile_cols.min(vocab - start);
-            fill_logits(h, w, block, start, width, dim, &mut logits);
-            for (i, &r) in block.iter().enumerate() {
-                let row = &logits[i * width..(i + 1) * width];
-                let tile_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                if tile_max > max[i] {
-                    sum[i] *= (max[i] - tile_max).exp();
-                    max[i] = tile_max;
-                }
-                for &l in row {
-                    sum[i] += (l - max[i]).exp();
-                }
-                let t = targets[r] as usize;
-                if (start..start + width).contains(&t) {
-                    target_logit[i] = row[t - start];
-                }
-            }
-            start += width;
-        }
-        let mut log_sum = Vec::with_capacity(block.len());
-        for i in 0..block.len() {
-            let value = sum[i].ln();
-            if !max[i].is_finite() || !value.is_finite() {
-                return Err(SeqError::NonFinite("a log-sum-exp"));
-            }
-            nll_sum += (max[i] - target_logit[i]) + value;
-            log_sum.push(value);
-        }
+        let (max, log_sum) = first_pass(
+            h,
+            w,
+            targets,
+            block,
+            dim,
+            vocab,
+            tile_cols,
+            &mut logits,
+            |_, loss| nll_sum += loss,
+        )?;
 
-        start = 0;
+        let mut start = 0;
         while start < vocab {
             let width = tile_cols.min(vocab - start);
             fill_logits(h, w, block, start, width, dim, &mut logits);
@@ -320,6 +268,131 @@ pub fn chunked_cross_entropy(
         d_w,
         live_bytes,
     })
+}
+
+/// Return each scored row index and its negative log likelihood in ascending row order.
+/// Inputs and tile limits are those of [`chunked_cross_entropy`]. Only the first pass
+/// runs, with no gradient buffers, tile replay or reduction across rows.
+pub fn chunked_row_nll(
+    h: &[f32],
+    w: &[f32],
+    targets: &[u32],
+    mask: &[bool],
+    rows: usize,
+    dim: usize,
+    vocab: usize,
+    tile: Tile,
+) -> Result<Vec<(usize, f32)>, SeqError> {
+    let scored = scored_rows(h, w, targets, mask, rows, dim, vocab, tile)?;
+    let mut losses = Vec::with_capacity(scored.len());
+    let tile_cols = tile.cols.min(vocab);
+    let mut logits = vec![0.0; tile.rows.min(scored.len()) * tile_cols];
+    for block in scored.chunks(tile.rows) {
+        first_pass(
+            h,
+            w,
+            targets,
+            block,
+            dim,
+            vocab,
+            tile_cols,
+            &mut logits,
+            |row, loss| losses.push((row, loss)),
+        )?;
+    }
+    if losses.iter().any(|(_, loss)| !loss.is_finite()) {
+        return Err(SeqError::NonFinite("a row loss"));
+    }
+    Ok(losses)
+}
+
+fn scored_rows(
+    h: &[f32],
+    w: &[f32],
+    targets: &[u32],
+    mask: &[bool],
+    rows: usize,
+    dim: usize,
+    vocab: usize,
+    tile: Tile,
+) -> Result<Vec<usize>, SeqError> {
+    check_len("h", h.len(), product(rows, dim)?)?;
+    check_len("w", w.len(), product(vocab, dim)?)?;
+    check_len("targets", targets.len(), rows)?;
+    check_len("mask", mask.len(), rows)?;
+    if tile.rows == 0 || tile.cols == 0 {
+        return Err(SeqError::EmptyTile);
+    }
+    let requested = tile.live_bytes()?;
+    if requested > TILE_BYTE_CAP {
+        return Err(SeqError::TileTooLarge {
+            bytes: requested,
+            cap: TILE_BYTE_CAP,
+        });
+    }
+    let scored: Vec<usize> = (0..rows).filter(|&r| mask[r]).collect();
+    for &r in &scored {
+        if targets[r] as usize >= vocab {
+            return Err(SeqError::Target {
+                row: r,
+                id: targets[r],
+                vocab,
+            });
+        }
+    }
+    if !h.iter().all(|value| value.is_finite()) {
+        return Err(SeqError::NonFinite("a hidden state"));
+    }
+    if !w.iter().all(|value| value.is_finite()) {
+        return Err(SeqError::NonFinite("a head weight"));
+    }
+    Ok(scored)
+}
+
+fn first_pass(
+    h: &[f32],
+    w: &[f32],
+    targets: &[u32],
+    block: &[usize],
+    dim: usize,
+    vocab: usize,
+    tile_cols: usize,
+    logits: &mut [f32],
+    mut record: impl FnMut(usize, f32),
+) -> Result<(Vec<f32>, Vec<f32>), SeqError> {
+    let mut max = vec![f32::NEG_INFINITY; block.len()];
+    let mut sum = vec![0.0f32; block.len()];
+    let mut target_logit = vec![0.0f32; block.len()];
+    let mut start = 0;
+    while start < vocab {
+        let width = tile_cols.min(vocab - start);
+        fill_logits(h, w, block, start, width, dim, logits);
+        for (i, &r) in block.iter().enumerate() {
+            let row = &logits[i * width..(i + 1) * width];
+            let tile_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if tile_max > max[i] {
+                sum[i] *= (max[i] - tile_max).exp();
+                max[i] = tile_max;
+            }
+            for &l in row {
+                sum[i] += (l - max[i]).exp();
+            }
+            let t = targets[r] as usize;
+            if (start..start + width).contains(&t) {
+                target_logit[i] = row[t - start];
+            }
+        }
+        start += width;
+    }
+    for i in 0..block.len() {
+        let value = sum[i].ln();
+        if !max[i].is_finite() || !value.is_finite() {
+            return Err(SeqError::NonFinite("a log-sum-exp"));
+        }
+        record(block[i], (max[i] - target_logit[i]) + value);
+        sum[i] = value;
+    }
+    Ok((max, sum))
 }
 
 fn fill_logits(
