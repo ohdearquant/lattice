@@ -274,40 +274,38 @@ fn a_setter_must_write_exactly_the_addressed_slot() {
 
 #[test]
 fn address_crosses_a_leaky_layer_and_a_rectangular_row() {
-    let first = Layer::with_weights(
-        2,
-        3,
-        vec![1., 0., 0., 1., 1., 1.],
-        vec![0., 0., 1.],
-        Activation::LeakyReLU(0.5),
-    )
-    .unwrap();
-    let last = Layer::with_weights(
-        3,
-        2,
-        vec![1., 0., 0., 0., 0., -1.],
-        vec![1., 1.],
-        Activation::Linear,
-    )
-    .unwrap();
+    let hidden = vec![1., 0., 0., 1., 1., 1.];
+    let output = vec![1., 0., 0., 0., 0., -1.];
+    let leaky = Activation::LeakyReLU(0.5);
+    let first = Layer::with_weights(2, 3, hidden, vec![0., 0., 1.], leaky).unwrap();
+    let last = Layer::with_weights(3, 2, output, vec![1., 1.], Activation::Linear).unwrap();
     let mut b = Network::new(vec![first, last]).unwrap().to_bytes();
     let cases = [
         case(Target, &[-2., -1.], &[0., -1.]),
         case(Preserve, &[0., -1.], &[1., 1.]),
     ];
-    let at = |bytes: &[u8]| Request {
+    let corner = |bytes: &[u8]| Request {
         layer: 1,
         output: 1,
         input: Some(2),
         ..request(bytes)
     };
-    let (edited, _) = checked_edit(&b, at(&b), &cases, None).unwrap();
-    let mut expected = b.clone();
-    expected[90..94].copy_from_slice(&2f32.to_le_bytes());
-    assert_eq!(edited, expected);
+    // Both edits fit the same examples. The corner alone hides a transpose.
+    let first_col = Request {
+        input: Some(0),
+        old: 0,
+        new: 3f32.to_bits(),
+        ..corner(&b)
+    };
+    for (r, slot, value) in [(corner(&b), 90..94, 2f32), (first_col, 82..86, 3.)] {
+        let (edited, _) = checked_edit(&b, r, &cases, None).unwrap();
+        let mut expected = b.clone();
+        expected[slot].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(edited, expected);
+    }
     for slope in NON_FINITE {
         b[21..25].copy_from_slice(&slope.to_le_bytes());
-        reject(&b, at(&b), &cases, None, NonFinite, 0);
+        reject(&b, corner(&b), &cases, None, NonFinite, 0);
     }
 }
 
