@@ -1150,7 +1150,12 @@ fn mtp_prefill_builds_kv_cache_from_prompt_prefix() {
     let prompt_ids: Vec<u32> = vec![3, 7, 11, 19];
     let prompt_len = prompt_ids.len();
 
+    state.session.mtp_active = true;
     let _ = state.forward_prefill(&prompt_ids);
+    assert_eq!(
+        state.session.mtp_prefill_hidden.len(),
+        prompt_len * cfg.hidden_size
+    );
     state.mtp_prefill(&prompt_ids);
 
     // One cache entry per prompt position beyond the first (position 0 has

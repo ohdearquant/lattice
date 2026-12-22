@@ -372,9 +372,15 @@ impl<'state> QwenMetalSession<'state> {
             ),
         )?;
 
-        if reset_state {
+        // A reset session restores the longest stored prompt checkpoint that is a
+        // strict prefix of the prompt (ADR-118) and prefills only the rest. The
+        // speculative routes were refused above, so no MTP request gets here.
+        let suffix_start = if reset_state {
             state.reset_state();
-        }
+            state.restore_prompt_checkpoint(&plan.prompt_ids)?
+        } else {
+            suffix_start
+        };
         let route_engaged = apply_sampling_route_plan(
             route,
             &mut state.session.compact_route,
@@ -484,6 +490,10 @@ impl DecoderSession for QwenMetalSession<'_> {
                     .state
                     .forward_prefill_from(&self.prompt_ids[start..], start, false)?,
             }
+        } else if self.suffix_start > 0 {
+            let start = self.suffix_start;
+            self.state
+                .forward_prefill_from(&self.prompt_ids[start..], start, false)?
         } else {
             self.state.try_forward_prefill(&self.prompt_ids)?
         };

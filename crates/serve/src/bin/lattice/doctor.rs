@@ -25,18 +25,15 @@ use lattice_weights::mmap_trust::{TrustedMmapFile, open_trusted_mmap_file};
 
 use super::diagnostics::write_report_diagnostic;
 
-/// Bytes per KV-cache element `MetalQwen35Engine::new_session` would use:
-/// f32 (4 bytes) unless `LATTICE_KV_F16=1`/`true` — matches that
-/// function's own `use_kv_f16` check exactly
-/// (`forward/metal_qwen35/inner/engine.rs`).
-fn kv_cache_dtype_bytes() -> usize {
-    if matches!(
-        std::env::var("LATTICE_KV_F16").as_deref(),
-        Ok("1") | Ok("true")
-    ) {
-        2
-    } else {
-        4
+/// Bytes per KV-cache element the report's placement would use. Metal
+/// (`MetalQwen35Engine::new_session`) uses f32 (4 bytes) unless
+/// `LATTICE_KV_F16=1`/`true` — matching that function's own `use_kv_f16`
+/// check exactly (`forward/metal_qwen35/inner/engine.rs`). The CPU KV cache
+/// keeps f32 K and V even with bf16 weights, so the variable does not change it.
+fn kv_cache_dtype_bytes(placement: Placement, metal_f16: Option<&str>) -> usize {
+    match (placement, metal_f16) {
+        (Placement::Metal, Some("1" | "true")) => 2,
+        _ => 4,
     }
 }
 
@@ -983,7 +980,9 @@ pub fn build_report_in_store(
     let tokenizer_path = tokenizer_dir.unwrap_or(model_dir).join("tokenizer.json");
     let tokenizer_present = tokenizer_path.exists();
 
-    let kv_bytes_per_token = cfg.kv_bytes_per_token(kv_cache_dtype_bytes()) as u64;
+    let metal_f16 = std::env::var("LATTICE_KV_F16");
+    let element_bytes = kv_cache_dtype_bytes(placement, metal_f16.as_deref().ok());
+    let kv_bytes_per_token = cfg.kv_bytes_per_token(element_bytes) as u64;
     let available_memory_bytes = available_memory_override.or_else(detect_total_memory_bytes);
 
     let effective_max_position_embeddings =

@@ -28,7 +28,7 @@
 ///     --features "f16,metal-gpu,gdn-state-counters"
 ///
 /// Env:
-///   LATTICE_GDN_STATE_STEPS  number of measured decode steps (default 10)
+///   LATTICE_GDN_STATE_STEPS  number of measured decode steps (1..=493, default 10)
 fn main() {
     #[cfg(not(all(
         target_os = "macos",
@@ -58,6 +58,17 @@ fn run() {
     use lattice_model_qwen35::forward::metal_qwen35::MetalQwen35State;
     use lattice_model_qwen35::model::qwen35::Qwen35Model;
 
+    let cache_len = 512;
+    let prefill_len = 16;
+    let warmup = 3;
+    let first_step = prefill_len + warmup;
+    let max_steps = cache_len - first_step;
+    let raw = std::env::var_os("LATTICE_GDN_STATE_STEPS");
+    let Some(n_steps) = step_count(raw.as_deref(), max_steps) else {
+        eprintln!("LATTICE_GDN_STATE_STEPS must be an integer in 1..={max_steps}");
+        std::process::exit(2);
+    };
+
     // Activate GDN state-traffic accounting in InferenceSession construction.
     // SAFETY: single-threaded example binary; no races.
     unsafe { std::env::set_var("LATTICE_GDN_STATE_COUNTERS", "1") };
@@ -86,11 +97,11 @@ fn run() {
     let mut state: MetalQwen35State = if is_q4 {
         let cfg = Qwen35Config::from_model_dir(dir).expect("load model config.json");
         let tokenizer_path = dir.join("tokenizer.json");
-        MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, 512)
+        MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, cache_len)
             .expect("from_q4_dir failed — MSL compile or weight load error")
     } else {
         let model = Qwen35Model::from_safetensors(dir).expect("from_safetensors failed");
-        MetalQwen35State::new(model.weights(), model.config(), 512)
+        MetalQwen35State::new(model.weights(), model.config(), cache_len)
             .expect("MetalQwen35State::new failed")
     };
 
@@ -110,7 +121,6 @@ fn run() {
     );
 
     // Prefill with a small deterministic prompt using cycling IDs 100..116.
-    let prefill_len = 16usize;
     let prompt_ids: Vec<u32> = (0u32..prefill_len as u32)
         .map(|i| 100 + (i % 256))
         .collect();
@@ -119,15 +129,10 @@ fn run() {
     let _ = state.forward_prefill(&prompt_ids);
 
     // Warmup decode: 3 steps, not measured. Discard their counter deltas.
-    for i in 0..3usize {
+    for i in 0..warmup {
         let _ = state.forward_step(200 + i as u32, prefill_len + i);
     }
     let _ = state.take_gdn_state_traffic_report();
-
-    let n_steps: usize = std::env::var("LATTICE_GDN_STATE_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(10);
 
     let expected_decode_bytes = shape.active_state_bytes;
 
@@ -141,7 +146,7 @@ fn run() {
     let mut max_state_bytes_moved = 0u64;
 
     for i in 0..n_steps {
-        let pos = prefill_len + 3 + i;
+        let pos = first_step + i;
         let _ = state.forward_step(200 + i as u32, pos);
         let report = state
             .take_gdn_state_traffic_report()
@@ -157,20 +162,15 @@ fn run() {
             && decode_write_bytes == expected_decode_bytes;
         let state_bytes_moved = decode_read_bytes + decode_write_bytes;
 
+        let step = i + 1;
         println!(
-            "GDN_STATE_STEP step={} pos={} decode_read_bytes={} decode_write_bytes={} state_bytes_moved={} decode_copy_count={} mtp_read_bytes={} mtp_write_bytes={} mtp_copy_count={} expected_decode_bytes={} ok={}",
-            i + 1,
-            pos,
-            decode_read_bytes,
-            decode_write_bytes,
-            state_bytes_moved,
-            decode_copy_count,
-            mtp_read_bytes,
-            mtp_write_bytes,
-            mtp_copy_count,
-            expected_decode_bytes,
-            ok,
+            "GDN_STATE_STEP step={step} pos={pos} decode_read_bytes={decode_read_bytes} \
+             decode_write_bytes={decode_write_bytes} state_bytes_moved={state_bytes_moved} \
+             decode_copy_count={decode_copy_count} mtp_read_bytes={mtp_read_bytes} \
+             mtp_write_bytes={mtp_write_bytes} mtp_copy_count={mtp_copy_count} \
+             expected_decode_bytes={expected_decode_bytes} ok={ok}"
         );
+        assert!(ok, "GDN traffic mismatch at step {step}");
 
         total_decode_read += decode_read_bytes;
         total_decode_write += decode_write_bytes;
@@ -199,4 +199,26 @@ fn run() {
         "GDN_STATE_BYTES_PER_STEP avg={avg_state_bytes_moved} min={min_state_bytes_moved} max={max_state_bytes_moved} context_invariant={}",
         min_state_bytes_moved == max_state_bytes_moved
     );
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn step_count(raw: Option<&std::ffi::OsStr>, max: usize) -> Option<usize> {
+    let n = match raw {
+        None => 10,
+        Some(value) => value.to_str()?.parse().ok()?,
+    };
+    (1..=max).contains(&n).then_some(n)
+}
+
+#[test]
+fn step_count_respects_remaining_cache() {
+    use std::ffi::OsStr;
+
+    assert_eq!(step_count(None, 493), Some(10));
+    assert_eq!(step_count(None, 9), None);
+    assert_eq!(step_count(Some(OsStr::new("1")), 493), Some(1));
+    assert_eq!(step_count(Some(OsStr::new("493")), 493), Some(493));
+    for invalid in ["", "0", "494", "-1", "x", "18446744073709551616"] {
+        assert_eq!(step_count(Some(OsStr::new(invalid)), 493), None);
+    }
 }

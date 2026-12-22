@@ -360,6 +360,8 @@ fn score_option_letters_repeat_calls_are_bit_identical_from_any_session_state() 
 
 #[test]
 fn score_option_letters_refuses_before_resetting_or_dispatching() {
+    use lattice_inference_core::InferenceError::InvalidInput;
+    const EMPTY: &str = "score_option_letters: prompt_ids must not be empty";
     let _gpu = gpu_test_lock();
     let Some(mut state) =
         option_scoring_state("score_option_letters_refuses_before_resetting_or_dispatching")
@@ -371,21 +373,19 @@ fn score_option_letters_refuses_before_resetting_or_dispatching() {
     let kv_before = snapshot_kv_bytes(&state);
     let gdn_before = snapshot_gdn_bytes(&state);
     let vocab = state.engine.config.vocab_size as u32;
-    let too_long = vec![1_u32; OPTION_CACHE_LEN + 1];
-    let oov_prompt = [1_u32, vocab];
-
+    let too_long = [1_u32; OPTION_CACHE_LEN + 1];
     let cases: [(&str, &[u32], &[u32]); 7] = [
         ("empty prompt", &[], &OPTION_LETTERS),
         ("no letters", &OPTION_PROMPT, &[]),
         ("letter id at vocab", &OPTION_PROMPT, &[3, vocab]),
         ("duplicate letter ids", &OPTION_PROMPT, &[3, 8, 3]),
-        ("prompt token at vocab", &oov_prompt, &OPTION_LETTERS),
+        ("prompt token at vocab", &[1, vocab], &OPTION_LETTERS),
         ("prompt beyond capacity", &too_long, &OPTION_LETTERS),
         ("letter id far out of range", &OPTION_PROMPT, &[u32::MAX]),
     ];
     for (name, prompt, letters) in cases {
         match state.score_option_letters(prompt, letters) {
-            Err(lattice_inference_core::InferenceError::InvalidInput(_)) => {}
+            Err(InvalidInput(msg)) if !prompt.is_empty() || msg == EMPTY => {}
             other => panic!("{name}: expected InvalidInput, got {other:?}"),
         }
         assert_eq!(state.session.kv_cache.seq_len, seq_len_before, "{name}");
@@ -736,6 +736,8 @@ fn the_kept_prefix_is_dropped_by_any_other_call_that_changes_the_state() {
 
 #[test]
 fn scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_changes_nothing() {
+    use lattice_inference_core::InferenceError::InvalidInput;
+    const EMPTY: &str = "prefill_scoring_prefix: prefix_ids must not be empty";
     let _gpu = gpu_test_lock();
     let Some(mut state) = option_scoring_state(
         "scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_changes_nothing",
@@ -782,15 +784,13 @@ fn scoring_after_the_prefix_refuses_a_prompt_that_does_not_continue_it_and_chang
         assert_eq!(snapshot_gdn_bytes(&state), gdn_before, "{name}");
         assert_eq!(state.scoring_prefix_ids(), Some(prefix), "{name}");
     }
+    let full = [1_u32; OPTION_CACHE_LEN];
     for (name, ids) in [
         ("an empty prefix", &[][..]),
-        (
-            "a prefix filling the session",
-            &[1_u32; OPTION_CACHE_LEN][..],
-        ),
+        ("a prefix filling the session", &full[..]),
     ] {
         match state.prefill_scoring_prefix_with_cancel(ids, &mut || false) {
-            Err(lattice_inference_core::InferenceError::InvalidInput(_)) => {}
+            Err(InvalidInput(msg)) if !ids.is_empty() || msg == EMPTY => {}
             other => panic!("{name}: expected InvalidInput, got {other:?}"),
         }
         assert_eq!(state.scoring_prefix_ids(), Some(prefix), "{name}");

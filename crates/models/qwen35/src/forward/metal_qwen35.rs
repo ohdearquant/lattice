@@ -762,6 +762,7 @@ mod inner {
     mod prefill_chunk;
     mod prefix_cache;
     mod prefix_generation;
+    mod prompt_checkpoints;
     mod sampling;
     mod spec_types;
     mod speculative;
@@ -847,6 +848,7 @@ mod inner {
     use prefix_cache::MetalCrossTurnPrefixCache;
     use prefix_cache::MetalGdnCheckpoint;
     pub use prefix_cache::{CachedChatCompletionOutput, CachedGenerateOutput, CrossTurnCacheStats};
+    pub use prompt_checkpoints::{PromptCheckpointRestore, PromptCheckpointStats};
     pub(crate) use sampling::{
         GpuTopkRoute, LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, SamplingRouteEnvironment,
         SamplingRoutePlan, apply_sampling_route_plan, plan_sampling_route, sample_decode_traced,
@@ -876,7 +878,7 @@ mod inner {
     // translation unit). The batched prefill kernels continue the same unit
     // from `qwen35_prefill.metal`, which uses `qwen35.metal` definitions
     // (`gdn_softplus`, `GDN_QK_NORM_EPS`) and so follows it.
-    const MSL_SOURCE: &str = lattice_metal_runtime::concat_msl!(
+    pub(super) const MSL_SOURCE: &str = lattice_metal_runtime::concat_msl!(
         lattice_metal_runtime::msl::RMS_REDUCE,
         include_str!("shaders/qwen35.metal"),
         include_str!("shaders/qwen35_prefill.metal")
@@ -1280,8 +1282,35 @@ mod inner {
     // and 1024 after a 2065-token prompt, and within 1.5% of the fastest after
     // 145- and 529-token prompts.
     const METAL_FLASH_PARTITION_TOKENS: usize = 128;
+    // From a 32K cache on, 256-token partitions halve the partials the reduce
+    // pass reads. At a 32,768-token cache over six full-attention layers with
+    // an f32 cache, decode attention took 12.2 ms per step at 256 against
+    // 15.4 ms at 128.
+    const METAL_FLASH_LONG_PARTITION_TOKENS: usize = 256;
+    const METAL_FLASH_LONG_CACHE: usize = 32_768;
     // A cache that fits in one partition needs no reduce pass.
     const METAL_FLASH_DIRECT_MAX_TOKENS: usize = METAL_FLASH_PARTITION_TOKENS;
+
+    fn flash_partition_tokens(cache_len: u32) -> u32 {
+        if cache_len as usize >= METAL_FLASH_LONG_CACHE {
+            METAL_FLASH_LONG_PARTITION_TOKENS as u32
+        } else {
+            METAL_FLASH_PARTITION_TOKENS as u32
+        }
+    }
+
+    fn flash_partition_capacity(max_cache_len: usize) -> usize {
+        // The live count drops from 256 to 128 at 32K. Keep room for both regimes.
+        max_cache_len
+            .min(METAL_FLASH_LONG_CACHE - 1)
+            .div_ceil(METAL_FLASH_PARTITION_TOKENS)
+            .max(max_cache_len.div_ceil(METAL_FLASH_LONG_PARTITION_TOKENS))
+    }
+
+    fn flash_partials(device: &Device, cfg: &Qwen35Config, max_cache_len: usize) -> Buffer {
+        let rows = flash_partition_capacity(max_cache_len) * cfg.num_attention_heads;
+        make_zero_buffer(device, rows * (cfg.head_dim + 2), "attn_partials")
+    }
 
     fn validate_flash_decode_shape(
         head_dim: usize,
@@ -2103,8 +2132,8 @@ mod gdn_state_traffic_tests;
 pub use inner::{
     ChatCompletionOutput, HiddenReadbackPathProofSnapshot, LayerImportanceScore, LayerPruningPlan,
     LogitReadbackPathProofSnapshot, LoraLayerData, MetalQwen35State, MoeRoutingTraceRecord,
-    PathProofSnapshot, arm_moe_routing_trace, blend_lora_layer_data, dump_moe_routing_trace_jsonl,
-    take_moe_routing_trace,
+    PathProofSnapshot, PromptCheckpointRestore, PromptCheckpointStats, arm_moe_routing_trace,
+    blend_lora_layer_data, dump_moe_routing_trace_jsonl, take_moe_routing_trace,
 };
 
 /// Existing prefix-cache result used by the version-coupled serving operations.
@@ -2457,3 +2486,8 @@ mod self_spec_eos_tests;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 #[doc(hidden)]
 pub const Q4_TILED_GEMM_SHADER_SOURCE: &str = inner::MSL_Q4_TILED_SOURCE;
+
+/// Q4 decode shader source for measurement targets. This is not a stable API.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[doc(hidden)]
+pub const Q4_GEMV_SHADER_SOURCE: &str = inner::MSL_SOURCE;

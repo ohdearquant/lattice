@@ -94,7 +94,7 @@ const RECORDS: &[Record] = &[
         package: ".",
         path: "benches/mtp_decode.rs",
         standalone: None,
-        status: Status::Selected(&[Owner::Bench]),
+        status: Status::Selected(&[Owner::Bench, Owner::Raw]),
     },
     Record {
         package: ".",
@@ -107,6 +107,12 @@ const RECORDS: &[Record] = &[
         path: "examples/bench_concurrent.rs",
         standalone: Some("concurrent_lock_contract"),
         status: Status::Selected(&[Owner::Raw]),
+    },
+    Record {
+        package: ".",
+        path: "examples/bench_decode_partition_sweep.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Additional]),
     },
     Record {
         package: ".",
@@ -207,6 +213,12 @@ const RECORDS: &[Record] = &[
         path: "examples/bench_profile.rs",
         standalone: None,
         status: Status::Pending("Qwen encode owner handed, pending integration"),
+    },
+    Record {
+        package: ".",
+        path: "examples/bench_prompt_checkpoints.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Generate]),
     },
     Record {
         package: ".",

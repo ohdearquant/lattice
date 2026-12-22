@@ -151,7 +151,14 @@ impl MetalQwen35State {
 
         // Single command buffer for entire prefill (all 24 layers + final logits)
         let cmd = self.engine.queue.new_command_buffer();
-        let enc = cmd.new_compute_command_encoder();
+        let mut enc = cmd.new_compute_command_encoder();
+        #[cfg(feature = "bench-internals")]
+        use super::prefill::groups::{Chunk, Group};
+        // The borrowed command and encoder outlive each split, so keep them in the chunk's pool.
+        #[cfg(feature = "bench-internals")]
+        let next_command = || self.engine.queue.new_command_buffer();
+        #[cfg(feature = "bench-internals")]
+        let mut spans = Chunk::new(&next_command, cmd);
 
         for layer_i in 0..cfg.num_hidden_layers {
             if !cfg.is_layer_active(layer_i) {
@@ -164,8 +171,16 @@ impl MetalQwen35State {
                 MetalLayerAttnWeights::Linear(_)
             );
 
+            #[cfg(feature = "bench-internals")]
+            if compact_idx != 0 {
+                enc = spans.split(enc, Group::Mlp);
+            }
             if is_linear {
                 self.encode_gdn_prefill_before_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                #[cfg(feature = "bench-internals")]
+                {
+                    enc = spans.split(enc, Group::GdnIn);
+                }
                 self.encode_gdn_prefill_recurrence(
                     enc,
                     compact_idx,
@@ -174,10 +189,22 @@ impl MetalQwen35State {
                     n,
                     chunked_enabled,
                 );
-                self.encode_gdn_prefill_after_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                #[cfg(feature = "bench-internals")]
+                {
+                    enc = spans.split(enc, Group::GdnCore);
+                }
+                enc = self.encode_gdn_prefill_after_recurrence(
+                    enc,
+                    compact_idx,
+                    layer_i,
+                    &cfg,
+                    m,
+                    #[cfg(feature = "bench-internals")]
+                    Some(&mut spans),
+                );
                 linear_idx += 1;
             } else {
-                self.encode_full_attention_prefill_layer(
+                enc = self.encode_full_attention_prefill_layer(
                     enc,
                     compact_idx,
                     layer_i,
@@ -186,10 +213,19 @@ impl MetalQwen35State {
                     n,
                     m,
                     start_pos,
+                    #[cfg(feature = "bench-internals")]
+                    Some(&mut spans),
                 );
                 full_idx += 1;
             }
         }
+        #[cfg(feature = "bench-internals")]
+        let cmd = {
+            if emit_logits {
+                enc = spans.split(enc, Group::Mlp);
+            }
+            spans.command
+        };
 
         // MTP prefill capture (#1340): `activations.hidden` currently holds the
         // raw, pre-final-RMSNorm target hidden state for every one of this
@@ -198,21 +234,24 @@ impl MetalQwen35State {
         // so this read must land before that dispatch runs — hence ending and
         // committing the layer-loop's command buffer here instead of after the
         // tail. `mtp_prefill` (called from `generate()`) drains the accumulated
-        // rows to rebuild the MTP draft head's KV cache from the prompt. Gated
-        // on `mtp.is_some()` so a session without an MTP head pays nothing extra
-        // — the pre-existing single-command-buffer path below is untouched.
+        // rows to rebuild the MTP draft head's KV cache from the prompt. The
+        // split is gated on `mtp.is_some()`, so a session without an MTP head
+        // pays nothing extra — the pre-existing single-command-buffer path below
+        // is untouched — and every request on an MTP session keeps the
+        // cancellation check before logits. The read itself is gated on
+        // `mtp_active`, so a request that did not choose MTP copies no rows.
         let (cmd, enc) = if self.session.mtp.is_some() {
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
-            // SAFETY: the command buffer just completed; `hidden` (the
-            // activations buffer, not the local `hidden: usize` row-length) is
-            // StorageModeShared and the layer loop above wrote exactly `n`
-            // valid rows into it.
-            let raw_hidden = unsafe { read_buffer(&self.session.activations.hidden, n * hidden) };
-            self.session
-                .mtp_prefill_hidden
-                .extend_from_slice(&raw_hidden);
+            if self.session.mtp_active {
+                // SAFETY: the command buffer just completed; `hidden` (the
+                // activations buffer, not the local `hidden: usize` row-length) is
+                // StorageModeShared and the layer loop above wrote exactly `n`
+                // valid rows into it.
+                let rows = unsafe { read_buffer(&self.session.activations.hidden, n * hidden) };
+                self.session.mtp_prefill_hidden.extend_from_slice(&rows);
+            }
 
             if !emit_logits {
                 self.session.set_position(start_pos + n);
@@ -243,6 +282,8 @@ impl MetalQwen35State {
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
+            #[cfg(feature = "bench-internals")]
+            spans.record(Group::Mlp);
             self.session.set_position(start_pos + n);
             return Some(vec![]);
         }
@@ -363,6 +404,8 @@ impl MetalQwen35State {
         enc.end_encoding();
         cmd.commit();
         cmd.wait_until_completed();
+        #[cfg(feature = "bench-internals")]
+        spans.record(Group::Head);
 
         // `set_position` clears the freshness marker, so it runs before the capture
         // below, which marks the new cursor.
@@ -617,7 +660,7 @@ impl MetalQwen35State {
                 enc = cmd.new_compute_command_encoder();
                 seg_start = std::time::Instant::now();
 
-                self.encode_gdn_prefill_after_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                self.encode_gdn_prefill_after_recurrence(enc, compact_idx, layer_i, &cfg, m, None);
                 linear_idx += 1;
             } else {
                 self.encode_full_attention_prefill_layer(
@@ -629,6 +672,7 @@ impl MetalQwen35State {
                     n,
                     m,
                     start_pos,
+                    None,
                 );
                 full_idx += 1;
             }

@@ -648,7 +648,6 @@ impl MetalQwen35State {
         kv_dim: u32,
         scale: f32,
     ) {
-        const PARTITION_TOKENS: u32 = METAL_FLASH_PARTITION_TOKENS as u32;
         const DIRECT_THRESHOLD: u32 = METAL_FLASH_DIRECT_MAX_TOKENS as u32;
 
         validate_flash_decode_shape(
@@ -696,8 +695,9 @@ impl MetalQwen35State {
             }
         } else {
             // Partitioned flash decode (H3): partial kernel + reduce kernel.
-            // Split KV cache into PARTITION_TOKENS-token chunks for better occupancy.
-            let num_partitions = cache_len.div_ceil(PARTITION_TOKENS);
+            // Split KV cache into partition_tokens-token chunks for better occupancy.
+            let partition_tokens = flash_partition_tokens(cache_len);
+            let num_partitions = cache_len.div_ceil(partition_tokens);
 
             // Partial pass: one TG per (KV head, partition)
             let pipelines = &self.engine.pipelines;
@@ -712,7 +712,7 @@ impl MetalQwen35State {
             );
             enc.set_compute_pipeline_state(pipeline);
             set_common_bufs(enc, &self.session.activations.attn_partials);
-            enc.set_bytes(11, 4, &PARTITION_TOKENS as *const u32 as *const _);
+            enc.set_bytes(11, 4, &partition_tokens as *const u32 as *const _);
             enc.dispatch_thread_groups(
                 MTLSize::new(num_kv_heads as u64, num_partitions as u64, 1),
                 MTLSize::new(256, 1, 1),

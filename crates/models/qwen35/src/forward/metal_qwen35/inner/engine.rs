@@ -154,11 +154,12 @@ pub struct InferenceSession {
     pub(crate) last_hidden_cursor: Option<usize>,
     /// Raw (pre-final-RMSNorm) target hidden states captured by
     /// `forward_prefill_batched_chunk` for every prompt position in the most
-    /// recent `forward_prefill`/`forward_prefill_all_logits` call, laid out as
-    /// `n * hidden_size` f32 values in prompt order (#1340). Cleared at the top
-    /// of `forward_prefill_impl` and drained by `mtp_prefill`, which rebuilds
-    /// the MTP draft head's KV cache from it so the first draft attends to the
-    /// prompt prefix instead of a single row.
+    /// recent `forward_prefill`/`forward_prefill_all_logits` call of a request
+    /// that uses MTP (`mtp_active`), laid out as `n * hidden_size` f32 values in
+    /// prompt order (#1340). Cleared at the top of `forward_prefill_impl` and
+    /// drained by `mtp_prefill`, which rebuilds the MTP draft head's KV cache
+    /// from it so the first draft attends to the prompt prefix instead of a
+    /// single row. A request that does not use MTP leaves it empty.
     pub(crate) mtp_prefill_hidden: Vec<f32>,
     /// Opt-in: when set, every forward path that applies the final RMSNorm
     /// also copies the last token's normed hidden state into
@@ -782,15 +783,7 @@ impl MetalQwen35Engine {
                 let groups = cfg.vocab_size.div_ceil(1024);
                 make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
             },
-            attn_partials: {
-                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
-                let stride = cfg.head_dim + 2;
-                make_zero_buffer(
-                    device,
-                    max_partitions * cfg.num_attention_heads * stride,
-                    "attn_partials",
-                )
-            },
+            attn_partials: flash_partials(device, cfg, max_cache_len),
             pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
             final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
             verify_logits: make_zero_buffer(
@@ -1022,13 +1015,14 @@ impl MetalQwen35State {
     /// `false` = serial per-token. Construction reads `LATTICE_GDN_CHUNKED`; this lets
     /// callers (benchmarks, A/B tests) flip the path on a live state without rebuilding.
     ///
-    /// Flipping the mode invalidates any retained cross-turn cache entry: the two
-    /// scans are not bit-exact (measured logit drift up to ~2e-1 at chunk boundaries),
+    /// Switching scans invalidates the cross-turn entry and all owned prompt
+    /// checkpoints. The scans differ numerically (logit drift up to ~2e-1 at chunk boundaries),
     /// so a snapshot produced under one mode must not seed a prefix that the current
     /// mode's full-refill reference would have prefilled differently.
     pub fn set_gdn_chunked(&mut self, enabled: bool) {
         if self.use_gdn_chunked != enabled {
             self.cross_turn_prefix_cache.clear();
+            self.clear_prompt_checkpoints();
         }
         self.use_gdn_chunked = enabled;
     }
