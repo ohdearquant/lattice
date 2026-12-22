@@ -725,7 +725,7 @@ def _engine_change_pattern(contents: str) -> re.Pattern[str]:
     return re.compile(match.group(1))
 
 
-class ChangedFilesTests(unittest.TestCase):
+class _GitRepoTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tempdir = tempfile.TemporaryDirectory()
         self.repo = Path(self._tempdir.name)
@@ -755,6 +755,8 @@ class ChangedFilesTests(unittest.TestCase):
         self._git("commit", "-q", "-m", f"write {path}")
         return self._git("rev-parse", "HEAD")
 
+
+class ChangedFilesTests(_GitRepoTestCase):
     def _run(
         self,
         event: str,
@@ -1261,35 +1263,7 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 self.assertIn(trigger, contents)
 
 
-class ChangeDetectorWorkflowTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self._tempdir = tempfile.TemporaryDirectory()
-        self.repo = Path(self._tempdir.name)
-        self._git("init", "-q", "-b", "main")
-        self._git("config", "user.name", "CI Test")
-        self._git("config", "user.email", "ci-test@example.invalid")
-
-    def tearDown(self) -> None:
-        self._tempdir.cleanup()
-
-    def _git(self, *args: str) -> str:
-        result = subprocess.run(
-            [*_GIT, *args],
-            cwd=self.repo,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return result.stdout.strip()
-
-    def _commit(self, path: str, contents: str) -> str:
-        target = self.repo / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(contents, encoding="utf-8")
-        self._git("add", path)
-        self._git("commit", "-q", "-m", f"write {path}")
-        return self._git("rev-parse", "HEAD")
-
+class ChangeDetectorWorkflowTests(_GitRepoTestCase):
     def test_studio_checks_follow_the_merge_diff(self):
         path = ".github/workflows/integration-ci.yml"
         contents = (_ROOT / path).read_text()
@@ -2484,20 +2458,14 @@ class E2eReporterWorkflowTests(unittest.TestCase):
             reporter = _workflow_step(job, reporter_name)
             gate = _workflow_step(job, gate_name)
 
-            self.assertIn(
-                "if: github.event_name == 'pull_request' && always()",
-                reporter,
-            )
+            self.assertIn("if: github.event_name == 'pull_request' && always()", reporter)
             self.assertIn("continue-on-error: true", reporter)
             self.assertIn("marocchino/sticky-pull-request-comment@", reporter)
             self.assertIn(f"header: {header}", reporter)
 
             self.assertNotIn("continue-on-error:", gate)
             self.assertNotIn("|| true", gate)
-            self.assertRegex(
-                gate,
-                rf"(?m)^        run: {re.escape(command)}$",
-            )
+            self.assertRegex(gate, rf"(?m)^        run: {re.escape(command)}$")
 
     def _mutate_step(
         self,
@@ -2693,19 +2661,10 @@ class X86EmbedDriftWorkflowTests(unittest.TestCase):
         needs = yaml.safe_load(self.contents)["jobs"]["parity-gate"]["needs"]
         self.assertIn("embed-drift", needs)
         self.assertIn("embed-drift-x86", needs)
-        self.assertEqual(
-            needs[needs.index("embed-drift") + 1],
-            "embed-drift-x86",
-        )
-        self.assertIn(
-            'DRIFT_X86_RESULT="${{ needs.embed-drift-x86.result }}"',
-            parity_gate,
-        )
+        self.assertEqual(needs[needs.index("embed-drift") + 1], "embed-drift-x86")
+        self.assertIn('DRIFT_X86_RESULT="${{ needs.embed-drift-x86.result }}"', parity_gate)
         self.assertIn('if [ "$DRIFT_X86_RESULT" != "success" ]; then', parity_gate)
-        self.assertIn(
-            "Engine changed and embed-drift-x86 gate did not succeed",
-            parity_gate,
-        )
+        self.assertIn("Engine changed and embed-drift-x86 gate did not succeed", parity_gate)
 
 
 class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
@@ -2798,10 +2757,7 @@ class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
             "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             artifact_code,
         )
-        self.assertIn(
-            "name: quarot-q4-${{ github.run_id }}\n",
-            artifact_code,
-        )
+        self.assertIn("name: quarot-q4-${{ github.run_id }}\n", artifact_code)
         self.assertNotIn("github.run_attempt", artifact_code)
         self.assertIn("if-no-files-found: error", artifact_code)
         self.assertIn("retention-days: 1", artifact_code)
@@ -2816,10 +2772,7 @@ class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
             "9000827ccba6bdab643e8b6fd33ac0654aef8333",
             q4_metal_code,
         )
-        self.assertIn(
-            "name: quarot-q4-${{ github.run_id }}\n",
-            q4_metal_code,
-        )
+        self.assertIn("name: quarot-q4-${{ github.run_id }}\n", q4_metal_code)
         self.assertNotIn("github.run_attempt", q4_metal_code)
         self.assertIn("shasum -a 256 -c quarot-q4.tar.sha256", q4_metal_code)
         self.assertIn("-xf quarot-q4.tar", q4_metal_code)
@@ -2853,22 +2806,10 @@ class E2eRunnerSpecializationWorkflowTests(unittest.TestCase):
         needs = gate.split("    needs:\n", 1)[1].split("    if:", 1)[0]
         self.assertIn("        vision-cpu-gates,\n", needs)
         self.assertIn("        quarot-artifact,\n", needs)
-        self.assertIn(
-            'VISION_CPU_RESULT="${{ needs.vision-cpu-gates.result }}"',
-            gate,
-        )
-        self.assertIn(
-            'if [ "$VISION_CPU_RESULT" != "success" ]; then',
-            gate,
-        )
-        self.assertIn(
-            'QUAROT_ARTIFACT_RESULT="${{ needs.quarot-artifact.result }}"',
-            gate,
-        )
-        self.assertIn(
-            'if [ "$QUAROT_ARTIFACT_RESULT" != "success" ]; then',
-            gate,
-        )
+        self.assertIn('VISION_CPU_RESULT="${{ needs.vision-cpu-gates.result }}"', gate)
+        self.assertIn('if [ "$VISION_CPU_RESULT" != "success" ]; then', gate)
+        self.assertIn('QUAROT_ARTIFACT_RESULT="${{ needs.quarot-artifact.result }}"', gate)
+        self.assertIn('if [ "$QUAROT_ARTIFACT_RESULT" != "success" ]; then', gate)
 
     def test_portable_gates_are_arm_only_and_required(self) -> None:
         self._assert_split_is_fail_closed(self.workflow)
