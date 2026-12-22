@@ -700,9 +700,6 @@ sanitize_target_component() {
 
 BENCH_CRITERION_ROOT="$REPO/.cache/bench-compare-criterion"
 BENCHES_INFERENCE_KEY="$(sanitize_target_component "$BENCHES_INFERENCE")"
-if [ "$BENCHES_INFERENCE_KEY" = f16_convert_bench ]; then
-  BENCHES_INFERENCE_KEY=elementwise_cpu_bench
-fi
 BENCHES_EMBED_KEY="$(sanitize_target_component "$BENCHES_EMBED")"
 BASE_INFERENCE_CRITERION_ROOT="$BENCH_CRITERION_ROOT/base/inference/$BENCHES_INFERENCE_KEY/criterion"
 BASE_EMBED_CRITERION_ROOT="$BENCH_CRITERION_ROOT/base/embed/$BENCHES_EMBED_KEY/criterion"
