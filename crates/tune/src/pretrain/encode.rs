@@ -230,8 +230,12 @@ impl Packer {
     }
 
     /// Place the next document, given its number of ordinary ids, and return the
-    /// index of its shard.
+    /// index of its shard. A document with no ordinary ids is refused, as
+    /// [`byte_ends`] refuses it, and leaves the packer unchanged.
     pub fn place(&mut self, ordinary_ids: u64) -> Result<u64, EncodeError> {
+        if ordinary_ids == 0 {
+            return Err(EncodeError::Empty);
+        }
         let need = ordinary_ids.checked_add(1).ok_or(EncodeError::Overflow)?;
         let fits = self
             .used

@@ -133,20 +133,30 @@ fn the_sidecar_round_trips_and_checks_its_length() {
 fn documents_fill_a_shard_up_to_the_cap() {
     assert_eq!(Packer::new(0).err(), Some(EncodeError::ZeroCap));
     let mut packer = Packer::new(10).expect("cap");
-    let shards: Vec<u64> = [3, 3, 1, 0, 2, 20, 1]
+    let shards: Vec<u64> = [3, 3, 1, 2, 20, 1]
         .into_iter()
         .map(|ids| packer.place(ids).expect("place"))
         .collect();
-    // 4 + 4 + 2 = 10 fits exactly; 1 more starts shard 1, which takes 1 + 3; the
-    // 21-token document gets shard 2 alone and the next document starts shard 3.
-    assert_eq!(shards, vec![0, 0, 0, 1, 1, 2, 3]);
+    // 4 + 4 + 2 = 10 fits exactly; 3 more starts shard 1; the 21-token document
+    // gets shard 2 alone and the next document starts shard 3.
+    assert_eq!(shards, vec![0, 0, 0, 1, 2, 3]);
+}
+
+#[test]
+fn a_document_with_no_ordinary_ids_is_refused_without_using_space() {
+    let mut packer = Packer::new(5).expect("cap");
+    assert_eq!(packer.place(0), Err(EncodeError::Empty));
+    assert_eq!(packer.place(2), Ok(0));
+    assert_eq!(packer.place(0), Err(EncodeError::Empty));
+    // 3 + 2 = 5 fits only if the refused document took nothing.
+    assert_eq!(packer.place(1), Ok(0));
 }
 
 #[test]
 fn an_oversized_first_document_gets_its_own_shard() {
     let mut packer = Packer::new(4).expect("cap");
     assert_eq!(packer.place(9), Ok(0));
-    assert_eq!(packer.place(0), Ok(1));
+    assert_eq!(packer.place(1), Ok(1));
     assert_eq!(packer.place(u64::MAX), Err(EncodeError::Overflow));
 }
 
