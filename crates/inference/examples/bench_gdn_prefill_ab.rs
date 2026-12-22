@@ -27,9 +27,6 @@ fn run() {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    let interleaved = std::env::var_os("BENCH_INTERLEAVED_AB").is_some();
-    let setting = std::env::var("LATTICE_GDN_CHUNKED").ok();
-    let chunked = chunked_scan(interleaved, setting.as_deref()).expect("GDN benchmark mode");
     let home = std::env::var("HOME").expect("HOME not set");
     let model_dir = std::env::var("LATTICE_MODEL_DIR")
         .map(PathBuf::from)
@@ -41,12 +38,16 @@ fn run() {
         "need positive BENCH_RUNS and BENCH_PREFILL_LENS >= 2 with room for 64 extra positions",
     );
     let max_cache_len = parse_env_usize("BENCH_MAX_CACHE_LEN", default_cache).max(min_cache);
-    if interleaved {
+    if std::env::var_os("BENCH_INTERLEAVED_AB").is_some() {
         run_interleaved(&model_dir, &lens, runs, warmups, max_cache_len);
         return;
     }
 
-    let mode = if chunked { "chunked" } else { "serial" };
+    let mode = if requested_chunked_scan(false) {
+        "chunked"
+    } else {
+        "serial"
+    };
     eprintln!("[bench_gdn_prefill_ab] mode={mode}");
     eprintln!("[bench_gdn_prefill_ab] model_dir={}", model_dir.display());
     eprintln!("[bench_gdn_prefill_ab] lens={lens:?} warmups={warmups} runs={runs}");
@@ -54,7 +55,7 @@ fn run() {
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
     let t_load = Instant::now();
     let model = Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b");
-    check_scan(model.config(), chunked).expect("GDN prefill measurement");
+    check_scan(model.config(), mode == "chunked").expect("GDN prefill measurement");
     let mut state =
         MetalQwen35State::new(model.weights(), model.config(), max_cache_len).expect("Metal state");
     eprintln!(
@@ -117,6 +118,7 @@ fn run_interleaved(
     use lattice_model_qwen35::model::qwen35::Qwen35Model;
     use std::time::Instant;
 
+    let chunked = requested_chunked_scan(true);
     eprintln!("[bench_gdn_prefill_ab] mode=interleaved_ab");
     eprintln!("[bench_gdn_prefill_ab] model_dir={}", model_dir.display());
     eprintln!("[bench_gdn_prefill_ab] lens={lens:?} warmups={warmups} runs={runs}");
@@ -124,7 +126,7 @@ fn run_interleaved(
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
     let t_load = Instant::now();
     let model = Qwen35Model::from_safetensors(model_dir).expect("load qwen3.5-0.8b");
-    check_scan(model.config(), true).expect("interleaved GDN prefill measurement");
+    check_scan(model.config(), chunked).expect("interleaved GDN prefill measurement");
     let mut state =
         MetalQwen35State::new(model.weights(), model.config(), max_cache_len).expect("Metal state");
     eprintln!(
@@ -262,6 +264,12 @@ fn check_scan(
         return Err("chunked GDN prefill would fall back to serial for this model");
     }
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn requested_chunked_scan(interleaved: bool) -> bool {
+    let setting = std::env::var("LATTICE_GDN_CHUNKED").ok();
+    chunked_scan(interleaved, setting.as_deref()).expect("GDN benchmark mode")
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
