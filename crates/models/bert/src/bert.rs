@@ -302,6 +302,29 @@ pub struct BertModel {
     load_report: Option<load_report::BertLoadReport>,
 }
 
+trait PackedPass {
+    type Output;
+    fn hook(&self) -> &dyn LoraHook;
+    fn finish(self, hidden: Vec<f32>) -> Self::Output;
+
+    #[cfg(feature = "test-utils")]
+    fn compact(&self) -> bool {
+        false
+    }
+}
+
+impl PackedPass for &dyn LoraHook {
+    type Output = Vec<f32>;
+
+    fn hook(&self) -> &dyn LoraHook {
+        *self
+    }
+
+    fn finish(self, hidden: Vec<f32>) -> Self::Output {
+        hidden
+    }
+}
+
 impl BertModel {
     /// **Stable**: load from a directory; primary construction path for `lattice-embed`.
     ///
@@ -791,6 +814,15 @@ impl BertModel {
             cu_seqlens.push(input_ids.len());
         }
 
+        #[cfg(feature = "test-utils")]
+        if let Some(pass) = cls_terminal::select(self, tokenized, &cu_seqlens) {
+            let cls_terminal::ClsRows(rows) =
+                self.packed_layers(&input_ids, &token_type_ids, &cu_seqlens, pass);
+            for (row, input) in rows.chunks_exact(hidden_size).zip(tokenized) {
+                outputs.push(self.normalized_pool(row, &input.attention_mask[..1]));
+            }
+            return;
+        }
         let hidden = self.forward_batch(&input_ids, &token_type_ids, &cu_seqlens, &NoopLoraHook);
 
         for (input, pair) in tokenized.iter().zip(cu_seqlens.windows(2)) {
@@ -1038,6 +1070,17 @@ impl BertModel {
         cu_seqlens: &[usize],
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
+        self.packed_layers(input_ids, token_type_ids, cu_seqlens, lora)
+    }
+
+    fn packed_layers<P: PackedPass>(
+        &self,
+        input_ids: &[u32],
+        token_type_ids: &[u32],
+        cu_seqlens: &[usize],
+        pass: P,
+    ) -> P::Output {
+        let lora = pass.hook();
         let hidden_size = self.config.hidden_size;
         let intermediate_size = self.config.intermediate_size;
         let num_heads = self.config.num_attention_heads;
@@ -1152,6 +1195,16 @@ impl BertModel {
                 self.config.layer_norm_eps,
             );
 
+            #[cfg(feature = "test-utils")]
+            let (total, used_intermediate) =
+                if pass.compact() && layer_idx + 1 == self.config.num_hidden_layers {
+                    cls_terminal::gather(&mut hidden, cu_seqlens, hidden_size);
+                    temp.truncate(hidden.len());
+                    (batch, batch * intermediate_size)
+                } else {
+                    (total, used_intermediate)
+                };
+
             let intermediate = &mut work[..used_intermediate];
             project(
                 copies.map(|layer| &layer.ffn_intermediate),
@@ -1206,7 +1259,7 @@ impl BertModel {
             );
         }
 
-        hidden
+        pass.finish(hidden)
     }
 
     /// Pre-#677 padded batched-encode pipeline, preserved as a test-only reference.
@@ -1615,6 +1668,8 @@ mod tests;
 #[cfg(any(test, feature = "test-utils"))]
 mod tokenization_probe;
 
+#[cfg(feature = "test-utils")]
+mod cls_terminal;
 #[cfg(test)]
 mod embedding_rows_tests;
 
