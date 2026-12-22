@@ -63,17 +63,11 @@ impl Encoder for BertEncoder {
     }
 
     fn encode_texts(&self, prepared: &[&str]) -> Result<Vec<EncodedText>, InferenceError> {
-        let usages = prepared
-            .iter()
-            .map(|text| {
-                let counts = self.model.embedding_token_counts(text);
-                usage(counts.before_truncation, counts.embedded)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        pair(
-            self.model.encode_batch(prepared)?,
-            usages,
-            self.output_dimension(),
-        )
+        let mut usages = Vec::with_capacity(prepared.len());
+        let vectors = self.model.encode_batch_reporting(prepared, |counts| {
+            usages.push(usage(counts.before_truncation, counts.embedded)?);
+            Ok(())
+        })?;
+        pair(vectors, usages, self.output_dimension())
     }
 }

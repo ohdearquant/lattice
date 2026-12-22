@@ -339,6 +339,54 @@ fn assert_batch_matches_solo(model: &BertModel, texts: &[&str], case: &str) {
 }
 
 #[test]
+fn bert_encoder_reports_each_tokenized_row_once() {
+    use crate::BertEncoder;
+    use lattice_arch::encoder::Encoder;
+    use std::sync::Arc;
+
+    let dir = tiny_bert_checkpoint();
+    let mut model = BertModel::from_directory(dir.path()).unwrap();
+    model.limit_input_tokens(8).unwrap();
+    model.config.max_position_embeddings = 6;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(model.with_tokenization_trace(Arc::clone(&calls)));
+    let encoder = BertEncoder::new(Arc::clone(&model)).unwrap();
+    let texts = [
+        "hello world foo bar hello world foo",
+        "foo",
+        "hello world",
+        "foo",
+    ];
+    for n in [0, 1, texts.len()] {
+        let batch = &texts[..n];
+        let counts: Vec<_> = batch
+            .iter()
+            .map(|s| model.embedding_token_counts(s))
+            .collect();
+        let expected = model.encode_batch(batch).unwrap();
+        let previous = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(previous.iter().sum::<usize>(), 2 * n);
+
+        let rows = encoder.encode_texts(batch).unwrap();
+        let passes = std::mem::take(&mut *calls.lock().unwrap());
+        assert_eq!(passes, if n == 0 { vec![] } else { vec![n] });
+        assert_eq!(rows.len(), n);
+        for (i, row) in rows.iter().enumerate() {
+            let usage = row.usage();
+            let pair = (usage.before_truncation(), usage.embedded());
+            assert_eq!(pair, [(9, 6), (3, 3), (4, 4), (3, 3)][i]);
+            assert_eq!(pair, (counts[i].before_truncation, counts[i].embedded));
+            assert!(
+                row.vector()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected[i].iter().map(|x| x.to_bits()))
+            );
+        }
+    }
+}
+
+#[test]
 fn tiny_batch_matches_scalar_for_all_pooling_modes() {
     let dir = checkpoint_support::tiny_bert_checkpoint(1, 2);
     let full = "bar ".repeat(30);
