@@ -37,6 +37,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::adamw::{DecayGroup, FlatAdamW, OptimError, ParamLayout};
+use super::canon::{hex, push_string, unhex};
 use super::init::INIT_STREAM_VERSION;
 use super::model::{EMBED, ModelError, ModelShape, PretrainModel};
 use super::sampler::{ORDER_VERSION, SamplerCursor};
@@ -746,34 +747,6 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        out.push(char::from(DIGITS[usize::from(byte & 0xf)]));
-    }
-    out
-}
-
-/// Exactly `2N` lowercase hex digits.
-fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    let raw = text.as_bytes();
-    if raw.len() != 2 * N {
-        return None;
-    }
-    let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
-        *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
-    }
-    Some(out)
-}
-
 /// A u64 written with no sign, no leading zero and no other characters.
 fn decimal(text: &str) -> Option<u64> {
     if text.is_empty()
@@ -1391,19 +1364,6 @@ impl<'a> Object<'a> {
     fn close(self) {
         self.out.push('}');
     }
-}
-
-fn push_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            ch if u32::from(ch) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
 }
 
 /// The members of one JSON object, which must have exactly the expected keys.
