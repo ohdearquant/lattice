@@ -350,6 +350,19 @@ impl<const S: usize> BoundSampler<'_, S> {
         Ok(())
     }
 
+    /// Undo [`Self::advance_epoch`] before any window of the new epoch is committed,
+    /// returning to the end of the previous epoch.
+    pub(super) fn retreat_epoch(&mut self) -> Result<(), DataError> {
+        let epoch = self
+            .epoch
+            .checked_sub(1)
+            .ok_or(DataError::Overflow("the epoch"))?;
+        self.order = permutation(self.seed, epoch, self.windows)?;
+        self.epoch = epoch;
+        self.cursor = self.windows;
+        Ok(())
+    }
+
     /// The number of windows a budget of `budget` labels assigns over the whole run,
     /// `ceil(T / (S - 1))`.
     pub fn budget_windows(&self, budget: u64) -> Result<u64, DataError> {
