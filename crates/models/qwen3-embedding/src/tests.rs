@@ -1,4 +1,5 @@
 use super::*;
+use lattice_compute::pool::l2_normalize;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_metal_runtime::measurement::gpu_test_lock;
 
@@ -832,7 +833,7 @@ fn build_test_embedding_cache_bytes(
     let mut cache = HashMap::new();
     cache.insert(42u64, cache_test_entry(floats));
     let payload = serialize_embedding_cache_payload(&cache);
-    wrap_embedding_cache_payload(payload, base_model_rev, tokenizer_rev, dim, 1).unwrap()
+    wrap_embedding_cache_payload(2, payload, base_model_rev, tokenizer_rev, dim, 1).unwrap()
 }
 
 fn cache_test_entry(embedding: Vec<f32>) -> EmbeddingCacheEntry {
@@ -845,7 +846,7 @@ fn cache_test_entry(embedding: Vec<f32>) -> EmbeddingCacheEntry {
 #[test]
 fn qwen_embedding_cache_intact_manifest_loads() {
     let bytes = build_test_embedding_cache_bytes("model-a", "tok-a", 3, vec![1.0, 2.0, 3.0]);
-    let entries = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap();
+    let entries = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, 42);
     assert_eq!(entries[0].1, cache_test_entry(vec![1.0, 2.0, 3.0]));
@@ -857,7 +858,7 @@ fn qwen_embedding_cache_rejects_corrupt_payload_byte() {
     let manifest_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let payload_start = 12 + manifest_len;
     bytes[payload_start] ^= 0xFF;
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("payload_sha256 mismatch"),
         "unexpected error: {err}"
@@ -867,7 +868,7 @@ fn qwen_embedding_cache_rejects_corrupt_payload_byte() {
 #[test]
 fn qwen_embedding_cache_rejects_wrong_base_model_rev() {
     let bytes = build_test_embedding_cache_bytes("model-a", "tok-a", 3, vec![1.0, 2.0, 3.0]);
-    let err = parse_embedding_cache_file(&bytes, 3, "model-b", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-b", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("base_model_rev mismatch"),
         "unexpected error: {err}"
@@ -877,7 +878,7 @@ fn qwen_embedding_cache_rejects_wrong_base_model_rev() {
 #[test]
 fn qwen_embedding_cache_rejects_wrong_tokenizer_rev() {
     let bytes = build_test_embedding_cache_bytes("model-a", "tok-a", 3, vec![1.0, 2.0, 3.0]);
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-b").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-b").unwrap_err();
     assert!(
         format!("{err}").contains("tokenizer_rev mismatch"),
         "unexpected error: {err}"
@@ -889,7 +890,7 @@ fn qwen_embedding_cache_rejects_wrong_dim_even_with_valid_hash() {
     let bytes = build_test_embedding_cache_bytes("model-a", "tok-a", 3, vec![1.0, 2.0, 3.0]);
     // Payload SHA-256 and compat fields are untouched and would pass;
     // only the caller-expected dimension differs from the manifest.
-    let err = parse_embedding_cache_file(&bytes, 4, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 4, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("embedding_dim mismatch"),
         "unexpected error: {err}"
@@ -899,7 +900,7 @@ fn qwen_embedding_cache_rejects_wrong_dim_even_with_valid_hash() {
 #[test]
 fn qwen_embedding_cache_rejects_non_finite_payload() {
     let bytes = build_test_embedding_cache_bytes("model-a", "tok-a", 3, vec![1.0, f32::NAN, 3.0]);
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("non-finite float"),
         "unexpected error: {err}"
@@ -916,8 +917,8 @@ fn qwen_embedding_cache_rejects_trailing_payload_bytes() {
     // check alone would pass — only exact-consumption validation
     // against the manifest-declared entry count catches it.
     payload.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
-    let bytes = wrap_embedding_cache_payload(payload, "model-a", "tok-a", 3, 1).unwrap();
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let bytes = wrap_embedding_cache_payload(2, payload, "model-a", "tok-a", 3, 1).unwrap();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("trailing bytes"),
         "unexpected error: {err}"
@@ -961,7 +962,7 @@ fn qwen_embedding_cache_bounded_read_accepts_within_cap() {
 fn qwen_embedding_cache_rejects_wrong_magic() {
     let mut bytes = build_test_embedding_cache_bytes("model-a", "tok-a", 3, vec![1.0, 2.0, 3.0]);
     bytes[0] = b'X';
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("magic mismatch"),
         "unexpected error: {err}"
@@ -987,7 +988,7 @@ fn qwen_embedding_cache_rejects_version_mismatch() {
     // payload_sha256 here is fine — it must never be reached.
     let manifest = r#"{"version":99,"payload_sha256":"deadbeef","base_model_rev":"model-a","tokenizer_rev":"tok-a","embedding_dim":3,"entry_count":0}"#;
     let bytes = build_raw_cache_bytes(manifest, &[]);
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("version mismatch"),
         "unexpected error: {err}"
@@ -1001,7 +1002,7 @@ fn qwen_embedding_cache_rejects_truncated_manifest() {
     bytes.extend_from_slice(EMBEDDING_CACHE_MAGIC);
     bytes.extend_from_slice(&100u32.to_le_bytes());
     bytes.extend_from_slice(b"{\"short\":true}");
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("manifest truncated"),
         "unexpected error: {err}"
@@ -1016,7 +1017,7 @@ fn qwen_embedding_cache_rejects_manifest_len_over_cap() {
     bytes.extend_from_slice(&over_cap.to_le_bytes());
     // No manifest bytes needed: the cap check rejects before any read
     // past the 12-byte header.
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     let msg = format!("{err}");
     assert!(
         msg.contains("manifest length") && msg.contains("exceeds cap"),
@@ -1026,10 +1027,16 @@ fn qwen_embedding_cache_rejects_manifest_len_over_cap() {
 
 #[test]
 fn qwen_embedding_cache_rejects_entry_count_over_cap() {
-    let bytes =
-        wrap_embedding_cache_payload(Vec::new(), "model-a", "tok-a", 3, EMBEDDING_CACHE_CAP + 1)
-            .unwrap();
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let bytes = wrap_embedding_cache_payload(
+        2,
+        Vec::new(),
+        "model-a",
+        "tok-a",
+        3,
+        EMBEDDING_CACHE_CAP + 1,
+    )
+    .unwrap();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     let msg = format!("{err}");
     assert!(
         msg.contains("entry_count") && msg.contains("exceeds cap"),
@@ -1050,8 +1057,8 @@ fn qwen_embedding_cache_rejects_record_dim_mismatch() {
     for f in [1.0f32, 2.0, 3.0] {
         payload.extend_from_slice(&f.to_le_bytes());
     }
-    let bytes = wrap_embedding_cache_payload(payload, "model-a", "tok-a", 3, 1).unwrap();
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let bytes = wrap_embedding_cache_payload(2, payload, "model-a", "tok-a", 3, 1).unwrap();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("record dimension mismatch"),
         "unexpected error: {err}"
@@ -1065,8 +1072,8 @@ fn qwen_embedding_cache_rejects_truncated_record() {
     let mut cache = HashMap::new();
     cache.insert(42u64, cache_test_entry(vec![1.0f32, 2.0, 3.0]));
     let payload = serialize_embedding_cache_payload(&cache);
-    let bytes = wrap_embedding_cache_payload(payload, "model-a", "tok-a", 3, 2).unwrap();
-    let err = parse_embedding_cache_file(&bytes, 3, "model-a", "tok-a").unwrap_err();
+    let bytes = wrap_embedding_cache_payload(2, payload, "model-a", "tok-a", 3, 2).unwrap();
+    let err = parse_embedding_cache_file(2, &bytes, 3, "model-a", "tok-a").unwrap_err();
     assert!(
         format!("{err}").contains("truncated record"),
         "unexpected error: {err}"
@@ -1156,6 +1163,7 @@ fn build_cache_test_model(inference_config: ModelInferenceConfig, dim: usize) ->
         tokenizer: Box::new(NullTokenizer),
         rope,
         output_dim: None,
+        normalization: Normalization::L2,
         buffers: Mutex::default(),
         cache: Mutex::new(HashMap::new()),
         metal: None,
@@ -2051,6 +2059,7 @@ fn profiled_forward_matches_base_ordinary_bits() {
 }
 
 mod forward_buffers;
+mod ordered_l2;
 
 #[test]
 fn profiled_short_prefill_ignores_retained_buffer_tails() {
@@ -2489,6 +2498,7 @@ fn cache_format_legacy_version_guard_is_load_bearing() {
     let valid = build_raw_cache_bytes(&serde_json::to_string(&manifest).unwrap(), &[]);
     assert!(
         parse_embedding_cache_file(
+            2,
             &valid,
             model.dimensions(),
             &manifest.base_model_rev,
@@ -2896,6 +2906,7 @@ fn qwen_cache_load_preserves_duplicate_record_semantics() {
         last.clone(),
     )])));
     let bytes = wrap_embedding_cache_payload(
+        2,
         payload,
         "aggregate-cap-model",
         "aggregate-cap-tokenizer",

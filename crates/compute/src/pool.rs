@@ -1,5 +1,7 @@
 //! BERT pooling enum and mean, last-token, CLS, and L2 pooling helpers.
 use crate::forward::cpu::simd_config;
+use lattice_arch::encoder::Normalization;
+use lattice_inference_core::InferenceError;
 
 /// **Stable** (provisional): pooling strategy for BERT-family encoder models.
 ///
@@ -506,6 +508,33 @@ pub fn l2_normalize_ordered(vector: &mut [f32]) -> Result<L2Outcome, NonFiniteEl
         *value = (f64::from(*value) / norm) as f32;
     }
     Ok(L2Outcome::Normalized)
+}
+
+/// Normalizes a pooled embedding at its selected output width.
+///
+/// Uses the dispatched kernel for [`Normalization::L2`]. Models with a different
+/// original kernel keep that path for their original identity.
+///
+/// # Errors
+///
+/// Fails on a non-finite input to the ordered kernel or an unknown policy.
+pub fn normalize_embedding(
+    vector: &mut [f32],
+    policy: Normalization,
+) -> Result<(), InferenceError> {
+    match policy {
+        Normalization::None => {}
+        Normalization::L2 => l2_normalize(vector),
+        Normalization::L2OrderedF64V1 => {
+            l2_normalize_ordered(vector).map_err(|e| InferenceError::Inference(e.to_string()))?;
+        }
+        _ => {
+            return Err(InferenceError::InvalidInput(format!(
+                "unknown normalization {policy:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// **Unstable**: internal normalization kernel; SIMD dispatch may change.

@@ -98,7 +98,7 @@ fn qwen_descriptor(
     }
     for (key, value) in [
         ("pooling", "last-token"),
-        ("normalization", "l2-after-prefix-dimension"),
+        ("normalization", model.normalization().policy_name(true)),
         ("input.program", "qwen-tokenizer-then-ensure-eos-v1"),
         ("tokenizer.format", report.tokenizer.format),
         ("role.generic", ""),

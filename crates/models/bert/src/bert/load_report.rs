@@ -297,7 +297,7 @@ impl BertModel {
         let pooling = self.pooling().name();
         for (key, value) in [
             ("pooling", pooling),
-            ("normalization", "l2"),
+            ("normalization", self.normalization().policy_name(false)),
             ("tokenizer.format", report.tokenizer_format()),
             ("tokenizer.program", "lattice-tokenizer-v2"),
             ("input.truncation_side", "right"),
