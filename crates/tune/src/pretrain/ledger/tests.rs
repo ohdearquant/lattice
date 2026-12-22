@@ -8,6 +8,8 @@ use crate::pretrain::trainer::{TrainConfig, Trainer};
 use lattice_backward::seq::Tile;
 use std::path::Path;
 
+mod admission;
+
 const PREFIX: &str = "*** START OF THIS SYNTHETIC EDITION ***\r\n";
 const SUFFIX: &str = "*** END OF THIS SYNTHETIC EDITION ***\r\n";
 const NOTICE: &[u8] =
