@@ -221,16 +221,16 @@ fn rank_one_changes_both_rows_and_leaves_the_base_intact() {
     let factors = [[0u32, 0x4000_0000], [0x4040_0000, 0x3f80_0000]];
     assert_eq!(record.approval.factors, factors);
     assert_eq!(record.cases[2], case_hash((2, &CASES[2])));
+    let ordered = hash("9d7ee9fb6074731c7b0e91cf7c2a9296dd3444c8d10315aa4acc4a0a2cc547a7");
+    assert_eq!(Sha256::digest(record.cases.as_flattened())[..], ordered);
     assert_eq!(record.outputs[4], [0x3f80_0001, 0xbfff_ffff]);
     assert_eq!(run(&ordinary(), Some(&record)), (Ok(record), 7));
 }
 
 fn premerged() -> Network {
     let mut net = decode(&base()).unwrap();
-    net.layer_mut(0)
-        .unwrap()
-        .weights_mut()
-        .copy_from_slice(&[2., 2., 1., 4.]);
+    let layer = net.layer_mut(0).unwrap();
+    layer.weights_mut().copy_from_slice(&[2., 2., 1., 4.]);
     net
 }
 
