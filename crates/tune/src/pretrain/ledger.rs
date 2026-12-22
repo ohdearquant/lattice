@@ -788,4 +788,4 @@ fn is_date(text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
