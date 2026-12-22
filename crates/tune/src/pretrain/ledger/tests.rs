@@ -1,10 +1,10 @@
 use super::*;
 use crate::pretrain::checkpoint::{ExecutionPlan, RunIdentity, load_checkpoint, save_checkpoint};
-use crate::pretrain::model::{ModelShape, PretrainModel};
+use crate::pretrain::model::PretrainModel;
+use crate::pretrain::model::tests::shape;
 use crate::pretrain::sampler::PackedSampler;
 use crate::pretrain::shard::{ShardSpec, ShardWriter};
 use crate::pretrain::trainer::{TrainConfig, Trainer};
-use lattice_backward::block::BlockShape;
 use lattice_backward::seq::Tile;
 use std::path::Path;
 
@@ -510,21 +510,7 @@ fn a_withdrawal_reaches_the_shards_manifests_and_checkpoints_built_on_them() {
 
     const SERVING: &[u8] = br#"{"model_type":"qwen3_5_text","vocab_size":32,"num_hidden_layers":1,"hidden_size":8,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":4,"intermediate_size":12,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.5},"max_position_embeddings":4,"tie_word_embeddings":true,"layer_types":["full_attention"],"mtp_num_hidden_layers":0}
 "#;
-    let shape = ModelShape {
-        vocab: 32,
-        layers: 1,
-        block: BlockShape {
-            dim: 8,
-            q_heads: 4,
-            kv_heads: 2,
-            head_dim: 4,
-            rope_dim: 2,
-            ffn: 12,
-            eps: 1e-6,
-        },
-        context: 4,
-        theta: 1e4,
-    };
+    let shape = shape(32, 4);
     let train = TrainConfig {
         group: 1,
         budget: 6,
