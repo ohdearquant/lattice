@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 
 mod tests;
 
+const V1_PREFIX: usize = b"FANN".len() + 2 * size_of::<u32>();
+const V1_LAYER_HEADER: usize = 2 * size_of::<u32>() + size_of::<u8>();
+const F32_LEN: usize = size_of::<f32>();
+
 type Hash = [u8; 32];
 type Result<T> = std::result::Result<T, Refusal>;
 
@@ -117,35 +121,31 @@ fn slot(net: &Network, r: Request, input: usize, base: &[u8]) -> Result<usize> {
         return Err(NoChange);
     }
 
-    // The exact-length decoder and the byte budget bound every partial offset.
-    let mut cursor = 12;
+    // Exact decoding and the byte budget bound these offsets into FANN v1 (Network::to_bytes).
+    let mut cursor = V1_PREFIX;
     let mut at = None;
     for (index, layer) in net.layers().iter().enumerate() {
-        if !layer
-            .weights()
-            .iter()
-            .chain(layer.biases())
-            .all(|x| x.is_finite())
-        {
+        let mut params = layer.weights().iter().chain(layer.biases());
+        if !params.all(|x| x.is_finite()) {
             return Err(NonFinite);
         }
         cursor += match layer.activation() {
             Activation::LeakyReLU(a) if !a.is_finite() => return Err(NonFinite),
-            Activation::LeakyReLU(_) => 13,
+            Activation::LeakyReLU(_) => V1_LAYER_HEADER + F32_LEN,
             Activation::Linear
             | Activation::Sigmoid
             | Activation::Tanh
             | Activation::ReLU
-            | Activation::Softmax => 9,
+            | Activation::Softmax => V1_LAYER_HEADER,
             _ => return Err(Layout),
         };
         if index == r.layer {
-            at = Some(cursor + 4 * (r.output * layer.num_inputs() + input));
+            at = Some(cursor + F32_LEN * (r.output * layer.num_inputs() + input));
         }
-        cursor += 4 * layer.num_params();
+        cursor += F32_LEN * layer.num_params();
     }
     let at = at.ok_or(Bounds)?;
-    if cursor != base.len() || base.get(at..at + 4) != Some(stored.to_le_bytes().as_slice()) {
+    if cursor != base.len() || base.get(at..at + F32_LEN) != Some(stored.to_le_bytes().as_slice()) {
         return Err(Audit);
     }
     Ok(at)
@@ -242,8 +242,8 @@ fn with_writer(
     let bytes = draft.to_bytes();
     if bytes.len() != base.len()
         || bytes[..at] != base[..at]
-        || bytes[at..at + 4] != request.new.to_le_bytes()
-        || bytes[at + 4..] != base[at + 4..]
+        || bytes[at..at + F32_LEN] != request.new.to_le_bytes()
+        || bytes[at + F32_LEN..] != base[at + F32_LEN..]
     {
         return Err(Audit);
     }

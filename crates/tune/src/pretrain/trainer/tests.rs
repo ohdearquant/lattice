@@ -33,7 +33,7 @@ fn fixture(dir: &Path) -> Vec<ShardReader> {
     ]
 }
 
-fn config(group: u64, budget: u64) -> TrainConfig {
+pub(in crate::pretrain) fn config(group: u64, budget: u64) -> TrainConfig {
     TrainConfig {
         group,
         budget,
@@ -59,8 +59,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()
 }
 
-fn state(trainer: &Trainer) -> (Vec<u32>, Vec<u32>, Vec<u32>, u64) {
-    let optimizer = trainer.optimizer();
+pub(in crate::pretrain) fn state(optimizer: &FlatAdamW) -> (Vec<u32>, Vec<u32>, Vec<u32>, u64) {
     let (m, v) = optimizer.moments();
     (
         bits(optimizer.params()),
@@ -190,7 +189,7 @@ fn an_update_is_the_ordered_mean_clipped_once_at_the_upcoming_rate() {
         assert_eq!(report.lr.to_bits(), lr.to_bits());
         let (m, v) = manual.moments();
         assert_eq!(
-            state(&trainer),
+            state(trainer.optimizer()),
             (
                 bits(manual.params()),
                 bits(m),
@@ -309,7 +308,7 @@ fn a_refused_update_changes_nothing_and_replays_the_same_windows() {
     assert_eq!(bound.window(0), Ok([11, 12, 13, 14]));
     assert_eq!(bound.window(1), Ok([24, 25, 9, 10]));
     let mut trainer = trainer(shape(24, 4), config(2, 9), &bound);
-    let before = state(&trainer);
+    let before = state(trainer.optimizer());
     let first = trainer
         .step(&mut bound)
         .expect_err("an id outside the vocabulary");
@@ -320,13 +319,13 @@ fn a_refused_update_changes_nothing_and_replays_the_same_windows() {
         ),
         "{first:?}"
     );
-    assert_eq!(state(&trainer), before);
+    assert_eq!(state(trainer.optimizer()), before);
     assert_eq!((bound.epoch(), bound.position()), (0, 0));
     let again = trainer
         .step(&mut bound)
         .expect_err("the same windows again");
     assert_eq!(again, first);
-    assert_eq!(state(&trainer), before);
+    assert_eq!(state(trainer.optimizer()), before);
 }
 
 #[test]
@@ -340,14 +339,14 @@ fn a_refused_optimizer_step_leaves_the_cursor_where_it_was() {
     let mut bad = config(1, 7);
     bad.beta1 = 1.0;
     let mut trainer = trainer(shape(32, 4), bad, &bound);
-    let before = state(&trainer);
+    let before = state(trainer.optimizer());
     assert_eq!(
         trainer.step(&mut bound),
         Err(TrainError::Optim(OptimError::BadConfig(
             "a beta is outside [0, 1)"
         )))
     );
-    assert_eq!(state(&trainer), before);
+    assert_eq!(state(trainer.optimizer()), before);
     assert_eq!((bound.epoch(), bound.position()), (0, 0));
 }
 
@@ -372,7 +371,7 @@ fn a_refused_update_at_an_epoch_boundary_leaves_the_cursor_at_the_epoch_end() {
         assert_eq!(trainer.step(&mut bound), Ok(Some(report.clone())));
     }
     assert_eq!((bound.epoch(), bound.position()), (0, 3));
-    let before = state(&trainer);
+    let before = state(trainer.optimizer());
     trainer.config.beta1 = 1.0;
     assert_eq!(
         trainer.step(&mut bound),
@@ -380,7 +379,7 @@ fn a_refused_update_at_an_epoch_boundary_leaves_the_cursor_at_the_epoch_end() {
             "a beta is outside [0, 1)"
         )))
     );
-    assert_eq!(state(&trainer), before);
+    assert_eq!(state(trainer.optimizer()), before);
     assert_eq!((bound.epoch(), bound.position()), (0, 3));
     trainer.config.beta1 = 0.9;
     for report in &expected[3..] {
@@ -398,7 +397,7 @@ fn a_cursor_or_a_sampler_the_run_did_not_leave_is_refused() {
         .bind(&split, 0)
         .expect("bind");
     let mut trainer = trainer(shape(32, 4), config(1, 7), &bound);
-    let before = state(&trainer);
+    let before = state(trainer.optimizer());
     bound.seek(1).expect("seek");
     assert_eq!(
         trainer.step(&mut bound),
@@ -407,7 +406,7 @@ fn a_cursor_or_a_sampler_the_run_did_not_leave_is_refused() {
             found: 1
         })
     );
-    assert_eq!(state(&trainer), before);
+    assert_eq!(state(trainer.optimizer()), before);
     assert_eq!(bound.position(), 1);
 
     let mut three = PackedSampler::<3>::new(7, 3)
@@ -423,7 +422,7 @@ fn a_cursor_or_a_sampler_the_run_did_not_leave_is_refused() {
             found_windows: 4
         })
     );
-    assert_eq!(state(&trainer), before);
+    assert_eq!(state(trainer.optimizer()), before);
 
     bound.seek(0).expect("seek");
     let report = trainer.step(&mut bound).expect("step").expect("an update");

@@ -116,6 +116,7 @@ path = "tests/router_loop_closure.rs"
 required-features = ["mixture", "inference-hook", "serde"]
 
 [dev-dependencies]
+lattice-tokenizer.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 
