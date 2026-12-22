@@ -613,3 +613,48 @@ fn an_excluded_document_requires_a_live_tie_even_before_a_probe() {
         }
     }
 }
+
+fn screen_with_limit(documents: &[Document<'_>], max_pairs: usize) -> Result<Screen, FamilyError> {
+    let (result, verified) = screen_budgeted(documents, MAX_SCREEN_WORK)?;
+    if verified > max_pairs {
+        return Err(FamilyError::PairLimit);
+    }
+    Ok(result)
+}
+
+#[test]
+fn boilerplate_charges_every_holder_even_when_skipped() {
+    let ids: Vec<_> = (0..16).map(|n| format!("id-{n:02}")).collect();
+    let texts: Vec<_> = (0..16)
+        .map(|n| format!("{}at the end of the day we went home", " ".repeat(n)))
+        .collect();
+    let docs: Vec<_> = ids
+        .iter()
+        .zip(&texts)
+        .map(|(id, text)| doc(id, &[], text))
+        .collect();
+
+    // Five ranks per document. The two prefix lists visit every holder from
+    // every document, but only 120 different pairs reach the intersection.
+    let visits = 2 * 16 * 16;
+    let budget = visits + 120 * (5 + size_of::<NearPair>() as u64 + 10);
+    let (found, verified) = screen_budgeted(&docs, budget).expect("exact work budget");
+    assert_eq!((found.near.len(), verified), (120, 120));
+    assert_eq!(
+        screen_budgeted(&docs, budget - 1),
+        Err(FamilyError::PairLimit)
+    );
+}
+
+#[test]
+fn each_rank_comparison_costs_one_unit() {
+    let (a, b) = ([0, 2, 4], [1, 2, 5]);
+    let mut remaining = 4;
+    assert_eq!(shared_ranks(&a, &b, &mut remaining), Ok(1));
+    assert_eq!(remaining, 0);
+    let mut short = 3;
+    assert_eq!(
+        shared_ranks(&b, &a, &mut short),
+        Err(FamilyError::PairLimit)
+    );
+}
