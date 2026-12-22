@@ -29,7 +29,7 @@ pub const FLAG_NUM: u64 = 4;
 /// Denominator of the share of the smaller sequence set that flags a pair.
 pub const FLAG_DEN: u64 = 5;
 
-const MAX_CANDIDATES: usize = 4_000_000;
+const MAX_SCREEN_WORK: u64 = 4_000_000_000;
 
 /// One cleaned document and the link keys its review recorded.
 #[derive(Debug, Clone, Copy)]
@@ -56,8 +56,8 @@ pub enum FamilyError {
     /// A name that is no document of the set.
     #[error("no document is named {0:?}")]
     UnknownDocument(String),
-    /// The screen would have to verify too many distinct candidate pairs.
-    #[error("the near-copy screen exceeds its candidate pair limit")]
+    /// The near-copy screen would exceed its work budget.
+    #[error("the near-copy screen exceeds its work budget")]
     PairLimit,
     /// No encoded document represents an excluded document.
     #[error("excluded document {0:?} has no encoded representative")]
@@ -164,17 +164,52 @@ pub struct Families {
 
 /// Find the exact duplicate sets, flag near copies among the kept texts and list
 /// the kept texts shorter than one sequence. The result does not depend on the
-/// order of `documents`. At most four million distinct candidate pairs may
-/// undergo exact intersection. Each counts once, even if it matches several
-/// prefix sequences or falls below the flag threshold.
+/// order of `documents`. Return [`FamilyError::PairLimit`] above 4,000,000,000
+/// units per call. Charge one per holder visited by a prefix probe (including
+/// skipped hits), one per rank comparison during intersection, and one per
+/// output byte of each [`NearPair`] (struct size plus both ID lengths).
+/// Assigning ranks visits each shared posting once, a linear pass over that
+/// input. Index construction, rank assignment and sorting are outside the budget.
 pub fn screen(documents: &[Document<'_>]) -> Result<Screen, FamilyError> {
-    screen_with_limit(documents, MAX_CANDIDATES)
+    screen_budgeted(documents, MAX_SCREEN_WORK).map(|(result, _)| result)
 }
 
-fn screen_with_limit(
+struct SequenceSet<'a> {
+    id: &'a str,
+    size: usize,
+    ranks: Vec<usize>,
+}
+
+fn charge(remaining: &mut u64, cost: u64) -> Result<(), FamilyError> {
+    *remaining = remaining.checked_sub(cost).ok_or(FamilyError::PairLimit)?;
+    Ok(())
+}
+
+fn shared_ranks(
+    mut a: &[usize],
+    mut b: &[usize],
+    remaining: &mut u64,
+) -> Result<usize, FamilyError> {
+    let mut shared = 0;
+    while let (Some((x, rest_a)), Some((y, rest_b))) = (a.split_first(), b.split_first()) {
+        charge(remaining, 1)?;
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => a = rest_a,
+            std::cmp::Ordering::Greater => b = rest_b,
+            std::cmp::Ordering::Equal => {
+                a = rest_a;
+                b = rest_b;
+                shared += 1;
+            }
+        }
+    }
+    Ok(shared)
+}
+
+fn screen_budgeted(
     documents: &[Document<'_>],
-    mut remaining: usize,
-) -> Result<Screen, FamilyError> {
+    mut remaining: u64,
+) -> Result<(Screen, usize), FamilyError> {
     check_ids(documents)?;
     let mut by_text: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for document in documents {
@@ -224,7 +259,11 @@ fn screen_with_limit(
                 size += 1;
             }
         }
-        sets.push((document.id, size, Vec::new()));
+        sets.push(SequenceSet {
+            id: document.id,
+            size,
+            ranks: Vec::new(),
+        });
     }
 
     // The stable sort preserves byte order for equal frequencies. Singletons
@@ -236,50 +275,58 @@ fn screen_with_limit(
     lists.sort_by_key(Vec::len);
     for (rank, list) in lists.iter().enumerate() {
         for &index in list {
-            sets[index].2.push(rank);
+            sets[index].ranks.push(rank);
         }
     }
 
     let mut near = Vec::new();
     let mut seen = vec![sets.len(); sets.len()];
-    for (a, (_, size, ranks)) in sets.iter().enumerate() {
+    let mut verified = 0;
+    for (a, set) in sets.iter().enumerate() {
         let required =
-            (*size as u128 * u128::from(FLAG_NUM)).div_ceil(u128::from(FLAG_DEN)) as usize;
-        if ranks.len() < required {
+            (set.size as u128 * u128::from(FLAG_NUM)).div_ceil(u128::from(FLAG_DEN)) as usize;
+        if set.ranks.len() < required {
             continue;
         }
         // The suffix holds only required - 1 possible matches. Probe the smaller
         // prefix against the entire larger set, breaking equal sizes by ID.
-        let prefix = ranks.len() - required + 1;
-        for &rank in &ranks[..prefix] {
-            for &b in &lists[rank] {
-                let (_, other_size, other) = &sets[b];
-                if (size, a) >= (other_size, b) || seen[b] == a {
+        let prefix = set.ranks.len() - required + 1;
+        for &rank in &set.ranks[..prefix] {
+            let holders = &lists[rank];
+            charge(&mut remaining, holders.len() as u64)?;
+            for &b in holders {
+                let other = &sets[b];
+                if (set.size, a) >= (other.size, b) || seen[b] == a {
                     continue;
                 }
                 seen[b] = a;
-                remaining = remaining.checked_sub(1).ok_or(FamilyError::PairLimit)?;
-                let shared = ranks
-                    .iter()
-                    .filter(|key| other.binary_search(key).is_ok())
-                    .count();
+                verified += 1;
+                let shared = shared_ranks(&set.ranks, &other.ranks, &mut remaining)?;
                 if shared >= required {
+                    let first = sets[a.min(b)].id;
+                    let second = sets[a.max(b)].id;
+                    charge(&mut remaining, size_of::<NearPair>() as u64)?;
+                    charge(&mut remaining, first.len() as u64)?;
+                    charge(&mut remaining, second.len() as u64)?;
                     near.push(NearPair {
-                        first: sets[a.min(b)].0.to_owned(),
-                        second: sets[a.max(b)].0.to_owned(),
+                        first: first.to_owned(),
+                        second: second.to_owned(),
                         shared: shared as u64,
-                        smaller: *size as u64,
+                        smaller: set.size as u64,
                     });
                 }
             }
         }
     }
     near.sort_unstable_by(|x, y| (&x.first, &x.second).cmp(&(&y.first, &y.second)));
-    Ok(Screen {
-        duplicates,
-        near,
-        short,
-    })
+    Ok((
+        Screen {
+            duplicates,
+            near,
+            short,
+        },
+        verified,
+    ))
 }
 
 /// Join `documents` into families by shared link keys, exact duplicates and the
