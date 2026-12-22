@@ -23,7 +23,8 @@ mod inner {
     const MSL_TEMPLATE: &str = lattice_metal_runtime::concat_msl!(
         lattice_metal_runtime::msl::RMS_REDUCE,
         lattice_metal_runtime::msl::FLASH_ATTENTION,
-        lattice_metal_runtime::msl::GEMM_F32_SG
+        lattice_metal_runtime::msl::GEMM_F32_SG,
+        include_str!("../shaders/packed.metal")
     );
 
     // ---------------------------------------------------------------------------
@@ -180,6 +181,8 @@ mod inner {
         rms_norm_pipeline: ComputePipelineState,
         fused_attention_pipeline: ComputePipelineState,
         fused_qk_norm_rope_pipeline: ComputePipelineState,
+        fused_attention_segmented_pipeline: ComputePipelineState,
+        fused_qk_norm_rope_segmented_pipeline: ComputePipelineState,
         silu_mul_pipeline: ComputePipelineState,
         copy_pipeline: ComputePipelineState,
         add_pipeline: ComputePipelineState,
@@ -187,6 +190,9 @@ mod inner {
         final_norm_weight: Buffer,
         rope_cos: Buffer,
         rope_sin: Buffer,
+        /// The first row of each row's sequence, `max_seq_len` u32 values, written by
+        /// [`MetalForwardPass::forward_segments`].
+        seg_start: Buffer,
         activations: MetalActivations,
         config: Qwen3GpuConfig,
         // Declared last, so it records only after every buffer above is released.
@@ -516,6 +522,9 @@ mod inner {
             let rms_norm_pipeline = make_pipeline("rms_norm")?;
             let fused_attention_pipeline = make_pipeline("fused_attention")?;
             let fused_qk_norm_rope_pipeline = make_pipeline("fused_qk_norm_rope")?;
+            let fused_attention_segmented_pipeline = make_pipeline("fused_attention_segmented")?;
+            let fused_qk_norm_rope_segmented_pipeline =
+                make_pipeline("fused_qk_norm_rope_segmented")?;
             let silu_mul_pipeline = make_pipeline("silu_mul")?;
             let copy_pipeline = make_pipeline("copy_buf")?;
             let add_pipeline = make_pipeline("add_buf")?;
@@ -552,6 +561,8 @@ mod inner {
 
             // Allocate activation buffers for max_seq_len.
             let s = max_seq_len;
+            // A u32 per row; zeroed f32 storage is zeroed u32 storage of the same size.
+            let seg_start = make_zero_buffer(&device, s, "seg_start");
             let activations = MetalActivations {
                 hidden: make_zero_buffer(&device, s * config.hidden_size, "act_hidden"),
                 residual: make_zero_buffer(&device, s * config.hidden_size, "act_residual"),
@@ -572,6 +583,8 @@ mod inner {
                 rms_norm_pipeline,
                 fused_attention_pipeline,
                 fused_qk_norm_rope_pipeline,
+                fused_attention_segmented_pipeline,
+                fused_qk_norm_rope_segmented_pipeline,
                 silu_mul_pipeline,
                 copy_pipeline,
                 add_pipeline,
@@ -579,6 +592,7 @@ mod inner {
                 final_norm_weight,
                 rope_cos,
                 rope_sin,
+                seg_start,
                 activations,
                 config: gpu_config,
                 #[cfg(test)]
@@ -599,7 +613,52 @@ mod inner {
             hidden_input: &[f32],
             seq_len: usize,
         ) -> Result<Vec<f32>, String> {
-            objc::rc::autoreleasepool(|| self.forward_dispatch(hidden_input, seq_len))
+            objc::rc::autoreleasepool(|| self.forward_dispatch(hidden_input, seq_len, false))
+        }
+
+        /// Run the forward pass over `segments.len()` sequences packed back to back in
+        /// `hidden_input`, `segments[i]` rows each. RoPE positions restart at each
+        /// sequence and attention never crosses from one sequence into another, so
+        /// each sequence's rows match a [`Self::forward`] of that sequence alone up to
+        /// the order of floating-point sums.
+        pub fn forward_segments(
+            &mut self,
+            hidden_input: &[f32],
+            segments: &[usize],
+        ) -> Result<Vec<f32>, String> {
+            if segments.is_empty() || segments.contains(&0) {
+                return Err("every packed sequence needs at least one row".to_string());
+            }
+            let seq_len = segments
+                .iter()
+                .try_fold(0usize, |total, &len| total.checked_add(len))
+                .ok_or_else(|| "the packed sequence lengths overflow".to_string())?;
+            if seq_len > self.config.max_seq_len {
+                return Err(format!(
+                    "seq_len {seq_len} out of range [1, {}]",
+                    self.config.max_seq_len
+                ));
+            }
+            // SAFETY: `seg_start` is a StorageModeShared buffer of `max_seq_len` u32
+            // slots, `seq_len <= max_seq_len`, and `&mut self` gives exclusive access;
+            // no command buffer reads it outside `forward_dispatch`, which waits for
+            // completion before returning.
+            unsafe {
+                let dst = self.seg_start.contents() as *mut u32;
+                let mut row = 0usize;
+                for &len in segments {
+                    for offset in 0..len {
+                        *dst.add(row + offset) = row as u32;
+                    }
+                    row += len;
+                }
+            }
+            objc::rc::autoreleasepool(|| self.forward_dispatch(hidden_input, seq_len, true))
+        }
+
+        /// The most rows one forward pass takes.
+        pub fn max_seq_len(&self) -> usize {
+            self.config.max_seq_len
         }
 
         // lattice#1630: same autorelease contract as the Qwen3.5 engine's dispatch paths
@@ -613,6 +672,7 @@ mod inner {
             &mut self,
             hidden_input: &[f32],
             seq_len: usize,
+            segmented: bool,
         ) -> Result<Vec<f32>, String> {
             let hidden = self.config.hidden_size;
             if seq_len == 0 || seq_len > self.config.max_seq_len {
@@ -716,12 +776,21 @@ mod inner {
                     eps,
                     &lw.q_norm_weight,
                     &lw.k_norm_weight,
+                    segmented,
                 );
 
                 // 10-12. Fused attention: Q@K^T + causal softmax + scores@V
                 // Replaces 3 separate dispatches with 1 fused kernel.
                 // Online softmax in registers, no global scores buffer.
-                self.dispatch_fused_attention(enc, seq_u, q_dim, kv_dim, num_kv_heads, scale);
+                self.dispatch_fused_attention(
+                    enc,
+                    seq_u,
+                    q_dim,
+                    kv_dim,
+                    num_kv_heads,
+                    scale,
+                    segmented,
+                );
 
                 // 13. O projection
                 self.dispatch_matmul(
@@ -910,6 +979,7 @@ mod inner {
             eps: f32,
             q_norm_weight: &Buffer,
             k_norm_weight: &Buffer,
+            segmented: bool,
         ) {
             let params = FusedQkNormRopeParams {
                 seq_len,
@@ -920,7 +990,14 @@ mod inner {
                 eps,
             };
 
-            enc.set_compute_pipeline_state(&self.fused_qk_norm_rope_pipeline);
+            enc.set_compute_pipeline_state(if segmented {
+                &self.fused_qk_norm_rope_segmented_pipeline
+            } else {
+                &self.fused_qk_norm_rope_pipeline
+            });
+            if segmented {
+                enc.set_buffer(7, Some(&self.seg_start), 0);
+            }
             enc.set_buffer(0, Some(&self.activations.q), 0);
             enc.set_buffer(1, Some(&self.activations.k), 0);
             enc.set_buffer(2, Some(q_norm_weight), 0);
@@ -967,6 +1044,7 @@ mod inner {
 
         /// Fused attention: Q@K^T + causal softmax + scores@V in one kernel.
         /// Eliminates the global scores buffer. Online softmax in registers.
+        #[allow(clippy::too_many_arguments)]
         fn dispatch_fused_attention(
             &self,
             enc: &ComputeCommandEncoderRef,
@@ -975,6 +1053,7 @@ mod inner {
             kv_dim: u32,
             num_kv_heads: u32,
             scale: f32,
+            segmented: bool,
         ) {
             if seq_len == 0 {
                 return;
@@ -1011,7 +1090,14 @@ mod inner {
 
             let q_blocks = div_ceil(seq_len as u64, TILE_Q as u64);
 
-            enc.set_compute_pipeline_state(&self.fused_attention_pipeline);
+            enc.set_compute_pipeline_state(if segmented {
+                &self.fused_attention_segmented_pipeline
+            } else {
+                &self.fused_attention_pipeline
+            });
+            if segmented {
+                enc.set_buffer(5, Some(&self.seg_start), 0);
+            }
             enc.set_buffer(0, Some(&self.activations.q), 0);
             enc.set_buffer(1, Some(&self.activations.k), 0);
             enc.set_buffer(2, Some(&self.activations.v), 0);
@@ -1370,6 +1456,124 @@ mod inner {
             assert_eq!(bits(&actual), bits(&expected));
         }
 
+        /// Each sequence packed into one pass computes the rows it computes alone; the
+        /// same rows run as one sequence, the control, do not.
+        #[test]
+        fn packed_sequences_match_each_sequence_run_alone() {
+            let _lock = gpu_test_lock();
+            let context = "packed_sequences_parity";
+            let Some(_device) = metal_test_device(context) else {
+                return;
+            };
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x9AC4_ED01);
+            let weights = owner.assemble_borrowed_weights();
+            let Some(mut pass) =
+                pass_or_skip(context, MetalForwardPass::new(&config, &weights, 32))
+            else {
+                return;
+            };
+            let hidden = config.hidden_size;
+            let segments = [5usize, 3, 6, 1];
+            let rows: usize = segments.iter().sum();
+            let hidden_input: Vec<f32> = (0..rows * hidden)
+                .map(|i| ((i * 53 % 97) as f32 - 48.0) / 64.0)
+                .collect();
+
+            let packed = pass
+                .forward_segments(&hidden_input, &segments)
+                .expect("packed forward");
+            let joined = pass.forward(&hidden_input, rows).expect("joined forward");
+            assert_eq!(packed.len(), rows * hidden);
+            assert!(packed.iter().all(|v| v.is_finite()));
+
+            let mut start = 0;
+            for (index, &len) in segments.iter().enumerate() {
+                let range = start * hidden..(start + len) * hidden;
+                let alone = pass
+                    .forward(&hidden_input[range.clone()], len)
+                    .expect("forward alone");
+                for (position, (a, b)) in packed[range.clone()].iter().zip(&alone).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-5 * (1.0 + b.abs()),
+                        "segment {index} value {position}: packed {a} alone {b}"
+                    );
+                }
+                if index > 0 {
+                    let gap = joined[range.clone()]
+                        .iter()
+                        .zip(&alone)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        gap > 1e-3,
+                        "segment {index}: one sequence matched alone, gap {gap}"
+                    );
+                }
+                start += len;
+            }
+        }
+
+        /// A sequence that starts on a key-tile boundary walks the same tiles packed as
+        /// alone, so with its positions restarted its rows are the same bits.
+        #[test]
+        fn a_tile_aligned_packed_sequence_matches_alone_bit_for_bit() {
+            let _lock = gpu_test_lock();
+            let context = "packed_sequences_tile_aligned";
+            let Some(_device) = metal_test_device(context) else {
+                return;
+            };
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x9AC4_ED03);
+            let weights = owner.assemble_borrowed_weights();
+            let Some(mut pass) =
+                pass_or_skip(context, MetalForwardPass::new(&config, &weights, 32))
+            else {
+                return;
+            };
+            let hidden = config.hidden_size;
+            let hidden_input: Vec<f32> = (0..21 * hidden)
+                .map(|i| ((i * 29 % 89) as f32 - 44.0) / 48.0)
+                .collect();
+            let packed = pass
+                .forward_segments(&hidden_input, &[16, 5])
+                .expect("packed forward");
+            let alone = pass
+                .forward(&hidden_input[16 * hidden..], 5)
+                .expect("forward alone");
+            assert!(alone.iter().any(|v| *v != 0.0));
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&packed[16 * hidden..]), bits(&alone));
+        }
+
+        /// A packed pass refuses an empty list, an empty sequence and more rows than it holds.
+        #[test]
+        fn packed_forward_refuses_empty_and_oversized_lists() {
+            let _lock = gpu_test_lock();
+            let context = "packed_sequences_refusal";
+            let Some(_device) = metal_test_device(context) else {
+                return;
+            };
+            let config = test_fixtures::config();
+            let owner = test_fixtures::owned_weights(&config, 0x9AC4_ED02);
+            let weights = owner.assemble_borrowed_weights();
+            let Some(mut pass) = pass_or_skip(context, MetalForwardPass::new(&config, &weights, 8))
+            else {
+                return;
+            };
+            let hidden_input = vec![0.25f32; 9 * config.hidden_size];
+            for segments in [&[][..], &[2, 0][..], &[5, 4][..]] {
+                assert!(
+                    pass.forward_segments(&hidden_input, segments).is_err(),
+                    "{segments:?}"
+                );
+            }
+            assert!(
+                pass.forward_segments(&hidden_input[..8 * config.hidden_size], &[5, 3])
+                    .is_ok()
+            );
+        }
+
         /// `c = a . w^T` through [`MetalForwardPass::dispatch_matmul`].
         fn run_matmul(
             pass: &MetalForwardPass,
@@ -1535,6 +1739,8 @@ mod inner {
                 "rms_norm",
                 "fused_attention",
                 "fused_qk_norm_rope",
+                "fused_attention_segmented",
+                "fused_qk_norm_rope_segmented",
                 "silu_mul",
                 "copy_buf",
                 "add_buf",
@@ -2110,5 +2316,19 @@ impl MetalForwardPass {
     /// **Unstable**: run Metal forward pass; always fails without metal-gpu feature.
     pub fn forward(&mut self, _hidden_input: &[f32], _seq_len: usize) -> Result<Vec<f32>, String> {
         Err("Metal GPU not available".into())
+    }
+
+    /// **Unstable**: run a packed Metal forward pass; always fails without metal-gpu feature.
+    pub fn forward_segments(
+        &mut self,
+        _hidden_input: &[f32],
+        _segments: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        Err("Metal GPU not available".into())
+    }
+
+    /// The most rows one forward pass takes; none without the metal-gpu feature.
+    pub fn max_seq_len(&self) -> usize {
+        0
     }
 }
