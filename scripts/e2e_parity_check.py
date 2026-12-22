@@ -205,24 +205,11 @@ PROMPTS: list[tuple[str, int]] = [
     ),
 ]
 
-# Known-divergent prompts per backend. The long-prefill merge_sort prompt
-# (bound by CONTENT below, not by position — a positional PROMPTS[-1] key
-# would silently follow a future append/reorder of PROMPTS and could waive
-# a brand-new regression) deterministically diverges from HF at the first
-# generated token on the METAL backend only (issue #535 — repetition penalty
-# and GDN prefill mode both excluded as causes; the CPU leg passes the same
-# prompt and still gates on it).
-#
-# The metal parity job is a required RATCHET gate (promoted per ADR-066 F2,
-# issue #239) precisely BECAUSE this waiver is here: what it certifies is
-# Metal path-proof, binary health, and token parity on every prompt except
-# this #535-waived one — not full Metal parity. Its CI display name says so.
-# Marking the prompt expected-divergent keeps the job green while #535 is
-# open WITHOUT weakening anything else:
-# missing path-proof, binary failures, and divergence on any other prompt
-# still fail closed, and the report still prints the divergence in full.
-# If the prompt starts PASSING on Metal, the run reports XPASS (still green)
-# — that means #535 is likely fixed; delete the entry then.
+# The long merge_sort prefill can flip a near tie on Metal through rounding
+# (#535, closed). A match on another run does not retire the waiver. Bind it
+# by content so a prompt reorder cannot silently waive a different regression.
+# ADR-066 F2 still requires Metal dispatch proof, binary health and agreement
+# on every unwaived prompt. The CPU gate includes the long prefill.
 _long_prefill = [p for p, _ in PROMPTS if p.startswith("def merge_sort(arr):")]
 assert len(_long_prefill) == 1, (
     "expected exactly one long-prefill (merge_sort) prompt in PROMPTS; "
@@ -1044,30 +1031,28 @@ def empty_gating_reason(results: list[dict]) -> str | None:
 
 def render_report(results: list[dict]) -> str:
     lines = ["## E2E Parity Report", ""]
-    fails = [r for r in results if not r["pass"] and not r.get("xfail_issue")]
-    known = [r for r in results if not r["pass"] and r.get("xfail_issue")]
     gating = gating_results(results)
+    waived = [r for r in results if r.get("xfail_issue")]
+    fails = sum(not r["pass"] for r in gating)
+    scope = "gating prompts" if waived else "prompts"
     no_gating = empty_gating_reason(results)
     if no_gating is not None:
         lines.append(f"**NO GATING PROMPT**: {no_gating}")
     elif fails:
-        lines.append(f"**FAIL**: {len(fails)}/{len(results)} prompts diverged within their match windows")
-    elif known:
-        issues = ", ".join(sorted({r["xfail_issue"] for r in known}))
         lines.append(
-            f"**PASS**: {len(gating)}/{len(results)} gating prompts match; "
-            f"{len(known)} known divergence ({issues}) excluded from the verdict"
+            f"**FAIL**: {fails}/{len(gating)} {scope} diverged within their match windows"
         )
     else:
-        lines.append(f"**PASS**: all {len(results)} prompts match within their respective match windows")
-    xpass = [r for r in results if r["pass"] and r.get("xfail_issue")]
-    if xpass:
-        issues = ", ".join(sorted({r["xfail_issue"] for r in xpass}))
+        lines.append(
+            f"**PASS**: all {len(gating)} {scope} match within their respective match windows"
+        )
+    if waived:
+        issues = ", ".join(sorted({r["xfail_issue"] for r in waived}))
+        matched = sum(1 for r in waived if r["pass"])
         lines.append("")
         lines.append(
-            f"{len(xpass)} expected-divergent prompt(s) now PASS ({issues}). "
-            "If this repeats, the underlying issue is likely fixed — remove the "
-            "entry from METAL_EXPECTED_DIVERGENCE in scripts/e2e_parity_check.py."
+            f"Waived prompts ({issues}) excluded from the verdict. "
+            f"{matched} matched, {len(waived) - matched} diverged."
         )
     lines.append("")
 
@@ -1296,11 +1281,7 @@ def main() -> int:
         results.append(verdict)
 
         if verdict["pass"]:
-            status = (
-                f"XPASS {xfail_issue} — expected divergence resolved?"
-                if xfail_issue
-                else "PASS"
-            )
+            status = f"XPASS {xfail_issue} (waived)" if xfail_issue else "PASS"
         else:
             status = f"KNOWN-DIVERGENT {xfail_issue}" if xfail_issue else "FAIL"
         hf_speed = (
@@ -1336,7 +1317,10 @@ def main() -> int:
     known = sum(1 for r in results if not r["pass"] and r.get("xfail_issue"))
     xpass = [r for r in results if r["pass"] and r.get("xfail_issue")]
     if fails:
-        print(f"\nFAIL: {fails}/{len(results)} prompts failed parity gate", file=sys.stderr)
+        print(
+            f"\nFAIL: {fails}/{len(gating_results(results))} prompts failed parity gate",
+            file=sys.stderr,
+        )
         return 1
 
     no_gating = empty_gating_reason(results)
@@ -1358,11 +1342,7 @@ def main() -> int:
         print(f"[hf] wrote frozen reference to {REFERENCE_PATH}", file=sys.stderr)
 
     if xpass:
-        print(
-            "\nNOTE: expected-divergent prompt(s) PASSED — if this repeats, the "
-            "tracked issue is likely fixed; remove them from METAL_EXPECTED_DIVERGENCE:",
-            file=sys.stderr,
-        )
+        print(f"\nWaived matches outside the verdict ({len(xpass)})", file=sys.stderr)
         for r in xpass:
             print(f"  {r['xfail_issue']}: {r['prompt']}", file=sys.stderr)
 
