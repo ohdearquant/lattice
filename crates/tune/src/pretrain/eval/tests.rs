@@ -1,9 +1,9 @@
 use super::*;
 use crate::pretrain::ledger::tests::{policy, row};
-use crate::pretrain::model::{EMBED, ModelShape};
+use crate::pretrain::model::EMBED;
+use crate::pretrain::model::tests::shape;
 use crate::pretrain::sampler::{PackedSampler, permutation};
 use crate::pretrain::shard::{ShardReader, ShardSpec, ShardWriter};
-use lattice_backward::block::BlockShape;
 
 const TILE: Tile = Tile { rows: 2, cols: 127 };
 const IDS: [u32; 12] = [101, 199, 173, 2, 101, 102, 2, 101, 103, 124, 260, 2];
@@ -11,22 +11,7 @@ const ENDS: [u64; 12] = [1, 2, 3, 3, 1, 2, 2, 1, 2, 3, 5, 5];
 const LAYOUTS: [&[usize]; 4] = [&[0, 3], &[0, 1, 3], &[0, 2, 3], &[0, 1, 2, 3]];
 
 fn model(vocab: usize) -> PretrainModel {
-    PretrainModel::new(ModelShape {
-        vocab,
-        layers: 1,
-        block: BlockShape {
-            dim: 8,
-            q_heads: 4,
-            kv_heads: 2,
-            head_dim: 4,
-            rope_dim: 2,
-            ffn: 12,
-            eps: 1e-6,
-        },
-        context: 12,
-        theta: 1e4,
-    })
-    .expect("model")
+    PretrainModel::new(shape(vocab, 12)).expect("model")
 }
 
 struct Fixture {

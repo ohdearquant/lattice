@@ -1,48 +1,14 @@
 use super::*;
+use crate::pretrain::model::tests::{A1, shape};
 use crate::pretrain::model::{ModelError, ModelShape, PretrainModel};
 use crate::pretrain::sampler::PackedSampler;
 use crate::pretrain::schedule::{ScheduleError, lr_at};
 use crate::pretrain::shard::{ShardReader, ShardSpec, ShardWriter};
-use lattice_backward::block::BlockShape;
 use std::path::Path;
 
 const LEDGER: [u8; 32] = [2; 32];
 const TILE: Tile = Tile { rows: 2, cols: 5 };
 const CLIP: f32 = 0.05;
-
-const fn shape(vocab: usize, context: usize) -> ModelShape {
-    ModelShape {
-        vocab,
-        layers: 1,
-        block: BlockShape {
-            dim: 8,
-            q_heads: 4,
-            kv_heads: 2,
-            head_dim: 4,
-            rope_dim: 2,
-            ffn: 12,
-            eps: 1e-6,
-        },
-        context,
-        theta: 1e4,
-    }
-}
-
-const A1: ModelShape = ModelShape {
-    vocab: 260,
-    layers: 2,
-    block: BlockShape {
-        dim: 128,
-        q_heads: 4,
-        kv_heads: 2,
-        head_dim: 32,
-        rope_dim: 8,
-        ffn: 384,
-        eps: 1e-6,
-    },
-    context: 128,
-    theta: 1e7,
-};
 
 fn shard(dir: &Path, name: &str, vocab: u32, eos: u32, docs: &[&[u32]]) -> ShardReader {
     let spec = ShardSpec {
