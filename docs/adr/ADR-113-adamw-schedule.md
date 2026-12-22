@@ -18,7 +18,7 @@ Implement O1 in `pretrain/adamw.rs` and O2 in `pretrain/schedule.rs`. Use the AD
 
 `FlatAdamW { params, m, v, step }` holds f32 planes in canonical tensor-name byte order. Zero moments and completed-step u64 initially. Bind names, shapes, offsets and decay groups to ADR-114. Reject missing gradients. An explicit zero participates. Keep per-key clocks for sparse or frozen-key runs outside this mode.
 
-`clip_grad_norm` computes r=√Σg² once across physical parameters in D11 order. With finite C>0, multiply by C/r only if r>C. Reject nonfinite intermediates. Clip before moments and keep decay outside them.
+`clip_grad_norm` follows [ADR-112 D11, Amendment 1](ADR-112-pretraining-loop.md). Compute r=√Σg² in f64 once over the token-averaged gradient in ascending flat offset order, counting each tied parameter once. Require a finite f32 limit C>0. If r>C, form C/r in f64, multiply each widened gradient by this scale and round once to f32. Reject nonfinite inputs or intermediates before modifying the gradient. Clip before moments and keep decay outside them.
 
 For `step(grads, lr, betas, eps, wd)`, t=step+1. In f32 compute
 
