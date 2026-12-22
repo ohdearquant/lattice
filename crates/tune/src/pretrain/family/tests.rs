@@ -69,6 +69,102 @@ fn a_near_copy_is_flagged_at_four_fifths_of_the_smaller_set() {
 }
 
 #[test]
+fn common_sequences_alone_need_no_pair_verification() {
+    let short = (0..1415).map(|i| format!("a b c d e {i}"));
+    // Five unique sequences and fifteen common ones. All five prefix slots are unique.
+    let long =
+        (0..512).map(|i| format!("{i} {i} {i} {i} {i} a b c d e f g h i j k l m n o p q r s"));
+    for texts in [short.collect::<Vec<_>>(), long.collect()] {
+        let docs: Vec<_> = texts.iter().map(|text| doc(text, &[], text)).collect();
+        assert_eq!(screen_with_limit(&docs, 0), Ok(Screen::default()));
+    }
+}
+
+#[test]
+fn each_verified_pair_counts_once_even_across_multiple_prefix_hits() {
+    let docs = [
+        doc("a", &[], "a b c d e f g h i"),
+        doc("b", &[], "A b c d e f g h i"),
+        doc("c", &[], "a B c d e f g h i"),
+    ];
+    let found = screen_with_limit(&docs, 3).expect("three distinct pairs");
+    assert_eq!(found.near.len(), 3);
+    assert!(
+        found
+            .near
+            .iter()
+            .all(|pair| pair.shared == 5 && pair.smaller == 5)
+    );
+    assert_eq!(screen_with_limit(&docs, 2), Err(FamilyError::PairLimit));
+
+    // Both sequences in a have two holders. Byte order probes a/b, which misses
+    // the threshold. The other verification is c against the full set in a.
+    let mixed = [
+        doc("a", &[], "a b c d e f"),
+        doc("b", &[], "a b c d e g"),
+        doc("c", &[], "b c d e f"),
+    ];
+    assert_eq!(screen_with_limit(&mixed, 1), Err(FamilyError::PairLimit));
+    let result = screen_with_limit(&mixed, 2).expect("one miss and one hit");
+    assert_eq!(result.near.len(), 1);
+    assert_eq!(result.near[0].second, "c");
+}
+
+#[test]
+fn rare_prefix_matches_all_pairs() {
+    let docs = [
+        doc("a", &[], "a b c d e f g h i"),
+        doc("b", &[], "a b c d e f g h x"),
+        doc("c", &[], "A b c d e"),
+        doc("d", &[], "a b c d e f"),
+        doc("e", &[], "a b c d e f g"),
+        doc("f", &[], "a b c d e f g h"),
+        doc("g", &[], "a b c d e f g h i j"),
+        doc("h", &[], "z a b c d e f g h i"),
+        doc("i", &[], "x x x x x x x"),
+        doc("j", &[], "x x x x x a b c d e"),
+    ];
+    let sets: Vec<BTreeSet<_>> = docs
+        .iter()
+        .map(|document| {
+            document
+                .text
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .windows(5)
+                .map(|w| w.join(" ").to_ascii_lowercase())
+                .collect()
+        })
+        .collect();
+
+    // Changing the other documents changes global frequencies and prefix order.
+    for mask in 1..(1usize << docs.len()) {
+        let ids: Vec<_> = (0..docs.len()).filter(|&i| mask & (1 << i) != 0).collect();
+        let sample: Vec<_> = ids.iter().rev().map(|&i| docs[i]).collect();
+        let mut expected = Vec::new();
+        for (pos, &i) in ids.iter().enumerate() {
+            for &j in &ids[pos + 1..] {
+                let shared = sets[i].intersection(&sets[j]).count() as u64;
+                let smaller = sets[i].len().min(sets[j].len()) as u64;
+                if shared * 5 >= smaller * 4 {
+                    expected.push(NearPair {
+                        first: docs[i].id.to_owned(),
+                        second: docs[j].id.to_owned(),
+                        shared,
+                        smaller,
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            screen(&sample).expect("screen").near,
+            expected,
+            "mask {mask}"
+        );
+    }
+}
+
+#[test]
 fn only_ascii_letters_are_folded_for_the_comparison() {
     let docs = [
         doc("plain", &[], "caf\u{e9} b c d e"),
@@ -460,4 +556,60 @@ fn a_dropped_duplicate_stands_for_what_its_kept_copy_was_excluded_against() {
         check_split_table(&grouped, &splits, &["a2"]),
         Err(FamilyError::ProbedInTest("b1".to_owned()))
     );
+}
+
+#[test]
+fn exclusions_must_leave_a_representative() {
+    let docs = [
+        doc("a", &["author"], "One two three four five"),
+        doc("b", &[], "one Two three four five"),
+        doc("c", &[], "one two Three four five"),
+        doc("d", &["author"], "other text"),
+    ];
+    let mut reviews =
+        [("a", "b", "a"), ("b", "c", "b"), ("a", "c", "c")].map(|(first, second, gone)| Review {
+            first,
+            second,
+            exclude: Some(gone),
+        });
+    for documents in [&docs[..3], &docs[..]] {
+        let found = screen(documents).expect("screen");
+        assert_eq!(found.near.len(), 3);
+        assert_eq!(
+            families(documents, &found, &reviews),
+            Err(FamilyError::NoRepresentative("a".to_owned()))
+        );
+    }
+
+    reviews[2].exclude = Some("a");
+    let documents = &docs[..3];
+    let found = screen(documents).expect("screen");
+    let grouped = families(documents, &found, &reviews).expect("c survives");
+    assert_eq!(names(&grouped), vec![("c", vec!["c"])]);
+    let splits = BTreeMap::from([("c", Split::Test)]);
+    for id in ["a", "b"] {
+        assert_eq!(
+            check_split_table(&grouped, &splits, &[id]),
+            Err(FamilyError::ProbedInTest("c".to_owned()))
+        );
+    }
+}
+
+#[test]
+fn an_excluded_document_requires_a_live_tie_even_before_a_probe() {
+    let mut grouped = Families {
+        excluded: vec!["a".to_owned()],
+        ..Families::default()
+    };
+    for ties in [None, Some(vec![]), Some(vec!["absent".to_owned()])] {
+        if let Some(names) = ties {
+            grouped.ties.insert("a".to_owned(), names);
+        }
+        for probed in [&[][..], &["a"][..]] {
+            assert_eq!(
+                check_split_table(&grouped, &BTreeMap::new(), probed),
+                Err(FamilyError::NoRepresentative("a".to_owned()))
+            );
+        }
+    }
 }

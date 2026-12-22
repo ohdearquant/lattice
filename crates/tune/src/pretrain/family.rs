@@ -29,6 +29,8 @@ pub const FLAG_NUM: u64 = 4;
 /// Denominator of the share of the smaller sequence set that flags a pair.
 pub const FLAG_DEN: u64 = 5;
 
+const MAX_CANDIDATES: usize = 4_000_000;
+
 /// One cleaned document and the link keys its review recorded.
 #[derive(Debug, Clone, Copy)]
 pub struct Document<'a> {
@@ -54,6 +56,12 @@ pub enum FamilyError {
     /// A name that is no document of the set.
     #[error("no document is named {0:?}")]
     UnknownDocument(String),
+    /// The screen would have to verify too many distinct candidate pairs.
+    #[error("the near-copy screen exceeds its candidate pair limit")]
+    PairLimit,
+    /// No encoded document represents an excluded document.
+    #[error("excluded document {0:?} has no encoded representative")]
+    NoRepresentative(String),
     /// A flagged pair has no review decision.
     #[error("the flagged pair {0:?} and {1:?} has no review decision")]
     Unreviewed(String, String),
@@ -156,8 +164,17 @@ pub struct Families {
 
 /// Find the exact duplicate sets, flag near copies among the kept texts and list
 /// the kept texts shorter than one sequence. The result does not depend on the
-/// order of `documents`.
+/// order of `documents`. At most four million distinct candidate pairs may
+/// undergo exact intersection. Each counts once, even if it matches several
+/// prefix sequences or falls below the flag threshold.
 pub fn screen(documents: &[Document<'_>]) -> Result<Screen, FamilyError> {
+    screen_with_limit(documents, MAX_CANDIDATES)
+}
+
+fn screen_with_limit(
+    documents: &[Document<'_>],
+    mut remaining: usize,
+) -> Result<Screen, FamilyError> {
     check_ids(documents)?;
     let mut by_text: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for document in documents {
@@ -186,7 +203,8 @@ pub fn screen(documents: &[Document<'_>]) -> Result<Screen, FamilyError> {
         .collect();
     ordered.sort_by_key(|document| document.id);
     let mut short = Vec::new();
-    let mut sets: Vec<(&str, BTreeSet<String>)> = Vec::new();
+    let mut sets = Vec::new();
+    let mut holders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for document in ordered {
         let words: Vec<String> = document
             .text
@@ -197,41 +215,66 @@ pub fn screen(documents: &[Document<'_>]) -> Result<Screen, FamilyError> {
             short.push(document.id.to_owned());
             continue;
         }
-        let set = words
-            .windows(SEQUENCE_WORDS)
-            .map(|window| window.join(" "))
-            .collect();
-        sets.push((document.id, set));
+        let index = sets.len();
+        let mut size = 0usize;
+        for window in words.windows(SEQUENCE_WORDS) {
+            let list = holders.entry(window.join(" ")).or_default();
+            if list.last() != Some(&index) {
+                list.push(index);
+                size += 1;
+            }
+        }
+        sets.push((document.id, size, Vec::new()));
     }
 
-    let mut holders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, (_, set)) in sets.iter().enumerate() {
-        for sequence in set {
-            holders.entry(sequence.as_str()).or_default().push(index);
+    // The stable sort preserves byte order for equal frequencies. Singletons
+    // come first and never match, but still contribute to each full set size.
+    let mut lists: Vec<_> = holders
+        .into_values()
+        .filter(|list| list.len() > 1)
+        .collect();
+    lists.sort_by_key(Vec::len);
+    for (rank, list) in lists.iter().enumerate() {
+        for &index in list {
+            sets[index].2.push(rank);
         }
     }
-    let mut shared: BTreeMap<(usize, usize), u64> = BTreeMap::new();
-    for list in holders.values() {
-        for (position, &a) in list.iter().enumerate() {
-            for &b in &list[position + 1..] {
-                *shared.entry((a, b)).or_default() += 1;
+
+    let mut near = Vec::new();
+    let mut seen = vec![sets.len(); sets.len()];
+    for (a, (_, size, ranks)) in sets.iter().enumerate() {
+        let required =
+            (*size as u128 * u128::from(FLAG_NUM)).div_ceil(u128::from(FLAG_DEN)) as usize;
+        if ranks.len() < required {
+            continue;
+        }
+        // The suffix holds only required - 1 possible matches. Probe the smaller
+        // prefix against the entire larger set, breaking equal sizes by ID.
+        let prefix = ranks.len() - required + 1;
+        for &rank in &ranks[..prefix] {
+            for &b in &lists[rank] {
+                let (_, other_size, other) = &sets[b];
+                if (size, a) >= (other_size, b) || seen[b] == a {
+                    continue;
+                }
+                seen[b] = a;
+                remaining = remaining.checked_sub(1).ok_or(FamilyError::PairLimit)?;
+                let shared = ranks
+                    .iter()
+                    .filter(|key| other.binary_search(key).is_ok())
+                    .count();
+                if shared >= required {
+                    near.push(NearPair {
+                        first: sets[a.min(b)].0.to_owned(),
+                        second: sets[a.max(b)].0.to_owned(),
+                        shared: shared as u64,
+                        smaller: *size as u64,
+                    });
+                }
             }
         }
     }
-    let mut near = Vec::new();
-    for ((a, b), count) in shared {
-        let (first, first_set) = &sets[a];
-        let (second, second_set) = &sets[b];
-        let smaller = first_set.len().min(second_set.len()) as u64;
-        if u128::from(count) * u128::from(FLAG_DEN) >= u128::from(FLAG_NUM) * u128::from(smaller) {
-            near.push(NearPair {
-                first: (*first).to_owned(),
-                second: (*second).to_owned(),
-                shared: count,
-                smaller,
-            });
-        }
-    }
+    near.sort_unstable_by(|x, y| (&x.first, &x.second).cmp(&(&y.first, &y.second)));
     Ok(Screen {
         duplicates,
         near,
@@ -242,7 +285,8 @@ pub fn screen(documents: &[Document<'_>]) -> Result<Screen, FamilyError> {
 /// Join `documents` into families by shared link keys, exact duplicates and the
 /// near pairs `reviews` keep together. Every pair `found` flagged needs exactly one
 /// decision in `reviews`; a decision for an unflagged pair, or a second decision
-/// for one pair, is refused.
+/// for one pair, is refused. Following the exclusions of any dropped document
+/// must reach an encoded document.
 pub fn families(
     documents: &[Document<'_>],
     found: &Screen,
@@ -274,14 +318,12 @@ pub fn families(
             }
         }
     }
-    let mut out = BTreeSet::new();
     let mut stands_for: Vec<Vec<usize>> = vec![Vec::new(); ordered.len()];
     for set in &found.duplicates {
         let kept = lookup(&set.kept)?;
         for dropped in &set.dropped {
             let dropped = lookup(dropped)?;
             union.join(kept, dropped);
-            out.insert(dropped);
             stands_for[dropped].push(kept);
         }
     }
@@ -314,7 +356,6 @@ pub fn families(
             None => union.join(a, b),
             Some(name) if name == pair.0 || name == pair.1 => {
                 let (gone, other) = if name == pair.0 { (a, b) } else { (b, a) };
-                out.insert(gone);
                 stands_for[gone].push(other);
             }
             Some(name) => return Err(FamilyError::BadExclusion(name.to_owned())),
@@ -329,13 +370,18 @@ pub fn families(
 
     let mut groups: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for (position, document) in ordered.iter().enumerate() {
-        let members = groups.entry(union.find(position)).or_default();
-        if !out.contains(&position) {
-            members.push(document.id.to_owned());
+        if stands_for[position].is_empty() {
+            groups
+                .entry(union.find(position))
+                .or_default()
+                .push(document.id.to_owned());
         }
     }
     let mut ties: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for &position in &out {
+    for (position, edges) in stands_for.iter().enumerate() {
+        if edges.is_empty() {
+            continue;
+        }
         let mut reached = BTreeSet::from([position]);
         let mut pending = vec![position];
         while let Some(node) = pending.pop() {
@@ -345,28 +391,30 @@ pub fn families(
                 }
             }
         }
-        let mut names: Vec<String> = reached
+        // A shared author can give a cycle a family name without retaining its text.
+        if !reached.iter().any(|&node| stands_for[node].is_empty()) {
+            return Err(FamilyError::NoRepresentative(
+                ordered[position].id.to_owned(),
+            ));
+        }
+        let names = reached
             .into_iter()
             .map(|node| union.find(node))
-            .filter(|root| groups.get(root).is_some_and(|members| !members.is_empty()))
+            .filter(|root| groups.contains_key(root))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .map(|root| ordered[root].id.to_owned())
             .collect();
-        names.sort_unstable();
-        names.dedup();
         ties.insert(ordered[position].id.to_owned(), names);
     }
     let families = groups
         .into_iter()
-        .filter(|(_, members)| !members.is_empty())
         .map(|(root, members)| Family {
             name: ordered[root].id.to_owned(),
             members,
         })
         .collect();
-    let excluded = out
-        .into_iter()
-        .map(|position| ordered[position].id.to_owned())
-        .collect();
+    let excluded = ties.keys().cloned().collect();
     Ok(Families {
         families,
         excluded,
@@ -378,7 +426,8 @@ pub fn families(
 /// family lies in one split, every encoded document has a split, the table names
 /// nothing else, and no family a document in `probed` stands for is test text. An
 /// excluded document stands for the families in [`Families::ties`]; a probed name
-/// that is no document of the set is refused.
+/// that is no document of the set is refused. Every excluded document must
+/// stand for at least one family with an encoded member.
 pub fn check_split_table(
     families: &Families,
     splits: &BTreeMap<&str, Split>,
@@ -388,6 +437,14 @@ pub fn check_split_table(
     for family in &families.families {
         for member in &family.members {
             family_of.insert(member.as_str(), family.name.as_str());
+        }
+    }
+    let live: BTreeSet<_> = family_of.values().copied().collect();
+    for id in &families.excluded {
+        if !families.ties.get(id).is_some_and(|names| {
+            !names.is_empty() && names.iter().all(|name| live.contains(name.as_str()))
+        }) {
+            return Err(FamilyError::NoRepresentative(id.clone()));
         }
     }
     let mut probed_families: BTreeSet<&str> = BTreeSet::new();
@@ -400,7 +457,6 @@ pub fn check_split_table(
             return Err(FamilyError::UnknownDocument(id.to_owned()));
         }
     }
-    let mut seen = BTreeSet::new();
     for family in &families.families {
         let mut first: Option<Split> = None;
         let was_probed = probed_families.contains(family.name.as_str());
@@ -408,7 +464,6 @@ pub fn check_split_table(
             let split = *splits
                 .get(member.as_str())
                 .ok_or_else(|| FamilyError::Unassigned(member.clone()))?;
-            seen.insert(member.as_str());
             match first {
                 None => first = Some(split),
                 Some(earlier) if earlier != split => {
@@ -425,7 +480,7 @@ pub fn check_split_table(
             return Err(FamilyError::ProbedInTest(family.name.clone()));
         }
     }
-    if let Some(extra) = splits.keys().find(|id| !seen.contains(*id)) {
+    if let Some(extra) = splits.keys().find(|id| !family_of.contains_key(*id)) {
         return Err(FamilyError::NotAMember((*extra).to_owned()));
     }
     Ok(())
