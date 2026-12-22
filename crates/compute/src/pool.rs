@@ -453,6 +453,61 @@ pub fn cls_pool(hidden_states: &[f32], seq_len: usize, hidden_size: usize) -> Ve
     hidden_states[..hidden_size].to_vec()
 }
 
+/// Outcome of ordered L2 normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L2Outcome {
+    /// Divided by the positive L2 norm.
+    Normalized,
+    /// All elements were zero, or the vector was empty. No bits were changed.
+    Zero,
+}
+
+/// The first non-finite input to ordered L2 normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonFiniteElement {
+    /// Zero-based position in the input slice.
+    pub index: usize,
+}
+
+impl std::fmt::Display for NonFiniteElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "non-finite element at index {}", self.index)
+    }
+}
+
+impl std::error::Error for NonFiniteElement {}
+
+/// Normalizes in place using the `l2-ordered-f64-v1` procedure.
+///
+/// Widen each element to binary64, square it and add it to a binary64 sum in
+/// increasing index order. Take the square root in binary64. Divide each
+/// original element by this norm in binary64. The quotient is rounded to
+/// binary64, then converted to binary32.
+///
+/// A zero norm leaves the input unchanged, including the signs of zeros.
+///
+/// # Errors
+///
+/// Returns the first non-finite element's index and leaves the input unchanged.
+pub fn l2_normalize_ordered(vector: &mut [f32]) -> Result<L2Outcome, NonFiniteElement> {
+    let mut sum = 0.0_f64;
+    for (index, &value) in vector.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(NonFiniteElement { index });
+        }
+        let x = f64::from(value);
+        sum += x * x;
+    }
+    if sum == 0.0 {
+        return Ok(L2Outcome::Zero);
+    }
+    let norm = sum.sqrt();
+    for value in vector {
+        *value = (f64::from(*value) / norm) as f32;
+    }
+    Ok(L2Outcome::Normalized)
+}
+
 /// **Unstable**: internal normalization kernel; SIMD dispatch may change.
 ///
 /// Dispatches to SIMD (NEON/AVX2) for both the dot-product norm computation
@@ -702,5 +757,7 @@ unsafe fn hsum_m256_local(v: std::arch::x86_64::__m256) -> f32 {
     _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
 }
 
+#[cfg(test)]
+mod ordered_tests;
 #[cfg(test)]
 mod tests;
