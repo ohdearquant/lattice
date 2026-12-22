@@ -230,23 +230,28 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Exactly 64 lowercase hex digits as 32 bytes.
 pub fn unhex32(text: &str) -> Option<[u8; 32]> {
+    unhex(text)
+}
+
+/// Exactly `2N` lowercase hex digits.
+pub(super) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let digit = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
         _ => None,
     };
     let raw = text.as_bytes();
-    if raw.len() != 64 {
+    if raw.len() != 2 * N {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     for (slot, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
         *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
     }
     Some(out)
 }
 
-fn push_string(out: &mut String, value: &str) {
+pub(super) fn push_string(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
         match ch {
@@ -320,5 +325,6 @@ mod tests {
         assert_eq!(unhex32(&hex(&[0xab; 32])), Some([0xab; 32]));
         assert_eq!(unhex32(&hex(&[0xab; 32]).to_uppercase()), None);
         assert_eq!(unhex32(&hex(&[0xab; 31])), None);
+        assert_eq!(unhex32(&format!("{}g", "0".repeat(63))), None);
     }
 }
