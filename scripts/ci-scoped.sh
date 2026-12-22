@@ -8,8 +8,9 @@
 # Always run: fmt, the fmt-coverage lint and the doc lint (cheap, repo-wide).
 # Scoped by scripts/affected_packages.py: clippy and tests run on the packages
 # that own a changed file plus their workspace dependents; the lattice-inference
-# source-contract tests run whenever anything builds; the tokenizer parity gate
-# runs when lattice-inference or lattice-embed is in scope. No release build.
+# source-contract tests run whenever anything builds. Check pretraining when
+# lattice-tune is in scope and tokenizer parity for lattice-inference or
+# lattice-embed. No release build.
 set -e
 
 base=${1:?usage: scripts/ci-scoped.sh <base> [<head>]}
@@ -56,6 +57,21 @@ in_scope() {
     case " $scope " in *" -p $1 "*) return 0 ;; esac
     return 1
 }
+
+if in_scope lattice-tune; then
+    echo "=== Pretraining ==="
+    cargo clippy --locked -p lattice-tune --all-targets --features pretrain,safetensors -- -D warnings
+    # A successful test command can still match zero tests. Check only its own summary.
+    pretrain_log=$(cargo test --locked -p lattice-tune --lib --features pretrain,safetensors pretrain::) || {
+        printf '%s\n' "$pretrain_log"
+        exit 1
+    }
+    printf '%s\n' "$pretrain_log"
+    if ! printf '%s\n' "$pretrain_log" | grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;'; then
+        echo "Pretraining gate: no passing pretrain:: tests" >&2
+        exit 1
+    fi
+fi
 
 if ! in_scope lattice-inference; then
     echo "=== Source Contract Tests ==="
