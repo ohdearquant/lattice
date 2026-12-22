@@ -4,6 +4,7 @@ use crate::pretrain::model::tests::{A1, shape};
 use crate::pretrain::sampler::{BoundSampler, PackedSampler};
 use crate::pretrain::shard::{ShardReader, ShardSpec, ShardWriter};
 use crate::pretrain::trainer::StepReport;
+use crate::pretrain::trainer::tests::{config, state};
 use lattice_backward::seq::Tile;
 
 const TOKENIZER: &[u8] = b"{\"model\":{\"type\":\"BPE\"}}\n";
@@ -41,22 +42,6 @@ fn fixture(dir: &Path) -> Vec<ShardReader> {
 
 /// Groups of 2 over epochs of 3 windows and a budget of 26 labels: 9 windows in
 /// updates of 2, 1, 2, 1, 2, 1, the last window scoring 2 of its 3 labels.
-fn config() -> TrainConfig {
-    TrainConfig {
-        group: 2,
-        budget: 26,
-        warmup: 1,
-        peak_lr: 0.01,
-        final_lr: 0.001,
-        beta1: 0.9,
-        beta2: 0.95,
-        eps: 1e-8,
-        weight_decay: 0.1,
-        clip: 0.05,
-        tile: Tile { rows: 2, cols: 5 },
-    }
-}
-
 fn plan() -> ExecutionPlan {
     ExecutionPlan {
         source_revision: "0123456789abcdef0123456789abcdef01234567".to_owned(),
@@ -94,7 +79,7 @@ fn identity(
 }
 
 fn small_run(split: &[ShardReader]) -> RunIdentity {
-    identity(split, SHAPE, config(), 4, 3)
+    identity(split, SHAPE, config(2, 26), 4, 3)
 }
 
 fn start<'a, const S: usize>(
@@ -139,20 +124,6 @@ fn advance<const S: usize>(
         }
     }
     reports
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|value| value.to_bits()).collect()
-}
-
-fn state(optimizer: &FlatAdamW) -> (Vec<u32>, Vec<u32>, Vec<u32>, u64) {
-    let (m, v) = optimizer.moments();
-    (
-        bits(optimizer.params()),
-        bits(m),
-        bits(v),
-        optimizer.completed_steps(),
-    )
 }
 
 fn save<const S: usize>(

@@ -408,4 +408,4 @@ pub(super) fn targets_and_mask(ids: &[u32], quota: u64) -> (Vec<u32>, Vec<bool>)
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
