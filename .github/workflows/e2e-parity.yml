@@ -369,19 +369,11 @@ jobs:
       # after a 2-week clean streak: 89/89 executed main-branch runs green,
       # 2026-07-04 through 2026-07-15, zero reds of any kind).
       #
-      # RATCHET, not full-parity certification: scripts/e2e_parity_check.py
-      # carries a deliberate, content-anchored waiver (METAL_EXPECTED_DIVERGENCE)
-      # for the long-prefill prompt, where Metal deterministically diverges from
-      # HF at the first token (open issue #535). What this required step certifies
-      # is therefore: Metal dispatch path-proof, binary health, and greedy token
-      # parity on every prompt EXCEPT the #535-waived one. Any divergence on any
-      # NON-WAIVED prompt fails closed; the waiver is keyed by prompt content, so
-      # the entire waived prompt — including a different or new divergence on it —
-      # stays green while the entry exists. The waiver self-reports: if the waived
-      # prompt starts passing, the run prints XPASS and instructs a maintainer to
-      # delete the entry (advisory — nothing removes it automatically; see the
-      # METAL_EXPECTED_DIVERGENCE comment in the script). Do not read this gate
-      # as full Metal parity until #535 is fixed and the waiver removed.
+      # ADR-066 F2 requires Metal dispatch proof, binary health and agreement
+      # on all unwaived prompts. On the long merge_sort prefill, accumulation
+      # order can flip a near tie (#535, closed). METAL_EXPECTED_DIVERGENCE
+      # waives that entire prompt by content, including any new divergence.
+      # Both XPASS and KNOWN-DIVERGENT are observations outside the verdict.
       #
       # The CPU (qwen35_generate) path above cannot establish dispatch. This step exists
       # to prove the Metal attention/KV dispatch helpers actually ran, not just
