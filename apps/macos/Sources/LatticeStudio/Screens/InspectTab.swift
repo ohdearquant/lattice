@@ -1,14 +1,6 @@
 import SwiftUI
 import AppKit
 
-// MARK: - Inspect verb tab
-//
-// The architecture readout for the working model: format, dtype, params, and the full
-// transformer geometry (hidden, FFN, heads, KV heads, GDN heads, context, vocab) as a grid of
-// ReadoutWells. Missing geometry is omitted and an unproven config dtype is marked unknown.
-// Extracted from the retired ModelsScreen inspector so the geometry readout
-// survives the redesign.
-
 private let inspectByteFormatter: ByteCountFormatter = {
     let f = ByteCountFormatter()
     f.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
@@ -21,33 +13,104 @@ struct InspectTab: View {
 
     var body: some View {
         if let model = store.targetModel {
-            ScrollView {
-                VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                    header(model)
-                    if model.format == .inkling { inkling(model.loop) }
-                    wellGrid(model)
-                    revealRow(model)
-                }
-                .padding(Theme.Space.xl)
-                .frame(maxWidth: Theme.Space.dataMaxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            ModelInspection(model: model)
+                .id(model.id)
+                .id(model.format.rawValue)
         } else {
             emptyState
         }
     }
 
-    private func header(_ model: ModelInfo) -> some View {
-        HStack(spacing: Theme.Space.sm) {
-            Text(model.isEmbedding ? "Embedding model" : "Architecture")
+    private var emptyState: some View {
+        VStack(spacing: Theme.Space.md) {
+            Spacer()
+            Text("NO MODEL SELECTED")
                 .font(Theme.Fonts.sectionLabel)
                 .textCase(.uppercase)
                 .tracking(Theme.Space.labelTracking)
                 .foregroundStyle(Theme.Palette.textTertiary)
+            Text("Pick a model in the sidebar to inspect its architecture.")
+                .font(Theme.Fonts.caption)
+                .foregroundStyle(Theme.Palette.textTertiary)
             Spacer()
-            if model.format.isQuantized {
-                GatePill(.pass, label: model.format.badge)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct ModelInspection: View {
+    let model: ModelInfo
+    @State private var quality: Q4Quality?
+    @State private var reload = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.lg) {
+                HStack {
+                    Text(model.isEmbedding ? "Embedding model" : "Architecture").instrumentLabel()
+                    Spacer()
+                    if model.format.isQuantized {
+                        Button("Reload record", systemImage: "arrow.clockwise") { reload.toggle() }
+                            .buttonStyle(.borderless)
+                            .disabled(quality == nil)
+                    }
+                }
+                if model.format == .inkling { inkling(model.loop) }
+                if model.format.isQuantized { qualitySection.font(.callout) }
+                wellGrid(model)
+                revealRow(model)
             }
+            .padding(Theme.Space.xl)
+            .frame(maxWidth: Theme.Space.dataMaxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .task(id: reload) {
+            guard model.format.isQuantized else { return }
+            quality = nil
+            let directory = model.path
+            let result = await Task.detached(priority: .utility) { Q4Quality.read(in: directory) }.value
+            if !Task.isCancelled { quality = result }
+        }
+    }
+
+    private var storageFormat: String {
+        guard model.format.isQuantized else { return model.format.rawValue }
+        switch quality {
+        case .unmeasured?, .measured?: return ModelFormat.quarot.rawValue
+        default: return ModelFormat.q4.rawValue
+        }
+    }
+
+    @ViewBuilder
+    private var qualitySection: some View {
+        switch quality {
+        case nil:
+            Text("Reading the quantization record…")
+        case .unavailable?:
+            Text("Can’t verify the comparison. Check quantize_index.json in this folder.")
+        case .plain?:
+            Text("Plain Q4 is the baseline. Select a QuaRot copy to see its recorded comparison.")
+        case .unmeasured?:
+            Text("QuaRot Q4 · No perplexity comparison recorded. Conversion alone can’t establish quality.")
+        case let .measured(gate)?:
+            let (plain, rotated) = gate.scores
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                HStack {
+                    Text("Recorded perplexity").font(Theme.Fonts.bodyStrong)
+                    Spacer()
+                    GatePill(gate.passed ? .pass : .fail, label: gate.passed ? "Below limit" : "At or above limit")
+                }
+                HStack(spacing: Theme.Space.md) {
+                    ReadoutWell(label: "PLAIN Q4", value: plain, minHeight: 56)
+                    ReadoutWell(label: "QUAROT Q4", value: rotated, minHeight: 56)
+                }
+                .accessibilityElement(children: .combine)
+                Text(gate.changeSummary)
+                    .monospacedDigit()
+                Text("Lower perplexity means better next-token predictions on this sample. The scores come from the saved record.")
+                    .foregroundStyle(Theme.Palette.inkDim)
+            }
+            .textSelection(.enabled)
         }
     }
 
@@ -81,13 +144,10 @@ struct InspectTab: View {
                 count: 3),
             spacing: Theme.Space.md
         ) {
-            ForEach(wells, id: \.label) { well in
-                ReadoutWell(label: well.label, value: well.value, unit: well.unit, minHeight: 56)
-            }
+            ForEach(wells, id: \.label) { $0 }
         }
     }
 
-    @ViewBuilder
     private func revealRow(_ model: ModelInfo) -> some View {
         HStack(spacing: Theme.Space.sm) {
             Text(model.path.path)
@@ -106,55 +166,48 @@ struct InspectTab: View {
         .padding(.top, Theme.Space.xs)
     }
 
-    private var emptyState: some View {
-        VStack(spacing: Theme.Space.md) {
-            Spacer()
-            Text("NO MODEL SELECTED")
-                .font(Theme.Fonts.sectionLabel)
-                .textCase(.uppercase)
-                .tracking(Theme.Space.labelTracking)
-                .foregroundStyle(Theme.Palette.textTertiary)
-            Text("Pick a model in the sidebar to inspect its architecture.")
-                .font(Theme.Fonts.caption)
-                .foregroundStyle(Theme.Palette.textTertiary)
-            Spacer()
+    private func modelWells(for model: ModelInfo) -> [ReadoutWell] {
+        func well(_ label: String, _ value: String) -> ReadoutWell {
+            ReadoutWell(label: label, value: value, minHeight: 56)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    // MARK: Well specs (omit missing geometry)
-
-    private struct WellSpec {
-        let label: String
-        let value: String
-        let unit: String
-        init(_ label: String, _ value: String, _ unit: String = "") {
-            self.label = label; self.value = value; self.unit = unit
-        }
-    }
-
-    private func modelWells(for model: ModelInfo) -> [WellSpec] {
         var ws = [
-            WellSpec("FORMAT", model.format.rawValue),
-            WellSpec("SIZE", inspectByteFormatter.string(fromByteCount: model.sizeBytes)),
-            WellSpec("FILES", "\(model.fileCount)"),
-            WellSpec("CONFIG DTYPE", model.dtype),
+            well("FORMAT", storageFormat),
+            well("SIZE", inspectByteFormatter.string(fromByteCount: model.sizeBytes)),
+            well("FILES", "\(model.fileCount)"),
+            well("CONFIG DTYPE", model.dtype),
         ]
-        if let params = model.params { ws.append(WellSpec("PARAMS", params)) }
-        if let hidden = model.hidden { ws.append(WellSpec("HIDDEN", "\(hidden)")) }
-        if let ffn = model.intermediateSize { ws.append(WellSpec("FFN", "\(ffn)")) }
-        if let vocab = model.vocab { ws.append(WellSpec("VOCAB", "\(vocab)")) }
-        if let ctx = model.contextLength { ws.append(WellSpec("CTX", "\(ctx)")) }
-        if let h = model.attnHeads { ws.append(WellSpec("HEADS", "\(h)")) }
-        if let kv = model.kvHeads { ws.append(WellSpec("KV HEADS", "\(kv)")) }
-        if let hd = model.headDim { ws.append(WellSpec("HEAD DIM", "\(hd)")) }
+        if let params = model.params { ws.append(well("PARAMS", params)) }
+        if let hidden = model.hidden { ws.append(well("HIDDEN", "\(hidden)")) }
+        if let ffn = model.intermediateSize { ws.append(well("FFN", "\(ffn)")) }
+        if let vocab = model.vocab { ws.append(well("VOCAB", "\(vocab)")) }
+        if let ctx = model.contextLength { ws.append(well("CTX", "\(ctx)")) }
+        if let h = model.attnHeads { ws.append(well("HEADS", "\(h)")) }
+        if let kv = model.kvHeads { ws.append(well("KV HEADS", "\(kv)")) }
+        if let hd = model.headDim { ws.append(well("HEAD DIM", "\(hd)")) }
         if model.gdnKeyHeads != nil || model.gdnValueHeads != nil {
             let k = model.gdnKeyHeads.map(String.init) ?? "—"
             let v = model.gdnValueHeads.map(String.init) ?? "—"
-            ws.append(WellSpec("GDN HEADS", "\(k)/\(v)"))
+            ws.append(well("GDN HEADS", "\(k)/\(v)"))
         }
-        if let layers = model.layerSummary { ws.append(WellSpec("LAYERS", layers)) }
-        ws.append(WellSpec("TOKENIZER", model.hasTokenizer ? "yes" : "—"))
+        if let layers = model.layerSummary { ws.append(well("LAYERS", layers)) }
+        ws.append(well("TOKENIZER", model.hasTokenizer ? "yes" : "—"))
         return ws
+    }
+}
+
+extension Q4Quality.Comparison {
+    var scores: (String, String) { displayPair(unrotatedPpl, quarotPpl) }
+
+    var changeSummary: String {
+        let (change, limit) = displayPair(delta, deltaThreshold)
+        return "Change \(delta > 0 ? "+" : "")\(change) · Passes below \(limit)"
+    }
+
+    private func displayPair(_ a: Double, _ b: Double) -> (String, String) {
+        let left = a.formatted(.number.precision(.significantDigits(1...6)))
+        let right = b.formatted(.number.precision(.significantDigits(1...6)))
+        // Rounded values must never turn a strict inequality into an apparent tie.
+        if a != b && left == right { return (String(a), String(b)) }
+        return (left, right)
     }
 }

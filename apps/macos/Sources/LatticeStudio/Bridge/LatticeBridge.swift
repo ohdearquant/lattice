@@ -78,6 +78,82 @@ struct LaunchSpec {
     }
 }
 
+enum Q4Quality: Equatable, Sendable {
+    case unavailable, plain, unmeasured
+    case measured(Comparison)
+
+    struct Comparison: Decodable, Equatable, Sendable {
+        let unrotatedPpl, quarotPpl, delta, deltaThreshold: Double
+
+        var passed: Bool { delta < deltaThreshold }
+
+        enum CodingKeys: String, CodingKey {
+            case unrotatedPpl = "unrotated_ppl", quarotPpl = "quarot_ppl"
+            case delta, deltaThreshold = "delta_threshold"
+        }
+    }
+
+    private struct Tensor: Decodable {
+        let name, file: String
+        let quantized: Bool
+        let shape: [UInt]
+        let numel: UInt
+
+        var consistent: Bool {
+            guard !name.isEmpty, !file.contains("/"), !file.contains("\0"),
+                  quantized ? file.hasSuffix(".q4") : file.hasSuffix(".f16") || file.hasSuffix(".f32") else { return false }
+            var remaining = numel
+            for size in shape {
+                guard size > 0, remaining.isMultiple(of: size) else { return false }
+                remaining /= size
+            }
+            return remaining == 1
+        }
+    }
+
+    private struct Index: Decodable {
+        let quarotSeed: UInt64
+        let tensors: [Tensor]
+        let promotion: Promotion?
+
+        enum CodingKeys: String, CodingKey {
+            case quarotSeed = "quarot_seed", tensors, promotion
+        }
+    }
+
+    private struct Promotion: Decodable {
+        let state, reason: String
+        let pplGate: Comparison?
+
+        enum CodingKeys: String, CodingKey {
+            case state, reason, pplGate = "ppl_gate"
+        }
+    }
+
+    static func read(in directory: URL) -> Self {
+        let index = directory.appendingPathComponent("quantize_index.json")
+        guard let data = LatticeBridge.readJSONData(index) else { return .unavailable }
+        func hasQ4(_ tensors: [Tensor]) -> Bool {
+            tensors.contains(where: \.quantized) && tensors.allSatisfy(\.consistent)
+        }
+        let decoder = JSONDecoder()
+        if let entries = try? decoder.decode([Tensor].self, from: data) {
+            return hasQ4(entries) ? .plain : .unavailable
+        }
+        guard let model = try? decoder.decode(Index.self, from: data), hasQ4(model.tensors) else { return .unavailable }
+        guard let record = model.promotion else { return .unmeasured }
+        guard !record.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .unavailable }
+        guard let gate = record.pplGate else {
+            return record.state == "unpromoted" ? .unmeasured : .unavailable
+        }
+        guard [gate.unrotatedPpl, gate.quarotPpl, gate.delta, gate.deltaThreshold].allSatisfy(\.isFinite),
+              gate.unrotatedPpl > 0, gate.quarotPpl > 0,
+              gate.delta == gate.quarotPpl - gate.unrotatedPpl,
+              record.state == (gate.passed ? "promoted" : "rejected") else { return .unavailable }
+        return .measured(gate)
+    }
+}
+
 enum LatticeBridge {
 
     // MARK: Path resolution
@@ -488,12 +564,17 @@ enum LatticeBridge {
     }
 
     static func readJSON(_ url: URL) -> Any? {
+        guard let data = readJSONData(url) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    fileprivate static func readJSONData(_ url: URL) -> Data? {
         guard isFile(url) else { return nil }
         guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? file.close() }
         let limit = 8 * 1024 * 1024
         guard let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
-        return try? JSONSerialization.jsonObject(with: data)
+        return data
     }
 
     /// "qwen3.5-0.8b" -> "0.8B". Catches B/M suffix with optional decimal.
