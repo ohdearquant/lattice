@@ -31,6 +31,12 @@ Propose the preset’s ε=1e−6, θ=10⁷ and rotary fraction ¼ (16 of 64). In
 
 **D11.** Use one window per logical position chunk and fixed index tiles for other sums. Sum sequentially within chunks, then fold partials in index order. Preserve individual partials across microbatch boundaries. Sort scatter by (ID, ordinal, position). Pin strict GEMM and reduction order independently of worker count. Keep residuals, log-sum-exp, softmax, norm and other training reductions, gradients, masters and moments f32. Allow BF16 GEMM inputs only after ADR-115, accumulating in f32.
 
+**Amendment 1 (2026-12-21). Global gradient clipping.** The one exception to the f32 reduction rule is the global gradient norm in [ADR-113](ADR-113-adamw-schedule.md). A finite f32 gradient can overflow when squared in f32. After token averaging and before the moment update, visit each physical scalar once in ascending flat offset order (tensor names in byte order, tied weights once). Convert each f32 gradient to f64, square it, and add the product to one f64 sum starting at zero. Use separate multiply and add operations in that order, with no partial sums or reassociation. Return the f64 square root r before clipping. Reject a nonfinite gradient, norm or limit, or a nonpositive limit C, before changing the plane.
+
+If r > C, form f64(C)/r once in f64. Multiply each widened gradient by this scale in f64 and round once to f32. Otherwise leave the plane unchanged. This exception leaves model normalization, gradients in storage, masters and moments in f32.
+
+For the f32 plane [1, 3] and C = 1, require pre-clip norm bits `0x40094c583ada5b53` (f64) and clipped bits `[0x3ea1e89b, 0x3f72dce9]` (f32). Rounding the norm and scale to f32 before multiplication gives `0x3f72dce8` for the second scalar and must fail the check. For two copies of `f32::MAX` and C = 1, require norm bits `0x47f6a09e4fde9d66` and clipped bits `0x3f3504f3` for each scalar.
+
 ### Alternatives Considered
 
 | Alternative       | Pros           | Cons                       | Why Not             |
