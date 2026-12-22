@@ -124,7 +124,7 @@ impl ModelShape {
             .checked_mul(b.head_dim)
             .ok_or(SeqError::Overflow)?;
         let q_gate = q_dim.checked_mul(2).ok_or(SeqError::Overflow)?;
-        let shapes: [(Vec<usize>, DecayGroup); 11] = [
+        let shapes: [(Vec<usize>, DecayGroup); BLOCK_TENSORS.len()] = [
             (vec![b.dim], DecayGroup::NoDecay),
             (vec![q_gate, b.dim], DecayGroup::Decay),
             (vec![kv_dim, b.dim], DecayGroup::Decay),
@@ -172,7 +172,7 @@ pub struct PretrainModel {
     rope: RopeTable,
     embed: Range<usize>,
     final_norm: Range<usize>,
-    blocks: Vec<[Range<usize>; 11]>,
+    blocks: Vec<[Range<usize>; BLOCK_TENSORS.len()]>,
 }
 
 struct Forward<'p> {
@@ -204,7 +204,7 @@ impl PretrainModel {
         let final_norm = find(FINAL_NORM)?;
         let mut blocks = Vec::with_capacity(shape.layers);
         for layer in 0..shape.layers {
-            let mut ranges: [Range<usize>; 11] = Default::default();
+            let mut ranges: [Range<usize>; BLOCK_TENSORS.len()] = Default::default();
             for (range, suffix) in ranges.iter_mut().zip(BLOCK_TENSORS) {
                 *range = find(&block_name(layer, suffix))?;
             }
@@ -426,7 +426,7 @@ impl PretrainModel {
         for layer in (0..self.shape.layers).rev() {
             let (d_in, g) =
                 block_backward(&dx, &forward.caches[layer], &self.shape.block, &self.rope)?;
-            let parts = [
+            let parts: [_; BLOCK_TENSORS.len()] = [
                 &g.attn_norm,
                 &g.q_gate,
                 &g.k,
