@@ -4,7 +4,7 @@
 //! Each request is prepared with the functions the route calls
 //! (`serve::systemone::prepare_request` against the checkpoint's own
 //! `decider_config.json`, tokenizer and label table), then its rows are scored
-//! three ways, back to back:
+//! four ways, back to back.
 //!
 //!   shared   what the shared CPU host does: the request's common prefix is
 //!            prefilled once (`Qwen35Model::prefill_scoring_prefix`) when the
@@ -21,12 +21,8 @@
 //!            (`score_option_rows_after_prefix_with_cancel`) and any other row
 //!            scored alone, as the CPU runtime scores a request.
 //!
-//! The four arms of one request run adjacent in time, and their order rotates
-//! with the round, so slow drift lands on every arm. Every arm's logits are
-//! kept: each row's logits are compared across rounds bit for bit (is the arm
-//! run-to-run identical?), between `shared` and `perrow`, and between `shared`
-//! and `packed` (largest absolute difference, and rows whose chosen option
-//! differs).
+//! Require a finite logit per label in every rotating arm and bitwise agreement
+//! of both full-prompt controls. CHECK compares first maxima before calibration.
 //!
 //! The model is loaded at the window `lattice serve` serves by default
 //! (`from_safetensors_with_options` with `DEFAULT_SERVE_MAX_CONTEXT`, or the
@@ -66,13 +62,14 @@
 //!     start_unix_ms=<n>
 //!   CHECK req=<i> shared_identical=<0|1> perrow_identical=<0|1>
 //!     perrow2_identical=<0|1> perrow_vs_perrow2_identical=<0|1>
-//!     shared_vs_perrow_max_abs=<f, NaN when either arm gave a NaN logit>
+//!     shared_vs_perrow_max_abs=<f>
 //!     argmax_disagree=<rows that pick a different option under `shared` than
 //!     under `perrow`>/<rows> shared_bits=<hex> perrow_bits=<hex> (FNV-1a over
-//!     the logit bits of round 0, the untimed warmup, to compare two builds bit
-//!     for bit) packed_identical=<0|1> shared_vs_packed_max_abs=<f>
+//!     the logit bits of round 0, the untimed warmup, as a cross-build
+//!     fingerprint) packed_identical=<0|1> shared_vs_packed_max_abs=<f>
 //!     packed_argmax_disagree=<rows that pick a different option under `packed`
 //!     than under `shared`>/<rows> packed_bits=<hex>
+//!   PERROW req=<i> sha256_le=<SHA-256 of row-major little-endian f32 logits>
 //!   END requests=<n> rounds=<n>
 
 use std::path::{Path, PathBuf};
@@ -114,7 +111,9 @@ struct Request {
     rows: Vec<Row>,
 }
 
-type Logits = Vec<Vec<f32>>;
+#[path = "support/systemone_scores.rs"]
+mod systemone_scores;
+use systemone_scores::{Logits, compare, exact_rows, record, same_bits};
 
 fn env_usize(name: &str, default: usize) -> Result<usize, String> {
     match std::env::var(name) {
@@ -179,11 +178,11 @@ fn score_packed(
         .filter(|row| continues(row))
         .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
         .collect();
-    let mut packed = model
+    let packed = model
         .score_option_rows_after_prefix_with_cancel(prefix, &pairs, &mut || false)
         .map_err(|error| format!("packed rows: {error}"))?
-        .ok_or("packed rows: cancelled with no cancel check")?
-        .into_iter();
+        .ok_or("packed rows: cancelled with no cancel check")?;
+    let mut packed = exact_rows(packed, pairs.len())?.into_iter();
     rows.iter()
         .enumerate()
         .map(|(index, row)| {
@@ -202,26 +201,6 @@ fn score_packed(
         .collect()
 }
 
-fn bits(logits: &Logits) -> Vec<Vec<u32>> {
-    logits
-        .iter()
-        .map(|row| row.iter().map(|value| value.to_bits()).collect())
-        .collect()
-}
-
-fn max_abs(a: &Logits, b: &Logits) -> f32 {
-    a.iter()
-        .zip(b)
-        .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
-        .fold(0.0, |largest, difference| {
-            if largest.is_nan() || difference.is_nan() {
-                f32::NAN
-            } else {
-                largest.max(difference)
-            }
-        })
-}
-
 fn bits_hash(logits: &Logits) -> u64 {
     logits
         .iter()
@@ -230,13 +209,6 @@ fn bits_hash(logits: &Logits) -> u64 {
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
         })
-}
-
-fn argmax(row: &[f32]) -> Option<usize> {
-    row.iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(index, _)| index)
 }
 
 fn load_requests(
@@ -386,23 +358,27 @@ fn run() -> Result<(), String> {
             for order in 0..arms.len() {
                 let slot = (order + round + index) % arms.len();
                 let arm = arms[slot];
+                let context = |e: String| format!("round {round} req {index} {}: {e}", arm.name());
                 let start_unix_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_millis());
                 let started = Instant::now();
-                let logits = score(&model, &request.rows, arm)
-                    .map_err(|error| format!("req {index} {}: {error}", arm.name()))?;
+                let logits = score(&model, &request.rows, arm).map_err(context)?;
                 let ms = started.elapsed().as_secs_f64() * 1e3;
+                record(
+                    &mut first[index],
+                    &mut identical[index],
+                    slot,
+                    logits,
+                    request.rows.iter().map(|row| row.labels.len()),
+                )
+                .map_err(context)?;
                 if round > 0 {
                     println!(
                         "RESULT round={round} req={index} arm={} order={order} ms={ms:.3} \
                          start_unix_ms={start_unix_ms}",
                         arm.name()
                     );
-                }
-                match &first[index][slot] {
-                    Some(earlier) => identical[index][slot] &= bits(earlier) == bits(&logits),
-                    None => first[index][slot] = Some(logits),
                 }
             }
         }
@@ -411,16 +387,8 @@ fn run() -> Result<(), String> {
         let [Some(shared), Some(perrow), Some(perrow2), Some(packed)] = kept else {
             return Err(format!("req {index}: an arm kept no logits"));
         };
-        let disagree = shared
-            .iter()
-            .zip(perrow)
-            .filter(|(a, b)| argmax(a) != argmax(b))
-            .count();
-        let packed_disagree = shared
-            .iter()
-            .zip(packed)
-            .filter(|(a, b)| argmax(a) != argmax(b))
-            .count();
+        let (shared_vs_perrow, disagree) = compare(shared, perrow);
+        let (shared_vs_packed, packed_disagree) = compare(shared, packed);
         println!(
             "CHECK req={index} shared_identical={} perrow_identical={} perrow2_identical={} \
              perrow_vs_perrow2_identical={} shared_vs_perrow_max_abs={:e} \
@@ -430,15 +398,19 @@ fn run() -> Result<(), String> {
             u8::from(identical[index][0]),
             u8::from(identical[index][1]),
             u8::from(identical[index][2]),
-            u8::from(bits(perrow) == bits(perrow2)),
-            max_abs(shared, perrow),
+            u8::from(same_bits(perrow, perrow2)),
+            shared_vs_perrow,
             perrow.len(),
             bits_hash(shared),
             bits_hash(perrow),
             u8::from(identical[index][3]),
-            max_abs(shared, packed),
+            shared_vs_packed,
             packed.len(),
             bits_hash(packed),
+        );
+        println!(
+            "PERROW req={index} sha256_le={}",
+            systemone_scores::perrow_digest(perrow)
         );
     }
     println!("END requests={} rounds={rounds}", requests.len());
