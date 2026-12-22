@@ -23,12 +23,12 @@ extend-exclude = [
 # misspelling stays flagged everywhere else.
 # `ue8m0`: an unsigned-exponent scale format name (8 exponent bits, no mantissa) in the pinned DeepSeek-V4
 # checkpoint config fixture; the checker splits it into the word `ue`.
-# `caf.u.e9.`: a French word spelled with a Unicode escape for its final e-acute in a tokenizer pre-tokenization
-# test string; the checker reads the three letters before the escape as a misspelled word. Matches only that
-# escaped spelling.
+# `(?i)caf.u.[ce]9.`: a French word spelled with a Unicode escape for its final e-acute (lowercase or capital)
+# in tokenizer and pretraining test strings; the checker reads the three letters before the escape as a
+# misspelled word. Matches only that escaped spelling, in any letter case.
 # `</thi\nnk>`: a Studio chat test splits the `</think>` close tag with an escaped newline to check that a
 # broken tag is not read as a boundary; the checker reads `thi` as a misspelled word. Matches only that split tag.
-extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", 'caf.u.e9.', '</thi\\nnk>']
+extend-ignore-re = ["the aggragator interface for acceessing stuff", "ue8m0", '(?i)caf.u.[ce]9.', '</thi\\nnk>']
 
 [default.extend-words]
 # Domain vocabulary and established abbreviations, not misspellings:

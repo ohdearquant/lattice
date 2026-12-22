@@ -29,7 +29,7 @@ safetensors = ["dep:safetensors", "lattice-lora/safetensors"]
 inference-hook = ["dep:lattice-inference"]
 train-backward = ["dep:rayon", "dep:lattice-arch", "dep:lattice-inference", "lattice-inference/train-backward", "lattice-inference/f16", "safetensors", "serde"]
 # Full-parameter pre-training support (the `pretrain` module).
-pretrain = ["dep:memmap2", "dep:lattice-backward", "dep:lattice-weights"]
+pretrain = ["dep:memmap2", "dep:lattice-arch", "dep:lattice-backward", "dep:lattice-weights", "dep:serde_json"]
 # SQLite-backed model registry storage
 sqlite = ["dep:rusqlite", "serde"]
 # Online adapter-selector refit from preference feedback (experimental, bench-gated).
