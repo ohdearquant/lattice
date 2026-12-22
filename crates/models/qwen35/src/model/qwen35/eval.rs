@@ -278,19 +278,7 @@ impl Qwen35Model {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<OptionScores>, InferenceError> {
         self.check_option_scoring_input(prompt_ids, letter_ids)?;
-        let cfg = &self.config;
-        let gdn_geometry = qwen35_gdn_geometry(cfg)?;
-        let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
-            .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
-            .collect();
-        let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
-            prompt_ids,
-            &mut gdn_states,
-            &mut kv_cache,
-            should_cancel,
-        )?
-        else {
+        let Some(logits) = self.prefill_for_score_with_cancel(prompt_ids, should_cancel)? else {
             return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)

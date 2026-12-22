@@ -405,7 +405,7 @@ impl Qwen35Model {
         let logits = self.prefill_prompt_with_cancel(
             prompt_ids,
             gdn_states,
-            kv_cache,
+            Some(kv_cache),
             scratch,
             lora,
             &mut || false,
@@ -413,14 +413,13 @@ impl Qwen35Model {
         not_cancelled(logits)
     }
 
-    /// [`Self::prefill_prompt`], asking `should_cancel` before each layer.
-    /// `Ok(None)` means it returned true; `gdn_states` and `kv_cache` are then
-    /// partly advanced and must be discarded.
+    /// Ask `should_cancel` before each layer. Discard any partial state on cancellation.
+    /// With no cache, score from position zero and keep no keys or values.
     fn prefill_prompt_with_cancel(
         &self,
         prompt_ids: &[u32],
         gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
+        kv_cache: Option<&mut KvCache>,
         scratch: &mut PrefillScratch,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         should_cancel: &mut dyn FnMut() -> bool,
@@ -438,17 +437,13 @@ impl Qwen35Model {
         Ok(Some(self.last_position_logits(scratch, prompt_ids.len())))
     }
 
-    /// Run every layer of [`Self::prefill_prompt`] over the prompt, advancing
-    /// `gdn_states` and `kv_cache`, without the final projection.
-    ///
-    /// `should_cancel` is asked before each layer. Once it returns true the
-    /// prefill stops and returns `Ok(false)`, leaving `gdn_states` and
-    /// `kv_cache` partly advanced: the caller discards them.
+    /// Advance the recurrent state and any supplied cache, without projecting logits.
+    /// Cancellation leaves partial state that the caller must discard.
     fn prefill_layers(
         &self,
         prompt_ids: &[u32],
         gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
+        mut kv_cache: Option<&mut KvCache>,
         scratch: &mut PrefillScratch,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         should_cancel: &mut dyn FnMut() -> bool,
@@ -461,7 +456,6 @@ impl Qwen35Model {
             !prompt_ids.is_empty(),
             "prefill_prompt requires a non-empty prompt"
         );
-        let cached_len = kv_cache.seq_len;
         debug_assert_eq!(gdn_states.len(), cfg.num_linear_attention_layers());
 
         scratch.ensure_capacity(cfg, seq_len)?;
@@ -499,7 +493,13 @@ impl Qwen35Model {
                 }
                 AttentionWeights::Full(full_w) => {
                     self.prefill_full_attention_layer(
-                        full_w, full_idx, kv_cache, scratch, cached_len, seq_len, lora, layer_i,
+                        full_w,
+                        full_idx,
+                        kv_cache.as_deref_mut(),
+                        scratch,
+                        seq_len,
+                        lora,
+                        layer_i,
                     );
                     full_idx += 1;
                 }
@@ -507,7 +507,9 @@ impl Qwen35Model {
             self.finish_layer(common, scratch, seq_len, lora, layer_i)?;
         }
 
-        kv_cache.seq_len = cached_len + seq_len;
+        if let Some(cache) = kv_cache {
+            cache.seq_len += seq_len;
+        }
         Ok(true)
     }
 
@@ -624,6 +626,27 @@ impl Qwen35Model {
         )
     }
 
+    /// Scores from position zero. No later token can observe this prompt's cache.
+    pub(crate) fn prefill_for_score_with_cancel(
+        &self,
+        prompt_ids: &[u32],
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<f32>>, InferenceError> {
+        let cfg = &self.config;
+        let geometry = crate::attention::gdn::qwen35_gdn_geometry(cfg)?;
+        let mut states: Vec<_> = (0..cfg.num_linear_attention_layers())
+            .map(|_| GatedDeltaNetState::from_geometry(&geometry))
+            .collect();
+        self.prefill_prompt_with_cancel(
+            prompt_ids,
+            &mut states,
+            None,
+            &mut PrefillScratch::new(cfg),
+            self.lora.as_ref(),
+            should_cancel,
+        )
+    }
+
     /// [`Self::prefill_tokens_batched_for_generate`], asking `should_cancel`
     /// before each layer. `Ok(None)` means it returned true; `gdn_states` and
     /// `kv_cache` are then partly advanced and must be discarded.
@@ -638,7 +661,7 @@ impl Qwen35Model {
         self.prefill_prompt_with_cancel(
             prompt_ids,
             gdn_states,
-            kv_cache,
+            Some(kv_cache),
             &mut scratch,
             self.lora.as_ref(),
             should_cancel,
@@ -660,7 +683,7 @@ impl Qwen35Model {
         self.prefill_layers(
             prompt_ids,
             gdn_states,
-            kv_cache,
+            Some(kv_cache),
             &mut scratch,
             self.lora.as_ref(),
             should_cancel,
@@ -726,9 +749,8 @@ impl Qwen35Model {
         &self,
         weights: &FullAttentionLayerWeights,
         cache_idx: usize,
-        kv_cache: &mut KvCache,
+        kv_cache: Option<&mut KvCache>,
         scratch: &mut PrefillScratch,
-        cached_len: usize,
         seq_len: usize,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         layer_idx: usize,
@@ -736,10 +758,7 @@ impl Qwen35Model {
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let q_dim = cfg.full_q_dim();
-        let kv_dim = cfg.full_kv_dim();
-
-        debug_assert_eq!(kv_cache.k[cache_idx].len(), cached_len * kv_dim);
-        debug_assert_eq!(kv_cache.v[cache_idx].len(), cached_len * kv_dim);
+        let cached_len = kv_cache.as_ref().map_or(0, |cache| cache.seq_len);
 
         let mut phase = scratch.phase.full();
         self.full_attention_project(
@@ -753,16 +772,24 @@ impl Qwen35Model {
         );
         self.full_attention_norm_rope(weights, &mut phase, 0..seq_len, cached_len);
 
-        // Cache all prompt K/V vectors in one append.
-        kv_cache.k[cache_idx].extend_from_slice(&phase.k_batch[..seq_len * kv_dim]);
-        kv_cache.v[cache_idx].extend_from_slice(&phase.v_batch[..seq_len * kv_dim]);
+        // Only a caller that continues the prompt needs K and V after this layer.
+        let (keys, values) = if let Some(cache) = kv_cache {
+            let (k, v) = (&mut cache.k[cache_idx], &mut cache.v[cache_idx]);
+            debug_assert_eq!(k.len(), cached_len * cfg.full_kv_dim());
+            debug_assert_eq!(v.len(), k.len());
+            k.extend_from_slice(phase.k_batch);
+            v.extend_from_slice(phase.v_batch);
+            (k.as_slice(), v.as_slice())
+        } else {
+            (&*phase.k_batch, &*phase.v_batch)
+        };
 
         // Batched causal attention over every Q head, query tiles in parallel.
         phase.context_batch[..seq_len * q_dim].fill(0.0);
         self.full_attention_context(
             &phase.q_batch[..seq_len * 2 * q_dim],
-            &kv_cache.k[cache_idx][..(cached_len + seq_len) * kv_dim],
-            &kv_cache.v[cache_idx][..(cached_len + seq_len) * kv_dim],
+            keys,
+            values,
             &mut phase.context_batch[..seq_len * q_dim],
             seq_len,
             cached_len,
