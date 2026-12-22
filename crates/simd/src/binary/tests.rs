@@ -343,3 +343,37 @@ fn test_hamming_partial_byte_count() {
     assert_eq!(hamming_distance_scalar(&a.data, &b.data, 12), 12);
     assert_eq!(a.hamming_distance(&b), 12);
 }
+
+/// Dimensions straddle the 8-byte scalar and 16-byte NEON blocks so that block,
+/// whole-byte tail, and masked partial byte are exercised together. The expected
+/// count comes from the unpacked signs, independent of either packed kernel.
+#[test]
+fn test_hamming_matches_sign_count_across_block_boundaries() {
+    for dim in [
+        1usize, 7, 8, 63, 64, 65, 72, 127, 128, 129, 136, 191, 200, 255, 256, 263, 385, 1023,
+    ] {
+        let a = BinaryVector::from_f32(&generate_vector(dim, 111));
+        let mut b = BinaryVector::from_f32(&generate_vector(dim, 222));
+        if dim % 8 != 0 {
+            b.data[dim / 8] |= 0xFF >> (dim % 8);
+        }
+
+        let expected = a
+            .to_f32()
+            .iter()
+            .zip(b.to_f32())
+            .filter(|&(&x, y)| x != y)
+            .count() as u32;
+
+        assert_eq!(
+            hamming_distance_scalar(&a.data, &b.data, dim),
+            expected,
+            "scalar Hamming distance at dim={dim}"
+        );
+        assert_eq!(
+            a.hamming_distance(&b),
+            expected,
+            "dispatched Hamming distance at dim={dim}"
+        );
+    }
+}
