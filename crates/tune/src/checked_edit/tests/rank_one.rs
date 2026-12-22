@@ -53,20 +53,13 @@ fn overlay(net: &mut Network, adapter: &LoraAdapter, x: Row) -> Row {
 
 #[test]
 fn two_rows_require_more_than_one_weight() {
-    let bytes = base();
+    let b = base();
     let cases = [
         case(Target, &[2., 1.], &[7., 4.]),
         case(Target, &[0., -2.], &[-3., -10.]),
         CASES[2],
     ];
-    reject(
-        &bytes,
-        request(&bytes),
-        &cases,
-        None,
-        ImpossibleSingleWeight(0),
-        0,
-    );
+    reject(&b, request(&b), &cases, None, ImpossibleSingleWeight(0), 0);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,19 +218,59 @@ fn approved() -> Record {
 #[test]
 fn rank_one_changes_both_rows_and_leaves_the_base_intact() {
     let record = approved();
+    let factors = [[0u32, 0x4000_0000], [0x4040_0000, 0x3f80_0000]];
+    assert_eq!(record.approval.factors, factors);
     assert_eq!(record.cases[2], case_hash((2, &CASES[2])));
     assert_eq!(record.outputs[4], [0x3f80_0001, 0xbfff_ffff]);
     assert_eq!(run(&ordinary(), Some(&record)), (Ok(record), 7));
 }
 
-#[test]
-fn merging_before_forward_changes_rounding() {
+fn premerged() -> Network {
     let mut net = decode(&base()).unwrap();
     net.layer_mut(0)
         .unwrap()
         .weights_mut()
         .copy_from_slice(&[2., 2., 1., 4.]);
-    let merged = forward(&mut net, TIE).map(f32::to_bits);
+    net
+}
+
+#[test]
+fn a_later_edit_only_protects_supplied_answers() {
+    let b = base();
+    let (first, prior) = checked_edit(&b, request(&b), &CASES, None).unwrap();
+    let next = Request {
+        base: hash("c152380b6245c2246a80a9ac221615794aefeeb9eac2f2ab59c1fa379b91d0fb"),
+        layer: 0,
+        output: 1,
+        input: Some(1),
+        old: 3f32.to_bits(),
+        new: 4f32.to_bits(),
+    };
+    assert_eq!(prior.result, next.base);
+    let target = case(Target, &[0., 1.], &[3., 2.]);
+    let cases = [target, CASES[2]];
+    reject(&b, next, &cases, None, Base, 0);
+    let (second, receipt) = checked_edit(&first, next, &cases, None).unwrap();
+    let expected = premerged().to_bytes();
+    let digest = hash("86333dfded6eada6879a797c7a5dce579fb97d791d3335e11468f32daa3d28f8");
+    assert_eq!(Hash::from(Sha256::digest(&expected)), digest);
+    assert_eq!(receipt.result, digest);
+    assert_eq!(second, expected);
+
+    let mut net = decode(&second).unwrap();
+    for (old, (x, _, now)) in CASES[..2].iter().zip(PROBES) {
+        assert_eq!(x, old.input);
+        assert_eq!(forward(&mut net, x), now);
+        assert_ne!(now, old.expected);
+        let keep = case(Preserve, old.input, old.expected);
+        let checks = [target, keep, CASES[2]];
+        reject(&first, next, &checks, None, Miss(1), 1);
+    }
+}
+
+#[test]
+fn merging_before_forward_changes_rounding() {
+    let merged = forward(&mut premerged(), TIE).map(f32::to_bits);
     let live = overlay(&mut decode(&base()).unwrap(), &ordinary(), TIE).map(f32::to_bits);
     assert_eq!(merged, [0x3f80_0000, 0xbfff_ffff]);
     assert_eq!(live, [0x3f80_0001, 0xbfff_ffff]);
