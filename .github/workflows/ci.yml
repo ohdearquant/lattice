@@ -121,11 +121,14 @@ jobs:
           CHANGED=$(<"$CHANGED_FILE")
           echo "Changed files:"
           echo "$CHANGED"
-          # These files are read by the harness but do not require a Rust build.
+          # The harness scans scripts recursively and checks that the root README exists.
           harness=false
           while IFS= read -r path; do
             case "$path" in
-              .gitignore|docs/bench_results/context_scaling.tsv|docs/e2e-parity-frozen-reference.md)
+              .gitignore|scripts/*|README.md|docs/bench_results/context_scaling.tsv|docs/e2e-parity-frozen-reference.md)
+                if [ "$path" = README.md ] && [ -f README.md ]; then
+                  continue
+                fi
                 harness=true
                 break
                 ;;

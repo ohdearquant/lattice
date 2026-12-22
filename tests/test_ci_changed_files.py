@@ -1398,7 +1398,10 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
         for path, code, harness in (
             ("README.md", "false", "false"),
             ("docs/bench_results/context_scaling.tsv.bak", "false", "false"),
-            ("scripts/bench.py", "true", "false"),
+            ("Cargo.toml", "true", "false"),
+            ("scripts/bench.py", "true", "true"),
+            ("scripts/foo/README.md", "false", "true"),
+            ("scripts-old/README.md", "false", "false"),
             (".gitignore", "false", "true"),
             ("docs/bench_results/context_scaling.tsv", "false", "true"),
             (runbook, "false", "true"),
@@ -1409,11 +1412,13 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertCountEqual(output.splitlines(), [f"code={code}", f"harness={harness}"])
             base = head
-        self._git("mv", runbook, "docs/moved.md")
-        self._git("commit", "-qm", "move runbook")
-        result, output = self._run_filter(_CI_WORKFLOW, base, self._git("rev-parse", "HEAD"), event="merge_group")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertCountEqual(output.splitlines(), ["code=false", "harness=true"])
+        for source, dest in (("README.md", "docs/root.md"), (runbook, "docs/moved.md")):
+            base = self._git("rev-parse", "HEAD")
+            self._git("mv", source, dest)
+            self._git("commit", "-qm", f"move {source}")
+            result, output = self._run_filter(_CI_WORKFLOW, base, self._git("rev-parse", "HEAD"), event="merge_group")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertCountEqual(output.splitlines(), ["code=false", "harness=true"])
         head = self._commit("src/lib.rs", "mixed change")
         result, output = self._run_filter(_CI_WORKFLOW, base, head, event="push")
         self.assertEqual(result.returncode, 0, result.stderr)
