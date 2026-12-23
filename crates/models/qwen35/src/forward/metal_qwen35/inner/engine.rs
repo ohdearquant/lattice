@@ -1,5 +1,6 @@
 use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
+use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum QuantFormat {
@@ -638,16 +639,31 @@ impl MetalQwen35Engine {
         }
 
         // Embedding matrix: f16 for the CPU row lookup; GPU logits read embed_tokens_q8.
-        let embed_tokens = EmbeddingTable::f16(
-            make_buffer_f16(&device, &weights.embed_tokens.to_f32(), "embed_tokens.f16"),
-            cfg.vocab_size,
-            cfg.hidden_size,
-        )?;
-        let embed_tokens_q8 = Q4WeightBuf::from_buffer(make_buffer_quant(
-            &device,
-            &weights.embed_tokens.to_f32(),
-            &format!("embed_tokens.{quant_tag}"),
-        )?);
+        let (embed_tokens, embed_tokens_q8) = match (&weights.embed_tokens, quant_format) {
+            (WeightMatrix::Bf16(words), QuantFormat::Q8_0)
+                if cfg.tie_word_embeddings && weights.lm_head.is_none() && !cfg.is_moe() =>
+            {
+                let (lookup, head) =
+                    buffers::bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
+                (
+                    EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?,
+                    Q4WeightBuf::from_buffer(head),
+                )
+            }
+            _ => {
+                let embed_tokens = EmbeddingTable::f16(
+                    make_buffer_f16(&device, &weights.embed_tokens.to_f32(), "embed_tokens.f16"),
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                )?;
+                let embed_tokens_q8 = Q4WeightBuf::from_buffer(make_buffer_quant(
+                    &device,
+                    &weights.embed_tokens.to_f32(),
+                    &format!("embed_tokens.{quant_tag}"),
+                )?);
+                (embed_tokens, embed_tokens_q8)
+            }
+        };
         // Final norm: f32 (small, precision-sensitive)
         let final_norm = make_buffer(&device, &weights.final_norm, "final_norm");
 

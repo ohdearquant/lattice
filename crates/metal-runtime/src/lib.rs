@@ -133,9 +133,24 @@ pub fn allocate(
     label: &str,
     policy: BufferPolicy,
 ) -> Result<Buffer, InferenceError> {
-    let runtime = policy.runtime;
     let count = elements(label, count, 1, policy.invalid)?;
-    let bytes = (count * size_of::<f32>()) as u64;
+    allocate_bytes(device, count * size_of::<f32>(), label, policy)
+}
+
+#[cfg(feature = "metal-gpu")]
+fn allocate_bytes(
+    device: &Device,
+    bytes: usize,
+    label: &str,
+    policy: BufferPolicy,
+) -> Result<Buffer, InferenceError> {
+    let runtime = policy.runtime;
+    if bytes > isize::MAX as usize {
+        return Err((policy.invalid)(format!(
+            "{label} exceeds host slice capacity"
+        )));
+    }
+    let bytes = bytes as u64;
     if bytes > device.max_buffer_length() {
         return Err(runtime(format!(
             "{label} exceeds the device buffer capacity"
@@ -181,20 +196,86 @@ pub fn upload(
     policy: BufferPolicy,
     copy: UploadCopy,
 ) -> Result<Buffer, InferenceError> {
-    let buffer = allocate(device, values.len(), label, policy)?;
     match copy {
         UploadCopy::Direct => {
-            // SAFETY: allocate created a suitably aligned shared buffer for values.len() f32s.
-            // This new buffer has not been submitted to the GPU and cannot alias the input slice.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    values.as_ptr(),
-                    buffer.contents().cast::<f32>(),
-                    values.len(),
-                );
-            }
+            let count = elements(label, values.len(), 1, policy.invalid)?;
+            let src: &[u8] = bytemuck::cast_slice(values);
+            initialize(
+                device,
+                count * size_of::<f32>(),
+                label,
+                policy,
+                [Ok(src)],
+                std::convert::identity,
+            )
         }
-        UploadCopy::Checked(write) => write(&buffer, values)?,
+        UploadCopy::Checked(write) => {
+            let buffer = allocate(device, values.len(), label, policy)?;
+            write(&buffer, values)?;
+            Ok(buffer)
+        }
+    }
+}
+
+/// Fill a new shared buffer from initialized chunks before publishing it.
+///
+/// Reject empty requests, length mismatches and failed chunks. The producer
+/// never sees the allocation, even if it fails after the first write.
+#[cfg(feature = "metal-gpu")]
+#[doc(hidden)]
+pub fn upload_bytes<B: AsRef<[u8]>>(
+    device: &Device,
+    bytes: usize,
+    label: &str,
+    chunks: impl IntoIterator<Item = Result<B, String>>,
+) -> Result<Buffer, String> {
+    if bytes == 0 {
+        return Err(format!("{label} requires nonempty data"));
+    }
+    let policy = BufferPolicy {
+        zero_length: ZeroLengthPolicy::Exact,
+        invalid: InferenceError::InvalidInput,
+        runtime: InferenceError::Inference,
+    };
+    let buffer = initialize(device, bytes, label, policy, chunks, |e| e.to_string())?;
+    if buffer.length() != bytes as u64 {
+        return Err(format!("{label} allocation length mismatch"));
+    }
+    Ok(buffer)
+}
+
+#[cfg(feature = "metal-gpu")]
+fn initialize<B: AsRef<[u8]>, E>(
+    device: &Device,
+    bytes: usize,
+    label: &str,
+    policy: BufferPolicy,
+    chunks: impl IntoIterator<Item = Result<B, E>>,
+    error: fn(InferenceError) -> E,
+) -> Result<Buffer, E> {
+    let buffer = allocate_bytes(device, bytes, label, policy).map_err(error)?;
+    let dst = buffer.contents().cast::<u8>();
+    let mut written = 0;
+    for chunk in chunks {
+        let chunk = chunk?;
+        let src = chunk.as_ref();
+        if written > bytes || src.len() > bytes - written {
+            return Err(error((policy.invalid)(format!(
+                "{label} upload exceeds {bytes} bytes"
+            ))));
+        }
+        // SAFETY: This fresh shared buffer stays private and unsubmitted.
+        // written <= bytes and src.len() <= bytes - written, so neither
+        // the disjoint copy nor the advance below can exceed the allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst.wrapping_add(written), src.len());
+        }
+        written += src.len();
+    }
+    if written != bytes {
+        return Err(error((policy.invalid)(format!(
+            "{label} upload ended at {written} of {bytes} bytes"
+        ))));
     }
     Ok(buffer)
 }
