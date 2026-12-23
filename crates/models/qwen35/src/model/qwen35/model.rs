@@ -164,6 +164,7 @@ impl Qwen35Model {
 
         let (weights, load_report) =
             load_weights_with_store(source.as_mut(), &validated_config, options.cpu_weight_store)?;
+        drop(source);
         let config = validated_config.into_inner();
 
         let tokenizer_path = path.join("tokenizer.json");
