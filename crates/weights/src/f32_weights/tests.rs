@@ -2548,3 +2548,270 @@ fn bf16_embedding_rows_match_the_widened_f32_table() {
         assert_eq!(a.as_slice(), &widened[row * 4..(row + 1) * 4]);
     }
 }
+
+mod read_window_tests {
+    use super::SafetensorsFile as FileSource;
+    use super::read_window::{Reads, measure};
+    use super::*;
+
+    const WORDS: usize = 1 << 19;
+
+    #[test]
+    fn first_invalid_index_is_relative_to_the_tensor() {
+        let path = temp_path("window_boundary");
+        for first in [WORDS - 1, WORDS, WORDS + 1, WORDS + 6] {
+            let mut bits = vec![0x3f80; WORDS + 7];
+            bits[WORDS + 6] = 0x7f80;
+            bits[first] = 0xffc1;
+            write_raw_tensor(&path, "t", "BF16", &[bits.len()], &le_bytes_of_u16(&bits));
+            let (_, counts) = measure(true, || {
+                let mut source = FileSource::open_owned_for_measurement(&path).unwrap();
+                for err in [
+                    source.get_bf16_bits_owned("t").unwrap_err(),
+                    source.get_f32_tensor_owned("t").unwrap_err(),
+                ] {
+                    let InferenceError::InvalidSafetensors(msg) = err else {
+                        panic!("{err}")
+                    };
+                    assert!(
+                        msg.contains(&format!("element index {first} of {}", bits.len())),
+                        "{msg}"
+                    );
+                    assert!(
+                        msg.contains("tensor t (BF16)")
+                            && msg.contains(&path.display().to_string())
+                    );
+                }
+            });
+            assert_eq!(
+                counts,
+                Reads {
+                    windowed: 1,
+                    ..Reads::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn all_bf16_encodings_and_short_final_read() {
+        let path = temp_path("window_bf16");
+        let finite: Vec<_> = (0..=u16::MAX).filter(|&b| b & 0x7f80 != 0x7f80).collect();
+        let bits: Vec<_> = finite.iter().copied().cycle().take(WORDS + 3).collect();
+        let mut data = le_bytes_of_u16(&bits);
+        let mut header = serde_json::json!({
+            "t":{"dtype":"BF16","shape":[bits.len()],"data_offsets":[0,data.len()]},
+            "empty":{"dtype":"BF16","shape":[0],"data_offsets":[0,0]}
+        });
+        let mut bad = Vec::new();
+        for value in (0..=u16::MAX).filter(|&b| b & 0x7f80 == 0x7f80) {
+            let start = data.len();
+            data.extend_from_slice(&value.to_le_bytes());
+            let name = value.to_string();
+            header[&name] =
+                serde_json::json!({"dtype":"BF16","shape":[1],"data_offsets":[start,data.len()]});
+            bad.push(name);
+        }
+        assert_eq!((finite.len(), bad.len()), (65280, 256));
+        write_raw_safetensors(&path, &header.to_string(), &data);
+        for windowed in [false, true] {
+            let (_, counts) = measure(windowed, || {
+                let mut src = FileSource::open_owned_for_measurement(&path).unwrap();
+                assert!(src.has_tensor("t").unwrap());
+                assert_eq!(src.tensor_shape("empty").unwrap(), Some(vec![0]));
+                assert_eq!(src.tensor_dtype("t").unwrap().as_deref(), Some("BF16"));
+                assert!(!src.has_tensor("missing").unwrap());
+                assert!(matches!(
+                    src.get_bf16_bits_owned("missing"),
+                    Err(InferenceError::MissingTensor(_))
+                ));
+                assert_eq!(src.get_bf16_bits_owned("t").unwrap().unwrap().0, bits);
+                for name in &bad {
+                    assert!(src.get_bf16_bits_owned(name).is_err());
+                    assert!(src.get_f32_tensor_owned(name).is_err());
+                }
+                assert_eq!(
+                    src.get_f32_tensor_owned("empty").unwrap(),
+                    (Vec::<f32>::new(), vec![0])
+                );
+                let (wide, shape) = src.get_f32_tensor_owned("t").unwrap();
+                assert_eq!(shape, [bits.len()]);
+                assert!(
+                    wide.iter()
+                        .map(|v| v.to_bits())
+                        .eq(bits.iter().map(|&b| u32::from(b) << 16))
+                );
+            });
+            assert_eq!(
+                counts,
+                if windowed {
+                    Reads {
+                        windowed: 1,
+                        mapped: 0,
+                        requests: 4,
+                        bytes: bits.len() as u64 * 4,
+                        bits: 1,
+                        widened: 2,
+                    }
+                } else {
+                    Reads {
+                        mapped: 1,
+                        ..Reads::default()
+                    }
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn layouts_other_stores_and_reports_stay_on_their_own_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.safetensors");
+        for header in [
+            r#"{"x":{"dtype":"BF16","shape":[2],"data_offsets":[0,2]}}"#,
+            r#"{"x":{"dtype":"BF16","shape":[1],"data_offsets":[1,3]}}"#,
+            r#"{"x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"y":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        ] {
+            write_raw_safetensors(&path, header, &[0, 0]);
+            let (v, counts) = measure(true, || FileSource::open_owned_for_measurement(&path));
+            assert!(matches!(v, Err(InferenceError::InvalidSafetensors(_))));
+            assert_eq!(counts, Reads::default());
+        }
+        fs::write(&path, u64::MAX.to_le_bytes()).unwrap();
+        assert!(
+            measure(true, || FileSource::open_owned_for_measurement(&path))
+                .0
+                .is_err()
+        );
+        write_raw_safetensors(
+            &path,
+            r#"{"x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"y":{"dtype":"F32","shape":[1],"data_offsets":[2,6]}}"#,
+            &[0, 0, 0, 0, 128, 63],
+        );
+        let (_, counts) = measure(true, || {
+            let mut source = FileSource::open_owned_for_measurement(&path).unwrap();
+            assert!(source.get_bf16_bits_owned("y").unwrap().is_none());
+            assert_eq!(source.get_f32_tensor_owned("y").unwrap().0, [1.0]);
+        });
+        assert_eq!(
+            counts,
+            Reads {
+                mapped: 1,
+                ..Reads::default()
+            }
+        );
+        write_raw_tensor(&path, "x", "BF16", &[1], &0x8000u16.to_le_bytes());
+        let index = dir.path().join("model.safetensors.index.json");
+        fs::write(&index, r#"{"weight_map":{"x":"a.safetensors"}}"#).unwrap();
+        let (_, counts) = measure(true, || {
+            let mut shards = ShardedSafetensors::open_index(&index).unwrap();
+            assert_eq!(
+                shards.get_bf16_bits_owned("x").unwrap().unwrap().0,
+                [0x8000]
+            );
+            let mut seen = 0;
+            let _file = FileSource::open_with_report(
+                &path,
+                "a",
+                crate::consumed::WeightDigestMode::Full,
+                &mut |_| seen += 1,
+            )
+            .unwrap();
+            assert!(seen > 0);
+        });
+        assert_eq!(counts, Reads::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_descriptor_after_replacement_and_no_partial_result_after_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t");
+        let original = dir.path().join("original");
+        write_raw_tensor(&path, "t", "BF16", &[1], &0x3f80u16.to_le_bytes());
+        let (_, counts) = measure(true, || {
+            let mut source = FileSource::open_owned_for_measurement(&path).unwrap();
+            fs::rename(&path, &original).unwrap();
+            write_raw_tensor(&path, "t", "BF16", &[1], &0x4000u16.to_le_bytes());
+            assert_eq!(source.get_f32_tensor_owned("t").unwrap().0, [1.0]);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&original)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            assert!(matches!(
+                source.get_bf16_bits_owned("t"),
+                Err(InferenceError::Io(_))
+            ));
+        });
+        assert_eq!((counts.bytes, counts.requests), (2, 1));
+    }
+
+    #[test]
+    fn nested_and_unwinding_scopes_restore_the_outer_mode() {
+        let path = temp_path("window_scope");
+        write_raw_tensor(&path, "t", "BF16", &[1], &[0, 0]);
+        let (_, counts) = measure(false, || {
+            let (_, inner) = measure(true, || {
+                FileSource::open_owned_for_measurement(&path).unwrap()
+            });
+            assert_eq!(inner.windowed, 1);
+            assert!(std::panic::catch_unwind(|| measure(true, || panic!("injected"))).is_err());
+            FileSource::open_owned_for_measurement(&path).unwrap()
+        });
+        assert_eq!(
+            counts,
+            Reads {
+                mapped: 1,
+                ..Reads::default()
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the pinned local Decider checkpoint"]
+    fn decider_all_owned_values_match_the_original_payload() {
+        let path =
+            PathBuf::from(std::env::var_os("LATTICE_MODEL_DIR").unwrap()).join("model.safetensors");
+        let baseline = FileSource::open(&path).unwrap();
+        let mut names = baseline.tensor_names();
+        names.sort_unstable();
+        assert_eq!(names.len(), 320);
+        let (_, reads) = measure(true, || {
+            let mut src = FileSource::open_owned_for_measurement(&path).unwrap();
+            for name in names {
+                let raw = baseline.bf16_payload(name).unwrap();
+                let shape = baseline.tensor_shape(name).unwrap();
+                assert_eq!(src.tensor_dtype(name).unwrap().as_deref(), Some("BF16"));
+                assert_eq!(src.tensor_shape(name).unwrap().as_deref(), Some(shape));
+                let words = || {
+                    raw.chunks_exact(2)
+                        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                };
+                let (bits, actual) = src.get_bf16_bits_owned(name).unwrap().unwrap();
+                assert_eq!(actual, shape);
+                assert!(bits.into_iter().eq(words()), "{name}");
+                let (wide, actual) = src.get_f32_tensor_owned(name).unwrap();
+                assert_eq!(actual, shape);
+                assert!(
+                    wide.into_iter()
+                        .map(f32::to_bits)
+                        .eq(words().map(|b| u32::from(b) << 16)),
+                    "{name}"
+                );
+            }
+        });
+        assert_eq!(
+            reads,
+            Reads {
+                windowed: 1,
+                mapped: 0,
+                requests: 3204,
+                bytes: 3_009_572_096,
+                bits: 320,
+                widened: 320
+            }
+        );
+    }
+}

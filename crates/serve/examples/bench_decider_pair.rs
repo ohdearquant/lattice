@@ -1,8 +1,11 @@
 //! Paired CPU costs on deterministic synthetic tokens. No model override is installed.
 //! `BENCH_CPU_WEIGHT_STORE` selects `bf16` (default) or `f32` and `matrices` counts those held in BF16.
 //! Set `BENCH_STOP_AFTER=load` to stop after checking the loaded profile, before warmup.
+//! Set `BENCH_WEIGHT_READ=mmap|window` to compare owned loads of the same BF16 file.
 #[path = "support/decision_snapshot.rs"]
 mod snapshot;
+#[path = "support/weight_read.rs"]
+mod weight_read;
 
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
 use lattice_serve::serve::systemone::{calibrated_probabilities, resolve_labels};
@@ -103,17 +106,20 @@ fn main() -> Result<()> {
         Ok("load") => true,
         _ => return Err("BENCH_STOP_AFTER must be load or unset".into()),
     };
+    let reader = weight_read::mode()?;
     let (dir, decision, labels, weights) = snapshot::admit()?;
     let projection = weights.raw_payload(snapshot::DOWN, "BF16")?.to_vec();
     drop(weights);
     let raw = projection.as_slice();
     let t = Instant::now();
-    let model = Qwen35Model::from_safetensors_with_options(
-        &dir,
-        Qwen35LoadOptions::default()
-            .with_cpu_weight_store(store)
-            .with_max_positions(5184),
-    )?;
+    let (model, proof) = weight_read::load(reader, store, || {
+        Qwen35Model::from_safetensors_with_options(
+            &dir,
+            Qwen35LoadOptions::default()
+                .with_cpu_weight_store(store)
+                .with_max_positions(5184),
+        )
+    })?;
     let load_ns = t.elapsed().as_nanos();
     let report = model.weight_load_report();
     if model.max_context() != 5184
@@ -126,7 +132,7 @@ fn main() -> Result<()> {
     }
     if load_only {
         black_box((&model, raw));
-        println!("DEC_STOP after=load store={store} matrices={bf16} load_ns={load_ns}");
+        println!("DEC_STOP after=load store={store} matrices={bf16} load_ns={load_ns}{proof}");
         return Ok(());
     }
     let options = &labels.ids[..K];
@@ -246,7 +252,7 @@ fn main() -> Result<()> {
         view.len()
     );
     println!(
-        "DEC_END mode=paired pairs=6 targets=512 sentinel_ns={sentinel_ns} screen_ns={screen_ns} output={output:x}"
+        "DEC_END mode=paired pairs=6 targets=512 sentinel_ns={sentinel_ns} screen_ns={screen_ns} output={output:x}{proof}"
     );
     Ok(())
 }

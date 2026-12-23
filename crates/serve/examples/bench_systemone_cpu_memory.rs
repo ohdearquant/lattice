@@ -1,6 +1,9 @@
 //! In-process CPU prefixes of a System One request. The runner measures each process at exit.
 //! Set BENCH_CPU_WEIGHT_STORE=f32|bf16 and BENCH_STOP_AFTER=labels|load|ready|first|stop.
 //! Pass --model-dir PATH for the pinned, immutable decider-0.8b directory.
+//! Set `BENCH_WEIGHT_READ=mmap|window` to compare owned loads of the same BF16 file.
+#[path = "support/weight_read.rs"]
+mod weight_read;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{Request, StatusCode};
@@ -108,7 +111,13 @@ struct Owners {
     admission: std::sync::Weak<Semaphore>,
 }
 
-async fn run(dir: &Path, store: CpuWeightStore, through: &str, start: Instant) -> Result<Owners> {
+async fn run(
+    dir: &Path,
+    store: CpuWeightStore,
+    through: &str,
+    start: Instant,
+    reader: Option<bool>,
+) -> Result<Owners> {
     let selected = provider::select(provider::inspect_checkpoint(dir), ServingEntry::Lattice)
         .map_err(|error| error.message())?
         .with_lattice_reasoning_budget(0)?;
@@ -147,9 +156,10 @@ async fn run(dir: &Path, store: CpuWeightStore, through: &str, start: Instant) -
     if configured != store {
         return Err("store differs from request".into());
     }
-    let model = selected.open_lattice(options, admission)?;
+    let (model, proof) =
+        weight_read::load(reader, store, || selected.open_lattice(options, admission))?;
     println!(
-        "SVC_LOAD configured={configured} from_start_ns={}",
+        "SVC_LOAD configured={configured} from_start_ns={}{proof}",
         start.elapsed().as_nanos()
     );
     if through == "load" {
@@ -188,6 +198,10 @@ fn main() -> Result<()> {
     ) {
         return Err("BENCH_STOP_AFTER must be labels, load, ready, first or stop".into());
     }
+    let reader = weight_read::mode()?;
+    if reader.is_some() && through == "labels" {
+        return Err("BENCH_WEIGHT_READ requires a model load".into());
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [flag, path] = args.as_slice() else {
         return Err("expected --model-dir PATH".into());
@@ -205,7 +219,7 @@ fn main() -> Result<()> {
     );
     let start = Instant::now();
     let runtime = tokio::runtime::Runtime::new()?;
-    let owners = runtime.block_on(run(dir, store, &through, start))?;
+    let owners = runtime.block_on(run(dir, store, &through, start, reader))?;
     drop(runtime);
     if owners.labels.upgrade().is_some() || owners.admission.upgrade().is_some() {
         return Err("live System One owner after shutdown".into());

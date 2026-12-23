@@ -20,7 +20,7 @@ gdn-state-counters = []
 router-learning = []
 serving-support = []
 signpost = []
-test-utils = []
+test-utils = ["lattice-weights/test-utils"]
 train-backward = []
 # Experimental CPU GDN state-health observations, compiled out by default.
 gdn-state-observer = []

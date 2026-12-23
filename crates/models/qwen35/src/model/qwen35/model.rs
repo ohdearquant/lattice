@@ -143,7 +143,11 @@ impl Qwen35Model {
         let model_path = path.join("model.safetensors");
         let index_path = path.join("model.safetensors.index.json");
         let mut source: Box<dyn TensorSource> = if model_path.exists() {
-            Box::new(SafetensorsFile::open(&model_path)?)
+            #[cfg(feature = "test-utils")]
+            let source = SafetensorsFile::open_owned_for_measurement(&model_path)?;
+            #[cfg(not(feature = "test-utils"))]
+            let source: Box<dyn TensorSource> = Box::new(SafetensorsFile::open(&model_path)?);
+            source
         } else if index_path.exists() {
             Box::new(ShardedSafetensors::open_index(&index_path)?)
         } else {
