@@ -1,4 +1,6 @@
 //! Safetensors metadata and f32 weight structs, including tensor, transformer-layer, BERT, cross-encoder, safetensors-file, and Qwen layer weights.
+mod read_window;
+
 use crate::bounded_read::{BoundedReadError, read_text_bounded};
 use crate::safetensors_layout::{
     SafetensorsLayoutEntry, safetensors_dtype, validate_safetensors_layout,
@@ -323,8 +325,12 @@ impl SafetensorsFile {
     /// file in error messages -- it should be the resolved real path when the caller has
     /// one, matching that guard's own `path` requirement.
     pub(crate) fn from_open_file(file: File, path: &Path) -> Result<Self, InferenceError> {
+        Self::parse_open_file(&file, path)
+    }
+
+    fn parse_open_file(file: &File, path: &Path) -> Result<Self, InferenceError> {
         let display_path = path.display().to_string();
-        let mmap = crate::mmap_trust::map_after_untrusted_open(&file, path)
+        let mmap = crate::mmap_trust::map_after_untrusted_open(file, path)
             .map_err(InferenceError::InvalidSafetensors)?;
 
         Self::from_backing(SafetensorsBacking::Mapped(mmap), display_path)
@@ -900,6 +906,14 @@ fn validate_bf16_payload(
         DType::BF16.name(),
         bytes.len() / 2,
     )?;
+    validate_bf16_chunk(&validator, 0, bytes)
+}
+
+fn validate_bf16_chunk(
+    validator: &crate::ingress::DecodedTensorValidator<'_>,
+    first: usize,
+    bytes: &[u8],
+) -> Result<(), InferenceError> {
     let bits_at = |chunk: &[u8]| u16::from_le_bytes([chunk[0], chunk[1]]);
     let has_non_finite = bytes.chunks_exact(2).fold(false, |seen, chunk| {
         seen | (bits_at(chunk) & 0x7f80 == 0x7f80)
@@ -911,7 +925,7 @@ fn validate_bf16_payload(
             .enumerate()
             .find(|(_, bits)| bits & 0x7f80 == 0x7f80)
     {
-        return Err(validator.reject_bf16_bits_at(index, bits));
+        return Err(validator.reject_bf16_bits_at(first + index, bits));
     }
     Ok(())
 }
