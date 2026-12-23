@@ -1551,6 +1551,80 @@ fn softplus_prefill(x: f32) -> f32 {
     softplus(x)
 }
 
+/// Single-model scratch for measuring independent scores in the same call order.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub struct ScoreWorkspace<'m> {
+    model: &'m Qwen35Model,
+    bound: usize,
+    scratch: PrefillScratch,
+    completed: usize,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<'m> ScoreWorkspace<'m> {
+    /// Reserve the row buffers for a bounded dense-model measurement.
+    pub fn new(model: &'m Qwen35Model, bound: usize) -> Result<Self, InferenceError> {
+        let cfg = &model.config;
+        if bound == 0 || bound > model.max_context().min(5184) || cfg.is_moe() {
+            return Err(InferenceError::InvalidInput(
+                "unsupported score workspace".into(),
+            ));
+        }
+        let mut scratch = PrefillScratch::new(cfg);
+        scratch.ensure_capacity(cfg, bound)?;
+        Ok(Self {
+            model,
+            bound,
+            scratch,
+            completed: 0,
+        })
+    }
+
+    fn reservation(&self) -> [(*const f32, usize); 3] {
+        let s = &self.scratch;
+        [&s.phase.values, &s.hidden, &s.residual].map(|v| (v.as_ptr(), v.capacity()))
+    }
+
+    /// Count only successful rows that kept the reserved buffers.
+    pub fn completed(&self) -> usize {
+        self.completed
+    }
+
+    /// Score from position zero, always with fresh recurrent state and no prefix cache.
+    pub fn score(
+        &mut self,
+        prompt: &[u32],
+        letters: &[u32],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<lattice_compute::option_scoring::OptionScores>, InferenceError> {
+        let model = self.model;
+        model.check_option_scoring_input(prompt, letters)?;
+        if prompt.len() > self.bound {
+            return Err(InferenceError::InvalidInput(
+                "score exceeds workspace bound".into(),
+            ));
+        }
+        let reserved = self.reservation();
+        let logits = model.prefill_prompt_with_cancel(
+            prompt,
+            None,
+            &mut self.scratch,
+            model.lora.as_ref(),
+            cancel,
+        )?;
+        if reserved != self.reservation() {
+            return Err(InferenceError::Inference("score workspace changed".into()));
+        }
+        let Some(logits) = logits else {
+            return Ok(None);
+        };
+        let scores = lattice_compute::option_scoring::option_scores_from_logits(&logits, letters)?;
+        self.completed = self.completed.saturating_add(1);
+        Ok(Some(scores))
+    }
+}
+
 #[cfg(test)]
 #[path = "batch_prefill_scratch_tests.rs"]
 mod scratch_tests;

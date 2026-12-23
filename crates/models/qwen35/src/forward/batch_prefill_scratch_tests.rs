@@ -633,3 +633,79 @@ fn allclose_rejects_nonfinite_values_in_either_operand() {
         }
     }
 }
+
+#[test]
+fn independent_score_workspace_reuses_poisoned_buffers_after_cancel() {
+    let cfg = tiny_test_config();
+    let model = build_random_model(cfg.clone(), 0x31b3_eff8);
+    let row: Vec<_> = (0..98)
+        .map(|i| ((13 * i + 3) % cfg.vocab_size) as u32)
+        .collect();
+    let letters = [9, 1, 3];
+    assert!(ScoreWorkspace::new(&model, 0).is_err());
+    assert!(ScoreWorkspace::new(&model, model.max_context() + 1).is_err());
+    let mut ws = ScoreWorkspace::new(&model, 97).unwrap();
+    let saved = ws.reservation();
+    for (tokens, options) in [
+        (&row[..], &letters[..]),
+        (&row[..0], &letters[..]),
+        (&row[..13], &[1, 1][..]),
+        (&[cfg.vocab_size as u32][..], &letters[..]),
+    ] {
+        assert!(
+            ws.score(tokens, options, &mut || panic!(
+                "invalid row reached prefill"
+            ))
+            .is_err()
+        );
+    }
+    for layer in 0..cfg.num_hidden_layers {
+        let mut seen = 0;
+        assert!(
+            ws.score(&row[..13], &letters, &mut || {
+                seen += 1;
+                seen == layer + 1
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(seen, layer + 1);
+        assert_eq!(ws.completed(), layer);
+        let tokens = &row[layer..layer + 12];
+        let expected = model
+            .score_option_letters_batched(tokens, &letters)
+            .unwrap();
+        assert_eq!(
+            ws.score(tokens, &letters, &mut || false).unwrap(),
+            Some(expected)
+        );
+    }
+    for (threads, tokens) in [
+        (3, &row[..97]),
+        (1, &row[5..6]),
+        (2, &row[2..15]),
+        (3, &row[1..]),
+    ] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        poison_scratch(&mut ws.scratch);
+        pool.install(|| {
+            let expected = model
+                .score_option_letters_batched(tokens, &letters)
+                .unwrap();
+            assert_eq!(
+                ws.score(tokens, &letters, &mut || false).unwrap(),
+                Some(expected)
+            );
+        });
+        assert!(
+            ws.scratch.hidden[0].is_finite(),
+            "reserved hidden buffer was bypassed"
+        );
+        assert_eq!(ws.scratch.tiled_workers.slots.len(), threads);
+        assert_eq!(ws.reservation(), saved);
+    }
+    assert_eq!(ws.completed(), cfg.num_hidden_layers + 4);
+}

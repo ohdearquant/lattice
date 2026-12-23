@@ -649,7 +649,7 @@ impl Qwen35Model {
             .map(Some))
     }
 
-    fn check_option_scoring_input(
+    pub(crate) fn check_option_scoring_input(
         &self,
         prompt_ids: &[u32],
         letter_ids: &[u32],

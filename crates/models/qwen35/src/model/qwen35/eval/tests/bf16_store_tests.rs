@@ -195,22 +195,26 @@ fn fresh_scores_match_retained_prefill_bit_for_bit() {
     let mut seed = 0x51ce_0003;
     for model in [&f32_model, &bf16_model] {
         let letters = [9, 6, 1, 4];
-        for len in [1, 12, 13, 97, 150] {
+        let mut ws = crate::forward::batch_prefill::ScoreWorkspace::new(model, 150).unwrap();
+        for len in [1, 12, 13, 97, 150, 1, 150] {
             let prompt = random_prompt(&mut seed, len);
             let logits = retained_logits(model, &prompt);
             let expected = option_scores_from_logits(&logits, &letters).unwrap();
-            let actual = model
+            let fresh = model
                 .score_option_letters_batched(&prompt, &letters)
                 .unwrap();
-            assert_eq!(logit_bits(&actual), logit_bits(&expected));
-            assert!(
-                actual
-                    .probs
-                    .iter()
-                    .map(|x| x.to_bits())
-                    .eq(expected.probs.iter().map(|x| x.to_bits()))
-            );
-            assert_eq!(actual.label_mass.to_bits(), expected.label_mass.to_bits());
+            let reused = ws.score(&prompt, &letters, &mut || false).unwrap().unwrap();
+            for actual in [fresh, reused] {
+                assert_eq!(logit_bits(&actual), logit_bits(&expected));
+                assert!(
+                    actual
+                        .probs
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(expected.probs.iter().map(|x| x.to_bits()))
+                );
+                assert_eq!(actual.label_mass.to_bits(), expected.label_mass.to_bits());
+            }
         }
     }
 }

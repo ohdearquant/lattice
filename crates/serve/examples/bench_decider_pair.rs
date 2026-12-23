@@ -1,9 +1,11 @@
 //! Paired CPU costs on deterministic synthetic tokens. No model override is installed.
+//! `BENCH_SCORE_SCRATCH=fresh|reuse` compares independent BF16 rows in their original order.
 //! `BENCH_CPU_WEIGHT_STORE` selects `bf16` (default) or `f32` and `matrices` counts those held in BF16.
 //! Set `BENCH_STOP_AFTER=load` to stop after checking the loaded profile, before warmup.
 #[path = "support/decision_snapshot.rs"]
 mod snapshot;
 
+use lattice_model_qwen35::forward::batch_prefill::ScoreWorkspace;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
 use lattice_serve::serve::systemone::{calibrated_probabilities, resolve_labels};
 use sha2::{Digest, Sha256};
@@ -31,6 +33,7 @@ struct Pass {
 
 fn pass(
     model: &Qwen35Model,
+    mut workspace: Option<&mut ScoreWorkspace<'_>>,
     prompts: &[Vec<u32>],
     labels: &[u32],
     temperature: f64,
@@ -42,11 +45,12 @@ fn pass(
     for row in prompts {
         check_time(start)?;
         let t = Instant::now();
-        let scores = model
-            .score_option_letters_batched_with_cancel(row, labels, &mut || {
-                start.elapsed() >= LIMIT
-            })?
-            .ok_or("screening budget exhausted during scoring")?;
+        let mut cancel = || start.elapsed() >= LIMIT;
+        let scores = match workspace.as_deref_mut() {
+            Some(ws) => ws.score(row, labels, &mut cancel),
+            None => model.score_option_letters_batched_with_cancel(row, labels, &mut cancel),
+        }?
+        .ok_or("screening budget exhausted during scoring")?;
         let calibrated = calibrated_probabilities(&scores.logits, temperature)?;
         times.push(t.elapsed().as_nanos());
         if scores.logits.len() != K
@@ -102,6 +106,13 @@ fn main() -> Result<()> {
         Err(std::env::VarError::NotPresent) => false,
         Ok("load") => true,
         _ => return Err("BENCH_STOP_AFTER must be load or unset".into()),
+    };
+    let reuse = match std::env::var("BENCH_SCORE_SCRATCH").as_deref() {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(mode @ ("fresh" | "reuse")) if !load_only && store == CpuWeightStore::Bf16 => {
+            Some(mode == "reuse")
+        }
+        _ => return Err("BENCH_SCORE_SCRATCH requires fresh or reuse on a full BF16 run".into()),
     };
     let (dir, decision, labels, weights) = snapshot::admit()?;
     let projection = weights.raw_payload(snapshot::DOWN, "BF16")?.to_vec();
@@ -172,8 +183,19 @@ fn main() -> Result<()> {
         view.extend_from_slice(&row[..64]);
     }
     let view_ns = t.elapsed().as_nanos();
+    let mut workspace = if reuse == Some(true) {
+        let longest = prompts
+            .iter()
+            .map(Vec::len)
+            .max()
+            .ok_or("missing prompts")?;
+        Some(ScoreWorkspace::new(&model, longest)?)
+    } else {
+        None
+    };
     let before = pass(
         &model,
+        workspace.as_mut(),
         &prompts,
         options,
         decision.temperature,
@@ -195,6 +217,7 @@ fn main() -> Result<()> {
     let validate_ns = t.elapsed().as_nanos();
     let after = pass(
         &model,
+        workspace.as_mut(),
         &prompts,
         options,
         decision.temperature,
@@ -210,6 +233,16 @@ fn main() -> Result<()> {
         return Err("snapshot or paired outputs differ".into());
     }
     let verified_ns = t.elapsed().as_nanos();
+    let completed = workspace.as_ref().map_or(0, ScoreWorkspace::completed);
+    let expected = if reuse == Some(true) {
+        2 * prompts.len()
+    } else {
+        0
+    };
+    if completed != expected {
+        return Err("unexpected reused score count".into());
+    }
+    drop(workspace);
     check_time(start)?;
     let t = Instant::now();
     let sentinel = model.score_option_letters_batched(&prompts[0], options)?;
@@ -245,8 +278,12 @@ fn main() -> Result<()> {
         raw.len(),
         view.len()
     );
+    let proof = match reuse {
+        Some(_) => format!(" reused_rows={completed}"),
+        None => String::new(),
+    };
     println!(
-        "DEC_END mode=paired pairs=6 targets=512 sentinel_ns={sentinel_ns} screen_ns={screen_ns} output={output:x}"
+        "DEC_END mode=paired pairs=6 targets=512 sentinel_ns={sentinel_ns} screen_ns={screen_ns} output={output:x}{proof}"
     );
     Ok(())
 }
