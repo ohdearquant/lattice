@@ -45,11 +45,10 @@ fn asymmetric_config() -> Qwen35Config {
     cfg
 }
 
-fn persistent_vectors(scratch: &PrefillScratch) -> [&Vec<f32>; 18] {
+fn persistent_vectors(scratch: &PrefillScratch) -> [&Vec<f32>; 17] {
     [
         &scratch.hidden,
         &scratch.residual,
-        &scratch.attn_out,
         &scratch.gdn_conv_token,
         &scratch.gdn_output_heads,
         &scratch.gdn_q_tmp,
@@ -73,7 +72,6 @@ fn poison_scratch(scratch: &mut PrefillScratch) {
     for values in [
         &mut scratch.hidden,
         &mut scratch.residual,
-        &mut scratch.attn_out,
         &mut scratch.gdn_conv_token,
         &mut scratch.gdn_output_heads,
         &mut scratch.gdn_q_tmp,
@@ -222,7 +220,6 @@ fn new_scratch_capacity_uses_largest_phase_not_the_sum() {
     let bc = scratch.tiled_config.tile_size_kv.max(1);
     let hd = scratch.tiled_config.head_dim;
     let expected_persistent = [
-        seq_len * cfg.hidden_size,
         seq_len * cfg.hidden_size,
         seq_len * cfg.hidden_size,
         qkv,

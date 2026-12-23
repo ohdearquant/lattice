@@ -49,15 +49,13 @@ impl PackedRowsShape {
         })
     }
 
-    /// The bytes [`Qwen35Model::prefill_rows_after_state_with_cancel`]
-    /// allocates for these rows after a `cached_len`-position state, or `None`
+    /// The admission budget for these rows after a `cached_len`-position state, or `None`
     /// when the count overflows or the batch is beyond any buffer.
     ///
-    /// This counts every buffer whose size depends on the rows: the per-token
-    /// activations, one linear-attention layer's state, one full-attention
-    /// layer's keys and values for the longest row, the read-out, and for a
-    /// mixture-of-experts config each row's expert routes. The small fixed
-    /// workspaces of the attention tiles and the recurrence are left out.
+    /// Allow for per-token activations, one linear-attention layer's state,
+    /// one full-attention layer's keys and values for the longest row, the
+    /// read-out and any expert routes. The fixed workspaces for attention
+    /// tiles and recurrence are excluded.
     pub(crate) fn working_set(&self, cfg: &Qwen35Config, cached_len: usize) -> Option<usize> {
         let Self {
             tokens,
@@ -90,6 +88,7 @@ fn packed_working_set(
     rows: usize,
 ) -> Option<usize> {
     let phase = PhaseLayout::new(cfg, tokens).ok()?.len;
+    // Keep the third allowance to preserve batch boundaries and their rounding.
     let token_rows = tokens.checked_mul(cfg.hidden_size)?.checked_mul(3)?;
     let state = cfg
         .linear_num_value_heads()
@@ -321,7 +320,7 @@ impl Qwen35Model {
         self.linear_attention_output(
             weights,
             scan_out,
-            &mut scratch.attn_out[..tokens * hidden],
+            &mut scratch.hidden[..tokens * hidden],
             &mut scratch.bf16,
             tokens,
             lora,
@@ -389,7 +388,7 @@ impl Qwen35Model {
         self.full_attention_output(
             weights,
             &mut phase,
-            &mut scratch.attn_out[..tokens * hidden],
+            &mut scratch.hidden[..tokens * hidden],
             &mut scratch.bf16,
             tokens,
             lora,

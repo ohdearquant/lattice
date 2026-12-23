@@ -261,12 +261,10 @@ impl PhaseArena {
 /// Small token-local vectors used inside the GatedDeltaNet recurrence and the
 /// tiled attention kernel are also kept here to avoid hot-path allocations.
 struct PrefillScratch {
-    /// Token hidden states: `[seq_len, hidden_size]`.
+    /// Input projections finish reading these rows before the attention output replaces them.
     hidden: Vec<f32>,
     /// Residual snapshot: `[seq_len, hidden_size]`.
     residual: Vec<f32>,
-    /// Attention output: `[seq_len, hidden_size]`.
-    attn_out: Vec<f32>,
 
     // Attention, recurrence, and FFN phases never overlap in the layer schedule.
     phase: PhaseArena,
@@ -316,7 +314,6 @@ impl PrefillScratch {
         Self {
             hidden: Vec::new(),
             residual: Vec::new(),
-            attn_out: Vec::new(),
             phase: PhaseArena::new(),
             tiled_config: TiledAttentionConfig::new(
                 cfg.num_attention_heads,
@@ -365,7 +362,6 @@ impl PrefillScratch {
 
         resize(&mut self.hidden, token_hidden);
         resize(&mut self.residual, token_hidden);
-        resize(&mut self.attn_out, token_hidden);
         resize(&mut self.phase.values, layout.len);
         self.phase.layout = layout;
 
@@ -544,13 +540,10 @@ impl Qwen35Model {
         let hidden = self.config.hidden_size;
         let token_hidden = rows * hidden;
 
-        // Residual add.
         for i in 0..token_hidden {
-            scratch.hidden[i] = scratch.residual[i] + scratch.attn_out[i];
+            scratch.residual[i] += scratch.hidden[i];
+            scratch.hidden[i] = scratch.residual[i];
         }
-
-        // Post-attention RMSNorm.
-        scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
         qwen35_rms_norm(
             &mut scratch.hidden[..token_hidden],
             &common.post_attention_layernorm,
@@ -801,7 +794,7 @@ impl Qwen35Model {
         self.full_attention_output(
             weights,
             &mut phase,
-            &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.hidden[..seq_len * hidden],
             &mut scratch.bf16,
             seq_len,
             lora,
@@ -1082,7 +1075,7 @@ impl Qwen35Model {
         self.linear_attention_output(
             weights,
             scan_out,
-            &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.hidden[..seq_len * hidden],
             &mut scratch.bf16,
             seq_len,
             lora,
@@ -1572,7 +1565,7 @@ mod tests {
     use lattice_arch::qwen35_config::LayerType;
     use lattice_compute::lora_hook::LoraHook;
     use lattice_tokenizer::bpe::BpeTokenizer;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -2034,92 +2027,88 @@ mod tests {
         assert_allclose("lora_prefill_logits", &seq_logits, &batch_logits, 1e-5);
     }
 
-    type CallLog = Vec<(usize, String, usize, usize)>;
+    type CallLog = BTreeMap<(usize, String), Vec<(Vec<u32>, usize)>>;
 
-    struct SpyHook {
-        calls: Arc<Mutex<CallLog>>,
-    }
+    struct SpyHook(Arc<Mutex<CallLog>>);
+
     impl LoraHook for SpyHook {
-        fn apply(&self, layer_idx: usize, module: &str, x: &[f32], output: &mut [f32]) {
-            self.calls
+        fn apply(&self, layer: usize, module: &str, x: &[f32], output: &mut [f32]) {
+            self.0
                 .lock()
                 .unwrap()
-                .push((layer_idx, module.to_string(), x.len(), output.len()));
+                .entry((layer, module.into()))
+                .or_default()
+                .push((x.iter().map(|v| v.to_bits()).collect(), output.len()));
         }
+    }
+
+    fn check_projection_reads(cfg: &Qwen35Config, log: &Mutex<CallLog>, tokens: usize) {
+        let mut log = log.lock().unwrap();
+        let h = cfg.hidden_size;
+        let ff = cfg.intermediate_size;
+        for (layer, kind) in cfg.layer_types.iter().enumerate() {
+            let mut take = |name: &str, input: usize, output: usize| {
+                let rows = log
+                    .remove(&(layer, name.to_owned()))
+                    .unwrap_or_else(|| panic!("missing layer {layer} {name}"));
+                assert_eq!(rows.len(), tokens, "layer {layer} {name}");
+                rows.into_iter()
+                    .map(|(row, width)| {
+                        assert_eq!((row.len(), width), (input, output), "layer {layer} {name}");
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match kind {
+                LayerType::FullAttention => {
+                    let q = cfg.full_q_dim();
+                    let kv = cfg.full_kv_dim();
+                    let rows = take("q_proj", h, 2 * q);
+                    assert_eq!(rows, take("k_proj", h, kv), "early overwrite before K");
+                    assert_eq!(rows, take("v_proj", h, kv), "early overwrite before V");
+                    take("o_proj", q, h);
+                }
+                LayerType::LinearAttention => {
+                    let dim = cfg.linear_output_dim();
+                    let heads = cfg.linear_num_value_heads();
+                    let rows = take("in_proj_qkv", h, cfg.linear_qkv_dim());
+                    assert_eq!(rows, take("in_proj_z", h, dim), "early overwrite before Z");
+                    assert_eq!(
+                        rows,
+                        take("in_proj_b", h, heads),
+                        "early overwrite before beta"
+                    );
+                    assert_eq!(
+                        rows,
+                        take("in_proj_a", h, heads),
+                        "early overwrite before alpha"
+                    );
+                    take("out_proj", dim, h);
+                }
+            }
+            assert_eq!(take("gate_proj", h, ff), take("up_proj", h, ff));
+            take("down_proj", ff, h);
+        }
+        assert!(log.is_empty(), "unexpected projections");
     }
 
     #[test]
     fn test_batch_prefill_lora_hook_invoked_at_every_projection() {
         let cfg = tiny_test_config();
         let mut model = build_random_model(cfg.clone(), 0xABCD_EF01_CAFE_1234);
+        let calls = Arc::new(Mutex::new(CallLog::new()));
+        model.lora = Box::new(SpyHook(Arc::clone(&calls)));
 
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        model.lora = Box::new(SpyHook {
-            calls: Arc::clone(&calls),
-        });
+        let prompt = [1, 7, 3, 9, 4];
+        let (_, states, cache) = run_batched_prefill(&model, &prompt);
+        check_projection_reads(&cfg, &calls, prompt.len());
 
-        let prompt_ids = vec![1, 7, 3, 9, 4];
-        let _ = run_batched_prefill(&model, &prompt_ids);
-
-        let recorded = calls.lock().unwrap();
-        let seq_len = prompt_ids.len();
-
-        let mut expected: BTreeSet<(usize, String)> = BTreeSet::new();
-        for (layer_idx, layer_type) in cfg.layer_types.iter().enumerate() {
-            let attn_modules: &[&str] = match layer_type {
-                LayerType::FullAttention => &["q_proj", "k_proj", "v_proj", "o_proj"],
-                LayerType::LinearAttention => &[
-                    "in_proj_qkv",
-                    "in_proj_z",
-                    "in_proj_b",
-                    "in_proj_a",
-                    "out_proj",
-                ],
-            };
-            for m in attn_modules
-                .iter()
-                .chain(["gate_proj", "up_proj", "down_proj"].iter())
-            {
-                expected.insert((layer_idx, (*m).to_string()));
-            }
-        }
-
-        let seen: BTreeSet<(usize, String)> = recorded
-            .iter()
-            .map(|(l, m, _, _)| (*l, m.clone()))
-            .collect();
-        assert_eq!(
-            seen, expected,
-            "batch prefill LoRA hook must fire at every adapted projection"
-        );
-
-        let projections_per_step = expected.len();
-        assert_eq!(
-            recorded.len(),
-            seq_len * projections_per_step,
-            "hook must fire once per (token, layer, module)"
-        );
-
-        let h = cfg.hidden_size;
-        for (layer_idx, module, x_len, out_len) in recorded.iter() {
-            let (exp_x, exp_out) = match module.as_str() {
-                "q_proj" => (h, 2 * cfg.full_q_dim()),
-                "k_proj" | "v_proj" => (h, cfg.full_kv_dim()),
-                "o_proj" => (cfg.full_q_dim(), h),
-                "gate_proj" | "up_proj" => (h, cfg.intermediate_size),
-                "down_proj" => (cfg.intermediate_size, h),
-                "in_proj_qkv" => (h, cfg.linear_qkv_dim()),
-                "in_proj_z" => (h, cfg.linear_output_dim()),
-                "in_proj_b" | "in_proj_a" => (h, cfg.linear_num_value_heads()),
-                "out_proj" => (cfg.linear_output_dim(), h),
-                other => panic!("unexpected module in batch prefill hook: {other}"),
-            };
-            assert_eq!(
-                (*x_len, *out_len),
-                (exp_x, exp_out),
-                "layer {layer_idx} {module}: got (x={x_len}, out={out_len}), expected (x={exp_x}, out={exp_out})"
-            );
-        }
+        let suffixes = [&prompt[..2], &prompt[2..]];
+        model
+            .prefill_rows_after_state_with_cancel(&states, &cache, &suffixes, &mut || false)
+            .unwrap()
+            .expect("no cancellation");
+        check_projection_reads(&cfg, &calls, prompt.len());
     }
 
     /// Compare prompt prefill throughput for the sequential and batched paths.
