@@ -309,28 +309,75 @@ pub(super) const Q4_0_BLOCK_SIZE: usize = 20;
 /// IEEE 754: `NaN > x` is always false, so a fold-max over NaN leaves
 /// `amax` unchanged and the NaN is silently cast to 0 by the `clamp` below.
 pub(super) fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>, String> {
-    assert_eq!(src.len() % QK8_0, 0);
-    let nblocks = src.len() / QK8_0;
-    let mut packed = Vec::with_capacity(nblocks * Q8_0_BLOCK_SIZE);
-    for b in 0..nblocks {
-        let block = &src[b * QK8_0..(b + 1) * QK8_0];
-        for &v in block {
-            if !v.is_finite() {
-                return Err(format!(
-                    "Q8_0 weight block {b} contains a non-finite value ({v}); \
-                     source weights must be finite"
-                ));
-            }
-        }
-        let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        packed.extend_from_slice(&f32_to_f16(d).to_ne_bytes());
-        for &v in block {
-            packed.push((v * id).round().clamp(-127.0, 127.0) as i8 as u8);
-        }
+    let (blocks, tail) = src.as_chunks::<QK8_0>();
+    assert!(tail.is_empty());
+    let mut packed = Vec::with_capacity(blocks.len() * Q8_0_BLOCK_SIZE);
+    for (b, block) in blocks.iter().enumerate() {
+        packed.extend_from_slice(&pack_q8_block(b, block)?);
     }
     Ok(packed)
+}
+
+#[inline]
+fn pack_q8_block(b: usize, block: &[f32; QK8_0]) -> Result<[u8; Q8_0_BLOCK_SIZE], String> {
+    for &v in block {
+        if !v.is_finite() {
+            return Err(format!(
+                "Q8_0 weight block {b} contains a non-finite value ({v}); \
+                     source weights must be finite"
+            ));
+        }
+    }
+    let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let d = amax / 127.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let mut bytes = [0; Q8_0_BLOCK_SIZE];
+    bytes[..2].copy_from_slice(&f32_to_f16(d).to_ne_bytes());
+    for (value, &v) in bytes[2..].iter_mut().zip(block) {
+        *value = (v * id).round().clamp(-127.0, 127.0) as i8 as u8;
+    }
+    Ok(bytes)
+}
+
+pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
+    let bytes = std::mem::size_of_val(blocks);
+    let chunks = blocks.iter().map(|block| {
+        let mut out = [0u8; 2 * QK8_0];
+        for (dest, &word) in out.chunks_exact_mut(2).zip(block) {
+            dest.copy_from_slice(
+                &f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(word)).to_ne_bytes(),
+            );
+        }
+        Ok(out)
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.f16", chunks)
+}
+
+pub(super) fn bf16_tables(
+    device: &Device,
+    words: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<(Buffer, Buffer), String> {
+    if rows == 0
+        || cols == 0
+        || !cols.is_multiple_of(QK8_0)
+        || rows.checked_mul(cols) != Some(words.len())
+    {
+        return Err("invalid Q8_0 embedding dimensions".into());
+    }
+    let (blocks, tail) = words.as_chunks::<QK8_0>();
+    debug_assert!(tail.is_empty());
+    let bytes = blocks
+        .len()
+        .checked_mul(Q8_0_BLOCK_SIZE)
+        .ok_or("Q8_0 embedding size overflow")?;
+    let lookup = bf16_lookup(device, blocks)?;
+    let chunks = blocks.iter().enumerate().map(|(b, words)| {
+        pack_q8_block(b, &words.map(lattice_weights::half_bits::bf16_bits_to_f32))
+    });
+    let head = lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.q8", chunks)?;
+    Ok((lookup, head))
 }
 
 /// Create a Metal buffer with Q8_0 quantized weights from f32 data.
