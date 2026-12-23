@@ -4,26 +4,33 @@ use crate::serving_provider::CheckpointEvidence;
 use crate::serving_runtime::{QwenCpuRuntime, ServingRuntime};
 use lattice_inference::model::qwen35::Qwen35Model;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use lattice_model_qwen35::forward::batch_prefill::CpuOptionScorer;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions};
 use std::sync::Arc;
 
 pub(super) struct QwenCpuSource {
-    model: Arc<Qwen35Model>,
+    scorer: CpuOptionScorer,
 }
 
 impl QwenCpuSource {
+    fn new(model: Arc<Qwen35Model>) -> Self {
+        Self {
+            scorer: CpuOptionScorer::new(model),
+        }
+    }
+
     pub(super) fn tokenizer(&self) -> &BpeTokenizer {
-        self.model.tokenizer()
+        self.scorer.model().tokenizer()
     }
 
     pub(super) fn max_context(&self) -> usize {
-        self.model.max_context()
+        self.scorer.model().max_context()
     }
 }
 
 impl CpuRuntimeSource for QwenCpuSource {
     fn create_runtime(&self) -> Box<dyn ServingRuntime + '_> {
-        Box::new(QwenCpuRuntime::new(&self.model))
+        Box::new(QwenCpuRuntime::new(&self.scorer))
     }
 }
 
@@ -67,12 +74,12 @@ pub(crate) fn from_model(mut model: Qwen35Model) -> SharedCpuHandle {
     model.ensure_tokenizer_max_seq_len(model.max_context());
     let model = Arc::new(model);
     let preparation = preparation(Arc::clone(&model));
-    let source: Arc<dyn CpuRuntimeSource> = Arc::new(QwenCpuSource { model });
+    let source: Arc<dyn CpuRuntimeSource> = Arc::new(QwenCpuSource::new(model));
     SharedCpuHandle::new(source, preparation)
 }
 
 pub(crate) fn preparation(model: Arc<Qwen35Model>) -> PreparationHandle {
-    PreparationHandle::qwen_cpu(QwenCpuSource { model })
+    PreparationHandle::qwen_cpu(QwenCpuSource::new(model))
 }
 
 #[cfg(test)]
@@ -86,6 +93,38 @@ mod tests {
     use super::*;
     use crate::serve::contract::ChatRequest;
     use crate::serving_provider::providers::framed_prompt::template_text;
+
+    #[test]
+    fn independent_scores_reuse_one_slot_across_request_runtimes() {
+        let source = QwenCpuSource::new(Arc::new(
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64),
+        ));
+        assert_eq!(source.scorer.retained_tokens(), None);
+        for n in [17, 5, 19] {
+            let row = crate::serving_worker::ScoreRow {
+                ids: vec![2; n],
+                labels: vec![3, 4],
+            };
+            let expected = source
+                .scorer
+                .model()
+                .score_option_letters_batched(&row.ids, &row.labels)
+                .unwrap();
+            let mut runtime = source.create_runtime();
+            let rows = std::slice::from_ref(&row);
+            runtime
+                .begin_option_rows(rows, &mut || false)
+                .unwrap()
+                .unwrap();
+            let answer = runtime
+                .score_option_rows(rows, &mut || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer, vec![expected.logits]);
+            drop(runtime);
+            assert_eq!(source.scorer.retained_tokens(), Some(n.max(17)));
+        }
+    }
 
     #[test]
     fn cpu_preparation_preserves_supported_logprobs() {
