@@ -1,0 +1,171 @@
+use super::*;
+use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+
+fn test_device() -> Option<Device> {
+    let device = Device::system_default();
+    assert!(
+        device.is_some() || std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+        "Metal device required"
+    );
+    device
+}
+
+#[test]
+fn f32_upload_preserves_minimum_length() {
+    use lattice_inference_core::InferenceError;
+    use lattice_metal_runtime::{BufferPolicy, UploadCopy, ZeroLengthPolicy, upload};
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    let policy = BufferPolicy {
+        zero_length: ZeroLengthPolicy::MinimumF32,
+        invalid: InferenceError::InvalidInput,
+        runtime: InferenceError::Inference,
+    };
+    let empty = upload(&device, &[], "empty", policy, UploadCopy::Direct).unwrap();
+    assert!(empty.length() >= 4);
+    let values = [-0.0f32, 1.0, f32::from_bits(0x7fc00003)];
+    let data = upload(&device, &values, "values", policy, UploadCopy::Direct).unwrap();
+    assert!(data.length() >= 12);
+    let expected: Vec<_> = values.iter().flat_map(|x| x.to_ne_bytes()).collect();
+    assert_eq!(snapshot_initialized_bytes(&data, 12), expected);
+}
+
+// Freeze the scalar packer independently of the production block encoder.
+fn old_q8(src: &[f32]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(src.len() / 32 * 34);
+    for block in src.chunks_exact(32) {
+        assert!(block.iter().all(|v| v.is_finite()));
+        let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        packed.extend_from_slice(&f32_to_f16(d).to_ne_bytes());
+        for &v in block {
+            packed.push((v * id).round().clamp(-127.0, 127.0) as i8 as u8);
+        }
+    }
+    packed
+}
+
+fn check_tables(device: &Device, bits: &[u16], cols: usize) {
+    let (lookup, head) = buffers::bf16_tables(device, bits, bits.len() / cols, cols).unwrap();
+    let f16 = snapshot_shared_bytes(&lookup);
+    assert_eq!(f16.len(), bits.len() * 2);
+    for (i, row) in bits.chunks(1 << 20).enumerate() {
+        let chunk = WeightMatrix::Bf16(row.to_vec());
+        let old = make_buffer_f16(device, &chunk.to_f32(), "reference");
+        let start = i * (1 << 21);
+        let expected = snapshot_shared_bytes(&old);
+        assert!(
+            f16[start..start + row.len() * 2] == expected[..],
+            "F16 chunk {i}"
+        );
+    }
+    drop(f16);
+    let q8 = snapshot_shared_bytes(&head);
+    assert_eq!(q8.len(), bits.len() / 32 * 34);
+    for (i, row) in bits.chunks(1 << 20).enumerate() {
+        let chunk = WeightMatrix::Bf16(row.to_vec());
+        let expected = old_q8(&chunk.to_f32());
+        let start = i * (1 << 20) / 32 * 34;
+        let actual = &q8[start..start + expected.len()];
+        assert!(
+            actual == expected.as_slice(),
+            "Q8 chunk {i} byte {:?}",
+            actual.iter().zip(&expected).position(|(a, b)| a != b)
+        );
+    }
+    eprintln!(
+        "compared {} F16 bytes and {} Q8 bytes",
+        bits.len() * 2,
+        q8.len()
+    );
+}
+
+#[test]
+fn finite_table_bytes() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    let mut words: Vec<_> = (0..=u16::MAX)
+        .map(|v| if v & 0x7f80 == 0x7f80 { 0 } else { v })
+        .collect();
+    words.extend_from_slice(&[0; 32]);
+    words.extend_from_slice(&[0x8000; 32]);
+    words.extend(
+        [0x42fe, 0xc2fe, 0x3f00, 0xbf00, 0x3fc0, 0xbfc0]
+            .into_iter()
+            .chain([0; 26]),
+    );
+    check_tables(&device, &words, 32);
+}
+
+#[test]
+fn every_lookup_word() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    let words: Vec<_> = (0..=u16::MAX).collect();
+    let source = WeightMatrix::Bf16(words.clone());
+    let old = make_buffer_f16(&device, &source.to_f32(), "reference");
+    let new = buffers::bf16_lookup(&device, words.as_chunks::<32>().0).unwrap();
+    assert!(snapshot_shared_bytes(&new) == snapshot_shared_bytes(&old));
+}
+
+#[test]
+fn nonfinite_at_row_end() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    for exceptional in [0x7fc1, 0x7f80, 0xff80] {
+        let mut bits = [0u16; 192];
+        bits[191] = exceptional;
+        let source = WeightMatrix::Bf16(bits.to_vec());
+        let expected = quantize_row_q8_0(&source.to_f32()).unwrap_err();
+        let actual = buffers::bf16_tables(&device, &bits, 3, 64).err();
+        assert!(expected.contains("block 5 contains a non-finite value"));
+        assert_eq!(actual, Some(expected));
+    }
+}
+
+#[test]
+fn reject_bad_geometry_and_incomplete_writes() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    for (rows, cols) in [(0, 32), (1, 0), (2, 16), (1, 64), (usize::MAX, 32)] {
+        assert!(buffers::bf16_tables(&device, &[0; 32], rows, cols).is_err());
+    }
+    let upload = |bytes, chunks: Vec<Result<[u8; 2], String>>| {
+        lattice_metal_runtime::upload_bytes(&device, bytes, "checked", chunks)
+    };
+    for len in [0, 1, 3, usize::MAX] {
+        assert!(upload(len, vec![Ok([1, 2])]).is_err());
+    }
+    assert!(upload(3, vec![Ok([1, 2]), Ok([3, 4])]).is_err());
+    assert_eq!(
+        upload(4, vec![Ok([1, 2]), Err("late failure".into())])
+            .err()
+            .as_deref(),
+        Some("late failure")
+    );
+    let odd = lattice_metal_runtime::upload_bytes(&device, 3, "odd", [Ok([1]), Ok([2]), Ok([3])])
+        .unwrap();
+    assert_eq!(snapshot_shared_bytes(&odd), [1, 2, 3]);
+}
+
+#[cfg(feature = "load-observer")]
+#[test]
+#[ignore = "requires the pinned Decider 0.8B checkpoint and a Metal device"]
+fn real_table_bytes() {
+    let _gpu = gpu_test_lock();
+    let device = Device::system_default().unwrap();
+    let dir = std::path::PathBuf::from(std::env::var_os("LATTICE_MODEL_DIR").unwrap());
+    let model =
+        crate::model::qwen35::Qwen35Model::from_safetensors_staged_bf16(&dir, 1024).unwrap();
+    let WeightMatrix::Bf16(bits) = &model.weights().embed_tokens else {
+        panic!("compact table required")
+    };
+    assert_eq!(
+        (model.config().vocab_size, model.config().hidden_size),
+        (248320, 1024)
+    );
+    assert!(model.config().tie_word_embeddings);
+    assert_eq!(bits.len(), 248320 * 1024);
+    check_tables(&device, bits, 1024);
+}
