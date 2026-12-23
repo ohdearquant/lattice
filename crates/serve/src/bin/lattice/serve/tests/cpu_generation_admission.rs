@@ -185,13 +185,12 @@ fn failing_state() -> (AppState, Arc<Semaphore>) {
     (state, admission)
 }
 
-/// Cap 1 and a generator that emits one delta and then waits for the
-/// client to go away: it polls `should_cancel` until it returns true (or
-/// `CANCEL_POLL_LIMIT` polls expire) and records whether cancellation was
-/// actually observed, then returns `Ok` with an `Interrupt` stop reason.
-/// Recording the observation is what makes a broken cancel path fail the
-/// test instead of silently passing through the give-up branch.
+/// Only the stream can observe a disconnect. The follow-up completion
+/// checks admission after the permit is released and never receives cancellation.
 fn cancellable_streaming_state() -> (AppState, Arc<Semaphore>, Arc<std::sync::atomic::AtomicBool>) {
+    use lattice_inference::StopReason::{Eos, Interrupt};
+    use std::sync::atomic::Ordering::SeqCst;
+
     let model = Arc::new(lattice_inference::model::qwen35::test_support::tiny_zero_model());
     let mut state = tiny_state(64);
     let admission = Arc::new(Semaphore::new(1));
@@ -202,23 +201,23 @@ fn cancellable_streaming_state() -> (AppState, Arc<Semaphore>, Arc<std::sync::at
         lattice_serve::serving_cpu_host::SharedCpuHandle::with_qwen_generator_for_test(
             model,
             move |_prompt, _cfg, on_token, should_cancel| {
-                let _ = on_token("delta");
-                let mut polls = 0usize;
-                while !should_cancel() {
-                    if polls >= CANCEL_POLL_LIMIT {
-                        break;
+                let admission_probe = observed.load(SeqCst);
+                if !admission_probe {
+                    let _ = on_token("delta");
+                    let mut polls = 0;
+                    while !should_cancel() && polls < CANCEL_POLL_LIMIT {
+                        polls += 1;
+                        std::thread::sleep(CANCEL_POLL_INTERVAL);
                     }
-                    polls += 1;
-                    std::thread::sleep(CANCEL_POLL_INTERVAL);
+                    observed.store(should_cancel(), SeqCst);
                 }
-                observed.store(should_cancel(), std::sync::atomic::Ordering::SeqCst);
                 Ok(GenerateOutput {
                     text: "delta".to_string(),
                     token_ids: vec![0],
                     prompt_tokens: 1,
                     generated_tokens: 1,
-                    stopped: false,
-                    stop_reason: Some(lattice_inference::StopReason::Interrupt),
+                    stopped: admission_probe,
+                    stop_reason: Some(if admission_probe { Eos } else { Interrupt }),
                     token_logprobs: vec![],
                 })
             },
