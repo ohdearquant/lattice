@@ -9,7 +9,7 @@ fn main() -> Result<(), &'static str> {
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_inference::measurement::gpu_test_lock;
-    use lattice_serve::serve::systemone::evidence::Worker;
+    use lattice_serve::serve::systemone::evidence::{LoadStage, Worker};
     use sha2::{Digest, Sha256};
     use std::path::Path;
     use std::time::Instant;
@@ -21,14 +21,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("on") => true,
         _ => return Err("BENCH_EVIDENCE must be off or on".into()),
     };
+    let stop = std::env::var("BENCH_STOP_AFTER");
+    let store = std::env::var("BENCH_CPU_WEIGHT_STORE");
+    let probe = match (stop.as_deref(), store.as_deref()) {
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
+        (Ok(end @ ("cpu" | "metal" | "worker" | "full")), Ok(mode @ ("f32" | "bf16"))) if !record => Some((end, mode)),
+        _ => return Err("probe requires off, BENCH_STOP_AFTER=cpu|metal|worker|full and BENCH_CPU_WEIGHT_STORE=f32|bf16".into()),
+    };
     let dir = std::env::var_os("LATTICE_MODEL_DIR")
         .filter(|v| !v.is_empty())
         .ok_or("missing LATTICE_MODEL_DIR")?;
     let request = Sha256::digest(BODY.as_bytes());
     let input: [u8; 32] = request.into();
     let start = Instant::now();
-    let mut worker = Worker::load(Path::new(&dir), 1024, record)?;
-    let load_ns = start.elapsed().as_nanos();
+    let (mut worker, load_ns) = if let Some((end, mode)) = probe {
+        let mut stages = Vec::with_capacity(2);
+        let compact = mode == "bf16";
+        let worker = Worker::measure_load(Path::new(&dir), 1024, compact, |stage| {
+            let done = matches!(
+                (&stage, end),
+                (LoadStage::Cpu { .. }, "cpu") | (LoadStage::Metal { .. }, "metal")
+            );
+            stages.push((stage, start.elapsed().as_nanos()));
+            done
+        })?;
+        let elapsed = start.elapsed().as_nanos();
+        let Some((
+            LoadStage::Cpu {
+                wide,
+                compact: held,
+                context: 1024,
+            },
+            cpu_ns,
+        )) = stages.first()
+        else {
+            return Err("missing CPU stage".into());
+        };
+        let expected = if compact { (169, 151) } else { (320, 0) };
+        if (*wide, *held) != expected {
+            return Err("unexpected staging counts".into());
+        }
+        let metal_ns = match (end, stages.get(1)) {
+            ("cpu", None) => 0,
+            ("metal" | "worker" | "full", Some((LoadStage::Metal { context: 1024 }, ns))) => *ns,
+            _ => return Err("unexpected Metal stage".into()),
+        };
+        if stages.len() > 2
+            || worker.is_some() != matches!(end, "worker" | "full")
+            || worker.as_ref().is_some_and(|w| w.load_record().is_some())
+        {
+            return Err("unexpected worker or recording".into());
+        }
+        println!(
+            "EVD_PHASE stop={end} store={mode} context=1024 wide={wide} compact={held} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={elapsed}"
+        );
+        if end != "full" {
+            return Ok(());
+        }
+        (worker.ok_or("missing full worker")?, elapsed)
+    } else {
+        let worker = Worker::load(Path::new(&dir), 1024, record)?;
+        (worker, start.elapsed().as_nanos())
+    };
     let digest_ns = worker
         .load_record()
         .map_or(0, |r| r.weight_digest_elapsed.as_nanos());
@@ -37,8 +91,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("load recording mismatch".into());
     }
 
+    let score = |worker: &mut Worker, bits: &mut [Vec<u8>; 2]| {
+        if probe.is_none() {
+            return worker.score(BODY, input, "r1");
+        }
+        let mut slots = bits.iter_mut();
+        let mut extra = false;
+        let pass = worker.score_with(BODY, input, "r1", |row| {
+            if let Some(out) = slots.next() {
+                out.clear();
+                out.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+            } else {
+                extra = true;
+            }
+        })?;
+        if extra || slots.next().is_some() || bits.iter().any(Vec::is_empty) {
+            return Err("expected two nonempty logit rows".to_string());
+        }
+        Ok(pass)
+    };
+    let mut bits = [Vec::new(), Vec::new()];
     let start = Instant::now();
-    let first = worker.score(BODY, input, "r1")?;
+    let first = score(&mut worker, &mut bits)?;
     let first_ns = start.elapsed().as_nanos();
     let observed = first.check(&[]);
     match (record, observed) {
@@ -47,13 +121,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("score recording mismatch".into()),
     }
     let mut warm = [0; 16];
-    for ns in &mut warm {
+    let mut sample = bits.each_ref().map(|row| Vec::with_capacity(row.len()));
+    for (i, ns) in warm.iter_mut().enumerate() {
         let start = Instant::now();
-        let pass = worker.score(BODY, input, "r1")?;
+        let pass = score(&mut worker, &mut sample)?;
         *ns = start.elapsed().as_nanos();
+
+        if sample != bits {
+            return Err(format!("raw logit bits changed at repeat {}", i + 1).into());
+        }
         if pass.response != first.response || pass.check(&[]) != observed {
             return Err("repeated score or recording changed".into());
         }
+    }
+    if probe.is_some() {
+        let [a, b] = bits;
+        println!(
+            "EVD_BITS first={:x} second={:x}",
+            Sha256::digest(a),
+            Sha256::digest(b)
+        );
     }
     let response = Sha256::digest(serde_json::to_vec(&first.response.to_serde_json())?);
     let mode = if record { "on" } else { "off" };

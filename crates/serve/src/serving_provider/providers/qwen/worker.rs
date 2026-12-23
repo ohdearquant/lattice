@@ -3,7 +3,7 @@ use crate::serve::lora::{AdapterIndex, ResidencyLimits};
 use crate::serve::metal_worker::serving_tokenizer;
 use crate::serve::prepare::PreparationHandle;
 #[cfg(feature = "systemone-evidence")]
-use crate::serve::systemone::evidence::Inputs;
+use crate::serve::systemone::evidence::{Inputs, LoadStage};
 use crate::serving_provider::{StandalonePostReady, StandaloneQwenLoader};
 use crate::serving_runtime::{QwenMetalRuntime, RuntimeFactory, ServingRuntime};
 use crate::serving_runtime_contract::WorkerMetadata;
@@ -36,14 +36,14 @@ impl LoadedModel {
 pub(crate) fn stage_safetensors(
     model_dir: &std::path::Path,
     requested_context: usize,
-    #[cfg(feature = "systemone-evidence")] inputs: Option<&mut Inputs>,
+    #[cfg(feature = "systemone-evidence")] inputs: Option<&mut Inputs<'_>>,
 ) -> Result<Qwen35Model, String> {
     // Let checkpoint errors precede Metal's own rejection of a zero window.
     let context = requested_context.max(1);
     let load = || Qwen35Model::from_safetensors_with_max_context(model_dir, context);
     #[cfg(feature = "systemone-evidence")]
     let result = match inputs {
-        Some(i) => Qwen35Model::from_safetensors_recording(model_dir, context, |b| i.config(b)),
+        Some(i) => stage_with_inputs(model_dir, context, i),
         None => load(),
     };
     #[cfg(not(feature = "systemone-evidence"))]
@@ -56,8 +56,8 @@ fn load_model(
     tokenizer_path: &std::path::Path,
     format: ModelFormat,
     requested_context: usize,
-    #[cfg(feature = "systemone-evidence")] mut inputs: Option<&mut Inputs>,
-) -> Result<LoadedModel, String> {
+    #[cfg(feature = "systemone-evidence")] mut inputs: Option<&mut Inputs<'_>>,
+) -> LoadResult {
     #[cfg(feature = "systemone-evidence")]
     let tokenizer = BpeTokenizer::from_tokenizer_json_recording(tokenizer_path, &mut |bytes| {
         if let Some(inputs) = &mut inputs {
@@ -73,7 +73,7 @@ fn load_model(
         )
     })?;
 
-    match format {
+    let loaded = match format {
         ModelFormat::Q4 => {
             let config = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|error| format!("config.json load failed: {error}"))?;
@@ -85,12 +85,12 @@ fn load_model(
             )
             .map_err(|error| format!("Q4 model load failed: {error}"))?;
             let model_max_context = metal.max_context();
-            Ok(LoadedModel {
+            LoadedModel {
                 metal,
                 tokenizer,
                 format: "q4".to_string(),
                 model_max_context,
-            })
+            }
         }
         ModelFormat::Safetensors => {
             let model = stage_safetensors(
@@ -100,36 +100,56 @@ fn load_model(
                 inputs.as_deref_mut(),
             )?;
             #[cfg(feature = "systemone-evidence")]
-            if let Some(inputs) = inputs {
-                record_upload(inputs, &model)?;
+            if stop_before_upload(inputs.as_deref_mut(), &model)? {
+                return Ok(None);
             }
             let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
-            Ok(LoadedModel {
+            #[cfg(feature = "systemone-evidence")]
+            if let Some(stop) = inputs.and_then(|i| i.stop.as_mut()) {
+                let done = stop(LoadStage::Metal {
+                    context: model_max_context,
+                });
+                std::hint::black_box((&model, &metal));
+                if done {
+                    return Ok(None);
+                }
+            }
+            LoadedModel {
                 metal,
                 tokenizer,
                 format: "bf16".to_string(),
                 model_max_context,
-            })
+            }
         }
-        ModelFormat::Unknown => Err(model_format::unrecognized_format_message(model_dir)),
-        _ => Err(model_format::unloadable_format_message(model_dir)),
-    }
+        ModelFormat::Unknown => return Err(model_format::unrecognized_format_message(model_dir)),
+        _ => return Err(model_format::unloadable_format_message(model_dir)),
+    };
+    #[cfg(feature = "systemone-evidence")]
+    let loaded = Some(loaded);
+    Ok(loaded)
 }
+
+#[cfg(feature = "systemone-evidence")]
+type LoadResult = Result<Option<LoadedModel>, String>;
+#[cfg(not(feature = "systemone-evidence"))]
+type LoadResult = Result<LoadedModel, String>;
 
 pub(crate) fn standalone_loader(requested_context: usize) -> StandaloneQwenLoader {
     Box::new(move |model_dir, tokenizer_path, format| {
         Box::new(move || {
-            load_model(
+            let model = load_model(
                 &model_dir,
                 &tokenizer_path,
                 format,
                 requested_context,
                 #[cfg(feature = "systemone-evidence")]
                 None,
-            )
-            .map(LoadedModel::into_parts)
+            )?;
+            #[cfg(feature = "systemone-evidence")]
+            let model = model.ok_or("unexpected stop during standalone load")?;
+            Ok(model.into_parts())
         })
     })
 }
@@ -230,22 +250,69 @@ fn build_runtime(
 }
 
 #[cfg(feature = "systemone-evidence")]
+fn stage_with_inputs(
+    dir: &std::path::Path,
+    context: usize,
+    inputs: &mut Inputs<'_>,
+) -> Result<Qwen35Model, lattice_inference::InferenceError> {
+    if inputs.stop.is_none() {
+        Qwen35Model::from_safetensors_recording(dir, context, |b| inputs.config(b))
+    } else if inputs.compact {
+        Qwen35Model::from_safetensors_staged_bf16(dir, context)
+    } else {
+        Qwen35Model::from_safetensors_with_max_context(dir, context)
+    }
+}
+
+#[cfg(feature = "systemone-evidence")]
+fn stop_before_upload(
+    inputs: Option<&mut Inputs<'_>>,
+    model: &Qwen35Model,
+) -> Result<bool, String> {
+    use lattice_model_qwen35::model::qwen35::CpuWeightStore as Store;
+    let Some(inputs) = inputs else {
+        return Ok(false);
+    };
+    let Some(stop) = &mut inputs.stop else {
+        record_upload(inputs, model)?;
+        return Ok(false);
+    };
+    let report = model.weight_load_report();
+    let wide = report.held_as(Store::F32);
+    let compact = report.held_as(Store::Bf16);
+    if wide != report.count("BF16", Store::F32) || compact != report.count("BF16", Store::Bf16) {
+        return Err("probe requires BF16 source tensors".into());
+    }
+    Ok(stop(LoadStage::Cpu {
+        wide,
+        compact,
+        context: model.max_context(),
+    }))
+}
+
+#[cfg(feature = "systemone-evidence")]
+type DeciderRuntime = (QwenMetalRuntime, BpeTokenizer, usize);
+
+#[cfg(feature = "systemone-evidence")]
 pub(crate) fn decider_runtime(
     dir: &std::path::Path,
     context: usize,
     index: Arc<RwLock<AdapterIndex>>,
-    inputs: Option<&mut Inputs>,
-) -> Result<(QwenMetalRuntime, BpeTokenizer, usize), String> {
+    inputs: Option<&mut Inputs<'_>>,
+) -> Result<Option<DeciderRuntime>, String> {
     if !matches!(model_format::detect_format(dir), ModelFormat::Safetensors) {
         return Err("the recorded decider requires Safetensors".into());
     }
-    let loaded = load_model(
+    let Some(loaded) = load_model(
         dir,
         &dir.join("tokenizer.json"),
         ModelFormat::Safetensors,
         context,
         inputs,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let tokenizer = loaded.tokenizer.clone().with_max_seq_len(usize::MAX);
     let (runtime, meta, _) = build_runtime(
         loaded.into_parts(),
@@ -254,11 +321,11 @@ pub(crate) fn decider_runtime(
         index,
         ResidencyLimits::default(),
     );
-    Ok((runtime, tokenizer, meta.model_max_context))
+    Ok(Some((runtime, tokenizer, meta.model_max_context)))
 }
 
 #[cfg(feature = "systemone-evidence")]
-pub(crate) fn record_upload(inputs: &mut Inputs, model: &Qwen35Model) -> Result<(), String> {
+pub(crate) fn record_upload(inputs: &mut Inputs<'_>, model: &Qwen35Model) -> Result<(), String> {
     use lattice_model_qwen35::model::qwen35::CpuWeightStore;
     inputs.upload(|observe| {
         model.visit_staged_f32(observe)?;

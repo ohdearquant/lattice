@@ -137,6 +137,19 @@ impl Qwen35Model {
         Self::load_directory(path, options, Qwen35Config::from_model_dir_validated)
     }
 
+    /// Stage compact matrices for the unrecorded load measurement.
+    #[cfg(feature = "load-observer")]
+    #[doc(hidden)]
+    pub fn from_safetensors_staged_bf16(
+        path: &Path,
+        max_positions: usize,
+    ) -> Result<Self, InferenceError> {
+        let options = Qwen35LoadOptions::default()
+            .with_max_positions(max_positions)
+            .with_cpu_weight_store(CpuWeightStore::Bf16);
+        Self::from_safetensors_with_options(path, options)
+    }
+
     /// Observe the bounded config that governs the staged F32 tensors.
     #[cfg(feature = "load-observer")]
     #[doc(hidden)]

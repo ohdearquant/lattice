@@ -84,20 +84,37 @@ pub struct LoadRecord {
     applied: Vec<Applied>,
 }
 
+/// Measurement boundaries in the existing, unrecorded upload.
+#[doc(hidden)]
+pub enum LoadStage {
+    /// The model owns these BF16-source tensors before Metal construction.
+    Cpu {
+        wide: usize,
+        compact: usize,
+        context: usize,
+    },
+    /// Both the staged model and Metal state are alive.
+    Metal { context: usize },
+}
+
 #[derive(Default)]
-pub(crate) struct Inputs {
+pub(crate) struct Inputs<'a> {
+    pub(crate) stop: Option<&'a mut dyn FnMut(LoadStage) -> bool>,
+    pub(crate) compact: bool,
     config: Option<Hash>,
     tokenizer: Option<Hash>,
     weights: Option<(Hash, usize, Duration)>,
 }
 
-impl Inputs {
+impl Inputs<'_> {
     pub(crate) fn config(&mut self, bytes: &[u8]) {
         self.config = Some(digest(bytes));
     }
 
     pub(crate) fn tokenizer(&mut self, bytes: &[u8]) {
-        self.tokenizer = Some(digest(bytes));
+        if self.stop.is_none() {
+            self.tokenizer = Some(digest(bytes));
+        }
     }
 
     pub(crate) fn upload(
@@ -246,19 +263,50 @@ pub struct Worker {
 impl Worker {
     /// Build the serving worker on a dense Safetensors checkpoint.
     pub fn load(dir: &Path, context: usize, record: bool) -> Result<Self, String> {
+        Self::open(dir, context, record.then(Inputs::default))?
+            .ok_or_else(|| "unexpected stop during load".into())
+    }
+
+    /// Load with recording off. Returning true at a boundary drops the partial worker.
+    #[doc(hidden)]
+    pub fn measure_load(
+        dir: &Path,
+        context: usize,
+        compact: bool,
+        mut stop: impl FnMut(LoadStage) -> bool,
+    ) -> Result<Option<Self>, String> {
+        Self::open(
+            dir,
+            context,
+            Some(Inputs {
+                stop: Some(&mut stop),
+                compact,
+                ..Inputs::default()
+            }),
+        )
+    }
+
+    fn open(
+        dir: &Path,
+        context: usize,
+        mut inputs: Option<Inputs<'_>>,
+    ) -> Result<Option<Self>, String> {
         let text =
             read_config_json_bounded(&dir.join("decider_config.json"), "decider_config.json")
                 .map_err(|e| e.to_string())?;
         let config = parse_decider_config(&text).map_err(|e| e.to_string())?;
-        let mut inputs = record.then(Inputs::default);
         let index = Index::default();
-        let (runtime, tokenizer, actual) =
-            decider_runtime(dir, context, Arc::clone(&index), inputs.as_mut())?;
+        let Some((runtime, tokenizer, actual)) =
+            decider_runtime(dir, context, Arc::clone(&index), inputs.as_mut())?
+        else {
+            return Ok(None);
+        };
         let labels = resolve_labels(&tokenizer, config.max_options).map_err(|e| e.to_string())?;
         let load = inputs
+            .filter(|i| i.stop.is_none())
             .map(|i| i.finish(text.as_bytes(), &labels, context, actual, &index))
             .transpose()?;
-        Ok(Self {
+        Ok(Some(Self {
             runtime,
             index,
             tokenizer,
@@ -266,7 +314,7 @@ impl Worker {
             config,
             context: actual,
             load,
-        })
+        }))
     }
 
     /// The sole load record for this instance, absent with recording off.
@@ -280,6 +328,18 @@ impl Worker {
         body: &str,
         request_sha256: [u8; 32],
         draft_revision: &str,
+    ) -> Result<Pass, String> {
+        self.score_with(body, request_sha256, draft_revision, |_| {})
+    }
+
+    /// Inspect each uncalibrated row without activating the recorder.
+    #[doc(hidden)]
+    pub fn score_with(
+        &mut self,
+        body: &str,
+        request_sha256: [u8; 32],
+        draft_revision: &str,
+        mut inspect: impl FnMut(&[f32]),
     ) -> Result<Pass, String> {
         if self.load.is_some()
             && (digest(body.as_bytes()) != request_sha256 || draft_revision.trim().is_empty())
@@ -323,6 +383,9 @@ impl Worker {
                 .is_some_and(|r| r.rows.len() != rows.len())
         {
             return Err("incomplete row observations".into());
+        }
+        for row in &logits {
+            inspect(row);
         }
         let response = response_from_logits::<String>(&prepared, logits.into_iter().map(Ok))
             .map_err(|e| e.to_string())?;
