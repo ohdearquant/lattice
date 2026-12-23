@@ -1919,36 +1919,24 @@ jobs:
             exit "$test_status"
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
-      - name: serve - Qwen Metal text marker reads its driver trace (macOS only)
+      - name: serve - Qwen Metal scoring prefixes and route markers (macOS only)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          log="${RUNNER_TEMP:-/tmp}/qwen-metal-text-route-marker.log"
-          if cargo test -p lattice-serve --features f16,metal-gpu --lib \
-            'serving_runtime::qwen_metal::tests::text_requests_report_the_prefix_cache_driver_trace' \
-            -- --exact --nocapture >"$log" 2>&1; then
-            cat "$log"
-          else
-            test_status=$?
-            cat "$log"
-            exit "$test_status"
-          fi
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
-      - name: serve - Qwen Metal vision marker declares its bypass (macOS only)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          log="${RUNNER_TEMP:-/tmp}/qwen-metal-vision-route-marker.log"
-          if cargo test -p lattice-serve --features f16,metal-gpu --lib \
-            'serving_runtime::qwen_metal::tests::vision_requests_report_a_bypassed_route' \
-            -- --exact --nocapture >"$log" 2>&1; then
-            cat "$log"
-          else
-            test_status=$?
-            cat "$log"
-            exit "$test_status"
-          fi
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          log="${RUNNER_TEMP:-/tmp}/qwen-metal-serving.log"
+          tests=(
+            serving_runtime::qwen_metal::tests::the_kept_scoring_prefix_ends_on_the_grid_and_leaves_no_one_token_row
+            serving_runtime::qwen_metal::tests::a_kept_prefix_that_saves_fewer_than_64_tokens_is_dropped
+            serving_runtime::qwen_metal::tests::an_aligned_prefix_steps_back_for_a_one_token_middle_row
+            serving_runtime::qwen_metal::tests::text_requests_report_the_prefix_cache_driver_trace
+            serving_runtime::qwen_metal::tests::vision_requests_report_a_bypassed_route
+          )
+          cargo test --locked -p lattice-serve --features f16,metal-gpu --lib -- \
+            --exact --nocapture --color never --test-threads=1 "${tests[@]}" 2>&1 | tee "$log"
+          for name in "${tests[@]}"; do
+            test "$(grep -Fxc "test $name ... ok" "$log")" = 1 || { echo "::error::Expected one pass for $name"; exit 1; }
+          done
+          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference - Metal vision generation remains outside shared driver (macOS only)
         if: runner.os == 'macOS'
         env:
