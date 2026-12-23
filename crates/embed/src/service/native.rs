@@ -680,6 +680,14 @@ fn load_qwen_model(
         QwenModel::from_directory(&model_dir)
     }
     .map_err(|e| e.to_string())?;
+    let hidden = model.config().hidden_size;
+    if let Some(width) = model_config.output_dim
+        && width > hidden
+    {
+        return Err(format!(
+            "embedding output dimension {width} exceeds checkpoint hidden size {hidden} for {model_name}"
+        ));
+    }
     model.set_output_dim(model_config.output_dim);
     if policy.ordered_l2 {
         model = model.with_ordered_l2();
@@ -1012,6 +1020,45 @@ mod tests {
             service.without_saved_embeddings(),
             Err(EmbedError::InvalidInput(message)) if message == "saved embeddings must be disabled before loading"
         ));
+    }
+
+    #[tokio::test]
+    async fn qwen_width_is_checked_against_the_loaded_checkpoint() {
+        #[cfg(target_os = "macos")]
+        let _guard = lattice_metal_runtime::measurement::gpu_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        qwen_fixture::checkpoint(dir.path(), false);
+
+        for model in [
+            EmbeddingModel::Qwen3Embedding0_6B,
+            EmbeddingModel::Qwen3Embedding4B,
+        ] {
+            for mode in [IdentityMode::Full, IdentityMode::Header] {
+                let build = |width| {
+                    let config = ModelConfig::try_new(model, width).unwrap();
+                    let mut service = NativeEmbeddingService::with_model_config(config)
+                        .unwrap()
+                        .without_saved_embeddings()
+                        .unwrap()
+                        .with_identity_mode(mode)
+                        .unwrap();
+                    service.model_directory = Some(dir.path().to_path_buf());
+                    service
+                };
+                for width in [None, Some(32)] {
+                    build(width).ensure_loaded().await.unwrap();
+                }
+                let service = build(Some(33));
+                for _ in 0..2 {
+                    let result = service.ensure_loaded().await;
+                    assert!(
+                        matches!(&result, Err(EmbedError::ModelInitialization(reason))
+                            if reason.contains("embedding output dimension 33 exceeds checkpoint hidden size 32")),
+                        "{model} {mode:?} accepted or misreported an oversized width: {result:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
