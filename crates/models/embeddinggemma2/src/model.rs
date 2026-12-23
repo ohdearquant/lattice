@@ -1251,28 +1251,28 @@ impl EmbeddingGemma2Model {
         Ok((ids, slots))
     }
 
-    /// Materializes the combined rows: hard-token embeddings with the image markers read
-    /// as padding, then the bridged image rows scattered into the marker slots with the
-    /// text embedding scale restored to one.
+    /// Only the recorded positions are placeholders. A text token can have the same id.
     fn combine_rows(
         &self,
-        input_ids: &[u32],
-        image_slots: &[usize],
-        image_rows: &[f32],
+        ids: &[u32],
+        slots: &[usize],
+        rows: &[f32],
     ) -> Result<Vec<f32>, InferenceError> {
-        let hidden = self.cfg.hidden_size;
-        let mut gather: Vec<u32> = input_ids.to_vec();
-        if let Some(images) = self.image_parts {
-            for id in &mut gather {
-                if *id == images.image_token_id {
-                    *id = 0;
-                }
-            }
+        if slots.is_empty() {
+            return self.scaled_embeddings(ids);
+        }
+        let mut gather = ids.to_vec();
+        for &position in slots {
+            let id = gather.get_mut(position).ok_or_else(|| {
+                InferenceError::InvalidInput(format!(
+                    "row position {position} is outside a sequence of {} tokens",
+                    ids.len()
+                ))
+            })?;
+            *id = 0;
         }
         let mut combined = self.scaled_embeddings(&gather)?;
-        if !image_slots.is_empty() {
-            scatter_rows(image_slots, image_rows, hidden, &mut combined)?;
-        }
+        scatter_rows(slots, rows, self.cfg.hidden_size, &mut combined)?;
         Ok(combined)
     }
 
@@ -1499,30 +1499,18 @@ impl EmbeddingGemma2Model {
         rows: &[(usize, &[f32])],
     ) -> Result<Vec<f32>, InferenceError> {
         let hidden = self.cfg.hidden_size;
-        let mut gather = ids.to_vec();
         let mut slots = Vec::with_capacity(rows.len());
         let mut values = Vec::with_capacity(rows.len() * hidden);
         for &(position, row) in rows {
-            if position >= ids.len() {
-                return Err(InferenceError::InvalidInput(format!(
-                    "row position {position} is outside a sequence of {} tokens",
-                    ids.len()
-                )));
-            }
             if row.len() != hidden || row.iter().any(|value| !value.is_finite()) {
                 return Err(InferenceError::InvalidInput(format!(
                     "row at position {position} must hold {hidden} finite values"
                 )));
             }
-            gather[position] = 0;
             slots.push(position);
             values.extend_from_slice(row);
         }
-        let mut combined = self.scaled_embeddings(&gather)?;
-        if !slots.is_empty() {
-            scatter_rows(&slots, &values, hidden, &mut combined)?;
-        }
-        Ok(combined)
+        self.combine_rows(ids, &slots, &values)
     }
 
     /// Per-token states after the final norm and the `hidden -> embedding_dim` projection,
