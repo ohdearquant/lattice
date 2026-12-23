@@ -144,3 +144,45 @@ fn bf16_store_option_scores_match_the_f32_store_on_the_same_values() {
         assert!(diff <= 1e-5, "row {row} probs: {diff:e}");
     }
 }
+
+#[test]
+fn fresh_scores_match_retained_prefill_bit_for_bit() {
+    let (f32_model, bf16_model) = f32_and_bf16_models(0x5eed_0003);
+    let mut seed = 0x51ce_0003;
+    for model in [&f32_model, &bf16_model] {
+        let cfg = &model.config;
+        let letters = [9, 6, 1, 4];
+        let geometry = require_qwen35_gdn_geometry(cfg);
+        for len in [1, 12, 13, 97, 150] {
+            let prompt = random_prompt(&mut seed, len);
+            let mut states: Vec<_> = (0..cfg.num_linear_attention_layers())
+                .map(|_| GatedDeltaNetState::from_geometry(&geometry))
+                .collect();
+            let mut cache = KvCache::new(cfg.num_full_attention_layers());
+            let logits = model
+                .prefill_tokens_batched_for_generate(&prompt, &mut states, &mut cache)
+                .unwrap();
+            let expected = option_scores_from_logits(&logits, &letters).unwrap();
+            let actual = model
+                .score_option_letters_batched(&prompt, &letters)
+                .unwrap();
+            assert_eq!(cache.seq_len, len);
+            assert!(
+                cache
+                    .k
+                    .iter()
+                    .chain(&cache.v)
+                    .all(|row| row.len() == len * cfg.full_kv_dim())
+            );
+            assert_eq!(logit_bits(&actual), logit_bits(&expected));
+            assert!(
+                actual
+                    .probs
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.probs.iter().map(|x| x.to_bits()))
+            );
+            assert_eq!(actual.label_mass.to_bits(), expected.label_mass.to_bits());
+        }
+    }
+}
