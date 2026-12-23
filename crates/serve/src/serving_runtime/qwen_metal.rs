@@ -371,6 +371,17 @@ mod tests {
     }
 
     #[test]
+    fn an_aligned_prefix_steps_back_for_a_one_token_middle_row() {
+        let ids = [0; 90];
+        let labels: &[u32] = &[1, 2];
+        let lengths = [90, 65, 80];
+        let rows = lengths.map(|n| (&ids[..n], labels));
+        let shared = super::shared_scoring_prefix_len(&rows);
+        assert_eq!(shared, 64);
+        assert_eq!(kept_scoring_prefix_len(shared, 32, &lengths), 32);
+    }
+
+    #[test]
     fn text_requests_report_the_prefix_cache_driver_trace() {
         let trace = lattice_inference::serving_support::TraceObservation {
             opened: 3,

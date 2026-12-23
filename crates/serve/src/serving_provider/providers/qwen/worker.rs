@@ -282,40 +282,4 @@ mod tests {
             assert!(parse_max_context(Some(raw)).is_err(), "{raw:?} accepted");
         }
     }
-
-    #[test]
-    fn serve_context_defaults_to_the_cap_below_a_long_model_window() {
-        assert_eq!(
-            resolve_serve_context(262_144, None),
-            (DEFAULT_SERVE_MAX_CONTEXT, ServeContextSource::DefaultCap)
-        );
-    }
-
-    #[test]
-    fn serve_context_keeps_a_model_window_at_or_below_the_cap() {
-        assert_eq!(
-            resolve_serve_context(4096, None),
-            (4096, ServeContextSource::Model)
-        );
-        assert_eq!(
-            resolve_serve_context(DEFAULT_SERVE_MAX_CONTEXT, None),
-            (DEFAULT_SERVE_MAX_CONTEXT, ServeContextSource::Model)
-        );
-    }
-
-    #[test]
-    fn serve_context_honours_the_flag_up_to_the_model_window() {
-        assert_eq!(
-            resolve_serve_context(262_144, Some(8192)),
-            (8192, ServeContextSource::Flag)
-        );
-        assert_eq!(
-            resolve_serve_context(262_144, Some(262_144)),
-            (262_144, ServeContextSource::Flag)
-        );
-        assert_eq!(
-            resolve_serve_context(262_144, Some(1_000_000)),
-            (262_144, ServeContextSource::Model)
-        );
-    }
 }

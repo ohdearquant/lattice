@@ -13,6 +13,12 @@
 path = "Cargo.lock"
 
 [[data]]
+path = "crates/embed/tests/fixtures/embed_parity_v1/embeddinggemma_2_passage.json"
+
+[[data]]
+path = "crates/embed/tests/fixtures/embed_parity_v1/embeddinggemma_2_query.json"
+
+[[data]]
 path = "crates/embed/tests/fixtures/embed_parity_v1/multilingual_e5_base.json"
 
 [[data]]
