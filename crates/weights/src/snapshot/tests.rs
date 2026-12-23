@@ -129,6 +129,10 @@ fn run_child(root: &Root, live: Option<&Entry>, role: &str) -> io::Result<()> {
         "{log}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        log.lines().any(|line| line == "running 1 test"),
+        "snapshot child must run exactly one test; check the --exact path:\n{log}"
+    );
     let marker = format!("LEASE_OK {role}");
     assert!(log.contains(&marker), "{log}");
     if role != "stale" {
@@ -336,17 +340,61 @@ fn capacity_includes_live_and_unreclaimed_revisions() -> io::Result<()> {
 }
 
 #[test]
+fn prior_revisions_charge_their_own_files() -> io::Result<()> {
+    let (_temp, root) = fixture()?;
+    let source = root.path.with_file_name("source");
+    for name in ["left", "right"] {
+        create(&source.join(name))?.write_all(PAYLOAD)?;
+    }
+    let first = stage(&root)?;
+    let pins = [pin("right", PAYLOAD), pin("left", PAYLOAD)];
+    let unit = |_: &File| {
+        Ok(Space {
+            unit: 1 << 30,
+            free: 1 << 32,
+            overhead: 1,
+        })
+    };
+    let second = root
+        .stage(&source, "split", &pins, unit)
+        .expect("a prior revision may use different files");
+    let third = root.stage(&source, "rev", &[pin("weights", PAYLOAD)], unit)?;
+    drop(third);
+    assert!(
+        root.stage(&source, "split", &pins, unit).is_err(),
+        "both files in the earlier revision must be charged"
+    );
+    check_bytes(&first.files[0])?;
+    drop(first);
+    let fourth = root.stage(&source, "split", &pins, unit)?;
+    drop(fourth);
+    for file in &second.files {
+        check_bytes(file)?;
+    }
+    drop(second);
+    assert!(root.cleanup_error.get().is_none());
+    assert_eq!(fs::read_dir(&root.path)?.count(), 1);
+    Ok(())
+}
+
+#[test]
 fn cleanup_records_and_preserves_an_unknown_entry() -> io::Result<()> {
     let (_temp, root) = fixture()?;
     let snapshot = stage(&root)?;
     let extra = snapshot.entry.path.join("unrecognized");
-    drop(create(&extra)?);
+    create(&extra)?.write_all(PAYLOAD)?;
     drop(snapshot);
     assert!(root.cleanup_error.get().is_some());
-    assert!(stage(&root).is_err());
+    assert!(stage(&root).is_err(), "prior data must be read-only");
+    fs::set_permissions(&extra, Permissions::from_mode(0o400))?;
+    drop(stage(&root)?);
+    let _guard = root.acquire()?;
+    assert!(
+        only_entry(&root).is_err(),
+        "discovery cannot authorize removal"
+    );
     assert!(extra.try_exists()?);
     fs::remove_file(extra)?;
-    let _guard = root.acquire()?;
     let abandoned = only_entry(&root)?;
     let lease = root.claim(&abandoned)?.unwrap();
     root.remove(&abandoned, &lease)
