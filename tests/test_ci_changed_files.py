@@ -126,6 +126,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         '[ "$GITHUB_EVENT_NAME" = "schedule" ]; then',
         'echo "engine=true" >> "$GITHUB_OUTPUT"',
         'echo "tune=true" >> "$GITHUB_OUTPUT"',
+        'echo "model_parity=true" >> "$GITHUB_OUTPUT"',
         'echo "→ $GITHUB_EVENT_NAME trigger: full parity suite REQUIRED"',
         "exit 0",
         "fi",
@@ -133,6 +134,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         f'if [ "$CI_BASE_SHA" = "{_ZERO_SHA}" ]; then',
         'echo "engine=true" >> "$GITHUB_OUTPUT"',
         'echo "tune=true" >> "$GITHUB_OUTPUT"',
+        'echo "model_parity=true" >> "$GITHUB_OUTPUT"',
         'echo "→ all-zero base revision: full parity suite REQUIRED"',
         "exit 0",
         "fi",
@@ -189,13 +191,14 @@ _EXPECTED_CHANGE_JOB_OUTPUTS = {
     ".github/workflows/e2e-parity.yml": {
         "engine": "${{ steps.filter.outputs.engine }}",
         "tune": "${{ steps.filter.outputs.tune }}",
+        "model_parity": "${{ steps.filter.outputs.model_parity }}",
     },
 }
 _EXPECTED_SELECTOR_OUTPUTS = {
     ".github/workflows/ci.yml": ("code", "harness"),
     ".github/workflows/cargo-audit.yml": ("deps",),
     ".github/workflows/app-binaries.yml": ("bins", "swift"),
-    ".github/workflows/e2e-parity.yml": ("engine", "tune"),
+    ".github/workflows/e2e-parity.yml": ("engine", "tune", "model_parity"),
 }
 
 
@@ -588,6 +591,7 @@ def _run_required_gate(
     result_values: dict[str, str] | None = None,
     *,
     event_name: str = "pull_request",
+    draft: str = "false",
 ) -> subprocess.CompletedProcess[str]:
     contents = workflow.read_text(encoding="utf-8")
     step = _workflow_step(_workflow_job(contents, gate_id), "Resolve gate")
@@ -600,7 +604,7 @@ def _run_required_gate(
         expression = match.group(1).strip()
         selector_prefix = "needs.changes.outputs."
         if expression == "needs.changes.result":
-            return "success"
+            return (result_values or {}).get("changes", "success")
         if expression.startswith(selector_prefix):
             return selector_values.get(expression.removeprefix(selector_prefix), "")
         if expression in ("needs.parity.outputs.cpu", "needs.parity.outputs.metal"):
@@ -609,7 +613,7 @@ def _run_required_gate(
             job = expression.removeprefix("needs.").removesuffix(".result")
             return (result_values or {}).get(job, "success")
         if expression == "github.event.pull_request.draft":
-            return "false"
+            return draft
         if expression == "github.event_name":
             return event_name
         raise AssertionError(f"unhandled gate expression: {expression}")
@@ -1501,7 +1505,7 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
                     result, output = self._run_filter(workflow, base, head, event="pull_request")
                     self.assertEqual(result.returncode, 0, result.stderr)
                     tune = "true" if "layer23-golden" in jobs else "false"
-                    self.assertCountEqual(output.splitlines(), ["engine=true", f"tune={tune}"])
+                    self.assertCountEqual(output.splitlines(), ["engine=true", f"tune={tune}", "model_parity=true"])
             with self.subTest(push=action):
                 self.assertIn(f"{action}/**", doc["on"]["push"]["paths"])
 
@@ -1510,7 +1514,7 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
     ) -> None:
         self._assert_base_detector_wins(
             _E2E_PARITY_WORKFLOW,
-            ("engine=true", "tune=true"),
+            ("engine=true", "tune=true", "model_parity=true"),
         )
 
     def test_e2e_parity_observes_detector_failure_status(self) -> None:
@@ -1540,7 +1544,7 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
     ) -> None:
         self._assert_replacement_ref_is_ignored(
             _E2E_PARITY_WORKFLOW,
-            ("engine=true", "tune=true"),
+            ("engine=true", "tune=true", "model_parity=true"),
         )
 
     def test_filter_shell_removes_startup_and_path_overrides(self) -> None:
@@ -1575,7 +1579,7 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
             (_CI_WORKFLOW, ("code=true",)),
             (_CARGO_AUDIT_WORKFLOW, ("deps=true",)),
             (_APP_BINARIES_WORKFLOW, ("bins=true", "swift=true")),
-            (_E2E_PARITY_WORKFLOW, ("engine=true", "tune=true")),
+            (_E2E_PARITY_WORKFLOW, ("engine=true", "tune=true", "model_parity=true")),
         )
 
         for workflow, expected_outputs in cases:
@@ -2219,7 +2223,7 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
             (
                 _E2E_PARITY_WORKFLOW,
                 "push",
-                ("engine=true", "tune=true"),
+                ("engine=true", "tune=true", "model_parity=true"),
             ),
         )
 
@@ -2247,7 +2251,7 @@ class RequiredGateSelectorTests(unittest.TestCase):
             "app-binaries-gate",
             ("bins", "swift"),
         ),
-        (_E2E_PARITY_WORKFLOW, "parity-gate", ("engine", "tune")),
+        (_E2E_PARITY_WORKFLOW, "parity-gate", ("engine", "tune", "model_parity")),
     )
 
     def test_harness_job_and_gate_agree_for_docs_and_code(self) -> None:
@@ -2497,7 +2501,8 @@ class E2eReporterWorkflowTests(unittest.TestCase):
                     with self.subTest(event=event, key=key, result=result):
                         gate = _run_required_gate(
                             _E2E_PARITY_WORKFLOW, "parity-gate",
-                            {"engine": "true", "tune": "false"}, {key: result},
+                            {"engine": "true", "tune": "false", "model_parity": "true"},
+                            {key: result},
                             event_name=event,
                         )
                         allowed = (event, key, result) == ("merge_group", "metal", "skipped")
