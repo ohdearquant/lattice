@@ -2,6 +2,8 @@ use super::vision::VisionRuntime;
 use crate::serve::lora::{AdapterIndex, ResidencyLimits};
 use crate::serve::metal_worker::serving_tokenizer;
 use crate::serve::prepare::PreparationHandle;
+#[cfg(feature = "systemone-evidence")]
+use crate::serve::systemone::evidence::Inputs;
 use crate::serving_provider::{StandalonePostReady, StandaloneQwenLoader};
 use crate::serving_runtime::{QwenMetalRuntime, RuntimeFactory, ServingRuntime};
 use crate::serving_runtime_contract::WorkerMetadata;
@@ -19,13 +21,34 @@ struct LoadedModel {
     model_max_context: usize,
 }
 
+impl LoadedModel {
+    fn into_parts(self) -> (MetalQwen35State, BpeTokenizer, WorkerMetadata) {
+        let metadata = WorkerMetadata {
+            format: self.format,
+            model_max_context: self.model_max_context,
+            context_window_policy:
+                crate::serving_runtime_contract::ContextWindowPolicy::PromptAndDecodeWithDelimiter,
+        };
+        (self.metal, self.tokenizer, metadata)
+    }
+}
+
 fn stage_safetensors(
     model_dir: &std::path::Path,
     requested_context: usize,
+    #[cfg(feature = "systemone-evidence")] inputs: Option<&mut Inputs>,
 ) -> Result<Qwen35Model, String> {
     // Let checkpoint errors precede Metal's own rejection of a zero window.
-    Qwen35Model::from_safetensors_with_max_context(model_dir, requested_context.max(1))
-        .map_err(|error| format!("safetensors load failed: {error}"))
+    let context = requested_context.max(1);
+    let load = || Qwen35Model::from_safetensors_with_max_context(model_dir, context);
+    #[cfg(feature = "systemone-evidence")]
+    let result = match inputs {
+        Some(i) => Qwen35Model::from_safetensors_recording(model_dir, context, |b| i.config(b)),
+        None => load(),
+    };
+    #[cfg(not(feature = "systemone-evidence"))]
+    let result = load();
+    result.map_err(|error| format!("safetensors load failed: {error}"))
 }
 
 fn load_model(
@@ -33,8 +56,17 @@ fn load_model(
     tokenizer_path: &std::path::Path,
     format: ModelFormat,
     requested_context: usize,
+    #[cfg(feature = "systemone-evidence")] mut inputs: Option<&mut Inputs>,
 ) -> Result<LoadedModel, String> {
-    let tokenizer = BpeTokenizer::from_tokenizer_json(tokenizer_path).map_err(|error| {
+    #[cfg(feature = "systemone-evidence")]
+    let tokenizer = BpeTokenizer::from_tokenizer_json_recording(tokenizer_path, &mut |bytes| {
+        if let Some(inputs) = &mut inputs {
+            inputs.tokenizer(bytes);
+        }
+    });
+    #[cfg(not(feature = "systemone-evidence"))]
+    let tokenizer = BpeTokenizer::from_tokenizer_json(tokenizer_path);
+    let tokenizer = tokenizer.map_err(|error| {
         format!(
             "tokenizer load failed ({}): {error}",
             tokenizer_path.display()
@@ -61,7 +93,16 @@ fn load_model(
             })
         }
         ModelFormat::Safetensors => {
-            let model = stage_safetensors(model_dir, requested_context)?;
+            let model = stage_safetensors(
+                model_dir,
+                requested_context,
+                #[cfg(feature = "systemone-evidence")]
+                inputs.as_deref_mut(),
+            )?;
+            #[cfg(feature = "systemone-evidence")]
+            if let Some(inputs) = inputs {
+                inputs.upload(&model)?;
+            }
             let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
@@ -80,22 +121,15 @@ fn load_model(
 pub(crate) fn standalone_loader(requested_context: usize) -> StandaloneQwenLoader {
     Box::new(move |model_dir, tokenizer_path, format| {
         Box::new(move || {
-            let LoadedModel {
-                metal,
-                tokenizer,
+            load_model(
+                &model_dir,
+                &tokenizer_path,
                 format,
-                model_max_context,
-            } = load_model(&model_dir, &tokenizer_path, format, requested_context)?;
-            Ok((
-                metal,
-                tokenizer,
-                WorkerMetadata {
-                    format,
-                    model_max_context,
-                    context_window_policy:
-                        crate::serving_runtime_contract::ContextWindowPolicy::PromptAndDecodeWithDelimiter,
-                },
-            ))
+                requested_context,
+                #[cfg(feature = "systemone-evidence")]
+                None,
+            )
+            .map(LoadedModel::into_parts)
         })
     })
 }
@@ -169,19 +203,58 @@ impl RuntimeFactory for QwenFactory {
             vision,
             restore_empty_reasoning,
         } = *self;
-        let (state, tokenizer, metadata) = loader()?;
-        let (tokenizer, preparation) = serving_parts(tokenizer, &metadata, restore_empty_reasoning);
-        let runtime = QwenMetalRuntime::new(
-            state,
-            tokenizer,
-            vision,
-            metadata.clone(),
-            index,
-            limits,
-            restore_empty_reasoning,
-        );
+        let (runtime, metadata, preparation) =
+            build_runtime(loader()?, vision, restore_empty_reasoning, index, limits);
         Ok((Box::new(runtime), metadata, preparation))
     }
+}
+
+fn build_runtime(
+    (state, tokenizer, metadata): (MetalQwen35State, BpeTokenizer, WorkerMetadata),
+    vision: VisionRuntime,
+    restore_empty_reasoning: bool,
+    index: Arc<RwLock<AdapterIndex>>,
+    limits: ResidencyLimits,
+) -> (QwenMetalRuntime, WorkerMetadata, PreparationHandle) {
+    let (tokenizer, preparation) = serving_parts(tokenizer, &metadata, restore_empty_reasoning);
+    let runtime = QwenMetalRuntime::new(
+        state,
+        tokenizer,
+        vision,
+        metadata.clone(),
+        index,
+        limits,
+        restore_empty_reasoning,
+    );
+    (runtime, metadata, preparation)
+}
+
+#[cfg(feature = "systemone-evidence")]
+pub(crate) fn decider_runtime(
+    dir: &std::path::Path,
+    context: usize,
+    index: Arc<RwLock<AdapterIndex>>,
+    inputs: Option<&mut Inputs>,
+) -> Result<(QwenMetalRuntime, BpeTokenizer, usize), String> {
+    if !matches!(model_format::detect_format(dir), ModelFormat::Safetensors) {
+        return Err("the recorded decider requires Safetensors".into());
+    }
+    let loaded = load_model(
+        dir,
+        &dir.join("tokenizer.json"),
+        ModelFormat::Safetensors,
+        context,
+        inputs,
+    )?;
+    let tokenizer = loaded.tokenizer.clone().with_max_seq_len(usize::MAX);
+    let (runtime, meta, _) = build_runtime(
+        loaded.into_parts(),
+        VisionRuntime::unsupported(),
+        false,
+        index,
+        ResidencyLimits::default(),
+    );
+    Ok((runtime, tokenizer, meta.model_max_context))
 }
 
 #[cfg(test)]
@@ -205,7 +278,13 @@ mod tests {
     #[test]
     fn safetensors_staging_bounds_the_table_but_keeps_the_declared_window() {
         let (_root, dir) = checkpoint();
-        let model = stage_safetensors(&dir, 17).expect("staged model");
+        let model = stage_safetensors(
+            &dir,
+            17,
+            #[cfg(feature = "systemone-evidence")]
+            None,
+        )
+        .expect("staged model");
         assert_eq!(model.config().max_position_embeddings, 1024);
         assert_eq!(model.max_context(), 17);
     }
@@ -215,7 +294,14 @@ mod tests {
         let _gpu = lattice_inference::measurement::gpu_test_lock();
         let (root, dir) = checkpoint();
         let tokenizer = dir.join("tokenizer.json");
-        let failure = |path| match load_model(path, &tokenizer, ModelFormat::Safetensors, 0) {
+        let failure = |path| match load_model(
+            path,
+            &tokenizer,
+            ModelFormat::Safetensors,
+            0,
+            #[cfg(feature = "systemone-evidence")]
+            None,
+        ) {
             Err(error) => error,
             Ok(_) => panic!("a zero window must fail"),
         };

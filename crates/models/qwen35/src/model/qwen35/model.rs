@@ -134,6 +134,39 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
+        Self::load_directory(path, options, Qwen35Config::from_model_dir_validated)
+    }
+
+    /// Observe the bounded config that governs the staged F32 tensors.
+    #[cfg(feature = "load-observer")]
+    #[doc(hidden)]
+    pub fn from_safetensors_recording(
+        path: &Path,
+        max_positions: usize,
+        record: impl FnOnce(&[u8]),
+    ) -> Result<Self, InferenceError> {
+        let options = Qwen35LoadOptions::default().with_max_positions(max_positions);
+        Self::load_directory(path, options, |dir| {
+            let text = lattice_weights::bounded_config::read_config_json_bounded(
+                &dir.join("config.json"),
+                "config.json",
+            )?;
+            let validated = Qwen35Config::from_config_json_str_validated(&text)?;
+            record(text.as_bytes());
+            Ok(validated)
+        })
+    }
+
+    fn load_directory(
+        path: &Path,
+        options: Qwen35LoadOptions,
+        read_config: impl FnOnce(
+            &Path,
+        ) -> Result<
+            lattice_arch::qwen35_config::ValidatedQwen35Config,
+            InferenceError,
+        >,
+    ) -> Result<Self, InferenceError> {
         if options.max_positions == Some(0) {
             return Err(InferenceError::InvalidInput(
                 "max_positions must be at least 1".to_owned(),
@@ -153,12 +186,12 @@ impl Qwen35Model {
             )));
         };
 
-        // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
+        // CLASS C ingress: both config readers run `Qwen35Config::validate` before
         // this directory's tensors are ever touched, and `validate_required_tensor_names` /
         // `load_weights` both require the resulting `ValidatedQwen35Config` -- an
         // unvalidated config cannot reach either. See the CLASS C ingress table in the PR
         // body.
-        let validated_config = Qwen35Config::from_model_dir_validated(path)?;
+        let validated_config = read_config(path)?;
 
         validate_required_tensor_names(source.as_mut(), &validated_config)?;
 
@@ -431,6 +464,51 @@ impl Qwen35Model {
             &self.weights.final_norm,
             self.weights.embed_tokens.to_f32(),
         )
+    }
+
+    /// Visit the exact dense F32 upload inputs, once per owned tensor, in storage order.
+    /// A tied output head shares the input embedding and is visited only once.
+    #[cfg(feature = "load-observer")]
+    #[doc(hidden)]
+    pub fn visit_staged_f32(&self, mut record: impl FnMut(&[f32])) -> Option<()> {
+        let weights = &self.weights;
+        record(weights.embed_tokens.as_f32()?);
+        if let Some(head) = &weights.lm_head {
+            record(head.as_f32()?);
+        }
+        record(&weights.final_norm);
+        for (attention, common) in &weights.layers {
+            record(&common.input_layernorm);
+            record(&common.post_attention_layernorm);
+            let FeedForwardWeights::Dense(dense) = &common.ffn else {
+                return None;
+            };
+            record(dense.gate_proj.as_f32()?);
+            record(dense.up_proj.as_f32()?);
+            record(dense.down_proj.as_f32()?);
+            match attention {
+                AttentionWeights::Full(w) => {
+                    record(w.q_proj.as_f32()?);
+                    record(w.k_proj.as_f32()?);
+                    record(w.v_proj.as_f32()?);
+                    record(w.o_proj.as_f32()?);
+                    record(&w.q_norm);
+                    record(&w.k_norm);
+                }
+                AttentionWeights::Linear(w) => {
+                    record(w.in_proj_qkv.as_f32()?);
+                    record(w.in_proj_z.as_f32()?);
+                    record(&w.in_proj_b);
+                    record(&w.in_proj_a);
+                    record(&w.a_log);
+                    record(&w.dt_bias);
+                    record(&w.conv1d_weight);
+                    record(&w.norm_weight);
+                    record(w.out_proj.as_f32()?);
+                }
+            }
+        }
+        Some(())
     }
 
     /// **Unstable**: diagnostic weight statistics for a layer.

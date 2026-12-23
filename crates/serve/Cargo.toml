@@ -19,6 +19,7 @@ mixture = ["lattice-inference/mixture", "dep:lattice-fann"]
 router-learning = ["mixture", "lattice-inference/router-learning"]
 test-utils = ["lattice-inference/test-utils"]
 bench-internals = ["lattice-inference/bench-internals"]
+systemone-evidence = ["lattice-model-qwen35/load-observer"]
 
 [dependencies]
 lattice-arch.workspace = true

@@ -28,6 +28,8 @@ pub(crate) struct QwenMetalRuntime {
     tokenizer: Arc<BpeTokenizer>,
     vision: VisionRuntime,
     registry: ResidencyRegistry,
+    #[cfg(feature = "systemone-evidence")]
+    pub(crate) recording: Option<crate::serve::systemone::evidence::Recording>,
     metadata: WorkerMetadata,
     /// Whether a text request with reasoning off renders an earlier assistant
     /// turn without reasoning with the empty block its generation prompt held.
@@ -60,6 +62,8 @@ impl QwenMetalRuntime {
             tokenizer,
             vision,
             registry: ResidencyRegistry::new(index, limits),
+            #[cfg(feature = "systemone-evidence")]
+            recording: None,
             metadata,
             restore_empty_reasoning,
         }
@@ -308,7 +312,13 @@ impl ServingRuntime for QwenMetalRuntime {
                     .score_option_letters_with_cancel(&row.ids, &row.labels, hung_up)
             };
             match scores {
-                Ok(Some(scores)) => scored.push(scores.logits),
+                Ok(Some(scores)) => {
+                    #[cfg(feature = "systemone-evidence")]
+                    if let Some(recording) = &mut self.recording {
+                        recording.row(index, &scores.logits);
+                    }
+                    scored.push(scores.logits);
+                }
                 Ok(None) => return None,
                 Err(error) => return Some(Err(format!("row {index}: {error}"))),
             }

@@ -21,6 +21,14 @@
 
 pub mod answer;
 pub mod config;
+/// In-process records for the Metal decider. Unstable.
+#[cfg(all(
+    feature = "systemone-evidence",
+    feature = "metal-gpu",
+    target_os = "macos"
+))]
+#[doc(hidden)]
+pub mod evidence;
 pub mod http;
 pub mod json;
 pub mod prompt;
