@@ -194,11 +194,15 @@ fn fresh_scores_match_retained_prefill_bit_for_bit() {
     let (f32_model, bf16_model) = f32_and_bf16_models(0x5eed_0003);
     let mut seed = 0x51ce_0003;
     for model in [f32_model, bf16_model] {
-        let scorer =
-            crate::forward::batch_prefill::CpuOptionScorer::new(std::sync::Arc::new(model));
+        use crate::forward::batch_prefill::CpuOptionScorer;
+        let model = std::sync::Arc::new(model);
+        let scorer = CpuOptionScorer::new(std::sync::Arc::clone(&model));
+        let planned = CpuOptionScorer::new(model);
         let model = scorer.model();
         let letters = [9, 6, 1, 4];
-        for len in [1, 12, 13, 97, 150, 1, 150] {
+        let lengths = [1, 12, 13, 97, 150, 1, 150];
+        planned.reserve_rows(lengths.into_iter());
+        for len in lengths {
             let prompt = random_prompt(&mut seed, len);
             let logits = retained_logits(model, &prompt);
             let expected = option_scores_from_logits(&logits, &letters).unwrap();
@@ -209,7 +213,11 @@ fn fresh_scores_match_retained_prefill_bit_for_bit() {
                 .score(&prompt, &letters, &mut || false)
                 .unwrap()
                 .unwrap();
-            for actual in [fresh, reused] {
+            let reserved = planned
+                .score(&prompt, &letters, &mut || false)
+                .unwrap()
+                .unwrap();
+            for actual in [fresh, reused, reserved] {
                 assert_eq!(logit_bits(&actual), logit_bits(&expected));
                 assert!(
                     actual

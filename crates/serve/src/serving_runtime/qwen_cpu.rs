@@ -140,6 +140,13 @@ impl ServingRuntime for QwenCpuRuntime<'_> {
                 }
             }
         }
+        self.scorer.reserve_rows(
+            logits
+                .iter()
+                .zip(rows)
+                .filter(|(slot, _)| slot.is_none())
+                .map(|(_, row)| row.ids.len()),
+        );
         for (slot, row) in logits.iter_mut().zip(rows) {
             if slot.is_some() {
                 continue;
@@ -358,6 +365,22 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_first_row_has_room_for_the_remaining_independent_rows() {
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
+        let batch = rows(&[&[1; 3], &[2; 31], &[3; 7]]);
+        begin(&mut runtime, &batch).unwrap();
+        let calls = Cell::new(0);
+        assert_eq!(
+            runtime.score_option_rows(&batch, &mut hang_up_on(1, &calls)),
+            None
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(scorer.retained_tokens(), Some(31));
+        assert_eq!(score(&mut runtime, &batch).unwrap(), vec![vec![0.0; 2]; 3]);
+    }
+
+    #[test]
     fn a_hang_up_inside_a_row_stops_it() {
         let scorer = zero_scorer();
         let mut runtime = QwenCpuRuntime::new(&scorer);
@@ -434,6 +457,7 @@ mod tests {
             Some(state.as_slice())
         );
         let from_prefix = score(&mut runtime, &shared).expect("scores");
+        assert_eq!(scorer.retained_tokens(), None);
         let alone = score(&mut QwenCpuRuntime::new(&scorer), &shared).expect("scores");
         assert_eq!(from_prefix.len(), shared.len());
         assert_eq!(alone.len(), shared.len());
@@ -487,6 +511,7 @@ mod tests {
                 .expect("the state prefills"),
         );
         let together = score(&mut runtime, &mixed).expect("scores");
+        assert_eq!(scorer.retained_tokens(), Some(10));
         assert_eq!(together.len(), mixed.len());
         for (index, (row, together_row)) in mixed.iter().zip(&together).enumerate() {
             let alone = score(&mut QwenCpuRuntime::new(&scorer), std::slice::from_ref(row))
