@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 
 # Refresh after rechecking compiler inputs and runtime file reads for both jobs.
-AUDIT = "e750940e3b087cf97448d71ca744c3c36254b0dd"
+AUDIT = "41de2e16dd79444af99340a960cf81c6d917dcca"
 WORKFLOW = ".github/workflows/e2e-parity.yml"
 REVIEWED = "11aa9ac242e5750368a943184bc2568b9f927b6b"
 ROOTS = ("lattice-inference", "lattice-model-ernie45")
