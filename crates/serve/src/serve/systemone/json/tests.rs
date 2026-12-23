@@ -54,6 +54,21 @@ fn python_float_repr_covers_positional_and_scientific_boundaries() {
 }
 
 #[test]
+fn shortest_decimals_prefer_even_digits_only_when_they_round_trip() {
+    let show = |s: &str| render(&parse(s).expect("JSON number"));
+    assert_eq!(show("0.59604644775390625"), "0.5960464477539062");
+    assert_eq!(show("-0.59604644775390625"), "-0.5960464477539062");
+    assert_eq!(show("0.59606170654296875"), "0.5960617065429688");
+
+    let both = 2.0_f64.powi(-25);
+    let one = 2.0_f64.powi(-24);
+    assert_eq!(python_float_repr(both), "2.9802322387695312e-08");
+    assert_eq!(python_float_repr(-both), "-2.9802322387695312e-08");
+    assert_eq!(python_float_repr(one), "5.960464477539063e-08");
+    assert_eq!(python_float_repr(-one), "-5.960464477539063e-08");
+}
+
+#[test]
 fn render_escapes_only_python_escapes() {
     let value = PyValue::Str("q\"b\\\n\r\t\u{1}\u{1f}\u{7f}é".to_string());
     assert_eq!(

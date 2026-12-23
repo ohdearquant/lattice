@@ -218,8 +218,9 @@ fn hex_digit(value: u32) -> char {
 /// zero-padded scientific form otherwise, always with at least one fractional
 /// digit in the positional form.
 ///
-/// The shortest round-trip digit string is what Rust's `{:e}` already produces;
-/// this function only re-lays those digits out the Python way.
+/// Rust's shortest mode can round an exact tie up. Its explicit precision
+/// rounds to even, as Python does, but can miss a power of two because the
+/// interval that parses to it is narrower on one side.
 pub fn python_float_repr(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
@@ -227,67 +228,34 @@ pub fn python_float_repr(value: f64) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
-    if is_zero(value) {
-        return if value.is_sign_negative() {
-            "-0.0".to_string()
-        } else {
-            "0.0".to_string()
-        };
-    }
 
-    let scientific = format!("{value:e}");
-    let Some((mantissa, exponent_text)) = scientific.split_once('e') else {
-        return scientific;
+    let shortest = format!("{value:e}");
+    let Some((mantissa, power)) = shortest.split_once('e') else {
+        return shortest;
     };
-    let Ok(exponent) = exponent_text.parse::<i32>() else {
-        return scientific;
+    let Ok(exponent) = power.parse::<i32>() else {
+        return shortest;
     };
-
-    let (negative, mantissa) = match mantissa.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, mantissa),
-    };
-    let digits: String = mantissa.chars().filter(|ch| *ch != '.').collect();
-    if digits.is_empty() {
-        return scientific;
-    }
-
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
-    if !(-4..16).contains(&exponent) {
-        out.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
-        let sign = if exponent < 0 { '-' } else { '+' };
-        let magnitude = exponent.unsigned_abs();
-        out.push_str(&format!("e{sign}{magnitude:02}"));
-        return out;
-    }
-
-    let integer_digits = exponent + 1;
-    if integer_digits <= 0 {
-        out.push_str("0.");
-        for _ in 0..-integer_digits {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else if integer_digits as usize >= digits.len() {
-        out.push_str(&digits);
-        for _ in 0..(integer_digits as usize - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(".0");
+    let precision = mantissa
+        .split_once('.')
+        .map_or(0, |(_, digits)| digits.len());
+    let fixed = (-4..16).contains(&exponent);
+    let mut text = if fixed {
+        let places = (precision as i32 - exponent).max(1) as usize;
+        format!("{value:.places$}")
     } else {
-        let split = integer_digits as usize;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
+        format!("{value:.precision$e}")
+    };
+    if text != shortest && text.parse::<f64>().map(f64::to_bits) != Ok(value.to_bits()) {
+        text = if fixed { value.to_string() } else { shortest };
     }
-    out
+    if let Some((digits, _)) = text.split_once('e') {
+        return format!("{digits}e{exponent:+03}");
+    }
+    if !text.contains('.') {
+        text.push_str(".0");
+    }
+    text
 }
 
 struct Parser {
