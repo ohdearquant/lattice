@@ -1,12 +1,17 @@
 use super::*;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const PAYLOAD: &[u8] = b"snapshot";
 const IDS: &str = "LATTICE_SNAPSHOT_TEST_IDS";
 const CHILD: &str = "LATTICE_SNAPSHOT_LEASE_TEST_CHILD";
 
-fn fixture() -> io::Result<(tempfile::TempDir, Root)> {
+type Fixture = (tempfile::TempDir, MutexGuard<'static, ()>);
+
+fn fixture() -> io::Result<(Fixture, Root)> {
+    // A concurrent spawn can keep another fixture's lock open until exec.
+    static PARENTS: Mutex<()> = Mutex::new(());
+    let guard = PARENTS.lock().unwrap_or_else(PoisonError::into_inner);
     let temp = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()?;
@@ -18,7 +23,7 @@ fn fixture() -> io::Result<(tempfile::TempDir, Root)> {
     }
     drop(create(&path.join("root.lock"))?);
     create(&source.join("weights"))?.write_all(PAYLOAD)?;
-    Ok((temp, Root::open(path)?))
+    Ok(((temp, guard), Root::open(path)?))
 }
 
 fn pin<'a>(name: &'a str, bytes: &[u8]) -> Pin<'a> {

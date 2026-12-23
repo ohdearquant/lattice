@@ -1,6 +1,5 @@
 use super::*;
 use std::fs;
-use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// RAII guard for a scratch file under the OS temp directory: removes the
@@ -180,17 +179,11 @@ fn test_parse_small_safetensors_file() {
         }"#
     .replace(['\n', ' '], "");
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    for value in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    let mut file = File::create(&path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
-        .expect("test setup: write safetensors bytes");
-    drop(file);
+    write_raw_safetensors(
+        &path,
+        &header,
+        &le_bytes_of_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+    );
 
     let st = SafetensorsFile::open(&path).expect("test setup: parse safetensors file");
     let (vec_data, vec_shape) = st
@@ -209,12 +202,7 @@ fn test_parse_small_safetensors_file() {
 #[test]
 fn duplicate_tensor_name_in_safetensors_header_is_rejected() {
     let header = r#"{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    let err = SafetensorsFile::from_bytes(bytes)
+    let err = parse_with_one_float(header)
         .expect_err("duplicate tensor names must not collapse into the header map");
     assert!(
         err.to_string().contains("duplicate tensor name"),
@@ -234,12 +222,7 @@ fn duplicate_tensor_object_members_are_rejected() {
 
     for members in duplicate_members {
         let header = format!(r#"{{"tensor":{{{members}}}}}"#);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-        let err = SafetensorsFile::from_bytes(bytes)
+        let err = parse_with_one_float(&header)
             .expect_err("duplicate keys anywhere in a tensor object must be rejected");
         assert!(
             err.to_string().contains("duplicate"),
@@ -258,11 +241,7 @@ fn metadata_must_be_a_unique_string_map() {
     ];
 
     for header in invalid_headers {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(&1.0f32.to_le_bytes());
-        SafetensorsFile::from_bytes(bytes)
+        parse_with_one_float(header)
             .expect_err("safetensors metadata must be one unique string-to-string map");
     }
 }
@@ -270,11 +249,7 @@ fn metadata_must_be_a_unique_string_map() {
 #[test]
 fn utf8_strings_decode_canonically_before_duplicate_checks() {
     let header = r#"{"__metadata__":{"作者":"café 🚀"},"t\u00e9nsor\ud83d\ude80":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-    let parsed = SafetensorsFile::from_bytes(bytes)
+    let parsed = parse_with_one_float(header)
         .expect("valid UTF-8 and a valid escaped surrogate pair must parse");
     assert!(
         parsed.has_tensor("ténsor🚀"),
@@ -282,11 +257,7 @@ fn utf8_strings_decode_canonically_before_duplicate_checks() {
     );
 
     let duplicate = r#"{"__metadata__":{"é":"raw","\u00e9":"escaped"},"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(duplicate.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(duplicate.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-    SafetensorsFile::from_bytes(bytes)
+    parse_with_one_float(duplicate)
         .expect_err("raw and escaped forms of the same metadata key are duplicates");
 }
 
@@ -315,13 +286,8 @@ fn malformed_json_numbers_are_rejected() {
             _ => format!(r#""dtype":"F32","shape":[1],"data_offsets":[0,4],{invalid}"#),
         };
         let header = format!(r#"{{"tensor":{{{members}}}}}"#);
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
         assert!(
-            SafetensorsFile::from_bytes(bytes).is_err(),
+            parse_with_one_float(&header).is_err(),
             "invalid JSON number must fail closed: {header}"
         );
     }
@@ -330,12 +296,7 @@ fn malformed_json_numbers_are_rejected() {
 #[test]
 fn valid_json_numbers_in_unknown_values_are_accepted() {
     let header = r#"{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4],"extra":[0,-1,1.5,1e2,-0.25E+2]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    SafetensorsFile::from_bytes(bytes)
+    parse_with_one_float(header)
         .expect("RFC 8259 numbers in an unknown extension value must remain valid");
 }
 
@@ -345,11 +306,7 @@ fn malformed_unicode_surrogates_are_rejected() {
         let header = format!(
             r#"{{"__metadata__":{{"value":"{escaped}"}},"tensor":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#
         );
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(header.as_bytes());
-        bytes.extend_from_slice(&1.0f32.to_le_bytes());
-        SafetensorsFile::from_bytes(bytes)
+        parse_with_one_float(&header)
             .expect_err("a malformed JSON Unicode surrogate must fail closed");
     }
 }
@@ -357,12 +314,7 @@ fn malformed_unicode_surrogates_are_rejected() {
 #[test]
 fn trailing_comma_in_header_object_is_rejected() {
     let header = r#"{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    SafetensorsFile::from_bytes(bytes)
+    parse_with_one_float(header)
         .expect_err("the safetensors header must be valid JSON without a trailing comma");
 }
 
@@ -370,12 +322,7 @@ fn trailing_comma_in_header_object_is_rejected() {
 fn non_space_bytes_after_top_level_header_are_rejected() {
     let tensor = r#"{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
     let header = format!("{tensor}THIS_IS_NOT_JSON");
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    SafetensorsFile::from_bytes(bytes)
+    parse_with_one_float(&header)
         .expect_err("the declared header may contain only space padding after its JSON object");
 }
 
@@ -383,12 +330,7 @@ fn non_space_bytes_after_top_level_header_are_rejected() {
 fn space_padding_after_top_level_header_is_accepted() {
     let tensor = r#"{"tensor":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
     let header = format!("{tensor}   ");
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    SafetensorsFile::from_bytes(bytes).expect("ASCII space is valid safetensors header padding");
+    parse_with_one_float(&header).expect("ASCII space is valid safetensors header padding");
 }
 
 // #1368: `SafetensorsFile::open` is a raw-open entry point (used directly
@@ -404,15 +346,7 @@ fn open_rejects_a_group_or_other_writable_checkpoint_file() {
 
     let path = temp_path("lattice_weights_writable_checkpoint");
     let header = r#"{"vec":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    let mut file = File::create(&path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
-        .expect("test setup: write safetensors bytes");
-    drop(file);
+    write_raw_safetensors(&path, header, &1.0f32.to_le_bytes());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod 0o666");
 
     let err = SafetensorsFile::open(&path)
@@ -477,17 +411,7 @@ fn test_rejects_shape_byte_length_mismatch() {
         }"#
     .replace(['\n', ' '], "");
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    for value in [1.0f32, 2.0] {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    let mut file = File::create(&path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
-        .expect("test setup: write safetensors bytes");
-    drop(file);
+    write_raw_safetensors(&path, &header, &le_bytes_of_f32(&[1.0, 2.0]));
 
     let err = SafetensorsFile::open(&path)
         .expect_err("shape byte length mismatch should be rejected at open");
@@ -506,18 +430,9 @@ fn test_rejects_one_byte_extra_payload() {
         }"#
     .replace(['\n', ' '], "");
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    for value in [1.0f32, 2.0] {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    bytes.push(0); // one extra byte so the declared 9-byte span exists in the file
-
-    let mut file = File::create(&path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
-        .expect("test setup: write safetensors bytes");
-    drop(file);
+    let mut raw = le_bytes_of_f32(&[1.0, 2.0]);
+    raw.push(0);
+    write_raw_safetensors(&path, &header, &raw);
 
     let err = SafetensorsFile::open(&path)
         .expect_err("one-byte-extra payload should be rejected at open");
@@ -536,15 +451,7 @@ fn test_rejects_aliased_tensor_ranges() {
         }"#
     .replace(['\n', ' '], "");
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    let mut file = File::create(&path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
-        .expect("test setup: write safetensors bytes");
-    drop(file);
+    write_raw_safetensors(&path, &header, &1.0f32.to_le_bytes());
 
     let err = SafetensorsFile::open(&path)
         .expect_err("aliased tensor byte ranges must be rejected at open");
@@ -627,9 +534,7 @@ fn test_rejects_header_exceeding_depth_limit() {
     header.push_str("}}");
     assert!(header.len() < MAX_SAFETENSORS_HEADER_BYTES);
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
+    let bytes = safetensors_bytes(header.as_bytes(), &[]);
 
     let err = SafetensorsFile::from_bytes(bytes)
         .expect_err("header nesting past the depth limit must be rejected");
@@ -678,12 +583,7 @@ fn test_parses_header_within_depth_and_size_bounds() {
     .replace(['\n', ' '], "");
     assert!(header.len() < MAX_SAFETENSORS_HEADER_BYTES);
 
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    for value in [1.0f32, 2.0] {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
+    let bytes = safetensors_bytes(header.as_bytes(), &le_bytes_of_f32(&[1.0, 2.0]));
 
     let sf =
         SafetensorsFile::from_bytes(bytes).expect("a header within both bounds must still parse");
@@ -694,13 +594,20 @@ fn test_parses_header_within_depth_and_size_bounds() {
     assert_eq!(data, &[1.0, 2.0]);
 }
 
-fn write_raw_safetensors(path: &std::path::Path, header: &str, raw: &[u8]) {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(raw);
-    let mut file = File::create(path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
+fn safetensors_bytes(header: &[u8], raw: &[u8]) -> Vec<u8> {
+    [&(header.len() as u64).to_le_bytes()[..], header, raw].concat()
+}
+
+fn le_bytes_of_f32(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn parse_with_one_float(header: &str) -> Result<SafetensorsFile, InferenceError> {
+    SafetensorsFile::from_bytes(safetensors_bytes(header.as_bytes(), &1.0f32.to_le_bytes()))
+}
+
+fn write_raw_safetensors(path: &Path, header: &str, raw: &[u8]) {
+    fs::write(path, safetensors_bytes(header.as_bytes(), raw))
         .expect("test setup: write safetensors bytes");
 }
 
@@ -780,11 +687,7 @@ fn test_open_mapped_f32_rejects_negative_infinity() {
 #[test]
 fn test_from_bytes_owned_f32_rejects_non_finite() {
     let header = r#"{"t":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&f32::NAN.to_le_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
+    let bytes = safetensors_bytes(header.as_bytes(), &le_bytes_of_f32(&[f32::NAN, 1.0]));
 
     let sf = SafetensorsFile::from_bytes(bytes).expect("from_bytes: header/extent are valid");
     let err = sf
@@ -889,7 +792,7 @@ fn owned_read_cases() -> Vec<(&'static str, &'static str, usize, Vec<u8>, usize)
     let bf16 = half_bits_fixture(96, 11, 0x7F80);
     let f16 = half_bits_fixture(96, 23, 0x7C00);
     let f32_values = f32_fixture(96, 37);
-    let f32_bytes: Vec<u8> = f32_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let f32_bytes = le_bytes_of_f32(&f32_values);
     vec![
         ("bf16", "BF16", bf16.len(), le_bytes_of_u16(&bf16), 0),
         ("f16", "F16", f16.len(), le_bytes_of_u16(&f16), 0),
@@ -1110,6 +1013,142 @@ fn sharded_owned_read_hands_over_the_shard_cache_and_keeps_the_refusal() {
     );
 }
 
+#[cfg(all(
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod bf16_matrix {
+    use super::*;
+    use std::sync::Arc;
+
+    const HEADER: &str = r#"{"x":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"w":{"dtype":"BF16","shape":[2,3],"data_offsets":[2,14]}}"#;
+    const BITS: [u16; 7] = [0xffff, 0x8000, 1, 0x3f80, 0xbf80, 0x7f7f, 0xff7f];
+
+    #[derive(Clone)]
+    struct View {
+        owner: Arc<SafetensorsFile>,
+        span: std::ops::Range<usize>,
+        cols: usize,
+    }
+
+    impl View {
+        fn new(file: &Arc<SafetensorsFile>, shape: [usize; 2]) -> Option<Self> {
+            if !matches!(file.data, SafetensorsBacking::Mapped(_))
+                || shape.contains(&0)
+                || file.tensor_shape("w")? != shape
+            {
+                return None;
+            }
+            let bytes = file.bf16_payload("w").ok()?;
+            let start = file.data_offset.checked_add(file.tensors.get("w")?.start)?;
+            let len = shape[0].checked_mul(shape[1])?.checked_mul(2)?;
+            let span = start..start.checked_add(len)?;
+            if !bytes.as_ptr().cast::<u16>().is_aligned()
+                || !std::ptr::eq(bytes, file.data.as_slice().get(span.clone())?)
+            {
+                return None;
+            }
+            Some(Self {
+                owner: Arc::clone(file),
+                span,
+                cols: shape[1],
+            })
+        }
+
+        // Keep pairs borrowed until a safe native u16 cast is available in this crate.
+        fn row(&self, index: usize) -> Option<&[[u8; 2]]> {
+            let start = index.checked_mul(self.cols)?;
+            let bytes = self.owner.data.as_slice().get(self.span.clone())?;
+            let (pairs, _) = bytes.as_chunks::<2>();
+            pairs.get(start..start.checked_add(self.cols)?)
+        }
+    }
+
+    fn write(path: &Path, header: &str, odd: bool, bits: &[u16]) {
+        let pad = if header.len().is_multiple_of(2) == odd {
+            " "
+        } else {
+            ""
+        };
+        write_raw_safetensors(path, &format!("{header}{pad}"), &le_bytes_of_u16(bits));
+    }
+
+    #[test]
+    fn last_view_keeps_the_original_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights");
+        write(&path, HEADER, false, &BITS);
+        let file = Arc::new(SafetensorsFile::open(&path).unwrap());
+        let weak = Arc::downgrade(&file);
+        let view = View::new(&file, [2, 3]).expect("aligned BF16 view");
+        assert!(Arc::ptr_eq(&file, &view.owner), "backing copied");
+        assert_eq!(
+            view.row(0).unwrap().as_ptr().cast::<u8>(),
+            file.raw_payload("w", "BF16").unwrap().as_ptr(),
+            "wrong payload start"
+        );
+        assert_eq!(file.cached_f32_tensor_count(), 0, "widened payload");
+        let last = view.clone();
+        drop(view);
+        drop(file);
+
+        let next = dir.path().join("replacement");
+        write(&next, HEADER, false, &[0; 7]);
+        fs::rename(next, &path).unwrap();
+        let replaced = SafetensorsFile::open(&path).unwrap();
+        assert_eq!(replaced.bf16_payload("w").unwrap(), &[0; 12]);
+        for (i, expected) in BITS[1..].chunks_exact(3).enumerate() {
+            let bits = last.row(i).unwrap().iter().copied().map(u16::from_le_bytes);
+            assert!(bits.eq(expected.iter().copied()), "wrong original row {i}");
+        }
+        assert!(last.row(2).is_none());
+        assert!(last.row(usize::MAX / 3 + 1).is_none(), "wrapped row");
+        assert!(last.row(usize::MAX).is_none());
+        drop(last);
+        assert!(weak.upgrade().is_none(), "last view leaked its backing");
+    }
+
+    #[test]
+    fn refuses_incompatible_matrix_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bad = BITS;
+        bad[6] = 0x7fc0;
+        for (why, header, odd, bits) in [
+            ("odd offset", HEADER.to_owned(), true, BITS),
+            ("wrong rank", HEADER.replace("[2,3]", "[6]"), false, BITS),
+            ("wrong shape", HEADER.replace("[2,3]", "[3,2]"), false, BITS),
+            ("wrong dtype", HEADER.replace("BF16", "F16"), false, BITS),
+            ("non-finite tail", HEADER.to_owned(), false, bad),
+        ] {
+            let path = dir.path().join(why);
+            write(&path, &header, odd, &bits);
+            let file = Arc::new(SafetensorsFile::open(&path).unwrap());
+            assert!(View::new(&file, [2, 3]).is_none(), "accepted {why}");
+        }
+        let path = dir.path().join("owned");
+        write(&path, HEADER, false, &BITS);
+        let owned = Arc::new(SafetensorsFile::from_bytes(fs::read(&path).unwrap()).unwrap());
+        assert!(View::new(&owned, [2, 3]).is_none(), "accepted owned bytes");
+    }
+
+    #[test]
+    fn rejects_bad_extents_before_borrowing() {
+        for (header, reason) in [
+            (HEADER.replace("[2,14]", "[0,12]"), "non-contiguous"),
+            (HEADER.replace("[2,14]", "[2,15]"), "past data_len"),
+            (HEADER.replace("[2,14]", "[2,12]"), "byte length mismatch"),
+            (
+                HEADER.replace("[2,3]", &format!("[{},2]", usize::MAX)),
+                "overflows usize",
+            ),
+        ] {
+            let bytes = safetensors_bytes(header.as_bytes(), &le_bytes_of_u16(&BITS));
+            let err = SafetensorsFile::from_bytes(bytes).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+}
+
 #[test]
 fn bf16_payload_reads_bytes_in_place_without_widening() {
     let path = temp_path("lattice_weights_bf16_payload_bytes");
@@ -1303,15 +1342,7 @@ fn test_sub_byte_dtype_rejects_wrong_byte_extent() {
 fn test_unrecognized_dtype_string_rejected_at_parse_time() {
     let path = temp_path("lattice_weights_bogus_dtype");
     let header = r#"{"t":{"dtype":"BANANA","shape":[1],"data_offsets":[0,4]}}"#;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    bytes.extend_from_slice(&1.0f32.to_le_bytes());
-
-    let mut file = File::create(&path).expect("test setup: create safetensors file");
-    file.write_all(&bytes)
-        .expect("test setup: write safetensors bytes");
-    drop(file);
+    write_raw_safetensors(&path, header, &1.0f32.to_le_bytes());
 
     let err = SafetensorsFile::open(&path)
         .expect_err("an unrecognized dtype string must fail at open/parse time");
@@ -1327,9 +1358,7 @@ fn test_f16_tensor_rejects_nan_bit_pattern_through_safetensors_path() {
     // f16 quiet NaN: sign=0, exponent=0x1F, non-zero fraction.
     let nan_bits: u16 = 0x7E00;
     let one_bits: u16 = 0x3C00; // f16 1.0
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&one_bits.to_le_bytes());
-    raw.extend_from_slice(&nan_bits.to_le_bytes());
+    let raw = le_bytes_of_u16(&[one_bits, nan_bits]);
     write_raw_tensor(&path, "t", "F16", &[2], &raw);
 
     let sf = SafetensorsFile::open(&path).expect("open: header/extent are valid");
@@ -1352,9 +1381,7 @@ fn test_f16_tensor_rejects_infinity_bit_pattern_through_safetensors_path() {
     // f16 +infinity: sign=0, exponent=0x1F, fraction=0.
     let inf_bits: u16 = 0x7C00;
     let one_bits: u16 = 0x3C00;
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&inf_bits.to_le_bytes());
-    raw.extend_from_slice(&one_bits.to_le_bytes());
+    let raw = le_bytes_of_u16(&[inf_bits, one_bits]);
     write_raw_tensor(&path, "t", "F16", &[2], &raw);
 
     let sf = SafetensorsFile::open(&path).expect("open: header/extent are valid");
@@ -1373,9 +1400,7 @@ fn test_bf16_tensor_rejects_nan_bit_pattern_through_safetensors_path() {
     // bf16 quiet NaN: top 16 bits of the f32 QNaN 0x7FC0_0000.
     let nan_bits: u16 = 0x7FC0;
     let one_bits: u16 = 0x3F80; // bf16 1.0
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&one_bits.to_le_bytes());
-    raw.extend_from_slice(&nan_bits.to_le_bytes());
+    let raw = le_bytes_of_u16(&[one_bits, nan_bits]);
     write_raw_tensor(&path, "t", "BF16", &[2], &raw);
 
     let sf = SafetensorsFile::open(&path).expect("open: header/extent are valid");
@@ -1398,9 +1423,7 @@ fn test_bf16_tensor_rejects_infinity_bit_pattern_through_safetensors_path() {
     // bf16 +infinity: top 16 bits of f32 +inf, 0x7F80_0000.
     let inf_bits: u16 = 0x7F80;
     let one_bits: u16 = 0x3F80;
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&inf_bits.to_le_bytes());
-    raw.extend_from_slice(&one_bits.to_le_bytes());
+    let raw = le_bytes_of_u16(&[inf_bits, one_bits]);
     write_raw_tensor(&path, "t", "BF16", &[2], &raw);
 
     let sf = SafetensorsFile::open(&path).expect("open: header/extent are valid");
@@ -1491,10 +1514,7 @@ fn test_f8_e5m2_tensor_rejects_infinity_bit_pattern_through_safetensors_path() {
 fn test_f16_widening_preserves_finite_edge_values() {
     let path = temp_path("lattice_weights_f16_fused_finite");
     let bits = [0x0000u16, 0x8000, 0x0001, 0x3c00];
-    let raw = bits
-        .iter()
-        .flat_map(|bits| bits.to_le_bytes())
-        .collect::<Vec<_>>();
+    let raw = le_bytes_of_u16(&bits);
     write_raw_tensor(&path, "t", "F16", &[bits.len()], &raw);
 
     let sf = SafetensorsFile::open(&path).expect("open: header/extent are valid");
@@ -1528,10 +1548,7 @@ fn test_f16_widening_preserves_finite_edge_values() {
 fn test_f16_widening_skips_second_finite_scan() {
     let path = temp_path("lattice_weights_f16_fused_scan");
     let bits = [0x0000u16, 0x8000, 0x0001, 0x3c00];
-    let raw = bits
-        .iter()
-        .flat_map(|bits| bits.to_le_bytes())
-        .collect::<Vec<_>>();
+    let raw = le_bytes_of_u16(&bits);
     write_raw_tensor(&path, "t", "F16", &[bits.len()], &raw);
 
     crate::ingress::reset_decoded_f32_finite_check_count();
@@ -1549,10 +1566,7 @@ fn test_f16_widening_skips_second_finite_scan() {
 fn test_bf16_widening_preserves_finite_edge_values() {
     let path = temp_path("lattice_weights_bf16_fused_finite");
     let bits = [0x0000u16, 0x8000, 0x0001, 0x3f80];
-    let raw = bits
-        .iter()
-        .flat_map(|bits| bits.to_le_bytes())
-        .collect::<Vec<_>>();
+    let raw = le_bytes_of_u16(&bits);
     write_raw_tensor(&path, "t", "BF16", &[bits.len()], &raw);
 
     let sf = SafetensorsFile::open(&path).expect("open: header/extent are valid");
@@ -1586,10 +1600,7 @@ fn test_bf16_widening_preserves_finite_edge_values() {
 fn test_bf16_widening_skips_second_finite_scan() {
     let path = temp_path("lattice_weights_bf16_fused_scan");
     let bits = [0x0000u16, 0x8000, 0x0001, 0x3f80];
-    let raw = bits
-        .iter()
-        .flat_map(|bits| bits.to_le_bytes())
-        .collect::<Vec<_>>();
+    let raw = le_bytes_of_u16(&bits);
     write_raw_tensor(&path, "t", "BF16", &[bits.len()], &raw);
 
     crate::ingress::reset_decoded_f32_finite_check_count();
@@ -1659,19 +1670,7 @@ fn temp_dir(name: &str) -> TempDirGuard {
 }
 
 fn write_single_f32_tensor(path: &std::path::Path, name: &str, values: &[f32]) {
-    let byte_len = std::mem::size_of_val(values);
-    let header = format!(
-        r#"{{"{name}":{{"dtype":"F32","shape":[{}],"data_offsets":[0,{byte_len}]}}}}"#,
-        values.len()
-    );
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    for value in values {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    let mut file = File::create(path).expect("test setup: create shard");
-    file.write_all(&bytes).expect("test setup: write shard");
+    write_raw_tensor(path, name, "F32", &[values.len()], &le_bytes_of_f32(values));
 }
 
 #[test]
@@ -1917,16 +1916,8 @@ fn test_load_sharded_multi_tensor_per_shard() {
     let header = format!(
         r#"{{"tensor.x":{{"dtype":"F32","shape":[2],"data_offsets":[0,{x_byte_count}]}},"tensor.y":{{"dtype":"F32","shape":[3],"data_offsets":[{x_byte_count},{xy_end}]}}}}"#
     );
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(header.as_bytes());
-    for v in [1.0_f32, 2.0] {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in [3.0_f32, 4.0, 5.0] {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    fs::write(&shard, &bytes).expect("test setup: write two-tensor shard");
+    let raw = le_bytes_of_f32(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+    write_raw_safetensors(&shard, &header, &raw);
 
     let index_path = dir.join("model.safetensors.index.json");
     fs::write(
@@ -2190,11 +2181,7 @@ fn neutral_read_source(tensors: &[(&str, &[usize], &[f32])]) -> SafetensorsFile 
     while !header.len().is_multiple_of(8) {
         header.push(b' ');
     }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&header);
-    bytes.extend_from_slice(&payload);
-    SafetensorsFile::from_bytes(bytes).unwrap()
+    SafetensorsFile::from_bytes(safetensors_bytes(&header, &payload)).unwrap()
 }
 
 fn assert_neutral_shape_error(
@@ -2512,10 +2499,7 @@ fn bf16_bits_owned_returns_the_raw_bits_and_no_f32_copy() {
 #[test]
 fn bf16_bits_owned_is_none_for_other_dtypes_and_refuses_non_finite() {
     let path = temp_path("lattice_weights_bf16_bits_owned_f32");
-    let raw: Vec<u8> = [1.0f32, -2.0]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
+    let raw = le_bytes_of_f32(&[1.0, -2.0]);
     write_raw_tensor(&path, "t", "F32", &[2], &raw);
     let mut sf = SafetensorsFile::open(&path).expect("open: valid file");
     assert!(
