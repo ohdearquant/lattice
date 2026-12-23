@@ -609,7 +609,21 @@ pub(super) fn load_weights_with_store<T: TensorSource + ?Sized>(
     validated_cfg: &ValidatedQwen35Config,
     store: CpuWeightStore,
 ) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
+    load_staged_weights(source, validated_cfg, store, store)
+}
+
+pub(super) fn load_staged_weights<T: TensorSource + ?Sized>(
+    source: &mut T,
+    validated_cfg: &ValidatedQwen35Config,
+    store: CpuWeightStore,
+    table_store: CpuWeightStore,
+) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
     let cfg: &Qwen35Config = validated_cfg;
+    if table_store != store && !cfg.tie_word_embeddings {
+        return Err(InferenceError::InvalidInput(
+            "wide table probe requires tied embeddings".into(),
+        ));
+    }
     if store == CpuWeightStore::Bf16 && cfg.is_moe() {
         return Err(InferenceError::InvalidInput(
             "the bf16 CPU weight store is not measured for mixture-of-experts checkpoints; \
@@ -621,7 +635,7 @@ pub(super) fn load_weights_with_store<T: TensorSource + ?Sized>(
         inner: source,
         report: WeightLoadReport::new(store),
     };
-    let weights = load_weights_in_store(&mut recording, cfg, store)?;
+    let weights = load_weights_in_store(&mut recording, cfg, store, table_store)?;
     Ok((weights, recording.report))
 }
 
@@ -638,6 +652,7 @@ fn load_weights_in_store<T: TensorSource + ?Sized>(
     source: &mut T,
     cfg: &Qwen35Config,
     store: CpuWeightStore,
+    table_store: CpuWeightStore,
 ) -> Result<ModelWeights, InferenceError> {
     let hidden = cfg.hidden_size;
     let tensor_prefix = source_tensor_prefix(source)?;
@@ -646,7 +661,7 @@ fn load_weights_in_store<T: TensorSource + ?Sized>(
         source,
         &format!("{tensor_prefix}embed_tokens.weight"),
         &[cfg.vocab_size, hidden],
-        store,
+        table_store,
     )?;
 
     let lm_head = if cfg.tie_word_embeddings {

@@ -1231,6 +1231,50 @@ fn bf16_store_holds_bf16_matrices_as_bits_and_every_other_tensor_as_f32() {
     );
 }
 
+#[cfg(feature = "load-observer")]
+#[test]
+fn wide_table_probe_changes_only_the_tied_embedding() {
+    use CpuWeightStore::{Bf16, F32};
+    let cfg = tiny_linear_layer_cfg();
+    let mut canonical = tiny_bf16_exact_tensors(&cfg);
+    for (values, _) in canonical.tensors.values_mut() {
+        if let Some(first) = values.first_mut() {
+            *first = -0.0;
+        }
+    }
+    let flat = flat_tensors(&canonical);
+    let validated = cfg.validate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (tag, data) in [("canonical", &canonical), ("flat", &flat)] {
+        let path = dir.path().join(format!("{tag}.safetensors"));
+        write_tiny_safetensors_with_bf16(&path, data, |_| true);
+        let mut file = lattice_weights::SafetensorsFile::open(&path).unwrap();
+        let (mixed, report) = load_staged_weights(&mut file, &validated, Bf16, F32).unwrap();
+        let (wide, _) = load_weights_with_store(&mut file, &validated, F32).unwrap();
+        assert!(mixed.lm_head.is_none());
+        let matrices = tiny_matrices(&mixed);
+        let held = matrices.len() - 1;
+        for ((name, matrix), (_, baseline)) in matrices.into_iter().zip(tiny_matrices(&wide)) {
+            assert_eq!(matrix.is_bf16(), name != "embed_tokens", "{tag} {name}");
+            let a = matrix.to_f32();
+            let b = baseline.as_f32().unwrap();
+            assert_eq!(a.len(), b.len());
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "{tag} {name}"
+            );
+        }
+        assert_eq!(report.count("BF16", Bf16), held);
+        assert_eq!(report.count("BF16", F32), data.tensors.len() - held);
+    }
+    let mut untied = tiny_linear_layer_cfg();
+    untied.tie_word_embeddings = false;
+    assert!(matches!(
+        load_staged_weights(&mut NullTensorSource, &untied.validate().unwrap(), Bf16, F32),
+        Err(InferenceError::InvalidInput(msg)) if msg.contains("tied embeddings")
+    ));
+}
+
 #[test]
 fn bf16_store_keeps_matrices_of_other_dtypes_in_f32_and_says_so() {
     let cfg = tiny_linear_layer_cfg();

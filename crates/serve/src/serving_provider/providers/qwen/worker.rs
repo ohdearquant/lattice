@@ -257,10 +257,13 @@ fn stage_with_inputs(
 ) -> Result<Qwen35Model, lattice_inference::InferenceError> {
     if inputs.stop.is_none() {
         Qwen35Model::from_safetensors_recording(dir, context, |b| inputs.config(b))
-    } else if inputs.compact {
-        Qwen35Model::from_safetensors_staged_bf16(dir, context)
     } else {
-        Qwen35Model::from_safetensors_with_max_context(dir, context)
+        use crate::serve::systemone::evidence::Staging;
+        match inputs.staging {
+            Staging::F32 => Qwen35Model::from_safetensors_with_max_context(dir, context),
+            Staging::Bf16 => Qwen35Model::from_safetensors_staged_bf16(dir, context),
+            Staging::WideTable => Qwen35Model::from_safetensors_staged_wide_table(dir, context),
+        }
     }
 }
 

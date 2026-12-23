@@ -134,7 +134,7 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
-        Self::load_directory(path, options, Qwen35Config::from_model_dir_validated)
+        Self::load_directory::<false>(path, options, Qwen35Config::from_model_dir_validated)
     }
 
     /// Stage compact matrices for the unrecorded load measurement.
@@ -150,6 +150,19 @@ impl Qwen35Model {
         Self::from_safetensors_with_options(path, options)
     }
 
+    /// Measure a dense BF16 upload with the tied input and output table held wide.
+    #[cfg(feature = "load-observer")]
+    #[doc(hidden)]
+    pub fn from_safetensors_staged_wide_table(
+        path: &Path,
+        max_positions: usize,
+    ) -> Result<Self, InferenceError> {
+        let options = Qwen35LoadOptions::default()
+            .with_max_positions(max_positions)
+            .with_cpu_weight_store(CpuWeightStore::Bf16);
+        Self::load_directory::<true>(path, options, Qwen35Config::from_model_dir_validated)
+    }
+
     /// Observe the bounded config that governs the staged F32 tensors.
     #[cfg(feature = "load-observer")]
     #[doc(hidden)]
@@ -159,7 +172,7 @@ impl Qwen35Model {
         record: impl FnOnce(&[u8]),
     ) -> Result<Self, InferenceError> {
         let options = Qwen35LoadOptions::default().with_max_positions(max_positions);
-        Self::load_directory(path, options, |dir| {
+        Self::load_directory::<false>(path, options, |dir| {
             let text = lattice_weights::bounded_config::read_config_json_bounded(
                 &dir.join("config.json"),
                 "config.json",
@@ -170,7 +183,7 @@ impl Qwen35Model {
         })
     }
 
-    fn load_directory(
+    fn load_directory<const WIDE_TABLE: bool>(
         path: &Path,
         options: Qwen35LoadOptions,
         read_config: impl FnOnce(
@@ -208,8 +221,17 @@ impl Qwen35Model {
 
         validate_required_tensor_names(source.as_mut(), &validated_config)?;
 
-        let (weights, load_report) =
-            load_weights_with_store(source.as_mut(), &validated_config, options.cpu_weight_store)?;
+        let store = options.cpu_weight_store;
+        let (weights, load_report) = if WIDE_TABLE {
+            super::loading::load_staged_weights(
+                source.as_mut(),
+                &validated_config,
+                store,
+                CpuWeightStore::F32,
+            )?
+        } else {
+            load_weights_with_store(source.as_mut(), &validated_config, store)?
+        };
         let config = validated_config.into_inner();
 
         let tokenizer_path = path.join("tokenizer.json");

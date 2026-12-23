@@ -97,10 +97,29 @@ pub enum LoadStage {
     Metal { context: usize },
 }
 
+/// CPU staging for an unrecorded upload measurement.
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub enum Staging {
+    /// Expand all source tensors.
+    #[default]
+    F32,
+    /// Keep eligible matrices compact.
+    Bf16,
+    /// Expand the tied embedding and keep the projections compact.
+    WideTable,
+}
+
+impl From<bool> for Staging {
+    fn from(compact: bool) -> Self {
+        if compact { Self::Bf16 } else { Self::F32 }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Inputs<'a> {
     pub(crate) stop: Option<&'a mut dyn FnMut(LoadStage) -> bool>,
-    pub(crate) compact: bool,
+    pub(crate) staging: Staging,
     config: Option<Hash>,
     tokenizer: Option<Hash>,
     weights: Option<(Hash, usize, Duration)>,
@@ -272,7 +291,7 @@ impl Worker {
     pub fn measure_load(
         dir: &Path,
         context: usize,
-        compact: bool,
+        staging: impl Into<Staging>,
         mut stop: impl FnMut(LoadStage) -> bool,
     ) -> Result<Option<Self>, String> {
         Self::open(
@@ -280,7 +299,7 @@ impl Worker {
             context,
             Some(Inputs {
                 stop: Some(&mut stop),
-                compact,
+                staging: staging.into(),
                 ..Inputs::default()
             }),
         )
