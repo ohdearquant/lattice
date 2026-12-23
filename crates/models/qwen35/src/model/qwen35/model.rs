@@ -134,6 +134,26 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
+        Self::load_with_source(path, options, |file| {
+            Ok(Box::new(SafetensorsFile::open(file)?))
+        })
+    }
+
+    /// Assemble owned CPU serving weights without retaining the full BF16 input mapping.
+    #[cfg(feature = "serving-support")]
+    #[doc(hidden)]
+    pub fn from_safetensors_for_cpu_service(
+        path: &Path,
+        options: Qwen35LoadOptions,
+    ) -> Result<Self, InferenceError> {
+        Self::load_with_source(path, options, SafetensorsFile::open_owned)
+    }
+
+    fn load_with_source(
+        path: &Path,
+        options: Qwen35LoadOptions,
+        open_single: fn(&Path) -> Result<Box<dyn TensorSource>, InferenceError>,
+    ) -> Result<Self, InferenceError> {
         if options.max_positions == Some(0) {
             return Err(InferenceError::InvalidInput(
                 "max_positions must be at least 1".to_owned(),
@@ -143,7 +163,7 @@ impl Qwen35Model {
         let model_path = path.join("model.safetensors");
         let index_path = path.join("model.safetensors.index.json");
         let mut source: Box<dyn TensorSource> = if model_path.exists() {
-            Box::new(SafetensorsFile::open(&model_path)?)
+            open_single(&model_path)?
         } else if index_path.exists() {
             Box::new(ShardedSafetensors::open_index(&index_path)?)
         } else {

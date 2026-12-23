@@ -47,7 +47,7 @@ pub(super) fn load_with_max_context(
     let options = Qwen35LoadOptions::default()
         .with_max_positions(requested.unwrap_or(super::context::DEFAULT_SERVE_MAX_CONTEXT))
         .with_cpu_weight_store(store);
-    let mut model = Qwen35Model::from_safetensors_with_options(&evidence.directory, options)
+    let mut model = Qwen35Model::from_safetensors_for_cpu_service(&evidence.directory, options)
         .map_err(|error| format!("failed to load model: {error}"))?;
     eprintln!("[lattice serve] {}", model.weight_load_report());
     let (window, source) = bound_served_window(&mut model, requested);

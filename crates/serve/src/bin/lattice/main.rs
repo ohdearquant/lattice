@@ -1606,7 +1606,8 @@ mod cpu_serve_prompt_tests {
             "\n}\n\n/// Resolve the served window",
         );
         assert!(
-            server_loader_body.contains("Qwen35Model::from_safetensors_with_options(")
+            server_loader_body.contains("Qwen35Model::from_safetensors_for_cpu_service(")
+                && server_loader_body.contains(".with_max_positions(")
                 && server_loader_body.contains(".with_cpu_weight_store(store)")
                 && server_loader_body.contains("model.weight_load_report()")
                 && server_loader_body.contains("bound_served_window(&mut model, requested)")
