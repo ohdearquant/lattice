@@ -78,7 +78,7 @@ impl Window {
         if end as u64 > self.prior.len() {
             return Err(invalid());
         }
-        let mut validator = DecodedTensorValidator::safetensors(
+        let validator = DecodedTensorValidator::safetensors(
             &self.source,
             name,
             &meta.shape,
@@ -102,14 +102,11 @@ impl Window {
             if !tail.is_empty() {
                 return Err(invalid());
             }
-            // Counting inside the conversion loop prevents bulk copies of BF16 weights.
-            for _ in pairs {
-                validator.observe_finite();
-            }
             values.extend(pairs.iter().copied().map(u16::from_le_bytes).map(&convert));
             remaining -= n;
         }
-        validator.finish()?;
+        // The output length counts actual writes without inhibiting BF16 bulk copies.
+        validator.finish_count(values.len())?;
         verify_mmap_target_unchanged(&self.file, &self.prior, &self.path)
             .map_err(InvalidSafetensors)?;
         Ok((values, meta.shape.clone()))
