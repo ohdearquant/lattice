@@ -116,6 +116,14 @@ struct Root {
     cleanup_error: OnceLock<io::Error>,
 }
 
+fn lock_id(dir: Id, lock: &File) -> io::Result<Id> {
+    let lock = id(&lock.metadata()?);
+    if lock.0 != dir.0 {
+        return Err(io::Error::other("snapshot lock on another device"));
+    }
+    Ok(lock)
+}
+
 impl Root {
     fn open(path: PathBuf) -> io::Result<Self> {
         if path.canonicalize()? != path {
@@ -123,7 +131,7 @@ impl Root {
         }
         let owner = path.symlink_metadata()?.uid();
         let dir = directory(&path, owner)?;
-        let lock = id(&checked(&path.join("root.lock"), Some(0o600), owner)?.metadata()?);
+        let lock = lock_id(dir, &checked(&path.join("root.lock"), Some(0o600), owner)?)?;
         Ok(Self {
             path,
             owner,
@@ -292,8 +300,15 @@ impl Root {
             return Err(io::Error::other("source must be canonical"));
         }
         // Serialize staging so a second loader never sees a partial reservation.
-        let guard = self.acquire()?;
-        let path = self.reserve_dir(&key, pins, probe(&guard)?)?;
+        let _guard = self.acquire()?;
+        let destination = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        if id(&destination.metadata()?) != self.dir {
+            return Err(io::Error::other("snapshot directory replaced"));
+        }
+        let path = self.reserve_dir(&key, pins, probe(&destination)?)?;
         let dir = directory(&path, self.owner)?;
         let mut created = Vec::with_capacity(pins.len() + 1);
         let result = (|| {

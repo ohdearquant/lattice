@@ -146,17 +146,93 @@ fn run_child(root: &Root, live: Option<&Entry>, role: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn available_bytes(unit: u64, blocks: u64, free: u64, available: u64) -> Option<u64> {
+    if unit == 0 || blocks == 0 || blocks == u64::MAX || available > free || free > blocks {
+        return None;
+    }
+    blocks.checked_mul(unit)?;
+    available.checked_mul(unit)
+}
+
+// Only observe the volume. Staging still uses the synthetic space callback.
+fn report_volume(dir: &File) -> io::Result<()> {
+    let fs = rustix::fs::fstatfs(dir)?;
+    #[cfg(target_os = "linux")]
+    let (unit, blocks, free, available) = {
+        let v = rustix::fs::fstatvfs(dir)?;
+        println!(
+            "VOLUME_LINUX type={:x} flags={:x}",
+            fs.f_type,
+            v.f_flag.bits()
+        );
+        (v.f_frsize, v.f_blocks, v.f_bfree, v.f_bavail)
+    };
+    #[cfg(target_os = "macos")]
+    let (unit, blocks, free, available) = {
+        let bytes = fs.f_fstypename.map(|c| c as u8);
+        let kind = std::ffi::CStr::from_bytes_until_nul(&bytes).map_err(io::Error::other)?;
+        println!("VOLUME_MACOS type={kind:?} flags={:x}", fs.f_flags);
+        (u64::from(fs.f_bsize), fs.f_blocks, fs.f_bfree, fs.f_bavail)
+    };
+    let bytes = available_bytes(unit, blocks, free, available);
+    println!(
+        "VOLUME_SPACE unit={unit} blocks={blocks} free={free} available={available} bytes={bytes:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn capacity_uses_unprivileged_units() {
+    assert_eq!(available_bytes(4096, 9, 7, 2), Some(8192));
+    assert_eq!(available_bytes(1, 10, 6, 0), Some(0));
+    for (unit, blocks, free, available) in [
+        (0, 9, 7, 2),
+        (1, 0, 0, 0),
+        (1, u64::MAX, 1, 1),
+        (1, 9, 7, 8),
+        (1, 9, 10, 8),
+        (2, 1 << 63, 1, 1),
+    ] {
+        assert_eq!(available_bytes(unit, blocks, free, available), None);
+    }
+}
+
+#[test]
+fn check_cross_device_file_bind() -> io::Result<()> {
+    let (_temp, root) = fixture()?;
+    let lock = File::open(root.path.join("root.lock"))?;
+    let other = (root.dir.0 ^ 1, root.dir.1);
+    assert!(lock_id(other, &lock).is_err(), "foreign lock accepted");
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("LATTICE_SNAPSHOT_BIND_FIXTURE") {
+        let Err(error) = Root::open(path.into()) else {
+            panic!("foreign bind-mounted lock accepted");
+        };
+        assert_eq!(error.to_string(), "snapshot lock on another device");
+        println!("VOLUME_BIND_FIXTURE checked");
+    }
+    Ok(())
+}
+
 #[test]
 fn last_view_and_process_exit() -> io::Result<()> {
     if let Ok(role) = std::env::var(CHILD) {
         return child(&role);
     }
     let (_temp, root) = fixture()?;
-    let owner = Arc::new(stage(&root)?);
-    {
-        let _guard = root.acquire()?;
-        run_child(&root, None, "root")?;
-    }
+    let owner = Arc::new(root.stage(
+        &root.path.with_file_name("source"),
+        "rev",
+        &[pin("weights", PAYLOAD)],
+        |dir| {
+            let meta = dir.metadata()?;
+            assert!(meta.is_dir(), "probe must receive the snapshot directory");
+            assert_eq!(id(&meta), root.dir);
+            run_child(&root, None, "root")?;
+            report_volume(dir)?;
+            space(dir)
+        },
+    )?);
     let view = Arc::clone(&owner);
     drop(owner);
     run_child(&root, Some(&view.entry), "peer")?;

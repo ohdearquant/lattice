@@ -50,5 +50,8 @@ libc = "0.2"
 half = { workspace = true }
 tempfile = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true
