@@ -254,20 +254,27 @@ impl<'a> DecodedTensorValidator<'a> {
     /// Confirm the decoder observed exactly the declared element count.
     #[inline]
     pub fn finish(self) -> Result<(), InferenceError> {
-        let seen = self.seen;
-        self.finish_count(seen)
+        if self.seen != self.numel {
+            return Err(self.count_error("observed", self.seen));
+        }
+        Ok(())
     }
 
     /// Check the output length after validating the input in chunks.
     #[inline]
-    pub(crate) fn finish_count(self, seen: usize) -> Result<(), InferenceError> {
-        if seen != self.numel {
-            return Err(self.error_kind.error(format!(
-                "{}: tensor {} ({}) decoder observed {} elements, expected {} for shape {:?}",
-                self.source, self.tensor_name, self.dtype_label, seen, self.numel, self.shape,
-            )));
+    pub(crate) fn finish_count(self, produced: usize) -> Result<(), InferenceError> {
+        if produced != self.numel {
+            return Err(self.count_error("produced", produced));
         }
         Ok(())
+    }
+
+    #[cold]
+    fn count_error(&self, verb: &str, count: usize) -> InferenceError {
+        self.error_kind.error(format!(
+            "{}: tensor {} ({}) decoder {verb} {count} elements, expected {} for shape {:?}",
+            self.source, self.tensor_name, self.dtype_label, self.numel, self.shape,
+        ))
     }
 }
 
