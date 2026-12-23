@@ -113,8 +113,10 @@ class TuneScopeTests(unittest.TestCase):
                         env=env, cwd=self.repo, capture_output=True, text=True
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertCountEqual(output.read_text().splitlines(),
-                                          [f"{key}={full}", f"{other}=false"])
+                    expected = [f"{key}={full}", f"{other}=false"]
+                    if key == "tune":
+                        expected.append("model_parity=false")
+                    self.assertCountEqual(output.read_text().splitlines(), expected)
 
         head = self.commit({TRAIN: "mod replacement;"})
         check("pull_request", head, "false")
