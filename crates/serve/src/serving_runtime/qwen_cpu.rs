@@ -5,11 +5,13 @@ use crate::serving_runtime_contract::{RuntimeInput, TextGenerationEntry};
 use crate::serving_worker::{ScoreOutcome, ScoreRow};
 use lattice_inference::generation::{GenerateConfig, GenerateOutput};
 use lattice_inference::model::qwen35::{Qwen35Model, ScoringPrefix};
+use lattice_model_qwen35::forward::batch_prefill::CpuOptionScorer;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub(crate) struct QwenCpuRuntime<'a> {
     model: &'a Qwen35Model,
+    scorer: &'a CpuOptionScorer,
     vision: Arc<AtomicBool>,
     /// The prefix the current scoring request's rows share, prefilled once.
     /// The CPU host creates a runtime per request, so it is dropped with it.
@@ -17,9 +19,10 @@ pub(crate) struct QwenCpuRuntime<'a> {
 }
 
 impl<'a> QwenCpuRuntime<'a> {
-    pub(crate) fn new(model: &'a Qwen35Model) -> Self {
+    pub(crate) fn new(scorer: &'a CpuOptionScorer) -> Self {
         Self {
-            model,
+            model: scorer.model(),
+            scorer,
             vision: Arc::new(AtomicBool::new(false)),
             prefix: None,
         }
@@ -141,11 +144,7 @@ impl ServingRuntime for QwenCpuRuntime<'_> {
             if slot.is_some() {
                 continue;
             }
-            match self.model.score_option_letters_batched_with_cancel(
-                &row.ids,
-                &row.labels,
-                hung_up,
-            ) {
+            match self.scorer.score(&row.ids, &row.labels, hung_up) {
                 Ok(Some(scores)) => *slot = Some(scores.logits),
                 Ok(None) => return None,
                 Err(error) => return Some(Err(error.to_string())),
@@ -168,11 +167,16 @@ mod tests {
     use std::cell::Cell;
     use std::time::Duration;
 
+    fn zero_scorer() -> CpuOptionScorer {
+        CpuOptionScorer::new(Arc::new(
+            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64),
+        ))
+    }
+
     #[test]
     fn completion_uses_the_non_cancellable_generation_entry() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let config = {
             let mut c = GenerateConfig::default();
             c.max_new_tokens = 2;
@@ -198,9 +202,8 @@ mod tests {
 
     #[test]
     fn option_rows_are_scored_as_raw_logits_one_row_each() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let rows = vec![
             ScoreRow {
                 ids: vec![1, 2, 3],
@@ -219,9 +222,8 @@ mod tests {
 
     #[test]
     fn a_row_the_model_refuses_fails_the_request() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let rows = vec![
             ScoreRow {
                 ids: vec![1, 2],
@@ -269,10 +271,9 @@ mod tests {
 
     #[test]
     fn the_prefill_asks_about_a_hang_up_before_each_of_its_layers() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        assert_eq!(model.config().num_hidden_layers, 4);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        assert_eq!(scorer.model().config().num_hidden_layers, 4);
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
         let calls = Cell::new(0);
         assert_eq!(
@@ -291,9 +292,8 @@ mod tests {
 
     #[test]
     fn the_host_hands_its_hang_up_check_to_the_prefill() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
         let calls = Cell::new(0);
         // One check before the preparation, then one per layer of the shared
@@ -311,12 +311,11 @@ mod tests {
 
     #[test]
     fn a_stop_at_the_time_limit_inside_the_prefix_leaves_the_runtime_scoring_like_a_fresh_one() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
+        let scorer = zero_scorer();
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
         let limit = Duration::from_millis(500);
         let calls = Cell::new(0);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         // The fourth check falls inside the shared prefix prefill and waits
         // past the limit, so the deadline check right after it stops the run.
         let end = score_rows_within(&mut runtime, &shared, Some(limit), &mut || {
@@ -333,18 +332,20 @@ mod tests {
             "the stop came inside the prefix prefill, so no prefix was kept"
         );
         let next = score_rows_within(&mut runtime, &shared, None, &mut || false);
-        let fresh = score_rows_within(&mut QwenCpuRuntime::new(&model), &shared, None, &mut || {
-            false
-        });
+        let fresh = score_rows_within(
+            &mut QwenCpuRuntime::new(&scorer),
+            &shared,
+            None,
+            &mut || false,
+        );
         assert!(matches!(fresh, ScoreEnd::Scored(Ok(_))), "{fresh:?}");
         assert_eq!(next, fresh);
     }
 
     #[test]
     fn a_hang_up_inside_the_shared_prefix_prefill_stops_it() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
         let calls = Cell::new(0);
         // Two layers run; the caller has hung up before the third.
@@ -358,9 +359,8 @@ mod tests {
 
     #[test]
     fn a_hang_up_inside_a_row_stops_it() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let calls = Cell::new(0);
         assert_eq!(
             runtime.score_option_rows(&rows(&[&[1, 2, 3]]), &mut hang_up_on(3, &calls)),
@@ -381,9 +381,8 @@ mod tests {
 
     #[test]
     fn beginning_a_request_prefills_the_prefix_its_rows_share() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5, 6], &[1, 2, 3]]);
         begin(&mut runtime, &shared).expect("begins");
         assert_eq!(
@@ -408,10 +407,12 @@ mod tests {
 
     #[test]
     fn rows_continuing_the_shared_prefix_score_as_each_row_alone() {
-        let model = lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
-            256,
-            0x0A71_2872,
-        );
+        let scorer = CpuOptionScorer::new(Arc::new(
+            lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
+                256,
+                0x0A71_2872,
+            ),
+        ));
         // The rows share a 40-token state and their suffixes differ in length,
         // so a row scored from the wrong state, at the wrong position or with
         // the wrong suffix gives other logits on these non-zero weights.
@@ -426,14 +427,14 @@ mod tests {
                 labels: labels.to_vec(),
             })
             .collect();
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         begin(&mut runtime, &shared).expect("begins");
         assert_eq!(
             runtime.prefix.as_ref().map(ScoringPrefix::ids),
             Some(state.as_slice())
         );
         let from_prefix = score(&mut runtime, &shared).expect("scores");
-        let alone = score(&mut QwenCpuRuntime::new(&model), &shared).expect("scores");
+        let alone = score(&mut QwenCpuRuntime::new(&scorer), &shared).expect("scores");
         assert_eq!(from_prefix.len(), shared.len());
         assert_eq!(alone.len(), shared.len());
         for (index, (prefix_row, alone_row)) in from_prefix.iter().zip(&alone).enumerate() {
@@ -457,10 +458,12 @@ mod tests {
 
     #[test]
     fn rows_inside_and_outside_the_shared_prefix_come_back_in_row_order() {
-        let model = lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
-            256,
-            0x0A71_2872,
-        );
+        let scorer = CpuOptionScorer::new(Arc::new(
+            lattice_inference::model::qwen35::test_support::tiny_seeded_model_with_context(
+                256,
+                0x0A71_2872,
+            ),
+        ));
         let state: Vec<u32> = (0..24).map(|i| (i * 5 % 80 + 1) as u32).collect();
         let row = |ids: Vec<u32>, labels: &[u32]| ScoreRow {
             ids,
@@ -475,18 +478,19 @@ mod tests {
             row(state[..10].to_vec(), &[2, 3, 4, 5]),
             row([state.as_slice(), &[2]].concat(), &[12, 13, 14]),
         ];
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         assert!(runtime.scores_all_rows_in_one_call());
         runtime.prefix = Some(
-            model
+            scorer
+                .model()
                 .prefill_scoring_prefix(&state)
                 .expect("the state prefills"),
         );
         let together = score(&mut runtime, &mixed).expect("scores");
         assert_eq!(together.len(), mixed.len());
         for (index, (row, together_row)) in mixed.iter().zip(&together).enumerate() {
-            let alone =
-                score(&mut QwenCpuRuntime::new(&model), std::slice::from_ref(row)).expect("scores");
+            let alone = score(&mut QwenCpuRuntime::new(&scorer), std::slice::from_ref(row))
+                .expect("scores");
             let alone_row = &alone[0];
             assert_eq!(together_row.len(), row.labels.len(), "row {index}");
             let scale = alone_row.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
@@ -504,15 +508,14 @@ mod tests {
 
     #[test]
     fn a_stop_inside_the_rows_scored_together_returns_the_stop_and_no_scores() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        assert_eq!(model.config().num_hidden_layers, 4);
+        let scorer = zero_scorer();
+        assert_eq!(scorer.model().config().num_hidden_layers, 4);
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 5]]);
         // One check before the preparation, one per layer of the shared prefix
         // (calls 2 to 5), one before the single scoring call (6), then one per
         // layer of the rows scored together: the eighth call falls inside it.
         let calls = Cell::new(0);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         assert_eq!(
             score_rows_within(&mut runtime, &shared, None, &mut hang_up_on(8, &calls)),
             ScoreEnd::HungUp
@@ -520,7 +523,7 @@ mod tests {
         assert_eq!(calls.get(), 8);
         let limit = Duration::from_millis(500);
         let calls = Cell::new(0);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let end = score_rows_within(&mut runtime, &shared, Some(limit), &mut || {
             calls.set(calls.get() + 1);
             if calls.get() == 8 {
@@ -534,9 +537,8 @@ mod tests {
 
     #[test]
     fn a_prefix_the_model_refuses_fails_the_request() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let out_of_vocab = rows(&[&[1, 500, 3], &[1, 500, 4]]);
         assert!(begin(&mut runtime, &out_of_vocab).is_err());
         assert!(runtime.prefix.is_none());
@@ -544,9 +546,8 @@ mod tests {
 
     #[test]
     fn a_refused_later_row_fails_the_request_before_the_prefix_prefill() {
-        let model =
-            lattice_inference::model::qwen35::test_support::tiny_zero_model_with_context(64);
-        let mut runtime = QwenCpuRuntime::new(&model);
+        let scorer = zero_scorer();
+        let mut runtime = QwenCpuRuntime::new(&scorer);
         let shared = rows(&[&[1, 2, 3, 4], &[1, 2, 3, 500]]);
         let calls = Cell::new(0);
         let begun = runtime.begin_option_rows(&shared, &mut hang_up_on(usize::MAX, &calls));

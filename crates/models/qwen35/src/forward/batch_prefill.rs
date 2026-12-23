@@ -1551,6 +1551,105 @@ fn softplus_prefill(x: f32) -> f32 {
     softplus(x)
 }
 
+/// A single CPU serving source's independent option scorer.
+/// The slot never holds a prompt prefix, a KV cache or recurrent state.
+#[cfg(any(test, feature = "serving-support"))]
+#[doc(hidden)]
+pub struct CpuOptionScorer {
+    model: std::sync::Arc<Qwen35Model>,
+    slot: std::sync::Mutex<Option<Box<PrefillScratch>>>,
+}
+
+#[cfg(any(test, feature = "serving-support"))]
+impl CpuOptionScorer {
+    /// Bind the lazy workspace to one immutable model and its geometry.
+    pub fn new(model: std::sync::Arc<Qwen35Model>) -> Self {
+        Self {
+            model,
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The source model, also used for generation and shared prefixes.
+    pub fn model(&self) -> &Qwen35Model {
+        &self.model
+    }
+
+    /// Score a row from position zero, with the normal per-layer cancellation checks.
+    pub fn score(
+        &self,
+        prompt: &[u32],
+        letters: &[u32],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<lattice_compute::option_scoring::OptionScores>, InferenceError> {
+        self.score_bounded(prompt, letters, cancel, 256 * 1024 * 1024)
+    }
+
+    fn score_bounded(
+        &self,
+        prompt: &[u32],
+        letters: &[u32],
+        cancel: &mut dyn FnMut() -> bool,
+        retain_bytes: usize,
+    ) -> Result<Option<lattice_compute::option_scoring::OptionScores>, InferenceError> {
+        use std::sync::TryLockError;
+
+        let model = self.model();
+        let cfg = &model.config;
+        let mut fresh = || model.score_option_letters_batched_with_cancel(prompt, letters, cancel);
+        if cfg.is_moe() {
+            return fresh();
+        }
+        let mut slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => return fresh(),
+            Err(TryLockError::Poisoned(error)) => {
+                self.slot.clear_poison();
+                error.into_inner()
+            }
+        };
+        model.check_option_scoring_input(prompt, letters)?;
+        let needed = checked_prefill_product(prompt.len(), cfg.hidden_size)?;
+        // All three row arrays scale with the same token count for this model.
+        // Drop an undersized set before allocation so a one-row increase cannot double it.
+        let mut scratch = slot
+            .take()
+            .filter(|s| s.hidden.len() >= needed)
+            .unwrap_or_else(|| Box::new(PrefillScratch::new(cfg)));
+        let logits = model.prefill_prompt_with_cancel(
+            prompt,
+            None,
+            &mut scratch,
+            model.lora.as_ref(),
+            cancel,
+        )?;
+        let rows = checked_phase_sum(&[
+            scratch.phase.values.capacity(),
+            scratch.hidden.capacity(),
+            scratch.residual.capacity(),
+        ]);
+        if rows.is_ok_and(|n| n <= retain_bytes / size_of::<f32>()) {
+            *slot = Some(scratch);
+        }
+        let Some(logits) = logits else {
+            return Ok(None);
+        };
+        lattice_compute::option_scoring::option_scores_from_logits(&logits, letters).map(Some)
+    }
+
+    /// Width of the largest retained prompt in tokens, for integration tests.
+    #[cfg(feature = "test-utils")]
+    pub fn retained_tokens(&self) -> Option<usize> {
+        self.slot
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .hidden
+            .len()
+            .checked_div(self.model.config.hidden_size)
+    }
+}
+
 #[cfg(test)]
 #[path = "batch_prefill_scratch_tests.rs"]
 mod scratch_tests;
@@ -1683,6 +1782,22 @@ mod tests {
             });
         }
         model
+    }
+
+    #[test]
+    fn moe_option_scores_use_fresh_scratch() {
+        let scorer = CpuOptionScorer::new(Arc::new(build_random_moe_model(742, 8, 2, 48)));
+        let row = &[2, 3, 5, 7];
+        let labels = &[1, 3];
+        let expected = scorer
+            .model()
+            .score_option_letters_batched(row, labels)
+            .unwrap();
+        assert_eq!(
+            scorer.score(row, labels, &mut || false).unwrap(),
+            Some(expected)
+        );
+        assert!(scorer.slot.lock().unwrap().is_none());
     }
 
     #[test]

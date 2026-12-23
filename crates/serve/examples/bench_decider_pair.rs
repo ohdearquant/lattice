@@ -4,11 +4,13 @@
 #[path = "support/decision_snapshot.rs"]
 mod snapshot;
 
+use lattice_model_qwen35::forward::batch_prefill::CpuOptionScorer;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
 use lattice_serve::serve::systemone::{calibrated_probabilities, resolve_labels};
 use sha2::{Digest, Sha256};
 use snapshot::Result;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -30,7 +32,7 @@ struct Pass {
 }
 
 fn pass(
-    model: &Qwen35Model,
+    scorer: &CpuOptionScorer,
     prompts: &[Vec<u32>],
     labels: &[u32],
     temperature: f64,
@@ -42,10 +44,8 @@ fn pass(
     for row in prompts {
         check_time(start)?;
         let t = Instant::now();
-        let scores = model
-            .score_option_letters_batched_with_cancel(row, labels, &mut || {
-                start.elapsed() >= LIMIT
-            })?
+        let scores = scorer
+            .score(row, labels, &mut || start.elapsed() >= LIMIT)?
             .ok_or("screening budget exhausted during scoring")?;
         let calibrated = calibrated_probabilities(&scores.logits, temperature)?;
         times.push(t.elapsed().as_nanos());
@@ -75,7 +75,7 @@ fn pass(
     }
     check_time(start)?;
     let t = Instant::now();
-    let loss = model.compute_token_nlls(tokens)?;
+    let loss = scorer.model().compute_token_nlls(tokens)?;
     let nll_ns = t.elapsed().as_nanos();
     check_time(start)?;
     if loss.len() != 256 || loss.iter().any(|x| !x.is_finite()) {
@@ -166,6 +166,8 @@ fn main() -> Result<()> {
         return Err("invalid warmup".into());
     }
     let start = Instant::now();
+    let model = Arc::new(model);
+    let scorer = CpuOptionScorer::new(Arc::clone(&model));
     let t = Instant::now();
     let mut view = Vec::with_capacity(1024);
     for row in raw.chunks_exact(3584 * 2).take(16) {
@@ -173,7 +175,7 @@ fn main() -> Result<()> {
     }
     let view_ns = t.elapsed().as_nanos();
     let before = pass(
-        &model,
+        &scorer,
         &prompts,
         options,
         decision.temperature,
@@ -194,13 +196,14 @@ fn main() -> Result<()> {
     }
     let validate_ns = t.elapsed().as_nanos();
     let after = pass(
-        &model,
+        &scorer,
         &prompts,
         options,
         decision.temperature,
         &tokens,
         start,
     )?;
+    drop(scorer);
     let t = Instant::now();
     // Measure a full copy back into detached storage, never a live weight write.
     black_box(scratch.as_mut_slice()).copy_from_slice(raw);
