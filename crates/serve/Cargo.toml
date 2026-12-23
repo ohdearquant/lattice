@@ -154,6 +154,10 @@ test = true
 [[example]]
 name = "bench_systemone_metal"
 
+[[example]]
+name = "bench_systemone_evidence"
+required-features = ["f16", "metal-gpu", "systemone-evidence"]
+
 # HTTP-level serving measurement: spawns the built `lattice` binary. `test = true`
 # runs its model-free refusal controls under a plain `cargo test`.
 [[example]]

@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 type Hash = [u8; 32];
 type Index = Arc<RwLock<AdapterIndex>>;
@@ -68,6 +69,9 @@ fn applied(index: &Index) -> Vec<Applied> {
 /// The worker instance and its inputs. An empty applied list means base.
 #[derive(Debug, Serialize)]
 pub struct LoadRecord {
+    /// Time spent hashing the staged weights, already included in worker loading.
+    #[serde(skip)]
+    pub weight_digest_elapsed: Duration,
     load_id: [u8; 16],
     weights_sha256: Hash,
     tensors: usize,
@@ -86,7 +90,7 @@ pub struct LoadRecord {
 pub(crate) struct Inputs {
     config: Option<Hash>,
     tokenizer: Option<Hash>,
-    weights: Option<(Hash, usize)>,
+    weights: Option<(Hash, usize, Duration)>,
 }
 
 impl Inputs {
@@ -99,6 +103,7 @@ impl Inputs {
     }
 
     pub(crate) fn upload(&mut self, model: &Qwen35Model) -> Result<(), String> {
+        let started = Instant::now();
         let mut hash = Sha256::new();
         let mut count = 0;
         model
@@ -110,7 +115,7 @@ impl Inputs {
         if count == 0 || count != model.weight_load_report().held_as(CpuWeightStore::F32) {
             return Err("incomplete upload observation".into());
         }
-        self.weights = Some((hash.finalize().into(), count));
+        self.weights = Some((hash.finalize().into(), count, started.elapsed()));
         Ok(())
     }
 
@@ -122,7 +127,8 @@ impl Inputs {
         context: usize,
         index: &Index,
     ) -> Result<LoadRecord, String> {
-        let (weights_sha256, tensors) = self.weights.ok_or("no upload observation")?;
+        let (weights_sha256, tensors, weight_digest_elapsed) =
+            self.weights.ok_or("no upload observation")?;
         let config_sha256 = self.config.ok_or("no model configuration observation")?;
         let tokenizer_sha256 = self.tokenizer.ok_or("no tokenizer observation")?;
         let decider_config_sha256 = digest(decider);
@@ -150,6 +156,7 @@ impl Inputs {
             .and_then(|mut f| f.read_exact(&mut load_id))
             .map_err(|e| e.to_string())?;
         Ok(LoadRecord {
+            weight_digest_elapsed,
             load_id,
             weights_sha256,
             tensors,
@@ -167,7 +174,7 @@ impl Inputs {
 }
 
 /// Raw option logits hashed as little-endian F32 before calibration.
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct RowRecord {
     load_id: [u8; 16],
     request_sha256: Hash,

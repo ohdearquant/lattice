@@ -40,7 +40,7 @@ struct Record {
 // not execute them. `scripts/ci.sh` runs them through `cargo test --workspace`
 // without skipped filters.
 /// Targets that remain `Status::Pending`. #1527 stays open while this is nonzero.
-const KNOWN_PENDING_TARGETS: usize = 20;
+const KNOWN_PENDING_TARGETS: usize = 21;
 
 const STANDALONE_BINARIES: &[&str] = &[
     "bench_embedding_lock_contract",
@@ -263,6 +263,14 @@ const RECORDS: &[Record] = &[
         path: "examples/bench_suite.rs",
         standalone: Some("bench_suite_lock_contract"),
         status: Status::Pending("standalone suite contract is not invoked by this admission"),
+    },
+    Record {
+        package: "../serve",
+        path: "examples/bench_systemone_evidence.rs",
+        standalone: None,
+        status: Status::Pending(
+            "run-scoped guard held across evidence worker load and scoring; no work owner selected",
+        ),
     },
     Record {
         package: "../serve",

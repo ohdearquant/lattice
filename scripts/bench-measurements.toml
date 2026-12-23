@@ -101,6 +101,7 @@ paths = [
     "crates/inference/examples/bench_qwen35_image_embed_paths.rs",
     "crates/serve/examples/bench_serve_http.rs",
     "crates/serve/examples/bench_serve_prepare.rs",
+    "crates/serve/examples/bench_systemone_evidence.rs",
     "crates/serve/examples/bench_systemone_metal.rs",
     "crates/serve/examples/bench_systemone_scoring.rs",
     "crates/inference/examples/bench_simdgroup.rs",
