@@ -145,6 +145,7 @@ test = true
 # decider requests (LATTICE_MODEL_DIR, BENCH_REQUESTS).
 [[example]]
 name = "bench_systemone_scoring"
+test = true
 
 # /v1/systemone Metal scoring through the serving worker: one N-row request
 # against N one-row requests (LATTICE_MODEL_DIR, BENCH_REQUESTS). Without
