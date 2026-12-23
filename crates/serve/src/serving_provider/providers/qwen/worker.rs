@@ -33,7 +33,7 @@ impl LoadedModel {
     }
 }
 
-fn stage_safetensors(
+pub(crate) fn stage_safetensors(
     model_dir: &std::path::Path,
     requested_context: usize,
     #[cfg(feature = "systemone-evidence")] inputs: Option<&mut Inputs>,
@@ -101,7 +101,7 @@ fn load_model(
             )?;
             #[cfg(feature = "systemone-evidence")]
             if let Some(inputs) = inputs {
-                inputs.upload(&model)?;
+                record_upload(inputs, &model)?;
             }
             let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
@@ -255,6 +255,15 @@ pub(crate) fn decider_runtime(
         ResidencyLimits::default(),
     );
     Ok((runtime, tokenizer, meta.model_max_context))
+}
+
+#[cfg(feature = "systemone-evidence")]
+pub(crate) fn record_upload(inputs: &mut Inputs, model: &Qwen35Model) -> Result<(), String> {
+    use lattice_model_qwen35::model::qwen35::CpuWeightStore;
+    inputs.upload(|observe| {
+        model.visit_staged_f32(observe)?;
+        Some(model.weight_load_report().held_as(CpuWeightStore::F32))
+    })
 }
 
 #[cfg(test)]

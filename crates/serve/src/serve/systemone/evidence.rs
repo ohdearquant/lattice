@@ -9,10 +9,8 @@ use crate::serve::lora::{AdapterIndex, LoraSelection};
 use crate::serving_provider::providers::qwen::worker::decider_runtime;
 use crate::serving_runtime::{QwenMetalRuntime, ScoreEnd, score_rows_within};
 use crate::serving_worker::ScoreRow;
-use lattice_inference::model::qwen35::Qwen35Model;
 use lattice_inference::option_scoring::DecisionLabelTable;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
-use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use lattice_weights::bounded_config::read_config_json_bounded;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -102,17 +100,20 @@ impl Inputs {
         self.tokenizer = Some(digest(bytes));
     }
 
-    pub(crate) fn upload(&mut self, model: &Qwen35Model) -> Result<(), String> {
+    pub(crate) fn upload(
+        &mut self,
+        visit: impl FnOnce(&mut dyn FnMut(&[f32])) -> Option<usize>,
+    ) -> Result<(), String> {
+        self.weights = None;
         let started = Instant::now();
         let mut hash = Sha256::new();
         let mut count = 0;
-        model
-            .visit_staged_f32(|values| {
-                floats(&mut hash, values);
-                count += 1;
-            })
-            .ok_or("recording requires dense F32 staging")?;
-        if count == 0 || count != model.weight_load_report().held_as(CpuWeightStore::F32) {
+        let expected = visit(&mut |values| {
+            floats(&mut hash, values);
+            count += 1;
+        })
+        .ok_or("recording requires dense F32 staging")?;
+        if count == 0 || count != expected {
             return Err("incomplete upload observation".into());
         }
         self.weights = Some((hash.finalize().into(), count, started.elapsed()));

@@ -99,8 +99,9 @@ fn staged(dir: &Path) -> (LoadRecord, Vec<f32>) {
     let text = fs::read_to_string(dir.join("decider_config.json")).unwrap();
     let config = parse_decider_config(&text).unwrap();
     let labels = resolve_labels(&tokenizer, config.max_options).unwrap();
-    let model = Qwen35Model::from_safetensors_recording(dir, 512, |b| inputs.config(b)).unwrap();
-    inputs.upload(&model).unwrap();
+    use crate::serving_provider::providers::qwen::worker::{record_upload, stage_safetensors};
+    let model = stage_safetensors(dir, 512, Some(&mut inputs)).unwrap();
+    record_upload(&mut inputs, &model).unwrap();
     let scores = model
         .score_option_letters_batched(&[2, 3, 4], &labels.ids[..3])
         .unwrap();
@@ -108,6 +109,28 @@ fn staged(dir: &Path) -> (LoadRecord, Vec<f32>) {
         .finish(text.as_bytes(), &labels, 512, 512, &Index::default())
         .unwrap();
     (load, scores.logits)
+}
+
+#[test]
+fn incomplete_upload_invalidates_prior_observation() {
+    let mut inputs = Inputs::default();
+    for (seen, expected) in [(1, Some(0)), (1, Some(2)), (0, Some(0)), (1, None)] {
+        inputs
+            .upload(|observe| {
+                observe(&[1.0]);
+                Some(1)
+            })
+            .unwrap();
+        assert!(inputs.weights.is_some());
+        let result = inputs.upload(|observe| {
+            for _ in 0..seen {
+                observe(&[1.0]);
+            }
+            expected
+        });
+        assert!(result.is_err(), "seen {seen}, expected {expected:?}");
+        assert!(inputs.weights.is_none());
+    }
 }
 
 #[test]
