@@ -41,9 +41,12 @@ fn pass(
 ) -> Result<Pass> {
     let mut bits = Vec::new();
     let mut times = Vec::new();
-    for row in prompts {
+    for (i, row) in prompts.iter().enumerate() {
         check_time(start)?;
         let t = Instant::now();
+        if i == 0 {
+            scorer.reserve_rows(prompts.iter().map(Vec::len));
+        }
         let scores = scorer
             .score(row, labels, &mut || start.elapsed() >= LIMIT)?
             .ok_or("screening budget exhausted during scoring")?;

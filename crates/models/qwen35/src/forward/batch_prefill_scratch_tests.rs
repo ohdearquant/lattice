@@ -656,6 +656,62 @@ fn score_bits(scores: lattice_compute::option_scoring::OptionScores) -> Vec<u32>
 }
 
 #[test]
+fn reserved_rows_are_lazy_bounded_and_stable_across_growth() {
+    let scorer = option_scorer();
+    let model = scorer.model();
+    let cfg = model.config();
+    let sizes = [3, 13, 31, 97, 98, 7];
+    let row = [5; 98];
+    let labels = &[1, 5, 9];
+    let phase = PhaseLayout::new(cfg, 98).unwrap().len;
+    let hidden = 98 * cfg.hidden_size;
+    let limit = (phase + 2 * hidden) * size_of::<f32>();
+    for lengths in [
+        &[][..],
+        &[3],
+        &[98, 3],
+        &[3, 3],
+        &[0, 7],
+        &[3, 0, 9],
+        &[3, usize::MAX],
+    ] {
+        scorer.reserve_rows(lengths.iter().copied());
+        assert!(scorer.slot.lock().unwrap().is_none());
+    }
+    scorer.reserve_bounded(sizes.into_iter(), limit - 1);
+    assert!(scorer.slot.lock().unwrap().is_none());
+    scorer.reserve_bounded(sizes.into_iter(), limit);
+    let original = {
+        let slot = scorer.slot.lock().unwrap();
+        let s = slot.as_ref().unwrap();
+        assert!(s.phase.values.is_empty() && s.hidden.is_empty() && s.residual.is_empty());
+        assert_eq!(row_storage(s).map(|(_, n)| n), [phase, hidden, hidden]);
+        row_storage(s)
+    };
+    for n in sizes {
+        let expected = model
+            .score_option_letters_batched(&row[..n], labels)
+            .unwrap();
+        let actual = scorer
+            .score(&row[..n], labels, &mut || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(score_bits(actual), score_bits(expected));
+        let slot = scorer.slot.lock().unwrap();
+        let s = slot.as_ref().unwrap();
+        assert_eq!(row_storage(s), original);
+        if n == 3 {
+            assert_eq!(s.hidden.len(), 3 * cfg.hidden_size);
+        }
+    }
+    scorer.reserve_rows([2, 9].into_iter());
+    assert_eq!(
+        row_storage(scorer.slot.lock().unwrap().as_ref().unwrap()),
+        original
+    );
+}
+
+#[test]
 fn independent_scores_retire_before_growth_and_release_oversized_rows() {
     let scorer = option_scorer();
     let cfg = scorer.model().config();
@@ -771,6 +827,7 @@ fn concurrent_scores_fall_back_without_waiting_for_the_slot() {
                 scorer.slot.try_lock(),
                 Err(TryLockError::WouldBlock)
             ));
+            scorer.reserve_rows([a.len(), b.len()].into_iter());
             let score = scorer.score(b, labels, &mut || false).unwrap().unwrap();
             finish.send(score_bits(score)).unwrap();
         });

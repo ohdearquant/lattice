@@ -1575,6 +1575,60 @@ impl CpuOptionScorer {
         &self.model
     }
 
+    const RETAIN_BYTES: usize = 256 * 1024 * 1024;
+
+    fn fits(s: &PrefillScratch, bytes: usize) -> bool {
+        checked_phase_sum(&[
+            s.phase.values.capacity(),
+            s.hidden.capacity(),
+            s.residual.capacity(),
+        ])
+        .is_ok_and(|n| n <= bytes / size_of::<f32>())
+    }
+
+    /// Reserve capacity for independent rows in this request, without prefilling any row.
+    pub fn reserve_rows(&self, lengths: impl Iterator<Item = usize>) {
+        self.reserve_bounded(lengths, Self::RETAIN_BYTES);
+    }
+
+    fn reserve_bounded(&self, mut lengths: impl Iterator<Item = usize>, bytes: usize) {
+        let Some(first) = lengths.next() else { return };
+        let Some(longest) = lengths.try_fold(first, |n, k| (k != 0).then_some(n.max(k))) else {
+            return;
+        };
+        let cfg = &self.model.config;
+        if first == 0 || longest <= first || cfg.is_moe() || longest > self.model.max_context() {
+            return;
+        }
+        let Ok(hidden) = checked_prefill_product(longest, cfg.hidden_size) else {
+            return;
+        };
+        let Ok(phase) = PhaseLayout::new(cfg, longest) else {
+            return;
+        };
+        if !checked_phase_sum(&[phase.len, hidden, hidden])
+            .is_ok_and(|n| n <= bytes / size_of::<f32>())
+        {
+            return;
+        }
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|s| s.hidden.capacity() >= hidden) {
+            return;
+        }
+        // Retire the smaller allocation first. Unused rows need no initialization on cancellation.
+        *slot = None;
+        let mut s = Box::new(PrefillScratch::new(cfg));
+        if s.phase.values.try_reserve_exact(phase.len).is_ok()
+            && s.hidden.try_reserve_exact(hidden).is_ok()
+            && s.residual.try_reserve_exact(hidden).is_ok()
+            && Self::fits(&s, bytes)
+        {
+            *slot = Some(s);
+        }
+    }
+
     /// Score a row from position zero, with the normal per-layer cancellation checks.
     pub fn score(
         &self,
@@ -1582,7 +1636,7 @@ impl CpuOptionScorer {
         letters: &[u32],
         cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<lattice_compute::option_scoring::OptionScores>, InferenceError> {
-        self.score_bounded(prompt, letters, cancel, 256 * 1024 * 1024)
+        self.score_bounded(prompt, letters, cancel, Self::RETAIN_BYTES)
     }
 
     fn score_bounded(
@@ -1614,7 +1668,7 @@ impl CpuOptionScorer {
         // Drop an undersized set before allocation so a one-row increase cannot double it.
         let mut scratch = slot
             .take()
-            .filter(|s| s.hidden.len() >= needed)
+            .filter(|s| s.hidden.capacity() >= needed)
             .unwrap_or_else(|| Box::new(PrefillScratch::new(cfg)));
         let logits = model.prefill_prompt_with_cancel(
             prompt,
@@ -1623,12 +1677,7 @@ impl CpuOptionScorer {
             model.lora.as_ref(),
             cancel,
         )?;
-        let rows = checked_phase_sum(&[
-            scratch.phase.values.capacity(),
-            scratch.hidden.capacity(),
-            scratch.residual.capacity(),
-        ]);
-        if rows.is_ok_and(|n| n <= retain_bytes / size_of::<f32>()) {
+        if Self::fits(&scratch, retain_bytes) {
             *slot = Some(scratch);
         }
         let Some(logits) = logits else {
@@ -1637,7 +1686,7 @@ impl CpuOptionScorer {
         lattice_compute::option_scoring::option_scores_from_logits(&logits, letters).map(Some)
     }
 
-    /// Width of the largest retained prompt in tokens, for integration tests.
+    /// Reserved capacity in prompt tokens, for integration tests.
     #[cfg(feature = "test-utils")]
     pub fn retained_tokens(&self) -> Option<usize> {
         self.slot
@@ -1645,7 +1694,7 @@ impl CpuOptionScorer {
             .ok()?
             .as_ref()?
             .hidden
-            .len()
+            .capacity()
             .checked_div(self.model.config.hidden_size)
     }
 }
@@ -1787,6 +1836,8 @@ mod tests {
     #[test]
     fn moe_option_scores_use_fresh_scratch() {
         let scorer = CpuOptionScorer::new(Arc::new(build_random_moe_model(742, 8, 2, 48)));
+        scorer.reserve_rows([2, 9].into_iter());
+        assert!(scorer.slot.lock().unwrap().is_none());
         let row = &[2, 3, 5, 7];
         let labels = &[1, 3];
         let expected = scorer
