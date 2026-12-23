@@ -440,11 +440,9 @@ mod imp {
         )
     }
 
-    /// Borrowed serde preflight over the raw request body: walks only
-    /// `messages[*].content` and checks part counts / payload byte lengths
-    /// *before* the typed `ChatReq` is deserialized, so an oversized or
-    /// part-flooded body is rejected before its strings/arrays are ever
-    /// allocated (serve DoS-hardening rule: clamp before alloc). Any other
+    /// Streaming serde preflight over the raw request body. Walk only
+    /// `messages[*].content` and check part counts and payload byte lengths
+    /// before allocating the typed `ChatReq`. Any other
     /// shape mismatch is left for the authoritative typed parse below —
     /// this function only ever raises the two size/count errors above.
     fn validate_content_part_limits(body: &[u8]) -> Result<(), RequestError> {
@@ -456,6 +454,19 @@ mod imp {
         use std::fmt;
 
         let violation: RefCell<Option<RequestError>> = RefCell::new(None);
+
+        // An escaped JSON name is transient and cannot be borrowed from the input.
+        #[derive(serde::Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Key {
+            Messages,
+            Content,
+            Text,
+            ImageUrl,
+            Url,
+            #[serde(other)]
+            Other,
+        }
 
         struct StringLenSeed<'v> {
             violation: &'v RefCell<Option<RequestError>>,
@@ -533,8 +544,8 @@ mod imp {
                     where
                         A: MapAccess<'de>,
                     {
-                        while let Some(key) = map.next_key::<&str>()? {
-                            if key == "url" {
+                        while let Some(key) = map.next_key::<Key>()? {
+                            if let Key::Url = key {
                                 map.next_value_seed(StringLenSeed {
                                     violation: self.violation,
                                     message_index: self.message_index,
@@ -583,16 +594,16 @@ mod imp {
                     where
                         A: MapAccess<'de>,
                     {
-                        while let Some(key) = map.next_key::<&str>()? {
+                        while let Some(key) = map.next_key::<Key>()? {
                             match key {
-                                "text" => {
+                                Key::Text => {
                                     map.next_value_seed(StringLenSeed {
                                         violation: self.violation,
                                         message_index: self.message_index,
                                         part_index: self.part_index,
                                     })?;
                                 }
-                                "image_url" => {
+                                Key::ImageUrl => {
                                     map.next_value_seed(ImageUrlLenSeed {
                                         violation: self.violation,
                                         message_index: self.message_index,
@@ -683,8 +694,8 @@ mod imp {
             where
                 A: MapAccess<'de>,
             {
-                while let Some(key) = map.next_key::<&str>()? {
-                    if key == "content" {
+                while let Some(key) = map.next_key::<Key>()? {
+                    if let Key::Content = key {
                         map.next_value_seed(ContentSeed {
                             violation: self.violation,
                             message_index: self.message_index,
@@ -769,8 +780,8 @@ mod imp {
             where
                 A: MapAccess<'de>,
             {
-                while let Some(key) = map.next_key::<&str>()? {
-                    if key == "messages" {
+                while let Some(key) = map.next_key::<Key>()? {
+                    if let Key::Messages = key {
                         map.next_value_seed(MessagesSeed {
                             violation: self.violation,
                         })?;
