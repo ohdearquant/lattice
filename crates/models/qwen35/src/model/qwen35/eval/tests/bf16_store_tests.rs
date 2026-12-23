@@ -144,3 +144,90 @@ fn bf16_store_option_scores_match_the_f32_store_on_the_same_values() {
         assert!(diff <= 1e-5, "row {row} probs: {diff:e}");
     }
 }
+
+fn retained_logits(model: &Qwen35Model, prompt: &[u32]) -> Vec<f32> {
+    let cfg = &model.config;
+    let geometry = require_qwen35_gdn_geometry(cfg);
+    let mut states: Vec<_> = (0..cfg.num_linear_attention_layers())
+        .map(|_| GatedDeltaNetState::from_geometry(&geometry))
+        .collect();
+    let mut cache = KvCache::new(cfg.num_full_attention_layers());
+    let logits = model
+        .prefill_tokens_batched_for_generate(prompt, &mut states, &mut cache)
+        .unwrap();
+    assert_eq!(cache.seq_len, prompt.len());
+    assert!(
+        cache
+            .k
+            .iter()
+            .chain(&cache.v)
+            .all(|row| row.len() == prompt.len() * cfg.full_kv_dim())
+    );
+    logits
+}
+
+#[test]
+fn fresh_prefill_starts_each_linear_layer_with_empty_history() {
+    let prompt = [5, 6, 7, 8, 9];
+    for interval in [1, 2, 5] {
+        let mut cfg = test_config();
+        cfg.full_attention_interval = interval;
+        cfg.layer_types = compute_layer_types(cfg.num_hidden_layers, interval);
+        let model = build_model(cfg, 0x5eed_0004);
+        let expected = retained_logits(&model, &prompt);
+        let actual = model
+            .prefill_for_score_with_cancel(&prompt, &mut || false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(expected.iter().map(|x| x.to_bits())),
+            "fresh logits differ at interval {interval}"
+        );
+    }
+}
+
+#[test]
+fn fresh_scores_match_retained_prefill_bit_for_bit() {
+    let (f32_model, bf16_model) = f32_and_bf16_models(0x5eed_0003);
+    let mut seed = 0x51ce_0003;
+    for model in [f32_model, bf16_model] {
+        use crate::forward::batch_prefill::CpuOptionScorer;
+        let model = std::sync::Arc::new(model);
+        let scorer = CpuOptionScorer::new(std::sync::Arc::clone(&model));
+        let planned = CpuOptionScorer::new(model);
+        let model = scorer.model();
+        let letters = [9, 6, 1, 4];
+        let lengths = [1, 12, 13, 97, 150, 1, 150];
+        planned.reserve_rows(lengths.into_iter());
+        for len in lengths {
+            let prompt = random_prompt(&mut seed, len);
+            let logits = retained_logits(model, &prompt);
+            let expected = option_scores_from_logits(&logits, &letters).unwrap();
+            let fresh = model
+                .score_option_letters_batched(&prompt, &letters)
+                .unwrap();
+            let reused = scorer
+                .score(&prompt, &letters, &mut || false)
+                .unwrap()
+                .unwrap();
+            let reserved = planned
+                .score(&prompt, &letters, &mut || false)
+                .unwrap()
+                .unwrap();
+            for actual in [fresh, reused, reserved] {
+                assert_eq!(logit_bits(&actual), logit_bits(&expected));
+                assert!(
+                    actual
+                        .probs
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(expected.probs.iter().map(|x| x.to_bits()))
+                );
+                assert_eq!(actual.label_mass.to_bits(), expected.label_mass.to_bits());
+            }
+        }
+    }
+}

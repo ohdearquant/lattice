@@ -41,6 +41,8 @@ pub mod q3_weights;
 pub mod q4_weights;
 pub mod q8_weights;
 pub mod safetensors_layout;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod snapshot;
 
 // Re-export from f32_weights (the primary/base weight types)
 pub use self::f32_weights::*;

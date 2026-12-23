@@ -1606,7 +1606,7 @@ mod cpu_serve_prompt_tests {
             "\n}\n\n/// Resolve the served window",
         );
         let (options, load) = loader
-            .split_once("Qwen35Model::from_safetensors_with_options(")
+            .split_once("Qwen35Model::from_safetensors_for_cpu_service(")
             .expect("load with options");
         assert!(options.contains(
             ".with_max_positions(requested.unwrap_or(super::context::DEFAULT_SERVE_MAX_CONTEXT))"

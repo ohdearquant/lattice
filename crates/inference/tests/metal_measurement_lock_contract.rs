@@ -513,9 +513,11 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "benches/quarot_hadamard_bench.rs"),
     (".", "benches/tokenizer_bench.rs"),
     (".", "examples/bench_bf16_projection_shapes.rs"),
+    ("../serve", "examples/bench_decider_pair.rs"),
     (".", "examples/bench_gdn.rs"),
     (".", "examples/bench_qwen35_image_embed_paths.rs"),
     ("../serve", "examples/bench_serve_http.rs"),
+    ("../serve", "examples/bench_systemone_cpu_memory.rs"),
     ("../serve", "examples/bench_systemone_scoring.rs"),
     (".", "examples/diff_attn_layer23.rs"),
     (".", "examples/diff_gdn_layer.rs"),
@@ -605,6 +607,7 @@ const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     CallSelector::Path(&["MetalEmbeddingGemma2State", "new"]),
     CallSelector::Path(&["MetalErnie45State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "new"]),
+    CallSelector::Path(&["MetalQwen35State", "from_staged_model"]),
     CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
     // QwenModel::from_directory and from_directory_with_cpu_weight_store attempt
     // MetalForwardPass::new internally (crates/models/qwen3-embedding/src/lib.rs) whenever

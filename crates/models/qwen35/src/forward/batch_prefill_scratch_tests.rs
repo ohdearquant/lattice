@@ -45,11 +45,10 @@ fn asymmetric_config() -> Qwen35Config {
     cfg
 }
 
-fn persistent_vectors(scratch: &PrefillScratch) -> [&Vec<f32>; 18] {
+fn persistent_vectors(scratch: &PrefillScratch) -> [&Vec<f32>; 17] {
     [
         &scratch.hidden,
         &scratch.residual,
-        &scratch.attn_out,
         &scratch.gdn_conv_token,
         &scratch.gdn_output_heads,
         &scratch.gdn_q_tmp,
@@ -73,7 +72,6 @@ fn poison_scratch(scratch: &mut PrefillScratch) {
     for values in [
         &mut scratch.hidden,
         &mut scratch.residual,
-        &mut scratch.attn_out,
         &mut scratch.gdn_conv_token,
         &mut scratch.gdn_output_heads,
         &mut scratch.gdn_q_tmp,
@@ -222,7 +220,6 @@ fn new_scratch_capacity_uses_largest_phase_not_the_sum() {
     let bc = scratch.tiled_config.tile_size_kv.max(1);
     let hd = scratch.tiled_config.head_dim;
     let expected_persistent = [
-        seq_len * cfg.hidden_size,
         seq_len * cfg.hidden_size,
         seq_len * cfg.hidden_size,
         qkv,
@@ -635,4 +632,222 @@ fn allclose_rejects_nonfinite_values_in_either_operand() {
             );
         }
     }
+}
+
+fn option_scorer() -> CpuOptionScorer {
+    CpuOptionScorer::new(std::sync::Arc::new(build_random_model(
+        tiny_test_config(),
+        0x31b3_eff8,
+    )))
+}
+
+fn row_storage(s: &PrefillScratch) -> [(*const f32, usize); 3] {
+    [&s.phase.values, &s.hidden, &s.residual].map(|v| (v.as_ptr(), v.capacity()))
+}
+
+fn score_bits(scores: lattice_compute::option_scoring::OptionScores) -> Vec<u32> {
+    scores
+        .logits
+        .into_iter()
+        .chain(scores.probs)
+        .chain([scores.label_mass])
+        .map(f32::to_bits)
+        .collect()
+}
+
+#[test]
+fn reserved_rows_are_lazy_bounded_and_stable_across_growth() {
+    let scorer = option_scorer();
+    let model = scorer.model();
+    let cfg = model.config();
+    let sizes = [3, 13, 31, 97, 98, 7];
+    let row = [5; 98];
+    let labels = &[1, 5, 9];
+    let phase = PhaseLayout::new(cfg, 98).unwrap().len;
+    let hidden = 98 * cfg.hidden_size;
+    let limit = (phase + 2 * hidden) * size_of::<f32>();
+    for lengths in [
+        &[][..],
+        &[3],
+        &[98, 3],
+        &[3, 3],
+        &[0, 7],
+        &[3, 0, 9],
+        &[3, usize::MAX],
+    ] {
+        scorer.reserve_rows(lengths.iter().copied());
+        assert!(scorer.slot.lock().unwrap().is_none());
+    }
+    scorer.reserve_bounded(sizes.into_iter(), limit - 1);
+    assert!(scorer.slot.lock().unwrap().is_none());
+    scorer.reserve_bounded(sizes.into_iter(), limit);
+    let original = {
+        let slot = scorer.slot.lock().unwrap();
+        let s = slot.as_ref().unwrap();
+        assert!(s.phase.values.is_empty() && s.hidden.is_empty() && s.residual.is_empty());
+        assert_eq!(row_storage(s).map(|(_, n)| n), [phase, hidden, hidden]);
+        row_storage(s)
+    };
+    for n in sizes {
+        let expected = model
+            .score_option_letters_batched(&row[..n], labels)
+            .unwrap();
+        let actual = scorer
+            .score(&row[..n], labels, &mut || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(score_bits(actual), score_bits(expected));
+        let slot = scorer.slot.lock().unwrap();
+        let s = slot.as_ref().unwrap();
+        assert_eq!(row_storage(s), original);
+        if n == 3 {
+            assert_eq!(s.hidden.len(), 3 * cfg.hidden_size);
+        }
+    }
+    scorer.reserve_rows([2, 9].into_iter());
+    assert_eq!(
+        row_storage(scorer.slot.lock().unwrap().as_ref().unwrap()),
+        original
+    );
+}
+
+#[test]
+fn independent_scores_retire_before_growth_and_release_oversized_rows() {
+    let scorer = option_scorer();
+    let cfg = scorer.model().config();
+    let row = [7; 99];
+    let labels = &[1, 5, 9];
+    let mut control = PrefillScratch::new(cfg);
+    control.ensure_capacity(cfg, 98).unwrap();
+    let capacities = row_storage(&control).map(|(_, size)| size);
+    let limit = capacities.iter().sum::<usize>() * size_of::<f32>();
+    for n in [97, 98, 2, 99, 3] {
+        let expected = scorer
+            .model()
+            .score_option_letters_batched(&row[..n], labels)
+            .unwrap();
+        let actual = scorer
+            .score_bounded(&row[..n], labels, &mut || false, limit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(score_bits(actual), score_bits(expected));
+        let slot = scorer.slot.lock().unwrap();
+        match n {
+            98 | 2 => assert_eq!(
+                row_storage(slot.as_ref().unwrap()).map(|(_, size)| size),
+                capacities
+            ),
+            99 => assert!(slot.is_none()),
+            _ => assert_eq!(slot.as_ref().unwrap().hidden.len(), n * cfg.hidden_size),
+        }
+    }
+}
+
+#[test]
+fn independent_scores_reuse_buffers_after_cancel_and_reject_invalid_rows() {
+    let scorer = option_scorer();
+    let model = scorer.model();
+    let labels = &[1, 5, 9];
+    let row: Vec<_> = (0..98)
+        .map(|i| ((13 * i + 3) % model.config().vocab_size) as u32)
+        .collect();
+    for (tokens, choices) in [
+        (&row[..0], &labels[..]),
+        (&row[..13], &[1, 1][..]),
+        (&[model.config().vocab_size as u32][..], &labels[..]),
+    ] {
+        assert!(
+            scorer
+                .score(tokens, choices, &mut || panic!(
+                    "invalid row reached prefill"
+                ))
+                .is_err()
+        );
+    }
+    assert!(scorer.slot.lock().unwrap().is_none());
+    let mut seen = 0;
+    assert!(
+        scorer
+            .score(&row[..97], labels, &mut || {
+                seen += 1;
+                seen == 4
+            })
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(seen, 4);
+    let original = row_storage(scorer.slot.lock().unwrap().as_ref().unwrap());
+    for (threads, tokens) in [(3, &row[5..6]), (1, &row[2..15]), (2, &row[1..])] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        poison_scratch(scorer.slot.lock().unwrap().as_mut().unwrap());
+        pool.install(|| {
+            let expected = model.score_option_letters_batched(tokens, labels).unwrap();
+            let actual = scorer
+                .score(tokens, labels, &mut || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(score_bits(actual), score_bits(expected));
+        });
+        let slot = scorer.slot.lock().unwrap();
+        let scratch = slot.as_ref().unwrap();
+        assert!(scratch.hidden[0].is_finite());
+        assert_eq!(scratch.tiled_workers.slots.len(), threads);
+        assert_eq!(row_storage(scratch), original);
+    }
+}
+
+#[test]
+fn concurrent_scores_fall_back_without_waiting_for_the_slot() {
+    use std::sync::{TryLockError, mpsc};
+    use std::time::Duration;
+    let scorer = option_scorer();
+    let scorer = &scorer;
+    let a = &[1, 2, 3, 4, 5];
+    let b = &[2, 8, 7, 3, 1, 9, 4, 5];
+    let labels = &[1, 5, 9];
+    let fresh = |ids: &[u32]| {
+        score_bits(
+            scorer
+                .model()
+                .score_option_letters_batched(ids, labels)
+                .unwrap(),
+        )
+    };
+    let (first, second) = (fresh(a), fresh(b));
+    let timeout = Duration::from_secs(15);
+    std::thread::scope(|scope| {
+        let (go, ready) = mpsc::channel();
+        let (finish, done) = mpsc::channel();
+        scope.spawn(move || {
+            ready.recv_timeout(timeout).unwrap();
+            assert!(matches!(
+                scorer.slot.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            scorer.reserve_rows([a.len(), b.len()].into_iter());
+            let score = scorer.score(b, labels, &mut || false).unwrap().unwrap();
+            finish.send(score_bits(score)).unwrap();
+        });
+        let mut start = Some(go);
+        let score = scorer
+            .score(a, labels, &mut || {
+                if let Some(go) = start.take() {
+                    go.send(()).unwrap();
+                    assert_eq!(done.recv_timeout(timeout).unwrap(), second);
+                }
+                false
+            })
+            .unwrap()
+            .unwrap();
+        assert!(start.is_none());
+        assert_eq!(score_bits(score), first);
+    });
+    let slot = scorer.slot.lock().unwrap();
+    assert_eq!(
+        slot.as_ref().unwrap().hidden.len(),
+        a.len() * scorer.model().config().hidden_size
+    );
 }
