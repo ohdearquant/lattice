@@ -63,10 +63,22 @@ jobs:
           deno-version: v2.x
       # The source-marker lint inside `scripts/ci.sh` scans with ripgrep, which
       # ubuntu-latest does not ship; `rg --version` asserts the install worked.
+      # Use Ubuntu's sources alone when available, preserving other cached lists.
       - name: Install ripgrep (source-marker lint dependency)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+          options=()
+          if [ -s "$ubuntu" ]; then
+            options=(-o "Dir::Etc::SourceList=$ubuntu" -o Dir::Etc::SourceParts=/dev/null
+                     -o APT::Get::List-Cleanup=false)
+          fi
+          sudo apt-get "${options[@]}" update
+          sudo apt-get "${options[@]}" install -y ripgrep
           rg --version
       - run: ./scripts/ci-scoped.sh HEAD^1
         env:
