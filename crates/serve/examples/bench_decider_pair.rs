@@ -1,4 +1,5 @@
 //! Paired CPU costs on deterministic synthetic tokens. No model override is installed.
+//! `BENCH_CPU_WEIGHT_STORE` selects `bf16` (default) or `f32` and `matrices` counts those held in BF16.
 #[path = "support/decision_snapshot.rs"]
 mod snapshot;
 
@@ -91,6 +92,11 @@ fn pass(
 }
 
 fn main() -> Result<()> {
+    let (store, bf16) = match std::env::var("BENCH_CPU_WEIGHT_STORE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("bf16") => (CpuWeightStore::Bf16, 151),
+        Ok("f32") => (CpuWeightStore::F32, 0),
+        _ => return Err("BENCH_CPU_WEIGHT_STORE must be f32 or bf16".into()),
+    };
     let (dir, decision, labels, weights) = snapshot::admit()?;
     let projection = weights.raw_payload(snapshot::DOWN, "BF16")?.to_vec();
     drop(weights);
@@ -99,14 +105,15 @@ fn main() -> Result<()> {
     let model = Qwen35Model::from_safetensors_with_options(
         &dir,
         Qwen35LoadOptions::default()
-            .with_cpu_weight_store(CpuWeightStore::Bf16)
+            .with_cpu_weight_store(store)
             .with_max_positions(5184),
     )?;
     let load_ns = t.elapsed().as_nanos();
     let report = model.weight_load_report();
     if model.max_context() != 5184
-        || report.store() != CpuWeightStore::Bf16
-        || report.count("BF16", CpuWeightStore::Bf16) != 151
+        || report.store() != store
+        || report.count("BF16", CpuWeightStore::Bf16) != bf16
+        || report.count("BF16", CpuWeightStore::F32) != 320 - bf16
         || resolve_labels(model.tokenizer(), decision.max_options)? != labels
     {
         return Err("unexpected execution profile".into());
@@ -210,7 +217,7 @@ fn main() -> Result<()> {
     let output = Sha256::digest(&before.bits);
     let view_hash = Sha256::digest(&view);
     println!(
-        "DEC_LOAD store=bf16 matrices=151 load_ns={load_ns} warm_ns={warm_ns} warm_rows=1 warm_targets=2 input={input:x}"
+        "DEC_LOAD store={store} matrices={bf16} load_ns={load_ns} warm_ns={warm_ns} warm_rows=1 warm_targets=2 input={input:x}"
     );
     for (i, n) in LENGTHS.iter().enumerate() {
         let a = before.times[i];
