@@ -1600,18 +1600,22 @@ mod cpu_serve_prompt_tests {
             !provider.contains("pub(super) fn load("),
             "every CPU load goes through the window-bounding loader"
         );
-        let server_loader_body = source_between(
+        let loader = source_between(
             provider,
             "pub(super) fn load_with_max_context(",
             "\n}\n\n/// Resolve the served window",
         );
+        let (options, load) = loader
+            .split_once("Qwen35Model::from_safetensors_for_cpu_service(")
+            .expect("load with options");
+        assert!(options.contains(
+            ".with_max_positions(requested.unwrap_or(super::context::DEFAULT_SERVE_MAX_CONTEXT))"
+        ));
         assert!(
-            server_loader_body.contains("Qwen35Model::from_safetensors_for_cpu_service(")
-                && server_loader_body.contains(".with_max_positions(")
-                && server_loader_body.contains(".with_cpu_weight_store(store)")
-                && server_loader_body.contains("model.weight_load_report()")
-                && server_loader_body.contains("bound_served_window(&mut model, requested)")
-                && server_loader_body.contains("Ok(from_model(model))"),
+            options.contains(".with_cpu_weight_store(store)")
+                && load.contains("model.weight_load_report()")
+                && load.contains("bound_served_window(&mut model, requested)")
+                && load.contains("Ok(from_model(model))"),
             "the serving loader must bound the window, then use the tokenizer-initializing constructor"
         );
         let initialization = provider

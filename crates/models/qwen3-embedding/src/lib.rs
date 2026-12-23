@@ -1251,8 +1251,10 @@ impl QwenModel {
 
     /// **Unstable**: set Matryoshka output truncation dimension.
     ///
-    /// Changing the setting clears cached embeddings; repeating it preserves them.
+    /// Widths above the hidden size select the full vector. Changing the
+    /// effective setting clears cached embeddings. Repeating it preserves them.
     pub fn set_output_dim(&mut self, dim: Option<usize>) {
+        let dim = dim.map(|width| width.min(self.config.hidden_size));
         if self.output_dim != dim {
             self.output_dim = dim;
             self.cache_clear();

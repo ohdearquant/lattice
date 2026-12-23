@@ -281,7 +281,7 @@ fn merge(left: AnswerValue, extra: IndexMap<String, AnswerValue>) -> AnswerValue
 #[cfg(test)]
 mod tests {
     use super::super::json;
-    use super::super::request::{IndexEntry, RowKind, render_question};
+    use super::super::request::{plan_rows, render_question};
     use super::*;
 
     fn rendered(text: &str) -> RenderedQuestion {
@@ -321,20 +321,17 @@ mod tests {
         let question = rendered(
             r#"{"type": "score", "instructions": "Rate.", "criteria": ["0: bad", "1: ok", "2: good"]}"#,
         );
-        let mut rendered_map = IndexMap::new();
-        rendered_map.insert("q".to_string(), question);
-        let index = [IndexEntry {
-            id: "q".to_string(),
-            kind: RowKind::Isolated,
-            first: 0,
-            count: 3,
-        }];
+        let next = rendered(r#"{"type": "noul", "instructions": "Ready?"}"#);
+        let rendered_map = IndexMap::from([("q".into(), question), ("next".into(), next)]);
+        let (_, index) = plan_rows(&rendered_map, true);
         let probs = vec![
             vec![0.8591427740451351, 0.140857225954865],
             vec![0.9996843971029108, 0.0003156028970891349],
             vec![0.5990360348969275, 0.4009639651030725],
+            vec![0.75, 0.25],
         ];
         let assembled = assemble(&rendered_map, &index, &probs, 0).expect("assembles");
+        assert_eq!(assembled.answers["next"].to_serde_json()["noul"], 0.25);
         let answer = match assembled.answers.get("q") {
             Some(AnswerValue::Map(entries)) => entries,
             other => panic!("{other:?}"),

@@ -1346,6 +1346,49 @@ fn text_only_parts_reproduce_encode_ids_at_widths() {
 }
 
 #[test]
+fn only_image_slots_replace_text_even_when_the_ids_match() {
+    let mut fx = fixture_with_image_parts();
+    fx.model.image_parts.as_mut().unwrap().image_token_id = A;
+    let widths = [8, 4];
+    let parts = [
+        EmbeddingGemma2Part::Text("a".into()),
+        EmbeddingGemma2Part::Image(tiny_rgb8(48, 200)),
+        EmbeddingGemma2Part::Text("a".into()),
+    ];
+    let text = fx
+        .model
+        .encode_parts_at_widths(&parts[..1], &widths, &mut || false)
+        .unwrap();
+    assert_eq!(text.input_ids, [2, A, 1]);
+    let direct = fx
+        .model
+        .encode_ids_at_widths(&text.input_ids, &widths)
+        .unwrap();
+    assert_eq!(
+        text.embeddings, direct,
+        "text id must keep its own embedding"
+    );
+
+    let mixed = fx
+        .model
+        .encode_parts_at_widths(&parts, &widths, &mut || false)
+        .unwrap();
+    let soft = mixed.counts.image_rows;
+    assert!(soft > 0);
+    assert_eq!(&mixed.input_ids[..3], &[2, A, BOI_TOKEN]);
+    assert!(mixed.input_ids[3..3 + soft].iter().all(|&id| id == A));
+    assert_eq!(&mixed.input_ids[3 + soft..], &[EOI_TOKEN, A, 1]);
+
+    fx.model.image_parts.as_mut().unwrap().image_token_id = u32::MAX;
+    let distinct = fx
+        .model
+        .encode_parts_at_widths(&parts, &widths, &mut || false)
+        .unwrap();
+    assert_eq!(mixed.embeddings, distinct.embeddings);
+    assert!(fx.model.combine_rows(&[u32::MAX], &[], &[]).is_err());
+}
+
+#[test]
 fn image_rows_land_in_the_marker_slots_without_a_text_scale() {
     let fx = fixture_with_image_parts();
     let widths = [8usize];
