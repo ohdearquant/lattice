@@ -377,6 +377,8 @@ impl PrefillScratch {
     }
 }
 
+type PrefillHistory<'a> = (&'a mut [GatedDeltaNetState], &'a mut KvCache);
+
 impl Qwen35Model {
     /// Batch-process all prompt tokens through the model.
     ///
@@ -400,8 +402,7 @@ impl Qwen35Model {
     ) -> Result<Vec<f32>, InferenceError> {
         let logits = self.prefill_prompt_with_cancel(
             prompt_ids,
-            gdn_states,
-            Some(kv_cache),
+            Some((gdn_states, kv_cache)),
             scratch,
             lora,
             &mut || false,
@@ -410,24 +411,16 @@ impl Qwen35Model {
     }
 
     /// Ask `should_cancel` before each layer. Discard any partial state on cancellation.
-    /// With no cache, score from position zero and keep no keys or values.
+    /// Without history, each layer starts at position zero and retains no state.
     fn prefill_prompt_with_cancel(
         &self,
         prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: Option<&mut KvCache>,
+        history: Option<PrefillHistory<'_>>,
         scratch: &mut PrefillScratch,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>, InferenceError> {
-        if !self.prefill_layers(
-            prompt_ids,
-            gdn_states,
-            kv_cache,
-            scratch,
-            lora,
-            should_cancel,
-        )? {
+        if !self.prefill_layers(prompt_ids, history, scratch, lora, should_cancel)? {
             return Ok(None);
         }
         Ok(Some(self.last_position_logits(scratch, prompt_ids.len())))
@@ -438,8 +431,7 @@ impl Qwen35Model {
     fn prefill_layers(
         &self,
         prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        mut kv_cache: Option<&mut KvCache>,
+        history: Option<PrefillHistory<'_>>,
         scratch: &mut PrefillScratch,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         should_cancel: &mut dyn FnMut() -> bool,
@@ -452,7 +444,19 @@ impl Qwen35Model {
             !prompt_ids.is_empty(),
             "prefill_prompt requires a non-empty prompt"
         );
-        debug_assert_eq!(gdn_states.len(), cfg.num_linear_attention_layers());
+        let mut fresh;
+        let (gdn_states, mut kv_cache) = match history {
+            Some((states, cache)) => {
+                debug_assert_eq!(states.len(), cfg.num_linear_attention_layers());
+                (states, Some(cache))
+            }
+            None => {
+                let geometry = crate::attention::gdn::qwen35_gdn_geometry(cfg)?;
+                fresh = (cfg.num_linear_attention_layers() != 0)
+                    .then(|| GatedDeltaNetState::from_geometry(&geometry));
+                (fresh.as_mut_slice(), None)
+            }
+        };
 
         scratch.ensure_capacity(cfg, seq_len)?;
 
@@ -477,13 +481,15 @@ impl Qwen35Model {
             // Batched attention / recurrent prefill.
             match attn_weights {
                 AttentionWeights::Linear(gdn_w) => {
+                    // An independent score has no later token that can read a finished layer.
+                    let state = if kv_cache.is_none() && linear_idx != 0 {
+                        gdn_states[0].reset();
+                        &mut gdn_states[0]
+                    } else {
+                        &mut gdn_states[linear_idx]
+                    };
                     self.prefill_linear_attention_layer(
-                        gdn_w,
-                        &mut gdn_states[linear_idx],
-                        scratch,
-                        seq_len,
-                        lora,
-                        layer_i,
+                        gdn_w, state, scratch, seq_len, lora, layer_i,
                     );
                     linear_idx += 1;
                 }
@@ -625,16 +631,10 @@ impl Qwen35Model {
         prompt_ids: &[u32],
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>, InferenceError> {
-        let cfg = &self.config;
-        let geometry = crate::attention::gdn::qwen35_gdn_geometry(cfg)?;
-        let mut states: Vec<_> = (0..cfg.num_linear_attention_layers())
-            .map(|_| GatedDeltaNetState::from_geometry(&geometry))
-            .collect();
         self.prefill_prompt_with_cancel(
             prompt_ids,
-            &mut states,
             None,
-            &mut PrefillScratch::new(cfg),
+            &mut PrefillScratch::new(&self.config),
             self.lora.as_ref(),
             should_cancel,
         )
@@ -653,8 +653,7 @@ impl Qwen35Model {
         let mut scratch = self.prepare_batched_prefill(prompt_ids, gdn_states, kv_cache)?;
         self.prefill_prompt_with_cancel(
             prompt_ids,
-            gdn_states,
-            Some(kv_cache),
+            Some((gdn_states, kv_cache)),
             &mut scratch,
             self.lora.as_ref(),
             should_cancel,
@@ -675,8 +674,7 @@ impl Qwen35Model {
         let mut scratch = self.prepare_batched_prefill(prompt_ids, gdn_states, kv_cache)?;
         self.prefill_layers(
             prompt_ids,
-            gdn_states,
-            Some(kv_cache),
+            Some((gdn_states, kv_cache)),
             &mut scratch,
             self.lora.as_ref(),
             should_cancel,
