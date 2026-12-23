@@ -92,7 +92,9 @@ fn pass(
 
 fn main() -> Result<()> {
     let (dir, decision, labels, weights) = snapshot::admit()?;
-    let raw = weights.raw_payload(snapshot::DOWN, "BF16")?;
+    let projection = weights.raw_payload(snapshot::DOWN, "BF16")?.to_vec();
+    drop(weights);
+    let raw = projection.as_slice();
     let t = Instant::now();
     let model = Qwen35Model::from_safetensors_with_options(
         &dir,
