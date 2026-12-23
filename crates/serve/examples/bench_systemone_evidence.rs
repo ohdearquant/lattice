@@ -26,15 +26,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let probe = match (stop.as_deref(), store.as_deref()) {
         (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
         (Ok(end @ ("cpu" | "metal" | "worker" | "full")), Ok(mode)) if !record => {
-            let (staging, expected) = match mode {
-                "f32" => (Staging::F32, (320, 0)),
-                "bf16" => (Staging::Bf16, (169, 151)),
-                "wide-table" => (Staging::WideTable, (170, 150)),
+            let (staging, expected, consume) = match mode {
+                "f32" => (Staging::F32, (320, 0), false),
+                "bf16" => (Staging::Bf16, (169, 151), false),
+                "wide-table" => (Staging::WideTable, (170, 150), false),
+                "f32-owned" if end == "full" => (Staging::F32, (320, 0), true),
+                "bf16-owned" if end == "full" => (Staging::Bf16, (169, 151), true),
                 _ => return Err("unknown probe store".into()),
             };
-            Some((end, mode, staging, expected))
+            Some((end, mode, staging, expected, consume))
         }
-        _ => return Err("probe requires off, BENCH_STOP_AFTER=cpu|metal|worker|full and BENCH_CPU_WEIGHT_STORE=f32|bf16|wide-table".into()),
+        _ => return Err("probe requires off, BENCH_STOP_AFTER=cpu|metal|worker|full and BENCH_CPU_WEIGHT_STORE=f32|bf16|wide-table (full also accepts f32-owned|bf16-owned)".into()),
     };
     let dir = std::env::var_os("LATTICE_MODEL_DIR")
         .filter(|v| !v.is_empty())
@@ -42,9 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request = Sha256::digest(BODY.as_bytes());
     let input: [u8; 32] = request.into();
     let start = Instant::now();
-    let (mut worker, load_ns) = if let Some((end, mode, staging, expected)) = probe {
+    let (mut worker, load_ns) = if let Some((end, mode, staging, expected, consume)) = probe {
         let mut stages = Vec::with_capacity(2);
-        let worker = Worker::measure_load(Path::new(&dir), 1024, staging, |stage| {
+        let worker = Worker::measure_upload(Path::new(&dir), 1024, staging, consume, |stage| {
             let done = matches!(
                 (&stage, end),
                 (LoadStage::Cpu { .. }, "cpu") | (LoadStage::Metal { .. }, "metal")

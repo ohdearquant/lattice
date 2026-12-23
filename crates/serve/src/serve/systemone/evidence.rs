@@ -93,7 +93,7 @@ pub enum LoadStage {
         compact: usize,
         context: usize,
     },
-    /// Both the staged model and Metal state are alive.
+    /// Metal is ready. Borrowed probes still hold the staged model here.
     Metal { context: usize },
 }
 
@@ -120,6 +120,7 @@ impl From<bool> for Staging {
 pub(crate) struct Inputs<'a> {
     pub(crate) stop: Option<&'a mut dyn FnMut(LoadStage) -> bool>,
     pub(crate) staging: Staging,
+    pub(crate) consume: bool,
     config: Option<Hash>,
     tokenizer: Option<Hash>,
     weights: Option<(Hash, usize, Duration)>,
@@ -292,6 +293,18 @@ impl Worker {
         dir: &Path,
         context: usize,
         staging: impl Into<Staging>,
+        stop: impl FnMut(LoadStage) -> bool,
+    ) -> Result<Option<Self>, String> {
+        Self::measure_upload(dir, context, staging.into(), false, stop)
+    }
+
+    /// Measure unrecorded uploads while varying only the lifetime of the CPU model.
+    #[doc(hidden)]
+    pub fn measure_upload(
+        dir: &Path,
+        context: usize,
+        staging: Staging,
+        consume: bool,
         mut stop: impl FnMut(LoadStage) -> bool,
     ) -> Result<Option<Self>, String> {
         Self::open(
@@ -299,7 +312,8 @@ impl Worker {
             context,
             Some(Inputs {
                 stop: Some(&mut stop),
-                staging: staging.into(),
+                staging,
+                consume,
                 ..Inputs::default()
             }),
         )

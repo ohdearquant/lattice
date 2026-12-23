@@ -606,6 +606,7 @@ const CONSTRUCTION_SELECTORS: &[CallSelector] = &[
     CallSelector::Path(&["MetalEmbeddingGemma2State", "new"]),
     CallSelector::Path(&["MetalErnie45State", "new"]),
     CallSelector::Path(&["MetalQwen35State", "new"]),
+    CallSelector::Path(&["MetalQwen35State", "from_staged_model"]),
     CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
     // QwenModel::from_directory and from_directory_with_cpu_weight_store attempt
     // MetalForwardPass::new internally (crates/models/qwen3-embedding/src/lib.rs) whenever

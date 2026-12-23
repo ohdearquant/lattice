@@ -103,15 +103,32 @@ fn load_model(
             if stop_before_upload(inputs.as_deref_mut(), &model)? {
                 return Ok(None);
             }
-            let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
-                .map_err(|error| format!("Metal init failed: {error}"))?;
+            #[cfg(not(feature = "systemone-evidence"))]
+            let metal = MetalQwen35State::from_staged_model(model, requested_context);
+            #[cfg(feature = "systemone-evidence")]
+            let (metal, retained) = match inputs.as_deref() {
+                Some(i) if i.stop.is_none() || !i.consume => (
+                    MetalQwen35State::new(model.weights(), model.config(), requested_context),
+                    Some(model),
+                ),
+                _ => (
+                    MetalQwen35State::from_staged_model(model, requested_context),
+                    None,
+                ),
+            };
+            let metal = metal.map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
             #[cfg(feature = "systemone-evidence")]
-            if let Some(stop) = inputs.and_then(|i| i.stop.as_mut()) {
+            if let Some(inputs) = inputs
+                && let Some(stop) = &mut inputs.stop
+            {
+                if inputs.consume == retained.is_some() {
+                    return Err("probe CPU retention mismatch".into());
+                }
                 let done = stop(LoadStage::Metal {
                     context: model_max_context,
                 });
-                std::hint::black_box((&model, &metal));
+                std::hint::black_box((&retained, &metal));
                 if done {
                     return Ok(None);
                 }

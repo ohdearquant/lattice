@@ -1,5 +1,6 @@
 use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
+use crate::model::qwen35::{CommonLayerWeights, Qwen35Model};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -316,11 +317,58 @@ pub(super) fn moe_device_route_buffer(
     Some(buf)
 }
 
+enum CpuUpload<'a> {
+    Borrowed(&'a ModelWeights),
+    Owned(ModelWeights),
+}
+
+/// Each layer must outlive its upload and be freed before the next one starts.
+pub(super) fn upload_owned_layers<T>(
+    layers: &mut Vec<T>,
+    mut upload: impl FnMut(usize, &T) -> Result<(), String>,
+) -> Result<(), String> {
+    for (i, layer) in std::mem::take(layers).into_iter().enumerate() {
+        upload(i, &layer)?;
+    }
+    Ok(())
+}
+
+impl<'a> CpuUpload<'a> {
+    fn into_final_norm(self) -> std::borrow::Cow<'a, [f32]> {
+        match self {
+            Self::Borrowed(weights) => std::borrow::Cow::Borrowed(&weights.final_norm),
+            Self::Owned(weights) => std::borrow::Cow::Owned(weights.final_norm),
+        }
+    }
+
+    fn upload_layers(
+        &mut self,
+        mut upload: impl FnMut(usize, &(AttentionWeights, CommonLayerWeights)) -> Result<(), String>,
+    ) -> Result<&ModelWeights, String> {
+        match self {
+            Self::Borrowed(weights) => {
+                for (i, layer) in weights.layers.iter().enumerate() {
+                    upload(i, layer)?;
+                }
+                Ok(weights)
+            }
+            Self::Owned(weights) => {
+                upload_owned_layers(&mut weights.layers, upload)?;
+                Ok(weights)
+            }
+        }
+    }
+}
+
 impl MetalQwen35Engine {
     /// Load immutable model resources from CPU weights. Does NOT allocate any session state.
     ///
     /// `max_cache_len` is NOT accepted here; pass it to `new_session` instead.
     pub fn new(weights: &ModelWeights, cfg: &Qwen35Config) -> Result<Self, String> {
+        Self::upload(CpuUpload::Borrowed(weights), cfg)
+    }
+
+    fn upload(mut source: CpuUpload<'_>, cfg: &Qwen35Config) -> Result<Self, String> {
         let device = Device::system_default().ok_or_else(|| "No Metal device found".to_string())?;
 
         tracing::info!(
@@ -398,7 +446,7 @@ impl MetalQwen35Engine {
             };
 
         let mut layer_weights = Vec::with_capacity(cfg.num_hidden_layers);
-        for (i, (attn_w, common_w)) in weights.layers.iter().enumerate() {
+        let weights = source.upload_layers(|i, (attn_w, common_w)| {
             // Build the FFN weight variant for this layer (Dense or MoE).
             let metal_ffn = match &common_w.ffn {
                 crate::model::qwen35::FeedForwardWeights::Dense(d) => {
@@ -636,7 +684,8 @@ impl MetalQwen35Engine {
             };
 
             layer_weights.push((attn, common));
-        }
+            Ok(())
+        })?;
 
         // Embedding matrix: f16 for the CPU row lookup; GPU logits read embed_tokens_q8.
         let (embed_tokens, embed_tokens_q8) = match (&weights.embed_tokens, quant_format) {
@@ -665,7 +714,7 @@ impl MetalQwen35Engine {
             }
         };
         // Final norm: f32 (small, precision-sensitive)
-        let final_norm = make_buffer(&device, &weights.final_norm, "final_norm");
+        let final_norm = make_buffer(&device, &source.into_final_norm(), "final_norm");
 
         // Build RoPE tables for partial interleaved rotation (f32).
         // Engine does not know the session cache length; size to max_position_embeddings.
@@ -922,6 +971,22 @@ impl MetalQwen35State {
         max_cache_len: usize,
     ) -> Result<Self, String> {
         let engine = MetalQwen35Engine::new(weights, cfg)?;
+        Self::with_engine(engine, max_cache_len)
+    }
+
+    /// Consume a CPU model after staging and validation. Each layer lives through its own upload.
+    #[doc(hidden)]
+    pub fn from_staged_model(model: Qwen35Model, max_cache_len: usize) -> Result<Self, String> {
+        // Release the CPU tokenizer, RoPE and report before allocating device resources.
+        let (weights, cfg) = {
+            let staged = model;
+            (staged.weights, staged.config)
+        };
+        let engine = MetalQwen35Engine::upload(CpuUpload::Owned(weights), &cfg)?;
+        Self::with_engine(engine, max_cache_len)
+    }
+
+    fn with_engine(engine: MetalQwen35Engine, max_cache_len: usize) -> Result<Self, String> {
         let use_gdn_chunked = !matches!(
             std::env::var("LATTICE_GDN_CHUNKED").as_deref(),
             Ok("0") | Ok("false")
