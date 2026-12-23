@@ -1,5 +1,6 @@
 //! Paired CPU costs on deterministic synthetic tokens. No model override is installed.
 //! `BENCH_CPU_WEIGHT_STORE` selects `bf16` (default) or `f32` and `matrices` counts those held in BF16.
+//! Set `BENCH_STOP_AFTER=load` to stop after checking the loaded profile, before warmup.
 #[path = "support/decision_snapshot.rs"]
 mod snapshot;
 
@@ -97,6 +98,11 @@ fn main() -> Result<()> {
         Ok("f32") => (CpuWeightStore::F32, 0),
         _ => return Err("BENCH_CPU_WEIGHT_STORE must be f32 or bf16".into()),
     };
+    let load_only = match std::env::var("BENCH_STOP_AFTER").as_deref() {
+        Err(std::env::VarError::NotPresent) => false,
+        Ok("load") => true,
+        _ => return Err("BENCH_STOP_AFTER must be load or unset".into()),
+    };
     let (dir, decision, labels, weights) = snapshot::admit()?;
     let projection = weights.raw_payload(snapshot::DOWN, "BF16")?.to_vec();
     drop(weights);
@@ -117,6 +123,11 @@ fn main() -> Result<()> {
         || resolve_labels(model.tokenizer(), decision.max_options)? != labels
     {
         return Err("unexpected execution profile".into());
+    }
+    if load_only {
+        black_box((&model, raw));
+        println!("DEC_STOP after=load store={store} matrices={bf16} load_ns={load_ns}");
+        return Ok(());
     }
     let options = &labels.ids[..K];
     let seed = model.tokenizer().encode_ordinary(
