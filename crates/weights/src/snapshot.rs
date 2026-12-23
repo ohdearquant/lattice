@@ -142,11 +142,7 @@ impl Root {
         Ok(file)
     }
 
-    fn inspect<'a>(
-        &self,
-        path: &Path,
-        names: impl Iterator<Item = &'a str>,
-    ) -> io::Result<(Entry, File, Vec<File>)> {
+    fn open_revision(&self, path: &Path) -> io::Result<(Id, File, Id)> {
         let dir = directory(path, self.owner)?;
         if path.parent() != Some(self.path.as_path()) || dir.0 != self.dir.0 {
             return Err(io::Error::other("unexpected snapshot location"));
@@ -156,14 +152,28 @@ impl Root {
         if lease_meta.len() != 0 || lease_meta.dev() != dir.0 {
             return Err(io::Error::other("unexpected lease"));
         }
+        Ok((dir, lease, id(&lease_meta)))
+    }
+
+    fn open_data(&self, path: &Path) -> io::Result<(File, Metadata)> {
+        let file = checked(path, Some(0o400), self.owner)?;
+        let m = file.metadata()?;
+        if m.len() == 0 || m.dev() != self.dir.0 {
+            return Err(io::Error::other("unexpected data file"));
+        }
+        Ok((file, m))
+    }
+
+    fn inspect<'a>(
+        &self,
+        path: &Path,
+        names: impl Iterator<Item = &'a str>,
+    ) -> io::Result<(Entry, File, Vec<File>)> {
+        let (dir, lease, lease_id) = self.open_revision(path)?;
         let mut files = Vec::new();
         let mut readers = Vec::new();
         for name in names {
-            let file = checked(&path.join(name), Some(0o400), self.owner)?;
-            let m = file.metadata()?;
-            if m.len() == 0 || m.dev() != dir.0 {
-                return Err(io::Error::other("unexpected data file"));
-            }
+            let (file, m) = self.open_data(&path.join(name))?;
             files.push((name.to_owned(), id(&m), m.len()));
             readers.push(file);
         }
@@ -175,7 +185,7 @@ impl Root {
             Entry {
                 path: path.to_owned(),
                 dir,
-                lease: id(&lease_meta),
+                lease: lease_id,
                 files,
             },
             lease,
@@ -235,9 +245,24 @@ impl Root {
                 return Err(limit());
             }
             next = next.max(slot.checked_add(1).ok_or_else(limit)?);
-            let (entry, _, _) = self.inspect(&item.path(), pins.iter().map(|p| p.name))?;
-            for (_, _, size) in entry.files {
-                used = reserve(used, &[size], space.unit).ok_or_else(limit)?;
+            // Charge each revision's own files. Only the original pins allow cleanup.
+            let path = item.path();
+            let _lease = self.open_revision(&path)?;
+            let before = used;
+            let mut saw_lease = false;
+            for child in fs::read_dir(&path)? {
+                let child = child?;
+                let name = child.file_name();
+                if name == "lease" {
+                    saw_lease = true;
+                } else {
+                    name.to_str().ok_or_else(limit)?;
+                    let (_, m) = self.open_data(&child.path())?;
+                    used = reserve(used, &[m.len()], space.unit).ok_or_else(limit)?;
+                }
+            }
+            if !saw_lease || used == before {
+                return Err(limit());
             }
         }
         let sizes: Vec<_> = pins.iter().map(|p| p.len).collect();
