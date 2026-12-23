@@ -62,7 +62,7 @@ fn load_model(
         }
         ModelFormat::Safetensors => {
             let model = stage_safetensors(model_dir, requested_context)?;
-            let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
+            let metal = MetalQwen35State::from_staged_model(model, requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
             Ok(LoadedModel {

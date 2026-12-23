@@ -18,6 +18,7 @@ mod mtp_hidden_tap;
 mod mtp_verify;
 mod mtp_weight_load;
 mod multimodal_vision;
+mod owned_upload;
 mod path_proof_bytes;
 mod perplexity;
 mod pooled_embeddings;
