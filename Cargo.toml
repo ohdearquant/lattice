@@ -80,6 +80,7 @@ rayon = "1.10"
 
 # Crypto / Hashing
 sha2 = "0.10"
+sha2_11 = { package = "sha2", version = "0.11" }
 
 # Database (optional, for caching)
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }

@@ -19,7 +19,7 @@ mixture = ["lattice-inference/mixture", "dep:lattice-fann"]
 router-learning = ["mixture", "lattice-inference/router-learning"]
 test-utils = ["lattice-inference/test-utils"]
 bench-internals = ["lattice-inference/bench-internals"]
-systemone-evidence = ["lattice-model-qwen35/load-observer"]
+systemone-evidence = ["lattice-model-qwen35/load-observer", "dep:sha2_11"]
 
 [dependencies]
 lattice-arch.workspace = true
@@ -39,6 +39,7 @@ base64.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 sha2.workspace = true
+sha2_11 = { workspace = true, optional = true }
 rayon = { workspace = true }
 indexmap = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

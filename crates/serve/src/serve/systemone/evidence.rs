@@ -13,7 +13,7 @@ use lattice_inference::option_scoring::DecisionLabelTable;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_weights::bounded_config::read_config_json_bounded;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
+use sha2_11::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, RwLock};

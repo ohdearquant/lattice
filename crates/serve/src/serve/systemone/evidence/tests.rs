@@ -332,3 +332,45 @@ fn base_scores_refuse_adapter_claims_after_generation() {
     assert!(plain.check(&[]).is_err());
     assert_eq!(plain.response, first.response);
 }
+
+#[test]
+fn every_staged_weight_byte_matches_the_original_sha256() {
+    fn reference(bytes: &[u8]) -> Hash {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
+    }
+
+    fn observed(values: &[f32]) -> Hash {
+        let mut inputs = Inputs::default();
+        inputs
+            .upload(|visit| {
+                visit(&values[..1025]);
+                visit(&values[1025..1026]);
+                visit(&values[1026..]);
+                Some(3)
+            })
+            .unwrap();
+        let (hash, count, _) = inputs.weights.unwrap();
+        assert_eq!(count, 3);
+        hash
+    }
+
+    let mut words: Vec<_> = (0..1027).map(|i| i as f32 - 19.25).collect();
+    words[1024] = -0.0;
+    words[1025] = f32::from_bits(1);
+    words[1026] = 0.0;
+    let mut bytes: Vec<_> = words.iter().copied().flat_map(f32::to_le_bytes).collect();
+    let original = reference(&bytes);
+    assert_eq!(observed(&words), original);
+    for offset in 0..bytes.len() {
+        let i = offset / 4;
+        let old = words[i];
+        words[i] = f32::from_bits(old.to_bits() ^ (1 << (8 * (offset % 4))));
+        bytes[offset] ^= 1;
+        let actual = observed(&words);
+        assert_eq!(actual, reference(&bytes), "staged byte {offset}");
+        assert_ne!(actual, original, "unchanged at staged byte {offset}");
+        words[i] = old;
+        bytes[offset] ^= 1;
+    }
+}
