@@ -205,6 +205,7 @@ async fn run(
     through: &str,
     replay: Option<Replay>,
     start: Instant,
+    share_tokenizer: bool,
 ) -> Result<Owners> {
     let selected = provider::select(provider::inspect_checkpoint(dir), ServingEntry::Lattice)
         .map_err(|error| error.message())?
@@ -215,7 +216,11 @@ async fn run(
         return Err("expected the Qwen CPU provider".into());
     }
     let implicit = selected.implicit_embeddings(dir.to_str().ok_or("non-UTF-8 path")?);
-    let (selected, decider) = selected.prepare_decider()?;
+    let (selected, decider) = if share_tokenizer {
+        selected.prepare_decider()?
+    } else {
+        (selected, http::DeciderServing::load(dir)?)
+    };
     let decider = Arc::new(
         decider
             .ok_or("missing decider config")?
@@ -286,6 +291,11 @@ async fn run(
 }
 
 fn main() -> Result<()> {
+    let open = match std::env::var("BENCH_DECIDER_OPEN").as_deref() {
+        Ok("shared") | Err(std::env::VarError::NotPresent) => "shared",
+        Ok("double") => "double",
+        _ => return Err("BENCH_DECIDER_OPEN must be shared or double".into()),
+    };
     let store = match std::env::var("BENCH_CPU_WEIGHT_STORE").as_deref() {
         Ok("f32") => CpuWeightStore::F32,
         Ok("bf16") => CpuWeightStore::Bf16,
@@ -318,12 +328,12 @@ fn main() -> Result<()> {
     let checking = Instant::now();
     check(dir)?;
     println!(
-        "SVC_CHECK through={through} store={store} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
+        "SVC_CHECK through={through} store={store} open={open} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
         checking.elapsed().as_nanos()
     );
     let start = Instant::now();
     let runtime = tokio::runtime::Runtime::new()?;
-    let owners = runtime.block_on(run(dir, store, &through, replay, start))?;
+    let owners = runtime.block_on(run(dir, store, &through, replay, start, open == "shared"))?;
     drop(runtime);
     if owners.labels.upgrade().is_some() || owners.admission.upgrade().is_some() {
         return Err("live System One owner after shutdown".into());
