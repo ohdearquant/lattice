@@ -1,13 +1,12 @@
 use super::{
-    EmbeddingTable, GDN_CHUNK_SIZE, GatedDeltaNetFusedScratch, GatedDeltaNetState, GdnChunkScratch,
-    GpuTopkRoute, InferenceSession, METAL_FLASH_PARTITION_TOKENS, MTP_VERIFY_MAX_TOKENS,
-    MetalCommonLayerWeights, MetalCrossTurnPrefixCache, MetalFfnWeights, MetalFullLayerWeights,
-    MetalGdnCheckpointPool, MetalGdnLayerWeights, MetalGdnState, MetalKvCache,
-    MetalLayerAttnWeights, MetalMtpActivations, MetalMtpCache, MetalMtpDenseMlpWeights,
-    MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights, MetalQwen35Activations,
-    MetalQwen35Engine, MetalQwen35State, MoeMetalBuffers, MtpHiddenTap, MtpLoadErr,
-    MtpQ4LoadResult, MtpTensorSource, PathProofCounters, Q4Embedding, Q4WeightBuf, QuantFormat,
-    Qwen35Config, RoutedExpertStorage, SELF_SPEC_MAX_DRAFT, active_gdn_layer_indices,
+    EmbeddingTable, GDN_CHUNK_SIZE, GdnChunkScratch, GpuTopkRoute, InferenceSession,
+    METAL_FLASH_PARTITION_TOKENS, MTP_VERIFY_MAX_TOKENS, MetalCommonLayerWeights,
+    MetalCrossTurnPrefixCache, MetalFfnWeights, MetalFullLayerWeights, MetalGdnCheckpointPool,
+    MetalGdnLayerWeights, MetalGdnState, MetalKvCache, MetalLayerAttnWeights, MetalMtpActivations,
+    MetalMtpCache, MetalMtpDenseMlpWeights, MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights,
+    MetalQwen35Activations, MetalQwen35Engine, MetalQwen35State, MoeMetalBuffers, MtpHiddenTap,
+    MtpLoadErr, MtpQ4LoadResult, MtpTensorSource, PathProofCounters, Q4Embedding, Q4WeightBuf,
+    QuantFormat, Qwen35Config, RoutedExpertStorage, SELF_SPEC_MAX_DRAFT, active_gdn_layer_indices,
     build_pipelines, build_rope_interleaved, derive_has_moe_layer, make_buffer, make_buffer_f16,
     make_zero_buffer, make_zero_byte_buffer, mmap_q4_weight, resolve_mtp_norm,
     resolve_mtp_projection, validate_flash_decode_shape,
@@ -1308,12 +1307,7 @@ impl MetalQwen35State {
         // ----------------------------------------------------------------
         let num_linear = active_gdn_layer_indices(cfg).len();
         let num_full = cfg.num_active_full_attention_layers();
-        let gdn_geometry =
-            crate::attention::gdn::qwen35_gdn_geometry(cfg).map_err(|e| e.to_string())?;
-        let gdn_states: Vec<GatedDeltaNetState> = (0..num_linear)
-            .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
-            .collect();
-        let gdn_scratch = GatedDeltaNetFusedScratch::default();
+        crate::attention::gdn::qwen35_gdn_geometry(cfg).map_err(|e| e.to_string())?;
 
         let qkv_dim = cfg.linear_qkv_dim();
         let gdn_gpu_state = MetalGdnState::new(&device, cfg, num_linear);
@@ -1486,8 +1480,6 @@ impl MetalQwen35State {
             },
             session: InferenceSession {
                 activations,
-                gdn_states,
-                gdn_scratch,
                 gdn_gpu_state,
                 gdn_gpu_conv_out,
                 kv_cache,
