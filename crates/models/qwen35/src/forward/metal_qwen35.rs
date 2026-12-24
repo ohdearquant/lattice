@@ -820,8 +820,6 @@ mod inner {
     use super::q4_embed_lookup::Q4Embedding;
     #[cfg(feature = "gdn-state-counters")]
     use super::{GdnStateCopyKind, GdnStateTrafficCounters, GdnStateTrafficShape};
-    use crate::attention::gdn::GatedDeltaNetState;
-    use crate::attention::gdn_fused::GatedDeltaNetFusedScratch;
     use crate::generation::{GenerateConfig, GenerateOutput};
     use crate::model::qwen35::stop_strings::StopStringMatcher;
     use crate::model::qwen35::{

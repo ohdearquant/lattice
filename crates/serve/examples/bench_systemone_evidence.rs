@@ -1,6 +1,7 @@
 //! Compare automatic and explicit staging for the 0.8B Decider on Metal.
 //! Set LATTICE_MODEL_DIR, BENCH_EVIDENCE=off, BENCH_STOP_AFTER=full and
 //! BENCH_CPU_WEIGHT_STORE=worker, f32-owned or bf16-owned. Times exclude lock wait.
+//! BENCH_MAX_CONTEXT selects a positive session window up to the model limit (default 1024).
 //! For worker process peaks, stop after tokenizer, cpu, metal or first instead of full.
 
 #[cfg(target_os = "macos")]
@@ -34,7 +35,6 @@ fn run_metal() -> Result<(), String> {
     use std::time::Instant;
 
     const BODY: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}, "size": {"type": "choice", "instructions": "Pick the size.", "criteria": ["small", "large"]}}}"#;
-    const CONTEXT: usize = 1024;
     if var("BENCH_EVIDENCE").as_deref() != Ok("off") {
         return Err("requires BENCH_EVIDENCE=off".into());
     }
@@ -50,6 +50,14 @@ fn run_metal() -> Result<(), String> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .ok_or("missing LATTICE_MODEL_DIR")?;
+    let context = match var_os("BENCH_MAX_CONTEXT") {
+        None => 1024,
+        Some(value) => {
+            let cfg = lattice_arch::qwen35_config::Qwen35Config::from_model_dir_validated(&dir)
+                .map_err(|e| e.to_string())?;
+            parse_context(&value, cfg.max_position_embeddings)?
+        }
+    };
     let (send, stages) = std::sync::mpsc::channel();
     let worker_startup =
         lattice_serve::serve::metal_worker::bench_support::spawn_with_measurement_lock(
@@ -69,13 +77,13 @@ fn run_metal() -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     checkpoint(&send, stop, "tokenizer", "pending", (0, 0))?;
                     // The BF16 counts alone cannot identify which constructor ran.
-                    let (model, route) = stage(&dir, store, CONTEXT)?;
+                    let (model, route) = stage(&dir, store, context)?;
                     let report = model.weight_load_report();
                     let counts = (
                         report.held_as(CpuWeightStore::F32),
                         report.held_as(CpuWeightStore::Bf16),
                     );
-                    if model.max_context() != CONTEXT
+                    if model.max_context() != context
                         || counts != expected
                         || counts
                             != (
@@ -83,15 +91,17 @@ fn run_metal() -> Result<(), String> {
                                 report.count("BF16", CpuWeightStore::Bf16),
                             )
                     {
-                        return Err("expected BF16 Decider staging at context 1024".into());
+                        return Err(format!(
+                            "expected BF16 Decider staging at context {context}"
+                        ));
                     }
                     checkpoint(&send, stop, "cpu", route, counts)?;
                     let cpu_ns = start.elapsed().as_nanos();
-                    let state = MetalQwen35State::from_staged_model(model, CONTEXT)
+                    let state = MetalQwen35State::from_staged_model(model, context)
                         .map_err(|e| e.to_string())?;
                     let model_max_context = state.max_context();
                     let metal_ns = start.elapsed().as_nanos();
-                    if model_max_context != CONTEXT {
+                    if model_max_context != context {
                         return Err("unexpected Metal context".into());
                     }
                     checkpoint(&send, stop, "metal", route, counts)?;
@@ -137,7 +147,7 @@ fn run_metal() -> Result<(), String> {
     let tokenizer = tokenizer.with_max_seq_len(usize::MAX);
     let labels = resolve_labels(&tokenizer, config.max_options).map_err(|e| e.to_string())?;
     let load_ns = start.elapsed().as_nanos();
-    if meta.model_max_context != CONTEXT {
+    if meta.model_max_context != context {
         return Err("unexpected Metal context".into());
     }
     let score = |bits: &mut [Vec<u8>; 2]| -> Result<_, String> {
@@ -148,7 +158,7 @@ fn run_metal() -> Result<(), String> {
         }
         let mut rows = Vec::with_capacity(2);
         for row in &mut prepared.prompt.rows {
-            if row.ids.len() > CONTEXT {
+            if row.ids.len() > context {
                 return Err("prompt exceeds context".into());
             }
             rows.push(ScoreRow {
@@ -211,8 +221,9 @@ fn run_metal() -> Result<(), String> {
     } else {
         "bf16-owned"
     };
+    let measured = meta.model_max_context;
     println!(
-        "EVD_PHASE stop=full store={held} context={CONTEXT} wide={wide} compact={compact} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={load_ns} route={route}"
+        "EVD_PHASE stop=full store={held} context={measured} wide={wide} compact={compact} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={load_ns} route={route}"
     );
     println!(
         "EVD_BITS first={:x} second={:x}",
@@ -278,6 +289,16 @@ fn checkpoint<T>(
 }
 
 #[cfg(any(test, target_os = "macos"))]
+fn parse_context(value: &std::ffi::OsStr, limit: usize) -> Result<usize, String> {
+    value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|n| (1..=limit).contains(n))
+        .ok_or_else(|| format!("BENCH_MAX_CONTEXT must be an integer in 1..={limit}"))
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn stop_after(mode: &str, value: Option<&str>) -> Result<&'static str, String> {
     ["full", "tokenizer", "cpu", "metal", "first"]
         .into_iter()
@@ -314,4 +335,23 @@ fn a_stop_needs_both_signals() {
     assert_eq!((point, route, counts), ("cpu", "worker", (169, 151)));
     drop(recv);
     assert_ne!(hit("cpu").unwrap_err(), "cpu");
+}
+
+#[test]
+fn context_respects_the_model_limit() {
+    use std::ffi::OsStr;
+    let parse = |text: &str| parse_context(OsStr::new(text), 32768);
+    for n in [1, 1024, 32768] {
+        assert_eq!(parse(&n.to_string()), Ok(n));
+    }
+    for bad in ["", "0", "-1", "+1", "1 ", " 2", "1.5", "32769"] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(parse("18446744073709551616").is_err());
+    assert!(parse_context(OsStr::new("1024"), 512).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(parse_context(OsStr::from_bytes(&[0xff]), 32768).is_err());
+    }
 }
