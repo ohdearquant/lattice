@@ -2,6 +2,7 @@ use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
 use crate::model::qwen35::{CommonLayerWeights, Qwen35Model};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum QuantFormat {
@@ -11,12 +12,11 @@ pub(crate) enum QuantFormat {
 }
 
 impl QuantFormat {
-    fn from_env() -> Option<Self> {
-        match std::env::var("LATTICE_QUANT_FORMAT")
-            .ok()?
-            .to_uppercase()
-            .as_str()
-        {
+    fn selected(cfg: &Qwen35Config, setting: Option<&std::ffi::OsStr>) -> Option<Self> {
+        let Some(value) = setting else {
+            return Some(Self::from_model_size(cfg));
+        };
+        match value.to_str()?.to_uppercase().as_str() {
             "Q8_0" | "Q8" => Some(QuantFormat::Q8_0),
             "Q4_0" | "Q4" => Some(QuantFormat::Q4_0),
             _ => None,
@@ -36,11 +36,20 @@ impl QuantFormat {
         }
     }
 
+    fn from_env(cfg: &Qwen35Config) -> Option<Self> {
+        Self::selected(cfg, std::env::var_os("LATTICE_QUANT_FORMAT").as_deref())
+    }
+
     fn resolve(cfg: &Qwen35Config) -> Self {
-        if let Some(env_fmt) = Self::from_env() {
-            return env_fmt;
-        }
-        Self::from_model_size(cfg)
+        Self::from_env(cfg).unwrap_or_else(|| Self::from_model_size(cfg))
+    }
+}
+
+#[cfg(feature = "serving-support")]
+impl Qwen35Model {
+    pub(crate) fn uploads_q8(cfg: &Qwen35Config) -> bool {
+        // An unrecognized override keeps the old staging policy even if upload defaults to Q8.
+        QuantFormat::from_env(cfg) == Some(QuantFormat::Q8_0)
     }
 }
 
@@ -334,10 +343,22 @@ pub(super) fn upload_owned_layers<T>(
 }
 
 impl<'a> CpuUpload<'a> {
-    fn into_final_norm(self) -> std::borrow::Cow<'a, [f32]> {
+    fn embedding(&mut self, reuse: bool) -> Cow<'_, WeightMatrix> {
         match self {
-            Self::Borrowed(weights) => std::borrow::Cow::Borrowed(&weights.final_norm),
-            Self::Owned(weights) => std::borrow::Cow::Owned(weights.final_norm),
+            Self::Borrowed(weights) => Cow::Borrowed(&weights.embed_tokens),
+            Self::Owned(weights) => match &mut weights.embed_tokens {
+                WeightMatrix::Bf16(words) if reuse => {
+                    Cow::Owned(WeightMatrix::Bf16(std::mem::take(words)))
+                }
+                other => Cow::Borrowed(other),
+            },
+        }
+    }
+
+    fn into_final_norm(self) -> Cow<'a, [f32]> {
+        match self {
+            Self::Borrowed(weights) => Cow::Borrowed(&weights.final_norm),
+            Self::Owned(weights) => Cow::Owned(weights.final_norm),
         }
     }
 
@@ -688,31 +709,37 @@ impl MetalQwen35Engine {
         })?;
 
         // Embedding matrix: f16 for the CPU row lookup; GPU logits read embed_tokens_q8.
-        let (embed_tokens, embed_tokens_q8) = match (&weights.embed_tokens, quant_format) {
-            (WeightMatrix::Bf16(words), QuantFormat::Q8_0)
-                if cfg.tie_word_embeddings && weights.lm_head.is_none() && !cfg.is_moe() =>
-            {
+        let tied_q8 = quant_format == QuantFormat::Q8_0
+            && cfg.tie_word_embeddings
+            && weights.lm_head.is_none()
+            && !cfg.is_moe();
+        let (embed_tokens, head) = match source.embedding(tied_q8) {
+            Cow::Owned(WeightMatrix::Bf16(words)) if tied_q8 => {
+                buffers::owned_bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?
+            }
+            Cow::Borrowed(WeightMatrix::Bf16(words)) if tied_q8 => {
                 let (lookup, head) =
                     buffers::bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
                 (
                     EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?,
-                    Q4WeightBuf::from_buffer(head),
+                    head,
                 )
             }
-            _ => {
+            matrix => {
                 let embed_tokens = EmbeddingTable::f16(
-                    make_buffer_f16(&device, &weights.embed_tokens.to_f32(), "embed_tokens.f16"),
+                    make_buffer_f16(&device, &matrix.to_f32(), "embed_tokens.f16"),
                     cfg.vocab_size,
                     cfg.hidden_size,
                 )?;
-                let embed_tokens_q8 = Q4WeightBuf::from_buffer(make_buffer_quant(
+                let head = make_buffer_quant(
                     &device,
-                    &weights.embed_tokens.to_f32(),
+                    &matrix.to_f32(),
                     &format!("embed_tokens.{quant_tag}"),
-                )?);
-                (embed_tokens, embed_tokens_q8)
+                )?;
+                (embed_tokens, head)
             }
         };
+        let embed_tokens_q8 = Q4WeightBuf::from_buffer(head);
         // Final norm: f32 (small, precision-sensitive)
         let final_norm = make_buffer(&device, &source.into_final_norm(), "final_norm");
 
@@ -1113,4 +1140,21 @@ impl MetalQwen35State {
         }
         self.use_gdn_chunked = enabled;
     }
+}
+
+#[test]
+fn staging_quant_format_distinguishes_forced_q4_from_automatic_q8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let cfg = Qwen35Config::qwen35_0_8b();
+    let format = |value| QuantFormat::selected(&cfg, value);
+    assert_eq!(format(None), Some(QuantFormat::Q8_0));
+    for name in ["Q8", "q8_0"] {
+        assert_eq!(format(Some(OsStr::new(name))), Some(QuantFormat::Q8_0));
+    }
+    for name in ["Q4_0", "q4"] {
+        assert_eq!(format(Some(OsStr::new(name))), Some(QuantFormat::Q4_0));
+    }
+    assert_eq!(format(Some(OsStr::new("unknown"))), None);
+    assert_eq!(format(Some(OsStr::from_bytes(&[0xff]))), None);
 }

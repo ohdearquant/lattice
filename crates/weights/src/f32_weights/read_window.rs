@@ -17,11 +17,20 @@ impl SafetensorsFile {
     /// Other files keep the original mapping and conversion paths.
     #[doc(hidden)]
     pub fn open_owned(path: &Path) -> Result<Box<dyn TensorSource>, InferenceError> {
+        Self::open_owned_with_bf16_status(path).map(|(source, _)| source)
+    }
+
+    /// Also report whether the same validated header contains at least one tensor
+    /// and every tensor is BF16. This lets a loader choose storage without reopening.
+    #[doc(hidden)]
+    pub fn open_owned_with_bf16_status(
+        path: &Path,
+    ) -> Result<(Box<dyn TensorSource>, bool), InferenceError> {
         let file = open_regular_file_no_hang(path).map_err(InvalidSafetensors)?;
         let prior = file.metadata().map_err(Io)?;
         let parsed = Self::parse_open_file(&file, path)?;
         if !parsed.tensors.values().all(|m| m.dtype == DType::BF16) {
-            return Ok(Box::new(parsed));
+            return Ok((Box::new(parsed), false));
         }
         let Self {
             data,
@@ -32,7 +41,8 @@ impl SafetensorsFile {
         drop(data);
         verify_mmap_target_unchanged(&file, &prior, path).map_err(InvalidSafetensors)?;
         let buffer = vec![0; prior.len().min(WINDOW as u64) as usize];
-        Ok(Box::new(Window {
+        let uniform_bf16 = !tensors.is_empty();
+        let window = Window {
             file,
             prior,
             path: path.to_owned(),
@@ -40,7 +50,8 @@ impl SafetensorsFile {
             data_offset,
             tensors,
             buffer,
-        }))
+        };
+        Ok((Box::new(window), uniform_bf16))
     }
 }
 

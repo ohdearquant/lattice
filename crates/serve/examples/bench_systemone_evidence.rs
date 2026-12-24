@@ -1,0 +1,317 @@
+//! Compare automatic and explicit staging for the 0.8B Decider on Metal.
+//! Set LATTICE_MODEL_DIR, BENCH_EVIDENCE=off, BENCH_STOP_AFTER=full and
+//! BENCH_CPU_WEIGHT_STORE=worker, f32-owned or bf16-owned. Times exclude lock wait.
+//! For worker process peaks, stop after tokenizer, cpu, metal or first instead of full.
+
+#[cfg(target_os = "macos")]
+use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
+
+fn main() -> Result<(), String> {
+    run_metal()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_metal() -> Result<(), String> {
+    Err("this measurement requires macOS".into())
+}
+
+#[cfg(target_os = "macos")]
+fn run_metal() -> Result<(), String> {
+    use lattice_inference::forward::metal_qwen35::MetalQwen35State;
+    use lattice_inference::model_format::{ModelFormat, detect_format};
+    use lattice_inference::tokenizer::bpe::BpeTokenizer;
+    use lattice_serve::serve::lora::ResidencyLimits;
+    use lattice_serve::serve::metal_worker::{ContextWindowPolicy, VisionRuntime, WorkerMetadata};
+    use lattice_serve::serve::systemone::{
+        parse_decider_config, prepare_request, resolve_labels, score_prepared,
+    };
+    use lattice_serve::serving_factory::ServingFactory;
+    use lattice_serve::serving_worker::{ScoreRow, StartupError};
+    use lattice_weights::bounded_config::read_config_json_bounded;
+    use sha2::{Digest, Sha256};
+    use std::env::{var, var_os};
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    const BODY: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}, "size": {"type": "choice", "instructions": "Pick the size.", "criteria": ["small", "large"]}}}"#;
+    const CONTEXT: usize = 1024;
+    if var("BENCH_EVIDENCE").as_deref() != Ok("off") {
+        return Err("requires BENCH_EVIDENCE=off".into());
+    }
+    let mode = var("BENCH_CPU_WEIGHT_STORE").map_err(|e| e.to_string())?;
+    let stop = stop_after(&mode, var("BENCH_STOP_AFTER").as_deref().ok())?;
+    let (store, expected) = match mode.as_str() {
+        "f32-owned" => (Some(CpuWeightStore::F32), (320, 0)),
+        "bf16-owned" => (Some(CpuWeightStore::Bf16), (169, 151)),
+        "worker" => (None, (169, 151)),
+        _ => return Err("expected worker, f32-owned or bf16-owned".into()),
+    };
+    let dir = var_os("LATTICE_MODEL_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or("missing LATTICE_MODEL_DIR")?;
+    let (send, stages) = std::sync::mpsc::channel();
+    let worker_startup =
+        lattice_serve::serve::metal_worker::bench_support::spawn_with_measurement_lock(
+            ServingFactory::qwen_metal(
+                move || {
+                    let start = Instant::now();
+                    let text = read_config_json_bounded(
+                        &dir.join("decider_config.json"),
+                        "decider_config.json",
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let config = parse_decider_config(&text).map_err(|e| e.to_string())?;
+                    if !matches!(detect_format(&dir), ModelFormat::Safetensors) {
+                        return Err("expected a safetensors Decider".into());
+                    }
+                    let tokenizer = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
+                        .map_err(|e| e.to_string())?;
+                    checkpoint(&send, stop, "tokenizer", "pending", (0, 0))?;
+                    // The BF16 counts alone cannot identify which constructor ran.
+                    let (model, route) = stage(&dir, store, CONTEXT)?;
+                    let report = model.weight_load_report();
+                    let counts = (
+                        report.held_as(CpuWeightStore::F32),
+                        report.held_as(CpuWeightStore::Bf16),
+                    );
+                    if model.max_context() != CONTEXT
+                        || counts != expected
+                        || counts
+                            != (
+                                report.count("BF16", CpuWeightStore::F32),
+                                report.count("BF16", CpuWeightStore::Bf16),
+                            )
+                    {
+                        return Err("expected BF16 Decider staging at context 1024".into());
+                    }
+                    checkpoint(&send, stop, "cpu", route, counts)?;
+                    let cpu_ns = start.elapsed().as_nanos();
+                    let state = MetalQwen35State::from_staged_model(model, CONTEXT)
+                        .map_err(|e| e.to_string())?;
+                    let model_max_context = state.max_context();
+                    let metal_ns = start.elapsed().as_nanos();
+                    if model_max_context != CONTEXT {
+                        return Err("unexpected Metal context".into());
+                    }
+                    checkpoint(&send, stop, "metal", route, counts)?;
+                    send.send(Ok((
+                        start,
+                        config,
+                        tokenizer.clone(),
+                        counts,
+                        cpu_ns,
+                        metal_ns,
+                        route,
+                    )))
+                    .map_err(|_| "stage receiver closed")?;
+                    Ok((
+                        state,
+                        tokenizer,
+                        WorkerMetadata {
+                            format: "bf16".into(),
+                            model_max_context,
+                            context_window_policy:
+                                ContextWindowPolicy::PromptAndDecodeWithDelimiter,
+                        },
+                    ))
+                },
+                VisionRuntime::unsupported(),
+            ),
+            1,
+            ResidencyLimits::default(),
+        );
+    let (worker, loaded) = match (worker_startup, stages.recv()) {
+        (Ok(worker), Ok(Ok(loaded))) => (worker, loaded),
+        (Err(StartupError::Load(reason)), Ok(Err(Stopped(point, route, (wide, compact)))))
+            if reason == stop && point == stop =>
+        {
+            println!("EVD_STOP stop={point} route={route} wide={wide} compact={compact}");
+            return Ok(());
+        }
+        (Err(e), _) => return Err(format!("worker start: {e}")),
+        _ => return Err("missing load stages".into()),
+    };
+    let (owner, client, meta, _preparation, _load) = worker;
+    let (start, config, tokenizer, (wide, compact), cpu_ns, metal_ns, route) = loaded;
+    let tokenizer = tokenizer.with_max_seq_len(usize::MAX);
+    let labels = resolve_labels(&tokenizer, config.max_options).map_err(|e| e.to_string())?;
+    let load_ns = start.elapsed().as_nanos();
+    if meta.model_max_context != CONTEXT {
+        return Err("unexpected Metal context".into());
+    }
+    let score = |bits: &mut [Vec<u8>; 2]| -> Result<_, String> {
+        let mut prepared =
+            prepare_request(&tokenizer, &labels, &config, BODY).map_err(|e| e.to_string())?;
+        if prepared.prompt.rows.len() != 2 {
+            return Err("expected two prepared rows".into());
+        }
+        let mut rows = Vec::with_capacity(2);
+        for row in &mut prepared.prompt.rows {
+            if row.ids.len() > CONTEXT {
+                return Err("prompt exceeds context".into());
+            }
+            rows.push(ScoreRow {
+                ids: std::mem::take(&mut row.ids),
+                labels: prepared
+                    .label_ids
+                    .get(..row.nopts)
+                    .ok_or("missing labels")?
+                    .to_vec(),
+            });
+        }
+        let logits = client
+            .submit_score(rows, None)
+            .map_err(|e| format!("admission: {e:?}"))?
+            .blocking_recv()
+            .map_err(|_| "worker stopped")?
+            .map_err(|e| format!("scoring: {e:?}"))?;
+        if logits.len() != bits.len() {
+            return Err("expected two logit rows".into());
+        }
+        for (slot, row) in bits.iter_mut().zip(&logits) {
+            slot.clear();
+            slot.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        let mut scores = logits.into_iter();
+        score_prepared(&prepared, |_, _| scores.next().ok_or("missing logits"))
+            .map_err(|e| e.to_string())
+    };
+    let mut bits = [Vec::new(), Vec::new()];
+    let start = Instant::now();
+    let response = score(&mut bits)?;
+    let first_ns = start.elapsed().as_nanos();
+    if stop == "first" {
+        let answer = serde_json::to_vec(&response.to_serde_json()).map_err(|e| e.to_string())?;
+        println!(
+            "EVD_STOP stop=first route={route} wide={wide} compact={compact} first={:x} second={:x} request={:x} response={:x} questions={} input_tokens={}",
+            Sha256::digest(&bits[0]),
+            Sha256::digest(&bits[1]),
+            Sha256::digest(BODY.as_bytes()),
+            Sha256::digest(answer),
+            response.answers.len(),
+            response.input_tokens
+        );
+        return Ok(());
+    }
+    let mut warm = [0; 16];
+    let mut sample = bits.each_ref().map(|row| Vec::with_capacity(row.len()));
+    for (i, ns) in warm.iter_mut().enumerate() {
+        let start = Instant::now();
+        let repeated = score(&mut sample)?;
+        *ns = start.elapsed().as_nanos();
+        if sample != bits || repeated != response {
+            return Err(format!("response or raw bits changed at repeat {}", i + 1));
+        }
+    }
+    let [a, b] = bits;
+    let answer = serde_json::to_vec(&response.to_serde_json()).map_err(|e| e.to_string())?;
+    let held = if compact == 0 {
+        "f32-owned"
+    } else {
+        "bf16-owned"
+    };
+    println!(
+        "EVD_PHASE stop=full store={held} context={CONTEXT} wide={wide} compact={compact} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={load_ns} route={route}"
+    );
+    println!(
+        "EVD_BITS first={:x} second={:x}",
+        Sha256::digest(a),
+        Sha256::digest(b)
+    );
+    println!("EVD_LOAD mode=off load_ns={load_ns} weight_digest_ns=0");
+    println!(
+        "EVD_SCORE first_ns={first_ns} warm_ns={}",
+        serde_json::to_string(&warm).map_err(|e| e.to_string())?
+    );
+    println!("EVD_RECORD null");
+    println!("EVD_ROWS null");
+    println!(
+        "EVD_END request={:x} response={:x} repeats={} questions={} input_tokens={}",
+        Sha256::digest(BODY.as_bytes()),
+        Sha256::digest(answer),
+        warm.len(),
+        response.answers.len(),
+        response.input_tokens
+    );
+    drop(client);
+    drop(owner);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stage(
+    dir: &std::path::Path,
+    store: Option<CpuWeightStore>,
+    context: usize,
+) -> Result<(Qwen35Model, &'static str), String> {
+    match store {
+        None => Qwen35Model::stage_for_metal(dir, context).map(|m| (m, "worker")),
+        Some(store) => {
+            let options = Qwen35LoadOptions::default()
+                .with_max_positions(context)
+                .with_cpu_weight_store(store);
+            Qwen35Model::from_safetensors_with_options(dir, options).map(|m| (m, "generic"))
+        }
+    }
+    .map_err(|e| e.to_string())
+}
+
+// A load error alone cannot certify a stop. Require the matching worker message.
+#[cfg(any(test, target_os = "macos"))]
+struct Stopped(&'static str, &'static str, (usize, usize));
+
+#[cfg(any(test, target_os = "macos"))]
+fn checkpoint<T>(
+    send: &std::sync::mpsc::Sender<Result<T, Stopped>>,
+    stop: &str,
+    point: &'static str,
+    route: &'static str,
+    counts: (usize, usize),
+) -> Result<(), String> {
+    if stop != point {
+        return Ok(());
+    }
+    send.send(Err(Stopped(point, route, counts)))
+        .map_err(|_| "stage receiver closed")?;
+    Err(point.to_owned())
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn stop_after(mode: &str, value: Option<&str>) -> Result<&'static str, String> {
+    ["full", "tokenizer", "cpu", "metal", "first"]
+        .into_iter()
+        .find(|&point| Some(point) == value && (point == "full" || mode == "worker"))
+        .ok_or_else(|| {
+            "BENCH_STOP_AFTER requires full, or tokenizer/cpu/metal/first for worker".into()
+        })
+}
+
+#[test]
+fn only_worker_may_stop_early() {
+    for mode in ["worker", "bf16-owned", "f32-owned"] {
+        assert_eq!(stop_after(mode, Some("full")).unwrap(), "full");
+        for point in ["tokenizer", "cpu", "metal", "first"] {
+            assert_eq!(
+                stop_after(mode, Some(point)).ok(),
+                (mode == "worker").then_some(point)
+            );
+        }
+        for invalid in [None, Some(""), Some("CPU"), Some("cpu ")] {
+            assert!(stop_after(mode, invalid).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_stop_needs_both_signals() {
+    let (send, recv) = std::sync::mpsc::channel::<Result<(), Stopped>>();
+    let hit = |point| checkpoint(&send, "cpu", point, "worker", (169, 151));
+    assert!(hit("tokenizer").is_ok());
+    assert!(recv.try_recv().is_err());
+    assert_eq!(hit("cpu").unwrap_err(), "cpu");
+    let Stopped(point, route, counts) = recv.try_recv().unwrap().unwrap_err();
+    assert_eq!((point, route, counts), ("cpu", "worker", (169, 151)));
+    drop(recv);
+    assert_ne!(hit("cpu").unwrap_err(), "cpu");
+}
