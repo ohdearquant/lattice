@@ -6,10 +6,10 @@
 //! `decider_config.json`, tokenizer and label table), then its rows are scored
 //! four ways, back to back.
 //!
-//!   shared   what the shared CPU host does: the request's common prefix is
-//!            prefilled once (`Qwen35Model::prefill_scoring_prefix`) when the
-//!            request has more than one row and they share a prefix, and each
-//!            row that continues it is scored from a copy
+//!   shared   the request's common prefix is prefilled once
+//!            (`Qwen35Model::prefill_scoring_prefix`) when the request has
+//!            more than one row and they share a prefix, and each row that
+//!            continues it is scored from its own copy
 //!            (`score_option_letters_after_prefix`); any other row is scored
 //!            alone (`score_option_letters_batched`).
 //!   perrow   every row scored alone (`score_option_letters_batched`), the
