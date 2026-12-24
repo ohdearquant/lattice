@@ -4,18 +4,10 @@ use super::*;
 // GPU Buffer Structures
 // ---------------------------------------------------------------------------
 
-/// A quantized weight buffer, paired with the byte offset within that buffer where
-/// the actual Q4 payload starts.
-///
-/// For whole-file mmap buffers (H1 optimisation): `buffer` spans the entire
-/// mmapped file and `payload_offset` skips the file header.  For regular
-/// `new_buffer_with_data` buffers (Q8_0 path and concatenated Q4 tensors):
-/// `payload_offset` is 0.  Dispatch helpers always bind via
-/// `enc.set_buffer(slot, Some(&qw.buffer), qw.payload_offset)` so both cases
-/// are handled uniformly.
+/// A quantized payload in a dedicated buffer, a checked Q8_0 subrange or a Q4 mapping.
 pub(crate) struct Q4WeightBuf {
     pub(super) buffer: Buffer,
-    /// Byte offset of Q4 payload within `buffer`.
+    /// Byte offset of the first block. Q8_0 subranges use the offset-aware GEMM path.
     pub(super) payload_offset: u64,
     // Keeps the mmap alive as long as the Metal buffer needs the memory.
     _mmap: Option<memmap2::Mmap>,
@@ -29,6 +21,44 @@ impl Q4WeightBuf {
             payload_offset: 0,
             _mmap: None,
         }
+    }
+
+    pub(super) fn gdn_q8_views(
+        &self,
+        split: u64,
+        rows: [usize; 2],
+        k: usize,
+    ) -> Result<(Self, Self), String> {
+        let [qkv, z] = rows;
+        let invalid = "invalid GDN Q8_0 views";
+        if self._mmap.is_some()
+            || self.payload_offset != 0
+            || qkv == 0
+            || z == 0
+            || k == 0
+            || !k.is_multiple_of(QK8_0)
+            || u32::try_from(k).is_err()
+            || qkv
+                .checked_add(z)
+                .and_then(|n| u32::try_from(n).ok())
+                .is_none()
+        {
+            return Err(invalid.into());
+        }
+        let stride = (k / QK8_0) as u64 * Q8_0_BLOCK_SIZE as u64;
+        if (qkv as u64).checked_mul(stride) != Some(split)
+            || (z as u64)
+                .checked_mul(stride)
+                .and_then(|n| split.checked_add(n))
+                != Some(self.buffer.length())
+        {
+            return Err(invalid.into());
+        }
+        // Retain the same Metal allocation. The split belongs to the Z binding only.
+        let qkv = Self::from_buffer(self.buffer.clone());
+        let mut z = Self::from_buffer(self.buffer.clone());
+        z.payload_offset = split;
+        Ok((qkv, z))
     }
 
     /// Wrap a no-copy Metal buffer backed by `mmap` with a non-zero payload offset.
