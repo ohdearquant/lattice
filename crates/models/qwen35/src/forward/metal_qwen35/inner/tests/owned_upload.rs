@@ -34,6 +34,28 @@ fn owned_layers_live_until_their_upload_completes() {
     }
 }
 
+fn staged(config: Qwen35Config, weights: ModelWeights) -> MetalQwen35State {
+    let model = Qwen35Model {
+        rope: cpu_rope_table(&config),
+        config,
+        weights,
+        tokenizer: single_char_vocab_tokenizer(),
+        lora: Box::new(lattice_compute::lora_hook::NoopLoraHook),
+        load_report: Default::default(),
+    };
+    MetalQwen35State::from_staged_model(model, 32).unwrap()
+}
+
+fn keep_bf16(w: &mut WeightMatrix) {
+    *w = WeightMatrix::Bf16(
+        w.as_f32()
+            .unwrap()
+            .iter()
+            .map(|v| (v.to_bits() >> 16) as u16)
+            .collect(),
+    );
+}
+
 fn scores(state: &mut MetalQwen35State) -> Vec<u32> {
     let mut words = Vec::new();
     for (position, token) in [3, 9, 1].into_iter().enumerate() {
@@ -56,14 +78,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
     for compact in [false, true] {
         let (config, mut weights) = option_scoring_fixture();
         if compact {
-            let words = weights
-                .embed_tokens
-                .as_f32()
-                .unwrap()
-                .iter()
-                .map(|v| (v.to_bits() >> 16) as u16)
-                .collect();
-            weights.embed_tokens = WeightMatrix::Bf16(words);
+            keep_bf16(&mut weights.embed_tokens);
         }
         let mut borrowed = MetalQwen35State::new(&weights, &config, 32).unwrap();
         assert!(borrowed.engine.embed_tokens.owned_words().is_none());
@@ -75,15 +90,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
             _ => None,
         };
         assert_eq!(weights.layers.len(), 4);
-        let model = Qwen35Model {
-            rope: cpu_rope_table(&config),
-            config,
-            weights,
-            tokenizer: single_char_vocab_tokenizer(),
-            lora: Box::new(lattice_compute::lora_hook::NoopLoraHook),
-            load_report: Default::default(),
-        };
-        let mut state = MetalQwen35State::from_staged_model(model, 32).unwrap();
+        let mut state = staged(config, weights);
         let reused = state.engine.embed_tokens.owned_words().map(allocation);
         assert_eq!(
             reused,
@@ -107,4 +114,105 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
             reused
         );
     }
+}
+
+fn gdn_scores(state: &mut MetalQwen35State) -> Vec<u32> {
+    let mut words = scores(state);
+    state.reset_state();
+    let rows = state.try_forward_prefill(&[3, 7, 2]).unwrap();
+    assert_eq!(rows.len(), 32);
+    words.extend(rows.into_iter().map(f32::to_bits));
+    state.reset_state();
+    state.session.gdn_checkpoints = Some(MetalGdnCheckpointPool::new(
+        &state.engine.device,
+        2,
+        &state.session.gdn_gpu_state,
+    ));
+    let batch = state.verify_tokens_batch_gemm(&[1, 3], 0).unwrap();
+    assert_eq!(batch.logits.len(), 2);
+    words.extend(batch.logits.into_iter().flatten().map(f32::to_bits));
+    assert_eq!(words.len(), 6 * 32);
+    assert!(words.iter().all(|&w| f32::from_bits(w).is_finite()));
+    assert!(
+        words
+            .chunks_exact(32)
+            .all(|row| row.windows(2).any(|w| w[0] != w[1]))
+    );
+    words
+}
+
+#[test]
+fn owned_gdn_q8_uses_the_joined_projection() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    }
+    let (cfg, mut weights) = prefix_cache_route::patterned_model();
+    for (w, _) in &mut weights.layers {
+        if let AttentionWeights::Linear(gdn) = w {
+            keep_bf16(&mut gdn.in_proj_qkv);
+            keep_bf16(&mut gdn.in_proj_z);
+        }
+    }
+    let mut original = MetalQwen35State::new(&weights, &cfg, 32).unwrap();
+    let mut shared = staged(cfg, weights);
+    let q8 = shared.engine.quant_format == QuantFormat::Q8_0;
+    let (MetalLayerAttnWeights::Linear(old), MetalLayerAttnWeights::Linear(new)) = (
+        &original.engine.layer_weights[0].0,
+        &shared.engine.layer_weights[0].0,
+    ) else {
+        panic!("missing first linear layer")
+    };
+    let joined = &new.in_proj_qkvz;
+    assert_eq!(joined.payload_offset, 0);
+    let packed = snapshot_shared_bytes(&joined.buffer);
+    let mut split = 0;
+    for (before, after) in [
+        (&old.in_proj_qkv, &new.in_proj_qkv),
+        (&old.in_proj_z, &new.in_proj_z),
+    ] {
+        assert_ne!(before.buffer.contents(), old.in_proj_qkvz.buffer.contents());
+        assert_eq!(
+            after.buffer.contents() == joined.buffer.contents(),
+            q8,
+            "Q8 views"
+        );
+        assert_eq!(after.payload_offset, if q8 { split } else { 0 });
+        let start = split as usize;
+        split += before.buffer.length();
+        assert!(snapshot_shared_bytes(&before.buffer) == packed[start..split as usize]);
+    }
+    assert_eq!(joined.buffer.length(), split);
+    if q8 {
+        let cfg = &shared.engine.config;
+        let [q, z] = [cfg.linear_qkv_dim(), cfg.linear_output_dim()];
+        let k = cfg.hidden_size;
+        let offset = old.in_proj_qkv.buffer.length();
+        for bad in [
+            0,
+            offset - 1,
+            offset - 34,
+            offset + 34,
+            offset + 1,
+            2 * offset,
+            u64::MAX,
+        ] {
+            assert!(joined.gdn_q8_views(bad, [q, z], k).is_err());
+        }
+        for (rows, cols) in [
+            ([0, z], k),
+            ([q, 0], k),
+            ([q, z], 0),
+            ([q, z - 1], k),
+            ([q, z + 1], k),
+            ([q, z], k - 1),
+            ([q, usize::MAX], k),
+        ] {
+            assert!(joined.gdn_q8_views(offset, rows, cols).is_err());
+        }
+        assert!(old.in_proj_qkv.gdn_q8_views(offset, [q, z], k).is_err());
+        assert!(new.in_proj_z.gdn_q8_views(offset, [q, z], k).is_err());
+    }
+    assert_eq!(gdn_scores(&mut original), gdn_scores(&mut shared));
 }

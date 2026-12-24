@@ -466,6 +466,9 @@ impl MetalQwen35Engine {
                 }
             };
 
+        let share_gdn = matches!(&source, CpuUpload::Owned(_))
+            && !cfg.is_moe()
+            && quant_format == QuantFormat::Q8_0;
         let mut layer_weights = Vec::with_capacity(cfg.num_hidden_layers);
         let weights = source.upload_layers(|i, (attn_w, common_w)| {
             // Build the FFN weight variant for this layer (Dense or MoE).
@@ -620,27 +623,52 @@ impl MetalQwen35Engine {
 
             let attn = match attn_w {
                 AttentionWeights::Linear(gdn_w) => {
+                    let qkv = &gdn_w.in_proj_qkv;
+                    let z = &gdn_w.in_proj_z;
+                    let pack = |part: &str, data: &[f32]| {
+                        make_buffer_quant(&device, data, &format!("L{i}.gdn.{part}.{quant_tag}"))
+                            .map(Q4WeightBuf::from_buffer)
+                    };
+                    let join = || {
+                        let mut combined = qkv.to_f32().into_owned();
+                        combined.extend_from_slice(&z.to_f32());
+                        pack("qkvz", &combined)
+                    };
+                    let (in_proj_qkv, in_proj_z, in_proj_qkvz) = if share_gdn
+                        && matches!((qkv, z), (WeightMatrix::Bf16(_), WeightMatrix::Bf16(_)))
+                    {
+                        let k = cfg.hidden_size;
+                        let qkv_rows = cfg.checked_linear_qkv_dim().map_err(|e| e.to_string())?;
+                        let z_rows = cfg.checked_linear_output_dim().map_err(|e| e.to_string())?;
+                        if qkv_rows == 0
+                            || z_rows == 0
+                            || k == 0
+                            || (gdn_w.in_proj_qkv_rows, gdn_w.in_proj_qkv_cols) != (qkv_rows, k)
+                            || (gdn_w.in_proj_z_rows, gdn_w.in_proj_z_cols) != (z_rows, k)
+                            || qkv_rows.checked_mul(k) != Some(qkv.len())
+                            || z_rows.checked_mul(k) != Some(z.len())
+                            || !k.is_multiple_of(QK8_0)
+                        {
+                            return Err(format!("L{i}: invalid GDN Q8_0 input shape"));
+                        }
+                        let split = (qkv.len() / QK8_0)
+                            .checked_mul(Q8_0_BLOCK_SIZE)
+                            .ok_or("GDN Q8_0 split overflow")?;
+                        let joined = join()?;
+                        let (first, second) =
+                            joined.gdn_q8_views(split as u64, [qkv_rows, z_rows], k)?;
+                        (first, second, joined)
+                    } else {
+                        (
+                            pack("qkv", &qkv.to_f32())?,
+                            pack("z", &z.to_f32())?,
+                            join()?,
+                        )
+                    };
                     MetalLayerAttnWeights::Linear(MetalGdnLayerWeights {
-                        // Large projections to f16
-                        in_proj_qkv: Q4WeightBuf::from_buffer(make_buffer_quant(
-                            &device,
-                            &gdn_w.in_proj_qkv.to_f32(),
-                            &format!("L{i}.gdn.qkv.{quant_tag}"),
-                        )?),
-                        in_proj_z: Q4WeightBuf::from_buffer(make_buffer_quant(
-                            &device,
-                            &gdn_w.in_proj_z.to_f32(),
-                            &format!("L{i}.gdn.z.{quant_tag}"),
-                        )?),
-                        in_proj_qkvz: {
-                            let mut combined = gdn_w.in_proj_qkv.to_f32().into_owned();
-                            combined.extend_from_slice(&gdn_w.in_proj_z.to_f32());
-                            Q4WeightBuf::from_buffer(make_buffer_quant(
-                                &device,
-                                &combined,
-                                &format!("L{i}.gdn.qkvz.{quant_tag}"),
-                            )?)
-                        },
+                        in_proj_qkv,
+                        in_proj_z,
+                        in_proj_qkvz,
                         // in_proj_b/a: keep f16 — CPU reads these for GDN recurrence
                         in_proj_b: make_buffer_f16(
                             &device,
