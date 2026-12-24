@@ -5,7 +5,7 @@ import AppKit
 //
 // The top chrome of the redesign: the brand lockup lives in the sidebar header, the live
 // telemetry cluster lives at the trailing edge of the unified toolbar. Everything here reads
-// REAL store state — resident model, unified memory, serve daemon — never a fabricated value.
+// REAL store state — resident model, process memory, serve daemon — never a fabricated value.
 
 // MARK: Brand mark — the lattice truss tower, drawn as a Shape so the build stays hermetic
 // (no asset catalog). Single indigo stroke; swap the geometry when the logo mark is finalized.
@@ -90,32 +90,73 @@ struct ResidentPill: View {
     }
 }
 
-// MARK: Unified-memory meter — the live 1 Hz readout, kept neutral grey so it stays informational.
+// MARK: Studio process memory
 struct RAMMeter: View {
     @Bindable var store: AppStore
+    @State private var showingProcesses = false
+
+    private func value(_ gib: Double?) -> String? {
+        guard let gib else { return nil }
+        let format = FloatingPointFormatStyle<Double>().precision(.fractionLength(2))
+        return gib > 0 && gib < 0.01 ? "<" + 0.01.formatted(format) : gib.formatted(format)
+    }
+
     var body: some View {
         let m = store.memoryUsage
-        let frac = m.totalGB > 0 ? min(m.usedGB / m.totalGB, 1.0) : 0
-        // Tint the meter amber as unified memory approaches saturation — a model that no
-        // longer fits is the failure this readout exists to warn about.
-        let barColor = frac >= 0.9 ? Theme.Palette.amber : Theme.Palette.textSecondary.opacity(0.7)
-        HStack(spacing: 7) {
-            Text("RAM")
-                .font(.system(size: 10, weight: .semibold))
-                .tracking(0.5)
-                .foregroundStyle(Theme.Palette.textTertiary)
-            Capsule().fill(Theme.Palette.wellSink)
-                .frame(width: 46, height: 4)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(barColor)
-                        .frame(width: CGFloat(frac) * 46, height: 4)
+        let current = m.currentGiB
+        let capacity = m.installedGiB.formatted(.number.precision(.fractionLength(0)))
+        let summary = "\(value(current) ?? "—") / \(capacity) GiB"
+        Button { showingProcesses.toggle() } label: {
+            HStack(spacing: 7) {
+                Text("App RAM").font(Theme.Fonts.micro).tracking(0.5)
+                if let current, m.installedGiB > 0 {
+                    let fraction = min(current / m.installedGiB, 1)
+                    Capsule().fill(Theme.Palette.wellSink)
+                        .frame(width: 46, height: 4)
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(fraction >= 0.9 ? Theme.Palette.amber : Theme.Palette.textSecondary)
+                                .frame(width: CGFloat(fraction) * 46)
+                        }
                 }
-            Text("\(m.usedGB, format: .number.precision(.fractionLength(1))) / \(m.totalGB, format: .number.precision(.fractionLength(0))) GB")
-                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                .foregroundStyle(Theme.Palette.textSecondary)
-                .fixedSize()
+                Text(summary).font(Theme.Fonts.cell).fixedSize()
+                Image(systemName: "chevron.down").font(Theme.Fonts.micro)
+            }
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
         }
-        .help("Unified memory in use")
+        .buttonStyle(.plain)
+        .accessibilityLabel("Studio memory by process")
+        .accessibilityValue(current == nil ? "Current usage unavailable" : summary)
+        .help("Studio and its active processes compared with installed RAM. Click for details.")
+        .popover(isPresented: $showingProcesses) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Physical memory").font(Theme.Fonts.bodyStrong)
+                Grid(alignment: .trailing, horizontalSpacing: 22, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Process").gridColumnAlignment(.leading)
+                        Text("Now (GiB)")
+                        Text("Peak (GiB)")
+                    }
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                    ForEach(store.memoryUsage.rows) { row in
+                        let now = value(row.currentGiB), peak = value(row.peakGiB)
+                        GridRow {
+                            Text(row.id)
+                            Text(now ?? "—")
+                            Text(peak ?? "—")
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(Text(row.id))
+                        .accessibilityValue("Current \(now ?? "unavailable"), peak \(peak ?? "unavailable"), in GiB")
+                    }
+                }
+                .font(Theme.Fonts.controlText).monospacedDigit()
+                Text("Peak shows the highest usage since launch.\nA dash means the reading is unavailable.")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
+            }
+            .padding(16)
+        }
     }
 }
 
@@ -150,7 +191,7 @@ struct ServeChip: View {
     }
 }
 
-// MARK: The trailing telemetry cluster — resident model · unified memory · API server.
+// MARK: The trailing telemetry cluster — resident model · process memory · API server.
 struct RuntimeTelemetry: View {
     @Bindable var store: AppStore
     private var divider: some View {
