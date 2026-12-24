@@ -121,10 +121,12 @@ fn run_metal() -> Result<(), String> {
             1,
             ResidencyLimits::default(),
         );
-    let (worker, loaded) = match (worker_startup, stages.try_recv()) {
+    let (worker, loaded) = match (worker_startup, stages.recv()) {
         (Ok(worker), Ok(Ok(loaded))) => (worker, loaded),
-        (Err(StartupError::Load(reason)), Ok(Err(receipt))) if reason == stop => {
-            println!("{receipt}");
+        (Err(StartupError::Load(reason)), Ok(Err(Stopped(point, route, (wide, compact)))))
+            if reason == stop && point == stop =>
+        {
+            println!("EVD_STOP stop={point} route={route} wide={wide} compact={compact}");
             return Ok(());
         }
         (Err(e), _) => return Err(format!("worker start: {e}")),
@@ -257,18 +259,20 @@ fn stage(
 
 // A load error alone cannot certify a stop. Require the matching worker message.
 #[cfg(any(test, target_os = "macos"))]
+struct Stopped(&'static str, &'static str, (usize, usize));
+
+#[cfg(any(test, target_os = "macos"))]
 fn checkpoint<T>(
-    send: &std::sync::mpsc::Sender<Result<T, String>>,
+    send: &std::sync::mpsc::Sender<Result<T, Stopped>>,
     stop: &str,
-    point: &str,
-    route: &str,
-    (wide, compact): (usize, usize),
+    point: &'static str,
+    route: &'static str,
+    counts: (usize, usize),
 ) -> Result<(), String> {
     if stop != point {
         return Ok(());
     }
-    let receipt = format!("EVD_STOP stop={point} route={route} wide={wide} compact={compact}");
-    send.send(Err(receipt))
+    send.send(Err(Stopped(point, route, counts)))
         .map_err(|_| "stage receiver closed")?;
     Err(point.to_owned())
 }
@@ -301,15 +305,13 @@ fn only_worker_may_stop_early() {
 
 #[test]
 fn a_stop_needs_both_signals() {
-    let (send, recv) = std::sync::mpsc::channel::<Result<(), String>>();
+    let (send, recv) = std::sync::mpsc::channel::<Result<(), Stopped>>();
     let hit = |point| checkpoint(&send, "cpu", point, "worker", (169, 151));
     assert!(hit("tokenizer").is_ok());
     assert!(recv.try_recv().is_err());
     assert_eq!(hit("cpu").unwrap_err(), "cpu");
-    assert_eq!(
-        recv.try_recv().unwrap().unwrap_err(),
-        "EVD_STOP stop=cpu route=worker wide=169 compact=151"
-    );
+    let Stopped(point, route, counts) = recv.try_recv().unwrap().unwrap_err();
+    assert_eq!((point, route, counts), ("cpu", "worker", (169, 151)));
     drop(recv);
     assert_ne!(hit("cpu").unwrap_err(), "cpu");
 }
