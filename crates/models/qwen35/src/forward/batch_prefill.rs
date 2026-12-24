@@ -39,9 +39,7 @@ mod gdn_scan;
 mod packed_rows;
 pub(crate) use packed_rows::PackedRowsShape;
 #[cfg(test)]
-pub(crate) use packed_rows::packed_row_calls;
-#[cfg(test)]
-pub(crate) use packed_rows::packed_rows_working_set;
+pub(crate) use packed_rows::{packed_rows_working_set, take_scoring_batches};
 
 #[cfg(test)]
 #[path = "batch_prefill_attention_bench.rs"]
@@ -642,27 +640,7 @@ impl Qwen35Model {
         )
     }
 
-    /// [`Self::prefill_tokens_batched_for_generate`], asking `should_cancel`
-    /// before each layer. `Ok(None)` means it returned true; `gdn_states` and
-    /// `kv_cache` are then partly advanced and must be discarded.
-    pub(crate) fn prefill_tokens_batched_for_generate_with_cancel(
-        &self,
-        prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
-        should_cancel: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<Vec<f32>>, InferenceError> {
-        let mut scratch = self.prepare_batched_prefill(prompt_ids, gdn_states, kv_cache)?;
-        self.prefill_prompt_with_cancel(
-            prompt_ids,
-            Some((gdn_states, kv_cache)),
-            &mut scratch,
-            self.lora.as_ref(),
-            should_cancel,
-        )
-    }
-
-    /// [`Self::prefill_tokens_batched_for_generate_with_cancel`] without the
+    /// [`Self::prefill_tokens_batched_for_generate`] without the
     /// last-position projection: it advances `gdn_states` and `kv_cache` over
     /// the prompt and computes no logits. `Ok(false)` means `should_cancel`
     /// returned true before a layer.

@@ -166,14 +166,25 @@ fn retained_logits(model: &Qwen35Model, prompt: &[u32]) -> Vec<f32> {
     logits
 }
 
+fn attention_model(interval: usize) -> Qwen35Model {
+    let mut cfg = test_config();
+    cfg.full_attention_interval = interval;
+    cfg.layer_types = compute_layer_types(cfg.num_hidden_layers, interval);
+    build_model(cfg, 0x5eed_0004)
+}
+
+fn assert_score_bits(actual: &OptionScores, expected: &OptionScores) {
+    assert_eq!(logit_bits(actual), logit_bits(expected));
+    let bits = |scores: &OptionScores| scores.probs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(actual), bits(expected));
+    assert_eq!(actual.label_mass.to_bits(), expected.label_mass.to_bits());
+}
+
 #[test]
 fn fresh_prefill_starts_each_linear_layer_with_empty_history() {
     let prompt = [5, 6, 7, 8, 9];
     for interval in [1, 2, 5] {
-        let mut cfg = test_config();
-        cfg.full_attention_interval = interval;
-        cfg.layer_types = compute_layer_types(cfg.num_hidden_layers, interval);
-        let model = build_model(cfg, 0x5eed_0004);
+        let model = attention_model(interval);
         let expected = retained_logits(&model, &prompt);
         let actual = model
             .prefill_for_score_with_cancel(&prompt, &mut || false)
@@ -218,16 +229,65 @@ fn fresh_scores_match_retained_prefill_bit_for_bit() {
                 .unwrap()
                 .unwrap();
             for actual in [fresh, reused, reserved] {
-                assert_eq!(logit_bits(&actual), logit_bits(&expected));
-                assert!(
-                    actual
-                        .probs
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .eq(expected.probs.iter().map(|x| x.to_bits()))
-                );
-                assert_eq!(actual.label_mass.to_bits(), expected.label_mass.to_bits());
+                assert_score_bits(&actual, &expected);
             }
+        }
+    }
+}
+
+#[test]
+fn single_suffix_matches_a_full_state_fork_after_cancellation() {
+    let (f32_model, bf16_model) = f32_and_bf16_models(0x5eed_0005);
+    let mut seed = 0x51ce_0005;
+    let tokens = random_prompt(&mut seed, 40 + 97);
+    let head = &tokens[..40];
+    for model in [
+        f32_model,
+        bf16_model,
+        attention_model(1),
+        attention_model(2),
+        attention_model(5),
+        build_moe_model(0x5eed_0006),
+    ] {
+        let prefix = model.prefill_scoring_prefix(head).unwrap();
+        let cfg = &model.config;
+        let letters: Vec<_> = (0..cfg.vocab_size as u32).rev().collect();
+        for len in [1, 97] {
+            let prompt = &tokens[..head.len() + len];
+            let suffix = &prompt[head.len()..];
+            // The previous scorer kept every layer of a private fork.
+            let mut states = prefix.gdn_states.clone();
+            let mut kv = prefix.kv_cache.fork(prompt.len(), cfg.full_kv_dim());
+            let logits = model
+                .prefill_tokens_batched_for_generate(suffix, &mut states, &mut kv)
+                .unwrap();
+            assert_eq!(logits.len(), cfg.vocab_size);
+            let expected = option_scores_from_logits(&logits, &letters).unwrap();
+
+            let calls = std::cell::Cell::new(0);
+            let mut cancel = cancel_on_call(cfg.num_hidden_layers, &calls);
+            let stopped = model
+                .score_option_letters_after_prefix_with_cancel(
+                    &prefix,
+                    prompt,
+                    &letters,
+                    &mut cancel,
+                )
+                .unwrap();
+            assert!(stopped.is_none());
+            assert_eq!(calls.get(), cfg.num_hidden_layers);
+
+            let single = model
+                .score_option_letters_after_prefix(&prefix, prompt, &letters)
+                .unwrap();
+            assert_score_bits(&single, &expected);
+            let row = [(prompt, letters.as_slice())];
+            let rows = model
+                .score_option_rows_after_prefix_with_cancel(&prefix, &row, &mut || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_score_bits(&rows[0], &expected);
         }
     }
 }

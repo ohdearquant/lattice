@@ -125,10 +125,10 @@ fn packed_working_set(
         .checked_add(routes)
 }
 
-/// How many times this thread entered the packed row prefill.
+/// Row counts of prefix batches since this thread's last observation.
 #[cfg(test)]
-pub(crate) fn packed_row_calls() -> usize {
-    tests::PACKED_CALLS.with(std::cell::Cell::get)
+pub(crate) fn take_scoring_batches() -> Vec<usize> {
+    tests::BATCHES.take()
 }
 
 impl Qwen35Model {
@@ -146,9 +146,8 @@ impl Qwen35Model {
     ///
     /// # Errors
     ///
-    /// `UnsupportedModel` for a mixture-of-experts config, `InvalidInput` for
-    /// an empty suffix or a state that does not match the model, and the shape
-    /// refusals of the batched prefill.
+    /// `InvalidInput` for an empty suffix or a mismatched state, and the
+    /// shape refusals of the batched prefill.
     pub(crate) fn prefill_rows_after_state_with_cancel(
         &self,
         gdn_states: &[GatedDeltaNetState],
@@ -157,7 +156,7 @@ impl Qwen35Model {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>, InferenceError> {
         #[cfg(test)]
-        tests::PACKED_CALLS.with(|calls| calls.set(calls.get() + 1));
+        tests::BATCHES.with_borrow_mut(|batches| batches.push(suffixes.len()));
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let mut ranges: Vec<Range<usize>> = Vec::with_capacity(suffixes.len());
@@ -184,7 +183,7 @@ impl Qwen35Model {
             cached_len
                 .checked_add(longest)
                 .ok_or_else(prefill_shape_error)?,
-            kv_dim,
+            if kv_cache.k.is_empty() { 0 } else { kv_dim },
         )?;
         let last_len = checked_prefill_product(ranges.len(), hidden)?;
         let readout_len = checked_prefill_product(ranges.len(), cfg.vocab_size)?;
@@ -241,6 +240,9 @@ impl Qwen35Model {
             self.finish_layer(common, &mut scratch, tokens, lora, layer_i)?;
         }
 
+        if ranges.len() == 1 {
+            return Ok(Some(self.last_position_logits(&mut scratch, tokens)));
+        }
         let mut last = vec![0.0f32; last_len];
         for (row, range) in last.chunks_exact_mut(hidden).zip(&ranges) {
             let end = range.end * hidden;
@@ -415,11 +417,10 @@ mod tests {
     use super::super::tests::{build_random_model, tiny_test_config};
     use super::*;
     use crate::attention::gdn::require_qwen35_gdn_geometry;
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
     thread_local! {
-        /// How many times this thread entered the packed row prefill.
-        pub(crate) static PACKED_CALLS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static BATCHES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
 
     /// The state after a batched prefill of `prefix` from a fresh state.

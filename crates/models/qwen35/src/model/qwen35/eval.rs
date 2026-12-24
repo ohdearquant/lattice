@@ -344,7 +344,7 @@ impl Qwen35Model {
     /// **Unstable**: score `letter_ids` at the last position of `prompt_ids`,
     /// a prompt that continues `prefix`, prefilling only the tokens after it.
     ///
-    /// The prefix state is copied, so one prefix serves any number of calls.
+    /// One layer of prefix state is copied at a time. The prefix can be reused.
     /// The scores match [`Self::score_option_letters_batched`] on the whole
     /// prompt within floating-point rounding.
     ///
@@ -381,13 +381,10 @@ impl Qwen35Model {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<OptionScores>, InferenceError> {
         let suffix = self.suffix_after_prefix(prefix, prompt_ids, letter_ids)?;
-        let kv_dim = self.config.checked_full_kv_dim()?;
-        let mut gdn_states = prefix.gdn_states.clone();
-        let mut kv_cache = prefix.kv_cache.fork(prompt_ids.len(), kv_dim);
-        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
-            suffix,
-            &mut gdn_states,
-            &mut kv_cache,
+        let Some(logits) = self.prefill_rows_after_state_with_cancel(
+            &prefix.gdn_states,
+            &prefix.kv_cache,
+            &[suffix],
             should_cancel,
         )?
         else {
@@ -491,10 +488,9 @@ impl Qwen35Model {
     ///
     /// Each row's scores match [`Self::score_option_letters_after_prefix`] on that
     /// row within floating-point rounding, and come back in row order. The rows run
-    /// in batches whose working set, counted before any buffer is made, stays within
-    /// [`PACKED_SCORING_MAX_BYTES`]. A batch of one row, which is a request of one
-    /// row or a row too large to share a batch, is scored by
-    /// [`Self::score_option_letters_after_prefix`].
+    /// in batches. A row joins a batch only if the estimated working set stays
+    /// within [`PACKED_SCORING_MAX_BYTES`]. A row too large to share runs alone,
+    /// reusing the same per-layer buffers as a batch.
     ///
     /// `should_cancel` is asked before each layer. `Ok(None)` means it returned
     /// true and no scores are returned; `prefix` is unchanged either way.
@@ -527,14 +523,13 @@ impl Qwen35Model {
                 self.suffix_after_prefix(prefix, prompt_ids, letter_ids)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let lens: Vec<usize> = suffixes.iter().map(|suffix| suffix.len()).collect();
         let cached_len = prefix.kv_cache.seq_len;
         let mut scores = Vec::with_capacity(rows.len());
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
-            let mut shape = PackedRowsShape::of_row(lens[start]);
-            while let Some(grown) = lens.get(end).and_then(|&len| shape.with_row(len)) {
+            let mut shape = PackedRowsShape::of_row(suffixes[start].len());
+            while let Some(grown) = suffixes.get(end).and_then(|s| shape.with_row(s.len())) {
                 if grown
                     .working_set(&self.config, cached_len)
                     .is_none_or(|bytes| bytes > max_batch_bytes)
@@ -544,35 +539,20 @@ impl Qwen35Model {
                 shape = grown;
                 end += 1;
             }
-            if end - start == 1 {
-                for (prompt_ids, letter_ids) in &rows[start..end] {
-                    let Some(row) = self.score_option_letters_after_prefix_with_cancel(
-                        prefix,
-                        prompt_ids,
-                        letter_ids,
-                        should_cancel,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    scores.push(row);
-                }
-            } else {
-                let Some(logits) = self.prefill_rows_after_state_with_cancel(
-                    &prefix.gdn_states,
-                    &prefix.kv_cache,
-                    &suffixes[start..end],
-                    should_cancel,
-                )?
-                else {
-                    return Ok(None);
-                };
-                for (row_logits, (_, letter_ids)) in logits
-                    .chunks_exact(self.config.vocab_size)
-                    .zip(&rows[start..end])
-                {
-                    scores.push(option_scores_from_logits(row_logits, letter_ids)?);
-                }
+            let Some(logits) = self.prefill_rows_after_state_with_cancel(
+                &prefix.gdn_states,
+                &prefix.kv_cache,
+                &suffixes[start..end],
+                should_cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            for (row_logits, (_, letter_ids)) in logits
+                .chunks_exact(self.config.vocab_size)
+                .zip(&rows[start..end])
+            {
+                scores.push(option_scores_from_logits(row_logits, letter_ids)?);
             }
             start = end;
         }
@@ -584,8 +564,8 @@ impl Qwen35Model {
     ///
     /// The longest prefix common to every row's prompt (leaving at least one
     /// token of each prompt after it) is prefilled once with
-    /// [`Self::prefill_scoring_prefix`], and each row is scored from it with
-    /// [`Self::score_option_letters_after_prefix`]. This is the layout of a
+    /// [`Self::prefill_scoring_prefix`], and the rows are scored from it with
+    /// [`Self::score_option_rows_after_prefix_with_cancel`]. This is the layout of a
     /// multi-question decision request, where every row is the same state
     /// followed by one question. The scores match
     /// [`Self::score_option_letters_batched`] row by row within floating-point
@@ -1159,9 +1139,9 @@ pub(crate) fn log_softmax_nll(logits: &[f32], target: usize) -> f32 {
     (log_sum_exp - logits[target] as f64) as f32
 }
 
-/// **Unstable**: the most bytes one batch of
-/// [`Qwen35Model::score_option_rows_after_prefix_with_cancel`] allocates for its rows,
-/// counted before any buffer is made.
+/// **Unstable**: estimated working-set limit for grouping rows in
+/// [`Qwen35Model::score_option_rows_after_prefix_with_cancel`].
+/// A single row may exceed it.
 pub const PACKED_SCORING_MAX_BYTES: usize = 256 << 20;
 
 /// **Unstable**: the model state after a prompt prefix, built by
