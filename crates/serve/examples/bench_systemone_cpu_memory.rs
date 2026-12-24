@@ -215,8 +215,9 @@ async fn run(
         return Err("expected the Qwen CPU provider".into());
     }
     let implicit = selected.implicit_embeddings(dir.to_str().ok_or("non-UTF-8 path")?);
+    let (selected, decider) = selected.prepare_decider()?;
     let decider = Arc::new(
-        http::DeciderServing::load(dir)?
+        decider
             .ok_or("missing decider config")?
             .with_time_limit(Some(Duration::from_secs(300))),
     );

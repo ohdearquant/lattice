@@ -837,18 +837,13 @@ async fn main() {
             let context_window = chat::chat_max_cache_len();
             #[cfg(not(feature = "metal-gpu"))]
             let context_window = 0;
-            // A decider checkpoint is refused here, before the model loads,
-            // rather than on its first request.
-            let decider =
-                match lattice_serve::serve::systemone::http::DeciderServing::load(model_path) {
-                    Ok(decider) => decider.map(|decider| {
-                        Arc::new(
-                            decider
-                                .with_time_limit(systemone_time_limit(systemone_time_limit_secs)),
-                        )
-                    }),
-                    Err(error) => fail(&error.to_string()),
-                };
+            let (selected, decider) = match selected.prepare_decider() {
+                Ok(ready) => ready,
+                Err(error) => fail(&error.to_string()),
+            };
+            let decider = decider.map(|decider| {
+                Arc::new(decider.with_time_limit(systemone_time_limit(systemone_time_limit_secs)))
+            });
             let cpu_admission = Arc::new(Semaphore::new(max_cpu_requests));
             let serving_model = match selected.open_lattice(
                 lattice_serve::serving_provider::LatticeOpenOptions {

@@ -5,6 +5,7 @@ use crate::serve::lora::ResidencyLimits;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serve::prepare::PreparationHandle;
 use crate::serve::route::{RouteRefusal, ServedBackend, ServedRoute};
+use crate::serve::systemone::{SystemOneError, http::DeciderServing};
 use crate::serving_embeddings::{PooledEmbeddingHandle, TextEmbeddingHandle};
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
@@ -457,6 +458,13 @@ pub struct SelectedProvider<'a> {
 }
 
 impl SelectedProvider<'_> {
+    /// Validate a decider checkpoint before opening weights for this route.
+    #[doc(hidden)]
+    pub fn prepare_decider(self) -> Result<(Self, Option<DeciderServing>), SystemOneError> {
+        let decider = DeciderServing::load(&self.evidence.directory)?;
+        Ok((self, decider))
+    }
+
     /// Set a default for requests that use thinking, before opening the selected model.
     ///
     /// # Errors
