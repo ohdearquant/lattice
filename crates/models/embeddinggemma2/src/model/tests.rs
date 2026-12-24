@@ -2089,12 +2089,9 @@ mod layer_scratch_tests {
             "scratch placement leaf coverage"
         );
         for (layer, stages) in events.placements.chunks_exact(6).enumerate() {
-            let (q, tile_ctx) = if layer % 2 == 0 { (144, 36) } else { (288, 72) };
+            let (q, tile_ctx, attention_len) = [(144, 36, 752), (288, 72, 1072)][layer % 2];
             let expected = [
-                (
-                    "attention",
-                    vec![("q", q), ("k", 72), ("v", 72), ("context", q)],
-                ),
+                ("attention", vec![("q", q), ("k", 72), ("v", 72)]),
                 ("attention-input", vec![("x", 72)]),
                 (
                     "attention-work",
@@ -2106,7 +2103,7 @@ mod layer_scratch_tests {
                         ("tile-context", tile_ctx),
                     ],
                 ),
-                ("attention-output", vec![("output", 72)]),
+                ("attention-output", vec![("context", q), ("output", 72)]),
                 (
                     "ffn",
                     vec![("x", 72), ("gate", 144), ("up", 144), ("output", 72)],
@@ -2147,6 +2144,14 @@ mod layer_scratch_tests {
                     );
                 }
             }
+            let queries = &stages[0];
+            let projection = &stages[3];
+            assert_eq!(
+                queries.leaves[0].1, projection.leaves[0].1,
+                "context must reuse query storage in layer {layer}"
+            );
+            assert_eq!(queries.extent, attention_len);
+            assert_eq!(projection.extent, attention_len);
         }
         println!("GEMMA_SCRATCH_ABSOLUTE_PLACEMENT_COMPLETE");
     }

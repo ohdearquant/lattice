@@ -551,7 +551,7 @@ struct LayerScratchPlan {
     qw: usize,
     kw: usize,
     hidden_len: usize,
-    attention_slots: [usize; 4],
+    attention_slots: [usize; 3],
     segment_slots: [usize; 5],
     attention_len: usize,
     ffn_slots: [usize; 4],
@@ -1725,9 +1725,7 @@ impl EmbeddingGemma2Model {
         let (tile, max_keys) = attention_tile_extent(max_segment, window);
         let scores_len = scratch_product(tile, max_keys);
         let tile_ctx_len = scratch_product(tile, shape.head_dim);
-        // `q`, `k`, `v` and `ctx` lead the attention region and `work` follows them; each
-        // segment cuts its own slots from the front of `work`.
-        let attention_slots = [q_len, kv_len, kv_len, q_len];
+        let attention_slots = [q_len, kv_len, kv_len];
         let segment_slots = [qh_len, kh_len, kh_len, scores_len, tile_ctx_len];
         let work_len = scratch_padded(hidden_len).max(scratch_extent(segment_slots));
         let attention_len = scratch_sum(&[scratch_extent(attention_slots), work_len]);
@@ -1795,20 +1793,18 @@ impl EmbeddingGemma2Model {
         scratch.prepare(attention_len);
         let arena = scratch.arena().as_ptr() as usize;
         {
-            let ([q, k, v, ctx], work) =
+            let ([q, k, v], work) =
                 scratch_split(&mut scratch.arena()[..attention_len], attention_slots);
             scratch_record_placement(
                 l,
                 "attention",
                 arena,
                 attention_len,
-                &[("q", q), ("k", k), ("v", v), ("context", ctx)],
+                &[("q", q), ("k", k), ("v", v)],
             );
             // `work` holds three values in turn, each dead before the next is written: the
             // normed layer input `x` (last read by the q/k/v projections), then each
-            // segment's head-major copies, scores and tile context, then the projected
-            // attention output. `q`, `k`, `v` and `ctx` sit outside it because each is
-            // written in one of those phases and read in the next.
+            // segment's head-major copies, scores and tile context, then the projected output.
             let x = &mut work[..hidden_len];
             scratch_record_placement(l, "attention-input", arena, attention_len, &[("x", x)]);
             x.copy_from_slice(h);
@@ -1839,13 +1835,10 @@ impl EmbeddingGemma2Model {
                 scratch_poison(qh, len * qw);
                 scratch_poison(kh, len * kw);
                 scratch_poison(vh, len * kw);
-                to_head_major_into(
-                    &q[row * qw..(row + len) * qw],
-                    &mut qh[..len * qw],
-                    len,
-                    heads,
-                    hd,
-                );
+                // Attention reads the entire segment from qh, so the context can replace
+                // these query rows without touching the next segment's queries.
+                let rows = &mut q[row * qw..(row + len) * qw];
+                to_head_major_into(rows, &mut qh[..len * qw], len, heads, hd);
                 to_head_major_into(
                     &k[row * kw..(row + len) * kw],
                     &mut kh[..len * kw],
@@ -1867,7 +1860,7 @@ impl EmbeddingGemma2Model {
                     &qh[..len * qw],
                     &kh[..len * kw],
                     &vh[..len * kw],
-                    &mut ctx[row * qw..(row + len) * qw],
+                    rows,
                     scores,
                     tile_ctx,
                     len,
@@ -1884,12 +1877,13 @@ impl EmbeddingGemma2Model {
             scratch_poison(work, hidden_len);
             scratch_check_tail(work, hidden_len);
             let attn_out = &mut work[..hidden_len];
+            let ctx = q;
             scratch_record_placement(
                 l,
                 "attention-output",
                 arena,
                 attention_len,
-                &[("output", attn_out)],
+                &[("context", ctx), ("output", attn_out)],
             );
             matmul_bt(ctx, &lw.o_proj, attn_out, t, heads * hd, hidden);
             gemma4_rms_norm(attn_out, &lw.post_attention_layernorm, hidden, eps);
