@@ -834,19 +834,45 @@ import XCTest
         }
     }
 
+    func testCPURejectsAMissingOrUnusableExecutableWithoutClosingGPU() throws {
+        let (store, model, _, _) = try fixture()
+        let old = try readyChat(store, model)
+        defer { old.closeInput() }
+        let config = try cpuConfig(store, model)
+        let missing = model.path.appendingPathComponent("missing-tool")
+        let regular = model.path.appendingPathComponent("config.json")
+        for url in [missing, regular, model.path] {
+            let spec = LaunchSpec(executable: url, arguments: [])
+            let turn = store.runGenerate(config, resolved: spec)
+            XCTAssertEqual(turn.status, .failed)
+            XCTAssertEqual(turn.failureReason, "Couldn’t find generate_lora. Check LATTICE_BIN_DIR or build the CPU tool.")
+            XCTAssertTrue(store.isChatSessionWarm)
+            XCTAssertFalse(old.stopped)
+            XCTAssertNil(store.cancelChatSwitchAction)
+            XCTAssertTrue(turn.log.isEmpty && store.runs.isEmpty)
+            XCTAssertEqual(store.jobsRunning, 0)
+        }
+    }
+
     func testCPUHandlesAnExecutableDisappearingBeforeDeferredLaunch() throws {
         let (store, model, _, _) = try fixture()
         let old = try readyChat(store, model)
         let config = try cpuConfig(store, model)
-        let missing = LaunchSpec(executable: model.path.appendingPathComponent("missing-tool"), arguments: [])
-        let turn = store.runGenerate(config, resolved: missing)
+        let executable = model.path.appendingPathComponent("temporary-tool")
+        try FileManager.default.copyItem(at: echoCPU.executable, to: executable)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: executable.path))
+        let spec = LaunchSpec(executable: executable, arguments: [])
+        let turn = store.runGenerate(config, resolved: spec)
         XCTAssertTrue(store.isChatTurnWaiting)
+        XCTAssertTrue(old.stopped)
+        try FileManager.default.removeItem(at: executable)
         var completions: [RunStatus] = []
         turn.onComplete = { completions.append($0.status) }
         old.onExit?(15)
         old.onExit?(15)
         XCTAssertEqual(completions, [.failed])
         XCTAssertFalse(store.hasChatSession)
+        XCTAssertFalse(store.isChatTurnWaiting)
         XCTAssertTrue(store.runs.isEmpty)
         XCTAssertEqual(store.jobsRunning, 0)
     }

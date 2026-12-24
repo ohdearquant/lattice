@@ -732,7 +732,9 @@ final class AppStore {
             return run
         }
         // Resolve before retiring a usable session. Selection and executable paths can change while waiting.
-        guard let spec = resolved ?? LatticeBridge.launchSpec(.generateLora, args: config.args) else {
+        guard let spec = resolved ?? LatticeBridge.launchSpec(.generateLora, args: config.args),
+              spec.executable.isFileURL, LatticeBridge.isFile(spec.executable),
+              FileManager.default.isExecutableFile(atPath: spec.executable.path) else {
             run.status = .failed
             run.failureReason = "Couldn’t find generate_lora. Check LATTICE_BIN_DIR or build the CPU tool."
             return run
