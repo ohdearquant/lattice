@@ -43,9 +43,11 @@ struct ResidentPill: View {
     @Bindable var store: AppStore
     var body: some View {
         let loading = store.isChatModelLoading
-        let name = store.chatWarmModelName
-        // Decimal GB (÷10^9) to match the sidebar, the chat hero, and the mockup's figures.
-        let sizeGB = store.residentModel.map { Double($0.sizeBytes) / 1_000_000_000.0 }
+        let name = loading ? nil : store.chatWarmModelName
+        let diskSize = store.residentModel.map { model in
+            let gb = Double(model.sizeBytes) / 1_000_000_000
+            return " · \(gb.formatted(.number.precision(.fractionLength(2)))) GB on disk"
+        } ?? ""
         let resident = name != nil
         let dot = resident ? Theme.Palette.success : (loading ? Theme.Palette.signal : Theme.Palette.idle)
 
@@ -56,16 +58,23 @@ struct ResidentPill: View {
                     .font(Theme.Fonts.controlText)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
-                if let sizeGB {
-                    Text("\(sizeGB, format: .number.precision(.fractionLength(2))) GB")
-                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                        .foregroundStyle(Theme.Palette.textSecondary)
-                        .padding(.leading, 2)
+                    .help("Loaded for Chat" + diskSize)
+                if let unload = store.unloadChatAction {
+                    Button(action: unload) {
+                        Label("Unload \(name) from Chat", systemImage: "eject.fill")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Unload this model from Chat and keep the conversation")
                 }
             } else if loading {
                 Text("loading…").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textSecondary)
+                    .help("Loading model into GPU memory…")
             } else {
                 Text("no model resident").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textTertiary)
+                    .help("No model loaded — send a message or press Load")
             }
         }
         .padding(.horizontal, 9).padding(.vertical, 4)
@@ -76,9 +85,8 @@ struct ResidentPill: View {
             Capsule().strokeBorder(
                 resident ? Theme.Palette.success.opacity(0.28) : Theme.Palette.borderStandard,
                 lineWidth: 1)
+                .allowsHitTesting(false)
         )
-        .help(resident ? "Model resident in GPU memory"
-              : (loading ? "Loading model into GPU memory…" : "No model loaded — send a message or press Load"))
     }
 }
 

@@ -437,6 +437,72 @@ import XCTest
         XCTAssertFalse(store.isChatModelLoading)
     }
 
+    private func chatHandle() throws -> RunHandle {
+        let h = RunHandle()
+        try h.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        return h
+    }
+
+    func testUnloadIdleChatPreservesTrainingAndConversation() throws {
+        let (store, model, adapter, _) = try fixture()
+        let h = try chatHandle()
+        defer { h.closeInput() }
+        store.chatUseGPU = true
+        store.chatAdapter = adapter
+        store.installChatSession(h, for: store.chatConfig(for: model, environment: [:]), turn: nil)
+        XCTAssertNil(store.unloadChatAction)
+        h.onEvent?(.ready)
+
+        store.chatUseGPU = false
+        let previous = ChatTurn(prompt: "Earlier", responseText: "Answer", status: .done)
+        store.chatTurns = [previous]
+        let training = LiveRun(kind: .train, modelName: model.name)
+        XCTAssertTrue(store.begin(training))
+        let unload = try XCTUnwrap(store.unloadChatAction)
+        unload()
+        XCTAssertTrue(h.stopped)
+        XCTAssertNil(store.unloadChatAction)
+        h.onExit?(15)
+        XCTAssertNil(store.chatWarmModelName)
+        XCTAssertNil(store.chatLoadError)
+        XCTAssertTrue(store.liveRun === training)
+        XCTAssertFalse(training.cancelled)
+        XCTAssertEqual(training.status, .running)
+        XCTAssertEqual(store.chatTurns.map(\.id), [previous.id])
+        XCTAssertEqual(store.chatTurns.first?.responseText, "Answer")
+        XCTAssertEqual(store.chatAdapter, adapter)
+    }
+
+    func testUnloadRechecksSessionAndTurnAtClick() throws {
+        let (store, model, _, _) = try fixture()
+        let old = try chatHandle()
+        defer { old.closeInput() }
+        let current = try chatHandle()
+        defer { current.closeInput() }
+        store.chatUseGPU = true
+        let config = store.chatConfig(for: model, environment: [:])
+        store.installChatSession(old, for: config, turn: nil)
+        old.onEvent?(.ready)
+        let stale = try XCTUnwrap(store.unloadChatAction)
+        store.installChatSession(current, for: config, turn: nil)
+        current.onEvent?(.ready)
+        stale()
+        XCTAssertFalse(old.stopped)
+        XCTAssertFalse(current.stopped)
+
+        let unload = try XCTUnwrap(store.unloadChatAction)
+        let turn = LiveRun(kind: .chat, modelName: model.name)
+        XCTAssertTrue(store.begin(turn))
+        store.installChatSession(current, for: config, turn: turn)
+        current.onEvent?(.ready)
+        XCTAssertNil(store.unloadChatAction)
+        unload()
+        XCTAssertFalse(current.stopped)
+        XCTAssertEqual(turn.status, .running)
+        current.onEvent?(.genToken(.init(token: "", done: true)))
+        XCTAssertNotNil(store.unloadChatAction)
+    }
+
     func testLaunchFooterOnlyTracksReadyMatchingMetalWeights() throws {
         let (store, model, adapter, _) = try fixture()
         store.chatSelectedModelName = model.name
