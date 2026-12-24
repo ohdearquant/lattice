@@ -34,7 +34,7 @@ fn owned_layers_live_until_their_upload_completes() {
     }
 }
 
-fn scores(mut state: MetalQwen35State) -> Vec<u32> {
+fn scores(state: &mut MetalQwen35State) -> Vec<u32> {
     let mut words = Vec::new();
     for (position, token) in [3, 9, 1].into_iter().enumerate() {
         let row = state.try_forward_step(token, position).unwrap();
@@ -65,7 +65,15 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
                 .collect();
             weights.embed_tokens = WeightMatrix::Bf16(words);
         }
-        let expected = scores(MetalQwen35State::new(&weights, &config, 32).unwrap());
+        let mut borrowed = MetalQwen35State::new(&weights, &config, 32).unwrap();
+        assert!(borrowed.engine.embed_tokens.owned_words().is_none());
+        let expected = scores(&mut borrowed);
+        drop(borrowed);
+        let allocation = |words: &Vec<u16>| (words.as_ptr(), words.len(), words.capacity());
+        let original = match &weights.embed_tokens {
+            WeightMatrix::Bf16(words) => Some(allocation(words)),
+            _ => None,
+        };
         assert_eq!(weights.layers.len(), 4);
         let model = Qwen35Model {
             rope: cpu_rope_table(&config),
@@ -75,7 +83,28 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
             lora: Box::new(lattice_compute::lora_hook::NoopLoraHook),
             load_report: Default::default(),
         };
-        let actual = scores(MetalQwen35State::from_staged_model(model, 32).unwrap());
-        assert_eq!(expected, actual, "compact table {compact}");
+        let mut state = MetalQwen35State::from_staged_model(model, 32).unwrap();
+        let reused = state.engine.embed_tokens.owned_words().map(allocation);
+        assert_eq!(
+            reused,
+            original.filter(|_| state.engine.quant_format == QuantFormat::Q8_0)
+        );
+        assert_eq!(expected, scores(&mut state), "compact table {compact}");
+        state.reset_state();
+        assert_eq!(
+            expected,
+            scores(&mut state),
+            "reset, compact table {compact}"
+        );
+        state.session = state.engine.new_session(32).unwrap();
+        assert_eq!(
+            expected,
+            scores(&mut state),
+            "fresh session, compact table {compact}"
+        );
+        assert_eq!(
+            state.engine.embed_tokens.owned_words().map(allocation),
+            reused
+        );
     }
 }

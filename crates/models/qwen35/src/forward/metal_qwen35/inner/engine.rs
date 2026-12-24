@@ -2,6 +2,7 @@ use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
 use crate::model::qwen35::{CommonLayerWeights, Qwen35Model};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum QuantFormat {
@@ -342,10 +343,22 @@ pub(super) fn upload_owned_layers<T>(
 }
 
 impl<'a> CpuUpload<'a> {
-    fn into_final_norm(self) -> std::borrow::Cow<'a, [f32]> {
+    fn embedding(&mut self, reuse: bool) -> Cow<'_, WeightMatrix> {
         match self {
-            Self::Borrowed(weights) => std::borrow::Cow::Borrowed(&weights.final_norm),
-            Self::Owned(weights) => std::borrow::Cow::Owned(weights.final_norm),
+            Self::Borrowed(weights) => Cow::Borrowed(&weights.embed_tokens),
+            Self::Owned(weights) => match &mut weights.embed_tokens {
+                WeightMatrix::Bf16(words) if reuse => {
+                    Cow::Owned(WeightMatrix::Bf16(std::mem::take(words)))
+                }
+                other => Cow::Borrowed(other),
+            },
+        }
+    }
+
+    fn into_final_norm(self) -> Cow<'a, [f32]> {
+        match self {
+            Self::Borrowed(weights) => Cow::Borrowed(&weights.final_norm),
+            Self::Owned(weights) => Cow::Owned(weights.final_norm),
         }
     }
 
@@ -696,31 +709,37 @@ impl MetalQwen35Engine {
         })?;
 
         // Embedding matrix: f16 for the CPU row lookup; GPU logits read embed_tokens_q8.
-        let (embed_tokens, embed_tokens_q8) = match (&weights.embed_tokens, quant_format) {
-            (WeightMatrix::Bf16(words), QuantFormat::Q8_0)
-                if cfg.tie_word_embeddings && weights.lm_head.is_none() && !cfg.is_moe() =>
-            {
+        let tied_q8 = quant_format == QuantFormat::Q8_0
+            && cfg.tie_word_embeddings
+            && weights.lm_head.is_none()
+            && !cfg.is_moe();
+        let (embed_tokens, head) = match source.embedding(tied_q8) {
+            Cow::Owned(WeightMatrix::Bf16(words)) if tied_q8 => {
+                buffers::owned_bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?
+            }
+            Cow::Borrowed(WeightMatrix::Bf16(words)) if tied_q8 => {
                 let (lookup, head) =
                     buffers::bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
                 (
                     EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?,
-                    Q4WeightBuf::from_buffer(head),
+                    head,
                 )
             }
-            _ => {
+            matrix => {
                 let embed_tokens = EmbeddingTable::f16(
-                    make_buffer_f16(&device, &weights.embed_tokens.to_f32(), "embed_tokens.f16"),
+                    make_buffer_f16(&device, &matrix.to_f32(), "embed_tokens.f16"),
                     cfg.vocab_size,
                     cfg.hidden_size,
                 )?;
-                let embed_tokens_q8 = Q4WeightBuf::from_buffer(make_buffer_quant(
+                let head = make_buffer_quant(
                     &device,
-                    &weights.embed_tokens.to_f32(),
+                    &matrix.to_f32(),
                     &format!("embed_tokens.{quant_tag}"),
-                )?);
-                (embed_tokens, embed_tokens_q8)
+                )?;
+                (embed_tokens, head)
             }
         };
+        let embed_tokens_q8 = Q4WeightBuf::from_buffer(head);
         // Final norm: f32 (small, precision-sensitive)
         let final_norm = make_buffer(&device, &source.into_final_norm(), "final_norm");
 

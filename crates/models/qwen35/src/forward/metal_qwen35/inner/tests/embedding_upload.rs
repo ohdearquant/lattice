@@ -47,6 +47,36 @@ fn old_q8(src: &[f32]) -> Vec<u8> {
 }
 
 fn check_tables(device: &Device, bits: &[u16], cols: usize) {
+    check_shared(device, bits, cols);
+    let mut words = Vec::with_capacity(bits.len() + 1);
+    words.extend_from_slice(bits);
+    let original = (words.as_ptr(), words.len(), words.capacity());
+    let (table, head) = buffers::owned_bf16_tables(device, words, bits.len() / cols, cols).unwrap();
+    let f16 = table.owned_words().unwrap();
+    assert_eq!((f16.as_ptr(), f16.len(), f16.capacity()), original);
+    let lookup = f16.as_ptr_range();
+    let start = head.contents() as usize;
+    let end = start
+        .checked_add(usize::try_from(head.length()).unwrap())
+        .unwrap();
+    assert!(end <= lookup.start as usize || lookup.end as usize <= start);
+    for (i, (row, actual)) in bits.chunks(1 << 20).zip(f16.chunks(1 << 20)).enumerate() {
+        let chunk = WeightMatrix::Bf16(row.to_vec());
+        let old = make_buffer_f16(device, &chunk.to_f32(), "reference");
+        let expected = snapshot_shared_bytes(&old);
+        assert!(
+            actual
+                .iter()
+                .copied()
+                .flat_map(u16::to_ne_bytes)
+                .eq(expected),
+            "owned F16 chunk {i}"
+        );
+    }
+    check_head(&head, bits);
+}
+
+fn check_shared(device: &Device, bits: &[u16], cols: usize) {
     let (lookup, head) = buffers::bf16_tables(device, bits, bits.len() / cols, cols).unwrap();
     let f16 = snapshot_shared_bytes(&lookup);
     assert_eq!(f16.len(), bits.len() * 2);
@@ -61,7 +91,11 @@ fn check_tables(device: &Device, bits: &[u16], cols: usize) {
         );
     }
     drop(f16);
-    let q8 = snapshot_shared_bytes(&head);
+    check_head(&head, bits);
+}
+
+fn check_head(head: &Buffer, bits: &[u16]) {
+    let q8 = snapshot_shared_bytes(head);
     assert_eq!(q8.len(), bits.len() / 32 * 34);
     for (i, row) in bits.chunks(1 << 20).enumerate() {
         let chunk = WeightMatrix::Bf16(row.to_vec());
@@ -106,7 +140,28 @@ fn every_lookup_word() {
     let source = WeightMatrix::Bf16(words.clone());
     let old = make_buffer_f16(&device, &source.to_f32(), "reference");
     let new = buffers::bf16_lookup(&device, words.as_chunks::<32>().0).unwrap();
-    assert!(snapshot_shared_bytes(&new) == snapshot_shared_bytes(&old));
+    let expected = snapshot_shared_bytes(&old);
+    assert!(snapshot_shared_bytes(&new) == expected);
+    let mut words = words;
+    buffers::convert_lookup(&mut words);
+    assert!(words.into_iter().flat_map(u16::to_ne_bytes).eq(expected));
+}
+
+#[test]
+fn tied_q8_uses_original_bf16_words() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    let mut words = vec![0u16; 192];
+    words[..3].copy_from_slice(&[0x3720, 0x33e0, 0xb3e0]);
+    words[160] = 0x3720;
+    words[191] = 0xb3e0;
+    let (_, head) = buffers::owned_bf16_tables(&device, words, 3, 64).unwrap();
+    let q = snapshot_shared_bytes(&head);
+    assert_eq!(
+        [q[3], q[4], q[203]],
+        [1, 255, 255],
+        "Q8 before F16 rounding"
+    );
 }
 
 #[test]
@@ -120,7 +175,14 @@ fn nonfinite_at_row_end() {
         let expected = quantize_row_q8_0(&source.to_f32()).unwrap_err();
         let actual = buffers::bf16_tables(&device, &bits, 3, 64).err();
         assert!(expected.contains("block 5 contains a non-finite value"));
+        let owned = buffers::owned_bf16_tables(&device, bits.to_vec(), 3, 64).err();
+        assert_eq!(owned, actual);
         assert_eq!(actual, Some(expected));
+        bits.swap(0, 191);
+        let early = buffers::owned_bf16_tables(&device, bits.to_vec(), 3, 64)
+            .err()
+            .unwrap();
+        assert!(early.contains("block 0 contains a non-finite value"));
     }
 }
 
@@ -130,6 +192,7 @@ fn reject_bad_geometry_and_incomplete_writes() {
     let Some(device) = test_device() else { return };
     for (rows, cols) in [(0, 32), (1, 0), (2, 16), (1, 64), (usize::MAX, 32)] {
         assert!(buffers::bf16_tables(&device, &[0; 32], rows, cols).is_err());
+        assert!(buffers::owned_bf16_tables(&device, vec![0; 32], rows, cols).is_err());
     }
     let upload = |bytes, chunks: Vec<Result<[u8; 2], String>>| {
         lattice_metal_runtime::upload_bytes(&device, bytes, "checked", chunks)

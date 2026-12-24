@@ -353,12 +353,11 @@ pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Bu
     lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.f16", chunks)
 }
 
-pub(super) fn bf16_tables(
-    device: &Device,
+fn bf16_blocks(
     words: &[u16],
     rows: usize,
     cols: usize,
-) -> Result<(Buffer, Buffer), String> {
+) -> Result<(&[[u16; QK8_0]], usize), String> {
     if rows == 0
         || cols == 0
         || !cols.is_multiple_of(QK8_0)
@@ -372,12 +371,44 @@ pub(super) fn bf16_tables(
         .len()
         .checked_mul(Q8_0_BLOCK_SIZE)
         .ok_or("Q8_0 embedding size overflow")?;
-    let lookup = bf16_lookup(device, blocks)?;
+    Ok((blocks, bytes))
+}
+
+fn bf16_head(device: &Device, blocks: &[[u16; QK8_0]], bytes: usize) -> Result<Buffer, String> {
     let chunks = blocks.iter().enumerate().map(|(b, words)| {
         pack_q8_block(b, &words.map(lattice_weights::half_bits::bf16_bits_to_f32))
     });
-    let head = lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.q8", chunks)?;
-    Ok((lookup, head))
+    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.q8", chunks)
+}
+
+pub(super) fn bf16_tables(
+    device: &Device,
+    words: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<(Buffer, Buffer), String> {
+    let (blocks, bytes) = bf16_blocks(words, rows, cols)?;
+    let lookup = bf16_lookup(device, blocks)?;
+    Ok((lookup, bf16_head(device, blocks, bytes)?))
+}
+
+pub(super) fn convert_lookup(words: &mut [u16]) {
+    for word in words {
+        *word = f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(*word));
+    }
+}
+
+pub(super) fn owned_bf16_tables(
+    device: &Device,
+    mut words: Vec<u16>,
+    rows: usize,
+    cols: usize,
+) -> Result<(EmbeddingTable, Buffer), String> {
+    let (blocks, bytes) = bf16_blocks(&words, rows, cols)?;
+    // Rounding the shared source to F16 first can change the Q8 output.
+    let head = bf16_head(device, blocks, bytes)?;
+    convert_lookup(&mut words);
+    Ok((EmbeddingTable::owned_f16(words, rows, cols)?, head))
 }
 
 /// Create a Metal buffer with Q8_0 quantized weights from f32 data.
