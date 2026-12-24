@@ -165,7 +165,7 @@ impl MetalQwen35State {
             );
 
             if is_linear {
-                self.encode_gdn_prefill_before_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                self.encode_gdn_inputs(enc, compact_idx, Some(layer_i), m);
                 self.encode_gdn_prefill_recurrence(
                     enc,
                     compact_idx,
@@ -569,7 +569,7 @@ impl MetalQwen35State {
             );
 
             if is_linear {
-                self.encode_gdn_prefill_before_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                self.encode_gdn_inputs(enc, compact_idx, Some(layer_i), m);
 
                 // ---- GDN isolation boundary: close the pre-GDN (non-GDN) segment ----
                 enc.end_encoding();

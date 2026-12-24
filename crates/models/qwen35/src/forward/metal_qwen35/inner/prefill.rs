@@ -750,75 +750,55 @@ impl MetalQwen35State {
         );
     }
 
-    pub(super) fn encode_gdn_prefill_before_recurrence(
+    pub(super) fn encode_gdn_inputs(
         &self,
         enc: &ComputeCommandEncoderRef,
         compact_idx: usize,
-        layer_idx: usize,
-        cfg: &Qwen35Config,
+        lora_layer: Option<usize>,
         m: u32,
     ) {
+        let cfg = &self.engine.config;
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
             unreachable!()
         };
+        let a = &self.session.activations;
+        let k = cfg.hidden_size as u32;
         self.dispatch_copy_and_rms_norm_batch(
             enc,
-            &self.session.activations.hidden,
-            &self.session.activations.residual,
+            &a.hidden,
+            &a.residual,
             &common_w.input_layernorm,
-            cfg.hidden_size as u32,
+            k,
             m,
             cfg.rms_norm_eps,
         );
-        self.dispatch_gemm(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            &gdn_w.in_proj_qkv,
-            &self.session.activations.gdn_qkv,
-            0,
-            m,
-            cfg.linear_qkv_dim() as u32,
-            cfg.hidden_size as u32,
-        );
-        self.dispatch_lora_rows_if_active(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            cfg.hidden_size as u32,
-            &self.session.activations.gdn_qkv,
-            0,
-            cfg.linear_qkv_dim() as u32,
-            m,
-            layer_idx,
-            "in_proj_qkv",
-        );
-        self.dispatch_gemm(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            &gdn_w.in_proj_z,
-            &self.session.activations.gdn_z,
-            0,
-            m,
-            cfg.linear_output_dim() as u32,
-            cfg.hidden_size as u32,
-        );
-        // The recurrence reads and then overwrites gdn_z, so the in_proj_z delta must
-        // be in place before it runs.
-        self.dispatch_lora_rows_if_active(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            cfg.hidden_size as u32,
-            &self.session.activations.gdn_z,
-            0,
-            cfg.linear_output_dim() as u32,
-            m,
-            layer_idx,
-            "in_proj_z",
-        );
+        let views =
+            self.engine.quant_format == QuantFormat::Q8_0 && gdn_w.in_proj_z.payload_offset != 0;
+        for (weight, y, n, module) in [
+            (
+                &gdn_w.in_proj_qkv,
+                &a.gdn_qkv,
+                cfg.linear_qkv_dim() as u32,
+                "in_proj_qkv",
+            ),
+            (
+                &gdn_w.in_proj_z,
+                &a.gdn_z,
+                cfg.linear_output_dim() as u32,
+                "in_proj_z",
+            ),
+        ] {
+            if views {
+                self.dispatch_gemm_at(enc, &a.hidden, 0, weight, 0, y, 0, m, n, k);
+            } else {
+                self.dispatch_gemm(enc, &a.hidden, 0, weight, y, 0, m, n, k);
+            }
+            // Only prefill applies adapters here, before recurrence overwrites Z.
+            if let Some(layer) = lora_layer {
+                self.dispatch_lora_rows_if_active(enc, &a.hidden, 0, k, y, 0, n, m, layer, module);
+            }
+        }
     }
 
     pub(super) fn encode_gdn_prefill_recurrence(
