@@ -1,6 +1,9 @@
-//! Compare F32 and BF16 staging for the 0.8B Decider on Metal.
+//! Compare automatic and explicit staging for the 0.8B Decider on Metal.
 //! Set LATTICE_MODEL_DIR, BENCH_EVIDENCE=off, BENCH_STOP_AFTER=full and
-//! BENCH_CPU_WEIGHT_STORE=f32-owned or bf16-owned. Times exclude lock wait.
+//! BENCH_CPU_WEIGHT_STORE=worker, f32-owned or bf16-owned. Times exclude lock wait.
+
+#[cfg(target_os = "macos")]
+use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
 
 fn main() -> Result<(), String> {
     run_metal()
@@ -16,7 +19,6 @@ fn run_metal() -> Result<(), String> {
     use lattice_inference::forward::metal_qwen35::MetalQwen35State;
     use lattice_inference::model_format::{ModelFormat, detect_format};
     use lattice_inference::tokenizer::bpe::BpeTokenizer;
-    use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
     use lattice_serve::serve::lora::ResidencyLimits;
     use lattice_serve::serve::metal_worker::{ContextWindowPolicy, VisionRuntime, WorkerMetadata};
     use lattice_serve::serve::systemone::{
@@ -39,9 +41,10 @@ fn run_metal() -> Result<(), String> {
     }
     let mode = var("BENCH_CPU_WEIGHT_STORE").map_err(|e| e.to_string())?;
     let (store, expected) = match mode.as_str() {
-        "f32-owned" => (CpuWeightStore::F32, (320, 0)),
-        "bf16-owned" => (CpuWeightStore::Bf16, (169, 151)),
-        _ => return Err("BENCH_CPU_WEIGHT_STORE must be f32-owned or bf16-owned".into()),
+        "f32-owned" => (Some(CpuWeightStore::F32), (320, 0)),
+        "bf16-owned" => (Some(CpuWeightStore::Bf16), (169, 151)),
+        "worker" => (None, (169, 151)),
+        _ => return Err("expected worker, f32-owned or bf16-owned".into()),
     };
     let dir = var_os("LATTICE_MODEL_DIR")
         .filter(|v| !v.is_empty())
@@ -64,11 +67,8 @@ fn run_metal() -> Result<(), String> {
                     }
                     let tokenizer = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
                         .map_err(|e| e.to_string())?;
-                    let options = Qwen35LoadOptions::default()
-                        .with_max_positions(CONTEXT)
-                        .with_cpu_weight_store(store);
-                    let model = Qwen35Model::from_safetensors_with_options(&dir, options)
-                        .map_err(|e| e.to_string())?;
+                    // The BF16 counts alone cannot identify which constructor ran.
+                    let (model, route) = stage(&dir, store, CONTEXT)?;
                     let report = model.weight_load_report();
                     let counts = (
                         report.held_as(CpuWeightStore::F32),
@@ -91,8 +91,16 @@ fn run_metal() -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     let model_max_context = state.max_context();
                     let metal_ns = start.elapsed().as_nanos();
-                    send.send((start, config, tokenizer.clone(), counts, cpu_ns, metal_ns))
-                        .map_err(|_| "stage receiver closed")?;
+                    send.send((
+                        start,
+                        config,
+                        tokenizer.clone(),
+                        counts,
+                        cpu_ns,
+                        metal_ns,
+                        route,
+                    ))
+                    .map_err(|_| "stage receiver closed")?;
                     Ok((
                         state,
                         tokenizer,
@@ -110,7 +118,7 @@ fn run_metal() -> Result<(), String> {
             ResidencyLimits::default(),
         )
         .map_err(|e| format!("worker start: {e}"))?;
-    let (start, config, tokenizer, (wide, compact), cpu_ns, metal_ns) =
+    let (start, config, tokenizer, (wide, compact), cpu_ns, metal_ns, route) =
         stages.recv().map_err(|_| "missing load stages")?;
     let tokenizer = tokenizer.with_max_seq_len(usize::MAX);
     let labels = resolve_labels(&tokenizer, config.max_options).map_err(|e| e.to_string())?;
@@ -171,8 +179,13 @@ fn run_metal() -> Result<(), String> {
     }
     let [a, b] = bits;
     let answer = serde_json::to_vec(&response.to_serde_json()).map_err(|e| e.to_string())?;
+    let held = if compact == 0 {
+        "f32-owned"
+    } else {
+        "bf16-owned"
+    };
     println!(
-        "EVD_PHASE stop=full store={mode} context={CONTEXT} wide={wide} compact={compact} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={load_ns}"
+        "EVD_PHASE stop=full store={held} context={CONTEXT} wide={wide} compact={compact} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={load_ns} route={route}"
     );
     println!(
         "EVD_BITS first={:x} second={:x}",
@@ -197,4 +210,22 @@ fn run_metal() -> Result<(), String> {
     drop(client);
     drop(owner);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn stage(
+    dir: &std::path::Path,
+    store: Option<CpuWeightStore>,
+    context: usize,
+) -> Result<(Qwen35Model, &'static str), String> {
+    match store {
+        None => Qwen35Model::stage_for_metal(dir, context).map(|m| (m, "worker")),
+        Some(store) => {
+            let options = Qwen35LoadOptions::default()
+                .with_max_positions(context)
+                .with_cpu_weight_store(store);
+            Qwen35Model::from_safetensors_with_options(dir, options).map(|m| (m, "generic"))
+        }
+    }
+    .map_err(|e| e.to_string())
 }
