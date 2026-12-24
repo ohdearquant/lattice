@@ -3,7 +3,7 @@
 //! # Supported subset (v0)
 //!
 //! - `type`: `"object"`, `"array"`, `"string"`, `"number"`, `"integer"`,
-//!   `"boolean"`, `"null"`
+//!   `"boolean"`, `"null"` or a nonempty array of these names
 //! - `properties` + `required` on objects
 //! - `items` (uniform array) and `prefixItems` (tuple) on arrays
 //! - `minItems` / `maxItems` on arrays
@@ -880,47 +880,54 @@ impl<'a> CompileCtx<'a> {
             return self.compile_any_of(one_of, "oneOf");
         }
 
-        // Dispatch on `type`
-        match schema.get("type").and_then(Value::as_str) {
-            Some("object") => self.compile_object(schema),
-            Some("array") => self.compile_array(schema),
-            Some("string") => self
-                .compile_string_type(schema)
-                .map_err(CompileError::Schema),
-            Some("number") => {
-                let id = self
-                    .builder
-                    .rule_id("json_number")
-                    .ok_or_else(|| SchemaError("builtin json_number missing".into()))?;
-                Ok(vec![vec![Symbol::NonTerminal(id)]])
+        match schema.get("type") {
+            Some(Value::Array(types)) => self.compile_type_array(schema, types),
+            Some(Value::String(name)) => self.compile_type(schema, name),
+            _ => Ok(self.any_value_alts()?),
+        }
+    }
+
+    #[inline(never)]
+    fn compile_type_array(
+        &mut self,
+        schema: &'a Value,
+        types: &[Value],
+    ) -> Result<Vec<Alt>, CompileError> {
+        let names = literal_array_type_names(types)?;
+        let mut alts = Vec::new();
+        let mut empty = EmptyPath::default();
+        for &name in &names {
+            if name == "integer" && names.contains(&"number") {
+                continue;
             }
-            Some("integer") => {
-                let id = self
-                    .builder
-                    .rule_id("json_integer")
-                    .ok_or_else(|| SchemaError("builtin json_integer missing".into()))?;
-                Ok(vec![vec![Symbol::NonTerminal(id)]])
-            }
-            Some("boolean") => {
-                let id = self
-                    .builder
-                    .rule_id("json_boolean")
-                    .ok_or_else(|| SchemaError("builtin json_boolean missing".into()))?;
-                Ok(vec![vec![Symbol::NonTerminal(id)]])
-            }
-            Some("null") => {
-                let id = self
-                    .builder
-                    .rule_id("json_null")
-                    .ok_or_else(|| SchemaError("builtin json_null missing".into()))?;
-                Ok(vec![vec![Symbol::NonTerminal(id)]])
-            }
-            Some(other) => Err(SchemaError(format!("unsupported type: {other}")).into()),
-            None => {
-                // No type: treat as any JSON value.
-                Ok(self.any_value_alts()?)
+            match self.compile_type(schema, name) {
+                Ok(branch) => alts.extend(branch),
+                Err(CompileError::EmptyLiteralIntersection(path)) => empty = path,
+                Err(error) => return Err(error),
             }
         }
+        if alts.is_empty() {
+            return Err(CompileError::EmptyLiteralIntersection(empty));
+        }
+        Ok(alts)
+    }
+
+    fn compile_type(&mut self, schema: &'a Value, name: &str) -> Result<Vec<Alt>, CompileError> {
+        let rule = match name {
+            "object" => return self.compile_object(schema),
+            "array" => return self.compile_array(schema),
+            "string" => return Ok(self.compile_string_type(schema)?),
+            "number" => "json_number",
+            "integer" => "json_integer",
+            "boolean" => "json_boolean",
+            "null" => "json_null",
+            other => return Err(SchemaError(format!("unsupported type: {other}")).into()),
+        };
+        let id = self
+            .builder
+            .rule_id(rule)
+            .ok_or_else(|| SchemaError(format!("builtin {rule} missing")))?;
+        Ok(vec![vec![Symbol::NonTerminal(id)]])
     }
 
     /// Compile a `$ref`, applying `required`/`properties` siblings on the same

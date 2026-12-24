@@ -554,10 +554,10 @@ pub(super) fn compile_const(v: &Value) -> Result<Vec<Alt>, SchemaError> {
 /// nested `anyOf`/`oneOf`, and an untyped mixed `enum` — a second chance to
 /// fold anyway (issue #473; see `ref_string_contribution`,
 /// `flatten_any_of_branches`, `fold_string_members`) before finally treating
-/// the branch as "other". Only a genuinely untyped `{}` and a
-/// `{"type":["string",...]}` union remain unfoldable in isolation — both
-/// need parallel-stack matching, not a literal fold. A resolved reference
-/// terminal can additionally use a string-forcing chain's intersection.
+/// the branch as "other". Untyped schemas and type arrays remain separate
+/// alternatives. The type dispatcher restricts each array to its listed types.
+/// A resolved reference terminal can additionally use a string-forcing
+/// chain's intersection.
 pub(super) enum StrClass {
     /// Any JSON string (`{"type":"string"}` with no value constraint).
     /// `pattern` / `minLength` are not enforced by this compiler, so such a
