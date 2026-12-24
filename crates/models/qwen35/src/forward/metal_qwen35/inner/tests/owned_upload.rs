@@ -160,11 +160,29 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
 }
 
 fn gdn_scores(state: &mut MetalQwen35State) -> Vec<u32> {
+    use crate::speculative::MtpTargetVerifier;
+
     let mut words = scores(state);
     state.reset_state();
     let rows = state.try_forward_prefill(&[3, 7, 2]).unwrap();
     assert_eq!(rows.len(), 32);
     words.extend(rows.into_iter().map(f32::to_bits));
+    let mut snapshot = state.snapshot_gdn_states();
+    assert!(!snapshot.is_empty());
+    let mut marker = 1.0;
+    for (matrix, conv) in &mut snapshot {
+        assert!(!matrix.is_empty() && !conv.is_empty());
+        for value in matrix.iter_mut().chain(conv) {
+            *value = marker;
+            marker += 1.0;
+        }
+    }
+    state.reset_state();
+    state.validate_gdn_restore_snapshot(&snapshot).unwrap();
+    state.restore_gdn_states_validated(&snapshot);
+    assert!(state.snapshot_gdn_states() == snapshot);
+    assert!(!include_str!("../verify.rs").contains(".gdn_states"));
+
     state.reset_state();
     state.session.gdn_checkpoints = Some(MetalGdnCheckpointPool::new(
         &state.engine.device,
