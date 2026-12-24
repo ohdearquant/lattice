@@ -1155,9 +1155,6 @@ impl MetalQwen35State {
                 let dst = s_buf.contents() as *mut f32;
                 std::ptr::copy_nonoverlapping(s_snap.as_ptr(), dst, s_snap.len());
             }
-            if i < self.session.gdn_states.len() {
-                self.session.gdn_states[i].restore_from(&(s_snap.clone(), conv_snap.clone()));
-            }
         }
     }
 }

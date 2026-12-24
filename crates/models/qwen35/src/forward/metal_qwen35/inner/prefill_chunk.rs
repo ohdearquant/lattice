@@ -33,7 +33,7 @@ impl MetalQwen35State {
     /// GDN/KV work has already been recorded (or, for schedulers that split
     /// encoding across multiple command buffers, already committed to the GPU).
     /// Reject an overflowing or out-of-window range here too, before indexing the RoPE tables.
-    fn assert_prefill_chunk(&self, start_pos: usize, n: usize) {
+    fn assert_dense_prefill_chunk(&self, start_pos: usize, n: usize) {
         let max_cache_len = self.session.kv_cache.max_cache_len;
         assert!(
             start_pos
@@ -131,7 +131,7 @@ impl MetalQwen35State {
             "forward_prefill_batched_chunk: n={n} exceeds max_prefill={}",
             self.session.max_prefill
         );
-        self.assert_prefill_chunk(start_pos, n);
+        self.assert_dense_prefill_chunk(start_pos, n);
         let cfg = self.engine.config.clone();
         let m = n as u32;
         let hidden = cfg.hidden_size;
@@ -523,7 +523,7 @@ impl MetalQwen35State {
             "forward_prefill_chunk_gdn_isolated: n={n} exceeds max_prefill={}",
             self.session.max_prefill
         );
-        self.assert_prefill_chunk(start_pos, n);
+        self.assert_dense_prefill_chunk(start_pos, n);
         let cfg = self.engine.config.clone();
         let m = n as u32;
         let hidden = cfg.hidden_size;
