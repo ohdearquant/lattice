@@ -570,4 +570,166 @@ import XCTest
         run.cancelled = true
         XCTAssertNil(store.chatCommand)
     }
+
+    private func readyChat(_ store: AppStore, _ model: ModelInfo) throws -> RunHandle {
+        store.chatUseGPU = true
+        store.models = [model]
+        let h = try chatHandle()
+        store.installChatSession(h, for: store.chatConfig(for: model, environment: [:]), turn: nil)
+        h.onEvent?(.ready)
+        return h
+    }
+
+    func testSwitchWaitsForExitAndSendsOneLineToTheReplacement() async throws {
+        let (_, model, adapter, _) = try fixture()
+        var launches: [[String]] = []
+        var replacement: RunHandle?
+        let store = AppStore(historyFolder: nil, saveSession: false) { args in
+            launches.append(args)
+            replacement = try self.chatHandle()
+            return replacement
+        }
+        defer { replacement?.closeInput() }
+        let old = try readyChat(store, model)
+        let exit = try XCTUnwrap(old.onExit)
+        let retired = expectation(description: "old chat exited")
+        old.onExit = { code in
+            exit(code)
+            retired.fulfill()
+        }
+        store.chatAdapter = adapter
+        var config = store.chatConfig(for: model, environment: [:])
+        store.warmChatSession(config)
+        let staleCancel = try XCTUnwrap(store.cancelChatSwitchAction)
+        config.prompt = "One line\n你好"
+        let turn = store.runChatGPU(config)
+        staleCancel()
+        XCTAssertTrue(store.isChatTurnWaiting)
+        XCTAssertTrue(old.stopped)
+        XCTAssertTrue(launches.isEmpty)
+        XCTAssertFalse(store.isChatModelLoading)
+        XCTAssertEqual(store.runChatGPU(config).status, .failed)
+        old.onEvent?(.genToken(.init(token: "stale", done: true)))
+        XCTAssertEqual(turn.status, .running)
+
+        await fulfillment(of: [retired], timeout: 5)
+        let h = try XCTUnwrap(replacement)
+        exit(15)
+        old.onEvent?(.ready)
+        XCTAssertEqual(launches, [["--json", "--serve"] + config.modelArgs])
+        XCTAssertTrue(store.isChatModelLoading)
+        XCTAssertNil(store.cancelChatSwitchAction)
+        XCTAssertFalse(store.isChatTurnWaiting)
+        h.onEvent?(.ready)
+        XCTAssertTrue(store.loadedForChat(model))
+        let drained = expectation(description: "echoed input drained")
+        let finish = try XCTUnwrap(h.onExit)
+        h.onExit = { _ in drained.fulfill() }
+        h.closeInput()
+        await fulfillment(of: [drained], timeout: 5)
+        XCTAssertEqual(turn.log.count, 1)
+        let line = try XCTUnwrap(turn.log.first)
+        let request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        XCTAssertEqual(request?["prompt"] as? String, config.prompt)
+        h.onEvent?(.genToken(.init(token: "current", done: true)))
+        finish(0)
+        XCTAssertEqual(turn.genText, "current")
+        XCTAssertEqual(turn.status, .done)
+        XCTAssertEqual(store.runs.count, 1)
+    }
+
+    func testIfOldChatNeverExitsCancelReleasesTheTurnWithoutLaunching() throws {
+        let (_, model, _, _) = try fixture()
+        let store = AppStore(historyFolder: nil, saveSession: false) { _ in
+            XCTFail("The previous exit is still outstanding")
+            return nil
+        }
+        let old = try readyChat(store, model)
+        let exit = try XCTUnwrap(old.onExit)
+        old.onExit = nil
+        let config = store.chatConfig(for: model, environment: [:])
+        let unload = try XCTUnwrap(store.unloadChatAction)
+        unload()
+        store.warmChatSession(config)
+        let cancel = try XCTUnwrap(store.cancelChatSwitchAction)
+        cancel()
+        XCTAssertTrue(store.isClosingChat)
+        XCTAssertFalse(store.isChatSessionWarm)
+        XCTAssertNil(store.cancelChatSwitchAction)
+
+        for useStop in [false, true] {
+            let id = UUID()
+            store.chatAwaitingTurnID = id
+            let turn = store.runChatGPU(config)
+            var completions = 0
+            turn.onComplete = { _ in completions += 1 }
+            let cancelTurn = try XCTUnwrap(store.cancelChatSwitchAction)
+            if useStop { store.stopRun() } else { cancelTurn() }
+            cancelTurn()
+            XCTAssertTrue(turn.cancelled)
+            XCTAssertEqual(store.chatUserStoppedTurnID, id)
+            XCTAssertEqual(completions, 1)
+            XCTAssertEqual(store.jobsRunning, 0)
+            XCTAssertTrue(store.isClosingChat)
+            XCTAssertFalse(store.isChatTurnWaiting)
+        }
+        let training = LiveRun(kind: .train, modelName: model.name)
+        store.warmChatSession(config)
+        let cancelLoad = try XCTUnwrap(store.cancelChatSwitchAction)
+        XCTAssertTrue(store.begin(training))
+        cancelLoad()
+        exit(15)
+        XCTAssertFalse(store.isClosingChat)
+        XCTAssertFalse(training.cancelled)
+        XCTAssertTrue(training.isActive)
+        XCTAssertTrue(store.runs.isEmpty)
+        XCTAssertNil(store.chatLoadError)
+    }
+
+    func testOnlyTheLatestWarmTargetStartsAfterExit() throws {
+        let (_, model, adapter, _) = try fixture()
+        var launches: [[String]] = []
+        let store = AppStore(historyFolder: nil, saveSession: false) { args in
+            launches.append(args)
+            return nil
+        }
+        let old = try readyChat(store, model)
+        store.chatAdapter = adapter
+        var target = store.chatConfig(for: model, environment: [:])
+        store.warmChatSession(target)
+        let stale = try XCTUnwrap(store.cancelChatSwitchAction)
+        target.tokenizerDir = model.path.appendingPathComponent("updated")
+        store.warmChatSession(target)
+        stale()
+        XCTAssertTrue(launches.isEmpty)
+        old.onExit?(15)
+        old.onExit?(15)
+        XCTAssertEqual(launches, [["--json", "--serve"] + target.modelArgs])
+        XCTAssertNotNil(store.chatLoadError)
+        XCTAssertNil(store.cancelChatSwitchAction)
+        XCTAssertFalse(store.isClosingChat)
+    }
+
+    func testDelayedChatRechecksTheAdapterAndCompletesFailureOnce() throws {
+        let (_, model, adapter, file) = try fixture()
+        let store = AppStore(historyFolder: nil, saveSession: false) { _ in
+            XCTFail("Missing weights must block the restart")
+            return nil
+        }
+        let old = try readyChat(store, model)
+        store.chatAdapter = adapter
+        let config = store.chatConfig(for: model, environment: [:])
+        let turn = store.runChatGPU(config)
+        var completions: [RunStatus] = []
+        turn.onComplete = { completions.append($0.status) }
+        XCTAssertTrue(store.isChatTurnWaiting)
+        try FileManager.default.removeItem(at: file)
+        old.onExit?(15)
+        old.onExit?(15)
+        XCTAssertTrue(turn.failureReason?.contains(file.lastPathComponent) == true)
+        XCTAssertEqual(completions, [.failed])
+        XCTAssertEqual(store.jobsRunning, 0)
+        XCTAssertNil(store.cancelChatSwitchAction)
+        XCTAssertFalse(store.isChatModelLoading)
+    }
 }
