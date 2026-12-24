@@ -2,6 +2,7 @@ use super::*;
 use crate::attention::gdn::GatedDeltaNetWeights;
 use crate::attention::gdn::require_qwen35_gdn_geometry;
 use crate::model::qwen35::ModelWeights;
+use crate::model::qwen35::forward::FORWARD_STEPS;
 use lattice_arch::qwen35_config::{LayerType, Qwen35Config, compute_layer_types};
 use lattice_compute::lora_hook::NoopLoraHook;
 use lattice_tokenizer::bpe::BpeTokenizer;
@@ -223,15 +224,21 @@ fn log_softmax_nll_handles_large_magnitudes_without_overflow() {
 fn compute_token_nlls_returns_one_less_than_input_length() {
     let cfg = test_config();
     let model = build_model(cfg, 0xCAFE_F00D);
-    let tokens: Vec<u32> = vec![1, 2, 3, 4, 5];
-    let nlls = model
-        .compute_token_nlls(&tokens)
-        .expect("compute_token_nlls succeeds on valid tokens");
-    assert_eq!(
-        nlls.len(),
-        tokens.len() - 1,
-        "NLL output length = tokens.len() - 1 (one prediction per non-first token)"
-    );
+    let tokens = [1, 2, 3, 4, 5];
+    let counts = [2, tokens.len()].map(|len| {
+        let input = &tokens[..len];
+        FORWARD_STEPS.set(0);
+        let losses = model.compute_token_nlls(input).unwrap();
+        let steps = FORWARD_STEPS.get();
+        assert_eq!(losses.len(), input.len() - 1);
+        for (i, loss) in losses.iter().enumerate() {
+            let logits = hand_read_last_logits(&model, &input[..=i]);
+            let expected = log_softmax_nll(&logits, input[i + 1] as usize);
+            assert_eq!(loss.to_bits(), expected.to_bits(), "target {i}");
+        }
+        steps
+    });
+    assert_eq!(counts, [1, 4], "one forward per target");
 }
 
 #[test]
@@ -279,6 +286,9 @@ fn compute_token_nlls_rejects_out_of_vocab_token() {
     let cfg = test_config();
     let vocab = cfg.vocab_size as u32;
     let model = build_model(cfg, 0xC001_BEAD);
+    FORWARD_STEPS.set(0);
+    assert!(model.compute_token_nlls(&[1, vocab]).is_err());
+    assert_eq!(FORWARD_STEPS.get(), 0);
     let err = model
         .compute_token_nlls(&[1, vocab, 3])
         .expect_err("out-of-vocab token must error");
