@@ -163,6 +163,20 @@ final class AppStore {
         return !isChatModelLoading && residentModel?.id == model.id && residentAdapter == chatAdapter
     }
 
+    private var idleChatSession: RunHandle? {
+        guard !isChatModelLoading, sessionTurn == nil, isChatSessionWarm else { return nil }
+        return chatSessionHandle
+    }
+
+    var unloadChatAction: (() -> Void)? {
+        guard let session = idleChatSession else { return nil }
+        return { [weak self, weak session] in
+            // A new turn or a different process may have started since the button appeared.
+            guard let session, self?.idleChatSession === session else { return }
+            session.stop()
+        }
+    }
+
     var chatCommand: String? {
         guard let model = model(named: chatSelectedModelName), model.supportsChat(useGPU: chatUseGPU) else { return nil }
         if chatUseGPU {
