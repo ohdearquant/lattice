@@ -91,6 +91,14 @@ fn checked_phase_sum(lengths: &[usize]) -> Result<usize, InferenceError> {
 
 impl PhaseLayout {
     fn new(cfg: &Qwen35Config, seq_len: usize) -> Result<Self, InferenceError> {
+        Self::with_scan_rows(cfg, seq_len, seq_len)
+    }
+
+    fn with_scan_rows(
+        cfg: &Qwen35Config,
+        seq_len: usize,
+        scan_rows: usize,
+    ) -> Result<Self, InferenceError> {
         let q_dim = cfg.checked_full_q_dim()?;
         let kv_dim = cfg.checked_full_kv_dim()?;
         let q_proj_dim = checked_prefill_product(2, q_dim)?;
@@ -113,7 +121,7 @@ impl PhaseLayout {
             checked_prefill_product(seq_len, output_dim)?,
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
-            checked_prefill_product(seq_len, output_dim)?,
+            checked_prefill_product(scan_rows, output_dim)?,
         ];
         // A mixture-of-experts layer runs its routed and shared experts through the
         // same gate and up rows, so they hold the widest of the three FFN widths.
@@ -343,7 +351,16 @@ impl PrefillScratch {
         cfg: &Qwen35Config,
         seq_len: usize,
     ) -> Result<(), InferenceError> {
-        let layout = PhaseLayout::new(cfg, seq_len)?;
+        self.ensure_capacity_for_scan(cfg, seq_len, seq_len)
+    }
+
+    fn ensure_capacity_for_scan(
+        &mut self,
+        cfg: &Qwen35Config,
+        seq_len: usize,
+        scan_rows: usize,
+    ) -> Result<(), InferenceError> {
+        let layout = PhaseLayout::with_scan_rows(cfg, seq_len, scan_rows)?;
         let token_hidden = checked_prefill_product(seq_len, cfg.hidden_size)?;
         let qkv_dim = cfg.checked_linear_qkv_dim()?;
         let output_dim = cfg.checked_linear_output_dim()?;
@@ -2491,7 +2508,7 @@ mod tests {
     }
 
     /// Build a compact synthetic Qwen-style configuration for tests.
-    fn make_test_config(
+    pub(super) fn make_test_config(
         hidden_size: usize,
         intermediate_size: usize,
         vocab_size: usize,

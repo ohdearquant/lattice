@@ -33,8 +33,12 @@ fn large_matrices(weights: &mut ModelWeights) -> Vec<&mut WeightMatrix> {
 /// The f32 model with each large matrix rounded to bf16 values, and its twin holding those
 /// matrices as bf16 bits.
 fn f32_and_bf16_models(seed: u64) -> (Qwen35Model, Qwen35Model) {
-    let mut f32_model = build_model(test_config(), seed);
-    let mut bf16_model = build_model(test_config(), seed);
+    store_models(test_config(), seed)
+}
+
+fn store_models(cfg: Qwen35Config, seed: u64) -> (Qwen35Model, Qwen35Model) {
+    let mut f32_model = build_model(cfg.clone(), seed);
+    let mut bf16_model = build_model(cfg, seed);
     let f32_matrices = large_matrices(&mut f32_model.weights);
     let bf16_matrices = large_matrices(&mut bf16_model.weights);
     assert_eq!(f32_matrices.len(), bf16_matrices.len());
@@ -231,6 +235,45 @@ fn fresh_scores_match_retained_prefill_bit_for_bit() {
             for actual in [fresh, reused, reserved] {
                 assert_score_bits(&actual, &expected);
             }
+        }
+    }
+}
+
+#[cfg(not(feature = "gdn-state-observer"))]
+#[test]
+fn packed_scan_matches_full_suffix_scores_in_both_stores() {
+    let mut cfg = test_config();
+    cfg.max_position_embeddings = 8192;
+    cfg.num_hidden_layers = 1;
+    cfg.layer_types.truncate(1);
+    cfg.layer_mask.truncate(1);
+    cfg.hidden_size = 16;
+    cfg.intermediate_size = 16;
+    cfg.num_attention_heads = 1;
+    cfg.num_key_value_heads = 1;
+    cfg.linear_num_key_heads = 2;
+    cfg.linear_num_value_heads = Some(2);
+    cfg.linear_key_head_dim = 8;
+    cfg.linear_value_head_dim = 8;
+    let (f32, bf16) = store_models(cfg, 0x5ca2);
+    let tokens = random_prompt(&mut 0x5ca3, 7 + 6466);
+    let letters: Vec<_> = (0..f32.config.vocab_size as u32).collect();
+    for model in [f32, bf16] {
+        let prefix = model.prefill_scoring_prefix(&tokens[..7]).unwrap();
+        for n in [2047, 2048, 2049, 3233, 4095, 4096, 4097, 6466] {
+            let prompt = &tokens[..7 + n];
+            let mut states = prefix.gdn_states.clone();
+            let mut kv = prefix
+                .kv_cache
+                .fork(prompt.len(), model.config.full_kv_dim());
+            let logits = model
+                .prefill_tokens_batched_for_generate(&prompt[7..], &mut states, &mut kv)
+                .unwrap();
+            let expected = option_scores_from_logits(&logits, &letters).unwrap();
+            let actual = model
+                .score_option_letters_after_prefix(&prefix, prompt, &letters)
+                .unwrap();
+            assert_score_bits(&actual, &expected);
         }
     }
 }
