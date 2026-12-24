@@ -12,6 +12,8 @@ use lattice_inference::generation::GenerateOutput;
 use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt as _;
 
+mod checkpoint;
+
 fn decider() -> Arc<DeciderServing> {
     Arc::new(unshared_decider())
 }

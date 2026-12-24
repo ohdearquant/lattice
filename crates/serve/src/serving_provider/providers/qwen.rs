@@ -3,6 +3,7 @@
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use self::vision::VisionRuntime;
 use crate::serve::route::{RouteRefusal, ServedRoute, select_route, select_standalone_route};
+use crate::serve::systemone::{SystemOneError, http::DeciderServing};
 use crate::serving_embeddings::PooledEmbeddingHandle;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
@@ -49,9 +50,28 @@ pub(in crate::serving_provider) struct QwenProvider;
 
 struct QwenLatticeRoutePlan {
     evidence: CheckpointEvidence,
+    prepared: Option<cpu::PreparedLoad>,
 }
 
 impl LatticeRoutePlan for QwenLatticeRoutePlan {
+    fn prepare_decider(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Option<DeciderServing>, SystemOneError> {
+        if self.evidence.format != ModelFormat::Safetensors {
+            return DeciderServing::load(directory);
+        }
+        if self.prepared.is_some() {
+            return Err(SystemOneError::Refused("decider already prepared".into()));
+        }
+        DeciderServing::load_with(&self.evidence.directory, |_| {
+            let (load, tokenizer) =
+                Qwen35Model::prepare_cpu_service(self.evidence.directory.clone())?;
+            self.prepared = Some(Box::new(load));
+            Ok(tokenizer)
+        })
+    }
+
     fn supports_reasoning_budget(&self) -> bool {
         true
     }
@@ -88,6 +108,7 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
                     &self.evidence,
                     options.max_context,
                     options.cpu_weight_store,
+                    self.prepared,
                 )?;
                 Ok(ServingHandle::shared_cpu(cpu, cpu_admission))
             }
@@ -135,6 +156,7 @@ impl ServingProvider for QwenProvider {
         match evidence.format {
             ModelFormat::Safetensors | ModelFormat::Q4 => Ok(Box::new(QwenLatticeRoutePlan {
                 evidence: evidence.clone(),
+                prepared: None,
             })),
             _ => Err(RouteRefusal::UnrecognizedFormat),
         }
@@ -176,6 +198,7 @@ impl ServingProvider for QwenProvider {
             evidence,
             None,
             lattice_model_qwen35::model::qwen35::CpuWeightStore::F32,
+            None,
         )
     }
 

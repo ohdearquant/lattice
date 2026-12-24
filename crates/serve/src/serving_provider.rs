@@ -219,6 +219,12 @@ pub struct ImplicitPooledEmbeddingPlan {
 }
 
 pub(crate) trait LatticeRoutePlan {
+    fn prepare_decider(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Option<DeciderServing>, SystemOneError> {
+        DeciderServing::load(directory)
+    }
     fn supports_reasoning_budget(&self) -> bool {
         false
     }
@@ -460,8 +466,12 @@ pub struct SelectedProvider<'a> {
 impl SelectedProvider<'_> {
     /// Validate a decider checkpoint before opening weights for this route.
     #[doc(hidden)]
-    pub fn prepare_decider(self) -> Result<(Self, Option<DeciderServing>), SystemOneError> {
-        let decider = DeciderServing::load(&self.evidence.directory)?;
+    pub fn prepare_decider(mut self) -> Result<(Self, Option<DeciderServing>), SystemOneError> {
+        let dir = &self.evidence.directory;
+        let decider = match &mut self.lattice_plan {
+            Some(plan) => plan.prepare_decider(dir)?,
+            None => DeciderServing::load(dir)?,
+        };
         Ok((self, decider))
     }
 

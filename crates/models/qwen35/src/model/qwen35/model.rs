@@ -7,6 +7,8 @@ use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::bpe::BpeTokenizer;
 use lattice_weights::{SafetensorsFile, ShardedSafetensors, TensorSource};
+#[cfg(feature = "serving-support")]
+use lattice_weights::{bounded_read::read_bytes_bounded, consumed::ConsumedBytes};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -72,6 +74,9 @@ pub struct Qwen35Model {
     /// How the load held each tensor; the default for a model not loaded from a checkpoint.
     pub(crate) load_report: WeightLoadReport,
 }
+
+#[cfg(feature = "serving-support")]
+type CpuServiceOpen<F> = Result<(F, BpeTokenizer), InferenceError>;
 
 type Q8Upload = fn(&Qwen35Config) -> bool;
 
@@ -188,6 +193,42 @@ impl Qwen35Model {
         Self::load_with_source(path, options, None)
     }
 
+    /// Parse once for label validation and return a one-shot loader for the same directory.
+    /// Changing the returned tokenizer's limit leaves the model's limit intact.
+    #[cfg(feature = "serving-support")]
+    #[doc(hidden)]
+    pub fn prepare_cpu_service(
+        directory: std::path::PathBuf,
+    ) -> CpuServiceOpen<impl FnOnce(Qwen35LoadOptions) -> Result<Self, InferenceError>> {
+        let capture = |bytes: &[u8]| ConsumedBytes::capture(bytes, "tokenizer.json", &mut |_| {});
+        let mut input = None;
+        let tokenizer = BpeTokenizer::from_tokenizer_json_recording(
+            &directory.join("tokenizer.json"),
+            &mut |bytes| input = Some(capture(bytes)),
+        )?;
+        let input =
+            input.ok_or_else(|| InferenceError::Tokenizer("missing tokenizer input".into()))?;
+        let http = tokenizer.clone();
+        let load = move |options| {
+            Self::load_with_tokenizer(&directory, options, None, |path| {
+                let bytes = read_bytes_bounded(path, input.size()).map_err(|err| {
+                    InferenceError::Tokenizer(format!(
+                        "failed to recheck {}: {err:?}",
+                        path.display()
+                    ))
+                })?;
+                if capture(&bytes) != input {
+                    return Err(InferenceError::Tokenizer(format!(
+                        "{} changed during model loading",
+                        path.display()
+                    )));
+                }
+                Ok(tokenizer)
+            })
+        };
+        Ok((load, http))
+    }
+
     /// Assemble owned CPU serving weights without retaining the full BF16 input mapping.
     #[cfg(feature = "serving-support")]
     #[doc(hidden)]
@@ -219,6 +260,15 @@ impl Qwen35Model {
         options: Qwen35LoadOptions,
         upload: Option<Q8Upload>,
     ) -> Result<Self, InferenceError> {
+        Self::load_with_tokenizer(path, options, upload, BpeTokenizer::from_tokenizer_json)
+    }
+
+    fn load_with_tokenizer(
+        path: &Path,
+        options: Qwen35LoadOptions,
+        upload: Option<Q8Upload>,
+        load_tokenizer: impl FnOnce(&Path) -> Result<BpeTokenizer, InferenceError>,
+    ) -> Result<Self, InferenceError> {
         if options.max_positions == Some(0) {
             return Err(InferenceError::InvalidInput(
                 "max_positions must be at least 1".to_owned(),
@@ -245,8 +295,7 @@ impl Qwen35Model {
             load_weights_with_store(source.as_mut(), &validated_config, store)?;
         let config = validated_config.into_inner();
 
-        let tokenizer_path = path.join("tokenizer.json");
-        let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;
+        let tokenizer = load_tokenizer(&path.join("tokenizer.json"))?;
 
         let rope = match max_positions {
             Some(max_positions) => cpu_rope_table_up_to(&config, max_positions),
