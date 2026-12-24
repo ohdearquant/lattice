@@ -75,42 +75,27 @@ pub struct Qwen35Model {
 
 type Q8Upload = fn(&Qwen35Config) -> bool;
 
-enum SingleFile {
-    Mapped(Option<Q8Upload>),
-    #[cfg(feature = "serving-support")]
-    Owned,
-}
-
 type OpenedWeights = (Box<dyn TensorSource>, Option<Q8Upload>);
 
-impl SingleFile {
-    fn open(self, path: &Path) -> Result<OpenedWeights, InferenceError> {
-        let model_path = path.join("model.safetensors");
-        let index_path = path.join("model.safetensors.index.json");
-        if model_path.exists() {
-            return match self {
-                Self::Mapped(upload) => {
-                    let file = SafetensorsFile::open(&model_path)?;
-                    let metal = upload.filter(|_| {
-                        !file.has_tensor("lm_head.weight")
-                            && all_bf16(
-                                file.tensor_names_iter().map(|name| file.tensor_dtype(name)),
-                            )
-                    });
-                    Ok((Box::new(file), metal))
-                }
-                #[cfg(feature = "serving-support")]
-                Self::Owned => Ok((SafetensorsFile::open_owned(&model_path)?, None)),
-            };
-        }
-        if index_path.exists() {
-            return Ok((Box::new(ShardedSafetensors::open_index(&index_path)?), None));
-        }
-        Err(InferenceError::ModelNotFound(format!(
-            "missing model.safetensors or model.safetensors.index.json in {}",
-            path.display()
-        )))
+fn open_weights(path: &Path, upload: Option<Q8Upload>) -> Result<OpenedWeights, InferenceError> {
+    let model_path = path.join("model.safetensors");
+    let index_path = path.join("model.safetensors.index.json");
+    if model_path.exists() {
+        let Some(uses_q8) = upload else {
+            return Ok((SafetensorsFile::open_owned(&model_path)?, None));
+        };
+        let file = SafetensorsFile::open(&model_path)?;
+        let eligible = !file.has_tensor("lm_head.weight")
+            && all_bf16(file.tensor_names_iter().map(|name| file.tensor_dtype(name)));
+        return Ok((Box::new(file), eligible.then_some(uses_q8)));
     }
+    if index_path.exists() {
+        return Ok((Box::new(ShardedSafetensors::open_index(&index_path)?), None));
+    }
+    Err(InferenceError::ModelNotFound(format!(
+        "missing model.safetensors or model.safetensors.index.json in {}",
+        path.display()
+    )))
 }
 
 fn all_bf16(mut dtypes: impl Iterator<Item = Option<&'static str>>) -> bool {
@@ -192,6 +177,8 @@ impl Qwen35Model {
     /// matrix the checkpoint stores as BF16 is held as its bf16 bits, which halves its
     /// resident bytes; every other tensor is loaded as f32 as before.
     /// [`Self::weight_load_report`] counts what the load held in each store.
+    /// An immutable, all-BF16 single file is read in bounded chunks after validating
+    /// its mapped header. Both stores still own the decoded weights.
     ///
     /// # Errors
     ///
@@ -203,7 +190,7 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
-        Self::load_with_source(path, options, SingleFile::Mapped(None))
+        Self::load_with_source(path, options, None)
     }
 
     /// Assemble owned CPU serving weights without retaining the full BF16 input mapping.
@@ -213,7 +200,7 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
-        Self::load_with_source(path, options, SingleFile::Owned)
+        Self::from_safetensors_with_options(path, options)
     }
 
     /// Stage a standalone Metal upload, preserving BF16 only for the measured Q8_0 layout.
@@ -227,14 +214,14 @@ impl Qwen35Model {
         Self::load_with_source(
             path,
             Qwen35LoadOptions::default().with_max_positions(max_positions),
-            SingleFile::Mapped(Some(Self::uploads_q8)),
+            Some(Self::uploads_q8),
         )
     }
 
     fn load_with_source(
         path: &Path,
         options: Qwen35LoadOptions,
-        single: SingleFile,
+        upload: Option<Q8Upload>,
     ) -> Result<Self, InferenceError> {
         if options.max_positions == Some(0) {
             return Err(InferenceError::InvalidInput(
@@ -242,7 +229,7 @@ impl Qwen35Model {
             ));
         }
         let max_positions = options.max_positions;
-        let (mut source, metal) = single.open(path)?;
+        let (mut source, metal) = open_weights(path, upload)?;
 
         // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
         // this directory's tensors are ever touched, and `validate_required_tensor_names` /
@@ -608,13 +595,7 @@ mod staging_tests {
         assert!(!all_bf16([Some("BF16"), None].into_iter()));
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("model.safetensors");
-        let open = |upload| {
-            SingleFile::Mapped(upload)
-                .open(root.path())
-                .unwrap()
-                .1
-                .is_some()
-        };
+        let open = |upload| open_weights(root.path(), upload).unwrap().1.is_some();
         let q8: Q8Upload = |_| true;
         for (name, dtype, expected) in [
             ("extra", "F16", false),
