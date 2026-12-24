@@ -89,10 +89,7 @@ impl ServingRuntime for QwenCpuRuntime<'_> {
             .iter()
             .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
             .collect();
-        match self
-            .model
-            .prepare_shared_scoring_prefix_with_cancel(&pairs, hung_up)
-        {
+        match self.scorer.prepare_shared_prefix(&pairs, hung_up) {
             Ok(Some(prefix)) => {
                 self.prefix = prefix;
                 Some(Ok(()))

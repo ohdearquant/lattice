@@ -73,6 +73,34 @@ fn packed_rows_keep_every_rows_scores_decision_and_ranking_in_request_order() {
 }
 
 #[test]
+fn releasing_idle_rows_preserves_packed_scores_in_order() {
+    use crate::forward::batch_prefill::CpuOptionScorer;
+
+    let model = build_model(test_config(), 0x0A71_0C31);
+    let (_, prompts, letters) = rows_after_state(0x5EED_0C31, &[3, 1, 9, 2, 6]);
+    let rows = as_rows(&prompts, &letters);
+    let expected = model.score_option_rows_shared_prefix(&rows).unwrap();
+    let scorer = CpuOptionScorer::new(std::sync::Arc::new(model));
+    scorer.reserve_rows([1, 40].into_iter());
+    let prefix = scorer
+        .prepare_shared_bounded(&rows, &mut || false, 0)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let before = packed_row_calls();
+    let actual = scorer
+        .model()
+        .score_option_rows_after_prefix_with_cancel(&prefix, &rows, &mut || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(packed_row_calls() - before, 1);
+    assert_eq!(actual, expected);
+    for (got, want) in actual.iter().zip(&expected) {
+        assert_eq!(logit_bits(got), logit_bits(want));
+    }
+}
+
+#[test]
 fn rows_beyond_the_batch_budget_split_into_batches_and_a_lone_row_is_scored_alone() {
     let model = build_model(test_config(), 0x0A71_0C32);
     let (state, prompts, letters) = rows_after_state(0x5EED_0C32, &[2, 2, 2, 2, 2]);

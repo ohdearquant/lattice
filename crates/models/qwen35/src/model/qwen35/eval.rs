@@ -637,13 +637,25 @@ impl Qwen35Model {
         rows: &[(&[u32], &[u32])],
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.prepare_shared_scoring_prefix(rows, should_cancel, |_| {})
+    }
+
+    pub(crate) fn prepare_shared_scoring_prefix(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        should_cancel: &mut dyn FnMut() -> bool,
+        before_prefill: impl FnOnce(usize),
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        let mut longest = 0;
         for (prompt_ids, letter_ids) in rows {
             self.check_option_scoring_input(prompt_ids, letter_ids)?;
+            longest = longest.max(prompt_ids.len());
         }
         let shared = shared_scoring_prefix_len(rows);
         if rows.len() < 2 || shared == 0 {
             return Ok(Some(None));
         }
+        before_prefill(longest);
         Ok(self
             .prefill_scoring_prefix_with_cancel(&rows[0].0[..shared], should_cancel)?
             .map(Some))

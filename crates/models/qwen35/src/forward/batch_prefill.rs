@@ -12,6 +12,8 @@
 //! output before downstream processing, while inactive projections skip the row loop.
 
 use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeights, sigmoid, softplus};
+#[cfg(any(test, feature = "serving-support"))]
+use crate::model::qwen35::ScoringPrefix;
 use crate::model::qwen35::moe::{
     expert_weights, renormalize, router_softmax, select_top_k_of, shared_expert_gate,
 };
@@ -1577,13 +1579,56 @@ impl CpuOptionScorer {
 
     const RETAIN_BYTES: usize = 256 * 1024 * 1024;
 
-    fn fits(s: &PrefillScratch, bytes: usize) -> bool {
+    fn capacity(s: &PrefillScratch) -> Result<usize, InferenceError> {
         checked_phase_sum(&[
             s.phase.values.capacity(),
             s.hidden.capacity(),
             s.residual.capacity(),
         ])
-        .is_ok_and(|n| n <= bytes / size_of::<f32>())
+    }
+
+    fn fits(s: &PrefillScratch, bytes: usize) -> bool {
+        Self::capacity(s).is_ok_and(|n| n <= bytes / size_of::<f32>())
+    }
+
+    fn row_layout(&self, tokens: usize) -> Result<(usize, usize, usize), InferenceError> {
+        let cfg = &self.model.config;
+        let hidden = checked_prefill_product(tokens, cfg.hidden_size)?;
+        let phase = PhaseLayout::new(cfg, tokens)?.len;
+        Ok((phase, hidden, checked_phase_sum(&[phase, hidden, hidden])?))
+    }
+
+    /// Prepare a shared prefix, releasing idle independent storage before a large prefill.
+    pub fn prepare_shared_prefix(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.prepare_shared_bounded(rows, cancel, Self::RETAIN_BYTES)
+    }
+
+    pub(crate) fn prepare_shared_bounded(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        cancel: &mut dyn FnMut() -> bool,
+        bytes: usize,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.model
+            .prepare_shared_scoring_prefix(rows, cancel, |longest| {
+                let Ok(mut slot) = self.slot.try_lock() else {
+                    return;
+                };
+                let Some(s) = slot.as_deref() else { return };
+                let (Ok(idle), Ok((_, _, next))) = (Self::capacity(s), self.row_layout(longest))
+                else {
+                    return;
+                };
+                // A shared batch cannot borrow this slot. Leave room for the longest
+                // row and never keep more than half the budget idle alongside it.
+                if idle.saturating_add(idle.max(next)) > bytes / size_of::<f32>() {
+                    *slot = None;
+                }
+            })
     }
 
     /// Reserve capacity for independent rows in this request, without prefilling any row.
@@ -1600,15 +1645,10 @@ impl CpuOptionScorer {
         if first == 0 || longest <= first || cfg.is_moe() || longest > self.model.max_context() {
             return;
         }
-        let Ok(hidden) = checked_prefill_product(longest, cfg.hidden_size) else {
+        let Ok((phase, hidden, total)) = self.row_layout(longest) else {
             return;
         };
-        let Ok(phase) = PhaseLayout::new(cfg, longest) else {
-            return;
-        };
-        if !checked_phase_sum(&[phase.len, hidden, hidden])
-            .is_ok_and(|n| n <= bytes / size_of::<f32>())
-        {
+        if total > bytes / size_of::<f32>() {
             return;
         }
         let Ok(mut slot) = self.slot.try_lock() else {
@@ -1620,7 +1660,7 @@ impl CpuOptionScorer {
         // Retire the smaller allocation first. Unused rows need no initialization on cancellation.
         *slot = None;
         let mut s = Box::new(PrefillScratch::new(cfg));
-        if s.phase.values.try_reserve_exact(phase.len).is_ok()
+        if s.phase.values.try_reserve_exact(phase).is_ok()
             && s.hidden.try_reserve_exact(hidden).is_ok()
             && s.residual.try_reserve_exact(hidden).is_ok()
             && Self::fits(&s, bytes)
