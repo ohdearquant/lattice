@@ -106,8 +106,8 @@ the observability lifecycle.
 
 **Restore evidence.** The test in S4 checks the replay mode, token IDs, text and stop
 reason. It returns early when Metal is unavailable. Matching output tokens alone cannot
-establish bit-identical logits at a restore boundary. Require the separate parity test
-above for snapshot work. The CPU renderer cleanup (#668) landed in #975.
+establish bit-identical logits at a restore boundary. Require the bit-exact restore test
+in Consequences for snapshot work. The CPU renderer cleanup (#668) landed in #975.
 
 **Deferred experiments.** P1 and P2 are complete. Evaluate snapshot-only int8 against
 storage and branch capacity, including the restore tests above. State routing and confidence

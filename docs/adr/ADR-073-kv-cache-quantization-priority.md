@@ -63,7 +63,7 @@ at its original width. At 32,768 tokens on 27B, one-byte K with f16 V needs 1.5 
 
 ## Prior / unvalidated on our hardware
 
-Folded from the external survey (`fleet_atlas_lat_kvquant_001` harvest) as **data**. The packet was
+Folded from an external survey as **data**. The packet was
 written **without repository access** (its own MANIFEST §0), so its `patch.diff` is approximate and
 its arithmetic assumes shapes this engine does not have.
 
