@@ -162,11 +162,17 @@ final class AppStore {
     private let startChat: ([String]) throws -> RunHandle?
 
     private struct ChatLaunch {
+        enum Input {
+            case metal(String)
+            case cpu(LaunchSpec)
+        }
+
         let id = UUID()
         let config: GenConfig
-        let request: (turn: LiveRun, line: String)?
+        let request: (turn: LiveRun, input: Input)?
     }
     private var pendingChat: ChatLaunch?
+    var hasChatSession: Bool { chatSessionHandle != nil }
     var isClosingChat: Bool { chatPhase == .closing }
     var isChatTurnWaiting: Bool { pendingChat?.request != nil }
 
@@ -712,7 +718,30 @@ final class AppStore {
             run.appendLog("error: failed to encode request JSON")
             return run
         }
-        launchChat(ChatLaunch(config: config, request: (run, reqLine)))
+        launchChat(ChatLaunch(config: config, request: (run, .metal(reqLine))))
+        return run
+    }
+
+    func deferCPUChat(_ config: GenConfig, model: String, resolved: LaunchSpec?) -> LiveRun? {
+        guard !config.useGPU, hasChatSession else { return nil }
+        let run = LiveRun(kind: .chat, modelName: model)
+        guard begin(run) else { return run }
+        if let error = config.cpuModelError {
+            run.status = .failed
+            run.failureReason = error
+            return run
+        }
+        // Resolve before retiring a usable session. Selection and executable paths can change while waiting.
+        guard let spec = resolved ?? LatticeBridge.launchSpec(.generateLora, args: config.args),
+              spec.executable.isFileURL, LatticeBridge.isFile(spec.executable),
+              FileManager.default.isExecutableFile(atPath: spec.executable.path) else {
+            run.status = .failed
+            run.failureReason = "Couldn’t find generate_lora. Check LATTICE_BIN_DIR or build the CPU tool."
+            return run
+        }
+        chatLoadError = nil
+        pendingChat = ChatLaunch(config: config, request: (run, .cpu(spec)))
+        closeChatSession()
         return run
     }
 
@@ -752,6 +781,15 @@ final class AppStore {
         pendingChat = nil
         if let error = config.launchError(in: models) { return fail(error) }
         chatLoadError = nil
+        if let request = next.request, case let .cpu(spec) = request.input {
+            if let error = config.cpuModelError { return fail(error) }
+            let run = request.turn
+            launch(.generateLora, args: config.args, kind: .chat, model: run.modelName,
+                   prepared: run, resolved: spec)
+            // The screen already installed its completion handler before this deferred start.
+            if run.status == .failed { run.onComplete?(run) }
+            return
+        }
         let h: RunHandle
         if let current = chatSessionHandle {
             // Tear down the existing session if the model, tokenizer or adapter has changed.
@@ -774,9 +812,9 @@ final class AppStore {
             }
             installChatSession(h, for: config, turn: turn)
         }
-        guard let request = next.request else { return }
+        guard let request = next.request, case let .metal(line) = request.input else { return }
         do {
-            try h.send(line: request.line)
+            try h.send(line: line)
         } catch {
             sessionTurn = nil
             closeChatSession()

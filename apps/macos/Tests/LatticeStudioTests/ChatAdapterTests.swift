@@ -732,4 +732,182 @@ import XCTest
         XCTAssertNil(store.cancelChatSwitchAction)
         XCTAssertFalse(store.isChatModelLoading)
     }
+
+    private func cpuConfig(_ store: AppStore, _ model: ModelInfo) throws -> GenConfig {
+        try FileManager.default.createDirectory(at: model.path, withIntermediateDirectories: true)
+        for name in ["config.json", "tokenizer.json", "model.safetensors"] {
+            try Data("{}".utf8).write(to: model.path.appendingPathComponent(name))
+        }
+        store.chatUseGPU = false
+        var config = store.chatConfig(for: model, environment: [:])
+        config.prompt = "Private CPU request"
+        return config
+    }
+
+    private var echoCPU: LaunchSpec {
+        LaunchSpec(executable: URL(fileURLWithPath: "/bin/echo"),
+                   arguments: [#"@@lattice {"ev":"gen_token","token":"cpu","done":true}"#])
+    }
+
+    func testCPUWaitsForGPUExitAndStartsTheCapturedCommandOnce() async throws {
+        let (store, model, _, _) = try fixture()
+        let old = try readyChat(store, model)
+        let exit = try XCTUnwrap(old.onExit)
+        let retired = expectation(description: "GPU process exited")
+        old.onExit = { _ in retired.fulfill() }
+        let config = try cpuConfig(store, model)
+        XCTAssertTrue(store.isChatSessionWarm)
+        let turn = store.runGenerate(config, resolved: echoCPU)
+        XCTAssertTrue(store.isChatTurnWaiting)
+        XCTAssertTrue(old.stopped)
+        let stale = try XCTUnwrap(store.cancelChatSwitchAction)
+        XCTAssertEqual(store.runGenerate(config, resolved: echoCPU).status, .failed)
+        store.chatUseGPU = true
+        await fulfillment(of: [retired], timeout: 5)
+        XCTAssertTrue(turn.log.isEmpty)
+        XCTAssertTrue(store.runs.isEmpty)
+        let completed = expectation(description: "CPU turn completed")
+        turn.onComplete = { _ in completed.fulfill() }
+        exit(15)
+        exit(15)
+        old.onEvent?(.genToken(.init(token: "stale", done: true)))
+        stale()
+        XCTAssertFalse(store.hasChatSession)
+        XCTAssertFalse(store.isChatTurnWaiting)
+        XCTAssertTrue(store.liveRun === turn)
+        await fulfillment(of: [completed], timeout: 5)
+        XCTAssertEqual(turn.status, .done)
+        XCTAssertEqual(turn.genText, "cpu")
+        XCTAssertEqual(turn.log, ["$ echo [private prompt]"])
+        XCTAssertEqual(store.runs.count, 1)
+    }
+
+    func testCPUCanCancelDuringLoadAndWhileExitIsStillMissing() throws {
+        let (store, model, _, _) = try fixture()
+        let old = try chatHandle()
+        store.chatUseGPU = true
+        store.installChatSession(old, for: store.chatConfig(for: model, environment: [:]), turn: nil)
+        let exit = try XCTUnwrap(old.onExit)
+        old.onExit = nil
+        let config = try cpuConfig(store, model)
+        XCTAssertTrue(store.isChatModelLoading)
+        let first = store.runGenerate(config, resolved: echoCPU)
+        let cancel = try XCTUnwrap(store.cancelChatSwitchAction)
+        cancel()
+        XCTAssertTrue(first.cancelled)
+        XCTAssertTrue(store.isClosingChat)
+        let retry = store.runGenerate(config, resolved: echoCPU)
+        cancel()
+        XCTAssertTrue(store.isChatTurnWaiting)
+        var calls = 0
+        retry.onComplete = { _ in calls += 1 }
+        store.stopJob()
+        exit(15)
+        XCTAssertTrue(retry.cancelled)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(store.jobsRunning, 0)
+        XCTAssertTrue(first.log.isEmpty && retry.log.isEmpty && store.runs.isEmpty)
+    }
+
+    func testCPUChecksFilesBeforeClosingAndAgainBeforeLaunching() throws {
+        for useAdapter in [false, true] {
+            let (store, model, adapter, file) = try fixture()
+            let old = try readyChat(store, model)
+            store.chatAdapter = useAdapter ? adapter : nil
+            let config = try cpuConfig(store, model)
+            let target = useAdapter ? file : model.path.appendingPathComponent("model.safetensors")
+            try FileManager.default.removeItem(at: target)
+            XCTAssertEqual(store.runGenerate(config, resolved: echoCPU).status, .failed)
+            XCTAssertTrue(store.isChatSessionWarm)
+            try Data([1]).write(to: target)
+            let turn = store.runGenerate(config, resolved: echoCPU)
+            XCTAssertTrue(store.isChatTurnWaiting)
+            var completions: [RunStatus] = []
+            turn.onComplete = { completions.append($0.status) }
+            try FileManager.default.removeItem(at: target)
+            old.onExit?(15)
+            old.onExit?(15)
+            XCTAssertEqual(completions, [.failed])
+            XCTAssertTrue(turn.failureReason?.contains(useAdapter ? file.lastPathComponent : model.name) == true)
+            XCTAssertTrue(turn.log.isEmpty && store.runs.isEmpty)
+            XCTAssertEqual(store.jobsRunning, 0)
+        }
+    }
+
+    func testCPURejectsAMissingOrUnusableExecutableWithoutClosingGPU() throws {
+        let (store, model, _, _) = try fixture()
+        let old = try readyChat(store, model)
+        defer { old.closeInput() }
+        let config = try cpuConfig(store, model)
+        let missing = model.path.appendingPathComponent("missing-tool")
+        let regular = model.path.appendingPathComponent("config.json")
+        for url in [missing, regular, model.path] {
+            let spec = LaunchSpec(executable: url, arguments: [])
+            let turn = store.runGenerate(config, resolved: spec)
+            XCTAssertEqual(turn.status, .failed)
+            XCTAssertEqual(turn.failureReason, "Couldn’t find generate_lora. Check LATTICE_BIN_DIR or build the CPU tool.")
+            XCTAssertTrue(store.isChatSessionWarm)
+            XCTAssertFalse(old.stopped)
+            XCTAssertNil(store.cancelChatSwitchAction)
+            XCTAssertTrue(turn.log.isEmpty && store.runs.isEmpty)
+            XCTAssertEqual(store.jobsRunning, 0)
+        }
+    }
+
+    func testCPUHandlesAnExecutableDisappearingBeforeDeferredLaunch() throws {
+        let (store, model, _, _) = try fixture()
+        let old = try readyChat(store, model)
+        let config = try cpuConfig(store, model)
+        let executable = model.path.appendingPathComponent("temporary-tool")
+        try FileManager.default.copyItem(at: echoCPU.executable, to: executable)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: executable.path))
+        let spec = LaunchSpec(executable: executable, arguments: [])
+        let turn = store.runGenerate(config, resolved: spec)
+        XCTAssertTrue(store.isChatTurnWaiting)
+        XCTAssertTrue(old.stopped)
+        try FileManager.default.removeItem(at: executable)
+        var completions: [RunStatus] = []
+        turn.onComplete = { completions.append($0.status) }
+        old.onExit?(15)
+        old.onExit?(15)
+        XCTAssertEqual(completions, [.failed])
+        XCTAssertFalse(store.hasChatSession)
+        XCTAssertFalse(store.isChatTurnWaiting)
+        XCTAssertTrue(store.runs.isEmpty)
+        XCTAssertEqual(store.jobsRunning, 0)
+    }
+
+    func testCPUPrefersTheSingleFileAndRechecksTheSelectedShards() throws {
+        let (store, model, _, _) = try fixture()
+        let old = try readyChat(store, model)
+        let config = try cpuConfig(store, model)
+        let single = model.path.appendingPathComponent("model.safetensors")
+        let shard = model.path.appendingPathComponent("part.safetensors")
+        let index = model.path.appendingPathComponent("model.safetensors.index.json")
+        try Data(#"{"weight_map":{"a":"part.safetensors"}}"#.utf8).write(to: index)
+        try Data([1]).write(to: shard)
+        try Data().write(to: single)
+        XCTAssertEqual(store.runGenerate(config, resolved: echoCPU).status, .failed)
+        XCTAssertTrue(store.isChatSessionWarm)
+        try FileManager.default.removeItem(at: single)
+        let turn = store.runGenerate(config, resolved: echoCPU)
+        XCTAssertTrue(store.isChatTurnWaiting)
+        try FileManager.default.removeItem(at: shard)
+        old.onExit?(15)
+        XCTAssertEqual(turn.status, .failed)
+        XCTAssertTrue(turn.log.isEmpty)
+    }
+
+    func testCPUWithoutAGPUSessionStartsImmediately() async throws {
+        let (store, model, _, _) = try fixture()
+        let config = try cpuConfig(store, model)
+        let turn = store.runGenerate(config, resolved: echoCPU)
+        let done = expectation(description: "direct CPU exit")
+        turn.onComplete = { _ in done.fulfill() }
+        XCTAssertFalse(turn.log.isEmpty)
+        XCTAssertNil(store.cancelChatSwitchAction)
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(turn.genText, "cpu")
+        XCTAssertEqual(turn.status, .done)
+    }
 }

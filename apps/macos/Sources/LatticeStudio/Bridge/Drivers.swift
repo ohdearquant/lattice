@@ -381,6 +381,19 @@ struct GenConfig {
         return nil
     }
 
+    var cpuModelError: String? {
+        guard let dir = modelDir else { return nil }
+        let single = dir.appendingPathComponent("model.safetensors")
+        // Like the CPU loader, prefer the single file even if an index is present.
+        let hasWeights = FileManager.default.fileExists(atPath: single.path)
+            ? (LatticeBridge.fileSize(single) ?? 0) > 0 : LatticeBridge.weightBytes(in: dir) != nil
+        guard hasWeights, LatticeBridge.isFile(dir.appendingPathComponent("config.json")),
+              LatticeBridge.isFile(dir.appendingPathComponent("tokenizer.json")) else {
+            return "Check the configuration, tokenizer and weights for \(dir.lastPathComponent)."
+        }
+        return nil
+    }
+
     var modelArgs: [String] {
         var a: [String] = []
         if let dir = modelDir {
@@ -819,7 +832,7 @@ extension AppStore {
     /// the turn bubble AT SEND TIME — this method never inspects or fabricates that label.
     @discardableResult
     @MainActor
-    func runGenerate(_ config: GenConfig) -> LiveRun {
+    func runGenerate(_ config: GenConfig, resolved: LaunchSpec? = nil) -> LiveRun {
         let binary: LatticeBinary = config.useGPU ? .chatMetal : .generateLora
         let modelName = config.modelDir?.lastPathComponent ?? config.model ?? binary.binName
         if let error = config.launchError(in: models) {
@@ -828,6 +841,7 @@ extension AppStore {
             run.failureReason = error
             return run
         }
-        return launch(binary, args: config.args, kind: .chat, model: modelName)
+        if let waiting = deferCPUChat(config, model: modelName, resolved: resolved) { return waiting }
+        return launch(binary, args: config.args, kind: .chat, model: modelName, resolved: resolved)
     }
 }

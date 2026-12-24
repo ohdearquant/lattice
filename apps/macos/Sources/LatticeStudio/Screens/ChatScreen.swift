@@ -244,7 +244,7 @@ struct ChatScreen: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 GatePill(exists ? .pass : .fail, label: exists ? "ON DISK" : "NOT FOUND")
-                                if store.isClosingChat && store.chatUseGPU {
+                                if store.isClosingChat {
                                     GatePill(.run, label: "CLOSING CHAT")
                                 } else if modelLoading {
                                     GatePill(.run, label: "LOADING MODEL")
@@ -267,7 +267,7 @@ struct ChatScreen: View {
                             }
                             // Explicit "what is in GPU memory right now" line — suppressed mid-load
                             // since the model is not actually resident until `ready` arrives.
-                            if store.isClosingChat && store.chatUseGPU {
+                            if store.isClosingChat {
                                 Text("Waiting for chat_metal to exit. If it stalls, check Activity Monitor.")
                                     .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -808,7 +808,7 @@ struct ChatScreen: View {
             if let cfg = turn.retryConfig {
                 transcriptIconButton("arrow.counterclockwise",
                                      active: false,
-                                     help: "Regenerate") {
+                                     help: cpuNotice(for: cfg) ?? "Regenerate") {
                     retryTurn(turn: turn, config: cfg)
                 }
                 .disabled(store.jobsRunning > 0)
@@ -835,9 +835,14 @@ struct ChatScreen: View {
         .help(help)
     }
 
+    private func cpuNotice(for config: GenConfig) -> String? {
+        guard !config.useGPU, store.hasChatSession else { return nil }
+        return store.isClosingChat ? "Retry on CPU after GPU Chat closes" : "Unload GPU model and retry on CPU"
+    }
+
     private func retryButton(_ turn: ChatTurn, _ cfg: GenConfig) -> some View {
         Button { retryTurn(turn: turn, config: cfg) } label: {
-            Label("Retry", systemImage: "arrow.clockwise")
+            Label(cpuNotice(for: cfg) ?? "Retry", systemImage: "arrow.clockwise")
                 .font(Theme.Fonts.caption)
         }
         .buttonStyle(LatticeSecondaryButtonStyle())
@@ -853,6 +858,13 @@ struct ChatScreen: View {
     private var composerBar: some View {
         VStack(spacing: 8) {
             weightsPicker
+            if !store.chatUseGPU, selectedModel != nil, store.hasChatSession, store.jobsRunning == 0 {
+                Text(store.isClosingChat ? "CPU messages will wait for GPU Chat to close."
+                                         : "Sending on CPU unloads the GPU model and keeps this conversation.")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             composerField
             composerFooter
         }
@@ -1008,7 +1020,7 @@ struct ChatScreen: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isGPU ? "GPU Metal (bf16 + Q4)" : "CPU bf16")
+        .help(isGPU ? "GPU Metal (bf16 + Q4)" : "CPU reads BF16 files and holds the weights in F32")
     }
 
     @ViewBuilder
