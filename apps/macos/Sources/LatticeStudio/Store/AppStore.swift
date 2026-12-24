@@ -157,6 +157,31 @@ final class AppStore {
     private var chatSessionArgs: [String] = []
     private var residentAdapter: AdapterInfo?
     private weak var sessionTurn: LiveRun?
+    private enum ChatPhase { case idle, loading, closing }
+    private var chatPhase = ChatPhase.idle
+    private let startChat: ([String]) throws -> RunHandle?
+
+    private struct ChatLaunch {
+        let id = UUID()
+        let config: GenConfig
+        let request: (turn: LiveRun, line: String)?
+    }
+    private var pendingChat: ChatLaunch?
+    var isClosingChat: Bool { chatPhase == .closing }
+    var isChatTurnWaiting: Bool { pendingChat?.request != nil }
+
+    var cancelChatSwitchAction: (() -> Void)? {
+        guard let id = pendingChat?.id else { return nil }
+        return { [weak self] in
+            guard let self, let next = self.pendingChat, next.id == id else { return }
+            self.pendingChat = nil
+            guard let turn = next.request?.turn, turn === self.liveRun, turn.isActive else { return }
+            self.chatUserStoppedTurnID = self.chatAwaitingTurnID
+            turn.cancelled = true
+            turn.status = .failed
+            turn.onComplete?(turn)
+        }
+    }
 
     func loadedForChat(_ model: ModelInfo?) -> Bool {
         guard let model else { return false }
@@ -173,7 +198,7 @@ final class AppStore {
         return { [weak self, weak session] in
             // A new turn or a different process may have started since the button appeared.
             guard let session, self?.idleChatSession === session else { return }
-            session.stop()
+            self?.closeChatSession()
         }
     }
 
@@ -191,7 +216,9 @@ final class AppStore {
     var residentWeights: String { residentAdapter?.name ?? "Base" }
 
     /// True when a warm chat_metal serve process is resident and holding the model in GPU memory.
-    var isChatSessionWarm: Bool { chatSessionHandle?.isRunning == true && chatSessionHandle?.stopped == false }
+    var isChatSessionWarm: Bool {
+        !isClosingChat && chatSessionHandle?.isRunning == true && chatSessionHandle?.stopped == false
+    }
 
     /// Display name of the model the warm chat serve process is currently holding in memory,
     /// or nil when no session is warm. Lets the UI state exactly which model is loaded rather
@@ -212,7 +239,7 @@ final class AppStore {
     /// True from the moment a serve process is spawned until it emits `ready` (model resident).
     /// The process is `isRunning` the instant it spawns, well before the weights finish loading,
     /// so this flag — not `isChatSessionWarm` — is what gates the honest LOADED state.
-    var isChatModelLoading: Bool = false
+    var isChatModelLoading: Bool { chatPhase == .loading }
     /// Last chat-session spawn error (nil when none). Surfaced by the Load button.
     var chatLoadError: String? = nil
 
@@ -276,7 +303,14 @@ final class AppStore {
         return [runHistoryNotice, ppl].compactMap { $0 }
     }
 
-    init(historyFolder: URL?, saveSession: Bool = true) {
+    init(historyFolder: URL?, saveSession: Bool = true,
+         startChat: @escaping ([String]) throws -> RunHandle? = { args in
+             guard let spec = LatticeBridge.launchSpec(.chatMetal, args: args) else { return nil }
+             let h = RunHandle()
+             try h.start(spec, recordLaunch: true)
+             return h
+         }) {
+        self.startChat = startChat
         self.saveSession = saveSession
         self.historyFolder = historyFolder
         guard saveSession else { return }
@@ -678,19 +712,7 @@ final class AppStore {
             run.appendLog("error: failed to encode request JSON")
             return run
         }
-        guard spawnChatSession(config, turn: run), let h = chatSessionHandle else {
-            run.status = .failed
-            run.failureReason = chatLoadError ?? "Couldn’t start chat."
-            return run
-        }
-        do {
-            try h.send(line: reqLine)
-        } catch {
-            sessionTurn = nil
-            h.stop()
-            run.status = .failed
-            run.failureReason = error.localizedDescription
-        }
+        launchChat(ChatLaunch(config: config, request: (run, reqLine)))
         return run
     }
 
@@ -702,41 +724,64 @@ final class AppStore {
     @MainActor
     func warmChatSession(_ config: GenConfig) {
         guard jobsRunning == 0 else { return }
-        _ = spawnChatSession(config, turn: nil)
+        launchChat(ChatLaunch(config: config, request: nil))
     }
 
-    /// Ensure a warm `chat_metal --json --serve` process exists for this model, tokenizer and adapter,
-    /// spawning one if needed and tearing down a session bound to a different model. Does NOT send a
-    /// request — shared by `runChatGPU` (which then sends) and `warmChatSession` (load-only).
-    /// Returns true when a live session is available; on failure sets `chatLoadError` and returns false.
-    @MainActor
-    private func spawnChatSession(_ config: GenConfig, turn: LiveRun?) -> Bool {
-        chatLoadError = config.launchError(in: models)
-        guard chatLoadError == nil else { return false }
+    private func closeChatSession() {
+        guard let h = chatSessionHandle, !isClosingChat else { return }
+        chatPhase = .closing
+        h.stop()
+        // A cargo launcher may exit while its child still waits for the next line.
+        h.closeInput()
+    }
 
-        // Tear down the existing session if the model, tokenizer or adapter has changed.
-        if isChatSessionWarm && matchesChatSession(config) {
+    /// Reuse or start a persistent chat_metal session for this model, tokenizer and adapter.
+    /// A replacement resumes here after the old session exits. A preload sends no request.
+    private func launchChat(_ next: ChatLaunch) {
+        let config = next.config
+        let turn = next.request?.turn
+        func fail(_ reason: String) {
+            chatLoadError = reason
+            guard let turn else { return }
+            turn.status = .failed
+            turn.failureReason = reason
+            turn.onComplete?(turn)
+        }
+
+        // An invalid retarget must not resurrect an older preload.
+        pendingChat = nil
+        if let error = config.launchError(in: models) { return fail(error) }
+        chatLoadError = nil
+        let h: RunHandle
+        if let current = chatSessionHandle {
+            // Tear down the existing session if the model, tokenizer or adapter has changed.
+            guard isChatSessionWarm, matchesChatSession(config) else {
+                // terminate() only signals. Even an exited process may still have a pending callback.
+                pendingChat = next
+                closeChatSession()
+                return
+            }
+            h = current
             sessionTurn = turn
-            return true
+        } else {
+            do {
+                guard let started = try startChat(["--json", "--serve"] + config.modelArgs) else {
+                    return fail("could not resolve `chat_metal` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR.")
+                }
+                h = started
+            } catch {
+                return fail("launch failed: \(error.localizedDescription)")
+            }
+            installChatSession(h, for: config, turn: turn)
         }
-        chatSessionHandle?.stop()
-        chatSessionHandle = nil
-        sessionTurn = nil
-        isChatModelLoading = false
-        guard let spec = LatticeBridge.launchSpec(.chatMetal, args: ["--json", "--serve"] + config.modelArgs) else {
-            chatLoadError = "could not resolve `chat_metal` — no prebuilt binary and no cargo fallback. Run `make build` in the lattice repo, or set LATTICE_BIN_DIR."
-            return false
-        }
-
-        let h = RunHandle()
+        guard let request = next.request else { return }
         do {
-            try h.start(spec, recordLaunch: true)
+            try h.send(line: request.line)
         } catch {
-            chatLoadError = "launch failed: \(error.localizedDescription)"
-            return false
+            sessionTurn = nil
+            closeChatSession()
+            fail(error.localizedDescription)
         }
-        installChatSession(h, for: config, turn: turn)
-        return true
     }
 
     func matchesChatSession(_ config: GenConfig) -> Bool {
@@ -750,13 +795,13 @@ final class AppStore {
         sessionTurn = turn
         // A spawn means the weights load now; surface that as model-loading so the UI shows
         // the same LOADING state whether the user pressed Load first or sent a cold message.
-        isChatModelLoading = true
+        chatPhase = .loading
         h.onEvent = { [weak self, weak h] ev in
-            guard let self, let h, self.chatSessionHandle === h, !h.stopped else { return }
+            guard let self, let h, self.chatSessionHandle === h, !h.stopped, !self.isClosingChat else { return }
             // `ready` fires once when the weights finish loading. Clear the loading flag even
             // when no generation turn is in flight (the Load button warms with no request).
             if case .ready = ev {
-                self.isChatModelLoading = false
+                self.chatPhase = .idle
                 return
             }
             // Route generation events to the current chat LiveRun only while it is in flight.
@@ -777,22 +822,31 @@ final class AppStore {
             self.finish(lr, code: code)
         }
         h.onExit = { [weak self, weak h] code in
-            // Identity guard: a superseded session (model switch) exits asynchronously AFTER its
-            // replacement is already installed. Without this check, the old session's exit would
-            // clobber the new chatSessionHandle, mark the new (running) turn .failed, and drop the
-            // freshly-warmed model. Only act when this handle is still the current session.
+            // Identity guard: a stale or repeated exit must never clear a replacement
+            // session or fail its active turn. Only the current handle can release a pending
+            // launch, even if the user has switched back to the original model.
             guard let self, let h, self.chatSessionHandle === h else { return }
+            let unexpected = !self.isClosingChat && !h.stopped && code != 0
             let name = self.residentAdapter?.weightFile?.lastPathComponent ?? self.chatSessionModelPath
             self.chatSessionHandle = nil
             self.chatSessionArgs = []
             self.residentAdapter = nil
-            self.isChatModelLoading = false
+            self.chatPhase = .idle
             // Resolve any in-flight turn when the session exits unexpectedly.
             let turn = self.sessionTurn
             self.sessionTurn = nil
-            if let turn, turn.isActive {
+            if let next = self.pendingChat {
+                self.pendingChat = nil
+                if let pending = next.request?.turn {
+                    guard pending === self.liveRun, pending.isActive, !pending.cancelled else { return }
+                } else if self.jobsRunning != 0 {
+                    self.chatLoadError = "Finish the current job before loading a model."
+                    return
+                }
+                self.launchChat(next)
+            } else if let turn, turn.isActive {
                 self.finish(turn, code: code == 0 ? 1 : code)
-            } else if !h.stopped && code != 0 {
+            } else if unexpected {
                 self.chatLoadError = "Couldn’t load \(name). Check the model and weights."
             }
         }
@@ -811,15 +865,20 @@ final class AppStore {
     }
     func stopJob() {
         guard let run = liveRun, run.isActive, !run.finalizing else { return }
+        if pendingChat?.request?.turn === run {
+            cancelChatSwitchAction?()
+            return
+        }
         run.cancelled = true
         handle?.stop()
     }
 
     func stopRun() {
         stopJob()
+        cancelChatSwitchAction?()
         // Stop the chat GPU session so the model unloads from GPU memory.
         // The next GPU chat send will respawn it — one reload per explicit Stop only.
-        chatSessionHandle?.stop()
+        closeChatSession()
     }
 
     func liveRun(matching kinds: Set<RunKind>) -> LiveRun? {

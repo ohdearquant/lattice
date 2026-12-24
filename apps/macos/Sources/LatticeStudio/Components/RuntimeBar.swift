@@ -42,7 +42,7 @@ struct LatticeMark: Shape {
 struct ResidentPill: View {
     @Bindable var store: AppStore
     var body: some View {
-        let loading = store.isChatModelLoading
+        let loading = store.isChatModelLoading || store.isClosingChat
         let name = loading ? nil : store.chatWarmModelName
         let diskSize = store.residentModel.map { model in
             let gb = Double(model.sizeBytes) / 1_000_000_000
@@ -68,6 +68,16 @@ struct ResidentPill: View {
                     }
                     .buttonStyle(.plain)
                     .help("Unload this model from Chat and keep the conversation")
+                }
+            } else if store.isClosingChat {
+                Text("Closing Chat…").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textSecondary)
+                    .help("Waiting for chat_metal to exit. If it stalls, check Activity Monitor.")
+                if let cancel = store.cancelChatSwitchAction {
+                    Button("Cancel", action: cancel)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.Palette.signal)
+                        .accessibilityLabel("Cancel pending Chat switch")
+                        .help("Cancel the pending load or message")
                 }
             } else if loading {
                 Text("loading…").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textSecondary)
