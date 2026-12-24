@@ -11,12 +11,11 @@ pub(crate) enum QuantFormat {
 }
 
 impl QuantFormat {
-    fn from_env() -> Option<Self> {
-        match std::env::var("LATTICE_QUANT_FORMAT")
-            .ok()?
-            .to_uppercase()
-            .as_str()
-        {
+    fn selected(cfg: &Qwen35Config, setting: Option<&std::ffi::OsStr>) -> Option<Self> {
+        let Some(value) = setting else {
+            return Some(Self::from_model_size(cfg));
+        };
+        match value.to_str()?.to_uppercase().as_str() {
             "Q8_0" | "Q8" => Some(QuantFormat::Q8_0),
             "Q4_0" | "Q4" => Some(QuantFormat::Q4_0),
             _ => None,
@@ -36,11 +35,20 @@ impl QuantFormat {
         }
     }
 
+    fn from_env(cfg: &Qwen35Config) -> Option<Self> {
+        Self::selected(cfg, std::env::var_os("LATTICE_QUANT_FORMAT").as_deref())
+    }
+
     fn resolve(cfg: &Qwen35Config) -> Self {
-        if let Some(env_fmt) = Self::from_env() {
-            return env_fmt;
-        }
-        Self::from_model_size(cfg)
+        Self::from_env(cfg).unwrap_or_else(|| Self::from_model_size(cfg))
+    }
+}
+
+#[cfg(feature = "serving-support")]
+impl Qwen35Model {
+    pub(crate) fn uploads_q8(cfg: &Qwen35Config) -> bool {
+        // An unrecognized override keeps the old staging policy even if upload defaults to Q8.
+        QuantFormat::from_env(cfg) == Some(QuantFormat::Q8_0)
     }
 }
 
@@ -1113,4 +1121,21 @@ impl MetalQwen35State {
         }
         self.use_gdn_chunked = enabled;
     }
+}
+
+#[test]
+fn staging_quant_format_distinguishes_forced_q4_from_automatic_q8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let cfg = Qwen35Config::qwen35_0_8b();
+    let format = |value| QuantFormat::selected(&cfg, value);
+    assert_eq!(format(None), Some(QuantFormat::Q8_0));
+    for name in ["Q8", "q8_0"] {
+        assert_eq!(format(Some(OsStr::new(name))), Some(QuantFormat::Q8_0));
+    }
+    for name in ["Q4_0", "q4"] {
+        assert_eq!(format(Some(OsStr::new(name))), Some(QuantFormat::Q4_0));
+    }
+    assert_eq!(format(Some(OsStr::new("unknown"))), None);
+    assert_eq!(format(Some(OsStr::from_bytes(&[0xff]))), None);
 }
