@@ -147,6 +147,11 @@ test = true
 name = "bench_systemone_scoring"
 test = true
 
+# Compare F32 and BF16 staging in the Metal worker.
+[[example]]
+name = "bench_systemone_evidence"
+required-features = ["f16", "metal-gpu", "bench-internals"]
+
 # /v1/systemone Metal scoring through the serving worker: one N-row request
 # against N one-row requests (LATTICE_MODEL_DIR, BENCH_REQUESTS). Without
 # f16, metal-gpu and bench-internals it prints SKIP and exits non-zero.

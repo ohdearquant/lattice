@@ -51,6 +51,12 @@ pub(super) const CONSTRUCTION_EXEMPTIONS: &[ConstructionExemption] = &[
     },
     ConstructionExemption {
         package: "../serve",
+        site: "example:bench_systemone_evidence:examples/bench_systemone_evidence.rs=>examples/bench_systemone_evidence.rs::run_metal::MetalQwen35State::from_staged_model()#1",
+        recorded_position: "examples/bench_systemone_evidence.rs:90:51",
+        reason: "run_metal constructs the state inside the worker loader closure; the shared lock is acquired on the worker thread before construction by bench_support::spawn_with_measurement_lock, so no caller-side lexical binding encloses this site",
+    },
+    ConstructionExemption {
+        package: "../serve",
         site: "example:bench_systemone_metal:examples/bench_systemone_metal.rs=>examples/bench_systemone_metal.rs::run_metal::MetalQwen35State::new()#1",
         recorded_position: "examples/bench_systemone_metal.rs:287:51",
         reason: "run_metal constructs the state inside the worker loader closure; the shared lock is acquired on the worker thread before construction by bench_support::spawn_with_measurement_lock, so no caller-side lexical binding encloses this site",

@@ -465,6 +465,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_q8_prefill.rs"),
     (".", "examples/bench_quality.rs"),
     ("../serve", "examples/bench_serve_prepare.rs"),
+    ("../serve", "examples/bench_systemone_evidence.rs"),
     ("../serve", "examples/bench_systemone_metal.rs"),
     (".", "examples/bench_simdgroup.rs"),
     (".", "examples/bench_stability.rs"),
