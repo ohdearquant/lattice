@@ -12,6 +12,11 @@ use crate::attention::gdn_fused::gated_delta_net_step_fused;
 use lattice_compute::attention::gated::apply_sigmoid_gate;
 use lattice_compute::forward::cpu::{elementwise_mul, silu_inplace};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FORWARD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Qwen35Model {
     /// Single-token forward pass. Writes logits into scratch.logits.
     ///
@@ -28,6 +33,8 @@ impl Qwen35Model {
         kv_cache: &mut KvCache,
         scratch: &mut ForwardScratch,
     ) {
+        #[cfg(test)]
+        FORWARD_STEPS.set(FORWARD_STEPS.get() + 1);
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
 
