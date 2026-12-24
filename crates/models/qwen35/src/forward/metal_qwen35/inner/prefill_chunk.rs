@@ -32,7 +32,15 @@ impl MetalQwen35State {
     /// state mutation instead of panicking mid-encode after earlier layers'
     /// GDN/KV work has already been recorded (or, for schedulers that split
     /// encoding across multiple command buffers, already committed to the GPU).
-    fn assert_batched_prefill_dense_only(&self) {
+    /// Reject an overflowing or out-of-window range here too, before indexing the RoPE tables.
+    fn assert_prefill_chunk(&self, start_pos: usize, n: usize) {
+        let max_cache_len = self.session.kv_cache.max_cache_len;
+        assert!(
+            start_pos
+                .checked_add(n)
+                .is_some_and(|end| end <= max_cache_len),
+            "prefill chunk start_pos={start_pos} + n={n} exceeds max_cache_len {max_cache_len}"
+        );
         assert!(
             !self.engine.has_moe_layer,
             "batched prefill does not support MoE layers (M>1 GEMM path); \
@@ -123,12 +131,7 @@ impl MetalQwen35State {
             "forward_prefill_batched_chunk: n={n} exceeds max_prefill={}",
             self.session.max_prefill
         );
-        assert!(
-            start_pos + n <= self.session.kv_cache.max_cache_len,
-            "prefill chunk start_pos={start_pos} + n={n} exceeds max_cache_len {}",
-            self.session.kv_cache.max_cache_len
-        );
-        self.assert_batched_prefill_dense_only();
+        self.assert_prefill_chunk(start_pos, n);
         let cfg = self.engine.config.clone();
         let m = n as u32;
         let hidden = cfg.hidden_size;
@@ -520,12 +523,7 @@ impl MetalQwen35State {
             "forward_prefill_chunk_gdn_isolated: n={n} exceeds max_prefill={}",
             self.session.max_prefill
         );
-        assert!(
-            start_pos + n <= self.session.kv_cache.max_cache_len,
-            "prefill chunk start_pos={start_pos} + n={n} exceeds max_cache_len {}",
-            self.session.kv_cache.max_cache_len
-        );
-        self.assert_batched_prefill_dense_only();
+        self.assert_prefill_chunk(start_pos, n);
         let cfg = self.engine.config.clone();
         let m = n as u32;
         let hidden = cfg.hidden_size;

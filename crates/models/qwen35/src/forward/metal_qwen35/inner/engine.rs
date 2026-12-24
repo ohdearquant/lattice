@@ -386,10 +386,15 @@ impl MetalQwen35Engine {
     ///
     /// `max_cache_len` is NOT accepted here; pass it to `new_session` instead.
     pub fn new(weights: &ModelWeights, cfg: &Qwen35Config) -> Result<Self, String> {
-        Self::upload(CpuUpload::Borrowed(weights), cfg)
+        let window = cfg.max_position_embeddings;
+        Self::upload(CpuUpload::Borrowed(weights), cfg, window)
     }
 
-    fn upload(mut source: CpuUpload<'_>, cfg: &Qwen35Config) -> Result<Self, String> {
+    fn upload(
+        mut source: CpuUpload<'_>,
+        cfg: &Qwen35Config,
+        window: usize,
+    ) -> Result<Self, String> {
         let device = Device::system_default().ok_or_else(|| "No Metal device found".to_string())?;
 
         tracing::info!(
@@ -741,8 +746,13 @@ impl MetalQwen35Engine {
             && cfg.tie_word_embeddings
             && weights.lm_head.is_none()
             && !cfg.is_moe();
+        let mut rope_max = cfg.max_position_embeddings;
         let (embed_tokens, head) = match source.embedding(tied_q8) {
             Cow::Owned(WeightMatrix::Bf16(words)) if tied_q8 => {
+                // Only the consuming constructor knows the session window at upload.
+                if (1..rope_max).contains(&window) {
+                    rope_max = window;
+                }
                 buffers::owned_bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?
             }
             Cow::Borrowed(WeightMatrix::Bf16(words)) if tied_q8 => {
@@ -771,11 +781,7 @@ impl MetalQwen35Engine {
         // Final norm: f32 (small, precision-sensitive)
         let final_norm = make_buffer(&device, &source.into_final_norm(), "final_norm");
 
-        // Build RoPE tables for partial interleaved rotation (f32).
-        // Engine does not know the session cache length; size to max_position_embeddings.
-        let rope_dim = cfg.rope_dim();
-        let rope_max = cfg.max_position_embeddings;
-        let (cos_data, sin_data) = build_rope_interleaved(rope_dim, rope_max, cfg.rope_theta);
+        let (cos_data, sin_data) = build_rope_interleaved(cfg.rope_dim(), rope_max, cfg.rope_theta);
         let rope_cos = make_buffer(&device, &cos_data, "rope_cos");
         let rope_sin = make_buffer(&device, &sin_data, "rope_sin");
 
@@ -825,6 +831,11 @@ impl MetalQwen35Engine {
             ));
         }
         let cfg = &self.config;
+        let bytes = self.rope_cos.length().min(self.rope_sin.length());
+        let pairs = max_cache_len.checked_mul(cfg.rope_dim() / 2);
+        if pairs.is_none_or(|n| n as u64 > bytes / std::mem::size_of::<f32>() as u64) {
+            return Err("new_session: window exceeds uploaded RoPE tables".into());
+        }
         let device = &self.device;
         let hidden = cfg.hidden_size;
         let q_dim = cfg.full_q_dim();
@@ -1037,7 +1048,7 @@ impl MetalQwen35State {
             let staged = model;
             (staged.weights, staged.config)
         };
-        let engine = MetalQwen35Engine::upload(CpuUpload::Owned(weights), &cfg)?;
+        let engine = MetalQwen35Engine::upload(CpuUpload::Owned(weights), &cfg, max_cache_len)?;
         Self::with_engine(engine, max_cache_len)
     }
 

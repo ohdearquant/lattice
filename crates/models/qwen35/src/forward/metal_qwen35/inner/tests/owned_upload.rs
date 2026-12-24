@@ -68,6 +68,28 @@ fn scores(state: &mut MetalQwen35State) -> Vec<u32> {
     words
 }
 
+fn edge_logits(state: &mut MetalQwen35State) -> Vec<u32> {
+    state.reset_state();
+    assert!(state.try_forward_prefill(&[3; 33]).is_err());
+    let mut logits = state.try_forward_prefill(&[3; 32]).unwrap();
+    state.reset_state();
+    assert_eq!(state.try_forward_prefill(&[3; 31]).unwrap().len(), 32);
+    assert!(matches!(
+        state.verify_tokens_batch_gemm(&[3, 3], 31),
+        Err(lattice_inference_core::InferenceError::InvalidInput(msg)) if msg.contains("reaches position 32")
+    ));
+    logits.extend(state.try_forward_step(3, 31).unwrap());
+    assert!(state.try_forward_step(3, 32).is_err());
+    assert_eq!(state.session.kv_cache.seq_len, 32);
+    assert_eq!(logits.len(), 64);
+    assert!(logits.iter().all(|v| v.is_finite()));
+    logits.into_iter().map(f32::to_bits).collect()
+}
+
+fn rope_bytes(state: &MetalQwen35State) -> [Vec<u8>; 2] {
+    [&state.engine.rope_cos, &state.engine.rope_sin].map(snapshot_shared_bytes)
+}
+
 #[test]
 fn owned_and_borrowed_uploads_match_for_both_tables() {
     let _gpu = gpu_test_lock();
@@ -82,7 +104,12 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
         }
         let mut borrowed = MetalQwen35State::new(&weights, &config, 32).unwrap();
         assert!(borrowed.engine.embed_tokens.owned_words().is_none());
+        let full = config.max_position_embeddings;
+        let stride = config.rope_dim() / 2 * std::mem::size_of::<f32>();
+        let tables = rope_bytes(&borrowed);
+        assert!(tables.iter().all(|v| v.len() == full * stride));
         let expected = scores(&mut borrowed);
+        let edge = edge_logits(&mut borrowed);
         drop(borrowed);
         let allocation = |words: &Vec<u16>| (words.as_ptr(), words.len(), words.capacity());
         let original = match &weights.embed_tokens {
@@ -91,6 +118,21 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
         };
         assert_eq!(weights.layers.len(), 4);
         let mut state = staged(config, weights);
+        let bounded = compact && state.engine.quant_format == QuantFormat::Q8_0;
+        assert_eq!(state.engine.config.max_position_embeddings, full);
+        assert!(matches!(
+            state.try_forward_step(3, 32),
+            Err(lattice_inference_core::InferenceError::InvalidInput(msg)) if msg.contains("position 32 exceeds max position 31")
+        ));
+        assert_eq!(state.session.kv_cache.seq_len, 0);
+        match state.engine.new_session(33) {
+            Err(msg) => assert!(bounded && msg.contains("RoPE"), "{msg}"),
+            Ok(_) => assert!(!bounded, "admitted RoPE position 32"),
+        }
+        let bytes = if bounded { 32 } else { full } * stride;
+        for (got, reference) in rope_bytes(&state).into_iter().zip(tables) {
+            assert_eq!(got.as_slice(), &reference[..bytes]);
+        }
         let reused = state.engine.embed_tokens.owned_words().map(allocation);
         assert_eq!(
             reused,
@@ -113,6 +155,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
             state.engine.embed_tokens.owned_words().map(allocation),
             reused
         );
+        assert_eq!(edge, edge_logits(&mut state));
     }
 }
 
