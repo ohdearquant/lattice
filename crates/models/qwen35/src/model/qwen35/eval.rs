@@ -190,18 +190,11 @@ impl Qwen35Model {
 
         let mut nlls = Vec::with_capacity(tokens.len() - 1);
 
-        for (pos, &token_id) in tokens.iter().enumerate() {
-            self.forward_step(token_id, pos, &mut gdn_states, &mut kv_cache, &mut scratch);
-
-            if pos + 1 < tokens.len() {
-                let next = tokens[pos + 1] as usize;
-                let nll = log_softmax_nll(&scratch.logits[..cfg.vocab_size], next);
-                nlls.push(nll);
-            }
-
-            if pos < tokens.len() - 1 {
-                kv_cache.seq_len += 1;
-            }
+        for (pos, pair) in tokens.windows(2).enumerate() {
+            self.forward_step(pair[0], pos, &mut gdn_states, &mut kv_cache, &mut scratch);
+            let next = pair[1] as usize;
+            nlls.push(log_softmax_nll(&scratch.logits[..cfg.vocab_size], next));
+            kv_cache.seq_len += 1;
         }
 
         Ok(nlls)
