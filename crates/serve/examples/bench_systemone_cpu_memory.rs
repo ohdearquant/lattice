@@ -1,12 +1,17 @@
 //! In-process CPU prefixes of a System One request. The runner measures each process at exit.
 //! Set BENCH_CPU_WEIGHT_STORE=f32|bf16 and BENCH_STOP_AFTER=labels|load|ready|first|stop.
+//! With stop, BENCH_SHARED_CASE=suffix|suffix-large|prefix|suffix-cold|prefix-cold
+//! submits synthetic token rows directly to the CPU serving handle. Cold skips
+//! the independent primer. Each row prints three raw f32 logits as ordered hex bits.
 //! Pass --model-dir PATH for the pinned, immutable decider-0.8b directory.
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::DefaultBodyLimit;
 use axum::http::{Request, StatusCode};
 use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use lattice_serve::serve::{REQUEST_BODY_LIMIT_BYTES, lora, systemone::http};
+use lattice_serve::serving_host::ServingHandle;
 use lattice_serve::serving_provider::{self as provider, LatticeOpenOptions, ServingEntry};
+use lattice_serve::serving_worker::ScoreRow;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
@@ -103,12 +108,104 @@ async fn request(app: &axum::Router, phase: &str) -> Result<Bytes> {
     Ok(bytes)
 }
 
+struct Replay {
+    primer: usize,
+    prefix: usize,
+    tails: Vec<usize>,
+}
+
+impl Replay {
+    fn parse(case: &str) -> Result<Self> {
+        // The interior lengths distribute the remaining tokens evenly.
+        let suffix = |primer| Self {
+            primer,
+            prefix: 538,
+            tails: [&[181][..], &[390; 9], &[391; 21], &[6466]].concat(),
+        };
+        let prefix = |primer| Self {
+            primer,
+            prefix: 6331,
+            tails: [&[64][..], &[70; 12], &[71; 3], &[83]].concat(),
+        };
+        Ok(match case {
+            "suffix" => suffix(912),
+            "suffix-large" => suffix(4863),
+            "suffix-cold" => suffix(0),
+            "prefix" => prefix(1880),
+            "prefix-cold" => prefix(0),
+            _ => return Err("unknown BENCH_SHARED_CASE".into()),
+        })
+    }
+}
+
+fn synthetic_rows(prefix: usize, tails: &[usize]) -> Vec<ScoreRow> {
+    tails
+        .iter()
+        .enumerate()
+        .map(|(row, &length)| {
+            let ids = (0..prefix + length)
+                .map(|i| {
+                    let offset = if i < prefix { 0 } else { row * 127 };
+                    ((i * 31 + offset + 5) % 32768) as u32
+                })
+                .collect();
+            ScoreRow {
+                ids,
+                labels: vec![32, 33, 34],
+            }
+        })
+        .collect()
+}
+
+async fn score_rows(model: &ServingHandle, phase: &str, rows: Vec<ScoreRow>) -> Result<()> {
+    use std::fmt::Write as _;
+
+    let mut input = Sha256::new();
+    for row in &rows {
+        input.update((row.ids.len() as u64).to_le_bytes());
+        for token in row.ids.iter().chain(&row.labels) {
+            input.update(token.to_le_bytes());
+        }
+    }
+    let count = rows.len();
+    let start = Instant::now();
+    let scores = model
+        .submit_score(rows, Some(Duration::from_secs(300)))
+        .map_err(|e| format!("score admission failed: {e:?}"))?
+        .await?
+        .map_err(|e| format!("scoring failed: {e:?}"))?;
+    let elapsed = start.elapsed().as_nanos();
+    if count == 0
+        || scores.len() != count
+        || scores
+            .iter()
+            .any(|row| row.len() != 3 || row.iter().any(|x| !x.is_finite()))
+    {
+        return Err("unexpected synthetic scores".into());
+    }
+    let mut bits = String::with_capacity(24 * count);
+    for value in scores.iter().flatten() {
+        write!(bits, "{:08x}", value.to_bits())?;
+    }
+    println!(
+        "SVC_ROWS phase={phase} rows={count} elapsed_ns={elapsed} input={:x} bits={bits}",
+        input.finalize()
+    );
+    Ok(())
+}
+
 struct Owners {
     labels: std::sync::Weak<http::DeciderServing>,
     admission: std::sync::Weak<Semaphore>,
 }
 
-async fn run(dir: &Path, store: CpuWeightStore, through: &str, start: Instant) -> Result<Owners> {
+async fn run(
+    dir: &Path,
+    store: CpuWeightStore,
+    through: &str,
+    replay: Option<Replay>,
+    start: Instant,
+) -> Result<Owners> {
     let selected = provider::select(provider::inspect_checkpoint(dir), ServingEntry::Lattice)
         .map_err(|error| error.message())?
         .with_lattice_reasoning_budget(0)?;
@@ -161,6 +258,18 @@ async fn run(dir: &Path, store: CpuWeightStore, through: &str, start: Instant) -
     if provider::plan_pooled_embeddings(dir)?.load().is_ok() {
         return Err("unexpected pooled embedder".into());
     }
+    if let Some(replay) = replay {
+        if replay.primer != 0 {
+            score_rows(&model, "primer", synthetic_rows(0, &[replay.primer])).await?;
+        }
+        score_rows(
+            &model,
+            "shared",
+            synthetic_rows(replay.prefix, &replay.tails),
+        )
+        .await?;
+        return Ok(owners);
+    }
     let app = http::router(model, decider).layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES));
     println!(
         "SVC_READY embedded=false from_start_ns={}",
@@ -188,6 +297,15 @@ fn main() -> Result<()> {
     ) {
         return Err("BENCH_STOP_AFTER must be labels, load, ready, first or stop".into());
     }
+    let (replay, input) = match std::env::var("BENCH_SHARED_CASE") {
+        Ok(case) if through == "stop" => (Some(Replay::parse(&case)?), format!("shared={case}")),
+        Ok(_) => return Err("BENCH_SHARED_CASE requires BENCH_STOP_AFTER=stop".into()),
+        Err(std::env::VarError::NotPresent) => (
+            None,
+            format!("request={:x}", Sha256::digest(REQUEST.as_bytes())),
+        ),
+        Err(e) => return Err(e.into()),
+    };
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [flag, path] = args.as_slice() else {
         return Err("expected --model-dir PATH".into());
@@ -199,13 +317,12 @@ fn main() -> Result<()> {
     let checking = Instant::now();
     check(dir)?;
     println!(
-        "SVC_CHECK through={through} store={store} revision=a0a01d6f8135298f400a8c856b355793012ae971 request={:x} check_ns={}",
-        Sha256::digest(REQUEST.as_bytes()),
+        "SVC_CHECK through={through} store={store} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
         checking.elapsed().as_nanos()
     );
     let start = Instant::now();
     let runtime = tokio::runtime::Runtime::new()?;
-    let owners = runtime.block_on(run(dir, store, &through, start))?;
+    let owners = runtime.block_on(run(dir, store, &through, replay, start))?;
     drop(runtime);
     if owners.labels.upgrade().is_some() || owners.admission.upgrade().is_some() {
         return Err("live System One owner after shutdown".into());
@@ -215,4 +332,35 @@ fn main() -> Result<()> {
         start.elapsed().as_nanos()
     );
     Ok(())
+}
+
+#[test]
+fn synthetic_cases_preserve_full_lengths_and_the_shared_prefix() {
+    use lattice_inference::model::qwen35::shared_scoring_prefix_len;
+
+    for (name, primer, expected) in [
+        ("suffix", 912, (32, 719, 7004, 35584, 538)),
+        ("suffix-large", 4863, (32, 719, 7004, 35584, 538)),
+        ("suffix-cold", 0, (32, 719, 7004, 35584, 538)),
+        ("prefix", 1880, (17, 6395, 6414, 108827, 6331)),
+        ("prefix-cold", 0, (17, 6395, 6414, 108827, 6331)),
+    ] {
+        let case = Replay::parse(name).unwrap();
+        assert_eq!(case.primer, primer);
+        let rows = synthetic_rows(case.prefix, &case.tails);
+        let pairs: Vec<_> = rows
+            .iter()
+            .map(|r| (r.ids.as_slice(), r.labels.as_slice()))
+            .collect();
+        let lens = rows.iter().map(|r| r.ids.len());
+        let shape = (
+            rows.len(),
+            lens.clone().min().unwrap(),
+            lens.clone().max().unwrap(),
+            lens.sum::<usize>(),
+            shared_scoring_prefix_len(&pairs),
+        );
+        assert_eq!(shape, expected, "{name}");
+    }
+    assert!(Replay::parse("").is_err());
 }
