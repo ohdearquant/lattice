@@ -178,6 +178,7 @@ final class ServeController {
 
     var launchCommand: String? { handle?.liveCommand }
     var isRunning: Bool { handle?.isRunning == true }
+    var runningPID: Int32? { isRunning ? handle?.pid : nil }
     var endpoint: String { "http://127.0.0.1:\(port)/v1" }
 
     /// Launch the daemon for `model`. Invalid model choices leave an existing server running.

@@ -90,6 +90,58 @@ private class LocalProtocol: URLProtocol {
         }
     }
 
+    func testStudioMemoryCountsCurrentOnceAndKeepsPeaksSeparate() {
+        let gib: UInt64 = 1 << 30
+        var reads: [Int32] = []
+        let snapshot = StudioMemory([("Studio", 1), ("Chat", 2), ("Job", 3), ("Serve", 4),
+                                     ("Duplicate", 2), ("Stopped", nil), ("Invalid", 0)]) { pid in
+            reads.append(pid)
+            switch pid {
+            case 1: return (gib / 4, gib)
+            case 2: return (3 * gib / 2, 4 * gib)
+            case 3: return (gib, 0)
+            default: return (2 * gib, gib)
+            }
+        }
+        XCTAssertEqual(reads, [1, 2, 3, 4])
+        XCTAssertEqual(snapshot.rows.map(\.id), ["Studio", "Chat", "Job", "Serve"])
+        XCTAssertEqual(snapshot.rows.map(\.currentGiB), [0.25, 1.5, 1, 2])
+        XCTAssertEqual(snapshot.rows.map(\.peakGiB), [1, 4, nil, nil])
+        XCTAssertEqual(snapshot.currentGiB, 4.75)
+    }
+
+    func testStudioMemoryDoesNotReportAPartialTotal() {
+        let partial = StudioMemory([("Studio", 1), ("Chat", 2)]) { $0 == 1 ? (1024, 2048) : nil }
+        XCTAssertNil(partial.currentGiB)
+        XCTAssertNotNil(partial.rows.first?.currentGiB)
+        XCTAssertEqual(partial.rows.last?.id, "Chat")
+        XCTAssertNil(partial.rows.last?.currentGiB)
+        XCTAssertNil(partial.rows.last?.peakGiB)
+        XCTAssertNil(StudioMemory().currentGiB)
+    }
+
+    func testStudioMemoryTracksLiveChatAndServeIndependently() throws {
+        let store = AppStore(restoringSession: false)
+        let chat = RunHandle(), server = RunHandle()
+        let serve = daemon(server)
+        store.serve = serve
+        XCTAssertNil(serve.runningPID)
+        XCTAssertTrue(serve.start(model: base))
+        defer { serve.stop() }
+        XCTAssertEqual(serve.runningPID, server.pid)
+        try chat.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        defer { chat.closeInput() }
+        store.installChatSession(chat, for: store.chatConfig(for: base, environment: [:]), turn: nil)
+        let both = store.computeMemoryUsage()
+        XCTAssertEqual(both.rows.map(\.id), ["Studio", "Chat", "Serve"])
+        XCTAssertGreaterThan(try XCTUnwrap(both.rows.first?.currentGiB), 0)
+        serve.stop()
+        XCTAssertNil(serve.runningPID)
+        XCTAssertEqual(store.computeMemoryUsage().rows.map(\.id), ["Studio", "Chat"])
+        chat.onExit?(0)
+        XCTAssertEqual(store.computeMemoryUsage().rows.map(\.id), ["Studio"])
+    }
+
     private func encoder(_ name: String) -> ModelInfo {
         ModelInfo(name: name, path: URL(fileURLWithPath: "/tmp/" + name), format: .embedding,
                   dtype: "F32", sizeBytes: 1, fileCount: 2, hasTokenizer: true, isEmbedding: true)

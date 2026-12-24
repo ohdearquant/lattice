@@ -837,12 +837,7 @@ final class AppStore {
         if liveRun?.kind == .chat, liveRun?.status == .running { stopRun() }
     }
 
-    /// Live unified-memory readout, refreshed every second by `startMemoryMonitor()` so the
-    /// value tracks model load and OS page eviction in real time. As a bare computed property
-    /// it only re-read when an @Observable dependency changed, so the readout stayed frozen
-    /// between runs and only jumped when a turn finished. This stored snapshot fixes that.
-    private(set) var memoryUsage: (usedGB: Double, totalGB: Double) = (0, 0)
-
+    private(set) var memoryUsage = StudioMemory()
     private var memoryTimer: Timer?
 
     /// Begin the 1 Hz memory monitor. Idempotent; safe to call repeatedly from onAppear.
@@ -862,36 +857,55 @@ final class AppStore {
         memoryTimer = timer
     }
 
-    private func computeMemoryUsage() -> (usedGB: Double, totalGB: Double) {
-        let total = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+    func computeMemoryUsage() -> StudioMemory {
+        func pid(_ child: RunHandle?) -> Int32? { child?.isRunning == true ? child?.pid : nil }
+        return StudioMemory([("Studio", getpid()), ("Chat", pid(chatSessionHandle)),
+                             ("Job", pid(handle)), ("Serve", serve?.runningPID)])
+    }
+}
 
-        // App-self resident size.
-        var info = mach_task_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
-        let kerr = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+struct StudioMemory {
+    struct Row: Identifiable {
+        let id: String
+        let currentGiB: Double?
+        let peakGiB: Double?
+    }
+
+    private static let bytesPerGiB = 1_073_741_824.0
+    let rows: [Row]
+    let installedGiB = Double(ProcessInfo.processInfo.physicalMemory) / StudioMemory.bytesPerGiB
+
+    var currentGiB: Double? {
+        guard !rows.isEmpty else { return nil }
+        var sum = 0.0
+        for row in rows {
+            guard let current = row.currentGiB else { return nil }
+            sum += current
+        }
+        return sum
+    }
+
+    init(_ processes: [(String, Int32?)] = [],
+         read: (Int32) -> (current: UInt64, peak: UInt64)? = StudioMemory.footprint) {
+        var seen = Set<Int32>()
+        rows = processes.compactMap { name, pid in
+            guard let pid, pid > 0, seen.insert(pid).inserted else { return nil }
+            guard let usage = read(pid) else { return Row(id: name, currentGiB: nil, peakGiB: nil) }
+            let hasPeak = usage.peak > 0 && usage.peak >= usage.current
+            return Row(id: name, currentGiB: Double(usage.current) / Self.bytesPerGiB,
+                       peakGiB: hasPeak ? Double(usage.peak) / Self.bytesPerGiB : nil)
+        }
+    }
+
+    private static func footprint(_ pid: Int32) -> (current: UInt64, peak: UInt64)? {
+        // The kernel records spikes between ticks. Pass the entire v4 buffer, never a pointer slot.
+        var info = rusage_info_v4()
+        let rc = withUnsafeMutableBytes(of: &info) { bytes in
+            bytes.withMemoryRebound(to: rusage_info_t?.self) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0.baseAddress)
             }
         }
-        let selfBytes: UInt64 = kerr == KERN_SUCCESS ? info.resident_size : 0
-
-        // Physical footprint of live lattice subprocesses — the model lives there.
-        // proc_pid_rusage ri_phys_footprint matches the "Memory" column in Activity Monitor.
-        var subBytes: UInt64 = 0
-        for bh in [chatSessionHandle, handle].compactMap({ $0 }) where bh.isRunning {
-            var rinfo = rusage_info_v2()
-            // proc_pid_rusage writes a full rusage_info_v2 at the pointer it is given, so the
-            // buffer MUST be the struct itself (rebound to the rusage_info_t? element type),
-            // not the address of a pointer variable — the latter overflows an 8-byte slot.
-            let rc: Int32 = withUnsafeMutablePointer(to: &rinfo) { ptr in
-                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
-                    proc_pid_rusage(bh.pid, RUSAGE_INFO_V2, $0)
-                }
-            }
-            if rc == 0 { subBytes += rinfo.ri_phys_footprint }
-        }
-
-        let used = (Double(selfBytes) + Double(subBytes)) / 1_073_741_824.0
-        return (used, total)
+        guard rc == 0 else { return nil }
+        return (info.ri_phys_footprint, info.ri_lifetime_max_phys_footprint)
     }
 }
