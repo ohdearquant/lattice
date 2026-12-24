@@ -873,7 +873,7 @@ fn scoring_after_the_prefix_applies_the_moe_rule_to_the_whole_prompt() {
 /// Regression test: batched prefill on an unsupported (MoE) config must
 /// reject before any state mutation, so a retry after the failure observes
 /// exactly the same clean session state — not a partially-encoded one.
-/// `assert_batched_prefill_dense_only` runs before the embedding copy, the
+/// `assert_dense_prefill_chunk` runs before the embedding copy, the
 /// command buffer, and any recurrent/KV encode, so `session.position` and
 /// `activations.hidden` (non-zero embedding rows would prove the copy ran)
 /// must stay untouched across repeated failed attempts.
