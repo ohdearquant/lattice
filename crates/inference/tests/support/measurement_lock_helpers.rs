@@ -2,11 +2,29 @@ use super::*;
 
 const MEASUREMENT_WORKER_SOURCE: (&str, &str) = ("../serve", "src/serving_worker.rs");
 const MEASUREMENT_WORKER_COMPAT_SOURCE: (&str, &str) = ("../serve", "src/serve/metal_worker.rs");
-/// Measurement targets whose Metal constructors run inside the measurement
-/// worker's loader; the first is also the key the caller fixtures parse under.
-const MEASUREMENT_WORKER_CALLERS: &[(&str, &str)] = &[
-    ("../serve", "examples/bench_serve_prepare.rs"),
-    ("../serve", "examples/bench_systemone_metal.rs"),
+type MeasurementCaller = ((&'static str, &'static str), &'static [CallSelector]);
+const BORROWED_AND_Q4: &[CallSelector] = &[
+    CallSelector::Path(&["MetalQwen35State", "new"]),
+    CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
+];
+
+/// Constructors must execute immediately inside the guarded worker loader.
+const MEASUREMENT_WORKER_CALLERS: &[MeasurementCaller] = &[
+    (
+        ("../serve", "examples/bench_serve_prepare.rs"),
+        BORROWED_AND_Q4,
+    ),
+    (
+        ("../serve", "examples/bench_systemone_metal.rs"),
+        BORROWED_AND_Q4,
+    ),
+    (
+        ("../serve", "examples/bench_systemone_evidence.rs"),
+        &[CallSelector::Path(&[
+            "MetalQwen35State",
+            "from_staged_model",
+        ])],
+    ),
 ];
 const MEASUREMENT_WORKER_ENTRY: &str =
     "lattice_serve::serve::metal_worker::bench_support::spawn_with_measurement_lock";
@@ -100,9 +118,10 @@ pub(super) fn measurement_worker_lock_covers_factory_and_runtime() {
     let packages = scanned_packages();
     let worker = combined_measurement_worker_source();
     validate_measurement_worker(&worker).expect("measurement worker must retain its shared lock");
-    for &caller in MEASUREMENT_WORKER_CALLERS {
+    for &row in MEASUREMENT_WORKER_CALLERS {
+        let caller = row.0;
         let source = read_scanned_source(&packages, caller);
-        validate_measurement_worker_caller_at(caller, &source).unwrap_or_else(|reason| {
+        validate_measurement_worker_caller_at(row, &source).unwrap_or_else(|reason| {
             panic!(
                 "{}: exempt constructors must execute through the measurement worker: {reason}",
                 package_path_key(caller.0, caller.1)
@@ -220,6 +239,83 @@ fn measurement_worker_chain_rejects_guard_lifetime_mutations() {
         ("    work();", "    let worker_guard = (); work();"),
         ("    work();", "    let later = || work();"),
     ]);
+}
+
+#[test]
+fn measurement_worker_caller_constructors_are_pinned() {
+    let labels = |row: MeasurementCaller| row.1.iter().map(|s| s.label()).collect::<Vec<_>>();
+    let [prepare, metal, staged] = MEASUREMENT_WORKER_CALLERS else {
+        panic!("expected three guarded worker examples");
+    };
+    for (row, file) in [
+        (*prepare, "examples/bench_serve_prepare.rs"),
+        (*metal, "examples/bench_systemone_metal.rs"),
+    ] {
+        assert_eq!(row.0, ("../serve", file));
+        assert_eq!(
+            labels(row),
+            ["MetalQwen35State::new()", "MetalQwen35State::from_q4_dir()"]
+        );
+    }
+    assert_eq!(
+        staged.0,
+        ("../serve", "examples/bench_systemone_evidence.rs")
+    );
+    assert_eq!(labels(*staged), ["MetalQwen35State::from_staged_model()"]);
+    let source = read_scanned_source(&scanned_packages(), staged.0);
+    validate_measurement_worker_caller_at(*staged, &source).expect("guarded staged upload");
+    assert_eq!(
+        validate_measurement_worker_caller_at((staged.0, &[]), &source).unwrap_err(),
+        "measurement caller has no constructors"
+    );
+}
+
+#[test]
+fn staged_worker_requires_one_immediate_upload() {
+    let row = MEASUREMENT_WORKER_CALLERS[2];
+    let check = |before: &str, body: &str| {
+        let source = format!(
+            "fn run_metal() {{ {before} let worker = {MEASUREMENT_WORKER_ENTRY}(
+                ServingFactory::qwen_metal(move || {{ {body} }}, vision), 1, limits); }}"
+        );
+        syn::parse_file(&source).expect("valid worker fixture");
+        validate_measurement_worker_caller_at(row, &source)
+    };
+    let call = "MetalQwen35State::from_staged_model(model, context);";
+    check("", call).expect("immediate staged upload");
+    for (before, body, reason) in [
+        ("", String::new(), "found 0"),
+        ("", call.repeat(2), "found 2"),
+        (
+            "",
+            format!("let f = || {{ {call} }};"),
+            "deferred in closure",
+        ),
+        (
+            "",
+            format!("let f = async {{ {call} }};"),
+            "deferred in async block",
+        ),
+        ("", format!("fn later() {{ {call} }}"), "deferred in item"),
+        (call, String::new(), "outside loader"),
+        (
+            "",
+            format!("#[cfg(test)] {call}"),
+            "outside measurement cfg",
+        ),
+    ] {
+        assert_eq!(
+            check(before, &body).unwrap_err(),
+            format!("MetalQwen35State::from_staged_model() {reason}")
+        );
+    }
+    for other in ["new", "from_q4_dir"] {
+        let wrong = call.replace("from_staged_model", other);
+        assert_eq!(
+            check("", &wrong).unwrap_err(),
+            format!("unexpected MetalQwen35State::{other}()")
+        );
+    }
 }
 
 #[test]
@@ -632,7 +728,13 @@ fn validate_measurement_worker_caller(source: &str) -> Result<(), String> {
     validate_measurement_worker_caller_at(MEASUREMENT_WORKER_CALLERS[0], source)
 }
 
-fn validate_measurement_worker_caller_at(caller: (&str, &str), source: &str) -> Result<(), String> {
+fn validate_measurement_worker_caller_at(
+    (caller, selectors): MeasurementCaller,
+    source: &str,
+) -> Result<(), String> {
+    if selectors.is_empty() {
+        return Err("measurement caller has no constructors".into());
+    }
     let parsed = StructuredSource::parse(&package_path_key(caller.0, caller.1), source, false)?;
     let syntax = syn::parse_file(source).map_err(|reason| reason.to_string())?;
     let caller = worker_function(&parsed, &syntax, "run_metal")?;
@@ -649,45 +751,51 @@ fn validate_measurement_worker_caller_at(caller: (&str, &str), source: &str) -> 
     let loader = worker_closure(&factory.args[0])?;
     let loader_range = parsed.token_range_for_block(loader, "measurement loader")?;
     let caller_range = parsed.token_range_for_block(caller, "run_metal")?;
-    struct Deferred(Vec<Range<usize>>);
+    struct Deferred(Vec<(Range<usize>, &'static str)>);
     impl<'ast> Visit<'ast> for Deferred {
         fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
             use syn::spanned::Spanned;
-            self.0.push(closure.span().byte_range());
+            self.0.push((closure.span().byte_range(), "closure"));
         }
         fn visit_expr_async(&mut self, expression: &'ast syn::ExprAsync) {
             use syn::spanned::Spanned;
-            self.0.push(expression.span().byte_range());
+            self.0.push((expression.span().byte_range(), "async block"));
         }
         fn visit_item(&mut self, item: &'ast syn::Item) {
             use syn::spanned::Spanned;
-            self.0.push(item.span().byte_range());
+            self.0.push((item.span().byte_range(), "item"));
         }
     }
     let mut deferred = Deferred(Vec::new());
     deferred.visit_block(loader);
-    for selector in [
-        CallSelector::Path(&["MetalQwen35State", "new"]),
-        CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
-    ] {
-        let sites = parsed.call_sites(caller_range.clone(), selector, true)?;
-        let [site] = sites.as_slice() else {
-            return Err(format!(
-                "measurement loader must contain one {}",
-                selector.label()
-            ));
+    let sites = parsed.construction_sites(caller_range)?;
+    for (_, found) in &sites {
+        if !selectors.iter().any(|s| s.label() == found.label()) {
+            return Err(format!("unexpected {}", found.label()));
+        }
+    }
+    for selector in selectors {
+        let name = selector.label();
+        let matches: Vec<_> = sites
+            .iter()
+            .filter(|(_, s)| s.label() == name)
+            .map(|(site, _)| *site)
+            .collect();
+        let [site] = matches.as_slice() else {
+            return Err(format!("{name} found {}", matches.len()));
         };
-        if !loader_range.contains(site)
-            || deferred
-                .0
-                .iter()
-                .any(|range| range.contains(&parsed.tokens[*site].offset))
-            || !worker_measurement_cfg().implies(&parsed.formula_at(*site)?)?
+        if !loader_range.contains(site) {
+            return Err(format!("{name} outside loader"));
+        }
+        if let Some((_, kind)) = deferred
+            .0
+            .iter()
+            .find(|(range, _)| range.contains(&parsed.tokens[*site].offset))
         {
-            return Err(format!(
-                "{} must execute inside the measurement loader",
-                selector.label()
-            ));
+            return Err(format!("{name} deferred in {kind}"));
+        }
+        if !worker_measurement_cfg().implies(&parsed.formula_at(*site)?)? {
+            return Err(format!("{name} outside measurement cfg"));
         }
     }
     Ok(())
@@ -765,7 +873,7 @@ fn fixed_measurement_sources_name_scanned_packages() {
     let packages = scanned_packages();
     for (owner, _) in [MEASUREMENT_WORKER_SOURCE, MEASUREMENT_WORKER_COMPAT_SOURCE]
         .into_iter()
-        .chain(MEASUREMENT_WORKER_CALLERS.iter().copied())
+        .chain(MEASUREMENT_WORKER_CALLERS.iter().map(|row| row.0))
     {
         require_package(&packages, owner);
     }
