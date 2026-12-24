@@ -81,13 +81,12 @@ fn open_weights(path: &Path, upload: Option<Q8Upload>) -> Result<OpenedWeights, 
     let model_path = path.join("model.safetensors");
     let index_path = path.join("model.safetensors.index.json");
     if model_path.exists() {
-        let Some(uses_q8) = upload else {
-            return Ok((SafetensorsFile::open_owned(&model_path)?, None));
+        let (mut source, uniform_bf16) = SafetensorsFile::open_owned_with_bf16_status(&model_path)?;
+        let metal = match upload {
+            Some(uses_q8) if uniform_bf16 && !source.has_tensor("lm_head.weight")? => Some(uses_q8),
+            _ => None,
         };
-        let file = SafetensorsFile::open(&model_path)?;
-        let eligible = !file.has_tensor("lm_head.weight")
-            && all_bf16(file.tensor_names_iter().map(|name| file.tensor_dtype(name)));
-        return Ok((Box::new(file), eligible.then_some(uses_q8)));
+        return Ok((source, metal));
     }
     if index_path.exists() {
         return Ok((Box::new(ShardedSafetensors::open_index(&index_path)?), None));
@@ -96,10 +95,6 @@ fn open_weights(path: &Path, upload: Option<Q8Upload>) -> Result<OpenedWeights, 
         "missing model.safetensors or model.safetensors.index.json in {}",
         path.display()
     )))
-}
-
-fn all_bf16(mut dtypes: impl Iterator<Item = Option<&'static str>>) -> bool {
-    dtypes.next() == Some(Some("BF16")) && dtypes.all(|dtype| dtype == Some("BF16"))
 }
 
 fn compact_staging(cfg: &Qwen35Config, upload: Option<Q8Upload>) -> bool {
@@ -204,6 +199,7 @@ impl Qwen35Model {
     }
 
     /// Stage a standalone Metal upload, preserving BF16 only for the measured Q8_0 layout.
+    /// The same validated file supplies eligibility and bounded reads for all-BF16 input.
     #[cfg(all(
         target_os = "macos",
         feature = "metal-gpu",
@@ -591,12 +587,22 @@ mod staging_tests {
 
     #[test]
     fn compact_staging_requires_a_single_uniform_bf16_source() {
-        assert!(!all_bf16(std::iter::empty()));
-        assert!(!all_bf16([Some("BF16"), None].into_iter()));
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("model.safetensors");
         let open = |upload| open_weights(root.path(), upload).unwrap().1.is_some();
         let q8: Q8Upload = |_| true;
+        let write = |header: &str, len: usize| {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.resize(bytes.len() + len, 0);
+            std::fs::write(&path, bytes).unwrap();
+        };
+        write("{}", 0);
+        assert!(!open(Some(q8)), "empty header");
+        write(r#"{"x":{"shape":[1],"data_offsets":[0,2]}}"#, 2);
+        assert!(
+            matches!(open_weights(root.path(), Some(q8)), Err(InferenceError::InvalidSafetensors(msg)) if msg.contains("dtype"))
+        );
         for (name, dtype, expected) in [
             ("extra", "F16", false),
             ("extra", "F32", false),
@@ -610,10 +616,7 @@ mod staging_tests {
                 (name):{"dtype":dtype,"shape":[1],"data_offsets":[2,2+width]},
             })
             .to_string();
-            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-            bytes.extend_from_slice(header.as_bytes());
-            bytes.resize(bytes.len() + 2 + width, 0);
-            std::fs::write(&path, bytes).unwrap();
+            write(&header, 2 + width);
             assert_eq!(open(Some(q8)), expected, "{name} {dtype}");
             assert!(!open(None));
         }
