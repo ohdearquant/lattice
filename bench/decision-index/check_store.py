@@ -1,12 +1,15 @@
 """Check the CPU stores against ADR-098 decision 7 on the decider-0.8b sample."""
 import argparse
+import errno
 import fcntl
 import hashlib
 import http.client
 import json
 import math
+import os
 import re
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -32,6 +35,10 @@ BOUNDS = {
 SCORER = Path(__file__).with_name("score_sample.py")
 
 
+class RecaptureRequired(ValueError):
+    """The hidden-state reference needs a new capture."""
+
+
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
@@ -55,12 +62,14 @@ def number(value):
 
 
 def max_abs(actual, reference, positions):
-    require(len(actual) == VECTOR.size and len(reference) == VECTOR.size * positions,
+    require(positions in (1, 2) and len(actual) == VECTOR.size and len(reference) == VECTOR.size * positions,
             "wrong hidden vector length")
     left = VECTOR.unpack(actual)
-    right = VECTOR.unpack_from(reference)
-    require(all(map(math.isfinite, left + right)), "nonfinite decision state")
-    return max(abs(a - b) for a, b in zip(left, right, strict=True))
+    worst = 0.0
+    for right in VECTOR.iter_unpack(reference):
+        require(all(map(math.isfinite, left + right)), "nonfinite decision state")
+        worst = max(worst, max(abs(a - b) for a, b in zip(left, right, strict=True)))
+    return worst
 
 
 def hidden(first, second):
@@ -130,12 +139,14 @@ def digest(path):
 
 
 def check_capture(record, prompts):
-    require(isinstance(record, dict) and record.get("point") == POINT and record.get("dtype") == "f32le" and
-            record.get("width") == 1024 and record.get("prompts") == prompts, RECAPTURE)
+    if not (isinstance(record, dict) and record.get("point") == POINT and record.get("dtype") == "f32le" and
+            record.get("width") == 1024 and record.get("prompts") == prompts):
+        raise RecaptureRequired(RECAPTURE)
 
 
 def prepare(a):
-    require(a.reference_capture and a.reference_capture.is_file(), RECAPTURE)
+    if not a.reference_capture or not a.reference_capture.is_file():
+        raise RecaptureRequired(RECAPTURE)
     prompts = [dict(row=row, slot=slot, ids_sha256=digest(ids), hidden_sha256=digest(hidden))
                for row, slot, ids, hidden in ((0, 254, a.row0_ids, a.row0_hidden),
                                               (233, 2168, a.row233_ids, a.row233_hidden))]
@@ -198,6 +209,14 @@ def probe(a, tmp):
 
 
 @contextmanager
+def serve_log(path):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, 0o600), "wb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "serve.log must be a regular file")
+        yield stream
+
+
+@contextmanager
 def server(a, report):
     match = re.fullmatch(r"http://127\.0\.0\.1:(\d+)/?", a.url)
     require(match and 0 < int(match[1]) <= 65535, "expected http://127.0.0.1:PORT")
@@ -205,7 +224,7 @@ def server(a, report):
     command = [a.lattice, "serve", "--model", a.model, "--host", "127.0.0.1",
                "--port", str(port), "--cpu-weight-store", a.store]
     log = a.out / "serve.log"
-    with log.open("wb") as stream, subprocess.Popen(command, stderr=stream, stdout=stream) as child:
+    with serve_log(log) as stream, subprocess.Popen(command, stderr=stream, stdout=stream) as child:
         try:
             deadline = time.monotonic() + 180
             while child.poll() is None and time.monotonic() < deadline:
@@ -334,12 +353,11 @@ def run(a):
             if a.reference_results:
                 target, errors = score(a, records(a.reference_results), tmp, reference=True)
             verdicts["C"] = index_bound(index, target, refused, errors)
+    except RecaptureRequired as error:
+        verdicts["A"] = False, str(error)
     except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, OSError,
             http.client.HTTPException, subprocess.SubprocessError) as error:
-        if str(error) == RECAPTURE:
-            verdicts["A"] = False, RECAPTURE
-        else:
-            print(f"Check failed: {error}", file=sys.stderr)
+        print(f"Check failed: {error}", file=sys.stderr)
     for name, (ok, detail) in verdicts.items():
         print(name, "PASS" if ok else "FAIL", BOUNDS[name], detail)
     passed = all(ok for ok, _ in verdicts.values())
@@ -367,11 +385,13 @@ def self_test():
     def vector(x):
         return VECTOR.pack(x, *([0.0] * 1023))
 
-    def slot(x):
-        return vector(x), vector(0) + vector(1), 2
+    def slot(x, second=0):
+        return vector(x), vector(0) + vector(second), 2
 
     exact = slot(0)
     check("identical slots", True, lambda: hidden(exact, exact))
+    check("second slot drift", False, lambda: hidden(slot(0, 0.002), exact))
+    check("nonfinite second slot", False, lambda: hidden(exact, slot(0, math.nan)))
     check("slot boundary", False, lambda: hidden(slot(0.001), exact))
     check("row 0 drift", False, lambda: hidden(slot(0.002), exact))
     check("row 233 drift", False, lambda: hidden(exact, slot(0.002)))
@@ -388,6 +408,18 @@ def self_test():
     with TemporaryDirectory() as directory:
         path = Path(directory) / "reference.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+        log = path.with_name("serve.log")
+        log.symlink_to(path.name)
+        before = digest(path)
+        args = argparse.Namespace(out=path.parent, url="http://127.0.0.1:1", model=path.parent,
+                                  lattice=path.with_name("absent"), store="f32")
+        try:
+            with server(args, ""):
+                raise ValueError("opened a symlinked serve.log")
+        except OSError as error:
+            require(error.errno == errno.ELOOP and digest(path) == before, "unsafe serve.log")
+        print("PASS symlinked serve.log refused")
 
         def case(name, expected, modify):
             data = list(records(path))
