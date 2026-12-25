@@ -3,6 +3,8 @@
 //! BENCH_CPU_WEIGHT_STORE=worker, f32-owned or bf16-owned. Times exclude lock wait.
 //! BENCH_MAX_CONTEXT selects a positive session window up to the model limit (default 1024).
 //! For worker process peaks, stop after tokenizer, cpu, metal or first instead of full.
+//! EVD_MEM gives the process memory footprint after each of those stages, in bytes, and the
+//! highest it has been up to then.
 
 #[cfg(target_os = "macos")]
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
@@ -75,6 +77,7 @@ fn run_metal() -> Result<(), String> {
                     }
                     let tokenizer = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
                         .map_err(|e| e.to_string())?;
+                    print_footprint("tokenizer")?;
                     checkpoint(&send, stop, "tokenizer", "pending", (0, 0))?;
                     // The BF16 counts alone cannot identify which constructor ran.
                     let (model, route) = stage(&dir, store, context)?;
@@ -95,8 +98,9 @@ fn run_metal() -> Result<(), String> {
                             "expected BF16 Decider staging at context {context}"
                         ));
                     }
-                    checkpoint(&send, stop, "cpu", route, counts)?;
                     let cpu_ns = start.elapsed().as_nanos();
+                    print_footprint("cpu")?;
+                    checkpoint(&send, stop, "cpu", route, counts)?;
                     let state = MetalQwen35State::from_staged_model(model, context)
                         .map_err(|e| e.to_string())?;
                     let model_max_context = state.max_context();
@@ -104,6 +108,7 @@ fn run_metal() -> Result<(), String> {
                     if model_max_context != context {
                         return Err("unexpected Metal context".into());
                     }
+                    print_footprint("metal")?;
                     checkpoint(&send, stop, "metal", route, counts)?;
                     send.send(Ok((
                         start,
@@ -191,6 +196,7 @@ fn run_metal() -> Result<(), String> {
     let start = Instant::now();
     let response = score(&mut bits)?;
     let first_ns = start.elapsed().as_nanos();
+    print_footprint("first")?;
     if stop == "first" {
         let answer = serde_json::to_vec(&response.to_serde_json()).map_err(|e| e.to_string())?;
         println!(
@@ -214,6 +220,7 @@ fn run_metal() -> Result<(), String> {
             return Err(format!("response or raw bits changed at repeat {}", i + 1));
         }
     }
+    print_footprint("full")?;
     let [a, b] = bits;
     let answer = serde_json::to_vec(&response.to_serde_json()).map_err(|e| e.to_string())?;
     let held = if compact == 0 {
@@ -266,6 +273,31 @@ fn stage(
         }
     }
     .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn print_footprint(stage: &str) -> Result<(), String> {
+    let (now, peak) = footprint()?;
+    println!("EVD_MEM stage={stage} now={now} peak={peak}");
+    Ok(())
+}
+
+/// The memory this process is charged for now, and the most it has been charged for so far.
+#[cfg(target_os = "macos")]
+fn footprint() -> Result<(u64, u64), String> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: the flavor names the one structure `usage` has room for, and all-zero bytes are one.
+    let usage = unsafe {
+        let pid = libc::getpid();
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        usage.assume_init()
+    };
+    Ok((
+        usage.ri_phys_footprint,
+        usage.ri_lifetime_max_phys_footprint,
+    ))
 }
 
 // A load error alone cannot certify a stop. Require the matching worker message.
@@ -335,6 +367,19 @@ fn a_stop_needs_both_signals() {
     assert_eq!((point, route, counts), ("cpu", "worker", (169, 151)));
     drop(recv);
     assert_ne!(hit("cpu").unwrap_err(), "cpu");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_footprint_follows_written_memory() {
+    const HELD: u64 = 64 << 20;
+    let (before, _) = footprint().unwrap();
+    let mut held = vec![0_u8; HELD as usize];
+    held.iter_mut().step_by(4096).for_each(|byte| *byte = 1);
+    let (during, peak) = footprint().unwrap();
+    assert!(during >= before + HELD * 9 / 10, "{before} {during}");
+    assert!(peak >= during);
+    drop(std::hint::black_box(held));
 }
 
 #[test]
