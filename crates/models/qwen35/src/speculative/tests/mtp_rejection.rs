@@ -277,6 +277,98 @@ fn mtp_verify_draft_full_accept_exposes_bonus_token() {
     );
 }
 
+/// Target mock that answers every verified token with one uniform row and refuses an empty call.
+struct RowPerTokenVerifier {
+    cache_pos: usize,
+    vocab: usize,
+    verified: usize,
+}
+
+impl MtpTargetVerifier for RowPerTokenVerifier {
+    fn cache_position(&self) -> usize {
+        self.cache_pos
+    }
+    fn rollback_cache_to(
+        &mut self,
+        seq_len: usize,
+    ) -> Result<(), lattice_inference_core::InferenceError> {
+        self.cache_pos = seq_len;
+        Ok(())
+    }
+    fn verify_tokens(
+        &mut self,
+        tokens: &[u32],
+        _start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>, lattice_inference_core::InferenceError> {
+        assert!(!tokens.is_empty(), "verified a draft with no tokens");
+        self.verified = tokens.len();
+        self.cache_pos += tokens.len();
+        Ok(vec![vec![0.0; self.vocab]; tokens.len()])
+    }
+    fn snapshot_gdn_states(&self) -> crate::attention::gdn::GdnSnapshot {
+        Vec::new()
+    }
+    fn restore_gdn_states(&mut self, _snapshot: &crate::attention::gdn::GdnSnapshot) {}
+}
+
+/// The bonus draw reads the row of the last drafted token, so a verified draft must hold one.
+/// Every vocabulary id is tried as the EOS id, which includes drafts that stop on their first
+/// token. A `draft_length` below 2 never reaches the target.
+#[test]
+fn mtp_verify_draft_never_verifies_an_empty_draft() {
+    for draft_length in [0usize, 1, 2, 3] {
+        let mut cfg = tiny_mtp_config();
+        cfg.draft_length = draft_length;
+        let weights = tiny_mtp_weights(&cfg);
+        let vocab = cfg.vocab_size;
+        let h = cfg.hidden_size;
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32 + 1.0) * 0.01).sin())
+            .collect();
+        let lm_head: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32 + 2.0) * 0.01).cos())
+            .collect();
+        let prev_hidden: Vec<f32> = (0..h).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+        let initial = vec![0.0f32; vocab];
+        let mut lengths = std::collections::BTreeSet::new();
+        for eos in 0..vocab as u32 {
+            for seed in 0..4u64 {
+                let mut verifier =
+                    MtpVerifier::new(cfg.clone(), &weights, &embed, &lm_head, 8).unwrap();
+                let mut target = RowPerTokenVerifier {
+                    cache_pos: 1,
+                    vocab,
+                    verified: 0,
+                };
+                let result = mtp_verify_draft_with_seed(
+                    &mut verifier,
+                    1,
+                    0,
+                    &prev_hidden,
+                    &initial,
+                    Some(eos),
+                    &mut target,
+                    1.0,
+                    Some(seed),
+                )
+                .unwrap();
+                assert_eq!(result.draft_tokens.len(), target.verified);
+                assert!(result.fallback_token.is_some() || result.stopped_by_eos);
+                lengths.insert(target.verified);
+            }
+        }
+        let expected: Vec<usize> = match draft_length {
+            0 | 1 => vec![0],
+            n => (1..=n).collect(),
+        };
+        assert_eq!(
+            lengths.into_iter().collect::<Vec<_>>(),
+            expected,
+            "draft_length {draft_length}"
+        );
+    }
+}
+
 /// Target mock that supplies post-final-norm hidden states. `last` and `rows` stand in for
 /// `last_hidden` and the second element of `verify_tokens_with_hidden`; `None` behaves like a
 /// target that cannot supply them.
@@ -2663,4 +2755,118 @@ fn softmax_into_temperature_neg_inf_entry_keeps_zero_probability_below_one() {
     let sum: f32 = out.iter().sum();
     assert!((sum - 1.0).abs() < 1e-6, "sum {sum}");
     assert!(out[0] > out[2]);
+}
+
+#[test]
+fn spec_sampling_uniform_target_accepts_distinct_first_tokens() {
+    let mut s = hidden_scenario(2, false, 8);
+    s.lm_head.fill(0.0);
+    let uniform = vec![0.0; s.cfg.vocab_size];
+    let new_verifier =
+        || MtpVerifier::new(s.cfg.clone(), &s.weights, &s.embed, &s.lm_head, s.max_seq).unwrap();
+    let mut seen = vec![false; uniform.len()];
+    for trial in 1..=128u64 {
+        let mut target = hidden_target(vec![uniform.clone(); 2], None, None);
+        let result = mtp_verify_draft_with_seed(
+            &mut new_verifier(),
+            HS_TOKEN,
+            HS_POSITION,
+            &s.hidden_predicting,
+            &uniform,
+            None,
+            &mut target,
+            1.0,
+            Some(trial.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+        )
+        .unwrap();
+        assert_eq!(result.accepted_count, 2);
+        seen[result.accepted_tokens[0] as usize] = true;
+    }
+    assert!(
+        seen.iter().all(|&hit| hit),
+        "uniform first tokens: {seen:?}"
+    );
+    let greedy = new_verifier()
+        .draft_tokens(HS_TOKEN, HS_POSITION, &s.hidden_predicting, None)
+        .unwrap();
+    assert_eq!(greedy, vec![argmax(&uniform) as u32; 2]);
+}
+
+/// Speculative sampling must return tokens distributed as the target, however different the
+/// proposal is. The first token follows the initial target distribution. The second, given
+/// that the first proposal was accepted, follows the target row after it.
+#[test]
+fn spec_sampling_token_frequencies_follow_the_target_distribution() {
+    const TRIALS: u64 = 12_000;
+    const TEMPERATURE: f32 = 0.7;
+    let mut s = hidden_scenario(2, false, 8);
+    for w in &mut s.lm_head {
+        *w *= 12.0;
+    }
+    let vocab = s.cfg.vocab_size;
+    let row =
+        |phase: f32| -> Vec<f32> { (0..vocab).map(|i| (i as f32 * 0.9 + phase).sin()).collect() };
+    let (first_logits, second_logits) = (row(0.0), row(2.0));
+    let probabilities = |logits: &[f32]| -> Vec<f64> {
+        let weights: Vec<f64> = logits
+            .iter()
+            .map(|&l| (f64::from(l) / f64::from(TEMPERATURE)).exp())
+            .collect();
+        let sum: f64 = weights.iter().sum();
+        weights.iter().map(|w| w / sum).collect()
+    };
+    let new_verifier =
+        || MtpVerifier::new(s.cfg.clone(), &s.weights, &s.embed, &s.lm_head, s.max_seq).unwrap();
+
+    let proposal = new_verifier()
+        .draft_tokens_with_logits(HS_TOKEN, HS_POSITION, &s.hidden_predicting, None)
+        .unwrap()
+        .logits;
+    let distance: f64 = probabilities(&first_logits)
+        .iter()
+        .zip(probabilities(&proposal[0]))
+        .map(|(p, q)| (p - q).abs() / 2.0)
+        .sum();
+    assert!(
+        distance > 0.2,
+        "proposal too close to the target: {distance}"
+    );
+
+    let mut first = vec![0u32; vocab];
+    let mut second = vec![0u32; vocab];
+    for seed in 1..=TRIALS {
+        let rows = vec![second_logits.clone(), first_logits.clone()];
+        let result = mtp_verify_draft_with_seed(
+            &mut new_verifier(),
+            HS_TOKEN,
+            HS_POSITION,
+            &s.hidden_predicting,
+            &first_logits,
+            None,
+            &mut hidden_target(rows, None, None),
+            TEMPERATURE,
+            Some(seed),
+        )
+        .unwrap();
+        let mut tokens = result.accepted_tokens.clone();
+        tokens.extend(result.fallback_token);
+        first[tokens[0] as usize] += 1;
+        if result.accepted_count > 0 {
+            second[tokens[1] as usize] += 1;
+        }
+    }
+
+    let check = |name: &str, counts: &[u32], logits: &[f32], tolerance: f64| {
+        let total: u32 = counts.iter().sum();
+        assert!(total > 2_000, "{name}: only {total} samples");
+        for (token, (&count, p)) in counts.iter().zip(probabilities(logits)).enumerate() {
+            let frequency = f64::from(count) / f64::from(total);
+            assert!(
+                (frequency - p).abs() <= tolerance,
+                "{name}: token {token} frequency {frequency:.4}, target {p:.4}, {total} samples"
+            );
+        }
+    };
+    check("first", &first, &first_logits, 0.02);
+    check("second", &second, &second_logits, 0.045);
 }

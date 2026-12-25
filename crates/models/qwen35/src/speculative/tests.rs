@@ -1665,3 +1665,25 @@ fn argmax_matches_previous_loop() {
         assert_eq!(argmax(logits), previous(logits));
     }
 }
+
+#[test]
+fn spec_sampling_small_seeds_cover_both_halves_on_the_first_draw() {
+    let below = (1..=1023)
+        .filter(|&seed| SpecRng::new(seed).next_f32() < 0.5)
+        .count();
+    assert!((410..=614).contains(&below), "{below}/1023 below 0.5");
+}
+
+#[test]
+fn zero_temperature_verification_keeps_first_wins_and_greedy_prefixes() {
+    let pending = [0.0, 2.0, 2.0];
+    let target = [vec![3.0, 1.0, 3.0], vec![0.0, 1.0, 2.0]];
+    for (draft, accepted) in [([2, 0], 0), ([1, 2], 1), ([1, 0], 2)] {
+        let result =
+            rejection_sample_draft(&draft, &[], &pending, &target, true, 0.0, None).unwrap();
+        assert_eq!(result.accepted_count, accepted);
+        assert_eq!(result.accepted_tokens, draft[..accepted]);
+        assert_eq!(result.bonus_token, Some([1, 0, 2][accepted]));
+        assert_eq!(result.had_rejection, accepted < 2);
+    }
+}
