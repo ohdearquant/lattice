@@ -2070,6 +2070,19 @@ fn merges_txt_preserves_hash_pairs_with_and_without_a_version_header() {
 }
 
 #[test]
+fn merges_txt_keeps_a_first_pair_whose_left_token_is_the_word_version() {
+    let pair = |left: &str, right: &str| (left.to_string(), right.to_string());
+    assert_eq!(
+        parse_merges_txt("#version piece\n! !\n"),
+        [pair("#version", "piece"), pair("!", "!")]
+    );
+    assert_eq!(
+        parse_merges_txt("#version: 0.2\n#version piece\n"),
+        [pair("#version", "piece")]
+    );
+}
+
+#[test]
 fn merges_txt_without_hash_pairs_keeps_its_embedding_settings() {
     let tokenizer = BpeTokenizer::from_vocab_texts(
         r#"{"!":0,"!!":1}"#,

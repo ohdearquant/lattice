@@ -1295,7 +1295,7 @@ fn parse_merges_txt(text: &str) -> Vec<(String, String)> {
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(left) = parts.next() else { continue };
-        if merges.is_empty() && left.starts_with("#version") {
+        if merges.is_empty() && left == "#version:" {
             continue;
         }
         let Some(right) = parts.next() else { continue };
