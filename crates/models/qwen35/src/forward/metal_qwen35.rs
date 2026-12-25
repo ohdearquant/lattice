@@ -1109,6 +1109,7 @@ mod inner {
         gemv_q4: ComputePipelineState,
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
+        gemm_q4_short: Option<[ComputePipelineState; 3]>,
         gemv_q3: ComputePipelineState,
         gemm_q3_tiled: Option<ComputePipelineState>,
         conv1d_silu: ComputePipelineState,
