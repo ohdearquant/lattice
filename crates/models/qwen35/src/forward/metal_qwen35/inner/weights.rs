@@ -1,6 +1,5 @@
 use super::{
-    EmbeddingTable, GDN_CHUNK_SIZE, GdnChunkScratch, GpuTopkRoute, InferenceSession,
-    METAL_FLASH_PARTITION_TOKENS, MTP_VERIFY_MAX_TOKENS, MetalCommonLayerWeights,
+    EmbeddingTable, GpuTopkRoute, InferenceSession, MTP_VERIFY_MAX_TOKENS, MetalCommonLayerWeights,
     MetalCrossTurnPrefixCache, MetalFfnWeights, MetalFullLayerWeights, MetalGdnCheckpointPool,
     MetalGdnLayerWeights, MetalGdnState, MetalKvCache, MetalLayerAttnWeights, MetalMtpActivations,
     MetalMtpCache, MetalMtpDenseMlpWeights, MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights,
@@ -8,8 +7,8 @@ use super::{
     MtpLoadErr, MtpQ4LoadResult, MtpTensorSource, PathProofCounters, Q4Embedding, Q4WeightBuf,
     QuantFormat, Qwen35Config, RoutedExpertStorage, SELF_SPEC_MAX_DRAFT, active_gdn_layer_indices,
     build_pipelines, build_rope_interleaved, derive_has_moe_layer, make_buffer, make_buffer_f16,
-    make_zero_buffer, make_zero_byte_buffer, mmap_q4_weight, resolve_mtp_norm,
-    resolve_mtp_projection, validate_flash_decode_shape,
+    make_zero_buffer, mmap_q4_weight, resolve_mtp_norm, resolve_mtp_projection,
+    validate_flash_decode_shape,
 };
 #[cfg(feature = "gdn-state-counters")]
 use super::{GdnStateTrafficCounters, GdnStateTrafficShape};
@@ -117,20 +116,6 @@ impl MetalQwen35State {
         })
     }
 
-    /// Create a Metal buffer from pre-quantized Q4 block bytes (raw `[u8]`).
-    ///
-    /// The bytes are the serialized `Q4Block` array as written by `save_q4_file`
-    /// (after the file header), i.e. `n_blocks × 20` raw bytes.
-    fn make_buffer_from_q4_raw(device: &Device, raw: &[u8], label: &str) -> Buffer {
-        let buf = device.new_buffer_with_data(
-            raw.as_ptr() as *const _,
-            raw.len() as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
-        buf.set_label(label);
-        buf
-    }
-
     /// Dequantize a [`Q4Tensor`](lattice_weights::q4_weights::Q4Tensor) to f16 (as `u16` bit patterns) and create a Metal buffer.
     ///
     /// Used for MTP projections and GDN input projections, which the GPU consumes as f16.
@@ -163,31 +148,56 @@ impl MetalQwen35State {
         buf
     }
 
-    /// Load raw Q4 block bytes from a `.q4` file (strips the file header).
+    /// Copy the block payloads of two `.q4` files, `first` then `second`, into
+    /// one new Metal buffer.
     ///
-    /// Returns the `Q4Block` bytes and the `original_len` (for validation).
-    fn load_q4_raw_bytes(
-        path: &std::path::Path,
-        expected_shape: &[usize],
-    ) -> Result<(Vec<u8>, usize), String> {
-        use lattice_weights::q4_weights::load_q4_file_checked;
-        let tensor = load_q4_file_checked(path, expected_shape)
-            .map_err(|e| format!("failed to load Q4 file {}: {e}", path.display()))?;
-        let n_blocks = tensor.blocks.len();
-        // Re-serialise the blocks into raw bytes (20 bytes each, Q4Block is
-        // #[repr(C)] with scale + bias + 16 packed nibbles).
-        // SAFETY: Q4Block is #[repr(C)] size 20, alignment 2 (from leading
-        // `scale: u16`); byte-cast is valid because target element type is u8.
-        let raw: Vec<u8> = unsafe {
-            std::slice::from_raw_parts(tensor.blocks.as_ptr().cast::<u8>(), n_blocks * 20).to_vec()
+    /// Each file is mapped, checked against its expected shape, and has every
+    /// block's scale and bias validated before the buffer exists. The bytes go
+    /// from the mapping straight into the buffer, so a load leaves no freed heap
+    /// copies behind for the allocator to keep.
+    fn load_q4_pair(
+        device: &Device,
+        first: (&std::path::Path, &[usize]),
+        second: (&std::path::Path, &[usize]),
+        label: &str,
+    ) -> Result<Q4WeightBuf, String> {
+        use lattice_weights::q4_weights::{Q4BlockCheck, open_and_mmap_q4_file};
+        let open = |(path, expected_shape): (&std::path::Path, &[usize])| {
+            let tensor_name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("native Q4 tensor");
+            open_and_mmap_q4_file(
+                path,
+                Some(expected_shape),
+                Q4BlockCheck::Now { tensor_name },
+            )
+            .map(|(header, mmap, _)| (header.payload_offset as usize, mmap))
+            .map_err(|e| format!("failed to load Q4 file {}: {e}", path.display()))
         };
-        Ok((raw, tensor.original_len))
+        let (first_offset, first_map) = open(first)?;
+        let (second_offset, second_map) = open(second)?;
+        // `open_and_mmap_q4_file` refuses a payload offset beyond the mapping.
+        let (first, second) = (&first_map[first_offset..], &second_map[second_offset..]);
+        let buf = device.new_buffer(
+            (first.len() + second.len()) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        // SAFETY: the new shared buffer holds exactly both payloads, nothing else
+        // refers to it yet, and it cannot overlap the read-only mappings.
+        unsafe {
+            let dst = buf.contents().cast::<u8>();
+            std::ptr::copy_nonoverlapping(first.as_ptr(), dst, first.len());
+            std::ptr::copy_nonoverlapping(second.as_ptr(), dst.add(first.len()), second.len());
+        }
+        buf.set_label(label);
+        Ok(Q4WeightBuf::from_buffer(buf))
     }
 
     /// Mmap a `.q4` file and dequantize its payload directly into an f16
     /// Metal buffer, without ever materializing the raw Q4 bytes as an
-    /// owned `Vec` first (unlike `load_q4_raw_bytes`/`load_q4_file`, which
-    /// `read_exact` the whole file into a fresh heap allocation before any
+    /// owned `Vec` first (unlike `load_q4_file`, which
+    /// `read_exact`s the whole file into a fresh heap allocation before any
     /// dequant happens). MoE routed-expert `.experts.gate_up_proj` /
     /// `.experts.down_proj` files hold every expert for a layer fused into
     /// one array and can be tens of GB; mmap keeps the source pages backed
@@ -835,30 +845,6 @@ impl MetalQwen35State {
                 dur_c_cell.set(dur_c_cell.get() + t.elapsed());
                 result
             };
-        let load_q4_raw_timed =
-            |name: &str, expected_shape: &[usize]| -> Result<(Vec<u8>, usize), String> {
-                let t = std::time::Instant::now();
-                let path = Self::q4_tensor_path(q4_dir, name, "q4");
-                let result = Self::load_q4_raw_bytes(&path, expected_shape);
-                dur_c_cell.set(dur_c_cell.get() + t.elapsed());
-                result
-            };
-        let make_fused_q4_buf = |gate_raw: &[u8], up_raw: &[u8], label: &str| -> Q4WeightBuf {
-            let combined_size = gate_raw.len() + up_raw.len();
-            let buf =
-                device.new_buffer(combined_size as u64, MTLResourceOptions::StorageModeShared);
-            unsafe {
-                let dst = buf.contents() as *mut u8;
-                std::ptr::copy_nonoverlapping(gate_raw.as_ptr(), dst, gate_raw.len());
-                std::ptr::copy_nonoverlapping(
-                    up_raw.as_ptr(),
-                    dst.add(gate_raw.len()),
-                    up_raw.len(),
-                );
-            }
-            buf.set_label(label);
-            Q4WeightBuf::from_buffer(buf)
-        };
 
         // ----------------------------------------------------------------
         // Helper: load an F16 file, convert to f32, create a Metal f32 buffer.
@@ -918,8 +904,8 @@ impl MetalQwen35State {
                                 .map_err(|e| format!("layer {i} merge size: {e}"))?;
                         // Content-integrity check (#504 remaining slice 1): size alone
                         // cannot catch a same-size stale/corrupted merged artifact, so
-                        // this also verifies the merged file's payload hash against a
-                        // hash freshly derived from the *current* qkv/z source files —
+                        // this also compares the merged file's payload with the
+                        // *current* qkv/z source files —
                         // fail closed to a rebuild on any mismatch or read error.
                         let is_valid = lattice_weights::q4_weights::merged_qkvz_cache_is_valid(
                             &merged_path,
@@ -984,20 +970,18 @@ impl MetalQwen35State {
                     // resident, never a guess.
                     Self::load_moe_ffn_q4(&device, q4_dir, cfg, &prefix, i, layer_weights.len())?
                 } else {
-                    let (gate_raw, _) = load_q4_raw_timed(
-                        &format!("{prefix}.mlp.gate_proj.weight"),
-                        &[inter, hidden],
+                    let t = std::time::Instant::now();
+                    let gate = format!("{prefix}.mlp.gate_proj.weight");
+                    let up = format!("{prefix}.mlp.up_proj.weight");
+                    let gate_up_proj = Self::load_q4_pair(
+                        &device,
+                        (&Self::q4_tensor_path(q4_dir, &gate, "q4"), &[inter, hidden]),
+                        (&Self::q4_tensor_path(q4_dir, &up, "q4"), &[inter, hidden]),
+                        &format!("L{i}.gate_up.q4"),
                     )?;
-                    let (up_raw, _) = load_q4_raw_timed(
-                        &format!("{prefix}.mlp.up_proj.weight"),
-                        &[inter, hidden],
-                    )?;
+                    dur_c_cell.set(dur_c_cell.get() + t.elapsed());
                     MetalFfnWeights::Dense {
-                        gate_up_proj: make_fused_q4_buf(
-                            &gate_raw,
-                            &up_raw,
-                            &format!("L{i}.gate_up.q4"),
-                        ),
+                        gate_up_proj,
                         down_proj: load_q4_buf(
                             &format!("{prefix}.mlp.down_proj.weight"),
                             &format!("L{i}.down.q4"),
@@ -1092,16 +1076,12 @@ impl MetalQwen35State {
                                     &format!("{pfx}.linear_attn.in_proj_z.weight"),
                                     "q4",
                                 );
-                                let (mut raw, _) =
-                                    Self::load_q4_raw_bytes(&qkv_p, &[qkv_dim, hidden])?;
-                                let (z_raw, _) =
-                                    Self::load_q4_raw_bytes(&z_p, &[output_dim, hidden])?;
-                                raw.extend_from_slice(&z_raw);
-                                Q4WeightBuf::from_buffer(Self::make_buffer_from_q4_raw(
+                                Self::load_q4_pair(
                                     &device,
-                                    &raw,
+                                    (&qkv_p, &[qkv_dim, hidden]),
+                                    (&z_p, &[output_dim, hidden]),
                                     &format!("L{i}.gdn.qkvz.q4"),
-                                ))
+                                )?
                             }
                         };
                         dur_a += t_qkvz.elapsed();
@@ -1225,82 +1205,7 @@ impl MetalQwen35State {
         // Activation buffers (same as new())
         // ----------------------------------------------------------------
         let max_prefill = max_cache_len.min(lattice_arch::qwen35_config::GDN_MAX_PREFILL);
-        let bp = max_prefill;
-        let activations = MetalQwen35Activations {
-            hidden: make_zero_buffer(&device, bp * hidden, "act_hidden"),
-            residual: make_zero_buffer(&device, bp * hidden, "act_residual"),
-            attn_out: make_zero_buffer(&device, bp * q_dim.max(hidden), "act_attn_out"),
-            q: make_zero_buffer(&device, bp * 2 * q_dim, "act_q_interleaved"),
-            q_separated: make_zero_buffer(&device, bp * q_dim, "act_q"),
-            gate_z: make_zero_buffer(&device, bp * q_dim, "act_gate_z"),
-            k: make_zero_buffer(&device, bp * kv_dim, "act_k"),
-            v: make_zero_buffer(&device, bp * kv_dim, "act_v"),
-            gate: make_zero_buffer(&device, bp * 2 * inter, "act_gate"),
-            up: make_zero_buffer(&device, bp * inter, "act_up"),
-            ffn_out: make_zero_buffer(&device, bp * hidden, "act_ffn_out"),
-            gdn_qkv: make_zero_buffer(&device, bp * qkv_dim, "act_gdn_qkv"),
-            gdn_z: make_zero_buffer(&device, bp * output_dim, "act_gdn_z"),
-            gdn_qkvz: make_zero_buffer(&device, qkv_dim + output_dim, "act_gdn_qkvz"),
-            gdn_key_scratch: make_zero_buffer(
-                &device,
-                cfg.linear_num_key_heads * (2 * cfg.linear_key_head_dim + 1)
-                    + cfg.linear_num_value_heads() * 2,
-                "act_gdn_key_scratch",
-            ),
-            gdn_raw_out: make_zero_buffer(&device, output_dim, "act_gdn_raw_out"),
-            gdn_chunk: {
-                let num_chunks = bp.div_ceil(GDN_CHUNK_SIZE);
-                let num_vh = cfg.linear_num_value_heads();
-                let kd = cfg.linear_key_head_dim;
-                let vd = cfg.linear_value_head_dim;
-                let chunk_rows = num_chunks * num_vh * GDN_CHUNK_SIZE;
-                let c2 = num_chunks * num_vh * GDN_CHUNK_SIZE * GDN_CHUNK_SIZE;
-                GdnChunkScratch {
-                    q: make_zero_buffer(&device, chunk_rows * kd, "gdn_chunk_q"),
-                    k: make_zero_buffer(&device, chunk_rows * kd, "gdn_chunk_k"),
-                    v: make_zero_buffer(&device, chunk_rows * vd, "gdn_chunk_v"),
-                    beta_log_alpha: make_zero_buffer(&device, chunk_rows * 2, "gdn_chunk_bla"),
-                    gamma: make_zero_buffer(&device, chunk_rows, "gdn_chunk_gamma"),
-                    gamma_end: make_zero_buffer(
-                        &device,
-                        num_chunks * num_vh,
-                        "gdn_chunk_gamma_end",
-                    ),
-                    kkt: make_zero_buffer(&device, c2, "gdn_chunk_kkt"),
-                    qk_l: make_zero_buffer(&device, c2, "gdn_chunk_qkl"),
-                    w: make_zero_buffer(&device, chunk_rows * kd, "gdn_chunk_w"),
-                    u: make_zero_buffer(&device, chunk_rows * vd, "gdn_chunk_u"),
-                    r: make_zero_buffer(&device, chunk_rows * vd, "gdn_chunk_r"),
-                    k_right: make_zero_buffer(&device, chunk_rows * kd, "gdn_chunk_k_right"),
-                    raw_out: make_zero_buffer(&device, bp * output_dim, "gdn_chunk_raw_out"),
-                }
-            },
-            logits: make_zero_buffer(&device, cfg.vocab_size, "act_logits"),
-            topk_scratch_a: {
-                let groups = cfg.vocab_size.div_ceil(1024);
-                make_zero_byte_buffer(&device, groups * 256 * 8, "topk_scratch_a")
-            },
-            topk_scratch_b: {
-                let groups = cfg.vocab_size.div_ceil(1024);
-                make_zero_byte_buffer(&device, groups * 256 * 8, "topk_scratch_b")
-            },
-            attn_partials: {
-                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
-                let stride = cfg.head_dim + 2;
-                make_zero_buffer(
-                    &device,
-                    max_partitions * cfg.num_attention_heads * stride,
-                    "attn_partials",
-                )
-            },
-            pre_final_hidden: make_zero_buffer(&device, hidden, "act_pre_final_hidden"),
-            final_hidden: make_zero_buffer(&device, hidden, "act_final_hidden"),
-            verify_logits: make_zero_buffer(
-                &device,
-                MTP_VERIFY_MAX_TOKENS * cfg.vocab_size,
-                "act_verify_logits",
-            ),
-        };
+        let activations = MetalQwen35Activations::new(&device, cfg, max_cache_len, max_prefill);
 
         // ----------------------------------------------------------------
         // GDN recurrent states (same as new())
