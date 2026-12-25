@@ -50,7 +50,7 @@ fn open(
             preload_vision: false,
             restore_empty_reasoning: false,
             max_context: None,
-            cpu_weight_store,
+            cpu_weight_store: Some(cpu_weight_store),
             context_window: 0,
         },
         Arc::new(Semaphore::new(2)),

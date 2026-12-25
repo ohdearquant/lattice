@@ -22,6 +22,102 @@ use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Records every allocation event of at least `TRACE_FLOOR` bytes, then forwards to the system allocator.
+mod trace {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+    pub const FLOOR: usize = 8 << 20;
+    const SLOTS: usize = 8192;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static EVENTS: [[AtomicU64; 4]; SLOTS] = [const { [const { AtomicU64::new(0) }; 4] }; SLOTS];
+
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
+    }
+
+    /// Current and lifetime maximum physical footprint in bytes.
+    pub fn footprint() -> (u64, u64) {
+        let mut words = [0_u64; 64];
+        // SAFETY: flavor 4 writes a rusage_info_v4, 296 bytes, into this 512-byte buffer.
+        let rc =
+            unsafe { proc_pid_rusage(std::process::id() as i32, 4, words.as_mut_ptr().cast()) };
+        // uuid[16] is words 0..2; ri_phys_footprint is the eighth u64 after it, and
+        // ri_lifetime_max_phys_footprint is the twenty-ninth.
+        if rc == 0 {
+            (words[9], words[30])
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn note(kind: u64, old: usize, new: usize) {
+        let slot = NEXT.fetch_add(1, Relaxed);
+        if let Some(event) = EVENTS.get(slot) {
+            event[0].store(kind, Relaxed);
+            event[1].store(old as u64, Relaxed);
+            event[2].store(new as u64, Relaxed);
+            event[3].store(footprint().0, Relaxed);
+        }
+    }
+
+    pub fn phase(name: &str) {
+        let (now, max) = footprint();
+        let count = NEXT.load(Relaxed);
+        println!("SVC_MEM phase={name} footprint={now} max={max} events={count}");
+    }
+
+    pub fn dump() {
+        for (i, event) in EVENTS.iter().take(NEXT.load(Relaxed)).enumerate() {
+            let [kind, old, new, now] = event.each_ref().map(|v| v.load(Relaxed));
+            let kind = ["alloc", "zeroed", "free", "grow-in-place", "grow-moved"]
+                .get(kind as usize)
+                .copied()
+                .unwrap_or("?");
+            println!("SVC_ALLOC i={i} {kind} old={old} new={new} footprint={now}");
+        }
+    }
+
+    pub struct Traced;
+
+    // SAFETY: every method forwards its arguments unchanged to `System`.
+    unsafe impl GlobalAlloc for Traced {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let out = unsafe { System.alloc(layout) };
+            if layout.size() >= FLOOR {
+                note(0, 0, layout.size());
+            }
+            out
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let out = unsafe { System.alloc_zeroed(layout) };
+            if layout.size() >= FLOOR {
+                note(1, 0, layout.size());
+            }
+            out
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+            if layout.size() >= FLOOR {
+                note(2, layout.size(), 0);
+            }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let old = ptr as usize;
+            let out = unsafe { System.realloc(ptr, layout, size) };
+            if size.max(layout.size()) >= FLOOR {
+                note(if out as usize == old { 3 } else { 4 }, layout.size(), size);
+            }
+            out
+        }
+    }
+}
+
+#[global_allocator]
+static TRACED: trace::Traced = trace::Traced;
+
 const REQUEST: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}}}"#;
 
 fn check(dir: &Path) -> Result<()> {
@@ -205,7 +301,6 @@ async fn run(
     through: &str,
     replay: Option<Replay>,
     start: Instant,
-    share_tokenizer: bool,
 ) -> Result<Owners> {
     let selected = provider::select(provider::inspect_checkpoint(dir), ServingEntry::Lattice)
         .map_err(|error| error.message())?
@@ -216,11 +311,13 @@ async fn run(
         return Err("expected the Qwen CPU provider".into());
     }
     let implicit = selected.implicit_embeddings(dir.to_str().ok_or("non-UTF-8 path")?);
-    let (selected, decider) = if share_tokenizer {
-        selected.prepare_decider()?
-    } else {
-        (selected, http::DeciderServing::load(dir)?)
+    trace::phase("start");
+    let (selected, decider) = match std::env::var("BENCH_DECIDER_OPEN").as_deref() {
+        Ok("shared") => selected.prepare_decider()?,
+        Ok("separate") => (selected, http::DeciderServing::load(dir)?),
+        _ => return Err("BENCH_DECIDER_OPEN must be shared or separate".into()),
     };
+    trace::phase("labels");
     let decider = Arc::new(
         decider
             .ok_or("missing decider config")?
@@ -243,10 +340,10 @@ async fn run(
         preload_vision: false,
         restore_empty_reasoning: false,
         max_context: None,
-        cpu_weight_store: store,
+        cpu_weight_store: Some(store),
         context_window: 0,
     };
-    let configured = options.cpu_weight_store;
+    let configured = options.cpu_weight_store.ok_or("missing explicit store")?;
     if configured != store {
         return Err("store differs from request".into());
     }
@@ -255,6 +352,7 @@ async fn run(
         "SVC_LOAD configured={configured} from_start_ns={}",
         start.elapsed().as_nanos()
     );
+    trace::phase("load");
     if through == "load" {
         return Ok(owners);
     }
@@ -267,6 +365,7 @@ async fn run(
     if let Some(replay) = replay {
         if replay.primer != 0 {
             score_rows(&model, "primer", synthetic_rows(0, &[replay.primer])).await?;
+            trace::phase("primer");
         }
         score_rows(
             &model,
@@ -274,6 +373,7 @@ async fn run(
             synthetic_rows(replay.prefix, &replay.tails),
         )
         .await?;
+        trace::phase("shared");
         return Ok(owners);
     }
     let app = http::router(model, decider).layer(DefaultBodyLimit::max(REQUEST_BODY_LIMIT_BYTES));
@@ -291,11 +391,6 @@ async fn run(
 }
 
 fn main() -> Result<()> {
-    let open = match std::env::var("BENCH_DECIDER_OPEN").as_deref() {
-        Ok("shared") | Err(std::env::VarError::NotPresent) => "shared",
-        Ok("double") => "double",
-        _ => return Err("BENCH_DECIDER_OPEN must be shared or double".into()),
-    };
     let store = match std::env::var("BENCH_CPU_WEIGHT_STORE").as_deref() {
         Ok("f32") => CpuWeightStore::F32,
         Ok("bf16") => CpuWeightStore::Bf16,
@@ -328,13 +423,15 @@ fn main() -> Result<()> {
     let checking = Instant::now();
     check(dir)?;
     println!(
-        "SVC_CHECK through={through} store={store} open={open} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
+        "SVC_CHECK through={through} store={store} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
         checking.elapsed().as_nanos()
     );
     let start = Instant::now();
     let runtime = tokio::runtime::Runtime::new()?;
-    let owners = runtime.block_on(run(dir, store, &through, replay, start, open == "shared"))?;
+    let owners = runtime.block_on(run(dir, store, &through, replay, start))?;
     drop(runtime);
+    trace::phase("dropped");
+    trace::dump();
     if owners.labels.upgrade().is_some() || owners.admission.upgrade().is_some() {
         return Err("live System One owner after shutdown".into());
     }
