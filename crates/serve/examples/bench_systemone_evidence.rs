@@ -6,10 +6,11 @@
 //! EVD_MEM gives the process memory footprint after each of those stages, in bytes, and the
 //! highest it has been up to then. Two parts of it follow: `metal`, what the device has allocated
 //! for this process, and `heap`, what the program holds from the allocator. `heap_held` is what the
-//! allocator keeps for it, freed blocks included as far as the allocator reports them.
+//! allocator keeps for it, freed blocks included as far as the allocator reports them. The weights
+//! are read while they are uploaded, so the cpu stage is an opened checkpoint with none read yet.
 
 #[cfg(target_os = "macos")]
-use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
+use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35Checkpoint, Qwen35Model};
 
 fn main() -> Result<(), String> {
     run_metal()
@@ -81,34 +82,31 @@ fn run_metal() -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     print_footprint("tokenizer")?;
                     checkpoint(&send, stop, "tokenizer", "pending", (0, 0))?;
-                    // The BF16 counts alone cannot identify which constructor ran.
-                    let (model, route) = stage(&dir, store, context)?;
+                    // The BF16 counts alone cannot tell an automatic store from a requested one.
+                    let (mut model, route) = stage(&dir, store)?;
+                    let cpu_ns = start.elapsed().as_nanos();
+                    print_footprint("cpu")?;
+                    checkpoint(&send, stop, "cpu", route, (0, 0))?;
+                    let state = MetalQwen35State::from_staged_model(&mut model, context)
+                        .map_err(|e| e.to_string())?;
+                    let model_max_context = state.max_context();
+                    let metal_ns = start.elapsed().as_nanos();
+                    if model_max_context != context {
+                        return Err("unexpected Metal context".into());
+                    }
                     let report = model.weight_load_report();
                     let counts = (
                         report.held_as(CpuWeightStore::F32),
                         report.held_as(CpuWeightStore::Bf16),
                     );
-                    if model.max_context() != context
-                        || counts != expected
+                    if counts != expected
                         || counts
                             != (
                                 report.count("BF16", CpuWeightStore::F32),
                                 report.count("BF16", CpuWeightStore::Bf16),
                             )
                     {
-                        return Err(format!(
-                            "expected BF16 Decider staging at context {context}"
-                        ));
-                    }
-                    let cpu_ns = start.elapsed().as_nanos();
-                    print_footprint("cpu")?;
-                    checkpoint(&send, stop, "cpu", route, counts)?;
-                    let state = MetalQwen35State::from_staged_model(model, context)
-                        .map_err(|e| e.to_string())?;
-                    let model_max_context = state.max_context();
-                    let metal_ns = start.elapsed().as_nanos();
-                    if model_max_context != context {
-                        return Err("unexpected Metal context".into());
+                        return Err("expected the BF16 Decider's weights".into());
                     }
                     print_footprint("metal")?;
                     checkpoint(&send, stop, "metal", route, counts)?;
@@ -263,18 +261,10 @@ fn run_metal() -> Result<(), String> {
 fn stage(
     dir: &std::path::Path,
     store: Option<CpuWeightStore>,
-    context: usize,
-) -> Result<(Qwen35Model, &'static str), String> {
-    match store {
-        None => Qwen35Model::stage_for_metal(dir, context).map(|m| (m, "worker")),
-        Some(store) => {
-            let options = Qwen35LoadOptions::default()
-                .with_max_positions(context)
-                .with_cpu_weight_store(store);
-            Qwen35Model::from_safetensors_with_options(dir, options).map(|m| (m, "generic"))
-        }
-    }
-    .map_err(|e| e.to_string())
+) -> Result<(Qwen35Checkpoint, &'static str), String> {
+    let route = if store.is_none() { "worker" } else { "generic" };
+    let model = Qwen35Model::stage_for_metal(dir, store).map_err(|e| e.to_string())?;
+    Ok((model, route))
 }
 
 #[cfg(target_os = "macos")]

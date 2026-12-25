@@ -10,6 +10,7 @@ use lattice_inference::model::qwen35::Qwen35Model;
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::model_format::{self, ModelFormat};
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use lattice_model_qwen35::model::qwen35::Qwen35Checkpoint;
 use std::sync::{Arc, RwLock};
 
 struct LoadedModel {
@@ -19,12 +20,8 @@ struct LoadedModel {
     model_max_context: usize,
 }
 
-fn stage_safetensors(
-    model_dir: &std::path::Path,
-    requested_context: usize,
-) -> Result<Qwen35Model, String> {
-    // Let checkpoint errors precede Metal's own rejection of a zero window.
-    Qwen35Model::stage_for_metal(model_dir, requested_context.max(1))
+fn stage_safetensors(model_dir: &std::path::Path) -> Result<Qwen35Checkpoint, String> {
+    Qwen35Model::stage_for_metal(model_dir, None)
         .map_err(|error| format!("safetensors load failed: {error}"))
 }
 
@@ -61,8 +58,8 @@ fn load_model(
             })
         }
         ModelFormat::Safetensors => {
-            let model = stage_safetensors(model_dir, requested_context)?;
-            let metal = MetalQwen35State::from_staged_model(model, requested_context)
+            let mut checkpoint = stage_safetensors(model_dir)?;
+            let metal = MetalQwen35State::from_staged_model(&mut checkpoint, requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
             Ok(LoadedModel {
@@ -203,30 +200,24 @@ mod tests {
     }
 
     #[test]
-    fn safetensors_staging_bounds_the_table_but_keeps_the_declared_window() {
+    fn safetensors_staging_reads_no_weights_and_keeps_the_declared_window() {
+        use lattice_model_qwen35::model::qwen35::CpuWeightStore::{Bf16, F32};
         let (_root, dir) = checkpoint();
-        let model = stage_safetensors(&dir, 17).expect("staged model");
-        assert_eq!(model.config().max_position_embeddings, 1024);
-        assert_eq!(model.max_context(), 17);
-        assert_eq!(
-            model.weight_load_report().store(),
-            lattice_model_qwen35::model::qwen35::CpuWeightStore::F32
-        );
+        let staged = stage_safetensors(&dir).expect("staged checkpoint");
+        assert_eq!(staged.config().max_position_embeddings, 1024);
+        let report = staged.weight_load_report();
+        assert_eq!(report.store(), F32);
+        assert_eq!((report.held_as(F32), report.held_as(Bf16)), (0, 0));
     }
 
     #[test]
     #[ignore = "requires the pinned BF16 Decider 0.8B checkpoint and Q8_0 upload"]
-    fn standalone_decider_stages_the_compact_matrices() {
-        use lattice_model_qwen35::model::qwen35::CpuWeightStore::{Bf16, F32};
+    fn standalone_decider_is_staged_in_the_compact_store() {
         let dir = std::path::PathBuf::from(std::env::var_os("LATTICE_MODEL_DIR").unwrap());
-        let model = stage_safetensors(&dir, 1024).unwrap();
-        assert_eq!(model.max_context(), 1024);
-        let report = model.weight_load_report();
-        assert_eq!(report.store(), Bf16);
-        assert_eq!((report.held_as(F32), report.held_as(Bf16)), (169, 151));
+        let staged = stage_safetensors(&dir).unwrap();
         assert_eq!(
-            (report.count("BF16", F32), report.count("BF16", Bf16)),
-            (169, 151)
+            staged.weight_load_report().store(),
+            lattice_model_qwen35::model::qwen35::CpuWeightStore::Bf16
         );
     }
 

@@ -59,7 +59,11 @@ pub(crate) mod first_model_fixture;
 pub mod test_support;
 
 pub use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub(crate) use loading::WeightReader;
 pub use loading::{WeightLoadReport, bf16_store_holds_as_bits};
+#[doc(hidden)]
+pub use model::Qwen35Checkpoint;
 #[cfg(test)]
 pub(crate) use model::cpu_rope_table;
 pub use model::{Qwen35LoadOptions, Qwen35Model};
