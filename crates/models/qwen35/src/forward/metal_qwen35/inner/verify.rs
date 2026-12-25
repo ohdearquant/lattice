@@ -168,20 +168,7 @@ impl MetalQwen35State {
             // Set seq_len so forward_step_inner writes KV to the correct slot.
             self.session.rewind_position(repair_pos);
             // Repair step: reprocesses pending_token, advancing GDN and capturing hidden.
-            #[cfg(feature = "gdn-state-counters")]
-            let repair_out = self.forward_step_inner_with_traffic_scope(
-                repair_token,
-                repair_pos,
-                true,
-                GdnStateTrafficScope::MtpVerify,
-            );
-            #[cfg(not(feature = "gdn-state-counters"))]
-            let repair_out = self.forward_step_inner(
-                repair_token,
-                repair_pos,
-                true,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            let repair_out = self.forward_verify_step(repair_token, repair_pos);
             self.session.last_pre_final_hidden = repair_out.pre_final_hidden;
             self.session.mark_pre_final_hidden(repair_pos + 1);
             self.session.rewind_position(seq_len);
@@ -236,42 +223,20 @@ impl MetalQwen35State {
         self.checkpoint_gdn_to_slot(0, GdnStateTrafficScope::MtpVerify)?;
         let mut all_logits: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
         let mut final_hidden = Vec::new();
-        let mut first_pre_final_hidden = Vec::new();
         let mut pre_final_hidden_rows: Vec<Vec<f32>> = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
-            #[cfg(feature = "gdn-state-counters")]
-            let out = self.forward_step_inner_with_traffic_scope(
-                token,
-                start_pos + i,
-                true,
-                GdnStateTrafficScope::MtpVerify,
-            );
-            #[cfg(not(feature = "gdn-state-counters"))]
-            let out = self.forward_step_inner(
-                token,
-                start_pos + i,
-                true,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            let out = self.forward_verify_step(token, start_pos + i);
             self.checkpoint_gdn_to_slot(i + 1, GdnStateTrafficScope::MtpVerify)?;
             all_logits.push(out.logits);
             if keep_all_rows {
                 pre_final_hidden_rows.push(out.pre_final_hidden.clone());
-            }
-            if i == 0 {
-                // lattice#1396: the pending token's own pre-final hidden,
-                // needed to append the accepted draft's MTP-cache row and
-                // to restore `last_pre_final_hidden` on a K=1 reject —
-                // captured here for free (this step already computes it)
-                // before the next iteration's `final_hidden` overwrite.
-                first_pre_final_hidden = out.pre_final_hidden.clone();
             }
             final_hidden = out.pre_final_hidden;
         }
         Ok(MetalVerifyOutput {
             logits: all_logits,
             final_hidden,
-            first_pre_final_hidden,
+            first_pre_final_hidden: Vec::new(),
             pre_final_hidden_rows,
         })
     }
