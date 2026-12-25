@@ -37,9 +37,12 @@ mod gdn_scan;
 
 #[path = "batch_prefill_rows.rs"]
 mod packed_rows;
-pub(crate) use packed_rows::PackedRowsShape;
+pub(crate) use packed_rows::{PackedRowsScratch, PackedRowsShape};
 #[cfg(test)]
-pub(crate) use packed_rows::{packed_rows_working_set, take_scoring_batches};
+pub(crate) use packed_rows::{
+    packed_rows_working_set, take_scoring_batches, take_scoring_buffer_sets,
+    take_scoring_capacities,
+};
 
 #[cfg(test)]
 #[path = "batch_prefill_attention_bench.rs"]

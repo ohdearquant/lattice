@@ -5,6 +5,7 @@ use crate::serve::lora::ResidencyLimits;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serve::prepare::PreparationHandle;
 use crate::serve::route::{RouteRefusal, ServedRoute};
+use crate::serve::systemone::{SystemOneError, http::DeciderServing};
 use crate::serving_embeddings::{PooledEmbeddingHandle, TextEmbeddingHandle};
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
@@ -220,6 +221,12 @@ pub struct ImplicitPooledEmbeddingPlan {
 }
 
 pub(crate) trait LatticeRoutePlan {
+    fn prepare_decider(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Option<DeciderServing>, SystemOneError> {
+        DeciderServing::load(directory)
+    }
     fn supports_reasoning_budget(&self) -> bool {
         false
     }
@@ -459,6 +466,17 @@ pub struct SelectedProvider<'a> {
 }
 
 impl SelectedProvider<'_> {
+    /// Validate a decider checkpoint before opening weights for this route.
+    #[doc(hidden)]
+    pub fn prepare_decider(mut self) -> Result<(Self, Option<DeciderServing>), SystemOneError> {
+        let dir = &self.evidence.directory;
+        let decider = match &mut self.lattice_plan {
+            Some(plan) => plan.prepare_decider(dir)?,
+            None => DeciderServing::load(dir)?,
+        };
+        Ok((self, decider))
+    }
+
     /// Set a default for requests that use thinking, before opening the selected model.
     ///
     /// # Errors

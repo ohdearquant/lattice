@@ -28,6 +28,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use lattice_inference::error::InferenceError;
 use lattice_inference::option_scoring::DecisionLabelTable;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_tokenizer::Tokenizer;
@@ -82,6 +83,13 @@ impl DeciderServing {
     /// `tokenizer.json`, and a label table that does not resolve to single,
     /// distinct tokens.
     pub fn load(checkpoint_dir: &Path) -> Result<Option<Self>, SystemOneError> {
+        Self::load_with(checkpoint_dir, BpeTokenizer::from_tokenizer_json)
+    }
+
+    pub(crate) fn load_with(
+        checkpoint_dir: &Path,
+        load_tokenizer: impl FnOnce(&Path) -> Result<BpeTokenizer, InferenceError>,
+    ) -> Result<Option<Self>, SystemOneError> {
         if !checkpoint_dir.join("decider_config.json").is_file() {
             return Ok(None);
         }
@@ -89,7 +97,7 @@ impl DeciderServing {
         let path = checkpoint_dir.join("tokenizer.json");
         // The window only bounds truncation: batch encodes pad to their own
         // length, and the request body limit bounds the input.
-        let tokenizer = BpeTokenizer::from_tokenizer_json(&path)
+        let tokenizer = load_tokenizer(&path)
             .map_err(|error| {
                 SystemOneError::Refused(format!("could not load {}: {error}", path.display()))
             })?
