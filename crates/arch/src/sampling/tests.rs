@@ -2836,3 +2836,83 @@ mod positive_support {
         eprintln!("TAIL_SUPPORT_FILTERS_COMPLETE");
     }
 }
+
+#[test]
+fn dense_sampling_seeded_ties_after_one_penalty() {
+    // Applying the penalty once gives a tie. When both candidates survive,
+    // the high bit alone decides the draw. Fixed xorshift64 vectors keep
+    // the oracle independent of the shared sampler and probability helpers.
+    const SEED: u64 = 0x1234_5678_9abc_def0;
+    const DRAWS: [(u64, u32); 8] = [
+        (0xfe80_0d65_69fa_1b4d, 1),
+        (0x0ce7_c497_a6b0_9c3b, 0),
+        (0x41df_b69a_11db_93c3, 0),
+        (0x6cf2_af81_492c_b424, 0),
+        (0x3e23_af87_5e8f_644c, 0),
+        (0x8ef8_dc1b_cc6a_e984, 1),
+        (0x31ea_2a2c_06d6_dd57, 0),
+        (0x9f00_942e_ba9c_c52d, 1),
+    ];
+    let history = [0, 0, u32::MAX];
+    for (first, second, penalty) in [
+        (4.0, 2.0, 2.0),
+        (-1.0, -2.0, 2.0),
+        (1.0, 2.0, 0.5),
+        (-4.0, -2.0, 0.5),
+        (2.0, 2.0, 1.0),
+    ] {
+        let logits = [first, second, f32::NEG_INFINITY];
+        for (temperature, top_k, top_p, min_p, sigma) in [
+            (0.0, 0, 1.0, 0.0, 0.0),
+            (0.8, 1, 0.9, 0.05, 0.5),
+            (1.0, 0, 1.0, 0.0, 0.0),
+            (0.7, 2, 0.9, 0.05, 0.0),
+            (2.0, 3, 1.0, 1.0, 0.5),
+            (1.0, 40, 0.5, 0.0, 0.0),
+        ] {
+            let config = SamplingConfig {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: penalty,
+            };
+            let request = GenerateConfig {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: penalty,
+                ..Default::default()
+            };
+            let mut sampler = Sampler::new(config).with_seed(SEED).with_top_n_sigma(sigma);
+            // Greedy settings take the first candidate and draw nothing. A nucleus
+            // of 0.5 holds only the first of two equal candidates, but still draws.
+            let greedy = temperature == 0.0 || top_k == 1;
+            let nucleus_keeps_one = top_p == 0.5;
+            // Each setting starts again from the seed, on both routes.
+            let mut state = SEED;
+            for (after, pick) in DRAWS {
+                sampler.reset();
+                sampler.seed_history(&history);
+                let expected = match (greedy, nucleus_keeps_one) {
+                    (true, _) => (0, SEED),
+                    (false, true) => (0, after),
+                    (false, false) => (pick, after),
+                };
+                let token =
+                    sample_full_logits(&logits, &request, &history, &mut state, min_p, sigma);
+                assert_eq!(
+                    (token, state),
+                    expected,
+                    "raw {logits:?} penalty={penalty} k={top_k}"
+                );
+                assert_eq!(
+                    (sampler.sample(&logits), sampler.rng.state),
+                    expected,
+                    "stateful {logits:?} penalty={penalty} k={top_k}"
+                );
+            }
+        }
+    }
+}
