@@ -2230,26 +2230,31 @@ fn merged_qkvz_payload_is_written_and_checked_across_buffer_boundaries() {
     write_test_q4_source(&z_p, 32, 4096, 5.0);
     write_merged_qkvz(&qkv_p, &z_p, &merged_p).unwrap();
 
-    const HEADER_LEN: usize = 36;
+    let payload_offset = |bytes: &[u8]| {
+        let header = read_q4_header(&mut std::io::Cursor::new(bytes)).unwrap();
+        usize::try_from(header.payload_offset).unwrap()
+    };
     let qkv = std::fs::read(&qkv_p).unwrap();
     let z = std::fs::read(&z_p).unwrap();
     let merged = std::fs::read(&merged_p).unwrap();
-    let (qkv_payload, z_payload) = (&qkv[HEADER_LEN..], &z[HEADER_LEN..]);
+    let qkv_payload = &qkv[payload_offset(&qkv)..];
+    let z_payload = &z[payload_offset(&z)..];
+    let qkv_start = payload_offset(&merged);
     assert!(qkv_payload.len() > 2 * Q4_MERGE_COMPARE_BUFFER_LEN);
     assert!(z_payload.len() > Q4_MERGE_COMPARE_BUFFER_LEN);
     assert_ne!(qkv_payload.len() % Q4_MERGE_COMPARE_BUFFER_LEN, 0);
     assert_ne!(z_payload.len() % Q4_MERGE_COMPARE_BUFFER_LEN, 0);
-    assert_eq!(merged[HEADER_LEN..], [qkv_payload, z_payload].concat());
+    assert_eq!(merged[qkv_start..], [qkv_payload, z_payload].concat());
 
     let expected_size = merged_qkvz_expected_size(qkv.len() as u64, z.len() as u64).unwrap();
     let is_valid = || merged_qkvz_cache_is_valid(&merged_p, expected_size, &qkv_p, &z_p);
     assert!(is_valid());
 
-    let z_start = HEADER_LEN + qkv_payload.len();
+    let z_start = qkv_start + qkv_payload.len();
     for position in [
-        HEADER_LEN,
-        HEADER_LEN + Q4_MERGE_COMPARE_BUFFER_LEN - 1,
-        HEADER_LEN + Q4_MERGE_COMPARE_BUFFER_LEN,
+        qkv_start,
+        qkv_start + Q4_MERGE_COMPARE_BUFFER_LEN - 1,
+        qkv_start + Q4_MERGE_COMPARE_BUFFER_LEN,
         z_start - 1,
         z_start,
         z_start + Q4_MERGE_COMPARE_BUFFER_LEN,
@@ -2264,7 +2269,7 @@ fn merged_qkvz_payload_is_written_and_checked_across_buffer_boundaries() {
     assert!(is_valid());
 
     // The same sizes with the two sources' bytes in the other order.
-    let swapped = [&merged[..HEADER_LEN], z_payload, qkv_payload].concat();
+    let swapped = [&merged[..qkv_start], z_payload, qkv_payload].concat();
     std::fs::write(&merged_p, swapped).unwrap();
     assert!(!is_valid());
 
