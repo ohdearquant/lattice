@@ -1,8 +1,7 @@
 //! Read-only BF16 matrices held in place in a mapped safetensors file.
 
-use super::{SafetensorsBacking, SafetensorsFile};
+use super::{FileMap, SafetensorsBacking, SafetensorsFile};
 use lattice_inference_core::InferenceError;
-use memmap2::Mmap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use std::sync::Arc;
 /// mapped until the last clone of the last matrix taken from it is dropped.
 #[derive(Clone, Debug)]
 pub struct MappedBf16 {
-    map: Arc<Mmap>,
+    map: Arc<FileMap>,
     span: Range<usize>,
 }
 
@@ -39,7 +38,8 @@ impl SafetensorsFile {
     /// [`InferenceError::ShapeMismatch`] when its shape is not exactly `shape`, and
     /// [`InferenceError::InvalidSafetensors`] when it has no values, is not BF16, holds a
     /// non-finite value, starts at an odd address, or when this file is not a mapping of
-    /// little-endian values the target can read as they are.
+    /// little-endian values the target can read as they are, or not one of a private copy:
+    /// any other file could change for as long as the matrix is read.
     pub(crate) fn mapped_bf16(
         &self,
         name: &str,
@@ -57,6 +57,11 @@ impl SafetensorsFile {
         let SafetensorsBacking::Mapped(map) = &self.data else {
             return Err(refuse("the file is not memory-mapped"));
         };
+        if !map.is_private_copy() {
+            return Err(refuse(
+                "the file is not a private copy, so it could change while it is read",
+            ));
+        }
         let meta = self
             .tensors
             .get(name)

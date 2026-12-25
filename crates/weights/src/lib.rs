@@ -41,7 +41,7 @@ pub mod q3_weights;
 pub mod q4_weights;
 pub mod q8_weights;
 pub mod safetensors_layout;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
 
 // Re-export from f32_weights (the primary/base weight types)
@@ -93,8 +93,23 @@ pub mod __internal {
     }
 
     pub use crate::f32_weights::mapped_bf16::MappedBf16;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub use crate::snapshot::{Pin, Snapshot, SnapshotRoot};
+
+    /// Parse the pinned file `name` from a mapping of its private copy.
+    ///
+    /// The copy stays until the parsed file and every matrix held in its mapping are dropped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn safetensors_from_snapshot(
+        snapshot: Snapshot,
+        name: &str,
+    ) -> Result<SafetensorsFile, InferenceError> {
+        SafetensorsFile::from_snapshot(snapshot, name)
+    }
 
     /// Hold a BF16 matrix in the file's mapping, without widening or copying it.
+    ///
+    /// Only a file parsed from a private copy (`safetensors_from_snapshot`) is accepted.
     pub fn safetensors_mapped_bf16(
         file: &SafetensorsFile,
         name: &str,

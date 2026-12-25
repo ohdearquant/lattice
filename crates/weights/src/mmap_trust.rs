@@ -204,7 +204,7 @@ fn mmap_parent_dir_trust_boundary_issue(mode: u32, dir_uid: u32, process_uid: u3
 /// (no `libc`/`nix` crate dependency -- `getuid()` always links against the
 /// platform's libc, takes no arguments, and cannot fail).
 #[cfg(unix)]
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     unsafe extern "C" {
         fn getuid() -> u32;
     }
