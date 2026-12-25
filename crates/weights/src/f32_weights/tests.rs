@@ -1024,46 +1024,6 @@ mod bf16_matrix {
     const HEADER: &str = r#"{"x":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"w":{"dtype":"BF16","shape":[2,3],"data_offsets":[2,14]}}"#;
     const BITS: [u16; 7] = [0xffff, 0x8000, 1, 0x3f80, 0xbf80, 0x7f7f, 0xff7f];
 
-    #[derive(Clone)]
-    struct View {
-        owner: Arc<SafetensorsFile>,
-        span: std::ops::Range<usize>,
-        cols: usize,
-    }
-
-    impl View {
-        fn new(file: &Arc<SafetensorsFile>, shape: [usize; 2]) -> Option<Self> {
-            if !matches!(file.data, SafetensorsBacking::Mapped(_))
-                || shape.contains(&0)
-                || file.tensor_shape("w")? != shape
-            {
-                return None;
-            }
-            let bytes = file.bf16_payload("w").ok()?;
-            let start = file.data_offset.checked_add(file.tensors.get("w")?.start)?;
-            let len = shape[0].checked_mul(shape[1])?.checked_mul(2)?;
-            let span = start..start.checked_add(len)?;
-            if !bytes.as_ptr().cast::<u16>().is_aligned()
-                || !std::ptr::eq(bytes, file.data.as_slice().get(span.clone())?)
-            {
-                return None;
-            }
-            Some(Self {
-                owner: Arc::clone(file),
-                span,
-                cols: shape[1],
-            })
-        }
-
-        // Keep pairs borrowed until a safe native u16 cast is available in this crate.
-        fn row(&self, index: usize) -> Option<&[[u8; 2]]> {
-            let start = index.checked_mul(self.cols)?;
-            let bytes = self.owner.data.as_slice().get(self.span.clone())?;
-            let (pairs, _) = bytes.as_chunks::<2>();
-            pairs.get(start..start.checked_add(self.cols)?)
-        }
-    }
-
     fn write(path: &Path, header: &str, odd: bool, bits: &[u16]) {
         let pad = if header.len().is_multiple_of(2) == odd {
             " "
@@ -1074,61 +1034,113 @@ mod bf16_matrix {
     }
 
     #[test]
-    fn last_view_keeps_the_original_rows() {
+    fn last_matrix_keeps_the_original_values() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("weights");
         write(&path, HEADER, false, &BITS);
-        let file = Arc::new(SafetensorsFile::open(&path).unwrap());
-        let weak = Arc::downgrade(&file);
-        let view = View::new(&file, [2, 3]).expect("aligned BF16 view");
-        assert!(Arc::ptr_eq(&file, &view.owner), "backing copied");
+        let file = SafetensorsFile::open(&path).unwrap();
+        let SafetensorsBacking::Mapped(map) = &file.data else {
+            panic!("an opened file is mapped");
+        };
+        let map = Arc::downgrade(map);
+        let matrix = file.mapped_bf16("w", [2, 3]).expect("aligned BF16 matrix");
+        assert_eq!(matrix.bits(), &BITS[1..]);
         assert_eq!(
-            view.row(0).unwrap().as_ptr().cast::<u8>(),
+            matrix.bits().as_ptr().cast::<u8>(),
             file.raw_payload("w", "BF16").unwrap().as_ptr(),
-            "wrong payload start"
+            "values copied out of the mapping"
         );
         assert_eq!(file.cached_f32_tensor_count(), 0, "widened payload");
-        let last = view.clone();
-        drop(view);
+        let last = matrix.clone();
+        assert!(std::ptr::eq(last.bits(), matrix.bits()), "clone copied");
+        drop(matrix);
         drop(file);
 
         let next = dir.path().join("replacement");
         write(&next, HEADER, false, &[0; 7]);
         fs::rename(next, &path).unwrap();
         let replaced = SafetensorsFile::open(&path).unwrap();
-        assert_eq!(replaced.bf16_payload("w").unwrap(), &[0; 12]);
-        for (i, expected) in BITS[1..].chunks_exact(3).enumerate() {
-            let bits = last.row(i).unwrap().iter().copied().map(u16::from_le_bytes);
-            assert!(bits.eq(expected.iter().copied()), "wrong original row {i}");
-        }
-        assert!(last.row(2).is_none());
-        assert!(last.row(usize::MAX / 3 + 1).is_none(), "wrapped row");
-        assert!(last.row(usize::MAX).is_none());
+        let replaced = replaced.mapped_bf16("w", [2, 3]).unwrap();
+        assert_eq!(replaced.bits(), &[0; 6]);
+        assert_eq!(last.bits(), &BITS[1..], "read the replacement file");
         drop(last);
-        assert!(weak.upgrade().is_none(), "last view leaked its backing");
+        assert!(map.upgrade().is_none(), "last matrix leaked its mapping");
     }
 
     #[test]
-    fn refuses_incompatible_matrix_views() {
+    fn refuses_matrices_it_cannot_read_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let mut bad = BITS;
         bad[6] = 0x7fc0;
-        for (why, header, odd, bits) in [
-            ("odd offset", HEADER.to_owned(), true, BITS),
-            ("wrong rank", HEADER.replace("[2,3]", "[6]"), false, BITS),
-            ("wrong shape", HEADER.replace("[2,3]", "[3,2]"), false, BITS),
-            ("wrong dtype", HEADER.replace("BF16", "F16"), false, BITS),
-            ("non-finite tail", HEADER.to_owned(), false, bad),
+        let empty = HEADER.replace("[2,3]", "[2,0]").replace("[2,14]", "[2,2]");
+        for (why, name, shape, header, odd, bits, reason) in [
+            (
+                "odd offset",
+                "w",
+                [2, 3],
+                HEADER,
+                true,
+                &BITS[..],
+                "not aligned to two bytes",
+            ),
+            (
+                "rank",
+                "w",
+                [2, 3],
+                &HEADER.replace("[2,3]", "[6]"),
+                false,
+                &BITS,
+                "got [6]",
+            ),
+            (
+                "shape",
+                "w",
+                [2, 3],
+                &HEADER.replace("[2,3]", "[3,2]"),
+                false,
+                &BITS,
+                "got [3, 2]",
+            ),
+            (
+                "dtype",
+                "w",
+                [2, 3],
+                &HEADER.replace("BF16", "F16"),
+                false,
+                &BITS,
+                "expected BF16",
+            ),
+            (
+                "non-finite tail",
+                "w",
+                [2, 3],
+                HEADER,
+                false,
+                &bad,
+                "non-finite",
+            ),
+            ("empty", "w", [2, 0], &empty, false, &BITS[..1], "no values"),
+            (
+                "missing",
+                "v",
+                [2, 3],
+                HEADER,
+                false,
+                &BITS,
+                "Missing tensor: v",
+            ),
         ] {
             let path = dir.path().join(why);
-            write(&path, &header, odd, &bits);
-            let file = Arc::new(SafetensorsFile::open(&path).unwrap());
-            assert!(View::new(&file, [2, 3]).is_none(), "accepted {why}");
+            write(&path, header, odd, bits);
+            let file = SafetensorsFile::open(&path).unwrap();
+            let err = file.mapped_bf16(name, shape).expect_err(why).to_string();
+            assert!(err.contains(reason), "{why}: {err}");
         }
-        let path = dir.path().join("owned");
+        let path = dir.path().join("in memory");
         write(&path, HEADER, false, &BITS);
-        let owned = Arc::new(SafetensorsFile::from_bytes(fs::read(&path).unwrap()).unwrap());
-        assert!(View::new(&owned, [2, 3]).is_none(), "accepted owned bytes");
+        let owned = SafetensorsFile::from_bytes(fs::read(&path).unwrap()).unwrap();
+        let err = owned.mapped_bf16("w", [2, 3]).unwrap_err().to_string();
+        assert!(err.contains("not memory-mapped"), "{err}");
     }
 
     #[test]
