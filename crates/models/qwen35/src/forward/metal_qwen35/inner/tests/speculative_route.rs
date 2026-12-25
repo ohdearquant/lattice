@@ -1039,3 +1039,179 @@ fn generate_multimodal_text_patch_keeps_its_declared_driver_bypass() {
         "ordinary text generation reaches the shared driver"
     );
 }
+
+#[test]
+#[ignore = "requires LATTICE_MODEL_DIR with an MTP Q4 checkpoint and a real Metal device"]
+fn real_q4_sequential_mtp_matches_greedy_replay() {
+    use crate::speculative::MtpTargetVerifier as _;
+    use std::path::PathBuf;
+
+    fn same_bits(label: &str, actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len(), "{label}");
+        assert!(
+            !expected.is_empty() && expected.iter().any(|&x| x != 0.0),
+            "{label}"
+        );
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            assert!(b.is_finite(), "{label}[{i}]");
+            assert_eq!(a.to_bits(), b.to_bits(), "{label}[{i}]");
+        }
+    }
+
+    let _gpu = gpu_test_lock();
+    let Some(dir) = std::env::var_os("LATTICE_MODEL_DIR").map(PathBuf::from) else {
+        eprintln!("SKIP real Q4 MTP replay: LATTICE_MODEL_DIR unset");
+        return;
+    };
+    assert_eq!(expected_mtp_route(), SpeculativeRoute::MtpShared);
+    assert!(!lattice_model_io::env_switch_enabled("LATTICE_SELF_SPEC"));
+    let path = std::env::var_os("LATTICE_TOKENIZER_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone())
+        .join("tokenizer.json");
+    let cfg = Qwen35Config::from_config_json(&dir.join("config.json")).unwrap();
+    let tokenizer = BpeTokenizer::from_tokenizer_json(&path).unwrap();
+    let mut state = MetalQwen35State::from_q4_dir(&dir, &path, &cfg, 4096).unwrap();
+    assert!(state.engine.mtp_weights.is_some());
+    let prompt = "Explain the theory of general relativity in simple terms, covering spacetime curvature and";
+    let off = greedy_cfg(32, &[], false);
+    let ordinary = state.generate(prompt, &tokenizer, &off).unwrap();
+    assert!(state.session.speculative_route.is_none());
+    let ids = &ordinary.token_ids;
+    assert!(ids.len() >= 3);
+    let on = greedy_cfg(32, &[], true);
+    let actual = state.generate(prompt, &tokenizer, &on).unwrap();
+    assert_eq!(
+        state.session.speculative_route.unwrap().route,
+        SpeculativeRoute::MtpShared
+    );
+    assert_same_output("real Q4 MTP", &ordinary, &actual);
+
+    let GenerationPreparation::Ready(plan) = state
+        .prepare_direct_generation(prompt, &tokenizer, &on)
+        .unwrap()
+    else {
+        panic!("prompt must fit the Q4 fixture");
+    };
+    let pos = plan.prompt_ids.len();
+    for accept in [false, true] {
+        let keep = 1 + usize::from(accept);
+        let cursor = pos + keep;
+        state.reset_state();
+        state.try_forward_prefill(&plan.prompt_ids).unwrap();
+        for (offset, &id) in ids[..keep].iter().enumerate() {
+            let (logits, _) = state.forward_step_with_hidden(id, pos + offset).unwrap();
+            assert_eq!(
+                crate::sampling::argmax_f32_first_wins(&logits),
+                ids[offset + 1]
+            );
+        }
+        assert_eq!(state.session.last_hidden_cursor, Some(cursor));
+        let reference = state.snapshot_gdn_states();
+        assert!(!reference.is_empty());
+        let hidden = state.session.last_pre_final_hidden.clone();
+        let next_logits = state.try_forward_step(ids[keep], cursor).unwrap();
+
+        state.reset_state();
+        let prefill = state.try_forward_prefill(&plan.prompt_ids).unwrap();
+        assert_eq!(crate::sampling::argmax_f32_first_wins(&prefill), ids[0]);
+        state.session.mtp_active = true;
+        state.mtp_prefill(&plan.prompt_ids);
+        let mtp_base = state.session.mtp.as_ref().unwrap().cache.seq_len;
+        assert_eq!(mtp_base, pos - 1);
+        #[cfg(feature = "gdn-state-counters")]
+        state.reset_gdn_state_traffic();
+        let forced = if accept {
+            ids[1]
+        } else {
+            (ids[1] + 1) % cfg.vocab_size as u32
+        };
+        let mut metrics = SpeculativeMetrics::Mtp(MetalMtpDecodeMetrics {
+            forced_draft: Some(forced),
+            ..Default::default()
+        });
+        let round = state.speculative_round(&mut metrics, ids[0], 3, &|_| false);
+        #[cfg(feature = "gdn-state-counters")]
+        if let Some(report) = state.gdn_state_traffic_report() {
+            eprintln!(
+                "MTP_TRAFFIC accept={accept} verify={:?} decode={:?}",
+                report.mtp_verify, report.decode
+            );
+        }
+        let SpeculativeMetrics::Mtp(m) = metrics else {
+            unreachable!()
+        };
+        assert!(m.forced_draft.is_none());
+        assert_eq!(
+            (m.verify_calls, m.accepted_extra_tokens, m.fallback_tokens),
+            (1, keep - 1, 0)
+        );
+        assert_eq!(round.committed, ids[..keep]);
+        assert_eq!(round.next, Some(ids[keep]));
+        assert_eq!(state.session.kv_cache.seq_len, cursor);
+        assert_eq!(
+            state.session.mtp.as_ref().unwrap().cache.seq_len,
+            mtp_base + keep
+        );
+        assert_eq!(state.session.last_hidden_cursor, Some(cursor));
+        same_bits(
+            "pre-final hidden",
+            &state.session.last_pre_final_hidden,
+            &hidden,
+        );
+        let snapshot = state.snapshot_gdn_states();
+        assert_eq!(snapshot.len(), reference.len());
+        for ((matrix, conv), (want_matrix, want_conv)) in snapshot.iter().zip(&reference) {
+            same_bits("GDN matrix", matrix, want_matrix);
+            same_bits("conv history", conv, want_conv);
+        }
+        let logits = state.try_forward_step(ids[keep], cursor).unwrap();
+        same_bits("next logits", &logits, &next_logits);
+        eprintln!(
+            "MTP_REPLAY accept={accept} cursor={cursor} layers={} logits={} greedy_ids={}",
+            snapshot.len(),
+            logits.len(),
+            ids.len()
+        );
+    }
+}
+
+#[cfg(feature = "gdn-state-counters")]
+#[test]
+fn sequential_mtp_forwards_only_agreed_rows_without_checkpoints() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        eprintln!("SKIP MTP traffic: no Metal device");
+        return;
+    }
+    let (cfg, weights) = diverse_model(6.0);
+    let mut state = mtp_state(&weights, &cfg, Head::Scrambled, 64);
+    let shape = GdnStateTrafficShape::try_from_config(&cfg).unwrap();
+    assert!(shape.active_state_bytes > 0);
+    let logits = state.try_forward_step(1, 0).unwrap();
+    let choice = crate::sampling::argmax_f32_first_wins(&logits);
+    for (draft, rows) in [((choice + 1) % cfg.vocab_size as u32, 1), (choice, 2)] {
+        state.reset_state();
+        state.session.mtp_active = true;
+        state.session.gdn_state_traffic = Some(GdnStateTrafficCounters::new(shape));
+        state
+            .session
+            .gdn_checkpoints
+            .as_mut()
+            .unwrap()
+            .active_base_seq_len = Some(0);
+        let mut metrics = SpeculativeMetrics::Mtp(MetalMtpDecodeMetrics {
+            forced_draft: Some(draft),
+            ..Default::default()
+        });
+        let round = state.speculative_round(&mut metrics, 1, 3, &|_| false);
+        assert_eq!(round.committed.len(), rows);
+        let report = state.gdn_state_traffic_report().unwrap();
+        let verify = report.mtp_verify;
+        assert_eq!(report.decode, Default::default());
+        assert_eq!(verify.copy_count(), 0);
+        assert_eq!(verify.read_bytes, rows as u64 * shape.active_state_bytes);
+        assert_eq!(verify.write_bytes, verify.read_bytes);
+        assert!(state.rollback_speculative_state_to(0).is_err());
+    }
+}
