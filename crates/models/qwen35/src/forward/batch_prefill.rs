@@ -12,6 +12,8 @@
 //! output before downstream processing, while inactive projections skip the row loop.
 
 use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeights, sigmoid, softplus};
+#[cfg(any(test, feature = "serving-support"))]
+use crate::model::qwen35::ScoringPrefix;
 use crate::model::qwen35::moe::{
     expert_weights, renormalize, router_softmax, select_top_k_of, shared_expert_gate,
 };
@@ -37,9 +39,7 @@ mod gdn_scan;
 mod packed_rows;
 pub(crate) use packed_rows::PackedRowsShape;
 #[cfg(test)]
-pub(crate) use packed_rows::packed_row_calls;
-#[cfg(test)]
-pub(crate) use packed_rows::packed_rows_working_set;
+pub(crate) use packed_rows::{packed_rows_working_set, take_scoring_batches};
 
 #[cfg(test)]
 #[path = "batch_prefill_attention_bench.rs"]
@@ -91,6 +91,14 @@ fn checked_phase_sum(lengths: &[usize]) -> Result<usize, InferenceError> {
 
 impl PhaseLayout {
     fn new(cfg: &Qwen35Config, seq_len: usize) -> Result<Self, InferenceError> {
+        Self::with_scan_rows(cfg, seq_len, seq_len)
+    }
+
+    fn with_scan_rows(
+        cfg: &Qwen35Config,
+        seq_len: usize,
+        scan_rows: usize,
+    ) -> Result<Self, InferenceError> {
         let q_dim = cfg.checked_full_q_dim()?;
         let kv_dim = cfg.checked_full_kv_dim()?;
         let q_proj_dim = checked_prefill_product(2, q_dim)?;
@@ -113,7 +121,7 @@ impl PhaseLayout {
             checked_prefill_product(seq_len, output_dim)?,
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
-            checked_prefill_product(seq_len, output_dim)?,
+            checked_prefill_product(scan_rows, output_dim)?,
         ];
         // A mixture-of-experts layer runs its routed and shared experts through the
         // same gate and up rows, so they hold the widest of the three FFN widths.
@@ -343,7 +351,16 @@ impl PrefillScratch {
         cfg: &Qwen35Config,
         seq_len: usize,
     ) -> Result<(), InferenceError> {
-        let layout = PhaseLayout::new(cfg, seq_len)?;
+        self.ensure_capacity_for_scan(cfg, seq_len, seq_len)
+    }
+
+    fn ensure_capacity_for_scan(
+        &mut self,
+        cfg: &Qwen35Config,
+        seq_len: usize,
+        scan_rows: usize,
+    ) -> Result<(), InferenceError> {
+        let layout = PhaseLayout::with_scan_rows(cfg, seq_len, scan_rows)?;
         let token_hidden = checked_prefill_product(seq_len, cfg.hidden_size)?;
         let qkv_dim = cfg.checked_linear_qkv_dim()?;
         let output_dim = cfg.checked_linear_output_dim()?;
@@ -640,27 +657,7 @@ impl Qwen35Model {
         )
     }
 
-    /// [`Self::prefill_tokens_batched_for_generate`], asking `should_cancel`
-    /// before each layer. `Ok(None)` means it returned true; `gdn_states` and
-    /// `kv_cache` are then partly advanced and must be discarded.
-    pub(crate) fn prefill_tokens_batched_for_generate_with_cancel(
-        &self,
-        prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
-        should_cancel: &mut dyn FnMut() -> bool,
-    ) -> Result<Option<Vec<f32>>, InferenceError> {
-        let mut scratch = self.prepare_batched_prefill(prompt_ids, gdn_states, kv_cache)?;
-        self.prefill_prompt_with_cancel(
-            prompt_ids,
-            Some((gdn_states, kv_cache)),
-            &mut scratch,
-            self.lora.as_ref(),
-            should_cancel,
-        )
-    }
-
-    /// [`Self::prefill_tokens_batched_for_generate_with_cancel`] without the
+    /// [`Self::prefill_tokens_batched_for_generate`] without the
     /// last-position projection: it advances `gdn_states` and `kv_cache` over
     /// the prompt and computes no logits. `Ok(false)` means `should_cancel`
     /// returned true before a layer.
@@ -1577,13 +1574,56 @@ impl CpuOptionScorer {
 
     const RETAIN_BYTES: usize = 256 * 1024 * 1024;
 
-    fn fits(s: &PrefillScratch, bytes: usize) -> bool {
+    fn capacity(s: &PrefillScratch) -> Result<usize, InferenceError> {
         checked_phase_sum(&[
             s.phase.values.capacity(),
             s.hidden.capacity(),
             s.residual.capacity(),
         ])
-        .is_ok_and(|n| n <= bytes / size_of::<f32>())
+    }
+
+    fn fits(s: &PrefillScratch, bytes: usize) -> bool {
+        Self::capacity(s).is_ok_and(|n| n <= bytes / size_of::<f32>())
+    }
+
+    fn row_layout(&self, tokens: usize) -> Result<(usize, usize, usize), InferenceError> {
+        let cfg = &self.model.config;
+        let hidden = checked_prefill_product(tokens, cfg.hidden_size)?;
+        let phase = PhaseLayout::new(cfg, tokens)?.len;
+        Ok((phase, hidden, checked_phase_sum(&[phase, hidden, hidden])?))
+    }
+
+    /// Prepare a shared prefix, releasing idle independent storage before a large prefill.
+    pub fn prepare_shared_prefix(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.prepare_shared_bounded(rows, cancel, Self::RETAIN_BYTES)
+    }
+
+    pub(crate) fn prepare_shared_bounded(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        cancel: &mut dyn FnMut() -> bool,
+        bytes: usize,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.model
+            .prepare_shared_scoring_prefix(rows, cancel, |longest| {
+                let Ok(mut slot) = self.slot.try_lock() else {
+                    return;
+                };
+                let Some(s) = slot.as_deref() else { return };
+                let (Ok(idle), Ok((_, _, next))) = (Self::capacity(s), self.row_layout(longest))
+                else {
+                    return;
+                };
+                // A shared batch cannot borrow this slot. Leave room for the longest
+                // row and never keep more than half the budget idle alongside it.
+                if idle.saturating_add(idle.max(next)) > bytes / size_of::<f32>() {
+                    *slot = None;
+                }
+            })
     }
 
     /// Reserve capacity for independent rows in this request, without prefilling any row.
@@ -1600,15 +1640,10 @@ impl CpuOptionScorer {
         if first == 0 || longest <= first || cfg.is_moe() || longest > self.model.max_context() {
             return;
         }
-        let Ok(hidden) = checked_prefill_product(longest, cfg.hidden_size) else {
+        let Ok((phase, hidden, total)) = self.row_layout(longest) else {
             return;
         };
-        let Ok(phase) = PhaseLayout::new(cfg, longest) else {
-            return;
-        };
-        if !checked_phase_sum(&[phase.len, hidden, hidden])
-            .is_ok_and(|n| n <= bytes / size_of::<f32>())
-        {
+        if total > bytes / size_of::<f32>() {
             return;
         }
         let Ok(mut slot) = self.slot.try_lock() else {
@@ -1620,7 +1655,7 @@ impl CpuOptionScorer {
         // Retire the smaller allocation first. Unused rows need no initialization on cancellation.
         *slot = None;
         let mut s = Box::new(PrefillScratch::new(cfg));
-        if s.phase.values.try_reserve_exact(phase.len).is_ok()
+        if s.phase.values.try_reserve_exact(phase).is_ok()
             && s.hidden.try_reserve_exact(hidden).is_ok()
             && s.residual.try_reserve_exact(hidden).is_ok()
             && Self::fits(&s, bytes)
@@ -2473,7 +2508,7 @@ mod tests {
     }
 
     /// Build a compact synthetic Qwen-style configuration for tests.
-    fn make_test_config(
+    pub(super) fn make_test_config(
         hidden_size: usize,
         intermediate_size: usize,
         vocab_size: usize,

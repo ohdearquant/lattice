@@ -334,7 +334,8 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         )]
         max_context: Option<usize>,
         /// How a Qwen3.5 safetensors (CPU) checkpoint holds its embedding,
-        /// output head and projection matrices: `f32` (the default) or `bf16`.
+        /// output head and projection matrices. Dense checkpoints with
+        /// `decider_config.json` default to `bf16`. Others default to `f32`.
         /// With `bf16`, each of those matrices the checkpoint stores as BF16
         /// stays in its two-byte form, which halves the memory those matrices
         /// take, and is widened to f32 in tiles as each product runs, which
@@ -342,8 +343,8 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// tensor, stay f32. Startup prints how many tensors were held each
         /// way. A mixture-of-experts checkpoint refuses `bf16`. Other backends
         /// ignore it.
-        #[arg(long, default_value = "f32", value_parser = parse_cpu_weight_store)]
-        cpu_weight_store: CpuWeightStore,
+        #[arg(long, value_parser = parse_cpu_weight_store)]
+        cpu_weight_store: Option<CpuWeightStore>,
         /// Time limit, in seconds, on scoring one `/v1/systemone` request; 0
         /// turns it off. The clock starts when the request starts scoring on
         /// its backend, not when it arrives, so time spent queued behind
@@ -505,11 +506,11 @@ A failed inspection or an unusable configuration returns a nonzero exit status."
         /// co-located tokenizer; safetensors directories always ship one).
         #[arg(long)]
         tokenizer_dir: Option<String>,
-        /// Estimate the CPU weight memory of `lattice serve --cpu-weight-store`
-        /// with this store: `f32` (the default) or `bf16`. Ignored for a Q4
-        /// directory.
-        #[arg(long, default_value = "f32", value_parser = parse_cpu_weight_store)]
-        cpu_weight_store: CpuWeightStore,
+        /// Estimate `lattice serve` CPU weight memory with `f32` or `bf16`.
+        /// Dense Qwen3.5 safetensors with `decider_config.json` default to
+        /// `bf16`. Others default to `f32`. Q4 directories ignore this flag.
+        #[arg(long, value_parser = parse_cpu_weight_store)]
+        cpu_weight_store: Option<CpuWeightStore>,
     },
     /// Score layer importance on a calibration corpus and PPL-gate a pruning plan.
     ///
@@ -1587,7 +1588,8 @@ mod cpu_serve_prompt_tests {
         );
         let metal_arm = source_between(qwen_open, "ModelFormat::Q4 => {", "_ => {");
         assert!(
-            cpu_arm.contains("cpu::load_with_max_context(")
+            cpu_arm.contains("cpu::resolve_cpu_weight_store(")
+                && cpu_arm.contains("cpu::load_with_max_context(")
                 && cpu_arm.contains("&self.evidence,")
                 && cpu_arm.contains("options.max_context,")
                 && cpu_arm.contains("options.cpu_weight_store,")
@@ -1921,7 +1923,7 @@ mod max_pending_cli_tests {
 mod cpu_weight_store_cli_tests {
     use super::*;
 
-    fn parse(command: &str, args: &[&str]) -> Result<CpuWeightStore, clap::Error> {
+    fn parse(command: &str, args: &[&str]) -> Result<Option<CpuWeightStore>, clap::Error> {
         let mut full = vec!["lattice", command, "--model", "/tmp/model"];
         full.extend_from_slice(args);
         match Cli::try_parse_from(full)?.command {
@@ -1936,21 +1938,17 @@ mod cpu_weight_store_cli_tests {
     }
 
     #[test]
-    fn cpu_weight_store_defaults_to_f32_and_accepts_bf16() {
+    fn cpu_weight_store_distinguishes_omission_from_both_explicit_stores() {
         for command in ["serve", "doctor"] {
-            assert_eq!(
-                parse(command, &[]).unwrap(),
-                CpuWeightStore::F32,
-                "{command}"
-            );
+            assert_eq!(parse(command, &[]).unwrap(), None, "{command}");
             assert_eq!(
                 parse(command, &["--cpu-weight-store", "f32"]).unwrap(),
-                CpuWeightStore::F32,
+                Some(CpuWeightStore::F32),
                 "{command}"
             );
             assert_eq!(
                 parse(command, &["--cpu-weight-store", "bf16"]).unwrap(),
-                CpuWeightStore::Bf16,
+                Some(CpuWeightStore::Bf16),
                 "{command}"
             );
         }

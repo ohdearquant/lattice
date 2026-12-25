@@ -712,6 +712,69 @@ fn reserved_rows_are_lazy_bounded_and_stable_across_growth() {
 }
 
 #[test]
+fn shared_prefix_releases_idle_rows_before_prefill_only_over_budget() {
+    let scorer = option_scorer();
+    let cfg = scorer.model().config();
+    let labels: &[u32] = &[1, 5, 9];
+    for (idle, longest) in [(4, 13), (13, 4)] {
+        scorer
+            .score(&vec![7; idle], labels, &mut || false)
+            .unwrap()
+            .unwrap();
+        let row = vec![7; longest];
+        let rows: &[(&[u32], &[u32])] = &[(&[7, 3], labels), (&row, labels)];
+        let held = {
+            let slot = scorer.slot.lock().unwrap();
+            row_storage(slot.as_ref().unwrap())
+                .iter()
+                .map(|&(_, n)| n)
+                .sum::<usize>()
+        };
+        let next = PhaseLayout::new(cfg, longest).unwrap().len + 2 * cfg.hidden_size * longest;
+        let limit = (held + held.max(next)) * size_of::<f32>();
+        for bytes in [limit, limit - 1] {
+            let cancelled = scorer
+                .prepare_shared_bounded(
+                    rows,
+                    &mut || {
+                        assert_eq!(scorer.slot.try_lock().unwrap().is_some(), bytes == limit);
+                        true
+                    },
+                    bytes,
+                )
+                .unwrap();
+            assert!(cancelled.is_none());
+            assert_eq!(scorer.slot.lock().unwrap().is_some(), bytes == limit);
+        }
+    }
+}
+
+#[test]
+fn independent_or_refused_rows_leave_idle_storage_alone() {
+    let scorer = option_scorer();
+    scorer.reserve_rows([1, 9].into_iter());
+    let labels: &[u32] = &[1, 5];
+    let first: (&[u32], &[u32]) = (&[2, 3], labels);
+    let separate = [first, (&[4, 5][..], labels)];
+    let original = || row_storage(scorer.slot.lock().unwrap().as_ref().unwrap());
+    let before = original();
+    for n in 0..=2 {
+        let shared = scorer
+            .prepare_shared_bounded(&separate[..n], &mut || panic!(), 0)
+            .unwrap();
+        assert!(matches!(shared, Some(None)));
+        assert_eq!(original(), before);
+    }
+    let invalid = [first, (&[2, u32::MAX][..], labels)];
+    assert!(
+        scorer
+            .prepare_shared_bounded(&invalid, &mut || panic!(), 0)
+            .is_err()
+    );
+    assert_eq!(original(), before);
+}
+
+#[test]
 fn independent_scores_retire_before_growth_and_release_oversized_rows() {
     let scorer = option_scorer();
     let cfg = scorer.model().config();
@@ -828,6 +891,14 @@ fn concurrent_scores_fall_back_without_waiting_for_the_slot() {
                 Err(TryLockError::WouldBlock)
             ));
             scorer.reserve_rows([a.len(), b.len()].into_iter());
+            let shared = [
+                (b.as_slice(), labels.as_slice()),
+                (&b[..3], labels.as_slice()),
+            ];
+            let prefix = scorer
+                .prepare_shared_bounded(&shared, &mut || false, 0)
+                .unwrap();
+            assert!(matches!(prefix, Some(Some(_))));
             let score = scorer.score(b, labels, &mut || false).unwrap().unwrap();
             finish.send(score_bits(score)).unwrap();
         });

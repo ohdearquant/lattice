@@ -3,6 +3,7 @@ use crate::lora::{LoraAdapter, LoraConfig, LoraLayer};
 use std::collections::HashMap;
 
 const RANK: usize = 2;
+const ALPHA: f32 = 4.0;
 
 fn dims() -> Dims {
     Dims {
@@ -84,9 +85,13 @@ fn saved(selection: GdnModuleSelection) -> HashMap<(usize, String), LoraLayer> {
 }
 
 fn adapter(layers: HashMap<(usize, String), LoraLayer>) -> LoraAdapter {
+    adapter_with_alpha(layers, ALPHA)
+}
+
+fn adapter_with_alpha(layers: HashMap<(usize, String), LoraLayer>, alpha: f32) -> LoraAdapter {
     let config = LoraConfig {
         rank: RANK,
-        alpha: 4.0,
+        alpha,
         target_modules: vec!["q_proj".to_string(), "v_proj".to_string()],
         dtype: "f32".into(),
     };
@@ -115,6 +120,7 @@ fn overwrite(
         &d,
         &g,
         RANK,
+        ALPHA,
         selection,
     )?;
     Ok((consumed, loras, gdn))
@@ -137,6 +143,47 @@ fn expect_err(r: Result<(usize, Vec<LoraParams>, Vec<GdnLoraParams>), String>) -
             panic!("expected a refusal, but the load consumed {consumed} entries")
         }
         Err(e) => e,
+    }
+}
+
+#[test]
+fn load_refuses_a_change_of_alpha_but_accepts_roundoff() {
+    let selection = GdnModuleSelection::Served;
+    let load = |alpha| overwrite(&adapter_with_alpha(saved(selection), alpha), selection);
+    let err = expect_err(load(8.0));
+    assert!(
+        err.contains("alpha mismatch") && err.contains("file 8") && err.contains("--alpha 4"),
+        "{err}"
+    );
+    for sign in [-1.0, 1.0] {
+        expect_ok(load(ALPHA + sign * 9e-5));
+        expect_err(load(ALPHA + sign * 1.1e-4));
+    }
+}
+
+#[test]
+fn alpha_refusal_leaves_fresh_slots_untouched() {
+    let selection = GdnModuleSelection::Served;
+    let loaded = adapter(saved(selection));
+    let (mut loras, mut gdn) = fresh();
+    let (before, before_gdn) = fresh();
+    for alpha in [8.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = overwrite_from_adapter(
+            &loaded,
+            &mut loras,
+            &[23],
+            &mut gdn,
+            &[20],
+            &dims(),
+            &gdn_dims(),
+            RANK,
+            alpha,
+            selection,
+        )
+        .unwrap_err();
+        assert!(err.contains("alpha mismatch"), "{err}");
+        assert_eq!(loras[0].a_q, before[0].a_q);
+        assert_eq!(gdn[0].a_qkv, before_gdn[0].a_qkv);
     }
 }
 
@@ -265,6 +312,7 @@ fn a_real_file_round_trip_returns_every_array_bit_identical() {
         &d,
         &g,
         RANK,
+        ALPHA,
         selection,
     )
     .expect("overwrite from the reloaded file");
