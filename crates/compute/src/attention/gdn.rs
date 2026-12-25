@@ -15,7 +15,7 @@
 
 use crate::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use crate::forward::cpu::matmul_bt;
-use crate::forward::cpu::weight_matrix::WeightMatrix;
+use crate::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 use lattice_inference_core::InferenceError;
 
 /// **Unstable**: the dimensions of one GatedDeltaNet layer, as passed to [`GdnGeometry::new`].
@@ -222,6 +222,81 @@ pub struct GatedDeltaNetWeights {
     pub out_proj_cols: usize,
 }
 
+impl GatedDeltaNetWeights {
+    /// **Unstable**: borrow every tensor of the layer as a [`GatedDeltaNetWeightsView`].
+    pub fn view(&self) -> GatedDeltaNetWeightsView<'_> {
+        GatedDeltaNetWeightsView {
+            in_proj_qkv: self.in_proj_qkv.view(),
+            in_proj_qkv_rows: self.in_proj_qkv_rows,
+            in_proj_qkv_cols: self.in_proj_qkv_cols,
+            in_proj_z: self.in_proj_z.view(),
+            in_proj_z_rows: self.in_proj_z_rows,
+            in_proj_z_cols: self.in_proj_z_cols,
+            in_proj_b: &self.in_proj_b,
+            in_proj_b_rows: self.in_proj_b_rows,
+            in_proj_b_cols: self.in_proj_b_cols,
+            in_proj_a: &self.in_proj_a,
+            in_proj_a_rows: self.in_proj_a_rows,
+            in_proj_a_cols: self.in_proj_a_cols,
+            a_log: &self.a_log,
+            dt_bias: &self.dt_bias,
+            conv1d_weight: &self.conv1d_weight,
+            conv_dim: self.conv_dim,
+            kernel_size: self.kernel_size,
+            norm_weight: &self.norm_weight,
+            out_proj: self.out_proj.view(),
+            out_proj_rows: self.out_proj_rows,
+            out_proj_cols: self.out_proj_cols,
+        }
+    }
+}
+
+/// **Unstable**: borrowed weight tensors of one GatedDeltaNet layer.
+///
+/// The fields and their row-major layouts are those of [`GatedDeltaNetWeights`]. The three large
+/// projections are matrix views, so their elements can live in any storage that outlives the view.
+#[derive(Debug, Clone, Copy)]
+pub struct GatedDeltaNetWeightsView<'a> {
+    /// QKV projection: [qkv_dim, hidden_size] where qkv_dim = Q_dim + K_dim + V_dim
+    pub in_proj_qkv: WeightView<'a>,
+    pub in_proj_qkv_rows: usize,
+    pub in_proj_qkv_cols: usize,
+
+    /// Output gate projection: [output_dim, hidden_size]
+    pub in_proj_z: WeightView<'a>,
+    pub in_proj_z_rows: usize,
+    pub in_proj_z_cols: usize,
+
+    /// Update rate projection: [num_heads, hidden_size]
+    pub in_proj_b: &'a [f32],
+    pub in_proj_b_rows: usize,
+    pub in_proj_b_cols: usize,
+
+    /// Decay input projection: [num_heads, hidden_size]
+    pub in_proj_a: &'a [f32],
+    pub in_proj_a_rows: usize,
+    pub in_proj_a_cols: usize,
+
+    /// Learnable log-decay: `[num_heads]`
+    pub a_log: &'a [f32],
+
+    /// Learnable time-step bias: `[num_heads]`
+    pub dt_bias: &'a [f32],
+
+    /// Depthwise conv1d weights: [qkv_dim, 1, kernel_size] stored as [qkv_dim, kernel_size]
+    pub conv1d_weight: &'a [f32],
+    pub conv_dim: usize,
+    pub kernel_size: usize,
+
+    /// Gated RMSNorm gamma, applied to each head: `[value_head_dim]`
+    pub norm_weight: &'a [f32],
+
+    /// Output projection: [hidden_size, output_dim]
+    pub out_proj: WeightView<'a>,
+    pub out_proj_rows: usize,
+    pub out_proj_cols: usize,
+}
+
 /// **Unstable**: recurrent KV state for GatedDeltaNet; layout tied to Qwen3.5 architecture.
 #[derive(Debug, Clone)]
 pub struct GatedDeltaNetState {
@@ -381,6 +456,21 @@ pub fn gated_delta_net_step(
     scratch: &mut GatedDeltaNetScratch,
     output: &mut [f32],
 ) {
+    gated_delta_net_step_view(input, state, &weights.view(), geometry, scratch, output);
+}
+
+/// **Unstable**: [`gated_delta_net_step`] over borrowed layer weights.
+///
+/// The owned entry point calls this one, so both run the same arithmetic. The arguments are the
+/// same apart from `weights`.
+pub fn gated_delta_net_step_view(
+    input: &[f32],
+    state: &mut GatedDeltaNetState,
+    weights: &GatedDeltaNetWeightsView<'_>,
+    geometry: &GdnGeometry,
+    scratch: &mut GatedDeltaNetScratch,
+    output: &mut [f32],
+) {
     let hidden = geometry.hidden_size();
     let num_heads = geometry.num_key_heads();
     let value_heads = geometry.num_value_heads();
@@ -414,7 +504,7 @@ pub fn gated_delta_net_step(
 
     matmul_bt(
         input,
-        &weights.in_proj_b,
+        weights.in_proj_b,
         &mut scratch.beta_proj[..value_heads],
         1,
         hidden,
@@ -423,7 +513,7 @@ pub fn gated_delta_net_step(
 
     matmul_bt(
         input,
-        &weights.in_proj_a,
+        weights.in_proj_a,
         &mut scratch.alpha_proj[..value_heads],
         1,
         hidden,
@@ -440,7 +530,7 @@ pub fn gated_delta_net_step(
     apply_causal_conv1d(
         &scratch.qkv_proj[..qkv_dim],
         &mut state.conv_buffer,
-        &weights.conv1d_weight,
+        weights.conv1d_weight,
         &mut scratch.conv_output[..qkv_dim],
         qkv_dim,
         kernel_size,
