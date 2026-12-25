@@ -736,6 +736,11 @@ impl RouterPolicy {
             }
         }
         if let Some(tau) = self.tau
+            && tau <= 0.0
+        {
+            return Err(bad(format!("tau {tau} must be positive")));
+        }
+        if let Some(tau) = self.tau
             && tau < self.tau_floor
         {
             return Err(bad(format!(
