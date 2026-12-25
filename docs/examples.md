@@ -864,9 +864,9 @@ with MTP layers and the complete MTP tensor set; the BF16 constructor does not l
 If `LATTICE_MTP` is set but a required MTP file is missing, loading warns and ordinary decoding is
 used. The bundled chat and serving binaries (`chat_metal`, `lattice chat`, `lattice serve` and
 `lattice_serve`) load the MTP head only when `LATTICE_MTP` is set before the model loads, so an ordinary
-session does not hold it. In those binaries `GenerateConfig.enable_mtp: Some(true)` cannot add the head
-afterwards; `Some(false)` still turns drafting off for one request. A library caller of `from_q4_dir`
-keeps the head whenever the config it passes has MTP layers.
+session does not hold it. Every request they build leaves `GenerateConfig.enable_mtp` unset, so that one
+switch decides both the load and the drafting. A library caller of `from_q4_dir` keeps the head whenever
+the config it passes has MTP layers.
 
 MTP drafting is a library route: `MetalQwen35State::generate` takes it for a request that meets the
 conditions below. `chat_metal` generates through the cross-turn prefix cache, which refuses a request

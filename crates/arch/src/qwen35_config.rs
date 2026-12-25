@@ -2496,18 +2496,6 @@ impl Qwen35Config {
             .count()
     }
 
-    /// Drops the MTP draft head from this config unless `requested`, so that a loader given it
-    /// leaves the head's files alone.
-    ///
-    /// A loaded head costs its weights, a KV cache and a checkpoint pool, and on Metal every
-    /// prefill chunk and decode step then also reads the pre-final hidden state back, whether or
-    /// not a request drafts with it.
-    pub fn keep_mtp_head_if(&mut self, requested: bool) {
-        if !requested {
-            self.mtp_num_hidden_layers = 0;
-        }
-    }
-
     /// Applies `mask` as the layer pruning mask. Panics if length or all-false.
     ///
     /// All built-in constructors (`qwen35_2b`, `qwen36_35b_a3b`, `qwen36_27b`) produce

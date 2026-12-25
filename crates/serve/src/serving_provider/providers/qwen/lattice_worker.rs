@@ -61,7 +61,10 @@ pub(super) fn open(
             move || {
                 let mut cfg = Qwen35Config::from_model_dir(&model_dir_for_loader)
                     .map_err(|e| format!("config.json load failed: {e}"))?;
-                cfg.keep_mtp_head_if(lattice_model_io::env_switch_enabled("LATTICE_MTP"));
+                // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+                if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+                    cfg.mtp_num_hidden_layers = 0;
+                }
                 let state = MetalQwen35State::from_q4_dir(
                     &model_dir_for_loader,
                     &tokenizer_path_for_loader,

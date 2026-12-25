@@ -42,7 +42,10 @@ fn load_model(
         ModelFormat::Q4 => {
             let mut config = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|error| format!("config.json load failed: {error}"))?;
-            config.keep_mtp_head_if(lattice_model_io::env_switch_enabled("LATTICE_MTP"));
+            // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+            if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+                config.mtp_num_hidden_layers = 0;
+            }
             let metal = MetalQwen35State::from_q4_dir(
                 model_dir,
                 tokenizer_path,

@@ -469,7 +469,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             let mut cfg = Qwen35Config::from_model_dir(dir)
                 .map_err(|e| format!("failed to load config.json: {e}"))?;
-            cfg.keep_mtp_head_if(lattice_model_io::env_switch_enabled("LATTICE_MTP"));
+            // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+            if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+                cfg.mtp_num_hidden_layers = 0;
+            }
             eprintln!("[chat_metal] Loading Q4 model...");
             let t0 = std::time::Instant::now();
             metal = MetalQwen35State::from_q4_dir(

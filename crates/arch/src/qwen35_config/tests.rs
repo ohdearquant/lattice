@@ -181,22 +181,6 @@ fn test_qwen36_27b_preset_gdn_fields() {
 }
 
 #[test]
-fn only_an_unrequested_mtp_head_is_dropped() {
-    let shipped = Qwen35Config::qwen35_0_8b();
-    assert_eq!(shipped.mtp_num_hidden_layers, 1);
-
-    let mut requested = shipped.clone();
-    requested.keep_mtp_head_if(true);
-    assert_eq!(format!("{requested:?}"), format!("{shipped:?}"));
-
-    let mut unrequested = shipped.clone();
-    unrequested.keep_mtp_head_if(false);
-    assert_eq!(unrequested.mtp_num_hidden_layers, 0);
-    unrequested.mtp_num_hidden_layers = shipped.mtp_num_hidden_layers;
-    assert_eq!(format!("{unrequested:?}"), format!("{shipped:?}"));
-}
-
-#[test]
 fn test_qwen36_27b_from_config_json() {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
     let path = std::path::PathBuf::from(format!("{home}/.lattice/models/qwen3.6-27b/config.json"));
