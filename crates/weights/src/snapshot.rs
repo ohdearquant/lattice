@@ -284,11 +284,12 @@ impl Root {
         unlink(&entry.path, entry.dir, self.owner, created)
     }
 
-    /// Remove an entry an earlier process staged from these same pins and no longer holds.
+    /// Remove an entry staged from files of these names and lengths that no process holds.
     ///
-    /// The caller holds the root lock, so nobody is staging. Only the layout staging itself
-    /// leaves is recognized: the lease and the first pinned files in order, where a copy that was
-    /// cut short may have left the last one writable and short. Returns whether the entry is gone.
+    /// The caller holds the root lock, so nobody is staging. The entry may be of another revision:
+    /// a free lease says nobody reads it. Only the layout staging itself leaves is recognized: the
+    /// lease and the first pinned files in order, where a copy that was cut short may have left
+    /// the last one writable and short. Returns whether the entry is gone.
     fn collect(&self, path: &Path, pins: &[Pin<'_>]) -> io::Result<bool> {
         let (dir, lease, lease_id) = self.open_revision(path)?;
         let Some(_held) = lock_free(lease)? else {
@@ -323,9 +324,13 @@ impl Root {
 
     fn reserve_dir(&self, key: &str, pins: &[Pin<'_>], space: Space) -> io::Result<PathBuf> {
         let over = || {
+            let cap = CAP_BYTES >> 30;
             refuse(
                 &self.path,
-                "the snapshots here would pass 4 GiB with this one",
+                &format!(
+                    "the snapshots here would pass {cap} GiB with this one; \
+                     remove any that no process uses"
+                ),
             )
         };
         let unknown = |path: &Path, why: &str| {
@@ -363,9 +368,9 @@ impl Root {
             if count(&path)? == 0 {
                 continue;
             }
-            // Charge each revision's own files. Only the original pins allow cleanup.
+            // What is not collected is charged for the files it holds.
             let odd_entry = |e: io::Error| unknown(&path, &e.to_string());
-            if prefix == key && self.collect(&path, pins).map_err(odd_entry)? {
+            if self.collect(&path, pins).map_err(odd_entry)? {
                 continue;
             }
             used = self

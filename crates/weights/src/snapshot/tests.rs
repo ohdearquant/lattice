@@ -401,9 +401,9 @@ fn refusal_unwinds_only_the_attempted_copy() -> io::Result<()> {
 fn capacity_includes_live_and_unreclaimed_revisions() -> io::Result<()> {
     let (_temp, root) = fixture()?;
     let source = root.path.with_file_name("source");
-    let pins = [pin("weights", PAYLOAD)];
-    let load = |rev: &str, free| {
-        root.stage(&source, rev, &pins, |_| {
+    create(&source.join("config"))?.write_all(PAYLOAD)?;
+    let load = |rev: &str, name: &str, free| {
+        root.stage(&source, rev, &[pin(name, PAYLOAD)], |_| {
             Ok(Space {
                 unit: 1 << 31,
                 free,
@@ -412,25 +412,28 @@ fn capacity_includes_live_and_unreclaimed_revisions() -> io::Result<()> {
         })
     };
     assert!(
-        root.stage(&source, "rev", &pins, |_| Err(
+        root.stage(&source, "rev", &[pin("weights", PAYLOAD)], |_| Err(
             io::ErrorKind::Unsupported.into()
         ))
         .is_err()
     );
     let exact = (1_u64 << 31) + 1;
-    assert!(load("rev", exact - 1).is_err());
+    assert!(load("rev", "weights", exact - 1).is_err());
     assert_eq!(fs::read_dir(&root.path)?.count(), 1);
     run_child(&root, None, "stale")?;
-    let first = load("rev2", exact)?;
-    assert!(load("rev3", exact).is_err(), "third reservation must fail");
-    {
-        let _guard = root.acquire()?;
-        let abandoned = only_entry(&root)?;
-        let claim = root.claim(&abandoned)?.unwrap();
-        root.remove(&abandoned, &claim)?;
-    }
-    let second = load("rev3", exact)?;
-    assert_ne!(first.entry.dir, second.entry.dir);
+    let abandoned = only_entry(&root)?.path;
+    let first = load("rev2", "config", exact)?;
+    let error = load("rev3", "config", exact).unwrap_err().to_string();
+    assert!(error.contains("would pass 4 GiB"), "{error}");
+    assert!(abandoned.try_exists()?, "other files do not authorize this");
+
+    // A later revision of the abandoned files takes their room.
+    let second = load("rev3", "weights", exact)?;
+    assert!(!abandoned.try_exists()?);
+    assert!(load("rev4", "weights", exact).is_err(), "both are in use");
+    check_bytes(&first.files[0])?;
+    check_bytes(&second.files[0])?;
+    assert_eq!(count(&root.path)?, 3);
     drop(second);
     drop(first);
     assert!(root.cleanup_error.get().is_none());
@@ -690,18 +693,20 @@ fn only_recognized_leftovers_are_collected() -> io::Result<()> {
         &[lease, whole, ("config", b"xyz", 0o400)],
     ];
     for files in collected {
-        let dir = leave(&mine, files)?;
-        let copy = root.stage(&source, "rev", &pins, space)?;
-        assert!(!dir.try_exists()?, "{files:?}");
-        drop(copy);
-        assert_eq!(count(&root.path)?, 1, "{files:?}");
+        for key in [&mine, &theirs] {
+            let dir = leave(key, files)?;
+            let copy = root.stage(&source, "rev", &pins, space)?;
+            assert!(!dir.try_exists()?, "{files:?}");
+            drop(copy);
+            assert_eq!(count(&root.path)?, 1, "{files:?}");
+        }
     }
 
     // Kept, with whether a load can still account for the bytes and go on.
     let kept: [(&str, Leftover<'_>, bool); 8] = [
         (&mine, &[], true),
-        (&theirs, &[lease, whole], true),
-        (&theirs, &[lease, ("weights", b"sn", 0o600)], false),
+        (&theirs, &[lease, ("model", PAYLOAD, 0o400)], true),
+        (&theirs, &[lease, ("model", b"sn", 0o600)], false),
         (&mine, &[whole], false),
         (&mine, &[lease, ("config", b"xyz", 0o400)], true),
         (&mine, &[lease, ("weights", b"snap", 0o400)], true),
