@@ -54,6 +54,7 @@ pub struct GenerateConfig {
     /// Enable multi-token prediction when the model has MTP weights loaded.
     /// Replaces the `LATTICE_MTP` env var for programmatic control.
     /// `None` = defer to `LATTICE_MTP` env var (backwards-compatible default).
+    /// `Some(true)` does not load the weights: a model loaded without them decodes without drafting.
     pub enable_mtp: Option<bool>,
     /// Optional grammar-constrained decoding engine (ADR-046).
     ///
