@@ -444,9 +444,8 @@ impl MetalQwen35Engine {
             .map(Q4WeightBuf::from_buffer)
         };
 
-        let share_gdn = matches!(&source, CpuUpload::Checkpoint(_))
-            && !cfg.is_moe()
-            && quant_format == QuantFormat::Q8_0;
+        let checkpoint = matches!(&source, CpuUpload::Checkpoint(_));
+        let dense_q8 = !cfg.is_moe() && quant_format == QuantFormat::Q8_0;
         let mut layer_weights = Vec::with_capacity(cfg.num_hidden_layers);
         source.upload_layers(cfg.num_hidden_layers, |i, (attn_w, common_w)| {
             // Build the FFN weight variant for this layer (Dense or MoE).
@@ -590,37 +589,34 @@ impl MetalQwen35Engine {
                 AttentionWeights::Linear(gdn_w) => {
                     let qkv = &gdn_w.in_proj_qkv;
                     let z = &gdn_w.in_proj_z;
-                    let join = || make_buffer_quant(&[qkv, z], &format!("L{i}.gdn.qkvz"));
-                    let (in_proj_qkv, in_proj_z, in_proj_qkvz) = if share_gdn
-                        && matches!((qkv, z), (WeightMatrix::Bf16(_), WeightMatrix::Bf16(_)))
-                    {
+                    let in_proj_qkvz = make_buffer_quant(&[qkv, z], &format!("L{i}.gdn.qkvz"))?;
+                    let views = || {
                         let k = cfg.hidden_size;
                         let qkv_rows = cfg.checked_linear_qkv_dim().map_err(|e| e.to_string())?;
                         let z_rows = cfg.checked_linear_output_dim().map_err(|e| e.to_string())?;
-                        if qkv_rows == 0
-                            || z_rows == 0
-                            || k == 0
-                            || (gdn_w.in_proj_qkv_rows, gdn_w.in_proj_qkv_cols) != (qkv_rows, k)
+                        if (gdn_w.in_proj_qkv_rows, gdn_w.in_proj_qkv_cols) != (qkv_rows, k)
                             || (gdn_w.in_proj_z_rows, gdn_w.in_proj_z_cols) != (z_rows, k)
                             || qkv_rows.checked_mul(k) != Some(qkv.len())
                             || z_rows.checked_mul(k) != Some(z.len())
-                            || !k.is_multiple_of(QK8_0)
                         {
                             return Err(format!("L{i}: invalid GDN Q8_0 input shape"));
                         }
                         let split = (qkv.len() / QK8_0)
                             .checked_mul(Q8_0_BLOCK_SIZE)
                             .ok_or("GDN Q8_0 split overflow")?;
-                        let joined = join()?;
-                        let (first, second) =
-                            joined.gdn_q8_views(split as u64, [qkv_rows, z_rows], k)?;
-                        (first, second, joined)
-                    } else {
-                        (
+                        in_proj_qkvz.gdn_q8_views(split as u64, [qkv_rows, z_rows], k)
+                    };
+                    // Only staged BF16 required aligned rows before sharing. Other sources
+                    // can still pack whole matrices when individual rows straddle blocks.
+                    let required = checkpoint
+                        && matches!((qkv, z), (WeightMatrix::Bf16(_), WeightMatrix::Bf16(_)));
+                    let (in_proj_qkv, in_proj_z) = match dense_q8.then(views) {
+                        Some(Ok(pair)) => pair,
+                        Some(Err(err)) if required => return Err(err),
+                        _ => (
                             make_buffer_quant(&[qkv], &format!("L{i}.gdn.qkv"))?,
                             make_buffer_quant(&[z], &format!("L{i}.gdn.z"))?,
-                            join()?,
-                        )
+                        ),
                     };
                     MetalLayerAttnWeights::Linear(MetalGdnLayerWeights {
                         in_proj_qkv,
