@@ -207,8 +207,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Once upon a time in a land far away, there lived a wise old owl \
                 who knew many secrets. Every morning the sun rose over the \
                 mountains and cast long shadows across the quiet valley. ";
-    if long_prompt_tokens > tokenizer.max_seq_len() {
-        return Err("BENCH_LONG_PROMPT_TOKENS exceeds the tokenizer limit".into());
+    // The prompt grows by whole repeats, so it can end one repeat past the target.
+    let repeat = tokenizer.tokenize(base).real_length;
+    if long_prompt_tokens.saturating_add(repeat) > tokenizer.max_seq_len() {
+        return Err("BENCH_LONG_PROMPT_TOKENS leaves no room under the tokenizer limit".into());
     }
     let mut long_prompt = String::new();
     while tokenizer.tokenize(&long_prompt).real_length < long_prompt_tokens {
