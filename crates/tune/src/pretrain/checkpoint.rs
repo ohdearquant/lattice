@@ -456,9 +456,9 @@ fn read_generation(
 /// full attention, the head tied to the token table, no experts, no multi-token head,
 /// no rotation seed, no vision tower and every layer kept, with each dimension, the norm
 /// epsilon, the rotary base and width and the context equal to `shape`'s. The per-layer
-/// lists must have one entry per layer after loading, and a `layer_mask` the file spells
-/// must already be one `true` per layer, since the loader reads a mask of another length
-/// as every layer kept.
+/// lists must match the layer count. Check both places a mask can appear, since
+/// the serving loader selects one configuration and every explicit mask must
+/// keep every layer.
 fn check_serving_config(config_json: &[u8], shape: &ModelShape) -> Result<(), CheckpointError> {
     let text = std::str::from_utf8(config_json)
         .map_err(|_| CheckpointError::Malformed("config.json is not UTF-8"))?;
