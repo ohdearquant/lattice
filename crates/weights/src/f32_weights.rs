@@ -1,4 +1,5 @@
 //! Safetensors metadata and f32 weight structs, including tensor, transformer-layer, BERT, cross-encoder, safetensors-file, and Qwen layer weights.
+pub(crate) mod mapped_bf16;
 mod read_window;
 
 use crate::bounded_read::{BoundedReadError, read_text_bounded};
@@ -11,8 +12,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DType {
@@ -251,7 +253,7 @@ impl CrossEncoderWeights {
 /// runtime) and for hosts that receive model weights as an in-memory buffer
 /// rather than a filesystem path (e.g. bytes handed in from JavaScript).
 enum SafetensorsBacking {
-    Mapped(Mmap),
+    Mapped(Arc<Mmap>),
     Owned(Vec<u8>),
 }
 
@@ -333,7 +335,7 @@ impl SafetensorsFile {
         let mmap = crate::mmap_trust::map_after_untrusted_open(file, path)
             .map_err(InferenceError::InvalidSafetensors)?;
 
-        Self::from_backing(SafetensorsBacking::Mapped(mmap), display_path)
+        Self::from_backing(SafetensorsBacking::Mapped(Arc::new(mmap)), display_path)
     }
 
     /// Capture the validated header and selected digest from this parsed backing.
@@ -560,6 +562,11 @@ impl SafetensorsFile {
     }
 
     fn payload_bytes(&self, meta: &TensorMeta) -> Result<&[u8], InferenceError> {
+        Ok(&self.data.as_slice()[self.payload_span(meta)?])
+    }
+
+    /// Where a tensor's payload lies in the whole file, header included.
+    fn payload_span(&self, meta: &TensorMeta) -> Result<Range<usize>, InferenceError> {
         let start = self
             .data_offset
             .checked_add(meta.start)
@@ -568,7 +575,7 @@ impl SafetensorsFile {
             .data_offset
             .checked_add(meta.end)
             .ok_or_else(|| InferenceError::InvalidSafetensors("tensor end overflow".into()))?;
-        Ok(&self.data.as_slice()[start..end])
+        Ok(start..end)
     }
 
     pub(crate) fn u8_payload(&self, name: &str) -> Result<&[u8], InferenceError> {

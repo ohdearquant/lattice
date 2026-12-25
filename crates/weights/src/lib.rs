@@ -92,6 +92,17 @@ pub mod __internal {
         file.bf16_payload(name)
     }
 
+    pub use crate::f32_weights::mapped_bf16::MappedBf16;
+
+    /// Hold a BF16 matrix in the file's mapping, without widening or copying it.
+    pub fn safetensors_mapped_bf16(
+        file: &SafetensorsFile,
+        name: &str,
+        shape: [usize; 2],
+    ) -> Result<MappedBf16, InferenceError> {
+        file.mapped_bf16(name, shape)
+    }
+
     /// Count tensors currently holding a cached f32 conversion.
     pub fn safetensors_cached_f32_tensor_count(file: &SafetensorsFile) -> usize {
         file.cached_f32_tensor_count()
