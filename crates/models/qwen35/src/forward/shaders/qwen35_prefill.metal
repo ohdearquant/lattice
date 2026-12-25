@@ -579,8 +579,8 @@ kernel void gdn_chunk_solve_c32(
     uint ci         = min(p.chunk_size, p.n_tokens - chunk_base);
     uint chunk_head = chunk_idx * p.num_value_heads + h;
 
-    threadgroup float sg_buf[4];
-    threadgroup float kkt_scalar;
+    threadgroup float2 partials[4][32];
+    threadgroup float kkt_row[32];
 
     // Phase 1: Compute log-gamma cumsum (same for all threads; stored log-form)
     float gamma_logs[32];
@@ -611,75 +611,41 @@ kernel void gdn_chunk_solve_c32(
         float w_lane = beta_j * k_j_lane;
         float u_lane = beta_j * v_j_lane;
 
-        for (uint kk = 0u; kk < j; kk++) {
+        // Each SIMD group owns one row. Pair K and Q so neither
+        // reduction has to wait for the other to vacate shared storage.
+        for (uint kk = 0u; kk <= j; kk++) {
             uint  hr_k    = chunk_head * p.chunk_size + kk;
             float k_k     = k[hr_k * kd + tid];
             float q_k_dot = simd_sum(q_j_lane * k_k);
             float k_k_dot = simd_sum(k_j_lane * k_k);
-            if (simd_lane == 0u) sg_buf[sgitg] = k_k_dot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float s = 0.0f;
-                for (uint si = 0u; si < 4u; si++) s += sg_buf[si];
-                kkt_scalar = s;
-                kkt_out[hr_j * p.chunk_size + kk] = s;
+            if (simd_lane == 0u) partials[sgitg][kk] = float2(k_k_dot, q_k_dot);
+        }
+        // Also retires the previous row's reads of kkt_row.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid <= j) {
+            float sk = 0.0f;
+            float sq = 0.0f;
+            for (uint si = 0u; si < 4u; si++) {
+                float2 pair = partials[si][tid];
+                sk += pair.x;
+                sq += pair.y;
             }
-            // WAR guard: tid==0 must finish reading every sg_buf[si] for the KKT sum above
-            // before any simdgroup overwrites sg_buf[sgitg] with the Q-dot partial below.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Gather Q dot separately using sg_buf after KKT
-            float qk_partial = q_k_dot;
-            if (simd_lane == 0u) sg_buf[sgitg] = qk_partial;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float kkt_val;
-            {
-                kkt_val = kkt_scalar;
-                if (tid == 0u) {
-                    float sq = 0.0f;
-                    for (uint si = 0u; si < 4u; si++) sq += sg_buf[si];
-                    float l_jk = exp(gamma_logs[j] - gamma_logs[kk]);
-                    qk_l[hr_j * p.chunk_size + kk] = sq * l_jk;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            kkt_row[tid] = sk;
+            kkt_out[hr_j * p.chunk_size + tid] = sk;
+            qk_l[hr_j * p.chunk_size + tid] =
+                tid == j ? sq : sq * exp(gamma_logs[j] - gamma_logs[tid]);
+        }
+        // Publish the factors and retire all partials reads before reuse.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        for (uint kk = 0u; kk < j; kk++) {
+            uint  hr_k    = chunk_head * p.chunk_size + kk;
+            float kkt_val = kkt_row[kk];
             float w_k    = out_w[hr_k * kd + tid];
             float u_k    = out_u[hr_k * vd + tid];
             float l_jk   = exp(gamma_logs[j] - gamma_logs[kk]);
             w_lane -= beta_j * kkt_val * w_k;
-            u_lane -= beta_j * l_jk * kkt_val * u_k;
-        }
-
-        // Self-dot for kkt[j,j] and qkl[j,j] (diagonal: L[j,j]=1)
-        {
-            float k2 = simd_sum(k_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = k2;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float qd = simd_sum(q_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = qd;  // note: overwrites k2 partial — compute serially
-            // Recompute k2 with sgitg-local partial; use separate round
-            // Compute kkt_jj:
-            float k2p = simd_sum(k_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = k2p;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float sk = 0.0f;
-                for (uint si = 0u; si < 4u; si++) sk += sg_buf[si];
-                kkt_out[hr_j * p.chunk_size + j] = sk;
-            }
-            // WAR guard: tid==0 must finish reading sg_buf for kkt[j,j] before the
-            // qkl[j,j] reduction below overwrites sg_buf[sgitg].
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Compute qkl_jj:
-            float qdp = simd_sum(q_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = qdp;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float sq = 0.0f;
-                for (uint si = 0u; si < 4u; si++) sq += sg_buf[si];
-                qk_l[hr_j * p.chunk_size + j] = sq;  // L[j,j] = exp(0) = 1
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            u_lane = fma(-((beta_j * kkt_val) * l_jk), u_k, u_lane);
         }
 
         out_w[hr_j * kd + tid]   = w_lane;
