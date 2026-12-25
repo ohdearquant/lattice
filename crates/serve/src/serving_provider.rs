@@ -29,6 +29,8 @@ pub use providers::qwen::context::{
     DEFAULT_SERVE_MAX_CONTEXT, FALLBACK_MODEL_MAX_CONTEXT, ServeContextSource,
     model_context_from_config, parse_max_context, resolve_serve_context,
 };
+#[doc(hidden)]
+pub use providers::qwen::cpu::resolve_cpu_weight_store;
 
 /// A binary's serving route policy.
 #[doc(hidden)]
@@ -70,8 +72,8 @@ pub struct LatticeOpenOptions {
     /// `None` serves the smaller of the model window and
     /// [`DEFAULT_SERVE_MAX_CONTEXT`].
     pub max_context: Option<usize>,
-    /// `--cpu-weight-store` for a Qwen3.5 CPU model: how its large matrices are held.
-    pub cpu_weight_store: lattice_model_qwen35::model::qwen35::CpuWeightStore,
+    /// An explicit `--cpu-weight-store` override. `None` selects the Qwen3.5 CPU checkpoint default.
+    pub cpu_weight_store: Option<lattice_model_qwen35::model::qwen35::CpuWeightStore>,
     /// Fixed context cap used by the `lattice` command.
     pub context_window: usize,
 }

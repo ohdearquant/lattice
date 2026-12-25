@@ -22,6 +22,7 @@ use lattice_inference::model::qwen35::Qwen35Model;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::model_format::{ModelFamily, ModelFormat};
+use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -84,11 +85,13 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
     ) -> Result<ServingHandle, String> {
         match self.evidence.format {
             ModelFormat::Safetensors => {
-                let cpu = cpu::load_with_max_context(
-                    &self.evidence,
-                    options.max_context,
+                let selection = cpu::resolve_cpu_weight_store(
+                    &self.evidence.directory,
                     options.cpu_weight_store,
+                    None,
                 )?;
+                let cpu =
+                    cpu::load_with_max_context(&self.evidence, options.max_context, selection)?;
                 Ok(ServingHandle::shared_cpu(cpu, cpu_admission))
             }
             ModelFormat::Q4 => {
@@ -172,11 +175,7 @@ impl ServingProvider for QwenProvider {
         &self,
         evidence: &CheckpointEvidence,
     ) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        cpu::load_with_max_context(
-            evidence,
-            None,
-            lattice_model_qwen35::model::qwen35::CpuWeightStore::F32,
-        )
+        cpu::load_with_max_context(evidence, None, (CpuWeightStore::F32, "default"))
     }
 
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
