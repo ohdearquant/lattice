@@ -146,20 +146,22 @@ Basic one-shot JSON mode against the BF16 checkpoint:
 
 ```bash
 ./target/release/chat_metal --model "$MODEL_DIR" \
-  --prompt "Hi, tell me a fact about the ocean in one sentence." --max-tokens 24 --json
+  --prompt "Hi, tell me a fact about the ocean in one sentence." --max-tokens 24 \
+  --temperature 0 --json
 ```
 
 ```
 [chat_metal] Loading bf16 model from <model-dir>...
-[chat_metal] Model loaded in 7.9s
-[chat_metal] Initializing Metal GPU...
-[chat_metal] Metal ready in 4.6s
+[chat_metal] bf16 model loaded in 0.7s
 @@lattice {"ev":"gen_token","token":"\n\n","token_id":271,"done":false}
-@@lattice {"ev":"gen_token","token":"<think>","token_id":248068,"done":false}
+@@lattice {"ev":"gen_token","token":"The","token_id":760,"done":false}
 ...
-@@lattice {"ev":"gen_token","token":"","done":true,"tok_s":56.7,"ttft_ms":115.4,"prompt_tokens":13,"gen_tokens":24,"total_ms":423}
-[chat_metal] GPU Metal bf16: 13 prompt + 24 gen in 423ms = 56.7 tok/s
+@@lattice {"ev":"gen_token","token":"","done":true,"tok_s":102.6,"ttft_ms":52.3,"prompt_tokens":13,"gen_tokens":24,"total_ms":234}
+[chat_metal] GPU Metal bf16: 13 prompt + 24 gen in 234ms = 102.6 tok/s | cache: FullRefill reused 0/13
 ```
+
+A safetensors checkpoint is read, uploaded to the GPU and released one layer at a time, so the
+process never holds the whole model as `f32` in memory.
 
 Note the `model_format` the binary prints (`bf16` here) always reflects which loader path was
 actually taken; a `q4` tag in this same event stream format means the Q4 loader ran instead, not
@@ -196,17 +198,16 @@ printf '{"prompt":"Say hi in one word.","max_tokens":6}\n' \
 
 ```
 [chat_metal] Loading bf16 model from <model-dir>...
-[chat_metal] Model loaded in 11.0s
-[chat_metal] Initializing Metal GPU...
-[chat_metal] Metal ready in 11.1s
+[chat_metal] bf16 model loaded in 0.7s
 @@lattice {"ev":"ready"}
 @@lattice {"ev":"gen_token","token":"\n\n","token_id":271,"done":false}
 @@lattice {"ev":"gen_token","token":"<think>","token_id":248068,"done":false}
-@@lattice {"ev":"gen_token","token":"\n\n","token_id":271,"done":false}
-@@lattice {"ev":"gen_token","token":"</think>","token_id":248069,"done":false}
-@@lattice {"ev":"gen_token","token":"\n\n","token_id":271,"done":false}
-@@lattice {"ev":"gen_token","token":"Hello","token_id":9419,"done":false}
-@@lattice {"ev":"gen_token","token":"","done":true,"tok_s":22.1,"ttft_ms":106.8,"prompt_tokens":6,"gen_tokens":6,"total_ms":272}
+@@lattice {"ev":"gen_token","token":"\n","token_id":198,"done":false}
+@@lattice {"ev":"gen_token","token":"We","token_id":1596,"done":false}
+@@lattice {"ev":"gen_token","token":" are","token_id":513,"done":false}
+@@lattice {"ev":"gen_token","token":" given","token_id":2574,"done":false}
+@@lattice {"ev":"gen_token","token":"","done":true,"tok_s":55.0,"ttft_ms":65.6,"prompt_tokens":6,"gen_tokens":6,"total_ms":109}
+[chat_metal] GPU Metal bf16: 6 prompt + 6 gen in 109ms = 55.0 tok/s | cache: FullRefill reused 0/6
 ```
 
 The `ready` event fires once the model is fully loaded and resident, before any request is read,

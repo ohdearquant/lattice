@@ -57,6 +57,33 @@ fn run_gdn_prefill_scheduler_pair(
 ) {
     let mut production =
         MetalQwen35State::new(weights, cfg, 16).expect("production scheduler fixture");
+    assert_eq!(cfg.hidden_size, 1024);
+    assert!(MetalQwen35State::make_gdn_chunk_params(cfg, tokens.len()).is_some());
+    let sc = production.session.activations.gdn_chunk.as_ref().unwrap();
+    let sizes = [
+        &sc.q,
+        &sc.k,
+        &sc.v,
+        &sc.beta_log_alpha,
+        &sc.gamma,
+        &sc.gamma_end,
+        &sc.kkt,
+        &sc.qk_l,
+        &sc.w,
+        &sc.u,
+        &sc.r,
+        &sc.k_right,
+        &sc.raw_out,
+    ]
+    .map(|buf| buf.length());
+    // Window 16 uses one C32 tile per head and only 16 raw output rows.
+    assert_eq!(
+        sizes,
+        [
+            262_144, 262_144, 262_144, 4096, 2048, 64, 65_536, 65_536, 262_144, 262_144, 262_144,
+            262_144, 131_072,
+        ]
+    );
     production.use_gdn_chunked = chunked;
     let _ = production.forward_prefill_batched_chunk(tokens, 0, true, false, false);
     let production_artifacts = prefill_scheduler_artifacts(&mut production, tokens, 9);
@@ -141,11 +168,13 @@ fn gdn_prefill_schedulers_preserve_unsupported_chunked_policy() {
         return;
     };
     let _gpu = gpu_test_lock();
-    let (cfg, weights) = tiny_hybrid_fixture();
+    let (cfg, weights) = prefix_cache_route::patterned_model();
+    assert_eq!(cfg.hidden_size, 512);
     assert!(!MetalQwen35State::supports_gdn_chunked_prefill(&cfg));
 
     let mut production =
         MetalQwen35State::new(&weights, &cfg, 8).expect("production fallback fixture");
+    assert!(production.session.activations.gdn_chunk.is_none());
     production.use_gdn_chunked = true;
     let _ = production.forward_prefill_batched_chunk(&[1, 2], 0, true, false, false);
     assert_eq!(production.session.position(), 2);
@@ -166,6 +195,19 @@ fn gdn_prefill_schedulers_preserve_unsupported_chunked_policy() {
     assert_eq!(isolated.session.position(), 0);
     assert_eq!(isolated.session.kv_cache.seq_len, 0);
     assert_eq!(isolated.snapshot_gdn_states(), before);
+    isolated.use_gdn_chunked = false;
+    let _ = isolated.forward_prefill_batched_chunk(&[1, 2], 0, true, false, false);
+    assert_eq!(
+        production.snapshot_gdn_states(),
+        isolated.snapshot_gdn_states()
+    );
+    let step = |state: &mut MetalQwen35State| {
+        let scores = state.try_forward_step(9, 2).unwrap();
+        assert_eq!(scores.len(), cfg.vocab_size);
+        assert!(scores.iter().all(|v| v.is_finite()));
+        scores.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    assert_eq!(step(&mut production), step(&mut isolated));
 }
 
 /// Verify make_gdn_chunk_params with tail chunk (n_tokens not multiple of 32).

@@ -365,22 +365,23 @@ impl MetalQwen35State {
         enc: &ComputeCommandEncoderRef,
         linear_idx: usize,
         weights: GdnChunkedWeights<'_>,
+        sc: &GdnChunkScratch,
         params: GdnChunkParams,
     ) {
-        self.dispatch_gdn_chunk_materialize_c32(enc, linear_idx, weights, params);
+        self.dispatch_gdn_chunk_materialize_c32(enc, linear_idx, weights, sc, params);
         // MAJ-2 fix: conv_buf update runs in a separate dispatch AFTER the all-chunks
         // materialize completes, so chunk 0's read and the last chunk's write cannot race.
         self.dispatch_gdn_chunk_conv_buf_update_c32(enc, linear_idx, params);
-        self.dispatch_gdn_chunk_solve_c32(enc, params);
+        self.dispatch_gdn_chunk_solve_c32(enc, sc, params);
 
         for chunk in 0..params.num_chunks {
             let mut cp = params;
             cp.active_chunk = chunk;
-            self.dispatch_gdn_chunk_residual_output_c32(enc, linear_idx, cp);
-            self.dispatch_gdn_chunk_state_update_c32(enc, linear_idx, cp);
+            self.dispatch_gdn_chunk_residual_output_c32(enc, linear_idx, sc, cp);
+            self.dispatch_gdn_chunk_state_update_c32(enc, linear_idx, sc, cp);
         }
 
-        self.dispatch_gdn_chunk_norm_silu_c32(enc, weights.norm_weight, params);
+        self.dispatch_gdn_chunk_norm_silu_c32(enc, weights.norm_weight, sc, params);
     }
 
     fn dispatch_gdn_chunk_materialize_c32(
@@ -388,9 +389,9 @@ impl MetalQwen35State {
         enc: &ComputeCommandEncoderRef,
         linear_idx: usize,
         weights: GdnChunkedWeights<'_>,
+        sc: &GdnChunkScratch,
         params: GdnChunkParams,
     ) {
-        let sc = &self.session.activations.gdn_chunk;
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_materialize_c32);
         enc.set_buffer(
@@ -438,8 +439,12 @@ impl MetalQwen35State {
         );
     }
 
-    fn dispatch_gdn_chunk_solve_c32(&self, enc: &ComputeCommandEncoderRef, params: GdnChunkParams) {
-        let sc = &self.session.activations.gdn_chunk;
+    fn dispatch_gdn_chunk_solve_c32(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        sc: &GdnChunkScratch,
+        params: GdnChunkParams,
+    ) {
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_solve_c32);
         enc.set_buffer(0, Some(&sc.q), 0);
@@ -464,9 +469,9 @@ impl MetalQwen35State {
         &self,
         enc: &ComputeCommandEncoderRef,
         linear_idx: usize,
+        sc: &GdnChunkScratch,
         params: GdnChunkParams,
     ) {
-        let sc = &self.session.activations.gdn_chunk;
         let vd = params.value_dim as u64;
         let num_v_tiles = vd.div_ceil(8);
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
@@ -494,9 +499,9 @@ impl MetalQwen35State {
         &self,
         enc: &ComputeCommandEncoderRef,
         linear_idx: usize,
+        sc: &GdnChunkScratch,
         params: GdnChunkParams,
     ) {
-        let sc = &self.session.activations.gdn_chunk;
         let kd = params.key_dim as u64;
         let vd = params.value_dim as u64;
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
@@ -524,9 +529,9 @@ impl MetalQwen35State {
         &self,
         enc: &ComputeCommandEncoderRef,
         norm_weight: &Buffer,
+        sc: &GdnChunkScratch,
         params: GdnChunkParams,
     ) {
-        let sc = &self.session.activations.gdn_chunk;
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_norm_silu_c32);
         enc.set_buffer(0, Some(&sc.raw_out), 0);

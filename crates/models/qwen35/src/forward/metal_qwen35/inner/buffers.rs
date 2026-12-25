@@ -263,8 +263,8 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) gdn_qkvz: Buffer, // [qkv_dim+output_dim] — decode-only fused projection scratch
     pub(super) gdn_key_scratch: Buffer, // [num_key_heads*(2*key_dim+1) + num_value_heads*2] — H3 split key/value scratch
     pub(super) gdn_raw_out: Buffer,     // [output_dim] — H1 raw recurrence output before norm+SiLU
-    pub(super) gdn_chunk: GdnChunkScratch, // chunked-scan scratch (default path; serial if LATTICE_GDN_CHUNKED=0)
-    pub(super) logits: Buffer,             // [vocab_size]
+    pub(super) gdn_chunk: Option<GdnChunkScratch>,
+    pub(super) logits: Buffer, // [vocab_size]
     // Top-k compact readback buffers (zero-initialized; sized for MAX_TOP_K=256).
     pub(super) topk_scratch_a: Buffer, // [first_pass_groups * MAX_TOP_K] TopKCandidate pairs
     pub(super) topk_scratch_b: Buffer, // same — ping-pong merge target
@@ -284,6 +284,107 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) final_hidden: Buffer, // [hidden_size]
     // MTP: logits for all K verified tokens (K <= MTP_VERIFY_MAX_TOKENS).
     pub(super) verify_logits: Buffer, // [MTP_VERIFY_MAX_TOKENS * vocab_size]
+}
+
+impl MetalQwen35Activations {
+    pub(super) fn new(
+        device: &Device,
+        cfg: &Qwen35Config,
+        max_cache_len: usize,
+        bp: usize,
+    ) -> Self {
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+        let inter = cfg.intermediate_size;
+        Self {
+            hidden: make_zero_buffer(device, bp * hidden, "act_hidden"),
+            residual: make_zero_buffer(device, bp * hidden, "act_residual"),
+            attn_out: make_zero_buffer(device, bp * q_dim.max(hidden), "act_attn_out"),
+            q: make_zero_buffer(device, bp * 2 * q_dim, "act_q_interleaved"),
+            q_separated: make_zero_buffer(device, bp * q_dim, "act_q"),
+            gate_z: make_zero_buffer(device, bp * q_dim, "act_gate_z"),
+            k: make_zero_buffer(device, bp * kv_dim, "act_k"),
+            v: make_zero_buffer(device, bp * kv_dim, "act_v"),
+            gate: make_zero_buffer(device, bp * 2 * inter, "act_gate"),
+            up: make_zero_buffer(device, bp * inter, "act_up"),
+            ffn_out: make_zero_buffer(device, bp * hidden, "act_ffn_out"),
+            gdn_qkv: make_zero_buffer(device, bp * qkv_dim, "act_gdn_qkv"),
+            gdn_z: make_zero_buffer(device, bp * output_dim, "act_gdn_z"),
+            gdn_qkvz: make_zero_buffer(device, qkv_dim + output_dim, "act_gdn_qkvz"),
+            gdn_key_scratch: make_zero_buffer(
+                device,
+                cfg.linear_num_key_heads * (2 * cfg.linear_key_head_dim + 1)
+                    + cfg.linear_num_value_heads() * 2,
+                "act_gdn_key_scratch",
+            ),
+            gdn_raw_out: make_zero_buffer(device, output_dim, "act_gdn_raw_out"),
+            // The scan can be toggled after upload. Only geometry rules it out for good.
+            gdn_chunk: MetalQwen35State::supports_gdn_chunked_prefill(cfg).then(|| {
+                let num_chunks = bp.div_ceil(GDN_CHUNK_SIZE);
+                let num_vh = cfg.linear_num_value_heads();
+                let kd = cfg.linear_key_head_dim;
+                let vd = cfg.linear_value_head_dim;
+                let chunk_rows = num_chunks * num_vh * GDN_CHUNK_SIZE;
+                let c2 = num_chunks * num_vh * GDN_CHUNK_SIZE * GDN_CHUNK_SIZE;
+                GdnChunkScratch {
+                    q: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_q"),
+                    k: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k"),
+                    v: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_v"),
+                    beta_log_alpha: make_zero_buffer(device, chunk_rows * 2, "gdn_chunk_bla"),
+                    gamma: make_zero_buffer(device, chunk_rows, "gdn_chunk_gamma"),
+                    gamma_end: make_zero_buffer(device, num_chunks * num_vh, "gdn_chunk_gamma_end"),
+                    kkt: make_zero_buffer(device, c2, "gdn_chunk_kkt"),
+                    qk_l: make_zero_buffer(device, c2, "gdn_chunk_qkl"),
+                    w: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_w"),
+                    u: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_u"),
+                    r: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_r"),
+                    k_right: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k_right"),
+                    raw_out: make_zero_buffer(device, bp * output_dim, "gdn_chunk_raw_out"),
+                }
+            }),
+            // This `[vocab_size]` buffer is allocated
+            // once per session and reused for both the compact and exact
+            // routes, so a compact-only generation still carries it. Issue
+            // #171's threadgroup-reduction claim is about *dispatch*, not
+            // this allocation: the compact greedy/top-k path (see
+            // `use_compact` in `generate_streaming`/`generate_cache_aware`)
+            // never issues the full-logit GEMV or reads/writes this buffer
+            // per token, so no per-token full-logit materialization or
+            // readback happens on that path. Making the allocation itself
+            // lazy/optional is a separate, larger session-layout change
+            // (this buffer backs the exact fallback used by grammar,
+            // repetition penalty, and non-compact sampling) and is left as
+            // follow-up rather than attempted under this round's scope.
+            logits: make_zero_buffer(device, cfg.vocab_size, "act_logits"),
+            topk_scratch_a: {
+                let groups = cfg.vocab_size.div_ceil(1024);
+                make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_a")
+            },
+            topk_scratch_b: {
+                let groups = cfg.vocab_size.div_ceil(1024);
+                make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
+            },
+            attn_partials: {
+                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
+                let stride = cfg.head_dim + 2;
+                make_zero_buffer(
+                    device,
+                    max_partitions * cfg.num_attention_heads * stride,
+                    "attn_partials",
+                )
+            },
+            pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
+            final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
+            verify_logits: make_zero_buffer(
+                device,
+                MTP_VERIFY_MAX_TOKENS * cfg.vocab_size,
+                "act_verify_logits",
+            ),
+        }
+    }
 }
 
 /// KV cache for full-attention layers stored in Metal unified memory.

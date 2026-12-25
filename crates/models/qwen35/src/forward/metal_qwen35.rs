@@ -778,8 +778,8 @@ mod inner {
     use buffers::{
         GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf,
         Q4_0_BLOCK_SIZE, Q4WeightBuf, Q8_0_BLOCK_SIZE, QK4_0, QK8_0, div_ceil, make_buffer,
-        make_buffer_f16, make_buffer_q4_0, make_buffer_q8_0, make_zero_buffer,
-        make_zero_byte_buffer, mmap_q4_weight, read_buffer, write_buffer,
+        make_buffer_f16, make_buffer_q4_0, make_buffer_q8_0, make_zero_buffer, mmap_q4_weight,
+        read_buffer, write_buffer,
     };
     #[cfg(test)]
     use buffers::{

@@ -1,5 +1,5 @@
 #[cfg(feature = "bench-internals")]
-use super::{GDN_CHUNK_SIZE, bench_support, read_buffer_offset};
+use super::{GDN_CHUNK_SIZE, GdnChunkScratch, bench_support, read_buffer_offset};
 use super::{
     GpuCandidate, MetalLayerAttnWeights, MetalQwen35State, div_ceil, read_buffer,
     resolve_block_local_k,
@@ -535,7 +535,8 @@ impl MetalQwen35State {
         let mut full_idx = 0usize;
 
         let chunked_requested = self.use_gdn_chunked;
-        let chunked_supported = Self::supports_gdn_chunked_prefill(&cfg);
+        let scratch = self.session.activations.gdn_chunk.as_ref();
+        let chunked_supported = Self::supports_gdn_chunked_prefill(&cfg) && scratch.is_some();
         // Bench-internals path: fail LOUD instead of falling back. The
         // production path degrades gracefully to the serial recurrence, but a
         // bench that did the same would measure the serial path while the
@@ -601,8 +602,11 @@ impl MetalQwen35State {
                 // argument). `linear_idx` here is still this layer's index —
                 // it only increments at the bottom of this branch.
                 for req in capture {
-                    if req.linear_idx == linear_idx {
+                    if req.linear_idx == linear_idx
+                        && let Some(sc) = scratch
+                    {
                         captured.push(self.capture_gdn_chunk_scratch(
+                            sc,
                             linear_idx,
                             req.value_head,
                             n,
@@ -679,6 +683,7 @@ impl MetalQwen35State {
     #[cfg(feature = "bench-internals")]
     fn capture_gdn_chunk_scratch(
         &self,
+        sc: &GdnChunkScratch,
         linear_idx: usize,
         value_head: usize,
         n_tokens: usize,
@@ -700,7 +705,6 @@ impl MetalQwen35State {
         let num_chunks_active = n_tokens.div_ceil(GDN_CHUNK_SIZE);
         let tail = n_tokens - (num_chunks_active - 1) * GDN_CHUNK_SIZE;
 
-        let sc = &self.session.activations.gdn_chunk;
         let mut q = Vec::with_capacity(n_tokens * kd);
         let mut k = Vec::with_capacity(n_tokens * kd);
         let mut v = Vec::with_capacity(n_tokens * vd);
