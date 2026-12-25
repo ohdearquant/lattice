@@ -85,6 +85,8 @@ pub(crate) struct MetalMtpSession {
 /// Stores up to `max_tokens + 1` snapshots (slot 0 = base, slot k = after k tokens).
 pub(crate) struct MetalGdnCheckpointPool {
     pub(super) max_tokens: usize,
+    // Retain storage across rounds but never restore a suffix from a prior verification.
+    pub(super) valid_slots: usize,
     pub(super) conv_slots: Vec<Vec<Buffer>>, // [slot][linear_layer]
     pub(super) s_slots: Vec<Vec<Buffer>>,    // [slot][linear_layer]
     pub(super) active_base_seq_len: Option<usize>,
@@ -94,49 +96,41 @@ pub(crate) struct MetalGdnCheckpointPool {
 }
 
 impl MetalGdnCheckpointPool {
-    pub(super) fn new(device: &Device, max_tokens: usize, state: &MetalGdnState) -> Self {
-        let num_layers = state.len();
+    pub(super) fn new(_device: &Device, max_tokens: usize, state: &MetalGdnState) -> Self {
         let geometry = state.geometry();
-        debug_assert_eq!(geometry.allocated_layers, num_layers);
+        debug_assert_eq!(geometry.allocated_layers, state.len());
         debug_assert!(geometry.active_layers <= geometry.architectural_layers);
         debug_assert_eq!(state.precision(), MetalGdnStatePrecision::F32);
         let slots = max_tokens + 1;
-        let conv_slots = (0..slots)
-            .map(|slot| {
-                (0..num_layers)
-                    .map(|i| {
-                        let buf = device.new_buffer(
-                            state.layer(i).conv_buffer().length(),
-                            MTLResourceOptions::StorageModeShared,
-                        );
-                        buf.set_label(&format!("gdn_ckpt_conv_s{slot}_l{i}"));
-                        buf
-                    })
-                    .collect()
-            })
-            .collect();
-        let s_slots = (0..slots)
-            .map(|slot| {
-                (0..num_layers)
-                    .map(|i| {
-                        let buf = device.new_buffer(
-                            state.layer(i).s_matrix().length(),
-                            MTLResourceOptions::StorageModeShared,
-                        );
-                        buf.set_label(&format!("gdn_ckpt_s_s{slot}_l{i}"));
-                        buf
-                    })
-                    .collect()
-            })
-            .collect();
         Self {
             max_tokens,
-            conv_slots,
-            s_slots,
+            valid_slots: 0,
+            conv_slots: vec![Vec::new(); slots],
+            s_slots: vec![Vec::new(); slots],
             active_base_seq_len: None,
             mtp_base_seq_len: None,
             batch_repair_token: None,
         }
+    }
+
+    // Serial greedy MTP needs no snapshots. The batch verifier needs only
+    // the base, while self-speculation can fill the whole pool.
+    pub(super) fn ensure_slot(&mut self, device: &Device, state: &MetalGdnState, slot: usize) {
+        if !self.s_slots[slot].is_empty() {
+            return;
+        }
+        let buffers = state.layers().enumerate().map(|(i, layer)| {
+            let allocate = |source: &Buffer, kind: &str| {
+                let buf = device.new_buffer(source.length(), MTLResourceOptions::StorageModeShared);
+                buf.set_label(&format!("gdn_ckpt_{kind}_s{slot}_l{i}"));
+                buf
+            };
+            (
+                allocate(layer.conv_buffer(), "conv"),
+                allocate(layer.s_matrix(), "s"),
+            )
+        });
+        (self.conv_slots[slot], self.s_slots[slot]) = buffers.unzip();
     }
 }
 
