@@ -277,6 +277,98 @@ fn mtp_verify_draft_full_accept_exposes_bonus_token() {
     );
 }
 
+/// Target mock that answers every verified token with one uniform row and refuses an empty call.
+struct RowPerTokenVerifier {
+    cache_pos: usize,
+    vocab: usize,
+    verified: usize,
+}
+
+impl MtpTargetVerifier for RowPerTokenVerifier {
+    fn cache_position(&self) -> usize {
+        self.cache_pos
+    }
+    fn rollback_cache_to(
+        &mut self,
+        seq_len: usize,
+    ) -> Result<(), lattice_inference_core::InferenceError> {
+        self.cache_pos = seq_len;
+        Ok(())
+    }
+    fn verify_tokens(
+        &mut self,
+        tokens: &[u32],
+        _start_pos: usize,
+    ) -> Result<Vec<Vec<f32>>, lattice_inference_core::InferenceError> {
+        assert!(!tokens.is_empty(), "verified a draft with no tokens");
+        self.verified = tokens.len();
+        self.cache_pos += tokens.len();
+        Ok(vec![vec![0.0; self.vocab]; tokens.len()])
+    }
+    fn snapshot_gdn_states(&self) -> crate::attention::gdn::GdnSnapshot {
+        Vec::new()
+    }
+    fn restore_gdn_states(&mut self, _snapshot: &crate::attention::gdn::GdnSnapshot) {}
+}
+
+/// The bonus draw reads the row of the last drafted token, so a verified draft must hold one.
+/// Every vocabulary id is tried as the EOS id, which includes drafts that stop on their first
+/// token. A `draft_length` below 2 never reaches the target.
+#[test]
+fn mtp_verify_draft_never_verifies_an_empty_draft() {
+    for draft_length in [0usize, 1, 2, 3] {
+        let mut cfg = tiny_mtp_config();
+        cfg.draft_length = draft_length;
+        let weights = tiny_mtp_weights(&cfg);
+        let vocab = cfg.vocab_size;
+        let h = cfg.hidden_size;
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32 + 1.0) * 0.01).sin())
+            .collect();
+        let lm_head: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32 + 2.0) * 0.01).cos())
+            .collect();
+        let prev_hidden: Vec<f32> = (0..h).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+        let initial = vec![0.0f32; vocab];
+        let mut lengths = std::collections::BTreeSet::new();
+        for eos in 0..vocab as u32 {
+            for seed in 0..4u64 {
+                let mut verifier =
+                    MtpVerifier::new(cfg.clone(), &weights, &embed, &lm_head, 8).unwrap();
+                let mut target = RowPerTokenVerifier {
+                    cache_pos: 1,
+                    vocab,
+                    verified: 0,
+                };
+                let result = mtp_verify_draft_with_seed(
+                    &mut verifier,
+                    1,
+                    0,
+                    &prev_hidden,
+                    &initial,
+                    Some(eos),
+                    &mut target,
+                    1.0,
+                    Some(seed),
+                )
+                .unwrap();
+                assert_eq!(result.draft_tokens.len(), target.verified);
+                assert!(result.fallback_token.is_some() || result.stopped_by_eos);
+                lengths.insert(target.verified);
+            }
+        }
+        let expected: Vec<usize> = match draft_length {
+            0 | 1 => vec![0],
+            n => (1..=n).collect(),
+        };
+        assert_eq!(
+            lengths.into_iter().collect::<Vec<_>>(),
+            expected,
+            "draft_length {draft_length}"
+        );
+    }
+}
+
 /// Target mock that supplies post-final-norm hidden states. `last` and `rows` stand in for
 /// `last_hidden` and the second element of `verify_tokens_with_hidden`; `None` behaves like a
 /// target that cannot supply them.
