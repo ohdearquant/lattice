@@ -1,7 +1,10 @@
 use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
-use crate::model::qwen35::{CommonLayerWeights, Qwen35Model};
+#[cfg(feature = "serving-support")]
+use crate::model::qwen35::Qwen35Model;
+use crate::model::qwen35::{CommonLayerWeights, Qwen35Checkpoint, WeightReader};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_weights::TensorSource;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -73,7 +76,7 @@ pub struct MetalQwen35Engine {
     pub(crate) pipelines: MetalQwen35Pipelines,
     pub(crate) layer_weights: Vec<(MetalLayerAttnWeights, MetalCommonLayerWeights)>,
     pub(crate) embed_tokens: EmbeddingTable, // [vocab_size, hidden] — f16 or Q4
-    pub(crate) embed_tokens_q8: Q4WeightBuf, // [vocab_size, hidden] — Q8_0/Q4 for logits GEMV
+    pub(crate) embed_tokens_q8: Q4WeightBuf, // [vocab_size, hidden] — Q8_0/Q4 output matrix for logits GEMV
     pub(crate) final_norm: Buffer,           // [hidden] — f32
     pub(crate) rope_cos: Buffer,             // [max_pos * half_rope_dim] — f32
     pub(crate) rope_sin: Buffer,             // [max_pos * half_rope_dim] — f32
@@ -321,56 +324,68 @@ pub(super) fn moe_device_route_buffer(
     Some(buf)
 }
 
-enum CpuUpload<'a> {
+/// Where an upload takes the CPU weights from.
+pub(super) enum CpuUpload<'a> {
+    /// A model already in memory, which stays there.
     Borrowed(&'a ModelWeights),
-    Owned(ModelWeights),
+    /// A checkpoint read as the upload goes, so only the piece being uploaded is held.
+    Checkpoint(WeightReader<'a, dyn TensorSource>),
 }
 
-/// Each layer must outlive its upload and be freed before the next one starts.
-pub(super) fn upload_owned_layers<T>(
-    layers: &mut Vec<T>,
+/// Reads each layer after the one before it was uploaded and freed.
+pub(super) fn upload_each_layer<T>(
+    count: usize,
+    mut read: impl FnMut(usize) -> Result<T, String>,
     mut upload: impl FnMut(usize, &T) -> Result<(), String>,
 ) -> Result<(), String> {
-    for (i, layer) in std::mem::take(layers).into_iter().enumerate() {
+    for i in 0..count {
+        let layer = read(i)?;
         upload(i, &layer)?;
     }
     Ok(())
 }
 
+fn read_failed(error: lattice_inference_core::InferenceError) -> String {
+    format!("safetensors load failed: {error}")
+}
+
 impl<'a> CpuUpload<'a> {
-    fn embedding(&mut self, reuse: bool) -> Cow<'_, WeightMatrix> {
+    /// The checkpoint's own output matrix; `None` when it scores with the embedding table.
+    fn output_head(&mut self) -> Result<Option<Cow<'a, WeightMatrix>>, String> {
         match self {
-            Self::Borrowed(weights) => Cow::Borrowed(&weights.embed_tokens),
-            Self::Owned(weights) => match &mut weights.embed_tokens {
-                WeightMatrix::Bf16(words) if reuse => {
-                    Cow::Owned(WeightMatrix::Bf16(std::mem::take(words)))
-                }
-                other => Cow::Borrowed(other),
-            },
+            Self::Borrowed(weights) => Ok(weights.lm_head.as_ref().map(Cow::Borrowed)),
+            Self::Checkpoint(reader) => Ok(reader.lm_head().map_err(read_failed)?.map(Cow::Owned)),
         }
     }
 
-    fn into_final_norm(self) -> Cow<'a, [f32]> {
+    fn embedding(&mut self) -> Result<Cow<'a, WeightMatrix>, String> {
         match self {
-            Self::Borrowed(weights) => Cow::Borrowed(&weights.final_norm),
-            Self::Owned(weights) => Cow::Owned(weights.final_norm),
+            Self::Borrowed(weights) => Ok(Cow::Borrowed(&weights.embed_tokens)),
+            Self::Checkpoint(reader) => reader.embedding().map(Cow::Owned).map_err(read_failed),
         }
     }
 
-    fn upload_layers(
+    fn final_norm(&mut self) -> Result<Cow<'a, [f32]>, String> {
+        match self {
+            Self::Borrowed(weights) => Ok(Cow::Borrowed(&weights.final_norm)),
+            Self::Checkpoint(reader) => reader.final_norm().map(Cow::Owned).map_err(read_failed),
+        }
+    }
+
+    pub(super) fn upload_layers(
         &mut self,
+        count: usize,
         mut upload: impl FnMut(usize, &(AttentionWeights, CommonLayerWeights)) -> Result<(), String>,
-    ) -> Result<&ModelWeights, String> {
+    ) -> Result<(), String> {
         match self {
             Self::Borrowed(weights) => {
                 for (i, layer) in weights.layers.iter().enumerate() {
                     upload(i, layer)?;
                 }
-                Ok(weights)
+                Ok(())
             }
-            Self::Owned(weights) => {
-                upload_owned_layers(&mut weights.layers, upload)?;
-                Ok(weights)
+            Self::Checkpoint(reader) => {
+                upload_each_layer(count, |i| reader.layer(i).map_err(read_failed), upload)
             }
         }
     }
@@ -466,11 +481,11 @@ impl MetalQwen35Engine {
                 }
             };
 
-        let share_gdn = matches!(&source, CpuUpload::Owned(_))
+        let share_gdn = matches!(&source, CpuUpload::Checkpoint(_))
             && !cfg.is_moe()
             && quant_format == QuantFormat::Q8_0;
         let mut layer_weights = Vec::with_capacity(cfg.num_hidden_layers);
-        let weights = source.upload_layers(|i, (attn_w, common_w)| {
+        source.upload_layers(cfg.num_hidden_layers, |i, (attn_w, common_w)| {
             // Build the FFN weight variant for this layer (Dense or MoE).
             let metal_ffn = match &common_w.ffn {
                 crate::model::qwen35::FeedForwardWeights::Dense(d) => {
@@ -736,13 +751,20 @@ impl MetalQwen35Engine {
             Ok(())
         })?;
 
-        // Embedding matrix: f16 for the CPU row lookup; GPU logits read embed_tokens_q8.
+        // GPU logits read embed_tokens_q8: the checkpoint's own output matrix when it has one,
+        // the embedding table otherwise.
+        let own_head = source
+            .output_head()?
+            .map(|head| make_buffer_quant(&device, &head.to_f32(), &format!("lm_head.{quant_tag}")))
+            .transpose()?;
+        // Embedding matrix: f16 for the CPU row lookup. The largest matrix, so it is read last of
+        // the large ones, after every layer has been freed.
         let tied_q8 = quant_format == QuantFormat::Q8_0
             && cfg.tie_word_embeddings
-            && weights.lm_head.is_none()
+            && own_head.is_none()
             && !cfg.is_moe();
         let mut rope_max = cfg.max_position_embeddings;
-        let (embed_tokens, head) = match source.embedding(tied_q8) {
+        let (embed_tokens, head) = match source.embedding()? {
             Cow::Owned(WeightMatrix::Bf16(words)) if tied_q8 => {
                 // Only the consuming constructor knows the session window at upload.
                 if (1..rope_max).contains(&window) {
@@ -764,17 +786,20 @@ impl MetalQwen35Engine {
                     cfg.vocab_size,
                     cfg.hidden_size,
                 )?;
-                let head = make_buffer_quant(
-                    &device,
-                    &matrix.to_f32(),
-                    &format!("embed_tokens.{quant_tag}"),
-                )?;
+                let head = match own_head {
+                    Some(head) => head,
+                    None => make_buffer_quant(
+                        &device,
+                        &matrix.to_f32(),
+                        &format!("embed_tokens.{quant_tag}"),
+                    )?,
+                };
                 (embed_tokens, head)
             }
         };
         let embed_tokens_q8 = Q4WeightBuf::from_buffer(head);
         // Final norm: f32 (small, precision-sensitive)
-        let final_norm = make_buffer(&device, &source.into_final_norm(), "final_norm");
+        let final_norm = make_buffer(&device, &source.final_norm()?, "final_norm");
 
         let (cos_data, sin_data) = build_rope_interleaved(cfg.rope_dim(), rope_max, cfg.rope_theta);
         let rope_cos = make_buffer(&device, &cos_data, "rope_cos");
@@ -1028,15 +1053,16 @@ impl MetalQwen35State {
         Self::with_engine(engine, max_cache_len)
     }
 
-    /// Consume a CPU model after staging and validation. Each layer lives through its own upload.
+    /// Upload an opened checkpoint, reading, uploading and freeing one layer at a time.
+    /// `checkpoint` then reports how each tensor was held.
     #[doc(hidden)]
-    pub fn from_staged_model(model: Qwen35Model, max_cache_len: usize) -> Result<Self, String> {
-        // Release the CPU tokenizer, RoPE and report before allocating device resources.
-        let (weights, cfg) = {
-            let staged = model;
-            (staged.weights, staged.config)
-        };
-        let engine = MetalQwen35Engine::upload(CpuUpload::Owned(weights), &cfg, max_cache_len)?;
+    pub fn from_staged_model(
+        checkpoint: &mut Qwen35Checkpoint,
+        max_cache_len: usize,
+    ) -> Result<Self, String> {
+        let cfg = checkpoint.config().clone();
+        let source = CpuUpload::Checkpoint(checkpoint.reader().map_err(read_failed)?);
+        let engine = MetalQwen35Engine::upload(source, &cfg, max_cache_len)?;
         Self::with_engine(engine, max_cache_len)
     }
 
