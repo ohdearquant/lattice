@@ -316,10 +316,10 @@ fn copied_files_remain_pinned_when_the_source_is_replaced() -> io::Result<()> {
     let source = root.path.with_file_name("source");
     let data = (0..131_077).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let pins = [
-        pin("weights", PAYLOAD),
         pin("config", b"x"),
         pin("labels", b"yz"),
         pin("tokens", &data),
+        pin("weights", PAYLOAD),
     ];
     for (name, bytes) in [
         ("config", b"x".as_slice()),
@@ -341,9 +341,9 @@ fn copied_files_remain_pinned_when_the_source_is_replaced() -> io::Result<()> {
         fs::rename(source.join("new"), original)?;
     }
     drop(second);
-    check_bytes(&first.files[0])?;
+    check_bytes(&first.files[3])?;
     let mut bytes = Vec::new();
-    (&first.files[3]).read_to_end(&mut bytes)?;
+    (&first.files[2]).read_to_end(&mut bytes)?;
     assert_eq!(bytes, data);
     assert!(root.stage(&source, "rev", &pins, space).is_err());
     assert!(first.entry.path.try_exists()?);
@@ -390,7 +390,7 @@ fn refusal_unwinds_only_the_attempted_copy() -> io::Result<()> {
     fs::set_permissions(source.join("weights"), Permissions::from_mode(0o666))?;
     assert!(stage(&root).is_err(), "anybody can change this source");
     assert_eq!(fs::read_dir(&root.path)?.count(), 2);
-    check_bytes(&held.files[0])?;
+    check_bytes(&held.files[1])?;
     drop(held);
     assert!(root.cleanup_error.get().is_none());
     assert_eq!(fs::read_dir(&root.path)?.count(), 1);
@@ -668,8 +668,9 @@ type Leftover<'a> = &'a [(&'a str, &'a [u8], u32)];
 fn only_recognized_leftovers_are_collected() -> io::Result<()> {
     let (_temp, root) = fixture()?;
     let source = root.path.with_file_name("source");
-    create(&source.join("config"))?.write_all(b"xyz")?;
-    let pins = [pin("weights", PAYLOAD), pin("config", b"xyz")];
+    create(&source.join("words"))?.write_all(b"xyz")?;
+    // Listed the other way round than a copy is staged.
+    let pins = [pin("words", b"xyz"), pin("weights", PAYLOAD)];
     let mine = key("rev", &pins)?;
     let theirs = key("other", &pins)?;
     let lease = ("lease", b"".as_slice(), 0o600);
@@ -685,35 +686,37 @@ fn only_recognized_leftovers_are_collected() -> io::Result<()> {
         Ok(dir)
     };
 
-    let collected: [Leftover<'_>; 5] = [
+    let collected: [Leftover<'_>; 6] = [
+        &[],
         &[lease],
         &[lease, ("weights", b"", 0o600)],
         &[lease, whole],
-        &[lease, whole, ("config", b"xy", 0o600)],
-        &[lease, whole, ("config", b"xyz", 0o400)],
+        &[lease, whole, ("words", b"xy", 0o600)],
+        &[lease, whole, ("words", b"xyz", 0o400)],
     ];
     for files in collected {
         for key in [&mine, &theirs] {
             let dir = leave(key, files)?;
-            let copy = root.stage(&source, "rev", &pins, space)?;
-            assert!(!dir.try_exists()?, "{files:?}");
+            let copy = root.stage(&source, "rev", &pins, |volume| {
+                assert!(!dir.try_exists()?, "{files:?} still takes up space");
+                space(volume)
+            })?;
             drop(copy);
             assert_eq!(count(&root.path)?, 1, "{files:?}");
         }
     }
 
     // Kept, with whether a load can still account for the bytes and go on.
-    let kept: [(&str, Leftover<'_>, bool); 8] = [
-        (&mine, &[], true),
+    let kept: [(&str, Leftover<'_>, bool); 7] = [
         (&theirs, &[lease, ("model", PAYLOAD, 0o400)], true),
         (&theirs, &[lease, ("model", b"sn", 0o600)], false),
         (&mine, &[whole], false),
-        (&mine, &[lease, ("config", b"xyz", 0o400)], true),
+        (&mine, &[lease, ("words", b"xyz", 0o400)], true),
         (&mine, &[lease, ("weights", b"snap", 0o400)], true),
         (&mine, &[lease, ("weights", b"snapshots", 0o600)], false),
         (
             &mine,
-            &[lease, ("weights", b"sn", 0o600), ("config", b"xyz", 0o400)],
+            &[lease, ("weights", b"sn", 0o600), ("words", b"xyz", 0o400)],
             false,
         ),
     ];
@@ -781,21 +784,43 @@ fn a_copy_that_could_not_be_removed_is_collected_by_the_next_load() -> io::Resul
 }
 
 #[test]
+fn a_copy_a_forked_process_still_holds_is_left_to_it() -> io::Result<()> {
+    let (_temp, root) = fixture()?;
+    let copy = stage(&root)?;
+    let path = copy.entry.path.clone();
+    // What a fork leaves the other process: a second descriptor of the same lock.
+    let forked = copy.lease.as_ref().unwrap().try_clone()?;
+    drop(copy);
+    let error = root.cleanup_error.get().unwrap().to_string();
+    assert!(error.contains("another process still holds it"), "{error}");
+    drop(stage(&root)?);
+    assert_eq!(count(&path)?, 2, "a load cannot collect it either");
+    drop(forked);
+    drop(stage(&root)?);
+    assert_eq!(count(&root.path)?, 1);
+    Ok(())
+}
+
+#[test]
 fn a_removal_cut_short_leaves_what_the_next_load_collects() -> io::Result<()> {
     let (_temp, root) = fixture()?;
     let source = root.path.with_file_name("source");
-    create(&source.join("config"))?.write_all(b"xyz")?;
-    let pins = [pin("weights", PAYLOAD), pin("config", b"xyz")];
+    create(&source.join("words"))?.write_all(b"xyz")?;
+    let pins = [pin("weights", PAYLOAD), pin("words", b"xyz")];
     let copy = root.stage(&source, "rev", &pins, space)?;
     let path = copy.entry.path.clone();
+    // A file the removal was not given stops it before the lease is gone.
+    let known = vec![(path.join("lease"), copy.entry.lease)];
+    assert!(unlink(&path, copy.entry.dir, root.owner, known).is_err());
+    assert_eq!(count(&path)?, 3);
     // The identity of another file stops the removal at the weights.
     let created = vec![
         (path.join("lease"), copy.entry.lease),
         (path.join("weights"), copy.entry.lease),
-        (path.join("config"), copy.entry.files[1].1),
+        (path.join("words"), copy.entry.files[1].1),
     ];
     assert!(unlink(&path, copy.entry.dir, root.owner, created).is_err());
-    assert!(!path.join("config").try_exists()?);
+    assert!(!path.join("words").try_exists()?);
     drop(copy);
     assert!(root.cleanup_error.get().is_some());
     assert!(path.join("weights").try_exists()?);

@@ -25,7 +25,7 @@ pub(crate) use tests::mapped_copy;
 
 use volume::{Space, volume};
 
-/// Snapshots of every revision together, live and abandoned, stay within this many bytes.
+/// Snapshots of every revision in one root, live and abandoned, stay within this many bytes.
 const CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// A copy is staged with the root locked, so this covers one whole copy by another loader.
 const STAGE_WAIT: Duration = Duration::from_secs(60);
@@ -268,7 +268,7 @@ impl Root {
         Ok(lease)
     }
 
-    #[cfg(test)]
+    /// Lock the lease of `entry` anew, or `None` while a process still holds it.
     fn claim(&self, entry: &Entry) -> io::Result<Option<File>> {
         lock_free(self.verify(entry)?)
     }
@@ -284,12 +284,13 @@ impl Root {
         unlink(&entry.path, entry.dir, self.owner, created)
     }
 
-    /// Remove an entry staged from files of these names and lengths that no process holds.
+    /// Remove an entry that holds only files of these names and lengths and that no process holds.
     ///
-    /// The caller holds the root lock, so nobody is staging. The entry may be of another revision:
-    /// a free lease says nobody reads it. Only the layout staging itself leaves is recognized: the
-    /// lease and the first pinned files in order, where a copy that was cut short may have left
-    /// the last one writable and short. Returns whether the entry is gone.
+    /// The caller holds the root lock, so nobody is staging. The entry may be of another revision,
+    /// or a finished copy of only the first of these files: a free lease says nobody reads it.
+    /// Only the layout staging itself leaves is recognized: the lease and the first pinned files in
+    /// order, where a copy that was cut short may have left the last one writable and short.
+    /// Returns whether the entry is gone.
     fn collect(&self, path: &Path, pins: &[Pin<'_>]) -> io::Result<bool> {
         let (dir, lease, lease_id) = self.open_revision(path)?;
         let Some(_held) = lock_free(lease)? else {
@@ -322,7 +323,12 @@ impl Root {
         Ok(true)
     }
 
-    fn reserve_dir(&self, key: &str, pins: &[Pin<'_>], space: Space) -> io::Result<PathBuf> {
+    fn reserve_dir(
+        &self,
+        key: &str,
+        pins: &[Pin<'_>],
+        probe: impl FnOnce() -> io::Result<Space>,
+    ) -> io::Result<PathBuf> {
         let over = || {
             let cap = CAP_BYTES >> 30;
             refuse(
@@ -342,7 +348,7 @@ impl Root {
             )
         };
         let odd_name = |path: &Path| unknown(path, "unexpected name");
-        let mut used = 0;
+        let mut held = Vec::new();
         let mut next = 0;
         for item in fs::read_dir(&self.path)? {
             let item = item?;
@@ -364,20 +370,20 @@ impl Root {
             }
             next = next.max(slot.checked_add(1).ok_or_else(|| odd_name(&path))?);
             directory(&path, self.owner)?;
-            // A process that stopped before it made the lease left nothing to charge or remove.
+            // A process that stopped before it made the lease, or after it removed it, left this.
             if count(&path)? == 0 {
+                fs::remove_dir(&path)?;
                 continue;
             }
             // What is not collected is charged for the files it holds.
             let odd_entry = |e: io::Error| unknown(&path, &e.to_string());
-            if self.collect(&path, pins).map_err(odd_entry)? {
-                continue;
+            if !self.collect(&path, pins).map_err(odd_entry)? {
+                held.extend(self.sizes(&path).map_err(odd_entry)?);
             }
-            used = self
-                .charge(&path, used, space.unit)
-                .map_err(odd_entry)?
-                .ok_or_else(over)?;
         }
+        // Read after the removals above, which can free the room this copy needs.
+        let space = probe()?;
+        let used = reserve(0, &held, space.unit).ok_or_else(over)?;
         let sizes: Vec<_> = pins.iter().map(|p| p.len).collect();
         let total = reserve(used, &sizes, space.unit).ok_or_else(over)?;
         let needed = (total - used).checked_add(space.overhead);
@@ -392,8 +398,8 @@ impl Root {
         Ok(path)
     }
 
-    /// `used` plus every finished file at `path`, or `None` past the cap.
-    fn charge(&self, path: &Path, used: u64, unit: u64) -> io::Result<Option<u64>> {
+    /// The length of every file at `path`, which must all be finished ones.
+    fn sizes(&self, path: &Path) -> io::Result<Vec<u64>> {
         let _lease = self.open_revision(path)?;
         let mut sizes = Vec::new();
         for child in fs::read_dir(path)? {
@@ -402,7 +408,7 @@ impl Root {
                 sizes.push(self.open_data(&child.path())?.1.len());
             }
         }
-        Ok(reserve(used, &sizes, unit))
+        Ok(sizes)
     }
 
     fn stage(
@@ -412,6 +418,10 @@ impl Root {
         pins: &[Pin<'_>],
         probe: impl FnOnce(&File) -> io::Result<Space>,
     ) -> io::Result<Snapshot> {
+        // One order whatever the caller's, so that `collect` recognizes a copy cut short.
+        let mut pins = pins.to_vec();
+        pins.sort_by_key(|pin| pin.name);
+        let pins = pins.as_slice();
         let key = key(revision, pins)?;
         if source.canonicalize()? != source {
             return Err(io::Error::other("source must be canonical"));
@@ -425,7 +435,7 @@ impl Root {
         if id(&destination.metadata()?) != self.dir {
             return Err(io::Error::other("snapshot directory replaced"));
         }
-        let path = self.reserve_dir(&key, pins, probe(&destination)?)?;
+        let path = self.reserve_dir(&key, pins, || probe(&destination))?;
         let dir = directory(&path, self.owner)?;
         let mut created = Vec::with_capacity(pins.len() + 1);
         let result = (|| {
@@ -477,7 +487,7 @@ impl Root {
             }
             Ok(Snapshot {
                 files,
-                lease,
+                lease: Some(lease),
                 root: Arc::clone(self),
                 entry,
             })
@@ -530,10 +540,11 @@ fn transfer(
 }
 
 // A partially copied file can still be writable. Unlink only the identities given, the last one
-// first: a removal that is cut short then leaves a layout `collect` recognizes.
+// first: a removal that is cut short then leaves a layout `collect` recognizes. One that could not
+// finish, because of a file it was not given, is not started.
 fn unlink(path: &Path, dir: Id, owner: u32, created: Vec<(PathBuf, Id)>) -> io::Result<()> {
-    if directory(path, owner)? != dir {
-        return Err(io::Error::other("staging directory replaced"));
+    if directory(path, owner)? != dir || count(path)? != created.len() {
+        return Err(io::Error::other("staging directory replaced or changed"));
     }
     for (name, expected) in created.into_iter().rev() {
         let m = name.symlink_metadata()?;
@@ -598,7 +609,8 @@ impl SnapshotRoot {
 #[derive(Debug)]
 pub struct Snapshot {
     files: Vec<File>,
-    lease: File,
+    /// Held until the drop closes it.
+    lease: Option<File>,
     root: Arc<Root>,
     entry: Entry,
 }
@@ -638,10 +650,15 @@ impl Snapshot {
 impl Drop for Snapshot {
     fn drop(&mut self) {
         self.files.clear();
-        self.root.record(
-            self.root
-                .acquire_within(CLEANUP_WAIT)
-                .and_then(|_guard| self.root.remove(&self.entry, &self.lease)),
-        );
+        self.root
+            .record(self.root.acquire_within(CLEANUP_WAIT).and_then(|_guard| {
+                // A process forked from this one shares the lease and may still read the copy, so
+                // the lock must come free once this end is closed.
+                self.lease = None;
+                let lease = self.root.claim(&self.entry)?;
+                let lease = lease
+                    .ok_or_else(|| refuse(&self.entry.path, "another process still holds it"))?;
+                self.root.remove(&self.entry, &lease)
+            }));
     }
 }
