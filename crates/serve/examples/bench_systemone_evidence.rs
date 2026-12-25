@@ -280,6 +280,9 @@ fn print_footprint(stage: &str) -> Result<(), String> {
 }
 
 /// The bytes allocated from every malloc zone, and the bytes those zones hold for them.
+///
+/// The system header `malloc/malloc.h` defines the null argument used here: "Fills statistics for
+/// zone; if !zone, sums up all zones".
 #[cfg(target_os = "macos")]
 fn heap() -> (usize, usize) {
     let mut stats = std::mem::MaybeUninit::<libc::malloc_statistics_t>::zeroed();
@@ -382,6 +385,11 @@ fn a_stop_needs_both_signals() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_footprint_follows_written_memory() {
+    unsafe extern "C" {
+        fn malloc_create_zone(start: libc::size_t, flags: libc::c_uint)
+        -> *mut libc::malloc_zone_t;
+        fn malloc_destroy_zone(zone: *mut libc::malloc_zone_t);
+    }
     const HELD: u64 = 64 << 20;
     let (before, _) = footprint().unwrap();
     let (heap_before, _) = heap();
@@ -401,6 +409,23 @@ fn the_footprint_follows_written_memory() {
     assert!(
         after <= heap_during - HELD as usize * 9 / 10,
         "{heap_during} {after}"
+    );
+
+    // A block in a zone of its own is counted too, so the reading is not the default zone's.
+    // SAFETY: the zone is created here, its one block is never read, and destroying the zone
+    // releases both.
+    let (block, elsewhere) = unsafe {
+        let zone = malloc_create_zone(0, 0);
+        assert!(!zone.is_null() && zone != libc::malloc_default_zone());
+        let block = libc::malloc_zone_malloc(zone, HELD as usize);
+        let elsewhere = heap().0;
+        malloc_destroy_zone(zone);
+        (block, elsewhere)
+    };
+    assert!(!block.is_null());
+    assert!(
+        elsewhere >= after + HELD as usize * 9 / 10,
+        "{after} {elsewhere}"
     );
 }
 
