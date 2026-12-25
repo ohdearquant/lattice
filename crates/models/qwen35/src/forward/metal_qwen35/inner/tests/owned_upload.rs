@@ -34,16 +34,19 @@ fn owned_layers_live_until_their_upload_completes() {
     }
 }
 
-fn staged(config: Qwen35Config, weights: ModelWeights) -> MetalQwen35State {
-    let model = Qwen35Model {
+fn cpu_model(config: Qwen35Config, weights: ModelWeights) -> Qwen35Model {
+    Qwen35Model {
         rope: cpu_rope_table(&config),
         config,
         weights,
         tokenizer: single_char_vocab_tokenizer(),
         lora: Box::new(lattice_compute::lora_hook::NoopLoraHook),
         load_report: Default::default(),
-    };
-    MetalQwen35State::from_staged_model(model, 32).unwrap()
+    }
+}
+
+fn staged(config: Qwen35Config, weights: ModelWeights) -> MetalQwen35State {
+    MetalQwen35State::from_staged_model(cpu_model(config, weights), 32).unwrap()
 }
 
 fn keep_bf16(w: &mut WeightMatrix) {
@@ -156,6 +159,57 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
             reused
         );
         assert_eq!(edge, edge_logits(&mut state));
+    }
+}
+
+/// The patterned model, or the same model with an output head of its own.
+fn headed_model(own_head: bool) -> (Qwen35Config, ModelWeights) {
+    let (mut config, mut weights) = prefix_cache_route::patterned_model();
+    if own_head {
+        config.tie_word_embeddings = false;
+        let head = prefix_cache_route::scrambled(weights.embed_tokens.len(), 9001, 1.0);
+        weights.lm_head = Some(head.into());
+    }
+    (config, weights)
+}
+
+#[test]
+fn an_untied_checkpoint_scores_with_its_own_head() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    }
+    let tokens = [3, 9, 1];
+    let cpu = |own_head| {
+        let (config, weights) = headed_model(own_head);
+        cpu_model(config, weights)
+            .forward_prompt_debug(&tokens)
+            .unwrap()
+    };
+    let distance = |a: &[f32], b: &[f32]| {
+        assert_eq!((a.len(), b.len()), (32, 32));
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    };
+    let (own, tied) = (cpu(true), cpu(false));
+    let apart = distance(&own, &tied);
+    assert!(apart > 1.0, "the two heads score alike: {apart}");
+    for upload in ["borrowed", "owned"] {
+        let (config, weights) = headed_model(true);
+        let mut state = if upload == "owned" {
+            staged(config, weights)
+        } else {
+            MetalQwen35State::new(&weights, &config, 32).unwrap()
+        };
+        let got = state.try_forward_prefill(&tokens).unwrap();
+        let (to_own, to_tied) = (distance(&got, &own), distance(&got, &tied));
+        assert!(
+            to_own < apart / 10.0,
+            "{upload}: {to_own} from the model's own head, {to_tied} from the embedding table"
+        );
     }
 }
 
