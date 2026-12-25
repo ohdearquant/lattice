@@ -10,6 +10,10 @@
 //!     [--json]   Emit @@lattice gen_token events for the Lattice Studio app.
 //!
 //! Optional flags that apply to a single prompt and to batch mode alike:
+//!   --cpu-weight-store f32|bf16   Default f32. Keep eligible BF16 matrices in bf16 to save
+//!                       memory at a possible speed cost. An explicit choice prints the load
+//!                       report and adds token_ids_sha256 (little-endian u32 IDs) to --json's
+//!                       final event. Mixture-of-experts checkpoints require f32.
 //!   --format raw|chat   `raw` (default) tokenizes the prompt as given. `chat` wraps it in
 //!                       one user turn of the chat template and generates the assistant turn.
 //!   --no-think          With `--format chat`: close an empty reasoning block in the prompt
@@ -25,6 +29,8 @@
 //!     A row whose generation fails is written as {"idx":N,"error":"...","ms":N} and the run
 //!     continues; the exit status is 2 if any row failed. Without `--resume` an existing O is
 //!     refused. With `--resume` every idx already in O is skipped and the rest are appended.
+//!     BF16 runs add "cpu_weight_store":"bf16" to every row. Resume with the same store.
+//!     Untagged rows are read as f32.
 #![allow(clippy::field_reassign_with_default)]
 
 use std::io::Write;
@@ -34,6 +40,8 @@ use std::time::Instant;
 
 use lattice_inference::forward::metal_qwen35::{ChatMessage, format_chat_template};
 use lattice_inference::grammar::{GrammarEngine, GrammarSpec};
+use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
+use sha2::{Digest, Sha256};
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {
     args.iter()
@@ -56,6 +64,61 @@ fn flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
             _ => Err(format!("{flag} requires a value")),
         },
     }
+}
+
+fn named_store(name: &str) -> Option<CpuWeightStore> {
+    [CpuWeightStore::F32, CpuWeightStore::Bf16]
+        .into_iter()
+        .find(|s| s.as_str() == name)
+}
+
+fn cpu_weight_store(args: &[String]) -> Result<Option<CpuWeightStore>, String> {
+    let mut words = args.iter().skip(1).map(String::as_str);
+    let mut store = None;
+    while let Some(word) = words.next() {
+        // Studio passes the prompt as a literal argument, even if it looks like a flag.
+        let value = match word {
+            "--prompt" | "--model-dir" | "--model" | "--lora" | "--tokenizer-dir" => {
+                let _ = words.next();
+                continue;
+            }
+            "--cpu-weight-store" => words.next().unwrap_or_default(),
+            _ => {
+                let Some(value) = word.strip_prefix("--cpu-weight-store=") else {
+                    continue;
+                };
+                value
+            }
+        };
+        if store.is_some() {
+            return Err("specify --cpu-weight-store only once".into());
+        }
+        store = Some(named_store(value).ok_or("--cpu-weight-store requires f32 or bf16")?);
+    }
+    Ok(store)
+}
+
+fn loaded_message(
+    ms: u128,
+    store: Option<CpuWeightStore>,
+    report: &impl std::fmt::Display,
+) -> String {
+    match store {
+        Some(_) => format!("Model loaded in {ms}ms\n{report}"),
+        None => format!("Model loaded in {ms}ms"),
+    }
+}
+
+fn token_id_field(store: Option<CpuWeightStore>, ids: &[u32]) -> String {
+    if store.is_none() {
+        return String::new();
+    }
+    // UTF-8 deltas may join several IDs. Compare the sampled IDs independently of text.
+    let mut hash = Sha256::new();
+    for id in ids {
+        hash.update(id.to_le_bytes());
+    }
+    format!(r#","token_ids_sha256":"{:x}""#, hash.finalize())
 }
 
 fn parse_reasoning_budget(args: &[String]) -> Option<usize> {
@@ -122,10 +185,7 @@ impl GenOptions {
 }
 
 /// Compile GBNF text against the loaded model's tokenizer vocabulary.
-fn build_grammar(
-    model: &lattice_inference::model::qwen35::Qwen35Model,
-    gbnf: String,
-) -> Result<Arc<GrammarEngine>, String> {
+fn build_grammar(model: &Qwen35Model, gbnf: String) -> Result<Arc<GrammarEngine>, String> {
     let vocab_bytes = model
         .tokenizer()
         .vocab_bytes(model.config().vocab_size)
@@ -179,10 +239,9 @@ mod batch {
     use std::path::PathBuf;
     use std::time::Instant;
 
+    use super::{CpuWeightStore, GenOptions, Qwen35Model, flag_value, json_escape, parse_flag};
     use lattice_inference::StopReason;
-    use lattice_inference::model::qwen35::Qwen35Model;
-
-    use super::{GenOptions, flag_value, json_escape, parse_flag};
+    use serde::Deserialize;
 
     /// What the command line asks of batch mode.
     #[derive(Debug, PartialEq, Eq)]
@@ -230,6 +289,7 @@ mod batch {
         /// Byte length of the complete, newline-terminated lines. Anything after it is the
         /// remains of an interrupted write.
         valid_len: usize,
+        store: Option<CpuWeightStore>,
     }
 
     /// Everything read from disk before the model loads, so a bad input fails in seconds.
@@ -240,6 +300,17 @@ mod batch {
     }
 
     impl BatchJob {
+        pub(super) fn check_store(&self, store: CpuWeightStore) -> Result<(), String> {
+            if let Some(previous) = self.resume.as_ref().and_then(|scan| scan.store)
+                && previous != store
+            {
+                return Err(format!(
+                    "cannot resume {previous} rows with --cpu-weight-store {store}"
+                ));
+            }
+            Ok(())
+        }
+
         pub(super) fn load(plan: BatchPlan) -> Result<Self, String> {
             let text = std::fs::read_to_string(&plan.prompts_file)
                 .map_err(|e| format!("cannot read {}: {e}", plan.prompts_file.display()))?;
@@ -292,6 +363,20 @@ mod batch {
         Ok(prompts)
     }
 
+    // Skip generated text without allocating a second copy and reject duplicate store tags.
+    #[derive(Deserialize)]
+    struct SavedRow {
+        idx: Option<usize>,
+        #[serde(default, deserialize_with = "saved_store")]
+        cpu_weight_store: CpuWeightStore,
+    }
+
+    fn saved_store<'de, D: serde::Deserializer<'de>>(input: D) -> Result<CpuWeightStore, D::Error> {
+        let name = String::deserialize(input)?;
+        super::named_store(&name)
+            .ok_or_else(|| serde::de::Error::custom("invalid cpu_weight_store"))
+    }
+
     /// Row indices already present in an earlier output file. A final line without its
     /// newline is the remains of an interrupted write: it is not counted and `valid_len`
     /// stops before it. Any other unreadable line is an error, as is an `idx` that the
@@ -299,27 +384,46 @@ mod batch {
     pub(super) fn scan_output(text: &str, row_count: usize) -> Result<ResumeScan, String> {
         let mut done = HashSet::new();
         let mut valid_len = 0;
+        let mut store = None;
         for (i, segment) in text.split_inclusive('\n').enumerate() {
             if !segment.ends_with('\n') {
                 break;
             }
             let line_no = i + 1;
-            let row: serde_json::Value = serde_json::from_str(segment)
-                .map_err(|e| format!("line {line_no}: not valid JSON: {e}"))?;
+            if !segment.trim_start().starts_with('{') {
+                return Err(format!("line {line_no}: expected a JSON object"));
+            }
+            let row: SavedRow = serde_json::from_str(segment)
+                .map_err(|e| format!("line {line_no}: invalid output row: {e}"))?;
             let idx = row
-                .get("idx")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
+                .idx
                 .ok_or_else(|| format!("line {line_no}: row has no integer `idx`"))?;
             if idx >= row_count {
                 return Err(format!(
                     "line {line_no}: idx {idx} is outside the {row_count} rows of the prompts file"
                 ));
             }
+            if store
+                .replace(row.cpu_weight_store)
+                .is_some_and(|prior| prior != row.cpu_weight_store)
+            {
+                return Err(format!("line {line_no}: mixed CPU weight stores"));
+            }
             done.insert(idx);
             valid_len += segment.len();
         }
-        Ok(ResumeScan { done, valid_len })
+        Ok(ResumeScan {
+            done,
+            valid_len,
+            store,
+        })
+    }
+
+    fn finish_row(line: &mut String, store: CpuWeightStore) {
+        if store == CpuWeightStore::Bf16 {
+            line.insert_str(line.len() - 1, r#","cpu_weight_store":"bf16""#);
+        }
+        line.push('\n');
     }
 
     pub(super) fn encode_ok_row(
@@ -440,7 +544,7 @@ mod batch {
                     encode_error_row(idx, &e.to_string(), ms)
                 }
             };
-            line.push('\n');
+            finish_row(&mut line, model.weight_load_report().store());
             out.write_all(line.as_bytes())
                 .and_then(|()| out.flush())
                 .map_err(|e| format!("cannot write {}: {e}", job.plan.out.display()))?;
@@ -689,6 +793,59 @@ mod batch {
         }
 
         #[test]
+        fn resume_keeps_success_and_error_rows_in_their_original_store() {
+            use CpuWeightStore::{Bf16, F32};
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("out.jsonl");
+            let prompts = dir.path().join("prompts.jsonl");
+            std::fs::write(&prompts, "{\"prompt\":\"a\"}\n{\"prompt\":\"b\"}\n").unwrap();
+            for (store, other) in [(F32, Bf16), (Bf16, F32)] {
+                let mut ok = encode_ok_row(0, "x\"}\n", 1, 1, "length", 3);
+                let old = format!("{ok}\n");
+                let mut err = encode_error_row(1, "bad", 4);
+                finish_row(&mut ok, store);
+                finish_row(&mut err, store);
+                if store == F32 {
+                    assert_eq!(ok, old);
+                }
+                let content = format!("{ok}{err}{{\"idx\":");
+                std::fs::write(&out, &content).unwrap();
+                let job = BatchJob::load(BatchPlan {
+                    prompts_file: prompts.clone(),
+                    ..plan(&out, true)
+                })
+                .unwrap();
+                assert!(job.check_store(store).is_ok());
+                assert!(
+                    job.check_store(other)
+                        .unwrap_err()
+                        .contains("cannot resume")
+                );
+                assert_eq!(std::fs::read_to_string(&out).unwrap(), content);
+            }
+        }
+
+        #[test]
+        fn resume_refuses_mixed_or_invalid_tags_but_ignores_a_torn_tail() {
+            let old = "{\"idx\":0}\n";
+            let bf = r#"{"idx":1,"cpu_weight_store":"bf16"}"#;
+            assert_eq!(
+                scan_output(&format!("{old}{bf}"), 2).unwrap().store,
+                Some(CpuWeightStore::F32)
+            );
+            for invalid in [
+                "[1,\"f32\"]\n",
+                "{\"idx\":1,\"cpu_weight_store\":\"bf16\",\"cpu_weight_store\":\"f32\"}\n",
+            ] {
+                assert!(scan_output(invalid, 2).is_err());
+            }
+            for tag in ["null", "7", "\"f16\"", "\"bf16\""] {
+                let rows = format!("{old}{{\"idx\":1,\"cpu_weight_store\":{tag}}}\n");
+                assert!(scan_output(&rows, 2).unwrap_err().contains("line 2"));
+            }
+        }
+
+        #[test]
         fn open_output_cuts_a_torn_tail_before_appending() {
             let dir = tempfile::tempdir().unwrap();
             let out = dir.path().join("out.jsonl");
@@ -717,26 +874,28 @@ mod batch {
     }
 }
 
+fn exit_on_error<T>(result: Result<T, String>) -> T {
+    result.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    let opts = match GenOptions::from_args(&args) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let opts = exit_on_error(GenOptions::from_args(&args));
+    let store = exit_on_error(cpu_weight_store(&args));
+    let options = Qwen35LoadOptions::default().with_cpu_weight_store(store.unwrap_or_default());
     #[cfg(feature = "serde")]
-    let batch_job = match batch::BatchPlan::from_args(&args)
-        .and_then(|plan| plan.map(batch::BatchJob::load).transpose())
-    {
-        Ok(job) => job,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
+    let batch_job = exit_on_error(
+        batch::BatchPlan::from_args(&args)
+            .and_then(|plan| plan.map(batch::BatchJob::load).transpose()),
+    );
+    #[cfg(feature = "serde")]
+    if let Some(job) = &batch_job {
+        exit_on_error(job.check_store(options.cpu_weight_store));
+    }
     #[cfg(not(feature = "serde"))]
     {
         if ["--prompts-file", "--out", "--resume"]
@@ -788,16 +947,15 @@ fn main() {
     println!("Loading model from {model_dir:?}...");
     let t0 = Instant::now();
 
-    let mut model =
-        match lattice_inference::model::qwen35::Qwen35Model::from_safetensors(&model_dir) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("Failed to load model: {e}");
-                std::process::exit(1);
-            }
-        };
+    let mut model = exit_on_error(
+        Qwen35Model::from_safetensors_with_options(&model_dir, options)
+            .map_err(|e| format!("Failed to load model: {e}")),
+    );
 
-    println!("Model loaded in {}ms", t0.elapsed().as_millis());
+    println!(
+        "{}",
+        loaded_message(t0.elapsed().as_millis(), store, model.weight_load_report())
+    );
 
     // Load LoRA adapter
     if let Some(ref lora) = lora_path {
@@ -860,13 +1018,7 @@ fn main() {
         gen_cfg.enable_thinking = false;
     }
     if let Some(gbnf) = grammar_text {
-        match build_grammar(&model, gbnf) {
-            Ok(engine) => gen_cfg.grammar = Some(engine),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
+        gen_cfg.grammar = Some(exit_on_error(build_grammar(&model, gbnf)));
     }
 
     // Batch and chat prompts are admitted up to the model's context window; the tokenizer's
@@ -946,11 +1098,12 @@ fn main() {
                 } else {
                     0.0
                 };
+                let ids = token_id_field(store, &output.token_ids);
                 // Final done event with stats. prompt_tokens / gen_tokens / total_ms are
                 // additive and kept byte-compatible with chat_metal's done event.
                 writeln!(
                     stdout,
-                    "@@lattice {{\"ev\":\"gen_token\",\"token\":\"\",\"done\":true,\"tok_s\":{tok_s:.1},\"ttft_ms\":{ttft_ms:.1},\"prompt_tokens\":{},\"gen_tokens\":{},\"total_ms\":{}}}",
+                    "@@lattice {{\"ev\":\"gen_token\",\"token\":\"\",\"done\":true,\"tok_s\":{tok_s:.1},\"ttft_ms\":{ttft_ms:.1},\"prompt_tokens\":{},\"gen_tokens\":{},\"total_ms\":{}{ids}}}",
                     output.prompt_tokens, output.generated_tokens, gen_ms
                 )
                 .ok();
@@ -1008,6 +1161,68 @@ mod tests {
             format: PromptFormat::Chat,
             no_think,
             grammar_file: None,
+        }
+    }
+
+    #[test]
+    fn store_is_opt_in_and_does_not_consume_the_prompt() {
+        use CpuWeightStore::{Bf16, F32};
+        let flag = "--cpu-weight-store";
+        for literal in [flag, "--cpu-weight-store=bf16", "bf16"] {
+            let argv = args(&["bin", "--prompt", literal, "--json"]);
+            assert_eq!(cpu_weight_store(&argv), Ok(None));
+            assert_eq!(parse_arg(&argv, "--prompt").as_deref(), Some(literal));
+        }
+        assert_eq!(
+            cpu_weight_store(&args(&["bin", "--prompts-file", "p", "--out", "o"])),
+            Ok(None)
+        );
+        assert_eq!(
+            cpu_weight_store(&args(&["bin", flag, "f32"])),
+            Ok(Some(F32))
+        );
+        assert_eq!(
+            cpu_weight_store(&args(&["bin", "--prompt", flag, flag, "bf16"])),
+            Ok(Some(Bf16))
+        );
+        assert_eq!(
+            cpu_weight_store(&args(&["bin", "--cpu-weight-store=bf16"])),
+            Ok(Some(Bf16))
+        );
+    }
+
+    #[test]
+    fn store_refuses_missing_unknown_and_duplicate_values() {
+        let flag = "--cpu-weight-store";
+        for words in [
+            &["bin", flag][..],
+            &["bin", flag, "--json"],
+            &["bin", "--cpu-weight-store="],
+            &["bin", flag, "BF16"],
+            &["bin", flag, "f16"],
+            &["bin", flag, "f32", "--cpu-weight-store=bf16"],
+            &["bin", flag, "bf16", flag, "bf16"],
+        ] {
+            assert!(cpu_weight_store(&args(words)).unwrap_err().contains(flag));
+        }
+    }
+
+    #[test]
+    fn explicit_stores_report_actual_counts_and_little_endian_ids() {
+        let report = "cpu weight store bf16: 3 BF16 held as f32, 7 BF16 held as bf16";
+        let ids = [1, 258, 0x89ab_cdef];
+        let expected = Sha256::digest([1u8, 0, 0, 0, 2, 1, 0, 0, 0xef, 0xcd, 0xab, 0x89]);
+        assert_eq!(loaded_message(42, None, &report), "Model loaded in 42ms");
+        assert!(token_id_field(None, &ids).is_empty());
+        for store in [CpuWeightStore::F32, CpuWeightStore::Bf16] {
+            assert_eq!(
+                loaded_message(42, Some(store), &report),
+                format!("Model loaded in 42ms\n{report}")
+            );
+            assert_eq!(
+                token_id_field(Some(store), &ids),
+                format!(r#","token_ids_sha256":"{expected:x}""#)
+            );
         }
     }
 
