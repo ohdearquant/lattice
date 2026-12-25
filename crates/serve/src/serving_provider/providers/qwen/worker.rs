@@ -40,8 +40,9 @@ fn load_model(
 
     match format {
         ModelFormat::Q4 => {
-            let config = Qwen35Config::from_model_dir(model_dir)
+            let mut config = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|error| format!("config.json load failed: {error}"))?;
+            config.keep_mtp_head_if(lattice_model_io::env_switch_enabled("LATTICE_MTP"));
             let metal = MetalQwen35State::from_q4_dir(
                 model_dir,
                 tokenizer_path,

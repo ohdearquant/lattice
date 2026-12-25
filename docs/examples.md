@@ -759,19 +759,22 @@ directly. Run the same deterministic prompt once against the base model and once
 ```sh
 cargo build --release -p lattice-inference --features f16,metal-gpu --bin chat_metal
 
-./target/release/chat_metal \
+./target/release/chat_metal --json \
   --model ~/.lattice/models/qwen3.5-0.8b \
   --prompt "Write a Rust function that checks if a number is prime" \
   --max-tokens 64 --temperature 0 --top-k 1 --top-p 1 \
   --repetition-penalty 1
 
-./target/release/chat_metal \
+./target/release/chat_metal --json \
   --model ~/.lattice/models/qwen3.5-0.8b \
   --lora adapter.safetensors \
   --prompt "Write a Rust function that checks if a number is prime" \
   --max-tokens 64 --temperature 0 --top-k 1 --top-p 1 \
   --repetition-penalty 1
 ```
+
+`--prompt` is read only with `--json`, which prints one event per token; without `--json` the program
+reads its prompts from standard input.
 
 The second process prints `Loading LoRA adapter` and runs with the adapter installed. Greedy
 settings make a before/after text comparison reproducible; whether the text changes depends on
@@ -859,31 +862,16 @@ inactive.
 The live native-MTP path is Metal/Q4-only. `MetalQwen35State::from_q4_dir` must find a model config
 with MTP layers and the complete MTP tensor set; the BF16 constructor does not load MTP weights.
 If `LATTICE_MTP` is set but a required MTP file is missing, loading warns and ordinary decoding is
-used.
+used. The bundled chat and serving binaries load the MTP head only when `LATTICE_MTP` is set when the
+model is loaded, so an ordinary session does not hold it.
 
-For a command-line A/B on the same prompt, keep every MTP gate condition identical between the two
-runs:
-
-```sh
-./target/release/chat_metal \
-  --model /path/to/qwen3.5-0.8b-q4 \
-  --prompt "Explain the Rust ownership model" \
-  --max-tokens 128 --temperature 0 --top-k 1 --top-p 1 \
-  --repetition-penalty 1
-
-LATTICE_MTP=1 LATTICE_MTP_VERBOSE=1 \
-  ./target/release/chat_metal \
-  --model /path/to/qwen3.5-0.8b-q4 \
-  --prompt "Explain the Rust ownership model" \
-  --max-tokens 128 --temperature 0 --top-k 1 --top-p 1 \
-  --repetition-penalty 1
-```
-
-Each run prints overall token throughput; the MTP run also prints rounds, accepted extra tokens,
-fallbacks, and time spent drafting, verifying, and rolling back. There is no guaranteed speedup:
-acceptance depends on the checkpoint and workload, and verification overhead can make MTP slower.
-For a Criterion comparison that explicitly sets `enable_mtp: Some(false)` and `Some(true)`, use the
-existing benchmark:
+MTP drafting is a library route: `MetalQwen35State::generate` takes it for a request that meets the
+conditions below. `chat_metal` generates through the cross-turn prefix cache, which refuses a request
+while `LATTICE_MTP` is set, and `lattice chat` keeps a repetition penalty that rules the route out.
+With `LATTICE_MTP_VERBOSE=1` a drafting call prints rounds, accepted extra tokens, fallbacks, and time
+spent drafting, verifying, and rolling back. There is no guaranteed speedup: acceptance depends on the
+checkpoint and workload, and verification overhead can make MTP slower. The existing benchmark
+compares `enable_mtp: Some(false)` with `Some(true)`:
 
 ```sh
 LATTICE_MODEL_DIR=/path/to/qwen3.5-0.8b-q4 \

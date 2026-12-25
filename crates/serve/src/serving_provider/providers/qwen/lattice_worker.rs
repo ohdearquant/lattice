@@ -59,8 +59,9 @@ pub(super) fn open(
     let (owner, client, _meta, _preparation) = AffineWorker::spawn_with_vision(
         ServingFactory::qwen_metal_with_history(
             move || {
-                let cfg = Qwen35Config::from_model_dir(&model_dir_for_loader)
+                let mut cfg = Qwen35Config::from_model_dir(&model_dir_for_loader)
                     .map_err(|e| format!("config.json load failed: {e}"))?;
+                cfg.keep_mtp_head_if(lattice_model_io::env_switch_enabled("LATTICE_MTP"));
                 let state = MetalQwen35State::from_q4_dir(
                     &model_dir_for_loader,
                     &tokenizer_path_for_loader,
