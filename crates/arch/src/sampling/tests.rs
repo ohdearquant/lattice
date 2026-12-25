@@ -2886,16 +2886,19 @@ fn dense_sampling_seeded_ties_after_one_penalty() {
                 ..Default::default()
             };
             let mut sampler = Sampler::new(config).with_seed(SEED).with_top_n_sigma(sigma);
+            // Greedy settings take the first candidate and draw nothing. A nucleus
+            // of 0.5 holds only the first of two equal candidates, but still draws.
+            let greedy = temperature == 0.0 || top_k == 1;
+            let nucleus_keeps_one = top_p == 0.5;
+            // Each setting starts again from the seed, on both routes.
             let mut state = SEED;
             for (after, pick) in DRAWS {
                 sampler.reset();
                 sampler.seed_history(&history);
-                let expected = if temperature == 0.0 || top_k == 1 {
-                    (0, SEED)
-                } else if top_p == 0.5 {
-                    (0, after)
-                } else {
-                    (pick, after)
+                let expected = match (greedy, nucleus_keeps_one) {
+                    (true, _) => (0, SEED),
+                    (false, true) => (0, after),
+                    (false, false) => (pick, after),
                 };
                 let token =
                     sample_full_logits(&logits, &request, &history, &mut state, min_p, sigma);
