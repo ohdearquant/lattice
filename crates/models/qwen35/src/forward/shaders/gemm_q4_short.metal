@@ -5,6 +5,8 @@ using namespace metal;
 
 // All lanes in the SIMD group take the same path. Only an incomplete
 // matrix or an irregular stride needs staging. Each group owns 64 floats.
+// The barriers are SIMD-group barriers, so a group whose tile lies outside
+// the output may return while its neighbours still stage theirs.
 inline void q4_store_tile(simdgroup_float8x8 tile, device float* out,
                           threadgroup float* edge, uint lane,
                           uint row, uint col, uint rows, uint cols) {
