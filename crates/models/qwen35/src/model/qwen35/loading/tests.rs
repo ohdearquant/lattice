@@ -2,6 +2,7 @@ use super::*;
 use lattice_arch::qwen35_config::{LayerType, Qwen35Config};
 use lattice_compute::forward::cpu::weight_matrix::WeightView;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mapped;
 
 /// What a load in the f32 store hands to the per-layer loaders.

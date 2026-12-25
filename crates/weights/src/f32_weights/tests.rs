@@ -1019,6 +1019,7 @@ fn sharded_owned_read_hands_over_the_shard_cache_and_keeps_the_refusal() {
 ))]
 mod bf16_matrix {
     use super::*;
+    use crate::snapshot::mapped_copy;
     use std::sync::Arc;
 
     const HEADER: &str = r#"{"x":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"w":{"dtype":"BF16","shape":[2,3],"data_offsets":[2,14]}}"#;
@@ -1038,9 +1039,9 @@ mod bf16_matrix {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("weights");
         write(&path, HEADER, false, &BITS);
-        let file = SafetensorsFile::open(&path).unwrap();
+        let file = mapped_copy(&path);
         let SafetensorsBacking::Mapped(map) = &file.data else {
-            panic!("an opened file is mapped");
+            panic!("a private copy is mapped");
         };
         let map = Arc::downgrade(map);
         let matrix = file.mapped_bf16("w", [2, 3]).expect("aligned BF16 matrix");
@@ -1060,8 +1061,7 @@ mod bf16_matrix {
         let next = dir.path().join("replacement");
         write(&next, HEADER, false, &[0; 7]);
         fs::rename(next, &path).unwrap();
-        let replaced = SafetensorsFile::open(&path).unwrap();
-        let replaced = replaced.mapped_bf16("w", [2, 3]).unwrap();
+        let replaced = mapped_copy(&path).mapped_bf16("w", [2, 3]).unwrap();
         assert_eq!(replaced.bits(), &[0; 6]);
         assert!(!last.shares_mapping(&replaced));
         assert_eq!(last.bits(), &BITS[1..], "read the replacement file");
@@ -1134,7 +1134,7 @@ mod bf16_matrix {
         ] {
             let path = dir.path().join(why);
             write(&path, header, odd, bits);
-            let file = SafetensorsFile::open(&path).unwrap();
+            let file = mapped_copy(&path);
             let err = file.mapped_bf16(name, shape).expect_err(why).to_string();
             assert!(err.contains(reason), "{why}: {err}");
         }
@@ -1143,6 +1143,9 @@ mod bf16_matrix {
         let owned = SafetensorsFile::from_bytes(fs::read(&path).unwrap()).unwrap();
         let err = owned.mapped_bf16("w", [2, 3]).unwrap_err().to_string();
         assert!(err.contains("not memory-mapped"), "{err}");
+        let named = SafetensorsFile::open(&path).unwrap();
+        let err = named.mapped_bf16("w", [2, 3]).unwrap_err().to_string();
+        assert!(err.contains("not a private copy"), "{err}");
     }
 
     #[test]

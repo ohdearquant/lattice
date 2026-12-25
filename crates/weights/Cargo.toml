@@ -46,12 +46,13 @@ sha2_11 = { package = "sha2", version = "0.11" }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Filesystem type, mount flags and free space of the volume private snapshots are written to.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 half = { workspace = true }
 tempfile = { workspace = true }
-
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
-rustix.workspace = true
 
 [lints]
 workspace = true

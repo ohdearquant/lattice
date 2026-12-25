@@ -253,8 +253,50 @@ impl CrossEncoderWeights {
 /// runtime) and for hosts that receive model weights as an in-memory buffer
 /// rather than a filesystem path (e.g. bytes handed in from JavaScript).
 enum SafetensorsBacking {
-    Mapped(Arc<Mmap>),
+    Mapped(Arc<FileMap>),
     Owned(Vec<u8>),
+}
+
+/// A mapped file, together with whatever has to outlive the mapping.
+struct FileMap {
+    map: Mmap,
+    /// Declared after `map`, so the file is unmapped before its private copy is removed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    snapshot: Option<crate::snapshot::Snapshot>,
+}
+
+impl FileMap {
+    fn new(map: Mmap) -> Self {
+        Self {
+            map,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            snapshot: None,
+        }
+    }
+
+    /// Whether the mapping reads a verified private copy that it keeps, rather than a file the
+    /// caller named.
+    fn is_private_copy(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let private = self.snapshot.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let private = false;
+        private
+    }
+}
+
+impl std::ops::Deref for FileMap {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+impl std::fmt::Debug for FileMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.map.fmt(f)
+    }
 }
 
 impl SafetensorsBacking {
@@ -335,7 +377,31 @@ impl SafetensorsFile {
         let mmap = crate::mmap_trust::map_after_untrusted_open(file, path)
             .map_err(InferenceError::InvalidSafetensors)?;
 
-        Self::from_backing(SafetensorsBacking::Mapped(Arc::new(mmap)), display_path)
+        Self::from_backing(
+            SafetensorsBacking::Mapped(Arc::new(FileMap::new(mmap))),
+            display_path,
+        )
+    }
+
+    /// Map the pinned file `name` of a private snapshot through the descriptor it was verified on.
+    ///
+    /// The mapping owns the snapshot, so the files stay until the last view of them is dropped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_snapshot(
+        snapshot: crate::snapshot::Snapshot,
+        name: &str,
+    ) -> Result<Self, InferenceError> {
+        let (file, path) = snapshot.file(name)?;
+        let map = crate::mmap_trust::map_after_untrusted_open(file, &path)
+            .map_err(InferenceError::InvalidSafetensors)?;
+        let map = FileMap {
+            map,
+            snapshot: Some(snapshot),
+        };
+        Self::from_backing(
+            SafetensorsBacking::Mapped(Arc::new(map)),
+            path.display().to_string(),
+        )
     }
 
     /// Capture the validated header and selected digest from this parsed backing.

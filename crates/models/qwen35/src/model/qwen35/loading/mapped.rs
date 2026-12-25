@@ -31,6 +31,7 @@ impl std::fmt::Display for MappedBacking {
 
 /// Load a dense checkpoint with every large matrix read in place from `file`'s mapping.
 ///
+/// `file` must be mapped from a private copy; the first matrix of any other file is refused.
 /// The small tensors are held as f32, as in both owned stores. There is no fallback: a matrix
 /// that cannot be read in place fails the load, and the finished weights are walked again by
 /// [`mapped_backing`], which refuses one that ended up in memory by any other route.

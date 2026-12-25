@@ -317,14 +317,18 @@ impl Qwen35Model {
     ///
     /// The model keeps the mapping and not the parsed file. The mapping lasts as long as the
     /// model, so the file's bytes must not change until the model is dropped, not only while
-    /// it loads. Scoring runs the arithmetic of [`CpuWeightStore::Bf16`] on the same values.
+    /// it loads: `file` must be mapped from a private copy, which the mapping keeps. Scoring
+    /// runs the arithmetic of [`CpuWeightStore::Bf16`] on the same values.
     ///
     /// # Errors
     ///
     /// Everything [`Self::from_safetensors_with_options`] returns for that store, and an error
     /// naming the tensor when a large matrix cannot be read in place: it is never copied into
     /// memory instead.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(all(test, any(target_os = "linux", target_os = "macos"))),
+        allow(dead_code)
+    )]
     pub(crate) fn from_mapped_safetensors(
         mut file: SafetensorsFile,
         config: ValidatedQwen35Config,

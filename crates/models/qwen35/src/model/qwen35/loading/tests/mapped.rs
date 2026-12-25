@@ -4,7 +4,9 @@ use super::*;
 use crate::model::qwen35::PrefillInput;
 use crate::model::qwen35::model::Qwen35Model;
 use lattice_compute::option_scoring::OptionScores;
+use lattice_weights::__internal::{Pin, SnapshotRoot, safetensors_from_snapshot};
 use lattice_weights::SafetensorsFile;
+use lattice_weights::consumed::ConsumedBytes;
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "model.language_model.";
@@ -138,7 +140,7 @@ impl Checkpoint {
     }
 
     fn mapped(&self) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
-        load_mapped_weights(&mut open(&self.path), &self.cfg)
+        load_mapped_weights(&mut private(&self.path), &self.cfg)
     }
 
     /// The names of the large matrices, and how many values they and all other tensors hold.
@@ -158,6 +160,21 @@ impl Checkpoint {
 
 fn open(path: &Path) -> SafetensorsFile {
     SafetensorsFile::open(path).unwrap()
+}
+
+/// The checkpoint at `path`, mapped from a private copy of it as a mapped load requires.
+fn private(path: &Path) -> SafetensorsFile {
+    let dir = path.parent().unwrap().canonicalize().unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let pin = Pin {
+        name,
+        len: bytes.len() as u64,
+        digest: ConsumedBytes::capture(&bytes, name, &mut |_| {}).digest(),
+    };
+    let root = SnapshotRoot::open(&dir).unwrap();
+    let copy = root.stage(&dir, "test", &[pin]).unwrap();
+    safetensors_from_snapshot(copy, name).unwrap()
 }
 
 fn refusal<T>(result: Result<T, InferenceError>) -> String {
@@ -250,7 +267,7 @@ fn mapped_weights_score_bit_for_bit_like_the_owned_bf16_store() {
             report,
         );
         let mut mapped = Qwen35Model::from_mapped_safetensors(
-            open(&checkpoint.path),
+            private(&checkpoint.path),
             checkpoint.cfg.clone(),
             tokenizer(),
             Some(256),
@@ -302,12 +319,26 @@ fn mapped_load_refuses_a_zero_window() {
     let checkpoint = Checkpoint::new(hybrid_cfg(true), |_| true);
     let tokenizer = crate::model::qwen35::test_support::tiny_zero_model().tokenizer;
     let error = refusal(Qwen35Model::from_mapped_safetensors(
-        open(&checkpoint.path),
+        private(&checkpoint.path),
         checkpoint.cfg.clone(),
         tokenizer,
         Some(0),
     ));
     assert!(error.contains("max_positions"), "{error}");
+}
+
+/// The checkpoint a caller names can change for as long as the model reads it.
+#[test]
+fn mapped_load_refuses_the_checkpoint_itself() {
+    let checkpoint = Checkpoint::new(hybrid_cfg(true), |_| true);
+    let tokenizer = crate::model::qwen35::test_support::tiny_zero_model().tokenizer;
+    let error = refusal(Qwen35Model::from_mapped_safetensors(
+        open(&checkpoint.path),
+        checkpoint.cfg.clone(),
+        tokenizer,
+        Some(256),
+    ));
+    assert!(error.contains("not a private copy"), "{error}");
 }
 
 /// One matrix of another dtype fails the load instead of being widened into memory.
@@ -335,11 +366,11 @@ fn mapped_load_refuses_a_transposed_matrix_and_a_moe_config() {
     };
     let narrow = narrow.validate().unwrap();
     assert!(matches!(
-        load_mapped_weights(&mut open(&checkpoint.path), &narrow),
+        load_mapped_weights(&mut private(&checkpoint.path), &narrow),
         Err(InferenceError::ShapeMismatch { name, .. }) if name.contains("gate_proj")
     ));
     let moe = Qwen35Config::qwen36_35b_a3b().validate().unwrap();
-    let error = refusal(load_mapped_weights(&mut open(&checkpoint.path), &moe));
+    let error = refusal(load_mapped_weights(&mut private(&checkpoint.path), &moe));
     assert!(error.contains("not measured"), "{error}");
 }
 
