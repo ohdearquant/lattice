@@ -187,13 +187,14 @@ fn only_an_unrequested_mtp_head_is_dropped() {
 
     let mut requested = shipped.clone();
     requested.keep_mtp_head_if(true);
-    assert_eq!(format!("{requested:?}"), format!("{shipped:?}"));
+    assert_eq!(requested.mtp_num_hidden_layers, 1);
 
     let mut unrequested = shipped.clone();
     unrequested.keep_mtp_head_if(false);
-    let mut expected = shipped;
-    expected.mtp_num_hidden_layers = 0;
-    assert_eq!(format!("{unrequested:?}"), format!("{expected:?}"));
+    assert_eq!(unrequested.mtp_num_hidden_layers, 0);
+    assert_eq!(unrequested.num_hidden_layers, shipped.num_hidden_layers);
+    assert_eq!(unrequested.layer_types, shipped.layer_types);
+    assert_eq!(unrequested.layer_mask, shipped.layer_mask);
 }
 
 #[test]

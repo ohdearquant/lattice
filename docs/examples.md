@@ -862,8 +862,11 @@ inactive.
 The live native-MTP path is Metal/Q4-only. `MetalQwen35State::from_q4_dir` must find a model config
 with MTP layers and the complete MTP tensor set; the BF16 constructor does not load MTP weights.
 If `LATTICE_MTP` is set but a required MTP file is missing, loading warns and ordinary decoding is
-used. The bundled chat and serving binaries load the MTP head only when `LATTICE_MTP` is set when the
-model is loaded, so an ordinary session does not hold it.
+used. The bundled chat and serving binaries (`chat_metal`, `lattice chat`, `lattice serve` and
+`lattice_serve`) load the MTP head only when `LATTICE_MTP` is set before the model loads, so an ordinary
+session does not hold it. In those binaries `GenerateConfig.enable_mtp: Some(true)` cannot add the head
+afterwards; `Some(false)` still turns drafting off for one request. A library caller of `from_q4_dir`
+keeps the head whenever the config it passes has MTP layers.
 
 MTP drafting is a library route: `MetalQwen35State::generate` takes it for a request that meets the
 conditions below. `chat_metal` generates through the cross-turn prefix cache, which refuses a request
@@ -916,10 +919,10 @@ cargo run --release -p lattice-serve --features f16,metal-gpu \
 
 | Control            | Server default | Shipped behavior                                                                                                                                                                                                         | CLI flag / HTTP field                         |
 | ------------------ | -------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------- |
-| Temperature        |          `0.7` | `<= 0` is greedy; `1.0` leaves logits unscaled; values between 0 and 1 sharpen the distribution; values above 1 flatten it. No upper bound is enforced by `lattice_serve`.                                               | `--temperature` / `temperature`               |
-| Top-k              |           `50` | Keeps the k highest-logit tokens. `1` is greedy and `0` disables this filter. Values at least as large as the vocabulary also leave it unfiltered.                                                                       | `--top-k` / `top_k`                           |
-| Top-p              |          `0.9` | Samples from the smallest high-probability prefix whose cumulative mass reaches p. The sampler clamps finite input to `[0, 1]`; `1` disables this filter and `0` keeps only the highest-probability token.               | `--top-p` / `top_p`                           |
-| Repetition penalty |          `1.1` | Applies once to every token already present in the prompt or generated history. `1` disables it; values above 1 discourage repeats; values between 0 and 1 boost repeats. Non-positive values are treated as no penalty. | `--repetition-penalty` / `repetition_penalty` |
+| Temperature        | `0.7`          | `<= 0` is greedy; `1.0` leaves logits unscaled; values between 0 and 1 sharpen the distribution; values above 1 flatten it. No upper bound is enforced by `lattice_serve`.                                               | `--temperature` / `temperature`               |
+| Top-k              | `50`           | Keeps the k highest-logit tokens. `1` is greedy and `0` disables this filter. Values at least as large as the vocabulary also leave it unfiltered.                                                                       | `--top-k` / `top_k`                           |
+| Top-p              | `0.9`          | Samples from the smallest high-probability prefix whose cumulative mass reaches p. The sampler clamps finite input to `[0, 1]`; `1` disables this filter and `0` keeps only the highest-probability token.               | `--top-p` / `top_p`                           |
+| Repetition penalty | `1.1`          | Applies once to every token already present in the prompt or generated history. `1` disables it; values above 1 discourage repeats; values between 0 and 1 boost repeats. Non-positive values are treated as no penalty. | `--repetition-penalty` / `repetition_penalty` |
 
 The JSON numbers accepted by the server are passed into `GenerateConfig` without a separate range
 validation step, so the table describes the sampler's actual normalization rather than an HTTP
