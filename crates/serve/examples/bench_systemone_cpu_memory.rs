@@ -238,10 +238,10 @@ async fn run(
         preload_vision: false,
         restore_empty_reasoning: false,
         max_context: None,
-        cpu_weight_store: store,
+        cpu_weight_store: Some(store),
         context_window: 0,
     };
-    let configured = options.cpu_weight_store;
+    let configured = options.cpu_weight_store.ok_or("missing explicit store")?;
     if configured != store {
         return Err("store differs from request".into());
     }
