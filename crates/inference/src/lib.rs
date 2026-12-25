@@ -161,6 +161,8 @@ pub mod lora_hook;
 #[cfg(all(target_os = "macos", any(feature = "metal-gpu", feature = "wgpu-gpu")))]
 #[doc(hidden)]
 pub mod measurement {
+    #[cfg(feature = "metal-gpu")]
+    pub use lattice_metal_runtime::measurement::device_allocated_bytes;
     pub use lattice_metal_runtime::measurement::gpu_test_lock;
 }
 /// Inference metrics and entropy accumulation. See [`model`].

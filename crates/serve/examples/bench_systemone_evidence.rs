@@ -4,7 +4,9 @@
 //! BENCH_MAX_CONTEXT selects a positive session window up to the model limit (default 1024).
 //! For worker process peaks, stop after tokenizer, cpu, metal or first instead of full.
 //! EVD_MEM gives the process memory footprint after each of those stages, in bytes, and the
-//! highest it has been up to then.
+//! highest it has been up to then. Two parts of it follow: `metal`, what the device has allocated
+//! for this process, and `heap`, what the program holds from the allocator. `heap_held` is what the
+//! allocator keeps for it, freed blocks included as far as the allocator reports them.
 
 #[cfg(target_os = "macos")]
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions, Qwen35Model};
@@ -278,8 +280,26 @@ fn stage(
 #[cfg(target_os = "macos")]
 fn print_footprint(stage: &str) -> Result<(), String> {
     let (now, peak) = footprint()?;
-    println!("EVD_MEM stage={stage} now={now} peak={peak}");
+    let metal =
+        lattice_inference::measurement::device_allocated_bytes().ok_or("no Metal device")?;
+    let (heap, heap_held) = heap();
+    println!(
+        "EVD_MEM stage={stage} now={now} peak={peak} metal={metal} heap={heap} heap_held={heap_held}"
+    );
     Ok(())
+}
+
+/// The bytes allocated from every malloc zone, and the bytes those zones hold for them.
+#[cfg(target_os = "macos")]
+fn heap() -> (usize, usize) {
+    let mut stats = std::mem::MaybeUninit::<libc::malloc_statistics_t>::zeroed();
+    // SAFETY: a null zone asks for the sum over all zones, `stats` has room for the one structure
+    // the call writes, and all-zero bytes are a valid one.
+    let stats = unsafe {
+        libc::malloc_zone_statistics(std::ptr::null_mut(), stats.as_mut_ptr());
+        stats.assume_init()
+    };
+    (stats.size_in_use, stats.size_allocated)
 }
 
 /// The memory this process is charged for now, and the most it has been charged for so far.
@@ -374,12 +394,24 @@ fn a_stop_needs_both_signals() {
 fn the_footprint_follows_written_memory() {
     const HELD: u64 = 64 << 20;
     let (before, _) = footprint().unwrap();
+    let (heap_before, _) = heap();
     let mut held = vec![0_u8; HELD as usize];
     held.iter_mut().step_by(4096).for_each(|byte| *byte = 1);
     let (during, peak) = footprint().unwrap();
+    let (heap_during, heap_held) = heap();
     assert!(during >= before + HELD * 9 / 10, "{before} {during}");
     assert!(peak >= during);
+    assert!(
+        heap_during >= heap_before + HELD as usize * 9 / 10,
+        "{heap_before} {heap_during}"
+    );
+    assert!(heap_held >= heap_during);
     drop(std::hint::black_box(held));
+    let (after, _) = heap();
+    assert!(
+        after <= heap_during - HELD as usize * 9 / 10,
+        "{heap_during} {after}"
+    );
 }
 
 #[test]
