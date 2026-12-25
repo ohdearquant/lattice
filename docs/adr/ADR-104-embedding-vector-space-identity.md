@@ -229,6 +229,11 @@ UTF-8 spelling order.
 | `g.i.text`                            | 3   | Token spelling                                               |
 | `g.i.id`                              | 1   | Corresponding token ID                                       |
 
+`hash_merges` separates tokenizers whose `merges.txt` pairs starting with `#` were once
+skipped as comments. `program` stays `bpe-single-v3`: a new version would change the ID of
+every BPE model, while only the models with such a pair produce different token IDs.
+This loader reads `tokenizer.json`, never `merges.txt`, so the key is always absent here.
+
 For images only, prefix each suffix below with `vision.`.
 
 | Suffix                                                                   | Tag | Effective value                                     |
@@ -430,6 +435,10 @@ loaded tokenizer's `embedding_settings()`, refreshed after a cap change.
 | `byte_fallback.count`, `byte_fallback.i.byte`, `byte_fallback.i.id`            | 1       | Unigram byte fallback count and populated byte-to-ID pairs in byte order                                                                                             |
 | `normalizer.kind`, `normalizer.i.kind`                                         | 3       | When a Unigram normalizer exists, `precompiled-sequence-v1` and each ordered step's `precompiled`, `replace-string` or `replace-regex`                               |
 | `normalizer.i.charsmap_sha256`, `normalizer.i.pattern`, `normalizer.i.content` | 3       | Unigram precompiled map digest or the replacement step's pattern and replacement text                                                                                |
+
+`hash_merges` separates tokenizers whose `merges.txt` pairs starting with `#` were once
+skipped as comments. `program` stays `bpe-single-v3`: a new version would change the ID of
+every BPE model, while only the models with such a pair produce different token IDs.
 
 ### E8 directory BERT text embeddings
 

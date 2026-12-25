@@ -2080,4 +2080,13 @@ fn merges_txt_without_hash_pairs_keeps_its_embedding_settings() {
     assert_eq!(tokenizer.tokenize_to_ids("!!"), vec![1]);
     let settings = tokenizer.embedding_settings().unwrap();
     assert!(settings.iter().all(|(key, _)| key != "hash_merges"));
+
+    // `tokenizer.json` lists its merges as an array, where `#` was never a comment.
+    let json = BpeTokenizer::from_tokenizer_json_str(
+        r###"{"model":{"type":"BPE","vocab":{"#":0,"##":1},"merges":["# #"]}}"###,
+    )
+    .unwrap();
+    assert_eq!(json.tokenize_to_ids("##"), vec![1]);
+    let settings = json.embedding_settings().unwrap();
+    assert!(settings.iter().all(|(key, _)| key != "hash_merges"));
 }
