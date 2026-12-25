@@ -235,14 +235,7 @@ fn cross_turn_cache_chat_completion_matches_full_reprefill() {
 /// fresh state. If checkpoint replay ever perturbs a single sampled
 /// token, this test goes red.
 ///
-/// Mutation sensitivity: reverting the #590 restore arm to its old
-/// fail-closed error makes the edited turn error out (the plan
-/// selects `ReplayFromCheckpoint`, which the old arm rejected);
-/// reverting the ring carry in `save_cross_turn_prefix` leaves the
-/// plan at `FullRefill` and the mode assertion fails; disabling the
-/// carry-time `checkpoint_survives_save` pruning lets the stale
-/// turn-2 boundary survive the edit and the turn-5 probe's
-/// `checkpoint_len == l1_len` assertion fails.
+/// A stale deeper boundary would select the wrong replay point on turn five.
 #[test]
 fn cross_turn_replay_from_checkpoint_matches_full_reprefill() {
     let Some(_) = metal::Device::system_default() else {
@@ -622,4 +615,55 @@ fn cross_turn_thinking_off_continuation_replays_from_the_turn_start() {
         previous_turn_start = Some(turn_start);
         history.push(("assistant", cached_out.output.text.clone()));
     }
+}
+
+#[test]
+fn cross_turn_replaying_identical_ids_discards_overwritten_boundaries() {
+    let _guard = gpu_test_lock();
+    if metal::Device::system_default().is_none() {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    }
+    let (cfg, weights) = tiny_hybrid_fixture();
+    let mut state = MetalQwen35State::new(&weights, &cfg, 32).unwrap();
+    let metadata = state.cross_turn_metadata(&single_char_vocab_tokenizer());
+    let slot = lattice_compute::kv_cache::CrossTurnSlotId::DEFAULT;
+    let ids: Vec<u32> = (1..=11).collect();
+    for end in (2..=10).step_by(2) {
+        let plan = state.plan_cross_turn_reuse(slot, &metadata, &ids[..end]);
+        let retained = state.restore_cross_turn_prefix(slot, &plan).unwrap();
+        let start = plan.suffix_start;
+        state
+            .forward_prefill_from(&ids[start..end], start, false)
+            .unwrap();
+        state
+            .save_cross_turn_prefix(slot, metadata.clone(), ids[..end].to_vec(), retained, None)
+            .unwrap();
+    }
+    let boundaries = |s: &MetalQwen35State| {
+        s.cross_turn_prefix_cache
+            .get(slot)
+            .unwrap()
+            .checkpoints
+            .iter()
+            .map(|cp| cp.len)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(boundaries(&state), [4, 6, 8]);
+
+    // The prompt ends on 8, so the last two prompt rows are replayed.
+    // Tokens 9 and 10 now come from decode instead of a batched prefill.
+    let plan = state.plan_cross_turn_reuse(slot, &metadata, &ids[..8]);
+    assert_eq!(plan.reusable_len, 6);
+    let retained = state.restore_cross_turn_prefix(slot, &plan).unwrap();
+    state.forward_prefill_from(&ids[6..8], 6, false).unwrap();
+    for (pos, &token) in ids.iter().enumerate().skip(8) {
+        state.try_forward_step(token, pos).unwrap();
+    }
+    state
+        .save_cross_turn_prefix(slot, metadata.clone(), ids, retained, None)
+        .unwrap();
+    assert_eq!(boundaries(&state), [4, 6]);
+    let plan = state.plan_cross_turn_reuse(slot, &metadata, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+    assert_eq!(plan.reusable_len, 6);
 }

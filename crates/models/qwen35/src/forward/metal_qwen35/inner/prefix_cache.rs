@@ -29,29 +29,24 @@ pub struct CachedChatCompletionOutput {
     pub cache: CrossTurnCacheStats,
 }
 
-/// One sparse GDN checkpoint retained at an earlier turn boundary
-/// (#590): the token length it represents plus the exact GDN
-/// recurrent-state snapshot taken at that boundary. Valid only while
-/// the live KV rows below `len` still hold the prefix the snapshot was
-/// taken against — the same lifetime as the owning entry, enforced by
-/// storing checkpoints inside `MetalCrossTurnPrefixEntry` and pruning
-/// on every save via `checkpoint_survives_save`.
+/// A recurrent snapshot is valid only while every earlier KV row is unchanged.
 #[derive(Debug, Clone)]
 pub(super) struct MetalGdnCheckpoint {
     pub(super) len: usize,
     pub(super) snapshot: crate::attention::gdn::GdnSnapshot,
 }
 
-/// Maximum sparse checkpoints retained per entry (#590). Each GDN
-/// snapshot is ~19MiB on Qwen3.5-0.8B (#516's measurement), so the
-/// worst-case cross-turn memory is `CAP + 1` snapshots (~76MiB): the
-/// ring plus the entry's own boundary snapshot. Eviction keeps the
-/// DEEPEST boundaries — in append-only chat flow boundaries grow
-/// monotonically, so this equals keeping the most recent turns; a
-/// deeper checkpoint also saves the most re-prefill work when a late
-/// turn is edited or regenerated. The cost of an evicted checkpoint is
-/// only a longer replay prefill, never wrong output.
+/// Keep the deepest boundaries. Evict before capturing the next snapshot
+/// so even a full ring needs only CAP + 1 live snapshots (~77 MiB at 0.8B).
 const CROSS_TURN_GDN_CHECKPOINT_CAP: usize = 3;
+
+fn push_checkpoint(ring: &mut Vec<MetalGdnCheckpoint>, next: MetalGdnCheckpoint) {
+    debug_assert!(ring.last().is_none_or(|prev| prev.len < next.len));
+    if ring.len() == CROSS_TURN_GDN_CHECKPOINT_CAP {
+        ring.remove(0);
+    }
+    ring.push(next);
+}
 
 /// One retained cross-turn entry: the generic (Metal-agnostic) planning
 /// record plus the exact GDN recurrent-state snapshot taken at the same
@@ -292,9 +287,12 @@ impl MetalQwen35State {
         prompt_ids: &[u32],
     ) -> lattice_compute::kv_cache::PrefixRestorePlan {
         let entry = self.cross_turn_prefix_cache.get(slot_id);
-        let checkpoint_lens: Vec<usize> = entry
-            .map(|e| e.checkpoints.iter().map(|c| c.len).collect())
-            .unwrap_or_default();
+        let mut checkpoint_lens = [0; CROSS_TURN_GDN_CHECKPOINT_CAP];
+        if let Some(entry) = entry {
+            for (len, cp) in checkpoint_lens.iter_mut().zip(&entry.checkpoints) {
+                *len = cp.len;
+            }
+        }
         lattice_compute::kv_cache::plan_prefix_reuse_for_slot(
             slot_id,
             entry.map(|e| &e.generic),
@@ -356,82 +354,54 @@ impl MetalQwen35State {
         Ok(())
     }
 
-    /// Restore live state to the plan's reusable boundary.
-    ///
-    /// `ExactAppend` and `ReplayFromCheckpoint` (#590) both consume the
-    /// cached entry and return it, so the caller can carry its
-    /// checkpoint ring (and its own boundary snapshot) into the
-    /// end-of-generation save. `FullRefill` is handled by the caller
-    /// (`self.reset_state()`) per design.md step 5 and returns `None`.
+    /// Consume the entry before mutating live state. Only snapshots backed
+    /// by untouched KV rows may cross the next prefill boundary.
     pub(super) fn restore_cross_turn_prefix(
         &mut self,
         slot_id: lattice_compute::kv_cache::CrossTurnSlotId,
         plan: &lattice_compute::kv_cache::PrefixRestorePlan,
-    ) -> Result<Option<MetalCrossTurnPrefixEntry>, lattice_inference_core::InferenceError> {
+    ) -> Result<Option<Vec<MetalGdnCheckpoint>>, lattice_inference_core::InferenceError> {
         use lattice_compute::kv_cache::PrefixReuseMode;
         use lattice_inference_core::InferenceError;
 
-        match plan.mode {
-            PrefixReuseMode::ExactAppend => {
-                // Take (not clone): from this point on the cache is
-                // EMPTY for this slot until a fresh save succeeds at
-                // the end of generation. Any early return between here
-                // and that save (error `?`, caller-interrupt) leaves
-                // the cache empty rather than retaining a stale entry
-                // — fail-closed by construction (#516). This also
-                // removes a ~19MiB GDN
-                // snapshot clone per restore.
-                let entry = self.cross_turn_prefix_cache.take(slot_id).ok_or_else(|| {
-                    InferenceError::PrefixCache(
-                        "restore_cross_turn_prefix: ExactAppend plan but no cached entry \
-                             for this slot"
-                            .into(),
-                    )
-                })?;
-                self.restore_gdn_states_checked(&entry.gdn_snapshot)?;
-                self.session.set_position(plan.reusable_len);
-                Ok(Some(entry))
-            }
-            PrefixReuseMode::ReplayFromCheckpoint { checkpoint_len } => {
-                // Same take-not-clone fail-closed discipline as
-                // ExactAppend. The GDN state is restored from the ring
-                // checkpoint at exactly `checkpoint_len`; the live KV
-                // rows below that boundary are reused in place (they
-                // still hold the checkpoint's prefix — the planner only
-                // selects checkpoints at or below the shared token
-                // prefix), and the caller prefills the divergent suffix
-                // forward from `checkpoint_len` via
-                // `forward_prefill_from`, overwriting rows at and above
-                // the divergence point.
-                let entry = self.cross_turn_prefix_cache.take(slot_id).ok_or_else(|| {
-                    InferenceError::PrefixCache(
-                        "restore_cross_turn_prefix: ReplayFromCheckpoint plan but no cached \
-                             entry for this slot"
-                            .into(),
-                    )
-                })?;
-                let checkpoint = entry
-                    .checkpoints
-                    .iter()
-                    .find(|c| c.len == checkpoint_len)
-                    .ok_or_else(|| {
-                        InferenceError::PrefixCache(format!(
-                            "restore_cross_turn_prefix: plan selected checkpoint_len \
-                                 {checkpoint_len} but no retained snapshot exists at that \
-                                 boundary"
-                        ))
-                    })?;
-                self.restore_gdn_states_checked(&checkpoint.snapshot)?;
-                self.session.set_position(checkpoint_len);
-                Ok(Some(entry))
-            }
-            // `PrefixReuseMode` is non-exhaustive in lattice-compute: FullRefill and any
-            // mode this build does not know reset and prefill the whole prompt.
+        let replay = match plan.mode {
+            PrefixReuseMode::ExactAppend => None,
+            PrefixReuseMode::ReplayFromCheckpoint { checkpoint_len } => Some(checkpoint_len),
             _ => {
                 self.reset_state();
-                Ok(None)
+                return Ok(None);
             }
+        };
+        let mut entry = self.cross_turn_prefix_cache.take(slot_id).ok_or_else(|| {
+            InferenceError::PrefixCache(format!(
+                "restore_cross_turn_prefix: {:?} plan but no cached entry for this slot",
+                plan.mode
+            ))
+        })?;
+        if let Some(len) = replay {
+            // A shorter prompt may regenerate exactly the old IDs under different
+            // prefill/decode boundaries. Those rows have still been overwritten.
+            entry.checkpoints.retain(|cp| cp.len <= len);
+            let checkpoint = entry
+                .checkpoints
+                .last()
+                .filter(|cp| cp.len == len)
+                .ok_or_else(|| {
+                    InferenceError::PrefixCache(format!("no retained snapshot at checkpoint {len}"))
+                })?;
+            self.restore_gdn_states_checked(&checkpoint.snapshot)?;
+        } else {
+            self.restore_gdn_states_checked(&entry.gdn_snapshot)?;
+            push_checkpoint(
+                &mut entry.checkpoints,
+                MetalGdnCheckpoint {
+                    len: entry.generic.represented_len,
+                    snapshot: entry.gdn_snapshot,
+                },
+            );
         }
+        self.session.set_position(plan.reusable_len);
+        Ok(Some(entry.checkpoints))
     }
 
     /// Prefill `token_ids` starting at absolute position `start_pos`,
@@ -535,7 +505,7 @@ impl MetalQwen35State {
         slot_id: lattice_compute::kv_cache::CrossTurnSlotId,
         metadata: lattice_compute::kv_cache::CrossTurnPrefixMetadata,
         represented_token_ids: Vec<u32>,
-        consumed_entry: Option<MetalCrossTurnPrefixEntry>,
+        retained: Option<Vec<MetalGdnCheckpoint>>,
         turn_checkpoint: Option<MetalGdnCheckpoint>,
     ) -> Result<(), lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
@@ -547,7 +517,6 @@ impl MetalQwen35State {
                 self.session.kv_cache.seq_len
             )));
         }
-        let gdn_snapshot = self.snapshot_gdn_states_checked()?;
         let kv = lattice_compute::kv_cache::KvPrefixHandle {
             represented_len,
             num_full_attention_layers: self.session.kv_cache.k_bufs.len(),
@@ -556,64 +525,17 @@ impl MetalQwen35State {
             kv_f16: self.use_kv_f16,
         };
 
-        // #590: carry surviving sparse checkpoints from the entry this
-        // generation consumed (ExactAppend / ReplayFromCheckpoint), and
-        // promote that entry's own boundary snapshot into the ring. A
-        // checkpoint survives only while the live KV rows below its
-        // boundary still hold the tokens it was taken against — the
-        // pure predicate `checkpoint_survives_save` encodes that rule
-        // against the common token prefix. `FullRefill` saves pass
-        // `None`: `reset_state` rebuilt every KV row from scratch, so
-        // no prior snapshot is byte-consistent with the live buffers
-        // (chunk boundaries differ between the original and the
-        // re-prefill), and the ring starts empty by design.
-        let mut checkpoints: Vec<MetalGdnCheckpoint> = Vec::new();
-        // A fresh checkpoint was captured against this generation's own KV rows,
-        // so it remains eligible even when no previous entry survived a refill.
-        if let Some(cp) = turn_checkpoint
-            && lattice_compute::kv_cache::checkpoint_survives_save(
+        let mut checkpoints = retained.unwrap_or_default();
+        if let Some(cp) = turn_checkpoint.filter(|cp| {
+            lattice_compute::kv_cache::checkpoint_survives_save(
                 cp.len,
                 represented_len,
                 represented_len,
             )
-        {
-            checkpoints.push(cp);
+        }) {
+            push_checkpoint(&mut checkpoints, cp);
         }
-        if let Some(old) = consumed_entry {
-            let common = lattice_compute::kv_cache::longest_common_token_prefix(
-                &old.generic.token_ids,
-                &represented_token_ids,
-            );
-            for cp in old.checkpoints {
-                if lattice_compute::kv_cache::checkpoint_survives_save(
-                    cp.len,
-                    common,
-                    represented_len,
-                ) {
-                    checkpoints.push(cp);
-                }
-            }
-            if old.generic.gdn_snapshot_len == old.generic.represented_len
-                && lattice_compute::kv_cache::checkpoint_survives_save(
-                    old.generic.represented_len,
-                    common,
-                    represented_len,
-                )
-            {
-                checkpoints.push(MetalGdnCheckpoint {
-                    len: old.generic.represented_len,
-                    snapshot: old.gdn_snapshot,
-                });
-            }
-        }
-        checkpoints.sort_by_key(|c| c.len);
-        checkpoints.dedup_by_key(|c| c.len);
-        // Evict the shallowest boundaries first — see
-        // CROSS_TURN_GDN_CHECKPOINT_CAP for the tradeoff.
-        if checkpoints.len() > CROSS_TURN_GDN_CHECKPOINT_CAP {
-            let excess = checkpoints.len() - CROSS_TURN_GDN_CHECKPOINT_CAP;
-            checkpoints.drain(..excess);
-        }
+        let gdn_snapshot = self.snapshot_gdn_states_checked()?;
 
         let generic = lattice_compute::kv_cache::CrossTurnPrefixEntry {
             slot_id,
@@ -640,7 +562,7 @@ impl MetalQwen35State {
         slot_id: lattice_compute::kv_cache::CrossTurnSlotId,
         metadata: lattice_compute::kv_cache::CrossTurnPrefixMetadata,
         represented_token_ids: Vec<u32>,
-        consumed_entry: Option<MetalCrossTurnPrefixEntry>,
+        retained: Option<Vec<MetalGdnCheckpoint>>,
         turn_checkpoint: Option<MetalGdnCheckpoint>,
     ) {
         if self
@@ -648,7 +570,7 @@ impl MetalQwen35State {
                 slot_id,
                 metadata,
                 represented_token_ids,
-                consumed_entry,
+                retained,
                 turn_checkpoint,
             )
             .is_err()

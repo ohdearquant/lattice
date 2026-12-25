@@ -334,7 +334,6 @@ impl MetalQwen35State {
         use crate::decoder::qwen_metal::{
             PrefixCommit, QwenMetalSession, run_prefix_cache_streaming,
         };
-        use lattice_compute::kv_cache::PrefixReuseMode;
 
         let prompt_ids = gen_plan.prompt_ids.clone();
         let prompt_len = prompt_ids.len();
@@ -360,20 +359,7 @@ impl MetalQwen35State {
             self.engine.config.vocab_size,
         )?;
 
-        // The consumed entry (ExactAppend / ReplayFromCheckpoint) is
-        // carried to the end-of-generation save so its checkpoint ring
-        // and boundary snapshot survive across turns (#590).
-        let mut consumed_entry = match plan.mode {
-            PrefixReuseMode::ExactAppend | PrefixReuseMode::ReplayFromCheckpoint { .. } => {
-                self.restore_cross_turn_prefix(slot_id, &plan)?
-            }
-            // FullRefill, and any mode this build does not know (the enum is
-            // non-exhaustive in lattice-compute), resets and prefills.
-            _ => {
-                self.reset_state();
-                None
-            }
-        };
+        let retained = self.restore_cross_turn_prefix(slot_id, &plan)?;
 
         // Plain history omits the generation prompt's think frame, so the
         // shared prefix can end just after this turn's assistant opener.
@@ -428,7 +414,7 @@ impl MetalQwen35State {
                     slot_id,
                     metadata,
                     represented_token_ids,
-                    consumed_entry.take(),
+                    retained,
                     turn_checkpoint.map(|(len, snapshot)| MetalGdnCheckpoint { len, snapshot }),
                 );
             }
