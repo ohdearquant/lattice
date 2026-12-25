@@ -2730,3 +2730,25 @@ mod read_window_tests {
         }
     }
 }
+
+#[test]
+fn index_open_reads_only_the_named_file() {
+    let dir = temp_dir("lattice_explicit_index_name");
+    let canonical = dir.join("model.safetensors.index.json");
+    fs::write(&canonical, r#"{"weight_map":{"first":"a.safetensors"}}"#).unwrap();
+    assert!(parse_index(&dir).unwrap().weight_map.contains_key("first"));
+    let filename = "alternate.safetensors.index.json";
+    let named = dir.join(filename);
+    assert!(ShardedSafetensors::open_index(&named).is_err());
+    assert!(ShardedSafetensors::open_index_with_full_report(&named).is_err());
+    let bytes = br#"{"weight_map":{"second":"b.safetensors"}}"#;
+    fs::write(&named, bytes).unwrap();
+    let plain = ShardedSafetensors::open_index(&named).unwrap();
+    let traced = ShardedSafetensors::open_index_with_full_report(&named).unwrap();
+    assert!(plain.index().weight_map.contains_key("second"));
+    assert_eq!(plain.index().weight_map, traced.index().weight_map);
+    assert!(plain.full_report().is_none());
+    let report = traced.full_report().unwrap();
+    assert_eq!(report.index.size(), bytes.len() as u64);
+    assert_eq!(report.requests[0].logical_identifier, filename);
+}
