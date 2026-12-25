@@ -1787,6 +1787,8 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
             return Err(e);
         }
     };
+    // Never empty: a `draft_length` below 2 returned above, and every drafting pass adds a
+    // token before it can stop.
     let draft = mtp_draft.tokens;
     let draft_logits = mtp_draft.logits;
     let draft_len = draft.len();
