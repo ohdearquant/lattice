@@ -142,6 +142,84 @@ pub(crate) fn take_scoring_batches() -> Vec<usize> {
     tests::BATCHES.take()
 }
 
+/// Capacities of the per-token and per-row buffers each prefix batch ran in, since this
+/// thread's last observation.
+#[cfg(test)]
+pub(crate) fn take_scoring_capacities() -> Vec<[usize; 5]> {
+    tests::CAPACITIES.take()
+}
+
+/// One full-attention layer's keys, or values, for the prefix and a row of `longest` tokens.
+fn row_kv_len(kv_dim: usize, cached_len: usize, longest: usize) -> Result<usize, InferenceError> {
+    checked_prefill_product(
+        cached_len
+            .checked_add(longest)
+            .ok_or_else(prefill_shape_error)?,
+        kv_dim,
+    )
+}
+
+/// The buffers packed batches run in, kept from one batch of a request to the next.
+///
+/// An allocator may keep a large block's pages resident after the block is freed. A request
+/// that freed its buffers after every batch could then hold several batches' worth at once.
+pub(crate) struct PackedRowsScratch {
+    prefill: PrefillScratch,
+    /// One full-attention layer's prefix keys, then the keys of the row in progress.
+    row_k: Vec<f32>,
+    /// The values beside `row_k`.
+    row_v: Vec<f32>,
+    /// The recurrence state of the row in progress.
+    row_state: Option<GatedDeltaNetState>,
+}
+
+impl PackedRowsScratch {
+    /// Empty buffers, sized by the first batch that runs in them.
+    fn new(cfg: &Qwen35Config) -> Self {
+        Self {
+            prefill: PrefillScratch::new(cfg),
+            row_k: Vec::new(),
+            row_v: Vec::new(),
+            row_state: None,
+        }
+    }
+
+    /// Buffers with room for the largest of `batches` after a `cached_len`-position state, so
+    /// that no batch moves one. Reserved room is not written until a batch needs it.
+    ///
+    /// # Errors
+    ///
+    /// The shape refusals of the batched prefill.
+    pub(crate) fn for_batches(
+        cfg: &Qwen35Config,
+        cached_len: usize,
+        batches: impl Iterator<Item = PackedRowsShape>,
+    ) -> Result<Self, InferenceError> {
+        let (mut phase, mut tokens, mut longest) = (0, 0, 0);
+        for batch in batches {
+            let scan = scan_rows(batch.tokens, batch.longest);
+            phase = phase.max(PhaseLayout::with_scan_rows(cfg, batch.tokens, scan)?.len);
+            tokens = tokens.max(batch.tokens);
+            longest = longest.max(batch.longest);
+        }
+        let hidden = checked_prefill_product(tokens, cfg.hidden_size)?;
+        let kv_dim = if cfg.num_full_attention_layers() == 0 {
+            0
+        } else {
+            cfg.checked_full_kv_dim()?
+        };
+        let row_kv = row_kv_len(kv_dim, cached_len, longest)?;
+
+        let mut scratch = Self::new(cfg);
+        scratch.prefill.phase.values.reserve_exact(phase);
+        scratch.prefill.hidden.reserve_exact(hidden);
+        scratch.prefill.residual.reserve_exact(hidden);
+        scratch.row_k.reserve_exact(row_kv);
+        scratch.row_v.reserve_exact(row_kv);
+        Ok(scratch)
+    }
+}
+
 impl Qwen35Model {
     /// The final-position logits of each of `suffixes`, every one continuing
     /// the state in `gdn_states` and `kv_cache`, row-major
@@ -161,6 +239,25 @@ impl Qwen35Model {
     /// shape refusals of the batched prefill.
     pub(crate) fn prefill_rows_after_state_with_cancel(
         &self,
+        gdn_states: &[GatedDeltaNetState],
+        kv_cache: &KvCache,
+        suffixes: &[&[u32]],
+        should_cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<f32>>, InferenceError> {
+        self.prefill_rows_in_scratch(
+            &mut PackedRowsScratch::new(&self.config),
+            gdn_states,
+            kv_cache,
+            suffixes,
+            should_cancel,
+        )
+    }
+
+    /// [`Self::prefill_rows_after_state_with_cancel`] in the caller's buffers. What an earlier
+    /// batch left in them is never read.
+    pub(crate) fn prefill_rows_in_scratch(
+        &self,
+        scratch: &mut PackedRowsScratch,
         gdn_states: &[GatedDeltaNetState],
         kv_cache: &KvCache,
         suffixes: &[&[u32]],
@@ -190,20 +287,32 @@ impl Qwen35Model {
         }
         let cached_len = kv_cache.seq_len;
         let longest = ranges.iter().map(|r| r.end - r.start).max().unwrap_or(0);
-        let row_kv = checked_prefill_product(
-            cached_len
-                .checked_add(longest)
-                .ok_or_else(prefill_shape_error)?,
-            if kv_cache.k.is_empty() { 0 } else { kv_dim },
-        )?;
+        let kv_dim = if kv_cache.k.is_empty() { 0 } else { kv_dim };
+        let row_kv = row_kv_len(kv_dim, cached_len, longest)?;
         let last_len = checked_prefill_product(ranges.len(), hidden)?;
         let readout_len = checked_prefill_product(ranges.len(), cfg.vocab_size)?;
 
-        let mut scratch = PrefillScratch::new(cfg);
+        let PackedRowsScratch {
+            prefill: scratch,
+            row_k,
+            row_v,
+            row_state,
+        } = scratch;
         scratch.ensure_capacity_for_scan(cfg, tokens, scan_rows(tokens, longest))?;
-        let mut row_k = Vec::with_capacity(row_kv);
-        let mut row_v = Vec::with_capacity(row_kv);
-        let mut row_state: Option<GatedDeltaNetState> = None;
+        for row in [&mut *row_k, &mut *row_v] {
+            row.clear();
+            row.reserve_exact(row_kv);
+        }
+        #[cfg(test)]
+        tests::CAPACITIES.with_borrow_mut(|seen| {
+            seen.push([
+                scratch.phase.values.capacity(),
+                scratch.hidden.capacity(),
+                scratch.residual.capacity(),
+                row_k.capacity(),
+                row_v.capacity(),
+            ]);
+        });
 
         for (t, &token_id) in suffixes.iter().copied().flatten().enumerate() {
             let dst = t * hidden;
@@ -220,14 +329,14 @@ impl Qwen35Model {
                 return Ok(None);
             }
             let (attn_weights, common) = &self.weights.layers[layer_i];
-            self.attention_input_norm(common, &mut scratch, tokens);
+            self.attention_input_norm(common, scratch, tokens);
             match attn_weights {
                 AttentionWeights::Linear(gdn_w) => {
                     self.rows_linear_attention_layer(
                         gdn_w,
                         &gdn_states[linear_idx],
-                        &mut row_state,
-                        &mut scratch,
+                        row_state,
+                        scratch,
                         &ranges,
                         lora,
                         layer_i,
@@ -238,8 +347,8 @@ impl Qwen35Model {
                     self.rows_full_attention_layer(
                         full_w,
                         (&kv_cache.k[full_idx], &kv_cache.v[full_idx]),
-                        (&mut row_k, &mut row_v),
-                        &mut scratch,
+                        (&mut *row_k, &mut *row_v),
+                        scratch,
                         cached_len,
                         &ranges,
                         lora,
@@ -248,11 +357,11 @@ impl Qwen35Model {
                     full_idx += 1;
                 }
             }
-            self.finish_layer(common, &mut scratch, tokens, lora, layer_i)?;
+            self.finish_layer(common, scratch, tokens, lora, layer_i)?;
         }
 
         if ranges.len() == 1 {
-            return Ok(Some(self.last_position_logits(&mut scratch, tokens)));
+            return Ok(Some(self.last_position_logits(scratch, tokens)));
         }
         let mut last = vec![0.0f32; last_len];
         for (row, range) in last.chunks_exact_mut(hidden).zip(&ranges) {
@@ -441,6 +550,8 @@ mod tests {
 
     thread_local! {
         pub(crate) static BATCHES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static CAPACITIES: RefCell<Vec<[usize; 5]>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     /// The state after a batched prefill of `prefix` from a fresh state.
