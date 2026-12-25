@@ -54,6 +54,8 @@ struct ServeTab: View {
     // MARK: - Derived state
 
     private var running: Bool { store.serveDisplayRunning }
+    private var closing: Bool { store.serve?.isClosing == true }
+    private var restarting: Bool { store.serve?.restartPending == true }
     private var ready: Bool   { store.serveDisplayReady }
     private var port: Int     { store.serveDisplayPort }
 
@@ -61,11 +63,12 @@ struct ServeTab: View {
 
     private var statusDotColor: Color {
         if running && ready { return Theme.Palette.success }
-        if running          { return Theme.Palette.amber }
+        if running || closing { return Theme.Palette.amber }
         return Theme.Palette.idle
     }
 
     private var statusText: String {
+        if closing { return restarting ? "restart queued" : "stopping…" }
         if running && ready { return "healthy" }
         if running          { return "starting\u{2026}" }
         return "off"
@@ -155,7 +158,7 @@ struct ServeTab: View {
                             .frame(width: 7, height: 7)
                         Text(statusText)
                             .font(Theme.Fonts.caption)
-                            .foregroundStyle(running ? statusDotColor : Theme.Palette.textTertiary)
+                            .foregroundStyle(running || closing ? statusDotColor : Theme.Palette.textTertiary)
                     }
                 }
 
@@ -193,12 +196,18 @@ struct ServeTab: View {
 
     private var controlRow: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if running {
+            if running || restarting {
                 Label(store.serveDisplayServingModel ?? "Local model", systemImage: "cube")
                 if let name = store.serve?.servingEncoder {
                     Label(store.serve?.servingEncoderPath == nil ? "Environment · \(name)" : name, systemImage: "text.magnifyingglass")
                 }
-                Button("Stop Server") { store.serve?.stop() }.buttonStyle(LatticeSecondaryButtonStyle())
+                if restarting {
+                    Text("The new model will load after the previous server exits.")
+                    Button("Cancel Restart") { store.serve?.cancelRestart() }
+                        .buttonStyle(LatticeSecondaryButtonStyle())
+                } else {
+                    Button("Stop Server") { store.serve?.stop() }.buttonStyle(LatticeSecondaryButtonStyle())
+                }
             } else {
                 if let selected {
                     Label(selected.name, systemImage: "cube")
@@ -222,7 +231,7 @@ struct ServeTab: View {
                 } else if encoders.isEmpty && selected != nil {
                     Button("Get a BERT encoder") { store.getModelsPresented = true }
                 }
-                Button("Start Server") {
+                Button(closing ? "Start When Stopped" : "Start Server") {
                     if let selected, setupIssue == nil { store.serve?.start(model: selected, embedding: encoder) }
                 }
                 .buttonStyle(LatticePrimaryButtonStyle())
@@ -353,6 +362,7 @@ struct ServeTab: View {
     private var input: Binding<String> { route == .chat && yesNo ? $question : $prompt }
 
     private var instruction: String? {
+        if closing { return "Waiting for the previous server to exit." }
         if !running { return "Start a local server to try this request." }
         if !ready { return "Waiting for the selected models to load." }
         switch route {

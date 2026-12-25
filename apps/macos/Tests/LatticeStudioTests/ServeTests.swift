@@ -473,6 +473,166 @@ private class LocalProtocol: URLProtocol {
         XCTAssertFalse(missing.confirmed)
     }
 
+    func testRestartWaitsForTheStoppedServerToExit() async throws {
+        let old = RunHandle(), next = RunHandle()
+        var children = [old, next]
+        let serve = ServeController { _ in
+            (children.removeFirst(), LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        let exit = try XCTUnwrap(old.onExit)
+        let stopped = expectation(description: "previous server exited")
+        old.onExit = { _ in stopped.fulfill() }
+        serve.stop()
+        XCTAssertTrue(serve.start(model: base))
+        await fulfillment(of: [stopped], timeout: 5)
+        old.onEvent?(.ready)
+        XCTAssertNil(serve.runningPID)
+        XCTAssertNil(serve.launchCommand)
+        XCTAssertFalse(next.isRunning)
+        XCTAssertFalse(serve.isReady)
+        serve.send(.health)
+        XCTAssertNil(serve.pending)
+
+        exit(15)
+        let pid = try XCTUnwrap(serve.runningPID)
+        exit(15)
+        XCTAssertEqual(serve.runningPID, pid)
+        XCTAssertEqual(next.pid, pid)
+        XCTAssertFalse(serve.isReady)
+        next.onEvent?(.ready)
+        XCTAssertTrue(serve.isReady)
+    }
+
+    func testRestartCanBeCancelledWhileExitIsMissing() throws {
+        let old = RunHandle(), next = RunHandle()
+        var calls = 0
+        let serve = ServeController { _ in
+            calls += 1
+            return (calls == 1 ? old : next, LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+        }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        let exit = try XCTUnwrap(old.onExit)
+        old.onExit = nil
+        XCTAssertTrue(serve.start(model: base))
+        XCTAssertFalse(serve.start(model: base))
+        XCTAssertEqual(calls, 2)
+        XCTAssertTrue(serve.isClosing)
+        XCTAssertTrue(serve.restartPending)
+        XCTAssertTrue(old.stopped)
+        XCTAssertFalse(next.isRunning)
+        serve.cancelRestart()
+        XCTAssertFalse(serve.restartPending)
+        XCTAssertTrue(serve.isClosing)
+        XCTAssertNil(serve.servingModelPath)
+        XCTAssertTrue(serve.start(model: base))
+        serve.stop()
+        exit(15)
+        exit(15)
+        XCTAssertFalse(next.isRunning)
+        XCTAssertFalse(serve.isClosing)
+        XCTAssertFalse(serve.restartPending)
+        XCTAssertNil(serve.launchCommand)
+    }
+
+    func testRestartRechecksTheModelAndEncoder() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        func folder(_ name: String, _ family: String, _ tokenizer: String) throws -> ModelInfo {
+            let dir = root.appendingPathComponent(name)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for file in ["model.safetensors", tokenizer] {
+                try Data([1]).write(to: dir.appendingPathComponent(file))
+            }
+            let config = try JSONSerialization.data(withJSONObject: ["model_type": family])
+            try config.write(to: dir.appendingPathComponent("config.json"))
+            return try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        }
+        let model = try folder("qwen", "qwen3_5", "tokenizer.json")
+        let bert = try folder("bge-small-en-v1.5", "bert", "vocab.txt")
+        for dir in [model.path, bert.path] {
+            for file in ["config.json", "model.safetensors"] {
+                let old = RunHandle(), next = RunHandle()
+                var children = [old, next]
+                let serve = ServeController { _ in
+                    (children.removeFirst(), LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+                }
+                defer { serve.stop() }
+                XCTAssertTrue(serve.start(model: model))
+                XCTAssertTrue(serve.start(model: model, embedding: bert))
+                XCTAssertTrue(serve.restartPending)
+                let url = dir.appendingPathComponent(file)
+                let original = try Data(contentsOf: url)
+                if file == "config.json" {
+                    try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: url)
+                } else {
+                    try fm.removeItem(at: url)
+                }
+                old.onExit?(15)
+                old.onExit?(15)
+                XCTAssertNotNil(serve.lastError)
+                XCTAssertFalse(serve.restartPending)
+                XCTAssertNil(serve.servingEncoder)
+                XCTAssertFalse(next.isRunning)
+                try original.write(to: url)
+            }
+        }
+    }
+
+    func testRestartChecksTheExecutableBeforeAndAfterClosing() throws {
+        let fm = FileManager.default
+        let file = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let cat = URL(fileURLWithPath: "/bin/cat")
+        let old = RunHandle(), next = RunHandle()
+        var count = 0
+        let serve = ServeController { _ in
+            count += 1
+            return (count == 1 ? old : next, LaunchSpec(executable: count == 1 ? cat : file, arguments: []))
+        }
+        defer { serve.stop() }
+        XCTAssertTrue(serve.start(model: base))
+        old.onEvent?(.ready)
+        XCTAssertFalse(serve.start(model: base))
+        XCTAssertTrue(serve.isReady)
+        XCTAssertFalse(old.stopped)
+        try fm.copyItem(at: cat, to: file)
+        defer { try? fm.removeItem(at: file) }
+        XCTAssertTrue(serve.start(model: base))
+        XCTAssertTrue(serve.restartPending)
+        try fm.removeItem(at: file)
+        old.onExit?(15)
+        XCTAssertFalse(serve.isClosing)
+        XCTAssertNil(serve.runningPID)
+        XCTAssertFalse(next.isRunning)
+        XCTAssertTrue(serve.lastError?.contains("lattice_serve") == true)
+    }
+
+    func testUnexpectedExitCanBeFollowedByAFreshStart() async throws {
+        let old = RunHandle(), next = RunHandle()
+        var children = [old, next]
+        let serve = ServeController { _ in
+            let child = children.removeFirst()
+            let path = child === old ? "/bin/echo" : "/bin/cat"
+            return (child, LaunchSpec(executable: URL(fileURLWithPath: path), arguments: []))
+        }
+        defer { serve.stop() }
+        let failed = expectation(description: "startup ended before ready")
+        serve.onChange = { [weak serve] in
+            if serve?.lastError != nil { failed.fulfill() }
+        }
+        XCTAssertTrue(serve.start(model: base))
+        await fulfillment(of: [failed], timeout: 5)
+        serve.onChange = nil
+        XCTAssertFalse(serve.isClosing)
+        XCTAssertTrue(serve.start(model: base))
+        serve.cancelRestart()
+        XCTAssertEqual(serve.runningPID, next.pid)
+        XCTAssertNil(serve.lastError)
+    }
+
     func testRetiredHandlesCannotActivateTheReplacement() throws {
         let first = RunHandle(), next = RunHandle()
         var handles = [first, next]

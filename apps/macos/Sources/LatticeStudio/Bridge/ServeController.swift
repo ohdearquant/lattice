@@ -51,6 +51,18 @@ final class ServeController {
     // Tracked (not @ObservationIgnored): `isRunning` reads `handle`, so reassigning it on
     // start/stop drives SwiftUI re-renders of the serve chip and the Serve surface.
     private var handle: RunHandle?
+    private var closing: RunHandle?
+    private struct Launch {
+        let handle: RunHandle
+        let spec: LaunchSpec
+        let model: ModelInfo
+        let embedding: ModelInfo?
+        let args: [String]
+        let folders: [ModelInfo]
+    }
+    private var restart: Launch?
+    var isClosing: Bool { closing != nil }
+    var restartPending: Bool { restart != nil }
     let port = ServeRoute.port
 
     /// Fired on any state transition (started, stopped, or the child exited on its own) so the
@@ -185,28 +197,93 @@ final class ServeController {
     /// Report an unsuitable choice, missing binary or launch failure in `lastError`.
     @discardableResult
     func start(model: ModelInfo, embedding: ModelInfo? = nil) -> Bool {
-        if let refusal = LatticeBridge.generationRefusal(for: model.path) {
-            lastError = refusal
-            onChange?()
-            return false
-        }
-        let inkling = LatticeBridge.isInkling(in: embedding?.path)
-        guard !inkling, model.canServe, embedding?.canServeEmbeddings != false else {
-            lastError = inkling ? "Studio can only inspect Inkling 2. Refresh the model library."
-                                : "Select a chat model and an optional local BERT encoder."
+        guard !restartPending else { return false }
+        guard let next = prepare(model, embedding) else {
             onChange?()
             return false
         }
         stop()
+        servingModelName = model.name
+        servingModelPath = model.path
+        servingEncoderPath = embedding?.path
+        requestLog.removeAll(keepingCapacity: true)
+        lastError = nil
+        guard isClosing else { return start(next.handle, next.spec) }
+        restart = next
+        onChange?()
+        return true
+    }
+
+    private func prepare(_ model: ModelInfo, _ embedding: ModelInfo?) -> Launch? {
+        if let reason = refusal(model, embedding) {
+            lastError = reason
+            return nil
+        }
         let args = arguments(for: model, embedding: embedding)
         guard let (h, spec) = launch(args) else {
             lastError = "lattice_serve binary not found (build it or package the app)"
-            onChange?()
-            return false
+            return nil
         }
+        let folders = [model, embedding].compactMap { $0 }.filter {
+            spec.arguments.contains($0.path.path) || FileManager.default.fileExists(atPath: $0.path.path)
+        }
+        let next = Launch(handle: h, spec: spec, model: model, embedding: embedding, args: args, folders: folders)
+        if let reason = unavailable(next, checkFolders: handle != nil || isClosing) {
+            lastError = reason
+            return nil
+        }
+        return next
+    }
+
+    private func completeStop() {
+        closing = nil
+        guard let next = restart else {
+            onChange?()
+            return
+        }
+        restart = nil
+        if let reason = refusal(next.model, next.embedding) ?? unavailable(next, checkFolders: true) {
+            lastError = reason
+            stop()
+        } else {
+            _ = start(next.handle, next.spec)
+        }
+    }
+
+    private func refusal(_ model: ModelInfo, _ embedding: ModelInfo?) -> String? {
+        if let reason = LatticeBridge.generationRefusal(for: model.path) { return reason }
+        if LatticeBridge.isInkling(in: embedding?.path) {
+            return "Studio can only inspect Inkling 2. Refresh the model library."
+        }
+        guard model.canServe, embedding?.canServeEmbeddings != false else {
+            return "Select a chat model and an optional local BERT encoder."
+        }
+        return nil
+    }
+
+    private func unavailable(_ next: Launch, checkFolders: Bool) -> String? {
+        let exe = next.spec.executable
+        guard exe.isFileURL, LatticeBridge.isFile(exe), FileManager.default.isExecutableFile(atPath: exe.path) else {
+            return "Couldn’t find lattice_serve. Restore the executable and try again."
+        }
+        guard checkFolders else { return nil }
+        let changed = "The model or encoder changed. Refresh the library and try again."
+        for model in next.folders {
+            guard let current = LatticeBridge.inspectModelDir(model.path),
+                  current.format == model.format, current.hasTokenizer == model.hasTokenizer,
+                  current.canServe == model.canServe, current.canServeEmbeddings == model.canServeEmbeddings
+            else { return changed }
+        }
+        return arguments(for: next.model, embedding: next.embedding) == next.args ? nil : changed
+    }
+
+    private func start(_ h: RunHandle, _ spec: LaunchSpec) -> Bool {
         h.onExit = { [weak self, weak h] code in
             // RunHandle already hops to main for onExit; clear state and refresh the menu.
-            guard let self, let h, self.handle === h else { return }
+            guard let self, let h else { return }
+            if self.closing === h { return self.completeStop() }
+            guard self.handle === h else { return }
+            self.handle = nil
             if code != 0 || !self.isReady {
                 let detail = self.diagnostic.map { " \($0)" } ?? ""
                 self.lastError = "Server stopped (exit \(code)). Check the models and local port.\(detail)"
@@ -247,21 +324,21 @@ final class ServeController {
         do {
             try h.start(spec, recordLaunch: true)
             handle = h
-            servingModelName = model.name
-            servingModelPath = model.path
-            servingEncoderPath = embedding?.path
-            requestLog.removeAll(keepingCapacity: true)
-            lastError = nil
             onChange?()
             return true
         } catch {
             lastError = error.localizedDescription
-            onChange?()
+            stop()
             return false
         }
     }
 
+    func cancelRestart() {
+        if restartPending { stop() }
+    }
+
     func stop() {
+        restart = nil
         cancelRequest()
         response = nil
         requestError = nil
@@ -269,9 +346,11 @@ final class ServeController {
         chatAdapter = nil
         servingEncoderPath = nil
         diagnostic = nil
-        let prior = handle
-        handle = nil
-        if prior?.isRunning == true { prior?.stop() }
+        if let prior = handle {
+            closing = prior
+            handle = nil
+            prior.stop()
+        }
         servingModelName = nil
         servingModelPath = nil
         isReady = false
