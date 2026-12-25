@@ -1215,3 +1215,58 @@ fn sequential_mtp_forwards_only_agreed_rows_without_checkpoints() {
         assert!(state.rollback_speculative_state_to(0).is_err());
     }
 }
+
+#[test]
+fn gdn_checkpoints_allocate_on_demand_and_reject_stale_suffixes() {
+    use crate::speculative::MtpTargetVerifier as _;
+
+    fn buffers(state: &MetalQwen35State) -> Vec<(usize, u64)> {
+        let pool = state.session.gdn_checkpoints.as_ref().unwrap();
+        pool.conv_slots
+            .iter()
+            .chain(&pool.s_slots)
+            .flatten()
+            .map(|b| (b.contents() as usize, b.length()))
+            .collect()
+    }
+
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        eprintln!("SKIP checkpoint storage: no Metal device");
+        return;
+    }
+    let (cfg, weights) = diverse_model(6.0);
+    let mut state = mtp_state(&weights, &cfg, Head::Scrambled, 64);
+    let one_slot: u64 = state
+        .session
+        .gdn_gpu_state
+        .layers()
+        .map(|l| l.s_matrix().length() + l.conv_buffer().length())
+        .sum();
+    assert!(one_slot > 0);
+    assert!(buffers(&state).is_empty());
+    state.session.mtp_active = true;
+    let round = state.speculative_round(&mut SpeculativeMetrics::mtp(), 1, 3, &|_| false);
+    assert!(!round.committed.is_empty());
+    assert!(buffers(&state).is_empty());
+
+    state.reset_state();
+    state.verify_tokens(&[1, 2], 0).unwrap();
+    let allocated = buffers(&state);
+    let bytes: u64 = allocated.iter().map(|(_, len)| *len).sum();
+    assert_eq!(bytes, 3 * one_slot);
+    state.rollback_cache_to(1).unwrap();
+    state.try_forward_step(3, 1).unwrap();
+    let expected = state.snapshot_gdn_states();
+    assert!(state.rollback_cache_to(2).is_err());
+    assert!(state.rollback_cache_to(usize::MAX).is_err());
+    assert_eq!(state.cache_position(), 2);
+    assert_eq!(state.snapshot_gdn_states(), expected);
+
+    state.rollback_cache_to(0).unwrap();
+    state.verify_tokens(&[1], 0).unwrap();
+    state.try_forward_step(3, 1).unwrap();
+    assert!(state.rollback_cache_to(2).is_err());
+    assert_eq!(buffers(&state), allocated);
+    assert_eq!(state.snapshot_gdn_states(), expected);
+}

@@ -8,121 +8,74 @@ use super::{
 use metal::{Buffer, MTLSize};
 
 impl MetalQwen35State {
-    // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
-    // dispatch creates command buffers on the same long-lived worker thread.
-    // Unmeasured individually; fixed on the structural argument, not on numbers.
     pub(super) fn checkpoint_gdn_to_slot(
         &mut self,
         slot: usize,
         _traffic_scope: GdnStateTrafficScope,
     ) -> Result<(), lattice_inference_core::InferenceError> {
-        objc::rc::autoreleasepool(|| self.checkpoint_gdn_to_slot_dispatch(slot, _traffic_scope))
-    }
-
-    /// Copy live GDN conv/S buffers into the given checkpoint slot (blocking GPU blit).
-    fn checkpoint_gdn_to_slot_dispatch(
-        &mut self,
-        slot: usize,
-        _traffic_scope: GdnStateTrafficScope,
-    ) -> Result<(), lattice_inference_core::InferenceError> {
-        let num_layers = self.session.gdn_gpu_state.len();
-        let conv_sizes: Vec<u64> = self
-            .session
-            .gdn_gpu_state
-            .layers()
-            .map(|layer| layer.conv_buffer().length())
-            .collect();
-        let s_sizes: Vec<u64> = self
-            .session
-            .gdn_gpu_state
-            .layers()
-            .map(|layer| layer.s_matrix().length())
-            .collect();
-        // Resolve the checkpoint pool BEFORE allocating Metal command objects
-        // so an uninitialized pool returns Err without leaking an un-ended
-        // blit encoder or uncommitted command buffer on the error path.
-        let pool = self.session.gdn_checkpoints.as_ref().ok_or_else(|| {
-            lattice_inference_core::InferenceError::Inference(
-                "GDN checkpoint pool not initialized".into(),
-            )
-        })?;
-        let cmd = self.engine.queue.new_command_buffer();
-        let enc = cmd.new_blit_command_encoder();
-        for i in 0..num_layers {
-            let layer = self.session.gdn_gpu_state.layer(i);
-            enc.copy_from_buffer(
-                layer.conv_buffer(),
-                0,
-                &pool.conv_slots[slot][i],
-                0,
-                conv_sizes[i],
-            );
-            enc.copy_from_buffer(layer.s_matrix(), 0, &pool.s_slots[slot][i], 0, s_sizes[i]);
-        }
-        enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.blit_gdn_slot(slot, true)?;
         #[cfg(feature = "gdn-state-counters")]
         self.record_gdn_copy(_traffic_scope, GdnStateCopyKind::Snapshot);
         Ok(())
     }
 
-    // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
-    // dispatch creates command buffers on the same long-lived worker thread.
-    // Unmeasured individually; fixed on the structural argument, not on numbers.
     pub(super) fn restore_gdn_slot_blocking(
         &mut self,
         slot: usize,
         _traffic_scope: GdnStateTrafficScope,
     ) -> Result<(), lattice_inference_core::InferenceError> {
-        objc::rc::autoreleasepool(|| self.restore_gdn_slot_blocking_dispatch(slot, _traffic_scope))
+        self.blit_gdn_slot(slot, false)?;
+        #[cfg(feature = "gdn-state-counters")]
+        self.record_gdn_copy(_traffic_scope, GdnStateCopyKind::Restore);
+        Ok(())
     }
 
-    /// Restore live GDN conv/S buffers from the given checkpoint slot (blocking GPU blit).
-    fn restore_gdn_slot_blocking_dispatch(
+    // Same autorelease contract as `forward_step_inner_impl` (#1584).
+    fn blit_gdn_slot(
         &mut self,
         slot: usize,
-        _traffic_scope: GdnStateTrafficScope,
+        save: bool,
     ) -> Result<(), lattice_inference_core::InferenceError> {
-        let num_layers = self.session.gdn_gpu_state.len();
-        let conv_sizes: Vec<u64> = self
-            .session
-            .gdn_gpu_state
-            .layers()
-            .map(|layer| layer.conv_buffer().length())
-            .collect();
-        let s_sizes: Vec<u64> = self
-            .session
-            .gdn_gpu_state
-            .layers()
-            .map(|layer| layer.s_matrix().length())
-            .collect();
-        // Resolve the checkpoint pool BEFORE allocating Metal command objects
-        // so an uninitialized pool returns Err without leaking an un-ended
-        // blit encoder or uncommitted command buffer on the error path.
-        let pool = self.session.gdn_checkpoints.as_ref().ok_or_else(|| {
-            lattice_inference_core::InferenceError::Inference(
-                "GDN checkpoint pool not initialized".into(),
-            )
+        objc::rc::autoreleasepool(|| self.blit_gdn_slot_dispatch(slot, save))
+    }
+
+    // Validates before creating an encoder, which must not be dropped un-ended.
+    fn blit_gdn_slot_dispatch(
+        &mut self,
+        slot: usize,
+        save: bool,
+    ) -> Result<(), lattice_inference_core::InferenceError> {
+        use lattice_inference_core::InferenceError;
+        let pool = self.session.gdn_checkpoints.as_mut().ok_or_else(|| {
+            InferenceError::Inference("GDN checkpoint pool not initialized".into())
         })?;
+        if slot > pool.max_tokens
+            || slot > pool.valid_slots
+            || (!save && (slot == pool.valid_slots || pool.active_base_seq_len.is_none()))
+        {
+            return Err(InferenceError::InvalidInput(format!(
+                "GDN checkpoint slot {slot} outside the current round"
+            )));
+        }
+        let state = &self.session.gdn_gpu_state;
+        if save {
+            pool.ensure_slot(&self.engine.device, state, slot);
+        }
         let cmd = self.engine.queue.new_command_buffer();
         let enc = cmd.new_blit_command_encoder();
-        for i in 0..num_layers {
-            let layer = self.session.gdn_gpu_state.layer(i);
-            enc.copy_from_buffer(
-                &pool.conv_slots[slot][i],
-                0,
-                layer.conv_buffer(),
-                0,
-                conv_sizes[i],
-            );
-            enc.copy_from_buffer(&pool.s_slots[slot][i], 0, layer.s_matrix(), 0, s_sizes[i]);
+        for (i, layer) in state.layers().enumerate() {
+            for (live, saved) in [
+                (layer.conv_buffer(), &pool.conv_slots[slot][i]),
+                (layer.s_matrix(), &pool.s_slots[slot][i]),
+            ] {
+                let (src, dst) = if save { (live, saved) } else { (saved, live) };
+                enc.copy_from_buffer(src, 0, dst, 0, live.length());
+            }
         }
         enc.end_encoding();
         cmd.commit();
         cmd.wait_until_completed();
-        #[cfg(feature = "gdn-state-counters")]
-        self.record_gdn_copy(_traffic_scope, GdnStateCopyKind::Restore);
+        pool.valid_slots = slot + 1;
         Ok(())
     }
 
@@ -133,49 +86,40 @@ impl MetalQwen35State {
         &mut self,
         seq_len: usize,
     ) -> Result<(), lattice_inference_core::InferenceError> {
-        let base = self
-            .session
-            .gdn_checkpoints
-            .as_ref()
-            .and_then(|p| p.active_base_seq_len)
-            .ok_or_else(|| {
-                lattice_inference_core::InferenceError::Inference(
-                    "No active speculation checkpoint".into(),
-                )
-            })?;
-        let slot = seq_len.checked_sub(base).ok_or_else(|| {
-            lattice_inference_core::InferenceError::Inference(format!(
-                "rollback seq_len {seq_len} < base {base}"
-            ))
+        use lattice_inference_core::InferenceError;
+        let pool = self.session.gdn_checkpoints.as_ref().ok_or_else(|| {
+            InferenceError::Inference("GDN checkpoint pool not initialized".into())
         })?;
+        let base = pool
+            .active_base_seq_len
+            .ok_or_else(|| InferenceError::Inference("No active speculation checkpoint".into()))?;
+        let slot = seq_len.checked_sub(base).ok_or_else(|| {
+            InferenceError::InvalidInput(format!("rollback seq_len {seq_len} < base {base}"))
+        })?;
+        let repair = pool.batch_repair_token;
+        let mtp_base = pool.mtp_base_seq_len;
+        if seq_len > self.session.kv_cache.seq_len || (repair.is_some() && slot > 1) {
+            return Err(InferenceError::InvalidInput(format!(
+                "unavailable rollback position {seq_len}"
+            )));
+        }
 
-        // Extract batch-repair info and MTP base before any mutable borrows.
-        let batch_repair = self
-            .session
-            .gdn_checkpoints
-            .as_mut()
-            .and_then(|p| p.batch_repair_token.take());
-        let mtp_base = self
-            .session
-            .gdn_checkpoints
-            .as_ref()
-            .and_then(|p| p.mtp_base_seq_len);
-
-        if let Some((repair_token, repair_pos)) = batch_repair {
-            // Batch verifier path: restore GDN base, then replay the first verify token so
-            // the GDN state lands at S_{repair_pos} (= state after pending_token was processed).
-            self.restore_gdn_slot_blocking(0, GdnStateTrafficScope::MtpVerify)?;
-            // Set seq_len so forward_step_inner writes KV to the correct slot.
+        // Batch verification saves only slot zero. A rollback through the
+        // pending row replays that row from the saved base.
+        let replay = repair.filter(|_| slot == 1);
+        self.restore_gdn_slot_blocking(
+            if replay.is_some() { 0 } else { slot },
+            GdnStateTrafficScope::MtpVerify,
+        )?;
+        if let Some((repair_token, repair_pos)) = replay {
             self.session.rewind_position(repair_pos);
-            // Repair step: reprocesses pending_token, advancing GDN and capturing hidden.
-            let repair_out = self.forward_verify_step(repair_token, repair_pos);
-            self.session.last_pre_final_hidden = repair_out.pre_final_hidden;
+            let out = self.forward_verify_step(repair_token, repair_pos);
+            self.session.last_pre_final_hidden = out.pre_final_hidden;
             self.session.mark_pre_final_hidden(repair_pos + 1);
-            self.session.rewind_position(seq_len);
-        } else {
-            // Sequential verifier path: slot-based GDN restore.
-            self.restore_gdn_slot_blocking(slot, GdnStateTrafficScope::MtpVerify)?;
-            self.session.rewind_position(seq_len);
+        }
+        self.session.rewind_position(seq_len);
+        if let Some(pool) = &mut self.session.gdn_checkpoints {
+            pool.batch_repair_token = None;
         }
 
         // Bug 3 fix: restore MTP KV cache position to prevent ghost entries.
@@ -211,14 +155,17 @@ impl MetalQwen35State {
     ) -> Result<MetalVerifyOutput, lattice_inference_core::InferenceError> {
         self.check_forward_range_capacity(start_pos, tokens.len(), true)?;
         self.check_live_cursor("verify_tokens_batched", start_pos)?;
-        if self.session.gdn_checkpoints.is_none() {
-            return Err(lattice_inference_core::InferenceError::Inference(
+        let pool = self.session.gdn_checkpoints.as_mut().ok_or_else(|| {
+            lattice_inference_core::InferenceError::Inference(
                 "GDN checkpoint pool required for verify_tokens_batched".into(),
-            ));
-        }
-        if let Some(ref mut p) = self.session.gdn_checkpoints {
-            p.active_base_seq_len = Some(start_pos);
-            p.mtp_base_seq_len = self.session.mtp.as_ref().map(|m| m.cache.seq_len);
+            )
+        })?;
+        pool.active_base_seq_len = Some(start_pos);
+        pool.mtp_base_seq_len = self.session.mtp.as_ref().map(|m| m.cache.seq_len);
+        pool.batch_repair_token = None;
+        // Back the requested suffix before entering the token loop.
+        for slot in 1..=tokens.len() {
+            pool.ensure_slot(&self.engine.device, &self.session.gdn_gpu_state, slot);
         }
         self.checkpoint_gdn_to_slot(0, GdnStateTrafficScope::MtpVerify)?;
         let mut all_logits: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
