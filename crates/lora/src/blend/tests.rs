@@ -271,3 +271,18 @@ fn a_non_finite_b_factor_is_refused() {
         );
     }
 }
+
+#[test]
+fn non_finite_a_cannot_enter_a_zero_weight_blend() {
+    let b = [1.0_f32];
+    let blend = |value: f32| {
+        let a = [value];
+        let entries = [(&a[..], &b[..], 1, 0.0)];
+        blend_effective_weights("fixture", entries.into_iter(), 1, 1, 1)
+    };
+    assert!(blend(1.0).is_ok());
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = blend(value).unwrap_err();
+        assert_eq!(err.message(), "fixture: entry 0 A factor is not finite");
+    }
+}

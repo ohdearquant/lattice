@@ -17,9 +17,8 @@ use crate::{
 ///
 /// Returns a validation error for rank overflow, rank-cap violations,
 /// disagreement with `rank_total`, invalid source lengths, allocation size
-/// overflow, or a weighted `B` entry that is not finite (a finite weight and a
-/// finite factor can still overflow). The caller retains its own grouping and
-/// dimension checks.
+/// overflow, or nonfinite A or weighted B values. Finite weights and factors
+/// can still overflow when multiplied. Callers retain grouping and dimension checks.
 pub fn blend_effective_weights<'a, I>(
     ctx: &str,
     entries: I,
@@ -40,7 +39,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns a validation error when rank, buffer lengths or output sizes are invalid.
+/// Returns the same validation errors as [`blend_effective_weights`].
 pub fn blend_layer_effective_weights(
     ctx: &str,
     entries: &[(&LoraLayer, f32)],
@@ -58,7 +57,7 @@ pub fn blend_layer_effective_weights(
 ///
 /// # Errors
 ///
-/// Returns a validation error when rank, buffer lengths or output sizes are invalid.
+/// Returns the same validation errors as [`blend_effective_weights`].
 pub fn blend_layer_data_effective_weights(
     ctx: &str,
     entries: &[(&LoraLayerData, f32)],
@@ -94,6 +93,10 @@ impl Factor for (&LoraLayerData, f32) {
     }
 }
 
+fn all_finite(values: &[f32]) -> bool {
+    values.iter().fold(true, |ok, v| ok & v.is_finite())
+}
+
 #[inline]
 fn blend_slice<T: Factor>(
     ctx: &str,
@@ -117,6 +120,11 @@ fn blend_slice<T: Factor>(
         let (a, b, rank, _) = entry.parts();
         check_buffer_lengths(ctx, idx, rank, d_in, d_out, a.len(), b.len())
             .map_err(LoraError::Validation)?;
+        if !all_finite(a) {
+            return Err(LoraError::Validation(format!(
+                "{ctx}: entry {idx} A factor is not finite"
+            )));
+        }
     }
     let a_buf_len = rank_total.checked_mul(d_in).ok_or_else(|| {
         LoraError::Validation(format!("{ctx}: rank_total * d_in overflowed usize"))
@@ -151,7 +159,7 @@ fn blend_slice<T: Factor>(
     }
 
     // One contiguous pass keeps the copy loop free of per-element checks.
-    if !b_blend.iter().fold(true, |ok, v| ok & v.is_finite()) {
+    if !all_finite(&b_blend) {
         let column = b_blend
             .iter()
             .position(|v| !v.is_finite())
