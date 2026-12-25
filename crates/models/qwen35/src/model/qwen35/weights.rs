@@ -1,18 +1,106 @@
 //! Qwen3.5 full-attention, common, dense, attention, model, and MoE weight structs plus `ModelWeights::logits_weight`.
-use crate::attention::gdn::GatedDeltaNetWeights;
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use crate::attention::gdn::{GatedDeltaNetWeights, GatedDeltaNetWeightsView};
+use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
+use lattice_compute::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 use lattice_inference_core::InferenceError;
+use lattice_weights::__internal::MappedBf16;
+use std::borrow::Cow;
+
+/// One large weight matrix: elements this model owns, or BF16 values read in place from a
+/// mapped checkpoint. Every read goes through [`Self::view`], so both run the same arithmetic.
+#[derive(Debug, Clone)]
+pub(crate) enum ModelMatrix {
+    Owned(WeightMatrix),
+    Mapped(MappedBf16),
+}
+
+impl ModelMatrix {
+    #[inline]
+    pub(crate) fn view(&self) -> WeightView<'_> {
+        match self {
+            Self::Owned(matrix) => matrix.view(),
+            Self::Mapped(matrix) => WeightView::Bf16(matrix.bits()),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.view().len()
+    }
+
+    pub(crate) fn to_f32(&self) -> Cow<'_, [f32]> {
+        self.view().to_f32()
+    }
+
+    pub(crate) fn copy_row_into(&self, row: usize, dst: &mut [f32]) {
+        self.view().copy_row_into(row, dst);
+    }
+
+    #[inline]
+    pub(crate) fn matmul_bt(
+        &self,
+        a: &[f32],
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        scratch: &mut Bf16MatmulScratch,
+    ) {
+        self.view().matmul_bt(a, c, m, k, n, scratch);
+    }
+
+    #[cfg(any(test, feature = "train-backward"))]
+    pub(crate) fn as_f32(&self) -> Option<&[f32]> {
+        self.view().as_f32()
+    }
+
+    /// The f32 values for writing; `None` for bf16 bits and for every mapped matrix.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn as_f32_mut(&mut self) -> Option<&mut [f32]> {
+        match self {
+            Self::Owned(matrix) => matrix.as_f32_mut(),
+            Self::Mapped(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owned_mut(&mut self) -> &mut WeightMatrix {
+        match self {
+            Self::Owned(matrix) => matrix,
+            Self::Mapped(_) => panic!("the fixture owns its weights"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for ModelMatrix {
+    fn eq(&self, other: &Self) -> bool {
+        self.view() == other.view()
+    }
+}
+
+impl From<WeightMatrix> for ModelMatrix {
+    fn from(matrix: WeightMatrix) -> Self {
+        Self::Owned(matrix)
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl From<Vec<f32>> for ModelMatrix {
+    fn from(values: Vec<f32>) -> Self {
+        Self::Owned(values.into())
+    }
+}
 
 /// Weights for a full-attention (GQA) layer.
 /// Note: q_proj is [2*q_dim, hidden] because attn_output_gate=true —
 /// it produces both Q and the output gate Z in a single projection.
 pub(crate) struct FullAttentionLayerWeights {
-    pub(crate) q_proj: WeightMatrix, // [2*q_dim, hidden] (Q + gate_z)
-    pub(crate) k_proj: WeightMatrix, // [kv_dim, hidden]
-    pub(crate) v_proj: WeightMatrix, // [kv_dim, hidden]
-    pub(crate) o_proj: WeightMatrix, // [hidden, q_dim]
-    pub(crate) q_norm: Vec<f32>,     // [head_dim]
-    pub(crate) k_norm: Vec<f32>,     // [head_dim]
+    pub(crate) q_proj: ModelMatrix, // [2*q_dim, hidden] (Q + gate_z)
+    pub(crate) k_proj: ModelMatrix, // [kv_dim, hidden]
+    pub(crate) v_proj: ModelMatrix, // [kv_dim, hidden]
+    pub(crate) o_proj: ModelMatrix, // [hidden, q_dim]
+    pub(crate) q_norm: Vec<f32>,    // [head_dim]
+    pub(crate) k_norm: Vec<f32>,    // [head_dim]
 }
 
 /// Weights common to all layers (norms + FFN).
@@ -30,28 +118,94 @@ pub(crate) enum FeedForwardWeights {
 
 /// Dense SwiGLU FFN weights (Qwen3.5 and non-MoE layers).
 pub(crate) struct DenseFfnWeights {
-    pub(crate) gate_proj: WeightMatrix, // [intermediate, hidden]
-    pub(crate) up_proj: WeightMatrix,   // [intermediate, hidden]
-    pub(crate) down_proj: WeightMatrix, // [hidden, intermediate]
+    pub(crate) gate_proj: ModelMatrix, // [intermediate, hidden]
+    pub(crate) up_proj: ModelMatrix,   // [intermediate, hidden]
+    pub(crate) down_proj: ModelMatrix, // [hidden, intermediate]
+}
+
+/// A GatedDeltaNet layer whose three large projections are read in place from a mapped
+/// checkpoint. The small tensors are owned, as in [`GatedDeltaNetWeights`].
+pub(crate) struct MappedLinearWeights {
+    pub(crate) in_proj_qkv: MappedBf16, // [qkv_dim, hidden]
+    pub(crate) in_proj_z: MappedBf16,   // [output_dim, hidden]
+    pub(crate) out_proj: MappedBf16,    // [hidden, output_dim]
+    pub(crate) in_proj_b: Vec<f32>,     // [value_heads, hidden]
+    pub(crate) in_proj_a: Vec<f32>,     // [value_heads, hidden]
+    pub(crate) a_log: Vec<f32>,         // [value_heads]
+    pub(crate) dt_bias: Vec<f32>,       // [value_heads]
+    pub(crate) conv1d_weight: Vec<f32>, // [qkv_dim, kernel_size]
+    pub(crate) norm_weight: Vec<f32>,   // [value_head_dim]
+    pub(crate) hidden: usize,
+    pub(crate) qkv_dim: usize,
+    pub(crate) output_dim: usize,
+    pub(crate) value_heads: usize,
+    pub(crate) kernel_size: usize,
+}
+
+impl MappedLinearWeights {
+    fn view(&self) -> GatedDeltaNetWeightsView<'_> {
+        GatedDeltaNetWeightsView {
+            in_proj_qkv: WeightView::Bf16(self.in_proj_qkv.bits()),
+            in_proj_qkv_rows: self.qkv_dim,
+            in_proj_qkv_cols: self.hidden,
+            in_proj_z: WeightView::Bf16(self.in_proj_z.bits()),
+            in_proj_z_rows: self.output_dim,
+            in_proj_z_cols: self.hidden,
+            in_proj_b: &self.in_proj_b,
+            in_proj_b_rows: self.value_heads,
+            in_proj_b_cols: self.hidden,
+            in_proj_a: &self.in_proj_a,
+            in_proj_a_rows: self.value_heads,
+            in_proj_a_cols: self.hidden,
+            a_log: &self.a_log,
+            dt_bias: &self.dt_bias,
+            conv1d_weight: &self.conv1d_weight,
+            conv_dim: self.qkv_dim,
+            kernel_size: self.kernel_size,
+            norm_weight: &self.norm_weight,
+            out_proj: WeightView::Bf16(self.out_proj.bits()),
+            out_proj_rows: self.hidden,
+            out_proj_cols: self.output_dim,
+        }
+    }
 }
 
 /// Per-layer weight storage.
 pub(crate) enum AttentionWeights {
     Linear(GatedDeltaNetWeights),
+    LinearMapped(MappedLinearWeights),
     Full(FullAttentionLayerWeights),
+}
+
+/// One layer's attention weights, borrowed for reading whatever stores them.
+// It lives on the stack for one layer's step; boxing the linear view would allocate per layer.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum AttentionView<'a> {
+    Linear(GatedDeltaNetWeightsView<'a>),
+    Full(&'a FullAttentionLayerWeights),
+}
+
+impl AttentionWeights {
+    pub(crate) fn view(&self) -> AttentionView<'_> {
+        match self {
+            Self::Linear(weights) => AttentionView::Linear(weights.view()),
+            Self::LinearMapped(weights) => AttentionView::Linear(weights.view()),
+            Self::Full(weights) => AttentionView::Full(weights),
+        }
+    }
 }
 
 /// **Unstable**: Qwen3.5-2B weight storage; layout tied to checkpoint format.
 pub struct ModelWeights {
-    pub(crate) embed_tokens: WeightMatrix, // [vocab_size, hidden]
-    pub(crate) lm_head: Option<WeightMatrix>, // [vocab_size, hidden] when tie_word_embeddings=false
-    pub(crate) final_norm: Vec<f32>,       // [hidden]
+    pub(crate) embed_tokens: ModelMatrix,    // [vocab_size, hidden]
+    pub(crate) lm_head: Option<ModelMatrix>, // [vocab_size, hidden] when tie_word_embeddings=false
+    pub(crate) final_norm: Vec<f32>,         // [hidden]
     pub(crate) layers: Vec<(AttentionWeights, CommonLayerWeights)>,
 }
 
 impl ModelWeights {
     /// Returns the output projection weights; falls back to embed_tokens when tied.
-    pub(crate) fn logits_weight(&self) -> &WeightMatrix {
+    pub(crate) fn logits_weight(&self) -> &ModelMatrix {
         self.lm_head.as_ref().unwrap_or(&self.embed_tokens)
     }
 }

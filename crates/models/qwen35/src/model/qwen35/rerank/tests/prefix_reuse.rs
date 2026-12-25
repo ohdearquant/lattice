@@ -43,6 +43,7 @@ impl FixedFixture {
                         }
                     }
                 }
+                AttentionWeights::LinearMapped(_) => unreachable!("the fixture owns its weights"),
             }
         }
         Self { model }

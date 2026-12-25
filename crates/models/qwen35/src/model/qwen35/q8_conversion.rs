@@ -2,10 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::attention::gdn::GatedDeltaNetWeights;
+use crate::attention::gdn::{GatedDeltaNetWeights, GatedDeltaNetWeightsView};
 use crate::model::qwen35::{
-    AttentionWeights, CommonLayerWeights, FeedForwardWeights, FullAttentionLayerWeights,
-    ModelWeights,
+    AttentionView, CommonLayerWeights, FeedForwardWeights, FullAttentionLayerWeights, ModelWeights,
 };
 use lattice_arch::qwen35_config::{LayerType, Qwen35Config};
 use lattice_inference_core::InferenceError;
@@ -160,11 +159,11 @@ pub(crate) fn quantize_model_weights(
         .layers
         .iter()
         .map(|(attn, common)| {
-            let q8_attn = match attn {
-                AttentionWeights::Linear(gdn) => {
-                    Q8AttentionWeights::Linear(quantize_gdn_weights(gdn, cfg)?)
+            let q8_attn = match attn.view() {
+                AttentionView::Linear(gdn) => {
+                    Q8AttentionWeights::Linear(quantize_gdn_view(&gdn, cfg)?)
                 }
-                AttentionWeights::Full(full) => {
+                AttentionView::Full(full) => {
                     Q8AttentionWeights::Full(quantize_full_attn_weights(full, cfg)?)
                 }
             };
@@ -188,7 +187,7 @@ pub(crate) fn quantize_model_weights(
 /// caller-supplied or checkpoint-derived `GatedDeltaNetWeights` incompatible with `cfg`
 /// is rejected at ingress on both paths, not just one.
 pub(crate) fn validate_gdn_shapes(
-    w: &GatedDeltaNetWeights,
+    w: &GatedDeltaNetWeightsView<'_>,
     cfg: &Qwen35Config,
 ) -> Result<(), InferenceError> {
     let hidden = cfg.hidden_size;
@@ -314,25 +313,25 @@ pub(crate) fn validate_gdn_shapes(
         Q8_GDN_SOURCE,
         "a_log",
         &[w.a_log.len()],
-        &w.a_log,
+        w.a_log,
     ))?;
     validate_ingested_tensor(IngestedTensor::q8_source(
         Q8_GDN_SOURCE,
         "dt_bias",
         &[w.dt_bias.len()],
-        &w.dt_bias,
+        w.dt_bias,
     ))?;
     validate_ingested_tensor(IngestedTensor::q8_source(
         Q8_GDN_SOURCE,
         "conv1d_weight",
         &[w.conv1d_weight.len()],
-        &w.conv1d_weight,
+        w.conv1d_weight,
     ))?;
     validate_ingested_tensor(IngestedTensor::q8_source(
         Q8_GDN_SOURCE,
         "norm_weight",
         &[w.norm_weight.len()],
-        &w.norm_weight,
+        w.norm_weight,
     ))?;
 
     Ok(())
@@ -350,6 +349,13 @@ pub(crate) fn validate_gdn_shapes(
 /// finiteness is checked explicitly instead of falling out of per-row Q8 scale computation.
 pub fn quantize_gdn_weights(
     w: &GatedDeltaNetWeights,
+    cfg: &Qwen35Config,
+) -> Result<Q8GatedDeltaNetWeights, InferenceError> {
+    quantize_gdn_view(&w.view(), cfg)
+}
+
+fn quantize_gdn_view(
+    w: &GatedDeltaNetWeightsView<'_>,
     cfg: &Qwen35Config,
 ) -> Result<Q8GatedDeltaNetWeights, InferenceError> {
     // `validate_gdn_shapes` covers both the projection geometry and the finite-value
@@ -373,14 +379,14 @@ pub fn quantize_gdn_weights(
         "in_proj_z",
     )?;
     let in_proj_b = quantize_named_matrix(
-        &w.in_proj_b,
+        w.in_proj_b,
         w.in_proj_b_rows,
         w.in_proj_b_cols,
         Q8_GDN_SOURCE,
         "in_proj_b",
     )?;
     let in_proj_a = quantize_named_matrix(
-        &w.in_proj_a,
+        w.in_proj_a,
         w.in_proj_a_rows,
         w.in_proj_a_cols,
         Q8_GDN_SOURCE,
@@ -399,12 +405,12 @@ pub fn quantize_gdn_weights(
         in_proj_z,
         in_proj_b,
         in_proj_a,
-        a_log: w.a_log.clone(),
-        dt_bias: w.dt_bias.clone(),
-        conv1d_weight: w.conv1d_weight.clone(),
+        a_log: w.a_log.to_vec(),
+        dt_bias: w.dt_bias.to_vec(),
+        conv1d_weight: w.conv1d_weight.to_vec(),
         conv_dim: w.conv_dim,
         kernel_size: w.kernel_size,
-        norm_weight: w.norm_weight.clone(),
+        norm_weight: w.norm_weight.to_vec(),
         out_proj,
     })
 }

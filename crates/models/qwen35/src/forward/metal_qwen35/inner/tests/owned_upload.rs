@@ -100,7 +100,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
     for compact in [false, true] {
         let (config, mut weights) = option_scoring_fixture();
         if compact {
-            keep_bf16(&mut weights.embed_tokens);
+            keep_bf16(weights.embed_tokens.owned_mut());
         }
         let mut borrowed = MetalQwen35State::new(&weights, &config, 32).unwrap();
         assert!(borrowed.engine.embed_tokens.owned_words().is_none());
@@ -112,7 +112,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
         let edge = edge_logits(&mut borrowed);
         drop(borrowed);
         let allocation = |words: &Vec<u16>| (words.as_ptr(), words.len(), words.capacity());
-        let original = match &weights.embed_tokens {
+        let original = match weights.embed_tokens.owned_mut() {
             WeightMatrix::Bf16(words) => Some(allocation(words)),
             _ => None,
         };

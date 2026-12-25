@@ -23,7 +23,7 @@ use super::model::Qwen35Model;
 use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
 use crate::forward::batch_prefill::{PackedRowsScratch, PackedRowsShape, not_cancelled};
 use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_compute::forward::cpu::weight_matrix::WeightView;
 use lattice_compute::option_scoring::{
     OptionScores, check_letter_ids, option_scores_from_logits, token_log_prob,
 };
@@ -45,7 +45,7 @@ pub enum PrefillInput<'a> {
 /// the CPU kernels round differently depending on the number of rows in the product.
 fn project_readout_hidden(
     hidden: &[f32],
-    head: &WeightMatrix,
+    head: WeightView<'_>,
     vocab: usize,
     rows: &[u32],
     full: &mut [f32],
@@ -784,7 +784,7 @@ impl Qwen35Model {
         }
 
         let mut result = vec![vec![0.0; rows.len()]; slots.len()];
-        let head = self.weights.logits_weight();
+        let head = self.weights.logits_weight().view();
         for (hidden_state, logits) in captured.iter().zip(&mut result) {
             project_readout_hidden(
                 hidden_state,

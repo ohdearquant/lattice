@@ -209,6 +209,7 @@ fn diverse_model(boost: f32) -> (Qwen35Config, ModelWeights) {
                 .unwrap()
                 .iter_mut()
                 .for_each(|v| *v *= boost),
+            AttentionWeights::LinearMapped(_) => unreachable!("the fixture owns its weights"),
         }
         if let FeedForwardWeights::Dense(ffn) = &mut common.ffn {
             ffn.down_proj

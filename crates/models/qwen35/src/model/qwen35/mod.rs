@@ -114,10 +114,18 @@ pub(crate) use generation::REASONING_CLOSE_MARKER;
 pub(crate) use norm::qwen35_rms_norm;
 pub(crate) use sampling::sample_token;
 pub(crate) use weights::{
-    AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
+    AttentionView, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
     FullAttentionLayerWeights, MoeLayerWeights,
 };
 
+#[cfg(any(
+    test,
+    feature = "test-utils",
+    all(target_os = "macos", feature = "metal-gpu")
+))]
+pub(crate) use weights::AttentionWeights;
+#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+pub(crate) use weights::ModelMatrix;
 #[cfg(test)]
 pub(crate) use weights::{MoeRouter, RoutedExperts, SharedExpert};
 

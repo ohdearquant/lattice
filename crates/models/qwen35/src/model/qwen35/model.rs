@@ -1,7 +1,11 @@
 //! Qwen3.5 model type, safetensors loader, accessors, LoRA setter, train-backward weight accessors, and layer weight statistics.
-use super::loading::{WeightLoadReport, load_weights_with_store, validate_required_tensor_names};
-use super::weights::{AttentionWeights, FeedForwardWeights, ModelWeights};
-use lattice_arch::qwen35_config::Qwen35Config;
+use super::loading::{
+    WeightLoadReport, load_mapped_weights, load_weights_with_store, validate_required_tensor_names,
+};
+#[cfg(feature = "train-backward")]
+use super::weights::AttentionWeights;
+use super::weights::{AttentionView, FeedForwardWeights, ModelWeights};
+use lattice_arch::qwen35_config::{Qwen35Config, ValidatedQwen35Config};
 use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
 use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
@@ -125,6 +129,15 @@ fn compact_staging(cfg: &Qwen35Config, upload: Option<Q8Upload>) -> bool {
         && cfg.linear_value_head_dim == base.linear_value_head_dim
         && cfg.linear_conv_kernel_dim == base.linear_conv_kernel_dim
         && uses_q8(cfg)
+}
+
+fn check_max_positions(max_positions: Option<usize>) -> Result<(), InferenceError> {
+    if max_positions == Some(0) {
+        return Err(InferenceError::InvalidInput(
+            "max_positions must be at least 1".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 impl Qwen35Model {
@@ -269,12 +282,7 @@ impl Qwen35Model {
         upload: Option<Q8Upload>,
         load_tokenizer: impl FnOnce(&Path) -> Result<BpeTokenizer, InferenceError>,
     ) -> Result<Self, InferenceError> {
-        if options.max_positions == Some(0) {
-            return Err(InferenceError::InvalidInput(
-                "max_positions must be at least 1".to_owned(),
-            ));
-        }
-        let max_positions = options.max_positions;
+        check_max_positions(options.max_positions)?;
         let (mut source, metal) = open_weights(path, upload)?;
 
         // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
@@ -296,20 +304,64 @@ impl Qwen35Model {
         let config = validated_config.into_inner();
 
         let tokenizer = load_tokenizer(&path.join("tokenizer.json"))?;
+        Ok(Self::assemble(
+            config,
+            weights,
+            tokenizer,
+            options.max_positions,
+            load_report,
+        ))
+    }
 
+    /// Build a dense model whose large matrices are read in place from `file`'s mapping.
+    ///
+    /// The model keeps the mapping and not the parsed file. The mapping lasts as long as the
+    /// model, so the file's bytes must not change until the model is dropped, not only while
+    /// it loads. Scoring runs the arithmetic of [`CpuWeightStore::Bf16`] on the same values.
+    ///
+    /// # Errors
+    ///
+    /// Everything [`Self::from_safetensors_with_options`] returns for that store, and an error
+    /// naming the tensor when a large matrix cannot be read in place: it is never copied into
+    /// memory instead.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_mapped_safetensors(
+        mut file: SafetensorsFile,
+        config: ValidatedQwen35Config,
+        tokenizer: BpeTokenizer,
+        max_positions: Option<usize>,
+    ) -> Result<Self, InferenceError> {
+        check_max_positions(max_positions)?;
+        validate_required_tensor_names(&mut file, &config)?;
+        let (weights, load_report) = load_mapped_weights(&mut file, &config)?;
+        Ok(Self::assemble(
+            config.into_inner(),
+            weights,
+            tokenizer,
+            max_positions,
+            load_report,
+        ))
+    }
+
+    pub(super) fn assemble(
+        config: Qwen35Config,
+        weights: ModelWeights,
+        tokenizer: BpeTokenizer,
+        max_positions: Option<usize>,
+        load_report: WeightLoadReport,
+    ) -> Self {
         let rope = match max_positions {
             Some(max_positions) => cpu_rope_table_up_to(&config, max_positions),
             None => cpu_rope_table(&config),
         };
-
-        Ok(Self {
+        Self {
             config,
             weights,
             tokenizer,
             rope,
             lora: Box::new(lattice_compute::lora_hook::NoopLoraHook),
             load_report,
-        })
+        }
     }
 
     /// **Unstable**: how the load held each tensor it read, counted per declared dtype and
@@ -469,7 +521,7 @@ impl Qwen35Model {
         let (attn, common) = &self.weights.layers[layer];
         let full = match attn {
             AttentionWeights::Full(w) => w,
-            AttentionWeights::Linear(_) => return None,
+            AttentionWeights::Linear(_) | AttentionWeights::LinearMapped(_) => return None,
         };
         let dense = match &common.ffn {
             FeedForwardWeights::Dense(d) => d,
@@ -517,7 +569,7 @@ impl Qwen35Model {
         let (attn, common) = &self.weights.layers[layer];
         let gdn = match attn {
             AttentionWeights::Linear(w) => w,
-            AttentionWeights::Full(_) => return None,
+            AttentionWeights::LinearMapped(_) | AttentionWeights::Full(_) => return None,
         };
         if gdn.in_proj_qkv.is_bf16() || gdn.in_proj_z.is_bf16() || gdn.out_proj.is_bf16() {
             return None;
@@ -579,16 +631,16 @@ impl Qwen35Model {
                 v.push(stats("router_gate", &moe.router.gate));
             }
         }
-        match attn {
-            AttentionWeights::Linear(w) => {
+        match attn.view() {
+            AttentionView::Linear(w) => {
                 v.push(stats("in_proj_qkv", &w.in_proj_qkv.to_f32()));
                 v.push(stats("in_proj_z", &w.in_proj_z.to_f32()));
-                v.push(stats("a_log", &w.a_log));
-                v.push(stats("dt_bias", &w.dt_bias));
-                v.push(stats("conv1d", &w.conv1d_weight));
-                v.push(stats("norm", &w.norm_weight));
+                v.push(stats("a_log", w.a_log));
+                v.push(stats("dt_bias", w.dt_bias));
+                v.push(stats("conv1d", w.conv1d_weight));
+                v.push(stats("norm", w.norm_weight));
             }
-            AttentionWeights::Full(w) => {
+            AttentionView::Full(w) => {
                 v.push(stats("q_proj", &w.q_proj.to_f32()));
                 v.push(stats("k_proj", &w.k_proj.to_f32()));
                 v.push(stats("o_proj", &w.o_proj.to_f32()));

@@ -685,7 +685,7 @@ fn gdn_layer_weights_is_none_when_a_gdn_projection_or_ffn_matrix_is_bf16() {
             0 => &mut gdn.in_proj_qkv,
             1 => &mut gdn.in_proj_z,
             2 => &mut gdn.out_proj,
-            _ => &mut dense.gate_proj,
+            _ => dense.gate_proj.owned_mut(),
         };
         let bits = matrix
             .to_f32()

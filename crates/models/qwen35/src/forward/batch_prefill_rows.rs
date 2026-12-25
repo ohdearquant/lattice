@@ -10,9 +10,9 @@
 //! row's own keys. No row reads another row's positions.
 
 use super::{PhaseLayout, PrefillScratch, checked_prefill_product, gdn_scan, prefill_shape_error};
-use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeights};
+use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeightsView};
 use crate::model::qwen35::{
-    AttentionWeights, FullAttentionLayerWeights, KvCache, Qwen35Model, qwen35_rms_norm,
+    AttentionView, FullAttentionLayerWeights, KvCache, Qwen35Model, qwen35_rms_norm,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_compute::lora_hook::LoraHook;
@@ -338,10 +338,10 @@ impl Qwen35Model {
             }
             let (attn_weights, common) = &self.weights.layers[layer_i];
             self.attention_input_norm(common, scratch, tokens);
-            match attn_weights {
-                AttentionWeights::Linear(gdn_w) => {
+            match attn_weights.view() {
+                AttentionView::Linear(gdn_w) => {
                     self.rows_linear_attention_layer(
-                        gdn_w,
+                        &gdn_w,
                         &gdn_states[linear_idx],
                         row_state,
                         scratch,
@@ -351,7 +351,7 @@ impl Qwen35Model {
                     );
                     linear_idx += 1;
                 }
-                AttentionWeights::Full(full_w) => {
+                AttentionView::Full(full_w) => {
                     self.rows_full_attention_layer(
                         full_w,
                         (&kv_cache.k[full_idx], &kv_cache.v[full_idx]),
@@ -393,7 +393,7 @@ impl Qwen35Model {
     /// then each row's recurrence from a copy of the layer's prefix state.
     fn rows_linear_attention_layer(
         &self,
-        weights: &GatedDeltaNetWeights,
+        weights: &GatedDeltaNetWeightsView<'_>,
         prefix_state: &GatedDeltaNetState,
         row_state: &mut Option<GatedDeltaNetState>,
         scratch: &mut PrefillScratch,
@@ -742,7 +742,7 @@ mod tests {
         cfg.max_position_embeddings = 8192;
         let model = build_random_model(cfg.clone(), 0x5ca1);
         let (states, _) = prefix_state(&model, &[1, 4, 9, 16, 25]);
-        let AttentionWeights::Linear(weights) = &model.weights.layers[0].0 else {
+        let AttentionView::Linear(weights) = &model.weights.layers[0].0.view() else {
             panic!("expected linear attention");
         };
         let lora = model.lora.as_ref();

@@ -11,14 +11,14 @@
 //! `apply_lora_rows` so active adapter deltas reach every token's projection
 //! output before downstream processing, while inactive projections skip the row loop.
 
-use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeights, sigmoid, softplus};
+use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeightsView, sigmoid, softplus};
 #[cfg(any(test, feature = "serving-support"))]
 use crate::model::qwen35::ScoringPrefix;
 use crate::model::qwen35::moe::{
     expert_weights, renormalize, router_softmax, select_top_k_of, shared_expert_gate,
 };
 use crate::model::qwen35::{
-    AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
+    AttentionView, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
     FullAttentionLayerWeights, KvCache, MoeLayerWeights, Qwen35Model, qwen35_rms_norm, resize,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
@@ -499,8 +499,8 @@ impl Qwen35Model {
             self.attention_input_norm(common, scratch, seq_len);
 
             // Batched attention / recurrent prefill.
-            match attn_weights {
-                AttentionWeights::Linear(gdn_w) => {
+            match attn_weights.view() {
+                AttentionView::Linear(gdn_w) => {
                     // An independent score has no later token that can read a finished layer.
                     let state = if kv_cache.is_none() && linear_idx != 0 {
                         gdn_states[0].reset();
@@ -509,11 +509,11 @@ impl Qwen35Model {
                         &mut gdn_states[linear_idx]
                     };
                     self.prefill_linear_attention_layer(
-                        gdn_w, state, scratch, seq_len, lora, layer_i,
+                        &gdn_w, state, scratch, seq_len, lora, layer_i,
                     );
                     linear_idx += 1;
                 }
-                AttentionWeights::Full(full_w) => {
+                AttentionView::Full(full_w) => {
                     self.prefill_full_attention_layer(
                         full_w,
                         full_idx,
@@ -1017,7 +1017,7 @@ impl Qwen35Model {
     /// recurrence of [`gdn_scan`] over prompt positions.
     fn prefill_linear_attention_layer(
         &self,
-        weights: &GatedDeltaNetWeights,
+        weights: &GatedDeltaNetWeightsView<'_>,
         state: &mut GatedDeltaNetState,
         scratch: &mut PrefillScratch,
         seq_len: usize,
@@ -1085,7 +1085,7 @@ impl Qwen35Model {
     /// layer, with the sigmoid applied to beta.
     fn linear_attention_project(
         &self,
-        weights: &GatedDeltaNetWeights,
+        weights: &GatedDeltaNetWeightsView<'_>,
         hidden_rows: &[f32],
         phase: &mut GdnPhase<'_>,
         bf16: &mut Bf16MatmulScratch,
@@ -1136,7 +1136,7 @@ impl Qwen35Model {
         );
         matmul_bt(
             hidden_rows,
-            &weights.in_proj_b,
+            weights.in_proj_b,
             &mut phase.gdn_beta_batch[..rows * value_heads],
             rows,
             hidden,
@@ -1153,7 +1153,7 @@ impl Qwen35Model {
         );
         matmul_bt(
             hidden_rows,
-            &weights.in_proj_a,
+            weights.in_proj_a,
             &mut phase.gdn_alpha_batch[..rows * value_heads],
             rows,
             hidden,
@@ -1178,7 +1178,7 @@ impl Qwen35Model {
     /// The output projection of `rows` token-major GatedDeltaNet scan rows.
     fn linear_attention_output(
         &self,
-        weights: &GatedDeltaNetWeights,
+        weights: &GatedDeltaNetWeightsView<'_>,
         scan_out: &[f32],
         attn_out: &mut [f32],
         bf16: &mut Bf16MatmulScratch,
@@ -1744,8 +1744,8 @@ mod scratch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::attention::gdn::require_qwen35_gdn_geometry;
-    use crate::model::qwen35::{ForwardScratch, ModelWeights};
+    use crate::attention::gdn::{GatedDeltaNetWeights, require_qwen35_gdn_geometry};
+    use crate::model::qwen35::{AttentionWeights, ForwardScratch, ModelWeights};
     use lattice_arch::qwen35_config::LayerType;
     use lattice_compute::lora_hook::LoraHook;
     use lattice_tokenizer::bpe::BpeTokenizer;
@@ -2063,6 +2063,7 @@ mod tests {
                     weights.out_proj.as_f32_mut().unwrap().fill(0.0)
                 }
                 AttentionWeights::Full(weights) => weights.o_proj.as_f32_mut().unwrap().fill(0.0),
+                AttentionWeights::LinearMapped(_) => unreachable!("the fixture owns its weights"),
             }
             let FeedForwardWeights::Dense(weights) = &mut common.ffn else {
                 panic!("fixture uses dense FFNs")
