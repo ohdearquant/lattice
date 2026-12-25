@@ -109,6 +109,9 @@ struct BpeInner {
     /// The file declares NFC normalization, applied to the text between added tokens
     /// before pre-tokenization.
     nfc: bool,
+    /// `merges.txt` lists a pair starting with `#`. Such pairs were once read as comments, so the
+    /// embedding identity reports them.
+    hash_merges: bool,
     cache: ThreadSafeLruCache<String, Vec<u32>>,
     newline_boundary: OnceLock<Arc<[bool]>>,
 }
@@ -221,7 +224,11 @@ impl BpeTokenizer {
             VocabFormat::Json => json_object_to_vocab(&parse_json(vocab_text)?)?,
             VocabFormat::Text => vocab_txt_to_map(vocab_text),
         };
-        Self::from_vocab_and_merges(vocab, parse_merges_txt(merges_text))
+        let merges = parse_merges_txt(merges_text);
+        let hash_merges = merges.iter().any(|(left, _)| left.starts_with('#'));
+        let mut tokenizer = Self::from_vocab_and_merges(vocab, merges)?;
+        loading_inner(&mut tokenizer)?.hash_merges = hash_merges;
+        Ok(tokenizer)
     }
 
     /// **Unstable**: load from plain vocab.txt + merges.txt.
@@ -508,6 +515,7 @@ impl BpeTokenizer {
             // the hand-rolled fallback.
             pre_tokenize_mode: PreTokenizeMode::Gpt4Regex,
             nfc: false,
+            hash_merges: false,
             cache: ThreadSafeLruCache::new(cache_capacity),
             newline_boundary: OnceLock::new(),
         };
@@ -1186,6 +1194,10 @@ impl Tokenizer for BpeTokenizer {
         if self.inner.nfc {
             settings.push(("normalizer".into(), V::String("nfc".into())));
         }
+        // Reported only when present, so a tokenizer whose ids did not change keeps its identity.
+        if self.inner.hash_merges {
+            settings.push(("hash_merges".into(), V::Boolean(true)));
+        }
         report_tokens(&mut settings, "special", &self.inner.special_tokens);
         // Reported only when declared, so a tokenizer whose ids did not change keeps its identity.
         if !self.inner.normalized_tokens.is_empty() {
@@ -1281,12 +1293,11 @@ fn validate_bpe_model_fields(root: &JsonValue) -> Result<(), InferenceError> {
 fn parse_merges_txt(text: &str) -> Vec<(String, String)> {
     let mut merges = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
         let mut parts = line.split_whitespace();
         let Some(left) = parts.next() else { continue };
+        if merges.is_empty() && left.starts_with("#version") {
+            continue;
+        }
         let Some(right) = parts.next() else { continue };
         merges.push((left.to_string(), right.to_string()));
     }

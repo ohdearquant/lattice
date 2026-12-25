@@ -224,6 +224,7 @@ UTF-8 spelling order.
 | `k.present`                           | 0   | Token ID present                                             |
 | `k.value`                             | 1   | ID only when present                                         |
 | `normalizer`                          | 3   | `nfc` only when enabled                                      |
+| `hash_merges`                         | 0   | `true` only when `merges.txt` lists a pair starting with `#` |
 | `g.count`                             | 1   | Group size                                                   |
 | `g.i.text`                            | 3   | Token spelling                                               |
 | `g.i.id`                              | 1   | Corresponding token ID                                       |
@@ -422,6 +423,7 @@ loaded tokenizer's `embedding_settings()`, refreshed after a cap change.
 | `continuing_subword_prefix`                                                    | 3       | WordPiece continuation prefix when different from `##`                                                                                                               |
 | `add_bos`, `add_eos`                                                           | 0       | BPE or Unigram insertion flags                                                                                                                                       |
 | `ignore_merges`                                                                | 0       | BPE merge switch                                                                                                                                                     |
+| `hash_merges`                                                                  | 0       | `true` only when a BPE `merges.txt` lists a pair starting with `#`                                                                                                   |
 | `pretokenizer`, `normalizer`                                                   | 3       | BPE split program (`gpt4-regex` or `regex:` and the pattern), plus `nfc` only when active                                                                            |
 | `min_score`                                                                    | 5       | Unigram minimum score                                                                                                                                                |
 | `dummy_prefix`, `remove_extra_whitespaces`, `escape_whitespaces`               | 0       | Unigram preprocessing flags                                                                                                                                          |

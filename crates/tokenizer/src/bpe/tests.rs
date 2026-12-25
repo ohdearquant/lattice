@@ -2053,3 +2053,31 @@ fn letter_and_mark_tests_match_the_regex_classes_on_every_scalar_value() {
         "{letters} letters and {marks} marks: the classes read as nearly empty"
     );
 }
+
+#[test]
+fn merges_txt_preserves_hash_pairs_with_and_without_a_version_header() {
+    let vocab = r###"{"#":0,"##":1,"!":2,"!!":3}"###;
+    for merges in ["#version: 0.2\n# #\n! !\n", "# #\n! !\n"] {
+        let tokenizer = BpeTokenizer::from_vocab_texts(vocab, merges, VocabFormat::Json).unwrap();
+        assert_eq!(tokenizer.tokenize_to_ids("!!"), vec![3]);
+        assert_eq!(tokenizer.tokenize_to_ids("##"), vec![1]);
+        assert_eq!(parse_merges_txt(merges).len(), 2);
+        assert!(tokenizer.embedding_settings().unwrap().contains(&(
+            "hash_merges".into(),
+            crate::common::TokenizerPolicyValue::Boolean(true),
+        )));
+    }
+}
+
+#[test]
+fn merges_txt_without_hash_pairs_keeps_its_embedding_settings() {
+    let tokenizer = BpeTokenizer::from_vocab_texts(
+        r#"{"!":0,"!!":1}"#,
+        "#version: 0.2\n! !\n",
+        VocabFormat::Json,
+    )
+    .unwrap();
+    assert_eq!(tokenizer.tokenize_to_ids("!!"), vec![1]);
+    let settings = tokenizer.embedding_settings().unwrap();
+    assert!(settings.iter().all(|(key, _)| key != "hash_merges"));
+}
