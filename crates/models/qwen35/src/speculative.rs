@@ -2532,7 +2532,8 @@ fn verify_proposals(
         }
 
         // Bonus token after full acceptance: argmax of the position-after-last-draft
-        // target distribution.
+        // target distribution. `n >= 1` here: an empty draft returned above, before any
+        // row was read.
         if !had_rejection {
             bonus_token = Some(argmax(&target_logits[n - 1]) as u32);
         }
@@ -2598,7 +2599,8 @@ fn verify_proposals(
     }
 
     // If all draft tokens were accepted, sample one bonus token from the target
-    // distribution at the position *after* the last accepted token.
+    // distribution at the position *after* the last accepted token. `n >= 1` here: an
+    // empty draft returned above, before any row was read.
     let bonus_token = if had_rejection {
         rejection_bonus
     } else {
