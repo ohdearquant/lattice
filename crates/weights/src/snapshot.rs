@@ -183,6 +183,8 @@ impl Root {
 
     fn acquire(&self) -> io::Result<File> {
         let file = checked(&self.path.join("root.lock"), Some(0o600), self.owner)?;
+        // An inode number is given out again only after nobody has the file open. A replaced
+        // lock that still matches is therefore one nobody was holding.
         if directory(&self.path, self.owner)? != self.dir || id(&file.metadata()?) != self.lock {
             return Err(io::Error::other("snapshot root or lock replaced"));
         }

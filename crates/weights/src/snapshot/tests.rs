@@ -603,12 +603,15 @@ fn the_directory_is_made_once_and_stays_private() -> io::Result<()> {
     );
     assert_eq!(count(&dir)?, 1);
 
+    // While it is held, the new file cannot be given the first one's inode number.
+    let first = made.0.acquire()?;
     fs::remove_file(&lock)?;
     drop(create(&lock)?);
     assert!(
         made.0.acquire().is_err(),
         "a replaced lock orders nobody who holds the first one"
     );
+    drop(first);
     Ok(())
 }
 
