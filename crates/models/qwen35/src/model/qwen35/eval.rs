@@ -510,6 +510,9 @@ impl Qwen35Model {
         max_batch_bytes: usize,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<OptionScores>>, InferenceError> {
+        if rows.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let suffixes = rows
             .iter()
             .map(|(prompt_ids, letter_ids)| {

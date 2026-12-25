@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::forward::batch_prefill::{
-    packed_rows_working_set, take_scoring_batches, take_scoring_capacities,
+    packed_rows_working_set, take_scoring_batches, take_scoring_buffer_sets,
+    take_scoring_capacities,
 };
 
 /// The option positions ordered by logit, highest first.
@@ -183,7 +184,9 @@ fn batches_of_a_request_share_one_set_of_buffers_and_keep_every_bit() {
         }
     }
 
+    take_scoring_buffer_sets();
     let shared = score_with_budget(&model, &prefix, &rows, 1, &[1; 6]);
+    assert_eq!(take_scoring_buffer_sets(), 1);
     assert_eq!(take_scoring_capacities(), [largest; 6]);
     for (row, (got, want)) in shared.iter().zip(&own).enumerate() {
         assert_eq!(logit_bits(got), logit_bits(want), "row {row}");
@@ -193,7 +196,19 @@ fn batches_of_a_request_share_one_set_of_buffers_and_keep_every_bit() {
     let cached = prefix.kv_cache.seq_len;
     let two = packed_rows_working_set(&model.config, cached, &[7, 23]).expect("two rows");
     score_with_budget(&model, &prefix, &rows, two, &[2, 1, 1, 2]);
+    assert_eq!(take_scoring_buffer_sets(), 1);
     assert_eq!(take_scoring_capacities(), [largest; 4]);
+}
+
+#[test]
+fn a_request_without_rows_scores_nothing_and_makes_no_buffers() {
+    let model = build_model(test_config(), 0x0A71_0C37);
+    let (state, _, _) = rows_after_state(0x5EED_0C37, &[]);
+    let prefix = model.prefill_scoring_prefix(&state).expect("prefix");
+
+    take_scoring_buffer_sets();
+    assert!(score_with_budget(&model, &prefix, &[], usize::MAX, &[]).is_empty());
+    assert_eq!(take_scoring_buffer_sets(), 0);
 }
 
 #[test]

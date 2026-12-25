@@ -149,6 +149,12 @@ pub(crate) fn take_scoring_capacities() -> Vec<[usize; 5]> {
     tests::CAPACITIES.take()
 }
 
+/// Buffer sets made for prefix batches since this thread's last observation.
+#[cfg(test)]
+pub(crate) fn take_scoring_buffer_sets() -> usize {
+    tests::BUFFER_SETS.take()
+}
+
 /// One full-attention layer's keys, or values, for the prefix and a row of `longest` tokens.
 fn row_kv_len(kv_dim: usize, cached_len: usize, longest: usize) -> Result<usize, InferenceError> {
     checked_prefill_product(
@@ -176,6 +182,8 @@ pub(crate) struct PackedRowsScratch {
 impl PackedRowsScratch {
     /// Empty buffers, sized by the first batch that runs in them.
     fn new(cfg: &Qwen35Config) -> Self {
+        #[cfg(test)]
+        tests::BUFFER_SETS.set(tests::BUFFER_SETS.get() + 1);
         Self {
             prefill: PrefillScratch::new(cfg),
             row_k: Vec::new(),
@@ -546,9 +554,10 @@ mod tests {
     use super::super::tests::{build_random_model, tiny_test_config};
     use super::*;
     use crate::attention::gdn::require_qwen35_gdn_geometry;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
+        pub(crate) static BUFFER_SETS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static BATCHES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         pub(crate) static CAPACITIES: RefCell<Vec<[usize; 5]>> =
             const { RefCell::new(Vec::new()) };

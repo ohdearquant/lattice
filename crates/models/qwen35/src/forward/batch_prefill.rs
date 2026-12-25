@@ -40,7 +40,8 @@ mod packed_rows;
 pub(crate) use packed_rows::{PackedRowsScratch, PackedRowsShape};
 #[cfg(test)]
 pub(crate) use packed_rows::{
-    packed_rows_working_set, take_scoring_batches, take_scoring_capacities,
+    packed_rows_working_set, take_scoring_batches, take_scoring_buffer_sets,
+    take_scoring_capacities,
 };
 
 #[cfg(test)]
