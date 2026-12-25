@@ -15,14 +15,15 @@
 //! - Logits projection (lm_head): Q8_0 NEON (vocab x hidden is the largest single matmul)
 
 use crate::attention::gdn::{
-    GatedDeltaNetState, GatedDeltaNetWeights, gated_rms_norm, l2_normalize_vec, sigmoid, softplus,
+    GatedDeltaNetState, GatedDeltaNetWeightsView, gated_rms_norm, l2_normalize_vec, sigmoid,
+    softplus,
 };
 use crate::attention::gdn_fused::GatedDeltaNetFusedScratch;
 use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace};
 use crate::forward::neon::{matmul_q8_neon_into, pack_weights_q8};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::{
-    AttentionWeights, CommonLayerWeights, FeedForwardWeights, ForwardScratch,
+    AttentionView, CommonLayerWeights, FeedForwardWeights, ForwardScratch,
     FullAttentionLayerWeights, KvCache, ModelWeights, qwen35_rms_norm, resize,
 };
 use crate::weights::q8_weights::{validate_cfg_len, validate_gdn_shapes};
@@ -176,7 +177,7 @@ pub struct Q8NeonModel {
 /// so this NEON path cannot reach `pack_weights_q8` with checkpoint- or caller-supplied
 /// geometry that disagrees with the runtime config.
 fn pack_gdn_weights(
-    w: &GatedDeltaNetWeights,
+    w: &GatedDeltaNetWeightsView<'_>,
     cfg: &Qwen35Config,
 ) -> Result<Q8NeonGdnWeights, InferenceError> {
     validate_gdn_shapes(w, cfg)?;
@@ -198,11 +199,11 @@ fn pack_gdn_weights(
         in_proj_z_rows: w.in_proj_z_rows,
         in_proj_z_cols: w.in_proj_z_cols,
 
-        in_proj_b_packed: pack_weights_q8(&w.in_proj_b, w.in_proj_b_rows, w.in_proj_b_cols)?,
+        in_proj_b_packed: pack_weights_q8(w.in_proj_b, w.in_proj_b_rows, w.in_proj_b_cols)?,
         in_proj_b_rows: w.in_proj_b_rows,
         in_proj_b_cols: w.in_proj_b_cols,
 
-        in_proj_a_packed: pack_weights_q8(&w.in_proj_a, w.in_proj_a_rows, w.in_proj_a_cols)?,
+        in_proj_a_packed: pack_weights_q8(w.in_proj_a, w.in_proj_a_rows, w.in_proj_a_cols)?,
         in_proj_a_rows: w.in_proj_a_rows,
         in_proj_a_cols: w.in_proj_a_cols,
 
@@ -210,12 +211,12 @@ fn pack_gdn_weights(
         out_proj_rows: w.out_proj_rows,
         out_proj_cols: w.out_proj_cols,
 
-        a_log: w.a_log.clone(),
-        dt_bias: w.dt_bias.clone(),
-        conv1d_weight: w.conv1d_weight.clone(),
+        a_log: w.a_log.to_vec(),
+        dt_bias: w.dt_bias.to_vec(),
+        conv1d_weight: w.conv1d_weight.to_vec(),
         conv_dim: w.conv_dim,
         kernel_size: w.kernel_size,
-        norm_weight: w.norm_weight.clone(),
+        norm_weight: w.norm_weight.to_vec(),
     })
 }
 
@@ -378,11 +379,11 @@ pub fn quantize_model(
         .layers
         .iter()
         .map(|(attn, common)| {
-            let q8_attn = match attn {
-                AttentionWeights::Linear(gdn_w) => {
-                    Q8NeonAttentionWeights::Linear(pack_gdn_weights(gdn_w, cfg)?)
+            let q8_attn = match attn.view() {
+                AttentionView::Linear(gdn_w) => {
+                    Q8NeonAttentionWeights::Linear(pack_gdn_weights(&gdn_w, cfg)?)
                 }
-                AttentionWeights::Full(full_w) => {
+                AttentionView::Full(full_w) => {
                     Q8NeonAttentionWeights::Full(pack_full_attn_weights(full_w, cfg)?)
                 }
             };

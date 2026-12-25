@@ -1,8 +1,8 @@
 //! Qwen3.5 shape-checked owned tensor loading, required-tensor validation, layer-specific weight loaders, and `load_weights`.
 use super::weights::{
     AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
-    FullAttentionLayerWeights, ModelWeights, MoeLayerWeights, MoeRouter, RoutedExperts,
-    SharedExpert,
+    FullAttentionLayerWeights, MappedLinearWeights, ModelMatrix, ModelWeights, MoeLayerWeights,
+    MoeRouter, RoutedExperts, SharedExpert,
 };
 use crate::attention::gdn::GatedDeltaNetWeights;
 use lattice_arch::qwen35_config::{Qwen35Config, ValidatedQwen35Config};
@@ -13,8 +13,12 @@ use lattice_arch::qwen35_tensors::{
 };
 use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
 use lattice_inference_core::InferenceError;
+use lattice_weights::__internal::MappedBf16;
 use lattice_weights::{Bf16Bits, TensorSource};
 use std::collections::BTreeMap;
+
+mod mapped;
+pub(super) use mapped::load_mapped_weights;
 
 fn source_tensor_prefix<T: TensorSource + ?Sized>(
     source: &mut T,
@@ -112,7 +116,8 @@ fn load_matrix_checked<T: TensorSource + ?Sized>(
     Ok(load_owned_tensor_checked(source, name, expected)?.into())
 }
 
-/// The tensors below each layer prefix that a dense load reads through [`load_matrix_checked`].
+/// The tensors below each layer prefix that a dense load reads through
+/// [`RecordingSource::matrix`].
 const BF16_STORE_LAYER_MATRICES: [&str; 10] = [
     "self_attn.q_proj.weight",
     "self_attn.k_proj.weight",
@@ -159,6 +164,7 @@ pub fn bf16_store_holds_as_bits(name: &str) -> bool {
 pub struct WeightLoadReport {
     store: CpuWeightStore,
     counts: BTreeMap<(String, CpuWeightStore), usize>,
+    mapped: Option<mapped::MappedBacking>,
 }
 
 impl WeightLoadReport {
@@ -166,6 +172,7 @@ impl WeightLoadReport {
         Self {
             store,
             counts: BTreeMap::new(),
+            mapped: None,
         }
     }
 
@@ -211,14 +218,35 @@ impl std::fmt::Display for WeightLoadReport {
         if self.store == CpuWeightStore::Bf16 && self.held_as(CpuWeightStore::Bf16) == 0 {
             f.write_str("; the checkpoint stores no matrix as BF16, so every matrix stays f32")?;
         }
+        if let Some(mapped) = &self.mapped {
+            write!(f, "; {mapped}")?;
+        }
         Ok(())
     }
 }
 
+/// Holds one BF16 matrix of a source in place, or fails.
+type MapMatrix<T> = fn(&T, &str, [usize; 2]) -> Result<MappedBf16, InferenceError>;
+
 /// A [`TensorSource`] that counts each tensor read through it into a [`WeightLoadReport`].
 struct RecordingSource<'a, T: ?Sized> {
     inner: &'a mut T,
+    /// Set to read every large matrix in place instead of loading it into the report's store.
+    map: Option<MapMatrix<T>>,
     report: WeightLoadReport,
+}
+
+impl<T: TensorSource + ?Sized> RecordingSource<'_, T> {
+    fn matrix(&mut self, name: &str, shape: [usize; 2]) -> Result<ModelMatrix, InferenceError> {
+        let Some(map) = self.map else {
+            let store = self.report.store;
+            return load_matrix_checked(self, name, &shape, store).map(ModelMatrix::Owned);
+        };
+        let matrix = map(self.inner, name, shape)?;
+        let dtype = self.inner.tensor_dtype(name)?;
+        self.report.record(dtype, CpuWeightStore::Bf16);
+        Ok(ModelMatrix::Mapped(matrix))
+    }
 }
 
 impl<T: TensorSource + ?Sized> TensorSource for RecordingSource<'_, T> {
@@ -406,34 +434,18 @@ fn load_moe_ffn_weights<T: TensorSource + ?Sized>(
 }
 
 fn load_dense_ffn_weights<T: TensorSource + ?Sized>(
-    source: &mut T,
+    source: &mut RecordingSource<'_, T>,
     cfg: &Qwen35Config,
     prefix: &str,
-    store: CpuWeightStore,
 ) -> Result<FeedForwardWeights, InferenceError> {
     let hidden = cfg.hidden_size;
     let inter = cfg.intermediate_size;
     // Checked against the declared safetensors axis shape (not just the flattened
     // element count) so a transposed tensor with the same element count — which would
     // otherwise be silently reinterpreted as row-major — is rejected here.
-    let gp = load_matrix_checked(
-        source,
-        &format!("{prefix}.mlp.gate_proj.weight"),
-        &[inter, hidden],
-        store,
-    )?;
-    let up = load_matrix_checked(
-        source,
-        &format!("{prefix}.mlp.up_proj.weight"),
-        &[inter, hidden],
-        store,
-    )?;
-    let dp = load_matrix_checked(
-        source,
-        &format!("{prefix}.mlp.down_proj.weight"),
-        &[hidden, inter],
-        store,
-    )?;
+    let gp = source.matrix(&format!("{prefix}.mlp.gate_proj.weight"), [inter, hidden])?;
+    let up = source.matrix(&format!("{prefix}.mlp.up_proj.weight"), [inter, hidden])?;
+    let dp = source.matrix(&format!("{prefix}.mlp.down_proj.weight"), [hidden, inter])?;
     Ok(FeedForwardWeights::Dense(DenseFfnWeights {
         gate_proj: gp,
         up_proj: up,
@@ -442,10 +454,9 @@ fn load_dense_ffn_weights<T: TensorSource + ?Sized>(
 }
 
 fn load_full_attention_weights<T: TensorSource + ?Sized>(
-    source: &mut T,
+    source: &mut RecordingSource<'_, T>,
     cfg: &Qwen35Config,
     prefix: &str,
-    store: CpuWeightStore,
 ) -> Result<AttentionWeights, InferenceError> {
     let hidden = cfg.hidden_size;
     let head_dim = cfg.head_dim;
@@ -455,29 +466,21 @@ fn load_full_attention_weights<T: TensorSource + ?Sized>(
         q_dim,
         "full attention q_proj row count (2 * q_dim, fused sigmoid gate)",
     )?;
-    let qw = load_matrix_checked(
-        source,
+    let qw = source.matrix(
         &format!("{prefix}.self_attn.q_proj.weight"),
-        &[doubled_q_dim, hidden],
-        store,
+        [doubled_q_dim, hidden],
     )?;
-    let kw = load_matrix_checked(
-        source,
+    let kw = source.matrix(
         &format!("{prefix}.self_attn.k_proj.weight"),
-        &[kv_dim, hidden],
-        store,
+        [kv_dim, hidden],
     )?;
-    let vw = load_matrix_checked(
-        source,
+    let vw = source.matrix(
         &format!("{prefix}.self_attn.v_proj.weight"),
-        &[kv_dim, hidden],
-        store,
+        [kv_dim, hidden],
     )?;
-    let ow = load_matrix_checked(
-        source,
+    let ow = source.matrix(
         &format!("{prefix}.self_attn.o_proj.weight"),
-        &[hidden, q_dim],
-        store,
+        [hidden, q_dim],
     )?;
     let qn = load_owned_tensor_checked(
         source,
@@ -500,10 +503,9 @@ fn load_full_attention_weights<T: TensorSource + ?Sized>(
 }
 
 fn load_linear_attention_weights<T: TensorSource + ?Sized>(
-    source: &mut T,
+    source: &mut RecordingSource<'_, T>,
     cfg: &Qwen35Config,
     prefix: &str,
-    store: CpuWeightStore,
 ) -> Result<AttentionWeights, InferenceError> {
     let hidden = cfg.hidden_size;
     let qkv_dim = checked_linear_qkv_dim(cfg)?;
@@ -514,17 +516,13 @@ fn load_linear_attention_weights<T: TensorSource + ?Sized>(
     // Checked against the declared safetensors axis shape (not just the flattened
     // element count) so a transposed tensor with the same element count — which would
     // otherwise be silently reinterpreted as row-major — is rejected here.
-    let qkv = load_matrix_checked(
-        source,
+    let qkv = source.matrix(
         &format!("{prefix}.linear_attn.in_proj_qkv.weight"),
-        &[qkv_dim, hidden],
-        store,
+        [qkv_dim, hidden],
     )?;
-    let z = load_matrix_checked(
-        source,
+    let z = source.matrix(
         &format!("{prefix}.linear_attn.in_proj_z.weight"),
-        &[output_dim, hidden],
-        store,
+        [output_dim, hidden],
     )?;
     let b = load_owned_tensor_checked(
         source,
@@ -558,14 +556,38 @@ fn load_linear_attention_weights<T: TensorSource + ?Sized>(
         &format!("{prefix}.linear_attn.norm.weight"),
         &[value_dim],
     )?;
-    let op = load_matrix_checked(
-        source,
+    let op = source.matrix(
         &format!("{prefix}.linear_attn.out_proj.weight"),
-        &[hidden, output_dim],
-        store,
+        [hidden, output_dim],
     )?;
 
     // conv1d.weight is [conv_dim, 1, kernel_size] — reshape to [conv_dim, kernel_size]
+    let (qkv, z, op) = match (qkv, z, op) {
+        (ModelMatrix::Owned(qkv), ModelMatrix::Owned(z), ModelMatrix::Owned(op)) => (qkv, z, op),
+        (ModelMatrix::Mapped(qkv), ModelMatrix::Mapped(z), ModelMatrix::Mapped(op)) => {
+            return Ok(AttentionWeights::LinearMapped(MappedLinearWeights {
+                in_proj_qkv: qkv,
+                in_proj_z: z,
+                out_proj: op,
+                in_proj_b: b,
+                in_proj_a: a,
+                a_log: alog,
+                dt_bias: dtb,
+                conv1d_weight: cw,
+                norm_weight: nw,
+                hidden,
+                qkv_dim,
+                output_dim,
+                value_heads,
+                kernel_size,
+            }));
+        }
+        _ => {
+            return Err(InferenceError::Inference(format!(
+                "{prefix}.linear_attn holds only some of its projections in memory"
+            )));
+        }
+    };
     Ok(AttentionWeights::Linear(GatedDeltaNetWeights {
         in_proj_qkv: qkv,
         in_proj_qkv_rows: qkv_dim,
@@ -601,7 +623,7 @@ fn load_linear_attention_weights<T: TensorSource + ?Sized>(
 /// See the CLASS C ingress table in the PR body.
 ///
 /// `store` decides how the projection, feed-forward, embedding and head matrices are held
-/// ([`load_matrix_checked`]); the returned report counts every tensor read by its declared
+/// ([`RecordingSource::matrix`]); the returned report counts every tensor read by its declared
 /// dtype and its store. A MoE checkpoint refuses [`CpuWeightStore::Bf16`] before any tensor
 /// is read: that store has not been measured on the MoE path.
 pub(super) fn load_weights_with_store<T: TensorSource + ?Sized>(
@@ -609,20 +631,28 @@ pub(super) fn load_weights_with_store<T: TensorSource + ?Sized>(
     validated_cfg: &ValidatedQwen35Config,
     store: CpuWeightStore,
 ) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
+    let source = RecordingSource {
+        inner: source,
+        map: None,
+        report: WeightLoadReport::new(store),
+    };
+    load_recorded(source, validated_cfg)
+}
+
+fn load_recorded<T: TensorSource + ?Sized>(
+    mut source: RecordingSource<'_, T>,
+    validated_cfg: &ValidatedQwen35Config,
+) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
     let cfg: &Qwen35Config = validated_cfg;
-    if store == CpuWeightStore::Bf16 && cfg.is_moe() {
+    if source.report.store == CpuWeightStore::Bf16 && cfg.is_moe() {
         return Err(InferenceError::InvalidInput(
             "the bf16 CPU weight store is not measured for mixture-of-experts checkpoints; \
              load this checkpoint with the f32 store"
                 .to_string(),
         ));
     }
-    let mut recording = RecordingSource {
-        inner: source,
-        report: WeightLoadReport::new(store),
-    };
-    let weights = load_weights_in_store(&mut recording, cfg, store)?;
-    Ok((weights, recording.report))
+    let weights = load_weights_from(&mut source, cfg)?;
+    Ok((weights, source.report))
 }
 
 /// [`load_weights_with_store`] in the f32 store, without the report.
@@ -634,30 +664,22 @@ pub(super) fn load_weights<T: TensorSource + ?Sized>(
     load_weights_with_store(source, validated_cfg, CpuWeightStore::F32).map(|(weights, _)| weights)
 }
 
-fn load_weights_in_store<T: TensorSource + ?Sized>(
-    source: &mut T,
+fn load_weights_from<T: TensorSource + ?Sized>(
+    source: &mut RecordingSource<'_, T>,
     cfg: &Qwen35Config,
-    store: CpuWeightStore,
 ) -> Result<ModelWeights, InferenceError> {
     let hidden = cfg.hidden_size;
     let tensor_prefix = source_tensor_prefix(source)?;
 
-    let embed_tokens = load_matrix_checked(
-        source,
+    let embed_tokens = source.matrix(
         &format!("{tensor_prefix}embed_tokens.weight"),
-        &[cfg.vocab_size, hidden],
-        store,
+        [cfg.vocab_size, hidden],
     )?;
 
     let lm_head = if cfg.tie_word_embeddings {
         None
     } else {
-        Some(load_matrix_checked(
-            source,
-            "lm_head.weight",
-            &[cfg.vocab_size, hidden],
-            store,
-        )?)
+        Some(source.matrix("lm_head.weight", [cfg.vocab_size, hidden])?)
     };
 
     let final_norm =
@@ -682,7 +704,7 @@ fn load_weights_in_store<T: TensorSource + ?Sized>(
         let ffn = if cfg.is_moe() {
             load_moe_ffn_weights(source, cfg, &prefix, hidden)?
         } else {
-            load_dense_ffn_weights(source, cfg, &prefix, store)?
+            load_dense_ffn_weights(source, cfg, &prefix)?
         };
 
         let common = CommonLayerWeights {
@@ -692,9 +714,9 @@ fn load_weights_in_store<T: TensorSource + ?Sized>(
         };
 
         let attn = if cfg.is_full_attention(i) {
-            load_full_attention_weights(source, cfg, &prefix, store)?
+            load_full_attention_weights(source, cfg, &prefix)?
         } else {
-            load_linear_attention_weights(source, cfg, &prefix, store)?
+            load_linear_attention_weights(source, cfg, &prefix)?
         };
 
         layers.push((attn, common));

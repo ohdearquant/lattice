@@ -1,5 +1,5 @@
 use super::*;
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_compute::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 
 fn test_device() -> Option<Device> {
     let device = Device::system_default();
@@ -224,7 +224,7 @@ fn real_table_bytes() {
         .with_max_positions(1024)
         .with_cpu_weight_store(CpuWeightStore::Bf16);
     let model = Qwen35Model::from_safetensors_with_options(&dir, options).unwrap();
-    let WeightMatrix::Bf16(bits) = &model.weights().embed_tokens else {
+    let WeightView::Bf16(bits) = model.weights().embed_tokens.view() else {
         panic!("compact table required")
     };
     assert_eq!(

@@ -1,7 +1,7 @@
 use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
-use crate::model::qwen35::{CommonLayerWeights, Qwen35Model};
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use crate::model::qwen35::{AttentionView, CommonLayerWeights, ModelMatrix, Qwen35Model};
+use lattice_compute::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -326,6 +326,13 @@ enum CpuUpload<'a> {
     Owned(ModelWeights),
 }
 
+/// The embedding matrix as the upload reads it.
+enum EmbeddingSource<'a> {
+    /// The consumed model's own bf16 words, which become the lookup table.
+    Owned(Vec<u16>),
+    Borrowed(WeightView<'a>),
+}
+
 /// Each layer must outlive its upload and be freed before the next one starts.
 pub(super) fn upload_owned_layers<T>(
     layers: &mut Vec<T>,
@@ -338,14 +345,14 @@ pub(super) fn upload_owned_layers<T>(
 }
 
 impl<'a> CpuUpload<'a> {
-    fn embedding(&mut self, reuse: bool) -> Cow<'_, WeightMatrix> {
+    fn embedding(&mut self, reuse: bool) -> EmbeddingSource<'_> {
         match self {
-            Self::Borrowed(weights) => Cow::Borrowed(&weights.embed_tokens),
+            Self::Borrowed(weights) => EmbeddingSource::Borrowed(weights.embed_tokens.view()),
             Self::Owned(weights) => match &mut weights.embed_tokens {
-                WeightMatrix::Bf16(words) if reuse => {
-                    Cow::Owned(WeightMatrix::Bf16(std::mem::take(words)))
+                ModelMatrix::Owned(WeightMatrix::Bf16(words)) if reuse => {
+                    EmbeddingSource::Owned(std::mem::take(words))
                 }
-                other => Cow::Borrowed(other),
+                other => EmbeddingSource::Borrowed(other.view()),
             },
         }
     }
@@ -621,10 +628,10 @@ impl MetalQwen35Engine {
                 ffn: metal_ffn,
             };
 
-            let attn = match attn_w {
-                AttentionWeights::Linear(gdn_w) => {
-                    let qkv = &gdn_w.in_proj_qkv;
-                    let z = &gdn_w.in_proj_z;
+            let attn = match attn_w.view() {
+                AttentionView::Linear(gdn_w) => {
+                    let qkv = gdn_w.in_proj_qkv;
+                    let z = gdn_w.in_proj_z;
                     let pack = |part: &str, data: &[f32]| {
                         make_buffer_quant(&device, data, &format!("L{i}.gdn.{part}.{quant_tag}"))
                             .map(Q4WeightBuf::from_buffer)
@@ -635,7 +642,7 @@ impl MetalQwen35Engine {
                         pack("qkvz", &combined)
                     };
                     let (in_proj_qkv, in_proj_z, in_proj_qkvz) = if share_gdn
-                        && matches!((qkv, z), (WeightMatrix::Bf16(_), WeightMatrix::Bf16(_)))
+                        && matches!((qkv, z), (WeightView::Bf16(_), WeightView::Bf16(_)))
                     {
                         let k = cfg.hidden_size;
                         let qkv_rows = cfg.checked_linear_qkv_dim().map_err(|e| e.to_string())?;
@@ -672,26 +679,26 @@ impl MetalQwen35Engine {
                         // in_proj_b/a: keep f16 — CPU reads these for GDN recurrence
                         in_proj_b: make_buffer_f16(
                             &device,
-                            &gdn_w.in_proj_b,
+                            gdn_w.in_proj_b,
                             &format!("L{i}.gdn.b.f16"),
                         ),
                         in_proj_a: make_buffer_f16(
                             &device,
-                            &gdn_w.in_proj_a,
+                            gdn_w.in_proj_a,
                             &format!("L{i}.gdn.a.f16"),
                         ),
                         // Small scalars stay f32 (precision-sensitive, CPU-read)
-                        a_log: make_buffer(&device, &gdn_w.a_log, &format!("L{i}.gdn.a_log")),
-                        dt_bias: make_buffer(&device, &gdn_w.dt_bias, &format!("L{i}.gdn.dt_bias")),
+                        a_log: make_buffer(&device, gdn_w.a_log, &format!("L{i}.gdn.a_log")),
+                        dt_bias: make_buffer(&device, gdn_w.dt_bias, &format!("L{i}.gdn.dt_bias")),
                         // Conv1d and norm: f32 (small, read by CPU directly)
                         conv1d_weight: make_buffer(
                             &device,
-                            &gdn_w.conv1d_weight,
+                            gdn_w.conv1d_weight,
                             &format!("L{i}.gdn.conv1d"),
                         ),
                         norm_weight: make_buffer(
                             &device,
-                            &gdn_w.norm_weight,
+                            gdn_w.norm_weight,
                             &format!("L{i}.gdn.norm"),
                         ),
                         // Output projection: f16 (large)
@@ -702,7 +709,7 @@ impl MetalQwen35Engine {
                         )?),
                     })
                 }
-                AttentionWeights::Full(full_w) => {
+                AttentionView::Full(full_w) => {
                     MetalLayerAttnWeights::Full(MetalFullLayerWeights {
                         // Large projections to f16
                         q_proj: Q4WeightBuf::from_buffer(make_buffer_quant(
@@ -743,14 +750,14 @@ impl MetalQwen35Engine {
             && !cfg.is_moe();
         let mut rope_max = cfg.max_position_embeddings;
         let (embed_tokens, head) = match source.embedding(tied_q8) {
-            Cow::Owned(WeightMatrix::Bf16(words)) if tied_q8 => {
+            EmbeddingSource::Owned(words) => {
                 // Only the consuming constructor knows the session window at upload.
                 if (1..rope_max).contains(&window) {
                     rope_max = window;
                 }
                 buffers::owned_bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?
             }
-            Cow::Borrowed(WeightMatrix::Bf16(words)) if tied_q8 => {
+            EmbeddingSource::Borrowed(WeightView::Bf16(words)) if tied_q8 => {
                 let (lookup, head) =
                     buffers::bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
                 (
@@ -758,7 +765,7 @@ impl MetalQwen35Engine {
                     head,
                 )
             }
-            matrix => {
+            EmbeddingSource::Borrowed(matrix) => {
                 let embed_tokens = EmbeddingTable::f16(
                     make_buffer_f16(&device, &matrix.to_f32(), "embed_tokens.f16"),
                     cfg.vocab_size,

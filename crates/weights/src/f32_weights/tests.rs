@@ -1053,6 +1053,7 @@ mod bf16_matrix {
         assert_eq!(file.cached_f32_tensor_count(), 0, "widened payload");
         let last = matrix.clone();
         assert!(std::ptr::eq(last.bits(), matrix.bits()), "clone copied");
+        assert!(last.shares_mapping(&matrix));
         drop(matrix);
         drop(file);
 
@@ -1062,6 +1063,7 @@ mod bf16_matrix {
         let replaced = SafetensorsFile::open(&path).unwrap();
         let replaced = replaced.mapped_bf16("w", [2, 3]).unwrap();
         assert_eq!(replaced.bits(), &[0; 6]);
+        assert!(!last.shares_mapping(&replaced));
         assert_eq!(last.bits(), &BITS[1..], "read the replacement file");
         drop(last);
         assert!(map.upgrade().is_none(), "last matrix leaked its mapping");

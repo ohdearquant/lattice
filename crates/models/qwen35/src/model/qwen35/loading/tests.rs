@@ -1,5 +1,17 @@
 use super::*;
 use lattice_arch::qwen35_config::{LayerType, Qwen35Config};
+use lattice_compute::forward::cpu::weight_matrix::WeightView;
+
+mod mapped;
+
+/// What a load in the f32 store hands to the per-layer loaders.
+fn f32_store<T: TensorSource>(inner: &mut T) -> RecordingSource<'_, T> {
+    RecordingSource {
+        inner,
+        map: None,
+        report: WeightLoadReport::new(CpuWeightStore::F32),
+    }
+}
 
 struct NullTensorSource;
 
@@ -140,7 +152,7 @@ fn gdn_decay_tensor_key_head_shape_rejected() {
         .collect(),
     };
 
-    let result = load_linear_attention_weights(&mut src, &cfg, prefix, CpuWeightStore::F32);
+    let result = load_linear_attention_weights(&mut f32_store(&mut src), &cfg, prefix);
 
     match result {
         Err(InferenceError::ShapeMismatch {
@@ -191,7 +203,7 @@ fn dense_ffn_undersized_gate_proj_shape_rejected() {
         .collect(),
     };
 
-    match load_dense_ffn_weights(&mut src, &cfg, prefix, CpuWeightStore::F32) {
+    match load_dense_ffn_weights(&mut f32_store(&mut src), &cfg, prefix) {
         Err(InferenceError::ShapeMismatch {
             name,
             expected,
@@ -247,7 +259,7 @@ fn dense_ffn_rejects_transposed_gate_proj_with_matching_element_count() {
         .collect(),
     };
 
-    match load_dense_ffn_weights(&mut src, &cfg, prefix, CpuWeightStore::F32) {
+    match load_dense_ffn_weights(&mut f32_store(&mut src), &cfg, prefix) {
         Err(InferenceError::ShapeMismatch {
             name,
             expected,
@@ -288,7 +300,7 @@ fn full_attention_undersized_q_proj_shape_rejected() {
         .collect(),
     };
 
-    let result = load_full_attention_weights(&mut src, &cfg, prefix, CpuWeightStore::F32);
+    let result = load_full_attention_weights(&mut f32_store(&mut src), &cfg, prefix);
 
     match result {
         Err(InferenceError::ShapeMismatch {
@@ -330,7 +342,7 @@ fn gdn_undersized_in_proj_qkv_shape_rejected() {
         .collect(),
     };
 
-    let result = load_linear_attention_weights(&mut src, &cfg, prefix, CpuWeightStore::F32);
+    let result = load_linear_attention_weights(&mut f32_store(&mut src), &cfg, prefix);
 
     match result {
         Err(InferenceError::ShapeMismatch {
@@ -1072,7 +1084,7 @@ fn load_full_attention_weights_rejects_overflowing_config() {
     };
     let mut src = NullTensorSource;
 
-    match load_full_attention_weights(&mut src, &cfg, "layers.0", CpuWeightStore::F32) {
+    match load_full_attention_weights(&mut f32_store(&mut src), &cfg, "layers.0") {
         Err(InferenceError::InvalidInput(msg)) => {
             assert!(
                 msg.contains("overflow"),
@@ -1165,7 +1177,7 @@ fn tiny_bf16_exact_tensors(cfg: &Qwen35Config) -> MockTensorSource {
     source
 }
 
-fn tiny_matrices(weights: &ModelWeights) -> Vec<(&'static str, &WeightMatrix)> {
+fn tiny_matrices(weights: &ModelWeights) -> Vec<(&'static str, WeightView<'_>)> {
     let (AttentionWeights::Linear(gdn), common) = &weights.layers[0] else {
         panic!("the tiny config has one linear-attention layer");
     };
@@ -1173,13 +1185,13 @@ fn tiny_matrices(weights: &ModelWeights) -> Vec<(&'static str, &WeightMatrix)> {
         panic!("the tiny config is dense");
     };
     vec![
-        ("embed_tokens", &weights.embed_tokens),
-        ("in_proj_qkv", &gdn.in_proj_qkv),
-        ("in_proj_z", &gdn.in_proj_z),
-        ("out_proj", &gdn.out_proj),
-        ("gate_proj", &ffn.gate_proj),
-        ("up_proj", &ffn.up_proj),
-        ("down_proj", &ffn.down_proj),
+        ("embed_tokens", weights.embed_tokens.view()),
+        ("in_proj_qkv", gdn.in_proj_qkv.view()),
+        ("in_proj_z", gdn.in_proj_z.view()),
+        ("out_proj", gdn.out_proj.view()),
+        ("gate_proj", ffn.gate_proj.view()),
+        ("up_proj", ffn.up_proj.view()),
+        ("down_proj", ffn.down_proj.view()),
     ]
 }
 

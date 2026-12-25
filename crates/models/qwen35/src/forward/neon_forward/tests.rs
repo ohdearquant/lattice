@@ -1,6 +1,7 @@
 use super::*;
-use crate::attention::gdn::require_qwen35_gdn_geometry;
+use crate::attention::gdn::{GatedDeltaNetWeights, require_qwen35_gdn_geometry};
 use crate::decoder::standalone_cpu::parity;
+use crate::model::qwen35::AttentionWeights;
 use crate::stop_reason::StopReason;
 use lattice_arch::qwen35_config::LayerType;
 

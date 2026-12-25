@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::attention::gdn::require_qwen35_gdn_geometry;
+use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 fn readout_value_bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()
@@ -186,7 +187,7 @@ fn readout_projection_witness(full_rows: usize) {
         let head_matrix = WeightMatrix::from(head.clone());
         let result = super::project_readout_hidden(
             &hidden,
-            &head_matrix,
+            head_matrix.view(),
             full_rows,
             &rows,
             &mut full,
@@ -289,7 +290,7 @@ fn readout_projection_rejects_nonfinite_outputs() {
         assert!(matches!(
             super::project_readout_hidden(
                 &hidden,
-                &head,
+                head.view(),
                 1,
                 &[0],
                 &mut full,

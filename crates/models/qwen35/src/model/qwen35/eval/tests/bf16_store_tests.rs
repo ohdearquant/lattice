@@ -6,13 +6,13 @@
 //! difference; whether the outputs are also bit-identical is printed as an observation.
 
 use super::*;
-use crate::model::qwen35::{AttentionWeights, FeedForwardWeights};
+use crate::model::qwen35::{AttentionWeights, FeedForwardWeights, ModelMatrix};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 fn large_matrices(weights: &mut ModelWeights) -> Vec<&mut WeightMatrix> {
-    let mut matrices = vec![&mut weights.embed_tokens];
+    let mut matrices = vec![weights.embed_tokens.owned_mut()];
     if let Some(head) = weights.lm_head.as_mut() {
-        matrices.push(head);
+        matrices.push(head.owned_mut());
     }
     for (attn, common) in &mut weights.layers {
         match attn {
@@ -20,11 +20,18 @@ fn large_matrices(weights: &mut ModelWeights) -> Vec<&mut WeightMatrix> {
                 matrices.extend([&mut w.in_proj_qkv, &mut w.in_proj_z, &mut w.out_proj]);
             }
             AttentionWeights::Full(w) => {
-                matrices.extend([&mut w.q_proj, &mut w.k_proj, &mut w.v_proj, &mut w.o_proj]);
+                matrices.extend(
+                    [&mut w.q_proj, &mut w.k_proj, &mut w.v_proj, &mut w.o_proj]
+                        .map(ModelMatrix::owned_mut),
+                );
             }
+            AttentionWeights::LinearMapped(_) => unreachable!("the fixture owns its weights"),
         }
         if let FeedForwardWeights::Dense(ffn) = &mut common.ffn {
-            matrices.extend([&mut ffn.gate_proj, &mut ffn.up_proj, &mut ffn.down_proj]);
+            matrices.extend(
+                [&mut ffn.gate_proj, &mut ffn.up_proj, &mut ffn.down_proj]
+                    .map(ModelMatrix::owned_mut),
+            );
         }
     }
     matrices
@@ -55,7 +62,7 @@ fn store_models(cfg: Qwen35Config, seed: u64) -> (Qwen35Model, Qwen35Model) {
         }
         *bf16_matrix = WeightMatrix::Bf16(bits);
     }
-    assert!(bf16_model.weights.embed_tokens.is_bf16());
+    assert!(bf16_model.weights.embed_tokens.view().is_bf16());
     (f32_model, bf16_model)
 }
 

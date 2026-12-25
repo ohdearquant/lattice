@@ -23,6 +23,11 @@ impl MappedBf16 {
         debug_assert!(head.is_empty() && tail.is_empty());
         bits
     }
+
+    /// Whether `other` is read from the same mapping, and so keeps the same file open.
+    pub fn shares_mapping(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.map, &other.map)
+    }
 }
 
 impl SafetensorsFile {
