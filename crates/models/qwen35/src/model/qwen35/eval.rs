@@ -21,7 +21,7 @@
 use super::cache::{ForwardScratch, KvCache};
 use super::model::Qwen35Model;
 use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
-use crate::forward::batch_prefill::{PackedRowsShape, not_cancelled};
+use crate::forward::batch_prefill::{PackedRowsScratch, PackedRowsShape, not_cancelled};
 use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_compute::option_scoring::{
@@ -482,8 +482,8 @@ impl Qwen35Model {
     /// Each row's scores match [`Self::score_option_letters_after_prefix`] on that
     /// row within floating-point rounding, and come back in row order. The rows run
     /// in batches. A row joins a batch only if the estimated working set stays
-    /// within [`PACKED_SCORING_MAX_BYTES`]. A row too large to share runs alone,
-    /// reusing the same per-layer buffers as a batch.
+    /// within [`PACKED_SCORING_MAX_BYTES`]. A row too large to share runs alone.
+    /// All batches of a call run in one set of buffers, sized for the largest.
     ///
     /// `should_cancel` is asked before each layer. `Ok(None)` means it returned
     /// true and no scores are returned; `prefix` is unchanged either way.
@@ -510,6 +510,9 @@ impl Qwen35Model {
         max_batch_bytes: usize,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<OptionScores>>, InferenceError> {
+        if rows.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let suffixes = rows
             .iter()
             .map(|(prompt_ids, letter_ids)| {
@@ -517,7 +520,7 @@ impl Qwen35Model {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let cached_len = prefix.kv_cache.seq_len;
-        let mut scores = Vec::with_capacity(rows.len());
+        let mut batches = Vec::new();
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
@@ -532,10 +535,19 @@ impl Qwen35Model {
                 shape = grown;
                 end += 1;
             }
-            let Some(logits) = self.prefill_rows_after_state_with_cancel(
+            batches.push((start..end, shape));
+            start = end;
+        }
+
+        let shapes = batches.iter().map(|(_, shape)| *shape);
+        let mut scratch = PackedRowsScratch::for_batches(&self.config, cached_len, shapes)?;
+        let mut scores = Vec::with_capacity(rows.len());
+        for (batch, _) in batches {
+            let Some(logits) = self.prefill_rows_in_scratch(
+                &mut scratch,
                 &prefix.gdn_states,
                 &prefix.kv_cache,
-                &suffixes[start..end],
+                &suffixes[batch.clone()],
                 should_cancel,
             )?
             else {
@@ -543,11 +555,10 @@ impl Qwen35Model {
             };
             for (row_logits, (_, letter_ids)) in logits
                 .chunks_exact(self.config.vocab_size)
-                .zip(&rows[start..end])
+                .zip(&rows[batch])
             {
                 scores.push(option_scores_from_logits(row_logits, letter_ids)?);
             }
-            start = end;
         }
         Ok(Some(scores))
     }
