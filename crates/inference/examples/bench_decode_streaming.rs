@@ -2,7 +2,7 @@
 //!
 //! Drives `MetalQwen35State::generate_streaming_with_cancel` end to end, the
 //! entry the serving loops and `generate_streaming` share, and reports load,
-//! first-token and decode time separately. It calls only public API, so the
+//! first-text and decode time separately. It calls only public API, so the
 //! same source builds and measures identically on both sides of a change to
 //! the streaming decode loop.
 //!
@@ -13,6 +13,9 @@
 //! `BENCH_LONG_PROMPT_TOKENS`). Both samplers are eligible for the compact
 //! candidate readback, so `LATTICE_COMPACT_TOPK=1` versus unset selects the
 //! compact or the dense arm of every run.
+//!
+//! Pass `--model-dir PATH [--tokenizer-dir PATH]` to pin the model and
+//! tokenizer. With paths, the directory environment variables are ignored.
 //!
 //! Env:
 //!   LATTICE_MODEL_DIR         model dir, Q4 or safetensors
@@ -28,8 +31,11 @@
 //! Output, one line per measured run:
 //!   RESULT profile=streaming sampler=<s> prompt=<p> prompt_tokens=<n> n_req=<n>
 //!     completion=<n> ttft_ms=<f> decode_ms=<f> total_ms=<f> readback=<...>
-//! plus one `LOAD load_ms=<f>` line. `ttft_ms` is the time to the first
-//! `on_token` callback, which includes prefill; `decode_ms` is the remainder.
+//! plus `INPUT` paths and `LOAD load_ms=<f>`. `ttft_ms` includes prefill up to the first
+//! nonempty text delta. Both it and the remaining `decode_ms` are `none` if
+//! nothing was delivered. STREAM records give the SHA-256 of little-endian
+//! u32 token IDs and UTF-8 output. Use (completion - 1) / decode seconds only
+//! with `first_is_token1=true`. A character may span several tokens.
 //!
 //! Takes the machine-wide GPU lock itself, so it cannot run under
 //! `scripts/bench-command.sh` without `--gpu-handoff`; hold the bench window and
@@ -71,17 +77,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_model_qwen35::model::qwen35::Qwen35Model;
     use lattice_tokenizer::{BpeTokenizer, Tokenizer};
     use lattice_weights::model_format::{ModelFormat, detect_format};
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
     use std::time::Instant;
 
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
 
-    let home = std::env::var("HOME")?;
-    let model_dir_str = std::env::var("LATTICE_MODEL_DIR")
-        .unwrap_or_else(|_| format!("{home}/.lattice/models/qwen3.5-0.8b"));
-    let dir = std::path::Path::new(&model_dir_str);
-    let tokenizer_dir_str =
-        std::env::var("LATTICE_TOKENIZER_DIR").unwrap_or_else(|_| model_dir_str.clone());
-    let tokenizer_path = std::path::Path::new(&tokenizer_dir_str).join("tokenizer.json");
+    let mut model = None;
+    let mut tokenizer = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(flag) = args.next() {
+        let path = args
+            .next()
+            .filter(|s| !s.is_empty() && !s.as_encoded_bytes().starts_with(b"--"))
+            .ok_or("missing path")?;
+        if flag == "--model-dir" && model.is_none() {
+            model = Some(PathBuf::from(path));
+        } else if flag == "--tokenizer-dir" && tokenizer.is_none() {
+            tokenizer = Some(PathBuf::from(path));
+        } else {
+            return Err("expected --model-dir PATH [--tokenizer-dir PATH]".into());
+        }
+    }
+    let model = match model {
+        Some(path) => path,
+        None if tokenizer.is_some() => return Err("--tokenizer-dir needs --model-dir".into()),
+        None => {
+            tokenizer = std::env::var_os("LATTICE_TOKENIZER_DIR").map(PathBuf::from);
+            match std::env::var_os("LATTICE_MODEL_DIR") {
+                Some(path) => PathBuf::from(path),
+                None => std::env::home_dir()
+                    .ok_or("missing home directory")?
+                    .join(".lattice/models/qwen3.5-0.8b"),
+            }
+        }
+    };
+    let dir = model.as_path();
+    let model_dir_str = dir.display();
+    let tokenizer_path = tokenizer.as_deref().unwrap_or(dir).join("tokenizer.json");
 
     let n = env_usize("BENCH_N", 128)?;
     let runs = env_usize("BENCH_RUNS", 5)?;
@@ -106,6 +139,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let format = detect_format(dir);
     eprintln!("[bench] loading {model_dir_str} ({format:?})");
+    println!("INPUT model={dir:?} tokenizer={tokenizer_path:?}");
     let load_start = Instant::now();
     let mut metal = match format {
         ModelFormat::Q4 => {
@@ -133,6 +167,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Once upon a time in a land far away, there lived a wise old owl \
                 who knew many secrets. Every morning the sun rose over the \
                 mountains and cast long shadows across the quiet valley. ";
+    if long_prompt_tokens > tokenizer.max_seq_len() {
+        return Err("BENCH_LONG_PROMPT_TOKENS exceeds the tokenizer limit".into());
+    }
     let mut long_prompt = String::new();
     while tokenizer.tokenize(&long_prompt).real_length < long_prompt_tokens {
         long_prompt.push_str(base);
@@ -163,18 +200,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     for (sampler_name, gen_cfg) in &samplers {
         for (prompt_name, prompt) in &prompts {
-            let prompt_tokens = tokenizer.tokenize(prompt).real_length;
             for run in 0..=runs {
                 metal.reset_path_proof_counters();
                 let start = Instant::now();
-                let mut first_token: Option<f64> = None;
+                let mut first = None;
                 let output = metal.generate_streaming_with_cancel(
                     prompt,
                     &tokenizer,
                     gen_cfg,
-                    |_, _| {
-                        if first_token.is_none() {
-                            first_token = Some(start.elapsed().as_secs_f64() * 1000.0);
+                    |text, id| {
+                        if first.is_none() && !text.is_empty() {
+                            first = Some((start.elapsed().as_secs_f64() * 1000.0, id));
                         }
                         true
                     },
@@ -199,7 +235,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .into());
                     }
                 }
-                let ttft_ms = first_token.unwrap_or(total_ms);
+                let (ttft_ms, decode_ms) = match first {
+                    Some((ms, _)) => (format!("{ms:.3}"), format!("{:.3}", total_ms - ms)),
+                    None => ("none".into(), "none".into()),
+                };
                 let readback_field = if path_proof {
                     format!(
                         "decode_full_vocab:{},decode_compact_candidate:{}",
@@ -210,10 +249,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 println!(
                     "RESULT profile=streaming sampler={sampler_name} prompt={prompt_name} \
-                     prompt_tokens={prompt_tokens} n_req={n} completion={} ttft_ms={ttft_ms:.3} \
-                     decode_ms={:.3} total_ms={total_ms:.3} readback={readback_field}",
-                    output.generated_tokens,
-                    total_ms - ttft_ms,
+                     prompt_tokens={} n_req={n} completion={} ttft_ms={ttft_ms} \
+                     decode_ms={decode_ms} total_ms={total_ms:.3} readback={readback_field}",
+                    output.prompt_tokens, output.generated_tokens,
+                );
+                let first_is_token1 = first.is_some_and(|(_, id)| {
+                    output.token_ids.first() == Some(&id)
+                        && tokenizer
+                            .token_bytes_for_id(id)
+                            .is_some_and(|b| !b.is_empty() && std::str::from_utf8(&b).is_ok())
+                });
+                let mut ids = Sha256::new();
+                for id in &output.token_ids {
+                    ids.update(id.to_le_bytes());
+                }
+                println!(
+                    "STREAM run={run} sampler={sampler_name} prompt={prompt_name} format={format:?} \
+                     first_is_token1={first_is_token1} ids={} token_ids_sha256={:x} text_sha256={:x}",
+                    output.token_ids.len(),
+                    ids.finalize(),
+                    Sha256::digest(output.text.as_bytes()),
                 );
             }
         }
