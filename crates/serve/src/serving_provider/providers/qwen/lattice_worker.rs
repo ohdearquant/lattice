@@ -61,13 +61,16 @@ pub(super) fn open(
             move || {
                 let cfg = Qwen35Config::from_model_dir(&model_dir_for_loader)
                     .map_err(|e| format!("config.json load failed: {e}"))?;
-                let state = MetalQwen35State::from_q4_dir(
+                let mut state = MetalQwen35State::from_q4_dir(
                     &model_dir_for_loader,
                     &tokenizer_path_for_loader,
                     &cfg,
                     context_window,
                 )
                 .map_err(|e| format!("Q4 model load failed: {e}"))?;
+                state
+                    .warm_up()
+                    .map_err(|e| format!("Metal warm-up failed: {e}"))?;
                 Ok((
                     state,
                     tokenizer_for_worker,

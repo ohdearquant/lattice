@@ -209,7 +209,7 @@ printf '{"prompt":"Say hi in one word.","max_tokens":6}\n' \
 @@lattice {"ev":"gen_token","token":"","done":true,"tok_s":22.1,"ttft_ms":106.8,"prompt_tokens":6,"gen_tokens":6,"total_ms":272}
 ```
 
-The `ready` event fires once the model is fully loaded and resident, before any request is read,
+The `ready` event fires once the model is fully loaded and a short throwaway prompt has run, before any request is read,
 so the app can show an honest "loaded" state without sending a generation request first. The
 process exits cleanly on stdin EOF or a broken output pipe.
 

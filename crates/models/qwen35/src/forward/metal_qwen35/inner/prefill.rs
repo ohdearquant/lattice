@@ -45,6 +45,29 @@ impl MetalQwen35State {
         ))
     }
 
+    /// **Unstable**: run a short throwaway prompt, then reset the session.
+    ///
+    /// The first forward pass of a process pays a one-time GPU cost. A server calls this once
+    /// after loading, so that its first request does not pay it. The slower first pass after the
+    /// GPU has been idle is a separate cost and stays. Any session in progress is discarded; a
+    /// loaded LoRA adapter stays loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the forward pass. The session is reset in that case too.
+    pub fn warm_up(&mut self) -> Result<(), lattice_inference_core::InferenceError> {
+        let tokens = self.max_context().min(8);
+        self.reset_state();
+        let outcome = if self.engine.has_moe_layer {
+            // The batched schedulers have no MoE schedule.
+            (0..tokens).try_for_each(|position| self.try_forward_step(0, position).map(drop))
+        } else {
+            self.try_forward_prefill(&vec![0; tokens]).map(drop)
+        };
+        self.reset_state();
+        outcome
+    }
+
     /// **Unstable**: batch prompt prefill; prefill kernel and fallback threshold may change.
     ///
     /// Batch prefill: process all prompt tokens at once using GEMM.

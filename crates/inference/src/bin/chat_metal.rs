@@ -572,6 +572,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reasoning_budget,
             };
 
+            metal
+                .warm_up()
+                .map_err(|e| format!("Metal warm-up failed: {e}"))?;
+
             // The model is fully loaded by this point (built above, before the serve loop).
             // Emit a `ready` event so the app can spawn this process from a "Load model" button
             // and show an honest LOADED state once the weights are resident — without having to

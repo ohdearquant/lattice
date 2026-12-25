@@ -2356,6 +2356,45 @@ fn validate_live_cursor_rejects_mismatched_position() {
 }
 
 #[test]
+fn warm_up_leaves_a_fresh_session_with_unchanged_logits() {
+    let Some(_) = Device::system_default() else {
+        return;
+    };
+    let _gpu = gpu_test_lock();
+    for (name, (cfg, weights)) in [
+        (
+            "hybrid",
+            crate::reference_scoring_fixture::tiny_hybrid_fixture(),
+        ),
+        ("moe", tiny_moe_prefill_fixture()),
+    ] {
+        // The smaller session is shorter than the throwaway prompt.
+        for context in [2, 16] {
+            let new_state = || {
+                MetalQwen35State::new(&weights, &cfg, context)
+                    .unwrap_or_else(|error| panic!("{name} fixture: {error}"))
+            };
+            let (mut cold, mut warm) = (new_state(), new_state());
+            warm.forward_step(1, 0);
+            warm.warm_up()
+                .unwrap_or_else(|error| panic!("{name}, context {context}: {error}"));
+            assert_eq!(warm.session.position(), 0, "{name}, context {context}");
+            assert!(
+                !warm.has_gdn_layers() || warm.gdn_state_is_initial(),
+                "{name}, context {context}"
+            );
+            for (position, token) in [3, 1].into_iter().enumerate() {
+                assert_eq!(
+                    warm.forward_step(token, position),
+                    cold.forward_step(token, position),
+                    "{name}, context {context}, position {position}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn validate_hidden_prefill_fresh_session_checks_kv_and_gdn_state() {
     assert!(MetalQwen35State::validate_hidden_prefill_fresh_session(0, true).is_ok());
     assert!(

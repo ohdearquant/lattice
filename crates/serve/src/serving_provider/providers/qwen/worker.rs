@@ -78,11 +78,14 @@ pub(crate) fn standalone_loader(requested_context: usize) -> StandaloneQwenLoade
     Box::new(move |model_dir, tokenizer_path, format| {
         Box::new(move || {
             let LoadedModel {
-                metal,
+                mut metal,
                 tokenizer,
                 format,
                 model_max_context,
             } = load_model(&model_dir, &tokenizer_path, format, requested_context)?;
+            metal
+                .warm_up()
+                .map_err(|error| format!("Metal warm-up failed: {error}"))?;
             Ok((
                 metal,
                 tokenizer,

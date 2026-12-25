@@ -27,6 +27,7 @@
 //!   BENCH_N                   completion tokens requested per run (default 128)
 //!   BENCH_RUNS                measured repetitions per arm (default 5)
 //!   BENCH_LONG_PROMPT_TOKENS  long-prompt length in tokens (default 1024)
+//!   BENCH_WARM_UP             1 calls `warm_up` after loading, inside `load_ms`
 //!   BENCH_EXPECT_COMPACT      when set to 1 or 0, requires
 //!                             LATTICE_METAL_PATH_PROOF=1 and refuses any run
 //!                             whose decode readbacks contradict it
@@ -34,7 +35,8 @@
 //! Output, one line per measured run:
 //!   RESULT profile=streaming sampler=<s> prompt=<p> prompt_tokens=<n> n_req=<n>
 //!     completion=<n> ttft_ms=<f> decode_ms=<f> total_ms=<f> readback=<...>
-//! plus `INPUT` paths and `LOAD load_ms=<f>`. `ttft_ms` includes prefill up to the first
+//! plus `INPUT` paths, `LOAD load_ms=<f>` and `FIRST ttft_ms=<f>`, the untimed first
+//! request of the process. `ttft_ms` includes prefill up to the first
 //! nonempty text delta. Both it and the remaining `decode_ms` are `none` if
 //! nothing was delivered. STREAM records give the SHA-256 of little-endian
 //! u32 token IDs and UTF-8 output. Use (completion - 1) / decode seconds only
@@ -190,6 +192,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(format!("{model_dir_str} holds neither safetensors nor Q4 files").into());
         }
     };
+    if std::env::var("BENCH_WARM_UP").is_ok_and(|value| value == "1") {
+        metal.warm_up()?;
+    }
     let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;
     println!(
         "LOAD load_ms={:.3}",
@@ -258,6 +263,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 let total_ms = start.elapsed().as_secs_f64() * 1000.0;
                 if run == 0 {
+                    if let ("greedy", "short", Some((ms, _))) = (*sampler_name, *prompt_name, first)
+                    {
+                        println!("FIRST ttft_ms={ms:.3}");
+                    }
                     continue;
                 }
                 let readback = metal.logit_readback_path_proof_snapshot();
