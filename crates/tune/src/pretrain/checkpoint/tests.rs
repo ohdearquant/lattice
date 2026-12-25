@@ -1054,23 +1054,16 @@ fn per_layer_lists_of_another_length_are_refused() {
     .expect("one kept entry per layer");
     let saved = entries(&parent);
 
-    for (what, mask) in [
-        ("empty mask", serde_json::json!([])),
-        ("long mask", serde_json::json!([true, true])),
-        ("dropped layer", serde_json::json!([false])),
-    ] {
-        let config = edited(CONFIG, |c| c["layer_mask"] = mask.clone());
-        assert!(
-            matches!(
-                attempt("g", &config),
-                Err(CheckpointError::Mismatch(
-                    "the serving configuration does not describe the model"
-                ))
-            ),
-            "{what}"
-        );
-    }
+    let dropped = edited(CONFIG, |c| c["layer_mask"] = serde_json::json!([false]));
+    assert!(matches!(
+        attempt("g", &dropped),
+        Err(CheckpointError::Mismatch(
+            "the serving configuration does not describe the model"
+        ))
+    ));
     for (what, key, value) in [
+        ("empty mask", "layer_mask", serde_json::json!([])),
+        ("long mask", "layer_mask", serde_json::json!([true, true])),
         ("empty layer types", "layer_types", serde_json::json!([])),
         (
             "long layer types",
