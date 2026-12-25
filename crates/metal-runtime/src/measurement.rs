@@ -368,17 +368,27 @@ fn acquire_machine_lock(
     supervisor_marker: Option<OsString>,
 ) -> File {
     let deadline = Instant::now() + timeout;
-    let wait = || {
+    let mut last_identity_error: Option<String> = None;
+    let wait = |last_identity_error: Option<&str>| {
         std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
         if Instant::now() >= deadline {
+            let last_check = last_identity_error
+                .map(|error| {
+                    format!(
+                        "; a lock this process acquired was no longer the file at that \
+                         path: {error}"
+                    )
+                })
+                .unwrap_or_default();
             panic!(
                 "gpu_test_lock: another process has held \
                  {} for over {}s — a Metal \
                  test run elsewhere on this machine is wedged or \
-                 genuinely that long; inspect `lsof {}`",
+                 genuinely that long; inspect `lsof {}`{}",
                 lock_path.display(),
                 timeout.as_secs(),
-                lock_path.display()
+                lock_path.display(),
+                last_check
             );
         }
     };
@@ -420,15 +430,16 @@ fn acquire_machine_lock(
                     )
                 }
             }
-            wait();
+            wait(last_identity_error.as_deref());
         }
         // A waiter may have acquired an unlinked inode. Only the descriptor
         // still named by the shared path excludes a new opener.
-        if lock_identity(&file, lock_path).is_ok() {
-            return file;
+        match lock_identity(&file, lock_path) {
+            Ok(_) => return file,
+            Err(error) => last_identity_error = Some(error),
         }
         drop(file);
-        wait();
+        wait(last_identity_error.as_deref());
     }
 }
 

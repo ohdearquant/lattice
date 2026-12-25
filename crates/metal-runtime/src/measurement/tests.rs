@@ -120,7 +120,50 @@ fn native_waiter_reopens_a_replaced_lock_before_returning() {
         Err(std::fs::TryLockError::WouldBlock)
     ));
     drop(guard);
-    probe.try_lock().unwrap();
+    lock_after_release(&probe);
+}
+
+#[test]
+fn timeout_names_the_last_lock_that_lost_its_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("lock");
+    let poll = Duration::from_millis(5);
+    let timeout = Duration::from_secs(2);
+    let aged_lock = || {
+        let file = hold_machine_lock(&path);
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        file
+    };
+    let holder = aged_lock();
+    let deadline = Instant::now() + timeout;
+    let result = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                acquire_machine_lock(&path, timeout, poll, None)
+            }))
+        });
+        // Refresh proves the waiter opened this inode before we unlink it.
+        while holder.metadata().unwrap().modified().unwrap() == std::time::UNIX_EPOCH {
+            assert!(!waiter.is_finished(), "waiter returned before contention");
+            assert!(Instant::now() < deadline, "no refresh on the held lock");
+            std::thread::sleep(poll);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let replacement = aged_lock();
+        drop(holder);
+        let result = waiter.join().unwrap();
+        drop(replacement);
+        result
+    });
+    let message = result
+        .expect_err("the waiter returned a lock while the replacement was held")
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.contains("does not match the canonical lock inode"),
+        "the timeout did not name the failed identity check: {message}"
+    );
 }
 
 #[test]
