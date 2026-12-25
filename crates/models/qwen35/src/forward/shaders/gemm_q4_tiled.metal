@@ -3,7 +3,7 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 kernel void gemm_q4_tiled(
-    device const uchar* QW [[buffer(0)]],
+    device const packed_uchar4* QW [[buffer(0)]],
     device const float* X  [[buffer(1)]],
     device float* Y        [[buffer(2)]],
     constant uint& M       [[buffer(3)]],
@@ -17,16 +17,15 @@ kernel void gemm_q4_tiled(
     constexpr uint BM = 64;
     constexpr uint BN = 32;
     constexpr uint BK = 32;
-    constexpr uint BN_PAD = 40;
-    constexpr uint Q4_PAD = 32;
+    constexpr uint BK_PAD = 40;
     constexpr uint THREADS = 128;
     const uint m0 = tg.y * BM;
     const uint n0 = tg.x * BN;
     const uint nb = K / 32;
-    const uint row_bytes = nb * 20;
+    const uint ni = tid / 4, part = tid % 4;
+    const uint weight_row = n0 + ni;
     threadgroup half Xtg[64][32];
-    threadgroup uchar Qraw[32][32];
-    threadgroup half Wtg[32][40];
+    threadgroup half Wtg[BN][BK_PAD];
     threadgroup float Ytg[32][16];
     threadgroup float Zero[8][8];
     if (tid < 64) { Zero[tid / 8][tid % 8] = 0.0f; }
@@ -45,21 +44,22 @@ kernel void gemm_q4_tiled(
             float4 v=(gm<M)?*((device const float4*)(X+gm*K+gk4)):float4(0.0f);
             Xtg[mi][kb4*4+0]=half(v.x); Xtg[mi][kb4*4+1]=half(v.y);
             Xtg[mi][kb4*4+2]=half(v.z); Xtg[mi][kb4*4+3]=half(v.w); }
-        for (uint i = tid; i < BN*Q4_PAD; i += THREADS) {
-            uint ni=i/Q4_PAD; uint off=i%Q4_PAD; uint gn=n0+ni; uchar v=0;
-            if(gn<N&&off<20){v=QW[gn*row_bytes+kb*20+off];} Qraw[ni][off]=v; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < BN*16; i += THREADS) {
-            uint ni=i/16; uint byte_i=i%16;
-            ushort sb=ushort(Qraw[ni][0])|(ushort(Qraw[ni][1])<<8);
-            ushort bb=ushort(Qraw[ni][2])|(ushort(Qraw[ni][3])<<8);
-            float d=float(as_type<half>(sb));
-            float b=float(as_type<half>(bb));
-            uchar packed=Qraw[ni][4+byte_i];
-            Wtg[2*byte_i+0][ni]=half(float(packed&0x0f)*d+b);
-            Wtg[2*byte_i+1][ni]=half(float(packed>>4)*d+b); }
-        for (uint i = tid; i < BK*8; i += THREADS) {
-            uint kk=i/8; uint pn=BN+(i%8); Wtg[kk][pn]=half(0.0f); }
+        // A packed block is five uchar4: the scale and bias as two halves, then
+        // 32 four-bit codes, low half first. Four lanes share a block and decode
+        // one uchar4 of codes, eight weights, each. Keep those weights contiguous
+        // and transpose only when loading the matrix operand.
+        const uint block = (weight_row * nb + kb) * 5;
+        const uchar4 h = weight_row < N ? uchar4(QW[block]) : uchar4(0);
+        const uchar4 codes = weight_row < N ? uchar4(QW[block + 1 + part]) : uchar4(0);
+        const ushort sb = ushort(h.x) | (ushort(h.y) << 8);
+        const ushort bb = ushort(h.z) | (ushort(h.w) << 8);
+        const float d = float(as_type<half>(sb)), b = float(as_type<half>(bb));
+        [[unroll]]
+        for (uint j = 0; j < 4; ++j) {
+            const uint k = part * 8 + 2 * j;
+            Wtg[ni][k] = half(float(codes[j] & 0x0f) * d + b);
+            Wtg[ni][k + 1] = half(float(codes[j] >> 4) * d + b);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         [[unroll]]
         for (uint kk = 0; kk < BK; kk += 8) {
@@ -68,8 +68,8 @@ kernel void gemm_q4_tiled(
             simdgroup_load(a1,&Xtg[sg_m_base+ 8][kk],BK);
             simdgroup_load(a2,&Xtg[sg_m_base+16][kk],BK);
             simdgroup_load(a3,&Xtg[sg_m_base+24][kk],BK);
-            simdgroup_load(b0,&Wtg[kk][sg_n_base+0],BN_PAD);
-            simdgroup_load(b1,&Wtg[kk][sg_n_base+8],BN_PAD);
+            simdgroup_load(b0, &Wtg[sg_n_base][kk], BK_PAD, ulong2(0, 0), true);
+            simdgroup_load(b1, &Wtg[sg_n_base + 8][kk], BK_PAD, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(acc00,a0,b0,acc00);
             simdgroup_multiply_accumulate(acc01,a0,b1,acc01);
             simdgroup_multiply_accumulate(acc10,a1,b0,acc10);
@@ -78,6 +78,7 @@ kernel void gemm_q4_tiled(
             simdgroup_multiply_accumulate(acc21,a2,b1,acc21);
             simdgroup_multiply_accumulate(acc30,a3,b0,acc30);
             simdgroup_multiply_accumulate(acc31,a3,b1,acc31); }
+        // Every simdgroup has read Xtg and Wtg before the next k0 overwrites them.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint ssg = 0; ssg < 4; ssg++) {
