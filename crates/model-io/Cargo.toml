@@ -24,7 +24,7 @@ test-utils = []
 
 [dependencies]
 image = { workspace = true, optional = true }
-lattice-inference-core = { version = "0.21.0", path = "../inference-core" }
+lattice-inference-core = { version = "0.22.0", path = "../inference-core" }
 sha2.workspace = true
 # Whole-file checksums only: sha2 0.11 selects the ARMv8 SHA-2 instructions at run
 # time on aarch64 with no crate feature, where 0.10 needs its `asm` feature and an
