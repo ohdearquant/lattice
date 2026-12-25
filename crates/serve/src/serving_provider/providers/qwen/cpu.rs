@@ -10,6 +10,12 @@ use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions};
 use std::path::Path;
 use std::sync::Arc;
 
+pub(super) type PreparedLoad = Box<
+    dyn FnOnce(Qwen35LoadOptions) -> Result<Qwen35Model, lattice_inference::error::InferenceError>
+        + Send
+        + Sync,
+>;
+
 pub(super) struct QwenCpuSource {
     scorer: CpuOptionScorer,
 }
@@ -73,12 +79,16 @@ pub(super) fn load_with_max_context(
     evidence: &CheckpointEvidence,
     requested: Option<usize>,
     (store, origin): (CpuWeightStore, &str),
+    prepared: Option<PreparedLoad>,
 ) -> Result<SharedCpuHandle, String> {
     let options = Qwen35LoadOptions::default()
         .with_max_positions(requested.unwrap_or(super::context::DEFAULT_SERVE_MAX_CONTEXT))
         .with_cpu_weight_store(store);
-    let mut model = Qwen35Model::from_safetensors_for_cpu_service(&evidence.directory, options)
-        .map_err(|error| format!("failed to load model: {error}"))?;
+    let mut model = match prepared {
+        Some(load) => load(options),
+        None => Qwen35Model::from_safetensors_for_cpu_service(&evidence.directory, options),
+    }
+    .map_err(|error| format!("failed to load model: {error}"))?;
     eprintln!("[lattice serve] {} ({origin})", model.weight_load_report());
     let (window, source) = bound_served_window(&mut model, requested);
     eprintln!(
