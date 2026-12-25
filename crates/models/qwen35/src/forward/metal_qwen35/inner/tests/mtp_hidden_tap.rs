@@ -2361,6 +2361,31 @@ fn validate_live_cursor_rejects_mismatched_position() {
 }
 
 #[test]
+fn any_nonzero_matches_the_scalar_comparison() {
+    for len in [0, 1, 1023, 1024, 1025, 3000] {
+        let mut values = vec![0.0f32; len];
+        assert!(!MetalQwen35State::any_nonzero(&values), "{len} zeros");
+        values.fill(-0.0);
+        assert!(
+            !MetalQwen35State::any_nonzero(&values),
+            "{len} negative zeros"
+        );
+        for at in [0, len / 2, len.saturating_sub(1)] {
+            for value in [1.0, -1.0, f32::from_bits(1), f32::NAN, f32::INFINITY] {
+                if let Some(slot) = values.get_mut(at) {
+                    *slot = value;
+                    assert!(
+                        MetalQwen35State::any_nonzero(&values),
+                        "{value} at {at} of {len}"
+                    );
+                    values[at] = 0.0;
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn validate_hidden_prefill_fresh_session_checks_kv_and_gdn_state() {
     assert!(MetalQwen35State::validate_hidden_prefill_fresh_session(0, true).is_ok());
     assert!(
