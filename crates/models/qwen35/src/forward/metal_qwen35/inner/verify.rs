@@ -105,7 +105,8 @@ impl MetalQwen35State {
         }
 
         // Batch verification saves only slot zero. A rollback through the
-        // pending row replays that row from the saved base.
+        // pending row replays that row from the saved base, and keeps the row so
+        // the same rollback can run again. Returning to the base retires it.
         let replay = repair.filter(|_| slot == 1);
         self.restore_gdn_slot_blocking(
             if replay.is_some() { 0 } else { slot },
@@ -118,7 +119,9 @@ impl MetalQwen35State {
             self.session.mark_pre_final_hidden(repair_pos + 1);
         }
         self.session.rewind_position(seq_len);
-        if let Some(pool) = &mut self.session.gdn_checkpoints {
+        if replay.is_none()
+            && let Some(pool) = &mut self.session.gdn_checkpoints
+        {
             pool.batch_repair_token = None;
         }
 

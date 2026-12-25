@@ -1269,4 +1269,21 @@ fn gdn_checkpoints_allocate_on_demand_and_reject_stale_suffixes() {
     assert!(state.rollback_cache_to(2).is_err());
     assert_eq!(buffers(&state), allocated);
     assert_eq!(state.snapshot_gdn_states(), expected);
+
+    // A batch round saves only its base: the row after it is replayed, as often
+    // as asked, until a rollback to the base retires the row.
+    state.reset_state();
+    state.try_forward_step(2, 0).unwrap();
+    state.verify_tokens_batch_gemm(&[1, 2], 1).unwrap();
+    state.rollback_cache_to(2).unwrap();
+    let repaired = state.snapshot_gdn_states();
+    state.try_forward_step(3, 2).unwrap();
+    assert_ne!(state.snapshot_gdn_states(), repaired);
+    state.rollback_cache_to(2).unwrap();
+    assert_eq!(state.cache_position(), 2);
+    assert_eq!(state.snapshot_gdn_states(), repaired);
+    state.rollback_cache_to(1).unwrap();
+    state.try_forward_step(3, 1).unwrap();
+    assert!(state.rollback_cache_to(2).is_err());
+    assert_eq!(buffers(&state), allocated);
 }
