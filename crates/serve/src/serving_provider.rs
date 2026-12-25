@@ -4,7 +4,7 @@
 use crate::serve::lora::ResidencyLimits;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serve::prepare::PreparationHandle;
-use crate::serve::route::{RouteRefusal, ServedBackend, ServedRoute};
+use crate::serve::route::{RouteRefusal, ServedRoute};
 use crate::serving_embeddings::{PooledEmbeddingHandle, TextEmbeddingHandle};
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
@@ -513,22 +513,6 @@ impl SelectedProvider<'_> {
             .map(|plan| plan.selection_marker())
     }
 
-    /// Load the selected provider's CPU route for `lattice serve`. A Qwen3.5
-    /// checkpoint serves at most `DEFAULT_SERVE_MAX_CONTEXT` positions here; the
-    /// `--max-context` flag reaches the CPU route through `LatticeOpenOptions`.
-    pub fn load_lattice_cpu(&self) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        if self.entry != ServingEntry::Lattice {
-            return Err("CPU loading requested for a non-lattice entry".to_owned());
-        }
-        if self
-            .legacy_route()
-            .is_none_or(|route| route.backend != ServedBackend::Cpu)
-        {
-            return Err("CPU loading requested for a non-CPU route".to_owned());
-        }
-        self.provider.load_lattice_cpu(&self.evidence)
-    }
-
     /// Open the selected route for the `lattice serve` command.
     #[doc(hidden)]
     pub fn open_lattice(
@@ -624,13 +608,6 @@ pub(crate) trait ServingProvider: Sync {
             directory_to_try: Some(evidence.directory.clone()),
             disabled_line: None,
         }
-    }
-
-    fn load_lattice_cpu(
-        &self,
-        _evidence: &CheckpointEvidence,
-    ) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        Err("selected provider does not load a lattice CPU route".to_owned())
     }
 
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
