@@ -1665,3 +1665,11 @@ fn argmax_matches_previous_loop() {
         assert_eq!(argmax(logits), previous(logits));
     }
 }
+
+#[test]
+fn spec_sampling_small_seeds_cover_both_halves_on_the_first_draw() {
+    let below = (1..=1023)
+        .filter(|&seed| SpecRng::new(seed).next_f32() < 0.5)
+        .count();
+    assert!((410..=614).contains(&below), "{below}/1023 below 0.5");
+}

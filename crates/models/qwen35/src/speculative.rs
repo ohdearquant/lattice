@@ -1475,11 +1475,10 @@ impl<'a> MtpVerifier<'a> {
         })
     }
 
-    /// Draft `config.draft_length` candidate tokens with their raw logits.
+    /// Draw proposals at temperature 1 with the same default seed as [`mtp_verify_draft`].
     ///
-    /// The returned `logits` are the `q_i(·)` distributions required by probabilistic
-    /// rejection sampling (ADR-050). Use [`Self::draft_tokens`] when only token IDs are
-    /// needed (greedy callers that pass `&[]` to `rejection_sample_draft`).
+    /// Returns raw logits alongside sampled tokens for ADR-050. Use [`Self::draft_tokens`]
+    /// for greedy proposals.
     ///
     /// `hidden_predicting_current_token` is the target's post-final-norm hidden state whose
     /// output predicted `current_token_id` (the target's hidden state at
@@ -1487,7 +1486,6 @@ impl<'a> MtpVerifier<'a> {
     /// after processing `current_token_id` itself.
     ///
     /// Stops early if `eos_token` is produced.
-    #[allow(clippy::explicit_counter_loop)]
     pub fn draft_tokens_with_logits(
         &mut self,
         current_token_id: u32,
@@ -1495,17 +1493,50 @@ impl<'a> MtpVerifier<'a> {
         hidden_predicting_current_token: &[f32],
         eos_token: Option<u32>,
     ) -> Result<MtpDraft, lattice_inference_core::InferenceError> {
+        self.draft(
+            current_token_id,
+            current_position,
+            hidden_predicting_current_token,
+            eos_token,
+            Some((1.0, &mut SpecRng::new(MTP_VERIFY_DEFAULT_SEED))),
+        )
+    }
+
+    #[allow(clippy::explicit_counter_loop)]
+    fn draft(
+        &mut self,
+        current_token_id: u32,
+        current_position: usize,
+        hidden_predicting_current_token: &[f32],
+        eos_token: Option<u32>,
+        mut sampling: Option<(f32, &mut SpecRng)>,
+    ) -> Result<MtpDraft, lattice_inference_core::InferenceError> {
         let mut tokens = Vec::with_capacity(self.config.draft_length);
-        let mut logits = Vec::with_capacity(self.config.draft_length);
+        let mut logits = Vec::new();
+        let mut scaled = Vec::new();
+        if let Some((temperature, _)) = &sampling {
+            logits.reserve_exact(self.config.draft_length);
+            if *temperature != 1.0 {
+                scaled.resize(self.config.vocab_size, 0.0);
+            }
+        }
         let mut next_input = current_token_id;
         let mut next_hidden: Vec<f32> = hidden_predicting_current_token.to_vec();
         let mut next_position = current_position;
 
         for _ in 0..self.config.draft_length {
             let out = self.forward_one(next_input, next_position, &next_hidden)?;
-            let token = argmax(&out.logits) as u32;
+            let token = if let Some((temperature, rng)) = &mut sampling {
+                validate_probabilistic_logits("draft_logits", &out.logits)?;
+                // forward_one returned an owned copy. Reuse the head's scratch for probabilities.
+                let probs = &mut self.scratch.logits[..out.logits.len()];
+                softmax_into_temperature(&out.logits, *temperature, &mut scaled, probs);
+                logits.push(out.logits);
+                rng.sample(probs)
+            } else {
+                argmax(&out.logits) as u32
+            };
             tokens.push(token);
-            logits.push(out.logits);
             if Some(token) == eos_token {
                 break;
             }
@@ -1517,7 +1548,7 @@ impl<'a> MtpVerifier<'a> {
         Ok(MtpDraft { tokens, logits })
     }
 
-    /// Draft `config.draft_length` candidate tokens using iterative MTP forwards.
+    /// Draft greedy tokens without retaining the vocabulary rows.
     ///
     /// See [`Self::draft_tokens_with_logits`] for the meaning of
     /// `hidden_predicting_current_token`.
@@ -1531,11 +1562,12 @@ impl<'a> MtpVerifier<'a> {
         eos_token: Option<u32>,
     ) -> Result<Vec<u32>, lattice_inference_core::InferenceError> {
         Ok(self
-            .draft_tokens_with_logits(
+            .draft(
                 current_token_id,
                 current_position,
                 hidden_predicting_current_token,
                 eos_token,
+                None,
             )?
             .tokens)
     }
@@ -1650,7 +1682,7 @@ const MTP_VERIFY_DEFAULT_SEED: u64 = 0x853c_49e6_748f_ea9b;
 ///
 /// # Seed contract
 ///
-/// - `Some(seed)`: probabilistic rejection sampling draws from an RNG seeded with `seed`.
+/// - `Some(seed)`: one stream supplies proposal, acceptance, correction and bonus draws.
 ///   Identical inputs and the same `seed` reproduce identical accepted tokens and
 ///   fallback token across runs — thread the caller's `GenerateConfig.seed` here to match
 ///   the rest of a reproducible generation run. Note `SpecRng::new` maps `seed == 0` to
@@ -1663,10 +1695,10 @@ const MTP_VERIFY_DEFAULT_SEED: u64 = 0x853c_49e6_748f_ea9b;
 ///
 /// # Temperature contract (#388 / ADR-050)
 ///
-/// `temperature` is threaded straight through to [`rejection_sample_draft`]'s `p`/`q`
+/// `temperature` controls both proposal draws and the verifier's `p`/`q`
 /// softmax — pass the caller's `GenerateConfig.temperature` here so the acceptance ratio
 /// `min(1, p(x)/q(x))` is computed under the same distribution the target decoder actually
-/// samples from. Must be finite and `> 0`; `rejection_sample_draft` fails closed on
+/// samples from. Must be finite and `> 0`. Verification fails closed on
 /// `InvalidInput` otherwise.
 ///
 /// # Hidden-state contract
@@ -1727,6 +1759,8 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
         });
     }
 
+    validate_temperature(temperature)?;
+    let mut rng = SpecRng::new(seed.unwrap_or(MTP_VERIFY_DEFAULT_SEED));
     let target_start = target.cache_position();
     let mtp_start = verifier.cache.seq_len();
 
@@ -1736,14 +1770,15 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
     // post-rejection forward steps start from the correct recurrent state.
     let gdn_snap = target.snapshot_gdn_states();
 
-    // Generate draft with per-token logits for probabilistic rejection sampling (ADR-050).
+    // ADR-050 needs proposals drawn from the same q used to test acceptance.
     // #282: if draft generation fails after advancing the verifier cache, restore both
     // caches to their pre-call positions so the caller can retry or propagate cleanly.
-    let mtp_draft = match verifier.draft_tokens_with_logits(
+    let mtp_draft = match verifier.draft(
         current_token_id,
         current_position,
         hidden_predicting_current_token,
         eos_token,
+        Some((temperature, &mut rng)),
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -1756,26 +1791,6 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
     let draft_logits = mtp_draft.logits;
     let draft_len = draft.len();
     let mtp_forwards = draft_len;
-
-    if draft.is_empty() {
-        let fallback = argmax(initial_target_logits) as u32;
-        verifier.rollback_cache_to(mtp_start)?;
-        return Ok(MtpVerifyResult {
-            accepted_count: 0,
-            accepted_tokens: vec![],
-            fallback_token: Some(fallback),
-            draft_tokens: vec![],
-            stopped_by_eos: false,
-            metrics: MtpMetrics {
-                target_forwards: 0,
-                mtp_forwards: 0,
-                draft_tokens: 0,
-                accepted_tokens: 0,
-                accepted_tokens_per_forward: 0.0,
-                acceptance_rate: 0.0,
-            },
-        });
-    }
 
     // Batch verify all draft tokens through the target model.  `verify_tokens` must be
     // called before `rejection_sample_draft` so that implementors that maintain a
@@ -1811,25 +1826,14 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
         ));
     }
 
-    // Probabilistic rejection sampling (ADR-050): pass draft logits and greedy=false so
-    // every draft token is accepted with probability min(1, p(x)/q(x)).
-    // #282: rejection_sample_draft doesn't touch the caches, but it is fallible (e.g. on a
-    // draft/logits length mismatch). By this point verify_tokens has already advanced the
-    // target cache and draft generation advanced the verifier cache, so an early Err here
-    // must restore both to their pre-call positions.
-    // #329: never pass this wrapper's `seed=None` straight through — that would reach
-    // `SpecRng::from_clock()` inside `rejection_sample_draft` and make `mtp_verify_draft`
-    // non-reproducible. Resolve to `MTP_VERIFY_DEFAULT_SEED` first so the wrapper's own
-    // `seed=None` stays deterministic-by-design.
-    let rejection_seed = Some(seed.unwrap_or(MTP_VERIFY_DEFAULT_SEED));
-    let rs = match rejection_sample_draft(
+    // Continue the proposal stream. Restarting it would correlate acceptance with the draw.
+    let rs = match verify_proposals(
         &draft,
         &draft_logits,
         initial_target_logits,
         &target_logits,
-        false,
         temperature,
-        rejection_seed,
+        Some(rng),
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -2157,9 +2161,9 @@ fn softmax_into(logits: &[f32], out: &mut [f32]) {
 
 /// Compute stable softmax over `logits / temperature` into `out` (ADR-050).
 ///
-/// `scratch` and `out` must have the same length as `logits`; `scratch` is
-/// overwritten with the temperature-scaled logits. `temperature == 1.0` skips
-/// the scaling pass entirely. `temperature` must already be validated finite
+/// `out` must match `logits`. For non-unit temperatures `scratch` must also
+/// match and receives the scaled logits. Unit temperature skips the scaling pass.
+/// `temperature` must already be validated finite
 /// and `> 0` by the caller, and `1.0 / temperature` must be finite. A
 /// non-positive divisor would sign-flip or NaN the scaled logits, and an
 /// infinite reciprocal turns the centered maximum into `0.0 * inf = NaN`.
@@ -2225,9 +2229,25 @@ fn validate_probabilistic_logits(
     Ok(())
 }
 
-/// Xorshift64 PRNG local to this module — used only in rejection sampling.
-/// Mirrors the implementation in `sampling.rs` so callers do not need to
-/// expose or import that module's private `Rng`.
+fn validate_temperature(temperature: f32) -> Result<(), lattice_inference_core::InferenceError> {
+    use lattice_inference_core::InferenceError;
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(InferenceError::InvalidInput(format!(
+            "probabilistic rejection sampling requires a finite temperature > 0, got {temperature}"
+        )));
+    }
+    // A tiny positive temperature whose reciprocal overflows to +inf would
+    // turn the centered maximum into `0.0 * inf = NaN` in the softmax, so
+    // refuse it too rather than produce a non-distribution.
+    if !(1.0 / temperature).is_finite() {
+        return Err(InferenceError::InvalidInput(format!(
+            "probabilistic rejection sampling requires a temperature whose reciprocal is finite, got {temperature:e}"
+        )));
+    }
+    Ok(())
+}
+
+/// SplitMix64 spreads adjacent simulation seeds before the first draw.
 struct SpecRng {
     state: u64,
 }
@@ -2236,7 +2256,7 @@ impl SpecRng {
     fn new(seed: u64) -> Self {
         Self {
             state: if seed == 0 {
-                0x853c_49e6_748f_ea9b
+                MTP_VERIFY_DEFAULT_SEED
             } else {
                 seed
             },
@@ -2247,22 +2267,28 @@ impl SpecRng {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x853c_49e6_748f_ea9b);
+            .unwrap_or(MTP_VERIFY_DEFAULT_SEED);
         Self::new(seed)
     }
 
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.state;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.state = x;
-        x
+    fn next_f32(&mut self) -> f32 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        lattice_arch::sampling::uniform_f32_from_u64(z ^ (z >> 31))
     }
 
-    /// Returns a uniform f32 in [0, 1).
-    fn next_f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    fn sample(&mut self, probabilities: &[f32]) -> u32 {
+        let mass = probabilities.iter().map(|&p| f64::from(p)).sum::<f64>();
+        let mut draw = f64::from(self.next_f32()) * mass;
+        for (i, &p) in probabilities.iter().enumerate() {
+            draw -= f64::from(p);
+            if draw < 0.0 {
+                return i as u32;
+            }
+        }
+        argmax(probabilities) as u32
     }
 }
 
@@ -2390,8 +2416,27 @@ pub fn rejection_sample_draft(
     temperature: f32,
     seed: Option<u64>,
 ) -> Result<RejectionSampleResult, lattice_inference_core::InferenceError> {
-    use lattice_inference_core::InferenceError;
+    let rng = (!greedy).then(|| seed.map_or_else(SpecRng::from_clock, SpecRng::new));
+    verify_proposals(
+        draft_tokens,
+        draft_logits,
+        initial_target_logits,
+        target_logits,
+        temperature,
+        rng,
+    )
+}
 
+fn verify_proposals(
+    draft_tokens: &[u32],
+    draft_logits: &[Vec<f32>],
+    initial_target_logits: &[f32],
+    target_logits: &[Vec<f32>],
+    temperature: f32,
+    rng: Option<SpecRng>,
+) -> Result<RejectionSampleResult, lattice_inference_core::InferenceError> {
+    use lattice_inference_core::InferenceError;
+    let greedy = rng.is_none();
     let n = draft_tokens.len();
     if target_logits.len() != n {
         return Err(InferenceError::InvalidInput(format!(
@@ -2454,23 +2499,7 @@ pub fn rejection_sample_draft(
         for (i, dl) in draft_logits.iter().enumerate() {
             validate_probabilistic_logits(&format!("draft_logits[{i}]"), dl)?;
         }
-        // ADR-050 defines T as a caller-provided divisor of both p and q's logits;
-        // a non-finite or non-positive T would poison every softmax (NaN, or a
-        // negative-T sign flip that turns the max logit into the min), so fail
-        // closed rather than silently substituting some other value (#388).
-        if !temperature.is_finite() || temperature <= 0.0 {
-            return Err(InferenceError::InvalidInput(format!(
-                "probabilistic rejection sampling requires a finite temperature > 0, got {temperature}"
-            )));
-        }
-        // A tiny positive temperature whose reciprocal overflows to +inf would
-        // turn the centered maximum into `0.0 * inf = NaN` in the softmax, so
-        // refuse it too rather than produce a non-distribution.
-        if !(1.0 / temperature).is_finite() {
-            return Err(InferenceError::InvalidInput(format!(
-                "probabilistic rejection sampling requires a temperature whose reciprocal is finite, got {temperature:e}"
-            )));
-        }
+        validate_temperature(temperature)?;
     }
 
     // For verifying `draft_tokens[i]`, pick the target distribution at position
@@ -2484,7 +2513,7 @@ pub fn rejection_sample_draft(
         }
     };
 
-    if greedy {
+    let Some(mut rng) = rng else {
         let mut accepted_tokens = Vec::with_capacity(n);
         let mut had_rejection = false;
         let mut bonus_token = None;
@@ -2503,12 +2532,7 @@ pub fn rejection_sample_draft(
         // Bonus token after full acceptance: argmax of the position-after-last-draft
         // target distribution.
         if !had_rejection {
-            #[expect(
-                clippy::expect_used,
-                reason = "target_logits carries one distribution per draft position, so it is never empty here"
-            )]
-            let last_target_choice = argmax(target_logits.last().expect("n > 0")) as u32;
-            bonus_token = Some(last_target_choice);
+            bonus_token = Some(argmax(&target_logits[n - 1]) as u32);
         }
 
         let accepted_count = accepted_tokens.len();
@@ -2518,19 +2542,17 @@ pub fn rejection_sample_draft(
             bonus_token,
             had_rejection,
         });
-    }
-
-    // --- Probabilistic path ---
-    let mut rng = match seed {
-        Some(s) => SpecRng::new(s),
-        None => SpecRng::from_clock(),
     };
 
     // Pre-allocate probability buffers for reuse across positions. `scaled` is
     // scratch space for `softmax_into_temperature`'s temperature-divided logits.
     let mut p_buf = vec![0.0f32; vocab];
     let mut q_buf = vec![0.0f32; vocab];
-    let mut scaled = vec![0.0f32; vocab];
+    let mut scaled = if temperature == 1.0 {
+        Vec::new()
+    } else {
+        vec![0.0; vocab]
+    };
 
     let mut accepted_tokens: Vec<u32> = Vec::with_capacity(n);
     let mut had_rejection = false;
@@ -2578,33 +2600,8 @@ pub fn rejection_sample_draft(
     let bonus_token = if had_rejection {
         rejection_bonus
     } else {
-        let r = rng.next_f32();
-        // Use target_logits[n-1] — the distribution over what comes after draft[n-1].
-        #[expect(
-            clippy::expect_used,
-            reason = "target_logits carries one distribution per draft position, so it is never empty here"
-        )]
-        softmax_into_temperature(
-            target_logits.last().expect("n > 0"),
-            temperature,
-            &mut scaled,
-            &mut p_buf,
-        );
-        // Weighted sample from the full target distribution.
-        let mut cumsum = 0.0f32;
-        #[expect(
-            clippy::expect_used,
-            reason = "target_logits carries one distribution per draft position, so it is never empty here"
-        )]
-        let mut sampled = argmax(target_logits.last().expect("n > 0")) as u32;
-        for (j, &prob) in p_buf.iter().enumerate() {
-            cumsum += prob;
-            if r < cumsum {
-                sampled = j as u32;
-                break;
-            }
-        }
-        Some(sampled)
+        softmax_into_temperature(&target_logits[n - 1], temperature, &mut scaled, &mut p_buf);
+        Some(rng.sample(&p_buf))
     };
 
     let accepted_count = accepted_tokens.len();
