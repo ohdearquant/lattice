@@ -481,7 +481,8 @@ pub(super) fn make_buffer_q8_0(
     lattice_metal_runtime::upload_bytes(device, bytes, label, blocks)
 }
 
-/// [`make_buffer_q8_0`] for Q4_0 blocks, which are packed a short run at a time.
+/// [`make_buffer_q8_0`] for Q4_0 blocks, which are packed a short run at a time. An error names
+/// the buffer and not the block.
 pub(super) fn make_buffer_q4_0(
     device: &Device,
     parts: &[&WeightMatrix],

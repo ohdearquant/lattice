@@ -28,6 +28,7 @@
 ../serve:src/serving_provider/providers/qwen/vision.rs	../models/qwen35:crate::forward::metal_qwen35::ChatMessage
 ../serve:src/serving_provider/providers/qwen/vision.rs	../models/qwen35:crate::forward::metal_qwen35::ChatRole
 ../serve:src/serving_provider/providers/qwen/worker.rs	../models/qwen35:crate::forward::metal_qwen35::MetalQwen35State
+../serve:src/serving_provider/providers/qwen/worker.rs	../models/qwen35:crate::model::qwen35::model::Qwen35Checkpoint
 ../serve:src/serving_provider/providers/qwen/worker.rs	../models/qwen35:crate::model::qwen35::model::Qwen35Model
 ../serve:src/serving_worker.rs	../models/qwen35:crate::forward::metal_qwen35::ChatMessage
 ../serve:src/serving_worker.rs	../models/qwen35:crate::forward::metal_qwen35::MetalQwen35State
