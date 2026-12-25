@@ -517,6 +517,7 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     ("../serve", "examples/bench_decider_pair.rs"),
     (".", "examples/bench_gdn.rs"),
     (".", "examples/bench_qwen35_image_embed_paths.rs"),
+    ("../models/qwen35", "examples/bench_rerank.rs"),
     ("../serve", "examples/bench_serve_http.rs"),
     ("../serve", "examples/bench_systemone_cpu_memory.rs"),
     ("../serve", "examples/bench_systemone_scoring.rs"),
