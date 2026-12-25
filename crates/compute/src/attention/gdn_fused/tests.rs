@@ -1,7 +1,9 @@
 use super::*;
 use crate::attention::gdn::{
-    GatedDeltaNetScratch, GdnDimensions, gated_delta_net_step, gated_rms_norm, l2_normalize_vec,
+    GatedDeltaNetScratch, GdnDimensions, gated_delta_net_step, gated_delta_net_step_view,
+    gated_rms_norm, l2_normalize_vec,
 };
+use crate::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 use proptest::prelude::*;
 use proptest::test_runner::Config as ProptestConfig;
 
@@ -297,6 +299,172 @@ fn multi_step_accumulation_matches_reference() {
             1e-7,
             &format!("multi-step conv step {step}"),
         );
+    }
+}
+
+/// The borrowed layer is written out field by field over buffers the owned layer does not hold,
+/// each starting a few elements in, so it checks both the owned adapter's field mapping and that a
+/// step reads nothing outside its views.
+#[test]
+fn a_step_over_borrowed_weights_is_bit_identical_to_the_owned_step() {
+    const PAD: usize = 3;
+    fn padded(values: &[f32]) -> Vec<f32> {
+        let mut out = vec![f32::NAN; PAD];
+        out.extend_from_slice(values);
+        out.push(f32::NAN);
+        out
+    }
+    fn inner<T>(padded: &[T]) -> &[T] {
+        &padded[PAD..padded.len() - 1]
+    }
+    fn padded_matrix(matrix: &WeightMatrix) -> WeightMatrix {
+        match matrix {
+            WeightMatrix::F32(v) => WeightMatrix::F32(padded(v)),
+            WeightMatrix::Bf16(v) => {
+                let mut out = vec![0x7fc0u16; PAD];
+                out.extend_from_slice(v);
+                out.push(0x7fc0);
+                WeightMatrix::Bf16(out)
+            }
+        }
+    }
+    fn inner_matrix(padded: &WeightMatrix) -> WeightView<'_> {
+        match padded {
+            WeightMatrix::F32(v) => WeightView::F32(inner(v)),
+            WeightMatrix::Bf16(v) => WeightView::Bf16(inner(v)),
+        }
+    }
+    fn to_bf16(matrix: &WeightMatrix) -> WeightMatrix {
+        let values = matrix.to_f32();
+        WeightMatrix::Bf16(values.iter().map(|v| (v.to_bits() >> 16) as u16).collect())
+    }
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    let (mut owned, geometry) = make_test_weights_for_cfg(
+        geometry_of(GdnDimensions {
+            hidden_size: 20,
+            num_key_heads: 2,
+            num_value_heads: 4,
+            key_head_dim: 4,
+            value_head_dim: 6,
+            conv_kernel_dim: 4,
+            rms_norm_eps: 1e-6,
+        }),
+        11,
+    );
+    for bf16 in [false, true] {
+        if bf16 {
+            owned.in_proj_qkv = to_bf16(&owned.in_proj_qkv);
+            owned.in_proj_z = to_bf16(&owned.in_proj_z);
+            owned.out_proj = to_bf16(&owned.out_proj);
+        }
+        let (qkv, z, out) = (
+            padded_matrix(&owned.in_proj_qkv),
+            padded_matrix(&owned.in_proj_z),
+            padded_matrix(&owned.out_proj),
+        );
+        let (b, a) = (padded(&owned.in_proj_b), padded(&owned.in_proj_a));
+        let (a_log, dt_bias) = (padded(&owned.a_log), padded(&owned.dt_bias));
+        let (conv, norm) = (padded(&owned.conv1d_weight), padded(&owned.norm_weight));
+        let borrowed = GatedDeltaNetWeightsView {
+            in_proj_qkv: inner_matrix(&qkv),
+            in_proj_qkv_rows: owned.in_proj_qkv_rows,
+            in_proj_qkv_cols: owned.in_proj_qkv_cols,
+            in_proj_z: inner_matrix(&z),
+            in_proj_z_rows: owned.in_proj_z_rows,
+            in_proj_z_cols: owned.in_proj_z_cols,
+            in_proj_b: inner(&b),
+            in_proj_b_rows: owned.in_proj_b_rows,
+            in_proj_b_cols: owned.in_proj_b_cols,
+            in_proj_a: inner(&a),
+            in_proj_a_rows: owned.in_proj_a_rows,
+            in_proj_a_cols: owned.in_proj_a_cols,
+            a_log: inner(&a_log),
+            dt_bias: inner(&dt_bias),
+            conv1d_weight: inner(&conv),
+            conv_dim: owned.conv_dim,
+            kernel_size: owned.kernel_size,
+            norm_weight: inner(&norm),
+            out_proj: inner_matrix(&out),
+            out_proj_rows: owned.out_proj_rows,
+            out_proj_cols: owned.out_proj_cols,
+        };
+        assert_eq!(borrowed.in_proj_qkv.is_bf16(), bf16);
+
+        let mut rng = XorShift64::new(29);
+        let zero = GatedDeltaNetState::from_geometry(&geometry);
+        let (mut scalar_owned, mut scalar_view) = (zero.clone(), zero.clone());
+        let (mut fused_owned, mut fused_view) = (zero.clone(), zero);
+        let (mut scalar_a, mut scalar_b) = (
+            GatedDeltaNetScratch::default(),
+            GatedDeltaNetScratch::default(),
+        );
+        let (mut fused_a, mut fused_b) = (
+            GatedDeltaNetFusedScratch::default(),
+            GatedDeltaNetFusedScratch::default(),
+        );
+        let mut input = vec![0.0f32; geometry.hidden_size()];
+        for step in 0..6 {
+            rng.fill_gaussian(&mut input, 0.5);
+            let mut want = vec![f32::NAN; input.len()];
+            let mut got = vec![f32::NAN; input.len()];
+            gated_delta_net_step(
+                &input,
+                &mut scalar_owned,
+                &owned,
+                &geometry,
+                &mut scalar_a,
+                &mut want,
+            );
+            gated_delta_net_step_view(
+                &input,
+                &mut scalar_view,
+                &borrowed,
+                &geometry,
+                &mut scalar_b,
+                &mut got,
+            );
+            assert!(want.iter().all(|v| v.is_finite()) && want.iter().any(|v| *v != 0.0));
+            assert_eq!(bits(&want), bits(&got), "scalar output, step {step}");
+
+            want.fill(f32::NAN);
+            got.fill(f32::NAN);
+            gated_delta_net_step_fused(
+                &input,
+                &mut fused_owned,
+                &owned,
+                &geometry,
+                &mut fused_a,
+                &mut want,
+                &crate::lora_hook::NoopLoraHook,
+                0,
+            );
+            gated_delta_net_step_fused_view(
+                &input,
+                &mut fused_view,
+                &borrowed,
+                &geometry,
+                &mut fused_b,
+                &mut got,
+                &crate::lora_hook::NoopLoraHook,
+                0,
+            );
+            assert!(want.iter().all(|v| v.is_finite()) && want.iter().any(|v| *v != 0.0));
+            assert_eq!(bits(&want), bits(&got), "fused output, step {step}");
+        }
+        for (name, want, got) in [
+            ("scalar", &scalar_owned, &scalar_view),
+            ("fused", &fused_owned, &fused_view),
+        ] {
+            assert_eq!(bits(&want.s_matrices), bits(&got.s_matrices), "{name} S");
+            assert_eq!(
+                bits(&want.conv_buffer),
+                bits(&got.conv_buffer),
+                "{name} conv buffer"
+            );
+        }
     }
 }
 
