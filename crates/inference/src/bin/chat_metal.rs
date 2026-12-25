@@ -487,20 +487,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ModelFormat::Safetensors => {
             eprintln!("[chat_metal] Loading bf16 model from {}...", dir.display());
             let t0 = std::time::Instant::now();
-            let model = Qwen35Model::from_safetensors(dir)
+            let mut checkpoint = Qwen35Model::stage_for_metal(dir, None)
                 .map_err(|e| format!("failed to load model: {e}"))?;
-            let cfg = model.config().clone();
-            eprintln!(
-                "[chat_metal] Model loaded in {:.1}s",
-                t0.elapsed().as_secs_f64()
-            );
-            eprintln!("[chat_metal] Initializing Metal GPU...");
-            let t1 = std::time::Instant::now();
-            metal = MetalQwen35State::new(model.weights(), &cfg, 4096)
+            metal = MetalQwen35State::from_staged_model(&mut checkpoint, 4096)
                 .map_err(|e| format!("failed to init Metal: {e}"))?;
             eprintln!(
-                "[chat_metal] Metal ready in {:.1}s",
-                t1.elapsed().as_secs_f64()
+                "[chat_metal] bf16 model loaded in {:.1}s",
+                t0.elapsed().as_secs_f64()
             );
             model_format_label = "bf16";
         }

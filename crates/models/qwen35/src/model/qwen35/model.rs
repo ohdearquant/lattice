@@ -303,11 +303,7 @@ impl Qwen35Model {
     /// Open and check a checkpoint for a standalone Metal upload, which then reads the weights
     /// one layer at a time. With no `store` given, BF16 is preserved only for the measured Q8_0
     /// layout. The same validated file supplies eligibility and bounded reads for all-BF16 input.
-    #[cfg(all(
-        target_os = "macos",
-        feature = "metal-gpu",
-        feature = "serving-support"
-    ))]
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     #[doc(hidden)]
     pub fn stage_for_metal(
         path: &Path,

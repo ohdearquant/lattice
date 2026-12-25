@@ -1,8 +1,6 @@
 use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
-#[cfg(feature = "serving-support")]
-use crate::model::qwen35::Qwen35Model;
-use crate::model::qwen35::{CommonLayerWeights, Qwen35Checkpoint, WeightReader};
+use crate::model::qwen35::{CommonLayerWeights, Qwen35Checkpoint, Qwen35Model, WeightReader};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_weights::TensorSource;
 use std::borrow::Cow;
@@ -48,7 +46,6 @@ impl QuantFormat {
     }
 }
 
-#[cfg(feature = "serving-support")]
 impl Qwen35Model {
     pub(crate) fn uploads_q8(cfg: &Qwen35Config) -> bool {
         // An unrecognized override keeps the old staging policy even if upload defaults to Q8.
