@@ -66,6 +66,10 @@ tempfile = { workspace = true }
 # HTTP client for the end-to-end tests and the HTTP serving bench example.
 ureq = "3"
 
+# The process memory lines of the bench_systemone_evidence example.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "lattice"
 path = "src/bin/lattice/main.rs"

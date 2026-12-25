@@ -2033,6 +2033,7 @@ dependencies = [
  "lattice-model-qwen35",
  "lattice-tokenizer",
  "lattice-weights",
+ "libc",
  "metal 0.33.0",
  "mime",
  "proptest",
