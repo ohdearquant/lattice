@@ -175,9 +175,11 @@ struct ServeChip: View {
     @Bindable var store: AppStore
     var body: some View {
         let running = store.serveDisplayRunning
+        let closing = store.serve?.isClosing == true
         let port = store.serveDisplayPort
         HStack(spacing: 5) {
-            Circle().fill(running ? Theme.Palette.success : Theme.Palette.idle).frame(width: 6, height: 6)
+            Circle().fill(closing ? Theme.Palette.amber : (running ? Theme.Palette.success : Theme.Palette.idle))
+                .frame(width: 6, height: 6)
             // verbatim: plain-String interpolation, so the port never picks up a locale
             // thousands separator (":11,435").
             Text(verbatim: ":\(port)")
@@ -185,7 +187,7 @@ struct ServeChip: View {
                 .foregroundStyle(running ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                 .fixedSize()
             if !running {
-                Text("off").font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textTertiary)
+                Text(closing ? "stopping" : "off").font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textTertiary)
             }
         }
         .padding(.horizontal, 9).padding(.vertical, 4)
@@ -197,7 +199,8 @@ struct ServeChip: View {
                 running ? Theme.Palette.success.opacity(0.28) : Theme.Palette.borderStandard,
                 lineWidth: 1)
         )
-        .help(running ? "OpenAI-compatible API serving on 127.0.0.1:\(port)" : "API server stopped")
+        .help(closing ? "Waiting for the API server to exit" :
+                (running ? "OpenAI-compatible API serving on 127.0.0.1:\(port)" : "API server stopped"))
     }
 }
 
