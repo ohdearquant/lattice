@@ -73,7 +73,7 @@ pub struct MetalQwen35Engine {
     pub(crate) pipelines: MetalQwen35Pipelines,
     pub(crate) layer_weights: Vec<(MetalLayerAttnWeights, MetalCommonLayerWeights)>,
     pub(crate) embed_tokens: EmbeddingTable, // [vocab_size, hidden] — f16 or Q4
-    pub(crate) embed_tokens_q8: Q4WeightBuf, // [vocab_size, hidden] — Q8_0/Q4 for logits GEMV
+    pub(crate) embed_tokens_q8: Q4WeightBuf, // [vocab_size, hidden] — Q8_0/Q4 output matrix for logits GEMV
     pub(crate) final_norm: Buffer,           // [hidden] — f32
     pub(crate) rope_cos: Buffer,             // [max_pos * half_rope_dim] — f32
     pub(crate) rope_sin: Buffer,             // [max_pos * half_rope_dim] — f32
@@ -338,6 +338,14 @@ pub(super) fn upload_owned_layers<T>(
 }
 
 impl<'a> CpuUpload<'a> {
+    /// The checkpoint's own output matrix; `None` when it scores with the embedding table.
+    fn output_head(&mut self) -> Option<Cow<'a, WeightMatrix>> {
+        match self {
+            Self::Borrowed(weights) => weights.lm_head.as_ref().map(Cow::Borrowed),
+            Self::Owned(weights) => weights.lm_head.take().map(Cow::Owned),
+        }
+    }
+
     fn embedding(&mut self, reuse: bool) -> Cow<'_, WeightMatrix> {
         match self {
             Self::Borrowed(weights) => Cow::Borrowed(&weights.embed_tokens),
@@ -360,18 +368,15 @@ impl<'a> CpuUpload<'a> {
     fn upload_layers(
         &mut self,
         mut upload: impl FnMut(usize, &(AttentionWeights, CommonLayerWeights)) -> Result<(), String>,
-    ) -> Result<&ModelWeights, String> {
+    ) -> Result<(), String> {
         match self {
             Self::Borrowed(weights) => {
                 for (i, layer) in weights.layers.iter().enumerate() {
                     upload(i, layer)?;
                 }
-                Ok(weights)
+                Ok(())
             }
-            Self::Owned(weights) => {
-                upload_owned_layers(&mut weights.layers, upload)?;
-                Ok(weights)
-            }
+            Self::Owned(weights) => upload_owned_layers(&mut weights.layers, upload),
         }
     }
 }
@@ -470,7 +475,7 @@ impl MetalQwen35Engine {
             && !cfg.is_moe()
             && quant_format == QuantFormat::Q8_0;
         let mut layer_weights = Vec::with_capacity(cfg.num_hidden_layers);
-        let weights = source.upload_layers(|i, (attn_w, common_w)| {
+        source.upload_layers(|i, (attn_w, common_w)| {
             // Build the FFN weight variant for this layer (Dense or MoE).
             let metal_ffn = match &common_w.ffn {
                 crate::model::qwen35::FeedForwardWeights::Dense(d) => {
@@ -736,10 +741,16 @@ impl MetalQwen35Engine {
             Ok(())
         })?;
 
-        // Embedding matrix: f16 for the CPU row lookup; GPU logits read embed_tokens_q8.
+        // GPU logits read embed_tokens_q8: the checkpoint's own output matrix when it has one,
+        // the embedding table otherwise.
+        let own_head = source
+            .output_head()
+            .map(|head| make_buffer_quant(&device, &head.to_f32(), &format!("lm_head.{quant_tag}")))
+            .transpose()?;
+        // Embedding matrix: f16 for the CPU row lookup.
         let tied_q8 = quant_format == QuantFormat::Q8_0
             && cfg.tie_word_embeddings
-            && weights.lm_head.is_none()
+            && own_head.is_none()
             && !cfg.is_moe();
         let mut rope_max = cfg.max_position_embeddings;
         let (embed_tokens, head) = match source.embedding(tied_q8) {
@@ -764,11 +775,14 @@ impl MetalQwen35Engine {
                     cfg.vocab_size,
                     cfg.hidden_size,
                 )?;
-                let head = make_buffer_quant(
-                    &device,
-                    &matrix.to_f32(),
-                    &format!("embed_tokens.{quant_tag}"),
-                )?;
+                let head = match own_head {
+                    Some(head) => head,
+                    None => make_buffer_quant(
+                        &device,
+                        &matrix.to_f32(),
+                        &format!("embed_tokens.{quant_tag}"),
+                    )?,
+                };
                 (embed_tokens, head)
             }
         };
