@@ -49,7 +49,11 @@ impl MetalChatBackend {
         let tokenizer =
             lattice_inference::tokenizer::bpe::BpeTokenizer::from_tokenizer_json(&tokenizer_path)
                 .map_err(|e| format!("tokenizer load failed ({}): {e}", tokenizer_path.display()))?;
-        let cfg = load_q4_config(dir)?;
+        let mut cfg = load_q4_config(dir)?;
+        // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+        if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+            cfg.mtp_num_hidden_layers = 0;
+        }
         let state = lattice_inference::forward::metal_qwen35::MetalQwen35State::from_q4_dir(
             dir,
             &tokenizer_path,
