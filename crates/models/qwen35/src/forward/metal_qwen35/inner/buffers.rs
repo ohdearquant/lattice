@@ -1,4 +1,5 @@
 use super::*;
+use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 // ---------------------------------------------------------------------------
 // GPU Buffer Structures
@@ -338,6 +339,7 @@ pub(super) const Q4_0_BLOCK_SIZE: usize = 20;
 /// Returns `Err` if any element in `src` is non-finite (NaN or ±inf).
 /// IEEE 754: `NaN > x` is always false, so a fold-max over NaN leaves
 /// `amax` unchanged and the NaN is silently cast to 0 by the `clamp` below.
+#[cfg(test)]
 pub(super) fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>, String> {
     let (blocks, tail) = src.as_chunks::<QK8_0>();
     assert!(tail.is_empty());
@@ -441,44 +443,64 @@ pub(super) fn owned_bf16_tables(
     Ok((EmbeddingTable::owned_f16(words, rows, cols)?, head))
 }
 
-/// Create a Metal buffer with Q8_0 quantized weights from f32 data.
-pub(super) fn make_buffer_q8_0(
-    device: &Device,
-    data: &[f32],
-    label: &str,
-) -> Result<Buffer, String> {
-    assert_eq!(data.len() % QK8_0, 0);
-    let packed = quantize_row_q8_0(data)?;
-    let byte_len = packed.len() as u64;
-    let buf = device.new_buffer_with_data(
-        packed.as_ptr() as *const _,
-        byte_len,
-        MTLResourceOptions::StorageModeShared,
-    );
-    buf.set_label(label);
-    Ok(buf)
+/// Blocks of `width` weights in `parts`, or an error when a part does not fill whole ones.
+fn whole_blocks(parts: &[&WeightMatrix], width: usize, label: &str) -> Result<usize, String> {
+    let mut blocks = 0;
+    for len in parts.iter().map(|part| part.len()) {
+        if !len.is_multiple_of(width) {
+            return Err(format!(
+                "{label}: {len} weights do not fill blocks of {width}"
+            ));
+        }
+        blocks += len / width;
+    }
+    Ok(blocks)
 }
 
-pub(super) fn make_buffer_q4_0(
+/// Create a Metal buffer that holds `parts` one after another as Q8_0 blocks.
+///
+/// Each block goes into the buffer as it is made, so no f32 copy and no packed copy of a matrix
+/// is allocated: once freed, blocks of that size can stay charged to the process. An error
+/// counts blocks from the start of the buffer.
+pub(super) fn make_buffer_q8_0(
     device: &Device,
-    data: &[f32],
+    parts: &[&WeightMatrix],
     label: &str,
 ) -> Result<Buffer, String> {
-    assert_eq!(
-        data.len() % QK4_0,
-        0,
-        "make_buffer_q4_0: data length {} not divisible by {QK4_0}",
-        data.len()
-    );
-    let packed = quantize_row_q4_0(data).map_err(|e| e.to_string())?;
-    let byte_len = packed.len() as u64;
-    let buf = device.new_buffer_with_data(
-        packed.as_ptr() as *const _,
-        byte_len,
-        MTLResourceOptions::StorageModeShared,
-    );
-    buf.set_label(label);
-    Ok(buf)
+    let bytes = whole_blocks(parts, QK8_0, label)? * Q8_0_BLOCK_SIZE;
+    let values = parts.iter().flat_map(|part| {
+        (0..part.len() / QK8_0).map(move |b| {
+            let mut block = [0.0; QK8_0];
+            part.copy_row_into(b, &mut block);
+            block
+        })
+    });
+    let blocks = values
+        .enumerate()
+        .map(|(b, block)| pack_q8_block(b, &block).map_err(|e| format!("{label}: {e}")));
+    lattice_metal_runtime::upload_bytes(device, bytes, label, blocks)
+}
+
+/// [`make_buffer_q8_0`] for Q4_0 blocks, which are packed a short run at a time.
+pub(super) fn make_buffer_q4_0(
+    device: &Device,
+    parts: &[&WeightMatrix],
+    label: &str,
+) -> Result<Buffer, String> {
+    const RUN: usize = 64;
+    let bytes = whole_blocks(parts, QK4_0, label)? * Q4_0_BLOCK_SIZE;
+    let runs = parts.iter().flat_map(|part| {
+        let blocks = part.len() / QK4_0;
+        (0..blocks).step_by(RUN).map(move |first| {
+            let mut values = [0.0; RUN * QK4_0];
+            let values = &mut values[..(blocks - first).min(RUN) * QK4_0];
+            for (b, block) in values.chunks_exact_mut(QK4_0).enumerate() {
+                part.copy_row_into(first + b, block);
+            }
+            quantize_row_q4_0(values).map_err(|e| format!("{label}: {e}"))
+        })
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, label, runs)
 }
 
 pub(super) fn make_zero_buffer(device: &Device, num_floats: usize, label: &str) -> Buffer {

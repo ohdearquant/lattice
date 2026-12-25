@@ -164,6 +164,69 @@ fn tied_q8_uses_original_bf16_words() {
     );
 }
 
+/// `blocks` blocks of 32 weights in [-1, 1), as full-precision f32 values or as bf16 bits.
+fn weights(blocks: u32, seed: u32, bf16: bool) -> WeightMatrix {
+    let values = (0..blocks * 32).map(|i| {
+        let step = (i + seed).wrapping_mul(2_654_435_761) >> 8;
+        step as f32 / 8_388_608.0 - 1.0
+    });
+    if bf16 {
+        WeightMatrix::Bf16(values.map(|v| (v.to_bits() >> 16) as u16).collect())
+    } else {
+        values.collect()
+    }
+}
+
+#[test]
+fn quant_upload_matches_packing_the_whole_matrix() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    // 65 blocks leave one behind after a full Q4_0 run, and 128 fill two runs exactly.
+    for (first, second) in [(65, 3), (3, 65), (128, 1)] {
+        for (a, b) in [(true, true), (false, false), (true, false)] {
+            let (a, b) = (weights(first, 1, a), weights(second, 90_001, b));
+            let whole = [a.to_f32(), b.to_f32()].concat();
+            let q8 = make_buffer_q8_0(&device, &[&a, &b], "parts").unwrap();
+            assert!(snapshot_shared_bytes(&q8) == old_q8(&whole));
+            let q4 = make_buffer_q4_0(&device, &[&a, &b], "parts").unwrap();
+            assert!(snapshot_shared_bytes(&q4) == quantize_row_q4_0(&whole).unwrap());
+        }
+    }
+}
+
+#[test]
+fn quant_upload_refuses_bad_weights_by_name() {
+    let _gpu = gpu_test_lock();
+    let Some(device) = test_device() else { return };
+    let first = weights(65, 1, true);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut second = weights(3, 2, false);
+        second.as_f32_mut().unwrap()[2 * 32 + 31] = bad;
+        let q8 = make_buffer_q8_0(&device, &[&first, &second], "L3.gate_up.q8").err();
+        let start =
+            format!("L3.gate_up.q8: Q8_0 weight block 67 contains a non-finite value ({bad})");
+        assert!(q8.as_ref().is_some_and(|e| e.starts_with(&start)), "{q8:?}");
+        let q4 = make_buffer_q4_0(&device, &[&first, &second], "L3.gate_up.q4").err();
+        assert!(
+            q4.as_ref()
+                .is_some_and(|e| e.starts_with("L3.gate_up.q4: ") && e.contains("non-finite")),
+            "{q4:?}"
+        );
+    }
+    // 33 and 31 weights fill two blocks together, but not one matrix at a time.
+    let (long, short) = (
+        WeightMatrix::F32(vec![0.0; 33]),
+        WeightMatrix::F32(vec![0.0; 31]),
+    );
+    for make in [make_buffer_q8_0, make_buffer_q4_0] {
+        assert_eq!(
+            make(&device, &[&long, &short], "ragged").err().as_deref(),
+            Some("ragged: 33 weights do not fill blocks of 32")
+        );
+        assert!(make(&device, &[], "empty").is_err());
+    }
+}
+
 #[test]
 fn nonfinite_at_row_end() {
     let _gpu = gpu_test_lock();
