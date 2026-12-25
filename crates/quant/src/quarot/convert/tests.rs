@@ -2943,3 +2943,41 @@ fn original_final_norm_export_roundtrip_fixture() {
 
 mod original_final_norm_compatibility;
 mod prefusion_norms;
+
+#[test]
+fn dry_run_and_writer_reject_invalid_mtp_f16_values() {
+    for value in [100_000.0_f32, f32::NAN] {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input");
+        let written = tmp.path().join("written");
+        let preview = tmp.path().join("preview");
+        write_input_dir_with_mtp(&tiny_cfg_with_mtp(true), &input, 70);
+        let path = input.join("model.safetensors");
+        let mut data = fs::read(&path).unwrap();
+        let header_end = 8 + u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&data[8..header_end]).unwrap();
+        let fc = &header["mtp.fc.weight"];
+        assert_eq!(fc["dtype"], "F32");
+        let start = header_end + fc["data_offsets"][0].as_u64().unwrap() as usize;
+        data[start..start + 4].copy_from_slice(&value.to_le_bytes());
+        fs::write(path, data).unwrap();
+        let convert = |output: &Path, dry_run| {
+            convert_quarot_qwen35(
+                &input,
+                output,
+                &ConversionOptions {
+                    rotation_seed: 0xC0DE_BABE,
+                    tolerance: 1e-5,
+                    num_probe_tokens: 2,
+                    dry_run,
+                },
+            )
+        };
+        let dry = convert(&preview, true);
+        assert!(!preview.exists());
+        let err = convert(&written, false).unwrap_err().to_string();
+        assert!(err.contains("mtp.fc.weight"), "{err}");
+        assert!(!written.join("mtp_fc_weight.f16").exists());
+        assert_eq!(dry.unwrap_err().to_string(), err);
+    }
+}
