@@ -91,10 +91,9 @@
 //! - `--delta-threshold <F64>`: dual-Q4 mode only. Finite PPL delta threshold for
 //!   the ADR-044 acceptance gate. Default `0.5`. Exit code `1` if the
 //!   measured `quarot - unrotated` delta meets or exceeds this value.
-//! - `--random-lora-rank <N>`: Metal modes only (`--metal-model-dir`,
-//!   `--q4-dir`, `--quarot-q4-dir`). Generate a random synthetic
-//!   LoRA adapter at rank N and load it, exercising the full
-//!   Metal+QuaRot+LoRA code path end-to-end.
+//! - `--random-lora-rank <N>`: Load a random rank-N LoRA adapter with one
+//!   of `--metal-model-dir`, `--q4-dir`, or `--quarot-q4-dir`. Dual-Q4
+//!   acceptance records base-model perplexities and excludes adapters.
 //! - `--quarot-seed <N>`: u64 seed for QuaRot counter-rotation and random
 //!   A/B matrix generation. Passed as `Some(seed)` to `load_lora_adapter`.
 //! - `--lora-scale <F>`: LoRA scale factor. Default `1.0`.
@@ -374,6 +373,12 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
     if metal_paths_used && tokenizer_dir.is_none() {
         return Err(
             "--tokenizer-dir is required when using --q4-dir or --quarot-q4-dir".to_string(),
+        );
+    }
+    if random_lora_rank.is_some() && q4_dir.is_some() && quarot_q4_dir.is_some() {
+        return Err(
+            "--random-lora-rank cannot be used for dual-Q4 acceptance. Test one model at a time."
+                .to_string(),
         );
     }
     if random_lora_rank.is_some() && !any_metal_used {
@@ -994,11 +999,10 @@ options:
                            Default max(window, 4096).
   --delta-threshold <F64>  Dual-Q4 mode only. Finite PPL delta threshold.
                            Default 0.5. Exit 1 if measured delta >= threshold.
-  --random-lora-rank <N>   Metal modes only (--metal-model-dir, --q4-dir,
-                           --quarot-q4-dir). Generate a random synthetic LoRA
-                           adapter at rank N for all supported modules on all
-                           layers and load it via load_lora_adapter. Exercises
-                           the full Metal+QuaRot+LoRA code path end-to-end.
+  --random-lora-rank <N>   Load a random rank-N LoRA adapter across all supported
+                           modules and layers. Use one of --metal-model-dir,
+                           --q4-dir, or --quarot-q4-dir. Dual-Q4 acceptance
+                           evaluates base models and excludes adapters.
   --quarot-seed <N>        u64 seed passed as quarot_seed to load_lora_adapter.
                            Also seeds the random A/B matrix generation. Default:
                            omitted (None passed to load_lora_adapter, seed 0 for
@@ -1134,6 +1138,24 @@ mod tests {
         match parse_args(&argv(pieces)) {
             Err(e) => e,
             Ok(outcome) => panic!("expected Err for {pieces:?}, got Ok({outcome:?})"),
+        }
+    }
+
+    #[test]
+    fn random_adapter_cannot_record_a_dual_q4_promotion() {
+        let mut args = vec!["--corpus-file", "c", "--tokenizer-dir", "t"];
+        args.extend(["--q4-dir", "u", "--quarot-q4-dir", "r"]);
+        assert!(expect_args(&args).random_lora_rank.is_none());
+        args.extend(["--random-lora-rank", "8"]);
+        let err = expect_err(&args);
+        assert!(
+            err.contains("--random-lora-rank") && err.contains("dual-Q4"),
+            "{err}"
+        );
+        for model in ["--q4-dir", "--quarot-q4-dir"] {
+            args.truncate(4);
+            args.extend([model, "m", "--random-lora-rank", "8"]);
+            assert_eq!(expect_args(&args).random_lora_rank, Some(8));
         }
     }
 
