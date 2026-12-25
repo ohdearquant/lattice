@@ -145,23 +145,9 @@ pub(super) struct MetalVerifyOutput {
     #[allow(dead_code)]
     // pre-final hidden retained for MTP chaining; not yet consumed by callers
     pub(super) final_hidden: Vec<f32>, // pre-final hidden of last verified row
-    // Raw (pre-final-RMSNorm) hidden state of the FIRST verified row (the
-    // pending token's own position), i.e. the state that predicted
-    // `tokens[1]`. Two consumers:
-    // - On a full MTP accept the second verified row commits as a real
-    //   token, and its MTP-cache entry pairs that token's embedding with
-    //   this hidden state, matching the pairing `mtp_prefill_append`'s doc
-    //   comment establishes (lattice#1396).
-    // - On a K=1 draft rejection on the sequential verifier, the caller
-    //   restores `self.session.last_pre_final_hidden` to this value rather
-    //   than leaving it at whatever `forward_step_inner`'s capture-hidden
-    //   side effect last wrote for `tokens[1]` -- the *draft* token's
-    //   hidden, from a verify step whose KV/GDN mutations get rolled back
-    //   but whose `last_pre_final_hidden` write does not. The batch-GEMM
-    //   verifier's own repair-replay already restores it, so that caller
-    //   does not read this field on reject.
-    // The batch-GEMM path leaves it empty when the session carries no MTP
-    // head.
+    // Batch-GEMM acceptance appends the draft's MTP-cache row using the
+    // pending token's pre-final hidden (#1396). Sequential MTP uses the
+    // pending step directly. Other verifiers leave this empty.
     pub(super) first_pre_final_hidden: Vec<f32>,
     // Raw (pre-final-RMSNorm) hidden state of every verified row, in token
     // order. Filled only by `verify_tokens_batched_impl(.., keep_all_rows =
@@ -192,6 +178,8 @@ pub(super) struct MetalMtpForwardOutput {
 /// Decoding metrics emitted when LATTICE_MTP=1.
 #[derive(Default)]
 pub(crate) struct MetalMtpDecodeMetrics {
+    #[cfg(test)]
+    pub(super) forced_draft: Option<u32>,
     pub(super) rounds: usize,
     pub(super) mtp_forwards: usize,
     pub(super) verify_calls: usize,

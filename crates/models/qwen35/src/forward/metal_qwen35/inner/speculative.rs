@@ -10,9 +10,8 @@ use lattice_tokenizer::bpe::BpeTokenizer;
 impl MetalQwen35State {
     /// MTP greedy decode (LATTICE_MTP=1, greedy only).
     ///
-    /// Each round drafts one extra token via MTP, verifies two tokens with the target
-    /// model, accepts the draft if the target agrees, and rolls back and uses the
-    /// target's token otherwise.
+    /// The target chooses whether to accept a draft. Only the batch-GEMM
+    /// verifier evaluates a rejected draft and needs to roll it back.
     ///
     /// The default (sequential) verifier runs through the shared speculative driver,
     /// which applies the shared decode policy to the verified, committed tokens only.
@@ -141,27 +140,18 @@ impl MetalQwen35State {
         }
     }
 
-    /// What the loops this driver replaced did once their last round ended: the MTP
-    /// route refreshes `last_pre_final_hidden` and both routes print their verbose
-    /// counters.
+    /// Finish the shared speculative routes after the last committed round.
     pub(crate) fn finish_speculative(&mut self, metrics: &SpeculativeMetrics) {
         match metrics {
             SpeculativeMetrics::Mtp(metrics) => {
-                self.session.last_pre_final_hidden = {
-                    let pos = self.session.kv_cache.seq_len;
-                    if pos > 0 {
-                        // Re-run one step to get fresh hidden for any downstream caller.
-                        // (verify_tokens_batched already left last_pre_final_hidden current.)
-                        self.session.last_pre_final_hidden.clone()
-                    } else {
-                        self.session.last_hidden_cursor = None;
-                        vec![0.0f32; self.engine.config.hidden_size]
-                    }
-                };
+                if self.session.kv_cache.seq_len == 0 {
+                    self.session.last_hidden_cursor = None;
+                    self.session.last_pre_final_hidden = vec![0.0; self.engine.config.hidden_size];
+                }
 
                 if lattice_model_io::env_switch_enabled("LATTICE_MTP_VERBOSE") {
                     eprintln!(
-                        "[MTP] rounds={} mtp_fwd={} verify={} accepted_extra={} rollbacks={} fallbacks={} mtp_ms={:.1} verify_ms={:.1} rb_ms={:.1} tap={}",
+                        "[MTP] rounds={} mtp_fwd={} verify={} accepted_extra={} rollbacks=0 rejected={} fallbacks={} mtp_ms={:.1} verify_ms={:.1} rb_ms={:.1} tap={}",
                         metrics.rounds,
                         metrics.mtp_forwards,
                         metrics.verify_calls,
@@ -193,13 +183,8 @@ impl MetalQwen35State {
         }
     }
 
-    /// One MTP round under the sequential verifier.
-    ///
-    /// Drafts one token for the position after `pending_token`, verifies
-    /// `[pending_token, draft]` with the target, and returns the tokens the target
-    /// committed. A rejected draft is rolled back here and never appears in the
-    /// returned round. The stop-token contract is `mtp_greedy_round`'s: a stop token
-    /// is excluded from `committed` and reported as `next`.
+    /// At K=1 the pending row decides acceptance, including a proposed stop
+    /// token. A rejected draft never enters the target KV or recurrent state.
     fn mtp_sequential_round(
         &mut self,
         metrics: &mut MetalMtpDecodeMetrics,
@@ -218,152 +203,57 @@ impl MetalQwen35State {
             };
         }
 
-        // --- MTP draft phase ---
-        // `mtp_forward_one` writes exactly one MTP KV cache row (for
-        // `pending_token`) and advances `mtp.cache.seq_len` past it before this
-        // round's verify/rollback machinery runs. Snapshot the pre-draft cursor
-        // so a rejection restores the MTP cache to its state as of the top of
-        // this round, not as of after the draft's own write: `verify_tokens_batched`
-        // captures `mtp_base_seq_len` from whatever the cursor reads when *it* runs,
-        // which is already past that row (#1341).
-        let mtp_seq_len_pre_draft = self.session.mtp.as_ref().map(|m| m.cache.seq_len);
+        // This route never creates rollback slots. An earlier verification
+        // must not remain a valid restore point after we advance the target.
+        if let Some(pool) = &mut self.session.gdn_checkpoints {
+            pool.active_base_seq_len = None;
+            pool.mtp_base_seq_len = None;
+            pool.batch_repair_token = None;
+        }
+
         let t_mtp = std::time::Instant::now();
-        let draft = self.mtp_forward_one(pending_token, pos);
+        let draft_token = self.mtp_forward_one(pending_token, pos).token_id;
+        #[cfg(test)]
+        let draft_token = metrics.forced_draft.take().unwrap_or(draft_token);
         metrics.mtp_ms += t_mtp.elapsed().as_secs_f64() * 1000.0;
         metrics.mtp_forwards += 1;
 
-        // NOTE: We intentionally do NOT short-circuit on draft EOS here.
-        // The draft's EOS guess must be verified against the target model.
-        // If the target agrees, the round commits pending and reports the stop.
-        // If the target disagrees, the reject path replaces the draft as usual.
-        // Short-circuiting before verify caused concern #2 of #237: a wrong
-        // draft-EOS would silently truncate generation early.
-
-        // --- Verify phase (sequential verifier) ---
+        // The greedy branch of rejection_sample_draft uses this same first-wins
+        // argmax. A mismatch already gives us the target's replacement (#237).
         let t_verify = std::time::Instant::now();
-        let verify_result = self.verify_tokens_batched(&[pending_token, draft.token_id], pos);
-        let Ok(verify_out) = verify_result else {
-            // Fallback: commit pending only; the draft stays unverified and is only
-            // a candidate, so the driver checks it before it becomes pending.
-            self.session.rewind_position(pos + 1);
-            metrics.fallback_tokens += 1;
-            return VerifiedRound {
-                committed: vec![pending_token],
-                next: Some(draft.token_id),
-                cache_full: false,
-            };
+        let pending = self.forward_verify_step(pending_token, pos);
+        let choice = crate::sampling::argmax_f32_first_wins(&pending.logits);
+        drop(pending.logits);
+        let accepted = choice == draft_token;
+        let bonus_token = if accepted {
+            let next = self.forward_verify_step(draft_token, pos + 1);
+            crate::sampling::argmax_f32_first_wins(&next.logits)
+        } else {
+            choice
         };
         metrics.verify_ms += t_verify.elapsed().as_secs_f64() * 1000.0;
         metrics.verify_calls += 1;
-        // Correct the base the verifier just captured: it read the MTP cursor
-        // after the draft phase already advanced it by one row, so restoring
-        // `base_mtp + slot` on rejection would double-count that row and leave
-        // the cursor one slot past the last one `mtp_forward_one` actually wrote.
-        if let Some(ref mut p) = self.session.gdn_checkpoints {
-            p.mtp_base_seq_len = mtp_seq_len_pre_draft;
-        }
 
-        // Route the accept/reject decision through `rejection_sample_draft` so
-        // the live MTP loop and the trait-level `mtp_verify_draft` share the
-        // same verifier implementation (ADR-050). This is the GREEDY MTP route
-        // (entered only when top_k<=1 && temperature<=0.0), so verification uses
-        // `greedy=true`: argmax-only acceptance that is deterministic and
-        // token-for-token equivalent to plain greedy `generate()`. Passing
-        // `greedy=false` here drove a clock-seeded RNG, making greedy MTP output
-        // non-deterministic and not argmax-equivalent (#237). In greedy mode the
-        // verifier never reads `draft_logits` (it may even be `&[]` per the
-        // contract), but we still hand it the draft's own logits: the value is
-        // ignored on the greedy path and this keeps `draft.logits` a live read.
-        //   draft_tokens          = [draft.token_id]
-        //   draft_logits          = [draft.logits]        (ignored in greedy mode)
-        //   initial_target_logits = verify_out.logits[0]  (predicts draft position)
-        //   target_logits         = [verify_out.logits[1]] (bonus on full accept)
-        // temperature is ignored on the greedy=true path (argmax is invariant to
-        // positive scaling), so any finite positive placeholder is safe here:
-        // this route is entered only when gen_cfg.temperature <= 0.0, so the real
-        // config value cannot satisfy `> 0` validation anyway.
-        let Ok(rs) = crate::speculative::rejection_sample_draft(
-            &[draft.token_id],
-            std::slice::from_ref(&draft.logits),
-            &verify_out.logits[0],
-            std::slice::from_ref(&verify_out.logits[1]),
-            true,
-            1.0,
-            None,
-        ) else {
-            // Fallback: commit pending only, as for a failed verify.
-            self.session.rewind_position(pos + 1);
-            metrics.fallback_tokens += 1;
-            return VerifiedRound {
-                committed: vec![pending_token],
-                next: Some(draft.token_id),
-                cache_full: false,
-            };
-        };
-
-        // GPU state mutations must happen before the pure decision function:
-        // - Accept: clear batch_repair_token (rollback won't run this round),
-        //   and append the MTP-cache row `mtp_forward_one` never writes for
-        //   the accepted draft token itself.
-        // - Reject: roll back KV cache and GDN state to pos+1.
-        let accepted = rs.accepted_count == 1;
         if accepted {
-            if let Some(ref mut p) = self.session.gdn_checkpoints {
-                p.batch_repair_token = None;
-            }
-            // lattice#1396: `mtp_forward_one` above wrote only the row for
-            // `pending_token` at `pos`; a full accept commits `draft.token_id`
-            // at `pos + 1` without ever giving it its own MTP-cache row, so
-            // the next round's `mtp_forward_one(bonus_token, pos + 2)` lands
-            // one physical slot behind its RoPE position (a positional hole
-            // per accepted transition). `mtp_prefill_append` is the same
-            // K/V-only append primitive `mtp_prefill` uses to backfill
-            // historical prompt positions: a prefilled position is only
-            // ever a future key, exactly this case. Pair the accepted
-            // token's embedding with `first_pre_final_hidden`, the verify
-            // pass's pre-final hidden for `pending_token`'s own position
-            // (the hidden state that predicted the accepted draft), matching
-            // the pairing `mtp_prefill_append`'s own doc comment establishes.
-            self.mtp_prefill_append(draft.token_id, &verify_out.first_pre_final_hidden, pos + 1);
+            // The draft head wrote just the pending row. Pair the next row
+            // with the hidden state that predicted it (#1341, #1396).
+            self.mtp_prefill_append(draft_token, &pending.pre_final_hidden, pos + 1);
             metrics.accepted_extra_tokens += 1;
-        } else {
-            let t_rb = std::time::Instant::now();
-            let _ = self.rollback_speculative_state_to(pos + 1);
-            metrics.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
-            // The sequential verifier's rollback restores GDN state and the KV
-            // cache cursor but not `last_pre_final_hidden`, which
-            // `verify_tokens_batched` last wrote for the rejected draft token.
-            // Restore it to the hidden state that predicted the target's real
-            // replacement, or the next MTP draft is fed the wrong input.
-            self.session.last_pre_final_hidden = verify_out.first_pre_final_hidden.clone();
-            self.session.mark_pre_final_hidden(pos + 1);
         }
 
-        // Delegate the pure emit/stop/continue decision to `mtp_greedy_round`.
-        // `bonus_token` meaning depends on the accept/reject outcome:
-        //   accept -> argmax(verify_out.logits[1])  (target pred for pos+2)
-        //   reject -> argmax(verify_out.logits[0])  (target's replacement at pos+1)
-        // Both are encoded in rs.bonus_token by `rejection_sample_draft`.
-        let bonus_token = rs.bonus_token.unwrap_or(0);
         // A round can commit up to two tokens (pending and an accepted draft), and
         // the request may have room for fewer: clip to `room` so greedy MTP never
         // exceeds `max_new_tokens`. Plain greedy `generate()` enters only
         // `max_new_tokens - 1` decode steps, so it stops at the cap even when the
         // next token would be EOS.
-        match super::mtp_greedy_round(
-            pending_token,
-            draft.token_id,
-            accepted,
-            bonus_token,
-            is_stop,
-        ) {
+        match super::mtp_greedy_round(pending_token, draft_token, accepted, bonus_token, is_stop) {
             super::MtpRoundOutcome::EmitAndStop(mut tokens) => {
                 // Stop-token contract (#613): `tokens` holds only the committed
                 // (non-stop) tokens for this round. The stop token that ended it is
                 // reported as `next`, and the driver counts it as a stop only when the
                 // request still had room for it (#632).
-                let stop = if accepted && is_stop(draft.token_id) {
-                    draft.token_id
+                let stop = if accepted && is_stop(draft_token) {
+                    draft_token
                 } else {
                     bonus_token
                 };
