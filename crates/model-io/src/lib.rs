@@ -29,10 +29,10 @@ use std::path::PathBuf;
 
 /// Default model cache directory.
 pub fn default_cache_dir() -> Result<PathBuf, InferenceError> {
-    if let Ok(path) = std::env::var("LATTICE_MODEL_CACHE") {
+    if let Some(path) = std::env::var_os("LATTICE_MODEL_CACHE") {
         return Ok(PathBuf::from(path));
     }
-    let home = std::env::var("HOME").map_err(|_| {
+    let home = std::env::var_os("HOME").ok_or_else(|| {
         InferenceError::ModelNotFound(
             "unable to determine cache directory; HOME and LATTICE_MODEL_CACHE are unset".into(),
         )
@@ -106,5 +106,32 @@ mod env_switch_tests {
         for raw in ["0", "false", "FALSE", "no", "off", "", "  ", " 0 "] {
             assert!(!switch_value_enabled(Some(raw)), "{raw:?} should disable");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cache_paths_preserve_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStringExt;
+    const EXPECTED: &str = "LATTICE_TEST_EXPECTED_CACHE_DIR";
+    if let Some(expected) = std::env::var_os(EXPECTED) {
+        assert_eq!(default_cache_dir().unwrap(), PathBuf::from(expected));
+        return;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_vec(
+        b"/fixture/\xff-cache".to_vec(),
+    ));
+    for override_path in [Some(path.clone()), Some(PathBuf::new()), None] {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "cache_paths_preserve_non_utf8_bytes"])
+            .env("HOME", &path)
+            .env_remove("LATTICE_MODEL_CACHE");
+        if let Some(dir) = &override_path {
+            cmd.env("LATTICE_MODEL_CACHE", dir);
+        }
+        let expected = override_path.unwrap_or_else(|| path.join(".lattice/models"));
+        let output = cmd.env(EXPECTED, expected).output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && log.contains("1 passed"), "{log}");
     }
 }
