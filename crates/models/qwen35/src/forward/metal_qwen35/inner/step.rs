@@ -1238,6 +1238,16 @@ impl MetalQwen35State {
         self.session.gdn_gpu_state.len() != 0
     }
 
+    /// `values.iter().any(|&v| v != 0.0)`, one block at a time: an early exit per value keeps
+    /// the loop scalar, and a fresh session reads every recurrent-state byte before each prefill.
+    pub(super) fn any_nonzero(values: &[f32]) -> bool {
+        values.chunks(1024).any(|block| {
+            let bits = block.iter().fold(0u32, |bits, v| bits | v.to_bits());
+            // Drop the sign bit, so that -0.0 counts as zero.
+            bits << 1 != 0
+        })
+    }
+
     /// True when every GDN recurrent-state buffer (S matrices and conv1d
     /// rolling buffers, for every linear-attention layer) holds its
     /// post-`reset_state()` zero value. Reads the live GPU buffers directly
@@ -1277,18 +1287,14 @@ impl MetalQwen35State {
             // race with this read — same invariant as `snapshot_gdn_states`.
             let conv_nonzero = unsafe {
                 let ptr = conv_buf.contents() as *const f32;
-                std::slice::from_raw_parts(ptr, conv_floats)
-                    .iter()
-                    .any(|&v| v != 0.0)
+                Self::any_nonzero(std::slice::from_raw_parts(ptr, conv_floats))
             };
             if conv_nonzero {
                 return false;
             }
             let s_nonzero = unsafe {
                 let ptr = s_buf.contents() as *const f32;
-                std::slice::from_raw_parts(ptr, s_floats)
-                    .iter()
-                    .any(|&v| v != 0.0)
+                Self::any_nonzero(std::slice::from_raw_parts(ptr, s_floats))
             };
             if s_nonzero {
                 return false;
