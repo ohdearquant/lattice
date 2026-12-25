@@ -66,6 +66,10 @@ tempfile = { workspace = true }
 # HTTP client for the end-to-end tests and the HTTP serving bench example.
 ureq = "3"
 
+# Page faults and the memory pressure level, for the bench_systemone_cpu_memory example.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [[bin]]
 name = "lattice"
 path = "src/bin/lattice/main.rs"

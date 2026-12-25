@@ -3,11 +3,13 @@
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use self::vision::VisionRuntime;
 use crate::serve::route::{RouteRefusal, ServedRoute, select_route, select_standalone_route};
-use crate::serve::systemone::{SystemOneError, http::DeciderServing};
+use crate::serve::systemone::{DeciderConfig, SystemOneError, http::DeciderServing};
 use crate::serving_embeddings::PooledEmbeddingHandle;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
 use crate::serving_host::ServingHandle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::serving_provider::MAPPED_WEIGHTS_UNSUPPORTED;
 use crate::serving_provider::{
     CheckpointEvidence, ImplicitPooledEmbeddingPlan, LatticeOpenOptions, LatticeRoutePlan,
     PooledEmbeddingLoadPlan, PooledEmbeddingProvider, RegisteredProvider, ServingEntry,
@@ -23,6 +25,8 @@ use lattice_inference::model::qwen35::Qwen35Model;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::model_format::{ModelFamily, ModelFormat};
+use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,6 +39,8 @@ pub(crate) mod embedding;
 pub(crate) mod framed;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) mod lattice_worker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mapped;
 mod preparation;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) mod vision;
@@ -51,6 +57,10 @@ pub(in crate::serving_provider) struct QwenProvider;
 struct QwenLatticeRoutePlan {
     evidence: CheckpointEvidence,
     prepared: Option<cpu::PreparedLoad>,
+    /// Whether `prepared` reads the private copy `--mapped-weights` made.
+    mapped: bool,
+    /// That copy's decider configuration and tokenizer, until they are served.
+    mapped_decider: Option<(DeciderConfig, BpeTokenizer)>,
 }
 
 impl LatticeRoutePlan for QwenLatticeRoutePlan {
@@ -58,6 +68,12 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
         &mut self,
         directory: &Path,
     ) -> Result<Option<DeciderServing>, SystemOneError> {
+        if self.mapped {
+            let decider = self.mapped_decider.take();
+            return decider
+                .map(|(config, tokenizer)| DeciderServing::with_tokenizer(config, tokenizer))
+                .transpose();
+        }
         if self.evidence.format != ModelFormat::Safetensors {
             return DeciderServing::load(directory);
         }
@@ -70,6 +86,23 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
             self.prepared = Some(Box::new(load));
             Ok(tokenizer)
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn map_weights(
+        &mut self,
+        listing: &Path,
+        cache_root: &Path,
+        requested: Option<CpuWeightStore>,
+    ) -> Result<(), String> {
+        if self.evidence.format != ModelFormat::Safetensors {
+            return Err(MAPPED_WEIGHTS_UNSUPPORTED.to_owned());
+        }
+        let mapped = mapped::prepare(&self.evidence.directory, listing, cache_root, requested)?;
+        self.prepared = Some(mapped.load);
+        self.mapped_decider = mapped.decider;
+        self.mapped = true;
+        Ok(())
     }
 
     fn supports_reasoning_budget(&self) -> bool {
@@ -90,7 +123,16 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
         format!("[route] selected family=qwen35 backend={backend} format={format}")
     }
 
-    fn implicit_embeddings(&self, _model: &str) -> ImplicitPooledEmbeddingPlan {
+    fn implicit_embeddings(&self, model: &str) -> ImplicitPooledEmbeddingPlan {
+        if self.mapped {
+            // The embedder would load the checkpoint a second time, into memory.
+            return ImplicitPooledEmbeddingPlan {
+                directory_to_try: None,
+                disabled_line: Some(format!(
+                    "Embeddings disabled ({model}): --mapped-weights maps the serving model only; name a directory with --embedding-model."
+                )),
+            };
+        }
         ImplicitPooledEmbeddingPlan {
             directory_to_try: Some(self.evidence.directory.clone()),
             disabled_line: None,
@@ -104,11 +146,15 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
     ) -> Result<ServingHandle, String> {
         match self.evidence.format {
             ModelFormat::Safetensors => {
-                let selection = cpu::resolve_cpu_weight_store(
-                    &self.evidence.directory,
-                    options.cpu_weight_store,
-                    None,
-                )?;
+                let selection = if self.mapped {
+                    (CpuWeightStore::Bf16, "from --mapped-weights")
+                } else {
+                    cpu::resolve_cpu_weight_store(
+                        &self.evidence.directory,
+                        options.cpu_weight_store,
+                        None,
+                    )?
+                };
                 let cpu = cpu::load_with_max_context(
                     &self.evidence,
                     options.max_context,
@@ -162,6 +208,8 @@ impl ServingProvider for QwenProvider {
             ModelFormat::Safetensors | ModelFormat::Q4 => Ok(Box::new(QwenLatticeRoutePlan {
                 evidence: evidence.clone(),
                 prepared: None,
+                mapped: false,
+                mapped_decider: None,
             })),
             _ => Err(RouteRefusal::UnrecognizedFormat),
         }

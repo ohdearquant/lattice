@@ -242,6 +242,47 @@ impl Qwen35Model {
         Ok((load, http))
     }
 
+    /// Parse a private copy's configuration and tokenizer once and return a one-shot loader that
+    /// reads its large matrices in place.
+    ///
+    /// `snapshot` holds `config.json`, `tokenizer.json` and `model.safetensors`; all three are
+    /// read through the descriptors they were verified on. The model keeps the copy until it is
+    /// dropped. The loader holds BF16 only, so it refuses options that ask for another store.
+    #[cfg(all(
+        feature = "serving-support",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[doc(hidden)]
+    pub fn prepare_mapped_cpu_service(
+        snapshot: lattice_weights::__internal::Snapshot,
+    ) -> CpuServiceOpen<impl FnOnce(Qwen35LoadOptions) -> Result<Self, InferenceError>> {
+        const MAX_CONFIG_BYTES: usize = 8 << 20;
+        const MAX_TOKENIZER_BYTES: usize = 64 << 20;
+        let text = |name: &str, limit| {
+            let bytes = snapshot.read(name, limit).map_err(InferenceError::Io)?;
+            String::from_utf8(bytes)
+                .map_err(|error| InferenceError::Inference(format!("{name}: {error}")))
+        };
+        let config =
+            Qwen35Config::from_config_json_str_validated(&text("config.json", MAX_CONFIG_BYTES)?)?;
+        let tokenizer =
+            BpeTokenizer::from_tokenizer_json_str(&text("tokenizer.json", MAX_TOKENIZER_BYTES)?)?;
+        let http = tokenizer.clone();
+        let load = move |options: Qwen35LoadOptions| {
+            if options.cpu_weight_store != CpuWeightStore::Bf16 {
+                return Err(InferenceError::InvalidInput(
+                    "a mapped load holds its matrices as bf16".to_owned(),
+                ));
+            }
+            let file = lattice_weights::__internal::safetensors_from_snapshot(
+                snapshot,
+                "model.safetensors",
+            )?;
+            Self::from_mapped_safetensors(file, config, tokenizer, options.max_positions)
+        };
+        Ok((load, http))
+    }
+
     /// Assemble owned CPU serving weights without retaining the full BF16 input mapping.
     #[cfg(feature = "serving-support")]
     #[doc(hidden)]
@@ -326,7 +367,10 @@ impl Qwen35Model {
     /// naming the tensor when a large matrix cannot be read in place: it is never copied into
     /// memory instead.
     #[cfg_attr(
-        not(all(test, any(target_os = "linux", target_os = "macos"))),
+        not(all(
+            feature = "serving-support",
+            any(target_os = "linux", target_os = "macos")
+        )),
         allow(dead_code)
     )]
     pub(crate) fn from_mapped_safetensors(

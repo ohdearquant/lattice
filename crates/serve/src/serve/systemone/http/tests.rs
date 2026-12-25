@@ -13,6 +13,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt as _;
 
 mod checkpoint;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mapped;
 
 fn decider() -> Arc<DeciderServing> {
     Arc::new(unshared_decider())

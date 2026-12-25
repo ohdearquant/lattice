@@ -1,8 +1,13 @@
 //! In-process CPU prefixes of a System One request. The runner measures each process at exit.
-//! Set BENCH_CPU_WEIGHT_STORE=f32|bf16 and BENCH_STOP_AFTER=labels|load|ready|first|stop.
+//! Set BENCH_CPU_WEIGHT_STORE=f32|bf16|mapped and BENCH_STOP_AFTER=labels|load|ready|first|stop.
+//! `mapped` is `lattice serve --mapped-weights`: it copies the checkpoint under ~/.lattice first,
+//! and SVC_STAGE gives the time and the disk the copy took.
 //! With stop, BENCH_SHARED_CASE=suffix|suffix-large|prefix|suffix-cold|prefix-cold
 //! submits synthetic token rows directly to the CPU serving handle. Cold skips
 //! the independent primer. Each row prints three raw f32 logits as ordered hex bits.
+//! With stop and no shared case, BENCH_REPLIES=N times N more replies, BENCH_REPLY_GAP_MS apart.
+//! BENCH_PRESSURE=hold takes them while a child process holds a fixed amount of memory, and
+//! calibrate once for each amount it could hold.
 //! Pass --model-dir PATH for the pinned, immutable decider-0.8b directory.
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::DefaultBodyLimit;
@@ -10,7 +15,9 @@ use axum::http::{Request, StatusCode};
 use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use lattice_serve::serve::{REQUEST_BODY_LIMIT_BYTES, lora, systemone::http};
 use lattice_serve::serving_host::ServingHandle;
-use lattice_serve::serving_provider::{self as provider, LatticeOpenOptions, ServingEntry};
+use lattice_serve::serving_provider::{
+    self as provider, LatticeOpenOptions, SelectedProvider, ServingEntry,
+};
 use lattice_serve::serving_worker::ScoreRow;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -21,36 +28,41 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
+#[path = "bench_systemone_cpu_memory/pressure.rs"]
+mod pressure;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const REQUEST: &str = r#"{"state": "The sky is clear.", "questions": {"colour": {"type": "choice", "instructions": "Pick the colour.", "criteria": ["red", "green", "blue"]}}}"#;
+
+const FILES: [(&str, u64, &str); 4] = [
+    (
+        "config.json",
+        1_790,
+        "3f56b6210db3c52e0bafb50da005eb52b6d340ab4ad980091879b397743675fc",
+    ),
+    (
+        "decider_config.json",
+        341,
+        "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
+    ),
+    (
+        "model.safetensors",
+        1_504_827_608,
+        "6926f82ef7e9ea408ad881555204daa6bb694ca82509c4d1514b7be2e713563d",
+    ),
+    (
+        "tokenizer.json",
+        19_989_325,
+        "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+    ),
+];
 
 fn check(dir: &Path) -> Result<()> {
     if dir.join("model.safetensors.index.json").try_exists()? {
         return Err("expected a single checkpoint file".into());
     }
     // Admission must not build a vocabulary or create another model-size mapping.
-    for (name, size, digest) in [
-        (
-            "config.json",
-            1_790_u64,
-            "3f56b6210db3c52e0bafb50da005eb52b6d340ab4ad980091879b397743675fc",
-        ),
-        (
-            "decider_config.json",
-            341_u64,
-            "a817fa20524b2c062753f59fd5fae02207f1eff4808b729db6e0aa8d1bc3cce2",
-        ),
-        (
-            "model.safetensors",
-            1_504_827_608_u64,
-            "6926f82ef7e9ea408ad881555204daa6bb694ca82509c4d1514b7be2e713563d",
-        ),
-        (
-            "tokenizer.json",
-            19_989_325_u64,
-            "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
-        ),
-    ] {
+    for (name, size, digest) in FILES {
         let path = dir.join(name);
         let meta = path.metadata()?;
         if !meta.is_file() || meta.len() != size {
@@ -66,7 +78,126 @@ fn check(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn request(app: &axum::Router, phase: &str) -> Result<Bytes> {
+/// The files and disk bytes of the private copies, or nothing where none was ever made.
+fn copies(root: &Path) -> Result<Vec<(u64, u64)>> {
+    #[cfg(unix)]
+    let disk = |meta: &std::fs::Metadata| 512 * std::os::unix::fs::MetadataExt::blocks(meta);
+    #[cfg(not(unix))]
+    let disk = |meta: &std::fs::Metadata| meta.len();
+    let mut files = Vec::new();
+    for copy in root.join("weight-snapshots").read_dir()? {
+        let copy = copy?;
+        if copy.file_type()?.is_dir() {
+            for file in copy.path().read_dir()? {
+                let meta = file?.metadata()?;
+                files.push((meta.len(), disk(&meta)));
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Pin the checkpoint as an operator does and select its private copy.
+fn map(selected: SelectedProvider<'static>, root: &Path) -> Result<SelectedProvider<'static>> {
+    let listing = tempfile::NamedTempFile::new()?;
+    let lines: String = FILES
+        .iter()
+        .map(|(name, _, digest)| format!("{digest}  {name}\n"))
+        .collect();
+    std::fs::write(listing.path(), lines)?;
+    if copies(root).is_ok_and(|files| !files.is_empty()) {
+        return Err("another private copy is under ~/.lattice".into());
+    }
+    let start = Instant::now();
+    let selected = selected.with_mapped_weights(listing.path(), root, None)?;
+    let elapsed = start.elapsed().as_nanos();
+    let files = copies(root)?;
+    println!(
+        "SVC_STAGE elapsed_ns={elapsed} logical_bytes={} disk_bytes={}",
+        files.iter().map(|file| file.0).sum::<u64>(),
+        files.iter().map(|file| file.1).sum::<u64>()
+    );
+    Ok(selected)
+}
+
+fn print_faults(phase: &str) -> Result<()> {
+    let (memory, disk) = pressure::faults()?;
+    println!("SVC_FAULTS phase={phase} from_memory={memory} from_disk={disk}");
+    Ok(())
+}
+
+/// Replies after the warm one, and the memory to hold while they are taken.
+struct Window {
+    count: usize,
+    gap: Duration,
+    hold_gib: Vec<u64>,
+}
+
+impl Window {
+    /// Read the three settings, each `None` when unset.
+    fn parse(count: Option<&str>, gap: Option<&str>, hold: Option<&str>) -> Result<Option<Self>> {
+        let Some(count) = count else {
+            return if gap.or(hold).is_some() {
+                Err("BENCH_REPLY_GAP_MS and BENCH_PRESSURE require BENCH_REPLIES".into())
+            } else {
+                Ok(None)
+            };
+        };
+        let count = count.parse()?;
+        if !(1..=1000).contains(&count) {
+            return Err("BENCH_REPLIES must be 1 to 1000".into());
+        }
+        Ok(Some(Self {
+            count,
+            gap: Duration::from_millis(gap.unwrap_or("0").parse()?),
+            hold_gib: hold.map_or(Ok(Vec::new()), pressure::amounts)?,
+        }))
+    }
+
+    async fn run(&self, app: &axum::Router, expected: &Bytes) -> Result<()> {
+        if self.hold_gib.is_empty() {
+            return self.replies(app, expected, "quiet").await;
+        }
+        for gib in &self.hold_gib {
+            let samples = match pressure::Holder::start(*gib)? {
+                Ok(holder) => {
+                    self.replies(app, expected, &format!("hold-{gib}")).await?;
+                    holder.stop()?
+                }
+                Err(why) => why,
+            };
+            println!("SVC_PRESSURE gib={gib} {samples}");
+            if !samples.starts_with("stopped=asked ") {
+                // A larger amount would only stop sooner.
+                return if self.hold_gib.len() == 1 {
+                    Err("the pressure window was aborted".into())
+                } else {
+                    Ok(())
+                };
+            }
+        }
+        Ok(())
+    }
+
+    async fn replies(&self, app: &axum::Router, expected: &Bytes, phase: &str) -> Result<()> {
+        let mut elapsed = Vec::with_capacity(self.count);
+        for _ in 0..self.count {
+            tokio::time::sleep(self.gap).await;
+            let (bytes, time) = post(app).await?;
+            if bytes != *expected {
+                return Err("System One reply changed".into());
+            }
+            elapsed.push(time);
+        }
+        println!(
+            "SVC_REPLIES phase={phase} count={} elapsed_ns={elapsed:?}",
+            self.count
+        );
+        print_faults(phase)
+    }
+}
+
+async fn post(app: &axum::Router) -> Result<(Bytes, u128)> {
     let start = Instant::now();
     let response = app
         .clone()
@@ -80,7 +211,11 @@ async fn request(app: &axum::Router, phase: &str) -> Result<Bytes> {
         return Err(format!("System One status {}", response.status()).into());
     }
     let bytes = to_bytes(response.into_body(), 4096).await?;
-    let elapsed = start.elapsed().as_nanos();
+    Ok((bytes, start.elapsed().as_nanos()))
+}
+
+async fn request(app: &axum::Router, phase: &str) -> Result<Bytes> {
+    let (bytes, elapsed) = post(app).await?;
     let body = std::str::from_utf8(&bytes)?;
     if body.contains(['\n', '\r']) {
         return Err("multiline System One response".into());
@@ -201,18 +336,22 @@ struct Owners {
 
 async fn run(
     dir: &Path,
-    store: CpuWeightStore,
+    (store, mapped): (CpuWeightStore, Option<&Path>),
     through: &str,
     replay: Option<Replay>,
+    window: Option<Window>,
     start: Instant,
 ) -> Result<Owners> {
-    let selected = provider::select(provider::inspect_checkpoint(dir), ServingEntry::Lattice)
+    let mut selected = provider::select(provider::inspect_checkpoint(dir), ServingEntry::Lattice)
         .map_err(|error| error.message())?
         .with_lattice_reasoning_budget(0)?;
     if selected.lattice_selection_marker().as_deref()
         != Some("[route] selected family=qwen35 backend=cpu format=safetensors")
     {
         return Err("expected the Qwen CPU provider".into());
+    }
+    if let Some(root) = mapped {
+        selected = map(selected, root)?;
     }
     let implicit = selected.implicit_embeddings(dir.to_str().ok_or("non-UTF-8 path")?);
     let (selected, decider) = selected.prepare_decider()?;
@@ -250,10 +389,13 @@ async fn run(
         "SVC_LOAD configured={configured} from_start_ns={}",
         start.elapsed().as_nanos()
     );
+    print_faults("load")?;
     if through == "load" {
         return Ok(owners);
     }
-    if implicit.directory_to_try.as_deref() != Some(dir) || implicit.disabled_line.is_some() {
+    if implicit.directory_to_try.as_deref() != mapped.is_none().then_some(dir)
+        || implicit.disabled_line.is_some() != mapped.is_some()
+    {
         return Err("unexpected embedding plan".into());
     }
     if provider::plan_pooled_embeddings(dir)?.load().is_ok() {
@@ -281,15 +423,27 @@ async fn run(
         if through == "stop" && first != request(&app, "warm").await? {
             return Err("System One reply changed".into());
         }
+        print_faults(through)?;
+        if let Some(window) = window {
+            window.run(&app, &first).await?;
+        }
     }
     Ok(owners)
 }
 
 fn main() -> Result<()> {
-    let store = match std::env::var("BENCH_CPU_WEIGHT_STORE").as_deref() {
-        Ok("f32") => CpuWeightStore::F32,
-        Ok("bf16") => CpuWeightStore::Bf16,
-        _ => return Err("BENCH_CPU_WEIGHT_STORE must be f32 or bf16".into()),
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, gib] = args.as_slice()
+        && flag == pressure::HOLD_FLAG
+    {
+        return pressure::hold(gib.to_str().ok_or("non-UTF-8 amount")?);
+    }
+    let named = std::env::var("BENCH_CPU_WEIGHT_STORE").unwrap_or_default();
+    let (store, root) = match named.as_str() {
+        "f32" => (CpuWeightStore::F32, None),
+        "bf16" => (CpuWeightStore::Bf16, None),
+        "mapped" => (CpuWeightStore::Bf16, Some(provider::mapped_weights_root()?)),
+        _ => return Err("BENCH_CPU_WEIGHT_STORE must be f32, bf16 or mapped".into()),
     };
     let through = std::env::var("BENCH_STOP_AFTER").unwrap_or_default();
     if !matches!(
@@ -307,7 +461,12 @@ fn main() -> Result<()> {
         ),
         Err(e) => return Err(e.into()),
     };
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [count, gap, hold] = ["BENCH_REPLIES", "BENCH_REPLY_GAP_MS", "BENCH_PRESSURE"]
+        .map(|name| std::env::var(name).ok());
+    let window = Window::parse(count.as_deref(), gap.as_deref(), hold.as_deref())?;
+    if window.is_some() && (through != "stop" || replay.is_some()) {
+        return Err("BENCH_REPLIES requires BENCH_STOP_AFTER=stop and no BENCH_SHARED_CASE".into());
+    }
     let [flag, path] = args.as_slice() else {
         return Err("expected --model-dir PATH".into());
     };
@@ -318,21 +477,53 @@ fn main() -> Result<()> {
     let checking = Instant::now();
     check(dir)?;
     println!(
-        "SVC_CHECK through={through} store={store} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
+        "SVC_CHECK through={through} store={named} revision=a0a01d6f8135298f400a8c856b355793012ae971 {input} check_ns={}",
         checking.elapsed().as_nanos()
     );
     let start = Instant::now();
     let runtime = tokio::runtime::Runtime::new()?;
-    let owners = runtime.block_on(run(dir, store, &through, replay, start))?;
+    let stores = (store, root.as_deref());
+    let owners = runtime.block_on(run(dir, stores, &through, replay, window, start))?;
     drop(runtime);
     if owners.labels.upgrade().is_some() || owners.admission.upgrade().is_some() {
         return Err("live System One owner after shutdown".into());
+    }
+    if let Some(root) = root
+        && !copies(&root)?.is_empty()
+    {
+        return Err("private copy left after shutdown".into());
     }
     println!(
         "SVC_END through={through} released=true from_start_ns={}",
         start.elapsed().as_nanos()
     );
     Ok(())
+}
+
+#[test]
+fn reply_windows_parse_their_settings() {
+    assert!(Window::parse(None, None, None).unwrap().is_none());
+    let quiet = Window::parse(Some("3"), None, None).unwrap().unwrap();
+    assert_eq!((quiet.count, quiet.gap), (3, Duration::ZERO));
+    assert!(quiet.hold_gib.is_empty());
+    let held = Window::parse(Some("100"), Some("500"), Some("calibrate"))
+        .unwrap()
+        .unwrap();
+    assert_eq!((held.count, held.gap), (100, Duration::from_millis(500)));
+    assert_eq!(held.hold_gib, [8, 10, 12]);
+    for (count, gap, hold) in [
+        (None, Some("5"), None),
+        (None, None, Some("calibrate")),
+        (Some("0"), None, None),
+        (Some("1001"), None, None),
+        (Some("1"), Some("soon"), None),
+        (Some("1"), None, Some("release")),
+    ] {
+        assert!(
+            Window::parse(count, gap, hold).is_err(),
+            "{count:?} {gap:?} {hold:?}"
+        );
+    }
 }
 
 #[test]
