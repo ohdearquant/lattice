@@ -44,8 +44,10 @@ kernel void gemm_q4_tiled(
             float4 v=(gm<M)?*((device const float4*)(X+gm*K+gk4)):float4(0.0f);
             Xtg[mi][kb4*4+0]=half(v.x); Xtg[mi][kb4*4+1]=half(v.y);
             Xtg[mi][kb4*4+2]=half(v.z); Xtg[mi][kb4*4+3]=half(v.w); }
-        // Four lanes share a 20-byte block. Keep each lane's eight weights
-        // contiguous and transpose only when loading the matrix operand.
+        // A packed block is five uchar4: the scale and bias as two halves, then
+        // 32 four-bit codes, low half first. Four lanes share a block and decode
+        // one uchar4 of codes, eight weights, each. Keep those weights contiguous
+        // and transpose only when loading the matrix operand.
         const uint block = (weight_row * nb + kb) * 5;
         const uchar4 h = weight_row < N ? uchar4(QW[block]) : uchar4(0);
         const uchar4 codes = weight_row < N ? uchar4(QW[block + 1 + part]) : uchar4(0);
@@ -76,6 +78,7 @@ kernel void gemm_q4_tiled(
             simdgroup_multiply_accumulate(acc21,a2,b1,acc21);
             simdgroup_multiply_accumulate(acc30,a3,b0,acc30);
             simdgroup_multiply_accumulate(acc31,a3,b1,acc31); }
+        // Every simdgroup has read Xtg and Wtg before the next k0 overwrites them.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint ssg = 0; ssg < 4; ssg++) {
