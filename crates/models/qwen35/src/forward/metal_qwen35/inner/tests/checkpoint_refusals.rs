@@ -733,42 +733,36 @@ pub(super) fn make_q8_weight_bytes(seed: u64, n: usize, k: usize) -> (Vec<u8>, V
     (packed_bytes, deq_weights)
 }
 
-// Bind the original pipelines directly, independently of the short-row selector.
+// Bind a fixed tile directly, without the prefill selector or range splitter.
 fn run_gemm_q8_kernel(
     state: &MetalQwen35State,
     qw: &Q4WeightBuf,
     x: &Buffer,
     (m, n, k): (usize, usize, usize),
-    tiled: bool,
+    tiled: Option<(&ComputePipelineState, usize)>,
 ) -> Vec<f32> {
     use super::rms_reduce_854_parity::{f32_buf, read_f32};
-    let p = &state.engine.pipelines;
-    let (pipeline, a, b, bm, bn) = if tiled {
-        (
-            p.gemm_q8_tiled
-                .as_ref()
-                .expect("original Q8 tiled on Apple7+"),
-            &qw.buffer,
-            x,
-            64,
-            32,
-        )
-    } else {
-        (&p.gemm_q8, x, &qw.buffer, 4, 2)
-    };
     let y = f32_buf(&state.engine.device, &vec![f32::INFINITY; m * n]);
     let cmd = state.engine.queue.new_command_buffer();
     let enc = cmd.new_compute_command_encoder();
-    enc.set_compute_pipeline_state(pipeline);
-    enc.set_buffer(0, Some(a), 0);
-    enc.set_buffer(1, Some(b), 0);
-    enc.set_buffer(2, Some(&y), 0);
     let (mm, nn, kk) = (m as u32, n as u32, k as u32);
-    enc.set_bytes(3, 4, &mm as *const u32 as *const _);
-    enc.set_bytes(4, 4, &nn as *const u32 as *const _);
-    enc.set_bytes(5, 4, &kk as *const u32 as *const _);
-    let grid = MTLSize::new(n.div_ceil(bn) as u64, m.div_ceil(bm) as u64, 1);
-    enc.dispatch_thread_groups(grid, MTLSize::new(32, 4, 1));
+    if m == 1 {
+        state.dispatch_matmul(enc, x, qw, &y, mm, nn, kk);
+    } else {
+        let (pipeline, a, b, bm, bn) = match tiled {
+            Some((tile, rows)) => (tile, &qw.buffer, x, rows, 32),
+            None => (&state.engine.pipelines.gemm_q8, x, &qw.buffer, 4, 2),
+        };
+        enc.set_compute_pipeline_state(pipeline);
+        enc.set_buffer(0, Some(a), 0);
+        enc.set_buffer(1, Some(b), 0);
+        enc.set_buffer(2, Some(&y), 0);
+        enc.set_bytes(3, 4, &mm as *const u32 as *const _);
+        enc.set_bytes(4, 4, &nn as *const u32 as *const _);
+        enc.set_bytes(5, 4, &kk as *const u32 as *const _);
+        let grid = MTLSize::new(n.div_ceil(bn) as u64, m.div_ceil(bm) as u64, 1);
+        enc.dispatch_thread_groups(grid, MTLSize::new(32, 4, 1));
+    }
     enc.end_encoding();
     cmd.commit();
     cmd.wait_until_completed();
@@ -800,7 +794,8 @@ fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
         .expect("all three short Q8 tiles on Apple7+");
     let queue = &state.engine.queue;
     let mut cases = 0;
-    let mut check = |n: usize, k: usize, rows: std::ops::RangeInclusive<usize>| {
+    let full = p.gemm_q8_tiled.as_ref().expect("64-row Q8 tile on Apple7+");
+    let mut check = |n: usize, k: usize, rows: &[usize]| {
         let (mut packed, _) = make_q8_weight_bytes(0x9876_ABCD + n as u64, n, k);
         if n == 43 {
             // Include scales the quantizer rarely emits and both signed extremes.
@@ -817,46 +812,58 @@ fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
         padded.extend_from_slice(&packed);
         let mut offset = q8_test_buffer(&device, &padded);
         offset.payload_offset = 16;
-        let xs: Vec<_> = (0..32 * k + 8)
+        let max = *rows.last().unwrap();
+        let xs: Vec<_> = (0..max * k + 8)
             .map(|i| ((i * 79 + i / 53) % 293) as f32 / 147.0 - 1.0)
             .collect();
         let x = f32_buf(&device, &xs[8..]);
         let x_at = f32_buf(&device, &xs);
-        for m in rows {
-            let (mm, nn, kk) = (m as u32, n as u32, k as u32);
-            let tile = (m.next_power_of_two().max(8).ilog2() - 3) as usize;
-            assert!(
-                std::ptr::eq(p.q8_for_rows(mm).unwrap(), &tiles[tile]),
-                "m={m}"
-            );
-            let blank = vec![f32::INFINITY; 8 + 32 * n + 32];
-            let expected = run_gemm_q8_kernel(&state, &plain, &x, (m, n, k), true);
-
-            let a = f32_buf(&device, &blank);
-            let b = f32_buf(&device, &blank);
-            let cmd = queue.new_command_buffer();
-            let enc = cmd.new_compute_command_encoder();
-            state.dispatch_gemm(enc, &x, 0, &plain, &a, 32, mm, nn, kk);
-            state.dispatch_gemm_at(enc, &x_at, 32, &offset, 16, &b, 32, mm, nn, kk);
-            enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
-            for (path, buffer) in [("plain", &a), ("offset", &b)] {
-                let got = read_f32(buffer, blank.len());
-                assert_eq!(&got[..8], &blank[..8]);
-                assert_eq!(&got[8 + m * n..], &blank[8 + m * n..]);
-                for (i, v) in expected.iter().enumerate() {
-                    assert_eq!(
-                        got[8 + i].to_bits(),
-                        v.to_bits(),
-                        "{path} m={m} n={n} k={k} i={i}"
+        for &m in rows {
+            objc::rc::autoreleasepool(|| {
+                let (mm, nn, kk) = (m as u32, n as u32, k as u32);
+                if (2..=32).contains(&m) {
+                    let tile = (m.next_power_of_two().max(8).ilog2() - 3) as usize;
+                    assert!(
+                        std::ptr::eq(
+                            super::super::pipelines::tile_for_rows(mm, Some(full), Some(tiles))
+                                .unwrap(),
+                            &tiles[tile]
+                        ),
+                        "m={m}"
                     );
                 }
-            }
+                let blank = vec![f32::INFINITY; 8 + m.next_multiple_of(64) * n + 32];
+                // Cross-check short dispatches with BM=64 and full grids with BM=32.
+                let reference = if m <= 32 { (full, 64) } else { (&tiles[2], 32) };
+                let expected = run_gemm_q8_kernel(&state, &plain, &x, (m, n, k), Some(reference));
+                let a = f32_buf(&device, &blank);
+                let b = f32_buf(&device, &blank);
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                state.dispatch_gemm(enc, &x, 0, &plain, &a, 32, mm, nn, kk);
+                state.dispatch_gemm_at(enc, &x_at, 32, &offset, 16, &b, 32, mm, nn, kk);
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                for (path, buffer) in [("plain", &a), ("offset", &b)] {
+                    let got = read_f32(buffer, blank.len());
+                    assert_eq!(&got[..8], &blank[..8]);
+                    assert_eq!(&got[8 + m * n..], &blank[8 + m * n..]);
+                    for (i, v) in expected.iter().enumerate() {
+                        assert_eq!(
+                            got[8 + i].to_bits(),
+                            v.to_bits(),
+                            "{path} m={m} n={n} k={k} i={i}"
+                        );
+                    }
+                }
+            });
             cases += 1;
         }
     };
+    let short: Vec<_> = (2..=32).collect();
+    let all: Vec<_> = (1..=200).chain(255..=257).chain(511..=513).collect();
     for (n, k) in [
         (1, 32),
         (7, 64),
@@ -869,7 +876,15 @@ fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
         (64, 64),
         (65, 96),
     ] {
-        check(n, k, 2..=32);
+        check(
+            n,
+            k,
+            if matches!(n, 10 | 43 | 64) {
+                &all
+            } else {
+                &short
+            },
+        );
     }
     for (n, k, m) in [
         (6144, 1024, 4),
@@ -877,8 +892,9 @@ fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
         (1024, 3584, 17),
         (1024, 1024, 32),
     ] {
-        check(n, k, m..=m);
+        check(n, k, &[m]);
     }
+    assert_eq!(cases, 839);
     eprintln!("[q8 short tiles] {cases} shapes, plain and offset bit-exact");
 }
 
@@ -926,8 +942,9 @@ fn gemm_q8_tiled_vs_naive_numeric_differential() {
         let x: Vec<_> = (0..m * k).map(|_| next_x()).collect();
         let x_buf = super::rms_reduce_854_parity::f32_buf(&device, &x);
         let run = |tiled| run_gemm_q8_kernel(&state, &qw, &x_buf, (m, n, k), tiled);
-        let y_naive = run(false);
-        let y_tiled = run(true);
+        let y_naive = run(None);
+        let full = state.engine.pipelines.gemm_q8_tiled.as_ref().unwrap();
+        let y_tiled = run(Some((full, 64)));
         let y_ref = cpu_matmul_ref(&x, &w_deq, m, n, k);
         let naive_vs_ref = max_abs_diff(&y_naive, &y_ref);
         let tiled_vs_ref = max_abs_diff(&y_tiled, &y_ref);
