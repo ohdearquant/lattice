@@ -20,7 +20,7 @@ const TRIED_GIB: [u64; 3] = [5, 6, 7];
 /// The largest of [`TRIED_GIB`] whose holder stayed until it was told to stop, in both processes of
 /// the calibration run. Both stores are measured beside it.
 ///
-/// Budget, fixed before any run: the 95th percentile of the mapped replies, beside this amount and
+/// Budget, fixed before the runs it judges: the 95th percentile of the mapped replies, beside this amount and
 /// beside [`RECLAIM_GIB`], is at most 1.10 times that of the owned replies beside this amount.
 const SHARED_GIB: u64 = 7;
 /// Held beside the mapped store only. In one earlier run it made the kernel drop mapped pages and

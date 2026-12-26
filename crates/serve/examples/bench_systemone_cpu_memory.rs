@@ -8,7 +8,8 @@
 //! With stop and no shared case, BENCH_REPLIES=N times N more replies, BENCH_REPLY_GAP_MS apart.
 //! BENCH_PRESSURE=hold takes them while a child process holds a fixed amount of memory,
 //! hold-reclaim takes them again beside a larger one, and calibrate once for each amount it could
-//! hold. A window whose SVC_PRESSURE line does not say stopped=asked is void.
+//! hold. A window whose SVC_PRESSURE line does not say stopped=asked is void, and the run fails
+//! there unless it is a calibration.
 //! Pass --model-dir PATH for the pinned, immutable decider-0.8b directory.
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::DefaultBodyLimit;
@@ -132,6 +133,7 @@ struct Window {
     count: usize,
     gap: Duration,
     hold_gib: Vec<u64>,
+    calibrate: bool,
 }
 
 impl Window {
@@ -152,7 +154,20 @@ impl Window {
             count,
             gap: Duration::from_millis(gap.unwrap_or("0").parse()?),
             hold_gib: hold.map_or(Ok(Vec::new()), pressure::amounts)?,
+            calibrate: hold == Some("calibrate"),
         }))
+    }
+
+    /// Whether the window beside `gib` counts, or the end of a calibration. Any other run fails
+    /// when its holder left before it was told to.
+    fn counts(&self, gib: u64, samples: &str) -> Result<bool> {
+        if samples.starts_with("stopped=asked ") {
+            Ok(true)
+        } else if self.calibrate {
+            Ok(false)
+        } else {
+            Err(format!("the holder of {gib} GiB left by itself, so its window is void").into())
+        }
     }
 
     async fn run(&self, app: &axum::Router, expected: &Bytes) -> Result<()> {
@@ -168,7 +183,7 @@ impl Window {
                 Err(why) => why,
             };
             println!("SVC_PRESSURE gib={gib} {samples}");
-            if !samples.starts_with("stopped=asked ") {
+            if !self.counts(*gib, &samples)? {
                 // A larger amount would only stop sooner.
                 break;
             }
@@ -527,6 +542,24 @@ fn reply_windows_parse_their_settings() {
         assert!(
             Window::parse(count, gap, hold).is_err(),
             "{count:?} {gap:?} {hold:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_calibration_may_lose_its_holder() {
+    let (asked, left) = ("stopped=asked normal=1", "stopped=critical normal=1");
+    for (mode, may_lose) in [
+        ("calibrate", true),
+        ("hold", false),
+        ("hold-reclaim", false),
+    ] {
+        let window = Window::parse(Some("1"), None, Some(mode)).unwrap().unwrap();
+        assert!(window.counts(7, asked).unwrap(), "{mode}");
+        assert_eq!(
+            window.counts(7, left).ok(),
+            may_lose.then_some(false),
+            "{mode}"
         );
     }
 }

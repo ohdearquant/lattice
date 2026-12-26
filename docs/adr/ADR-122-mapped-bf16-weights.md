@@ -1,6 +1,6 @@
 # ADR-122 · Read-only BF16 weights for dense CPU inference
 
-**Status** Proposed · 2026-12-23 · amended 2026-12-25: the clone comparison moves to a follow-up
+**Status** Accepted · 2026-12-26 · proposed 2026-12-23 · amended 2026-12-25: the clone comparison moves to a follow-up
 
 **Related** [ADR-107, opt-in BF16 storage](https://github.com/ohdearquant/lattice/blob/df6b5b32f88e8b97b962471069d97dbf49ace2ba/docs/adr/ADR-107-cpu-bf16-weight-store.md)
 
