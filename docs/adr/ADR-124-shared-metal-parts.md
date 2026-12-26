@@ -140,7 +140,7 @@ Each line is accepted by its own numbers. A limit is not moved after it has been
 1. **Formats.** Every code with every valid scale decodes exactly as on the CPU. A product differs from the CPU by at most 1e-5 of its largest output value.
 2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit. A case whose outputs cancel gives the sum in rank order.
 3. **Attention.** In the configuration of each family, outputs differ from the CPU by at most 1e-4. Changing a position that must not be read changes no bit.
-4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Chosen positions are identical.
+4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores closer than that error may change places.
 5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged.
 
 One deliberate fault in each part must make its check fail.
