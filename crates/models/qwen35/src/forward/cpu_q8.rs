@@ -16,7 +16,7 @@ use crate::attention::gdn_fused::{
 use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace, require_tied_head};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::Qwen35Model;
-use crate::model::qwen35::{ForwardScratch, KvCache, qwen35_rms_norm, resize};
+use crate::model::qwen35::{ForwardScratch, KvCache, qwen35_rms_norm};
 use crate::weights::q8_weights::{
     Q8AttentionWeights, Q8CommonLayerWeights, Q8FullAttentionLayerWeights, Q8GatedDeltaNetWeights,
     Q8MatmulScratch, Q8ModelWeights, matmul_bt_q8_with_scratch,
@@ -631,6 +631,7 @@ pub(crate) fn forward_step_q8(
         kv_cache,
         scratch,
         &mut Q8MatmulScratch::default(),
+        true,
     );
 }
 
@@ -644,6 +645,7 @@ pub(crate) fn forward_step_q8_with_scratch(
     kv_cache: &mut KvCache,
     scratch: &mut ForwardScratch,
     q8_scratch: &mut Q8MatmulScratch,
+    project_logits: bool,
 ) {
     let hidden = cfg.hidden_size;
 
@@ -739,11 +741,13 @@ pub(crate) fn forward_step_q8_with_scratch(
         cfg.rms_norm_eps,
     );
 
+    if !project_logits {
+        return;
+    }
     // Logits: hidden @ embed_tokens^T (tied weights, f32)
     // hidden [1, hidden] @ embed_tokens^T [hidden, vocab] = logits [1, vocab]
     // embed_tokens is [vocab, hidden] in row-major f32, so matmul_bt computes
     // hidden @ embed_tokens^T correctly.
-    resize(&mut scratch.logits, cfg.vocab_size);
     matmul_bt(
         &scratch.hidden[..hidden],
         &weights.embed_tokens,
@@ -2032,6 +2036,12 @@ mod tests {
             &parity::seeded_case(),
             &parity::seeded_recorded(),
         );
+    }
+
+    #[test]
+    fn standalone_skips_unread_prompt_logits() {
+        let f = SessionFixture::new();
+        parity::assert_unread_logits(f.standalone(), &f.cfg, &f.tokenizer, &f.rope);
     }
 
     #[test]

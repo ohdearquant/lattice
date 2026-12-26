@@ -38,7 +38,7 @@ use super::{
     SelectionRequest, StepStamp, TokenMetadata,
 };
 use crate::attention::gdn::{GatedDeltaNetState, require_qwen35_gdn_geometry};
-use crate::forward::cpu_f16::forward_step_f16;
+use crate::forward::cpu_f16::{forward_step_f16, forward_step_f16_hidden};
 use crate::forward::cpu_q8::forward_step_q8_with_scratch;
 use crate::forward::neon_forward::{Q8NeonModel, forward_step_q8_neon};
 use crate::generation::{GenerateConfig, GenerateOutput};
@@ -173,19 +173,27 @@ impl<'w> StandaloneCpuSession<'w> {
     }
 
     fn forward(&mut self, token_id: u32, position: usize) -> Result<(), InferenceError> {
+        let project_logits = position >= self.prompt_len.saturating_sub(1);
         match self.weights {
-            StandaloneWeights::F16(weights) => forward_step_f16(
-                weights,
-                self.cfg,
-                self.rope,
-                token_id,
-                position,
-                &mut self.gdn_states,
-                &mut self.kv_cache,
-                &mut self.scratch,
-                None,
-                None,
-            ),
+            StandaloneWeights::F16(weights) => {
+                let step = if project_logits {
+                    forward_step_f16
+                } else {
+                    forward_step_f16_hidden
+                };
+                step(
+                    weights,
+                    self.cfg,
+                    self.rope,
+                    token_id,
+                    position,
+                    &mut self.gdn_states,
+                    &mut self.kv_cache,
+                    &mut self.scratch,
+                    None,
+                    None,
+                )
+            }
             StandaloneWeights::Q8(weights) => {
                 forward_step_q8_with_scratch(
                     weights,
@@ -197,6 +205,7 @@ impl<'w> StandaloneCpuSession<'w> {
                     &mut self.kv_cache,
                     &mut self.scratch,
                     &mut self.q8_scratch,
+                    project_logits,
                 );
                 Ok(())
             }
