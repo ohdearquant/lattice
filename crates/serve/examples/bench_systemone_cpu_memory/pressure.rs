@@ -17,12 +17,12 @@ pub(super) const HOLD_FLAG: &str = "--hold-gib";
 /// Tried beside the owned bf16 store on the 16 GiB measurement host. Beside it 8 GiB reached the
 /// critical level at once.
 const TRIED_GIB: [u64; 3] = [5, 6, 7];
-/// The largest of [`TRIED_GIB`] whose holder stayed until it was told to stop. Both stores are
-/// measured beside it. `None` until the calibration run is made.
+/// The largest of [`TRIED_GIB`] whose holder stayed until it was told to stop, in both processes of
+/// the calibration run. Both stores are measured beside it.
 ///
 /// Budget, fixed before any run: the 95th percentile of the mapped replies, beside this amount and
 /// beside [`RECLAIM_GIB`], is at most 1.10 times that of the owned replies beside this amount.
-const SHARED_GIB: Option<u64> = None;
+const SHARED_GIB: u64 = 7;
 /// Held beside the mapped store only. In one earlier run it made the kernel drop mapped pages and
 /// read them back from disk.
 const RECLAIM_GIB: u64 = 10;
@@ -31,11 +31,10 @@ const PAGE_WORDS: usize = 2048;
 
 /// The amounts one run holds, one after the other.
 pub(super) fn amounts(mode: &str) -> Result<Vec<u64>> {
-    let shared = SHARED_GIB.ok_or("no calibrated amount to hold");
     match mode {
         "calibrate" => Ok(TRIED_GIB.to_vec()),
-        "hold" => Ok(vec![shared?]),
-        "hold-reclaim" => Ok(vec![shared?, RECLAIM_GIB]),
+        "hold" => Ok(vec![SHARED_GIB]),
+        "hold-reclaim" => Ok(vec![SHARED_GIB, RECLAIM_GIB]),
         _ => Err("BENCH_PRESSURE must be calibrate, hold or hold-reclaim".into()),
     }
 }
