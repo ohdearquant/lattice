@@ -70,20 +70,22 @@ fn make_lm_head_block_pipelines(
     })
 }
 
-fn short_q4_set<T>(mut build: impl FnMut(&str) -> Option<T>) -> Option<[T; 3]> {
-    Some([
-        build("gemm_q4_short_8")?,
-        build("gemm_q4_short_16")?,
-        build("gemm_q4_short_32")?,
-    ])
+const Q4_SHORT: [&str; 3] = ["gemm_q4_short_8", "gemm_q4_short_16", "gemm_q4_short_32"];
+const Q8_SHORT: [&str; 3] = ["gemm_q8_short_8", "gemm_q8_short_16", "gemm_q8_short_32"];
+
+fn short_set<T>([a, b, c]: [&str; 3], mut build: impl FnMut(&str) -> Option<T>) -> Option<[T; 3]> {
+    Some([build(a)?, build(b)?, build(c)?])
 }
 
-fn build_short_q4(device: &Device) -> Option<[ComputePipelineState; 3]> {
-    const SOURCE: &str = include_str!("../../shaders/gemm_q4_short.metal");
+fn build_short(
+    device: &Device,
+    source: &str,
+    names: [&str; 3],
+) -> Option<[ComputePipelineState; 3]> {
     let opts = CompileOptions::new();
     opts.set_language_version(MTLLanguageVersion::V3_0);
-    let library = device.new_library_with_source(SOURCE, &opts).ok()?;
-    short_q4_set(|name| {
+    let library = device.new_library_with_source(source, &opts).ok()?;
+    short_set(names, |name| {
         let function = library.get_function(name, None).ok()?;
         let pipeline = device
             .new_compute_pipeline_state_with_function(&function)
@@ -96,7 +98,11 @@ fn build_short_q4(device: &Device) -> Option<[ComputePipelineState; 3]> {
     })
 }
 
-fn q4_tile<'a, T>(m: u32, original: Option<&'a T>, short: Option<&'a [T; 3]>) -> Option<&'a T> {
+fn tile_for_rows<'a, T>(
+    m: u32,
+    original: Option<&'a T>,
+    short: Option<&'a [T; 3]>,
+) -> Option<&'a T> {
     let original = original?;
     Some(match (m, short) {
         (2..=8, Some(tiles)) => &tiles[0],
@@ -108,7 +114,11 @@ fn q4_tile<'a, T>(m: u32, original: Option<&'a T>, short: Option<&'a [T; 3]>) ->
 
 impl MetalQwen35Pipelines {
     pub(super) fn q4_for_rows(&self, m: u32) -> Option<&ComputePipelineState> {
-        q4_tile(m, self.gemm_q4_tiled.as_ref(), self.gemm_q4_short.as_ref())
+        tile_for_rows(m, self.gemm_q4_tiled.as_ref(), self.gemm_q4_short.as_ref())
+    }
+
+    pub(super) fn q8_for_rows(&self, m: u32) -> Option<&ComputePipelineState> {
+        tile_for_rows(m, self.gemm_q8_tiled.as_ref(), self.gemm_q8_short.as_ref())
     }
 }
 
@@ -136,53 +146,28 @@ pub(super) fn build_pipelines(
             .map_err(|e| format!("pipeline for '{name}' failed: {e}"))
     };
 
-    let make_optional_gemm_q4_tiled = || -> Option<ComputePipelineState> {
-        // simdgroup_float8x8 matrix ops are available since Apple7 (M1).
-        // The compile/pipeline `.ok()?` chain below falls back to the
-        // naive gemm_q4 on any device where the V3.0 source fails.
+    // Each tiled library is optional and compiles independently on Apple7+.
+    let make_tiled = |source: &str, name: &str| -> Option<ComputePipelineState> {
         if !device.supports_family(MTLGPUFamily::Apple7) {
             return None;
         }
-        let tiled_opts = CompileOptions::new();
-        tiled_opts.set_language_version(MTLLanguageVersion::V3_0);
-        let lib = device
-            .new_library_with_source(MSL_Q4_TILED_SOURCE, &tiled_opts)
-            .ok()?;
-        let func = lib.get_function("gemm_q4_tiled", None).ok()?;
+        let opts = CompileOptions::new();
+        opts.set_language_version(MTLLanguageVersion::V3_0);
+        let lib = device.new_library_with_source(source, &opts).ok()?;
+        let func = lib.get_function(name, None).ok()?;
         device.new_compute_pipeline_state_with_function(&func).ok()
     };
 
-    let make_optional_gemm_q3_tiled = || -> Option<ComputePipelineState> {
-        // Same Apple7 simdgroup-matrix gate as Q4/Q8; falls back to the
-        // gemv_q3_decode-only (M=1) path on any device/compile failure.
-        if !device.supports_family(MTLGPUFamily::Apple7) {
-            return None;
-        }
-        let tiled_opts = CompileOptions::new();
-        tiled_opts.set_language_version(MTLLanguageVersion::V3_0);
-        let lib = device
-            .new_library_with_source(MSL_Q3_TILED_SOURCE, &tiled_opts)
-            .ok()?;
-        let func = lib.get_function("gemm_q3_tiled", None).ok()?;
-        device.new_compute_pipeline_state_with_function(&func).ok()
-    };
-
-    let make_optional_gemm_q8_tiled = || -> Option<ComputePipelineState> {
-        // Q8_0 simdgroup-matrix tiled GEMM: same Apple7 gate as Q4.
-        if !device.supports_family(MTLGPUFamily::Apple7) {
-            return None;
-        }
-        let tiled_opts = CompileOptions::new();
-        tiled_opts.set_language_version(MTLLanguageVersion::V3_0);
-        let lib = device
-            .new_library_with_source(MSL_Q8_TILED_SOURCE, &tiled_opts)
-            .ok()?;
-        let func = lib.get_function("gemm_q8_tiled", None).ok()?;
-        device.new_compute_pipeline_state_with_function(&func).ok()
-    };
-
-    let gemm_q4_tiled = make_optional_gemm_q4_tiled();
-    let gemm_q4_short = gemm_q4_tiled.as_ref().and_then(|_| build_short_q4(device));
+    let gemm_q4_tiled = make_tiled(MSL_Q4_TILED_SOURCE, "gemm_q4_tiled");
+    let gemm_q8_tiled = make_tiled(MSL_Q8_TILED_SOURCE, "gemm_q8_tiled");
+    let q4 = include_str!("../../shaders/gemm_q4_short.metal");
+    let q8 = include_str!("../../shaders/gemm_q8_short.metal");
+    let gemm_q4_short = gemm_q4_tiled
+        .as_ref()
+        .and_then(|_| build_short(device, q4, Q4_SHORT));
+    let gemm_q8_short = gemm_q8_tiled
+        .as_ref()
+        .and_then(|_| build_short(device, q8, Q8_SHORT));
     Ok(MetalQwen35Pipelines {
         gemv_decode: make_pipeline("gemv_decode_m1")?,
         gemv_q8: make_pipeline("gemv_q8_decode")?,
@@ -191,7 +176,7 @@ pub(super) fn build_pipelines(
         gemm_q4_tiled,
         gemm_q4_short,
         gemv_q3: make_pipeline("gemv_q3_decode")?,
-        gemm_q3_tiled: make_optional_gemm_q3_tiled(),
+        gemm_q3_tiled: make_tiled(MSL_Q3_TILED_SOURCE, "gemm_q3_tiled"),
         rms_norm: make_pipeline("rms_norm_qwen35")?,
         partial_rope: make_pipeline("partial_rope_interleaved")?,
         per_head_rms_norm: make_pipeline("per_head_rms_norm")?,
@@ -232,7 +217,8 @@ pub(super) fn build_pipelines(
         copy_and_rms_norm_batch: make_pipeline("copy_and_rms_norm_batch")?,
         fused_residual_add_norm_batch: make_pipeline("fused_residual_add_norm_batch")?,
         gemm_q8: make_pipeline("gemm_q8")?,
-        gemm_q8_tiled: make_optional_gemm_q8_tiled(),
+        gemm_q8_tiled,
+        gemm_q8_short,
         topk_merge_pass: make_pipeline("logits_topk_merge_pass")?,
         argmax_first: make_pipeline("logits_argmax_first")?,
         argmax_merge: make_pipeline("logits_argmax_merge")?,
@@ -290,20 +276,34 @@ pub(super) fn build_pipelines(
 
 #[test]
 fn short_q4_is_optional_as_a_set() {
-    let tiles = short_q4_set(|name| name.rsplit('_').next()?.parse::<u32>().ok()).unwrap();
+    check_short_set(Q4_SHORT);
+}
+
+#[test]
+fn short_q8_is_optional_as_a_set() {
+    check_short_set(Q8_SHORT);
+}
+
+#[cfg(test)]
+fn check_short_set(names: [&str; 3]) {
+    let tiles = short_set(names, |name| name.rsplit('_').next()?.parse::<u32>().ok()).unwrap();
     for m in 0_u32..=65 {
         let expected = match m {
             2..=32 => m.next_power_of_two().max(8),
             _ => 64,
         };
-        assert_eq!(q4_tile(m, Some(&64), Some(&tiles)), Some(&expected));
-        assert_eq!(q4_tile(m, None, Some(&tiles)), None);
+        assert_eq!(
+            tile_for_rows(m, Some(&64), Some(&tiles)),
+            Some(&expected),
+            "m={m}"
+        );
+        assert_eq!(tile_for_rows(m, None, Some(&tiles)), None);
     }
-    for missing in ["gemm_q4_short_8", "gemm_q4_short_16", "gemm_q4_short_32"] {
-        let failed = short_q4_set(|name| (name != missing).then_some(0));
+    for missing in names {
+        let failed = short_set(names, |name| (name != missing).then_some(0));
         assert!(failed.is_none());
         for m in 2..=32 {
-            assert_eq!(q4_tile(m, Some(&64), failed.as_ref()), Some(&64));
+            assert_eq!(tile_for_rows(m, Some(&64), failed.as_ref()), Some(&64));
         }
     }
 }
