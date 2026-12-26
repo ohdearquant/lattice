@@ -155,7 +155,7 @@ fn both_weight_stores_give_the_recorded_choices_and_logits() {
                 [&None, &None, &None, &sparse],
                 "{store}, token {token}"
             );
-            assert_eq!(step.logits.len(), config.text.vocab_size);
+            assert_eq!(step.logits.len(), config.text.vocab_size());
             let scores = step.logits.iter().enumerate();
             let next = scores.max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0;
             assert_eq!(next, expected.next[token], "{store}, token {token}");
@@ -246,7 +246,7 @@ fn inputs_the_model_does_not_have_are_refused() {
     let source = &mut GeneratedTensors::new(&config);
     let text = &config.text;
     let store = CpuWeightStore::F32;
-    let outside = StepInput::text(text.vocab_size as u32, 0);
+    let outside = StepInput::text(text.vocab_size() as u32, 0);
 
     let ends = DecoderEnds::load(text, source, store).unwrap();
     let mut streams = ends.embed(0).unwrap();

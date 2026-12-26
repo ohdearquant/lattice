@@ -136,10 +136,8 @@ pub struct NgramConfig {
     pub embed_dim: usize,
     /// Taps of the depthwise convolution over the looked-up values.
     pub conv_kernel: usize,
-    /// Longest n-gram hashed; the shortest is two tokens.
-    pub max_ngram: usize,
-    /// Heads for each n-gram length.
-    pub heads_per_ngram: usize,
+    pub(crate) max_ngram: usize,
+    pub(crate) heads_per_ngram: usize,
     /// Every head owns a prime number of rows, the smallest one not below this.
     pub rows_base: usize,
     /// The stored table is padded to a multiple of this many rows.
@@ -151,6 +149,28 @@ pub struct NgramConfig {
 }
 
 impl NgramConfig {
+    /// Longest n-gram hashed. The shortest is two tokens.
+    ///
+    /// ```compile_fail,E0616
+    /// pub fn invalidate(table: &mut lattice_model_qwen4::NgramConfig) {
+    ///     table.max_ngram = 0;
+    /// }
+    /// ```
+    pub fn max_ngram(&self) -> usize {
+        self.max_ngram
+    }
+
+    /// Heads for each n-gram length.
+    ///
+    /// ```compile_fail,E0616
+    /// pub fn invalidate(table: &mut lattice_model_qwen4::NgramConfig) {
+    ///     table.heads_per_ngram = 0;
+    /// }
+    /// ```
+    pub fn heads_per_ngram(&self) -> usize {
+        self.heads_per_ngram
+    }
+
     /// Heads over all n-gram lengths, which is also the rows read per token.
     pub fn num_heads(&self) -> usize {
         (self.max_ngram - 1) * self.heads_per_ngram
@@ -174,8 +194,7 @@ pub struct PredictionConfig {
 pub struct Qwen4TextConfig {
     /// Hidden width, and the width of one residual stream.
     pub hidden_size: usize,
-    /// Rows of the embedding and of the output head, which are separate tensors.
-    pub vocab_size: usize,
+    pub(crate) vocab_size: usize,
     /// Declared context maximum, not an allocated capacity.
     pub max_position_embeddings: usize,
     /// RMS norm epsilon.
@@ -194,13 +213,36 @@ pub struct Qwen4TextConfig {
     pub moe: MoeConfig,
     /// Residual streams.
     pub residual: ResidualConfig,
-    /// The n-gram table, if the model has one.
-    pub ngram: Option<NgramConfig>,
+    pub(crate) ngram: Option<NgramConfig>,
     /// The multi-token-prediction layers, if the model has any.
     pub prediction: Option<PredictionConfig>,
 }
 
 impl Qwen4TextConfig {
+    /// Rows of the embedding and output head. The n-gram hash also relies on this bound.
+    ///
+    /// ```compile_fail,E0616
+    /// pub fn invalidate(text: &mut lattice_model_qwen4::Qwen4TextConfig) {
+    ///     text.vocab_size = 0;
+    /// }
+    /// ```
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// The validated n-gram geometry, if the model has a table.
+    ///
+    /// ```compile_fail,E0616
+    /// pub fn invalidate(text: &mut lattice_model_qwen4::Qwen4TextConfig) {
+    ///     if let Some(table) = &mut text.ngram {
+    ///         table.rows_multiple = 0;
+    ///     }
+    /// }
+    /// ```
+    pub fn ngram(&self) -> Option<&NgramConfig> {
+        self.ngram.as_ref()
+    }
+
     /// Width of all residual streams together.
     pub fn residual_width(&self) -> usize {
         self.residual.streams * self.hidden_size
