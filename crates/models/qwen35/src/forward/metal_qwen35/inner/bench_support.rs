@@ -1,5 +1,7 @@
 use super::*;
 
+pub mod split_prefill;
+
 #[cfg(feature = "serving-support")]
 mod retained;
 #[cfg(feature = "serving-support")]
