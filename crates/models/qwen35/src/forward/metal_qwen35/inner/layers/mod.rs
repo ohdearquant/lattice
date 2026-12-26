@@ -119,7 +119,7 @@ impl MetalQwen35State {
 
     /// Encode the MLP tail shared by every layer (both GDN and GQA).
     ///
-    /// Dispatches: fused residual-add-norm → gate_proj and up_proj GEMVs → LoRA(gate/up) →
+    /// Dispatches: fused residual-add-norm → gate_proj and up_proj GEMV pair → LoRA(gate/up) →
     /// silu_mul → down_proj GEMV → LoRA(down) → residual-add-copy.
     ///
     /// The caller completes the encoded norm before returning a fresh encoder
@@ -175,20 +175,14 @@ impl MetalQwen35State {
                 down_proj,
             } => {
                 let w_down = down_proj as *const Q4WeightBuf;
-                // The up rows land behind the gate rows, where the fused SiLU reads them.
-                for (weights, first_row) in [(gate_proj, 0), (up_proj, inter)] {
-                    self.dispatch_gemm(
-                        enc,
-                        &self.session.activations.hidden,
-                        0,
-                        weights,
-                        &self.session.activations.gate,
-                        (first_row * std::mem::size_of::<f32>()) as u64,
-                        1,
-                        inter as u32,
-                        hidden as u32,
-                    );
-                }
+                self.dispatch_matmul_pair(
+                    enc,
+                    &self.session.activations.hidden,
+                    [gate_proj, up_proj],
+                    &self.session.activations.gate,
+                    inter as u32,
+                    hidden as u32,
+                );
                 self.dispatch_lora_if_active(
                     enc,
                     &self.session.activations.hidden,

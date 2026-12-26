@@ -1088,6 +1088,7 @@ mod inner {
     pub(crate) struct MetalQwen35Pipelines {
         gemv_decode: ComputePipelineState,
         gemv_q8: ComputePipelineState,
+        gemv_q8_pair: ComputePipelineState,
         rms_norm: ComputePipelineState,
         partial_rope: ComputePipelineState,
         per_head_rms_norm: ComputePipelineState,
@@ -1099,6 +1100,7 @@ mod inner {
         copy: ComputePipelineState,
         copy_offset: ComputePipelineState,
         gemv_q4: ComputePipelineState,
+        gemv_q4_pair: ComputePipelineState,
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
         gemm_q4_short: Option<[ComputePipelineState; 3]>,

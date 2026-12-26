@@ -311,6 +311,33 @@ impl MetalQwen35State {
         }
     }
 
+    /// Multiplies one activation row by two `[n, k]` matrices in one dispatch. `y` receives the
+    /// `n` products of `first`, then those of `second`.
+    pub(super) fn dispatch_matmul_pair(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        [first, second]: [&Q4WeightBuf; 2],
+        y: &Buffer,
+        n: u32,
+        k: u32,
+    ) {
+        enc.set_compute_pipeline_state(match self.engine.quant_format {
+            QuantFormat::Q8_0 => &self.engine.pipelines.gemv_q8_pair,
+            QuantFormat::Q4_0 => &self.engine.pipelines.gemv_q4_pair,
+        });
+        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(1, Some(&first.buffer), first.payload_offset);
+        enc.set_buffer(2, Some(y), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        enc.set_bytes(4, 4, &k as *const u32 as *const _);
+        enc.set_buffer(5, Some(&second.buffer), second.payload_offset);
+        enc.dispatch_thread_groups(
+            MTLSize::new(2 * n.div_ceil(2) as u64, 1, 1), // each group writes 2 rows of one matrix
+            MTLSize::new(32, 4, 1),
+        );
+    }
+
     /// Dispatch a Q3 GEMV/GEMM (ADR-072 P1, #420 Stage 2), mirroring
     /// `dispatch_gemm_q4` exactly: `gemv_q3_decode` for M=1 (the decode-path
     /// kernel that matters — decode is weight-bandwidth-bound), the tiled
