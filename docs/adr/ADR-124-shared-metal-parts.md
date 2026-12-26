@@ -17,13 +17,13 @@ Every size and rate below is arithmetic from the published configurations, tenso
 
 | Model    | Weight formats        | Main weights | Read per token | Largest parts of that read                            | Bound at 307 GB/s | Bound at 1.2 TB/s            |
 | -------- | --------------------- | ------------ | -------------- | ----------------------------------------------------- | ----------------- | ---------------------------- |
-| Qwen4    | lattice Q4            | 21.90 GB     | 2.08 GB        | routed experts 30%, linear attention 30%, head 15%    | 148 tokens/s      | 577 tokens/s                 |
+| Qwen4    | lattice Q4            | 21.94 GB     | 2.12 GB        | routed experts 30%, linear attention 30%, head 15%    | 145 tokens/s      | 567 tokens/s                 |
 | Inkling  | as published          | 18.89 GB     | 5.55 GB        | attention matrices 46%, experts 33%, head 17%         | 55 tokens/s       | 216 tokens/s                 |
 | Nemotron | lattice Q4            | 19.75 GB     | 2.03 GB        | routed experts 42%, Mamba 27%, shared experts 14%     | 151 tokens/s      | 591 tokens/s                 |
 | Muse     | lattice Q4, text only | 17.41 GB     | 16.57 GB       | feed-forward 78%, attention 17%, head 5%              | 18 tokens/s       | 72 tokens/s                  |
 | DeepSeek | as published          | 313.7 GB     | 12.5 GB        | attention 41%, routed experts 36%, shared experts 11% | does not fit      | 96 tokens/s if it all fitted |
 
-The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave out history, computation and drafting. The routing matrices of Nemotron are counted as BF16.
+The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave out history, computation and drafting. Small matrices that stay BF16 are counted as such: 220 in Qwen4 (ADR-123) and the routing matrices of Nemotron.
 
 ### What follows from the table
 
@@ -69,9 +69,9 @@ Published 4-bit and 8-bit weights are read as published. Converting them to latt
 
 One expert step serves all four:
 
-1. A routing kernel writes the chosen ids, their weights and their slots. Order and ties follow ADR-053, D3′.
+1. A routing kernel writes the chosen ids, their weights and their slots. Ties and non-finite scores follow ADR-053, D3′. Where the score is a softmax, experts are ranked by the values before it, because rounding can make the softmax of two different values equal. The CPU code of the family ranks them the same way.
 2. One dispatch computes the first product of all chosen experts and applies the function to it, so that each intermediate value is computed once.
-3. One dispatch computes the second product and adds the weighted results in rank order.
+3. One dispatch computes the second product of each expert on its own, then adds the weighted results in rank order, starting from the value already in the output.
 
 The number of dispatches does not depend on how many experts are chosen. The CPU does not wait inside a layer.
 
@@ -138,7 +138,7 @@ Each line is accepted by its own numbers. A limit is not moved after it has been
 ### Shared parts
 
 1. **Formats.** Every code with every valid scale decodes exactly as on the CPU. A product differs from the CPU by at most 1e-5 of its largest output value.
-2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit.
+2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit. A case whose outputs cancel gives the sum in rank order.
 3. **Attention.** In the configuration of each family, outputs differ from the CPU by at most 1e-4. Changing a position that must not be read changes no bit.
 4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Chosen positions are identical.
 5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged.

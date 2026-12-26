@@ -24,10 +24,10 @@ The tensor names and shapes of the linear-attention mixer, the routed experts (o
 
 ### Sizes
 
-- Main weights: 35.04 billion, 21.90 GB in the 4-bit format lattice uses.
+- Main weights: 35.04 billion, 21.94 GB. The large matrices are in the 4-bit format lattice uses. 220 small ones stay BF16: the expert routers, the gates of the shared experts, the two scalar projections of linear attention and the weights that inject a block into the residual streams.
 - N-gram table: 20.48 billion values, 40.96 GB as BF16 or 12.80 GB at 4 bits.
 - Prediction layer and vision tower: 2.61 GB as BF16.
-- Weights read for one decoded token: 3.32 billion, 2.08 GB at 4 bits. At 307 GB/s this bounds decoding at about 148 tokens per second without speculation.
+- Weights read for one decoded token: 3.32 billion, 2.12 GB. At 307 GB/s this bounds decoding at about 145 tokens per second without speculation.
 - Share of that read: routed experts 30 percent, linear attention 30, output head 15, residual gates 10, sparse attention 9. Speeding up the experts alone can therefore save less than a third of a token.
 - Cache: 21,120 bytes per token with 16-bit keys and values, 2.11 GB at 100,000 tokens.
 
@@ -52,7 +52,7 @@ The tensor names and shapes of the linear-attention mixer, the routed experts (o
 
 All routed experts are mapped from their 4-bit files. The 8 chosen experts of a layer are computed together, directly from the packed weights, by the expert step of ADR-124. Routing follows the rules of ADR-053, D3′, including its rules for offsets, ties and non-finite logits. No expert is expanded to 16-bit floats, and while every expert is in memory the CPU waits for the GPU once per token. The kernels find an expert through a table from expert id to slot (ADR-124).
 
-The main weights take 21.90 GB, so every expert fits in memory, and that is the default. Keeping some experts on disk (ADR-075) lowers memory at the cost of reads. Step 11 measures that trade.
+The main weights take 21.94 GB, so every expert fits in memory, and that is the default. Keeping some experts on disk (ADR-075) lowers memory at the cost of reads. Step 11 measures that trade.
 
 ### The n-gram table stays on disk
 
@@ -96,7 +96,7 @@ Adapters are accepted separately, after step 6. An all-zero adapter changes no b
 - Qwen3.5 mixture-of-experts models gain the 4-bit expert path and the grouped prompt path.
 - The CPU implementation is a reference for correctness. No speed is promised for it.
 - Two decisions follow from the 64 GB of the M5 Pro: experts are kept only in 4 bits, because as 16-bit floats they take 64 GB, and the n-gram table is read from disk, because it takes 40.96 GB. On a machine with more memory both are open again and are settled by an amendment to this record. The other decisions apply to both machines.
-- The installed model takes 65.47 GB on disk: 21.90 GB of main weights, 40.96 GB of n-gram table and 2.61 GB of prediction layer and vision tower. A slow disk slows every token, because each token reads n-gram rows.
+- The installed model takes 65.51 GB on disk: 21.94 GB of main weights, 40.96 GB of n-gram table and 2.61 GB of prediction layer and vision tower. A slow disk slows every token, because each token reads n-gram rows.
 - Limits 6 to 10 are estimates. If one cannot be met, the step is reported as failed and this record is amended before its code becomes a default.
 
 ## References
