@@ -208,7 +208,7 @@ fn generate_streaming_with_prefix_cache_prompt_ending_on_checkpoint_full_refills
         let dummy_snapshot = entry.gdn_snapshot.clone();
         entry.checkpoints.push(MetalGdnCheckpoint {
             len: 2,
-            snapshot: dummy_snapshot,
+            snapshot: super::super::prefix_cache::capture::Snapshot::Host(dummy_snapshot),
         });
     }
 

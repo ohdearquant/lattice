@@ -802,6 +802,7 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         n: usize,
         chunked_enabled: bool,
+        capture: Option<&super::prefix_cache::capture::Capture<'_>>,
     ) {
         let MetalLayerAttnWeights::Linear(gdn_w) = &self.engine.layer_weights[compact_idx].0 else {
             unreachable!()
@@ -820,7 +821,7 @@ impl MetalQwen35State {
                 dt_bias: &gdn_w.dt_bias,
                 norm_weight: &gdn_w.norm_weight,
             };
-            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params);
+            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params, capture);
             return;
         }
 
@@ -964,6 +965,7 @@ impl MetalQwen35State {
         n: usize,
         m: u32,
         start_pos: usize,
+        checkpoint_rows: Option<u32>,
         #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
     ) -> &'a ComputeCommandEncoderRef {
         let hidden = cfg.hidden_size;
@@ -1123,6 +1125,7 @@ impl MetalQwen35State {
                 &self.session.kv_cache.v_bufs[full_idx],
                 base_pos,
                 m,
+                checkpoint_rows,
                 hd,
                 nqh,
                 nkh,

@@ -1,4 +1,5 @@
 //! Three isolated histories over one loaded model and its scratch buffers.
+use super::super::prefix_cache::capture::Snapshot;
 use super::*;
 use lattice_compute::kv_cache::{CrossTurnSlotId, PrefixReuseMode};
 
@@ -137,13 +138,19 @@ impl HistoryVisit<'_> {
         if ids > self.state.max_context().saturating_mul(2) {
             return None;
         }
-        std::iter::once(&entry.gdn_snapshot)
-            .chain(entry.checkpoints.iter().map(|cp| &cp.snapshot))
-            .try_fold((ids * size_of::<u32>()) as u64, |total, snapshot| {
-                let bytes = snapshot
-                    .iter()
-                    .map(|(s, conv)| ((s.capacity() + conv.capacity()) * size_of::<f32>()) as u64)
-                    .sum::<u64>();
+        let host_bytes = |snapshot: &crate::attention::gdn::GdnSnapshot| {
+            snapshot
+                .iter()
+                .map(|(s, conv)| ((s.capacity() + conv.capacity()) * size_of::<f32>()) as u64)
+                .sum::<u64>()
+        };
+        let cuts = entry.checkpoints.iter().map(|cp| match &cp.snapshot {
+            Snapshot::Host(snapshot) => host_bytes(snapshot),
+            Snapshot::Shared(packed) => packed.allocated_bytes(),
+        });
+        std::iter::once(host_bytes(&entry.gdn_snapshot))
+            .chain(cuts)
+            .try_fold((ids * size_of::<u32>()) as u64, |total, bytes| {
                 (bytes == gdn).then_some(total + bytes)
             })
     }
