@@ -1981,6 +1981,7 @@ dependencies = [
 name = "lattice-model-qwen4"
 version = "0.21.0"
 dependencies = [
+ "lattice-compute",
  "lattice-inference-core",
  "lattice-weights",
  "serde",

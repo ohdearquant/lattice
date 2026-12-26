@@ -10,7 +10,8 @@ use crate::config::{
 };
 use crate::ngram::NgramTable;
 
-const DECODER: &str = "model.language_model";
+/// Prefix of the text decoder's tensors, except the output head.
+pub(crate) const DECODER: &str = "model.language_model";
 /// Names listed in one error message before the rest are only counted.
 const MAX_LISTED_NAMES: usize = 8;
 
