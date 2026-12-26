@@ -437,7 +437,6 @@ impl MetalQwen35State {
     ) {
         let sc = &self.session.activations.gdn_chunk;
         let vd = params.value_dim as u64;
-        let num_v_tiles = vd.div_ceil(8);
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_residual_output_c32);
         enc.set_buffer(
@@ -454,8 +453,8 @@ impl MetalQwen35State {
         enc.set_buffer(7, Some(&sc.raw_out), 0);
         enc.set_bytes(8, p_bytes, &params as *const GdnChunkParams as *const _);
         enc.dispatch_thread_groups(
-            MTLSize::new(num_v_tiles, params.num_value_heads as u64, 1),
-            MTLSize::new(32, 8, 1),
+            MTLSize::new(vd.div_ceil(32), params.num_value_heads as u64, 1),
+            MTLSize::new(32, 4, 1),
         );
     }
 
@@ -466,7 +465,6 @@ impl MetalQwen35State {
         params: GdnChunkParams,
     ) {
         let sc = &self.session.activations.gdn_chunk;
-        let kd = params.key_dim as u64;
         let vd = params.value_dim as u64;
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_state_update_c32);
@@ -480,12 +478,8 @@ impl MetalQwen35State {
         enc.set_buffer(3, Some(&sc.gamma_end), 0);
         enc.set_bytes(4, p_bytes, &params as *const GdnChunkParams as *const _);
         enc.dispatch_thread_groups(
-            MTLSize::new(
-                kd.div_ceil(16),
-                vd.div_ceil(16),
-                params.num_value_heads as u64,
-            ),
-            MTLSize::new(16, 16, 1),
+            MTLSize::new(vd.div_ceil(8), params.num_value_heads as u64, 1),
+            MTLSize::new(32, 4, 1),
         );
     }
 

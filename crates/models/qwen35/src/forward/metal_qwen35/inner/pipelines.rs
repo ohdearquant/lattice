@@ -126,15 +126,19 @@ pub(super) fn build_pipelines(
             .map_err(|e| format!("pipeline for '{name}' failed: {e}"))
     };
 
-    // The prefill attention kernel splits its 256 threads into eight SIMD groups of 32.
-    let make_simd32 = |name: &str| -> Result<ComputePipelineState, String> {
+    // These kernels take the element a thread owns from its SIMD group and lane, so on a device
+    // whose SIMD groups are not 32 wide they would compute a wrong result.
+    let make_simd32 = |name: &str, needed: u64| -> Result<ComputePipelineState, String> {
         let pipeline = make_pipeline(name)?;
         let width = pipeline.thread_execution_width();
         let threads = pipeline.max_total_threads_per_threadgroup();
-        if width != 32 || threads < 256 {
+        let memory = pipeline.static_threadgroup_memory_length();
+        let max_memory = device.max_threadgroup_memory_length();
+        if width != 32 || threads < needed || memory > max_memory {
             return Err(format!(
-                "pipeline for '{name}' needs SIMD groups of 32 and 256 threads per threadgroup, \
-                 this device gives {width} and {threads}"
+                "pipeline for '{name}' needs SIMD groups of 32, {needed} threads per threadgroup \
+                 and {memory} bytes of threadgroup memory, this device gives {width}, {threads} \
+                 and {max_memory}"
             ));
         }
         Ok(pipeline)
@@ -190,10 +194,10 @@ pub(super) fn build_pipelines(
         copy_offset: make_pipeline("copy_buf_offset")?,
         conv1d_silu: make_pipeline("conv1d_depthwise_silu")?,
         gdn_recurrence: make_pipeline("gdn_recurrence_fused")?,
-        gdn_chunk_materialize_c32: make_pipeline("gdn_chunk_materialize_c32")?,
-        gdn_chunk_solve_c32: make_pipeline("gdn_chunk_solve_c32")?,
-        gdn_chunk_residual_output_c32: make_pipeline("gdn_chunk_residual_output_c32")?,
-        gdn_chunk_state_update_c32: make_pipeline("gdn_chunk_state_update_c32")?,
+        gdn_chunk_materialize_c32: make_simd32("gdn_chunk_materialize_c32", 128)?,
+        gdn_chunk_solve_c32: make_simd32("gdn_chunk_solve_c32", 128)?,
+        gdn_chunk_residual_output_c32: make_simd32("gdn_chunk_residual_output_c32", 128)?,
+        gdn_chunk_state_update_c32: make_simd32("gdn_chunk_state_update_c32", 128)?,
         gdn_chunk_norm_silu_c32: make_pipeline("gdn_chunk_norm_silu_c32")?,
         gdn_chunk_conv_buf_update_c32: make_pipeline("gdn_chunk_conv_buf_update_c32")?,
         gdn_recurrence_q36: library
@@ -247,9 +251,10 @@ pub(super) fn build_pipelines(
         per_head_rms_norm_batch: make_pipeline("per_head_rms_norm_batch")?,
         partial_rope_batch: make_pipeline("partial_rope_batch")?,
         copy_kv_cache_batch: make_pipeline("copy_kv_cache_batch")?,
-        prefill_attention_batched: make_simd32(&format!(
-            "prefill_attention_batched_causal_{prefill_grp_suffix}{hd}"
-        ))?,
+        prefill_attention_batched: make_simd32(
+            &format!("prefill_attention_batched_causal_{prefill_grp_suffix}{hd}"),
+            256,
+        )?,
         copy_offset_f16: make_pipeline("copy_buf_offset_f16")?,
         copy_kv_cache_batch_f16: make_pipeline("copy_kv_cache_batch_f16")?,
         decode_attention_f16: make_pipeline(&format!("decode_attention_f16{hd}"))?,
@@ -257,9 +262,10 @@ pub(super) fn build_pipelines(
         decode_attn_partial_f16_gqa4: make_pipeline(&format!(
             "decode_attention_flash_partial_f16_gqa4{hd}"
         ))?,
-        prefill_attention_batched_f16: make_simd32(&format!(
-            "prefill_attention_batched_causal_{prefill_grp_suffix}_f16{hd}"
-        ))?,
+        prefill_attention_batched_f16: make_simd32(
+            &format!("prefill_attention_batched_causal_{prefill_grp_suffix}_f16{hd}"),
+            256,
+        )?,
         lm_head_block_topk_q4: make_lm_head_block_pipelines(
             device,
             &library,
