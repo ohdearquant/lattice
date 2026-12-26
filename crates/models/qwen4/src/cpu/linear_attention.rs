@@ -14,6 +14,7 @@ pub(super) struct LinearAttention {
     geometry: GdnGeometry,
     weights: GatedDeltaNetWeights,
     state: GatedDeltaNetState,
+    scratch: GatedDeltaNetScratch,
 }
 
 impl LinearAttention {
@@ -64,7 +65,10 @@ impl LinearAttention {
             out_proj_rows: hidden,
             out_proj_cols: values,
         };
+        let mut scratch = GatedDeltaNetScratch::default();
+        scratch.ensure_capacity(qkv, values, heads, hidden);
         Ok(Self {
+            scratch,
             state: GatedDeltaNetState::from_geometry(&geometry),
             geometry,
             weights,
@@ -72,7 +76,7 @@ impl LinearAttention {
     }
 
     pub(super) fn reset(&mut self) {
-        self.state = GatedDeltaNetState::from_geometry(&self.geometry);
+        self.state.reset();
     }
 
     pub(super) fn step(&mut self, input: &[f32]) -> Vec<f32> {
@@ -82,7 +86,7 @@ impl LinearAttention {
             &mut self.state,
             &self.weights,
             &self.geometry,
-            &mut GatedDeltaNetScratch::default(),
+            &mut self.scratch,
             &mut output,
         );
         output

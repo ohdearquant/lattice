@@ -3,8 +3,8 @@
 //!
 //! [`Decoder`] holds every layer. For a checkpoint that does not fit in memory, use
 //! [`DecoderEnds`] and [`DecoderLayer`]: load one layer, take the residual streams of every token
-//! through it, and drop it before loading the next. The layer that reads the n-gram table holds
-//! the whole table.
+//! through it, and drop it before loading the next. The public loaders hold the n-gram table
+//! in memory.
 //!
 //! The integer tensors stored beside the n-gram table are not read. The rows are computed from
 //! the configuration.
@@ -16,6 +16,9 @@ mod ngram_layer;
 mod ops;
 mod residual;
 mod sparse_attention;
+
+use std::collections::HashMap;
+use std::path::Path;
 
 use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
 use lattice_inference_core::InferenceError;
@@ -186,6 +189,12 @@ pub struct DecoderLayer {
     width: usize,
 }
 
+/// Files containing the BF16 n-gram shards of the same immutable checkpoint as the layer.
+pub(crate) struct NgramFiles<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) weight_map: &'a HashMap<String, String>,
+}
+
 impl DecoderLayer {
     /// Load layer `index`, counted from zero.
     ///
@@ -198,6 +207,18 @@ impl DecoderLayer {
         index: usize,
         source: &mut dyn TensorSource,
         store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        Self::load_for_scoring(config, index, source, store, None)
+    }
+
+    /// Only the n-gram table may be external. Validate the complete checkpoint before scoring.
+    /// Reads check the selected rows and leave the sequence and streams intact on failure.
+    pub(crate) fn load_for_scoring(
+        config: &Qwen4TextConfig,
+        index: usize,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+        files: Option<NgramFiles<'_>>,
     ) -> Result<Self, InferenceError> {
         let Some(kind) = config.layers.get(index) else {
             return Err(invalid(format!(
@@ -215,6 +236,7 @@ impl DecoderLayer {
                 ngram,
                 config,
                 separator,
+                files,
             )?),
             _ => None,
         };
@@ -266,7 +288,7 @@ impl DecoderLayer {
         check_streams(streams, self.width)?;
         check_token(input.token, self.vocab_size)?;
         if let Some(ngram) = &mut self.ngram {
-            ngram.step(streams, input.token);
+            ngram.step(streams, input.token)?;
         }
         let groups = self
             .attention

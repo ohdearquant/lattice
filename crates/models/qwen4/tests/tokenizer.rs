@@ -94,7 +94,7 @@ fn the_published_example_has_the_published_ids() {
     let tokenizer = tokenizer(
         &read("tiktoken.model"),
         &read("tokenizer_config.json"),
-        model.text.vocab_size,
+        model.text.vocab_size(),
     )
     .unwrap();
     let text = "Write a Python function to merge two sorted linked lists. <think>";
