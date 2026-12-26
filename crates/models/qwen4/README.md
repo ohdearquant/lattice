@@ -8,4 +8,4 @@ This crate reads the `config.json` of Qwen4 mixture-of-experts checkpoints (`mod
 
 `expected_tensors` returns the tensors of the text decoder, its n-gram table, the multi-token-prediction layer and the vision tower. `check_tensor_names` compares that list with the names a checkpoint stores and reports names that are missing, unknown or repeated.
 
-`NgramTable` computes the row layout and hash multipliers of the n-gram table from the configuration.
+`Qwen4TextConfig::ngram_table` computes the row layout and hash multipliers of the n-gram table.

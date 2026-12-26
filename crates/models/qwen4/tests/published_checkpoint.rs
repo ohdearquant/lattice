@@ -1,8 +1,8 @@
 //! The published Qwen4-35B-A3B configuration and tensor names.
 
 use lattice_model_qwen4::{
-    MixerKind, ModelPart, NgramTable, OutputGate, Qwen4Config, StoredElement, TensorSpec,
-    check_tensor_names, expected_tensors, stored_bytes,
+    MixerKind, ModelPart, OutputGate, Qwen4Config, StoredElement, TensorSpec, check_tensor_names,
+    expected_tensors, stored_bytes,
 };
 
 const CONFIG: &str = include_str!("fixtures/qwen4_35b_a3b_config.json");
@@ -52,13 +52,13 @@ fn the_published_config_describes_the_text_decoder() {
 #[test]
 fn the_ngram_table_layout_matches_values_computed_apart_from_this_code() {
     let text = config().text;
+    let table = text.ngram_table().expect("an n-gram table");
     let ngram = text.ngram.expect("an n-gram table");
     assert_eq!(
         ngram.layer, 1,
         "the config counts layers from one and names layer 2"
     );
     assert_eq!((ngram.num_heads(), ngram.head_dim()), (16, 128));
-    let table = NgramTable::new(&ngram, text.vocab_size);
     assert_eq!(
         table.head_rows,
         [
@@ -81,7 +81,21 @@ fn every_published_tensor_is_listed_once_and_the_sizes_add_up() {
     let specs = expected_tensors(&config());
     assert_eq!(specs.len(), 1466);
     check_tensor_names(&specs, NAMES.lines()).expect("the names match");
-    assert_eq!(stored_bytes(&specs), TOTAL_BYTES);
+    assert_eq!(stored_bytes(&specs), Some(TOTAL_BYTES));
+}
+
+#[test]
+fn a_byte_count_past_64_bits_is_none() {
+    let integers = |len: usize| TensorSpec {
+        name: String::from("integers"),
+        shape: vec![len],
+        element: StoredElement::Int64,
+        part: ModelPart::Decoder,
+    };
+    let half = integers(1 << 60);
+    assert_eq!(stored_bytes(std::slice::from_ref(&half)), Some(1 << 63));
+    assert_eq!(stored_bytes(&[half.clone(), half]), None, "the sum");
+    assert_eq!(stored_bytes(&[integers(1 << 61)]), None, "one tensor");
 }
 
 #[test]
@@ -120,7 +134,7 @@ fn parts_and_integer_tensors_are_labelled() {
     let elements = |part: ModelPart| -> u64 {
         let part: Vec<_> = specs.iter().filter(|s| s.part == part).cloned().collect();
         assert!(!part.is_empty());
-        stored_bytes(&part) / 2
+        stored_bytes(&part).unwrap() / 2
     };
     assert_eq!(elements(ModelPart::NgramTable), 160_003_584 * 128);
     let integers: Vec<_> = specs

@@ -3,7 +3,7 @@
 //! Each token reads one row per head. A head's row is the hash of the latest two or three tokens
 //! modulo the head's own prime size, plus the head's offset into the shared table.
 
-use crate::config::NgramConfig;
+use crate::config::{NgramConfig, Qwen4TextConfig};
 
 const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -20,9 +20,18 @@ pub struct NgramTable {
     pub multipliers: Vec<i64>,
 }
 
+impl Qwen4TextConfig {
+    /// Row layout and hash multipliers of the n-gram table, if the model has one.
+    pub fn ngram_table(&self) -> Option<NgramTable> {
+        self.ngram
+            .as_ref()
+            .map(|ngram| NgramTable::new(ngram, self.vocab_size))
+    }
+}
+
 impl NgramTable {
-    /// Compute the layout for a validated configuration and vocabulary size.
-    pub fn new(config: &NgramConfig, vocab_size: usize) -> Self {
+    /// `config` and `vocab_size` come from one validated configuration.
+    pub(crate) fn new(config: &NgramConfig, vocab_size: usize) -> Self {
         let heads = config.num_heads();
         let mut head_rows = Vec::with_capacity(heads);
         let mut head_offsets = Vec::with_capacity(heads);

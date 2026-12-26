@@ -92,19 +92,20 @@ pub fn expected_tensors(config: &Qwen4Config) -> Vec<TensorSpec> {
     list.specs
 }
 
-/// Bytes the listed tensors occupy when floats are stored in 16 bits.
-pub fn stored_bytes(specs: &[TensorSpec]) -> u64 {
-    specs
-        .iter()
-        .map(|spec| {
-            let elements: u64 = spec.shape.iter().map(|&dim| dim as u64).product();
-            elements
-                * match spec.element {
-                    StoredElement::Float => 2,
-                    StoredElement::Int64 => 8,
-                }
-        })
-        .sum()
+/// Bytes the listed tensors occupy when floats are stored in 16 bits, or `None` if the count does
+/// not fit in 64 bits.
+pub fn stored_bytes(specs: &[TensorSpec]) -> Option<u64> {
+    specs.iter().try_fold(0u64, |total, spec| {
+        let element_bytes = match spec.element {
+            StoredElement::Float => 2u64,
+            StoredElement::Int64 => 8,
+        };
+        let bytes = spec
+            .shape
+            .iter()
+            .try_fold(element_bytes, |bytes, &dim| bytes.checked_mul(dim as u64))?;
+        total.checked_add(bytes)
+    })
 }
 
 /// Check that `names` holds every expected tensor exactly once and nothing else.
