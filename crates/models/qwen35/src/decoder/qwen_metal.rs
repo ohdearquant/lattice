@@ -471,10 +471,10 @@ impl DecoderSession for QwenMetalSession<'_> {
                 prompt_len,
             ) {
                 Some(at) => {
-                    let head_logits = self.state.forward_prefill_from(
+                    let head_logits = self.state.forward_prefill_to_checkpoint(
                         &self.prompt_ids[start..at],
                         start,
-                        false,
+                        at == prompt_len,
                     )?;
                     let snapshot =
                         crate::speculative::MtpTargetVerifier::snapshot_gdn_states(&*self.state);
