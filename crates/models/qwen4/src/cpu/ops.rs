@@ -1,0 +1,136 @@
+//! The products, norms and selections the decoder is built from.
+
+use std::cmp::Ordering;
+
+use lattice_compute::attention::gdn::sigmoid;
+use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
+use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+
+/// A dense matrix applied to one vector.
+#[derive(Debug)]
+pub(super) struct Linear {
+    weight: WeightMatrix,
+    outputs: usize,
+    inputs: usize,
+}
+
+impl Linear {
+    /// `weight` holds `outputs` rows of `inputs` values.
+    pub(super) fn new(weight: WeightMatrix, outputs: usize, inputs: usize) -> Self {
+        debug_assert_eq!(weight.len(), outputs * inputs);
+        Self {
+            weight,
+            outputs,
+            inputs,
+        }
+    }
+
+    pub(super) fn apply(&self, input: &[f32]) -> Vec<f32> {
+        let mut output = vec![0.0; self.outputs];
+        self.weight.matmul_bt(
+            input,
+            &mut output,
+            1,
+            self.inputs,
+            self.outputs,
+            &mut Bf16MatmulScratch::default(),
+        );
+        output
+    }
+}
+
+/// RMS norm over consecutive groups of values. The stored weight is the scale minus one.
+#[derive(Debug)]
+pub(super) struct RmsNorm {
+    weight: Vec<f32>,
+    group: usize,
+    epsilon: f32,
+}
+
+impl RmsNorm {
+    pub(super) fn new(weight: Vec<f32>, group: usize, epsilon: f32) -> Self {
+        debug_assert!(weight.len().is_multiple_of(group));
+        Self {
+            weight,
+            group,
+            epsilon,
+        }
+    }
+
+    pub(super) fn normalize(&self, values: &mut [f32]) {
+        debug_assert_eq!(values.len(), self.weight.len());
+        let groups = values.chunks_exact_mut(self.group);
+        for (values, weight) in groups.zip(self.weight.chunks_exact(self.group)) {
+            let mean_square = dot(values, values) / self.group as f32;
+            let inverse = 1.0 / (mean_square + self.epsilon).sqrt();
+            for (value, weight) in values.iter_mut().zip(weight) {
+                *value *= inverse * (1.0 + weight);
+            }
+        }
+    }
+}
+
+pub(super) fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+pub(super) fn add_scaled(target: &mut [f32], values: &[f32], scale: f32) {
+    for (target, value) in target.iter_mut().zip(values) {
+        *target += value * scale;
+    }
+}
+
+pub(super) fn softmax(values: &mut [f32]) {
+    let largest = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for value in values.iter_mut() {
+        *value = (*value - largest).exp();
+        sum += *value;
+    }
+    for value in values {
+        *value /= sum;
+    }
+}
+
+/// Indices of the `count` largest scores, largest first. Equal scores keep the lower index first,
+/// and NaN ranks below every number. Returns every index if there are fewer than `count`.
+pub(super) fn top_indices(scores: &[f32], count: usize) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..scores.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let (a, b) = (scores[a], scores[b]);
+        a.is_nan()
+            .cmp(&b.is_nan())
+            .then(b.partial_cmp(&a).unwrap_or(Ordering::Equal))
+    });
+    indices.truncate(count);
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_norm_scales_each_group_on_its_own_and_adds_one_to_the_weight() {
+        let norm = RmsNorm::new(vec![0.0, 1.0, -1.0, 0.5], 2, 0.0);
+        let mut values = [3.0, 4.0, 10.0, 0.0];
+        norm.normalize(&mut values);
+        // Root mean squares: sqrt(25 / 2) and sqrt(100 / 2).
+        let first = 12.5f32.sqrt();
+        let expected = [3.0 / first, 2.0 * 4.0 / first, 0.0, 0.0];
+        for (value, expected) in values.iter().zip(expected) {
+            assert!((value - expected).abs() < 1e-6, "{values:?}");
+        }
+    }
+
+    #[test]
+    fn top_indices_break_ties_by_index_and_rank_nan_last() {
+        let scores = [0.0, 2.0, f32::NAN, 2.0, -0.0, f32::NEG_INFINITY];
+        assert_eq!(top_indices(&scores, 3), [1, 3, 0]);
+        assert_eq!(top_indices(&scores, 9), [1, 3, 0, 4, 5, 2]);
+    }
+}

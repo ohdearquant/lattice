@@ -52,6 +52,40 @@ impl NgramTable {
             multipliers: multipliers(config, vocab_size),
         }
     }
+
+    /// The row each head reads for the first of `tokens`, which are newest first and lie inside
+    /// the vocabulary. The first `separator` among the older tokens hides everything before it:
+    /// hidden and absent tokens count as the separator.
+    pub(crate) fn rows(&self, tokens: &[u32], separator: u32) -> Vec<u64> {
+        // One group of heads for every n-gram length from two tokens up.
+        let heads = self.head_rows.len() / (self.multipliers.len() - 1);
+        let mut groups = self
+            .head_rows
+            .chunks_exact(heads)
+            .zip(self.head_offsets.chunks_exact(heads));
+        let mut rows = Vec::with_capacity(self.head_rows.len());
+        let mut hash = 0u64;
+        let mut hidden = false;
+        for (age, multiplier) in self.multipliers.iter().enumerate() {
+            let token = match tokens.get(age) {
+                Some(&token) if !hidden => token,
+                _ => separator,
+            };
+            hash ^= u64::from(token) * multiplier.unsigned_abs();
+            if age > 0 {
+                hidden |= token == separator;
+                if let Some((sizes, offsets)) = groups.next() {
+                    rows.extend(
+                        sizes
+                            .iter()
+                            .zip(offsets)
+                            .map(|(size, offset)| hash % size + offset),
+                    );
+                }
+            }
+        }
+        rows
+    }
 }
 
 /// The bound keeps `token * multiplier` inside a signed 64-bit integer for every token.
@@ -84,4 +118,39 @@ fn is_prime(value: u64) -> bool {
         .step_by(2)
         .take_while(|divisor| divisor * divisor <= value)
         .all(|divisor| !value.is_multiple_of(divisor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_hash_the_latest_tokens_and_stop_at_a_separator() {
+        let config = NgramConfig {
+            layer: 0,
+            embed_dim: 4,
+            conv_kernel: 1,
+            max_ngram: 3,
+            heads_per_ngram: 2,
+            rows_base: 11,
+            rows_multiple: 8,
+            shards: 1,
+            seed: 1234,
+        };
+        let table = NgramTable::new(&config, 97);
+        let sequence = [7, 40, 3, 96, 0, 12];
+        // Token 3 ends a sequence: it still reads 40 and 7, and the tokens after it do not.
+        let expected = [
+            [5, 12, 38, 51],
+            [1, 11, 29, 46],
+            [9, 20, 30, 59],
+            [2, 20, 38, 49],
+            [9, 13, 34, 43],
+            [3, 21, 34, 57],
+        ];
+        for (end, expected) in (1..).zip(expected) {
+            let newest_first: Vec<u32> = sequence[..end].iter().rev().copied().collect();
+            assert_eq!(table.rows(&newest_first, 3), expected, "{newest_first:?}");
+        }
+    }
 }

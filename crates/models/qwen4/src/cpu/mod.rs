@@ -1,0 +1,332 @@
+//! A forward pass of the text decoder on the CPU, kept as the reference that faster ones are
+//! checked against. It favours plain code over speed and takes one token at a time.
+//!
+//! [`Decoder`] holds every layer. For a checkpoint that does not fit in memory, use
+//! [`DecoderEnds`] and [`DecoderLayer`]: load one layer, take the residual streams of every token
+//! through it, and drop it before loading the next. The layer that reads the n-gram table holds
+//! the whole table.
+//!
+//! The integer tensors stored beside the n-gram table are not read. The rows are computed from
+//! the configuration.
+
+mod linear_attention;
+mod load;
+mod moe;
+mod ngram_layer;
+mod ops;
+mod residual;
+mod sparse_attention;
+
+use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
+use lattice_inference_core::InferenceError;
+use lattice_weights::TensorSource;
+
+use self::linear_attention::LinearAttention;
+use self::load::Loader;
+use self::moe::Moe;
+use self::ngram_layer::NgramLayer;
+use self::ops::Linear;
+use self::residual::{ResidualBlock, ResidualMixer};
+use self::sparse_attention::SparseAttention;
+use crate::config::{MixerKind, Qwen4TextConfig};
+use crate::tensors::DECODER;
+
+/// One token of a sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepInput {
+    /// Token id.
+    pub token: u32,
+    /// Temporal, height and width position.
+    pub position: [usize; 3],
+}
+
+impl StepInput {
+    /// A text token, whose three positions are the same.
+    pub fn text(token: u32, position: usize) -> Self {
+        Self {
+            token,
+            position: [position; 3],
+        }
+    }
+}
+
+/// What one layer selected for one token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerChoices {
+    /// Whole token groups the sparse attention read, in order; `None` for linear attention.
+    pub groups: Option<Vec<usize>>,
+    /// Routed experts, highest router weight first.
+    pub experts: Vec<usize>,
+}
+
+/// The result of one token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoderStep {
+    /// One score for every token of the vocabulary.
+    pub logits: Vec<f32>,
+    /// What each layer selected.
+    pub choices: Vec<LayerChoices>,
+}
+
+fn invalid(message: String) -> InferenceError {
+    InferenceError::InvalidInput(message)
+}
+
+fn check_token(token: u32, vocab_size: usize) -> Result<(), InferenceError> {
+    if (token as usize) < vocab_size {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "token {token} is outside the vocabulary of {vocab_size}"
+    )))
+}
+
+fn check_streams(streams: &[f32], width: usize) -> Result<(), InferenceError> {
+    if streams.len() == width {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "the residual streams hold {} values instead of {width}",
+        streams.len()
+    )))
+}
+
+/// The token embedding, and the mixer and output head after the last layer.
+#[derive(Debug)]
+pub struct DecoderEnds {
+    embedding: WeightMatrix,
+    mixer: ResidualMixer,
+    head: Linear,
+    vocab_size: usize,
+    hidden: usize,
+    streams: usize,
+}
+
+impl DecoderEnds {
+    /// Load the tensors outside the layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a tensor cannot be read or has another shape than the configuration
+    /// gives it.
+    pub fn load(
+        config: &Qwen4TextConfig,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        let mut loader = Loader::new(config, source, store);
+        let (vocab_size, hidden) = (config.vocab_size, config.hidden_size);
+        Ok(Self {
+            embedding: loader.matrix(
+                &format!("{DECODER}.embed_tokens.weight"),
+                &[vocab_size, hidden],
+            )?,
+            mixer: ResidualMixer::load(
+                &mut loader,
+                &format!("{DECODER}.hyper_connection_mixer"),
+                config,
+            )?,
+            head: loader.linear("lm_head.weight", vocab_size, hidden)?,
+            vocab_size,
+            hidden,
+            streams: config.residual.streams,
+        })
+    }
+
+    /// The residual streams that enter the first layer: one copy of the embedding in each.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the token is outside the vocabulary.
+    pub fn embed(&self, token: u32) -> Result<Vec<f32>, InferenceError> {
+        check_token(token, self.vocab_size)?;
+        let mut embedding = vec![0.0; self.hidden];
+        self.embedding.copy_row_into(token as usize, &mut embedding);
+        Ok(embedding.repeat(self.streams))
+    }
+
+    /// Score every token of the vocabulary from the residual streams after the last layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the streams do not have the configured width.
+    pub fn logits(&self, streams: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        check_streams(streams, self.hidden * self.streams)?;
+        Ok(self.head.apply(&self.mixer.mix(streams)))
+    }
+}
+
+#[derive(Debug)]
+enum Mixer {
+    Linear(Box<LinearAttention>),
+    Sparse(Box<SparseAttention>),
+}
+
+impl Mixer {
+    fn step(&mut self, input: &[f32], position: [usize; 3]) -> (Vec<f32>, Option<Vec<usize>>) {
+        match self {
+            Self::Linear(attention) => (attention.step(input), None),
+            Self::Sparse(attention) => {
+                let (output, groups) = attention.step(input, position);
+                (output, Some(groups))
+            }
+        }
+    }
+}
+
+/// One decoder layer and its state for the sequence it is running.
+#[derive(Debug)]
+pub struct DecoderLayer {
+    ngram: Option<NgramLayer>,
+    attention: ResidualBlock,
+    mixer: Mixer,
+    feed_forward: ResidualBlock,
+    moe: Moe,
+    vocab_size: usize,
+    width: usize,
+}
+
+impl DecoderLayer {
+    /// Load layer `index`, counted from zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoder has no such layer, or if a tensor cannot be read or has
+    /// another shape than the configuration gives it.
+    pub fn load(
+        config: &Qwen4TextConfig,
+        index: usize,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        let Some(kind) = config.layers.get(index) else {
+            return Err(invalid(format!(
+                "layer {index} does not exist in a decoder of {} layers",
+                config.layers.len()
+            )));
+        };
+        let mut loader = Loader::new(config, source, store);
+        let loader = &mut loader;
+        let name = |part: &str| format!("{DECODER}.layers.{index}.{part}");
+        let ngram = match (&config.ngram, config.eos_token_ids.first()) {
+            (Some(ngram), Some(&separator)) if ngram.layer == index => Some(NgramLayer::load(
+                loader,
+                &name("ple"),
+                ngram,
+                config,
+                separator,
+            )?),
+            _ => None,
+        };
+        let mixer = match kind {
+            MixerKind::LinearAttention => Mixer::Linear(Box::new(LinearAttention::load(
+                loader,
+                &name("linear_attn"),
+                config,
+            )?)),
+            MixerKind::SparseAttention => Mixer::Sparse(Box::new(SparseAttention::load(
+                loader,
+                &name("self_attn"),
+                config,
+            )?)),
+        };
+        Ok(Self {
+            ngram,
+            attention: ResidualBlock::load(loader, &name("attn_hyper_connection"), config)?,
+            mixer,
+            feed_forward: ResidualBlock::load(loader, &name("mlp_hyper_connection"), config)?,
+            moe: Moe::load(loader, &name("mlp"), config)?,
+            vocab_size: config.vocab_size,
+            width: config.residual_width(),
+        })
+    }
+
+    /// Forget the running sequence.
+    pub fn reset(&mut self) {
+        if let Some(ngram) = &mut self.ngram {
+            ngram.reset();
+        }
+        match &mut self.mixer {
+            Mixer::Linear(attention) => attention.reset(),
+            Mixer::Sparse(attention) => attention.reset(),
+        }
+    }
+
+    /// Take the residual streams of the next token of the sequence through the layer, in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, leaving the layer and the streams unchanged, if the streams do not have
+    /// the configured width or the token is outside the vocabulary.
+    pub fn step(
+        &mut self,
+        streams: &mut [f32],
+        input: StepInput,
+    ) -> Result<LayerChoices, InferenceError> {
+        check_streams(streams, self.width)?;
+        check_token(input.token, self.vocab_size)?;
+        if let Some(ngram) = &mut self.ngram {
+            ngram.step(streams, input.token);
+        }
+        let groups = self
+            .attention
+            .run(streams, |mixed| self.mixer.step(mixed, input.position));
+        let experts = self
+            .feed_forward
+            .run(streams, |mixed| self.moe.apply(mixed));
+        Ok(LayerChoices { groups, experts })
+    }
+}
+
+/// The whole text decoder and its state for the sequence it is running.
+#[derive(Debug)]
+pub struct Decoder {
+    ends: DecoderEnds,
+    layers: Vec<DecoderLayer>,
+}
+
+impl Decoder {
+    /// Load every tensor of the text decoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a tensor cannot be read or has another shape than the configuration
+    /// gives it.
+    pub fn load(
+        config: &Qwen4TextConfig,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        Ok(Self {
+            ends: DecoderEnds::load(config, source, store)?,
+            layers: (0..config.layers.len())
+                .map(|index| DecoderLayer::load(config, index, source, store))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Forget the running sequence.
+    pub fn reset(&mut self) {
+        for layer in &mut self.layers {
+            layer.reset();
+        }
+    }
+
+    /// Run the next token of the sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, leaving the sequence unchanged, if the token is outside the vocabulary.
+    pub fn step(&mut self, input: StepInput) -> Result<DecoderStep, InferenceError> {
+        let mut streams = self.ends.embed(input.token)?;
+        let choices = self
+            .layers
+            .iter_mut()
+            .map(|layer| layer.step(&mut streams, input))
+            .collect::<Result<_, _>>()?;
+        Ok(DecoderStep {
+            logits: self.ends.logits(&streams)?,
+            choices,
+        })
+    }
+}

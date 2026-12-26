@@ -5,9 +5,11 @@
 //! list with the names found in a checkpoint. [`NgramTable`] holds the row layout and the hash
 //! multipliers of the n-gram table, which a checkpoint also stores as integer tensors.
 //!
-//! No weights are loaded and no forward pass exists yet.
+//! [`cpu::Decoder`] runs the text decoder on the CPU, as the reference for faster
+//! implementations. The vision tower and the multi-token-prediction layers do not run yet.
 
 mod config;
+pub mod cpu;
 mod ngram;
 mod tensors;
 
