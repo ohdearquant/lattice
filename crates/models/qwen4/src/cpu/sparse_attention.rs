@@ -9,7 +9,7 @@ use lattice_compute::attention::gdn::sigmoid;
 use lattice_inference_core::InferenceError;
 
 use super::load::Loader;
-use super::ops::{Linear, RmsNorm, add_scaled, dot, softmax, top_indices};
+use super::ops::{Linear, RmsNorm, add_scaled, dot, select_top, softmax};
 use crate::config::{Qwen4TextConfig, RopeConfig, SparseAttentionConfig};
 
 /// The rotary position embedding of one token.
@@ -42,6 +42,21 @@ struct OpenGroup {
     key_sum: Vec<f32>,
     /// Rotation of the first token, which the group key takes.
     rotation: Rotation,
+}
+
+/// Group selection and the heads use the same two buffers in succession.
+#[derive(Debug, Default)]
+struct Scratch {
+    indices: Vec<usize>,
+    scores: Vec<f32>,
+}
+
+impl Scratch {
+    fn groups(&mut self, keep: usize) -> Vec<usize> {
+        select_top(&self.scores, keep, &mut self.indices);
+        self.indices.sort_unstable();
+        self.indices.clone()
+    }
 }
 
 /// Scores the whole groups against each token.
@@ -82,28 +97,31 @@ impl GroupIndex {
     }
 
     /// Take in one token and return the whole groups it reads, in order.
-    fn step(&mut self, input: &[f32], rotation: &Rotation) -> Vec<usize> {
+    fn step(&mut self, input: &[f32], rotation: &Rotation, scratch: &mut Scratch) -> Vec<usize> {
         let width = self.head_dim;
         // The query heads, then the only key head.
-        let mut queries = self.query_key.apply(input);
-        let key = queries.split_off(queries.len() - width);
-        self.add_key(&key, rotation);
+        let mut projected = self.query_key.apply(input);
+        let split = projected.len() - width;
+        let (queries, key) = projected.split_at_mut(split);
+        // A group can compete at a later step even if all groups fit now.
+        self.add_key(key, rotation);
+        let groups = self.keys.len() / width;
+        if groups <= self.max_groups {
+            return (0..groups).collect();
+        }
         for query in queries.chunks_exact_mut(width) {
             self.query_norm.normalize(query);
             rotation.apply(query);
         }
         let scale = (width as f32).sqrt().recip();
-        let scores: Vec<f32> = self
-            .keys
-            .chunks_exact(width)
-            .map(|key| {
+        scratch.scores.clear();
+        scratch
+            .scores
+            .extend(self.keys.chunks_exact(width).map(|key| {
                 let heads = queries.chunks_exact(width);
                 heads.map(|query| dot(query, key).max(0.0)).sum::<f32>() * scale
-            })
-            .collect();
-        let mut groups = top_indices(&scores, self.max_groups);
-        groups.sort_unstable();
-        groups
+            }));
+        scratch.groups(self.max_groups)
     }
 
     /// The key of a whole group is the normalised mean of its tokens' keys.
@@ -139,6 +157,7 @@ pub(super) struct SparseAttention {
     query_norm: RmsNorm,
     key_norm: RmsNorm,
     index: GroupIndex,
+    scratch: Scratch,
     /// Rotated keys and values of every token so far.
     keys: Vec<f32>,
     values: Vec<f32>,
@@ -163,6 +182,7 @@ impl SparseAttention {
             query_norm: loader.norm(&name("q_norm"), width, width)?,
             key_norm: loader.norm(&name("k_norm"), width, width)?,
             index: GroupIndex::load(loader, &format!("{prefix}.indexer"), config)?,
+            scratch: Scratch::default(),
             config: sparse.clone(),
             rope: config.rope.clone(),
             keys: Vec::new(),
@@ -192,13 +212,19 @@ impl SparseAttention {
 
         let token_width = sparse.num_kv_heads * width;
         let tokens = self.keys.len() / token_width;
-        let groups = self.index.step(input, &rotation);
+        let groups = self.index.step(input, &rotation, &mut self.scratch);
+        let Scratch {
+            indices: visible,
+            scores: weights,
+        } = &mut self.scratch;
         let open = tokens - tokens % sparse.group_size..tokens;
-        let visible: Vec<usize> = groups
-            .iter()
-            .flat_map(|group| group * sparse.group_size..(group + 1) * sparse.group_size)
-            .chain(open)
-            .collect();
+        visible.clear();
+        visible.extend(
+            groups
+                .iter()
+                .flat_map(|group| group * sparse.group_size..(group + 1) * sparse.group_size)
+                .chain(open),
+        );
 
         let query_heads_per_key = sparse.num_heads / sparse.num_kv_heads;
         let scale = (width as f32).sqrt().recip();
@@ -215,12 +241,14 @@ impl SparseAttention {
                 let start = token * token_width + head / query_heads_per_key * width;
                 start..start + width
             };
-            let mut weights: Vec<f32> = visible
-                .iter()
-                .map(|&token| dot(query, &self.keys[of_token(token)]) * scale)
-                .collect();
-            softmax(&mut weights);
-            for (&token, weight) in visible.iter().zip(weights) {
+            weights.clear();
+            weights.extend(
+                visible
+                    .iter()
+                    .map(|&token| dot(query, &self.keys[of_token(token)]) * scale),
+            );
+            softmax(weights);
+            for (&token, &weight) in visible.iter().zip(weights.iter()) {
                 add_scaled(output, &self.values[of_token(token)], weight);
             }
             for (value, gate) in output.iter_mut().zip(gate) {
@@ -228,5 +256,54 @@ impl SparseAttention {
             }
         }
         (self.output.apply(&attended), groups)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GroupIndex, Linear, RmsNorm, Rotation, Scratch};
+
+    #[test]
+    fn the_first_exclusion_uses_the_keys_from_before_the_budget_filled() {
+        let norm = || RmsNorm::new(vec![0.0; 2], 2, 1e-6);
+        let mut index = GroupIndex {
+            query_key: Linear::new(vec![1.0, 0.0, 1.0, 0.0].into(), 4, 1),
+            query_norm: norm(),
+            key_norm: norm(),
+            head_dim: 2,
+            group_size: 4,
+            max_groups: 512,
+            keys: Vec::new(),
+            open: None,
+        };
+        let rotation = Rotation {
+            cos: vec![1.0],
+            sin: vec![0.0],
+        };
+        let mut scratch = Scratch::default();
+        for n in 1..=2051 {
+            // Only the first group points away from the last query.
+            let x = if n <= 4 { -1.0 } else { 1.0 };
+            let groups = index.step(&[x], &rotation, &mut scratch);
+            assert!(groups.into_iter().eq(0..n / 4), "token {n}");
+        }
+        assert!(scratch.scores.is_empty() && scratch.indices.is_empty());
+        let groups = index.step(&[1.0], &rotation, &mut scratch);
+        assert!(groups.into_iter().eq(1..513));
+    }
+
+    #[test]
+    fn a_tie_at_the_budget_keeps_the_earlier_group_in_time_order() {
+        let mut scratch = Scratch::default();
+        scratch.scores.extend([-0.0, 0.0]);
+        scratch.scores.extend((2..513).map(|i| i as f32));
+        let chosen = scratch.groups(512);
+        assert_eq!(chosen, std::iter::once(0).chain(2..513).collect::<Vec<_>>());
+        scratch.scores[1] = f32::EPSILON;
+        assert_eq!(scratch.groups(512), (1..513).collect::<Vec<_>>());
+
+        scratch.scores.clear();
+        scratch.scores.extend([f32::NAN, f32::NEG_INFINITY, 1.0]);
+        assert_eq!(scratch.groups(2), [1, 2]);
     }
 }

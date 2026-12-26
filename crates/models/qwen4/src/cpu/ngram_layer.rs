@@ -94,6 +94,18 @@ impl NgramRows {
         }))
     }
 
+    /// Whether a model with `config` reads the same rows for every token. Another checkpoint of
+    /// the same shape does too, and its values are not compared.
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn fits(&self, config: &Qwen4TextConfig) -> bool {
+        config.eos_token_ids.first() == Some(&self.separator)
+            && config.ngram_table().as_ref() == Some(&self.table)
+            && config
+                .ngram
+                .as_ref()
+                .is_some_and(|ngram| ngram.head_dim() == self.row_width)
+    }
+
     /// The rows for `token`, one after another. `before` holds the tokens of its sequence before
     /// it, newest first, and like it they lie inside the vocabulary.
     pub(crate) fn look_up(

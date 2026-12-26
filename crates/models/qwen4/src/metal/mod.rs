@@ -203,8 +203,8 @@ impl Decoder {
     /// # Errors
     ///
     /// Returns an error if the kernels do not support the configuration, if a tensor cannot be read,
-    /// if `rows` is absent from a model that has a table, or if the device refuses a buffer or a
-    /// kernel.
+    /// if `rows` is absent from a model that has a table or was opened for another table, or if the
+    /// device refuses a buffer or a kernel.
     pub fn load(
         device: &Device,
         config: &Qwen4TextConfig,
@@ -213,7 +213,11 @@ impl Decoder {
         format: HistoryFormat,
     ) -> Result<Self, InferenceError> {
         check_sizes(config)?;
-        if rows.is_some() != config.ngram.is_some() {
+        let fits = match &rows {
+            Some(rows) => rows.fits(config),
+            None => config.ngram.is_none(),
+        };
+        if !fits {
             return Err(invalid(
                 "a decoder needs the rows of its n-gram table, and only its own".into(),
             ));
