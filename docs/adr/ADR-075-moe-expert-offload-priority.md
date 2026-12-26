@@ -50,8 +50,8 @@ Three facts shape everything below:
    Ultra-class Studio desktops could hold that peak, and whether they do is unproven until Step 0
    measures the real peak RSS + Metal residency. **This is a loader-sequencing ceiling, prior to and
    independent of "should experts be offloaded."** As with weight/KV quant
-   (ADR-072/073), Apple GPUs have no low-precision matrix unit, so any offload/quant of experts is a
-   storage/bandwidth play, not a compute one — but here the prior question is whether the _resident_
+   (ADR-072/073), the kernels in use compute in 16-bit or 32-bit floats, so any offload/quant of experts
+   is a storage/bandwidth play, not a compute one — but here the prior question is whether the _resident_
    path works at all.
 
 ## Measured / source-verified reality (this engine)
@@ -108,7 +108,7 @@ unaffected — only its resident-memory arithmetic and the 32 GB feasibility cla
 
 ## Prior / unvalidated on our hardware
 
-Folded from the external survey (`fleet_atlas_lat_moeoffload_001` harvest) as **data**. The survey is
+Folded from the external survey as **data**. The survey is
 an internal research artifact not part of this repo, so its repo-blindness is stated below as
 **repository-verifiable facts** — a reviewer can grep this tree to confirm each cited path does not
 exist; the packet-internal quotes are corroborating attribution only, not the load-bearing proof. It

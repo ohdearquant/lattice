@@ -84,7 +84,7 @@ cheaper problem than a tree-scan framing would imply.
 
 ## Prior / unvalidated on our hardware
 
-Folded from the external survey (`fleet_atlas_lat_mtpspec_001` harvest) as **data**. The packet was
+Folded from the external survey as **data**. The packet was
 written **without repository access** — its `QUESTIONS.md` lists 30 numbered asks for exact source
 paths and layouts a repo-connected pass would simply read, and its `patch.diff` is self-labeled
 "approximate ... exact patch requires the pinned SHA." Treat every quantitative claim as

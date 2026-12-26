@@ -67,7 +67,7 @@ All pointers are on `origin/main @ 4cb006d32`.
 
 ## Prior / unvalidated on our hardware
 
-Folded from the external survey (`fleet_atlas_lat_adaptreason_001` harvest) as **data**, and used
+Folded from the external survey as **data**, and used
 only as corroboration — the ADR's proof rests on the repo-verifiable source and issue facts in the
 table above, **not** on any packet-internal text. The packet artifact is internal and not
 reproducible from this repository, so statements about what it read or cited are corroborating
