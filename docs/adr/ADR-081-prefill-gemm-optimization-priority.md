@@ -151,7 +151,8 @@ named Apple9 (M3 and later) as the example, which was wrong. Tensor support alon
 hardware: Apple's [feature set tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
 list it from Apple7 on, and on GPUs without the hardware tensor operations
 [run as ordinary shader code](https://developer.apple.com/videos/play/tech-talks/111432/). The
-hardware starts with the M5 generation, which the tables list as Apple10.
+hardware starts with the M5 generation, which
+[the tables list as Apple10](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
 
 ## Consequences
 
