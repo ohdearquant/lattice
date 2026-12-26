@@ -638,6 +638,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/q4_short_tiles.rs::q4_prefill_tail_matches_naive_at_both_offsets",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/q4_signed_scale.rs::gemv_q4_decode_honours_negative_scales",
     ),
     (

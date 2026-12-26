@@ -36,6 +36,25 @@ pub(super) fn select_decode_partial<'a, T: ?Sized>(
     }
 }
 
+// Each extra dispatch reads the weights again. For Q4 the measured crossover
+// is 32 + 16 rows. Keep larger remainders in the original full grid.
+pub(super) fn q4_prefill_ranges(m: u32, short: bool, mut emit: impl FnMut(u32, u32)) {
+    let tail = m % 64;
+    if !short || m <= 32 || !(1..=48).contains(&tail) {
+        emit(0, m);
+        return;
+    }
+    let mut start = m - tail;
+    if start != 0 {
+        emit(0, start);
+    }
+    if tail > 32 {
+        emit(start, 32);
+        start += 32;
+    }
+    emit(start, m - start);
+}
+
 impl MetalQwen35State {
     // ===================================================================
     // Dispatch helpers
@@ -216,53 +235,7 @@ impl MetalQwen35State {
         n: u32,
         k: u32,
     ) {
-        if m == 0 || n == 0 {
-            return;
-        }
-        assert!(
-            k > 0 && k.is_multiple_of(32),
-            "dispatch_gemm_q4 requires K to be non-zero and divisible by 32, got {k}"
-        );
-
-        if m == 1 {
-            enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q4);
-            enc.set_buffer(0, Some(x), x_offset);
-            enc.set_buffer(1, Some(&qw.buffer), qw.payload_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &n as *const u32 as *const _);
-            enc.set_bytes(4, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(2) as u64, 1, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        } else if let Some(tiled) = self.engine.pipelines.q4_for_rows(m) {
-            enc.set_compute_pipeline_state(tiled);
-            enc.set_buffer(0, Some(&qw.buffer), qw.payload_offset);
-            enc.set_buffer(1, Some(x), x_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(32) as u64, m.div_ceil(64) as u64, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        } else {
-            #[cfg(test)]
-            Q4_GEMM_FALLBACK_DISPATCHES_FOR_TEST
-                .with(|dispatches| dispatches.set(dispatches.get() + 1));
-            enc.set_compute_pipeline_state(&self.engine.pipelines.gemm_q4);
-            enc.set_buffer(0, Some(&qw.buffer), qw.payload_offset);
-            enc.set_buffer(1, Some(x), x_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(2) as u64, m.div_ceil(4) as u64, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        }
+        self.dispatch_gemm_q4_at(enc, x, x_offset, qw, 0, y, y_offset, m, n, k);
     }
 
     pub(super) fn dispatch_matmul(
@@ -1050,18 +1023,25 @@ impl MetalQwen35State {
                 MTLSize::new(n.div_ceil(2) as u64, 1, 1),
                 MTLSize::new(32, 4, 1),
             );
-        } else if let Some(tiled) = self.engine.pipelines.q4_for_rows(m) {
-            enc.set_compute_pipeline_state(tiled);
-            enc.set_buffer(0, Some(&qw.buffer), wq_offset);
-            enc.set_buffer(1, Some(x), x_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(32) as u64, m.div_ceil(64) as u64, 1),
-                MTLSize::new(32, 4, 1),
-            );
+        } else if let Some(tiled) = &self.engine.pipelines.gemm_q4_tiled {
+            let p = &self.engine.pipelines;
+            q4_prefill_ranges(m, p.gemm_q4_short.is_some(), |start, rows| {
+                // A singleton tail belongs to the tiled prefill, never to decode GEMV.
+                let pipeline = p.q4_for_rows(rows.max(2)).unwrap_or(tiled);
+                enc.set_compute_pipeline_state(pipeline);
+                enc.set_buffer(0, Some(&qw.buffer), wq_offset);
+                let x_at = x_offset + u64::from(start) * u64::from(k) * 4;
+                let y_at = y_offset + u64::from(start) * u64::from(n) * 4;
+                enc.set_buffer(1, Some(x), x_at);
+                enc.set_buffer(2, Some(y), y_at);
+                enc.set_bytes(3, 4, &rows as *const u32 as *const _);
+                enc.set_bytes(4, 4, &n as *const u32 as *const _);
+                enc.set_bytes(5, 4, &k as *const u32 as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize::new(n.div_ceil(32) as u64, rows.div_ceil(64) as u64, 1),
+                    MTLSize::new(32, 4, 1),
+                );
+            });
         } else {
             #[cfg(test)]
             Q4_GEMM_FALLBACK_DISPATCHES_FOR_TEST
