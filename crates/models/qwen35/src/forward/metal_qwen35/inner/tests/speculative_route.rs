@@ -495,6 +495,7 @@ fn speculative_route_default_mtp_matches_ordinary_and_is_marked() {
                         let ordinary = state
                             .generate(prompt, &tokenizer, &greedy_cfg(n, &stop, false))
                             .expect("ordinary");
+                        assert_eq!(state.session.mtp_prefill_hidden.capacity(), 0, "{label}");
                         let out = state
                             .generate(prompt, &tokenizer, &greedy_cfg(n, &stop, true))
                             .expect("mtp");
@@ -503,6 +504,15 @@ fn speculative_route_default_mtp_matches_ordinary_and_is_marked() {
                             .speculative_route
                             .expect("an MTP request records its route");
                         assert_eq!(record.route, expected, "{label}");
+                        if stop.first() == reference.token_ids.first() {
+                            // No draft has run, so the cursor can only reflect the prompt.
+                            assert!(out.token_ids.is_empty(), "{label}");
+                            assert_eq!(
+                                state.session.mtp.as_ref().unwrap().cache.seq_len,
+                                out.prompt_tokens - 1,
+                                "{label}"
+                            );
+                        }
                         if record.route.uses_shared_policy() {
                             shared_rows += 1;
                             assert_same_output(&label, &ordinary, &out);
@@ -529,6 +539,34 @@ fn speculative_route_default_mtp_matches_ordinary_and_is_marked() {
         }
     }
     eprintln!("SPEC-ASSERT default-mtp expected={expected:?} shared_rows={shared_rows}");
+}
+
+#[test]
+fn rejected_mtp_prefill_clears_the_request_flag() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "Metal device required for MTP prefill rejection"
+        );
+        eprintln!("SKIP MTP prefill rejection: no Metal device");
+        return;
+    }
+    let (cfg, weights) = tiny_moe_prefill_fixture();
+    let mut state = mtp_state(&weights, &cfg, Head::Copy, 32);
+    let error = state
+        .generate(
+            "abc",
+            &single_char_vocab_tokenizer(),
+            &greedy_cfg(4, &[], true),
+        )
+        .expect_err("batched MoE prefill must refuse before dispatch");
+    assert!(
+        matches!(error, lattice_inference_core::InferenceError::UnsupportedModel(ref msg)
+        if msg.contains("try_forward_prefill") && msg.contains("MoE"))
+    );
+    assert!(!state.session.mtp_active);
+    assert_eq!(state.session.mtp_prefill_hidden.capacity(), 0);
 }
 
 /// Self-speculation under its selector commits what ordinary greedy commits and records
@@ -609,10 +647,10 @@ fn speculative_route_rejection_restores_state_and_next_tokens_equal_ordinary() {
         panic!("a three-character prompt prepares for generation");
     };
     state.reset_state();
+    state.session.mtp_active = true;
     let prefill = state
         .try_forward_prefill(&plan.prompt_ids)
         .expect("prefill");
-    state.session.mtp_active = true;
     state.mtp_prefill(&plan.prompt_ids);
 
     let eos = state.engine.config.eos_token_id;
@@ -678,6 +716,7 @@ fn option_scoring_on_an_mtp_session_asks_between_the_layer_and_logit_buffers() {
         })
         .expect("scores");
     assert!(scored.is_some());
+    assert_eq!(state.session.mtp_prefill_hidden.capacity(), 0);
     assert_eq!(
         calls, 2,
         "asked before the chunk and before its logit buffer"

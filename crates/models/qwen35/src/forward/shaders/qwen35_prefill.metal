@@ -146,8 +146,13 @@ kernel void copy_kv_cache_batch_f16(
 
 // ===== Batched causal prefill attention (Win 2) =====
 // Replaces the per-token decode_attention loop for full-attention prefill chunks.
-// Grid: [num_kv_heads, num_tokens, 1]. Threads: [256, 1, 1] — one thread per output dim.
-// One threadgroup per (kv_head, query_token) processes all Q heads in the GQA group.
+// Grid: [num_kv_heads, num_tokens, 1]. Threads: [256, 1, 1], eight SIMD groups of 32.
+// One threadgroup per (kv_head, query_token) processes all Q heads in the GQA group, with the
+// passes of DEFINE_DECODE_ATTENTION in qwen35.metal: a SIMD group scores one cache token at a
+// time, its lanes reading consecutive elements of the key; the softmax holds one token per thread
+// and reduces with SIMD max/sum; the value pass gives each SIMD group a share of the tile's tokens
+// and a slice of the output dimensions, and the groups' partial sums are added once at the end.
+// `build_pipelines` refuses a device whose SIMD groups are not 32 wide.
 //
 // KVT is the KV cache element type (float for f32 path, half for f16 path).
 // GRP is the compile-time MAX_GRP specialization (4/6/8) — see the Rust-side
@@ -170,15 +175,25 @@ kernel void NAME( \
     constant uint& kv_dim          [[buffer(11)]], \
     constant float& scale          [[buffer(12)]], \
     uint3 gid3 [[threadgroup_position_in_grid]], \
-    uint3 lid3 [[thread_position_in_threadgroup]], \
-    uint3 tgs3 [[threads_per_threadgroup]]) \
+    uint3 tgs3 [[threads_per_threadgroup]], \
+    uint lane  [[thread_index_in_simdgroup]], \
+    uint sg    [[simdgroup_index_in_threadgroup]]) \
 { \
     constexpr uint HEAD_DIM    = HD; \
     constexpr uint MAX_GRP     = GRP; \
     constexpr uint TILE_TOKENS = 256; \
+    constexpr uint SIMD_W      = 32; \
+    constexpr uint NSG         = TILE_TOKENS / SIMD_W; \
+    constexpr uint PER_LANE    = HEAD_DIM / SIMD_W; \
+    constexpr uint PV_PER_LANE = PER_LANE < 4 ? PER_LANE : 4; \
+    constexpr uint DIM_PARTS   = PER_LANE / PV_PER_LANE; \
+    constexpr uint TOK_PARTS   = NSG / DIM_PARTS; \
     static_assert(HEAD_DIM <= TILE_TOKENS, "one thread per output dimension"); \
-    const uint lid = lid3.x; \
-    const uint tgs = tgs3.x; \
+    static_assert(HEAD_DIM % SIMD_W == 0, "the head size splits evenly across a SIMD group"); \
+    static_assert(PER_LANE % PV_PER_LANE == 0 && NSG % DIM_PARTS == 0, "the value pass splits evenly"); \
+    static_assert(TOK_PARTS * HEAD_DIM <= MAX_GRP * TILE_TOKENS, "the value partials fit the score buffer"); \
+    if (tgs3.x != TILE_TOKENS) return; \
+    const uint lid = sg * SIMD_W + lane; \
     if (head_dim != HEAD_DIM || num_kv_heads == 0) return; \
     const uint kvh = gid3.x; \
     const uint qt  = gid3.y; \
@@ -195,99 +210,101 @@ kernel void NAME( \
         } \
         return; \
     } \
-    threadgroup float q_s    [MAX_GRP * HEAD_DIM]; \
     threadgroup float score_s[MAX_GRP * TILE_TOKENS]; \
-    threadgroup float reduce_s[TILE_TOKENS]; \
-    threadgroup float m_s    [MAX_GRP]; \
-    threadgroup float l_s    [MAX_GRP]; \
-    threadgroup float alpha_s[MAX_GRP]; \
-    if (lid < group_size) { \
-        m_s[lid] = -INFINITY; \
-        l_s[lid] = 0.0f; \
+    threadgroup float max_s  [MAX_GRP * NSG]; \
+    threadgroup float sum_s  [MAX_GRP * NSG]; \
+    const uint pv_dim0 = (sg % DIM_PARTS) * PV_PER_LANE; \
+    const uint pv_tok0 = sg / DIM_PARTS; \
+    float q_r[MAX_GRP][PER_LANE]; \
+    float m_r[MAX_GRP]; \
+    float l_r[MAX_GRP]; \
+    float acc[MAX_GRP][PV_PER_LANE]; \
+    for (uint qi = 0; qi < MAX_GRP; qi++) { \
+        for (uint j = 0; j < PER_LANE; j++) { \
+            q_r[qi][j] = 0.0f; \
+            if (qi < group_size) q_r[qi][j] = q[qt * q_dim + (qh_base + qi) * HEAD_DIM + lane + j * SIMD_W]; \
+        } \
+        m_r[qi] = -INFINITY; \
+        l_r[qi] = 0.0f; \
+        for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] = 0.0f; \
     } \
-    const uint q_row_base = qt * q_dim + qh_base * HEAD_DIM; \
-    for (uint idx = lid; idx < group_size * HEAD_DIM; idx += tgs) { \
-        q_s[idx] = q[q_row_base + idx]; \
-    } \
-    float acc[MAX_GRP]; \
-    for (uint qi = 0; qi < MAX_GRP; qi++) acc[qi] = 0.0f; \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint tile_start = 0; tile_start < causal_len; tile_start += TILE_TOKENS) { \
         const uint tile_count = min(TILE_TOKENS, causal_len - tile_start); \
-        if (lid < tile_count) { \
-            float dot[MAX_GRP]; \
-            for (uint qi = 0; qi < MAX_GRP; qi++) dot[qi] = 0.0f; \
-            const uint k_base = (tile_start + lid) * kv_dim + kvh * HEAD_DIM; \
-            for (uint d = 0; d < HEAD_DIM; d++) { \
-                const float kd = float(k_cache[k_base + d]); \
-                for (uint qi = 0; qi < group_size; qi++) { \
-                    dot[qi] += q_s[qi * HEAD_DIM + d] * kd; \
+        for (uint t = sg; t < tile_count; t += NSG) { \
+            const uint k_base = (tile_start + t) * kv_dim + kvh * HEAD_DIM + lane; \
+            float k_r[PER_LANE]; \
+            for (uint j = 0; j < PER_LANE; j++) k_r[j] = float(k_cache[k_base + j * SIMD_W]); \
+            for (uint qi = 0; qi < MAX_GRP; qi++) { \
+                if (qi < group_size) { \
+                    float dot = 0.0f; \
+                    for (uint j = 0; j < PER_LANE; j++) dot += q_r[qi][j] * k_r[j]; \
+                    dot = simd_sum(dot); \
+                    if (lane == 0) score_s[qi * TILE_TOKENS + t] = dot * scale; \
                 } \
-            } \
-            for (uint qi = 0; qi < group_size; qi++) { \
-                score_s[qi * TILE_TOKENS + lid] = dot[qi] * scale; \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint qi = 0; qi < group_size; qi++) { \
-            reduce_s[lid] = (lid < tile_count) ? score_s[qi * TILE_TOKENS + lid] : -INFINITY; \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint s = tgs >> 1; s > 0; s >>= 1) { \
-                if (lid < s) reduce_s[lid] = max(reduce_s[lid], reduce_s[lid + s]); \
-                threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            const float tile_max = reduce_s[0]; \
-            if (lid == 0) { \
-                const float m_old = m_s[qi]; \
-                const float m_new = max(m_old, tile_max); \
-                alpha_s[qi] = isfinite(m_old) ? exp(m_old - m_new) : 0.0f; \
-                m_s[qi]     = m_new; \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            if (lid < tile_count) { \
-                score_s[qi * TILE_TOKENS + lid] = \
-                    exp(score_s[qi * TILE_TOKENS + lid] - m_s[qi]); \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            reduce_s[lid] = (lid < tile_count) ? score_s[qi * TILE_TOKENS + lid] : 0.0f; \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
-            for (uint s = tgs >> 1; s > 0; s >>= 1) { \
-                if (lid < s) reduce_s[lid] += reduce_s[lid + s]; \
-                threadgroup_barrier(mem_flags::mem_threadgroup); \
-            } \
-            if (lid == 0) { \
-                l_s[qi] = alpha_s[qi] * l_s[qi] + reduce_s[0]; \
-            } \
-            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            const float s = lid < tile_count ? score_s[qi * TILE_TOKENS + lid] : -INFINITY; \
+            const float group_max = simd_max(s); \
+            if (lane == 0) max_s[qi * NSG + sg] = group_max; \
         } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float alpha[MAX_GRP]; \
         for (uint qi = 0; qi < group_size; qi++) { \
-            acc[qi] *= alpha_s[qi]; \
+            float tile_max = max_s[qi * NSG]; \
+            for (uint g = 1; g < NSG; g++) tile_max = max(tile_max, max_s[qi * NSG + g]); \
+            const float m_new = max(m_r[qi], tile_max); \
+            alpha[qi] = isfinite(m_r[qi]) ? exp(m_r[qi] - m_new) : 0.0f; \
+            m_r[qi] = m_new; \
+            float e = 0.0f; \
+            if (lid < tile_count) { \
+                e = exp(score_s[qi * TILE_TOKENS + lid] - m_new); \
+                score_s[qi * TILE_TOKENS + lid] = e; \
+            } \
+            const float group_sum = simd_sum(e); \
+            if (lane == 0) sum_s[qi * NSG + sg] = group_sum; \
         } \
-        if (!(HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM)) { \
-            const uint d = lid; \
-            for (uint local_t = 0; local_t < tile_count; local_t++) { \
-                const float v = float(v_cache[(tile_start + local_t) * kv_dim + kvh * HEAD_DIM + d]); \
-                for (uint qi = 0; qi < group_size; qi++) { \
-                    acc[qi] += score_s[qi * TILE_TOKENS + local_t] * v; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint qi = 0; qi < MAX_GRP; qi++) { \
+            if (qi < group_size) { \
+                float tile_sum = 0.0f; \
+                for (uint g = 0; g < NSG; g++) tile_sum += sum_s[qi * NSG + g]; \
+                l_r[qi] = alpha[qi] * l_r[qi] + tile_sum; \
+                for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] *= alpha[qi]; \
+            } \
+        } \
+        for (uint t = pv_tok0; t < tile_count; t += TOK_PARTS) { \
+            const uint v_base = (tile_start + t) * kv_dim + kvh * HEAD_DIM + lane + pv_dim0 * SIMD_W; \
+            float v_r[PV_PER_LANE]; \
+            for (uint j = 0; j < PV_PER_LANE; j++) v_r[j] = float(v_cache[v_base + j * SIMD_W]); \
+            for (uint qi = 0; qi < MAX_GRP; qi++) { \
+                if (qi < group_size) { \
+                    const float p = score_s[qi * TILE_TOKENS + t]; \
+                    for (uint j = 0; j < PV_PER_LANE; j++) acc[qi][j] += p * v_r[j]; \
                 } \
             } \
         } \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
-    if (HEAD_DIM < TILE_TOKENS && lid >= HEAD_DIM) return; \
-    for (uint qi = 0; qi < group_size; qi++) { \
-        const uint qh  = qh_base + qi; \
-        const float dn = l_s[qi]; \
-        out[qt * q_dim + qh * HEAD_DIM + lid] = dn > 0.0f ? acc[qi] / dn : 0.0f; \
+    for (uint qi = 0; qi < MAX_GRP; qi++) { \
+        if (qi >= group_size) break; \
+        for (uint j = 0; j < PV_PER_LANE; j++) score_s[pv_tok0 * HEAD_DIM + lane + (pv_dim0 + j) * SIMD_W] = acc[qi][j]; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (lid < HEAD_DIM) { \
+            float sum = 0.0f; \
+            for (uint g = 0; g < TOK_PARTS; g++) sum += score_s[g * HEAD_DIM + lid]; \
+            const float dn = l_r[qi]; \
+            out[qt * q_dim + (qh_base + qi) * HEAD_DIM + lid] = dn > 0.0f ? sum / dn : 0.0f; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
 }
 
 // g4/g6/g8: MAX_GRP specializations selected at pipeline-build time by the
-// Rust-side `prefill_maxgrp_suffix(group_size)` helper. g8 is byte-for-byte
-// equivalent to the pre-specialization kernel (MAX_GRP=8 was the fleet-max
-// hardcode this replaces); g4/g6 trade unreachable-for-that-model MAX_GRP
-// rows for more threadgroup-memory occupancy (measured -17.4% TTFT@4096 on
-// the 0.8b model at MAX_GRP=4).
+// Rust-side `prefill_maxgrp_suffix(group_size)` helper. They differ only in the
+// threadgroup memory they hold: g4/g6 leave out the rows that a smaller group
+// never reaches.
 DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4,          float, 4, 256)
 DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g4_f16,      half,  4, 256)
 DEFINE_PREFILL_ATTENTION_BATCHED_CAUSAL(prefill_attention_batched_causal_g6,          float, 6, 256)
@@ -343,7 +360,6 @@ kernel void gdn_chunk_materialize_c32(
     device float*       out_bla     [[buffer(11)]], // [num_chunks, num_value_heads, C, 2]
     constant GdnChunkParams& p      [[buffer(12)]],
     uint3 tgpig    [[threadgroup_position_in_grid]],
-    uint3 tpitg    [[thread_position_in_threadgroup]],
     uint  simd_lane [[thread_index_in_simdgroup]],
     uint  sgitg    [[simdgroup_index_in_threadgroup]])
 {
@@ -351,7 +367,7 @@ kernel void gdn_chunk_materialize_c32(
     uint h         = tgpig.y;
     if (chunk_idx >= p.num_chunks || h >= p.num_value_heads) return;
 
-    uint tid = tpitg.y * 32u + tpitg.x;
+    uint tid = sgitg * 32u + simd_lane;
     uint kd  = p.key_dim;
     uint vd  = p.value_dim;
     uint hd  = p.hidden_size;
@@ -369,7 +385,13 @@ kernel void gdn_chunk_materialize_c32(
     uint k_ch = p.q_total + kh * kd + tid;
     uint v_ch = p.v_offset + h * vd + tid;
 
-    threadgroup float sg_buf[4];
+    device const half* wb = in_proj_b + h * hd;
+    device const half* wa = in_proj_a + h * hd;
+
+    // Per row and SIMD group: |Q|^2, |K|^2, and the two gate projections.
+    threadgroup float4 partials[4][32];
+    float q_rows[32];
+    float k_rows[32];
 
     for (uint j = 0u; j < ci; j++) {
         uint global_row = chunk_base + j;
@@ -399,92 +421,54 @@ kernel void gdn_chunk_materialize_c32(
         float q_silu = q_raw / (1.0f + exp(-q_raw));
         float k_silu = k_raw / (1.0f + exp(-k_raw));
         float v_silu = v_raw / (1.0f + exp(-v_raw));
+        q_rows[j] = q_silu;
+        k_rows[j] = k_silu;
+        out_v[head_row * vd + tid] = v_silu;
 
-        // L2 normalize Q (reduce over 128 dims, 4 simdgroups × 32 lanes)
+        // hidden[j] @ in_proj_b[h] and hidden[j] @ in_proj_a[h]
+        device const float* hr = hidden_in + global_row * hd;
+        float bp = 0.0f, ap = 0.0f;
+        for (uint i = tid; i < hd; i += 128u) {
+            bp += float(wb[i]) * hr[i];
+            ap += float(wa[i]) * hr[i];
+        }
+        float4 row = simd_sum(float4(q_silu * q_silu, k_silu * k_silu, bp, ap));
+        if (simd_lane == 0) partials[sgitg][j] = row;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = 0u; j < ci; j++) {
+        uint head_row = chunk_head * p.chunk_size + j;
+        float4 s = 0.0f;
+        for (uint si = 0u; si < 4u; si++) s += partials[si][j];
+
+        // L2 normalize Q and K.
         // ADR-080 C1 fail-closed (#850): assign 0.0f to the whole vector directly on an
         // invalid (non-finite) norm, never `value * guarded_zero_reciprocal`
         // (NaN * 0.0f == NaN under IEEE-754).
-        float qsq = simd_sum(q_silu * q_silu);
-        if (simd_lane == 0) sg_buf[sgitg] = qsq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            float s = 0.0f;
-            for (uint si = 0u; si < 4u; si++) s += sg_buf[si];
-            sg_buf[0] = s;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        bool q_valid = isfinite(sg_buf[0]);
-        float qs_inv = q_valid ? rsqrt(sg_buf[0] + GDN_QK_NORM_EPS) : 0.0f;
-        // WAR guard: all simdgroups must finish reading sg_buf[0] above before the
-        // K-normalize reduction below overwrites sg_buf[sgitg]. Without this barrier a
-        // lagging simdgroup reads the K-sum in place of the Q-sum (cross-simdgroup race).
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        out_q[head_row * kd + tid] = isfinite(s.x) ? (q_rows[j] * rsqrt(s.x + GDN_QK_NORM_EPS)) : 0.0f;
+        out_k[head_row * kd + tid] = isfinite(s.y) ? (k_rows[j] * rsqrt(s.y + GDN_QK_NORM_EPS)) : 0.0f;
 
-        // L2 normalize K
-        float ksq = simd_sum(k_silu * k_silu);
-        if (simd_lane == 0) sg_buf[sgitg] = ksq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            float s = 0.0f;
-            for (uint si = 0u; si < 4u; si++) s += sg_buf[si];
-            sg_buf[0] = s;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        bool k_valid = isfinite(sg_buf[0]);
-        float ks_inv = k_valid ? rsqrt(sg_buf[0] + GDN_QK_NORM_EPS) : 0.0f;
-        // WAR guard: same hazard as above — every simdgroup must read the K-sum from
-        // sg_buf[0] before the beta reduction below overwrites sg_buf[sgitg].
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // One thread writes the two gates of a row.
+        if (tid == j) {
+            // Beta = sigmoid(hidden[j] @ in_proj_b[h])  — per value head
+            out_bla[head_row * 2u] = 1.0f / (1.0f + exp(-s.z));
 
-        out_q[head_row * kd + tid] = q_valid ? (q_silu * qs_inv) : 0.0f;
-        out_k[head_row * kd + tid] = k_valid ? (k_silu * ks_inv) : 0.0f;
-        out_v[head_row * vd + tid] = v_silu;
-
-        // Beta = sigmoid(hidden[j] @ in_proj_b[h])  — per value head
-        {
-            device const half*  wb = in_proj_b + h * hd;
-            device const float* hr = hidden_in + global_row * hd;
-            float bp = 0.0f;
-            for (uint i = tid; i < hd; i += 128u) bp += float(wb[i]) * hr[i];
-            bp = simd_sum(bp);
-            if (simd_lane == 0) sg_buf[sgitg] = bp;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
-                float s = 0.0f;
-                for (uint si = 0u; si < 4u; si++) s += sg_buf[si];
-                out_bla[head_row * 2u] = 1.0f / (1.0f + exp(-s));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        // Log-alpha = -exp(a_log[h]) * softplus(hidden[j] @ in_proj_a[h] + dt_bias[h])  — per value head
-        {
-            device const half*  wa = in_proj_a + h * hd;
-            device const float* hr = hidden_in + global_row * hd;
-            float ap = 0.0f;
-            for (uint i = tid; i < hd; i += 128u) ap += float(wa[i]) * hr[i];
-            ap = simd_sum(ap);
-            if (simd_lane == 0) sg_buf[sgitg] = ap;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0) {
-                float s = 0.0f;
-                for (uint si = 0u; si < 4u; si++) s += sg_buf[si];
-                float a  = exp(a_log[h]);
-                float sp = gdn_softplus(s + dt_bias[h]);
-                // Floor the per-token log-decay so the chunked cumulative-log scan stays
-                // closed under saturated decay.  An overflowing decay product drives -a*sp to
-                // -inf; the prefix-log differences in gdn_chunk_solve_c32 then form
-                // -inf - -inf = NaN and poison all downstream GDN state (gamma_logs, qk_l,
-                // k_right, S_all).  The serial recurrence maps the same input to
-                // g = exp(-inf) = 0 (a finite full reset).  -88 reproduces that
-                // (exp(-88) ~ 6e-39 ~ 0) while keeping the cumsum and its differences
-                // finite; it only ever clamps values whose exp is already ~0, so finite
-                // inputs are bit-unchanged.  fmax (not max) also sanitises a NaN from
-                // exp(a_log)=inf * sp=0.  Mirrored by GDN_LOG_ALPHA_FLOOR in the CPU
-                // algebra regression test.
-                out_bla[head_row * 2u + 1u] = fmax(-a * sp, -88.0f);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Log-alpha = -exp(a_log[h]) * softplus(hidden[j] @ in_proj_a[h] + dt_bias[h])  — per value head
+            float a  = exp(a_log[h]);
+            float sp = gdn_softplus(s.w + dt_bias[h]);
+            // Floor the per-token log-decay so the chunked cumulative-log scan stays
+            // closed under saturated decay.  An overflowing decay product drives -a*sp to
+            // -inf; the prefix-log differences in gdn_chunk_solve_c32 then form
+            // -inf - -inf = NaN and poison all downstream GDN state (gamma_logs, qk_l,
+            // k_right, S_all).  The serial recurrence maps the same input to
+            // g = exp(-inf) = 0 (a finite full reset).  -88 reproduces that
+            // (exp(-88) ~ 6e-39 ~ 0) while keeping the cumsum and its differences
+            // finite; it only ever clamps values whose exp is already ~0, so finite
+            // inputs are bit-unchanged.  fmax (not max) also sanitises a NaN from
+            // exp(a_log)=inf * sp=0.  Mirrored by GDN_LOG_ALPHA_FLOOR in the CPU
+            // algebra regression test.
+            out_bla[head_row * 2u + 1u] = fmax(-a * sp, -88.0f);
         }
     }
 
@@ -548,7 +532,7 @@ kernel void gdn_chunk_conv_buf_update_c32(
 
 // Kernel 2: Compute log-gamma, KKT, QKT*L, W/U forward substitution, K_right.
 // Grid: (num_chunks, num_value_heads, 1). Threads: (32, 4, 1) = 128 per TG.
-// Sequential over j (forward substitution); parallel over dim `lane = tid`.
+// The products come first; the forward substitution is sequential over j, parallel over dim `tid`.
 kernel void gdn_chunk_solve_c32(
     device const float* q          [[buffer(0)]],  // [chunks, heads, C, key_dim]
     device const float* k          [[buffer(1)]],  // [chunks, heads, C, key_dim]
@@ -556,12 +540,11 @@ kernel void gdn_chunk_solve_c32(
     device const float* bla        [[buffer(3)]],  // [chunks, heads, C, 2] beta+log_alpha
     device float*       gamma      [[buffer(4)]],  // [chunks, heads, C] log cumulative gamma
     device float*       gamma_end  [[buffer(5)]],  // [chunks, heads]
-    device float*       kkt_out    [[buffer(6)]],  // [chunks, heads, C, C]
-    device float*       qk_l       [[buffer(7)]],  // [chunks, heads, C, C]
-    device float*       out_w      [[buffer(8)]],  // [chunks, heads, C, key_dim]
-    device float*       out_u      [[buffer(9)]],  // [chunks, heads, C, value_dim]
-    device float*       k_right    [[buffer(10)]], // [chunks, heads, C, key_dim]
-    constant GdnChunkParams& p     [[buffer(11)]],
+    device float*       qk_l       [[buffer(6)]],  // [chunks, heads, C, C]
+    device float*       out_w      [[buffer(7)]],  // [chunks, heads, C, key_dim]
+    device float*       out_u      [[buffer(8)]],  // [chunks, heads, C, value_dim]
+    device float*       k_right    [[buffer(9)]],  // [chunks, heads, C, key_dim]
+    constant GdnChunkParams& p     [[buffer(10)]],
     uint3 tgpig    [[threadgroup_position_in_grid]],
     uint3 tpitg    [[thread_position_in_threadgroup]],
     uint  simd_lane [[thread_index_in_simdgroup]],
@@ -579,8 +562,10 @@ kernel void gdn_chunk_solve_c32(
     uint ci         = min(p.chunk_size, p.n_tokens - chunk_base);
     uint chunk_head = chunk_idx * p.num_value_heads + h;
 
-    threadgroup float sg_buf[4];
-    threadgroup float kkt_scalar;
+    // The lower triangle of the chunk's K K^T and Q K^T, one partial sum per SIMD group.
+    threadgroup float2 partials[4][32 * 33 / 2];
+    threadgroup float  kkt[32][32];
+    threadgroup float  decay[32][32];
 
     // Phase 1: Compute log-gamma cumsum (same for all threads; stored log-form)
     float gamma_logs[32];
@@ -598,101 +583,70 @@ kernel void gdn_chunk_solve_c32(
         }
         gamma_end[chunk_head] = log_ge;
     }
-    threadgroup_barrier(mem_flags::mem_device);
 
-    // Phase 2: Forward substitution for W, U; inline KKT/QKL computation.
+    // Phase 2: every K K^T and Q K^T entry on or below the diagonal. None depends on W or U.
+    // Each SIMD group sums its 32 dimensions.
+    uint row0 = chunk_head * p.chunk_size;
     for (uint j = 0u; j < ci; j++) {
-        uint hr_j      = chunk_head * p.chunk_size + j;
-        float beta_j   = bla[hr_j * 2u];
-        float k_j_lane = k[hr_j * kd + tid];
-        float q_j_lane = q[hr_j * kd + tid];
-        float v_j_lane = v_in[hr_j * vd + tid];
-
-        float w_lane = beta_j * k_j_lane;
-        float u_lane = beta_j * v_j_lane;
-
-        for (uint kk = 0u; kk < j; kk++) {
-            uint  hr_k    = chunk_head * p.chunk_size + kk;
-            float k_k     = k[hr_k * kd + tid];
+        float k_j_lane = k[(row0 + j) * kd + tid];
+        float q_j_lane = q[(row0 + j) * kd + tid];
+        uint  tri      = j * (j + 1u) / 2u;
+        for (uint kk = 0u; kk <= j; kk++) {
+            float k_k     = k[(row0 + kk) * kd + tid];
             float q_k_dot = simd_sum(q_j_lane * k_k);
             float k_k_dot = simd_sum(k_j_lane * k_k);
-            if (simd_lane == 0u) sg_buf[sgitg] = k_k_dot;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float s = 0.0f;
-                for (uint si = 0u; si < 4u; si++) s += sg_buf[si];
-                kkt_scalar = s;
-                kkt_out[hr_j * p.chunk_size + kk] = s;
-            }
-            // WAR guard: tid==0 must finish reading every sg_buf[si] for the KKT sum above
-            // before any simdgroup overwrites sg_buf[sgitg] with the Q-dot partial below.
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Gather Q dot separately using sg_buf after KKT
-            float qk_partial = q_k_dot;
-            if (simd_lane == 0u) sg_buf[sgitg] = qk_partial;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float kkt_val;
-            {
-                kkt_val = kkt_scalar;
-                if (tid == 0u) {
-                    float sq = 0.0f;
-                    for (uint si = 0u; si < 4u; si++) sq += sg_buf[si];
-                    float l_jk = exp(gamma_logs[j] - gamma_logs[kk]);
-                    qk_l[hr_j * p.chunk_size + kk] = sq * l_jk;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            float w_k    = out_w[hr_k * kd + tid];
-            float u_k    = out_u[hr_k * vd + tid];
-            float l_jk   = exp(gamma_logs[j] - gamma_logs[kk]);
-            w_lane -= beta_j * kkt_val * w_k;
-            u_lane -= beta_j * l_jk * kkt_val * u_k;
+            if (simd_lane == 0u) partials[sgitg][tri + kk] = float2(k_k_dot, q_k_dot);
         }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Self-dot for kkt[j,j] and qkl[j,j] (diagonal: L[j,j]=1)
-        {
-            float k2 = simd_sum(k_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = k2;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float qd = simd_sum(q_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = qd;  // note: overwrites k2 partial — compute serially
-            // Recompute k2 with sgitg-local partial; use separate round
-            // Compute kkt_jj:
-            float k2p = simd_sum(k_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = k2p;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float sk = 0.0f;
-                for (uint si = 0u; si < 4u; si++) sk += sg_buf[si];
-                kkt_out[hr_j * p.chunk_size + j] = sk;
-            }
-            // WAR guard: tid==0 must finish reading sg_buf for kkt[j,j] before the
-            // qkl[j,j] reduction below overwrites sg_buf[sgitg].
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            // Compute qkl_jj:
-            float qdp = simd_sum(q_j_lane * k_j_lane);
-            if (simd_lane == 0u) sg_buf[sgitg] = qdp;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float sq = 0.0f;
-                for (uint si = 0u; si < 4u; si++) sq += sg_buf[si];
-                qk_l[hr_j * p.chunk_size + j] = sq;  // L[j,j] = exp(0) = 1
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    // One thread per entry adds the four partial sums: column `simd_lane`, every fourth row.
+    for (uint j = sgitg; j < ci; j += 4u) {
+        uint kk = simd_lane;
+        if (kk > j) continue;
+        float sk = 0.0f;
+        float sq = 0.0f;
+        for (uint si = 0u; si < 4u; si++) {
+            float2 pair = partials[si][j * (j + 1u) / 2u + kk];
+            sk += pair.x;
+            sq += pair.y;
         }
+        float l_jk = exp(gamma_logs[j] - gamma_logs[kk]);
+        kkt[j][kk]   = sk;
+        decay[j][kk] = l_jk;
+        qk_l[(row0 + j) * p.chunk_size + kk]    = kk == j ? sq : sq * l_jk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Phase 3: forward substitution for W and U. A dimension reads only its own earlier rows.
+    float w_rows[32];
+    float u_rows[32];
+    for (uint j = 0u; j < ci; j++) {
+        uint  hr_j     = row0 + j;
+        float beta_j   = bla[hr_j * 2u];
+        float k_j_lane = k[hr_j * kd + tid];
+        float w_lane   = beta_j * k_j_lane;
+        float u_lane   = beta_j * v_in[hr_j * vd + tid];
+        for (uint kk = 0u; kk < j; kk++) {
+            float kkt_val = kkt[j][kk];
+            w_lane -= beta_j * kkt_val * w_rows[kk];
+            u_lane = fma(-((beta_j * kkt_val) * decay[j][kk]), u_rows[kk], u_lane);
+        }
+        w_rows[j] = w_lane;
+        u_rows[j] = u_lane;
         out_w[hr_j * kd + tid]   = w_lane;
         out_u[hr_j * vd + tid]   = u_lane;
         k_right[hr_j * kd + tid] = exp(log_ge - gamma_logs[j]) * k_j_lane;
-        threadgroup_barrier(mem_flags::mem_device);
     }
 }
 
 // Kernel 3: Compute R = U - gamma * W @ S0^T, raw_out = (Q@S0^T * gamma + QKL @ R) * scale.
 // Dispatched per-chunk in sequential order.
-// Grid: (ceil(vd/8), num_value_heads, 1). Threads: (32, 8, 1) = 256 per TG.
-// Thread x handles k-dimension partial (stride 32); thread y handles v within 8-value tile.
+// Grid: (ceil(vd/32), num_value_heads, 1). Threads: (32, 4, 1) = 128 per TG.
+// A SIMD group owns eight value dimensions and shares nothing with the others. Its lanes split the
+// key dimensions (stride 32) and then the rows of the chunk.
+// Written for 128 key dimensions and a value size that is a multiple of eight. The only guard is
+// `supports_gdn_chunked_prefill`; do not widen it without changing this kernel.
 kernel void gdn_chunk_residual_output_c32(
     device const float* S_all      [[buffer(0)]],  // [num_value_heads, vd, kd] value-major
     device const float* q          [[buffer(1)]],  // [chunks, heads, C, key_dim]
@@ -704,69 +658,83 @@ kernel void gdn_chunk_residual_output_c32(
     device float*       raw_out    [[buffer(7)]],  // [n_tokens, output_dim] scaled
     constant GdnChunkParams& p     [[buffer(8)]],
     uint3 tgpig    [[threadgroup_position_in_grid]],
-    uint3 tpitg    [[thread_position_in_threadgroup]])
+    uint  lane     [[thread_index_in_simdgroup]],
+    uint  sgitg    [[simdgroup_index_in_threadgroup]])
 {
-    uint v_tile    = tgpig.x;
+    uint kd        = p.key_dim;
+    uint vd        = p.value_dim;
+    uint v0        = tgpig.x * 32u + sgitg * 8u;
     uint h         = tgpig.y;
     uint chunk_idx = p.active_chunk;
-    if (v_tile >= (p.value_dim + 7u) / 8u || h >= p.num_value_heads) return;
+    if (v0 >= vd || h >= p.num_value_heads) return;
 
-    // Thread layout (32, 8, 1): x = k-partial stride, y = v within 8-tile
-    uint lane_k = tpitg.x;
-    uint lane_v = tpitg.y;
-    uint v      = v_tile * 8u + lane_v;
-    if (v >= p.value_dim) return;
-
-    uint kd         = p.key_dim;
-    uint vd         = p.value_dim;
     uint chunk_base = chunk_idx * p.chunk_size;
     uint ci         = min(p.chunk_size, p.n_tokens - chunk_base);
-    uint chunk_head = chunk_idx * p.num_value_heads + h;
+    uint row0       = (chunk_idx * p.num_value_heads + h) * p.chunk_size;
 
-    device const float* S0 = S_all + h * vd * kd + v * kd;
+    // This lane's key dimensions of the eight state rows, one row per component.
+    float4 s_lo[4], s_hi[4];
+    for (uint part = 0u; part < 4u; part++) {
+        device const float* s = S_all + (h * vd + v0) * kd + part * 32u + lane;
+        s_lo[part] = float4(s[0], s[kd], s[2u * kd], s[3u * kd]);
+        s_hi[part] = float4(s[4u * kd], s[5u * kd], s[6u * kd], s[7u * kd]);
+    }
 
-    for (uint j = 0u; j < ci; j++) {
-        uint global_row = chunk_base + j;
-        uint head_row   = chunk_head * p.chunk_size + j;
-        float gamma_j   = exp(gamma[head_row]);
-
-        // Partial sums over k (32 threads in x, stride 32 covers kd=128)
-        float w_dot = 0.0f, q_dot = 0.0f;
-        for (uint k = lane_k; k < kd; k += 32u) {
-            float s0k = S0[k];
-            w_dot += w_sc[head_row * kd + k] * s0k;
-            q_dot += q[head_row * kd + k] * s0k;
+    // Every lane sees the residual of each row, so lane `j` can sum the output of row `j`.
+    float  gamma_own = 0.0f;
+    float4 q_own_lo = 0.0f, q_own_hi = 0.0f;
+    float4 intra_lo = 0.0f, intra_hi = 0.0f;
+    for (uint r = 0u; r < ci; r++) {
+        uint  head_row = row0 + r;
+        float gamma_r  = exp(gamma[head_row]);
+        device const float* w_row = w_sc + head_row * kd + lane;
+        device const float* q_row = q + head_row * kd + lane;
+        float4 w_lo = 0.0f, w_hi = 0.0f;
+        float4 q_lo = 0.0f, q_hi = 0.0f;
+        for (uint part = 0u; part < 4u; part++) {
+            float wk = w_row[part * 32u];
+            float qk = q_row[part * 32u];
+            w_lo += wk * s_lo[part];
+            w_hi += wk * s_hi[part];
+            q_lo += qk * s_lo[part];
+            q_hi += qk * s_hi[part];
         }
-        // simd_sum over lane_k (simdgroup = lane_v for (32,8,1) layout)
-        float w_sum = simd_sum(w_dot);
-        float q_sum = simd_sum(q_dot);
+        w_lo = simd_sum(w_lo);
+        w_hi = simd_sum(w_hi);
+        q_lo = simd_sum(q_lo);
+        q_hi = simd_sum(q_hi);
 
-        float u_jv = u_sc[head_row * vd + v];
-        float R_jv = u_jv - gamma_j * w_sum;
-        // Only one thread per (head_row, v) may write out_r to avoid many-writer device race.
-        // All lane_k threads compute the same R_jv after simd_sum, so lane_k==0 is the owner.
-        if (lane_k == 0u) out_r[head_row * vd + v] = R_jv;
-        threadgroup_barrier(mem_flags::mem_device);
-
-        float O_inter = gamma_j * q_sum;
-        float O_intra = 0.0f;
-        for (uint r = 0u; r <= j; r++) {
-            uint  hr_r  = chunk_head * p.chunk_size + r;
-            float qkl_jr = qk_l[(chunk_head * p.chunk_size + j) * p.chunk_size + r];
-            float R_rv  = out_r[hr_r * vd + v];
-            O_intra += qkl_jr * R_rv;
+        device const float4* u_row = (device const float4*)(u_sc + head_row * vd + v0);
+        float4 r_lo = u_row[0] - gamma_r * w_lo;
+        float4 r_hi = u_row[1] - gamma_r * w_hi;
+        if (lane == 0u) {
+            device float4* r_row = (device float4*)(out_r + head_row * vd + v0);
+            r_row[0] = r_lo;
+            r_row[1] = r_hi;
         }
-
-        // Same value across all lane_k; restrict write to lane_k==0 to avoid device race.
-        if (lane_k == 0u) {
-            raw_out[global_row * p.output_dim + h * vd + v] = (O_inter + O_intra) * p.scale;
+        if (lane == r) {
+            gamma_own = gamma_r;
+            q_own_lo  = q_lo;
+            q_own_hi  = q_hi;
         }
+        if (lane >= r && lane < ci) {
+            float mix = qk_l[(row0 + lane) * p.chunk_size + r];
+            intra_lo += mix * r_lo;
+            intra_hi += mix * r_hi;
+        }
+    }
+    if (lane < ci) {
+        device float4* o = (device float4*)(raw_out + (chunk_base + lane) * p.output_dim + h * vd + v0);
+        o[0] = fma(float4(gamma_own), q_own_lo, intra_lo) * p.scale;
+        o[1] = fma(float4(gamma_own), q_own_hi, intra_hi) * p.scale;
     }
 }
 
 // Kernel 4: S_end = gamma_end * S0 + R^T @ K_right (outer-product state update).
 // Dispatched per-chunk in sequential order after gdn_chunk_residual_output_c32.
-// Grid: (ceil(kd/16), ceil(vd/16), num_value_heads). Threads: (16, 16, 1) = 256 per TG.
+// Grid: (ceil(vd/8), num_value_heads, 1). Threads: (32, 4, 1) = 128 per TG, one per key dimension.
+// Written for 128 key dimensions and a value size that is a multiple of eight. The only guard is
+// `supports_gdn_chunked_prefill`; do not widen it without changing this kernel.
 kernel void gdn_chunk_state_update_c32(
     device float*       S_all      [[buffer(0)]],  // [num_value_heads, vd, kd] read/write
     device const float* r_sc       [[buffer(1)]],  // [chunks, heads, C, value_dim]
@@ -774,37 +742,41 @@ kernel void gdn_chunk_state_update_c32(
     device const float* gamma_end  [[buffer(3)]],  // [chunks, heads]
     constant GdnChunkParams& p     [[buffer(4)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
-    uint3 tpitg [[thread_position_in_threadgroup]])
+    uint  lane  [[thread_index_in_simdgroup]],
+    uint  sgitg [[simdgroup_index_in_threadgroup]])
 {
-    uint k_tile    = tgpig.x;
-    uint v_tile    = tgpig.y;
-    uint h         = tgpig.z;
+    uint kd        = p.key_dim;
+    uint vd        = p.value_dim;
+    uint k         = sgitg * 32u + lane;
+    uint v0        = tgpig.x * 8u;
+    uint h         = tgpig.y;
     uint chunk_idx = p.active_chunk;
-    if (h >= p.num_value_heads) return;
+    if (h >= p.num_value_heads || k >= kd || v0 >= vd) return;
 
-    uint tx = tpitg.x;
-    uint ty = tpitg.y;
-    uint k  = k_tile * 16u + tx;
-    uint v  = v_tile * 16u + ty;
-    if (k >= p.key_dim || v >= p.value_dim) return;
-
-    uint kd         = p.key_dim;
-    uint vd         = p.value_dim;
     uint chunk_base = chunk_idx * p.chunk_size;
     uint ci         = min(p.chunk_size, p.n_tokens - chunk_base);
     uint chunk_head = chunk_idx * p.num_value_heads + h;
 
-    float g_end  = exp(gamma_end[chunk_head]);
-    uint  s_idx  = h * vd * kd + v * kd + k;
-    float acc    = g_end * S_all[s_idx];
-
+    // Eight state rows at key dimension `k`, one row per component.
+    device float* s = S_all + (h * vd + v0) * kd + k;
+    float  g_end = exp(gamma_end[chunk_head]);
+    float4 lo = g_end * float4(s[0], s[kd], s[2u * kd], s[3u * kd]);
+    float4 hi = g_end * float4(s[4u * kd], s[5u * kd], s[6u * kd], s[7u * kd]);
     for (uint j = 0u; j < ci; j++) {
         uint  hr  = chunk_head * p.chunk_size + j;
-        float Rjv = r_sc[hr * vd + v];
-        float Krjk = k_right[hr * kd + k];
-        acc = fma(Rjv, Krjk, acc);
+        float krj = k_right[hr * kd + k];
+        device const float4* r_row = (device const float4*)(r_sc + hr * vd + v0);
+        lo = fma(r_row[0], krj, lo);
+        hi = fma(r_row[1], krj, hi);
     }
-    S_all[s_idx] = acc;
+    s[0]       = lo.x;
+    s[kd]      = lo.y;
+    s[2u * kd] = lo.z;
+    s[3u * kd] = lo.w;
+    s[4u * kd] = hi.x;
+    s[5u * kd] = hi.y;
+    s[6u * kd] = hi.z;
+    s[7u * kd] = hi.w;
 }
 
 // Kernel 5: Per-token per-head RMS norm + gated SiLU; overwrites gdn_z output.

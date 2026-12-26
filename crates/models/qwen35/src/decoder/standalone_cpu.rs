@@ -62,6 +62,15 @@ pub(crate) enum StandaloneWeights<'w> {
     Q8Neon(&'w Q8NeonModel),
 }
 
+pub(crate) fn require_tied_head(tied: bool) -> Result<(), InferenceError> {
+    if !tied {
+        return Err(InferenceError::UnsupportedModel(
+            "standalone F16 and row-Q8 require tie_word_embeddings=true (no separate lm_head.weight)".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The standalone wrappers fail closed on all four optional controls, so none is declared.
 const CAPABILITIES: ExecutionCapabilities = ExecutionCapabilities::none();
 
@@ -102,14 +111,16 @@ fn q8_scratch_max_cols(
 
 impl<'w> StandaloneCpuSession<'w> {
     /// Allocates fresh recurrent state, KV cache and scratch for the planned prompt. The RNG
-    /// state comes from the plan, which already normalized the request's seed. Fails only when
-    /// the process has spent every prediction-ledger identity.
+    /// state comes from the plan. Reject a separate output head before allocating the caches.
     pub(crate) fn new(
         weights: StandaloneWeights<'w>,
         cfg: &'w Qwen35Config,
         rope: &'w RopeTable,
         plan: GenerationPlan,
     ) -> Result<Self, InferenceError> {
+        if let StandaloneWeights::F16(_) | StandaloneWeights::Q8(_) = weights {
+            require_tied_head(cfg.tie_word_embeddings)?;
+        }
         let GenerationPlan {
             rng_state,
             prompt_ids,

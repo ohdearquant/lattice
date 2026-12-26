@@ -17,7 +17,7 @@
 use crate::attention::gdn::{
     GatedDeltaNetState, GatedDeltaNetWeights, gated_rms_norm, l2_normalize_vec, sigmoid, softplus,
 };
-use crate::attention::gdn_fused::GatedDeltaNetFusedScratch;
+use crate::attention::gdn_fused::{GatedDeltaNetFusedScratch, conv1d_silu_fused};
 use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace};
 use crate::forward::neon::{matmul_q8_neon_into, pack_weights_q8};
 use crate::generation::{GenerateConfig, GenerateOutput};
@@ -27,6 +27,7 @@ use crate::model::qwen35::{
 };
 use crate::weights::q8_weights::{validate_cfg_len, validate_gdn_shapes};
 use lattice_arch::qwen35_config::Qwen35Config;
+use lattice_compute::forward::cpu::q8_neon::Q8Activation;
 use lattice_compute::forward::cpu::{elementwise_mul, silu_inplace};
 use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
@@ -433,38 +434,27 @@ fn gdn_step_q8_neon(
 
     gdn_scratch.ensure_capacity(qkv_dim, output_dim, value_heads, key_dim, value_dim);
 
-    // 1. Projections (Q8 NEON) — zero allocations after warmup
-    matmul_q8_neon_into(
-        input,
+    assert_eq!(input.len(), hidden, "x.len() must equal k");
+    let activation = Q8Activation::quantize(input, x_q_scratch);
+    activation.project(
         &weights.in_proj_qkv_packed,
         qkv_dim,
-        hidden,
-        &mut gdn_scratch.qkv_proj[..qkv_dim],
-        x_q_scratch,
+        &mut gdn_scratch.qkv_proj,
     );
-    matmul_q8_neon_into(
-        input,
+    activation.project(
         &weights.in_proj_z_packed,
         output_dim,
-        hidden,
-        &mut gdn_scratch.z_proj[..output_dim],
-        x_q_scratch,
+        &mut gdn_scratch.z_proj,
     );
-    matmul_q8_neon_into(
-        input,
+    activation.project(
         &weights.in_proj_b_packed,
         value_heads,
-        hidden,
-        &mut gdn_scratch.beta_proj[..value_heads],
-        x_q_scratch,
+        &mut gdn_scratch.beta_proj,
     );
-    matmul_q8_neon_into(
-        input,
+    activation.project(
         &weights.in_proj_a_packed,
         value_heads,
-        hidden,
-        &mut gdn_scratch.alpha_proj[..value_heads],
-        x_q_scratch,
+        &mut gdn_scratch.alpha_proj,
     );
 
     // sigmoid(beta) in place
@@ -473,28 +463,14 @@ fn gdn_step_q8_neon(
     }
 
     // 2. Causal depthwise conv1d + SiLU
-    let conv_dim = weights.conv_dim;
-    let buf_len = kernel_size - 1;
-    for ch in 0..conv_dim {
-        let qkv_ch = gdn_scratch.qkv_proj[ch];
-        let buf_start = ch * buf_len;
-        for j in 0..buf_len.saturating_sub(1) {
-            state.conv_buffer[buf_start + j] = state.conv_buffer[buf_start + j + 1];
-        }
-        if buf_len > 0 {
-            state.conv_buffer[buf_start + buf_len - 1] = qkv_ch;
-        }
-
-        let mut acc =
-            gdn_scratch.qkv_proj[ch] * weights.conv1d_weight[ch * kernel_size + kernel_size - 1];
-        for k in 0..buf_len {
-            acc += state.conv_buffer[buf_start + k] * weights.conv1d_weight[ch * kernel_size + k];
-        }
-
-        // SiLU
-        let sig = 1.0 / (1.0 + (-acc).exp());
-        gdn_scratch.conv_output[ch] = acc * sig;
-    }
+    conv1d_silu_fused(
+        &gdn_scratch.qkv_proj[..qkv_dim],
+        &mut state.conv_buffer,
+        &weights.conv1d_weight,
+        &mut gdn_scratch.conv_output[..qkv_dim],
+        weights.conv_dim,
+        kernel_size,
+    );
 
     // 3-7. Per-head recurrence — no local Vec allocations
     let q_total = num_heads * key_dim;
@@ -622,14 +598,8 @@ fn full_attention_step_q8_neon(
 
     // Q projection produces [Q, gate] interleaved per head
     let q_proj_dim = 2 * q_dim;
-    matmul_q8_neon_into(
-        &scratch.input_tmp[..hidden],
-        &weights.q_proj_packed,
-        q_proj_dim,
-        hidden,
-        &mut scratch.q_and_gate[..q_proj_dim],
-        &mut scratch.x_q_scratch,
-    );
+    let activation = Q8Activation::quantize(&scratch.input_tmp[..hidden], &mut scratch.x_q_scratch);
+    activation.project(&weights.q_proj_packed, q_proj_dim, &mut scratch.q_and_gate);
 
     // Scatter per-head: each head has [Q_h, gate_h] of size head_dim*2
     for h in 0..num_q_heads {
@@ -641,23 +611,8 @@ fn full_attention_step_q8_neon(
             .copy_from_slice(&scratch.q_and_gate[src + head_dim..src + head_dim * 2]);
     }
 
-    // K and V projections — write directly into scratch buffers
-    matmul_q8_neon_into(
-        &scratch.input_tmp[..hidden],
-        &weights.k_proj_packed,
-        kv_dim,
-        hidden,
-        &mut scratch.k_buf[..kv_dim],
-        &mut scratch.x_q_scratch,
-    );
-    matmul_q8_neon_into(
-        &scratch.input_tmp[..hidden],
-        &weights.v_proj_packed,
-        kv_dim,
-        hidden,
-        &mut scratch.v_buf[..kv_dim],
-        &mut scratch.x_q_scratch,
-    );
+    activation.project(&weights.k_proj_packed, kv_dim, &mut scratch.k_buf);
+    activation.project(&weights.v_proj_packed, kv_dim, &mut scratch.v_buf);
 
     // Per-head QK-norm (Qwen3.5 RMSNorm: 1 + gamma, f32 norms)
     for h in 0..num_q_heads {
@@ -801,23 +756,9 @@ fn full_attention_step_q8_neon(
 fn ffn_step_q8_neon(common: &Q8NeonCommonWeights, scratch: &mut ForwardScratch, hidden: usize) {
     let inter = common.gate_proj_rows;
 
-    // gate and up projections — write directly into scratch, reuse x_q_scratch
-    matmul_q8_neon_into(
-        &scratch.ffn_out[..hidden],
-        &common.gate_proj_packed,
-        inter,
-        hidden,
-        &mut scratch.gate_buf[..inter],
-        &mut scratch.x_q_scratch,
-    );
-    matmul_q8_neon_into(
-        &scratch.ffn_out[..hidden],
-        &common.up_proj_packed,
-        inter,
-        hidden,
-        &mut scratch.up_buf[..inter],
-        &mut scratch.x_q_scratch,
-    );
+    let activation = Q8Activation::quantize(&scratch.ffn_out[..hidden], &mut scratch.x_q_scratch);
+    activation.project(&common.gate_proj_packed, inter, &mut scratch.gate_buf);
+    activation.project(&common.up_proj_packed, inter, &mut scratch.up_buf);
 
     // SwiGLU: silu(gate) * up
     silu_inplace(&mut scratch.gate_buf[..inter]);

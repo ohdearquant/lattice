@@ -3,6 +3,7 @@ use super::{
     MetalLayerAttnWeights, MetalQwen35State, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QK4_0, QK8_0,
     QuantFormat, Qwen35Config, div_ceil,
 };
+use crate::model::qwen35::{OPTION_PROMPT_LABEL, SCORING_PREFIX_LABEL, check_scoring_prompt};
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 
 impl MetalQwen35State {
@@ -149,11 +150,7 @@ impl MetalQwen35State {
         Option<lattice_compute::option_scoring::OptionScores>,
         lattice_inference_core::InferenceError,
     > {
-        if prompt_ids.is_empty() {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                "score_option_letters: prompt_ids must not be empty".into(),
-            ));
-        }
+        check_scoring_prompt(OPTION_PROMPT_LABEL, prompt_ids)?;
         lattice_compute::option_scoring::check_letter_ids(
             self.engine.config.vocab_size,
             letter_ids,
@@ -195,11 +192,7 @@ impl MetalQwen35State {
         prefix_ids: &[u32],
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<bool, lattice_inference_core::InferenceError> {
-        if prefix_ids.is_empty() {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                "prefill_scoring_prefix: prefix_ids must not be empty".into(),
-            ));
-        }
+        check_scoring_prompt(SCORING_PREFIX_LABEL, prefix_ids)?;
         self.check_forward_token_ids("prefill_scoring_prefix", prefix_ids)?;
         self.check_forward_range_capacity(0, prefix_ids.len() + 1, false)?;
         self.check_prefill_moe_batched_unsupported("prefill_scoring_prefix", prefix_ids.len())?;
@@ -809,6 +802,7 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         n: usize,
         chunked_enabled: bool,
+        capture: Option<&super::prefix_cache::capture::Capture<'_>>,
     ) {
         let MetalLayerAttnWeights::Linear(gdn_w) = &self.engine.layer_weights[compact_idx].0 else {
             unreachable!()
@@ -827,7 +821,7 @@ impl MetalQwen35State {
                 dt_bias: &gdn_w.dt_bias,
                 norm_weight: &gdn_w.norm_weight,
             };
-            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params);
+            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params, capture);
             return;
         }
 
@@ -909,14 +903,15 @@ impl MetalQwen35State {
         }
     }
 
-    pub(super) fn encode_gdn_prefill_after_recurrence(
+    pub(super) fn encode_gdn_prefill_after_recurrence<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         cfg: &Qwen35Config,
         m: u32,
-    ) {
+        #[cfg(feature = "bench-internals")] spans: Option<&mut groups::Chunk<'a>>,
+    ) -> &'a ComputeCommandEncoderRef {
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
             unreachable!()
@@ -946,6 +941,8 @@ impl MetalQwen35State {
             layer_idx,
             "out_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = spans.map_or(enc, |s| s.split(enc, groups::Group::GdnOut));
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -954,12 +951,13 @@ impl MetalQwen35State {
             layer_idx,
             m,
         );
+        enc
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode_full_attention_prefill_layer(
+    pub(super) fn encode_full_attention_prefill_layer<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         full_idx: usize,
@@ -967,7 +965,9 @@ impl MetalQwen35State {
         n: usize,
         m: u32,
         start_pos: usize,
-    ) {
+        checkpoint_rows: Option<u32>,
+        #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
+    ) -> &'a ComputeCommandEncoderRef {
         let hidden = cfg.hidden_size;
         let kv_dim = cfg.full_kv_dim();
         let q_dim = cfg.full_q_dim();
@@ -1061,6 +1061,10 @@ impl MetalQwen35State {
             "v_proj",
         );
 
+        #[cfg(feature = "bench-internals")]
+        let enc = spans
+            .as_deref_mut()
+            .map_or(enc, |s| s.split(enc, groups::Group::AttentionIn));
         let base_pos = start_pos as u32;
         let nqh = num_q_heads as u32;
         let nkh = num_kv_heads as u32;
@@ -1121,6 +1125,7 @@ impl MetalQwen35State {
                 &self.session.kv_cache.v_bufs[full_idx],
                 base_pos,
                 m,
+                checkpoint_rows,
                 hd,
                 nqh,
                 nkh,
@@ -1158,6 +1163,10 @@ impl MetalQwen35State {
         }
 
         self.dispatch_sigmoid_gate(enc, m * q_dim as u32);
+        #[cfg(feature = "bench-internals")]
+        let enc = spans
+            .as_deref_mut()
+            .map_or(enc, |s| s.split(enc, groups::Group::Attention));
         self.dispatch_gemm(
             enc,
             &self.session.activations.attn_out,
@@ -1183,6 +1192,8 @@ impl MetalQwen35State {
             layer_idx,
             "o_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = spans.map_or(enc, |s| s.split(enc, groups::Group::AttentionOut));
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -1191,13 +1202,21 @@ impl MetalQwen35State {
             layer_idx,
             m,
         );
+        enc
     }
+}
 
+#[cfg(feature = "bench-internals")]
+pub(super) mod groups;
+
+impl MetalQwen35State {
     // -----------------------------------------------------------------------
     // GDN chunked-scan helpers (default ON; LATTICE_GDN_CHUNKED=0 opts out)
     // -----------------------------------------------------------------------
 
-    pub(super) fn supports_gdn_chunked_prefill(cfg: &Qwen35Config) -> bool {
+    /// Whether the chunked GDN scan supports this model's projection and convolution geometry.
+    #[doc(hidden)]
+    pub fn supports_gdn_chunked_prefill(cfg: &Qwen35Config) -> bool {
         cfg.hidden_size == 1024
             && cfg.linear_num_key_heads == 16
             && cfg.linear_num_value_heads() == 16

@@ -36,8 +36,8 @@ def _load_slopefit():
     return module
 
 
-def _run_record(repeats=2):
-    return f"SLOPEFIT_META kv_cache_len=65536 warmup=4 measure=16 repeats={repeats}"
+def _run_record(repeats=2, measure=16):
+    return f"SLOPEFIT_META kv_cache_len=65536 warmup=4 measure={measure} repeats={repeats}"
 
 
 def _context_record(ctx):
@@ -60,9 +60,9 @@ def _prefill1(ctx, rep, tokens=1, measure_ms=19.0, order=None):
     )
 
 
-def _complete_records(repeats=2):
+def _complete_records(repeats=2, contexts=(64, 256, 512)):
     records = [_run_record(repeats)]
-    for ctx in (64, 256, 512):
+    for ctx in contexts:
         records.append(_context_record(ctx))
         for rep in range(repeats):
             records.append(_measurement(ctx, rep))
@@ -288,17 +288,17 @@ class SlopefitRecordParsingTest(unittest.TestCase):
             self.slopefit.decode_only_per_tok_ms(paired)
 
 
-class SlopefitMainFailureTest(unittest.TestCase):
+class SlopefitMainTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.slopefit = _load_slopefit()
 
-    def _assert_failure(self, records, expected, output):
+    def _assert_failure(self, records, expected, output, env=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(sys, "argv", ["bench_decode_slopefit.py", "--out", str(output)]),
             mock.patch.object(sys, "stdin", io.StringIO("\n".join(records) + "\n")),
-            mock.patch.dict(os.environ, {"SLOPEFIT_FULL": "0"}),
+            mock.patch.dict(os.environ, env or {}, clear=True),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
             self.assertRaises(SystemExit) as caught,
@@ -345,12 +345,25 @@ class SlopefitMainFailureTest(unittest.TestCase):
     def test_one_token_run_failure_emits_error_json_before_fitting(self):
         records = _complete_records()
         records[records.index(_prefill1(64, 0))] = _prefill1(64, 0, tokens=2)
+        smoke = {"error": "one-token run produced 2 tokens: ctx=64 rep=0"}
+        full = {
+            "error": "fewer than 3 repeats per context in production mode",
+            "ctx": 64,
+            "n_repeats": 2,
+        }
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "result.json"
-            self._assert_failure(
-                records, {"error": "one-token run produced 2 tokens: ctx=64 rep=0"}, output
-            )
-            self.assertFalse(output.exists())
+            for env, expected in (
+                ({}, smoke),
+                ({"BENCH_SLOPEFIT_FULL": "1"}, full),
+                ({"SLOPEFIT_FULL": "1"}, full),
+                ({"BENCH_SLOPEFIT_FULL": "1", "SLOPEFIT_FULL": "0"}, full),
+                ({"BENCH_SLOPEFIT_FULL": "0", "SLOPEFIT_FULL": "1"}, smoke),
+                ({"BENCH_SLOPEFIT_FULL": "", "SLOPEFIT_FULL": "1"}, smoke),
+            ):
+                with self.subTest(env=env):
+                    self._assert_failure(records, expected, output, env)
+                    self.assertFalse(output.exists())
 
     def test_one_token_full_run_emits_error_json(self):
         records = _complete_records()
@@ -361,6 +374,103 @@ class SlopefitMainFailureTest(unittest.TestCase):
                 "error": "tokens<=1 self-corruption detected (EOS/KV-cache-cap class bug)",
                 "ctx": 64,
                 "tokens": 1,
+            }, output)
+            self.assertFalse(output.exists())
+
+    def _success_report(self, records, **flags):
+        stdout = io.StringIO()
+        env = {"BENCH_SLOPEFIT_ARCH": "m4-metal", "SLOPEFIT_ARCH": "other", **flags}
+        points = {"decode/tok_s/64": {}, "decode/tok_s/16384": {}}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(sys, "argv", ["bench_decode_slopefit.py"]),
+            mock.patch.object(sys, "stdin", io.StringIO("\n".join(records))),
+            mock.patch.object(self.slopefit, "fit_benches", return_value=points),
+            mock.patch.object(
+                self.slopefit, "np", types.SimpleNamespace(mean=lambda xs: sum(xs) / len(xs))
+            ),
+            mock.patch.object(self.slopefit.subprocess, "check_output", return_value="fixture"),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.slopefit.main()
+        return json.loads(stdout.getvalue())
+
+    def test_success_records_only_observed_measurements(self):
+        records = [_run_record(measure=20)]
+        for ctx in (64, 256, 512):
+            records.append(_context_record(ctx))
+            for rep in (1, 0):
+                records.extend((_measurement(ctx, rep, tokens=19 + rep), _prefill1(ctx, rep)))
+
+        result = self._success_report(records)
+        self.assertEqual(result["arch"], "m4-metal")
+        self.assertIsNone(result["kernel_metrics"][0]["gpu_ns_total"])
+        self.assertEqual(result["raw_kernel_events_jsonl"], [])
+        for metric in (
+            "runtime/kv_layout_assertion",
+            "decode/dispatches_per_token",
+            "decode/command_buffers_per_token",
+        ):
+            for field in ("value", "ci95_low", "ci95_high"):
+                self.assertIsNone(result["benches"][metric][field], f"{metric}.{field}")
+        layout = result["benches"]["runtime/kv_layout_assertion"]
+        self.assertEqual((layout["unit"], layout["higher_is_better"]), ("bool01", True))
+        repro = result["repro"]
+        self.assertEqual(repro["arch_source"], "BENCH_SLOPEFIT_ARCH")
+        self.assertEqual(repro["timing_mode"], "WallClock")
+        self.assertEqual(repro["timer"], "std::time::Instant")
+        self.assertEqual(repro["fit_axis"], "requested_context_tokens")
+        self.assertEqual(repro["contexts"], [64, 256, 512])
+        self.assertEqual(repro["tok_s_source_by_context"], {"64": "measured", "16384": "projected"})
+        self.assertEqual(repro["actual_prompt_tokens"], {"64": 70, "256": 262, "512": 518})
+        self.assertEqual(repro["generated_tokens_by_repeat"]["64"], [19, 20])
+
+    def test_full_grid_refuses_missing_tail_before_writing(self):
+        tail = [1024, 2048, 4096, 8192, 16384]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            output.write_bytes(b"previous")
+            for missing in [tail] + [[ctx] for ctx in tail]:
+                contexts = [64, 256, 512] + [ctx for ctx in tail if ctx not in missing]
+                for name in ("BENCH_SLOPEFIT_FULL", "SLOPEFIT_FULL"):
+                    with self.subTest(name=name, missing=missing):
+                        self._assert_failure(_complete_records(3, contexts), {
+                            "error": "missing required contexts in production mode",
+                            "missing_contexts": missing,
+                        }, output, {name: "1"})
+                        self.assertEqual(output.read_bytes(), b"previous")
+
+    def test_full_grid_allows_custom_short_contexts(self):
+        contexts = [777, 1024, 2048, 4096, 8192, 16384]
+        report = self._success_report(_complete_records(3, contexts), BENCH_SLOPEFIT_FULL="1")
+        self.assertEqual(report["repro"]["contexts"], contexts)
+        self.assertEqual(
+            report["repro"]["tok_s_source_by_context"], {"64": "projected", "16384": "measured"}
+        )
+
+    def test_measurement_host_is_declared_or_identified(self):
+        with mock.patch.dict(os.environ, {"BENCH_SLOPEFIT_ARCH": " "}, clear=True):
+            with self.assertRaisesRegex(ValueError, "BENCH_SLOPEFIT_ARCH cannot be empty"):
+                self.slopefit.measurement_arch()
+        with mock.patch.dict(os.environ, {"SLOPEFIT_ARCH": "fixture-metal"}, clear=True):
+            self.assertEqual(self.slopefit.measurement_arch(), ("fixture-metal", "SLOPEFIT_ARCH"))
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                self.slopefit.subprocess, "check_output", return_value="Apple M4 Pro\n"
+            ),
+        ):
+            self.assertEqual(
+                self.slopefit.measurement_arch(), ("m4pro-metal", "sysctl machdep.cpu.brand_string")
+            )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(self.slopefit.subprocess, "check_output", side_effect=OSError),
+        ):
+            output = Path(directory) / "result.json"
+            self._assert_failure(_complete_records(), {
+                "error": "set BENCH_SLOPEFIT_ARCH to the measurement host's Metal label"
             }, output)
             self.assertFalse(output.exists())
 

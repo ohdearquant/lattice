@@ -153,6 +153,8 @@ const OWNERS: &[OwnerSpec] = &[
     state("hidden_prefill", "forward_prefill_with_hidden"),
     state("all_logits", "forward_prefill_all_logits"),
     state("prefill_from", "forward_prefill_from"),
+    state("prefill_checkpoint", "forward_prefill_to_checkpoint"),
+    state("prefill_segment", "prefill_segment"),
     state("live_cursor", "check_live_cursor"),
     state("raw_fresh", "check_raw_prefill_fresh_session"),
     state("hidden_fresh", "check_hidden_prefill_fresh_session"),
@@ -191,6 +193,10 @@ const OWNERS: &[OwnerSpec] = &[
         "bench_preflight",
         "crate::forward::metal_qwen35::inner::bench_support::preflight_bench_prefill",
     ),
+    function(
+        "partition_sweep",
+        "crate::forward::metal_qwen35::inner::bench_support::decode_attention_partition_sweep_dispatch",
+    ),
     trait_method("drop", SESSION, "std::ops::Drop", "drop"),
     trait_method(
         "finish",
@@ -218,6 +224,7 @@ const SAMPLING_CALLS: &[CallSpec] = &[
 const PIPELINE_CALLS: &[CallSpec] = &[
     call("engine_upload", "pipelines", 1),
     call("q4", "pipelines", 1),
+    call("partition_sweep", "pipelines", 1),
 ];
 const ROUTE_CALLS: &[CallSpec] = &[
     call("generate_prepared", "plan", 1),
@@ -237,7 +244,9 @@ const PREFLIGHT_CALLS: &[CallSpec] = &[
     call("score_prefix", "raw_fresh", 1),
     call("hidden_prefill", "hidden_fresh", 1),
     call("all_logits", "raw_fresh", 1),
-    call("prefill_from", "reject_moe", 1),
+    call("prefill_from", "prefill_segment", 1),
+    call("prefill_checkpoint", "prefill_segment", 1),
+    call("prefill_segment", "reject_moe", 1),
     call("generate_prepared", "handoff", 1),
     call("stream_prepared", "session_new", 1),
     call("prefix", "restored", 1),
@@ -763,6 +772,7 @@ fn metal_constructors_share_one_pipeline_builder() {
         ("engine_upload", 1),
         ("staged", 0),
         ("q4", 1),
+        ("partition_sweep", 1),
     ] {
         let block = body(&population, owner);
         let mut private = PrivateBuilder::default();

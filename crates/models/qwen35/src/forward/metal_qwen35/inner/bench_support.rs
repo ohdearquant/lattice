@@ -1,5 +1,41 @@
 use super::*;
 
+#[cfg(feature = "serving-support")]
+mod retained;
+#[cfg(feature = "serving-support")]
+pub use retained::{HistoryVisit, ThreeHistories};
+
+/// Enable counters and check which attention pipeline a 60-row follow-up selects.
+pub fn enable_path_proof(state: &mut MetalQwen35State) -> bool {
+    let matrix = state.prefill_attention_matrix(60, 10_060).is_some();
+    assert_eq!(
+        matrix, state.engine.prefill_matrix,
+        "requested matrix path unavailable"
+    );
+    for (base, rows) in [
+        (9996, 4),
+        (10000, 16),
+        (10000, 64),
+        (10000, 256),
+        (9986, 26),
+        (9986, 74),
+        (9986, 266),
+    ] {
+        let end = base + rows;
+        for (n, keys) in [(rows - 4, end - 4), (4, end)] {
+            if n != 0 {
+                assert_eq!(
+                    state.prefill_attention_matrix(n, keys).is_some(),
+                    matrix,
+                    "attention at {n}/{keys}"
+                );
+            }
+        }
+    }
+    state.path_proof_enabled = true;
+    matrix
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum LmHeadBenchRoute {
     Full,
@@ -441,6 +477,346 @@ pub fn run_multimodal_prefill(
         }
     }
     Ok(last_logits)
+}
+
+/// One partition size's result from [`decode_attention_partition_sweep`].
+#[derive(Clone, Debug)]
+pub struct DecodeAttnPartitionResult {
+    pub partition_tokens: u32,
+    pub num_partitions: u32,
+    /// GPU span of each timed command buffer (partial and reduce for every
+    /// layer), in milliseconds, one entry per round.
+    pub gpu_ms: Vec<f64>,
+    /// Largest absolute difference between layer 0's attention output and an
+    /// f64 CPU reference over the same inputs.
+    pub max_abs_diff_vs_cpu: f64,
+    /// Largest absolute difference between layer 0's attention output and the
+    /// output of the first partition size in the list.
+    pub max_abs_diff_vs_first: f32,
+}
+
+fn sweep_xorshift(state: &mut u32) -> f32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    (x as f32 / u32::MAX as f32) - 0.5
+}
+
+/// Times the partitioned decode-attention kernels at several partition sizes
+/// on synthetic inputs shaped by `cfg`'s full-attention layers.
+///
+/// The pipelines come from the production builder for `cfg`, and the partial
+/// kernel is selected by the same rule as `dispatch_decode_attention`; the
+/// buffer bindings match that function's partitioned branch, with the
+/// partition size passed as the kernel's runtime argument. Each timed command
+/// buffer encodes partial and reduce for every full-attention layer of `cfg`,
+/// each layer with its own K/V buffers, so one sample covers the decode
+/// attention of a whole step rather than one layer re-reading a warm cache.
+/// No model weights are needed. Rounds visit the partition sizes in a rotated
+/// order so a drift in machine state does not land on one size.
+///
+/// # Errors
+///
+/// Returns an error for an unsupported shape, an empty or zero partition list,
+/// a cache that fits the direct kernel, zero rounds, a config without
+/// full-attention layers, a missing Metal device, a pipeline that fails to
+/// build, or unavailable GPU timestamps.
+pub fn decode_attention_partition_sweep(
+    cfg: &Qwen35Config,
+    cache_len: u32,
+    kv_f16: bool,
+    partitions: &[u32],
+    rounds: usize,
+) -> Result<Vec<DecodeAttnPartitionResult>, String> {
+    objc::rc::autoreleasepool(|| {
+        decode_attention_partition_sweep_dispatch(cfg, cache_len, kv_f16, partitions, rounds)
+    })
+}
+
+fn decode_attention_partition_sweep_dispatch(
+    cfg: &Qwen35Config,
+    cache_len: u32,
+    kv_f16: bool,
+    partitions: &[u32],
+    rounds: usize,
+) -> Result<Vec<DecodeAttnPartitionResult>, String> {
+    let to_u32 = |value: usize, name: &str| {
+        u32::try_from(value).map_err(|_| format!("{name} {value} does not fit u32"))
+    };
+    let head_dim = to_u32(cfg.head_dim, "head_dim")?;
+    let num_q_heads = to_u32(cfg.num_attention_heads, "num_attention_heads")?;
+    let num_kv_heads = to_u32(cfg.num_key_value_heads, "num_key_value_heads")?;
+    let layers = cfg.num_full_attention_layers();
+    let q_dim = num_q_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| "q_dim overflow".to_string())?;
+    let kv_dim = num_kv_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| "kv_dim overflow".to_string())?;
+    validate_flash_decode_shape(
+        head_dim as usize,
+        num_q_heads as usize,
+        num_kv_heads as usize,
+        q_dim as usize,
+        kv_dim as usize,
+    )?;
+    if partitions.is_empty() || partitions.contains(&0) {
+        return Err("partition sizes must be a non-empty list of positive values".into());
+    }
+    if (cache_len as usize) <= METAL_FLASH_DIRECT_MAX_TOKENS {
+        return Err(format!(
+            "cache_len {cache_len} fits the direct kernel (<= {METAL_FLASH_DIRECT_MAX_TOKENS}); \
+             the partitioned path is not used there"
+        ));
+    }
+    if rounds == 0 {
+        return Err("rounds must be positive".into());
+    }
+    if layers == 0 {
+        return Err("config has no full-attention layers".into());
+    }
+
+    let device = metal::Device::system_default().ok_or_else(|| "no Metal device".to_string())?;
+    let queue = device.new_command_queue();
+    let pipelines = build_pipelines(&device, cfg)?;
+    let partial = super::dispatch::select_decode_partial(
+        kv_f16,
+        num_q_heads,
+        num_kv_heads,
+        &pipelines.decode_attn_partial,
+        &pipelines.decode_attn_partial_gqa4,
+        &pipelines.decode_attn_partial_f16,
+        &pipelines.decode_attn_partial_f16_gqa4,
+    );
+    let reduce = &pipelines.decode_attn_reduce;
+
+    let shared = metal::MTLResourceOptions::StorageModeShared;
+    let elem_bytes: u64 = if kv_f16 { 2 } else { 4 };
+    let kv_elems = cache_len as usize * kv_dim as usize;
+    let min_partition = partitions.iter().copied().min().unwrap_or(1);
+    let max_partitions = cache_len.div_ceil(min_partition);
+    let q_buf = device.new_buffer(u64::from(q_dim) * 4, shared);
+    let out_buf = device.new_buffer(u64::from(q_dim) * 4, shared);
+    let partials_buf = device.new_buffer(
+        u64::from(max_partitions) * u64::from(num_q_heads) * u64::from(head_dim + 2) * 4,
+        shared,
+    );
+
+    let mut rng: u32 = 0x9E37_79B9;
+    let q_host: Vec<f32> = (0..q_dim).map(|_| sweep_xorshift(&mut rng)).collect();
+    // SAFETY: q_buf is a fresh StorageModeShared buffer of q_dim f32 values and
+    // no command buffer has been submitted yet.
+    unsafe { write_buffer(&q_buf, &q_host) };
+    let mut kv_bufs = Vec::with_capacity(layers);
+    let mut layer0_host: Option<(Vec<f32>, Vec<f32>)> = None;
+    for layer in 0..layers {
+        let k_host: Vec<f32> = (0..kv_elems).map(|_| sweep_xorshift(&mut rng)).collect();
+        let v_host: Vec<f32> = (0..kv_elems).map(|_| sweep_xorshift(&mut rng)).collect();
+        let k_buf = device.new_buffer(kv_elems as u64 * elem_bytes, shared);
+        let v_buf = device.new_buffer(kv_elems as u64 * elem_bytes, shared);
+        // SAFETY: both buffers are fresh StorageModeShared allocations of
+        // kv_elems elements of the element type written here, and no command
+        // buffer has been submitted yet.
+        unsafe {
+            if kv_f16 {
+                let k_dst = std::slice::from_raw_parts_mut(k_buf.contents() as *mut u16, kv_elems);
+                let v_dst = std::slice::from_raw_parts_mut(v_buf.contents() as *mut u16, kv_elems);
+                for (dst, src) in k_dst.iter_mut().zip(&k_host) {
+                    *dst = half::f16::from_f32(*src).to_bits();
+                }
+                for (dst, src) in v_dst.iter_mut().zip(&v_host) {
+                    *dst = half::f16::from_f32(*src).to_bits();
+                }
+            } else {
+                write_buffer(&k_buf, &k_host);
+                write_buffer(&v_buf, &v_host);
+            }
+        }
+        if layer == 0 {
+            let round_kv = |data: Vec<f32>| -> Vec<f32> {
+                if kv_f16 {
+                    data.into_iter()
+                        .map(|x| half::f16::from_f32(x).to_f32())
+                        .collect()
+                } else {
+                    data
+                }
+            };
+            layer0_host = Some((round_kv(k_host), round_kv(v_host)));
+        }
+        kv_bufs.push((k_buf, v_buf));
+    }
+    let (k0, v0) = layer0_host.ok_or_else(|| "layer 0 inputs missing".to_string())?;
+
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let encode = |enc: &metal::ComputeCommandEncoderRef,
+                  k_buf: &metal::Buffer,
+                  v_buf: &metal::Buffer,
+                  partition_tokens: u32| {
+        let num_partitions = cache_len.div_ceil(partition_tokens);
+        enc.set_compute_pipeline_state(partial);
+        enc.set_buffer(0, Some(&q_buf), 0);
+        enc.set_buffer(1, Some(k_buf), 0);
+        enc.set_buffer(2, Some(v_buf), 0);
+        enc.set_buffer(3, Some(&partials_buf), 0);
+        enc.set_bytes(4, 4, &cache_len as *const u32 as *const _);
+        enc.set_bytes(5, 4, &head_dim as *const u32 as *const _);
+        enc.set_bytes(6, 4, &num_q_heads as *const u32 as *const _);
+        enc.set_bytes(7, 4, &num_kv_heads as *const u32 as *const _);
+        enc.set_bytes(8, 4, &q_dim as *const u32 as *const _);
+        enc.set_bytes(9, 4, &kv_dim as *const u32 as *const _);
+        enc.set_bytes(10, 4, &scale as *const f32 as *const _);
+        enc.set_bytes(11, 4, &partition_tokens as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(u64::from(num_kv_heads), u64::from(num_partitions), 1),
+            metal::MTLSize::new(256, 1, 1),
+        );
+        enc.set_compute_pipeline_state(reduce);
+        enc.set_buffer(0, Some(&partials_buf), 0);
+        enc.set_buffer(1, Some(&out_buf), 0);
+        enc.set_bytes(2, 4, &num_q_heads as *const u32 as *const _);
+        enc.set_bytes(3, 4, &num_kv_heads as *const u32 as *const _);
+        enc.set_bytes(4, 4, &num_partitions as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            metal::MTLSize::new(u64::from(num_kv_heads), 1, 1),
+            metal::MTLSize::new(256, 1, 1),
+        );
+    };
+
+    let reference = decode_attention_cpu_reference(
+        &q_host,
+        &k0,
+        &v0,
+        cache_len as usize,
+        head_dim as usize,
+        num_q_heads as usize,
+        num_kv_heads as usize,
+        f64::from(scale),
+    );
+
+    let mut results = Vec::with_capacity(partitions.len());
+    let mut first_out: Option<Vec<f32>> = None;
+    for &partition_tokens in partitions {
+        let out = objc::rc::autoreleasepool(|| {
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            encode(enc, &kv_bufs[0].0, &kv_bufs[0].1, partition_tokens);
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            if cmd.status() != metal::MTLCommandBufferStatus::Completed {
+                return Err(format!(
+                    "partition {partition_tokens}: check command buffer ended as {:?}",
+                    cmd.status()
+                ));
+            }
+            // SAFETY: the command buffer completed above, and out_buf holds q_dim
+            // f32 values written by the reduce kernel.
+            Ok(unsafe { read_buffer(&out_buf, q_dim as usize) })
+        })?;
+        if let Some(lane) = out.iter().position(|value| !value.is_finite()) {
+            return Err(format!(
+                "partition {partition_tokens}: output lane {lane} is not finite ({})",
+                out[lane]
+            ));
+        }
+        let max_abs_diff_vs_cpu = out
+            .iter()
+            .zip(&reference)
+            .map(|(&g, &r)| (f64::from(g) - r).abs())
+            .fold(0.0f64, f64::max);
+        let max_abs_diff_vs_first = match &first_out {
+            Some(first) => out
+                .iter()
+                .zip(first)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max),
+            None => 0.0,
+        };
+        if first_out.is_none() {
+            first_out = Some(out);
+        }
+        results.push(DecodeAttnPartitionResult {
+            partition_tokens,
+            num_partitions: cache_len.div_ceil(partition_tokens),
+            gpu_ms: Vec::with_capacity(rounds),
+            max_abs_diff_vs_cpu,
+            max_abs_diff_vs_first,
+        });
+    }
+
+    for round in 0..rounds {
+        for offset in 0..partitions.len() {
+            let index = (round + offset) % partitions.len();
+            let partition_tokens = partitions[index];
+            let ms = objc::rc::autoreleasepool(|| {
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                for (k_buf, v_buf) in &kv_bufs {
+                    encode(enc, k_buf, v_buf, partition_tokens);
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(cmd)
+                    .map_err(|e| e.to_string())
+            })?;
+            results[index].gpu_ms.push(ms);
+        }
+    }
+    Ok(results)
+}
+
+/// f64 reference for grouped-query decode attention over a flat
+/// `[cache_len, num_kv_heads * head_dim]` K/V layout.
+#[allow(clippy::too_many_arguments)]
+fn decode_attention_cpu_reference(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    cache_len: usize,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    scale: f64,
+) -> Vec<f64> {
+    let kv_dim = num_kv_heads * head_dim;
+    let group = num_q_heads / num_kv_heads;
+    let mut out = vec![0.0f64; num_q_heads * head_dim];
+    let mut scores = vec![0.0f64; cache_len];
+    for qh in 0..num_q_heads {
+        let kvh = qh / group;
+        let q_row = &q[qh * head_dim..(qh + 1) * head_dim];
+        let mut max_score = f64::NEG_INFINITY;
+        for (t, score) in scores.iter_mut().enumerate() {
+            let k_row = &k[t * kv_dim + kvh * head_dim..t * kv_dim + (kvh + 1) * head_dim];
+            let dot: f64 = q_row
+                .iter()
+                .zip(k_row)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            *score = dot * scale;
+            max_score = max_score.max(*score);
+        }
+        let mut denom = 0.0f64;
+        for score in scores.iter_mut() {
+            *score = (*score - max_score).exp();
+            denom += *score;
+        }
+        let out_row = &mut out[qh * head_dim..(qh + 1) * head_dim];
+        for (t, &weight) in scores.iter().enumerate() {
+            let v_row = &v[t * kv_dim + kvh * head_dim..t * kv_dim + (kvh + 1) * head_dim];
+            for (o, &x) in out_row.iter_mut().zip(v_row) {
+                *o += weight * f64::from(x);
+            }
+        }
+        for o in out_row.iter_mut() {
+            *o /= denom;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

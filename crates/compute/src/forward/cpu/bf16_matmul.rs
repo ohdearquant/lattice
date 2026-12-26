@@ -44,7 +44,9 @@ impl Bf16MatmulScratch {
     ///
     /// # Panics
     ///
-    /// When `max_m * BF16_TILE_ROWS` or `BF16_TILE_ROWS * max_k` overflows `usize`.
+    /// Only when `max_m` is greater than 12: when `max_m * BF16_TILE_ROWS` or
+    /// `BF16_TILE_ROWS * max_k` overflows `usize`, or when either buffer would exceed
+    /// `isize::MAX` bytes.
     pub fn with_capacity(max_m: usize, max_k: usize) -> Self {
         if max_m <= FUSED_MAX_M {
             return Self::default();

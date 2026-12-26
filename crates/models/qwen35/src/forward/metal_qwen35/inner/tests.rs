@@ -6,6 +6,7 @@ mod decode_attention;
 mod dispatch;
 mod embedding_upload;
 mod first_model_shape;
+mod gdn_chunk_kernels;
 mod gdn_chunked_scan;
 mod grammar;
 mod layers;
@@ -22,10 +23,13 @@ mod owned_upload;
 mod path_proof_bytes;
 mod perplexity;
 mod pooled_embeddings;
+mod prefill_attention;
 mod prefix_cache_disposition;
 mod prefix_cache_route;
 mod prefix_cache_slots;
+mod prompt_checkpoints;
 mod q3;
+mod q4_short_tiles;
 mod q4_signed_scale;
 mod q8_nan_guard;
 mod q8_tensorops;
@@ -1081,7 +1085,6 @@ fn tiny_moe_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     (cfg, weights)
 }
 
-#[cfg(feature = "bench-internals")]
 fn tiny_chunked_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::attention::gdn::GatedDeltaNetWeights;
 

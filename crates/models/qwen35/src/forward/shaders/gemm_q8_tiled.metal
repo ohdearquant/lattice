@@ -2,98 +2,107 @@
 #if defined(__METAL_VERSION__) && (__METAL_VERSION__ >= 300)
 #include <metal_simdgroup_matrix>
 using namespace metal;
-kernel void gemm_q8_tiled(
-    device const char* QW  [[buffer(0)]],
-    device const float* X  [[buffer(1)]],
-    device float* Y        [[buffer(2)]],
-    constant uint& M       [[buffer(3)]],
-    constant uint& N       [[buffer(4)]],
-    constant uint& K       [[buffer(5)]],
-    uint3 tg               [[threadgroup_position_in_grid]],
-    uint tid               [[thread_index_in_threadgroup]],
-    uint lane              [[thread_index_in_simdgroup]],
-    uint sg                [[simdgroup_index_in_threadgroup]])
+
+struct Q8Block {
+    half scale;
+    packed_char4 codes[8];
+};
+static_assert(sizeof(Q8Block) == 34, "Q8_0 block stride changed");
+
+template <uint BM>
+kernel void gemm_q8_tile(
+    device const Q8Block* QW [[buffer(0)]],
+    device const float* X    [[buffer(1)]],
+    device float* Y          [[buffer(2)]],
+    constant uint& M         [[buffer(3)]],
+    constant uint& N         [[buffer(4)]],
+    constant uint& K         [[buffer(5)]],
+    uint3 tg                 [[threadgroup_position_in_grid]],
+    uint tid                 [[thread_index_in_threadgroup]],
+    uint lane                [[thread_index_in_simdgroup]],
+    uint sg                  [[simdgroup_index_in_threadgroup]])
 {
-    constexpr uint BM = 64;
-    constexpr uint BN = 32;
-    constexpr uint BK = 32;
-    constexpr uint BN_PAD = 40;
-    constexpr uint THREADS = 128;
-    const uint m0 = tg.y * BM;
-    const uint n0 = tg.x * BN;
-    const uint nb = K / 32;
-    const uint row_bytes = nb * 34;
-    threadgroup half Xtg[64][32];
-    threadgroup char Qraw[32][32];
-    threadgroup half Qscale[32];
-    threadgroup half Wtg[32][40];
-    threadgroup float Ytg[32][16];
-    threadgroup float Zero[8][8];
-    if (tid < 64) { Zero[tid / 8][tid % 8] = 0.0f; }
+    static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64, "unexpected Q8 row tile");
+    constexpr uint FRAGMENTS = BM / 8, BN = 32, BK = 32, STRIDE = 40;
+    const uint m0 = tg.y * BM, n0 = tg.x * BN, col = n0 + sg * 8;
+    const uint ni = tid / 4, part = tid % 4;
+    threadgroup float xs[BM][BK];
+    threadgroup float weights[BN * STRIDE];
+    threadgroup float zero[64];
+    if (tid < 64) zero[tid] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint sg_m_base = (sg / 2) * 32;
-    const uint sg_n_base = (sg % 2) * 16;
-    simdgroup_float8x8 acc00,acc01,acc10,acc11,acc20,acc21,acc30,acc31;
-    simdgroup_load(acc00,&Zero[0][0],8); simdgroup_load(acc01,&Zero[0][0],8);
-    simdgroup_load(acc10,&Zero[0][0],8); simdgroup_load(acc11,&Zero[0][0],8);
-    simdgroup_load(acc20,&Zero[0][0],8); simdgroup_load(acc21,&Zero[0][0],8);
-    simdgroup_load(acc30,&Zero[0][0],8); simdgroup_load(acc31,&Zero[0][0],8);
+
+    // Each SIMD group owns eight columns. Keep the same f32 operands and
+    // increasing sequence of K fragments for every row tile.
+    simdgroup_float8x8 sums[FRAGMENTS];
+    [[unroll]]
+    for (uint r = 0; r < FRAGMENTS; ++r) simdgroup_load(sums[r], zero, 8);
     for (uint k0 = 0; k0 < K; k0 += BK) {
-        const uint kb = k0 / 32;
-        for (uint j = tid; j < BM*(BK/4); j += THREADS) {
-            uint mi=j/(BK/4); uint kb4=j%(BK/4); uint gm=m0+mi; uint gk4=k0+kb4*4;
-            float4 v=(gm<M)?*((device const float4*)(X+gm*K+gk4)):float4(0.0f);
-            Xtg[mi][kb4*4+0]=half(v.x); Xtg[mi][kb4*4+1]=half(v.y);
-            Xtg[mi][kb4*4+2]=half(v.z); Xtg[mi][kb4*4+3]=half(v.w); }
-        for (uint i = tid; i < BN; i += THREADS) {
-            uint gn = n0 + i;
-            if (gn < N) {
-                ushort sb = ushort(QW[gn*row_bytes+kb*34+0]&0xff) | (ushort(QW[gn*row_bytes+kb*34+1]&0xff)<<8);
-                Qscale[i] = as_type<half>(sb);
-            } else { Qscale[i] = half(0.0f); }
+        for (uint i = tid; i < BM * (BK / 4); i += 128) {
+            const uint row = i / (BK / 4), x = (i % (BK / 4)) * 4;
+            const float4 v = m0 + row < M
+                ? *((device const float4*)(X + ulong(m0 + row) * K + k0 + x))
+                : float4(0.0f);
+            [[unroll]]
+            for (uint j = 0; j < 4; ++j) xs[row][x + j] = v[j];
         }
-        for (uint i = tid; i < BN*BK; i += THREADS) {
-            uint ni=i/BK; uint ki=i%BK; uint gn=n0+ni;
-            Qraw[ni][ki] = (gn<N) ? QW[gn*row_bytes+kb*34+2+ki] : char(0); }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < BN*BK; i += THREADS) {
-            uint ni=i/BK; uint ki=i%BK;
-            Wtg[ki][ni] = half(float(Qraw[ni][ki]) * float(Qscale[ni])); }
-        for (uint i = tid; i < BK*8; i += THREADS) {
-            uint kk=i/8; uint pn=BN+(i%8); Wtg[kk][pn]=half(0.0f); }
+
+        const ulong block = ulong(n0 + ni) * (K / BK) + k0 / BK;
+        const float scale = n0 + ni < N ? float(QW[block].scale) : 0.0f;
+        [[unroll]]
+        for (uint pair = 0; pair < 2; ++pair) {
+            const uint i = 2 * part + pair;
+            const char4 q = n0 + ni < N ? char4(QW[block].codes[i]) : char4(0);
+            [[unroll]]
+            for (uint j = 0; j < 4; ++j)
+                weights[ni * STRIDE + i * 4 + j] = float(q[j]) * scale;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         [[unroll]]
         for (uint kk = 0; kk < BK; kk += 8) {
-            simdgroup_half8x8 a0,a1,a2,a3,b0,b1;
-            simdgroup_load(a0,&Xtg[sg_m_base+ 0][kk],BK);
-            simdgroup_load(a1,&Xtg[sg_m_base+ 8][kk],BK);
-            simdgroup_load(a2,&Xtg[sg_m_base+16][kk],BK);
-            simdgroup_load(a3,&Xtg[sg_m_base+24][kk],BK);
-            simdgroup_load(b0,&Wtg[kk][sg_n_base+0],BN_PAD);
-            simdgroup_load(b1,&Wtg[kk][sg_n_base+8],BN_PAD);
-            simdgroup_multiply_accumulate(acc00,a0,b0,acc00);
-            simdgroup_multiply_accumulate(acc01,a0,b1,acc01);
-            simdgroup_multiply_accumulate(acc10,a1,b0,acc10);
-            simdgroup_multiply_accumulate(acc11,a1,b1,acc11);
-            simdgroup_multiply_accumulate(acc20,a2,b0,acc20);
-            simdgroup_multiply_accumulate(acc21,a2,b1,acc21);
-            simdgroup_multiply_accumulate(acc30,a3,b0,acc30);
-            simdgroup_multiply_accumulate(acc31,a3,b1,acc31); }
+            simdgroup_float8x8 b;
+            simdgroup_load(b, weights + sg * 8 * STRIDE + kk, STRIDE, ulong2(0, 0), true);
+            [[unroll]]
+            for (uint r = 0; r < FRAGMENTS; ++r) {
+                simdgroup_float8x8 a;
+                simdgroup_load(a, &xs[r * 8][kk], BK);
+                simdgroup_multiply_accumulate(sums[r], a, b, sums[r]);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint ssg = 0; ssg < 4; ssg++) {
-        if (sg == ssg) {
-            simdgroup_store(acc00,&Ytg[ 0][0],16); simdgroup_store(acc01,&Ytg[ 0][8],16);
-            simdgroup_store(acc10,&Ytg[ 8][0],16); simdgroup_store(acc11,&Ytg[ 8][8],16);
-            simdgroup_store(acc20,&Ytg[16][0],16); simdgroup_store(acc21,&Ytg[16][8],16);
-            simdgroup_store(acc30,&Ytg[24][0],16); simdgroup_store(acc31,&Ytg[24][8],16); }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint smb=(ssg/2)*32; uint snb=(ssg%2)*16;
-        for (uint i = tid; i < 512; i += THREADS) {
-            uint lm=i/16; uint ln=i%16;
-            uint gm=m0+smb+lm; uint gn=n0+snb+ln;
-            if(gm<M&&gn<N){Y[gm*N+gn]=Ytg[lm][ln];} }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The last barrier retires weights. Reuse 64 floats per SIMD group
+    // for partial stores. No threadgroup barrier follows this return.
+    if (col >= N) return;
+    threadgroup float* edge = weights + sg * 64;
+    [[unroll]]
+    for (uint r = 0; r < FRAGMENTS; ++r) {
+        const uint row = m0 + r * 8;
+        if (row + 8 <= M && N % 8 == 0) {
+            simdgroup_store(sums[r], Y + ulong(row) * N + col, N);
+        } else {
+            simdgroup_store(sums[r], edge, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = lane; i < 64; i += 32) {
+                const uint y = row + i / 8, x = col + i % 8;
+                if (y < M && x < N) Y[ulong(y) * N + x] = edge[i];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
+
+template [[host_name("gemm_q8_short_8")]] kernel void gemm_q8_tile<8>(
+    device const Q8Block*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, uint3, uint, uint, uint);
+template [[host_name("gemm_q8_short_16")]] kernel void gemm_q8_tile<16>(
+    device const Q8Block*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, uint3, uint, uint, uint);
+template [[host_name("gemm_q8_short_32")]] kernel void gemm_q8_tile<32>(
+    device const Q8Block*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, uint3, uint, uint, uint);
+template [[host_name("gemm_q8_tiled")]] kernel void gemm_q8_tile<64>(
+    device const Q8Block*, device const float*, device float*,
+    constant uint&, constant uint&, constant uint&, uint3, uint, uint, uint);
 #endif

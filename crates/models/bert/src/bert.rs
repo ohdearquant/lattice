@@ -14,7 +14,8 @@ use lattice_compute::pool::{BertPooling, cls_pool, mean_pool, normalize_embeddin
 use lattice_inference_core::InferenceError;
 use lattice_model_io::download::ensure_model_files;
 use lattice_tokenizer::common::{
-    EmbeddingTokenCounts, Tokenizer, load_tokenizer, load_tokenizer_capped_by_config,
+    EmbeddingTokenCounts, TokenizedInput, Tokenizer, load_tokenizer,
+    load_tokenizer_capped_by_config,
 };
 use lattice_weights::{BertWeights, SafetensorsFile, Tensor2D, TransformerLayerWeights};
 use std::fs;
@@ -131,6 +132,8 @@ fn project(
     k: usize,
     n: usize,
 ) {
+    #[cfg(test)]
+    cls_terminal_tests::observe(|t| t.products.push((m, k, n, copy.is_some())));
     match copy {
         Some(weight) => weight.matmul_or_rows(rows, a, c, m),
         None => matmul_bt(a, rows, c, m, k, n),
@@ -301,6 +304,28 @@ pub struct BertModel {
     /// Empty unless [`BertModel::with_owned_projection_weights`] built one entry per layer.
     projection_copies: Vec<LayerProjectionCopies>,
     load_report: Option<load_report::BertLoadReport>,
+}
+
+trait PackedPass {
+    type Output;
+    fn hook(&self) -> &dyn LoraHook;
+    fn finish(self, hidden: Vec<f32>) -> Self::Output;
+
+    fn compact(&self) -> bool {
+        false
+    }
+}
+
+impl PackedPass for &dyn LoraHook {
+    type Output = Vec<f32>;
+
+    fn hook(&self) -> &dyn LoraHook {
+        *self
+    }
+
+    fn finish(self, hidden: Vec<f32>) -> Self::Output {
+        hidden
+    }
 }
 
 impl BertModel {
@@ -561,10 +586,13 @@ impl BertModel {
     /// included, so one tokenization yields both figures. `embedded` is the part of it the
     /// model keeps: the tokenizer's sequence limit and the position-embedding table both cap it.
     pub fn embedding_token_counts(&self, text: &str) -> EmbeddingTokenCounts {
-        let input = self.tokenizer.tokenize(text);
+        self.input_counts(&self.tokenizer.tokenize(text))
+    }
+
+    fn input_counts(&self, input: &TokenizedInput) -> EmbeddingTokenCounts {
         EmbeddingTokenCounts {
             before_truncation: input.pre_truncation_len,
-            embedded: input.real_length.min(self.config.max_positions()),
+            embedded: self.usable_len(input),
         }
     }
 
@@ -669,8 +697,11 @@ impl BertModel {
 
     /// **Stable**: single-text encoding entry point; consumed by `lattice-embed`.
     pub fn encode(&self, text: &str) -> Result<Vec<f32>, InferenceError> {
-        let input = self.tokenizer.tokenize(text);
-        let seq_len = self.usable_len(&input);
+        self.encode_input(&self.tokenizer.tokenize(text))
+    }
+
+    fn encode_input(&self, input: &TokenizedInput) -> Result<Vec<f32>, InferenceError> {
+        let seq_len = self.usable_len(input);
         check_encode_working_set(seq_len, &self.config)?;
         let mut buffers = AttentionBuffers::new(
             seq_len,
@@ -679,7 +710,7 @@ impl BertModel {
             self.config.intermediate_size,
         );
 
-        let hidden_states = self.forward_tokenized(&input, &mut buffers);
+        let hidden_states = self.forward_tokenized(input, &mut buffers);
 
         self.pool(&hidden_states, &input.attention_mask[..seq_len], seq_len)
     }
@@ -691,59 +722,79 @@ impl BertModel {
     /// tokens, concatenated back to back, tracked by a `cu_seqlens` cumulative-offset
     /// index instead of a shared `batch * seq_len` padded stride. The position-wise
     /// stages (embedding lookup, Q/K/V projection, FFN, output projection) are each
-    /// one `matmul_bt`/`layer_norm` call over every real row -- no wasted rows for
-    /// padding. The O(seq_len^2) attention score/context step runs serially,
+    /// batched over real rows. For identified BGE-small-en-v1.5 on Apple silicon,
+    /// the final feed-forward step can operate on just the pooled CLS rows.
+    /// The O(seq_len^2) attention score/context step runs serially,
     /// one sequence at a time, over disjoint output slices. A batch
     /// whose working set exceeds the cap is encoded in consecutive sub-batches;
     /// only a single sequence over the cap is refused. The implementation detail
     /// may change without API breakage.
     pub fn encode_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, InferenceError> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        if texts.len() == 1 {
-            // Single item: the batched path's flatten/scratch-allocation overhead
-            // buys nothing over the plain single-sequence path.
-            return Ok(vec![self.encode(texts[0])?]);
-        }
-
-        self.encode_batch_packed(texts)
+        self.encode_batch_reporting(texts, |_| Ok(()))
     }
 
-    /// Packed batched-encode pipeline (#677): always runs the fused batched
-    /// forward pass over `texts`, regardless of count.
-    ///
-    /// Split out from [`Self::encode_batch`] so the parity test can exercise this
-    /// path directly at batch size 1 too -- `encode_batch` itself shortcuts a
-    /// single text to [`Self::encode`], which never touches [`Self::forward_batch`].
+    /// Reports each row's counts in order before any forward. Callers discard
+    /// partial reports if validation or encoding fails.
+    #[doc(hidden)]
+    pub fn encode_batch_reporting(
+        &self,
+        texts: &[&str],
+        mut report: impl FnMut(EmbeddingTokenCounts) -> Result<(), InferenceError>,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        match texts {
+            [] => Ok(Vec::new()),
+            [text] => {
+                let input = self.tokenizer.tokenize(text);
+                report(self.input_counts(&input))?;
+                Ok(vec![self.encode_input(&input)?])
+            }
+            _ => {
+                let inputs = self.tokenizer.tokenize_batch(texts);
+                if inputs.len() != texts.len() {
+                    return Err(InferenceError::Inference(format!(
+                        "BERT tokenizer returned {} rows for {} texts",
+                        inputs.len(),
+                        texts.len()
+                    )));
+                }
+                for input in &inputs {
+                    report(self.input_counts(input))?;
+                }
+                self.encode_packed(&inputs, MAX_ENCODE_WORKING_SET_BYTES)
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn encode_batch_packed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, InferenceError> {
         self.encode_batch_packed_capped(texts, MAX_ENCODE_WORKING_SET_BYTES)
     }
 
-    /// Splits the batch into consecutive sub-batches whose packed working set
-    /// fits `cap`, so a batch is refused only when one sequence alone exceeds it.
-    /// Packed rows never mix across sequences, so the split does not change any
-    /// embedding.
+    #[cfg(test)]
     fn encode_batch_packed_capped(
         &self,
         texts: &[&str],
         cap: u64,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let tokenized = self.tokenizer.tokenize_batch(texts);
-        let lengths: Vec<usize> = tokenized
-            .iter()
-            .map(|input| input.real_length.min(self.config.max_positions()))
-            .collect();
+        self.encode_packed(&self.tokenizer.tokenize_batch(texts), cap)
+    }
+
+    fn encode_packed(
+        &self,
+        tokenized: &[TokenizedInput],
+        cap: u64,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let mut outputs = Vec::with_capacity(tokenized.len());
         let mut start = 0;
         while start < tokenized.len() {
-            let mut total = lengths[start];
+            let mut total = self.usable_len(&tokenized[start]);
             let mut max_seq_len = total;
             check_packed_encode_working_set(Some(total), max_seq_len, &self.config, cap)?;
             let mut end = start + 1;
             while end < tokenized.len() {
-                let next_max = max_seq_len.max(lengths[end]);
-                let Some(next_total) = total.checked_add(lengths[end]) else {
+                let len = self.usable_len(&tokenized[end]);
+                let next_max = max_seq_len.max(len);
+                let Some(next_total) = total.checked_add(len) else {
                     break;
                 };
                 let bytes =
@@ -755,7 +806,7 @@ impl BertModel {
                 max_seq_len = next_max;
                 end += 1;
             }
-            outputs.extend(self.encode_packed_chunk(&tokenized[start..end])?);
+            self.encode_packed_chunk(&tokenized[start..end], total, &mut outputs)?;
             start = end;
         }
         Ok(outputs)
@@ -763,48 +814,41 @@ impl BertModel {
 
     fn encode_packed_chunk(
         &self,
-        tokenized: &[lattice_tokenizer::TokenizedInput],
-    ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let batch = tokenized.len();
+        tokenized: &[TokenizedInput],
+        total: usize,
+        outputs: &mut Vec<Vec<f32>>,
+    ) -> Result<(), InferenceError> {
         let hidden_size = self.config.hidden_size;
-
-        // Padding is batch-local. Cap each real prefix independently so the row
-        // offsets match the tokens a single input would use.
-        let mut cu_seqlens = Vec::with_capacity(batch + 1);
-        cu_seqlens.push(0usize);
-        let mut input_ids = Vec::new();
-        let mut token_type_ids = Vec::new();
+        let mut cu_seqlens = Vec::with_capacity(tokenized.len() + 1);
+        let mut input_ids = Vec::with_capacity(total);
+        let mut token_type_ids = Vec::with_capacity(total);
+        cu_seqlens.push(0);
         for input in tokenized {
-            let real = input.real_length.min(self.config.max_positions());
+            let real = self.usable_len(input);
             input_ids.extend_from_slice(&input.input_ids[..real]);
             token_type_ids.extend_from_slice(&input.token_type_ids[..real]);
-            let end = cu_seqlens.last().copied().unwrap_or(0) + real;
-            cu_seqlens.push(end);
+            cu_seqlens.push(input_ids.len());
         }
 
+        if let Some(pass) = cls_terminal::select(self.pooling, tokenized, &cu_seqlens, || {
+            cls_terminal::identified(self)
+        }) {
+            let cls_terminal::ClsRows(rows) =
+                self.packed_layers(&input_ids, &token_type_ids, &cu_seqlens, pass);
+            for (row, input) in rows.chunks_exact(hidden_size).zip(tokenized) {
+                outputs.push(self.pool(row, &input.attention_mask[..1], 1)?);
+            }
+            return Ok(());
+        }
         let hidden = self.forward_batch(&input_ids, &token_type_ids, &cu_seqlens, &NoopLoraHook);
 
-        // Every packed row is real, so pooling needs an all-ones mask rather than
-        // the padding-aware mask the old padded path built. One shared buffer sized
-        // to the batch's longest real sequence, sliced per item below, instead of
-        // allocating a fresh mask per sequence.
-        let max_real_len = (0..batch)
-            .map(|b| cu_seqlens[b + 1] - cu_seqlens[b])
-            .max()
-            .unwrap_or(0);
-        let ones_mask = vec![1u32; max_real_len];
-
-        let mut outputs = Vec::with_capacity(batch);
-        for b in 0..batch {
-            let start = cu_seqlens[b];
-            let end = cu_seqlens[b + 1];
-            let real_len = end - start;
-            let hidden_b = &hidden[start * hidden_size..end * hidden_size];
-            let mask_b = &ones_mask[..real_len];
-            outputs.push(self.pool(hidden_b, mask_b, real_len)?);
+        for (input, pair) in tokenized.iter().zip(cu_seqlens.windows(2)) {
+            let rows = &hidden[pair[0] * hidden_size..pair[1] * hidden_size];
+            let mask = &input.attention_mask[..pair[1] - pair[0]];
+            outputs.push(self.pool(rows, mask, mask.len())?);
         }
 
-        Ok(outputs)
+        Ok(())
     }
 
     fn pool(
@@ -825,14 +869,14 @@ impl BertModel {
     }
 
     /// Number of real tokens backed by position embeddings.
-    pub(crate) fn usable_len(&self, input: &lattice_tokenizer::TokenizedInput) -> usize {
+    pub(crate) fn usable_len(&self, input: &TokenizedInput) -> usize {
         input.real_length.min(self.config.max_positions())
     }
 
     /// Forward pass for a pre-tokenized input.
     pub(crate) fn forward_tokenized(
         &self,
-        input: &lattice_tokenizer::TokenizedInput,
+        input: &TokenizedInput,
         buffers: &mut AttentionBuffers,
     ) -> Vec<f32> {
         self.forward_tokenized_with_hook(input, buffers, &NoopLoraHook)
@@ -841,7 +885,7 @@ impl BertModel {
     /// Hook-aware forward pass for a pre-tokenized input; used by `CrossEncoderModel`.
     pub(crate) fn forward_tokenized_with_hook(
         &self,
-        input: &lattice_tokenizer::TokenizedInput,
+        input: &TokenizedInput,
         buffers: &mut AttentionBuffers,
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
@@ -1055,6 +1099,17 @@ impl BertModel {
         cu_seqlens: &[usize],
         lora: &dyn LoraHook,
     ) -> Vec<f32> {
+        self.packed_layers(input_ids, token_type_ids, cu_seqlens, lora)
+    }
+
+    fn packed_layers<P: PackedPass>(
+        &self,
+        input_ids: &[u32],
+        token_type_ids: &[u32],
+        cu_seqlens: &[usize],
+        pass: P,
+    ) -> P::Output {
+        let lora = pass.hook();
         let hidden_size = self.config.hidden_size;
         let intermediate_size = self.config.intermediate_size;
         let num_heads = self.config.num_attention_heads;
@@ -1077,7 +1132,7 @@ impl BertModel {
         // the config's position offset) for every sequence `b`, derived from
         // `cu_seqlens` rather than a uniform stride -- the one correctness-critical
         // detail carried over from the pre-#677 padded path's flattening. Callers
-        // (`encode_batch_packed`) are responsible for capping each sequence's real
+        // (`encode_packed_chunk`) are responsible for capping each sequence's real
         // length at `max_positions()` before building `cu_seqlens`/`input_ids`.
         for b in 0..batch {
             let start = cu_seqlens[b];
@@ -1169,6 +1224,15 @@ impl BertModel {
                 self.config.layer_norm_eps,
             );
 
+            let (total, used_intermediate) =
+                if pass.compact() && layer_idx + 1 == self.config.num_hidden_layers {
+                    cls_terminal::gather(&mut hidden, cu_seqlens, hidden_size);
+                    temp.truncate(hidden.len());
+                    (batch, batch * intermediate_size)
+                } else {
+                    (total, used_intermediate)
+                };
+
             let intermediate = &mut work[..used_intermediate];
             project(
                 copies.map(|layer| &layer.ffn_intermediate),
@@ -1223,7 +1287,7 @@ impl BertModel {
             );
         }
 
-        hidden
+        pass.finish(hidden)
     }
 
     /// Pre-#677 padded batched-encode pipeline, preserved as a test-only reference.
@@ -1629,7 +1693,12 @@ fn pool_hidden_states(
 
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-utils"))]
+mod tokenization_probe;
 
+mod cls_terminal;
+#[cfg(test)]
+mod cls_terminal_tests;
 #[cfg(test)]
 mod embedding_rows_tests;
 

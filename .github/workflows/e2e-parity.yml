@@ -1241,6 +1241,7 @@ jobs:
       - name: Run QuaRot Q4 composed golden gate
         if: ${{ !cancelled() }}
         env:
+          LATTICE_KV_F16: '0'
           LATTICE_Q4_COMPOSED_GATE_ENFORCE: '1'
           LATTICE_MODEL_DIR: ~/.lattice/models/qwen3.5-0.8b
           LATTICE_QUAROT_Q4_DIR: ${{ runner.temp }}/qwen3.5-0.8b-quarot-q4
@@ -1388,6 +1389,7 @@ jobs:
       - name: Run Q4 PPL regression gate
         if: ${{ !cancelled() && steps.generate-q4-artifact.outcome == 'success' }}
         env:
+          LATTICE_KV_F16: '0'
           LATTICE_PPL_Q4_DIR: ${{ runner.temp }}/qwen3.5-0.8b-q4
           LATTICE_PPL_TOKENIZER_DIR: ~/.lattice/models/qwen3.5-0.8b
           PPL_GATE_REPORT: ppl-gate-report.md

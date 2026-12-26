@@ -1,6 +1,8 @@
 use super::*;
 use crate::forward::metal_qwen35::ChatHistoryReasoning;
 
+pub(super) mod capture;
+
 // ---------------------------------------------------------------------------
 // Cross-turn KV prefix cache (#462)
 // ---------------------------------------------------------------------------
@@ -37,9 +39,9 @@ pub struct CachedChatCompletionOutput {
 /// storing checkpoints inside `MetalCrossTurnPrefixEntry` and pruning
 /// on every save via `checkpoint_survives_save`.
 #[derive(Debug, Clone)]
-pub(super) struct MetalGdnCheckpoint {
+pub(crate) struct MetalGdnCheckpoint {
     pub(super) len: usize,
-    pub(super) snapshot: crate::attention::gdn::GdnSnapshot,
+    pub(super) snapshot: capture::Snapshot,
 }
 
 /// Maximum sparse checkpoints retained per entry (#590). Each GDN
@@ -98,6 +100,9 @@ pub(super) struct MetalCrossTurnPrefixCache {
     /// How the prefix-cache chat entry points render past reasoning blocks. A
     /// setting, not cached state: dropping the entry or the scoring prefix keeps it.
     pub(super) history_reasoning: ChatHistoryReasoning,
+    /// Owned prompt checkpoints (ADR-118). They copy their KV rows, so the
+    /// clears above leave them alone; only an adapter change drops them.
+    pub(super) prompt_checkpoints: super::prompt_checkpoints::PromptCheckpointStore,
 }
 
 /// A prompt prefix prefilled once for several option-scoring prompts: its
@@ -421,7 +426,7 @@ impl MetalQwen35State {
                                  boundary"
                         ))
                     })?;
-                self.restore_gdn_states_checked(&checkpoint.snapshot)?;
+                checkpoint.snapshot.restore(self)?;
                 self.session.set_position(checkpoint_len);
                 Ok(Some(entry))
             }
@@ -446,6 +451,32 @@ impl MetalQwen35State {
         token_ids: &[u32],
         start_pos: usize,
         all_positions: bool,
+    ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
+        self.prefill_segment(token_ids, start_pos, all_positions, true)
+    }
+
+    /// A nonterminal checkpoint needs recurrent state, but its suffix supplies the logits.
+    pub(crate) fn forward_prefill_to_checkpoint(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        terminal: bool,
+    ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
+        let emit = terminal
+            || self.session.mtp.is_some()
+            || self.session.capture_final_hidden
+            || self.session.compact_topk != 0
+            || !matches!(self.session.compact_route, GpuTopkRoute::CpuFallback)
+            || self.lora.is_some();
+        self.prefill_segment(token_ids, start_pos, false, emit)
+    }
+
+    fn prefill_segment(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        all_positions: bool,
+        emit_last: bool,
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
         use lattice_inference_core::InferenceError;
 
@@ -490,39 +521,22 @@ impl MetalQwen35State {
         // MoE rejection applies unconditionally from here (#1448).
         self.reject_moe_batched("forward_prefill_from")?;
         let max_prefill = self.session.max_prefill;
-        if token_ids.len() <= max_prefill {
-            // Only/last chunk — its logits are always the caller's answer.
-            return Ok(self.forward_prefill_batched_chunk(
-                token_ids,
-                start_pos,
-                all_positions,
-                true,
-                false,
-            ));
-        }
-        if all_positions {
-            let mut all_logits = Vec::with_capacity(token_ids.len() * vocab);
-            let mut pos = start_pos;
+        let mut pos = start_pos;
+        if all_positions && token_ids.len() > max_prefill {
+            let mut logits = Vec::with_capacity(token_ids.len() * vocab);
             for chunk in token_ids.chunks(max_prefill) {
-                // Perplexity needs every chunk's per-position logits.
-                all_logits
-                    .extend(self.forward_prefill_batched_chunk(chunk, pos, true, true, false));
+                logits.extend(self.forward_prefill_batched_chunk(chunk, pos, true, true, false));
                 pos += chunk.len();
             }
-            Ok(all_logits)
-        } else {
-            let total = token_ids.len();
-            let mut last_logits = Vec::new();
-            let mut pos = start_pos;
-            for chunk in token_ids.chunks(max_prefill) {
-                // Only the LAST chunk's tail is ever kept — see
-                // forward_prefill_batched_chunk's doc comment (Experiment B).
-                let is_last = pos + chunk.len() == start_pos + total;
-                last_logits = self.forward_prefill_batched_chunk(chunk, pos, false, is_last, false);
-                pos += chunk.len();
-            }
-            Ok(last_logits)
+            return Ok(logits);
         }
+        let mut logits = Vec::new();
+        for chunk in token_ids.chunks(max_prefill) {
+            let emit = emit_last && pos + chunk.len() == start_pos + token_ids.len();
+            logits = self.forward_prefill_batched_chunk(chunk, pos, all_positions, emit, false);
+            pos += chunk.len();
+        }
+        Ok(logits)
     }
 
     /// Save `represented_token_ids` as the new cross-turn entry for
@@ -602,7 +616,7 @@ impl MetalQwen35State {
             {
                 checkpoints.push(MetalGdnCheckpoint {
                     len: old.generic.represented_len,
-                    snapshot: old.gdn_snapshot,
+                    snapshot: capture::Snapshot::Host(old.gdn_snapshot),
                 });
             }
         }

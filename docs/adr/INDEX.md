@@ -145,6 +145,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [105](ADR-105-lattice-lora.md)                                | lattice-lora, One Home for Adapter Format and Execution Contracts                                            | Proposed              | ADR-008, ADR-031, ADR-045, ADR-057, ADR-091, ADR-102, ADR-103                  |
 | [106](ADR-106-inkling2-loop-model.md)                         | Running Inkling 2 Mini, a looped mixture-of-experts text model, on the CPU                                   | Proposed (2026-11-23) | ADR-092, ADR-100, ADR-103                                                      |
 | [107](ADR-107-cpu-bf16-weight-store.md)                       | An opt-in bf16 weight store for the Qwen3.5 CPU path                                                         | Proposed (2026-11-26) | ADR-098                                                                        |
+| [118](ADR-118-prompt-fork-checkpoints.md)                     | Owned prompt checkpoints for repeated requests over one document                                             | Proposed (2026-12-20) | ADR-047, ADR-062, ADR-071, ADR-073, ADR-102                                    |
 | [122](ADR-122-mapped-bf16-weights.md)                         | Read-only BF16 weights for dense CPU inference                                                               | Proposed (2026-12-23) | ADR-107                                                                        |
 
 ## pretraining (ADR-108 to ADR-117)

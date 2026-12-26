@@ -70,9 +70,10 @@ use super::{
 };
 use super::{SpeculativeSession, SpeculativeTrace, VerifiedRound};
 use crate::forward::metal_qwen35::{
-    GpuTopkRoute, MetalQwen35State, SamplingRouteEnvironment, SamplingRoutePlan,
-    SpeculativeMetrics, apply_sampling_route_plan, mtp_route_active, plan_sampling_route,
-    sample_decode_traced, sample_from_candidates, sample_token, self_spec_route_active,
+    GpuTopkRoute, MetalGdnCheckpoint, MetalQwen35State, SamplingRouteEnvironment,
+    SamplingRoutePlan, SpeculativeMetrics, apply_sampling_route_plan, mtp_route_active,
+    plan_sampling_route, sample_decode_traced, sample_from_candidates, sample_token,
+    self_spec_route_active,
 };
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::stop_strings::earliest_stop_match;
@@ -235,7 +236,7 @@ pub(crate) struct QwenMetalSession<'state> {
     /// A prompt length inside the suffix at which prefill keeps a turn checkpoint.
     turn_checkpoint_at: Option<usize>,
     /// The owned state captured at that exact prompt boundary.
-    turn_checkpoint: Option<(usize, crate::attention::gdn::GdnSnapshot)>,
+    turn_checkpoint: Option<MetalGdnCheckpoint>,
     rng_state: u64,
     temperature: f32,
     ledger: PredictionLedger,
@@ -372,9 +373,15 @@ impl<'state> QwenMetalSession<'state> {
             ),
         )?;
 
-        if reset_state {
+        // A reset session restores the longest stored prompt checkpoint that is a
+        // strict prefix of the prompt (ADR-118) and prefills only the rest. The
+        // speculative routes were refused above, so no MTP request gets here.
+        let suffix_start = if reset_state {
             state.reset_state();
-        }
+            state.restore_prompt_checkpoint(&plan.prompt_ids)?
+        } else {
+            suffix_start
+        };
         let route_engaged = apply_sampling_route_plan(
             route,
             &mut state.session.compact_route,
@@ -412,9 +419,7 @@ impl<'state> QwenMetalSession<'state> {
         self
     }
 
-    pub(crate) fn take_turn_checkpoint(
-        &mut self,
-    ) -> Option<(usize, crate::attention::gdn::GdnSnapshot)> {
+    pub(crate) fn take_turn_checkpoint(&mut self) -> Option<MetalGdnCheckpoint> {
         self.turn_checkpoint.take()
     }
 
@@ -465,25 +470,22 @@ impl DecoderSession for QwenMetalSession<'_> {
                 prompt_len,
             ) {
                 Some(at) => {
-                    let head_logits = self.state.forward_prefill_from(
-                        &self.prompt_ids[start..at],
+                    let (logits, checkpoint) = self.state.prefill_with_turn_checkpoint(
+                        &self.prompt_ids[start..],
                         start,
-                        false,
+                        at,
                     )?;
-                    let snapshot =
-                        crate::speculative::MtpTargetVerifier::snapshot_gdn_states(&*self.state);
-                    self.turn_checkpoint = Some((at, snapshot));
-                    if at == prompt_len {
-                        head_logits
-                    } else {
-                        self.state
-                            .forward_prefill_from(&self.prompt_ids[at..], at, false)?
-                    }
+                    self.turn_checkpoint = Some(checkpoint);
+                    logits
                 }
                 None => self
                     .state
                     .forward_prefill_from(&self.prompt_ids[start..], start, false)?,
             }
+        } else if self.suffix_start > 0 {
+            let start = self.suffix_start;
+            self.state
+                .forward_prefill_from(&self.prompt_ids[start..], start, false)?
         } else {
             self.state.try_forward_prefill(&self.prompt_ids)?
         };

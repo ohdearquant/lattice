@@ -16,6 +16,31 @@ impl MetalQwen35State {
         prof: &mut StepProfile,
         profiling: bool,
     ) -> usize {
+        self.encode_gdn_layer_split(
+            enc,
+            compact_idx,
+            linear_idx,
+            layer_idx,
+            cfg,
+            prof,
+            profiling,
+            std::convert::identity,
+        )
+        .1
+    }
+
+    /// Only the decode profile replaces the encoder at the two projection boundaries.
+    pub(in super::super) fn encode_gdn_layer_split<'a>(
+        &mut self,
+        mut enc: &'a ComputeCommandEncoderRef,
+        compact_idx: usize,
+        linear_idx: usize,
+        layer_idx: usize,
+        cfg: &Qwen35Config,
+        prof: &mut StepProfile,
+        profiling: bool,
+        mut split: impl FnMut(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
+    ) -> (&'a ComputeCommandEncoderRef, usize) {
         let hidden = cfg.hidden_size;
         let (
             w_in_proj_qkvz,
@@ -103,6 +128,7 @@ impl MetalQwen35State {
             "in_proj_z",
         );
         // in_proj_b and in_proj_a: rejected at load time (consumed inside fused kernels).
+        enc = split(enc);
 
         // Conv1d + SiLU (GPU)
         // SAFETY: Encoder commands reference live Metal buffers owned by
@@ -265,6 +291,7 @@ impl MetalQwen35State {
         if let Some(t0) = gdn_t0 {
             prof.gdn_recurrence_ns += t0.elapsed().as_nanos();
         }
+        enc = split(enc);
 
         // Output projection — reads norm output from Z portion of fused buffer.
         // SAFETY: w_out_proj and gdn_qkvz are live for this command buffer;
@@ -299,6 +326,6 @@ impl MetalQwen35State {
             "out_proj",
         );
 
-        1 // one GDN GPU dispatch per layer
+        (enc, 1) // one GDN recurrence per layer
     }
 }

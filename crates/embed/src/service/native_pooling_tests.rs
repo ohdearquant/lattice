@@ -41,6 +41,7 @@ fn service_from_checkpoint(
     directory: &Path,
     model: EmbeddingModel,
     expected_name: &str,
+    calls: Arc<Mutex<Vec<usize>>>,
 ) -> NativeEmbeddingService {
     let service = NativeEmbeddingService::with_model(model);
     let mut acquisitions = 0usize;
@@ -57,6 +58,16 @@ fn service_from_checkpoint(
     )
     .expect("load the actual checkpoint through native model selection");
     assert_eq!(acquisitions, 1);
+    let LoadedModel::Bert { model, identity } = loaded else {
+        panic!("expected a BERT fixture");
+    };
+    let model = Arc::into_inner(model)
+        .expect("the fixture has a single owner")
+        .with_tokenization_trace(calls);
+    let loaded = LoadedModel::Bert {
+        model: Arc::new(model),
+        identity,
+    };
     assert!(service.model.set(Ok(loaded)).is_ok());
     service
 }
@@ -68,7 +79,8 @@ async fn checked_model_vectors(
     expected_pooling: BertPooling,
     opposite_pooling: BertPooling,
 ) {
-    let service = service_from_checkpoint(directory, model, name);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let service = service_from_checkpoint(directory, model, name, Arc::clone(&calls));
     let mut reference = BertModel::from_directory(directory).expect("independent BERT load");
     reference.set_pooling(expected_pooling);
     let mut opposite = BertModel::from_directory(directory).expect("opposite BERT load");
@@ -107,6 +119,26 @@ async fn checked_model_vectors(
         .await
         .expect("native unequal-length batch embedding");
     assert_eq!(batch.len(), INPUTS.len());
+    let ordinary = std::mem::take(&mut *calls.lock().unwrap());
+    assert_eq!(ordinary, [1, 1, 1, INPUTS.len()]);
+    let report = service
+        .embed_with_report(&inputs, model, EmbeddingRole::Generic)
+        .await
+        .unwrap();
+    assert_eq!(*calls.lock().unwrap(), [INPUTS.len()]);
+    assert_eq!(
+        report.token_counts,
+        [3, 4, 5].map(|n| TokenCount::new(n, n))
+    );
+    assert_eq!(report.embeddings.len(), batch.len());
+    for (reported, plain) in report.embeddings.iter().zip(&batch) {
+        assert!(
+            reported
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(plain.iter().map(|v| v.to_bits()))
+        );
+    }
     for (index, actual) in batch.iter().enumerate() {
         assert_close(actual, &references[index], "native batch row");
         assert_close(actual, &singles[index], "native batch versus single");

@@ -81,6 +81,62 @@ fn with_each_hollow_session(check: impl Fn(&str, StandaloneCpuSession<'_>)) {
 }
 
 #[test]
+fn untied_projection_uses_the_output_head_or_refuses_row_q8() {
+    use crate::forward::cpu_q8::{generate_q8, quantize_from_model};
+    use crate::forward::neon_forward::{generate_q8_neon, quantize_model};
+    use crate::model::qwen35::{AttentionWeights, test_support::tiny_zero_model};
+
+    let mut model = tiny_zero_model();
+    let cfg = &model.config;
+    let h = cfg.hidden_size;
+    // The packers require one head's norm, while the zero fixture stores all heads.
+    for (attention, _) in &mut model.weights.layers {
+        if let AttentionWeights::Linear(gdn) = attention {
+            gdn.norm_weight.truncate(cfg.linear_value_head_dim);
+        }
+    }
+    let mut table = vec![0.0; cfg.vocab_size * h];
+    table[h..2 * h].fill(1.0);
+    model.weights.embed_tokens = table.clone().into();
+    let mut options = GenerateConfig::default();
+    options.temperature = 0.0;
+    options.max_new_tokens = 1;
+    let row = quantize_from_model(&model).unwrap();
+    assert_eq!(model.generate("a", &options).unwrap().token_ids, [1]);
+
+    // Moving the only nonzero row from "a" to "b" must flip the greedy choice.
+    table.rotate_right(h);
+    model.weights.lm_head = Some(table.into());
+    model.config.tie_word_embeddings = false;
+    let cfg = &model.config;
+    let tok = &model.tokenizer;
+    let rope = &model.rope;
+    assert_eq!(model.generate("a", &options).unwrap().token_ids, [2]);
+    let packed = quantize_model(&model.weights, cfg).unwrap();
+    let out = generate_q8_neon(&packed, cfg, tok, rope, "a", &options).unwrap();
+    assert_eq!(out.token_ids, [2]);
+    assert!(matches!(
+        quantize_from_model(&model),
+        Err(InferenceError::UnsupportedModel(_))
+    ));
+    assert!(matches!(
+        generate_q8(&row, cfg, tok, rope, "a", &options),
+        Err(InferenceError::UnsupportedModel(_))
+    ));
+    options.max_new_tokens = 0;
+    let out = generate_q8(&row, cfg, tok, rope, "a", &options).unwrap();
+    assert!(out.token_ids.is_empty());
+
+    // Conversion must fail before the first layer is inspected.
+    model.weights.layers[0].1.input_layernorm.clear();
+    model.weights.lm_head = None;
+    assert!(matches!(
+        quantize_from_model(&model),
+        Err(InferenceError::UnsupportedModel(_))
+    ));
+}
+
+#[test]
 fn session_declares_none_of_the_optional_controls() {
     with_each_hollow_session(|name, session| {
         let caps = session.capabilities();
