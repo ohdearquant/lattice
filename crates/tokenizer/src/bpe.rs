@@ -21,6 +21,7 @@ use unicode_normalization_alignments::{UnicodeNormalization, is_nfc};
 
 mod declared_split;
 pub(crate) mod merge;
+mod tiktoken;
 use declared_split::DeclaredSplit;
 
 pub(crate) const DEFAULT_BPE_CACHE_CAPACITY: usize = 8_192;
@@ -71,7 +72,8 @@ struct BpeInner {
     vocab: HashMap<String, u32>,
     id_to_token: Vec<String>,
     vocab_size: usize,
-    merges: merge::Ranks,
+    // Some(empty) is an explicit empty merge list. None ranks joined bytes by token id.
+    merges: Option<merge::Ranks>,
     byte_encoder: Vec<char>,
     special_tokens: HashMap<String, u32>,
     special_tokens_sorted: Vec<String>,
@@ -378,6 +380,14 @@ impl BpeTokenizer {
         merges: Vec<(String, String)>,
         options: BpeOptions<'_>,
     ) -> Result<Self, InferenceError> {
+        Self::from_vocab_with_ranks(vocab, Some(merges), options)
+    }
+
+    fn from_vocab_with_ranks(
+        vocab: HashMap<String, u32>,
+        merges: Option<Vec<(String, String)>>,
+        options: BpeOptions<'_>,
+    ) -> Result<Self, InferenceError> {
         let BpeOptions {
             added_tokens,
             rendered_added,
@@ -404,7 +414,7 @@ impl BpeTokenizer {
             .copied()
             .filter(|id| !added_render.contains_key(id))
             .collect();
-        let merge_ranks = merge::build_ranks(merges);
+        let merge_ranks = merges.map(merge::build_ranks);
 
         let mut special_tokens = added_tokens;
         // A zero-length special token would match at every position
@@ -447,21 +457,22 @@ impl BpeTokenizer {
             })?;
             vocab_size = vocab_size.max(bound);
         }
-        for name in [
-            "<|endoftext|>",
-            "<|im_start|>",
-            "<|im_end|>",
-            "<pad>",
-            "<|pad|>",
-            "<bos>",
-            "<eos>",
-            "<unk>",
-        ] {
-            if let Some(&id) = vocab.get(name) {
-                special_tokens.entry(name.to_string()).or_insert(id);
+        if merge_ranks.is_some() {
+            for name in [
+                "<|endoftext|>",
+                "<|im_start|>",
+                "<|im_end|>",
+                "<pad>",
+                "<|pad|>",
+                "<bos>",
+                "<eos>",
+                "<unk>",
+            ] {
+                if let Some(&id) = vocab.get(name) {
+                    special_tokens.entry(name.to_string()).or_insert(id);
+                }
             }
         }
-
         let pad_id = known_special_id(&vocab, &["<|pad|>", "<pad>", "[PAD]"])
             .or_else(|| known_special_id(&special_tokens, &["<|pad|>", "<pad>"]))
             .or_else(|| known_special_id(&vocab, &["<|endoftext|>", "</s>"]))
@@ -739,6 +750,13 @@ impl BpeTokenizer {
                 let mut table = vec![false; len];
                 let mut bytes = Vec::new();
                 for (id, boundary) in table.iter_mut().enumerate() {
+                    // Every rank is byte encoded and no added id can mask it.
+                    if self.inner.merges.is_none()
+                        && let Some(token) = self.inner.id_to_token.get(id)
+                    {
+                        *boundary = token.contains(self.inner.byte_encoder[b'\n' as usize]);
+                        continue;
+                    }
                     bytes.clear();
                     if self.append_token_bytes(id as u32, &byte_decoder, &mut bytes) {
                         *boundary = bytes.contains(&b'\n');
@@ -893,7 +911,14 @@ impl BpeTokenizer {
     /// The ids of one already-split piece, with no further splitting.
     pub(crate) fn encode_piece(&self, piece: &str) -> Vec<u32> {
         let mut ids = Vec::new();
-        self.encode_piece_to_ids(&self.byte_encode(piece), &mut ids);
+        let encoded = self.byte_encode(piece);
+        if self.inner.merges.is_none()
+            && let Some(&id) = self.inner.vocab.get(&encoded)
+        {
+            ids.push(id);
+        } else {
+            self.encode_piece_to_ids(&encoded, &mut ids);
+        }
         ids
     }
 
@@ -1113,9 +1138,8 @@ impl BpeTokenizer {
     }
 
     fn encode_piece_to_ids(&self, encoded: &str, out: &mut Vec<u32>) {
-        let merged = merge::apply(&self.inner.merges, encoded.chars().map(|ch| ch.to_string()));
-        for token in merged {
-            if let Some(&id) = self.inner.vocab.get(token.as_str()) {
+        for token in merge::encoded(encoded, self.inner.merges.as_ref(), &self.inner.vocab) {
+            if let Some(&id) = self.inner.vocab.get(token) {
                 out.push(id);
                 continue;
             }
@@ -1161,7 +1185,11 @@ impl Tokenizer for BpeTokenizer {
         let mut settings = base_settings(
             self.max_seq_len,
             self.inner.id_to_token.len(),
-            "bpe-single-v3",
+            if self.inner.merges.is_none() {
+                "qwen4-tiktoken-v1"
+            } else {
+                "bpe-single-v3"
+            },
         );
         settings.extend([
             ("ignore_merges".into(), V::Boolean(self.inner.ignore_merges)),
