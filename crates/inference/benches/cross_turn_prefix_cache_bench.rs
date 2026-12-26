@@ -38,6 +38,10 @@
 //! out; `calls` and `base_calls` on the line give how many were counted. The
 //! run refuses when a reply adds other than its own tokens to the prefill.
 //!
+//! `cross_turn_cold_reasoning_frame` times a cold request up to its first token
+//! when the rendered prompt goes on after the assistant opener, here with the
+//! empty reasoning block. The chat calls above end their prompt at the opener.
+//!
 //! Requires a real Qwen3.5 model at `~/.lattice/models/qwen3.5-0.8b/`
 //! (config.json + safetensors + tokenizer.json). A missing or unloadable model
 //! panics: a run that measured nothing must not read as a pass.
@@ -775,6 +779,74 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
     }
 }
 
+/// A first request as a chat client renders it with reasoning off: the empty
+/// reasoning block follows the assistant opener, so the prompt runs on past the
+/// turn checkpoint and is prefilled in two segments.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn closed_reasoning_prompt() -> String {
+    format!(
+        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
+         <|im_start|>user\n{}<|im_end|>\n\
+         <|im_start|>assistant\n<think>\n\n</think>\n\n",
+        USER_TURNS[0]
+    )
+}
+
+/// Times a cold request whose prompt continues after the assistant opener, up
+/// to its first token.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn bench_cold_reasoning_frame(
+    c: &mut Criterion,
+    state: &mut MetalQwen35State,
+    tokenizer: &BpeTokenizer,
+) {
+    let gen_cfg = bench_gen_cfg(1);
+    let slot_id = CrossTurnSlotId::DEFAULT;
+    let prompt = closed_reasoning_prompt();
+    let prompt_tokens = std::cell::Cell::new(None::<usize>);
+
+    let mut group = c.benchmark_group("cross_turn_cold_reasoning_frame");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    group.sample_size(20);
+    let state_cell = std::cell::RefCell::new(state);
+    group.bench_function("first_token", |b| {
+        b.iter_batched(
+            || {
+                let mut state = state_cell.borrow_mut();
+                state.reset_state();
+                state.clear_cross_turn_prefix_cache();
+            },
+            |()| {
+                let out = state_cell
+                    .borrow_mut()
+                    .generate_streaming_with_prefix_cache(
+                        slot_id,
+                        &prompt,
+                        tokenizer,
+                        &gen_cfg,
+                        |_delta, _id| true,
+                    )
+                    .expect("cold request must succeed");
+                require_arm(
+                    "first_token",
+                    out.cache.mode,
+                    PrefixReuseMode::FullRefill,
+                    out.output.generated_tokens,
+                );
+                prompt_tokens.set(Some(out.cache.prompt_tokens));
+                out
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+
+    if let Some(prompt) = prompt_tokens.get() {
+        println!("TOKENS cross_turn_cold_reasoning_frame/first_token prompt={prompt}");
+    }
+}
+
 fn bench_cross_turn_prefix_cache(c: &mut Criterion) {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
@@ -798,6 +870,7 @@ fn bench_cross_turn_prefix_cache(c: &mut Criterion) {
         bench_long_reply(c, &mut state, &tokenizer, 64);
         bench_long_reply(c, &mut state, &tokenizer, 256);
         bench_fixed_reply(c, &mut state, &tokenizer);
+        bench_cold_reasoning_frame(c, &mut state, &tokenizer);
     }
 }
 
