@@ -515,7 +515,11 @@ fn each_bad_volume_is_refused() -> io::Result<()> {
                 supported: false,
                 ..good
             },
-            "not a supported local filesystem",
+            if cfg!(target_os = "macos") {
+                "not a local APFS volume"
+            } else {
+                "not ext4, XFS or Btrfs"
+            },
         ),
         (
             Traits {

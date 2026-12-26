@@ -95,19 +95,26 @@ impl DeciderServing {
         }
         let config = load_decider_config(checkpoint_dir)?;
         let path = checkpoint_dir.join("tokenizer.json");
+        let tokenizer = load_tokenizer(&path).map_err(|error| {
+            SystemOneError::Refused(format!("could not load {}: {error}", path.display()))
+        })?;
+        Self::with_tokenizer(config, tokenizer).map(Some)
+    }
+
+    /// Resolve the labels of a config and a tokenizer that are already read.
+    pub(crate) fn with_tokenizer(
+        config: DeciderConfig,
+        tokenizer: BpeTokenizer,
+    ) -> Result<Self, SystemOneError> {
         // The window only bounds truncation: batch encodes pad to their own
         // length, and the request body limit bounds the input.
-        let tokenizer = load_tokenizer(&path)
-            .map_err(|error| {
-                SystemOneError::Refused(format!("could not load {}: {error}", path.display()))
-            })?
-            .with_max_seq_len(usize::MAX);
+        let tokenizer = tokenizer.with_max_seq_len(usize::MAX);
         let labels = resolve_labels(&tokenizer, config.max_options)?;
         eprintln!(
             "[systemone] temperature={} from decider_config.json",
             config.temperature
         );
-        Ok(Some(Self::from_parts(Arc::new(tokenizer), labels, config)))
+        Ok(Self::from_parts(Arc::new(tokenizer), labels, config))
     }
 
     /// The response `model` string, `decider-<version>`.

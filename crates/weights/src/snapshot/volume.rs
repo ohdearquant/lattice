@@ -6,6 +6,12 @@ use std::io;
 /// Room left free beyond the copy itself, for directories, extents and other writers.
 const HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
 
+const WRONG_KIND: &str = if cfg!(target_os = "macos") {
+    "it is not a local APFS volume"
+} else {
+    "it is not ext4, XFS or Btrfs; tmpfs and a container's overlay are not supported"
+};
+
 pub(super) struct Space {
     pub(super) unit: u64,
     pub(super) free: u64,
@@ -26,7 +32,7 @@ pub(super) fn admit(traits: Traits) -> io::Result<()> {
     let why = match traits {
         Traits {
             supported: false, ..
-        } => "it is not a supported local filesystem",
+        } => WRONG_KIND,
         Traits {
             read_only: true, ..
         } => "it is read-only",
