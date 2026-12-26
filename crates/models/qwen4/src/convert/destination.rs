@@ -52,6 +52,34 @@ pub(super) struct Destination {
 }
 
 impl Destination {
+    // Scoring must never resume a conversion or create any files.
+    #[cfg(test)]
+    pub(super) fn published(root: &Path, config: &[u8]) -> Result<Self, InferenceError> {
+        let work = root.join(".qwen4");
+        let lock = work.join("khq4-v2.lock");
+        if !exists(root, true)?
+            || !exists(&work, true)?
+            || !exists(&lock, false)?
+            || !exists(&root.join(INDEX), false)?
+        {
+            return Err(InvalidInput(format!(
+                "incomplete conversion at {}",
+                root.display()
+            )));
+        }
+        let handle = File::open(lock)?;
+        handle
+            .try_lock_shared()
+            .map_err(|e| InvalidInput(format!("cannot lock {}: {e}", root.display())))?;
+        verify(&root.join("config.json"), config)?;
+        Ok(Self {
+            root: root.to_owned(),
+            work,
+            published: true,
+            _lock: handle,
+        })
+    }
+
     pub(super) fn open(root: &Path, config: &[u8]) -> Result<Self, InferenceError> {
         if !exists(root, true)? {
             fs::create_dir_all(root)?;

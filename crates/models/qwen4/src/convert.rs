@@ -1,5 +1,7 @@
 //! Convert a local Qwen4 checkpoint without materialising its tensors or keeping shards mapped.
 
+#[cfg(test)]
+pub(crate) mod checked;
 mod destination;
 
 use std::collections::BTreeMap;
@@ -204,6 +206,14 @@ fn shards(
 /// Refuses unclaimed, missing, misplaced or mismatched tensors, non-finite values,
 /// incompatible previous output and I/O failures. The final index is published last.
 pub fn convert_q4(input: &Path, output: &Path) -> Result<ConversionReport, InferenceError> {
+    process(input, output, Destination::open).map(|(report, _)| report)
+}
+
+fn process(
+    input: &Path,
+    output: &Path,
+    open: impl FnOnce(&Path, &[u8]) -> Result<Destination, InferenceError>,
+) -> Result<(ConversionReport, Vec<Entry>), InferenceError> {
     let config = read_config_json_bounded(&input.join("config.json"), "Qwen4 config")?;
     let specs = expected_tensors(&Qwen4Config::from_json(&config)?);
     let mut entries = Vec::with_capacity(specs.len());
@@ -213,7 +223,7 @@ pub fn convert_q4(input: &Path, output: &Path) -> Result<ConversionReport, Infer
             "input and output directories must differ".into(),
         ));
     }
-    let dest = Destination::open(output, config.as_bytes())?;
+    let dest = open(output, config.as_bytes())?;
     let mut report = ConversionReport::default();
     let mut buffer = vec![0; WINDOW];
     for (shard, specs) in groups {
@@ -259,7 +269,7 @@ pub fn convert_q4(input: &Path, output: &Path) -> Result<ConversionReport, Infer
     }
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     dest.finish(&entries)?;
-    Ok(report)
+    Ok((report, entries))
 }
 
 #[cfg(test)]

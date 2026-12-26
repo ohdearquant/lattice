@@ -27,15 +27,19 @@ impl Linear {
 
     pub(super) fn apply(&self, input: &[f32]) -> Vec<f32> {
         let mut output = vec![0.0; self.outputs];
+        self.apply_into(input, &mut output);
+        output
+    }
+
+    pub(super) fn apply_into(&self, input: &[f32], output: &mut [f32]) {
         self.weight.matmul_bt(
             input,
-            &mut output,
+            output,
             1,
             self.inputs,
             self.outputs,
             &mut Bf16MatmulScratch::default(),
         );
-        output
     }
 }
 
