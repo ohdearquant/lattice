@@ -1,0 +1,467 @@
+//! One step of a mixture-of-experts layer: choose experts, run them from their 4-bit matrices and
+//! add their weighted outputs.
+//!
+//! A step takes the same number of dispatches however many experts are chosen, and the CPU does
+//! not wait between them. The kernels are in [`msl::EXPERTS`](crate::msl::EXPERTS).
+//!
+//! The matrices of an expert are found through a slot. While all experts are in memory, the slot
+//! of an expert is its id. An expert without a slot is never replaced by another one: the output
+//! becomes NaN, and the route read back after the step says which expert was missing.
+
+use lattice_inference_core::InferenceError;
+use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
+
+use crate::q4::{
+    Q4_THREADS, check_aligned, check_range, check_words, invalid, q4_matrix_bytes, q4_pipeline,
+};
+use crate::{bind, make_pipeline, scalar, upload_bytes};
+
+/// Most experts a router can score.
+pub const MAX_EXPERTS: usize = 1024;
+/// Most experts one token can use.
+pub const MAX_CHOSEN: usize = 16;
+const NO_SLOT: u32 = u32::MAX;
+const ROUTE_THREADS: u64 = 256;
+const GATE_THREADS: u64 = 32;
+
+fn words(device: &Device, label: &str, values: &[u32]) -> Result<Buffer, InferenceError> {
+    let bytes: &[u8] = bytemuck::cast_slice(values);
+    upload_bytes(device, bytes.len(), label, [Ok(bytes)]).map_err(InferenceError::Inference)
+}
+
+/// One matrix for each slot, a fixed distance apart.
+#[derive(Debug, Clone)]
+pub struct SlotMatrices {
+    /// The buffer that holds them.
+    pub buffer: Buffer,
+    /// Byte offset of the matrix of slot 0.
+    pub offset: u64,
+    /// Bytes from the matrix of one slot to that of the next.
+    pub stride: u64,
+}
+
+/// The 4-bit matrices of the experts that are in memory.
+///
+/// An expert maps `x` to `down * (silu(gate * x) * (up * x))`.
+#[derive(Debug, Clone)]
+pub struct ExpertBank {
+    gate: SlotMatrices,
+    up: SlotMatrices,
+    down: SlotMatrices,
+    hidden: u32,
+    width: u32,
+    slots: usize,
+}
+
+impl ExpertBank {
+    /// `gate` and `up` hold matrices of `width` rows and `hidden` columns, `down` holds matrices of
+    /// `hidden` rows and `width` columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no slot, if a side is not a multiple of the block size, if an
+    /// offset or a stride is not a multiple of 4, if slots overlap, or if a matrix does not lie in
+    /// its buffer.
+    pub fn new(
+        [hidden, width]: [usize; 2],
+        slots: usize,
+        gate: SlotMatrices,
+        up: SlotMatrices,
+        down: SlotMatrices,
+    ) -> Result<Self, InferenceError> {
+        let last = (slots as u64)
+            .checked_sub(1)
+            .ok_or_else(|| invalid("an expert bank needs at least one slot".into()))?;
+        for (name, matrices, rows, columns) in [
+            ("expert gate", &gate, width, hidden),
+            ("expert up", &up, width, hidden),
+            ("expert down", &down, hidden, width),
+        ] {
+            let bytes = q4_matrix_bytes(rows, columns)?;
+            check_aligned(name, matrices.offset)?;
+            check_aligned(name, matrices.stride)?;
+            if last > 0 && matrices.stride < bytes {
+                return Err(invalid(format!(
+                    "{name}: slots {} bytes apart overlap, a matrix has {bytes} bytes",
+                    matrices.stride
+                )));
+            }
+            let start = last
+                .checked_mul(matrices.stride)
+                .and_then(|distance| distance.checked_add(matrices.offset))
+                .ok_or_else(|| invalid(format!("{name}: the offset of slot {last} overflows")))?;
+            check_range(name, &matrices.buffer, matrices.offset, bytes)?;
+            check_range(name, &matrices.buffer, start, bytes)?;
+        }
+        Ok(Self {
+            gate,
+            up,
+            down,
+            hidden: hidden as u32,
+            width: width as u32,
+            slots,
+        })
+    }
+}
+
+/// A layer that chooses experts for each token.
+#[derive(Debug)]
+pub struct ExpertLayer {
+    bank: ExpertBank,
+    router: Buffer,
+    slots: Buffer,
+    params: RouteParams,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::NoUninit)]
+struct RouteParams {
+    hidden: u32,
+    experts: u32,
+    chosen: u32,
+}
+
+impl ExpertLayer {
+    /// `router` holds one row of `hidden` f32 values for each of the `experts` experts, of which
+    /// `chosen` run for each token. The first experts take the slots of `bank` in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a count is out of range, if `router` is too short, or if the slot table
+    /// cannot be allocated.
+    pub fn new(
+        device: &Device,
+        bank: ExpertBank,
+        router: &Buffer,
+        experts: usize,
+        chosen: usize,
+    ) -> Result<Self, InferenceError> {
+        if experts > MAX_EXPERTS || chosen == 0 || chosen > MAX_CHOSEN.min(experts) {
+            return Err(invalid(format!(
+                "cannot choose {chosen} of {experts} experts: the limits are {MAX_CHOSEN} of {MAX_EXPERTS}"
+            )));
+        }
+        if bank.slots > experts {
+            return Err(invalid(format!(
+                "{} slots are more than the {experts} experts",
+                bank.slots
+            )));
+        }
+        check_words("expert router", router, experts * bank.hidden as usize)?;
+        let table: Vec<u32> = (0..experts)
+            .map(|id| if id < bank.slots { id as u32 } else { NO_SLOT })
+            .collect();
+        Ok(Self {
+            router: router.clone(),
+            slots: words(device, "expert slots", &table)?,
+            params: RouteParams {
+                hidden: bank.hidden,
+                experts: experts as u32,
+                chosen: chosen as u32,
+            },
+            bank,
+        })
+    }
+
+    /// Record where the matrices of `expert` are, or that they are not in memory.
+    ///
+    /// Call it only while no submitted step uses this layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the expert or the slot does not exist.
+    pub fn set_slot(&mut self, expert: usize, slot: Option<usize>) -> Result<(), InferenceError> {
+        let (experts, slots) = (self.params.experts as usize, self.bank.slots);
+        if expert >= experts || slot.is_some_and(|slot| slot >= slots) {
+            return Err(invalid(format!(
+                "expert {expert} cannot take slot {slot:?}: there are {experts} experts and {slots} slots"
+            )));
+        }
+        let value = slot.map_or(NO_SLOT, |slot| slot as u32);
+        // SAFETY: the table was allocated with one initialized u32 for each expert and `expert` is
+        // below their number. The caller keeps the GPU off the table during this call.
+        unsafe { self.slots.contents().cast::<u32>().add(expert).write(value) };
+        Ok(())
+    }
+}
+
+/// An expert that runs for every token, weighted by `sigmoid(gate * x)`.
+#[derive(Debug)]
+pub struct GatedExpert {
+    bank: ExpertBank,
+    gate: Buffer,
+}
+
+impl GatedExpert {
+    /// The expert in slot 0 of `bank`. `gate` holds `hidden` f32 values.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `gate` is too short.
+    pub fn new(bank: ExpertBank, gate: &Buffer) -> Result<Self, InferenceError> {
+        check_words("expert gate", gate, bank.hidden as usize)?;
+        Ok(Self {
+            bank,
+            gate: gate.clone(),
+        })
+    }
+}
+
+/// An expert chosen for a token.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChosenExpert {
+    /// Expert id.
+    pub id: usize,
+    /// Factor of its output.
+    pub weight: f32,
+    /// Where its matrices were read, or `None` if they were not in memory.
+    pub slot: Option<usize>,
+}
+
+/// The experts chosen by one step, written by the GPU.
+#[derive(Debug)]
+pub struct ExpertRoute {
+    buffer: Buffer,
+    chosen: usize,
+}
+
+impl ExpertRoute {
+    /// Room for `chosen` experts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the count is out of range or the buffer cannot be allocated.
+    pub fn new(device: &Device, chosen: usize) -> Result<Self, InferenceError> {
+        if chosen == 0 || chosen > MAX_CHOSEN {
+            return Err(invalid(format!(
+                "a route holds 1 to {MAX_CHOSEN} experts, not {chosen}"
+            )));
+        }
+        Ok(Self {
+            buffer: words(device, "expert route", &vec![0; 3 * chosen + 1])?,
+            chosen,
+        })
+    }
+
+    /// The chosen experts, best first. Call it after the step has completed.
+    pub fn read(&self) -> Vec<ChosenExpert> {
+        // SAFETY: the buffer was allocated with 3 * chosen + 1 initialized u32 values, and the
+        // caller waits for the command that writes them.
+        let words = unsafe {
+            std::slice::from_raw_parts(self.buffer.contents().cast::<u32>(), 3 * self.chosen)
+        };
+        (0..self.chosen)
+            .map(|rank| ChosenExpert {
+                id: words[rank] as usize,
+                weight: f32::from_bits(words[self.chosen + rank]),
+                slot: match words[2 * self.chosen + rank] {
+                    NO_SLOT => None,
+                    slot => Some(slot as usize),
+                },
+            })
+            .collect()
+    }
+
+    /// How many chosen experts were not in memory. If it is not zero, the output of the step is not
+    /// valid. Call it after the step has completed.
+    pub fn missing(&self) -> usize {
+        // SAFETY: as in `read`; this is the last of the 3 * chosen + 1 values.
+        unsafe {
+            self.buffer
+                .contents()
+                .cast::<u32>()
+                .add(3 * self.chosen)
+                .read() as usize
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct ExpertParams {
+    gate_stride: u64,
+    up_stride: u64,
+    down_stride: u64,
+    hidden: u32,
+    width: u32,
+    chosen: u32,
+    add: u32,
+}
+
+/// What a step does with the values already in its output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertOutput {
+    /// Replace them.
+    Replace,
+    /// Add to them.
+    Add,
+}
+
+/// The vectors of a step. `inner` is scratch space.
+#[derive(Clone, Copy)]
+pub struct ExpertVectors<'a> {
+    /// `hidden` f32 values.
+    pub input: &'a Buffer,
+    /// Room for `chosen * width` f32 values.
+    pub inner: &'a Buffer,
+    /// Room for `hidden` f32 values.
+    pub output: &'a Buffer,
+}
+
+impl ExpertVectors<'_> {
+    fn check(
+        &self,
+        bank: &ExpertBank,
+        route: &ExpertRoute,
+        chosen: usize,
+    ) -> Result<(), InferenceError> {
+        if route.chosen != chosen {
+            return Err(invalid(format!(
+                "the route has room for {} experts, the step chooses {chosen}",
+                route.chosen
+            )));
+        }
+        check_words("expert input", self.input, bank.hidden as usize)?;
+        check_words("expert scratch", self.inner, chosen * bank.width as usize)?;
+        check_words("expert output", self.output, bank.hidden as usize)
+    }
+}
+
+/// The kernels of a step.
+pub struct ExpertKernels {
+    route: ComputePipelineState,
+    gate: ComputePipelineState,
+    first: ComputePipelineState,
+    second: ComputePipelineState,
+}
+
+impl ExpertKernels {
+    /// Build the kernels from a library that contains [`msl::GEMV_Q4`](crate::msl::GEMV_Q4)
+    /// followed by [`msl::EXPERTS`](crate::msl::EXPERTS).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the library lacks a kernel or the device cannot run it.
+    pub fn new(
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        let gate = make_pipeline(device, library, "expert_gate", GATE_THREADS, runtime)?;
+        if gate.thread_execution_width() != GATE_THREADS {
+            return Err(runtime(format!(
+                "expert_gate needs simdgroups of {GATE_THREADS} lanes"
+            )));
+        }
+        Ok(Self {
+            route: make_pipeline(device, library, "expert_route", ROUTE_THREADS, runtime)?,
+            gate,
+            first: q4_pipeline(device, library, "expert_first_q4", runtime)?,
+            second: q4_pipeline(device, library, "expert_second_q4", runtime)?,
+        })
+    }
+
+    /// Encode one step of `layer`: three dispatches. `route` receives the chosen experts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, encoding nothing, if a buffer is too short or `route` has room for another
+    /// number of experts than the layer chooses.
+    pub fn encode_layer(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        layer: &ExpertLayer,
+        route: &ExpertRoute,
+        vectors: ExpertVectors<'_>,
+        output: ExpertOutput,
+    ) -> Result<(), InferenceError> {
+        vectors.check(&layer.bank, route, layer.params.chosen as usize)?;
+        self.dispatch_route(enc, layer, vectors.input, route);
+        self.dispatch_products(enc, &layer.bank, route, vectors, output);
+        Ok(())
+    }
+
+    /// Encode an expert that always runs: three dispatches. `route` receives its weight.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, encoding nothing, if a buffer is too short or `route` does not have room
+    /// for exactly one expert.
+    pub fn encode_gated(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        expert: &GatedExpert,
+        route: &ExpertRoute,
+        vectors: ExpertVectors<'_>,
+        output: ExpertOutput,
+    ) -> Result<(), InferenceError> {
+        vectors.check(&expert.bank, route, 1)?;
+        enc.set_compute_pipeline_state(&self.gate);
+        bind(enc, 0, vectors.input);
+        bind(enc, 1, &expert.gate);
+        bind(enc, 2, &route.buffer);
+        scalar(enc, 3, &expert.bank.hidden);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(GATE_THREADS, 1, 1));
+        self.dispatch_products(enc, &expert.bank, route, vectors, output);
+        Ok(())
+    }
+
+    fn dispatch_route(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        layer: &ExpertLayer,
+        input: &Buffer,
+        route: &ExpertRoute,
+    ) {
+        enc.set_compute_pipeline_state(&self.route);
+        bind(enc, 0, input);
+        bind(enc, 1, &layer.router);
+        bind(enc, 2, &layer.slots);
+        bind(enc, 3, &route.buffer);
+        scalar(enc, 4, &layer.params);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(ROUTE_THREADS, 1, 1));
+    }
+
+    fn dispatch_products(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        bank: &ExpertBank,
+        route: &ExpertRoute,
+        vectors: ExpertVectors<'_>,
+        output: ExpertOutput,
+    ) {
+        let params = ExpertParams {
+            gate_stride: bank.gate.stride,
+            up_stride: bank.up.stride,
+            down_stride: bank.down.stride,
+            hidden: bank.hidden,
+            width: bank.width,
+            chosen: route.chosen as u32,
+            add: u32::from(output == ExpertOutput::Add),
+        };
+        let threads = MTLSize::new(Q4_THREADS, 1, 1);
+
+        enc.set_compute_pipeline_state(&self.first);
+        bind(enc, 0, vectors.input);
+        enc.set_buffer(1, Some(&bank.gate.buffer), bank.gate.offset);
+        enc.set_buffer(2, Some(&bank.up.buffer), bank.up.offset);
+        bind(enc, 3, &route.buffer);
+        bind(enc, 4, vectors.inner);
+        scalar(enc, 5, &params);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(bank.width), route.chosen as u64, 1),
+            threads,
+        );
+
+        enc.set_compute_pipeline_state(&self.second);
+        bind(enc, 0, vectors.inner);
+        enc.set_buffer(1, Some(&bank.down.buffer), bank.down.offset);
+        bind(enc, 2, &route.buffer);
+        bind(enc, 3, vectors.output);
+        scalar(enc, 4, &params);
+        enc.dispatch_thread_groups(MTLSize::new(u64::from(bank.hidden / 2), 1, 1), threads);
+    }
+}
+
+#[cfg(test)]
+mod tests;

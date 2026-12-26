@@ -1,0 +1,184 @@
+//! Matrices in lattice's 4-bit format, multiplied on the GPU without expanding them.
+//!
+//! The kernel is [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
+
+use lattice_inference_core::InferenceError;
+use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
+
+use crate::{bind, make_pipeline, scalar};
+
+/// Weights of one row that share a scale and an offset.
+pub const Q4_BLOCK_WEIGHTS: usize = 32;
+/// Bytes of one block.
+pub const Q4_BLOCK_BYTES: usize = 20;
+/// Threads of the kernels that read 4-bit blocks: four simdgroups.
+pub(crate) const Q4_THREADS: u64 = 128;
+const SIMD_WIDTH: u64 = 32;
+
+pub(crate) fn invalid(message: String) -> InferenceError {
+    InferenceError::InvalidInput(message)
+}
+
+/// Refuse a range of `bytes` bytes from `offset` that does not lie in `buffer`.
+pub(crate) fn check_range(
+    name: &str,
+    buffer: &Buffer,
+    offset: u64,
+    bytes: u64,
+) -> Result<(), InferenceError> {
+    match offset.checked_add(bytes) {
+        Some(end) if end <= buffer.length() => Ok(()),
+        _ => Err(invalid(format!(
+            "{name}: {bytes} bytes from {offset} do not lie in a buffer of {} bytes",
+            buffer.length()
+        ))),
+    }
+}
+
+/// Refuse a byte distance that is not a multiple of 4. The kernels read the blocks as values of up
+/// to 4 bytes.
+pub(crate) fn check_aligned(name: &str, bytes: u64) -> Result<(), InferenceError> {
+    if bytes.is_multiple_of(4) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{name}: {bytes} is not a multiple of 4 bytes"
+    )))
+}
+
+/// Refuse a buffer that holds fewer than `count` 32-bit values.
+pub(crate) fn check_words(name: &str, buffer: &Buffer, count: usize) -> Result<(), InferenceError> {
+    check_range(name, buffer, 0, 4 * count as u64)
+}
+
+/// Bytes of a 4-bit matrix. Rows are packed without padding.
+///
+/// # Errors
+///
+/// Returns an error if a side is zero or too large, or if a row does not fill its last block.
+pub fn q4_matrix_bytes(rows: usize, columns: usize) -> Result<u64, InferenceError> {
+    if rows == 0 || columns == 0 || !columns.is_multiple_of(Q4_BLOCK_WEIGHTS) {
+        return Err(invalid(format!(
+            "a 4-bit matrix of {rows} by {columns} needs rows of whole blocks of {Q4_BLOCK_WEIGHTS}"
+        )));
+    }
+    // The kernels count rows, columns and the bytes of a row in 32 bits.
+    let row_bytes = (columns / Q4_BLOCK_WEIGHTS).checked_mul(Q4_BLOCK_BYTES);
+    let bytes = row_bytes
+        .filter(|&bytes| u32::try_from(bytes).is_ok() && u32::try_from(columns).is_ok())
+        .filter(|_| u32::try_from(rows).is_ok_and(|rows| rows < u32::MAX))
+        .and_then(|bytes| bytes.checked_mul(rows));
+    bytes.map(|bytes| bytes as u64).ok_or_else(|| {
+        invalid(format!(
+            "a 4-bit matrix of {rows} by {columns} is too large"
+        ))
+    })
+}
+
+/// A pipeline whose threadgroups are four simdgroups of 32 lanes.
+pub(crate) fn q4_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
+    let pipeline = make_pipeline(device, library, name, Q4_THREADS, runtime)?;
+    if pipeline.thread_execution_width() != SIMD_WIDTH {
+        return Err(runtime(format!(
+            "{name} needs simdgroups of {SIMD_WIDTH} lanes, the device has {}",
+            pipeline.thread_execution_width()
+        )));
+    }
+    Ok(pipeline)
+}
+
+/// A 4-bit matrix inside a buffer.
+#[derive(Debug, Clone)]
+pub struct Q4Matrix {
+    buffer: Buffer,
+    offset: u64,
+    size: GemvQ4Params,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::NoUninit)]
+struct GemvQ4Params {
+    rows: u32,
+    columns: u32,
+}
+
+impl Q4Matrix {
+    /// The matrix whose first block starts `offset` bytes into `buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the size is not valid ([`q4_matrix_bytes`]), if `offset` is not a
+    /// multiple of 4, or if the matrix does not lie in the buffer.
+    pub fn new(
+        buffer: &Buffer,
+        offset: u64,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Self, InferenceError> {
+        let bytes = q4_matrix_bytes(rows, columns)?;
+        check_aligned("4-bit matrix", offset)?;
+        check_range("4-bit matrix", buffer, offset, bytes)?;
+        Ok(Self {
+            buffer: buffer.clone(),
+            offset,
+            size: GemvQ4Params {
+                rows: rows as u32,
+                columns: columns as u32,
+            },
+        })
+    }
+}
+
+/// Multiplies a 4-bit matrix with one vector.
+pub struct GemvQ4 {
+    pipeline: ComputePipelineState,
+}
+
+impl GemvQ4 {
+    /// Build the kernel from a library that contains [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the library lacks the kernel or the device cannot run it.
+    pub fn new(
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        Ok(Self {
+            pipeline: q4_pipeline(device, library, "gemv_q4", runtime)?,
+        })
+    }
+
+    /// Encode `output = matrix * input`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, encoding nothing, if a vector buffer is too short.
+    pub fn encode(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        matrix: &Q4Matrix,
+        input: &Buffer,
+        output: &Buffer,
+    ) -> Result<(), InferenceError> {
+        let GemvQ4Params { rows, columns } = matrix.size;
+        check_words("4-bit product input", input, columns as usize)?;
+        check_words("4-bit product output", output, rows as usize)?;
+        enc.set_compute_pipeline_state(&self.pipeline);
+        bind(enc, 0, input);
+        enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
+        bind(enc, 2, output);
+        scalar(enc, 3, &matrix.size);
+        enc.dispatch_thread_groups(
+            MTLSize::new(u64::from(rows.div_ceil(2)), 1, 1),
+            MTLSize::new(Q4_THREADS, 1, 1),
+        );
+        Ok(())
+    }
+}

@@ -1,0 +1,215 @@
+// ===== Mixture-of-experts step over 4-bit experts =====
+// Compiled after gemv_q4.metal, whose block helpers it uses.
+//
+// A route holds K chosen experts, best first, in 32-bit words:
+//   [0, K)    expert ids
+//   [K, 2K)   weights (float)
+//   [2K, 3K)  slots the experts' matrices are read from
+//   [3K]      number of chosen experts that have no slot
+// An expert without a slot makes the output NaN. No other expert takes its place.
+
+constant constexpr uint EXPERT_MAX = 1024u;
+constant constexpr uint EXPERT_MAX_CHOSEN = 16u;
+constant constexpr uint EXPERT_NO_SLOT = 0xffffffffu;
+
+struct ExpertRouteParams {
+    uint hidden;
+    uint experts;
+    uint chosen;
+};
+
+// Bit tests, so that they hold in a library compiled with fast math.
+inline bool expert_is_nan(float v) { return (as_type<uint>(v) & 0x7fffffffu) > 0x7f800000u; }
+inline bool expert_is_inf(float v) { return (as_type<uint>(v) & 0x7fffffffu) == 0x7f800000u; }
+
+// NaN ranks below every number, a larger score ranks higher, and equal scores or two NaNs go to
+// the lower id.
+inline bool expert_ranks_above(float a, uint ia, float b, uint ib)
+{
+    const bool na = expert_is_nan(a);
+    const bool nb = expert_is_nan(b);
+    if (na != nb) { return nb; }
+    if (!na && a != b) { return a > b; }
+    return ia < ib;
+}
+
+// Scores every expert, keeps the best K and weighs them by a softmax over their scores, which
+// equals a softmax over all scores divided by the share of the chosen ones.
+// Dispatch: threadgroups=(1, 1, 1), threads=(256, 1, 1).
+kernel void expert_route(
+    device const float*          x       [[buffer(0)]],
+    device const float*          router  [[buffer(1)]],
+    device const uint*           slots   [[buffer(2)]],
+    device uint*                 route   [[buffer(3)]],
+    constant ExpertRouteParams&  p       [[buffer(4)]],
+    uint tid        [[thread_index_in_threadgroup]],
+    uint tcount     [[threads_per_threadgroup]],
+    uint lane       [[thread_index_in_simdgroup]],
+    uint lanes      [[threads_per_simdgroup]],
+    uint simdgroup  [[simdgroup_index_in_threadgroup]],
+    uint simdgroups [[simdgroups_per_threadgroup]])
+{
+    threadgroup float scores[EXPERT_MAX];
+    threadgroup uint ranked[EXPERT_MAX_CHOSEN];
+
+    for (uint e = simdgroup; e < p.experts; e += simdgroups) {
+        device const float* row = router + ulong(e) * p.hidden;
+        float sum = 0.0f;
+        for (uint i = lane; i < p.hidden; i += lanes) { sum = fma(x[i], row[i], sum); }
+        sum = simd_sum(sum);
+        if (lane == 0u) { scores[e] = sum; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < p.experts; e += tcount) {
+        const float score = scores[e];
+        uint rank = 0u;
+        for (uint other = 0u; other < p.experts; other++) {
+            rank += uint(expert_ranks_above(scores[other], other, score, e));
+        }
+        if (rank < p.chosen) { ranked[rank] = e; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0u) { return; }
+
+    // The best score decides how non-finite scores weigh. If it is infinite, the experts equal to
+    // it share the weight. If it is NaN, every score is NaN and all chosen experts weigh the same.
+    const float best = scores[ranked[0]];
+    float weights[EXPERT_MAX_CHOSEN];
+    float total = 0.0f;
+    for (uint k = 0u; k < p.chosen; k++) {
+        const float score = scores[ranked[k]];
+        float weight;
+        if (expert_is_nan(best)) {
+            weight = 1.0f;
+        } else if (expert_is_nan(score)) {
+            weight = 0.0f;
+        } else if (expert_is_inf(best)) {
+            weight = score == best ? 1.0f : 0.0f;
+        } else {
+            weight = expert_is_inf(score) ? 0.0f : exp(score - best);
+        }
+        weights[k] = weight;
+        total += weight;
+    }
+    uint missing = 0u;
+    for (uint k = 0u; k < p.chosen; k++) {
+        const uint slot = slots[ranked[k]];
+        missing += uint(slot == EXPERT_NO_SLOT);
+        route[k] = ranked[k];
+        route[p.chosen + k] = as_type<uint>(weights[k] / total);
+        route[2u * p.chosen + k] = slot;
+    }
+    route[3u * p.chosen] = missing;
+}
+
+// The route of an expert that always runs: id and slot 0, weighted by sigmoid(gate . x).
+// Dispatch: threadgroups=(1, 1, 1), threads=(32, 1, 1).
+kernel void expert_gate(
+    device const float*  x       [[buffer(0)]],
+    device const float*  gate    [[buffer(1)]],
+    device uint*         route   [[buffer(2)]],
+    constant uint&       hidden  [[buffer(3)]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint lanes [[threads_per_simdgroup]])
+{
+    float sum = 0.0f;
+    for (uint i = lane; i < hidden; i += lanes) { sum = fma(x[i], gate[i], sum); }
+    sum = simd_sum(sum);
+    if (lane != 0u) { return; }
+    route[0] = 0u;
+    route[1] = as_type<uint>(1.0f / (1.0f + exp(-sum)));
+    route[2] = 0u;
+    route[3] = 0u;
+}
+
+struct ExpertParams {
+    // Bytes between the matrices of two slots.
+    ulong gate_stride;
+    ulong up_stride;
+    ulong down_stride;
+    uint hidden;
+    uint width;
+    uint chosen;
+    uint add;
+};
+
+// inner[rank][n] = silu(gate[n] . x) * (up[n] . x), for every chosen expert.
+// Dispatch: threadgroups=(width, chosen, 1), threads=(128, 1, 1).
+kernel void expert_first_q4(
+    device const float*     x      [[buffer(0)]],
+    device const uchar*     gate   [[buffer(1)]],
+    device const uchar*     up     [[buffer(2)]],
+    device const uint*      route  [[buffer(3)]],
+    device float*           inner  [[buffer(4)]],
+    constant ExpertParams&  p      [[buffer(5)]],
+    uint2 group    [[threadgroup_position_in_grid]],
+    uint lane      [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float2 partial[Q4_SIMDGROUPS];
+    const uint rank = group.y;
+    const uint slot = route[2u * p.chosen + rank];
+    if (slot == EXPERT_NO_SLOT) { return; }
+    const uint blocks = p.hidden / Q4_BLOCK_WEIGHTS;
+    const ulong row = ulong(group.x) * (blocks * Q4_BLOCK_BYTES);
+    device const uchar* gate_row = gate + slot * p.gate_stride + row;
+    device const uchar* up_row = up + slot * p.up_stride + row;
+    const uint part = lane % 4u;
+    float2 sum = 0.0f;
+    for (uint b = simdgroup * Q4_BLOCKS_PER_SIMDGROUP + lane / 4u; b < blocks; b += Q4_BLOCKS_PER_PASS) {
+        const Q4Input input = q4_input(x + b * Q4_BLOCK_WEIGHTS + part * 8u);
+        sum.x += q4_dot(gate_row + b * Q4_BLOCK_BYTES, part, input);
+        sum.y += q4_dot(up_row + b * Q4_BLOCK_BYTES, part, input);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) { partial[simdgroup] = sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0u || simdgroup != 0u) { return; }
+    sum = partial[0] + partial[1] + partial[2] + partial[3];
+    inner[rank * p.width + group.x] = sum.x / (1.0f + exp(-sum.x)) * sum.y;
+}
+
+// out[n] = sum over the ranks of weight * (down[n] . inner[rank]), added to out if `add` is set.
+// The blocks of all ranks form one list that the lanes share, two rows per threadgroup.
+// Dispatch: threadgroups=(hidden / 2, 1, 1), threads=(128, 1, 1).
+kernel void expert_second_q4(
+    device const float*     inner  [[buffer(0)]],
+    device const uchar*     down   [[buffer(1)]],
+    device const uint*      route  [[buffer(2)]],
+    device float*           out    [[buffer(3)]],
+    constant ExpertParams&  p      [[buffer(4)]],
+    uint group     [[threadgroup_position_in_grid]],
+    uint lane      [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float2 partial[Q4_SIMDGROUPS];
+    const uint blocks = p.width / Q4_BLOCK_WEIGHTS;
+    const uint row_bytes = blocks * Q4_BLOCK_BYTES;
+    const uint row = group * 2u;
+    const uint part = lane % 4u;
+    float2 sum = 0.0f;
+    for (uint at = simdgroup * Q4_BLOCKS_PER_SIMDGROUP + lane / 4u; at < p.chosen * blocks;
+         at += Q4_BLOCKS_PER_PASS) {
+        const uint rank = at / blocks;
+        const uint b = at % blocks;
+        const uint slot = route[2u * p.chosen + rank];
+        if (slot == EXPERT_NO_SLOT) {
+            sum = NAN;
+            continue;
+        }
+        const float weight = as_type<float>(route[p.chosen + rank]);
+        const Q4Input input = q4_input(inner + rank * p.width + b * Q4_BLOCK_WEIGHTS + part * 8u);
+        device const uchar* block =
+            down + slot * p.down_stride + ulong(row) * row_bytes + b * Q4_BLOCK_BYTES;
+        sum.x += weight * q4_dot(block, part, input);
+        sum.y += weight * q4_dot(block + row_bytes, part, input);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) { partial[simdgroup] = sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0u || simdgroup != 0u) { return; }
+    sum = partial[0] + partial[1] + partial[2] + partial[3];
+    out[row] = (p.add != 0u ? out[row] : 0.0f) + sum.x;
+    out[row + 1u] = (p.add != 0u ? out[row + 1u] : 0.0f) + sum.y;
+}

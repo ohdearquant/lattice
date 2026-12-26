@@ -12,6 +12,8 @@ use metal::{
 #[cfg(feature = "metal-gpu")]
 use lattice_inference_core::InferenceError;
 
+#[cfg(feature = "metal-gpu")]
+pub mod experts;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
 /// This module is hidden from generated documentation and is not a supported
@@ -22,6 +24,8 @@ use lattice_inference_core::InferenceError;
 pub mod measurement;
 #[cfg(feature = "metal-gpu")]
 pub mod msl;
+#[cfg(feature = "metal-gpu")]
+pub mod q4;
 
 /// Threads per group for elementwise dispatch.
 #[cfg(feature = "metal-gpu")]
