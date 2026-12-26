@@ -14,6 +14,12 @@ pub const FLASH_ATTENTION: &str = include_str!("../shaders/flash_attention.metal
 /// The rotary-embedding kernel over compact cosine and sine tables.
 pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 
+/// The product of a 4-bit matrix and a vector, and the block helpers behind it.
+pub const GEMV_Q4: &str = include_str!("../shaders/gemv_q4.metal");
+
+/// The mixture-of-experts step. It uses the helpers of [`GEMV_Q4`], which must come before it.
+pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {
