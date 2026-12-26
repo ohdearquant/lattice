@@ -54,6 +54,26 @@ fn a_product_matches_the_reference_in_both_formats() {
 }
 
 #[test]
+fn an_f32_weight_keeps_what_bf16_would_round_away() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::GEMV_DENSE) else {
+        return;
+    };
+    let kernels = kernels(&gpu);
+    let weight = 1.0 + 1.0 / 4096.0;
+    let input = gpu.buffer(&[1.0f32]);
+    for (stored, format, expected) in [
+        (gpu.buffer(&[weight]), DenseFormat::F32, weight),
+        (gpu.buffer(&[0x3F80u16, 0]), DenseFormat::Bf16, 1.0),
+    ] {
+        let matrix = DenseMatrix::new(&stored, 0, [1, 1], format).unwrap();
+        let output = gpu.buffer(&[7.0f32]);
+        gpu.run(|enc| kernels.encode(enc, &matrix, &input, &output).unwrap());
+        assert_eq!(floats(&output), [expected], "{format:?}");
+    }
+}
+
+#[test]
 fn sizes_that_do_not_fit_are_refused() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::GEMV_DENSE) else {
@@ -77,6 +97,12 @@ fn sizes_that_do_not_fit_are_refused() {
         let result = matrix(offset, sides, format);
         assert_eq!(result.is_ok(), expected, "{sides:?} {format:?} {offset}");
     }
+    let too_long = |width| {
+        let result = matrix(0, [1, width], DenseFormat::Bf16);
+        let error = result.unwrap_err().to_string();
+        error.contains("more than 4294967264")
+    };
+    assert_eq!([4_294_967_264, 4_294_967_265].map(too_long), [false, true]);
     let kernels = kernels(&gpu);
     let matrix = matrix(32, [2, 4], DenseFormat::F32).unwrap();
     let at = |buffer, offset| At { buffer, offset };

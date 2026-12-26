@@ -68,6 +68,12 @@ fn sizes_that_do_not_fit_are_refused() {
         let result = GroupNorm::new(&w8, sides, 1e-6);
         assert_eq!(result.is_ok(), expected, "{sides:?}");
     }
+    let too_long = |width| {
+        let result = GroupNorm::new(&w8, [1, width], 1e-6);
+        let error = result.unwrap_err().to_string();
+        error.contains("more than 4294967264")
+    };
+    assert_eq!([4_294_967_264, 4_294_967_265].map(too_long), [false, true]);
     let f8 = words(8);
     let norm = GroupNorm::new(&f8, [2, 4], 1e-6).unwrap();
     let kernel = kernel(&gpu);

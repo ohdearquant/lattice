@@ -5,7 +5,7 @@
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::q4::{check_apart, check_words, invalid};
+use crate::q4::{check_apart, check_lanes, check_words, invalid};
 use crate::{At, SIMD_LANES, bind, elements, scalar, simd_pipeline};
 
 #[repr(C)]
@@ -41,6 +41,7 @@ impl GroupNorm {
                 "a norm of {groups} groups of {width} values is empty"
             )));
         }
+        check_lanes("group norm", width)?;
         check_words("group norm", weight, values)?;
         Ok(Self {
             weight: weight.clone(),

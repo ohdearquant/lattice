@@ -6,7 +6,7 @@
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::q4::{check_apart, invalid};
+use crate::q4::{check_apart, check_lanes, invalid};
 use crate::{At, SIMD_LANES, elements, scalar, simd_pipeline};
 
 /// How the values of a [`DenseMatrix`] are stored.
@@ -56,6 +56,7 @@ impl DenseMatrix {
                 "a dense matrix of {rows} by {columns} is empty"
             )));
         }
+        check_lanes("dense matrix", columns)?;
         At { buffer, offset }.check("dense matrix", Some(values), format.bytes())?;
         Ok(Self {
             buffer: buffer.clone(),

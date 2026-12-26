@@ -66,6 +66,18 @@ pub(crate) fn check_aligned(name: &str, bytes: u64) -> Result<(), InferenceError
     )))
 }
 
+/// Refuse a vector that is too long for a kernel in which every lane steps from one of its values to
+/// another one [`SIMD_LANES`] further on. The step past the end must not wrap.
+pub(crate) fn check_lanes(name: &str, width: usize) -> Result<(), InferenceError> {
+    const LONGEST: usize = u32::MAX as usize - (SIMD_LANES as usize - 1);
+    if width <= LONGEST {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{name}: {width} values are more than {LONGEST}"
+    )))
+}
+
 /// Refuse a buffer that holds fewer than `count` 32-bit values.
 pub(crate) fn check_words<'a>(
     name: &str,

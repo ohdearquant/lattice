@@ -11,7 +11,7 @@
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::q4::{check_apart, check_words, invalid};
+use crate::q4::{check_apart, check_lanes, check_words, invalid};
 use crate::{
     At, SIMD_LANES, bind, element_dispatch, elements, scalar, simd_pipeline, upload_bytes,
 };
@@ -91,11 +91,13 @@ impl HeadNorm {
     ///
     /// # Errors
     ///
-    /// Returns an error if `width` is zero or `weight` holds fewer than `width` f32 values.
+    /// Returns an error if `width` is zero or too large, or if `weight` holds fewer than `width` f32
+    /// values.
     pub fn new(weight: &Buffer, width: usize, epsilon: f32) -> Result<Self, InferenceError> {
         if width == 0 {
             return Err(invalid("a head norm needs a width".into()));
         }
+        check_lanes("head norm", width)?;
         check_words("head norm", weight, width)?;
         Ok(Self {
             weight: weight.clone(),
