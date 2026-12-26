@@ -78,9 +78,12 @@ fn both_arms_match_their_eager_decoder_at_every_step() {
     fs::write(root.join(SOURCE), shard(&specs)).unwrap();
     convert_q4(root, &out).unwrap();
     // The eager path uses the single file. Reopen the same tensors from two
-    // shards for the layer-wise path, including alternating table parts.
+    // shards for the layer-wise path, including alternating table parts. One of them lies in a
+    // subdirectory.
     let mut map = serde_json::json!({});
-    for (offset, name) in ["b.safetensors", "a.safetensors"].into_iter().enumerate() {
+    let names = ["parts/b.safetensors", "a.safetensors"];
+    fs::create_dir(root.join("parts")).unwrap();
+    for (offset, name) in names.into_iter().enumerate() {
         let part: Vec<_> = specs.iter().skip(offset).step_by(2).cloned().collect();
         for spec in &part {
             map[&spec.name] = serde_json::json!(name);

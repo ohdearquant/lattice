@@ -55,39 +55,40 @@ impl Stamp {
         })
     }
 
-    fn of_files_in(root: &Path) -> Result<HashMap<PathBuf, Self>, InferenceError> {
-        let mut stamps = HashMap::new();
-        if root.is_dir() {
-            for entry in fs::read_dir(root)? {
-                let path = entry?.path();
-                if path.is_file() {
-                    let stamp = Self::of(&path)?;
-                    stamps.insert(path, stamp);
-                }
-            }
-        }
-        Ok(stamps)
+    fn of_files(
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<HashMap<PathBuf, Self>, InferenceError> {
+        let stamp = |path: PathBuf| Ok((path.clone(), Self::of(&path)?));
+        paths.into_iter().map(stamp).collect()
     }
 }
 
 impl<'a> Pair<'a> {
     pub(crate) fn open(input: &'a Path, output: &'a Path) -> Result<Self, InferenceError> {
-        // Taken before anything is verified, so that a later change always shows.
-        let stamps = [Stamp::of_files_in(input)?, Stamp::of_files_in(output)?];
+        let read_index = || {
+            let config = Qwen4Config::from_dir(input)?;
+            let shards = shards(input, expected_tensors(&config))?;
+            Ok::<_, InferenceError>((config, shards))
+        };
+        // Taken before anything is verified, so that a later change always shows. The index of the
+        // source may name files in subdirectories. The converter writes all of its files into one.
+        let sources = read_index()?.1.into_keys().map(|file| input.join(file));
+        let bf16_stamps = Stamp::of_files(sources)?;
+        let converted = fs::read_dir(output)?.collect::<Result<Vec<_>, _>>()?;
+        let q4_stamps = Stamp::of_files(converted.into_iter().map(|entry| entry.path()))?;
         // The converter derives and verifies the final index from the actual tensors,
         // including the per-tensor source and destination hashes.
         let (_, entries) = process(input, output, Destination::published)?;
-        let config = Qwen4Config::from_dir(input)?;
+        let (config, shards) = read_index()?;
         let empty = |root, stamps| Checkpoint {
             root,
             files: HashMap::new(),
             matrices: HashMap::new(),
             stamps,
         };
-        let [bf16_stamps, q4_stamps] = stamps;
         let mut bf16 = empty(input, bf16_stamps);
         let mut q4 = empty(output, q4_stamps);
-        for (file, specs) in shards(input, expected_tensors(&config))? {
+        for (file, specs) in shards {
             for spec in specs {
                 if spec.part == ModelPart::Decoder && spec.element == StoredElement::Float {
                     bf16.matrices.insert(spec.name.clone(), (spec.shape, false));
