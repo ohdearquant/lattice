@@ -88,10 +88,13 @@ mod metal {
             );
             state.prompt_checkpoint_stats().charged_bytes
         });
+        // This store is only the probe above. The turns below resume from the
+        // cross-turn cache, which keeps its own checkpoints under its own limit.
         state.set_prompt_checkpoint_budget(0);
         state.reset_state();
         assert_eq!(state.prompt_checkpoint_stats().charged_bytes, 0);
-        let bytes = if f16 { 12_288 } else { 24_576 };
+        // Keys and values, 512 wide, in each of the six full-attention layers.
+        let bytes = 6 * 2 * 512 * if f16 { 2 } else { 4 };
         assert_eq!(
             long.checked_sub(short),
             Some(16 * (bytes + size_of::<u32>())),
