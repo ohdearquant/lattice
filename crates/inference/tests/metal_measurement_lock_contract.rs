@@ -84,6 +84,11 @@ const RAW_HARNESS_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
         CallSelector::Path(&["run"]),
     ),
     (".", "examples/bench_mps_gemm.rs", DEVICE_SYSTEM_DEFAULT),
+    (
+        ".",
+        "examples/bench_prefill_attention.rs",
+        CallSelector::Path(&["run"]),
+    ),
     (".", "examples/bench_simdgroup.rs", DEVICE_SYSTEM_DEFAULT),
     (
         ".",
@@ -489,6 +494,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_metal_forward_allocation.rs"),
     (".", "examples/bench_mps_gemm.rs"),
     (".", "examples/bench_persistent_state.rs"),
+    (".", "examples/bench_prefill_attention.rs"),
     (".", "examples/bench_profile.rs"),
     (".", "examples/bench_prompt_checkpoints.rs"),
     (".", "examples/bench_pruning.rs"),

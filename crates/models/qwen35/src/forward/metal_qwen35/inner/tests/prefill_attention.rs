@@ -1,5 +1,7 @@
-//! The batched prefill attention kernel against a 64-bit CPU reference.
+//! The prefill attention kernels against a 64-bit CPU reference.
 
+use super::super::dispatch::matrix_attention_pays;
+use super::lm_head::finite_vocab_gap;
 use super::rms_reduce_854_parity::{f32_buf, read_f32};
 use super::*;
 use lattice_metal_runtime::{bind, scalar};
@@ -52,30 +54,135 @@ fn reference(
     out
 }
 
-#[test]
-fn prefill_attention_matches_the_reference() {
-    let _gpu_guard = gpu_test_lock();
-    let Some(device) = Device::system_default() else {
-        assert!(
-            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
-            "the prefill attention test requires a Metal device"
-        );
-        return;
-    };
-    let queue = device.new_command_queue();
-    let library = device
-        .new_library_with_source(MSL_SOURCE, &CompileOptions::new())
-        .expect("production Metal source must compile");
+struct Kernel<'a> {
+    name: &'a str,
+    pipeline: &'a ComputePipelineState,
+    kv_f16: bool,
+    grid: MTLSize,
+    threads: u64,
+}
 
+struct Case {
+    head_dim: usize,
+    group: usize,
+    base: usize,
+    rows: usize,
+    total: usize,
+}
+
+fn metal_device() -> Option<Device> {
+    let device = Device::system_default();
+    assert!(
+        device.is_some() || std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+        "the prefill attention test requires a Metal device"
+    );
+    device
+}
+
+fn random_data() -> impl FnMut(usize, f32) -> Vec<f32> {
     let mut seed = 42_u32;
-    let mut data = |n: usize, size: f32| -> Vec<f32> {
+    move |n, size| {
         (0..n)
             .map(|_| {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 size * ((seed >> 8) as f32 / (1 << 23) as f32 - 1.0)
             })
             .collect()
+    }
+}
+
+/// Dispatches the kernel once and compares every output with the reference.
+fn assert_matches_reference(
+    device: &Device,
+    kernel: &Kernel<'_>,
+    case: &Case,
+    [q, k, v]: [&[f32]; 3],
+) {
+    let &Case {
+        head_dim,
+        group,
+        base,
+        rows,
+        total,
+    } = case;
+    let name = kernel.name;
+    let half = |xs: &[f32]| -> Vec<f32> {
+        if kernel.kv_f16 {
+            xs.iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect()
+        } else {
+            xs.to_vec()
+        }
     };
+    let want = reference([q, &half(k), &half(v)], head_dim, group, base, total);
+    let upload = if kernel.kv_f16 {
+        make_buffer_f16
+    } else {
+        make_buffer
+    };
+    let out = f32_buf(device, &vec![f32::NAN; q.len() + GUARD]);
+    let inputs = [
+        f32_buf(device, q),
+        upload(device, k, "k"),
+        upload(device, v, "v"),
+    ];
+
+    let queue = device.new_command_queue();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.new_compute_command_encoder();
+    enc.set_compute_pipeline_state(kernel.pipeline);
+    for (index, buffer) in inputs.iter().chain([&out]).enumerate() {
+        bind(enc, index as u64, buffer);
+    }
+    let args = [
+        base,
+        rows,
+        total,
+        head_dim,
+        KV_HEADS * group,
+        KV_HEADS,
+        KV_HEADS * group * head_dim,
+        KV_HEADS * head_dim,
+    ];
+    for (index, arg) in args.into_iter().enumerate() {
+        scalar(enc, 4 + index as u64, &(arg as u32));
+    }
+    scalar(enc, 12, &(1.0 / (head_dim as f32).sqrt()));
+    enc.dispatch_thread_groups(kernel.grid, MTLSize::new(kernel.threads, 1, 1));
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+    assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
+
+    let got = read_f32(&out, q.len() + GUARD);
+    assert!(
+        got[q.len()..].iter().all(|x| x.is_nan()),
+        "{name} base={base} rows={rows}: wrote past the last row"
+    );
+    let mut worst = 0.0_f64;
+    for (index, (&x, &want)) in got.iter().zip(&want).enumerate() {
+        let error = (f64::from(x) - want).abs();
+        assert!(
+            error <= TOLERANCE,
+            "{name} base={base} rows={rows} total={total} index={index}: {x} against {want}"
+        );
+        worst = worst.max(error);
+    }
+    eprintln!(
+        "PREFILL_ATTENTION {name} group={group} base={base} rows={rows} total={total} worst={worst:.3e}"
+    );
+}
+
+#[test]
+fn prefill_attention_matches_the_reference() {
+    let _gpu_guard = gpu_test_lock();
+    let Some(device) = metal_device() else {
+        return;
+    };
+    let library = device
+        .new_library_with_source(MSL_SOURCE, &CompileOptions::new())
+        .expect("production Metal source must compile");
+
+    let mut data = random_data();
     // Groups of 3 and 5 leave rows of their g4 and g6 kernels unused.
     for (head_dim, group) in [
         (256, 4),
@@ -110,76 +217,161 @@ fn prefill_attention_matches_the_reference() {
                 q[(rows - 1) * q_dim..].fill(1.0);
                 k[(base + rows - 1) * kv_dim..].fill(0.5);
             }
+            let case = Case {
+                head_dim,
+                group,
+                base,
+                rows,
+                total,
+            };
             for kv_f16 in [false, true] {
-                let half = |xs: &[f32]| -> Vec<f32> {
-                    if kv_f16 {
-                        xs.iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect()
-                    } else {
-                        xs.to_vec()
-                    }
-                };
-                let want = reference([&q, &half(&k), &half(&v)], head_dim, group, base, total);
-                let upload = if kv_f16 { make_buffer_f16 } else { make_buffer };
                 let precision = if kv_f16 { "_f16" } else { "" };
                 let name = format!("prefill_attention_batched_causal_{suffix}{precision}{hd}");
                 let function = library.get_function(&name, None).expect("kernel missing");
                 let pipeline = device
                     .new_compute_pipeline_state_with_function(&function)
                     .expect("kernel pipeline must compile");
-                let out = f32_buf(&device, &vec![f32::NAN; q.len() + GUARD]);
-                let inputs = [
-                    f32_buf(&device, &q),
-                    upload(&device, &k, "k"),
-                    upload(&device, &v, "v"),
-                ];
-
-                let cmd = queue.new_command_buffer();
-                let enc = cmd.new_compute_command_encoder();
-                enc.set_compute_pipeline_state(&pipeline);
-                for (index, buffer) in inputs.iter().chain([&out]).enumerate() {
-                    bind(enc, index as u64, buffer);
-                }
-                let args = [
-                    base,
-                    rows,
-                    total,
-                    head_dim,
-                    KV_HEADS * group,
-                    KV_HEADS,
-                    q_dim,
-                    kv_dim,
-                ];
-                for (index, arg) in args.into_iter().enumerate() {
-                    scalar(enc, 4 + index as u64, &(arg as u32));
-                }
-                scalar(enc, 12, &(1.0 / (head_dim as f32).sqrt()));
-                enc.dispatch_thread_groups(
-                    MTLSize::new(KV_HEADS as u64, rows as u64, 1),
-                    MTLSize::new(256, 1, 1),
-                );
-                enc.end_encoding();
-                cmd.commit();
-                cmd.wait_until_completed();
-                assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
-
-                let got = read_f32(&out, q.len() + GUARD);
-                assert!(
-                    got[q.len()..].iter().all(|x| x.is_nan()),
-                    "{name} base={base} rows={rows}: wrote past the last row"
-                );
-                let mut worst = 0.0_f64;
-                for (index, (&x, &want)) in got.iter().zip(&want).enumerate() {
-                    let error = (f64::from(x) - want).abs();
-                    assert!(
-                        error <= TOLERANCE,
-                        "{name} base={base} rows={rows} total={total} index={index}: {x} against {want}"
-                    );
-                    worst = worst.max(error);
-                }
-                eprintln!(
-                    "PREFILL_ATTENTION {name} group={group} base={base} rows={rows} total={total} worst={worst:.3e}"
-                );
+                let kernel = Kernel {
+                    name: &name,
+                    pipeline: &pipeline,
+                    kv_f16,
+                    grid: MTLSize::new(KV_HEADS as u64, rows as u64, 1),
+                    threads: 256,
+                };
+                assert_matches_reference(&device, &kernel, &case, [&q, &k, &v]);
             }
         }
+    }
+}
+
+#[test]
+fn matrix_attention_matches_the_reference() {
+    const HEAD_DIM: usize = 256;
+    // The kernel reads whole tiles, so the rows after the last visible one hold NaN.
+    const POISON: usize = 40;
+    let _gpu_guard = gpu_test_lock();
+    let Some(device) = metal_device() else {
+        return;
+    };
+    if !device.supports_family(metal::MTLGPUFamily::Apple7) {
+        return;
+    }
+    let library = device
+        .new_library_with_source(MSL_ATTENTION_MATRIX_SOURCE, &CompileOptions::new())
+        .expect("production Metal source must compile");
+    let pipelines = [false, true].map(|kv_f16| {
+        let name = if kv_f16 {
+            "prefill_attention_matrix_f16"
+        } else {
+            "prefill_attention_matrix_f32"
+        };
+        let function = library.get_function(name, None).expect("kernel missing");
+        let pipeline = device
+            .new_compute_pipeline_state_with_function(&function)
+            .expect("kernel pipeline must compile");
+        (name, kv_f16, pipeline)
+    });
+
+    let mut data = random_data();
+    for group in [1, 4, 8] {
+        for (base, rows) in [
+            (0, 8),
+            (0, 9),
+            (5, 20),
+            (31, 8),
+            (32, 8),
+            (33, 23),
+            (250, 17),
+            (511, 16),
+            (8_190, 11),
+        ] {
+            let q_dim = KV_HEADS * group * HEAD_DIM;
+            let kv_dim = KV_HEADS * HEAD_DIM;
+            let total = base + rows;
+            let mut q = data(rows * q_dim, 4.0);
+            let mut k = data(total * kv_dim, 1.0);
+            let mut v = data(k.len(), 1.0);
+            if base == 511 {
+                // A key in the tenth tile raises the maximum of the last row.
+                q[(rows - 1) * q_dim..].fill(1.0);
+                k[300 * kv_dim..301 * kv_dim].fill(0.5);
+            }
+            for cache in [&mut k, &mut v] {
+                cache.resize((total + POISON) * kv_dim, f32::NAN);
+            }
+            let case = Case {
+                head_dim: HEAD_DIM,
+                group,
+                base,
+                rows,
+                total,
+            };
+            for (name, kv_f16, pipeline) in &pipelines {
+                let kernel = Kernel {
+                    name,
+                    pipeline,
+                    kv_f16: *kv_f16,
+                    grid: MTLSize::new((KV_HEADS * group) as u64, rows.div_ceil(8) as u64, 1),
+                    threads: 128,
+                };
+                assert_matches_reference(&device, &kernel, &case, [&q, &k, &v]);
+            }
+        }
+    }
+}
+
+/// The engine gives the same logits with the matrix kernel as without it.
+#[test]
+fn long_prefill_agrees_across_the_attention_kernels() {
+    let _gpu_guard = gpu_test_lock();
+    if metal_device().is_none() {
+        return;
+    }
+    let (mut cfg, weights) = tiny_chunked_prefill_fixture();
+    cfg.max_position_embeddings = 2_048;
+    let vocab = cfg.vocab_size as u32;
+    let ids: Vec<u32> = (0..1_100).map(|i| (i * 7 + i / 13) % vocab).collect();
+    let mut states = [true, false].map(|matrix| {
+        let mut state = MetalQwen35State::new(&weights, &cfg, 1_200).expect("Metal state");
+        if !matrix {
+            state.engine.pipelines.prefill_attention_matrix = None;
+            state.engine.pipelines.prefill_attention_matrix_f16 = None;
+        }
+        state
+    });
+    if states[0].prefill_attention_matrix(512, 1_024).is_none() {
+        assert!(
+            !states[0]
+                .engine
+                .device
+                .supports_family(metal::MTLGPUFamily::Apple7)
+        );
+        return;
+    }
+    assert!(states[1].prefill_attention_matrix(512, 1_024).is_none());
+    let logits = states.each_mut().map(|state| state.forward_prefill(&ids));
+    let gap = finite_vocab_gap(&logits[0], &logits[1], cfg.vocab_size).expect("finite logits");
+    let size = logits[1].iter().fold(0.0_f32, |max, x| max.max(x.abs()));
+    eprintln!("LONG_PREFILL gap={gap:.3e} size={size:.3e}");
+    assert!(gap <= 1e-5 * size, "logits differ by {gap} of {size}");
+}
+
+#[test]
+fn short_prefills_keep_the_batched_kernel() {
+    for (rows, keys, matrix) in [
+        (1, 30_000, false),
+        (7, 30_000, false),
+        (8, 512, false),
+        (8, 10_008, true),
+        (31, 1_024, false),
+        (64, 64, false),
+        (64, 1_064, true),
+        (512, 512, true),
+    ] {
+        assert_eq!(
+            matrix_attention_pays(rows, keys),
+            matrix,
+            "{rows} rows, {keys} keys"
+        );
     }
 }

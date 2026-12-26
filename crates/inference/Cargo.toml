@@ -323,6 +323,10 @@ name = "bench_gemm_shapes"
 required-features = ["f16", "metal-gpu", "embeddinggemma2", "qwen35"]
 
 [[example]]
+name = "bench_prefill_attention"
+required-features = ["f16", "metal-gpu", "qwen35"]
+
+[[example]]
 name = "decode_profile"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
