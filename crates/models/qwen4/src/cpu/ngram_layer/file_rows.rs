@@ -10,9 +10,7 @@ use std::os::unix::fs::FileExt;
 use lattice_inference_core::InferenceError::{self, InvalidSafetensors};
 use lattice_weights::half_bits::bf16_bits_to_f32;
 use lattice_weights::ingress::DecodedTensorValidator;
-use lattice_weights::{
-    __internal::safetensors_from_open_file, open_manifest_entry_once, validate_bf16_chunk,
-};
+use lattice_weights::{__internal::safetensors_from_open_file, validate_bf16_chunk};
 
 use super::NgramFiles;
 
@@ -57,7 +55,7 @@ impl FileRows {
         let mut files = Vec::with_capacity(groups.len());
         let mut parts = Vec::new();
         for (filename, group) in groups {
-            let (file, path) = open_manifest_entry_once(inputs.root, filename)?;
+            let (file, path) = (inputs.open)(filename)?;
             let header = safetensors_from_open_file(file.try_clone()?, &path)?;
             for (shard, name) in group {
                 let range = header.tensor_file_range(&name)?;
