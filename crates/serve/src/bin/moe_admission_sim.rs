@@ -1,189 +1,172 @@
 //! Offline MoE expert-cache admission-policy simulator (issue #682 Stage 3).
 //!
-//! Thin CLI wrapper around [`lattice_inference::moe_admission`] — see that
-//! module's doc comment for the full design rationale (why this exists, the
-//! trace format, and the fidelity notes for each policy). This binary only
-//! parses arguments, reads the trace file, and prints the report; all
-//! simulation logic lives in the library module so it is covered by
-//! `cargo test -p lattice-inference --lib`.
-//!
-//! # Usage
+//! Use one trace with the original per-token cache simulation or add a read cost
+//! and one trace per session to replay coalesced, concurrent reads.
 //!
 //! ```text
-//! cargo run --bin moe_admission_sim -- \
-//!   --trace routing_trace.jsonl \
-//!   --num-slots 32 \
-//!   --top-k 8 \
-//!   [--window 8] \
-//!   [--json-out report.json]
+//! moe_admission_sim --trace a.jsonl --num-slots 32 --top-k 8 [--window 8]
+//! moe_admission_sim --trace a.jsonl --trace b.jsonl --num-slots 16 --top-k 8 \
+//!   --bytes-per-expert 1966080 --json-out report.json
 //! ```
 
-use lattice_inference::moe_admission::{
-    PolicySpec, SimConfig, format_table, group_by_layer, read_trace, run_simulation,
+use lattice_model_qwen35::moe_admission::{
+    PolicySpec, SimConfig, format_table, group_by_layer, read_trace, replay::replay_reads,
+    run_simulation,
 };
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 
-fn print_usage_and_exit() -> ! {
-    eprintln!(
-        "moe_admission_sim: replay a JSONL MoE routing trace against the shipped LRU \
-         expert-cache policy and challenger admission policies (issue #682 Stage 3)\n\n\
-         Usage:\n\
-         \x20 moe_admission_sim --trace <path.jsonl> --num-slots <N> --top-k <K> \
-         [--window <W>] [--json-out <path>]\n\n\
-         Options:\n\
-         \x20 --trace <path>      JSONL routing trace: one {{layer_idx, token_idx, \
-         selected_ids, gate_weights}} object per line (required)\n\
-         \x20 --num-slots <N>     per-layer cache capacity in expert slots (required)\n\
-         \x20 --top-k <K>         experts selected per token; N must be >= K (required)\n\
-         \x20 --window <W>        freq-admission sliding-window size (default 8)\n\
-         \x20 --json-out <path>   also write the full report as JSON to this path"
-    );
-    std::process::exit(1);
-}
+const USAGE: &str = "moe_admission_sim --trace <path.jsonl> --num-slots <N> --top-k <K>
+    [--window <W> | --bytes-per-expert <B> [--trace <path.jsonl> ...]] [--json-out <path>]
+
+One JSON object per layer_idx and token_idx with selected_ids.
+Default mode replays LRU, ARC and frequency admission (window 8, N >= K).
+Read mode requires B > 0, the combined gate/up and down bytes charged per expert miss.
+Provide 1 to 8 files in session order, with aligned token_idx steps and matching layers.
+N counts persistent slots per layer, excluding transient reads. N can be zero here.
+Train on the first half of distinct steps, then score LRU, fixed hot, bypass and the
+offline bound. Simultaneous requesters share a miss. No engine timings are inferred.";
 
 struct Args {
-    trace: PathBuf,
-    num_slots: usize,
-    top_k: usize,
-    window: usize,
+    traces: Vec<PathBuf>,
+    config: SimConfig,
+    window: Option<usize>,
+    bytes: Option<u64>,
     json_out: Option<PathBuf>,
 }
 
-fn parse_args() -> Args {
-    let raw: Vec<String> = std::env::args().collect();
-    let mut trace: Option<PathBuf> = None;
-    let mut num_slots: Option<usize> = None;
-    let mut top_k: Option<usize> = None;
-    let mut window: usize = 8;
-    let mut json_out: Option<PathBuf> = None;
-
-    let mut i = 1;
-    while i < raw.len() {
-        match raw[i].as_str() {
-            "--trace" => {
-                i += 1;
-                trace = Some(PathBuf::from(raw.get(i).unwrap_or_else(|| {
-                    eprintln!("--trace requires an argument");
-                    print_usage_and_exit();
-                })));
-            }
-            "--num-slots" => {
-                i += 1;
-                num_slots = Some(parse_usize_arg("--num-slots", raw.get(i)));
-            }
-            "--top-k" => {
-                i += 1;
-                top_k = Some(parse_usize_arg("--top-k", raw.get(i)));
-            }
-            "--window" => {
-                i += 1;
-                window = parse_usize_arg("--window", raw.get(i));
-            }
-            "--json-out" => {
-                i += 1;
-                json_out = Some(PathBuf::from(raw.get(i).unwrap_or_else(|| {
-                    eprintln!("--json-out requires an argument");
-                    print_usage_and_exit();
-                })));
-            }
-            "-h" | "--help" => print_usage_and_exit(),
-            other => {
-                eprintln!("Unknown argument: {other}");
-                print_usage_and_exit();
-            }
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut traces = Vec::new();
+    let mut num_slots = None;
+    let mut top_k = None;
+    let mut window = None;
+    let mut bytes = None;
+    let mut json_out = None;
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .ok_or_else(|| format!("{flag} requires an argument"))?;
+        let number = || {
+            value
+                .parse::<usize>()
+                .map_err(|_| format!("invalid {flag} value {value:?}"))
+        };
+        match flag.as_str() {
+            "--trace" => traces.push(PathBuf::from(value)),
+            "--num-slots" => num_slots = Some(number()?),
+            "--top-k" => top_k = Some(number()?),
+            "--window" => window = Some(number()?),
+            "--bytes-per-expert" => bytes = Some(number()? as u64),
+            "--json-out" => json_out = Some(PathBuf::from(value)),
+            _ => return Err(format!("unknown argument {flag}")),
         }
-        i += 1;
     }
-
-    let trace = trace.unwrap_or_else(|| {
-        eprintln!("--trace is required");
-        print_usage_and_exit();
-    });
-    let num_slots = num_slots.unwrap_or_else(|| {
-        eprintln!("--num-slots is required");
-        print_usage_and_exit();
-    });
-    let top_k = top_k.unwrap_or_else(|| {
-        eprintln!("--top-k is required");
-        print_usage_and_exit();
-    });
-
-    Args {
-        trace,
-        num_slots,
-        top_k,
+    if !(1..=8).contains(&traces.len()) || (traces.len() > 1 && bytes.is_none()) {
+        return Err("supply one trace, or 1 to 8 traces with --bytes-per-expert".into());
+    }
+    if bytes.is_some() && window.is_some() {
+        return Err("--window applies only to frequency admission".into());
+    }
+    Ok(Args {
+        traces,
         window,
+        bytes,
         json_out,
-    }
-}
-
-fn parse_usize_arg(flag: &str, raw: Option<&String>) -> usize {
-    let raw = raw.unwrap_or_else(|| {
-        eprintln!("{flag} requires an argument");
-        print_usage_and_exit();
-    });
-    raw.parse::<usize>().unwrap_or_else(|e| {
-        eprintln!("{flag}={raw:?} is not a valid non-negative integer: {e}");
-        print_usage_and_exit();
+        config: SimConfig {
+            num_slots: num_slots.ok_or("--num-slots is required")?,
+            top_k: top_k.ok_or("--top-k is required")?,
+        },
     })
 }
 
-fn main() {
-    let args = parse_args();
+fn write_json(path: Option<PathBuf>, reports: &impl serde::Serialize) -> Result<(), String> {
+    if let Some(path) = path {
+        let json = serde_json::to_string_pretty(reports).map_err(|e| e.to_string())?;
+        std::fs::write(&path, json)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        eprintln!(
+            "[moe_admission_sim] wrote JSON report to {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
-    let file = File::open(&args.trace).unwrap_or_else(|e| {
-        eprintln!("failed to open trace {}: {e}", args.trace.display());
-        std::process::exit(1);
-    });
-    let records = read_trace(BufReader::new(file)).unwrap_or_else(|e| {
-        eprintln!("failed to parse trace {}: {e}", args.trace.display());
-        std::process::exit(1);
-    });
+fn run(args: Args) -> Result<(), String> {
+    let open = |path: &PathBuf| {
+        File::open(path)
+            .map(BufReader::new)
+            .map_err(|e| format!("failed to open trace {}: {e}", path.display()))
+    };
+    if let Some(bytes) = args.bytes {
+        let readers = args
+            .traces
+            .iter()
+            .map(open)
+            .collect::<Result<Vec<_>, _>>()?;
+        let reports = replay_reads(readers, args.config, bytes)?;
+        for report in &reports {
+            println!("{report}");
+        }
+        return write_json(args.json_out, &reports);
+    }
+    let path = &args.traces[0];
+    let records = read_trace(open(path)?)
+        .map_err(|e| format!("failed to parse trace {}: {e}", path.display()))?;
     if records.is_empty() {
-        eprintln!("trace {} contains zero records", args.trace.display());
-        std::process::exit(1);
+        return Err(format!("trace {} contains zero records", path.display()));
     }
     let num_records = records.len();
     let layers = group_by_layer(records);
     eprintln!(
         "[moe_admission_sim] loaded {num_records} records across {} layers from {}",
         layers.len(),
-        args.trace.display()
+        path.display()
     );
-
-    let cfg = SimConfig {
-        num_slots: args.num_slots,
-        top_k: args.top_k,
-    };
-    let policies = vec![
+    let policies = [
         PolicySpec::Lru,
         PolicySpec::Arc,
         PolicySpec::FreqAdmission {
-            window: args.window,
+            window: args.window.unwrap_or(8),
         },
     ];
+    let reports = run_simulation(&layers, &args.config, &policies)?;
+    println!("{}", format_table(&reports));
+    write_json(args.json_out, &reports)
+}
 
-    let reports = run_simulation(&layers, &cfg, &policies).unwrap_or_else(|e| {
-        eprintln!("simulation failed: {e}");
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|s| s == "-h" || s == "--help") {
+        println!("{USAGE}");
+        return;
+    }
+    let args = parse_args(args.into_iter()).unwrap_or_else(|e| {
+        eprintln!("{e}\n{USAGE}");
         std::process::exit(1);
     });
+    if let Err(e) = run(args) {
+        eprintln!("simulation failed: {e}");
+        std::process::exit(1);
+    }
+}
 
-    println!("{}", format_table(&reports));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if let Some(json_path) = &args.json_out {
-        let json = serde_json::to_string_pretty(&reports).unwrap_or_else(|e| {
-            eprintln!("failed to serialize report to JSON: {e}");
-            std::process::exit(1);
-        });
-        std::fs::write(json_path, json).unwrap_or_else(|e| {
-            eprintln!("failed to write {}: {e}", json_path.display());
-            std::process::exit(1);
-        });
-        eprintln!(
-            "[moe_admission_sim] wrote JSON report to {}",
-            json_path.display()
-        );
+    #[test]
+    fn read_cost_selects_the_new_mode_only() {
+        let parse = |tail: &str| {
+            let text = format!("--num-slots 2 --top-k 1 --trace a {tail}");
+            parse_args(text.split_whitespace().map(str::to_owned))
+        };
+        assert!(parse("--window 4").unwrap().bytes.is_none());
+        assert!(parse("--trace b").is_err());
+        assert!(parse("--bytes-per-expert 8 --window 4").is_err());
+        let args = parse("--trace b --bytes-per-expert 32").unwrap();
+        assert_eq!(args.traces, [PathBuf::from("a"), PathBuf::from("b")]);
+        assert_eq!(args.bytes, Some(32));
     }
 }
