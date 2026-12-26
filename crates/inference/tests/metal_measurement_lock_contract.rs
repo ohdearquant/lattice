@@ -645,6 +645,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/dispatch.rs::dispatch_matmul_pair_matches_two_single_dispatches",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/decode_attention.rs::dispatch_decode_attention_partitions_follow_the_live_cache_length",
     ),
     (

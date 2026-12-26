@@ -777,13 +777,16 @@ mod inner {
     #[cfg(feature = "bench-internals")]
     use buffers::read_buffer_offset;
     use buffers::{
-        GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf,
-        Q4_0_BLOCK_SIZE, Q4WeightBuf, Q8_0_BLOCK_SIZE, QK4_0, QK8_0, div_ceil, make_buffer,
-        make_buffer_f16, make_buffer_q4_0, make_buffer_q8_0, make_zero_buffer,
-        make_zero_byte_buffer, mmap_q4_weight, quantize_row_q8_0, read_buffer, write_buffer,
+        GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf, Q4WeightBuf,
+        Q8_0_BLOCK_SIZE, QK8_0, div_ceil, make_buffer, make_buffer_f16, make_buffer_q4_0,
+        make_buffer_q8_0, make_zero_buffer, make_zero_byte_buffer, mmap_q4_weight, read_buffer,
+        write_buffer,
     };
     #[cfg(test)]
-    use buffers::{convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, read_buffer_f16};
+    use buffers::{
+        QK4_0, convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, quantize_row_q8_0,
+        read_buffer_f16,
+    };
     #[cfg(test)]
     use diagnostics::{
         FORCED_MOE_EXPERTS_FOR_TEST, MOE_PREFETCH_ORDERING_GATE_FOR_TEST,
@@ -1011,8 +1014,9 @@ mod inner {
     /// Per-layer FFN weights on GPU: either dense SwiGLU or MoE.
     enum MetalFfnWeights {
         Dense {
-            gate_up_proj: Q4WeightBuf, // [2 * intermediate, hidden] — gate || up, Q4/Q8
-            down_proj: Q4WeightBuf,    // [hidden, intermediate] — Q4/Q8
+            gate_proj: Q4WeightBuf, // [intermediate, hidden] — Q4/Q8
+            up_proj: Q4WeightBuf,   // [intermediate, hidden] — Q4/Q8
+            down_proj: Q4WeightBuf, // [hidden, intermediate] — Q4/Q8
         },
         Moe(Box<MoeMetalBuffers>),
     }
@@ -1084,6 +1088,7 @@ mod inner {
     pub(crate) struct MetalQwen35Pipelines {
         gemv_decode: ComputePipelineState,
         gemv_q8: ComputePipelineState,
+        gemv_q8_pair: ComputePipelineState,
         rms_norm: ComputePipelineState,
         partial_rope: ComputePipelineState,
         per_head_rms_norm: ComputePipelineState,
@@ -1095,6 +1100,7 @@ mod inner {
         copy: ComputePipelineState,
         copy_offset: ComputePipelineState,
         gemv_q4: ComputePipelineState,
+        gemv_q4_pair: ComputePipelineState,
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
         gemm_q4_short: Option<[ComputePipelineState; 3]>,

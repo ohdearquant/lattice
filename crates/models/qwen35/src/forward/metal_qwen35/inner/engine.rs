@@ -431,44 +431,6 @@ impl MetalQwen35Engine {
             QuantFormat::Q8_0 => "q8",
             QuantFormat::Q4_0 => "q4",
         };
-        let block_bytes = match quant_format {
-            QuantFormat::Q8_0 => Q8_0_BLOCK_SIZE,
-            QuantFormat::Q4_0 => Q4_0_BLOCK_SIZE,
-        };
-        let pack_quant = |data: &[f32]| -> Result<Vec<u8>, String> {
-            match quant_format {
-                QuantFormat::Q8_0 => {
-                    assert_eq!(data.len() % QK8_0, 0);
-                    quantize_row_q8_0(data)
-                }
-                QuantFormat::Q4_0 => {
-                    assert_eq!(
-                        data.len() % QK4_0,
-                        0,
-                        "pack_quant: data length {} not divisible by {QK4_0}",
-                        data.len()
-                    );
-                    quantize_row_q4_0(data).map_err(|e| e.to_string())
-                }
-            }
-        };
-        let make_fused_quant_buffer =
-            |device: &Device, gate_bytes: &[u8], up_bytes: &[u8], label: &str| -> Buffer {
-                let combined_size = gate_bytes.len() + up_bytes.len();
-                let buf =
-                    device.new_buffer(combined_size as u64, MTLResourceOptions::StorageModeShared);
-                unsafe {
-                    let dst = buf.contents() as *mut u8;
-                    std::ptr::copy_nonoverlapping(gate_bytes.as_ptr(), dst, gate_bytes.len());
-                    std::ptr::copy_nonoverlapping(
-                        up_bytes.as_ptr(),
-                        dst.add(gate_bytes.len()),
-                        up_bytes.len(),
-                    );
-                }
-                buf.set_label(label);
-                buf
-            };
         let make_buffer_quant =
             |device: &Device, data: &[f32], label: &str| -> Result<Buffer, String> {
                 match quant_format {
@@ -485,22 +447,19 @@ impl MetalQwen35Engine {
             // Build the FFN weight variant for this layer (Dense or MoE).
             let metal_ffn = match &common_w.ffn {
                 crate::model::qwen35::FeedForwardWeights::Dense(d) => {
-                    let gate_bytes = pack_quant(&d.gate_proj.to_f32())?;
-                    let up_bytes = pack_quant(&d.up_proj.to_f32())?;
                     debug_assert_eq!(d.gate_proj.len(), cfg.intermediate_size * cfg.hidden_size);
                     debug_assert_eq!(d.up_proj.len(), cfg.intermediate_size * cfg.hidden_size);
-                    debug_assert_eq!(
-                        gate_bytes.len(),
-                        cfg.intermediate_size * (cfg.hidden_size / 32) * block_bytes
-                    );
-                    debug_assert_eq!(up_bytes.len(), gate_bytes.len());
                     MetalFfnWeights::Dense {
-                        gate_up_proj: Q4WeightBuf::from_buffer(make_fused_quant_buffer(
+                        gate_proj: Q4WeightBuf::from_buffer(make_buffer_quant(
                             &device,
-                            &gate_bytes,
-                            &up_bytes,
-                            &format!("L{i}.gate_up.{quant_tag}"),
-                        )),
+                            &d.gate_proj.to_f32(),
+                            &format!("L{i}.gate.{quant_tag}"),
+                        )?),
+                        up_proj: Q4WeightBuf::from_buffer(make_buffer_quant(
+                            &device,
+                            &d.up_proj.to_f32(),
+                            &format!("L{i}.up.{quant_tag}"),
+                        )?),
                         down_proj: Q4WeightBuf::from_buffer(make_buffer_quant(
                             &device,
                             &d.down_proj.to_f32(),

@@ -130,21 +130,16 @@ kernel void gemv_decode_m1(device const float* A [[buffer(0)]],
 // Q8_0 block: [f16 scale (2B)][32 x int8 (32B)] = 34 bytes per block.
 // NR=2 output rows per threadgroup, 4 simdgroups of 32 threads = 128 threads.
 // Dispatch: threadgroups=(ceil(N/2), 1, 1), threads=(32, 4, 1)
-kernel void gemv_q8_decode(
-    device const float* x        [[buffer(0)]],
-    device const char*  qweight  [[buffer(1)]],
-    device float*       y        [[buffer(2)]],
-    constant uint& N             [[buffer(3)]],
-    constant uint& K             [[buffer(4)]],
-    uint3 tgpig [[threadgroup_position_in_grid]],
-    uint  tiisg [[thread_index_in_simdgroup]],
-    uint  sgitg [[simdgroup_index_in_threadgroup]])
+// Writes output rows 2 * pair and 2 * pair + 1.
+inline void gemv_q8_core(device const float* x, device const char* qweight, device float* y,
+                         uint N, uint K, uint pair, uint tiisg, uint sgitg,
+                         threadgroup float (*shared)[4])
 {
     const uint NR = 2;
     const uint NSG = 4;
     const uint nb = K / 32;
     const uint row_bytes = nb * 34;
-    const uint first_row = tgpig.x * NR;
+    const uint first_row = pair * NR;
     const uint ix = tiisg / 4;
     const uint il = tiisg % 4;
 
@@ -172,7 +167,6 @@ kernel void gemv_q8_decode(
 
     for (uint row = 0; row < NR; row++) sumf[row] = simd_sum(sumf[row]);
 
-    threadgroup float shared[NR][4];
     if (tiisg == 0) {
         for (uint row = 0; row < NR; row++) shared[row][sgitg] = sumf[row];
     }
@@ -185,6 +179,40 @@ kernel void gemv_q8_decode(
             }
         }
     }
+}
+
+kernel void gemv_q8_decode(
+    device const float* x        [[buffer(0)]],
+    device const char*  qweight  [[buffer(1)]],
+    device float*       y        [[buffer(2)]],
+    constant uint& N             [[buffer(3)]],
+    constant uint& K             [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  tiisg [[thread_index_in_simdgroup]],
+    uint  sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float shared[2][4];
+    gemv_q8_core(x, qweight, y, N, K, tgpig.x, tiisg, sgitg, shared);
+}
+
+// Two matrices of N rows times the same x. y receives the rows of `first`, then those of `second`.
+// Dispatch: threadgroups=(2 * ceil(N/2), 1, 1), threads=(32, 4, 1)
+kernel void gemv_q8_pair_decode(
+    device const float* x        [[buffer(0)]],
+    device const char*  first    [[buffer(1)]],
+    device float*       y        [[buffer(2)]],
+    constant uint& N             [[buffer(3)]],
+    constant uint& K             [[buffer(4)]],
+    device const char*  second   [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  tiisg [[thread_index_in_simdgroup]],
+    uint  sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float shared[2][4];
+    const uint pairs = (N + 1) / 2;
+    const bool in_second = tgpig.x >= pairs;
+    gemv_q8_core(x, in_second ? second : first, in_second ? y + N : y, N, K,
+                 in_second ? tgpig.x - pairs : tgpig.x, tiisg, sgitg, shared);
 }
 
 // ===== Qwen3.5 RMS Norm: x = x * (1 + gamma) / sqrt(mean(x^2) + eps) =====
@@ -796,21 +824,16 @@ kernel void copy_buf_offset_f16(
 // Packed nibbles are unsigned sequential pairs: real_value = nibble * scale + bias.
 // NR=2 output rows per threadgroup, 4 simdgroups of 32 = 128 threads.
 // Dispatch: threadgroups=(ceil(N/2), 1, 1), threads=(32, 4, 1)
-kernel void gemv_q4_decode(
-    device const float* x        [[buffer(0)]],
-    device const char*  qweight  [[buffer(1)]],
-    device float*       y        [[buffer(2)]],
-    constant uint& N             [[buffer(3)]],
-    constant uint& K             [[buffer(4)]],
-    uint3 tgpig [[threadgroup_position_in_grid]],
-    uint  tiisg [[thread_index_in_simdgroup]],
-    uint  sgitg [[simdgroup_index_in_threadgroup]])
+// Writes output rows 2 * pair and 2 * pair + 1.
+inline void gemv_q4_core(device const float* x, device const char* qweight, device float* y,
+                         uint N, uint K, uint pair, uint tiisg, uint sgitg,
+                         threadgroup float (*shared)[4])
 {
     const uint NR = 2;
     const uint NSG = 4;
     const uint nb = K / 32;           // number of Q4 blocks per row
     const uint row_bytes = nb * 20;   // 20 bytes per asymmetric block (scale + bias + 16 nibbles)
-    const uint first_row = tgpig.x * NR;
+    const uint first_row = pair * NR;
     const uint ix = tiisg / 4;        // block sub-index (0..7)
     const uint il = tiisg % 4;        // lane within block (0..3)
 
@@ -850,7 +873,6 @@ kernel void gemv_q4_decode(
 
     for (uint row = 0; row < NR; row++) sumf[row] = simd_sum(sumf[row]);
 
-    threadgroup float shared[NR][4];
     if (tiisg == 0) {
         for (uint row = 0; row < NR; row++) shared[row][sgitg] = sumf[row];
     }
@@ -863,6 +885,40 @@ kernel void gemv_q4_decode(
             }
         }
     }
+}
+
+kernel void gemv_q4_decode(
+    device const float* x        [[buffer(0)]],
+    device const char*  qweight  [[buffer(1)]],
+    device float*       y        [[buffer(2)]],
+    constant uint& N             [[buffer(3)]],
+    constant uint& K             [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  tiisg [[thread_index_in_simdgroup]],
+    uint  sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float shared[2][4];
+    gemv_q4_core(x, qweight, y, N, K, tgpig.x, tiisg, sgitg, shared);
+}
+
+// Two matrices of N rows times the same x. y receives the rows of `first`, then those of `second`.
+// Dispatch: threadgroups=(2 * ceil(N/2), 1, 1), threads=(32, 4, 1)
+kernel void gemv_q4_pair_decode(
+    device const float* x        [[buffer(0)]],
+    device const char*  first    [[buffer(1)]],
+    device float*       y        [[buffer(2)]],
+    constant uint& N             [[buffer(3)]],
+    constant uint& K             [[buffer(4)]],
+    device const char*  second   [[buffer(5)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint  tiisg [[thread_index_in_simdgroup]],
+    uint  sgitg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float shared[2][4];
+    const uint pairs = (N + 1) / 2;
+    const bool in_second = tgpig.x >= pairs;
+    gemv_q4_core(x, in_second ? second : first, in_second ? y + N : y, N, K,
+                 in_second ? tgpig.x - pairs : tgpig.x, tiisg, sgitg, shared);
 }
 
 // ===== Q3 GEMV Decode: 3-bit plane-split (2+1) x float32 with simd_sum reduction =====

@@ -803,7 +803,7 @@ fn assert_forward_rows_close(label: &str, left: &[f32], right: &[f32]) {
     assert!(max_abs_diff < 1e-4, "{label}: max_abs_diff={max_abs_diff}");
 }
 
-fn snapshot_initialized_bytes(buf: &Buffer, len: usize) -> Vec<u8> {
+pub(super) fn snapshot_initialized_bytes(buf: &Buffer, len: usize) -> Vec<u8> {
     assert!(len as u64 <= buf.length());
     // SAFETY: Tests pass initialized shared buffers before submission or after
     // wait_until_completed, with no CPU or GPU writes during the copy.

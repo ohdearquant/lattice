@@ -329,7 +329,6 @@ pub(super) fn make_buffer_f16(device: &Device, data: &[f32], label: &str) -> Buf
 pub(super) const QK8_0: usize = 32;
 pub(super) const Q8_0_BLOCK_SIZE: usize = 2 + QK8_0;
 pub(super) const QK4_0: usize = 32;
-pub(super) const Q4_0_BLOCK_SIZE: usize = 20;
 
 /// Quantize a row of f32 weights to Q8_0 blocks.
 ///

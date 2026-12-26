@@ -1,5 +1,5 @@
 use super::super::MetalMtpSession;
-use super::{MetalQwen35State, QuantFormat};
+use super::super::{MetalQwen35State, QuantFormat};
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms;
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};

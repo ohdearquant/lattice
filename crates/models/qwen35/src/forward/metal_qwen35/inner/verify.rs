@@ -2,8 +2,7 @@
 use super::GdnStateCopyKind;
 use super::{
     GdnStateTrafficScope, MTP_VERIFY_MAX_TOKENS, MetalFfnWeights, MetalLayerAttnWeights,
-    MetalQwen35State, MetalVerifyOutput, Q4_0_BLOCK_SIZE, Q4WeightBuf, Q8_0_BLOCK_SIZE, QK4_0,
-    QK8_0, QuantFormat, div_ceil, read_buffer,
+    MetalQwen35State, MetalVerifyOutput, Q4WeightBuf, div_ceil, read_buffer,
 };
 use metal::{Buffer, MTLSize};
 
@@ -379,21 +378,16 @@ impl MetalQwen35State {
             let (_, common_w) = &self.engine.layer_weights[compact_idx];
             let w_in_norm = &common_w.input_layernorm as *const Buffer;
             let w_post_norm = &common_w.post_attention_layernorm as *const Buffer;
-            let (w_gate_up, w_down, gate_byte_size) = match &common_w.ffn {
+            let (w_gate, w_up, w_down) = match &common_w.ffn {
                 MetalFfnWeights::Dense {
-                    gate_up_proj,
+                    gate_proj,
+                    up_proj,
                     down_proj,
-                } => {
-                    let byte_size: u64 = match self.engine.quant_format {
-                        QuantFormat::Q8_0 => (inter * (hidden / QK8_0) * Q8_0_BLOCK_SIZE) as u64,
-                        QuantFormat::Q4_0 => (inter * (hidden / QK4_0) * Q4_0_BLOCK_SIZE) as u64,
-                    };
-                    (
-                        gate_up_proj as *const Q4WeightBuf,
-                        down_proj as *const Q4WeightBuf,
-                        byte_size,
-                    )
-                }
+                } => (
+                    gate_proj as *const Q4WeightBuf,
+                    up_proj as *const Q4WeightBuf,
+                    down_proj as *const Q4WeightBuf,
+                ),
                 MetalFfnWeights::Moe(_) => {
                     panic!(
                         "verify_tokens_batch_gemm: MoE layers are not supported in batch \
@@ -512,7 +506,7 @@ impl MetalQwen35State {
                 }
 
                 // Batch: out_proj + residual + post-norm + MLP.
-                // SAFETY: w_out, w_gate_up, w_down are live layer-owned buffers.
+                // SAFETY: w_out, w_gate, w_up, w_down are live layer-owned buffers.
                 unsafe {
                     self.dispatch_gemm(
                         enc,
@@ -540,24 +534,22 @@ impl MetalQwen35State {
                         m,
                         cfg.rms_norm_eps,
                     );
-                    self.dispatch_gemm_at(
+                    self.dispatch_gemm(
                         enc,
                         &self.session.activations.hidden,
                         0,
-                        &*w_gate_up,
-                        0,
+                        &*w_gate,
                         &self.session.activations.gate,
                         0,
                         m,
                         inter as u32,
                         hidden as u32,
                     );
-                    self.dispatch_gemm_at(
+                    self.dispatch_gemm(
                         enc,
                         &self.session.activations.hidden,
                         0,
-                        &*w_gate_up,
-                        gate_byte_size,
+                        &*w_up,
                         &self.session.activations.up,
                         0,
                         m,
@@ -802,7 +794,7 @@ impl MetalQwen35State {
                 }
 
                 // Batch: O projection + residual + post-norm + MLP.
-                // SAFETY: w_o, w_gate_up, w_down are live layer-owned buffers.
+                // SAFETY: w_o, w_gate, w_up, w_down are live layer-owned buffers.
                 unsafe {
                     self.dispatch_gemm(
                         enc,
@@ -830,24 +822,22 @@ impl MetalQwen35State {
                         m,
                         cfg.rms_norm_eps,
                     );
-                    self.dispatch_gemm_at(
+                    self.dispatch_gemm(
                         enc,
                         &self.session.activations.hidden,
                         0,
-                        &*w_gate_up,
-                        0,
+                        &*w_gate,
                         &self.session.activations.gate,
                         0,
                         m,
                         inter as u32,
                         hidden as u32,
                     );
-                    self.dispatch_gemm_at(
+                    self.dispatch_gemm(
                         enc,
                         &self.session.activations.hidden,
                         0,
-                        &*w_gate_up,
-                        gate_byte_size,
+                        &*w_up,
                         &self.session.activations.up,
                         0,
                         m,

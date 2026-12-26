@@ -835,30 +835,6 @@ impl MetalQwen35State {
                 dur_c_cell.set(dur_c_cell.get() + t.elapsed());
                 result
             };
-        let load_q4_raw_timed =
-            |name: &str, expected_shape: &[usize]| -> Result<(Vec<u8>, usize), String> {
-                let t = std::time::Instant::now();
-                let path = Self::q4_tensor_path(q4_dir, name, "q4");
-                let result = Self::load_q4_raw_bytes(&path, expected_shape);
-                dur_c_cell.set(dur_c_cell.get() + t.elapsed());
-                result
-            };
-        let make_fused_q4_buf = |gate_raw: &[u8], up_raw: &[u8], label: &str| -> Q4WeightBuf {
-            let combined_size = gate_raw.len() + up_raw.len();
-            let buf =
-                device.new_buffer(combined_size as u64, MTLResourceOptions::StorageModeShared);
-            unsafe {
-                let dst = buf.contents() as *mut u8;
-                std::ptr::copy_nonoverlapping(gate_raw.as_ptr(), dst, gate_raw.len());
-                std::ptr::copy_nonoverlapping(
-                    up_raw.as_ptr(),
-                    dst.add(gate_raw.len()),
-                    up_raw.len(),
-                );
-            }
-            buf.set_label(label);
-            Q4WeightBuf::from_buffer(buf)
-        };
 
         // ----------------------------------------------------------------
         // Helper: load an F16 file, convert to f32, create a Metal f32 buffer.
@@ -984,20 +960,17 @@ impl MetalQwen35State {
                     // resident, never a guess.
                     Self::load_moe_ffn_q4(&device, q4_dir, cfg, &prefix, i, layer_weights.len())?
                 } else {
-                    let (gate_raw, _) = load_q4_raw_timed(
-                        &format!("{prefix}.mlp.gate_proj.weight"),
-                        &[inter, hidden],
-                    )?;
-                    let (up_raw, _) = load_q4_raw_timed(
-                        &format!("{prefix}.mlp.up_proj.weight"),
-                        &[inter, hidden],
-                    )?;
                     MetalFfnWeights::Dense {
-                        gate_up_proj: make_fused_q4_buf(
-                            &gate_raw,
-                            &up_raw,
-                            &format!("L{i}.gate_up.q4"),
-                        ),
+                        gate_proj: load_q4_buf(
+                            &format!("{prefix}.mlp.gate_proj.weight"),
+                            &format!("L{i}.gate.q4"),
+                            &[inter, hidden],
+                        )?,
+                        up_proj: load_q4_buf(
+                            &format!("{prefix}.mlp.up_proj.weight"),
+                            &format!("L{i}.up.q4"),
+                            &[inter, hidden],
+                        )?,
                         down_proj: load_q4_buf(
                             &format!("{prefix}.mlp.down_proj.weight"),
                             &format!("L{i}.down.q4"),
