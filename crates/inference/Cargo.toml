@@ -251,6 +251,10 @@ name = "bench_decode_streaming"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
 [[example]]
+name = "bench_long_context_first_text"
+required-features = ["f16", "metal-gpu", "qwen35", "serving-support"]
+
+[[example]]
 name = "bench_prompt_checkpoints"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
