@@ -20,6 +20,7 @@ mod multimodal_vision;
 mod path_proof_bytes;
 mod perplexity;
 mod pooled_embeddings;
+mod prefill_attention;
 mod prefix_cache_disposition;
 mod prefix_cache_route;
 mod prefix_cache_slots;
