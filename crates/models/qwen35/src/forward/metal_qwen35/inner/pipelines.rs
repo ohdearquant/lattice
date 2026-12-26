@@ -77,28 +77,18 @@ fn short_set<T>([a, b, c]: [&str; 3], mut build: impl FnMut(&str) -> Option<T>) 
     Some([build(a)?, build(b)?, build(c)?])
 }
 
-fn build_short(
-    device: &Device,
-    source: &str,
-    names: [&str; 3],
-) -> Option<[ComputePipelineState; 3]> {
-    let opts = CompileOptions::new();
-    opts.set_language_version(MTLLanguageVersion::V3_0);
-    let library = device.new_library_with_source(source, &opts).ok()?;
-    short_set(names, |name| {
-        let function = library.get_function(name, None).ok()?;
-        let pipeline = device
-            .new_compute_pipeline_state_with_function(&function)
-            .ok()?;
-        (pipeline.thread_execution_width() == 32
-            && pipeline.max_total_threads_per_threadgroup() >= 128
-            && pipeline.static_threadgroup_memory_length()
-                <= device.max_threadgroup_memory_length())
-        .then_some(pipeline)
-    })
+fn checked_tile(device: &Device, library: &Library, name: &str) -> Option<ComputePipelineState> {
+    let function = library.get_function(name, None).ok()?;
+    let pipeline = device
+        .new_compute_pipeline_state_with_function(&function)
+        .ok()?;
+    (pipeline.thread_execution_width() == 32
+        && pipeline.max_total_threads_per_threadgroup() >= 128
+        && pipeline.static_threadgroup_memory_length() <= device.max_threadgroup_memory_length())
+    .then_some(pipeline)
 }
 
-fn tile_for_rows<'a, T>(
+pub(super) fn tile_for_rows<'a, T>(
     m: u32,
     original: Option<&'a T>,
     short: Option<&'a [T; 3]>,
@@ -110,16 +100,6 @@ fn tile_for_rows<'a, T>(
         (17..=32, Some(tiles)) => &tiles[2],
         _ => original,
     })
-}
-
-impl MetalQwen35Pipelines {
-    pub(super) fn q4_for_rows(&self, m: u32) -> Option<&ComputePipelineState> {
-        tile_for_rows(m, self.gemm_q4_tiled.as_ref(), self.gemm_q4_short.as_ref())
-    }
-
-    pub(super) fn q8_for_rows(&self, m: u32) -> Option<&ComputePipelineState> {
-        tile_for_rows(m, self.gemm_q8_tiled.as_ref(), self.gemm_q8_short.as_ref())
-    }
 }
 
 pub(super) fn build_pipelines(
@@ -161,27 +141,34 @@ pub(super) fn build_pipelines(
     };
 
     // Each tiled library is optional and compiles independently on Apple7+.
-    let make_tiled = |source: &str, name: &str| -> Option<ComputePipelineState> {
+    let tiled_library = |source: &str| -> Option<Library> {
         if !device.supports_family(MTLGPUFamily::Apple7) {
             return None;
         }
         let opts = CompileOptions::new();
         opts.set_language_version(MTLLanguageVersion::V3_0);
-        let lib = device.new_library_with_source(source, &opts).ok()?;
+        device.new_library_with_source(source, &opts).ok()
+    };
+    let make_tiled = |source: &str, name: &str| -> Option<ComputePipelineState> {
+        let lib = tiled_library(source)?;
         let func = lib.get_function(name, None).ok()?;
         device.new_compute_pipeline_state_with_function(&func).ok()
     };
 
     let gemm_q4_tiled = make_tiled(MSL_Q4_TILED_SOURCE, "gemm_q4_tiled");
-    let gemm_q8_tiled = make_tiled(MSL_Q8_TILED_SOURCE, "gemm_q8_tiled");
     let q4 = include_str!("../../shaders/gemm_q4_short.metal");
-    let q8 = include_str!("../../shaders/gemm_q8_short.metal");
     let gemm_q4_short = gemm_q4_tiled
         .as_ref()
-        .and_then(|_| build_short(device, q4, Q4_SHORT));
+        .and_then(|_| tiled_library(q4))
+        .and_then(|lib| short_set(Q4_SHORT, |name| checked_tile(device, &lib, name)));
+    let q8 = tiled_library(MSL_Q8_TILED_SOURCE);
+    let gemm_q8_tiled = q8
+        .as_ref()
+        .and_then(|lib| checked_tile(device, lib, "gemm_q8_tiled"));
     let gemm_q8_short = gemm_q8_tiled
         .as_ref()
-        .and_then(|_| build_short(device, q8, Q8_SHORT));
+        .and(q8.as_ref())
+        .and_then(|lib| short_set(Q8_SHORT, |name| checked_tile(device, lib, name)));
     Ok(MetalQwen35Pipelines {
         gemv_decode: make_pipeline("gemv_decode_m1")?,
         gemv_q8: make_pipeline("gemv_q8_decode")?,
