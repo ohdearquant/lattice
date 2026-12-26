@@ -1,4 +1,4 @@
-//! The published Qwen4-35B-A3B configuration and tensor names.
+//! The published Qwen4-35B-A3B configuration and tensor headers.
 
 use lattice_model_qwen4::{
     MixerKind, ModelPart, OutputGate, Qwen4Config, StoredElement, TensorSpec, check_tensor_names,
@@ -6,7 +6,9 @@ use lattice_model_qwen4::{
 };
 
 const CONFIG: &str = include_str!("fixtures/qwen4_35b_a3b_config.json");
-const NAMES: &str = include_str!("fixtures/qwen4_35b_a3b_tensor_names.txt");
+// Qwen/Qwen4-35B-A3B at c93e56b88723044caa5fb44d752795e41f7a0cc8.
+// Each row records name, type and shape from the 33 safetensors headers in name order.
+const HEADERS: &str = include_str!("fixtures/qwen4_35b_a3b_tensor_names.txt");
 /// `metadata.total_size` of the published safetensors index.
 const TOTAL_BYTES: u64 = 113_646_523_896;
 
@@ -14,12 +16,8 @@ fn config() -> Qwen4Config {
     Qwen4Config::from_json(CONFIG).expect("the published config is accepted")
 }
 
-fn shape_of<'a>(specs: &'a [TensorSpec], name: &str) -> &'a [usize] {
-    &specs
-        .iter()
-        .find(|spec| spec.name == name)
-        .unwrap_or_else(|| panic!("{name} is listed"))
-        .shape
+fn published_names() -> impl Iterator<Item = &'static str> {
+    HEADERS.lines().map(|row| row.split_once('\t').unwrap().0)
 }
 
 #[test]
@@ -77,55 +75,40 @@ fn the_ngram_table_layout_matches_values_computed_apart_from_this_code() {
 }
 
 #[test]
-fn every_published_tensor_is_listed_once_and_the_sizes_add_up() {
-    let specs = expected_tensors(&config());
+fn every_published_tensor_matches_the_stored_layout() {
+    let mut specs = expected_tensors(&config());
     assert_eq!(specs.len(), 1466);
-    check_tensor_names(&specs, NAMES.lines()).expect("the names match");
+    assert_eq!(HEADERS.lines().count(), specs.len());
+    check_tensor_names(&specs, published_names()).expect("the names match");
+    specs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for (spec, row) in specs.iter().zip(HEADERS.lines()) {
+        let dtype = match spec.element {
+            StoredElement::Float => "BF16",
+            StoredElement::Int64 => "I64",
+        };
+        let dims = spec
+            .shape
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("x");
+        assert_eq!(format!("{}\t{dtype}\t{dims}", spec.name), row);
+    }
     assert_eq!(stored_bytes(&specs), Some(TOTAL_BYTES));
 }
 
 #[test]
 fn a_byte_count_past_64_bits_is_none() {
-    let integers = |len: usize| TensorSpec {
+    let integers = |planes: usize| TensorSpec {
         name: String::from("integers"),
-        shape: vec![len],
+        shape: vec![1 << 30, 1 << 30, planes],
         element: StoredElement::Int64,
         part: ModelPart::Decoder,
     };
-    let half = integers(1 << 60);
+    let half = integers(1);
     assert_eq!(stored_bytes(std::slice::from_ref(&half)), Some(1 << 63));
     assert_eq!(stored_bytes(&[half.clone(), half]), None, "the sum");
-    assert_eq!(stored_bytes(&[integers(1 << 61)]), None, "one tensor");
-}
-
-#[test]
-fn shapes_follow_the_stored_layout() {
-    let specs = expected_tensors(&config());
-    let layer = "model.language_model.layers";
-    for (name, shape) in [
-        ("0.linear_attn.in_proj_qkv.weight", vec![8192, 2048]),
-        ("0.linear_attn.conv1d.weight", vec![8192, 1, 4]),
-        ("3.self_attn.q_proj.weight", vec![8192, 2048]),
-        ("3.self_attn.indexer.index_qk_proj.weight", vec![640, 2048]),
-        ("39.mlp.experts.gate_up_proj", vec![256, 1024, 2048]),
-        ("39.mlp.experts.down_proj", vec![256, 2048, 512]),
-        (
-            "7.attn_hyper_connection.input_mix_weight_down.weight",
-            vec![256, 8192],
-        ),
-        (
-            "1.ple.ple_embedding.ngram_embedding.shard_127.weight",
-            vec![1_250_028, 128],
-        ),
-    ] {
-        assert_eq!(
-            shape_of(&specs, &format!("{layer}.{name}")),
-            shape,
-            "{name}"
-        );
-    }
-    assert_eq!(shape_of(&specs, "mtp.pre_fc_norm_hidden.weight"), [8192]);
-    assert_eq!(shape_of(&specs, "mtp.pre_fc_norm_embedding.weight"), [2048]);
+    assert_eq!(stored_bytes(&[integers(2)]), None, "one tensor");
 }
 
 #[test]
@@ -155,17 +138,17 @@ fn parts_and_integer_tensors_are_labelled() {
 #[test]
 fn a_name_that_is_missing_unknown_or_repeated_is_reported() {
     let specs = expected_tensors(&config());
-    let first = NAMES.lines().next().unwrap();
+    let first = published_names().next().unwrap();
     let refusal = |names: Vec<&str>| check_tensor_names(&specs, names).unwrap_err().to_string();
 
-    let missing = refusal(NAMES.lines().skip(1).collect());
+    let missing = refusal(published_names().skip(1).collect());
     assert!(
         missing.contains(&format!("1 missing: {first}")),
         "{missing}"
     );
-    let unknown = refusal(NAMES.lines().chain(["lm_head.bias"]).collect());
+    let unknown = refusal(published_names().chain(["lm_head.bias"]).collect());
     assert!(unknown.contains("1 unknown: lm_head.bias"), "{unknown}");
-    let repeated = refusal(NAMES.lines().chain([first]).collect());
+    let repeated = refusal(published_names().chain([first]).collect());
     assert!(
         repeated.contains(&format!("1 repeated: {first}")),
         "{repeated}"
