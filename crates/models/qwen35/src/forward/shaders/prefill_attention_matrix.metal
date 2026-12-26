@@ -2,24 +2,26 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-// Causal prefill attention as products of 8x8 matrices, for head size 256 and an FP16 cache.
-// Grid: [num_q_heads, ceil(num_tokens / 8), 1]. Threads: [128, 1, 1], four SIMD groups of 32.
-// The bindings are those of `prefill_attention_batched_causal_*_f16` in qwen35_prefill.metal, except
-// that the number of visible keys is base_pos + num_tokens and binding 6 is not read.
+// Causal prefill attention as products of 8x8 matrices, for head size 256 and four query heads per
+// key/value head. T is the cache type, and ROWS (2 or 4) is the number of rows of a threadgroup.
+// Grid: [num_kv_heads, ceil(num_tokens / ROWS), 1]. Threads: [128, 1, 1], four SIMD groups of 32.
+// The bindings are those of `prefill_attention_batched_causal_*` in qwen35_prefill.metal, except that
+// the number of visible keys is base_pos + num_tokens and binding 6 is not read.
 //
-// A threadgroup computes one query head for eight consecutive rows, and each SIMD group holds 64
-// of the 256 dimensions. All eight rows see the keys before `full`: these go through in tiles of
-// 32, scores as Q K^T and outputs as P V, with an online softmax over the tiles. The keys from
-// `full` on, at most 39, are taken first and one at a time, because each row sees a different
-// number of them.
+// A threadgroup computes the four query heads of one key/value head for ROWS consecutive rows, so one
+// read of the keys and values serves 4 * ROWS query slots. Each SIMD group holds 64 of the 256
+// dimensions. All rows see the keys before `full`: these go through in tiles of 32, scores as Q K^T
+// and outputs as P V, with an online softmax over the tiles. The keys from `full` on, at most
+// 31 + ROWS, are taken first and one at a time, because each row sees a different number of them.
 //
-// When num_tokens is not a multiple of eight, the last block starts at num_tokens - 8 and leaves
-// the rows that the block before it writes. The caller gives at least eight rows and refuses a
-// device whose SIMD groups are not 32 wide.
-kernel void prefill_attention_matrix_f16(
+// When num_tokens is not a multiple of ROWS, the last block starts at num_tokens - ROWS and leaves
+// the rows that the block before it writes. The caller gives at least ROWS rows and refuses a device
+// whose SIMD groups are not 32 wide.
+template <typename T, uint ROWS>
+kernel void prefill_attention_matrix(
     device const float* q        [[buffer(0)]],
-    device const half* k_cache   [[buffer(1)]],
-    device const half* v_cache   [[buffer(2)]],
+    device const T* k_cache      [[buffer(1)]],
+    device const T* v_cache      [[buffer(2)]],
     device float* out            [[buffer(3)]],
     constant uint& base_pos      [[buffer(4)]],
     constant uint& num_tokens    [[buffer(5)]],
@@ -34,7 +36,9 @@ kernel void prefill_attention_matrix_f16(
     uint lane [[thread_index_in_simdgroup]])
 {
     constexpr uint HEAD_DIM = 256;
-    constexpr uint ROWS     = 8;
+    constexpr uint HEADS    = 4;                  // query heads of a key/value head
+    constexpr uint SLOTS    = ROWS * HEADS;
+    constexpr uint SLOT_MATS = SLOTS / 8;
     constexpr uint TILE     = 32;                 // keys in a tile
     constexpr uint SIMD_W   = 32;
     constexpr uint NSG      = 4;
@@ -43,62 +47,66 @@ kernel void prefill_attention_matrix_f16(
     constexpr uint PER_LANE = SG_DIM / SIMD_W;
     constexpr uint KEY_MATS = TILE / 8;
     constexpr uint BATCH    = 4;                  // dimension matrices loaded before their use
-    constexpr uint TAIL     = TILE + ROWS;        // room for the keys from `full` on
-    if (head_dim != HEAD_DIM || num_tokens < ROWS || num_kv_heads == 0) return;
+    constexpr uint TAIL     = TILE + 8;           // room for the keys from `full` on
+    constexpr uint OWN      = SLOTS / NSG;        // slots whose softmax a SIMD group computes
+    constexpr uint LANES    = SIMD_W / OWN;       // lanes that share a slot
+    constexpr uint KEYS     = TILE / LANES;       // keys of a lane
+    if (head_dim != HEAD_DIM || num_tokens < ROWS || num_q_heads != num_kv_heads * HEADS) return;
 
-    const uint kv_head = gid.x / (num_q_heads / num_kv_heads);
     const uint own_row = gid.y * ROWS;
     const uint first   = min(own_row, num_tokens - ROWS);
     const uint full    = (base_pos + first) / TILE * TILE;
     const uint tail    = base_pos + first + ROWS - full;
-    device const float* q_sg = q + first * q_dim + gid.x * HEAD_DIM + sg * SG_DIM;
-    device const half* k_sg = k_cache + kv_head * HEAD_DIM + sg * SG_DIM;
-    device const half* v_sg = v_cache + kv_head * HEAD_DIM + sg * SG_DIM;
+    device const float* q_sg = q + first * q_dim + gid.x * HEADS * HEAD_DIM + sg * SG_DIM;
+    device const T* k_sg = k_cache + gid.x * HEAD_DIM + sg * SG_DIM;
+    device const T* v_sg = v_cache + gid.x * HEAD_DIM + sg * SG_DIM;
 
-    // Each SIMD group's share of the scores. The tiles alternate between two banks, so a group may
-    // still read one tile while another writes the next, and a tile needs one threadgroup barrier.
-    threadgroup float part[2 * NSG * ROWS * TILE];
-    threadgroup float prob_sg[NSG][ROWS][TAIL];
-    threadgroup float diag_sg[NSG][ROWS][ROWS];
-    threadgroup float (&prob)[ROWS][TAIL] = prob_sg[sg];
-    threadgroup float (&diag)[ROWS][ROWS] = diag_sg[sg];
+    // Each SIMD group's share of the scores, then the weights that all four of them read.
+    threadgroup float part[NSG][SLOTS][TAIL];
+    threadgroup float prob[SLOTS][TAIL];
+    threadgroup float diag[SLOT_MATS][8][8];
+    threadgroup float total[SLOTS];
+    threadgroup float (&stage)[SLOTS][TAIL] = part[sg];
 
-    // In the tiles four lanes share a row of the block, each with eight of its 32 keys.
-    const uint row = lane / 4;
-    const uint key0 = (lane % 4) * 8;
+    // In the tiles LANES lanes share a slot, each with KEYS of the 32 keys.
+    const uint own = lane / LANES;
+    const uint slot = sg * OWN + own;
+    const uint key0 = (lane % LANES) * KEYS;
     float row_max = -INFINITY;
     float row_sum = 0.0f;
-    simdgroup_float8x8 acc[DIM_MATS];
+    simdgroup_float8x8 acc[SLOT_MATS][DIM_MATS];
+    simdgroup_float8x8 q_m[SLOT_MATS][DIM_MATS];
     const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     {
-        float q_r[ROWS][PER_LANE];
-        float out_r[ROWS][PER_LANE];
-        for (uint r = 0; r < ROWS; r++) {
+        float q_r[SLOTS][PER_LANE];
+        float out_r[SLOTS][PER_LANE];
+        for (uint s = 0; s < SLOTS; s++) {
             for (uint j = 0; j < PER_LANE; j++) {
-                q_r[r][j] = q_sg[r * q_dim + lane + j * SIMD_W];
-                out_r[r][j] = 0.0f;
+                q_r[s][j] = q_sg[(s / HEADS) * q_dim + (s % HEADS) * HEAD_DIM + lane + j * SIMD_W];
+                out_r[s][j] = 0.0f;
             }
         }
         for (uint t = 0; t < tail; t++) {
             float k_r[PER_LANE];
             for (uint j = 0; j < PER_LANE; j++) k_r[j] = float(k_sg[(full + t) * kv_dim + lane + j * SIMD_W]);
-            for (uint r = 0; r < ROWS; r++) {
+            for (uint s = 0; s < SLOTS; s++) {
                 float dot = 0.0f;
-                for (uint j = 0; j < PER_LANE; j++) dot += q_r[r][j] * k_r[j];
+                for (uint j = 0; j < PER_LANE; j++) dot += q_r[s][j] * k_r[j];
                 dot = simd_sum(dot);
-                if (lane == 0) part[(sg * ROWS + r) * TAIL + t] = dot;
+                if (lane == 0) stage[s][t] = dot;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint r = 0; r < ROWS; r++) {
-            const uint visible = base_pos + first + r + 1 - full;
+        for (uint o = 0; o < OWN; o++) {
+            const uint at = sg * OWN + o;
+            const uint visible = base_pos + first + at / HEADS + 1 - full;
             float s[2] = {-INFINITY, -INFINITY};
             for (uint i = 0; i < 2; i++) {
                 const uint t = lane + i * SIMD_W;
                 if (t < visible) {
                     s[i] = 0.0f;
-                    for (uint g = 0; g < NSG; g++) s[i] += part[(g * ROWS + r) * TAIL + t];
+                    for (uint g = 0; g < NSG; g++) s[i] += part[g][at][t];
                     s[i] *= scale;
                 }
             }
@@ -108,24 +116,24 @@ kernel void prefill_attention_matrix_f16(
                 const uint t = lane + i * SIMD_W;
                 if (t < visible) {
                     const float e = exp(s[i] - tail_max);
-                    prob[r][t] = e;
+                    prob[at][t] = e;
                     sum += e;
                 }
             }
             sum = simd_sum(sum);
-            if (r == row) {
+            if (o == own) {
                 row_max = tail_max;
                 row_sum = sum;
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint t = 0; t < tail; t++) {
             float v_r[PER_LANE];
             for (uint j = 0; j < PER_LANE; j++) v_r[j] = float(v_sg[(full + t) * kv_dim + lane + j * SIMD_W]);
-            for (uint r = 0; r < ROWS; r++) {
-                if (full + t <= base_pos + first + r) {
-                    const float p = prob[r][t];
-                    for (uint j = 0; j < PER_LANE; j++) out_r[r][j] += p * v_r[j];
+            for (uint s = 0; s < SLOTS; s++) {
+                if (full + t <= base_pos + first + s / HEADS) {
+                    const float p = prob[s][t];
+                    for (uint j = 0; j < PER_LANE; j++) out_r[s][j] += p * v_r[j];
                 }
             }
         }
@@ -133,29 +141,38 @@ kernel void prefill_attention_matrix_f16(
         #pragma clang loop unroll(full)
         for (uint j = 0; j < PER_LANE; j++) {
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint r = 0; r < ROWS; r++) prob[r][lane] = out_r[r][j];
+            for (uint s = 0; s < SLOTS; s++) stage[s][lane] = out_r[s][j];
             simdgroup_barrier(mem_flags::mem_threadgroup);
             #pragma clang loop unroll(full)
-            for (uint d = 0; d < 4; d++) simdgroup_load(acc[j * 4 + d], &prob[0][d * 8], TAIL);
+            for (uint m = 0; m < SLOT_MATS; m++) {
+                #pragma clang loop unroll(full)
+                for (uint d = 0; d < 4; d++) simdgroup_load(acc[m][j * 4 + d], &stage[m * 8][d * 8], TAIL);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = 0; s < SLOTS; s++) stage[s][lane] = q_r[s][j];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < SLOT_MATS; m++) {
+                #pragma clang loop unroll(full)
+                for (uint d = 0; d < 4; d++) simdgroup_load(q_m[m][j * 4 + d], &stage[m * 8][d * 8], TAIL);
+            }
         }
-        // The other SIMD groups may still read `part`.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_float8x8 q_m[DIM_MATS];
-    #pragma clang loop unroll(full)
-    for (uint d = 0; d < DIM_MATS; d++) simdgroup_load(q_m[d], q_sg + d * 8, q_dim);
-    uint bank = 0;
     for (uint tile = 0; tile < full; tile += TILE) {
-        device const half* k_t = k_sg + tile * kv_dim;
-        device const half* v_t = v_sg + tile * kv_dim;
+        device const T* k_t = k_sg + tile * kv_dim;
+        device const T* v_t = v_sg + tile * kv_dim;
         {
-            simdgroup_float8x8 s_m[KEY_MATS];
+            simdgroup_float8x8 s_m[SLOT_MATS][KEY_MATS];
             #pragma clang loop unroll(full)
-            for (uint n = 0; n < KEY_MATS; n++) s_m[n] = zero;
+            for (uint m = 0; m < SLOT_MATS; m++) {
+                #pragma clang loop unroll(full)
+                for (uint n = 0; n < KEY_MATS; n++) s_m[m][n] = zero;
+            }
             #pragma clang loop unroll(full)
             for (uint d = 0; d < DIM_MATS; d += BATCH) {
-                simdgroup_matrix<half, 8, 8> k_m[BATCH][KEY_MATS];
+                simdgroup_matrix<T, 8, 8> k_m[BATCH][KEY_MATS];
                 #pragma clang loop unroll(full)
                 for (uint b = 0; b < BATCH; b++) {
                     #pragma clang loop unroll(full)
@@ -166,56 +183,63 @@ kernel void prefill_attention_matrix_f16(
                 #pragma clang loop unroll(full)
                 for (uint b = 0; b < BATCH; b++) {
                     #pragma clang loop unroll(full)
-                    for (uint n = 0; n < KEY_MATS; n++) {
-                        simdgroup_multiply_accumulate(s_m[n], q_m[d + b], k_m[b][n], s_m[n]);
+                    for (uint m = 0; m < SLOT_MATS; m++) {
+                        #pragma clang loop unroll(full)
+                        for (uint n = 0; n < KEY_MATS; n++) {
+                            simdgroup_multiply_accumulate(s_m[m][n], q_m[m][d + b], k_m[b][n], s_m[m][n]);
+                        }
                     }
                 }
             }
-            threadgroup float* mine = part + (bank * NSG + sg) * ROWS * TILE;
             #pragma clang loop unroll(full)
-            for (uint n = 0; n < KEY_MATS; n++) simdgroup_store(s_m[n], mine + n * 8, TILE);
+            for (uint m = 0; m < SLOT_MATS; m++) {
+                #pragma clang loop unroll(full)
+                for (uint n = 0; n < KEY_MATS; n++) simdgroup_store(s_m[m][n], &stage[m * 8][n * 8], TAIL);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        threadgroup const float* scores = part + (bank * NSG * ROWS + row) * TILE + key0;
-        float s[8];
-        float tile_max = -INFINITY;
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < 8; i++) {
-            s[i] = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint g = 0; g < NSG; g++) s[i] += scores[g * ROWS * TILE + i];
-            s[i] *= scale;
-            tile_max = max(tile_max, s[i]);
-        }
-        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
-        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
-        const float new_max = max(row_max, tile_max);
-        const float alpha = exp(row_max - new_max);
-        float sum = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint i = 0; i < 8; i++) {
-            const float e = exp(s[i] - new_max);
-            prob[row][key0 + i] = e;
-            sum += e;
-        }
-        sum += simd_shuffle_xor(sum, 1);
-        sum += simd_shuffle_xor(sum, 2);
-        row_sum = row_sum * alpha + sum;
-        row_max = new_max;
-        if (lane % 4 == 0) {
-            for (uint c = 0; c < ROWS; c++) diag[row][c] = c == row ? alpha : 0.0f;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
         {
-            simdgroup_float8x8 alpha_m;
-            simdgroup_load(alpha_m, &diag[0][0], ROWS);
-            simdgroup_float8x8 p_m[KEY_MATS];
+            float s[KEYS];
+            float tile_max = -INFINITY;
             #pragma clang loop unroll(full)
-            for (uint n = 0; n < KEY_MATS; n++) simdgroup_load(p_m[n], &prob[0][n * 8], TAIL);
+            for (uint i = 0; i < KEYS; i++) {
+                s[i] = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint g = 0; g < NSG; g++) s[i] += part[g][slot][key0 + i];
+                s[i] *= scale;
+                tile_max = max(tile_max, s[i]);
+            }
+            #pragma clang loop unroll(full)
+            for (uint w = 1; w < LANES; w *= 2) tile_max = max(tile_max, simd_shuffle_xor(tile_max, ushort(w)));
+            const float new_max = max(row_max, tile_max);
+            const float alpha = exp(row_max - new_max);
+            float sum = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < KEYS; i++) {
+                const float e = exp(s[i] - new_max);
+                prob[slot][key0 + i] = e;
+                sum += e;
+            }
+            #pragma clang loop unroll(full)
+            for (uint w = 1; w < LANES; w *= 2) sum += simd_shuffle_xor(sum, ushort(w));
+            row_sum = row_sum * alpha + sum;
+            row_max = new_max;
+            const uint c = lane % LANES;
+            if (c < 8) diag[slot / 8][slot % 8][c] = c == slot % 8 ? alpha : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            simdgroup_float8x8 alpha_m[SLOT_MATS];
+            simdgroup_float8x8 p_m[SLOT_MATS][KEY_MATS];
+            #pragma clang loop unroll(full)
+            for (uint m = 0; m < SLOT_MATS; m++) {
+                simdgroup_load(alpha_m[m], &diag[m][0][0], 8);
+                #pragma clang loop unroll(full)
+                for (uint n = 0; n < KEY_MATS; n++) simdgroup_load(p_m[m][n], &prob[m * 8][n * 8], TAIL);
+            }
             #pragma clang loop unroll(full)
             for (uint d = 0; d < DIM_MATS; d += BATCH) {
-                simdgroup_matrix<half, 8, 8> v_m[BATCH][KEY_MATS];
+                simdgroup_matrix<T, 8, 8> v_m[BATCH][KEY_MATS];
                 #pragma clang loop unroll(full)
                 for (uint b = 0; b < BATCH; b++) {
                     #pragma clang loop unroll(full)
@@ -225,32 +249,47 @@ kernel void prefill_attention_matrix_f16(
                 }
                 #pragma clang loop unroll(full)
                 for (uint b = 0; b < BATCH; b++) {
-                    // The tile is summed on its own, so the running output rounds once a tile.
-                    simdgroup_float8x8 tile_out = zero;
                     #pragma clang loop unroll(full)
-                    for (uint n = 0; n < KEY_MATS; n++) {
-                        simdgroup_multiply_accumulate(tile_out, p_m[n], v_m[b][n], tile_out);
+                    for (uint m = 0; m < SLOT_MATS; m++) {
+                        simdgroup_float8x8 tile_out = zero;
+                        #pragma clang loop unroll(full)
+                        for (uint n = 0; n < KEY_MATS; n++) {
+                            simdgroup_multiply_accumulate(tile_out, p_m[m][n], v_m[b][n], tile_out);
+                        }
+                        simdgroup_multiply_accumulate(acc[m][d + b], alpha_m[m], acc[m][d + b], tile_out);
                     }
-                    simdgroup_multiply_accumulate(acc[d + b], alpha_m, acc[d + b], tile_out);
                 }
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        bank ^= 1;
     }
 
+    if (lane % LANES == 0) total[slot] = row_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma clang loop unroll(full)
     for (uint j = 0; j < PER_LANE; j++) {
         simdgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
-        for (uint d = 0; d < 4; d++) simdgroup_store(acc[j * 4 + d], &prob[0][d * 8], TAIL);
+        for (uint m = 0; m < SLOT_MATS; m++) {
+            #pragma clang loop unroll(full)
+            for (uint d = 0; d < 4; d++) simdgroup_store(acc[m][j * 4 + d], &stage[m * 8][d * 8], TAIL);
+        }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint r = 0; r < ROWS; r++) {
-            const float sum = simd_shuffle(row_sum, ushort(r * 4));
-            if (first + r >= own_row) {
-                out[(first + r) * q_dim + gid.x * HEAD_DIM + sg * SG_DIM + lane + j * SIMD_W] =
-                    sum > 0.0f ? prob[r][lane] / sum : 0.0f;
+        for (uint s = 0; s < SLOTS; s++) {
+            const uint r = first + s / HEADS;
+            if (r >= own_row) {
+                out[r * q_dim + (gid.x * HEADS + s % HEADS) * HEAD_DIM + sg * SG_DIM + lane + j * SIMD_W] =
+                    total[s] > 0.0f ? stage[s][lane] / total[s] : 0.0f;
             }
         }
     }
 }
+
+#define PREFILL_ATTENTION_MATRIX(NAME, T, ROWS) \
+    template [[host_name(NAME)]] kernel void prefill_attention_matrix<T, ROWS>( \
+        device const float*, device const T*, device const T*, device float*, constant uint&, constant uint&, \
+        constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, constant float&, \
+        uint3, uint, uint);
+PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_2", float, 2)
+PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_4", float, 4)
+PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_2_f16", half, 2)
+PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_4_f16", half, 4)

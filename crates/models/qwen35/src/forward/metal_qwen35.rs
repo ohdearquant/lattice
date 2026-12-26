@@ -897,8 +897,9 @@ mod inner {
     /// (64×32 activations, 32×40 weights and 64 zeros, all f32).
     const MSL_Q8_TILED_SOURCE: &str = include_str!("shaders/gemm_q8_tiled.metal");
 
-    /// Prefill attention as 8x8 matrix products, for head size 256 and an FP16 KV cache.
-    /// Compiled like the tiled GEMM kernels, so it is optional and needs an Apple7 GPU.
+    /// Prefill attention as 8x8 matrix products, for head size 256 and four query heads per
+    /// key/value head. Compiled like the tiled GEMM kernels, so it is optional and needs an
+    /// Apple7 GPU.
     pub(super) const MSL_ATTENTION_MATRIX_SOURCE: &str =
         include_str!("shaders/prefill_attention_matrix.metal");
 
@@ -1164,8 +1165,9 @@ mod inner {
         decode_attn_partial_f16: ComputePipelineState,
         decode_attn_partial_f16_gqa4: ComputePipelineState,
         prefill_attention_batched_f16: ComputePipelineState,
-        // Matrix-product prefill attention, see `matrix_attention_pays`.
-        prefill_attention_matrix_f16: Option<ComputePipelineState>,
+        // Matrix-product prefill attention, indexed like `MATRIX_ATTENTION_ROWS`.
+        prefill_attention_matrix: Option<[ComputePipelineState; 2]>,
+        prefill_attention_matrix_f16: Option<[ComputePipelineState; 2]>,
         // lm_head two-stage block top-k (issue #171): Stage 1 fused GEMV +
         // block-local argmax/top-k. Indexed by LM_HEAD_LOCAL_KS position.
         lm_head_block_topk_q4: [ComputePipelineState; 5],

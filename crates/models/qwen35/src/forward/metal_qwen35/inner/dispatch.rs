@@ -54,13 +54,16 @@ pub(super) fn prefill_ranges(m: u32, short: bool, mut emit: impl FnMut(u32, u32)
     emit(start, m - start);
 }
 
-/// Rows that one threadgroup of the matrix-product attention kernel computes.
-pub(super) const MATRIX_ATTENTION_ROWS: u32 = 8;
+/// Rows that one threadgroup of each matrix-product attention kernel computes.
+pub(super) const MATRIX_ATTENTION_ROWS: [u32; 2] = [2, 4];
 
-/// Whether matrix-product attention is the faster kernel for `rows` rows that see up to
-/// `keys` entries of an FP16 cache. With few rows or a short cache the other kernel wins.
-pub(super) fn matrix_attention_pays(rows: u32, keys: u32) -> bool {
-    rows >= MATRIX_ATTENTION_ROWS && (keys >= 1_024 || (rows >= 32 && keys >= 256))
+/// The fastest attention kernel for `rows` rows that see up to `keys` cache entries: an
+/// index into `MATRIX_ATTENTION_ROWS`, or `None` for the batched kernel.
+pub(super) fn matrix_attention_index(rows: u32, keys: u32) -> Option<usize> {
+    if rows < 2 || keys < 256 {
+        return None;
+    }
+    Some(usize::from(rows >= 64))
 }
 
 impl MetalQwen35State {
@@ -861,18 +864,21 @@ impl MetalQwen35State {
         }
     }
 
-    /// The matrix-product attention pipeline when it is the faster one for `rows` rows
-    /// that see up to `keys` cache entries, and the cache precision, the device and the head
-    /// size allow it. An FP32 cache is twice the reads and gains less, so it keeps the other.
+    /// The matrix-product attention pipeline and the rows of its threadgroup, when it is the
+    /// fastest one for `rows` rows that see up to `keys` cache entries and the device and the
+    /// shape of the heads allow it.
     pub(super) fn prefill_attention_matrix(
         &self,
         rows: u32,
         keys: u32,
-    ) -> Option<&ComputePipelineState> {
-        if !self.use_kv_f16 || !matrix_attention_pays(rows, keys) {
-            return None;
-        }
-        self.engine.pipelines.prefill_attention_matrix_f16.as_ref()
+    ) -> Option<(&ComputePipelineState, u32)> {
+        let index = matrix_attention_index(rows, keys)?;
+        let pipelines = if self.use_kv_f16 {
+            self.engine.pipelines.prefill_attention_matrix_f16.as_ref()
+        } else {
+            self.engine.pipelines.prefill_attention_matrix.as_ref()
+        };
+        Some((&pipelines?[index], MATRIX_ATTENTION_ROWS[index]))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -902,7 +908,7 @@ impl MetalQwen35State {
         })?;
         let matrix = self.prefill_attention_matrix(num_tokens, cache_len_total);
         enc.set_compute_pipeline_state(match matrix {
-            Some(pipeline) => pipeline,
+            Some((pipeline, _)) => pipeline,
             None if self.use_kv_f16 => &self.engine.pipelines.prefill_attention_batched_f16,
             None => &self.engine.pipelines.prefill_attention_batched,
         });
@@ -919,13 +925,14 @@ impl MetalQwen35State {
         enc.set_bytes(10, 4, &q_dim as *const u32 as *const _);
         enc.set_bytes(11, 4, &kv_dim as *const u32 as *const _);
         enc.set_bytes(12, 4, &scale as *const f32 as *const _);
-        let (grid, threads) = if matrix.is_some() {
-            let blocks = u64::from(num_tokens.div_ceil(MATRIX_ATTENTION_ROWS));
-            (MTLSize::new(num_q_heads as u64, blocks, 1), 128)
-        } else {
-            (MTLSize::new(num_kv_heads as u64, num_tokens as u64, 1), 256)
+        let (blocks, threads) = match matrix {
+            Some((_, rows)) => (num_tokens.div_ceil(rows), 128),
+            None => (num_tokens, 256),
         };
-        enc.dispatch_thread_groups(grid, MTLSize::new(threads, 1, 1));
+        enc.dispatch_thread_groups(
+            MTLSize::new(num_kv_heads as u64, blocks as u64, 1),
+            MTLSize::new(threads, 1, 1),
+        );
         if self.path_proof_enabled {
             self.path_proof
                 .prefill_attn_batched

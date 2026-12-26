@@ -1,6 +1,6 @@
 //! The prefill attention kernels against a 64-bit CPU reference.
 
-use super::super::dispatch::matrix_attention_pays;
+use super::super::dispatch::{MATRIX_ATTENTION_ROWS, matrix_attention_index};
 use super::lm_head::finite_vocab_gap;
 use super::rms_reduce_854_parity::{f32_buf, read_f32};
 use super::*;
@@ -91,9 +91,10 @@ fn random_data() -> impl FnMut(usize, f32) -> Vec<f32> {
     }
 }
 
-/// Dispatches the kernel once and compares every output with the reference.
+/// Dispatches the kernel once in `cmd` and compares every output with the reference.
 fn assert_matches_reference(
     device: &Device,
+    cmd: &metal::CommandBufferRef,
     kernel: &Kernel<'_>,
     case: &Case,
     [q, k, v]: [&[f32]; 3],
@@ -126,8 +127,6 @@ fn assert_matches_reference(
         upload(device, v, "v"),
     ];
 
-    let queue = device.new_command_queue();
-    let cmd = queue.new_command_buffer();
     let enc = cmd.new_compute_command_encoder();
     enc.set_compute_pipeline_state(kernel.pipeline);
     for (index, buffer) in inputs.iter().chain([&out]).enumerate() {
@@ -181,6 +180,7 @@ fn prefill_attention_matches_the_reference() {
     let library = device
         .new_library_with_source(MSL_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");
+    let queue = device.new_command_queue();
 
     let mut data = random_data();
     // Groups of 3 and 5 leave rows of their g4 and g6 kernels unused.
@@ -238,7 +238,8 @@ fn prefill_attention_matches_the_reference() {
                     grid: MTLSize::new(KV_HEADS as u64, rows as u64, 1),
                     threads: 256,
                 };
-                assert_matches_reference(&device, &kernel, &case, [&q, &k, &v]);
+                let cmd = queue.new_command_buffer();
+                assert_matches_reference(&device, cmd, &kernel, &case, [&q, &k, &v]);
             }
         }
     }
@@ -247,7 +248,8 @@ fn prefill_attention_matches_the_reference() {
 #[test]
 fn matrix_attention_matches_the_reference() {
     const HEAD_DIM: usize = 256;
-    // The kernel reads whole tiles, so the rows after the last visible one hold NaN.
+    const GROUP: usize = 4;
+    // The kernels read whole tiles, so the rows after the last visible one hold NaN.
     const POISON: usize = 40;
     let _gpu_guard = gpu_test_lock();
     let Some(device) = metal_device() else {
@@ -259,59 +261,71 @@ fn matrix_attention_matches_the_reference() {
     let library = device
         .new_library_with_source(MSL_ATTENTION_MATRIX_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");
-    let name = "prefill_attention_matrix_f16";
-    let function = library.get_function(name, None).expect("kernel missing");
-    let pipeline = device
-        .new_compute_pipeline_state_with_function(&function)
-        .expect("kernel pipeline must compile");
+    let queue = device.new_command_queue();
 
     let mut data = random_data();
-    for group in [1, 4, 8] {
-        for (base, rows) in [
-            (0, 8),
-            (0, 9),
-            (5, 20),
-            (31, 8),
-            (32, 8),
-            (33, 23),
-            (250, 17),
-            (511, 16),
-            (8_190, 11),
-        ] {
-            let q_dim = KV_HEADS * group * HEAD_DIM;
-            let kv_dim = KV_HEADS * HEAD_DIM;
-            let total = base + rows;
-            let mut q = data(rows * q_dim, 4.0);
-            let mut k = data(total * kv_dim, 1.0);
-            let mut v = data(k.len(), 1.0);
-            if base == 511 {
-                // A key in the tenth tile raises the maximum of the last row.
-                q[(rows - 1) * q_dim..].fill(1.0);
-                k[300 * kv_dim..301 * kv_dim].fill(0.5);
+    for (base, rows) in [
+        (0, 2),
+        (0, 4),
+        (0, 9),
+        (5, 20),
+        (28, 4),
+        (30, 2),
+        (31, 3),
+        (31, 5),
+        (32, 8),
+        (33, 23),
+        (250, 17),
+        (511, 16),
+        (8_190, 11),
+    ] {
+        let q_dim = KV_HEADS * GROUP * HEAD_DIM;
+        let kv_dim = KV_HEADS * HEAD_DIM;
+        let total = base + rows;
+        let mut q = data(rows * q_dim, 4.0);
+        let mut k = data(total * kv_dim, 1.0);
+        let mut v = data(k.len(), 1.0);
+        if base == 511 {
+            // A key in the tenth tile raises the maximum of the last row.
+            q[(rows - 1) * q_dim..].fill(1.0);
+            k[300 * kv_dim..301 * kv_dim].fill(0.5);
+        }
+        for cache in [&mut k, &mut v] {
+            cache.resize((total + POISON) * kv_dim, f32::NAN);
+        }
+        let case = Case {
+            head_dim: HEAD_DIM,
+            group: GROUP,
+            base,
+            rows,
+            total,
+        };
+        for block in MATRIX_ATTENTION_ROWS {
+            if rows < block as usize {
+                continue;
             }
-            for cache in [&mut k, &mut v] {
-                cache.resize((total + POISON) * kv_dim, f32::NAN);
+            for kv_f16 in [false, true] {
+                let precision = if kv_f16 { "_f16" } else { "" };
+                let name = format!("prefill_attention_matrix_{block}{precision}");
+                let function = library.get_function(&name, None).expect("kernel missing");
+                let pipeline = device
+                    .new_compute_pipeline_state_with_function(&function)
+                    .expect("kernel pipeline must compile");
+                let kernel = Kernel {
+                    name: &name,
+                    pipeline: &pipeline,
+                    kv_f16,
+                    grid: MTLSize::new(KV_HEADS as u64, rows.div_ceil(block as usize) as u64, 1),
+                    threads: 128,
+                };
+                let cmd = queue.new_command_buffer();
+                assert_matches_reference(&device, cmd, &kernel, &case, [&q, &k, &v]);
             }
-            let case = Case {
-                head_dim: HEAD_DIM,
-                group,
-                base,
-                rows,
-                total,
-            };
-            let kernel = Kernel {
-                name,
-                pipeline: &pipeline,
-                kv_f16: true,
-                grid: MTLSize::new((KV_HEADS * group) as u64, rows.div_ceil(8) as u64, 1),
-                threads: 128,
-            };
-            assert_matches_reference(&device, &kernel, &case, [&q, &k, &v]);
         }
     }
 }
 
-/// The engine gives the same logits with the matrix kernel as without it.
+/// The engine gives the same logits with the matrix kernels as without them.
 #[test]
 fn long_prefill_agrees_across_the_attention_kernels() {
     let _gpu_guard = gpu_test_lock();
@@ -321,50 +335,56 @@ fn long_prefill_agrees_across_the_attention_kernels() {
     let (mut cfg, weights) = tiny_chunked_prefill_fixture();
     cfg.max_position_embeddings = 2_048;
     let vocab = cfg.vocab_size as u32;
-    let ids: Vec<u32> = (0..1_100).map(|i| (i * 7 + i / 13) % vocab).collect();
-    let mut states = [true, false].map(|matrix| {
-        let mut state = MetalQwen35State::new(&weights, &cfg, 1_200).expect("Metal state");
-        state.use_kv_f16 = true;
-        if !matrix {
-            state.engine.pipelines.prefill_attention_matrix_f16 = None;
+    // Two chunks of 512 rows, which take the kernel of four rows, and one of 35, which takes
+    // the kernel of two.
+    let ids: Vec<u32> = (0..1_059).map(|i| (i * 7 + i / 13) % vocab).collect();
+    for kv_f16 in [false, true] {
+        let mut states = [true, false].map(|matrix| {
+            let mut state = MetalQwen35State::new(&weights, &cfg, 1_200).expect("Metal state");
+            state.use_kv_f16 = kv_f16;
+            if !matrix {
+                state.engine.pipelines.prefill_attention_matrix = None;
+                state.engine.pipelines.prefill_attention_matrix_f16 = None;
+            }
+            state
+        });
+        let block = |state: &MetalQwen35State, rows, keys| {
+            state.prefill_attention_matrix(rows, keys).map(|it| it.1)
+        };
+        if block(&states[0], 512, 1_024).is_none() {
+            assert!(
+                !states[0]
+                    .engine
+                    .device
+                    .supports_family(metal::MTLGPUFamily::Apple7)
+            );
+            return;
         }
-        state
-    });
-    if states[0].prefill_attention_matrix(512, 1_024).is_none() {
-        assert!(
-            !states[0]
-                .engine
-                .device
-                .supports_family(metal::MTLGPUFamily::Apple7)
-        );
-        return;
+        assert_eq!(block(&states[0], 512, 1_024), Some(4));
+        assert_eq!(block(&states[0], 35, 1_059), Some(2));
+        assert_eq!(block(&states[1], 512, 1_024), None);
+        let logits = states.each_mut().map(|state| state.forward_prefill(&ids));
+        let gap = finite_vocab_gap(&logits[0], &logits[1], cfg.vocab_size).expect("finite logits");
+        let size = logits[1].iter().fold(0.0_f32, |max, x| max.max(x.abs()));
+        eprintln!("LONG_PREFILL kv_f16={kv_f16} gap={gap:.3e} size={size:.3e}");
+        assert!(gap <= 1e-5 * size, "logits differ by {gap} of {size}");
     }
-    assert!(states[1].prefill_attention_matrix(512, 1_024).is_none());
-    states[0].use_kv_f16 = false;
-    assert!(states[0].prefill_attention_matrix(512, 1_024).is_none());
-    states[0].use_kv_f16 = true;
-    let logits = states.each_mut().map(|state| state.forward_prefill(&ids));
-    let gap = finite_vocab_gap(&logits[0], &logits[1], cfg.vocab_size).expect("finite logits");
-    let size = logits[1].iter().fold(0.0_f32, |max, x| max.max(x.abs()));
-    eprintln!("LONG_PREFILL gap={gap:.3e} size={size:.3e}");
-    assert!(gap <= 1e-5 * size, "logits differ by {gap} of {size}");
 }
 
 #[test]
-fn short_prefills_keep_the_batched_kernel() {
-    for (rows, keys, matrix) in [
-        (1, 30_000, false),
-        (7, 30_000, false),
-        (8, 1_023, false),
-        (8, 1_024, true),
-        (31, 1_023, false),
-        (32, 255, false),
-        (32, 256, true),
-        (512, 512, true),
+fn the_attention_kernel_follows_the_rows_and_the_keys() {
+    for (rows, keys, index) in [
+        (1, 30_000, None),
+        (2, 255, None),
+        (2, 256, Some(0)),
+        (63, 30_000, Some(0)),
+        (64, 255, None),
+        (64, 256, Some(1)),
+        (512, 512, Some(1)),
     ] {
         assert_eq!(
-            matrix_attention_pays(rows, keys),
-            matrix,
+            matrix_attention_index(rows, keys),
+            index,
             "{rows} rows, {keys} keys"
         );
     }
