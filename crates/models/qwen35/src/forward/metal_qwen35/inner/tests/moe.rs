@@ -314,9 +314,8 @@ fn from_q4_dir_loads_and_generates_on_synthetic_moe_checkpoint() {
     let tokenizer_path = std::path::Path::new("/dev/null");
     let mut state = MetalQwen35State::from_q4_dir(dir, tokenizer_path, &cfg, 16)
         .expect("from_q4_dir must load a synthetic MoE Q4 checkpoint (#876 fix)");
-    // Expert scratch is separate. The dense gate needs no fused pair per batch row.
-    let row_bytes = (cfg.intermediate_size * std::mem::size_of::<f32>()) as u64;
-    assert!(state.session.activations.gate.length() <= 16 * row_bytes);
+    let act = &state.session.activations;
+    act.assert_projection_storage(&cfg, 16, 16, 16);
 
     // --- (b) direct buffer read: expert-major layout at expert 0/1 offsets ---
     // Read the loaded Metal buffers straight from the built state, before
