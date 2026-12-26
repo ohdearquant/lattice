@@ -1,0 +1,19 @@
+[package]
+name = "lattice-model-qwen4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Qwen4 mixture-of-experts models for Lattice: configuration and tensor layout"
+# Stays off crates.io until it can run a model.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lattice-inference-core.workspace = true
+lattice-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
