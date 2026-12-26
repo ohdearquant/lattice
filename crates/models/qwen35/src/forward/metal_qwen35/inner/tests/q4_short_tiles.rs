@@ -98,7 +98,15 @@ fn gemm_q4_short_tiles_match_the_naive_kernel() {
             let short = |m: usize| run(tile, &qw, &x, m, n, (n.div_ceil(32), 1));
             for m in rows {
                 assert!(
-                    std::ptr::eq(pipelines.q4_for_rows(m as u32).unwrap(), tile),
+                    std::ptr::eq(
+                        super::super::pipelines::tile_for_rows(
+                            m as u32,
+                            pipelines.gemm_q4_tiled.as_ref(),
+                            Some(tiles)
+                        )
+                        .unwrap(),
+                        tile
+                    ),
                     "{m} rows must select the {tile_rows} row tile"
                 );
                 let diff = max_abs_diff(&short(m), &naive(m));
@@ -123,11 +131,11 @@ fn gemm_q4_short_tiles_match_the_naive_kernel() {
 
 #[test]
 fn q4_prefill_ranges_cover_the_rows_once() {
-    use super::super::dispatch::q4_prefill_ranges;
+    use super::super::dispatch::prefill_ranges;
     for m in 2..=1024 {
         for short in [false, true] {
             let mut ranges = Vec::new();
-            q4_prefill_ranges(m, short, |at, rows| ranges.push((at, rows)));
+            prefill_ranges(m, short, |at, rows| ranges.push((at, rows)));
             let r = m % 64;
             if !short || m <= 32 || r == 0 || r > 48 {
                 assert_eq!(ranges, [(0, m)]);
