@@ -19,11 +19,11 @@ Every size and rate below is arithmetic from the published configurations, tenso
 | -------- | --------------------- | ------------ | -------------- | ----------------------------------------------------- | ----------------- | ---------------------------- |
 | Qwen4    | lattice Q4            | 21.90 GB     | 2.08 GB        | routed experts 30%, linear attention 30%, head 15%    | 148 tokens/s      | 577 tokens/s                 |
 | Inkling  | as published          | 18.89 GB     | 5.55 GB        | attention matrices 46%, experts 33%, head 17%         | 55 tokens/s       | 216 tokens/s                 |
-| Nemotron | lattice Q4            | 19.74 GB     | 2.03 GB        | routed experts 42%, Mamba 27%, shared experts 14%     | 151 tokens/s      | 592 tokens/s                 |
+| Nemotron | lattice Q4            | 19.75 GB     | 2.03 GB        | routed experts 42%, Mamba 27%, shared experts 14%     | 151 tokens/s      | 591 tokens/s                 |
 | Muse     | lattice Q4, text only | 17.41 GB     | 16.57 GB       | feed-forward 78%, attention 17%, head 5%              | 18 tokens/s       | 72 tokens/s                  |
 | DeepSeek | as published          | 313.7 GB     | 12.5 GB        | attention 41%, routed experts 36%, shared experts 11% | does not fit      | 96 tokens/s if it all fitted |
 
-The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave out history, computation and drafting.
+The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave out history, computation and drafting. The routing matrices of Nemotron are counted as BF16.
 
 ### What follows from the table
 
@@ -76,6 +76,8 @@ One expert step serves all four:
 The number of dispatches does not depend on how many experts are chosen. The CPU does not wait inside a layer.
 
 Experts are found through a **slot table** from expert id to slot. While every expert is in memory, slot and id are equal. One slot value means "not in memory". A kernel that meets it reports it and never uses another expert instead. This is all that the shared part has to provide for keeping some experts on disk. Reading them is step 11 of ADR-123 for Qwen4, where it is an option. DeepSeek on a 256 GB machine cannot do without it.
+
+A group of tokens may need more experts than there are slots. It then runs in rounds. The order in which the results are added does not depend on the rounds, and histories are extended only after the last one.
 
 In a looped model the layers of the loop are read once per pass. Inkling's loop holds 6.88 GB of experts read three times per token, and the other layers hold 8.79 GB read once. If memory has to be saved, the experts of the loop stay in memory first.
 

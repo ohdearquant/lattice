@@ -50,7 +50,7 @@ The tensor names and shapes of the linear-attention mixer, the routed experts (o
 
 ### Experts stay in 4 bits and are chosen on the GPU
 
-All routed experts are mapped from their 4-bit files. One dispatch computes the 8 chosen experts of a layer directly from the packed weights. Routing follows the rules of ADR-053, D3′, including its rules for offsets, ties and non-finite logits. No expert is expanded to 16-bit floats, and the CPU waits for the GPU once per token. The kernels find an expert through a table from expert id to slot (ADR-124). While every expert is in memory, slot and id are equal.
+All routed experts are mapped from their 4-bit files. The 8 chosen experts of a layer are computed together, directly from the packed weights, by the expert step of ADR-124. Routing follows the rules of ADR-053, D3′, including its rules for offsets, ties and non-finite logits. No expert is expanded to 16-bit floats, and while every expert is in memory the CPU waits for the GPU once per token. The kernels find an expert through a table from expert id to slot (ADR-124).
 
 The main weights take 21.90 GB, so every expert fits in memory, and that is the default. Keeping some experts on disk (ADR-075) lowers memory at the cost of reads. Step 11 measures that trade.
 
@@ -75,7 +75,7 @@ Each step is a separate change and is accepted by its own numbers. A limit is no
 3. **Tokenizer and chat format.** Ids identical on a fixed set of texts; rendered conversations identical byte for byte.
 4. **Converter.** Every tensor name is claimed by the list or the conversion is refused. Peak memory at most 1 GB. Perplexity of the 4-bit weights at most 0.3 above BF16, where the BF16 value comes from scoring one layer at a time.
 5. **Metal, one token at a time.** On the small model, logits differ from the CPU by at most 1e-3 and greedy ids are identical. With the real weights and a 32,768-token context, graphics memory peaks at most at 26 GB.
-6. **Expert path.** One wait for the GPU per token, and at least 75 decoded tokens per second.
+6. **Expert path.** With every expert in memory, one wait for the GPU per token and at least 75 decoded tokens per second.
 7. **Grouped prompt path.** A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids.
 8. **Sparse attention kernels.** Chosen groups identical to the CPU. Time per token with 100,000 tokens of context at most 1.25 times the time with 10,000.
 9. **N-gram rows from disk.** 99 percent of the reads for a token finish within 1 ms, and the table keeps at most 256 MB resident.
