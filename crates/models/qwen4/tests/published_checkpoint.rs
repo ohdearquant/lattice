@@ -24,6 +24,7 @@ fn published_names() -> impl Iterator<Item = &'static str> {
 fn the_published_config_describes_the_text_decoder() {
     let text = config().text;
     assert_eq!(text.layers.len(), 40);
+    assert_eq!(text.vocab_size(), 248_320);
     for (index, &mixer) in text.layers.iter().enumerate() {
         let expected = if index % 4 == 3 {
             MixerKind::SparseAttention
@@ -51,11 +52,13 @@ fn the_published_config_describes_the_text_decoder() {
 fn the_ngram_table_layout_matches_values_computed_apart_from_this_code() {
     let text = config().text;
     let table = text.ngram_table().expect("an n-gram table");
-    let ngram = text.ngram.expect("an n-gram table");
+    let ngram = text.ngram().expect("an n-gram table");
     assert_eq!(
         ngram.layer, 1,
         "the config counts layers from one and names layer 2"
     );
+    assert_eq!((ngram.max_ngram(), ngram.heads_per_ngram()), (3, 8));
+    assert_eq!(ngram.rows_multiple, 512);
     assert_eq!((ngram.num_heads(), ngram.head_dim()), (16, 128));
     assert_eq!(
         table.head_rows,
