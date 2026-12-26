@@ -186,6 +186,12 @@ const RECORDS: &[Record] = &[
     },
     Record {
         package: ".",
+        path: "examples/bench_long_context_first_text.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Additional]),
+    },
+    Record {
+        package: ".",
         path: "examples/bench_metal.rs",
         standalone: Some("bench_metal_work_lock_contract"),
         status: Status::Selected(&[Owner::Additional]),
