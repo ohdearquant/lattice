@@ -14,13 +14,15 @@ fn kernels(gpu: &Gpu, format: HistoryFormat) -> ChosenAttention {
 
 /// The 16-bit float equal to `value`, which has at most 11 significant bits and is not tiny.
 fn half_bits(value: f32) -> u16 {
-    if value == 0.0 || !value.is_finite() {
-        return if value.is_nan() { 0x7E00 } else { 0 };
-    }
     let bits = value.to_bits();
+    let sign = (bits >> 16 & 0x8000) as u16;
+    if value == 0.0 || !value.is_finite() {
+        let nan = if value.is_nan() { 0x200 } else { 0 };
+        return if value == 0.0 { 0 } else { sign | 0x7C00 | nan };
+    }
     let exponent = (bits >> 23 & 0xFF) as i32 - 127 + 15;
     assert!((1..31).contains(&exponent) && bits & 0x1FFF == 0, "{value}");
-    ((bits >> 16 & 0x8000) | (exponent as u32) << 10 | (bits >> 13 & 0x3FF)) as u16
+    sign | (exponent as u16) << 10 | (bits >> 13 & 0x3FF) as u16
 }
 
 fn half_value(bits: u16) -> f32 {
@@ -448,6 +450,74 @@ fn attention_reads_the_listed_positions_and_no_others() {
 }
 
 #[test]
+fn a_head_without_a_finite_score_is_zero() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let sizes = AttentionSizes {
+        heads: 6,
+        key_heads: 6,
+        width: 4,
+        scale: 0.5,
+    };
+    // The score of each head at both positions. Position 0 holds the value 2 and position 1 holds 4.
+    let scores = [
+        [0.0, nan, inf, -inf, -inf, 0.0],
+        [0.0, 0.0, 0.0, -inf, 0.0, 0.0],
+    ];
+    let keys: Vec<f32> = scores
+        .iter()
+        .flatten()
+        .flat_map(|&score| [score, 0.0, 0.0, 0.0])
+        .collect();
+    let values = [[2.0f32; 24], [4.0; 24]].concat();
+    let queries = gpu.buffer(&[[1.0f32, 0.0, 0.0, 0.0]; 6].concat());
+    for format in FORMATS {
+        let kernels = kernels(&gpu, format);
+        let list = |keep| PositionList::new(&gpu.device, keep, 1).unwrap();
+        let (both, last, unwritten) = (list(2), list(1), list(2));
+        let (keys, values) = (history(&gpu, format, &keys), history(&gpu, format, &values));
+        gpu.run(|enc| {
+            for list in [&both, &last] {
+                kernels
+                    .encode_choice(enc, &gpu.buffer(&[0.0f32, 1.0]), 2, list)
+                    .unwrap();
+            }
+        });
+        assert_eq!((both.read(), last.read()), (vec![0, 1], vec![1]));
+        for (name, list, positions, expected) in [
+            ("both", &both, 2, [3.0, 0.0, 0.0, 0.0, 4.0, 3.0]),
+            (
+                "the first of both",
+                &both,
+                1,
+                [2.0, 0.0, 0.0, 0.0, 0.0, 2.0],
+            ),
+            ("the last", &last, 2, [4.0, 4.0, 4.0, 0.0, 4.0, 4.0]),
+            ("none of one", &last, 1, [0.0; 6]),
+            ("none of both", &both, 0, [0.0; 6]),
+            ("an unwritten list", &unwritten, 2, [0.0; 6]),
+        ] {
+            let past = History {
+                keys: &keys,
+                values: &values,
+                positions,
+            };
+            let output = gpu.buffer(&[SENTINEL; 24]);
+            gpu.run(|enc| {
+                kernels
+                    .encode_attention(enc, sizes, &queries, past, list, &output)
+                    .unwrap();
+            });
+            let expected = expected.map(|value| [value; 4]).concat();
+            assert_eq!(floats(&output), expected, "{name}, {format:?}");
+        }
+    }
+}
+
+#[test]
 fn sizes_that_do_not_fit_are_refused() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
@@ -465,7 +535,13 @@ fn sizes_that_do_not_fit_are_refused() {
     let (o8, o16, o32, o260) = (words(8), words(16), words(32), words(260));
     assert!(HeadNorm::new(&w8, 9, 1e-6).is_err());
     assert!(HeadNorm::new(&w8, 0, 1e-6).is_err());
+    assert!(HeadNorm::new(&w8, 1 << 62, 1e-6).is_err());
+    let most = u32::MAX as usize;
+    assert_eq!(HeadLayout::row(2, most - 8).values(8), Some(most));
+    assert_eq!(HeadLayout::row(2, most - 7).values(8), None);
     let norm = HeadNorm::new(&w8, 8, 1e-6).unwrap();
+    let long = PositionList::new(device, 1, 1028).unwrap();
+    let many = words((1 << 31) / 1028);
     let turn = [[1.0, 0.0]; 5];
     let at = |buffer, offset| At { buffer, offset };
     let row = HeadLayout::row;
@@ -507,6 +583,7 @@ fn sizes_that_do_not_fit_are_refused() {
         check("no heads", false, heads(b, row(0, 8), &[], a));
         check("apart", true, heads(b, row(2, 8), &[], at(&w32, 64)));
         check("overlap", false, heads(b, row(1, 8), &[], at(&w32, 28)));
+        check("on the norm", false, heads(b, row(1, 8), &[], at(&w8, 0)));
         let store = |values, output| kernels.encode_store(enc, a, values, output);
         check("store", true, store(16, at(&w8, 0)));
         check("store input", false, store(17, b));
@@ -527,11 +604,15 @@ fn sizes_that_do_not_fit_are_refused() {
         let choose = |positions| kernels.encode_choice(enc, &w8, positions, &list);
         check("choice", true, choose(35));
         check("few scores", false, choose(36));
+        check("all positions", false, choose(usize::MAX));
+        let choose = |positions| kernels.encode_choice(enc, &many, positions, &long);
+        check("most positions", true, choose((1 << 31) - 1));
+        check("more positions", false, choose(1 << 31));
         let attend = |sizes, queries, history, output| {
             kernels.encode_attention(enc, sizes, queries, history, &list, output)
         };
         // 32 words hold 64 history values: 8 positions of 2 heads of 4 values.
-        let (ok, whole) = (sizes(4, 2, 4), past(&w32, &w32, 8));
+        let (ok, whole) = (sizes(4, 2, 4), past(&w32, &o32, 8));
         check("attention", true, attend(ok, &w16, whole, &o16));
         for (name, keys, values, output) in [
             ("on queries", &w32, &w32, &w16),

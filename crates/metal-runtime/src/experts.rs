@@ -15,8 +15,8 @@ use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
 use crate::q4::{
-    Q4_THREADS, check_aligned, check_apart, check_range, check_words, invalid, q4_matrix_bytes,
-    q4_pipeline,
+    Q4_THREADS, Span, check_aligned, check_apart, check_range, check_words, invalid,
+    q4_matrix_bytes, q4_pipeline,
 };
 use crate::{bind, make_pipeline, scalar, upload_bytes};
 
@@ -42,6 +42,35 @@ pub struct SlotMatrices {
     pub offset: u64,
     /// Bytes from the matrix of one slot to that of the next.
     pub stride: u64,
+}
+
+impl SlotMatrices {
+    /// Everything from the matrix of slot 0 to that of the last slot.
+    fn span(
+        &self,
+        name: &str,
+        slots: usize,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Span<'_>, InferenceError> {
+        let bytes = q4_matrix_bytes(rows, columns)?;
+        check_aligned(name, self.offset)?;
+        check_aligned(name, self.stride)?;
+        let last = (slots as u64)
+            .checked_sub(1)
+            .ok_or_else(|| invalid("an expert bank needs at least one slot".into()))?;
+        if last > 0 && self.stride < bytes {
+            return Err(invalid(format!(
+                "{name}: slots {} bytes apart overlap, a matrix has {bytes} bytes",
+                self.stride
+            )));
+        }
+        let all = last
+            .checked_mul(self.stride)
+            .and_then(|distance| distance.checked_add(bytes))
+            .ok_or_else(|| invalid(format!("{name}: the size of {slots} slots overflows")))?;
+        check_range(name, &self.buffer, self.offset, all)
+    }
 }
 
 /// The 4-bit matrices of the experts that are in memory.
@@ -73,30 +102,9 @@ impl ExpertBank {
         up: SlotMatrices,
         down: SlotMatrices,
     ) -> Result<Self, InferenceError> {
-        let last = (slots as u64)
-            .checked_sub(1)
-            .ok_or_else(|| invalid("an expert bank needs at least one slot".into()))?;
-        for (name, matrices, rows, columns) in [
-            ("expert gate", &gate, width, hidden),
-            ("expert up", &up, width, hidden),
-            ("expert down", &down, hidden, width),
-        ] {
-            let bytes = q4_matrix_bytes(rows, columns)?;
-            check_aligned(name, matrices.offset)?;
-            check_aligned(name, matrices.stride)?;
-            if last > 0 && matrices.stride < bytes {
-                return Err(invalid(format!(
-                    "{name}: slots {} bytes apart overlap, a matrix has {bytes} bytes",
-                    matrices.stride
-                )));
-            }
-            let start = last
-                .checked_mul(matrices.stride)
-                .and_then(|distance| distance.checked_add(matrices.offset))
-                .ok_or_else(|| invalid(format!("{name}: the offset of slot {last} overflows")))?;
-            check_range(name, &matrices.buffer, matrices.offset, bytes)?;
-            check_range(name, &matrices.buffer, start, bytes)?;
-        }
+        gate.span("expert gate", slots, width, hidden)?;
+        up.span("expert up", slots, width, hidden)?;
+        down.span("expert down", slots, hidden, width)?;
         Ok(Self {
             gate,
             up,
@@ -314,9 +322,11 @@ pub struct ExpertVectors<'a> {
 }
 
 impl ExpertVectors<'_> {
+    /// `factors` are the values that decide the weights of the experts.
     fn check(
         &self,
         bank: &ExpertBank,
+        factors: Span<'_>,
         route: &ExpertRoute,
         chosen: usize,
     ) -> Result<(), InferenceError> {
@@ -330,7 +340,20 @@ impl ExpertVectors<'_> {
         let inner = check_words("expert scratch", self.inner, chosen * bank.width as usize)?;
         let output = check_words("expert output", self.output, bank.hidden as usize)?;
         check_apart("expert input and scratch", input, inner)?;
-        check_apart("expert scratch and output", inner, output)
+        check_apart("expert scratch and output", inner, output)?;
+        let (hidden, width) = (bank.hidden as usize, bank.width as usize);
+        let weights = [
+            factors,
+            bank.gate.span("expert gate", bank.slots, width, hidden)?,
+            bank.up.span("expert up", bank.slots, width, hidden)?,
+            bank.down.span("expert down", bank.slots, hidden, width)?,
+        ];
+        for weights in weights {
+            for written in [inner, output] {
+                check_apart("expert weights and a written vector", weights, written)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -373,8 +396,8 @@ impl ExpertKernels {
     /// # Errors
     ///
     /// Returns an error, encoding nothing, if a buffer is too short, if the scratch buffer is also
-    /// the input or the output, or if `route` has room for another number of experts than the layer
-    /// chooses.
+    /// the input or the output, if the step would write to its weights, or if `route` has room for
+    /// another number of experts than the layer chooses.
     pub fn encode_layer(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -383,7 +406,17 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) -> Result<(), InferenceError> {
-        vectors.check(&layer.bank, route, layer.params.chosen as usize)?;
+        let RouteParams {
+            hidden,
+            experts,
+            chosen,
+        } = layer.params;
+        let router = check_words(
+            "expert router",
+            &layer.router,
+            experts as usize * hidden as usize,
+        )?;
+        vectors.check(&layer.bank, router, route, chosen as usize)?;
         self.dispatch_route(enc, layer, vectors.input, route);
         self.dispatch_products(enc, &layer.bank, route, vectors, output);
         Ok(())
@@ -394,7 +427,8 @@ impl ExpertKernels {
     /// # Errors
     ///
     /// Returns an error, encoding nothing, if a buffer is too short, if the scratch buffer is also
-    /// the input or the output, or if `route` does not have room for exactly one expert.
+    /// the input or the output, if the step would write to its weights, or if `route` does not have
+    /// room for exactly one expert.
     pub fn encode_gated(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -403,7 +437,8 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) -> Result<(), InferenceError> {
-        vectors.check(&expert.bank, route, 1)?;
+        let gate = check_words("expert gate", &expert.gate, expert.bank.hidden as usize)?;
+        vectors.check(&expert.bank, gate, route, 1)?;
         enc.set_compute_pipeline_state(&self.gate);
         bind(enc, 0, vectors.input);
         bind(enc, 1, &expert.gate);

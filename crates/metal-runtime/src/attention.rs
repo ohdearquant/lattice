@@ -12,7 +12,7 @@ use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
 use crate::q4::{check_apart, check_words, invalid};
-use crate::{At, bind, element_dispatch, make_pipeline, scalar, upload_bytes};
+use crate::{At, bind, element_dispatch, elements, make_pipeline, scalar, upload_bytes};
 
 /// Most entries of a [`PositionList`].
 pub const MAX_POSITIONS: usize = 2056;
@@ -68,11 +68,13 @@ impl HeadLayout {
         }
     }
 
-    /// Values the input must hold for heads of `width` values.
+    /// Values the input must hold for heads of `width` values, as far as the kernel can count them in
+    /// 32 bits.
     fn values(&self, width: usize) -> Option<usize> {
         let rows = self.rows.checked_sub(1)?.checked_mul(self.row_stride)?;
         let heads = self.heads.checked_sub(1)?.checked_mul(self.stride)?;
-        rows.checked_add(heads)?.checked_add(width)
+        let values = rows.checked_add(heads)?.checked_add(width)?;
+        u32::try_from(values).is_ok().then_some(values)
     }
 }
 
@@ -292,7 +294,8 @@ impl ChosenAttention {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a size does not fit or if input and output overlap.
+    /// Returns an error, encoding nothing, if a size does not fit or if `output` overlaps the input
+    /// or the norm.
     pub fn encode_heads(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -309,7 +312,8 @@ impl ChosenAttention {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a size does not fit or if input and output overlap.
+    /// Returns an error, encoding nothing, if a size does not fit or if `output` overlaps the input
+    /// or the norm.
     pub fn encode_heads_to_history(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -348,9 +352,12 @@ impl ChosenAttention {
             )));
         }
         let read = input.check("heads", layout.values(norm.width), 4)?;
-        let values = layout.heads.checked_mul(norm.width);
-        let written = output.check("normalized heads", values, bytes)?;
-        check_apart("heads and normalized heads", read, written)?;
+        let values = elements("normalized heads", layout.heads, norm.width, invalid)?;
+        let written = output.check("normalized heads", Some(values), bytes)?;
+        let weight = check_words("head norm", &norm.weight, norm.width)?;
+        for read in [read, weight] {
+            check_apart("normalized heads and an input", read, written)?;
+        }
         let params = HeadsParams {
             width: count("head width", norm.width)?,
             input_stride: count("head stride", layout.stride)?,
@@ -423,8 +430,9 @@ impl ChosenAttention {
             return Err(invalid(format!("an index key cannot have {width} values")));
         }
         let bytes = self.format.bytes();
+        let values = elements("index queries", heads, width, invalid)?;
         let reads = [
-            At::from(queries).check("index queries", heads.checked_mul(width), 4)?,
+            At::from(queries).check("index queries", Some(values), 4)?,
             At::from(keys).check("index keys", scored.checked_mul(width), bytes)?,
         ];
         let written = At::from(scores).check("index scores", Some(scored), 4)?;
@@ -467,8 +475,8 @@ impl ChosenAttention {
     ) -> Result<(), InferenceError> {
         let groups = positions / list.group;
         check_words("group scores", scores, groups)?;
-        // Positions stay below the value that marks an empty entry.
-        count("positions", positions + 1)?;
+        // The kernel adds smaller counts to positions in 32 bits.
+        count("twice the positions", positions.saturating_mul(2))?;
         let params = ChooseParams {
             groups: groups as u32,
             keep: list.keep as u32,
@@ -485,6 +493,9 @@ impl ChosenAttention {
 
     /// Encode `softmax(scale * query . keys) * values` over the listed positions for every head.
     /// `queries` and `output` hold `[heads, width]` f32 values.
+    ///
+    /// A head is zero if the history holds none of the listed positions, if one of its scores is NaN
+    /// or positive infinity, or if all of them are negative infinity.
     ///
     /// # Errors
     ///
@@ -520,12 +531,13 @@ impl ChosenAttention {
             .checked_mul(key_heads)
             .and_then(|heads| heads.checked_mul(width));
         let bytes = self.format.bytes();
+        let values = elements("attention queries", heads, width, invalid)?;
         let reads = [
             At::from(history.keys).check("attention keys", stored, bytes)?,
             At::from(history.values).check("attention values", stored, bytes)?,
-            At::from(queries).check("attention queries", heads.checked_mul(width), 4)?,
+            At::from(queries).check("attention queries", Some(values), 4)?,
         ];
-        let written = At::from(output).check("attention output", heads.checked_mul(width), 4)?;
+        let written = At::from(output).check("attention output", Some(values), 4)?;
         for read in reads {
             check_apart("attention output and input", read, written)?;
         }

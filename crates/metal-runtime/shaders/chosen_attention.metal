@@ -200,7 +200,8 @@ struct ChosenParams {
 };
 
 // out[head] = softmax(scale * query[head] . keys) * values over the listed positions. Entries that
-// are not positions of the history are skipped. One query head per threadgroup.
+// are not positions of the history are skipped. A head with nothing left, or with a score that is
+// NaN or +infinity, is zero. One query head per threadgroup.
 // Dispatch: threadgroups=(heads, 1, 1), threads=(256, 1, 1).
 template <typename T>
 kernel void chosen_attention(
@@ -265,10 +266,12 @@ kernel void chosen_attention(
     if (simdgroup != 0u) { return; }
     total = 0.0f;
     for (uint s = 0u; s < CHOSEN_SIMDGROUPS; s++) { total += reduced[s]; }
+    // The best finite score weighs 1. A total that is not positive is NaN.
+    const bool valid = total > 0.0f;
     for (uint quad = lane; quad < quads; quad += lanes) {
         float4 sum = 0.0f;
         for (uint s = 0u; s < CHOSEN_SIMDGROUPS; s++) { sum += partial[s][quad]; }
-        output[head * quads + quad] = sum / total;
+        output[head * quads + quad] = valid ? sum / total : float4(0.0f);
     }
 }
 CHOSEN_INSTANTIATE("chosen_attention_f32", chosen_attention, float4)

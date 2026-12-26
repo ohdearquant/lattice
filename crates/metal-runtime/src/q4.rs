@@ -73,7 +73,7 @@ pub(crate) fn check_words<'a>(
     buffer: &'a Buffer,
     count: usize,
 ) -> Result<Span<'a>, InferenceError> {
-    check_range(name, buffer, 0, 4 * count as u64)
+    check_range(name, buffer, 0, (count as u64).saturating_mul(4))
 }
 
 /// Bytes of a 4-bit matrix. Rows are packed without padding.
@@ -184,8 +184,8 @@ impl GemvQ4 {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a vector does not lie in its buffer or if the vectors
-    /// overlap.
+    /// Returns an error, encoding nothing, if a vector does not lie in its buffer or if the output
+    /// overlaps the input or the matrix.
     pub fn encode<'a>(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -198,6 +198,9 @@ impl GemvQ4 {
         let read = input.check("4-bit product input", Some(columns as usize), 4)?;
         let written = output.check("4-bit product output", Some(rows as usize), 4)?;
         check_apart("4-bit product input and output", read, written)?;
+        let bytes = q4_matrix_bytes(rows as usize, columns as usize)?;
+        let stored = check_range("4-bit matrix", &matrix.buffer, matrix.offset, bytes)?;
+        check_apart("4-bit matrix and product", stored, written)?;
         enc.set_compute_pipeline_state(&self.pipeline);
         input.bind(enc, 0);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
