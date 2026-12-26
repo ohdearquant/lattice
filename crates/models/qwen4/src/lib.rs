@@ -13,6 +13,7 @@
 
 pub mod chat;
 mod config;
+pub mod convert;
 pub mod cpu;
 mod json;
 mod ngram;
