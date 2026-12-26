@@ -1,3 +1,4 @@
+use super::lm_head::finite_vocab_gap;
 use super::*;
 use crate::model::qwen35::{Qwen35Model, cpu_rope_table};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
@@ -248,11 +249,7 @@ fn batched_verify_rows_match_the_cpu_forward() {
     let rows = state.verify_tokens_batch_gemm(&tokens, 0).unwrap().logits;
     assert_eq!(rows.len(), tokens.len());
     for (n, row) in rows.iter().enumerate() {
-        let gap = |cpu: &[f32]| {
-            assert_eq!((row.len(), cpu.len()), (32, 32));
-            let gaps = row.iter().zip(cpu).map(|(x, y)| (x - y).abs());
-            gaps.fold(0.0, f32::max)
-        };
+        let gap = |cpu: &[f32]| finite_vocab_gap(row, cpu, 32).unwrap();
         let (own, other) = (gap(&expected[n]), gap(&swapped[n]));
         eprintln!("row {n}: {own} from the CPU forward, {other} after the swap");
         assert!(

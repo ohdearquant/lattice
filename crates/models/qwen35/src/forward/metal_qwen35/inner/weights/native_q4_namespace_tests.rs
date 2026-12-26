@@ -1,3 +1,4 @@
+use super::super::tests::snapshot_initialized_bytes;
 use super::*;
 use lattice_arch::qwen35_config::LayerType;
 use lattice_arch::qwen35_tensors::{FLAT_MODEL_PREFIX, LANGUAGE_MODEL_PREFIX};
@@ -445,19 +446,11 @@ impl Fixture {
             buf.payload_offset, header as u64,
             "{suffix}: native Q4 mapping required"
         );
-        let expected = &source[header..];
-        assert!(buf.buffer.length() >= source.len() as u64, "{suffix}");
-        // SAFETY: the buffer spans offset + payload (asserted above) and nothing writes it.
-        let stored = unsafe {
-            std::slice::from_raw_parts(
-                buf.buffer
-                    .contents()
-                    .cast::<u8>()
-                    .add(buf.payload_offset as usize),
-                expected.len(),
-            )
-        };
-        assert!(stored == expected, "{suffix}: mapped payload differs");
+        let stored = snapshot_initialized_bytes(&buf.buffer, source.len());
+        assert!(
+            stored[header..] == source[header..],
+            "{suffix}: mapped payload differs"
+        );
     }
 
     fn assert_f32_storage(&self, buf: &Buffer, suffix: &str) {
