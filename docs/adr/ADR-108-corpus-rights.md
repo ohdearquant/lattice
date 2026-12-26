@@ -31,6 +31,12 @@ Reject missing or conflicting evidence, permission-only books, translations, unc
 
 For each shard keep an ordered ledger row per document with source URL, collection revision, edition ID, author, title, publication evidence, acquisition date, original and cleaned SHA-256, retained ranges, transformation version, notice snapshot digest, rights basis, jurisdictions, approved uses, exclusions, reviewer and sign-off date, family, split, ordinal and token interval. Bind the ledger digest in ADR-109. Preserve rejected IDs and reasons separately. Keep review evidence outside model input.
 
+### Source of approval
+
+In v1, sign-off means a review recorded independently of the ledger. The designated publisher for the run checks each edition, source digest, retained ranges, uses, jurisdictions, reviewer and date against that record before admitting the text. Only this publisher may create and pin a generation under [ADR-111](ADR-111-preprocessing.md).
+
+The reviewer and date fields remain unauthenticated, so v1 establishes where a ledger came from without proving who wrote a row. V1 defines no keys or signature format. Authenticated attestations would require a separate decision.
+
 ### Alternatives Considered
 
 | Alternative                           | Pros          | Cons                                            | Why Not              |
@@ -54,7 +60,7 @@ For each shard keep an ordered ledger row per document with source URL, collecti
 
 ### Implementation checks
 
-- Accept a signed synthetic public-domain fixture. Reject missing sign-off, conflicting in-book permission, changed bytes, unclear additions and an unapproved rental region.
+- Accept a synthetic public-domain fixture with a matching independent review record. Reject missing sign-off, conflicting in-book permission, changed bytes, unclear additions and an unapproved rental region.
 - Resolve every offset interval to exactly one approved row. Fail on a gap, duplicate, stale notice or wrong split. Rehearse withdrawal through dependent manifests and checkpoints.
 
 ## References

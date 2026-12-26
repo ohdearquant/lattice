@@ -358,6 +358,38 @@ fn roberta_family_requires_pad_token_id() {
 }
 
 #[test]
+fn hidden_activation_must_match_the_gelu_kernel() {
+    for prefix in ["", r#""model_type":"xlm-roberta","pad_token_id":1,"#] {
+        let parse =
+            |extra: &str| BertConfig::from_json_str(&format!("{{{prefix}{FIELDS}{extra}}}"));
+        for activation in ["relu", "silu", "gelu_new", "gelu_fast", "GELU", ""] {
+            let result = parse(&format!(r#","hidden_act":"{activation}""#));
+            assert!(
+                matches!(&result, Err(lattice_inference_core::InferenceError::UnsupportedModel(message))
+                    if message.contains("hidden_act") && message.contains("gelu")),
+                "hidden_act={activation:?}: {result:?}"
+            );
+        }
+        for extra in [
+            "",
+            r#","hidden_act":"gelu""#,
+            r#","hidden_act":"g\u0065lu""#,
+            r#","nested":{"hidden_act":"relu"}"#,
+        ] {
+            parse(extra).unwrap();
+        }
+        for extra in [
+            r#","hidden_act":null"#,
+            r#","hidden_act":1"#,
+            r#","hidden_act":["gelu"]"#,
+            r#","hidden_act":"gelu","hidden_act":"gelu""#,
+        ] {
+            assert!(parse(extra).is_err(), "{extra}");
+        }
+    }
+}
+
+#[test]
 fn other_model_types_are_refused() {
     for model_type in ["distilbert", "nomic_bert", "new"] {
         let json = format!(r#"{{"model_type":"{model_type}",{FIELDS}}}"#);

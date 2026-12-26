@@ -198,6 +198,7 @@ fn overwrite_from_adapter(
     dims: &Dims,
     gdn_dims: &GdnDims,
     rank: usize,
+    alpha: f32,
     gdn_modules: GdnModuleSelection,
 ) -> Result<usize, String> {
     fn take(
@@ -236,6 +237,14 @@ fn overwrite_from_adapter(
 
     if loras.len() != slot_layers.len() || gdn_loras.len() != gdn_slot_layers.len() {
         return Err("slot count disagrees with the layer map".to_string());
+    }
+
+    // A different alpha rescales every saved update, even when all shapes match.
+    let saved_alpha = adapter.config().alpha;
+    if !crate::lora::loader::alpha_matches(saved_alpha, alpha) {
+        return Err(format!(
+            "adapter alpha mismatch (file {saved_alpha}, --alpha {alpha})"
+        ));
     }
 
     let mut consumed = 0usize;
@@ -1457,6 +1466,7 @@ pub fn run(config: FullDriverConfig) -> Result<FullDriverOutcome, Box<dyn std::e
                 &dims,
                 &gdn_dims,
                 rank,
+                alpha,
                 gdn_modules,
             )?;
             println!("  loaded adapter: {consumed} layer/module entries from {path}");

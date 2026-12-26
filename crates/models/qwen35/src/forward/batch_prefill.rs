@@ -12,6 +12,8 @@
 //! output before downstream processing, while inactive projections skip the row loop.
 
 use crate::attention::gdn::{GatedDeltaNetState, GatedDeltaNetWeights, sigmoid, softplus};
+#[cfg(any(test, feature = "serving-support"))]
+use crate::model::qwen35::ScoringPrefix;
 use crate::model::qwen35::moe::{
     expert_weights, renormalize, router_softmax, select_top_k_of, shared_expert_gate,
 };
@@ -35,11 +37,12 @@ mod gdn_scan;
 
 #[path = "batch_prefill_rows.rs"]
 mod packed_rows;
-pub(crate) use packed_rows::PackedRowsShape;
+pub(crate) use packed_rows::{PackedRowsScratch, PackedRowsShape};
 #[cfg(test)]
-pub(crate) use packed_rows::packed_row_calls;
-#[cfg(test)]
-pub(crate) use packed_rows::packed_rows_working_set;
+pub(crate) use packed_rows::{
+    packed_rows_working_set, take_scoring_batches, take_scoring_buffer_sets,
+    take_scoring_capacities,
+};
 
 #[cfg(test)]
 #[path = "batch_prefill_attention_bench.rs"]
@@ -91,6 +94,14 @@ fn checked_phase_sum(lengths: &[usize]) -> Result<usize, InferenceError> {
 
 impl PhaseLayout {
     fn new(cfg: &Qwen35Config, seq_len: usize) -> Result<Self, InferenceError> {
+        Self::with_scan_rows(cfg, seq_len, seq_len)
+    }
+
+    fn with_scan_rows(
+        cfg: &Qwen35Config,
+        seq_len: usize,
+        scan_rows: usize,
+    ) -> Result<Self, InferenceError> {
         let q_dim = cfg.checked_full_q_dim()?;
         let kv_dim = cfg.checked_full_kv_dim()?;
         let q_proj_dim = checked_prefill_product(2, q_dim)?;
@@ -113,7 +124,7 @@ impl PhaseLayout {
             checked_prefill_product(seq_len, output_dim)?,
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
             checked_prefill_product(seq_len, cfg.linear_num_value_heads())?,
-            checked_prefill_product(seq_len, output_dim)?,
+            checked_prefill_product(scan_rows, output_dim)?,
         ];
         // A mixture-of-experts layer runs its routed and shared experts through the
         // same gate and up rows, so they hold the widest of the three FFN widths.
@@ -261,12 +272,10 @@ impl PhaseArena {
 /// Small token-local vectors used inside the GatedDeltaNet recurrence and the
 /// tiled attention kernel are also kept here to avoid hot-path allocations.
 struct PrefillScratch {
-    /// Token hidden states: `[seq_len, hidden_size]`.
+    /// Input projections finish reading these rows before the attention output replaces them.
     hidden: Vec<f32>,
     /// Residual snapshot: `[seq_len, hidden_size]`.
     residual: Vec<f32>,
-    /// Attention output: `[seq_len, hidden_size]`.
-    attn_out: Vec<f32>,
 
     // Attention, recurrence, and FFN phases never overlap in the layer schedule.
     phase: PhaseArena,
@@ -316,7 +325,6 @@ impl PrefillScratch {
         Self {
             hidden: Vec::new(),
             residual: Vec::new(),
-            attn_out: Vec::new(),
             phase: PhaseArena::new(),
             tiled_config: TiledAttentionConfig::new(
                 cfg.num_attention_heads,
@@ -346,7 +354,16 @@ impl PrefillScratch {
         cfg: &Qwen35Config,
         seq_len: usize,
     ) -> Result<(), InferenceError> {
-        let layout = PhaseLayout::new(cfg, seq_len)?;
+        self.ensure_capacity_for_scan(cfg, seq_len, seq_len)
+    }
+
+    fn ensure_capacity_for_scan(
+        &mut self,
+        cfg: &Qwen35Config,
+        seq_len: usize,
+        scan_rows: usize,
+    ) -> Result<(), InferenceError> {
+        let layout = PhaseLayout::with_scan_rows(cfg, seq_len, scan_rows)?;
         let token_hidden = checked_prefill_product(seq_len, cfg.hidden_size)?;
         let qkv_dim = cfg.checked_linear_qkv_dim()?;
         let output_dim = cfg.checked_linear_output_dim()?;
@@ -365,7 +382,6 @@ impl PrefillScratch {
 
         resize(&mut self.hidden, token_hidden);
         resize(&mut self.residual, token_hidden);
-        resize(&mut self.attn_out, token_hidden);
         resize(&mut self.phase.values, layout.len);
         self.phase.layout = layout;
 
@@ -380,6 +396,8 @@ impl PrefillScratch {
         Ok(())
     }
 }
+
+type PrefillHistory<'a> = (&'a mut [GatedDeltaNetState], &'a mut KvCache);
 
 impl Qwen35Model {
     /// Batch-process all prompt tokens through the model.
@@ -404,8 +422,7 @@ impl Qwen35Model {
     ) -> Result<Vec<f32>, InferenceError> {
         let logits = self.prefill_prompt_with_cancel(
             prompt_ids,
-            gdn_states,
-            kv_cache,
+            Some((gdn_states, kv_cache)),
             scratch,
             lora,
             &mut || false,
@@ -413,42 +430,28 @@ impl Qwen35Model {
         not_cancelled(logits)
     }
 
-    /// [`Self::prefill_prompt`], asking `should_cancel` before each layer.
-    /// `Ok(None)` means it returned true; `gdn_states` and `kv_cache` are then
-    /// partly advanced and must be discarded.
+    /// Ask `should_cancel` before each layer. Discard any partial state on cancellation.
+    /// Without history, each layer starts at position zero and retains no state.
     fn prefill_prompt_with_cancel(
         &self,
         prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
+        history: Option<PrefillHistory<'_>>,
         scratch: &mut PrefillScratch,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>, InferenceError> {
-        if !self.prefill_layers(
-            prompt_ids,
-            gdn_states,
-            kv_cache,
-            scratch,
-            lora,
-            should_cancel,
-        )? {
+        if !self.prefill_layers(prompt_ids, history, scratch, lora, should_cancel)? {
             return Ok(None);
         }
         Ok(Some(self.last_position_logits(scratch, prompt_ids.len())))
     }
 
-    /// Run every layer of [`Self::prefill_prompt`] over the prompt, advancing
-    /// `gdn_states` and `kv_cache`, without the final projection.
-    ///
-    /// `should_cancel` is asked before each layer. Once it returns true the
-    /// prefill stops and returns `Ok(false)`, leaving `gdn_states` and
-    /// `kv_cache` partly advanced: the caller discards them.
+    /// Advance the recurrent state and any supplied cache, without projecting logits.
+    /// Cancellation leaves partial state that the caller must discard.
     fn prefill_layers(
         &self,
         prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
+        history: Option<PrefillHistory<'_>>,
         scratch: &mut PrefillScratch,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         should_cancel: &mut dyn FnMut() -> bool,
@@ -461,8 +464,19 @@ impl Qwen35Model {
             !prompt_ids.is_empty(),
             "prefill_prompt requires a non-empty prompt"
         );
-        let cached_len = kv_cache.seq_len;
-        debug_assert_eq!(gdn_states.len(), cfg.num_linear_attention_layers());
+        let mut fresh;
+        let (gdn_states, mut kv_cache) = match history {
+            Some((states, cache)) => {
+                debug_assert_eq!(states.len(), cfg.num_linear_attention_layers());
+                (states, Some(cache))
+            }
+            None => {
+                let geometry = crate::attention::gdn::qwen35_gdn_geometry(cfg)?;
+                fresh = (cfg.num_linear_attention_layers() != 0)
+                    .then(|| GatedDeltaNetState::from_geometry(&geometry));
+                (fresh.as_mut_slice(), None)
+            }
+        };
 
         scratch.ensure_capacity(cfg, seq_len)?;
 
@@ -487,19 +501,27 @@ impl Qwen35Model {
             // Batched attention / recurrent prefill.
             match attn_weights {
                 AttentionWeights::Linear(gdn_w) => {
+                    // An independent score has no later token that can read a finished layer.
+                    let state = if kv_cache.is_none() && linear_idx != 0 {
+                        gdn_states[0].reset();
+                        &mut gdn_states[0]
+                    } else {
+                        &mut gdn_states[linear_idx]
+                    };
                     self.prefill_linear_attention_layer(
-                        gdn_w,
-                        &mut gdn_states[linear_idx],
-                        scratch,
-                        seq_len,
-                        lora,
-                        layer_i,
+                        gdn_w, state, scratch, seq_len, lora, layer_i,
                     );
                     linear_idx += 1;
                 }
                 AttentionWeights::Full(full_w) => {
                     self.prefill_full_attention_layer(
-                        full_w, full_idx, kv_cache, scratch, cached_len, seq_len, lora, layer_i,
+                        full_w,
+                        full_idx,
+                        kv_cache.as_deref_mut(),
+                        scratch,
+                        seq_len,
+                        lora,
+                        layer_i,
                     );
                     full_idx += 1;
                 }
@@ -507,7 +529,9 @@ impl Qwen35Model {
             self.finish_layer(common, scratch, seq_len, lora, layer_i)?;
         }
 
-        kv_cache.seq_len = cached_len + seq_len;
+        if let Some(cache) = kv_cache {
+            cache.seq_len += seq_len;
+        }
         Ok(true)
     }
 
@@ -542,13 +566,10 @@ impl Qwen35Model {
         let hidden = self.config.hidden_size;
         let token_hidden = rows * hidden;
 
-        // Residual add.
         for i in 0..token_hidden {
-            scratch.hidden[i] = scratch.residual[i] + scratch.attn_out[i];
+            scratch.residual[i] += scratch.hidden[i];
+            scratch.hidden[i] = scratch.residual[i];
         }
-
-        // Post-attention RMSNorm.
-        scratch.residual[..token_hidden].copy_from_slice(&scratch.hidden[..token_hidden]);
         qwen35_rms_norm(
             &mut scratch.hidden[..token_hidden],
             &common.post_attention_layernorm,
@@ -624,28 +645,22 @@ impl Qwen35Model {
         )
     }
 
-    /// [`Self::prefill_tokens_batched_for_generate`], asking `should_cancel`
-    /// before each layer. `Ok(None)` means it returned true; `gdn_states` and
-    /// `kv_cache` are then partly advanced and must be discarded.
-    pub(crate) fn prefill_tokens_batched_for_generate_with_cancel(
+    /// Scores from position zero. No later token can observe this prompt's cache.
+    pub(crate) fn prefill_for_score_with_cancel(
         &self,
         prompt_ids: &[u32],
-        gdn_states: &mut [GatedDeltaNetState],
-        kv_cache: &mut KvCache,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<f32>>, InferenceError> {
-        let mut scratch = self.prepare_batched_prefill(prompt_ids, gdn_states, kv_cache)?;
         self.prefill_prompt_with_cancel(
             prompt_ids,
-            gdn_states,
-            kv_cache,
-            &mut scratch,
+            None,
+            &mut PrefillScratch::new(&self.config),
             self.lora.as_ref(),
             should_cancel,
         )
     }
 
-    /// [`Self::prefill_tokens_batched_for_generate_with_cancel`] without the
+    /// [`Self::prefill_tokens_batched_for_generate`] without the
     /// last-position projection: it advances `gdn_states` and `kv_cache` over
     /// the prompt and computes no logits. `Ok(false)` means `should_cancel`
     /// returned true before a layer.
@@ -659,8 +674,7 @@ impl Qwen35Model {
         let mut scratch = self.prepare_batched_prefill(prompt_ids, gdn_states, kv_cache)?;
         self.prefill_layers(
             prompt_ids,
-            gdn_states,
-            kv_cache,
+            Some((gdn_states, kv_cache)),
             &mut scratch,
             self.lora.as_ref(),
             should_cancel,
@@ -726,9 +740,8 @@ impl Qwen35Model {
         &self,
         weights: &FullAttentionLayerWeights,
         cache_idx: usize,
-        kv_cache: &mut KvCache,
+        kv_cache: Option<&mut KvCache>,
         scratch: &mut PrefillScratch,
-        cached_len: usize,
         seq_len: usize,
         lora: &dyn lattice_compute::lora_hook::LoraHook,
         layer_idx: usize,
@@ -736,10 +749,7 @@ impl Qwen35Model {
         let cfg = &self.config;
         let hidden = cfg.hidden_size;
         let q_dim = cfg.full_q_dim();
-        let kv_dim = cfg.full_kv_dim();
-
-        debug_assert_eq!(kv_cache.k[cache_idx].len(), cached_len * kv_dim);
-        debug_assert_eq!(kv_cache.v[cache_idx].len(), cached_len * kv_dim);
+        let cached_len = kv_cache.as_ref().map_or(0, |cache| cache.seq_len);
 
         let mut phase = scratch.phase.full();
         self.full_attention_project(
@@ -753,16 +763,24 @@ impl Qwen35Model {
         );
         self.full_attention_norm_rope(weights, &mut phase, 0..seq_len, cached_len);
 
-        // Cache all prompt K/V vectors in one append.
-        kv_cache.k[cache_idx].extend_from_slice(&phase.k_batch[..seq_len * kv_dim]);
-        kv_cache.v[cache_idx].extend_from_slice(&phase.v_batch[..seq_len * kv_dim]);
+        // Only a caller that continues the prompt needs K and V after this layer.
+        let (keys, values) = if let Some(cache) = kv_cache {
+            let (k, v) = (&mut cache.k[cache_idx], &mut cache.v[cache_idx]);
+            debug_assert_eq!(k.len(), cached_len * cfg.full_kv_dim());
+            debug_assert_eq!(v.len(), k.len());
+            k.extend_from_slice(phase.k_batch);
+            v.extend_from_slice(phase.v_batch);
+            (k.as_slice(), v.as_slice())
+        } else {
+            (&*phase.k_batch, &*phase.v_batch)
+        };
 
         // Batched causal attention over every Q head, query tiles in parallel.
         phase.context_batch[..seq_len * q_dim].fill(0.0);
         self.full_attention_context(
             &phase.q_batch[..seq_len * 2 * q_dim],
-            &kv_cache.k[cache_idx][..(cached_len + seq_len) * kv_dim],
-            &kv_cache.v[cache_idx][..(cached_len + seq_len) * kv_dim],
+            keys,
+            values,
             &mut phase.context_batch[..seq_len * q_dim],
             seq_len,
             cached_len,
@@ -774,7 +792,7 @@ impl Qwen35Model {
         self.full_attention_output(
             weights,
             &mut phase,
-            &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.hidden[..seq_len * hidden],
             &mut scratch.bf16,
             seq_len,
             lora,
@@ -1055,7 +1073,7 @@ impl Qwen35Model {
         self.linear_attention_output(
             weights,
             scan_out,
-            &mut scratch.attn_out[..seq_len * hidden],
+            &mut scratch.hidden[..seq_len * hidden],
             &mut scratch.bf16,
             seq_len,
             lora,
@@ -1533,6 +1551,192 @@ fn softplus_prefill(x: f32) -> f32 {
     softplus(x)
 }
 
+/// A single CPU serving source's independent option scorer.
+/// The slot never holds a prompt prefix, a KV cache or recurrent state.
+#[cfg(any(test, feature = "serving-support"))]
+#[doc(hidden)]
+pub struct CpuOptionScorer {
+    model: std::sync::Arc<Qwen35Model>,
+    slot: std::sync::Mutex<Option<Box<PrefillScratch>>>,
+}
+
+#[cfg(any(test, feature = "serving-support"))]
+impl CpuOptionScorer {
+    /// Bind the lazy workspace to one immutable model and its geometry.
+    pub fn new(model: std::sync::Arc<Qwen35Model>) -> Self {
+        Self {
+            model,
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The source model, also used for generation and shared prefixes.
+    pub fn model(&self) -> &Qwen35Model {
+        &self.model
+    }
+
+    const RETAIN_BYTES: usize = 256 * 1024 * 1024;
+
+    fn capacity(s: &PrefillScratch) -> Result<usize, InferenceError> {
+        checked_phase_sum(&[
+            s.phase.values.capacity(),
+            s.hidden.capacity(),
+            s.residual.capacity(),
+        ])
+    }
+
+    fn fits(s: &PrefillScratch, bytes: usize) -> bool {
+        Self::capacity(s).is_ok_and(|n| n <= bytes / size_of::<f32>())
+    }
+
+    fn row_layout(&self, tokens: usize) -> Result<(usize, usize, usize), InferenceError> {
+        let cfg = &self.model.config;
+        let hidden = checked_prefill_product(tokens, cfg.hidden_size)?;
+        let phase = PhaseLayout::new(cfg, tokens)?.len;
+        Ok((phase, hidden, checked_phase_sum(&[phase, hidden, hidden])?))
+    }
+
+    /// Prepare a shared prefix, releasing idle independent storage before a large prefill.
+    pub fn prepare_shared_prefix(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.prepare_shared_bounded(rows, cancel, Self::RETAIN_BYTES)
+    }
+
+    pub(crate) fn prepare_shared_bounded(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        cancel: &mut dyn FnMut() -> bool,
+        bytes: usize,
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.model
+            .prepare_shared_scoring_prefix(rows, cancel, |longest| {
+                let Ok(mut slot) = self.slot.try_lock() else {
+                    return;
+                };
+                let Some(s) = slot.as_deref() else { return };
+                let (Ok(idle), Ok((_, _, next))) = (Self::capacity(s), self.row_layout(longest))
+                else {
+                    return;
+                };
+                // A shared batch cannot borrow this slot. Leave room for the longest
+                // row and never keep more than half the budget idle alongside it.
+                if idle.saturating_add(idle.max(next)) > bytes / size_of::<f32>() {
+                    *slot = None;
+                }
+            })
+    }
+
+    /// Reserve capacity for independent rows in this request, without prefilling any row.
+    pub fn reserve_rows(&self, lengths: impl Iterator<Item = usize>) {
+        self.reserve_bounded(lengths, Self::RETAIN_BYTES);
+    }
+
+    fn reserve_bounded(&self, mut lengths: impl Iterator<Item = usize>, bytes: usize) {
+        let Some(first) = lengths.next() else { return };
+        let Some(longest) = lengths.try_fold(first, |n, k| (k != 0).then_some(n.max(k))) else {
+            return;
+        };
+        let cfg = &self.model.config;
+        if first == 0 || longest <= first || cfg.is_moe() || longest > self.model.max_context() {
+            return;
+        }
+        let Ok((phase, hidden, total)) = self.row_layout(longest) else {
+            return;
+        };
+        if total > bytes / size_of::<f32>() {
+            return;
+        }
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return;
+        };
+        if slot.as_ref().is_some_and(|s| s.hidden.capacity() >= hidden) {
+            return;
+        }
+        // Retire the smaller allocation first. Unused rows need no initialization on cancellation.
+        *slot = None;
+        let mut s = Box::new(PrefillScratch::new(cfg));
+        if s.phase.values.try_reserve_exact(phase).is_ok()
+            && s.hidden.try_reserve_exact(hidden).is_ok()
+            && s.residual.try_reserve_exact(hidden).is_ok()
+            && Self::fits(&s, bytes)
+        {
+            *slot = Some(s);
+        }
+    }
+
+    /// Score a row from position zero, with the normal per-layer cancellation checks.
+    pub fn score(
+        &self,
+        prompt: &[u32],
+        letters: &[u32],
+        cancel: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<lattice_compute::option_scoring::OptionScores>, InferenceError> {
+        self.score_bounded(prompt, letters, cancel, Self::RETAIN_BYTES)
+    }
+
+    fn score_bounded(
+        &self,
+        prompt: &[u32],
+        letters: &[u32],
+        cancel: &mut dyn FnMut() -> bool,
+        retain_bytes: usize,
+    ) -> Result<Option<lattice_compute::option_scoring::OptionScores>, InferenceError> {
+        use std::sync::TryLockError;
+
+        let model = self.model();
+        let cfg = &model.config;
+        let mut fresh = || model.score_option_letters_batched_with_cancel(prompt, letters, cancel);
+        if cfg.is_moe() {
+            return fresh();
+        }
+        let mut slot = match self.slot.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::WouldBlock) => return fresh(),
+            Err(TryLockError::Poisoned(error)) => {
+                self.slot.clear_poison();
+                error.into_inner()
+            }
+        };
+        model.check_option_scoring_input(prompt, letters)?;
+        let needed = checked_prefill_product(prompt.len(), cfg.hidden_size)?;
+        // All three row arrays scale with the same token count for this model.
+        // Drop an undersized set before allocation so a one-row increase cannot double it.
+        let mut scratch = slot
+            .take()
+            .filter(|s| s.hidden.capacity() >= needed)
+            .unwrap_or_else(|| Box::new(PrefillScratch::new(cfg)));
+        let logits = model.prefill_prompt_with_cancel(
+            prompt,
+            None,
+            &mut scratch,
+            model.lora.as_ref(),
+            cancel,
+        )?;
+        if Self::fits(&scratch, retain_bytes) {
+            *slot = Some(scratch);
+        }
+        let Some(logits) = logits else {
+            return Ok(None);
+        };
+        lattice_compute::option_scoring::option_scores_from_logits(&logits, letters).map(Some)
+    }
+
+    /// Reserved capacity in prompt tokens, for integration tests.
+    #[cfg(feature = "test-utils")]
+    pub fn retained_tokens(&self) -> Option<usize> {
+        self.slot
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .hidden
+            .capacity()
+            .checked_div(self.model.config.hidden_size)
+    }
+}
+
 #[cfg(test)]
 #[path = "batch_prefill_scratch_tests.rs"]
 mod scratch_tests;
@@ -1545,7 +1749,7 @@ mod tests {
     use lattice_arch::qwen35_config::LayerType;
     use lattice_compute::lora_hook::LoraHook;
     use lattice_tokenizer::bpe::BpeTokenizer;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
@@ -1665,6 +1869,24 @@ mod tests {
             });
         }
         model
+    }
+
+    #[test]
+    fn moe_option_scores_use_fresh_scratch() {
+        let scorer = CpuOptionScorer::new(Arc::new(build_random_moe_model(742, 8, 2, 48)));
+        scorer.reserve_rows([2, 9].into_iter());
+        assert!(scorer.slot.lock().unwrap().is_none());
+        let row = &[2, 3, 5, 7];
+        let labels = &[1, 3];
+        let expected = scorer
+            .model()
+            .score_option_letters_batched(row, labels)
+            .unwrap();
+        assert_eq!(
+            scorer.score(row, labels, &mut || false).unwrap(),
+            Some(expected)
+        );
+        assert!(scorer.slot.lock().unwrap().is_none());
     }
 
     #[test]
@@ -2007,92 +2229,88 @@ mod tests {
         assert_allclose("lora_prefill_logits", &seq_logits, &batch_logits, 1e-5);
     }
 
-    type CallLog = Vec<(usize, String, usize, usize)>;
+    type CallLog = BTreeMap<(usize, String), Vec<(Vec<u32>, usize)>>;
 
-    struct SpyHook {
-        calls: Arc<Mutex<CallLog>>,
-    }
+    struct SpyHook(Arc<Mutex<CallLog>>);
+
     impl LoraHook for SpyHook {
-        fn apply(&self, layer_idx: usize, module: &str, x: &[f32], output: &mut [f32]) {
-            self.calls
+        fn apply(&self, layer: usize, module: &str, x: &[f32], output: &mut [f32]) {
+            self.0
                 .lock()
                 .unwrap()
-                .push((layer_idx, module.to_string(), x.len(), output.len()));
+                .entry((layer, module.into()))
+                .or_default()
+                .push((x.iter().map(|v| v.to_bits()).collect(), output.len()));
         }
+    }
+
+    fn check_projection_reads(cfg: &Qwen35Config, log: &Mutex<CallLog>, tokens: usize) {
+        let mut log = log.lock().unwrap();
+        let h = cfg.hidden_size;
+        let ff = cfg.intermediate_size;
+        for (layer, kind) in cfg.layer_types.iter().enumerate() {
+            let mut take = |name: &str, input: usize, output: usize| {
+                let rows = log
+                    .remove(&(layer, name.to_owned()))
+                    .unwrap_or_else(|| panic!("missing layer {layer} {name}"));
+                assert_eq!(rows.len(), tokens, "layer {layer} {name}");
+                rows.into_iter()
+                    .map(|(row, width)| {
+                        assert_eq!((row.len(), width), (input, output), "layer {layer} {name}");
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match kind {
+                LayerType::FullAttention => {
+                    let q = cfg.full_q_dim();
+                    let kv = cfg.full_kv_dim();
+                    let rows = take("q_proj", h, 2 * q);
+                    assert_eq!(rows, take("k_proj", h, kv), "early overwrite before K");
+                    assert_eq!(rows, take("v_proj", h, kv), "early overwrite before V");
+                    take("o_proj", q, h);
+                }
+                LayerType::LinearAttention => {
+                    let dim = cfg.linear_output_dim();
+                    let heads = cfg.linear_num_value_heads();
+                    let rows = take("in_proj_qkv", h, cfg.linear_qkv_dim());
+                    assert_eq!(rows, take("in_proj_z", h, dim), "early overwrite before Z");
+                    assert_eq!(
+                        rows,
+                        take("in_proj_b", h, heads),
+                        "early overwrite before beta"
+                    );
+                    assert_eq!(
+                        rows,
+                        take("in_proj_a", h, heads),
+                        "early overwrite before alpha"
+                    );
+                    take("out_proj", dim, h);
+                }
+            }
+            assert_eq!(take("gate_proj", h, ff), take("up_proj", h, ff));
+            take("down_proj", ff, h);
+        }
+        assert!(log.is_empty(), "unexpected projections");
     }
 
     #[test]
     fn test_batch_prefill_lora_hook_invoked_at_every_projection() {
         let cfg = tiny_test_config();
         let mut model = build_random_model(cfg.clone(), 0xABCD_EF01_CAFE_1234);
+        let calls = Arc::new(Mutex::new(CallLog::new()));
+        model.lora = Box::new(SpyHook(Arc::clone(&calls)));
 
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        model.lora = Box::new(SpyHook {
-            calls: Arc::clone(&calls),
-        });
+        let prompt = [1, 7, 3, 9, 4];
+        let (_, states, cache) = run_batched_prefill(&model, &prompt);
+        check_projection_reads(&cfg, &calls, prompt.len());
 
-        let prompt_ids = vec![1, 7, 3, 9, 4];
-        let _ = run_batched_prefill(&model, &prompt_ids);
-
-        let recorded = calls.lock().unwrap();
-        let seq_len = prompt_ids.len();
-
-        let mut expected: BTreeSet<(usize, String)> = BTreeSet::new();
-        for (layer_idx, layer_type) in cfg.layer_types.iter().enumerate() {
-            let attn_modules: &[&str] = match layer_type {
-                LayerType::FullAttention => &["q_proj", "k_proj", "v_proj", "o_proj"],
-                LayerType::LinearAttention => &[
-                    "in_proj_qkv",
-                    "in_proj_z",
-                    "in_proj_b",
-                    "in_proj_a",
-                    "out_proj",
-                ],
-            };
-            for m in attn_modules
-                .iter()
-                .chain(["gate_proj", "up_proj", "down_proj"].iter())
-            {
-                expected.insert((layer_idx, (*m).to_string()));
-            }
-        }
-
-        let seen: BTreeSet<(usize, String)> = recorded
-            .iter()
-            .map(|(l, m, _, _)| (*l, m.clone()))
-            .collect();
-        assert_eq!(
-            seen, expected,
-            "batch prefill LoRA hook must fire at every adapted projection"
-        );
-
-        let projections_per_step = expected.len();
-        assert_eq!(
-            recorded.len(),
-            seq_len * projections_per_step,
-            "hook must fire once per (token, layer, module)"
-        );
-
-        let h = cfg.hidden_size;
-        for (layer_idx, module, x_len, out_len) in recorded.iter() {
-            let (exp_x, exp_out) = match module.as_str() {
-                "q_proj" => (h, 2 * cfg.full_q_dim()),
-                "k_proj" | "v_proj" => (h, cfg.full_kv_dim()),
-                "o_proj" => (cfg.full_q_dim(), h),
-                "gate_proj" | "up_proj" => (h, cfg.intermediate_size),
-                "down_proj" => (cfg.intermediate_size, h),
-                "in_proj_qkv" => (h, cfg.linear_qkv_dim()),
-                "in_proj_z" => (h, cfg.linear_output_dim()),
-                "in_proj_b" | "in_proj_a" => (h, cfg.linear_num_value_heads()),
-                "out_proj" => (cfg.linear_output_dim(), h),
-                other => panic!("unexpected module in batch prefill hook: {other}"),
-            };
-            assert_eq!(
-                (*x_len, *out_len),
-                (exp_x, exp_out),
-                "layer {layer_idx} {module}: got (x={x_len}, out={out_len}), expected (x={exp_x}, out={exp_out})"
-            );
-        }
+        let suffixes = [&prompt[..2], &prompt[2..]];
+        model
+            .prefill_rows_after_state_with_cancel(&states, &cache, &suffixes, &mut || false)
+            .unwrap()
+            .expect("no cancellation");
+        check_projection_reads(&cfg, &calls, prompt.len());
     }
 
     /// Compare prompt prefill throughput for the sequential and batched paths.
@@ -2293,7 +2511,7 @@ mod tests {
     }
 
     /// Build a compact synthetic Qwen-style configuration for tests.
-    fn make_test_config(
+    pub(super) fn make_test_config(
         hidden_size: usize,
         intermediate_size: usize,
         vocab_size: usize,

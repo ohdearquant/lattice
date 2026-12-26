@@ -7,6 +7,8 @@ use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::bpe::BpeTokenizer;
 use lattice_weights::{SafetensorsFile, ShardedSafetensors, TensorSource};
+#[cfg(feature = "serving-support")]
+use lattice_weights::{bounded_read::read_bytes_bounded, consumed::ConsumedBytes};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -73,6 +75,58 @@ pub struct Qwen35Model {
     pub(crate) load_report: WeightLoadReport,
 }
 
+#[cfg(feature = "serving-support")]
+type CpuServiceOpen<F> = Result<(F, BpeTokenizer), InferenceError>;
+
+type Q8Upload = fn(&Qwen35Config) -> bool;
+
+type OpenedWeights = (Box<dyn TensorSource>, Option<Q8Upload>);
+
+fn open_weights(path: &Path, upload: Option<Q8Upload>) -> Result<OpenedWeights, InferenceError> {
+    let model_path = path.join("model.safetensors");
+    let index_path = path.join("model.safetensors.index.json");
+    if model_path.exists() {
+        let (mut source, uniform_bf16) = SafetensorsFile::open_owned_with_bf16_status(&model_path)?;
+        let metal = match upload {
+            Some(uses_q8) if uniform_bf16 && !source.has_tensor("lm_head.weight")? => Some(uses_q8),
+            _ => None,
+        };
+        return Ok((source, metal));
+    }
+    if index_path.exists() {
+        return Ok((Box::new(ShardedSafetensors::open_index(&index_path)?), None));
+    }
+    Err(InferenceError::ModelNotFound(format!(
+        "missing model.safetensors or model.safetensors.index.json in {}",
+        path.display()
+    )))
+}
+
+fn compact_staging(cfg: &Qwen35Config, upload: Option<Q8Upload>) -> bool {
+    let Some(uses_q8) = upload else {
+        return false;
+    };
+    let base = Qwen35Config::qwen35_0_8b();
+    !cfg.is_moe()
+        && cfg.tie_word_embeddings
+        && cfg.hidden_size == base.hidden_size
+        && cfg.intermediate_size == base.intermediate_size
+        && cfg.vocab_size == base.vocab_size
+        && cfg.num_hidden_layers == base.num_hidden_layers
+        && cfg.layer_types == base.layer_types
+        && cfg.layer_mask == base.layer_mask
+        && cfg.num_attention_heads == base.num_attention_heads
+        && cfg.num_key_value_heads == base.num_key_value_heads
+        && cfg.head_dim == base.head_dim
+        && cfg.rope_dim() == base.rope_dim()
+        && cfg.linear_num_key_heads == base.linear_num_key_heads
+        && cfg.linear_num_value_heads() == base.linear_num_value_heads()
+        && cfg.linear_key_head_dim == base.linear_key_head_dim
+        && cfg.linear_value_head_dim == base.linear_value_head_dim
+        && cfg.linear_conv_kernel_dim == base.linear_conv_kernel_dim
+        && uses_q8(cfg)
+}
+
 impl Qwen35Model {
     /// **Unstable**: load Qwen3.5-2B or Qwen3.6 from a local safetensors directory.
     ///
@@ -123,6 +177,8 @@ impl Qwen35Model {
     /// matrix the checkpoint stores as BF16 is held as its bf16 bits, which halves its
     /// resident bytes; every other tensor is loaded as f32 as before.
     /// [`Self::weight_load_report`] counts what the load held in each store.
+    /// An immutable, all-BF16 single file is read in bounded chunks after validating
+    /// its mapped header. Both stores still own the decoded weights.
     ///
     /// # Errors
     ///
@@ -134,24 +190,92 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
+        Self::load_with_source(path, options, None)
+    }
+
+    /// Parse once for label validation and return a one-shot loader for the same directory.
+    /// Changing the returned tokenizer's limit leaves the model's limit intact.
+    #[cfg(feature = "serving-support")]
+    #[doc(hidden)]
+    pub fn prepare_cpu_service(
+        directory: std::path::PathBuf,
+    ) -> CpuServiceOpen<impl FnOnce(Qwen35LoadOptions) -> Result<Self, InferenceError>> {
+        let capture = |bytes: &[u8]| ConsumedBytes::capture(bytes, "tokenizer.json", &mut |_| {});
+        let mut input = None;
+        let tokenizer = BpeTokenizer::from_tokenizer_json_recording(
+            &directory.join("tokenizer.json"),
+            &mut |bytes| input = Some(capture(bytes)),
+        )?;
+        let input =
+            input.ok_or_else(|| InferenceError::Tokenizer("missing tokenizer input".into()))?;
+        let http = tokenizer.clone();
+        let load = move |options| {
+            Self::load_with_tokenizer(&directory, options, None, |path| {
+                let bytes = read_bytes_bounded(path, input.size()).map_err(|err| {
+                    InferenceError::Tokenizer(format!(
+                        "failed to recheck {}: {err:?}",
+                        path.display()
+                    ))
+                })?;
+                if capture(&bytes) != input {
+                    return Err(InferenceError::Tokenizer(format!(
+                        "{} changed during model loading",
+                        path.display()
+                    )));
+                }
+                Ok(tokenizer)
+            })
+        };
+        Ok((load, http))
+    }
+
+    /// Assemble owned CPU serving weights without retaining the full BF16 input mapping.
+    #[cfg(feature = "serving-support")]
+    #[doc(hidden)]
+    pub fn from_safetensors_for_cpu_service(
+        path: &Path,
+        options: Qwen35LoadOptions,
+    ) -> Result<Self, InferenceError> {
+        Self::from_safetensors_with_options(path, options)
+    }
+
+    /// Stage a standalone Metal upload, preserving BF16 only for the measured Q8_0 layout.
+    /// The same validated file supplies eligibility and bounded reads for all-BF16 input.
+    #[cfg(all(
+        target_os = "macos",
+        feature = "metal-gpu",
+        feature = "serving-support"
+    ))]
+    #[doc(hidden)]
+    pub fn stage_for_metal(path: &Path, max_positions: usize) -> Result<Self, InferenceError> {
+        Self::load_with_source(
+            path,
+            Qwen35LoadOptions::default().with_max_positions(max_positions),
+            Some(Self::uploads_q8),
+        )
+    }
+
+    fn load_with_source(
+        path: &Path,
+        options: Qwen35LoadOptions,
+        upload: Option<Q8Upload>,
+    ) -> Result<Self, InferenceError> {
+        Self::load_with_tokenizer(path, options, upload, BpeTokenizer::from_tokenizer_json)
+    }
+
+    fn load_with_tokenizer(
+        path: &Path,
+        options: Qwen35LoadOptions,
+        upload: Option<Q8Upload>,
+        load_tokenizer: impl FnOnce(&Path) -> Result<BpeTokenizer, InferenceError>,
+    ) -> Result<Self, InferenceError> {
         if options.max_positions == Some(0) {
             return Err(InferenceError::InvalidInput(
                 "max_positions must be at least 1".to_owned(),
             ));
         }
         let max_positions = options.max_positions;
-        let model_path = path.join("model.safetensors");
-        let index_path = path.join("model.safetensors.index.json");
-        let mut source: Box<dyn TensorSource> = if model_path.exists() {
-            Box::new(SafetensorsFile::open(&model_path)?)
-        } else if index_path.exists() {
-            Box::new(ShardedSafetensors::open_index(&index_path)?)
-        } else {
-            return Err(InferenceError::ModelNotFound(format!(
-                "missing model.safetensors or model.safetensors.index.json in {}",
-                path.display()
-            )));
-        };
+        let (mut source, metal) = open_weights(path, upload)?;
 
         // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
         // this directory's tensors are ever touched, and `validate_required_tensor_names` /
@@ -162,12 +286,16 @@ impl Qwen35Model {
 
         validate_required_tensor_names(source.as_mut(), &validated_config)?;
 
+        let store = if compact_staging(&validated_config, metal) {
+            CpuWeightStore::Bf16
+        } else {
+            options.cpu_weight_store
+        };
         let (weights, load_report) =
-            load_weights_with_store(source.as_mut(), &validated_config, options.cpu_weight_store)?;
+            load_weights_with_store(source.as_mut(), &validated_config, store)?;
         let config = validated_config.into_inner();
 
-        let tokenizer_path = path.join("tokenizer.json");
-        let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)?;
+        let tokenizer = load_tokenizer(&path.join("tokenizer.json"))?;
 
         let rope = match max_positions {
             Some(max_positions) => cpu_rope_table_up_to(&config, max_positions),
@@ -467,5 +595,86 @@ impl Qwen35Model {
             }
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn compact_staging_needs_the_measured_layout_and_q8() {
+        let base = Qwen35Config::qwen35_0_8b();
+        let allowed = |cfg: &Qwen35Config| compact_staging(cfg, Some(|_| true));
+        assert!(allowed(&base));
+        assert!(!compact_staging(&base, None));
+        assert!(!compact_staging(&base, Some(|_| false)));
+        assert!(!allowed(&Qwen35Config::qwen35_2b()));
+        let rejected = |label: &str, change: fn(&mut Qwen35Config)| {
+            let mut cfg = base.clone();
+            change(&mut cfg);
+            assert!(!allowed(&cfg), "{label}");
+        };
+        rejected("untied head", |c| c.tie_word_embeddings = false);
+        rejected("MoE", |c| c.num_experts = Some(2));
+        rejected("hidden", |c| c.hidden_size += 1);
+        rejected("intermediate", |c| c.intermediate_size += 1);
+        rejected("vocabulary", |c| c.vocab_size += 1);
+        rejected("layers", |c| c.num_hidden_layers -= 1);
+        rejected("layer order", |c| c.layer_types.swap(0, 3));
+        rejected("pruned", |c| c.layer_mask[1] = false);
+        rejected("query heads", |c| c.num_attention_heads *= 2);
+        rejected("KV heads", |c| c.num_key_value_heads *= 2);
+        rejected("head width", |c| c.head_dim /= 2);
+        rejected("rotary width", |c| c.partial_rotary_factor = 0.5);
+        rejected("linear keys", |c| c.linear_num_key_heads *= 2);
+        rejected("linear values", |c| c.linear_num_value_heads = None);
+        rejected("linear key width", |c| c.linear_key_head_dim /= 2);
+        rejected("linear value width", |c| c.linear_value_head_dim /= 2);
+        rejected("convolution", |c| c.linear_conv_kernel_dim += 1);
+    }
+
+    #[test]
+    fn compact_staging_requires_a_single_uniform_bf16_source() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.safetensors");
+        let open = |upload| open_weights(root.path(), upload).unwrap().1.is_some();
+        let q8: Q8Upload = |_| true;
+        let write = |header: &str, len: usize| {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.resize(bytes.len() + len, 0);
+            std::fs::write(&path, bytes).unwrap();
+        };
+        write("{}", 0);
+        assert!(!open(Some(q8)), "empty header");
+        write(r#"{"x":{"shape":[1],"data_offsets":[0,2]}}"#, 2);
+        assert!(
+            matches!(open_weights(root.path(), Some(q8)), Err(InferenceError::InvalidSafetensors(msg)) if msg.contains("dtype"))
+        );
+        for (name, dtype, expected) in [
+            ("extra", "F16", false),
+            ("extra", "F32", false),
+            ("extra", "I16", false),
+            ("lm_head.weight", "BF16", false),
+            ("extra", "BF16", true),
+        ] {
+            let width = if dtype == "F32" { 4 } else { 2 };
+            let header = serde_json::json!({
+                "x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},
+                (name):{"dtype":dtype,"shape":[1],"data_offsets":[2,2+width]},
+            })
+            .to_string();
+            write(&header, 2 + width);
+            assert_eq!(open(Some(q8)), expected, "{name} {dtype}");
+            assert!(!open(None));
+        }
+        std::fs::rename(path, root.path().join("one.safetensors")).unwrap();
+        std::fs::write(
+            root.path().join("model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"one.safetensors","extra":"one.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(!open(Some(q8)), "shard index");
     }
 }

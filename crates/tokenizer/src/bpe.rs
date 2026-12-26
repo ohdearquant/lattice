@@ -63,6 +63,7 @@ pub(crate) struct BpeOptions<'a> {
 #[derive(Debug, Clone)]
 pub struct BpeTokenizer {
     inner: Arc<BpeInner>,
+    max_seq_len: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -108,13 +109,12 @@ struct BpeInner {
     /// The file declares NFC normalization, applied to the text between added tokens
     /// before pre-tokenization.
     nfc: bool,
-    max_seq_len: usize,
     cache: ThreadSafeLruCache<String, Vec<u32>>,
     newline_boundary: OnceLock<Arc<[bool]>>,
 }
 
 /// The tokenizer being loaded holds the only reference to its state, so the loader adjusts fields in
-/// place instead of rebuilding the state through the copying `with_*` methods.
+/// place before any other handle can refer to it.
 fn loading_inner(tokenizer: &mut BpeTokenizer) -> Result<&mut BpeInner, InferenceError> {
     Arc::get_mut(&mut tokenizer.inner).ok_or_else(|| {
         InferenceError::Tokenizer("BPE tokenizer unexpectedly shared during loading".into())
@@ -508,38 +508,39 @@ impl BpeTokenizer {
             // the hand-rolled fallback.
             pre_tokenize_mode: PreTokenizeMode::Gpt4Regex,
             nfc: false,
-            max_seq_len,
             cache: ThreadSafeLruCache::new(cache_capacity),
             newline_boundary: OnceLock::new(),
         };
 
         let tokenizer = Self {
             inner: Arc::new(inner),
+            max_seq_len,
         };
         drop(tokenizer.newline_boundary_table());
         Ok(tokenizer)
     }
 
-    /// **Unstable**: clone tokenizer with a new max sequence length.
+    /// **Unstable**: share the vocabulary and untruncated piece cache with a new length limit.
     pub fn with_max_seq_len(&self, max_seq_len: usize) -> Self {
         self.clone().into_limited(max_seq_len)
     }
 
     pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
-        Arc::make_mut(&mut self.inner).max_seq_len = max_seq_len;
+        self.max_seq_len = max_seq_len;
         self
     }
 
     /// **Unstable**: clone tokenizer with a different unknown token.
     pub fn with_unk_token(&self, token: &str) -> Self {
-        self.with_unk_id(self.inner.vocab.get(token).copied())
+        self.with_policy(|inner| inner.unk_id = inner.vocab.get(token).copied())
     }
 
-    fn with_unk_id(&self, unk_id: Option<u32>) -> Self {
+    fn with_policy(&self, change: impl FnOnce(&mut BpeInner)) -> Self {
         let mut inner = self.inner.as_ref().clone();
-        inner.unk_id = unk_id;
+        change(&mut inner);
         Self {
             inner: Arc::new(inner),
+            max_seq_len: self.max_seq_len,
         }
     }
 
@@ -550,34 +551,22 @@ impl BpeTokenizer {
     /// learned summary representation. Without it, last-token pooling grabs
     /// a random content token, producing poorly discriminative embeddings.
     pub fn with_add_eos(self) -> Self {
-        let mut inner = self.inner.as_ref().clone();
-        inner.add_eos = true;
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.with_policy(|inner| inner.add_eos = true)
     }
 
     #[cfg(test)]
     fn with_eos_id(self, eos_id: u32) -> Self {
-        let mut inner = self.inner.as_ref().clone();
-        inner.eos_id = Some(eos_id);
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.with_policy(|inner| inner.eos_id = Some(eos_id))
     }
 
     #[cfg(test)]
     fn with_pre_tokenize_mode(self, mode: PreTokenizeMode) -> Self {
-        let mut inner = self.inner.as_ref().clone();
-        inner.pre_tokenize_mode = mode;
-        Self {
-            inner: Arc::new(inner),
-        }
+        self.with_policy(|inner| inner.pre_tokenize_mode = mode)
     }
 
     /// **Unstable**: configured maximum sequence length.
     pub fn max_seq_len(&self) -> usize {
-        self.inner.max_seq_len
+        self.max_seq_len
     }
 
     /// **Unstable**: token id span: one more than the largest vocabulary or added-token id,
@@ -973,37 +962,24 @@ impl BpeTokenizer {
 
         self.tokenize_text_into(text, scratch);
 
-        let pre_truncation_len = if self.inner.add_eos && self.inner.eos_id.is_some() {
-            scratch.ids.len() + 1
-        } else {
-            scratch.ids.len()
-        };
-
-        if self.inner.add_eos {
-            if let Some(eos_id) = self.inner.eos_id {
-                if scratch.ids.len() >= self.inner.max_seq_len {
-                    warn!(
-                        original_len = scratch.ids.len().saturating_add(1),
-                        max_seq_len = self.inner.max_seq_len,
-                        "truncating BPE tokenized input to preserve EOS within max_seq_len"
-                    );
-                }
-                push_eos_preserving_limit(&mut scratch.ids, eos_id, self.inner.max_seq_len);
-            } else if scratch.ids.len() > self.inner.max_seq_len {
+        let eos = self.inner.eos_id.filter(|_| self.inner.add_eos);
+        let pre_truncation_len = scratch.ids.len() + usize::from(eos.is_some());
+        if let Some(eos_id) = eos {
+            if scratch.ids.len() >= self.max_seq_len {
                 warn!(
-                    original_len = scratch.ids.len(),
-                    max_seq_len = self.inner.max_seq_len,
-                    "truncating BPE tokenized input to max_seq_len"
+                    original_len = pre_truncation_len,
+                    max_seq_len = self.max_seq_len,
+                    "truncating BPE tokenized input to preserve EOS within max_seq_len"
                 );
-                scratch.ids.truncate(self.inner.max_seq_len);
             }
-        } else if scratch.ids.len() > self.inner.max_seq_len {
+            push_eos_preserving_limit(&mut scratch.ids, eos_id, self.max_seq_len);
+        } else if scratch.ids.len() > self.max_seq_len {
             warn!(
                 original_len = scratch.ids.len(),
-                max_seq_len = self.inner.max_seq_len,
+                max_seq_len = self.max_seq_len,
                 "truncating BPE tokenized input to max_seq_len"
             );
-            scratch.ids.truncate(self.inner.max_seq_len);
+            scratch.ids.truncate(self.max_seq_len);
         }
 
         (scratch.ids.clone(), pre_truncation_len)
@@ -1183,7 +1159,7 @@ impl Tokenizer for BpeTokenizer {
     fn embedding_settings(&self) -> Option<Vec<(String, crate::common::TokenizerPolicyValue)>> {
         use crate::common::{TokenizerPolicyValue as V, base_settings, report_id, report_tokens};
         let mut settings = base_settings(
-            self.inner.max_seq_len,
+            self.max_seq_len,
             self.inner.id_to_token.len(),
             "bpe-single-v3",
         );
@@ -1224,12 +1200,7 @@ impl Tokenizer for BpeTokenizer {
     fn tokenize(&self, text: &str) -> TokenizedInput {
         let mut scratch = TokenizeScratch::default();
         let (ids, pre_truncation_len) = self.tokenize_to_ids_into(text, &mut scratch);
-        pad_ids(
-            ids,
-            self.inner.max_seq_len,
-            self.inner.pad_id,
-            pre_truncation_len,
-        )
+        pad_ids(ids, self.max_seq_len, self.inner.pad_id, pre_truncation_len)
     }
 
     fn tokenize_batch(&self, texts: &[&str]) -> Vec<TokenizedInput> {
@@ -1265,7 +1236,7 @@ impl Tokenizer for BpeTokenizer {
     }
 
     fn max_seq_len(&self) -> usize {
-        self.inner.max_seq_len
+        self.max_seq_len
     }
 
     fn with_max_seq_len_boxed(&self, max_seq_len: usize) -> Option<Box<dyn Tokenizer>> {

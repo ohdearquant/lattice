@@ -284,6 +284,12 @@ const RECORDS: &[Record] = &[
     },
     Record {
         package: "../serve",
+        path: "examples/bench_systemone_evidence.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Worker]),
+    },
+    Record {
+        package: "../serve",
         path: "examples/bench_systemone_metal.rs",
         standalone: None,
         status: Status::Selected(&[Owner::Worker]),
@@ -521,6 +527,11 @@ fn selected_owners() -> BTreeMap<String, BTreeSet<Owner>> {
         add(target.package, target.path, Owner::Generate);
     }
     add("../serve", "examples/bench_serve_prepare.rs", Owner::Worker);
+    add(
+        "../serve",
+        "examples/bench_systemone_evidence.rs",
+        Owner::Worker,
+    );
     add(
         "../serve",
         "examples/bench_systemone_metal.rs",

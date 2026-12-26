@@ -4,6 +4,7 @@ mod chunked_prefill;
 mod cross_turn_kv_cache;
 mod decode_attention;
 mod dispatch;
+mod embedding_upload;
 mod first_model_shape;
 mod gdn_chunk_kernels;
 mod gdn_chunked_scan;
@@ -18,6 +19,7 @@ mod mtp_hidden_tap;
 mod mtp_verify;
 mod mtp_weight_load;
 mod multimodal_vision;
+mod owned_upload;
 mod path_proof_bytes;
 mod perplexity;
 mod pooled_embeddings;
@@ -801,6 +803,20 @@ fn assert_forward_rows_close(label: &str, left: &[f32], right: &[f32]) {
     assert!(max_abs_diff < 1e-4, "{label}: max_abs_diff={max_abs_diff}");
 }
 
+fn snapshot_initialized_bytes(buf: &Buffer, len: usize) -> Vec<u8> {
+    assert!(len as u64 <= buf.length());
+    // SAFETY: Tests pass initialized shared buffers before submission or after
+    // wait_until_completed, with no CPU or GPU writes during the copy.
+    unsafe {
+        let ptr = buf.contents() as *const u8;
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    }
+}
+
+fn snapshot_shared_bytes(buf: &Buffer) -> Vec<u8> {
+    snapshot_initialized_bytes(buf, buf.length() as usize)
+}
+
 /// Byte-for-byte snapshot of every KV buffer (K and V, every layer),
 /// including unwritten rows beyond `seq_len`. Used to prove a rejected
 /// call performed no GPU write anywhere in the cache, not just that
@@ -812,15 +828,7 @@ fn snapshot_kv_bytes(state: &MetalQwen35State) -> Vec<Vec<u8>> {
         .k_bufs
         .iter()
         .chain(state.session.kv_cache.v_bufs.iter())
-        .map(|buf| {
-            // SAFETY: StorageModeShared, no command buffer in flight
-            // between test calls (each forward_*_with_hidden call
-            // `wait_until_completed`s before returning).
-            unsafe {
-                let ptr = buf.contents() as *const u8;
-                std::slice::from_raw_parts(ptr, buf.length() as usize).to_vec()
-            }
-        })
+        .map(snapshot_shared_bytes)
         .collect()
 }
 
@@ -972,7 +980,7 @@ fn f32_bits(values: &[f32]) -> Vec<u32> {
 }
 
 /// Single full-attention MoE layer — batched prefill does not support MoE
-/// (`assert_batched_prefill_dense_only`), so this is the minimal fixture for
+/// (`assert_dense_prefill_chunk`), so this is the minimal fixture for
 /// exercising the up-front rejection path before any state mutation.
 fn tiny_moe_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::model::qwen35::{MoeLayerWeights, MoeRouter, RoutedExperts, SharedExpert};

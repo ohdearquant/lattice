@@ -24,6 +24,16 @@ fn test_parse_json_round_trip_shapes() {
 }
 
 #[test]
+fn parse_json_unicode_escapes_require_four_hex_digits() {
+    let json = parse_json(r#""\u0041\u00e9\u00E9\uD83D\uDE00""#).unwrap();
+    assert_eq!(json.as_str(), Some("A\u{e9}\u{e9}\u{1f600}"));
+
+    for malformed in [r#""\u+041""#, r#""\u-041""#, r#""\u 041""#, r#""\u004g""#] {
+        assert!(parse_json(malformed).is_err(), "accepted {malformed}");
+    }
+}
+
+#[test]
 fn added_token_parsers_share_one_entry_policy() {
     let json = parse_json(
         r#"{

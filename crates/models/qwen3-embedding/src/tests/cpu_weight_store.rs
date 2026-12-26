@@ -13,6 +13,10 @@ const TEXTS: [&str; 3] = [
 /// A two-layer checkpoint whose tensors are all declared `dtype` (`BF16` or `F32`). Every value
 /// is a bf16 value, so the two declarations hold the same numbers.
 fn checkpoint(dtype: &str) -> tempfile::TempDir {
+    checkpoint_with_head_dim(dtype, 16)
+}
+
+fn checkpoint_with_head_dim(dtype: &str, head_dim: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("config.json"),
@@ -22,7 +26,7 @@ fn checkpoint(dtype: &str) -> tempfile::TempDir {
             "num_hidden_layers": 2,
             "num_attention_heads": 2,
             "num_key_value_heads": 1,
-            "head_dim": 16,
+            "head_dim": head_dim,
             "intermediate_size": 48,
             "max_position_embeddings": 64,
             "rms_norm_eps": 1e-6,
@@ -71,12 +75,12 @@ fn checkpoint(dtype: &str) -> tempfile::TempDir {
     add("norm.weight", &[HIDDEN], true);
     for layer in 0..2 {
         for (suffix, shape, norm) in [
-            ("self_attn.q_proj.weight", vec![32, HIDDEN], false),
-            ("self_attn.k_proj.weight", vec![16, HIDDEN], false),
-            ("self_attn.v_proj.weight", vec![16, HIDDEN], false),
-            ("self_attn.o_proj.weight", vec![HIDDEN, 32], false),
-            ("self_attn.q_norm.weight", vec![16], true),
-            ("self_attn.k_norm.weight", vec![16], true),
+            ("self_attn.q_proj.weight", vec![2 * head_dim, HIDDEN], false),
+            ("self_attn.k_proj.weight", vec![head_dim, HIDDEN], false),
+            ("self_attn.v_proj.weight", vec![head_dim, HIDDEN], false),
+            ("self_attn.o_proj.weight", vec![HIDDEN, 2 * head_dim], false),
+            ("self_attn.q_norm.weight", vec![head_dim], true),
+            ("self_attn.k_norm.weight", vec![head_dim], true),
             ("input_layernorm.weight", vec![HIDDEN], true),
             ("mlp.gate_proj.weight", vec![48, HIDDEN], false),
             ("mlp.up_proj.weight", vec![48, HIDDEN], false),
@@ -213,4 +217,51 @@ fn the_bf16_store_refuses_a_build_that_runs_the_layers_on_metal() {
         assert!(!model.has_gpu());
         assert!(matches!(&*model.weights, ModelWeights::Bf16(_)));
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[test]
+fn failed_metal_command_falls_back_before_caching() {
+    use ::metal::MTLCommandBufferStatus::{Error, Scheduled};
+
+    let _guard = gpu_test_lock();
+    let dir = checkpoint_with_head_dim("F32", 128);
+    let model = QwenModel::from_directory(dir.path()).unwrap();
+    let Some(metal) = model
+        .metal
+        .as_ref()
+        .filter(|pass| pass.lock().unwrap().executes_all_layers())
+    else {
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "full Metal pass required"
+        );
+        eprintln!("[METAL_TEST_SKIP] context=qwen_command_status reason=no_full_metal_pass");
+        return;
+    };
+    let text = TEXTS[1];
+    let encode = || model.encode_identified_uncached(text).unwrap();
+    assert_eq!(encode().1, QwenEmbeddingBackend::Metal);
+    let cpu = load(dir.path(), CpuWeightStore::F32).encode(text).unwrap();
+
+    // Substitute only the observed status after a successful, real dispatch.
+    for status in [Error, Scheduled] {
+        metal.lock().unwrap().next_status = Some(status);
+        let (output, backend) = encode();
+        assert!(metal.lock().unwrap().next_status.is_none());
+        assert_eq!(backend, QwenEmbeddingBackend::Cpu, "status {status:?}");
+        assert_eq!(output, cpu);
+    }
+    assert_eq!(model.cache_size(), 0);
+    metal.lock().unwrap().next_status = Some(Error);
+    assert_eq!(model.encode(text).unwrap(), cpu);
+    assert!(metal.lock().unwrap().next_status.is_none());
+    assert_eq!(model.cache_size(), 1);
+    let before = CACHE_TEST_SERIAL_HITS.with(std::cell::Cell::get);
+    assert_eq!(model.encode(text).unwrap(), cpu);
+    assert_eq!(
+        CACHE_TEST_SERIAL_HITS.with(std::cell::Cell::get),
+        before + 1
+    );
+    assert_eq!(encode().1, QwenEmbeddingBackend::Metal);
 }

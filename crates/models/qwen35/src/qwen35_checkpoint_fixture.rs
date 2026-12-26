@@ -14,7 +14,6 @@ const NUM_LAYERS: usize = 4;
 const HEAD_DIM: usize = 256;
 const LINEAR_KEY_HEAD_DIM: usize = 1;
 const LINEAR_VALUE_HEAD_DIM: usize = 32;
-const VOCAB_SIZE: usize = 7;
 const TOKENIZER_JSON: &str = r#"{
   "version":"1.0","truncation":null,"padding":null,"added_tokens":[],
   "normalizer":null,
@@ -26,11 +25,11 @@ const TOKENIZER_JSON: &str = r#"{
     "vocab":{"<unk>":0,"a":1,"b":2,"c":3,"d":4,"e":5," ":6},"merges":[]}
 }"#;
 
-const CONFIG_JSON: &str = r#"{
+const CONFIG_TEMPLATE: &str = r#"{
   "model_type": "qwen3_5",
   "hidden_size": 32,
   "num_hidden_layers": 4,
-  "vocab_size": 7,
+  "vocab_size": $vocab_size,
   "intermediate_size": 32,
   "rms_norm_eps": 0.000001,
   "num_attention_heads": 1,
@@ -85,12 +84,12 @@ fn add_tensor(
     });
 }
 
-fn tensor_specs() -> Vec<TensorSpec> {
+fn tensor_specs(vocab_size: u16) -> Vec<TensorSpec> {
     let mut tensors = Vec::new();
     add_tensor(
         &mut tensors,
         "model.language_model.embed_tokens.weight".to_string(),
-        &[VOCAB_SIZE, DIMENSIONS],
+        &[usize::from(vocab_size), DIMENSIONS],
         1,
         1.0 / 4096.0,
         0.0,
@@ -271,10 +270,10 @@ fn tensor_specs() -> Vec<TensorSpec> {
     tensors
 }
 
-fn checkpoint_bytes() -> Result<Vec<u8>, String> {
+fn checkpoint_bytes(vocab_size: u16, bf16: bool) -> Result<Vec<u8>, String> {
     let mut headers = BTreeMap::new();
     let mut data = Vec::new();
-    for spec in tensor_specs() {
+    for spec in tensor_specs(vocab_size) {
         let start = data.len();
         let mut state = spec.seed ^ 0xa5a5_5a5a;
         let element_count: usize = spec.shape.iter().product();
@@ -282,12 +281,13 @@ fn checkpoint_bytes() -> Result<Vec<u8>, String> {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let centered = ((state >> 16) % 31) as i32 * 2 - 31;
             let value = spec.center + centered as f32 * spec.scale;
-            data.extend_from_slice(&value.to_le_bytes());
+            let bytes = value.to_le_bytes();
+            data.extend_from_slice(if bf16 { &bytes[2..] } else { &bytes });
         }
         headers.insert(
             spec.name,
             TensorHeader {
-                dtype: "F32",
+                dtype: if bf16 { "BF16" } else { "F32" },
                 shape: spec.shape,
                 data_offsets: [start, data.len()],
             },
@@ -349,12 +349,23 @@ fn write_files(dir: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
 
 /// Write a deterministic Qwen3.5 checkpoint into an absent child directory.
 pub fn write_checkpoint(dir: &Path) -> Result<(), String> {
+    write_checkpoint_with_tokenizer(dir, 7, TOKENIZER_JSON, false)
+}
+
+/// Choose the vocabulary, tokenizer and optional BF16 encoding for a tiny serving fixture.
+pub fn write_checkpoint_with_tokenizer(
+    dir: &Path,
+    vocab_size: u16,
+    tokenizer_json: &str,
+    bf16: bool,
+) -> Result<(), String> {
+    let config = CONFIG_TEMPLATE.replace("$vocab_size", &vocab_size.to_string());
     write_files(
         dir,
         &[
-            ("config.json", CONFIG_JSON.as_bytes().to_vec()),
-            ("model.safetensors", checkpoint_bytes()?),
-            ("tokenizer.json", TOKENIZER_JSON.as_bytes().to_vec()),
+            ("config.json", config.into_bytes()),
+            ("model.safetensors", checkpoint_bytes(vocab_size, bf16)?),
+            ("tokenizer.json", tokenizer_json.as_bytes().to_vec()),
         ],
     )
 }

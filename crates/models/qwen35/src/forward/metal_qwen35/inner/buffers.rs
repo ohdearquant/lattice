@@ -4,18 +4,10 @@ use super::*;
 // GPU Buffer Structures
 // ---------------------------------------------------------------------------
 
-/// A quantized weight buffer, paired with the byte offset within that buffer where
-/// the actual Q4 payload starts.
-///
-/// For whole-file mmap buffers (H1 optimisation): `buffer` spans the entire
-/// mmapped file and `payload_offset` skips the file header.  For regular
-/// `new_buffer_with_data` buffers (Q8_0 path and concatenated Q4 tensors):
-/// `payload_offset` is 0.  Dispatch helpers always bind via
-/// `enc.set_buffer(slot, Some(&qw.buffer), qw.payload_offset)` so both cases
-/// are handled uniformly.
+/// A quantized payload in a dedicated buffer, a checked Q8_0 subrange or a Q4 mapping.
 pub(crate) struct Q4WeightBuf {
     pub(super) buffer: Buffer,
-    /// Byte offset of Q4 payload within `buffer`.
+    /// Byte offset of the first block. Q8_0 subranges use the offset-aware GEMM path.
     pub(super) payload_offset: u64,
     // Keeps the mmap alive as long as the Metal buffer needs the memory.
     _mmap: Option<memmap2::Mmap>,
@@ -29,6 +21,44 @@ impl Q4WeightBuf {
             payload_offset: 0,
             _mmap: None,
         }
+    }
+
+    pub(super) fn gdn_q8_views(
+        &self,
+        split: u64,
+        rows: [usize; 2],
+        k: usize,
+    ) -> Result<(Self, Self), String> {
+        let [qkv, z] = rows;
+        let invalid = "invalid GDN Q8_0 views";
+        if self._mmap.is_some()
+            || self.payload_offset != 0
+            || qkv == 0
+            || z == 0
+            || k == 0
+            || !k.is_multiple_of(QK8_0)
+            || u32::try_from(k).is_err()
+            || qkv
+                .checked_add(z)
+                .and_then(|n| u32::try_from(n).ok())
+                .is_none()
+        {
+            return Err(invalid.into());
+        }
+        let stride = (k / QK8_0) as u64 * Q8_0_BLOCK_SIZE as u64;
+        if (qkv as u64).checked_mul(stride) != Some(split)
+            || (z as u64)
+                .checked_mul(stride)
+                .and_then(|n| split.checked_add(n))
+                != Some(self.buffer.length())
+        {
+            return Err(invalid.into());
+        }
+        // Retain the same Metal allocation. The split belongs to the Z binding only.
+        let qkv = Self::from_buffer(self.buffer.clone());
+        let mut z = Self::from_buffer(self.buffer.clone());
+        z.payload_offset = split;
+        Ok((qkv, z))
     }
 
     /// Wrap a no-copy Metal buffer backed by `mmap` with a non-zero payload offset.
@@ -309,28 +339,106 @@ pub(super) const Q4_0_BLOCK_SIZE: usize = 20;
 /// IEEE 754: `NaN > x` is always false, so a fold-max over NaN leaves
 /// `amax` unchanged and the NaN is silently cast to 0 by the `clamp` below.
 pub(super) fn quantize_row_q8_0(src: &[f32]) -> Result<Vec<u8>, String> {
-    assert_eq!(src.len() % QK8_0, 0);
-    let nblocks = src.len() / QK8_0;
-    let mut packed = Vec::with_capacity(nblocks * Q8_0_BLOCK_SIZE);
-    for b in 0..nblocks {
-        let block = &src[b * QK8_0..(b + 1) * QK8_0];
-        for &v in block {
-            if !v.is_finite() {
-                return Err(format!(
-                    "Q8_0 weight block {b} contains a non-finite value ({v}); \
-                     source weights must be finite"
-                ));
-            }
-        }
-        let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
-        packed.extend_from_slice(&f32_to_f16(d).to_ne_bytes());
-        for &v in block {
-            packed.push((v * id).round().clamp(-127.0, 127.0) as i8 as u8);
-        }
+    let (blocks, tail) = src.as_chunks::<QK8_0>();
+    assert!(tail.is_empty());
+    let mut packed = Vec::with_capacity(blocks.len() * Q8_0_BLOCK_SIZE);
+    for (b, block) in blocks.iter().enumerate() {
+        packed.extend_from_slice(&pack_q8_block(b, block)?);
     }
     Ok(packed)
+}
+
+#[inline]
+fn pack_q8_block(b: usize, block: &[f32; QK8_0]) -> Result<[u8; Q8_0_BLOCK_SIZE], String> {
+    for &v in block {
+        if !v.is_finite() {
+            return Err(format!(
+                "Q8_0 weight block {b} contains a non-finite value ({v}); \
+                     source weights must be finite"
+            ));
+        }
+    }
+    let amax = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let d = amax / 127.0;
+    let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+    let mut bytes = [0; Q8_0_BLOCK_SIZE];
+    bytes[..2].copy_from_slice(&f32_to_f16(d).to_ne_bytes());
+    for (value, &v) in bytes[2..].iter_mut().zip(block) {
+        *value = (v * id).round().clamp(-127.0, 127.0) as i8 as u8;
+    }
+    Ok(bytes)
+}
+
+pub(super) fn bf16_lookup(device: &Device, blocks: &[[u16; QK8_0]]) -> Result<Buffer, String> {
+    let bytes = std::mem::size_of_val(blocks);
+    let chunks = blocks.iter().map(|block| {
+        let mut out = [0u8; 2 * QK8_0];
+        for (dest, &word) in out.chunks_exact_mut(2).zip(block) {
+            dest.copy_from_slice(
+                &f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(word)).to_ne_bytes(),
+            );
+        }
+        Ok(out)
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.f16", chunks)
+}
+
+fn bf16_blocks(
+    words: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<(&[[u16; QK8_0]], usize), String> {
+    if rows == 0
+        || cols == 0
+        || !cols.is_multiple_of(QK8_0)
+        || rows.checked_mul(cols) != Some(words.len())
+    {
+        return Err("invalid Q8_0 embedding dimensions".into());
+    }
+    let (blocks, tail) = words.as_chunks::<QK8_0>();
+    debug_assert!(tail.is_empty());
+    let bytes = blocks
+        .len()
+        .checked_mul(Q8_0_BLOCK_SIZE)
+        .ok_or("Q8_0 embedding size overflow")?;
+    Ok((blocks, bytes))
+}
+
+fn bf16_head(device: &Device, blocks: &[[u16; QK8_0]], bytes: usize) -> Result<Buffer, String> {
+    let chunks = blocks.iter().enumerate().map(|(b, words)| {
+        pack_q8_block(b, &words.map(lattice_weights::half_bits::bf16_bits_to_f32))
+    });
+    lattice_metal_runtime::upload_bytes(device, bytes, "embed_tokens.q8", chunks)
+}
+
+pub(super) fn bf16_tables(
+    device: &Device,
+    words: &[u16],
+    rows: usize,
+    cols: usize,
+) -> Result<(Buffer, Buffer), String> {
+    let (blocks, bytes) = bf16_blocks(words, rows, cols)?;
+    let lookup = bf16_lookup(device, blocks)?;
+    Ok((lookup, bf16_head(device, blocks, bytes)?))
+}
+
+pub(super) fn convert_lookup(words: &mut [u16]) {
+    for word in words {
+        *word = f32_to_f16(lattice_weights::half_bits::bf16_bits_to_f32(*word));
+    }
+}
+
+pub(super) fn owned_bf16_tables(
+    device: &Device,
+    mut words: Vec<u16>,
+    rows: usize,
+    cols: usize,
+) -> Result<(EmbeddingTable, Buffer), String> {
+    let (blocks, bytes) = bf16_blocks(&words, rows, cols)?;
+    // Rounding the shared source to F16 first can change the Q8 output.
+    let head = bf16_head(device, blocks, bytes)?;
+    convert_lookup(&mut words);
+    Ok((EmbeddingTable::owned_f16(words, rows, cols)?, head))
 }
 
 /// Create a Metal buffer with Q8_0 quantized weights from f32 data.

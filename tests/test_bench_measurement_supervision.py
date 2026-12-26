@@ -937,6 +937,7 @@ class InventoryContract(unittest.TestCase):
         confirmed_outside = {
             "crates/embed/examples/identity_load_time.rs",
             "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
+            "crates/models/qwen35/examples/bench_rerank.rs",
             "crates/tune/tests/bench_backward_737.rs",
         }
         self.assertEqual(

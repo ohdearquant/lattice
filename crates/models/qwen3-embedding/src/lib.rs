@@ -33,6 +33,7 @@ pub fn observe_cpu_forwards<T>(run: impl FnOnce() -> T) -> (T, usize) {
 
 use crate::metal::MetalForwardPass;
 use embedding_result::{FinalRowObserver, FinalRowsObserver};
+use lattice_arch::encoder::Normalization;
 #[doc(inline)]
 pub use lattice_arch::qwen_config::QwenConfig;
 use lattice_compute::attention::gqa::{GqaConfig, GqaScratch, apply_gqa_attention};
@@ -41,7 +42,7 @@ use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 pub use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_compute::forward::cpu::{elementwise_mul, matmul_bt, rms_norm, silu_inplace};
-use lattice_compute::pool::{l2_normalize, last_token_pool};
+use lattice_compute::pool::{last_token_pool, normalize_embedding};
 use lattice_compute::rope::RopeTable;
 use lattice_inference_core::InferenceError;
 use lattice_model_io::download::ensure_model_files;
@@ -684,6 +685,8 @@ thread_local! {
 const EMBEDDING_CACHE_MAGIC: &[u8; 8] = b"LQECACHE";
 /// Current embedding cache manifest format version.
 const EMBEDDING_CACHE_VERSION: u32 = 2;
+// Older readers ignore unknown JSON fields, but refuse unknown versions.
+const ORDERED_L2_CACHE_VERSION: u32 = 3;
 /// Upper bound on the manifest header length, rejected before JSON parsing
 /// so a corrupt or hostile `manifest_len` cannot drive an oversized read.
 const EMBEDDING_CACHE_MANIFEST_CAP: u32 = 64 * 1024;
@@ -758,6 +761,7 @@ pub struct QwenModel {
     tokenizer: Box<dyn Tokenizer>,
     rope: RopeTable,
     output_dim: Option<usize>,
+    normalization: Normalization,
     /// Reusable forward-pass buffers. Mutex for Sync (uncontended lock ~25ns).
     buffers: Mutex<ForwardBuffers>,
     /// The primary hash selects a slot; SHA-256 token identity decides a hit.
@@ -1206,6 +1210,7 @@ impl QwenModel {
             tokenizer,
             rope,
             output_dim: None,
+            normalization: Normalization::L2,
             buffers: Mutex::default(),
             cache: Mutex::new(HashMap::with_capacity(1024)),
             metal,
@@ -1222,10 +1227,34 @@ impl QwenModel {
         Self::from_directory(&model_dir)
     }
 
+    /// Selects ordered binary64 normalization before wrapping the loaded model.
+    pub fn with_ordered_l2(mut self) -> Self {
+        if self.normalization != Normalization::L2OrderedF64V1 {
+            self.cache_clear();
+            self.normalization = Normalization::L2OrderedF64V1;
+        }
+        self
+    }
+
+    /// Normalization used by this model and its embedding space identity.
+    pub fn normalization(&self) -> Normalization {
+        self.normalization
+    }
+
+    fn cache_version(&self) -> u32 {
+        if self.normalization == Normalization::L2OrderedF64V1 {
+            ORDERED_L2_CACHE_VERSION
+        } else {
+            EMBEDDING_CACHE_VERSION
+        }
+    }
+
     /// **Unstable**: set Matryoshka output truncation dimension.
     ///
-    /// Changing the setting clears cached embeddings; repeating it preserves them.
+    /// Widths above the hidden size select the full vector. Changing the
+    /// effective setting clears cached embeddings. Repeating it preserves them.
     pub fn set_output_dim(&mut self, dim: Option<usize>) {
+        let dim = dim.map(|width| width.min(self.config.hidden_size));
         if self.output_dim != dim {
             self.output_dim = dim;
             self.cache_clear();
@@ -1359,6 +1388,7 @@ impl QwenModel {
             Err(e) => return Err(InferenceError::Inference(format!("cache load: {e}"))),
         };
         let entries = parse_embedding_cache_file(
+            self.cache_version(),
             &data,
             self.dimensions(),
             &self.inference_config.base_model_rev,
@@ -1405,6 +1435,7 @@ impl QwenModel {
         let count = cache.len();
         let payload = serialize_embedding_cache_payload(&cache);
         let file_bytes = wrap_embedding_cache_payload(
+            self.cache_version(),
             payload,
             &self.inference_config.base_model_rev,
             &self.inference_config.tokenizer_rev,
@@ -1468,6 +1499,21 @@ impl QwenModel {
         .1
     }
 
+    fn embedding_prefix(&self, pooled: Vec<f32>) -> Vec<f32> {
+        let dim = self.dimensions();
+        if dim < pooled.len() {
+            pooled[..dim].to_vec()
+        } else {
+            pooled
+        }
+    }
+
+    fn normalized_embedding(&self, pooled: Vec<f32>) -> Result<Vec<f32>, InferenceError> {
+        let mut output = self.embedding_prefix(pooled);
+        normalize_embedding(&mut output, self.normalization)?;
+        Ok(output)
+    }
+
     /// Encode a single text into an embedding vector.
     ///
     /// Reuses cached vectors with matching token identity. At capacity, the cache
@@ -1505,13 +1551,7 @@ impl QwenModel {
         };
 
         // Matryoshka truncation + L2 normalize.
-        let dim = self.dimensions();
-        let mut output = if dim < pooled.len() {
-            pooled[..dim].to_vec()
-        } else {
-            pooled
-        };
-        l2_normalize(&mut output);
+        let output = self.normalized_embedding(pooled)?;
 
         let mut cache = self
             .cache
@@ -1549,13 +1589,7 @@ impl QwenModel {
             let pooled = last_token_pool(&hidden_states, &mask, seq_len, self.config.hidden_size);
             (pooled, backend)
         };
-        let dim = self.dimensions();
-        let mut output = if dim < pooled.len() {
-            pooled[..dim].to_vec()
-        } else {
-            pooled
-        };
-        l2_normalize(&mut output);
+        let output = self.normalized_embedding(pooled)?;
         Ok((output, backend))
     }
 
@@ -1578,7 +1612,7 @@ impl QwenModel {
                 self.config.rms_norm_eps,
             );
             row.truncate(dim);
-            l2_normalize(&mut row);
+            normalize_embedding(&mut row, self.normalization)?;
             results.push(row);
         }
         Ok(results)
@@ -1664,7 +1698,6 @@ impl QwenModel {
         }
 
         let hidden_size = self.config.hidden_size;
-        let dim = self.dimensions();
         let mut next = 0;
         while next < pending.len() {
             let mut end = next + 1;
@@ -1692,12 +1725,7 @@ impl QwenModel {
             );
 
             for ((indices, key, _ids, token_ids_sha256), pooled) in pack.iter().zip(pooled_rows) {
-                let mut output = if dim < pooled.len() {
-                    pooled[..dim].to_vec()
-                } else {
-                    pooled
-                };
-                l2_normalize(&mut output);
+                let output = self.normalized_embedding(pooled)?;
 
                 let mut cache = self
                     .cache
@@ -1755,15 +1783,9 @@ impl QwenModel {
         );
         timings.pool_us = t.elapsed().as_micros() as u64;
 
-        let dim = self.dimensions();
-        let mut output = if dim < pooled.len() {
-            pooled[..dim].to_vec()
-        } else {
-            pooled
-        };
-
+        let mut output = self.embedding_prefix(pooled);
         let t = Instant::now();
-        l2_normalize(&mut output);
+        normalize_embedding(&mut output, self.normalization)?;
         timings.normalize_us = t.elapsed().as_micros() as u64;
 
         timings.total_us = total_start.elapsed().as_micros() as u64;
@@ -2181,6 +2203,7 @@ fn serialize_embedding_cache_payload(cache: &HashMap<u64, EmbeddingCacheEntry>) 
 /// Wrap a raw payload record stream with the embedding cache manifest
 /// header: `[magic: 8][manifest_len: u32 LE][manifest JSON][payload]`.
 fn wrap_embedding_cache_payload(
+    version: u32,
     payload: Vec<u8>,
     base_model_rev: &str,
     tokenizer_rev: &str,
@@ -2188,7 +2211,7 @@ fn wrap_embedding_cache_payload(
     entry_count: usize,
 ) -> Result<Vec<u8>, InferenceError> {
     let manifest = EmbeddingCacheManifest {
-        version: EMBEDDING_CACHE_VERSION,
+        version,
         payload_sha256: embedding_cache_sha256_hex(&payload),
         base_model_rev: base_model_rev.to_string(),
         tokenizer_rev: tokenizer_rev.to_string(),
@@ -2297,6 +2320,7 @@ fn write_embedding_cache_file_atomic(path: &Path, file_bytes: &[u8]) -> Result<(
 /// before any record is trusted on the first mismatch found — the cache
 /// (`self.cache`) is only mutated by the caller after this returns `Ok`.
 fn parse_embedding_cache_file(
+    expected_version: u32,
     data: &[u8],
     dimensions: usize,
     expected_base_model_rev: &str,
@@ -2334,9 +2358,9 @@ fn parse_embedding_cache_file(
         serde_json::from_slice(&data[manifest_start..manifest_end]).map_err(|e| {
             InferenceError::Inference(format!("embedding cache manifest parse error: {e}"))
         })?;
-    if manifest.version != EMBEDDING_CACHE_VERSION {
+    if manifest.version != expected_version {
         return Err(InferenceError::Inference(format!(
-            "embedding cache version mismatch: expected {EMBEDDING_CACHE_VERSION}, found {}",
+            "embedding cache version mismatch: expected {expected_version}, found {}",
             manifest.version
         )));
     }
