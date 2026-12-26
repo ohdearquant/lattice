@@ -14,19 +14,29 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) const HOLD_FLAG: &str = "--hold-gib";
-const TRIED_GIB: [u64; 3] = [8, 10, 12];
-/// The smallest of [`TRIED_GIB`] that kept every sample of a calibration run at the warn level on
-/// the 16 GiB measurement host. `None` until that run is made.
-const HELD_GIB: Option<u64> = None;
+/// Tried beside the owned bf16 store on the 16 GiB measurement host. Beside it 8 GiB reached the
+/// critical level at once.
+const TRIED_GIB: [u64; 3] = [5, 6, 7];
+/// The largest of [`TRIED_GIB`] whose holder stayed until it was told to stop. Both stores are
+/// measured beside it. `None` until the calibration run is made.
+///
+/// Budget, fixed before any run: the 95th percentile of the mapped replies, beside this amount and
+/// beside [`RECLAIM_GIB`], is at most 1.10 times that of the owned replies beside this amount.
+const SHARED_GIB: Option<u64> = None;
+/// Held beside the mapped store only. In one earlier run it made the kernel drop mapped pages and
+/// read them back from disk.
+const RECLAIM_GIB: u64 = 10;
 const PART_WORDS: usize = 8 << 20;
 const PAGE_WORDS: usize = 2048;
 
 /// The amounts one run holds, one after the other.
 pub(super) fn amounts(mode: &str) -> Result<Vec<u64>> {
+    let shared = SHARED_GIB.ok_or("no calibrated amount to hold");
     match mode {
         "calibrate" => Ok(TRIED_GIB.to_vec()),
-        "hold" => Ok(vec![HELD_GIB.ok_or("no calibrated amount to hold")?]),
-        _ => Err("BENCH_PRESSURE must be calibrate or hold".into()),
+        "hold" => Ok(vec![shared?]),
+        "hold-reclaim" => Ok(vec![shared?, RECLAIM_GIB]),
+        _ => Err("BENCH_PRESSURE must be calibrate, hold or hold-reclaim".into()),
     }
 }
 
@@ -125,6 +135,8 @@ struct Samples {
     normal: u32,
     warn: u32,
     critical: u32,
+    /// One digit for each sample, in order.
+    levels: String,
 }
 
 impl Samples {
@@ -135,7 +147,9 @@ impl Samples {
             return Ok(false);
         }
         self.last = Some(Instant::now());
-        match level()? {
+        let level = level()?;
+        self.levels.push_str(&level.to_string());
+        match level {
             1 => self.normal += 1,
             2 => self.warn += 1,
             4 => self.critical += 1,
@@ -151,9 +165,13 @@ impl Display for Samples {
             normal,
             warn,
             critical,
+            levels,
             ..
         } = self;
-        write!(f, "normal={normal} warn={warn} critical={critical}")
+        write!(
+            f,
+            "normal={normal} warn={warn} critical={critical} levels={levels}"
+        )
     }
 }
 
@@ -181,6 +199,26 @@ fn level() -> Result<i32> {
 #[cfg(not(target_os = "macos"))]
 fn level() -> Result<i32> {
     Err("the memory pressure level is read on macOS only".into())
+}
+
+/// The three load averages and the pressure level of the host.
+#[cfg(target_os = "macos")]
+pub(super) fn host() -> Result<String> {
+    let mut load = [0.0_f64; 3];
+    // SAFETY: `load` has room for the three values asked for.
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } != 3 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let [one, five, fifteen] = load;
+    Ok(format!(
+        "load={one:.2},{five:.2},{fifteen:.2} level={}",
+        level()?
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn host() -> Result<String> {
+    Ok(level()?.to_string())
 }
 
 /// Page faults of this process so far: those served from memory and those read from disk.

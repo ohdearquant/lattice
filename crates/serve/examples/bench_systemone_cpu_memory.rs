@@ -6,8 +6,9 @@
 //! submits synthetic token rows directly to the CPU serving handle. Cold skips
 //! the independent primer. Each row prints three raw f32 logits as ordered hex bits.
 //! With stop and no shared case, BENCH_REPLIES=N times N more replies, BENCH_REPLY_GAP_MS apart.
-//! BENCH_PRESSURE=hold takes them while a child process holds a fixed amount of memory, and
-//! calibrate once for each amount it could hold.
+//! BENCH_PRESSURE=hold takes them while a child process holds a fixed amount of memory,
+//! hold-reclaim takes them again beside a larger one, and calibrate once for each amount it could
+//! hold. A window whose SVC_PRESSURE line does not say stopped=asked is void.
 //! Pass --model-dir PATH for the pinned, immutable decider-0.8b directory.
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::DefaultBodyLimit;
@@ -169,11 +170,7 @@ impl Window {
             println!("SVC_PRESSURE gib={gib} {samples}");
             if !samples.starts_with("stopped=asked ") {
                 // A larger amount would only stop sooner.
-                return if self.hold_gib.len() == 1 {
-                    Err("the pressure window was aborted".into())
-                } else {
-                    Ok(())
-                };
+                break;
             }
         }
         Ok(())
@@ -189,9 +186,14 @@ impl Window {
             }
             elapsed.push(time);
         }
+        let mut sorted = elapsed.clone();
+        sorted.sort_unstable();
         println!(
-            "SVC_REPLIES phase={phase} count={} elapsed_ns={elapsed:?}",
-            self.count
+            "SVC_REPLIES phase={phase} count={} first_ns={} p95_ns={} max_ns={} elapsed_ns={elapsed:?}",
+            self.count,
+            elapsed[0],
+            sorted[(self.count * 95).div_ceil(100) - 1],
+            sorted[self.count - 1]
         );
         print_faults(phase)
     }
@@ -473,6 +475,9 @@ fn main() -> Result<()> {
     if flag != "--model-dir" || path.is_empty() {
         return Err("expected --model-dir PATH".into());
     }
+    if window.as_ref().is_some_and(|w| !w.hold_gib.is_empty()) {
+        println!("SVC_HOST {}", pressure::host()?);
+    }
     let dir = Path::new(path);
     let checking = Instant::now();
     check(dir)?;
@@ -510,7 +515,7 @@ fn reply_windows_parse_their_settings() {
         .unwrap()
         .unwrap();
     assert_eq!((held.count, held.gap), (100, Duration::from_millis(500)));
-    assert_eq!(held.hold_gib, [8, 10, 12]);
+    assert_eq!(held.hold_gib, [5, 6, 7]);
     for (count, gap, hold) in [
         (None, Some("5"), None),
         (None, None, Some("calibrate")),
