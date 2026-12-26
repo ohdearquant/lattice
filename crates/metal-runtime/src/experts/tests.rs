@@ -116,6 +116,28 @@ fn packed(random: &mut Random, rows: usize, columns: usize) -> Packed {
     packed
 }
 
+/// Zeros except for the first value of the listed rows, which is a power of two.
+fn first_values(rows: usize, columns: usize, listed: &[(usize, f32)]) -> Packed {
+    let blocks = columns / 32;
+    let mut packed = Packed {
+        blocks: [0, 0x3C]
+            .into_iter()
+            .chain([0; 18])
+            .collect::<Vec<u8>>()
+            .repeat(rows * blocks),
+        values: vec![0.0; rows * columns],
+    };
+    for &(row, value) in listed {
+        let bits = value.to_bits();
+        let half = ((bits >> 16) & 0x8000) | ((((bits >> 23) & 0xFF) - 112) << 10);
+        let block = &mut packed.blocks[20 * row * blocks..][..5];
+        block[..2].copy_from_slice(&(half as u16).to_le_bytes());
+        block[4] = 1;
+        packed.values[row * columns] = value;
+    }
+    packed
+}
+
 fn product(matrix: &[f32], x: &[f64]) -> Vec<f64> {
     matrix
         .chunks_exact(x.len())
@@ -364,6 +386,9 @@ fn ties_and_non_finite_scores_follow_the_written_rules() {
         [-inf; 7],
         [nan; 7],
         [80.0, -80.0, 0.0, 88.0, 90.0, -1.0, 1.0],
+        // Different scores whose softmax is equal in 32 bits, also as zero.
+        [0.0, f32::EPSILON / 8.0, 1.0, 1.0, 1.0, -2.0, -2.0],
+        [120.0, -2.0, -1.0, -3.0, -2.5, -4.0, -1.5],
     ] {
         let mut weights = vec![0.0f32; 7 * hidden];
         for (row, score) in weights.chunks_exact_mut(hidden).zip(scores) {
@@ -414,6 +439,56 @@ fn a_step_adds_the_weighted_outputs_of_the_chosen_experts() {
         );
         assert!(difference <= 1e-4, "{context}: {difference} of {largest}");
         assert_eq!(output[hidden], SENTINEL, "{context}");
+    }
+}
+
+#[test]
+fn outputs_are_added_in_rank_order_from_the_former_output() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new() else { return };
+    // Eight experts of equal weight add 8192, 2^-11, -8192 and 2^-11 to the first output, then
+    // zeros. The sum rounds to another value in another order.
+    let small = 2f32.powi(-13);
+    let (hidden, width) = (32, 512);
+    let ups = [(0, 32.0), (width, 1.0)];
+    let source = Layer {
+        hidden,
+        width,
+        gate_up: (0..8)
+            .map(|_| first_values(2 * width, hidden, &ups))
+            .collect(),
+        down: [2048.0, small, -2048.0, small]
+            .map(|down| vec![(0, down)])
+            .into_iter()
+            .chain(vec![Vec::new(); 4])
+            .map(|down| first_values(hidden, width, &down))
+            .collect(),
+    };
+    let bank = source.bank(&gpu, &Vec::from_iter(0..8), false);
+    let router = gpu.buffer(&vec![0.0f32; 8 * hidden]);
+    let layer = ExpertLayer::new(&gpu.device, bank, &router, 8, 8).unwrap();
+    let mut x = vec![0.0f32; hidden];
+    x[0] = 1.0;
+    let input = gpu.buffer(&x);
+    let sum = 2f32.powi(-11);
+    for (mode, before, expected) in [
+        (ExpertOutput::Replace, SENTINEL, sum),
+        (ExpertOutput::Add, -8192.0, -8192.0 + 2.0 * sum),
+    ] {
+        let route = ExpertRoute::new(&gpu.device, 8).unwrap();
+        let output = gpu.buffer(&vec![before; hidden]);
+        let vectors = ExpertVectors {
+            input: &input,
+            inner: &gpu.buffer(&vec![0.0f32; 8 * width]),
+            output: &output,
+        };
+        gpu.run(|enc| {
+            gpu.experts
+                .encode_layer(enc, &layer, &route, vectors, mode)
+                .unwrap();
+        });
+        assert!(route.read().iter().all(|expert| expert.weight == 0.125));
+        assert_eq!(floats(&output)[0], expected, "{mode:?}");
     }
 }
 
@@ -547,17 +622,26 @@ fn sizes_that_do_not_fit_are_refused() {
     assert!(ExpertRoute::new(&gpu.device, MAX_CHOSEN + 1).is_err());
     let pair = ExpertRoute::new(&gpu.device, 2).unwrap();
     let single = ExpertRoute::new(&gpu.device, 1).unwrap();
+    let (inner, output) = (gpu.buffer(&[0.0f32; 64]), gpu.buffer(&[0.0f32; 64]));
     let refused = (false, false);
     let cases = [
-        (&pair, [&long, &long, &long], (true, false)),
-        (&single, [&long, &long, &long], (false, true)),
-        (&pair, [&short, &long, &long], refused),
-        (&single, [&short, &long, &long], refused),
-        (&pair, [&long, &short, &long], refused),
-        (&pair, [&long, &long, &short], refused),
+        (&pair, [&long, &inner, &output], (true, false)),
+        (&single, [&long, &inner, &output], (false, true)),
+        (&single, [&output, &inner, &output], (false, true)),
+        (&pair, [&short, &inner, &output], refused),
+        (&single, [&short, &inner, &output], refused),
+        (&pair, [&long, &short, &output], refused),
+        (&pair, [&long, &inner, &short], refused),
+        (&pair, [&inner, &inner, &output], refused),
+        (&pair, [&long, &inner, &inner], refused),
     ];
     let mut results = Vec::new();
+    let matrix = Q4Matrix::new(&bytes, 4, 3, 64).unwrap();
+    let mut products = Vec::new();
     gpu.run(|enc| {
+        for (input, output) in [(&long, &output), (&long, &long)] {
+            products.push(gpu.gemv.encode(enc, &matrix, input, output).is_ok());
+        }
         for (route, [input, inner, output], _) in cases {
             let vectors = ExpertVectors {
                 input,
@@ -570,5 +654,6 @@ fn sizes_that_do_not_fit_are_refused() {
             results.push((chosen.is_ok(), always.is_ok()));
         }
     });
+    assert_eq!(products, [true, false]);
     assert_eq!(results, cases.map(|(_, _, expected)| expected));
 }

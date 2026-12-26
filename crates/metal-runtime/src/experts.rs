@@ -7,12 +7,16 @@
 //! The matrices of an expert are found through a slot. While all experts are in memory, the slot
 //! of an expert is its id. An expert without a slot is never replaced by another one: the output
 //! becomes NaN, and the route read back after the step says which expert was missing.
+//!
+//! The dispatches of a step read what the ones before them wrote, so a step needs a serial encoder.
+//! That is the kind `new_compute_command_encoder` returns.
 
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
 use crate::q4::{
-    Q4_THREADS, check_aligned, check_range, check_words, invalid, q4_matrix_bytes, q4_pipeline,
+    Q4_THREADS, check_aligned, check_apart, check_range, check_words, invalid, q4_matrix_bytes,
+    q4_pipeline,
 };
 use crate::{bind, make_pipeline, scalar, upload_bytes};
 
@@ -293,11 +297,12 @@ struct ExpertParams {
 pub enum ExpertOutput {
     /// Replace them.
     Replace,
-    /// Add to them.
+    /// Start from them and add the experts, best first.
     Add,
 }
 
-/// The vectors of a step. `inner` is scratch space.
+/// The vectors of a step. `inner` is scratch space and must be a buffer of its own. `output` may be
+/// the same buffer as `input`.
 #[derive(Clone, Copy)]
 pub struct ExpertVectors<'a> {
     /// `hidden` f32 values.
@@ -321,9 +326,11 @@ impl ExpertVectors<'_> {
                 route.chosen
             )));
         }
-        check_words("expert input", self.input, bank.hidden as usize)?;
-        check_words("expert scratch", self.inner, chosen * bank.width as usize)?;
-        check_words("expert output", self.output, bank.hidden as usize)
+        let input = check_words("expert input", self.input, bank.hidden as usize)?;
+        let inner = check_words("expert scratch", self.inner, chosen * bank.width as usize)?;
+        let output = check_words("expert output", self.output, bank.hidden as usize)?;
+        check_apart("expert input and scratch", input, inner)?;
+        check_apart("expert scratch and output", inner, output)
     }
 }
 
@@ -365,8 +372,9 @@ impl ExpertKernels {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a buffer is too short or `route` has room for another
-    /// number of experts than the layer chooses.
+    /// Returns an error, encoding nothing, if a buffer is too short, if the scratch buffer is also
+    /// the input or the output, or if `route` has room for another number of experts than the layer
+    /// chooses.
     pub fn encode_layer(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -385,8 +393,8 @@ impl ExpertKernels {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a buffer is too short or `route` does not have room
-    /// for exactly one expert.
+    /// Returns an error, encoding nothing, if a buffer is too short, if the scratch buffer is also
+    /// the input or the output, or if `route` does not have room for exactly one expert.
     pub fn encode_gated(
         &self,
         enc: &ComputeCommandEncoderRef,

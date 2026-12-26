@@ -34,7 +34,8 @@ inline bool expert_ranks_above(float a, uint ia, float b, uint ib)
 }
 
 // Scores every expert, keeps the best K and weighs them by a softmax over their scores, which
-// equals a softmax over all scores divided by the share of the chosen ones.
+// equals a softmax over all scores divided by the share of the chosen ones. Experts are ranked by
+// score, because the rounding of a softmax can make two different scores equal.
 // Dispatch: threadgroups=(1, 1, 1), threads=(256, 1, 1).
 kernel void expert_route(
     device const float*          x       [[buffer(0)]],
@@ -167,11 +168,13 @@ kernel void expert_first_q4(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane != 0u || simdgroup != 0u) { return; }
     sum = partial[0] + partial[1] + partial[2] + partial[3];
-    inner[rank * p.width + group.x] = sum.x / (1.0f + exp(-sum.x)) * sum.y;
+    inner[ulong(rank) * p.width + group.x] = sum.x / (1.0f + exp(-sum.x)) * sum.y;
 }
 
 // out[n] = sum over the ranks of weight * (down[n] . inner[rank]), added to out if `add` is set.
-// The blocks of all ranks form one list that the lanes share, two rows per threadgroup.
+// Two rows per threadgroup. A simdgroup computes the whole product of a rank, and one thread adds
+// the products in rank order, starting from out: the result is the same, bit for bit, if the ranks
+// are split over several dispatches.
 // Dispatch: threadgroups=(hidden / 2, 1, 1), threads=(128, 1, 1).
 kernel void expert_second_q4(
     device const float*     inner  [[buffer(0)]],
@@ -183,33 +186,34 @@ kernel void expert_second_q4(
     uint lane      [[thread_index_in_simdgroup]],
     uint simdgroup [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float2 partial[Q4_SIMDGROUPS];
+    threadgroup float2 products[EXPERT_MAX_CHOSEN];
     const uint blocks = p.width / Q4_BLOCK_WEIGHTS;
     const uint row_bytes = blocks * Q4_BLOCK_BYTES;
     const uint row = group * 2u;
     const uint part = lane % 4u;
-    float2 sum = 0.0f;
-    for (uint at = simdgroup * Q4_BLOCKS_PER_SIMDGROUP + lane / 4u; at < p.chosen * blocks;
-         at += Q4_BLOCKS_PER_PASS) {
-        const uint rank = at / blocks;
-        const uint b = at % blocks;
+    for (uint rank = simdgroup; rank < p.chosen; rank += Q4_SIMDGROUPS) {
         const uint slot = route[2u * p.chosen + rank];
-        if (slot == EXPERT_NO_SLOT) {
-            sum = NAN;
-            continue;
+        float2 product = NAN;
+        if (slot != EXPERT_NO_SLOT) {
+            device const float* values = inner + ulong(rank) * p.width;
+            device const uchar* first = down + slot * p.down_stride + ulong(row) * row_bytes;
+            product = 0.0f;
+            for (uint b = lane / 4u; b < blocks; b += Q4_BLOCKS_PER_SIMDGROUP) {
+                const Q4Input input = q4_input(values + b * Q4_BLOCK_WEIGHTS + part * 8u);
+                device const uchar* block = first + b * Q4_BLOCK_BYTES;
+                product.x += q4_dot(block, part, input);
+                product.y += q4_dot(block + row_bytes, part, input);
+            }
+            product = simd_sum(product);
         }
-        const float weight = as_type<float>(route[p.chosen + rank]);
-        const Q4Input input = q4_input(inner + rank * p.width + b * Q4_BLOCK_WEIGHTS + part * 8u);
-        device const uchar* block =
-            down + slot * p.down_stride + ulong(row) * row_bytes + b * Q4_BLOCK_BYTES;
-        sum.x += weight * q4_dot(block, part, input);
-        sum.y += weight * q4_dot(block + row_bytes, part, input);
+        if (lane == 0u) { products[rank] = product; }
     }
-    sum = simd_sum(sum);
-    if (lane == 0u) { partial[simdgroup] = sum; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (lane != 0u || simdgroup != 0u) { return; }
-    sum = partial[0] + partial[1] + partial[2] + partial[3];
-    out[row] = (p.add != 0u ? out[row] : 0.0f) + sum.x;
-    out[row + 1u] = (p.add != 0u ? out[row + 1u] : 0.0f) + sum.y;
+    float2 sum = p.add != 0u ? float2(out[row], out[row + 1u]) : float2(0.0f);
+    for (uint rank = 0u; rank < p.chosen; rank++) {
+        sum += as_type<float>(route[p.chosen + rank]) * products[rank];
+    }
+    out[row] = sum.x;
+    out[row + 1u] = sum.y;
 }

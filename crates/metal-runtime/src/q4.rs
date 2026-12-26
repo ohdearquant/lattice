@@ -3,6 +3,7 @@
 //! The kernel is [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
 
 use lattice_inference_core::InferenceError;
+use metal::foreign_types::ForeignType;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
 use crate::{bind, make_pipeline, scalar};
@@ -19,20 +20,40 @@ pub(crate) fn invalid(message: String) -> InferenceError {
     InferenceError::InvalidInput(message)
 }
 
+/// Bytes of a buffer that a kernel reads or writes.
+#[derive(Clone, Copy)]
+pub(crate) struct Span<'a> {
+    buffer: &'a Buffer,
+    start: u64,
+    end: u64,
+}
+
 /// Refuse a range of `bytes` bytes from `offset` that does not lie in `buffer`.
-pub(crate) fn check_range(
+pub(crate) fn check_range<'a>(
     name: &str,
-    buffer: &Buffer,
+    buffer: &'a Buffer,
     offset: u64,
     bytes: u64,
-) -> Result<(), InferenceError> {
+) -> Result<Span<'a>, InferenceError> {
     match offset.checked_add(bytes) {
-        Some(end) if end <= buffer.length() => Ok(()),
+        Some(end) if end <= buffer.length() => Ok(Span {
+            buffer,
+            start: offset,
+            end,
+        }),
         _ => Err(invalid(format!(
             "{name}: {bytes} bytes from {offset} do not lie in a buffer of {} bytes",
             buffer.length()
         ))),
     }
+}
+
+/// Refuse bytes that a kernel would read while it writes them.
+pub(crate) fn check_apart(name: &str, a: Span<'_>, b: Span<'_>) -> Result<(), InferenceError> {
+    if a.buffer.as_ptr() == b.buffer.as_ptr() && a.start < b.end && b.start < a.end {
+        return Err(invalid(format!("{name} overlap")));
+    }
+    Ok(())
 }
 
 /// Refuse a byte distance that is not a multiple of 4. The kernels read the blocks as values of up
@@ -47,7 +68,11 @@ pub(crate) fn check_aligned(name: &str, bytes: u64) -> Result<(), InferenceError
 }
 
 /// Refuse a buffer that holds fewer than `count` 32-bit values.
-pub(crate) fn check_words(name: &str, buffer: &Buffer, count: usize) -> Result<(), InferenceError> {
+pub(crate) fn check_words<'a>(
+    name: &str,
+    buffer: &'a Buffer,
+    count: usize,
+) -> Result<Span<'a>, InferenceError> {
     check_range(name, buffer, 0, 4 * count as u64)
 }
 
@@ -159,7 +184,8 @@ impl GemvQ4 {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a vector buffer is too short.
+    /// Returns an error, encoding nothing, if a vector buffer is too short or if both vectors are in
+    /// one buffer.
     pub fn encode(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -168,8 +194,9 @@ impl GemvQ4 {
         output: &Buffer,
     ) -> Result<(), InferenceError> {
         let GemvQ4Params { rows, columns } = matrix.size;
-        check_words("4-bit product input", input, columns as usize)?;
-        check_words("4-bit product output", output, rows as usize)?;
+        let read = check_words("4-bit product input", input, columns as usize)?;
+        let written = check_words("4-bit product output", output, rows as usize)?;
+        check_apart("4-bit product input and output", read, written)?;
         enc.set_compute_pipeline_state(&self.pipeline);
         bind(enc, 0, input);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);

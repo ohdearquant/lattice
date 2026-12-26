@@ -89,21 +89,50 @@ impl Moe {
         })
     }
 
-    /// The block's output and the chosen experts, highest router weight first.
+    /// The block's output and the chosen experts, highest score first.
     pub(super) fn apply(&self, input: &[f32]) -> (Vec<f32>, Vec<usize>) {
-        let mut probabilities = self.router.apply(input);
-        softmax(&mut probabilities);
-        let chosen = top_indices(&probabilities, self.experts_per_token);
-        let total: f32 = chosen.iter().map(|&expert| probabilities[expert]).sum();
+        let chosen = choose(self.router.apply(input), self.experts_per_token);
         let mut output = self.shared.apply(input);
         let shared_weight = sigmoid(self.shared_gate.apply(input)[0]);
         for value in &mut output {
             *value *= shared_weight;
         }
-        for &expert in &chosen {
-            let weight = probabilities[expert] / total;
+        for &(expert, weight) in &chosen {
             add_scaled(&mut output, &self.experts[expert].apply(input), weight);
         }
-        (output, chosen)
+        let experts = chosen.into_iter().map(|(expert, _)| expert).collect();
+        (output, experts)
+    }
+}
+
+/// The `count` experts with the highest scores and their weights, best first. A weight is the
+/// softmax over all scores, divided by the sum over the chosen experts.
+///
+/// Experts are ranked by score. The published code ranks the softmax. Both orders agree, except that
+/// rounding can make the softmax of two different scores equal, and then the published code does not
+/// define an order.
+fn choose(mut scores: Vec<f32>, count: usize) -> Vec<(usize, f32)> {
+    let chosen = top_indices(&scores, count);
+    softmax(&mut scores);
+    let total: f32 = chosen.iter().map(|&expert| scores[expert]).sum();
+    let weighted = |expert| (expert, scores[expert] / total);
+    chosen.into_iter().map(weighted).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose;
+
+    #[test]
+    fn experts_are_ranked_by_score_where_their_softmax_is_equal() {
+        let near = [0.0, f32::EPSILON / 8.0, 1.0, 1.0, -2.0];
+        let [first, second, last] = choose(near.to_vec(), 3)[..] else {
+            panic!("three experts");
+        };
+        assert_eq!([first.0, second.0, last.0], [2, 3, 1]);
+        assert_eq!(first.1, second.1);
+        assert!((first.1 + second.1 + last.1 - 1.0).abs() < 1e-6);
+        assert!((last.1 / first.1 - (-1.0f32).exp()).abs() < 1e-6);
+        assert_eq!(choose(vec![120.0, -2.0, -1.0], 2), [(0, 1.0), (2, 0.0)]);
     }
 }
