@@ -2,10 +2,10 @@
 //! Table shards are available only through the row reader.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, Metadata};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 use lattice_inference_core::InferenceError;
@@ -14,9 +14,9 @@ use lattice_weights::{
     __internal::safetensors_from_open_file, TensorSource, open_manifest_entry_once,
 };
 
-use super::{Destination, process, shards};
-use crate::cpu::NgramFiles;
-use crate::{ModelPart, Qwen4Config, Qwen4TextConfig, StoredElement, expected_tensors};
+use super::{Destination, Source, process};
+use crate::cpu::{NgramFiles, Opened};
+use crate::{ModelPart, Qwen4Config, Qwen4TextConfig, StoredElement};
 
 pub(crate) struct Pair<'a> {
     pub(crate) config: Qwen4TextConfig,
@@ -28,7 +28,8 @@ pub(crate) struct Checkpoint<'a> {
     root: &'a Path,
     files: HashMap<String, String>,
     matrices: HashMap<String, (Vec<usize>, bool)>,
-    stamps: HashMap<PathBuf, Stamp>,
+    /// Of every file, taken from the handle on which it was verified.
+    stamps: HashMap<String, Stamp>,
 }
 
 /// What changes when a file is written to or replaced.
@@ -43,8 +44,7 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn of(path: &Path) -> Result<Self, InferenceError> {
-        let meta = fs::metadata(path)?;
+    fn of(meta: &Metadata) -> Result<Self, InferenceError> {
         Ok(Self {
             length: meta.len(),
             modified: meta.modified()?,
@@ -54,41 +54,31 @@ impl Stamp {
             changed: [meta.ctime(), meta.ctime_nsec()],
         })
     }
-
-    fn of_files(
-        paths: impl IntoIterator<Item = PathBuf>,
-    ) -> Result<HashMap<PathBuf, Self>, InferenceError> {
-        let stamp = |path: PathBuf| Ok((path.clone(), Self::of(&path)?));
-        paths.into_iter().map(stamp).collect()
-    }
 }
 
 impl<'a> Pair<'a> {
     pub(crate) fn open(input: &'a Path, output: &'a Path) -> Result<Self, InferenceError> {
-        let read_index = || {
-            let config = Qwen4Config::from_dir(input)?;
-            let shards = shards(input, expected_tensors(&config))?;
-            Ok::<_, InferenceError>((config, shards))
-        };
-        // Taken before anything is verified, so that a later change always shows. The index of the
-        // source may name files in subdirectories. The converter writes all of its files into one.
-        let sources = read_index()?.1.into_keys().map(|file| input.join(file));
-        let bf16_stamps = Stamp::of_files(sources)?;
-        let converted = fs::read_dir(output)?.collect::<Result<Vec<_>, _>>()?;
-        let q4_stamps = Stamp::of_files(converted.into_iter().map(|entry| entry.path()))?;
+        let source = Source::read(input)?;
+        let mut stamps = [HashMap::new(), HashMap::new()];
         // The converter derives and verifies the final index from the actual tensors,
-        // including the per-tensor source and destination hashes.
-        let (_, entries) = process(input, output, Destination::published)?;
-        let (config, shards) = read_index()?;
-        let empty = |root, stamps| Checkpoint {
+        // including the per-tensor source and destination hashes. It refuses equal directories.
+        let (_, entries) = process(
+            &source,
+            output,
+            Destination::published,
+            |root, file, meta| {
+                stamps[usize::from(root != input)].insert(file.to_owned(), Stamp::of(meta)?);
+                Ok(())
+            },
+        )?;
+        let [mut bf16, mut q4] = [input, output].map(|root| Checkpoint {
             root,
             files: HashMap::new(),
             matrices: HashMap::new(),
-            stamps,
-        };
-        let mut bf16 = empty(input, bf16_stamps);
-        let mut q4 = empty(output, q4_stamps);
-        for (file, specs) in shards {
+            stamps: HashMap::new(),
+        });
+        [bf16.stamps, q4.stamps] = stamps;
+        for (file, specs) in source.shards {
             for spec in specs {
                 if spec.part == ModelPart::Decoder && spec.element == StoredElement::Float {
                     bf16.matrices.insert(spec.name.clone(), (spec.shape, false));
@@ -104,7 +94,7 @@ impl<'a> Pair<'a> {
             q4.files.insert(entry.name, entry.file);
         }
         Ok(Self {
-            config: config.text,
+            config: Qwen4Config::from_json(&source.config)?.text,
             bf16,
             q4,
         })
@@ -112,26 +102,37 @@ impl<'a> Pair<'a> {
 }
 
 impl Checkpoint<'_> {
+    /// The files are read again after they were verified. Refuses one that was written to or
+    /// replaced since then.
+    fn check(&self, file: &str, meta: &Metadata) -> Result<(), InferenceError> {
+        if self.stamps.get(file) == Some(&Stamp::of(meta)?) {
+            return Ok(());
+        }
+        Err(InferenceError::InvalidInput(format!(
+            "{} changed after it was verified",
+            self.root.join(file).display()
+        )))
+    }
+
+    /// The check is made on the handle, so a file that is only replaced for a while is refused too.
+    fn open(&self, file: &str) -> Opened {
+        let opened = open_manifest_entry_once(self.root, file)?;
+        self.check(file, &opened.0.metadata()?)?;
+        Ok(opened)
+    }
+
     pub(crate) fn rows(&self) -> NgramFiles<'_> {
         NgramFiles {
-            root: self.root,
+            open: Box::new(|file| self.open(file)),
             weight_map: &self.files,
         }
     }
 
-    /// Tensors are read again after the files were verified. Refuses if one of the files
-    /// was written to or replaced since then.
+    /// Refuses if a file was written to while it was read.
     pub(crate) fn check_unchanged(&self) -> Result<(), InferenceError> {
-        for file in self.files.values() {
-            let path = self.root.join(file);
-            if self.stamps.get(&path) != Some(&Stamp::of(&path)?) {
-                return Err(InferenceError::InvalidInput(format!(
-                    "{} changed after it was verified",
-                    path.display()
-                )));
-            }
-        }
-        Ok(())
+        self.stamps
+            .keys()
+            .try_for_each(|file| self.check(file, &fs::metadata(self.root.join(file))?))
     }
 }
 
@@ -150,8 +151,7 @@ impl TensorSource for &Checkpoint<'_> {
     ) -> Result<(Vec<f32>, Vec<usize>), InferenceError> {
         let missing = || InferenceError::MissingTensor(name.to_owned());
         let (shape, packed) = self.matrices.get(name).ok_or_else(missing)?;
-        let filename = self.files.get(name).ok_or_else(missing)?;
-        let (file, path) = open_manifest_entry_once(self.root, filename)?;
+        let (file, path) = self.open(self.files.get(name).ok_or_else(missing)?)?;
         if *packed {
             let tensor = load_q4_from_open_file(file, &path, Some(shape))
                 .map_err(|e| InferenceError::InvalidInput(format!("{name}: {e}")))?;
