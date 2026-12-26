@@ -320,7 +320,11 @@ fn q4_probe_needs_its_feature_guard_and_direct_state() {
     }
 "#;
     let guard = "    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n";
+    let feature = "    #[cfg(feature = \"bench-internals\")]\n";
+    assert_eq!(Q4.matches(feature).count(), 2);
     assert_eq!(Q4.matches(probe).count(), 1);
+    let body = probe.strip_prefix(feature).unwrap();
+    let with_feature = |attr: &str| Q4.replacen(probe, &format!("{attr}{body}"), 1);
     let misplaced = "expected direct bench-internals probe after state";
     let bare = Q4.replacen(probe, "", 1);
     for (name, mutated, expected) in [
@@ -351,14 +355,10 @@ fn q4_probe_needs_its_feature_guard_and_direct_state() {
             Q4.replacen(probe, &probe.repeat(2), 1),
             "all.group_probes: observed 2, expected 1",
         ),
-        (
-            "feature removed",
-            Q4.replacen("    #[cfg(feature = \"bench-internals\")]\n", "", 1),
-            misplaced,
-        ),
+        ("feature removed", with_feature(""), misplaced),
         (
             "wrong feature",
-            Q4.replacen("feature = \"bench-internals\"", "feature = \"f16\"", 1),
+            with_feature("    #[cfg(feature = \"f16\")]\n"),
             misplaced,
         ),
         ("absent", bare, misplaced),

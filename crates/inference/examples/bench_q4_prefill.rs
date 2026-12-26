@@ -11,7 +11,9 @@ mod prefill;
 ///   LATTICE_TOKENIZER_DIR=~/.lattice/models/qwen3.6-27b \
 ///   cargo run --release --example bench_q4_prefill -p lattice-inference --features "f16,metal-gpu"
 /// Add `bench-internals` and set BENCH_PREFILL_GROUPS=1 for paired 0.8B Q4
-/// traces at BENCH_SEQ_LEN=512, 513, 1024, or 4096.
+/// traces at BENCH_SEQ_LEN=64, 512, 513, 1024, or 4096. For a 64-row
+/// suffix set BENCH_HISTORY=0 or 10000 and BENCH_KV_F16=0 or 1.
+/// BENCH_PREFILL_FINE=1 separates projections and the dense MLP.
 fn main() {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
@@ -19,8 +21,38 @@ fn main() {
         std::process::exit(1);
     }
 
+    #[cfg(all(
+        target_os = "macos",
+        feature = "metal-gpu",
+        feature = "bench-internals"
+    ))]
+    if std::env::var("BENCH_PREFILL_GROUPS").as_deref() == Ok("1")
+        && std::env::var("BENCH_KV_F16").as_deref() == Ok("1")
+        && std::env::var_os("LATTICE_KV_F16").is_none()
+    {
+        use std::os::unix::process::CommandExt;
+        // The loader and session must agree before either allocates KV. Re-exec
+        // before taking the Metal lock, without mutating a live environment.
+        let error = std::process::Command::new(std::env::current_exe().expect("example path"))
+            .args(std::env::args_os().skip(1))
+            .env("LATTICE_KV_F16", "1")
+            .exec();
+        panic!("starting with FP16 KV failed: {error}");
+    }
+
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     run();
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn capacity(normal: usize) -> usize {
+    #[cfg(feature = "bench-internals")]
+    if std::env::var("BENCH_PREFILL_GROUPS").as_deref() == Ok("1")
+        && std::env::var("BENCH_SEQ_LEN").as_deref() == Ok("64")
+    {
+        return 16_384;
+    }
+    normal
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -43,7 +75,7 @@ fn run() {
 
     eprintln!("[bench] Loading Q4 model from {} ...", dir.display());
     let t0 = Instant::now();
-    let mut state = MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, cache_len)
+    let mut state = MetalQwen35State::from_q4_dir(dir, &tokenizer_path, &cfg, capacity(cache_len))
         .expect("from_q4_dir failed — MSL compile or weight load error");
     #[cfg(feature = "bench-internals")]
     if state.bench_prefill_groups().expect("Q4 prefill groups") {
