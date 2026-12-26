@@ -403,26 +403,8 @@ fn gemm_q3_tiled_matches_cpu_reference_at_tile_boundaries() {
     }
 }
 
-/// Mutation-sensitivity test for the differential comparison itself:
-/// corrupt a packed block's `scale` field
-/// to an IEEE-754 f16 NaN bit pattern so the GPU kernel's dequantized
-/// weight — and therefore its GEMM output — is NaN, then prove the
-/// NaN-honest comparison fails loudly instead of silently reading as
-/// a perfect match. This is deliberately the inverse of the test
-/// above: it proves the comparison mechanism itself is
-/// mutation-sensitive, the same way the pack/unpack mutation tests
-/// prove the kernel is.
-///
-/// `#[should_panic(expected = "is not
-/// finite")]` could not distinguish "the Apple7 dispatch ran and the
-/// NaN-honest comparison caught it" from "no Apple7 device, so this
-/// branch panicked with an unrelated message that happened to also
-/// contain the substring" — both read as green under
-/// `should_panic(expected = ...)`. This test instead dispatches
-/// unconditionally past the device gate, then wraps only the
-/// comparison in `catch_unwind` and asserts on the caught panic's
-/// message, so a panic from the wrong place (or no panic at all)
-/// fails the test instead of silently passing it.
+/// A corrupt Q3 scale must reach the GPU output and fail the comparison.
+/// Catch only the comparison so a panic during setup or dispatch cannot pass.
 ///
 /// Consequence: on a host with a Metal device but no Apple7 GPU
 /// (e.g. GitHub's `macos-latest` paravirtual runner), this test
@@ -503,6 +485,7 @@ fn gemm_q3_tiled_differential_fails_closed_on_nan_scale() {
     enc.end_encoding();
     cmd.commit();
     cmd.wait_until_completed();
+    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
     // SAFETY: completed GPU work (`wait_until_completed` above) makes
     // this `StorageModeShared` buffer's `m * n` f32s visible to the
@@ -516,20 +499,9 @@ fn gemm_q3_tiled_differential_fails_closed_on_nan_scale() {
     // NaN also present on the reference side.
     let y_ref = gemm_q3_reference(&x, &packed, m, n, k);
 
-    // Wrapped in `catch_unwind` (round-2 fix) rather than
-    // `#[should_panic]` on the whole test: everything above this
-    // point (the device/Apple7 gate, the real dispatch) has already
-    // run unconditionally, so a caught "is not finite" panic here
-    // proves the dispatch executed and the comparison caught the
-    // corruption — not that the test skipped before doing anything.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let max_diff = max_abs_diff(y_gpu, &y_ref);
-        assert!(
-            max_diff.is_finite(),
-            "max|gpu-ref| is not finite (max_diff={max_diff}) — NaN-scale mutation \
-                     correctly detected by the comparison"
-        );
-    }));
+    assert!(y_ref.iter().all(|v| v.is_finite()));
+    assert!(y_gpu.iter().any(|v| !v.is_finite()));
+    let result = std::panic::catch_unwind(|| max_abs_diff(y_gpu, &y_ref));
     let payload = result
         .expect_err("expected the NaN-scale mutation to make the differential comparison panic");
     let msg = payload
@@ -538,8 +510,8 @@ fn gemm_q3_tiled_differential_fails_closed_on_nan_scale() {
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("<non-string panic payload>");
     assert!(
-        msg.contains("is not finite"),
-        "expected the caught panic message to contain \"is not finite\", got: {msg}"
+        msg.contains("non-finite gap at token "),
+        "unexpected comparison failure: {msg}"
     );
 }
 

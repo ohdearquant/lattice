@@ -795,11 +795,7 @@ fn metal_state_with_constant_zero_draft_mtp_for_test(
 
 fn assert_forward_rows_close(label: &str, left: &[f32], right: &[f32]) {
     assert_eq!(left.len(), right.len(), "{label}: row lengths must match");
-    let max_abs_diff = left
-        .iter()
-        .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(left, right);
     assert!(max_abs_diff < 1e-4, "{label}: max_abs_diff={max_abs_diff}");
 }
 
@@ -943,21 +939,32 @@ fn cpu_matmul_ref(x: &[f32], w_deq: &[f32], m: usize, n: usize, k: usize) -> Vec
     y
 }
 
-// NaN-honest max|a-b|: a `.fold(0.0, f32::max)` silently drops a NaN/Inf
-// operand (IEEE maxNum keeps the non-NaN side), letting a catastrophically
-// wrong output read as 0.0 and slip past a `<= tol` gate. Surface it instead.
+// A non-finite gap must fail before a max reduction or a lower-bound assertion.
+#[track_caller]
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    let mut max = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let d = (x - y).abs();
-        if !d.is_finite() {
-            return d;
-        }
-        if d > max {
-            max = d;
-        }
+    lm_head::finite_vocab_gap(a, b, a.len()).expect("invalid comparison")
+}
+
+#[track_caller]
+fn finite_max_abs(values: &[f32]) -> f32 {
+    let mut peak = 0.0_f32;
+    for &v in values {
+        assert!(v.is_finite(), "non-finite magnitude {v}");
+        peak = peak.max(v.abs());
     }
-    max
+    peak
+}
+
+#[test]
+#[should_panic(expected = "non-finite gap at token 1")]
+fn comparison_rejects_a_nan_between_finite_gaps() {
+    max_abs_diff(&[1.0, f32::NAN, 2.0], &[0.0; 3]);
+}
+
+#[test]
+#[should_panic(expected = "non-finite magnitude")]
+fn comparison_rejects_a_nan_between_finite_magnitudes() {
+    finite_max_abs(&[1.0, f32::NAN, 2.0]);
 }
 
 fn make_valid_layer(hidden: usize, rank: usize) -> LoraLayerData {

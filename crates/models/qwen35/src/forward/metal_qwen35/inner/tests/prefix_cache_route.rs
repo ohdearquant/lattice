@@ -359,17 +359,6 @@ fn assert_slot_follows_the_request(label: &str, observed: &Observed, prompt_ids:
     );
 }
 
-fn max_abs(values: &[f32]) -> f32 {
-    values.iter().fold(0.0f32, |acc, v| acc.max(v.abs()))
-}
-
-fn max_abs_diff(left: &[f32], right: &[f32]) -> f32 {
-    assert_eq!(left.len(), right.len(), "compared state sizes must match");
-    left.iter()
-        .zip(right)
-        .fold(0.0f32, |acc, (l, r)| acc.max((l - r).abs()))
-}
-
 /// Every recurrent matrix and convolution buffer of a snapshot, in layer order.
 fn gdn_values(snapshot: &crate::attention::gdn::GdnSnapshot) -> Vec<f32> {
     snapshot
@@ -449,11 +438,11 @@ pub(super) fn assert_saved_state_follows_a_prefill(
 
     let saved_gdn = gdn_values(&entry.gdn_snapshot);
     let reference_gdn = gdn_values(&reference.snapshot_gdn_states());
-    let gdn_scale = max_abs(&reference_gdn);
+    let gdn_scale = finite_max_abs(&reference_gdn);
     let gdn_diff = max_abs_diff(&saved_gdn, &reference_gdn);
     let saved_kv = live_kv_rows(state, ids.len());
     let reference_kv = live_kv_rows(&reference, ids.len());
-    let kv_scale = max_abs(&reference_kv);
+    let kv_scale = finite_max_abs(&reference_kv);
     let kv_diff = max_abs_diff(&saved_kv, &reference_kv);
     assert!(
         gdn_scale > GDN_FLOOR,

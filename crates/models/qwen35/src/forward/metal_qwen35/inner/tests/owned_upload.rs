@@ -188,13 +188,8 @@ fn an_untied_checkpoint_scores_with_its_own_head() {
             .forward_prompt_debug(&tokens)
             .unwrap()
     };
-    let distance = |a: &[f32], b: &[f32]| {
-        assert_eq!((a.len(), b.len()), (32, 32));
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0, f32::max)
-    };
+    let distance =
+        |a: &[f32], b: &[f32]| finite_vocab_gap(a, b, 32).expect("invalid head comparison");
     let (own, tied) = (cpu(true), cpu(false));
     let apart = distance(&own, &tied);
     assert!(apart > 1.0, "the two heads score alike: {apart}");

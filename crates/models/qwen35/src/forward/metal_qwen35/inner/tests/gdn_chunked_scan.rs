@@ -325,11 +325,7 @@ fn gdn_chunked_b_vs_b_self_consistency() {
 
     let mut max_overall = 0.0f32;
     for (pair_idx, pair) in runs.windows(2).enumerate() {
-        let diff = pair[0]
-            .iter()
-            .zip(pair[1].iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let diff = max_abs_diff(&pair[0], &pair[1]);
         eprintln!(
             "B-vs-B runs {pair_idx}..{}: max_abs_diff={diff:.6}",
             pair_idx + 1
@@ -768,11 +764,7 @@ fn gdn_chunked_prefill_vs_serial_prefill_logit_parity() {
             for pos in 0..n {
                 let s = &serial_all[pos * vocab..(pos + 1) * vocab];
                 let c = &chunked_all[pos * vocab..(pos + 1) * vocab];
-                let pos_max = s
-                    .iter()
-                    .zip(c.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let pos_max = max_abs_diff(s, c);
                 max_abs = max_abs.max(pos_max);
                 if argmax_f32(s) != argmax_f32(c) {
                     flips += 1;
@@ -1178,12 +1170,6 @@ fn gdn_chunked_race_localization_probe() {
             .flat_map(|(s, _conv)| s)
             .collect()
     };
-    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max)
-    };
 
     // Serial path, twice (chunked OFF via per-instance flag).
     state.use_gdn_chunked = false;
@@ -1218,19 +1204,19 @@ fn gdn_chunked_race_localization_probe() {
 
     eprintln!(
         "RACE-LOCALIZATION: serial-vs-serial (forward_step) state max_abs_diff = {:.6}",
-        max_diff(&serial_a, &serial_b)
+        max_abs_diff(&serial_a, &serial_b)
     );
     eprintln!(
         "RACE-LOCALIZATION: prefill-NOCHUNK-vs-NOCHUNK (batched producer + serial GDN) max_abs_diff = {:.6}",
-        max_diff(&prefill_nochunk_a, &prefill_nochunk_b)
+        max_abs_diff(&prefill_nochunk_a, &prefill_nochunk_b)
     );
     eprintln!(
         "RACE-LOCALIZATION: chunked-vs-chunked state max_abs_diff = {:.6}",
-        max_diff(&chunked_a, &chunked_b)
+        max_abs_diff(&chunked_a, &chunked_b)
     );
     eprintln!(
         "RACE-LOCALIZATION: chunked-vs-serial state max_abs_diff = {:.6}",
-        max_diff(&chunked_a, &serial_a)
+        max_abs_diff(&chunked_a, &serial_a)
     );
 }
 
@@ -1641,12 +1627,8 @@ mod gdn_850_failclosed {
             assert_no_nonfinite(label, "output(base)", &out_base);
             assert_no_nonfinite(label, "output(scaled)", &out_scaled);
 
-            let max_abs = out_base.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-            let max_delta = out_base
-                .iter()
-                .zip(out_scaled.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let max_abs = finite_max_abs(&out_base);
+            let max_delta = max_abs_diff(&out_base, &out_scaled);
             assert!(
                 max_abs > 1e-6,
                 "{label}: baseline output is ~zero (max_abs {max_abs}); this fixture \
@@ -1751,14 +1733,8 @@ mod gdn_850_failclosed {
         assert_no_nonfinite("Q", "output(above)", &out_above);
         assert_no_nonfinite("Q", "output(zero)", &out_zero);
 
-        let dist = |a: &[f32], b: &[f32]| {
-            a.iter()
-                .zip(b.iter())
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f32, f32::max)
-        };
-        let d_neighbour = dist(&out_below, &out_above);
-        let d_zero = dist(&out_below, &out_zero);
+        let d_neighbour = max_abs_diff(&out_below, &out_above);
+        let d_zero = max_abs_diff(&out_below, &out_zero);
 
         assert!(
             d_zero > d_neighbour,
@@ -2326,12 +2302,6 @@ mod gdn_850_failclosed {
         let _gpu = gpu_test_lock();
         let lib = compile_msl(&device);
         let queue = device.new_command_queue();
-        let max_diff = |a: &[f32], b: &[f32]| {
-            a.iter()
-                .zip(b.iter())
-                .map(|(x, y)| (x - y).abs())
-                .fold(0.0f32, f32::max)
-        };
 
         for case in [
             GdnDecodeCase {
@@ -2357,8 +2327,8 @@ mod gdn_850_failclosed {
                 out_f.iter().any(|v| v.abs() > 1e-2),
                 "{label}: the fused output is near zero, so the comparison would test nothing"
             );
-            let d_out = max_diff(&out_f, &out_s);
-            let d_state = max_diff(&s_f, &s_s);
+            let d_out = max_abs_diff(&out_f, &out_s);
+            let d_state = max_abs_diff(&s_f, &s_s);
             assert!(d_out <= 1e-4, "{label}: outputs differ by up to {d_out}");
             assert!(d_state <= 1e-5, "{label}: states differ by up to {d_state}");
         }
