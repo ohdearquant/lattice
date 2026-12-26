@@ -100,6 +100,11 @@ const ADDITIONAL_GUARDED_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
     ),
     (
         ".",
+        "examples/bench_long_context_first_text.rs",
+        CallSelector::Path(&["measure_turns"]),
+    ),
+    (
+        ".",
         "examples/bench_metal.rs",
         CallSelector::Path(&["QwenModel", "from_directory"]),
     ),
@@ -479,6 +484,7 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_gdn_state.rs"),
     (".", "examples/bench_gemm_shapes.rs"),
     (".", "examples/bench_gpu.rs"),
+    (".", "examples/bench_long_context_first_text.rs"),
     (".", "examples/bench_metal.rs"),
     (".", "examples/bench_metal_forward_allocation.rs"),
     (".", "examples/bench_mps_gemm.rs"),
