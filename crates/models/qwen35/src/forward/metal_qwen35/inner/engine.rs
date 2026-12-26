@@ -321,6 +321,132 @@ pub(super) fn moe_device_route_buffer(
     Some(buf)
 }
 
+impl MetalQwen35Activations {
+    fn ffn_elements(rows: usize, width: usize) -> (usize, usize) {
+        // Decode writes the pair into gate even for a one-token window.
+        (rows.max(2) * width, rows * width)
+    }
+
+    pub(super) fn allocate(
+        device: &Device,
+        cfg: &Qwen35Config,
+        max_cache_len: usize,
+    ) -> (Self, usize) {
+        let hidden = cfg.hidden_size;
+        let q_dim = cfg.full_q_dim();
+        let kv_dim = cfg.full_kv_dim();
+        let qkv_dim = cfg.linear_qkv_dim();
+        let output_dim = cfg.linear_output_dim();
+        let bp = max_cache_len.min(lattice_arch::qwen35_config::GDN_MAX_PREFILL);
+        let (gate, up) = Self::ffn_elements(bp, cfg.intermediate_size);
+        // A clone retains the same Metal allocation. Q scatter needs all three
+        // buffers. Each layer runs either GDN or attention, and finishes its
+        // output projection and LoRA delta before the FFN reuses the inputs.
+        let input_len = (bp * qkv_dim.max(2 * q_dim)).max(gate);
+        let input = make_zero_buffer(device, input_len, "act_q_qkv_gate");
+        let z = make_zero_buffer(device, (bp * output_dim.max(q_dim)).max(up), "act_z_up");
+        let delta = make_zero_buffer(device, bp * q_dim.max(hidden), "act_query_delta");
+        let topk_bytes = cfg.vocab_size.div_ceil(1024) * 256 * 8;
+        let activations = Self {
+            hidden: make_zero_buffer(device, bp * hidden, "act_hidden"),
+            residual: make_zero_buffer(device, bp * hidden, "act_residual"),
+            attn_out: make_zero_buffer(device, bp * q_dim.max(hidden), "act_attn_out"),
+            q: input.clone(),
+            q_separated: delta.clone(),
+            gate_z: z.clone(),
+            k: make_zero_buffer(device, bp * kv_dim, "act_k"),
+            v: make_zero_buffer(device, bp * kv_dim, "act_v"),
+            gate: input.clone(),
+            up: z.clone(),
+            ffn_out: delta,
+            gdn_qkv: input,
+            gdn_z: z,
+            gdn_qkvz: make_zero_buffer(device, qkv_dim + output_dim, "act_gdn_qkvz"),
+            gdn_key_scratch: make_zero_buffer(
+                device,
+                cfg.linear_num_key_heads * (2 * cfg.linear_key_head_dim + 1)
+                    + cfg.linear_num_value_heads() * 2,
+                "act_gdn_key_scratch",
+            ),
+            gdn_raw_out: make_zero_buffer(device, output_dim, "act_gdn_raw_out"),
+            gdn_chunk: {
+                let num_chunks = bp.div_ceil(GDN_CHUNK_SIZE);
+                let num_vh = cfg.linear_num_value_heads();
+                let kd = cfg.linear_key_head_dim;
+                let vd = cfg.linear_value_head_dim;
+                let chunk_rows = num_chunks * num_vh * GDN_CHUNK_SIZE;
+                let c2 = num_chunks * num_vh * GDN_CHUNK_SIZE * GDN_CHUNK_SIZE;
+                GdnChunkScratch {
+                    q: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_q"),
+                    k: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k"),
+                    v: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_v"),
+                    beta_log_alpha: make_zero_buffer(device, chunk_rows * 2, "gdn_chunk_bla"),
+                    gamma: make_zero_buffer(device, chunk_rows, "gdn_chunk_gamma"),
+                    gamma_end: make_zero_buffer(device, num_chunks * num_vh, "gdn_chunk_gamma_end"),
+                    qk_l: make_zero_buffer(device, c2, "gdn_chunk_qkl"),
+                    w: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_w"),
+                    u: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_u"),
+                    r: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_r"),
+                    k_right: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k_right"),
+                    raw_out: make_zero_buffer(device, bp * output_dim, "gdn_chunk_raw_out"),
+                }
+            },
+            // #171's compact path skips the full projection. Exact fallbacks
+            // for grammar, repetition penalties and sampling still need storage.
+            logits: make_zero_buffer(device, cfg.vocab_size, "act_logits"),
+            topk_scratch_a: make_zero_byte_buffer(device, topk_bytes, "topk_scratch_a"),
+            topk_scratch_b: make_zero_byte_buffer(device, topk_bytes, "topk_scratch_b"),
+            attn_partials: flash_partials(device, cfg, max_cache_len),
+            pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
+            final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
+            verify_logits: make_zero_buffer(
+                device,
+                MTP_VERIFY_MAX_TOKENS * cfg.vocab_size,
+                "act_verify_logits",
+            ),
+        };
+        (activations, bp)
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_projection_storage(
+        &self,
+        cfg: &Qwen35Config,
+        window: usize,
+        gate_rows: usize,
+        up_rows: usize,
+    ) {
+        let rows = window.min(lattice_arch::qwen35_config::GDN_MAX_PREFILL);
+        let inter = cfg.intermediate_size;
+        let (gate, up) = Self::ffn_elements(rows, inter);
+        let expected = (gate_rows * inter, up_rows * inter);
+        assert_eq!((gate, up), expected, "FFN demand");
+        let q = rows * cfg.full_q_dim();
+        let sizes = [
+            (2 * q).max(rows * cfg.linear_qkv_dim()).max(gate),
+            q.max(rows * cfg.linear_output_dim()).max(up),
+            q.max(rows * cfg.hidden_size),
+        ];
+        let buffers = [&self.q, &self.gate_z, &self.q_separated];
+        let [a, b, c] = buffers.map(|buf| buf.contents());
+        assert!(a != b && b != c && c != a, "projection buffers overlap");
+        for (role, buf, owner) in [
+            ("gate", &self.gate, a),
+            ("gdn_qkv", &self.gdn_qkv, a),
+            ("up", &self.up, b),
+            ("gdn_z", &self.gdn_z, b),
+            ("ffn_out", &self.ffn_out, c),
+        ] {
+            assert_eq!(buf.contents(), owner, "{role} storage");
+        }
+        assert_eq!(
+            buffers.map(|buf| buf.length()),
+            sizes.map(|n| (n * 4) as u64),
+            "projection capacities"
+        );
+    }
+}
+
 impl MetalQwen35Engine {
     /// Load immutable model resources from CPU weights. Does NOT allocate any session state.
     ///
@@ -714,89 +840,10 @@ impl MetalQwen35Engine {
         let cfg = &self.config;
         let device = &self.device;
         let hidden = cfg.hidden_size;
-        let q_dim = cfg.full_q_dim();
         let kv_dim = cfg.full_kv_dim();
-        let qkv_dim = cfg.linear_qkv_dim();
-        let output_dim = cfg.linear_output_dim();
         let inter = cfg.intermediate_size;
-        let max_prefill = max_cache_len.min(lattice_arch::qwen35_config::GDN_MAX_PREFILL);
-        let bp = max_prefill;
-
-        let activations = MetalQwen35Activations {
-            hidden: make_zero_buffer(device, bp * hidden, "act_hidden"),
-            residual: make_zero_buffer(device, bp * hidden, "act_residual"),
-            attn_out: make_zero_buffer(device, bp * q_dim.max(hidden), "act_attn_out"),
-            q: make_zero_buffer(device, bp * 2 * q_dim, "act_q_interleaved"),
-            q_separated: make_zero_buffer(device, bp * q_dim, "act_q"),
-            gate_z: make_zero_buffer(device, bp * q_dim, "act_gate_z"),
-            k: make_zero_buffer(device, bp * kv_dim, "act_k"),
-            v: make_zero_buffer(device, bp * kv_dim, "act_v"),
-            gate: make_zero_buffer(device, bp.max(2) * inter, "act_gate"),
-            up: make_zero_buffer(device, bp * inter, "act_up"),
-            ffn_out: make_zero_buffer(device, bp * hidden, "act_ffn_out"),
-            gdn_qkv: make_zero_buffer(device, bp * qkv_dim, "act_gdn_qkv"),
-            gdn_z: make_zero_buffer(device, bp * output_dim, "act_gdn_z"),
-            gdn_qkvz: make_zero_buffer(device, qkv_dim + output_dim, "act_gdn_qkvz"),
-            gdn_key_scratch: make_zero_buffer(
-                device,
-                cfg.linear_num_key_heads * (2 * cfg.linear_key_head_dim + 1)
-                    + cfg.linear_num_value_heads() * 2,
-                "act_gdn_key_scratch",
-            ),
-            gdn_raw_out: make_zero_buffer(device, output_dim, "act_gdn_raw_out"),
-            gdn_chunk: {
-                let num_chunks = bp.div_ceil(GDN_CHUNK_SIZE);
-                let num_vh = cfg.linear_num_value_heads();
-                let kd = cfg.linear_key_head_dim;
-                let vd = cfg.linear_value_head_dim;
-                let chunk_rows = num_chunks * num_vh * GDN_CHUNK_SIZE;
-                let c2 = num_chunks * num_vh * GDN_CHUNK_SIZE * GDN_CHUNK_SIZE;
-                GdnChunkScratch {
-                    q: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_q"),
-                    k: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k"),
-                    v: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_v"),
-                    beta_log_alpha: make_zero_buffer(device, chunk_rows * 2, "gdn_chunk_bla"),
-                    gamma: make_zero_buffer(device, chunk_rows, "gdn_chunk_gamma"),
-                    gamma_end: make_zero_buffer(device, num_chunks * num_vh, "gdn_chunk_gamma_end"),
-                    qk_l: make_zero_buffer(device, c2, "gdn_chunk_qkl"),
-                    w: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_w"),
-                    u: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_u"),
-                    r: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_r"),
-                    k_right: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_k_right"),
-                    raw_out: make_zero_buffer(device, bp * output_dim, "gdn_chunk_raw_out"),
-                }
-            },
-            // This `[vocab_size]` buffer is allocated
-            // once per session and reused for both the compact and exact
-            // routes, so a compact-only generation still carries it. Issue
-            // #171's threadgroup-reduction claim is about *dispatch*, not
-            // this allocation: the compact greedy/top-k path (see
-            // `use_compact` in `generate_streaming`/`generate_cache_aware`)
-            // never issues the full-logit GEMV or reads/writes this buffer
-            // per token, so no per-token full-logit materialization or
-            // readback happens on that path. Making the allocation itself
-            // lazy/optional is a separate, larger session-layout change
-            // (this buffer backs the exact fallback used by grammar,
-            // repetition penalty, and non-compact sampling) and is left as
-            // follow-up rather than attempted under this round's scope.
-            logits: make_zero_buffer(device, cfg.vocab_size, "act_logits"),
-            topk_scratch_a: {
-                let groups = cfg.vocab_size.div_ceil(1024);
-                make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_a")
-            },
-            topk_scratch_b: {
-                let groups = cfg.vocab_size.div_ceil(1024);
-                make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
-            },
-            attn_partials: flash_partials(device, cfg, max_cache_len),
-            pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
-            final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
-            verify_logits: make_zero_buffer(
-                device,
-                MTP_VERIFY_MAX_TOKENS * cfg.vocab_size,
-                "act_verify_logits",
-            ),
-        };
+        let (activations, max_prefill) =
+            MetalQwen35Activations::allocate(device, cfg, max_cache_len);
 
         let num_linear = cfg.num_linear_attention_layers();
         let num_full = cfg.num_full_attention_layers();
@@ -807,9 +854,8 @@ impl MetalQwen35Engine {
             .collect();
         let gdn_scratch = GatedDeltaNetFusedScratch::default();
 
-        let qkv_dim2 = cfg.linear_qkv_dim();
         let gdn_gpu_state = MetalGdnState::new(device, cfg, num_linear);
-        let gdn_gpu_conv_out = make_zero_buffer(device, qkv_dim2, "gdn_conv_out");
+        let gdn_gpu_conv_out = make_zero_buffer(device, cfg.linear_qkv_dim(), "gdn_conv_out");
         let kv_cache = MetalKvCache::new(device, num_full, kv_dim, max_cache_len, use_kv_f16);
 
         // Allocate MTP session state if engine has MTP weights loaded.

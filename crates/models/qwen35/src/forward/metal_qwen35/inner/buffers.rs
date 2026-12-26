@@ -213,22 +213,25 @@ pub(super) fn mmap_q3_weight(
     Ok(Q3WeightBuf::from_mmap(buf, header.payload_offset, mmap))
 }
 
-/// Reusable activation buffers on GPU (pre-allocated for single-token decode).
+/// Per-session activation buffers for serial dispatch. The projection fields
+/// below name logical views. Their lengths can exceed the live row range.
 pub(crate) struct MetalQwen35Activations {
-    pub(super) hidden: Buffer,      // [hidden_size]
-    pub(super) residual: Buffer,    // [hidden_size]
-    pub(super) attn_out: Buffer,    // [max(q_dim, hidden_size)] for attention output
-    pub(super) q: Buffer,           // [2 * q_dim] for Q+gate interleaved from q_proj
-    pub(super) q_separated: Buffer, // [q_dim] Q after scatter
-    pub(super) gate_z: Buffer,      // [q_dim] gate after scatter
-    pub(super) k: Buffer,           // [kv_dim]
-    pub(super) v: Buffer,           // [kv_dim]
-    pub(super) gate: Buffer, // Dense decode packs gate||up into two rows. Prefill uses one per token.
-    pub(super) up: Buffer,   // Separate up rows for batched prefill and verification.
-    pub(super) ffn_out: Buffer, // [hidden_size]
-    // GDN projection buffers
-    pub(super) gdn_qkv: Buffer, // [qkv_dim]  — used by batch/prefill and CPU paths
-    pub(super) gdn_z: Buffer,   // [output_dim] — used by batch/prefill and CPU paths
+    pub(super) hidden: Buffer,   // [hidden_size]
+    pub(super) residual: Buffer, // [hidden_size]
+    pub(super) attn_out: Buffer, // [max(q_dim, hidden_size)] for attention output
+    pub(super) k: Buffer,        // [kv_dim]
+    pub(super) v: Buffer,        // [kv_dim]
+    // Projection input shared across layer types, then reused by the FFN.
+    pub(super) q: Buffer, // [2 * q_dim] interleaved Q and gate
+    pub(super) gdn_qkv: Buffer,
+    pub(super) gate: Buffer, // Decode packs gate||up here.
+    // Both gates expire before the FFN writes the separate up rows.
+    pub(super) gate_z: Buffer,
+    pub(super) gdn_z: Buffer,
+    pub(super) up: Buffer,
+    // O and down projections run after attention has consumed every query.
+    pub(super) q_separated: Buffer,
+    pub(super) ffn_out: Buffer,
     pub(super) gdn_qkvz: Buffer, // [qkv_dim+output_dim] — decode-only fused projection scratch
     pub(super) gdn_key_scratch: Buffer, // [num_key_heads*(2*key_dim+1) + num_value_heads*2] — H3 split key/value scratch
     pub(super) gdn_raw_out: Buffer,     // [output_dim] — H1 raw recurrence output before norm+SiLU

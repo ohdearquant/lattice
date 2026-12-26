@@ -773,6 +773,26 @@ fn lora_prefill_matches_sequential_with_adapter() {
         .collect()
     };
     let mut state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny fixture");
+    // A narrow attention projection makes the GDN output and hidden width decisive.
+    let mut narrow = Qwen35Config::qwen35_0_8b();
+    narrow.num_attention_heads = 2;
+    narrow.intermediate_size = 512;
+    for shape in [
+        Qwen35Config::qwen35_0_8b(),
+        Qwen35Config::qwen36_27b(),
+        narrow,
+    ] {
+        for (window, gate_rows) in [(1, 2), (3, 3)] {
+            let (act, rows) =
+                MetalQwen35Activations::allocate(&state.engine.device, &shape, window);
+            assert_eq!(rows, window);
+            act.assert_projection_storage(&shape, window, gate_rows, window);
+            let live = &state.session.activations;
+            assert_ne!(act.q.contents(), live.q.contents());
+            assert_ne!(act.gate_z.contents(), live.gate_z.contents());
+            assert_ne!(act.q_separated.contents(), live.q_separated.contents());
+        }
+    }
     state.load_lora_adapter(make_layers(), 10.0, None).unwrap();
     let first = state.forward_step(42, 0);
     let second = state.forward_step(7, 1);
@@ -782,7 +802,6 @@ fn lora_prefill_matches_sequential_with_adapter() {
     // tail exposes stale rows if the final one-token chunk is skipped.
     let mut tail = [7; 513];
     tail[512] = 42;
-    let row_bytes = (inter * std::mem::size_of::<f32>()) as u64;
     for (window, gate_rows, up_rows, tokens, expected) in [
         (1, 2, 1, &[42][..], &first),
         (2, 2, 2, &[7, 42], &first),
@@ -793,8 +812,7 @@ fn lora_prefill_matches_sequential_with_adapter() {
         state.unload_lora_adapter();
         state.session = state.engine.new_session(window).unwrap();
         let act = &state.session.activations;
-        assert_eq!(act.gate.length(), gate_rows * row_bytes);
-        assert_eq!(act.up.length(), up_rows * row_bytes);
+        act.assert_projection_storage(&cfg, window, gate_rows, up_rows);
         state.load_lora_adapter(make_layers(), 10.0, None).unwrap();
         let logits = state.forward_prefill(tokens);
         assert_eq!(logits.len(), expected.len());
