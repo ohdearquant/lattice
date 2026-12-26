@@ -1403,6 +1403,29 @@ fn lora_batched_prefill_keys_the_adapter_by_original_layer_under_layer_mask() {
 }
 
 #[test]
+fn moe_rejects_mixed_lora_without_disrupting_the_next_step() {
+    with_moe_prefill_state(16, |cfg, state| {
+        let attention = make_valid_layer(cfg.hidden_size, 1);
+        let mlp = LoraLayerData {
+            module: "up_proj".into(),
+            d_out: cfg.intermediate_size,
+            b: vec![1.0; cfg.intermediate_size],
+            ..make_valid_layer(cfg.hidden_size, 1)
+        };
+        state.forward_step(1, 0);
+        let expected = state.forward_step(2, 1);
+        state.reset_state();
+        state.forward_step(1, 0);
+        let err = state
+            .load_lora_adapter(vec![attention, mlp], 1.0, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("up_proj"), "{err}");
+        assert!(!state.has_lora_adapter());
+        assert_eq!(state.try_forward_step(2, 1).unwrap(), expected);
+    });
+}
+
+#[test]
 fn lora_on_moe_model_keeps_every_prefill_entry_on_the_per_token_path() {
     with_moe_prefill_state(16, |cfg, state| {
         let (d_in, d_out) = MetalQwen35State::expected_lora_shape(cfg, 0, "q_proj")
