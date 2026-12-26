@@ -1,0 +1,19 @@
+[package]
+name = "lattice-model-muse-glimmer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Muse-Glimmer text and vision configuration and checkpoint layout for Lattice"
+# Stays off crates.io until it can run a model.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lattice-inference-core.workspace = true
+lattice-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
