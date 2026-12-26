@@ -29,7 +29,7 @@ The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave 
 
 1. **The experts are not always the first thing to speed up.** Inkling publishes its experts in 4 and 8 bits but its attention matrices and output head as BF16, and those make up 63 percent of the read. In lattice's 4-bit format they would bring the read down to 3.14 GB and the bound at 307 GB/s up to 98 tokens per second. That changes the weights, so it needs a quality check first.
 2. **A loop saves memory, not reads.** Inkling runs layers 6 to 17 three times for each token. Storing them once saves 15.18 GB over 48 separate layers. Each pass still reads the weights again, and each pass keeps its own history.
-3. **History weighs very differently.** At 100,000 tokens with 16-bit histories, one token reads 3.28 GB of history in Inkling, 1.33 GB in Muse and 0.61 GB in Nemotron. Qwen4 and DeepSeek choose what they read with a small index, and scanning it takes 0.06 GB and 0.02 GB. For Inkling a long history adds 59 percent to the read, so smaller histories matter there first.
+3. **History weighs very differently.** At 100,000 tokens with 16-bit histories, one token reads 3.44 GB of history in Inkling, 1.41 GB in Muse and 0.61 GB in Nemotron. Qwen4 and DeepSeek choose what they read with a small index, and scanning it takes 0.06 GB and 0.02 GB. For Inkling a long history adds 62 percent to the read, so smaller histories matter there first.
 4. **Speed does not need the published weights.** The time of a kernel depends on shapes, formats and the number of experts, not on the values. A model of the real shape with random weights is enough to time decoding while every expert is in memory. Real weights are needed for output quality, for which experts are chosen together, and for how many drafted tokens are accepted.
 
 ## Decision
@@ -69,7 +69,7 @@ Published 4-bit and 8-bit weights are read as published. Converting them to latt
 
 One expert step serves all four:
 
-1. A routing kernel writes the chosen ids, their weights and their slots. Ties and non-finite scores follow ADR-053, D3′. Where the score is a softmax, experts are ranked by the values before it, because rounding can make the softmax of two different values equal. The CPU code of the family ranks them the same way.
+1. A routing kernel writes the chosen ids, their weights and their slots. Ties and non-finite scores follow ADR-053, D3′. Where the score is a softmax, experts are ranked by the values before it, because rounding can make the softmax of two different values equal. The CPU code of the family ranks them the same way. Where a bias is added to the score, the score itself is ranked. It is then written out in operations that round the same way on the CPU and the GPU, so that equal products give equal scores.
 2. One dispatch computes the first product of all chosen experts and applies the function to it, so that each intermediate value is computed once.
 3. One dispatch computes the second product of each expert on its own, then adds the weighted results in rank order, starting from the value already in the output.
 
@@ -99,7 +99,7 @@ Qwen4 and DeepSeek choose positions in the same way: a few query heads against o
 
 Qwen4, Inkling and Nemotron all use causal depthwise convolutions over 4 tokens. One kernel keeps the last three inputs and takes the options: bias, activation, a skip connection with its scale, and taps computed per token.
 
-Linear attention in Qwen4 and Mamba-2 in Nemotron have one user each among these families and stay in their crates. For Mamba-2 the decay is one number per head and token. A chunk of a prompt is therefore a few matrix products per head: outputs from inputs of the same chunk, the state added by the chunk, and outputs from the state before it.
+Linear attention in Qwen4 and Mamba-2 in Nemotron have one user each among these families and stay in their crates. How they run a prompt is decided in the records of those families.
 
 ### 6. Residual connections
 
@@ -138,7 +138,7 @@ Each line is accepted by its own numbers. A limit is not moved after it has been
 ### Shared parts
 
 1. **Formats.** Every code with every valid scale decodes exactly as on the CPU. A product differs from the CPU by at most 1e-5 of its largest output value.
-2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit. A case whose outputs cancel gives the sum in rank order.
+2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. A score that is written out has the same bits as on the CPU for every 32-bit input except NaN. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit. A case whose outputs cancel gives the sum in rank order.
 3. **Attention.** In the configuration of each family, outputs differ from the CPU by at most 1e-4. Changing a position that must not be read changes no bit.
 4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores may change places if the gap between them is not larger than their two errors together.
 5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged.
