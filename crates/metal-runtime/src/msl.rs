@@ -23,6 +23,15 @@ pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
 /// Head norms, index scores, the choice of positions and the attention over them.
 pub const CHOSEN_ATTENTION: &str = include_str!("../shaders/chosen_attention.metal");
 
+/// The product of a matrix of f32 or BF16 values and a vector.
+pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
+
+/// A convolution over the latest tokens, each channel on its own.
+pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
+
+/// The RMS norm of consecutive groups.
+pub const GROUP_NORM: &str = include_str!("../shaders/group_norm.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {

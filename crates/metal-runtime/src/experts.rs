@@ -18,7 +18,7 @@ use crate::q4::{
     Q4_THREADS, Span, check_aligned, check_apart, check_range, check_words, invalid,
     q4_matrix_bytes, q4_pipeline,
 };
-use crate::{bind, make_pipeline, scalar, upload_bytes};
+use crate::{SIMD_LANES, bind, make_pipeline, scalar, simd_pipeline, upload_bytes};
 
 /// Most experts a router can score.
 pub const MAX_EXPERTS: usize = 1024;
@@ -26,7 +26,6 @@ pub const MAX_EXPERTS: usize = 1024;
 pub const MAX_CHOSEN: usize = 16;
 const NO_SLOT: u32 = u32::MAX;
 const ROUTE_THREADS: u64 = 256;
-const GATE_THREADS: u64 = 32;
 
 fn words(device: &Device, label: &str, values: &[u32]) -> Result<Buffer, InferenceError> {
     let bytes: &[u8] = bytemuck::cast_slice(values);
@@ -377,15 +376,9 @@ impl ExpertKernels {
         library: &Library,
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
-        let gate = make_pipeline(device, library, "expert_gate", GATE_THREADS, runtime)?;
-        if gate.thread_execution_width() != GATE_THREADS {
-            return Err(runtime(format!(
-                "expert_gate needs simdgroups of {GATE_THREADS} lanes"
-            )));
-        }
         Ok(Self {
             route: make_pipeline(device, library, "expert_route", ROUTE_THREADS, runtime)?,
-            gate,
+            gate: simd_pipeline(device, library, "expert_gate", SIMD_LANES, runtime)?,
             first: q4_pipeline(device, library, "expert_first_q4", runtime)?,
             second: q4_pipeline(device, library, "expert_second_q4", runtime)?,
         })
@@ -444,7 +437,7 @@ impl ExpertKernels {
         bind(enc, 1, &expert.gate);
         bind(enc, 2, &route.buffer);
         scalar(enc, 3, &expert.bank.hidden);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(GATE_THREADS, 1, 1));
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(SIMD_LANES, 1, 1));
         self.dispatch_products(enc, &expert.bank, route, vectors, output);
         Ok(())
     }

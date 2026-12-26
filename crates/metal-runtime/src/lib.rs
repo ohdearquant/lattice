@@ -15,6 +15,10 @@ use lattice_inference_core::InferenceError;
 #[cfg(feature = "metal-gpu")]
 pub mod attention;
 #[cfg(feature = "metal-gpu")]
+pub mod conv;
+#[cfg(feature = "metal-gpu")]
+pub mod dense;
+#[cfg(feature = "metal-gpu")]
 pub mod experts;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
@@ -26,6 +30,8 @@ pub mod experts;
 pub mod measurement;
 #[cfg(feature = "metal-gpu")]
 pub mod msl;
+#[cfg(feature = "metal-gpu")]
+pub mod norm;
 #[cfg(feature = "metal-gpu")]
 pub mod q4;
 #[cfg(all(test, feature = "metal-gpu"))]
@@ -424,6 +430,29 @@ pub fn make_pipeline(
     if pipeline.static_threadgroup_memory_length() > device.max_threadgroup_memory_length() {
         return Err(runtime(format!(
             "{name} exceeds threadgroup memory capacity"
+        )));
+    }
+    Ok(pipeline)
+}
+
+/// Lanes of a simdgroup in the kernels that add up over one.
+#[cfg(feature = "metal-gpu")]
+pub const SIMD_LANES: u64 = 32;
+
+/// Like [`make_pipeline`], for a kernel that needs simdgroups of [`SIMD_LANES`] lanes.
+#[cfg(feature = "metal-gpu")]
+pub fn simd_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    threads: u64,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
+    let pipeline = make_pipeline(device, library, name, threads, runtime)?;
+    let lanes = pipeline.thread_execution_width();
+    if lanes != SIMD_LANES {
+        return Err(runtime(format!(
+            "{name} needs simdgroups of {SIMD_LANES} lanes, the device has {lanes}"
         )));
     }
     Ok(pipeline)

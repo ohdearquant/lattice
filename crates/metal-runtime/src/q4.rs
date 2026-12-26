@@ -6,15 +6,14 @@ use lattice_inference_core::InferenceError;
 use metal::foreign_types::ForeignType;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::{At, make_pipeline, scalar};
+use crate::{At, SIMD_LANES, scalar, simd_pipeline};
 
 /// Weights of one row that share a scale and an offset.
 pub const Q4_BLOCK_WEIGHTS: usize = 32;
 /// Bytes of one block.
 pub const Q4_BLOCK_BYTES: usize = 20;
 /// Threads of the kernels that read 4-bit blocks: four simdgroups.
-pub(crate) const Q4_THREADS: u64 = 128;
-const SIMD_WIDTH: u64 = 32;
+pub(crate) const Q4_THREADS: u64 = 4 * SIMD_LANES;
 
 pub(crate) fn invalid(message: String) -> InferenceError {
     InferenceError::InvalidInput(message)
@@ -107,14 +106,7 @@ pub(crate) fn q4_pipeline(
     name: &str,
     runtime: fn(String) -> InferenceError,
 ) -> Result<ComputePipelineState, InferenceError> {
-    let pipeline = make_pipeline(device, library, name, Q4_THREADS, runtime)?;
-    if pipeline.thread_execution_width() != SIMD_WIDTH {
-        return Err(runtime(format!(
-            "{name} needs simdgroups of {SIMD_WIDTH} lanes, the device has {}",
-            pipeline.thread_execution_width()
-        )));
-    }
-    Ok(pipeline)
+    simd_pipeline(device, library, name, Q4_THREADS, runtime)
 }
 
 /// A 4-bit matrix inside a buffer.

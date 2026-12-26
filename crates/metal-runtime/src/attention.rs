@@ -12,7 +12,9 @@ use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
 use crate::q4::{check_apart, check_words, invalid};
-use crate::{At, bind, element_dispatch, elements, make_pipeline, scalar, upload_bytes};
+use crate::{
+    At, SIMD_LANES, bind, element_dispatch, elements, scalar, simd_pipeline, upload_bytes,
+};
 
 /// Most entries of a [`PositionList`].
 pub const MAX_POSITIONS: usize = 2056;
@@ -21,9 +23,7 @@ pub const MAX_HEAD_WIDTH: usize = 256;
 /// Most pairs of a [`HeadNorm`] rotation.
 pub const MAX_PAIRS: usize = 256;
 const NO_POSITION: u32 = u32::MAX;
-const HEAD_THREADS: u64 = 32;
 const GROUP_THREADS: u64 = 256;
-const SIMD_WIDTH: u64 = 32;
 
 /// How keys and values are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,20 +261,11 @@ impl ChosenAttention {
             HistoryFormat::F16 => "f16",
             HistoryFormat::F32 => "f32",
         };
-        let pipeline = |name: &str, threads| {
-            let pipeline = make_pipeline(device, library, name, threads, runtime)?;
-            if pipeline.thread_execution_width() != SIMD_WIDTH {
-                return Err(runtime(format!(
-                    "{name} needs simdgroups of {SIMD_WIDTH} lanes, the device has {}",
-                    pipeline.thread_execution_width()
-                )));
-            }
-            Ok(pipeline)
-        };
+        let pipeline = |name: &str, threads| simd_pipeline(device, library, name, threads, runtime);
         Ok(Self {
             format,
-            heads: pipeline("attention_heads_f32", HEAD_THREADS)?,
-            heads_to_history: pipeline(&format!("attention_heads_{suffix}"), HEAD_THREADS)?,
+            heads: pipeline("attention_heads_f32", SIMD_LANES)?,
+            heads_to_history: pipeline(&format!("attention_heads_{suffix}"), SIMD_LANES)?,
             store: pipeline(&format!("attention_store_{suffix}"), GROUP_THREADS)?,
             scores: pipeline(&format!("index_scores_{suffix}"), GROUP_THREADS)?,
             choose: pipeline("choose_positions", GROUP_THREADS)?,
@@ -376,7 +367,7 @@ impl ChosenAttention {
         scalar(enc, 4, &params);
         enc.dispatch_thread_groups(
             MTLSize::new(layout.heads as u64, 1, 1),
-            MTLSize::new(HEAD_THREADS, 1, 1),
+            MTLSize::new(SIMD_LANES, 1, 1),
         );
         Ok(())
     }
