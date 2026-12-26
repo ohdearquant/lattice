@@ -61,13 +61,13 @@ pub(super) const MATRIX_ATTENTION_ROWS: [u32; 2] = [2, 4];
 /// precision: an index into `MATRIX_ATTENTION_ROWS`, or `None` for the batched kernel. The
 /// limits come from timings on a GPU with 10 cores.
 pub(super) fn matrix_attention_index(rows: u32, keys: u32, half: bool) -> Option<usize> {
-    if rows < 2 || keys < 256 {
+    if rows < 2 || keys < 256 || (rows < 16 && keys < 768) {
         return None;
     }
     let four_rows = if half {
         rows >= 52
     } else {
-        rows >= 48 || (rows >= 32 && keys >= 2_048)
+        rows >= 48 || (rows >= 32 && keys >= 1_536)
     };
     Some(usize::from(four_rows))
 }
