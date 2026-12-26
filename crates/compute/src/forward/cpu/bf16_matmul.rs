@@ -5,9 +5,9 @@
 //! exact, so the kernel sees the same values an f32 copy of a BF16 checkpoint holds, at half
 //! the weight memory and the cost of one widen pass per call.
 //!
-//! Products with at most 12 rows of `A` skip the widened copy: each output is one dot product
-//! that widens its row of `B` as it reads it, and blocks of 64 rows of `B` run on separate
-//! threads, so `B` is read once at two bytes per weight.
+//! For up to 12 rows of `A`, each task handles at most 64 rows of `B` and writes its
+//! columns directly. Pairs of input rows share the widened weights in their dot products.
+//! A final unpaired row uses the single-row dot product.
 
 use super::{matmul_bt, validate_gemm_bt};
 
@@ -116,26 +116,58 @@ fn matmul_bt_bf16_dot(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n
         return;
     }
 
-    // Each task returns its block of columns as `[m, rows]`; the copy into `c` is serial
-    // because the block's columns are strided across the rows of `c`.
-    let blocks: Vec<Vec<f32>> = b
-        .par_chunks(FUSED_ROWS_PER_TASK * k)
-        .map(|b_block| {
-            let rows = b_block.len() / k;
-            let mut out = vec![0.0f32; m * rows];
-            for (j, b_row) in b_block.chunks_exact(k).enumerate() {
-                for (i, a_row) in a.chunks_exact(k).enumerate() {
-                    out[i * rows + j] = dot_bf16(a_row, b_row);
-                }
-            }
-            out
-        })
-        .collect();
-    for (block, out) in blocks.iter().enumerate() {
-        let col = block * FUSED_ROWS_PER_TASK;
-        let rows = out.len() / m;
-        for i in 0..m {
-            c[i * n + col..i * n + col + rows].copy_from_slice(&out[i * rows..(i + 1) * rows]);
+    let mut rows = c[..m * n].chunks_exact_mut(n);
+    let output = std::array::from_fn(|_| rows.next().unwrap_or_default());
+    dot_columns(a, b, output, k);
+}
+
+#[inline]
+fn dot_pair(x: &[f32], y: &[f32], weights: &[u16]) -> (f32, f32) {
+    let (x, xt) = x.as_chunks::<LANES>();
+    let (y, yt) = y.as_chunks::<LANES>();
+    let (w, wt) = weights.as_chunks::<LANES>();
+    let mut sx = [0.0f32; LANES];
+    let mut sy = [0.0f32; LANES];
+    for ((x, y), w) in x.iter().zip(y).zip(w) {
+        for i in 0..LANES {
+            let weight = widen(w[i]);
+            sx[i] += x[i] * weight;
+            sy[i] += y[i] * weight;
+        }
+    }
+    let (mut tx, mut ty) = (0.0, 0.0);
+    for ((&x, &y), &w) in xt.iter().zip(yt).zip(wt) {
+        let weight = widen(w);
+        tx += x * weight;
+        ty += y * weight;
+    }
+    (sx.iter().sum::<f32>() + tx, sy.iter().sum::<f32>() + ty)
+}
+
+// Split the same columns in every active row. Unused row slots stay empty.
+fn dot_columns(a: &[f32], b: &[u16], mut out: [&mut [f32]; FUSED_MAX_M], k: usize) {
+    let blocks = out[0].len().div_ceil(FUSED_ROWS_PER_TASK);
+    if blocks > 1 {
+        let mid = (blocks / 2) * FUSED_ROWS_PER_TASK;
+        let (left, right) = b.split_at(mid * k);
+        let tail = out
+            .each_mut()
+            .map(|row| row.split_off_mut(mid..).unwrap_or_default());
+        rayon::join(
+            || dot_columns(a, left, out, k),
+            || dot_columns(a, right, tail, k),
+        );
+        return;
+    }
+    let pairs = a.chunks_exact(2 * k);
+    let last = pairs.remainder();
+    for (j, weights) in b.chunks_exact(k).enumerate() {
+        for (rows, pair) in out.chunks_exact_mut(2).zip(pairs.clone()) {
+            let (x, y) = pair.split_at(k);
+            (rows[0][j], rows[1][j]) = dot_pair(x, y, weights);
+        }
+        if !last.is_empty() {
+            out[2 * pairs.len()][j] = dot_bf16(last, weights);
         }
     }
 }
