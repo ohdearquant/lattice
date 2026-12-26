@@ -6,7 +6,7 @@
 
 ## Context
 
-Qwen4-35B-A3B is a mixture-of-experts model: 40 layers of width 2,048, 256 routed experts per layer of which 8 run for each token, and one shared expert. The target machine is an Apple M5 Pro with 64 GB of memory and 307 GB/s of memory bandwidth. This record says what lattice has to add to run it well there, in which order, and how each step is accepted.
+Qwen4-35B-A3B is a mixture-of-experts model: 40 layers of width 2,048, 256 routed experts per layer of which 8 run for each token, and one shared expert. The target machines are an Apple M5 Pro with 64 GB of memory and 307 GB/s of memory bandwidth, and an Apple M5 Ultra, which has more of both. The limits below are set for the M5 Pro. This record says what lattice has to add to run the model well on them, in which order, and how each step is accepted.
 
 Every size below is arithmetic from the published `config.json`, tensor index and reference code (revision `c93e56b8`). None is a measurement.
 
@@ -94,7 +94,8 @@ Adapters are accepted separately, after step 6. An all-zero adapter changes no b
 
 - Qwen3.5 mixture-of-experts models gain the 4-bit expert path and the grouped prompt path.
 - The CPU implementation is a reference for correctness. No speed is promised for it.
-- The n-gram table makes the installed model about 64 GB on disk, and a slow disk slows every token.
+- Two decisions follow from the 64 GB of the M5 Pro: experts are kept only in 4 bits, because as 16-bit floats they take 64 GB, and the n-gram table is read from disk, because it takes 40.96 GB. On a machine with more memory both are open again and are settled by an amendment to this record. The other decisions apply to both machines.
+- The installed model takes 65.47 GB on disk: 21.90 GB of main weights, 40.96 GB of n-gram table and 2.61 GB of prediction layer and vision tower. A slow disk slows every token, because each token reads n-gram rows.
 - Limits 6 to 10 are estimates. If one cannot be met, the step is reported as failed and this record is amended before its code becomes a default.
 
 ## References
@@ -105,3 +106,5 @@ Adapters are accepted separately, after step 6. An all-zero adapter changes no b
 - ADR-081: matrix products for prompt processing.
 - ADR-103: one crate per model family.
 - Qwen4-35B-A3B model files: <https://huggingface.co/Qwen/Qwen4-35B-A3B>
+- Apple M5 Pro, 307 GB/s memory bandwidth: <https://support.apple.com/en-us/128108>
+- Apple M5 Ultra memory and bandwidth: <https://support.apple.com/en-us/128107>
