@@ -73,31 +73,6 @@ impl<'a> Loader<'a> {
         Ok(Linear::new(weight, outputs, inputs))
     }
 
-    /// Split one tensor into consecutive matrices of `outputs` rows. The stored shape is
-    /// `[count, rows, inputs]`, where `outputs` divides `rows`.
-    pub(super) fn linears(
-        &mut self,
-        name: &str,
-        [count, rows, inputs]: [usize; 3],
-        outputs: usize,
-    ) -> Result<Vec<Linear>, InferenceError> {
-        let len = outputs * inputs;
-        let matrices: Vec<WeightMatrix> = match self.matrix(name, &[count, rows, inputs])? {
-            WeightMatrix::F32(values) => values
-                .chunks_exact(len)
-                .map(|matrix| WeightMatrix::F32(matrix.to_vec()))
-                .collect(),
-            WeightMatrix::Bf16(bits) => bits
-                .chunks_exact(len)
-                .map(|matrix| WeightMatrix::Bf16(matrix.to_vec()))
-                .collect(),
-        };
-        Ok(matrices
-            .into_iter()
-            .map(|weight| Linear::new(weight, outputs, inputs))
-            .collect())
-    }
-
     /// A norm of `width` values that treats every `group` of them on its own.
     pub(super) fn norm(
         &mut self,
