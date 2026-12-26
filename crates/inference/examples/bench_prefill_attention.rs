@@ -1,6 +1,6 @@
 //! Prefill attention of one layer: the batched kernel against the matrix-product kernels.
 //!
-//! All kernels run from the engine's shader sources with the engine's bindings, in the shape
+//! The baseline kernels run from the engine's sources with the engine's bindings, in the shape
 //! of Qwen3.5-0.8B: eight query heads, two key/value heads and a head size of 256, with an
 //! FP16 and with an FP32 key/value cache. Queries and caches are random. Each case is a
 //! number of rows after a history, and a row sees the history, the rows before it and itself.
@@ -8,7 +8,12 @@
 //! A case is timed over seven rounds that swap the order of the kernels, from the commit of a
 //! command buffer to its completion, and the medians are printed. A command buffer holds six
 //! dispatches or a multiple of it, each on the cache of another layer, as in the engine; the
-//! time is that of one dispatch. A kernel that needs more rows than a case has is left out.
+//! time is for one layer, including both dispatches on the split path. A kernel that needs
+//! more rows than a case has is left out.
+//!
+//! Add bench-internals and BENCH_SPLIT_PREFILL=1 to compare the registered partitions
+//! at 10,000 history keys. This synthetic example owns no model session, so it supplies
+//! one buffer the size of the session's GDN output scratch, reused by all six layers.
 //!
 //! Before the timing, every output is compared with a 64-bit CPU reference on six rows. The
 //! cache rows after the last visible one hold NaN, and the output buffer starts as a fixed
@@ -37,6 +42,10 @@ fn main() {
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), String> {
+    #[cfg(feature = "bench-internals")]
+    use lattice_model_qwen35::forward::metal_qwen35::bench_support::split_prefill::{
+        RAW_BYTES, SplitPrefill, partitions, scratch_bytes,
+    };
     use lattice_model_qwen35::forward::metal_qwen35::{
         PREFILL_ATTENTION_MATRIX_SHADER_SOURCE, Q4_GEMV_SHADER_SOURCE,
     };
@@ -74,6 +83,25 @@ fn run() -> Result<(), String> {
         /// Rows of a threadgroup, and its threads.
         rows: usize,
         threads: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Trial<'a> {
+        Baseline(&'a Kernel),
+        #[cfg(feature = "bench-internals")]
+        Split(&'a SplitPrefill<'a>, usize),
+    }
+
+    impl Trial<'_> {
+        fn label(self) -> String {
+            match self {
+                Self::Baseline(kernel) => {
+                    ["", "batched", "matrix_2", "", "matrix_4"][kernel.rows].to_owned()
+                }
+                #[cfg(feature = "bench-internals")]
+                Self::Split(_, parts) => format!("split_{parts}"),
+            }
+        }
     }
 
     /// The cache values are multiples of 1/1024 of at most 1 in size, which half precision
@@ -162,6 +190,16 @@ fn run() -> Result<(), String> {
         out
     };
 
+    #[cfg(not(feature = "bench-internals"))]
+    if std::env::var_os("BENCH_SPLIT_PREFILL").is_some_and(|v| v != "0") {
+        return Err("BENCH_SPLIT_PREFILL needs bench-internals".into());
+    }
+    #[cfg(feature = "bench-internals")]
+    let scratch = match std::env::var("BENCH_SPLIT_PREFILL").as_deref() {
+        Ok("1") => Some(allocate(RAW_BYTES)),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => return Err("expected BENCH_SPLIT_PREFILL=0 or 1".into()),
+    };
     let mut faults = 0_usize;
     for (kv, names) in [
         (
@@ -186,6 +224,11 @@ fn run() -> Result<(), String> {
             kernel(PREFILL_ATTENTION_MATRIX_SHADER_SOURCE, names[1], 2, 128)?,
             kernel(PREFILL_ATTENTION_MATRIX_SHADER_SOURCE, names[2], 4, 128)?,
         ];
+        #[cfg(feature = "bench-internals")]
+        let split = scratch
+            .as_ref()
+            .map(|raw| SplitPrefill::new(&device, raw, kv == "f16"))
+            .transpose()?;
         let encode = |values: &[f32]| -> Vec<u8> {
             if kv == "f16" {
                 let halves = values.iter().map(|&x| half_bits(x));
@@ -213,25 +256,49 @@ fn run() -> Result<(), String> {
                     }
                 }
 
-                let dispatch = |kernel: &Kernel, count: usize| -> Result<f64, String> {
+                let dispatch = |trial: Trial<'_>, count: usize| -> Result<f64, String> {
                     let command = queue.new_command_buffer();
                     let encoder = command.new_compute_command_encoder();
-                    encoder.set_compute_pipeline_state(&kernel.pipeline);
-                    encoder.set_buffer(0, Some(&q_buffer), 0);
-                    encoder.set_buffer(3, Some(&out), 0);
-                    let shape = [
-                        history, rows, keys, HEAD_DIM, Q_HEADS, KV_HEADS, Q_DIM, KV_DIM,
-                    ];
-                    for (slot, value) in shape.into_iter().enumerate() {
-                        let value = value as u32;
-                        encoder.set_bytes(4 + slot as u64, 4, std::ptr::from_ref(&value).cast());
-                    }
-                    encoder.set_bytes(12, 4, std::ptr::from_ref(&SCALE).cast());
-                    let grid = MTLSize::new(KV_HEADS as u64, rows.div_ceil(kernel.rows) as u64, 1);
-                    for [k, v] in layers.iter().cycle().take(count) {
-                        encoder.set_buffer(1, Some(k), 0);
-                        encoder.set_buffer(2, Some(v), 0);
-                        encoder.dispatch_thread_groups(grid, MTLSize::new(kernel.threads, 1, 1));
+                    match trial {
+                        Trial::Baseline(kernel) => {
+                            encoder.set_compute_pipeline_state(&kernel.pipeline);
+                            encoder.set_buffer(0, Some(&q_buffer), 0);
+                            encoder.set_buffer(3, Some(&out), 0);
+                            let shape = [
+                                history, rows, keys, HEAD_DIM, Q_HEADS, KV_HEADS, Q_DIM, KV_DIM,
+                            ];
+                            for (slot, value) in shape.into_iter().enumerate() {
+                                let value = value as u32;
+                                encoder.set_bytes(
+                                    4 + slot as u64,
+                                    4,
+                                    std::ptr::from_ref(&value).cast(),
+                                );
+                            }
+                            encoder.set_bytes(12, 4, std::ptr::from_ref(&SCALE).cast());
+                            let grid =
+                                MTLSize::new(KV_HEADS as u64, rows.div_ceil(kernel.rows) as u64, 1);
+                            for [k, v] in layers.iter().cycle().take(count) {
+                                encoder.set_buffer(1, Some(k), 0);
+                                encoder.set_buffer(2, Some(v), 0);
+                                encoder.dispatch_thread_groups(
+                                    grid,
+                                    MTLSize::new(kernel.threads, 1, 1),
+                                );
+                            }
+                        }
+                        #[cfg(feature = "bench-internals")]
+                        Trial::Split(probe, parts) => {
+                            for [k, v] in layers.iter().cycle().take(count) {
+                                probe.encode(
+                                    encoder,
+                                    [&q_buffer, k, v, &out],
+                                    history,
+                                    rows,
+                                    parts,
+                                )?;
+                            }
+                        }
                     }
                     encoder.end_encoding();
                     let start = Instant::now();
@@ -250,13 +317,39 @@ fn run() -> Result<(), String> {
                         (head, row, reference(head, row, history))
                     })
                     .collect();
-                let fitting: Vec<&Kernel> = kernels.iter().filter(|it| it.rows <= rows).collect();
+                let fitting: Vec<_> = kernels
+                    .iter()
+                    .filter(|it| it.rows <= rows)
+                    .map(Trial::Baseline)
+                    .collect();
+                #[cfg(feature = "bench-internals")]
+                let fitting = {
+                    let mut trials = fitting;
+                    if history == 10_000
+                        && let Some(probe) = &split
+                    {
+                        for &parts in partitions(rows) {
+                            if probe.fits(rows, parts) {
+                                trials.push(Trial::Split(probe, parts));
+                            } else {
+                                let need = scratch_bytes(rows, parts).unwrap_or(usize::MAX);
+                                println!(
+                                    "PREFILL_ATTENTION skip kv={kv} history={history} rows={rows} \
+                                     parts={parts} need={need} available={RAW_BYTES}"
+                                );
+                            }
+                        }
+                    }
+                    trials
+                };
                 let len = (rows + GUARD) * Q_DIM;
                 let mut worst = 0.0_f64;
-                for kernel in &fitting {
+                #[cfg(feature = "bench-internals")]
+                let mut split_errors = String::new();
+                for &trial in &fitting {
                     // SAFETY: shared storage of at least `len` f32, and no command is in flight.
                     unsafe { std::ptr::write_bytes(out.contents().cast::<u8>(), 0x7f, len * 4) };
-                    dispatch(kernel, 1)?;
+                    dispatch(trial, 1)?;
                     // SAFETY: as above; the command that wrote the buffer has completed.
                     let got =
                         unsafe { std::slice::from_raw_parts(out.contents().cast::<f32>(), len) };
@@ -272,11 +365,19 @@ fn run() -> Result<(), String> {
                         }
                     }
                     worst = worst.max(error);
-                    if holes + writes > 0 || error > ERROR_LIMIT {
+                    let (name, limit) = match trial {
+                        Trial::Baseline(kernel) => (kernel.name.to_owned(), ERROR_LIMIT),
+                        #[cfg(feature = "bench-internals")]
+                        Trial::Split(_, parts) => {
+                            split_errors += &format!(" split_{parts}_error={error:.6e}");
+                            (trial.label(), 2e-6)
+                        }
+                    };
+                    if holes + writes > 0 || error > limit {
                         faults += 1;
                         println!(
-                            "PREFILL_ATTENTION fault kernel={} rows={rows} history={history}                              holes={holes} writes={writes} error={error:.2e}",
-                            kernel.name
+                            "PREFILL_ATTENTION fault kernel={name} rows={rows} history={history} \
+                             holes={holes} writes={writes} error={error:.2e}"
                         );
                     }
                 }
@@ -294,10 +395,12 @@ fn run() -> Result<(), String> {
                     }
                 }
                 let mut line = format!("PREFILL_ATTENTION kv={kv} history={history} rows={rows}");
-                for (kernel, times) in fitting.iter().zip(&mut times) {
-                    let label = ["", "batched", "matrix_2", "", "matrix_4"][kernel.rows];
+                for (trial, times) in fitting.iter().zip(&mut times) {
+                    let label = trial.label();
                     line += &format!(" {label}_ms={:.4}", median(times));
                 }
+                #[cfg(feature = "bench-internals")]
+                line.push_str(&split_errors);
                 println!("{line} error={worst:.2e}");
             }
         }

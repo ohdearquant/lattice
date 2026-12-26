@@ -25,6 +25,9 @@ kernel void prefill_attention_matrix(
     device float* out            [[buffer(3)]],
     constant uint& base_pos      [[buffer(4)]],
     constant uint& num_tokens    [[buffer(5)]],
+#ifdef LATTICE_SPLIT_PREFILL
+    constant uint& parts         [[buffer(6)]],
+#endif
     constant uint& head_dim      [[buffer(7)]],
     constant uint& num_q_heads   [[buffer(8)]],
     constant uint& num_kv_heads  [[buffer(9)]],
@@ -56,7 +59,20 @@ kernel void prefill_attention_matrix(
     const uint own_row = gid.y * ROWS;
     const uint first   = min(own_row, num_tokens - ROWS);
     const uint full    = (base_pos + first) / TILE * TILE;
+#ifdef LATTICE_SPLIT_PREFILL
+    // Only the last partition owns the ragged causal tail. All earlier ranges
+    // consist of complete tiles common to every row, including a shifted block.
+    const uint tiles = full / TILE;
+    const uint begin = (tiles * gid.z / parts) * TILE;
+    const uint end = (tiles * (gid.z + 1) / parts) * TILE;
+    const bool last = gid.z + 1 == parts;
+    const uint tail = last ? base_pos + first + ROWS - full : 0;
+    const uint stride = HEAD_DIM + 2;
+    const uint head0 = gid.x * HEADS;
+    const uint plane = gid.z * num_tokens;
+#else
     const uint tail    = base_pos + first + ROWS - full;
+#endif
     device const float* q_sg = q + first * q_dim + gid.x * HEADS * HEAD_DIM + sg * SG_DIM;
     device const T* k_sg = k_cache + gid.x * HEAD_DIM + sg * SG_DIM;
     device const T* v_sg = v_cache + gid.x * HEAD_DIM + sg * SG_DIM;
@@ -65,7 +81,9 @@ kernel void prefill_attention_matrix(
     threadgroup float part[NSG][SLOTS][TAIL];
     threadgroup float prob[SLOTS][TAIL];
     threadgroup float diag[SLOT_MATS][8][8];
+#ifndef LATTICE_SPLIT_PREFILL
     threadgroup float total[SLOTS];
+#endif
     threadgroup float (&stage)[SLOTS][TAIL] = part[sg];
 
     // In the tiles LANES lanes share a slot, each with KEYS of the 32 keys.
@@ -100,7 +118,11 @@ kernel void prefill_attention_matrix(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint o = 0; o < OWN; o++) {
             const uint at = sg * OWN + o;
+#ifdef LATTICE_SPLIT_PREFILL
+            const uint visible = last ? base_pos + first + at / HEADS + 1 - full : 0;
+#else
             const uint visible = base_pos + first + at / HEADS + 1 - full;
+#endif
             float s[2] = {-INFINITY, -INFINITY};
             for (uint i = 0; i < 2; i++) {
                 const uint t = lane + i * SIMD_W;
@@ -160,7 +182,11 @@ kernel void prefill_attention_matrix(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+#ifdef LATTICE_SPLIT_PREFILL
+    for (uint tile = begin; tile < end; tile += TILE) {
+#else
     for (uint tile = 0; tile < full; tile += TILE) {
+#endif
         device const T* k_t = k_sg + tile * kv_dim;
         device const T* v_t = v_sg + tile * kv_dim;
         {
@@ -263,7 +289,17 @@ kernel void prefill_attention_matrix(
         }
     }
 
+#ifdef LATTICE_SPLIT_PREFILL
+    // Decode's [partition][flattened query head][maximum, denominator, numerator].
+    const uint row = first + slot / HEADS;
+    if (lane % LANES == 0 && row >= own_row) {
+        const uint offset = ((plane + row) * num_q_heads + head0 + slot % HEADS) * stride;
+        out[offset] = row_max;
+        out[offset + 1] = row_sum;
+    }
+#else
     if (lane % LANES == 0) total[slot] = row_sum;
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma clang loop unroll(full)
     for (uint j = 0; j < PER_LANE; j++) {
@@ -278,13 +314,57 @@ kernel void prefill_attention_matrix(
             const uint r = first + s / HEADS;
             if (r >= own_row) {
                 const uint head = gid.x * HEADS + s % HEADS;
+#ifdef LATTICE_SPLIT_PREFILL
+                const uint offset = ((plane + r) * num_q_heads + head) * stride;
+                // Poison the undefined numerator of an empty partition in this experiment.
+                out[offset + 2 + sg * SG_DIM + lane + j * SIMD_W] =
+                    begin == end && !last ? as_type<float>(0x7fc00000u) : stage[s][lane];
+#else
                 const uint at = r * q_dim + head * HEAD_DIM + sg * SG_DIM + lane + j * SIMD_W;
                 out[at] = total[s] > 0.0f ? stage[s][lane] / total[s] : 0.0f;
+#endif
             }
         }
     }
 }
 
+#ifdef LATTICE_SPLIT_PREFILL
+#define PREFILL_ATTENTION_SPLIT(NAME, T) \
+    template [[host_name(NAME)]] kernel void prefill_attention_matrix<T, 4>( \
+        device const float*, device const T*, device const T*, device float*, constant uint&, constant uint&, \
+        constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, constant float&, \
+        uint3, uint, uint);
+PREFILL_ATTENTION_SPLIT("prefill_attention_split_4", float)
+PREFILL_ATTENTION_SPLIT("prefill_attention_split_4_f16", half)
+
+// One output dimension per thread. As in flash decode, rescale both the
+// numerator and denominator whenever the running maximum changes.
+kernel void prefill_attention_split_merge(
+    device const float* partials [[buffer(0)]],
+    device float* out            [[buffer(1)]],
+    constant uint& heads         [[buffer(2)]],
+    constant uint& parts         [[buffer(3)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint d    [[thread_position_in_threadgroup]])
+{
+    constexpr uint DIM = 256;
+    float m = -INFINITY, den = 0.0f, acc = 0.0f;
+    for (uint p = 0; p < parts; p++) {
+        const uint offset = (p * heads + head) * (DIM + 2);
+        const float sum = partials[offset + 1];
+        // An empty partition has no meaningful maximum or accumulator.
+        if (!(sum > 0.0f)) continue;
+        const float local_max = partials[offset];
+        const float next_max = max(m, local_max);
+        const float keep = den > 0.0f ? exp(m - next_max) : 0.0f;
+        const float add = exp(local_max - next_max);
+        den = keep * den + add * sum;
+        acc = keep * acc + add * partials[offset + 2 + d];
+        m = next_max;
+    }
+    out[head * DIM + d] = den > 0.0f ? acc / den : 0.0f;
+}
+#else
 #define PREFILL_ATTENTION_MATRIX(NAME, T, ROWS) \
     template [[host_name(NAME)]] kernel void prefill_attention_matrix<T, ROWS>( \
         device const float*, device const T*, device const T*, device float*, constant uint&, constant uint&, \
@@ -294,3 +374,4 @@ PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_2", float, 2)
 PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_4", float, 4)
 PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_2_f16", half, 2)
 PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_4_f16", half, 4)
+#endif

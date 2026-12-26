@@ -138,7 +138,25 @@ fn assert_matches_reference(
     cmd: &metal::CommandBufferRef,
     kernel: &Kernel<'_>,
     case: &Case,
+    inputs: [&[f32]; 3],
+) {
+    compare_output(
+        device,
+        kernel.name,
+        kernel.kv_f16,
+        case,
+        inputs,
+        |buffers| run_kernel(cmd, kernel, case, buffers),
+    );
+}
+
+fn compare_output(
+    device: &Device,
+    name: &str,
+    half_cache: bool,
+    case: &Case,
     [q, k, v]: [&[f32]; 3],
+    dispatch: impl FnOnce([&Buffer; 4]),
 ) {
     let &Case {
         head_dim,
@@ -147,16 +165,15 @@ fn assert_matches_reference(
         rows,
         total,
     } = case;
-    let name = kernel.name;
     let half = |xs: &[f32]| -> Vec<f32> {
-        if kernel.kv_f16 {
+        if half_cache {
             xs.iter().map(|&x| f16_to_f32(f32_to_f16(x))).collect()
         } else {
             xs.to_vec()
         }
     };
     let want = reference([q, &half(k), &half(v)], head_dim, group, base, total);
-    let upload = if kernel.kv_f16 {
+    let upload = if half_cache {
         make_buffer_f16
     } else {
         make_buffer
@@ -168,7 +185,7 @@ fn assert_matches_reference(
         upload(device, v, "v"),
     ];
     let [q_buffer, k_buffer, v_buffer] = &inputs;
-    run_kernel(cmd, kernel, case, [q_buffer, k_buffer, v_buffer, &out]);
+    dispatch([q_buffer, k_buffer, v_buffer, &out]);
 
     let got = read_f32(&out, q.len() + GUARD);
     assert!(
@@ -274,6 +291,11 @@ fn matrix_attention_matches_the_reference() {
         return;
     };
     if !device.supports_family(metal::MTLGPUFamily::Apple7) {
+        #[cfg(feature = "bench-internals")]
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "split attention tests require Apple7 or newer"
+        );
         return;
     }
     let library = device
@@ -340,6 +362,83 @@ fn matrix_attention_matches_the_reference() {
                 };
                 let cmd = queue.new_command_buffer();
                 assert_matches_reference(&device, cmd, &kernel, &case, [&q, &k, &v]);
+            }
+        }
+    }
+
+    #[cfg(feature = "bench-internals")]
+    {
+        use super::super::bench_support::split_prefill::{
+            RAW_BYTES, SplitPrefill, partitions, scratch_bytes,
+        };
+        let (mut cfg, weights) = tiny_chunked_prefill_fixture();
+        cfg.max_position_embeddings = 512;
+        let state = MetalQwen35State::new(&weights, &cfg, 512).expect("GDN scratch");
+        let raw = &state.session.activations.gdn_chunk.raw_out;
+        assert_eq!(raw.length(), RAW_BYTES as u64);
+        let device = &state.engine.device;
+        let q_dim = KV_HEADS * GROUP * HEAD_DIM;
+        let kv_dim = KV_HEADS * HEAD_DIM;
+        for half in [false, true] {
+            let probe = SplitPrefill::new(device, raw, half).expect("split pipelines");
+            assert!(!probe.fits(64, 8));
+            assert!(!probe.fits(128, 2));
+            let spikes = [32_usize, 288, 480, 513].map(|at| (512, 4, 4, Some(at)));
+            // Empty early partitions, a shifted final block and a 35-key tail.
+            let edges = [(0, 4, 16), (31, 5, 2), (511, 13, 6), (10_000, 4, 16)]
+                .map(|(base, rows, parts)| (base, rows, parts, None));
+            let grid = [4, 12, 16, 60, 64].into_iter().flat_map(|rows| {
+                partitions(rows)
+                    .iter()
+                    .map(move |&parts| (543, rows, parts, None))
+            });
+            for (base, rows, parts, hot) in spikes.into_iter().chain(edges).chain(grid) {
+                let total = base + rows;
+                let mut q = data(rows * q_dim, 4.0);
+                let mut k = data(total * kv_dim, 1.0);
+                let mut v = data(k.len(), 1.0);
+                if let Some(at) = hot {
+                    // Gaps of 128 and 8 from the other keys. A hot key at base+1
+                    // must not contribute to the first row's numerator or denominator.
+                    q.fill(16.0);
+                    q[q_dim..2 * q_dim].fill(1.0);
+                    k.fill(0.0);
+                    k[at * kv_dim..(at + 1) * kv_dim].fill(0.5);
+                    v.fill(0.25);
+                    v[at * kv_dim..(at + 1) * kv_dim].fill(-1.0);
+                }
+                for cache in [&mut k, &mut v] {
+                    cache.resize((total + POISON) * kv_dim, f32::NAN);
+                }
+                let case = Case {
+                    head_dim: HEAD_DIM,
+                    group: GROUP,
+                    base,
+                    rows,
+                    total,
+                };
+                let label = format!("split_{parts} half={half} hot={hot:?}");
+                let used = scratch_bytes(rows, parts).expect("split layout") / 4;
+                assert!(used + GUARD <= RAW_BYTES / 4);
+                let guard = || {
+                    read_f32(raw, used + GUARD)[used..]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                let previous = guard();
+                let cmd = state.engine.queue.new_command_buffer();
+                compare_output(device, &label, half, &case, [&q, &k, &v], |buffers| {
+                    let enc = cmd.new_compute_command_encoder();
+                    probe
+                        .encode(enc, buffers, base, rows, parts)
+                        .expect("split dispatch");
+                    enc.end_encoding();
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    assert_eq!(cmd.status(), metal::MTLCommandBufferStatus::Completed);
+                });
+                assert!(guard() == previous, "{label} wrote past its scratch");
             }
         }
     }
