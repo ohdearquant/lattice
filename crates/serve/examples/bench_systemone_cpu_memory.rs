@@ -339,12 +339,34 @@ fn main() -> Result<()> {
 fn synthetic_cases_preserve_full_lengths_and_the_shared_prefix() {
     use lattice_inference::model::qwen35::shared_scoring_prefix_len;
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Shape {
+        rows: usize,
+        shortest: usize,
+        longest: usize,
+        tokens: usize,
+        shared_prefix: usize,
+    }
+    let suffix = Shape {
+        rows: 32,
+        shortest: 719,
+        longest: 7004,
+        tokens: 35584,
+        shared_prefix: 538,
+    };
+    let prefix = Shape {
+        rows: 17,
+        shortest: 6395,
+        longest: 6414,
+        tokens: 108827,
+        shared_prefix: 6331,
+    };
     for (name, primer, expected) in [
-        ("suffix", 912, (32, 719, 7004, 35584, 538)),
-        ("suffix-large", 4863, (32, 719, 7004, 35584, 538)),
-        ("suffix-cold", 0, (32, 719, 7004, 35584, 538)),
-        ("prefix", 1880, (17, 6395, 6414, 108827, 6331)),
-        ("prefix-cold", 0, (17, 6395, 6414, 108827, 6331)),
+        ("suffix", 912, suffix),
+        ("suffix-large", 4863, suffix),
+        ("suffix-cold", 0, suffix),
+        ("prefix", 1880, prefix),
+        ("prefix-cold", 0, prefix),
     ] {
         let case = Replay::parse(name).unwrap();
         assert_eq!(case.primer, primer);
@@ -354,13 +376,13 @@ fn synthetic_cases_preserve_full_lengths_and_the_shared_prefix() {
             .map(|r| (r.ids.as_slice(), r.labels.as_slice()))
             .collect();
         let lens = rows.iter().map(|r| r.ids.len());
-        let shape = (
-            rows.len(),
-            lens.clone().min().unwrap(),
-            lens.clone().max().unwrap(),
-            lens.sum::<usize>(),
-            shared_scoring_prefix_len(&pairs),
-        );
+        let shape = Shape {
+            rows: rows.len(),
+            shortest: lens.clone().min().unwrap(),
+            longest: lens.clone().max().unwrap(),
+            tokens: lens.sum(),
+            shared_prefix: shared_scoring_prefix_len(&pairs),
+        };
         assert_eq!(shape, expected, "{name}");
     }
     assert!(Replay::parse("").is_err());
