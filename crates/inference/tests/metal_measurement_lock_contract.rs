@@ -598,6 +598,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/checkpoint_refusals.rs::gemm_q8_short_matches_tiled_bits_at_both_offsets",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/checkpoint_refusals.rs::lora_gemv_kernel_matches_cpu_reference",
     ),
     (

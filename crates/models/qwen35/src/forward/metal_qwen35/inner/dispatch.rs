@@ -126,6 +126,7 @@ impl MetalQwen35State {
         x: &Buffer,
         x_offset: u64, // byte offset into x
         qw: &Q4WeightBuf,
+        wq_offset: u64,
         y: &Buffer,
         y_offset: u64, // byte offset into y
         m: u32,
@@ -143,7 +144,7 @@ impl MetalQwen35State {
             // GEMV decode path (M=1)
             enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q8);
             enc.set_buffer(0, Some(x), x_offset);
-            enc.set_buffer(1, Some(&qw.buffer), 0);
+            enc.set_buffer(1, Some(&qw.buffer), wq_offset);
             enc.set_buffer(2, Some(y), y_offset);
             enc.set_bytes(3, 4, &n as *const u32 as *const _);
             enc.set_bytes(4, 4, &k as *const u32 as *const _);
@@ -151,11 +152,11 @@ impl MetalQwen35State {
                 MTLSize::new(n.div_ceil(2) as u64, 1, 1),
                 MTLSize::new(32, 4, 1),
             );
-        } else if let Some(tiled) = self.engine.pipelines.gemm_q8_tiled.as_ref() {
-            // Tiled simdgroup-matrix GEMM (Apple7+, BM=64 × BN=32).
+        } else if let Some(tiled) = self.engine.pipelines.q8_for_rows(m) {
+            // A short tile covers all m rows in the same one-group grid as BM=64.
             // Buffer bindings: buf(0)=QW, buf(1)=X, buf(2)=Y.
             enc.set_compute_pipeline_state(tiled);
-            enc.set_buffer(0, Some(&qw.buffer), 0);
+            enc.set_buffer(0, Some(&qw.buffer), wq_offset);
             enc.set_buffer(1, Some(x), x_offset);
             enc.set_buffer(2, Some(y), y_offset);
             enc.set_bytes(3, 4, &m as *const u32 as *const _);
@@ -169,7 +170,7 @@ impl MetalQwen35State {
             // Naive fallback GEMM. Buffer bindings: buf(0)=X, buf(1)=QW, buf(2)=Y.
             enc.set_compute_pipeline_state(&self.engine.pipelines.gemm_q8);
             enc.set_buffer(0, Some(x), x_offset);
-            enc.set_buffer(1, Some(&qw.buffer), 0);
+            enc.set_buffer(1, Some(&qw.buffer), wq_offset);
             enc.set_buffer(2, Some(y), y_offset);
             enc.set_bytes(3, 4, &m as *const u32 as *const _);
             enc.set_bytes(4, 4, &n as *const u32 as *const _);
@@ -553,7 +554,9 @@ impl MetalQwen35State {
         k: u32,
     ) {
         match self.engine.quant_format {
-            QuantFormat::Q8_0 => self.dispatch_gemm_q8(enc, x, x_offset, qw, y, y_offset, m, n, k),
+            QuantFormat::Q8_0 => {
+                self.dispatch_gemm_q8(enc, x, x_offset, qw, 0, y, y_offset, m, n, k)
+            }
             QuantFormat::Q4_0 => self.dispatch_gemm_q4(enc, x, x_offset, qw, y, y_offset, m, n, k),
         }
     }
@@ -988,12 +991,12 @@ impl MetalQwen35State {
         k: u32,
     ) {
         match self.engine.quant_format {
-            QuantFormat::Q8_0 => self.dispatch_gemm_q8_at(
+            QuantFormat::Q8_0 => self.dispatch_gemm_q8(
                 enc,
                 x,
                 x_offset,
                 qw,
-                qw_extra_offset,
+                qw.payload_offset + qw_extra_offset,
                 y,
                 y_offset,
                 m,
@@ -1012,67 +1015,6 @@ impl MetalQwen35State {
                 n,
                 k,
             ),
-        }
-    }
-
-    fn dispatch_gemm_q8_at(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        x: &Buffer,
-        x_offset: u64,
-        qw: &Q4WeightBuf,
-        qw_extra_offset: u64,
-        y: &Buffer,
-        y_offset: u64,
-        m: u32,
-        n: u32,
-        k: u32,
-    ) {
-        let wq_offset = qw.payload_offset + qw_extra_offset;
-        if m == 0 || n == 0 {
-            return;
-        }
-        assert!(
-            k > 0 && k.is_multiple_of(32),
-            "dispatch_gemm_q8_at requires K non-zero and divisible by 32, got {k}"
-        );
-        if m <= 1 {
-            enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q8);
-            enc.set_buffer(0, Some(x), x_offset);
-            enc.set_buffer(1, Some(&qw.buffer), wq_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &n as *const u32 as *const _);
-            enc.set_bytes(4, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(2) as u64, 1, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        } else if let Some(tiled) = self.engine.pipelines.gemm_q8_tiled.as_ref() {
-            // Tiled path: buf(0)=QW (with offset), buf(1)=X, buf(2)=Y.
-            enc.set_compute_pipeline_state(tiled);
-            enc.set_buffer(0, Some(&qw.buffer), wq_offset);
-            enc.set_buffer(1, Some(x), x_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(32) as u64, m.div_ceil(64) as u64, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        } else {
-            // Naive fallback. Buffer bindings: buf(0)=X, buf(1)=QW, buf(2)=Y.
-            enc.set_compute_pipeline_state(&self.engine.pipelines.gemm_q8);
-            enc.set_buffer(0, Some(x), x_offset);
-            enc.set_buffer(1, Some(&qw.buffer), wq_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(2) as u64, m.div_ceil(4) as u64, 1),
-                MTLSize::new(32, 4, 1),
-            );
         }
     }
 

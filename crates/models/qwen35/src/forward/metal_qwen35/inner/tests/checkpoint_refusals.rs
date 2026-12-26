@@ -694,65 +694,16 @@ fn forced_non_apple7_q4_gemm_fallback_dispatches_and_matches_reference() {
     );
 }
 
-// ── Q8 GEMM numeric differential gate ────────────────────────────────
-// Mirrors the Q4 differential test above, but for the Q8_0 tiled kernel
-// (`gemm_q8_tiled`, PR #271 follow-up).  Q8_0 blocks are 34 bytes:
-// 2-byte f16 scale (LE) + 32 int8 values.  The tiled kernel stores
-// activations and dequantized weights as half in threadgroup memory while
-// keeping accumulators in f32.  Q8 quantization error is lower than Q4,
-// so all bounds are the same (a subtest that Q8 ≤ Q4 on precision).
-
-/// Helper: decode a Q8_0 scale word (little-endian f16) to f32.
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    // IEEE 754-2008 half to single conversion.
-    let sign = ((bits >> 15) as u32) << 31;
-    let exp = ((bits >> 10) & 0x1f) as i32;
-    let frac = (bits & 0x3ff) as u32;
-    if exp == 31 {
-        // Inf or NaN
-        return f32::from_bits(sign | 0x7f80_0000 | (frac << 13));
-    }
-    if exp == 0 {
-        // Zero or denormalized half
-        if frac == 0 {
-            return f32::from_bits(sign);
-        }
-        // Denorm half: value = (-1)^sign * 2^(-14) * (frac / 1024)
-        // Find the leading 1 bit of frac (10-bit mantissa stored in low bits of frac).
-        // frac is nonzero, in range 1..1023 stored in a u32.
-        // leading_zeros counts from bit 31 down; the highest bit of frac is at most bit 9.
-        let lz = frac.leading_zeros(); // ≥ 22 since frac < 1024
-        let shift = lz - 22; // how many extra shifts to normalize (0..9)
-        // After left-shift by (shift+1) the implicit 1 is gone; the remaining bits form
-        // the f32 mantissa (22 bits from 23..1).
-        let frac32 = (frac << (shift + 1)) & 0x007f_ffff;
-        // Unbiased exp for denorm half is -14; further adjusted by normalization shift.
-        // f32 exponent = -14 - shift + 127 (biased).
-        let exp32 = (127i32 - 14 - shift as i32) as u32;
-        return f32::from_bits(sign | (exp32 << 23) | frac32);
-    }
-    // Normal half: exp32 = exp16 - 15 + 127
-    let exp32 = (exp - 15 + 127) as u32;
-    f32::from_bits(sign | (exp32 << 23) | (frac << 13))
-}
-
-/// Build a Q8_0 weight buffer and f32 reference for shape [N, K].
-/// Uses a deterministic LCG; calls `quantize_row_q8_0` row-by-row —
-/// matching the kernel index formula `QW[col * (K/32 * 34) + ib * 34]`.
-fn make_q8_weight_ref(
-    device: &Device,
-    seed: u64,
-    n: usize, // output dim
-    k: usize, // input dim — must be divisible by 32
-) -> (Buffer, Vec<f32>) {
-    let (packed_bytes, deq_weights) = make_q8_weight_bytes(seed, n, k);
+// Q8_0 stores a little-endian half scale and 32 signed bytes. Both
+// tiled paths widen the scale and keep operands and accumulators in f32.
+fn q8_test_buffer(device: &Device, bytes: &[u8]) -> Q4WeightBuf {
     let buf = device.new_buffer_with_data(
-        packed_bytes.as_ptr() as *const _,
-        packed_bytes.len() as u64,
+        bytes.as_ptr().cast(),
+        bytes.len() as u64,
         MTLResourceOptions::StorageModeShared,
     );
     buf.set_label("test_qw_q8");
-    (buf, deq_weights)
+    Q4WeightBuf::from_buffer(buf)
 }
 
 /// Deterministic packed Q8_0 rows and their f32 dequantization reference.
@@ -772,8 +723,7 @@ pub(super) fn make_q8_weight_bytes(seed: u64, n: usize, k: usize) -> (Vec<u8>, V
         let row_packed = quantize_row_q8_0(row).unwrap();
         // Dequantize for CPU reference: each 34-byte block has f16 scale + 32 i8 values.
         for block in row_packed.chunks_exact(34) {
-            let scale_bits = (block[0] as u16) | ((block[1] as u16) << 8);
-            let scale = f16_bits_to_f32(scale_bits);
+            let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             for &byte in &block[2..34] {
                 deq_weights.push((byte as i8) as f32 * scale);
             }
@@ -783,41 +733,153 @@ pub(super) fn make_q8_weight_bytes(seed: u64, n: usize, k: usize) -> (Vec<u8>, V
     (packed_bytes, deq_weights)
 }
 
-/// Helper used by Q8 differential tests: dispatch a single GEMM kernel.
-/// `is_tiled` selects buffer binding order:
-///   tiled: buf(0)=QW, buf(1)=X, buf(2)=Y
-///   naive: buf(0)=X,  buf(1)=QW, buf(2)=Y
+// Bind the original pipelines directly, independently of the short-row selector.
 fn run_gemm_q8_kernel(
-    queue: &CommandQueue,
-    pipeline: &ComputePipelineState,
-    qw_buf: &Buffer,
-    x_buf: &Buffer,
-    y_buf: &Buffer,
-    m: u32,
-    n: u32,
-    k: u32,
-    tg_x: u64,
-    tg_y: u64,
-    is_tiled: bool,
-) {
-    let cmd = queue.new_command_buffer();
+    state: &MetalQwen35State,
+    qw: &Q4WeightBuf,
+    x: &Buffer,
+    (m, n, k): (usize, usize, usize),
+    tiled: bool,
+) -> Vec<f32> {
+    use super::rms_reduce_854_parity::{f32_buf, read_f32};
+    let p = &state.engine.pipelines;
+    let (pipeline, a, b, bm, bn) = if tiled {
+        (
+            p.gemm_q8_tiled
+                .as_ref()
+                .expect("original Q8 tiled on Apple7+"),
+            &qw.buffer,
+            x,
+            64,
+            32,
+        )
+    } else {
+        (&p.gemm_q8, x, &qw.buffer, 4, 2)
+    };
+    let y = f32_buf(&state.engine.device, &vec![f32::INFINITY; m * n]);
+    let cmd = state.engine.queue.new_command_buffer();
     let enc = cmd.new_compute_command_encoder();
     enc.set_compute_pipeline_state(pipeline);
-    if is_tiled {
-        enc.set_buffer(0, Some(qw_buf), 0);
-        enc.set_buffer(1, Some(x_buf), 0);
-    } else {
-        enc.set_buffer(0, Some(x_buf), 0);
-        enc.set_buffer(1, Some(qw_buf), 0);
-    }
-    enc.set_buffer(2, Some(y_buf), 0);
-    enc.set_bytes(3, 4, &m as *const u32 as *const _);
-    enc.set_bytes(4, 4, &n as *const u32 as *const _);
-    enc.set_bytes(5, 4, &k as *const u32 as *const _);
-    enc.dispatch_thread_groups(MTLSize::new(tg_x, tg_y, 1), MTLSize::new(32, 4, 1));
+    enc.set_buffer(0, Some(a), 0);
+    enc.set_buffer(1, Some(b), 0);
+    enc.set_buffer(2, Some(&y), 0);
+    let (mm, nn, kk) = (m as u32, n as u32, k as u32);
+    enc.set_bytes(3, 4, &mm as *const u32 as *const _);
+    enc.set_bytes(4, 4, &nn as *const u32 as *const _);
+    enc.set_bytes(5, 4, &kk as *const u32 as *const _);
+    let grid = MTLSize::new(n.div_ceil(bn) as u64, m.div_ceil(bm) as u64, 1);
+    enc.dispatch_thread_groups(grid, MTLSize::new(32, 4, 1));
     enc.end_encoding();
     cmd.commit();
     cmd.wait_until_completed();
+    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+    let out = read_f32(&y, m * n);
+    assert!(out.iter().all(|v| v.is_finite()));
+    out
+}
+
+#[test]
+fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
+    use super::rms_reduce_854_parity::{f32_buf, read_f32};
+    let _gpu_guard = gpu_test_lock();
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    if !device.supports_family(MTLGPUFamily::Apple7) {
+        return;
+    }
+    let (cfg, weights) = tiny_metal_qwen35_fixture();
+    let mut state =
+        MetalQwen35State::new(&weights, &cfg, 4).expect("tiny MetalQwen35State fixture");
+    // Use only the explicit packed weights below even under a Q4 environment override.
+    state.engine.quant_format = QuantFormat::Q8_0;
+    let p = &state.engine.pipelines;
+    let tiles = p
+        .gemm_q8_short
+        .as_ref()
+        .expect("all three short Q8 tiles on Apple7+");
+    let queue = &state.engine.queue;
+    let mut cases = 0;
+    let mut check = |n: usize, k: usize, rows: std::ops::RangeInclusive<usize>| {
+        let (mut packed, _) = make_q8_weight_bytes(0x9876_ABCD + n as u64, n, k);
+        if n == 43 {
+            // Include scales the quantizer rarely emits and both signed extremes.
+            for (block, bits) in packed
+                .chunks_exact_mut(34)
+                .zip([1u16, 0x8000, 0x3c00, 0x8400])
+            {
+                block[..2].copy_from_slice(&bits.to_le_bytes());
+                block[2..4].copy_from_slice(&[128, 127]);
+            }
+        }
+        let plain = q8_test_buffer(&device, &packed);
+        let mut padded = vec![0x55; 32];
+        padded.extend_from_slice(&packed);
+        let mut offset = q8_test_buffer(&device, &padded);
+        offset.payload_offset = 16;
+        let xs: Vec<_> = (0..32 * k + 8)
+            .map(|i| ((i * 79 + i / 53) % 293) as f32 / 147.0 - 1.0)
+            .collect();
+        let x = f32_buf(&device, &xs[8..]);
+        let x_at = f32_buf(&device, &xs);
+        for m in rows {
+            let (mm, nn, kk) = (m as u32, n as u32, k as u32);
+            let tile = (m.next_power_of_two().max(8).ilog2() - 3) as usize;
+            assert!(
+                std::ptr::eq(p.q8_for_rows(mm).unwrap(), &tiles[tile]),
+                "m={m}"
+            );
+            let blank = vec![f32::INFINITY; 8 + 32 * n + 32];
+            let expected = run_gemm_q8_kernel(&state, &plain, &x, (m, n, k), true);
+
+            let a = f32_buf(&device, &blank);
+            let b = f32_buf(&device, &blank);
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            state.dispatch_gemm(enc, &x, 0, &plain, &a, 32, mm, nn, kk);
+            state.dispatch_gemm_at(enc, &x_at, 32, &offset, 16, &b, 32, mm, nn, kk);
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+            for (path, buffer) in [("plain", &a), ("offset", &b)] {
+                let got = read_f32(buffer, blank.len());
+                assert_eq!(&got[..8], &blank[..8]);
+                assert_eq!(&got[8 + m * n..], &blank[8 + m * n..]);
+                for (i, v) in expected.iter().enumerate() {
+                    assert_eq!(
+                        got[8 + i].to_bits(),
+                        v.to_bits(),
+                        "{path} m={m} n={n} k={k} i={i}"
+                    );
+                }
+            }
+            cases += 1;
+        }
+    };
+    for (n, k) in [
+        (1, 32),
+        (7, 64),
+        (8, 96),
+        (10, 32),
+        (31, 96),
+        (32, 64),
+        (33, 32),
+        (43, 96),
+        (64, 64),
+        (65, 96),
+    ] {
+        check(n, k, 2..=32);
+    }
+    for (n, k, m) in [
+        (6144, 1024, 4),
+        (3584, 1024, 9),
+        (1024, 3584, 17),
+        (1024, 1024, 32),
+    ] {
+        check(n, k, m..=m);
+    }
+    eprintln!("[q8 short tiles] {cases} shapes, plain and offset bit-exact");
 }
 
 #[test]
@@ -849,15 +911,6 @@ fn gemm_q8_tiled_vs_naive_numeric_differential() {
     }
     let (cfg, weights) = tiny_metal_qwen35_fixture();
     let state = MetalQwen35State::new(&weights, &cfg, 4).expect("tiny MetalQwen35State fixture");
-    let tiled_pipeline = state
-        .engine
-        .pipelines
-        .gemm_q8_tiled
-        .as_ref()
-        .expect("gemm_q8_tiled must be present on Apple7+ (else this gate passes vacuously)");
-    let naive_pipeline = &state.engine.pipelines.gemm_q8;
-    let queue = &state.engine.queue;
-
     let mut xrng = 0xBEEF_DEAD_u64;
     let mut next_x = || -> f32 {
         xrng = xrng
@@ -866,152 +919,34 @@ fn gemm_q8_tiled_vs_naive_numeric_differential() {
         ((xrng >> 11) as u32 as f32 / u32::MAX as f32) * 2.0 - 1.0
     };
 
-    // ── Shape A: M=64, N=64, K=64 — exact tile multiples ────────────
-    {
-        let (m, n, k) = (64usize, 64usize, 64usize);
-        let (qw_buf, w_deq) = make_q8_weight_ref(&device, 0xABCD_5678_u64, n, k);
-        let x: Vec<f32> = (0..m * k).map(|_| next_x()).collect();
-        let x_buf = device.new_buffer_with_data(
-            x.as_ptr() as *const _,
-            (x.len() * 4) as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
-
-        // Naive dispatch: buf(0)=X, buf(1)=QW; tg = (ceil(N/2), ceil(M/4), 1)
-        let y_naive_buf =
-            device.new_buffer((m * n * 4) as u64, MTLResourceOptions::StorageModeShared);
-        run_gemm_q8_kernel(
-            queue,
-            naive_pipeline,
-            &qw_buf,
-            &x_buf,
-            &y_naive_buf,
-            m as u32,
-            n as u32,
-            k as u32,
-            n.div_ceil(2) as u64,
-            m.div_ceil(4) as u64,
-            false,
-        );
-
-        // Tiled dispatch: buf(0)=QW, buf(1)=X; tg = (ceil(N/32), ceil(M/64), 1)
-        let y_tiled_buf =
-            device.new_buffer((m * n * 4) as u64, MTLResourceOptions::StorageModeShared);
-        run_gemm_q8_kernel(
-            queue,
-            tiled_pipeline,
-            &qw_buf,
-            &x_buf,
-            &y_tiled_buf,
-            m as u32,
-            n as u32,
-            k as u32,
-            n.div_ceil(32) as u64,
-            m.div_ceil(64) as u64,
-            true,
-        );
-
+    for (shape, m, n, seed) in [('A', 64, 64, 0xABCD_5678_u64), ('B', 72, 48, 0x5EED_1234)] {
+        let k = 64;
+        let (packed, w_deq) = make_q8_weight_bytes(seed, n, k);
+        let qw = q8_test_buffer(&device, &packed);
+        let x: Vec<_> = (0..m * k).map(|_| next_x()).collect();
+        let x_buf = super::rms_reduce_854_parity::f32_buf(&device, &x);
+        let run = |tiled| run_gemm_q8_kernel(&state, &qw, &x_buf, (m, n, k), tiled);
+        let y_naive = run(false);
+        let y_tiled = run(true);
         let y_ref = cpu_matmul_ref(&x, &w_deq, m, n, k);
-        // SAFETY: StorageModeShared, GPU work completed, sizes match allocation.
-        let y_naive: &[f32] =
-            unsafe { std::slice::from_raw_parts(y_naive_buf.contents() as *const f32, m * n) };
-        let y_tiled: &[f32] =
-            unsafe { std::slice::from_raw_parts(y_tiled_buf.contents() as *const f32, m * n) };
-
-        let naive_vs_ref = max_abs_diff(y_naive, &y_ref);
-        let tiled_vs_ref = max_abs_diff(y_tiled, &y_ref);
-        let tiled_vs_naive = max_abs_diff(y_tiled, y_naive);
-
+        let naive_vs_ref = max_abs_diff(&y_naive, &y_ref);
+        let tiled_vs_ref = max_abs_diff(&y_tiled, &y_ref);
+        let tiled_vs_naive = max_abs_diff(&y_tiled, &y_naive);
         eprintln!(
-            "[Q8 shape A 64×64×64] naive_vs_ref={naive_vs_ref:.4e}  \
-                     tiled_vs_ref={tiled_vs_ref:.4e}  tiled_vs_naive={tiled_vs_naive:.4e}"
+            "[Q8 shape {shape} {m}×{n}×{k}] naive_vs_ref={naive_vs_ref:.4e}  \
+             tiled_vs_ref={tiled_vs_ref:.4e}  tiled_vs_naive={tiled_vs_naive:.4e}"
         );
         assert!(
             naive_vs_ref < 1e-3,
-            "[Q8 shape A] naive_vs_ref={naive_vs_ref:.4e} exceeds 1e-3 — \
-                     buffer layout or dequant mismatch"
+            "[Q8 shape {shape}] naive_vs_ref={naive_vs_ref:.4e}"
         );
         assert!(
             tiled_vs_ref < 0.015,
-            "[Q8 shape A] tiled_vs_ref={tiled_vs_ref:.4e} exceeds 0.015 — \
-                     half-tile staging introduced unexpected precision regression"
+            "[Q8 shape {shape}] tiled_vs_ref={tiled_vs_ref:.4e}"
         );
         assert!(
             tiled_vs_naive < 0.012,
-            "[Q8 shape A] tiled_vs_naive={tiled_vs_naive:.4e} exceeds 0.012 — \
-                     tiled and naive kernels are computing different values"
-        );
-    }
-
-    // ── Shape B: M=72, N=48, K=64 — non-multiple of BM/BN ───────────
-    {
-        let (m, n, k) = (72usize, 48usize, 64usize);
-        let (qw_buf, w_deq) = make_q8_weight_ref(&device, 0x5EED_1234_u64, n, k);
-        let x: Vec<f32> = (0..m * k).map(|_| next_x()).collect();
-        let x_buf = device.new_buffer_with_data(
-            x.as_ptr() as *const _,
-            (x.len() * 4) as u64,
-            MTLResourceOptions::StorageModeShared,
-        );
-
-        let y_naive_buf =
-            device.new_buffer((m * n * 4) as u64, MTLResourceOptions::StorageModeShared);
-        run_gemm_q8_kernel(
-            queue,
-            naive_pipeline,
-            &qw_buf,
-            &x_buf,
-            &y_naive_buf,
-            m as u32,
-            n as u32,
-            k as u32,
-            n.div_ceil(2) as u64,
-            m.div_ceil(4) as u64,
-            false,
-        );
-
-        let y_tiled_buf =
-            device.new_buffer((m * n * 4) as u64, MTLResourceOptions::StorageModeShared);
-        run_gemm_q8_kernel(
-            queue,
-            tiled_pipeline,
-            &qw_buf,
-            &x_buf,
-            &y_tiled_buf,
-            m as u32,
-            n as u32,
-            k as u32,
-            n.div_ceil(32) as u64,
-            m.div_ceil(64) as u64,
-            true,
-        );
-
-        let y_ref = cpu_matmul_ref(&x, &w_deq, m, n, k);
-        // SAFETY: same as shape A.
-        let y_naive: &[f32] =
-            unsafe { std::slice::from_raw_parts(y_naive_buf.contents() as *const f32, m * n) };
-        let y_tiled: &[f32] =
-            unsafe { std::slice::from_raw_parts(y_tiled_buf.contents() as *const f32, m * n) };
-
-        let naive_vs_ref = max_abs_diff(y_naive, &y_ref);
-        let tiled_vs_ref = max_abs_diff(y_tiled, &y_ref);
-        let tiled_vs_naive = max_abs_diff(y_tiled, y_naive);
-
-        eprintln!(
-            "[Q8 shape B 72×48×64] naive_vs_ref={naive_vs_ref:.4e}  \
-                     tiled_vs_ref={tiled_vs_ref:.4e}  tiled_vs_naive={tiled_vs_naive:.4e}"
-        );
-        assert!(
-            naive_vs_ref < 1e-3,
-            "[Q8 shape B] naive_vs_ref={naive_vs_ref:.4e} exceeds 1e-3"
-        );
-        assert!(
-            tiled_vs_ref < 0.015,
-            "[Q8 shape B] tiled_vs_ref={tiled_vs_ref:.4e} exceeds 0.015"
-        );
-        assert!(
-            tiled_vs_naive < 0.012,
-            "[Q8 shape B] tiled_vs_naive={tiled_vs_naive:.4e} exceeds 0.012"
+            "[Q8 shape {shape}] tiled_vs_naive={tiled_vs_naive:.4e}"
         );
     }
 }
