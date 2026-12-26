@@ -70,8 +70,8 @@ Published 4-bit and 8-bit weights are read as published. Converting them to latt
 One expert step serves all four:
 
 1. A routing kernel writes the chosen ids, their weights and their slots. Order and ties follow ADR-053, D3′.
-2. One dispatch computes the first product of all chosen experts.
-3. One dispatch applies the function and the second product and adds the results in rank order.
+2. One dispatch computes the first product of all chosen experts and applies the function to it, so that each intermediate value is computed once.
+3. One dispatch computes the second product and adds the weighted results in rank order.
 
 The number of dispatches does not depend on how many experts are chosen. The CPU does not wait inside a layer.
 
