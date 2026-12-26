@@ -621,15 +621,16 @@ impl MetalQwen35State {
         }
     }
 
-    fn encode_prefill_dense_mlp(
+    fn encode_prefill_dense_mlp<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         common_w: &MetalCommonLayerWeights,
         attention_delta: &Buffer,
         cfg: &Qwen35Config,
         layer_idx: usize,
         m: u32,
-    ) {
+        #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
+    ) -> &'a ComputeCommandEncoderRef {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let (w_gate_up, w_down, gate_byte_size) = match &common_w.ffn {
@@ -659,6 +660,8 @@ impl MetalQwen35State {
             m,
             cfg.rms_norm_eps,
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::MlpNorm);
         self.dispatch_gemm_at(
             enc,
             &self.session.activations.hidden,
@@ -671,6 +674,8 @@ impl MetalQwen35State {
             inter as u32,
             hidden as u32,
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::Gate);
         self.dispatch_gemm_at(
             enc,
             &self.session.activations.hidden,
@@ -708,7 +713,11 @@ impl MetalQwen35State {
             layer_idx,
             "up_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::Up);
         self.dispatch_silu_mul(enc, m * inter as u32);
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::Silu);
         self.dispatch_gemm(
             enc,
             &self.session.activations.gate,
@@ -734,6 +743,8 @@ impl MetalQwen35State {
             layer_idx,
             "down_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::Down);
         self.dispatch_add_and_copy(
             enc,
             &self.session.activations.ffn_out,
@@ -741,16 +752,18 @@ impl MetalQwen35State {
             &self.session.activations.hidden,
             m * hidden as u32,
         );
+        enc
     }
 
-    pub(super) fn encode_gdn_prefill_before_recurrence(
+    pub(super) fn encode_gdn_prefill_before_recurrence<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         cfg: &Qwen35Config,
         m: u32,
-    ) {
+        #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
+    ) -> &'a ComputeCommandEncoderRef {
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
             unreachable!()
@@ -764,6 +777,8 @@ impl MetalQwen35State {
             m,
             cfg.rms_norm_eps,
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::GdnNorm);
         self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
@@ -787,6 +802,8 @@ impl MetalQwen35State {
             layer_idx,
             "in_proj_qkv",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::GdnQkv);
         self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
@@ -812,6 +829,7 @@ impl MetalQwen35State {
             layer_idx,
             "in_proj_z",
         );
+        enc
     }
 
     pub(super) fn encode_gdn_prefill_recurrence(
@@ -841,6 +859,8 @@ impl MetalQwen35State {
                 norm_weight: &gdn_w.norm_weight,
             };
             self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params);
+            #[cfg(feature = "bench-internals")]
+            groups::observe_gdn(linear_idx, params.n_tokens);
             return;
         }
 
@@ -929,7 +949,7 @@ impl MetalQwen35State {
         layer_idx: usize,
         cfg: &Qwen35Config,
         m: u32,
-        #[cfg(feature = "bench-internals")] spans: Option<&mut groups::Chunk<'a>>,
+        #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
     ) -> &'a ComputeCommandEncoderRef {
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
@@ -961,7 +981,7 @@ impl MetalQwen35State {
             "out_proj",
         );
         #[cfg(feature = "bench-internals")]
-        let enc = spans.map_or(enc, |s| s.split(enc, groups::Group::GdnOut));
+        let enc = groups::end(&mut spans, enc, groups::Group::GdnOut);
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -969,8 +989,9 @@ impl MetalQwen35State {
             cfg,
             layer_idx,
             m,
-        );
-        enc
+            #[cfg(feature = "bench-internals")]
+            spans,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1007,6 +1028,8 @@ impl MetalQwen35State {
             m,
             cfg.rms_norm_eps,
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::AttentionNorm);
         self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
@@ -1032,6 +1055,8 @@ impl MetalQwen35State {
             layer_idx,
             "q_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::Query);
         self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
@@ -1055,6 +1080,8 @@ impl MetalQwen35State {
             layer_idx,
             "k_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = groups::end(&mut spans, enc, groups::Group::Key);
         self.dispatch_gemm(
             enc,
             &self.session.activations.hidden,
@@ -1080,9 +1107,7 @@ impl MetalQwen35State {
         );
 
         #[cfg(feature = "bench-internals")]
-        let enc = spans
-            .as_deref_mut()
-            .map_or(enc, |s| s.split(enc, groups::Group::AttentionIn));
+        let enc = groups::end(&mut spans, enc, groups::Group::AttentionIn);
         let base_pos = start_pos as u32;
         let nqh = num_q_heads as u32;
         let nkh = num_kv_heads as u32;
@@ -1181,9 +1206,7 @@ impl MetalQwen35State {
 
         self.dispatch_sigmoid_gate(enc, m * q_dim as u32);
         #[cfg(feature = "bench-internals")]
-        let enc = spans
-            .as_deref_mut()
-            .map_or(enc, |s| s.split(enc, groups::Group::Attention));
+        let enc = groups::end(&mut spans, enc, groups::Group::Attention);
         self.dispatch_gemm(
             enc,
             &self.session.activations.attn_out,
@@ -1210,7 +1233,7 @@ impl MetalQwen35State {
             "o_proj",
         );
         #[cfg(feature = "bench-internals")]
-        let enc = spans.map_or(enc, |s| s.split(enc, groups::Group::AttentionOut));
+        let enc = groups::end(&mut spans, enc, groups::Group::AttentionOut);
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -1218,8 +1241,9 @@ impl MetalQwen35State {
             cfg,
             layer_idx,
             m,
-        );
-        enc
+            #[cfg(feature = "bench-internals")]
+            spans,
+        )
     }
 }
 

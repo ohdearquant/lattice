@@ -176,7 +176,15 @@ impl MetalQwen35State {
                 enc = spans.split(enc, Group::Mlp);
             }
             if is_linear {
-                self.encode_gdn_prefill_before_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                enc = self.encode_gdn_prefill_before_recurrence(
+                    enc,
+                    compact_idx,
+                    layer_i,
+                    &cfg,
+                    m,
+                    #[cfg(feature = "bench-internals")]
+                    Some(&mut spans),
+                );
                 #[cfg(feature = "bench-internals")]
                 {
                     enc = spans.split(enc, Group::GdnIn);
@@ -612,7 +620,7 @@ impl MetalQwen35State {
             );
 
             if is_linear {
-                self.encode_gdn_prefill_before_recurrence(enc, compact_idx, layer_i, &cfg, m);
+                self.encode_gdn_prefill_before_recurrence(enc, compact_idx, layer_i, &cfg, m, None);
 
                 // ---- GDN isolation boundary: close the pre-GDN (non-GDN) segment ----
                 enc.end_encoding();
