@@ -2305,30 +2305,84 @@ fn test_compute_step_logprobs_top_n_at_or_above_one_temperature_matches_uncenter
 {
     let logits = [1.5f32, -2.25, 0.0, 7.0, 3.125, -0.5, 4.75];
     for &t in &[1.0f32, 1.5, 3.0] {
-        let scale = 1.0 / t;
-        let max_scaled = logits
-            .iter()
-            .map(|&v| v * scale)
-            .fold(f32::NEG_INFINITY, f32::max);
-        let sum: f32 = logits.iter().map(|&v| (v * scale - max_scaled).exp()).sum();
-        let log_sum = sum.ln();
-        let mut order: Vec<usize> = (0..logits.len()).collect();
-        order.sort_by(|&a, &b| {
-            (logits[b] * scale)
-                .partial_cmp(&(logits[a] * scale))
-                .unwrap()
-                .then(a.cmp(&b))
-        });
-        let (_, top) = compute_step_logprobs(&logits, 0, t, logits.len());
-        assert_eq!(top.len(), logits.len(), "T={t}");
-        for (rank, (entry, &idx)) in top.iter().zip(order.iter()).enumerate() {
-            let expected = (logits[idx] * scale - max_scaled) - log_sum;
-            assert_eq!(entry.token_id, idx as u32, "T={t} rank {rank}");
+        check_logprob_candidates(&logits, t);
+    }
+}
+
+fn check_logprob_candidates(logits: &[f32], t: f32) {
+    let scale = if t == 0.0 { 1.0 } else { 1.0 / t };
+    let center = if scale > 1.0 {
+        logits.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+    } else {
+        0.0
+    };
+    let scaled: Vec<_> = logits.iter().map(|&v| (v - center) * scale).collect();
+    let probs = reference_ln_softmax(&scaled);
+    let bits = |id: usize| {
+        let lp = probs[id];
+        if lp.is_finite() {
+            lp.to_bits()
+        } else {
+            LOGPROB_NEG_SENTINEL.to_bits()
+        }
+    };
+    let keys = if scale > 1.0 {
+        logits
+    } else {
+        scaled.as_slice()
+    };
+    let mut ids: Vec<_> = (0..logits.len()).collect();
+    ids.sort_by(|&a, &b| {
+        keys[a].is_nan().cmp(&keys[b].is_nan()).then_with(|| {
+            keys[b]
+                .partial_cmp(&keys[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    for n in [0, 1, 2, 5, 20, 21, logits.len(), usize::MAX] {
+        let (lp, top) = compute_step_logprobs(logits, 1, t, n);
+        assert_eq!(lp.to_bits(), bits(1));
+        assert_eq!(top.len(), n.min(ids.len()));
+        for (entry, &i) in top.iter().zip(&ids) {
             assert_eq!(
-                entry.logprob.to_bits(),
-                expected.to_bits(),
-                "T={t} rank {rank}"
+                (entry.token_id, entry.logprob.to_bits()),
+                (i as u32, bits(i))
             );
+        }
+    }
+}
+
+#[test]
+fn logprob_candidates_match_allocating_reference() {
+    let repeated: Vec<_> = (0..67).map(|i| ((i * 13) % 17) as f32 - 8.0).collect();
+    let mut poisoned = repeated.clone();
+    poisoned[0] = f32::NAN;
+    let neg_inf = f32::NEG_INFINITY;
+    let m = f32::MAX;
+    // These adjacent scores round to the same value at T=1.5.
+    let lower = f32::from_bits(0x3fc0_0002);
+    let rows: &[&[f32]] = &[
+        &repeated,
+        &poisoned,
+        &[f32::NAN, neg_inf, 0.0, f32::NAN, neg_inf],
+        &[0.6 * m, neg_inf, -0.5 * m, -0.4 * m],
+        &[lower, lower.next_up(), -0.0, 0.0],
+    ];
+    for &logits in rows {
+        for t in [0.0, 0.9, 1.0, 1.5, 3.0] {
+            check_logprob_candidates(logits, t);
+        }
+    }
+}
+
+#[test]
+fn chat_logprob_candidates_reserve_only_k_slots() {
+    let mut logits = vec![0.0; 248_320];
+    for first in [1.0_f32, f32::NAN] {
+        logits[0] = first;
+        for k in [0, 1, 5, 20] {
+            let top = logprob_candidates(&logits, k, 1.0, first.is_nan());
+            assert_eq!((top.len(), top.capacity()), (k, k));
         }
     }
 }
