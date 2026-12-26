@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
-use lattice_weights::SafetensorsFile;
+use lattice_weights::{SafetensorsFile, open_manifest_entry_once};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
@@ -71,7 +71,7 @@ fn layers(root: &Path, store: CpuWeightStore) -> (DecoderLayer, DecoderLayer) {
         fs::write(root.join(filename), shard(group)).unwrap();
     }
     let files = NgramFiles {
-        root,
+        open: Box::new(|file| open_manifest_entry_once(root, file)),
         weight_map: &map,
     };
     let disk =
@@ -208,7 +208,7 @@ fn file_rows_require_the_index_extent_dtype_and_shape() {
     let open = |map: &HashMap<String, String>, shape| {
         FileRows::open(
             NgramFiles {
-                root,
+                open: Box::new(|file| open_manifest_entry_once(root, file)),
                 weight_map: map,
             },
             std::iter::once(spec.name.clone()),

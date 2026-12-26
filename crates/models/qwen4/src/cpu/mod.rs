@@ -15,10 +15,13 @@ mod moe;
 mod ngram_layer;
 mod ops;
 mod residual;
+#[cfg(test)]
+mod score;
 mod sparse_attention;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::File;
+use std::path::PathBuf;
 
 use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
 use lattice_inference_core::InferenceError;
@@ -98,11 +101,53 @@ fn check_streams(streams: &[f32], width: usize) -> Result<(), InferenceError> {
 #[derive(Debug)]
 pub struct DecoderEnds {
     embedding: WeightMatrix,
-    mixer: ResidualMixer,
-    head: Linear,
+    output: Readout,
     vocab_size: usize,
     hidden: usize,
     streams: usize,
+}
+
+// Keeping the two vocabulary matrices separate lets a layer-wise pass release
+// the input weights before any layer and load the head only after the last.
+fn load_embedding(
+    loader: &mut Loader<'_>,
+    config: &Qwen4TextConfig,
+) -> Result<WeightMatrix, InferenceError> {
+    loader.matrix(
+        &format!("{DECODER}.embed_tokens.weight"),
+        &[config.vocab_size, config.hidden_size],
+    )
+}
+
+fn embed_into(embedding: &WeightMatrix, token: u32, hidden: usize, streams: &mut [f32]) {
+    let (first, rest) = streams.split_at_mut(hidden);
+    embedding.copy_row_into(token as usize, first);
+    for stream in rest.chunks_exact_mut(hidden) {
+        stream.copy_from_slice(first);
+    }
+}
+
+#[derive(Debug)]
+struct Readout {
+    mixer: ResidualMixer,
+    head: Linear,
+}
+
+impl Readout {
+    fn load(loader: &mut Loader<'_>, config: &Qwen4TextConfig) -> Result<Self, InferenceError> {
+        Ok(Self {
+            mixer: ResidualMixer::load(
+                loader,
+                &format!("{DECODER}.hyper_connection_mixer"),
+                config,
+            )?,
+            head: loader.linear("lm_head.weight", config.vocab_size, config.hidden_size)?,
+        })
+    }
+
+    fn logits_into(&self, streams: &[f32], logits: &mut [f32]) {
+        self.head.apply_into(&self.mixer.mix(streams), logits);
+    }
 }
 
 impl DecoderEnds {
@@ -118,20 +163,11 @@ impl DecoderEnds {
         store: CpuWeightStore,
     ) -> Result<Self, InferenceError> {
         let mut loader = Loader::new(config, source, store);
-        let (vocab_size, hidden) = (config.vocab_size, config.hidden_size);
         Ok(Self {
-            embedding: loader.matrix(
-                &format!("{DECODER}.embed_tokens.weight"),
-                &[vocab_size, hidden],
-            )?,
-            mixer: ResidualMixer::load(
-                &mut loader,
-                &format!("{DECODER}.hyper_connection_mixer"),
-                config,
-            )?,
-            head: loader.linear("lm_head.weight", vocab_size, hidden)?,
-            vocab_size,
-            hidden,
+            embedding: load_embedding(&mut loader, config)?,
+            output: Readout::load(&mut loader, config)?,
+            vocab_size: config.vocab_size,
+            hidden: config.hidden_size,
             streams: config.residual.streams,
         })
     }
@@ -143,9 +179,9 @@ impl DecoderEnds {
     /// Returns an error if the token is outside the vocabulary.
     pub fn embed(&self, token: u32) -> Result<Vec<f32>, InferenceError> {
         check_token(token, self.vocab_size)?;
-        let mut embedding = vec![0.0; self.hidden];
-        self.embedding.copy_row_into(token as usize, &mut embedding);
-        Ok(embedding.repeat(self.streams))
+        let mut streams = vec![0.0; self.hidden * self.streams];
+        embed_into(&self.embedding, token, self.hidden, &mut streams);
+        Ok(streams)
     }
 
     /// Score every token of the vocabulary from the residual streams after the last layer.
@@ -155,7 +191,9 @@ impl DecoderEnds {
     /// Returns an error if the streams do not have the configured width.
     pub fn logits(&self, streams: &[f32]) -> Result<Vec<f32>, InferenceError> {
         check_streams(streams, self.hidden * self.streams)?;
-        Ok(self.head.apply(&self.mixer.mix(streams)))
+        let mut logits = vec![0.0; self.vocab_size];
+        self.output.logits_into(streams, &mut logits);
+        Ok(logits)
     }
 }
 
@@ -189,9 +227,13 @@ pub struct DecoderLayer {
     width: usize,
 }
 
+/// A file and the path it was opened under.
+pub(crate) type Opened = Result<(File, PathBuf), InferenceError>;
+
 /// Files containing the BF16 n-gram shards of the same immutable checkpoint as the layer.
 pub(crate) struct NgramFiles<'a> {
-    pub(crate) root: &'a Path,
+    /// Opens one of the files.
+    pub(crate) open: Box<dyn Fn(&str) -> Opened + 'a>,
     pub(crate) weight_map: &'a HashMap<String, String>,
 }
 

@@ -1,9 +1,11 @@
 //! Convert a local Qwen4 checkpoint without materialising its tensors or keeping shards mapped.
 
+#[cfg(test)]
+pub(crate) mod checked;
 mod destination;
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -170,6 +172,27 @@ impl Entry {
     }
 }
 
+/// What a checkpoint says about itself, read once.
+struct Source<'a> {
+    root: &'a Path,
+    /// The text of `config.json`.
+    config: String,
+    /// The tensors of every file.
+    shards: BTreeMap<String, Vec<TensorSpec>>,
+}
+
+impl<'a> Source<'a> {
+    fn read(root: &'a Path) -> Result<Self, InferenceError> {
+        let config = read_config_json_bounded(&root.join("config.json"), "Qwen4 config")?;
+        let specs = expected_tensors(&Qwen4Config::from_json(&config)?);
+        Ok(Self {
+            root,
+            config,
+            shards: shards(root, specs)?,
+        })
+    }
+}
+
 fn shards(
     input: &Path,
     specs: Vec<TensorSpec>,
@@ -204,23 +227,33 @@ fn shards(
 /// Refuses unclaimed, missing, misplaced or mismatched tensors, non-finite values,
 /// incompatible previous output and I/O failures. The final index is published last.
 pub fn convert_q4(input: &Path, output: &Path) -> Result<ConversionReport, InferenceError> {
-    let config = read_config_json_bounded(&input.join("config.json"), "Qwen4 config")?;
-    let specs = expected_tensors(&Qwen4Config::from_json(&config)?);
-    let mut entries = Vec::with_capacity(specs.len());
-    let groups = shards(input, specs)?;
+    let source = Source::read(input)?;
+    process(&source, output, Destination::open, |_, _, _| Ok(())).map(|(report, _)| report)
+}
+
+/// `verified` gets the directory, the name and the metadata of every file that was read whole and
+/// found correct. The metadata was taken from the handle it was read on, before the first byte.
+fn process(
+    source: &Source<'_>,
+    output: &Path,
+    open: impl FnOnce(&Path, &[u8]) -> Result<Destination, InferenceError>,
+    mut verified: impl FnMut(&Path, &str, &Metadata) -> Result<(), InferenceError>,
+) -> Result<(ConversionReport, Vec<Entry>), InferenceError> {
+    let input = source.root;
+    let mut entries = Vec::with_capacity(source.shards.values().map(Vec::len).sum());
     if output.try_exists()? && input.canonicalize()? == output.canonicalize()? {
         return Err(InferenceError::InvalidInput(
             "input and output directories must differ".into(),
         ));
     }
-    let dest = Destination::open(output, config.as_bytes())?;
+    let dest = open(output, source.config.as_bytes())?;
     let mut report = ConversionReport::default();
     let mut buffer = vec![0; WINDOW];
-    for (shard, specs) in groups {
-        let (mut file, path) = open_manifest_entry_once(input, &shard)?;
+    for (shard, specs) in &source.shards {
+        let (mut file, path) = open_manifest_entry_once(input, shard)?;
         let before = file.metadata()?;
         let header = safetensors_from_open_file(file.try_clone()?, &path)?;
-        check_tensor_names(&specs, header.tensor_names_iter())?;
+        check_tensor_names(specs, header.tensor_names_iter())?;
         let mut ranges = Vec::with_capacity(specs.len());
         for spec in specs {
             let name = &spec.name;
@@ -239,16 +272,17 @@ pub fn convert_q4(input: &Path, output: &Path) -> Result<ConversionReport, Infer
                 )));
             }
             let range = header.tensor_file_range(name)?;
-            ranges.push((range.start, Entry::new(spec, range.len())));
+            ranges.push((range.start, Entry::new(spec.clone(), range.len())));
         }
         drop(header);
         ranges.sort_unstable_by_key(|(start, _)| *start);
         for (start, mut entry) in ranges {
             file.seek(SeekFrom::Start(start as u64))?;
-            let reused = dest
+            let existing = dest
                 .tensor(&mut entry, &mut file, &mut buffer)
                 .map_err(|e| InvalidSafetensors(format!("{}: {e}", entry.name)))?;
-            if reused {
+            if let Some(meta) = existing {
+                verified(output, &entry.file, &meta)?;
                 report.reused += 1;
             } else {
                 report.written += 1;
@@ -256,10 +290,11 @@ pub fn convert_q4(input: &Path, output: &Path) -> Result<ConversionReport, Infer
             entries.push(entry);
         }
         verify_mmap_target_unchanged(&file, &before, &path).map_err(InvalidSafetensors)?;
+        verified(input, shard, &before)?;
     }
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     dest.finish(&entries)?;
-    Ok(report)
+    Ok((report, entries))
 }
 
 #[cfg(test)]
