@@ -656,6 +656,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/prefill_attention.rs::matrix_attention_writes_every_output_once",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/gdn_chunk_kernels.rs::gdn_chunk_kernels_match_the_recurrence",
     ),
     (

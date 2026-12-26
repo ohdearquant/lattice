@@ -52,8 +52,11 @@ fn run() -> Result<(), String> {
     const Q_DIM: usize = Q_HEADS * HEAD_DIM;
     const KV_DIM: usize = KV_HEADS * HEAD_DIM;
     const SCALE: f32 = 1.0 / 16.0;
-    const ROWS: [usize; 14] = [2, 4, 8, 12, 16, 24, 32, 48, 60, 64, 96, 128, 256, 512];
-    const HISTORY: [usize; 6] = [0, 128, 256, 1_000, 4_000, 10_000];
+    const ROWS: [usize; 24] = [
+        2, 3, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 65, 96, 128, 192, 256,
+        512,
+    ];
+    const HISTORY: [usize; 8] = [0, 128, 256, 500, 1_000, 2_000, 4_000, 10_000];
     const WINDOW: usize = 10_512;
     const LAYERS: usize = 6;
     const ROUNDS: usize = 7;

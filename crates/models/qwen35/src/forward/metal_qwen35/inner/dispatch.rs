@@ -57,13 +57,19 @@ pub(super) fn prefill_ranges(m: u32, short: bool, mut emit: impl FnMut(u32, u32)
 /// Rows that one threadgroup of each matrix-product attention kernel computes.
 pub(super) const MATRIX_ATTENTION_ROWS: [u32; 2] = [2, 4];
 
-/// The fastest attention kernel for `rows` rows that see up to `keys` cache entries: an
-/// index into `MATRIX_ATTENTION_ROWS`, or `None` for the batched kernel.
-pub(super) fn matrix_attention_index(rows: u32, keys: u32) -> Option<usize> {
+/// The attention kernel for `rows` rows that see up to `keys` cache entries of half or full
+/// precision: an index into `MATRIX_ATTENTION_ROWS`, or `None` for the batched kernel. The
+/// limits come from timings on a GPU with 10 cores.
+pub(super) fn matrix_attention_index(rows: u32, keys: u32, half: bool) -> Option<usize> {
     if rows < 2 || keys < 256 {
         return None;
     }
-    Some(usize::from(rows >= 64))
+    let four_rows = if half {
+        rows >= 52
+    } else {
+        rows >= 48 || (rows >= 32 && keys >= 2_048)
+    };
+    Some(usize::from(four_rows))
 }
 
 impl MetalQwen35State {
@@ -872,7 +878,7 @@ impl MetalQwen35State {
         rows: u32,
         keys: u32,
     ) -> Option<(&ComputePipelineState, u32)> {
-        let index = matrix_attention_index(rows, keys)?;
+        let index = matrix_attention_index(rows, keys, self.use_kv_f16)?;
         let pipelines = if self.use_kv_f16 {
             self.engine.pipelines.prefill_attention_matrix_f16.as_ref()
         } else {

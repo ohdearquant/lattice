@@ -277,8 +277,9 @@ kernel void prefill_attention_matrix(
         for (uint s = 0; s < SLOTS; s++) {
             const uint r = first + s / HEADS;
             if (r >= own_row) {
-                out[r * q_dim + (gid.x * HEADS + s % HEADS) * HEAD_DIM + sg * SG_DIM + lane + j * SIMD_W] =
-                    total[s] > 0.0f ? stage[s][lane] / total[s] : 0.0f;
+                const uint head = gid.x * HEADS + s % HEADS;
+                const uint at = r * q_dim + head * HEAD_DIM + sg * SG_DIM + lane + j * SIMD_W;
+                out[at] = total[s] > 0.0f ? stage[s][lane] / total[s] : 0.0f;
             }
         }
     }
