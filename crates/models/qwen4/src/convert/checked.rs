@@ -2,7 +2,11 @@
 //! Table shards are available only through the row reader.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use lattice_inference_core::InferenceError;
 use lattice_weights::q4_weights::{dequantize_q4_to_f32, load_q4_from_open_file};
@@ -24,21 +28,65 @@ pub(crate) struct Checkpoint<'a> {
     root: &'a Path,
     files: HashMap<String, String>,
     matrices: HashMap<String, (Vec<usize>, bool)>,
+    stamps: HashMap<PathBuf, Stamp>,
+}
+
+/// What changes when a file is written to or replaced.
+#[derive(PartialEq)]
+struct Stamp {
+    length: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    node: [u64; 2],
+    #[cfg(unix)]
+    changed: [i64; 2],
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Result<Self, InferenceError> {
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            length: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            node: [meta.dev(), meta.ino()],
+            #[cfg(unix)]
+            changed: [meta.ctime(), meta.ctime_nsec()],
+        })
+    }
+
+    fn of_files_in(root: &Path) -> Result<HashMap<PathBuf, Self>, InferenceError> {
+        let mut stamps = HashMap::new();
+        if root.is_dir() {
+            for entry in fs::read_dir(root)? {
+                let path = entry?.path();
+                if path.is_file() {
+                    let stamp = Self::of(&path)?;
+                    stamps.insert(path, stamp);
+                }
+            }
+        }
+        Ok(stamps)
+    }
 }
 
 impl<'a> Pair<'a> {
     pub(crate) fn open(input: &'a Path, output: &'a Path) -> Result<Self, InferenceError> {
+        // Taken before anything is verified, so that a later change always shows.
+        let stamps = [Stamp::of_files_in(input)?, Stamp::of_files_in(output)?];
         // The converter derives and verifies the final index from the actual tensors,
         // including the per-tensor source and destination hashes.
         let (_, entries) = process(input, output, Destination::published)?;
         let config = Qwen4Config::from_dir(input)?;
-        let empty = |root| Checkpoint {
+        let empty = |root, stamps| Checkpoint {
             root,
             files: HashMap::new(),
             matrices: HashMap::new(),
+            stamps,
         };
-        let mut bf16 = empty(input);
-        let mut q4 = empty(output);
+        let [bf16_stamps, q4_stamps] = stamps;
+        let mut bf16 = empty(input, bf16_stamps);
+        let mut q4 = empty(output, q4_stamps);
         for (file, specs) in shards(input, expected_tensors(&config))? {
             for spec in specs {
                 if spec.part == ModelPart::Decoder && spec.element == StoredElement::Float {
@@ -68,6 +116,21 @@ impl Checkpoint<'_> {
             root: self.root,
             weight_map: &self.files,
         }
+    }
+
+    /// Tensors are read again after the files were verified. Refuses if one of the files
+    /// was written to or replaced since then.
+    pub(crate) fn check_unchanged(&self) -> Result<(), InferenceError> {
+        for file in self.files.values() {
+            let path = self.root.join(file);
+            if self.stamps.get(&path) != Some(&Stamp::of(&path)?) {
+                return Err(InferenceError::InvalidInput(format!(
+                    "{} changed after it was verified",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

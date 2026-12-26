@@ -272,7 +272,26 @@ fn scoring_cannot_finish_or_repair_a_conversion() {
     assert_eq!(fs::read(&tensor).unwrap(), bytes);
     bytes[44] ^= 1;
     fs::write(&tensor, &bytes).unwrap();
-    assert!(Pair::open(root, &out).is_ok());
+    // A file that is replaced by an equal one after it was verified, in either directory.
+    for path in [&source, &tensor] {
+        let pair = Pair::open(root, &out).unwrap();
+        let mut replaced = false;
+        let score = |change: bool, replaced: &mut bool| {
+            compare(&pair, &[1, 2, 3], &[1, 2, 3], 3, 1, |_, _| {
+                if change && !*replaced {
+                    let copy = root.join("copy");
+                    fs::copy(path, &copy).unwrap();
+                    fs::rename(&copy, path).unwrap();
+                    *replaced = true;
+                }
+            })
+        };
+        assert_eq!(score(false, &mut replaced).unwrap().targets, 2);
+        let error = score(true, &mut replaced).unwrap_err().to_string();
+        assert!(replaced);
+        let expected = format!("{} changed after it was verified", path.display());
+        assert!(error.contains(&expected), "{error}");
+    }
     specs[0].shape.swap(0, 1);
     fs::write(&source, shard(&specs)).unwrap();
     assert!(Pair::open(root, &out).is_err());
