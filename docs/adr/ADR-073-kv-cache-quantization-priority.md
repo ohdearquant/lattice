@@ -83,8 +83,9 @@ its arithmetic assumes shapes this engine does not have.
   RoPE-GQA but explicitly **NEEDS-EXPERIMENT for Qwen-family magnitude**. K is stored post-RoPE today.
 - **int4 KV needs rotation** (#123) — cites Qwen2.5-7B unrotated int4 KV at +638 PPL (unusable);
   reuses the shipped QuaRot Hadamard machinery (ADR-072 W6). Deep in the ladder, not a first target.
-- **FP8-KV not first on Metal** (no low-precision matrix unit) and **GDN state must not share the KV
-  quant track** — both match this engine's constraints and ADR-071's separate GDN-state track.
+- **FP8-KV not first on Metal** (the kernels in use compute in 16-bit or 32-bit floats; the matrix
+  hardware of M5 and later GPUs is not measured) and **GDN state must not share the KV quant track** —
+  both match this engine's constraints and ADR-071's separate GDN-state track.
 
 ## Decision
 
@@ -175,9 +176,9 @@ the layers and 159 MB in the tied output head. Q4 stores 32 weights in 20 bytes 
 The share is smaller on larger models. The 27B shape reads 131,072 bytes per cached token in f32
 against roughly 17 GB of Q4 weights, so about 8% at 10,000 tokens and 25% at 32,768.
 
-At 8,192 cached tokens the f32 KV of the 0.8B model is 201 MB, about 30% of all bytes a Q4 step
-reads. The survey's 16% at 8K is therefore not refuted by this engine. Only its reason, a generic
-dense shape, does not fit.
+At 8,192 cached tokens the f32 KV of the 0.8B model is 201 MB, about 30% of the weight
+and KV bytes a Q4 step reads (201 of 672 MB). The survey's 16% at 8K is therefore not refuted by this
+engine. Only its reason, a generic dense shape, does not fit.
 
 **Measured.** Apple M4, commit `b16bf2ee1fe2`, `bench_decode_partition_sweep` with 128-token
 partitions: the decode attention of the six full-attention layers of the 0.8B shape on synthetic K/V,

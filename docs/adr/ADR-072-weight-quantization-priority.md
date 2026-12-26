@@ -25,10 +25,13 @@ quality. This ADR **ranks the open weight-quant levers** — W3 (#420), online-H
 (#423) — so effort lands on the one the measured decode profile and the measured quality data say
 matters, and records which paths are closed so they are not re-tried.
 
-Target is Metal-only (no CUDA). Apple GPUs expose `simdgroup_matrix` but **no low-precision matrix
-unit**, so sub-8-bit and FP4/FP8 formats are storage/bandwidth plays that dequantize to f16 for
-compute — they cut weight traffic, not compute cost. Any new tier is gated by the armed Q4 PPL
-quality gate (golden 16.589, tolerance 0.05) plus a per-tier PPL delta budget (≤0.3 conservative,
+Target is Metal-only (no CUDA). The kernels here use `simdgroup_matrix`, which computes in 16-bit or
+32-bit floats only, so sub-8-bit and FP4/FP8 formats are storage/bandwidth plays that dequantize to
+f16 for compute — they cut weight traffic, not compute cost. GPUs from the M5 generation on add
+matrix hardware that Metal reaches through
+[tensor operations](https://developer.apple.com/videos/play/tech-talks/111432/). This engine does
+not use it, and its effect on these formats is not measured. Any new tier is gated by the armed Q4
+PPL quality gate (golden 16.589, tolerance 0.05) plus a per-tier PPL delta budget (≤0.3 conservative,
 ≤1.0 aggressive) and, per the repo's perf-PR rule, a `make bench-compare` decode-throughput A/B.
 
 ## Measured / source-verified reality (this engine)
@@ -62,8 +65,9 @@ corrected where its arithmetic assumed a different block size.
   cut on the quantized tensors (the survey's 22–24% at larger blocks — direction holds, magnitude
   adjusts). MLP-only keeps the sensitive attention path at Q4.
 - **FP8 (E4M3) / FP4 (MXFP4/NVFP4) — mechanical load formats**, dequant-on-read to f16. No compute
-  speedup on Apple GPUs (no low-precision matrix unit); value is checkpoint compatibility + weight
-  traffic, only when a target model ships in these formats.
+  speedup in the kernels used here, which compute in 16-bit or 32-bit floats (the matrix hardware of
+  M5 and later GPUs is not measured); value is checkpoint compatibility + weight traffic, only when a
+  target model ships in these formats.
 - **SpinQuant (learned rotation) — last.** Only worth it if online rotation first proves rotation
   beats unrotated at all.
 - **Role-aware mixed-precision policy — a framework layer** (which layers get which precision) that
