@@ -9,13 +9,16 @@
 //! [`chat::encode`] gives its token ids with the [`tokenizer()`] of the checkpoint.
 //!
 //! [`cpu::Decoder`] runs the text decoder on the CPU, as the reference for faster
-//! implementations. The vision tower and the multi-token-prediction layers do not run yet.
+//! implementations. On macOS the `metal-gpu` feature adds `metal::Decoder`, which runs it on the
+//! GPU. The vision tower and the multi-token-prediction layers do not run yet.
 
 pub mod chat;
 mod config;
 pub mod convert;
 pub mod cpu;
 mod json;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub mod metal;
 mod ngram;
 mod tensors;
 mod tokenizer;

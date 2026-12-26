@@ -28,6 +28,7 @@ use self::linear_attention::LinearAttention;
 use self::load::Loader;
 use self::moe::Moe;
 use self::ngram_layer::NgramLayer;
+pub use self::ngram_layer::NgramRows;
 use self::ops::Linear;
 use self::residual::{ResidualBlock, ResidualMixer};
 use self::sparse_attention::SparseAttention;
@@ -75,7 +76,7 @@ fn invalid(message: String) -> InferenceError {
     InferenceError::InvalidInput(message)
 }
 
-fn check_token(token: u32, vocab_size: usize) -> Result<(), InferenceError> {
+pub(crate) fn check_token(token: u32, vocab_size: usize) -> Result<(), InferenceError> {
     if (token as usize) < vocab_size {
         return Ok(());
     }
@@ -229,15 +230,10 @@ impl DecoderLayer {
         let mut loader = Loader::new(config, source, store);
         let loader = &mut loader;
         let name = |part: &str| format!("{DECODER}.layers.{index}.{part}");
-        let ngram = match (&config.ngram, config.eos_token_ids.first()) {
-            (Some(ngram), Some(&separator)) if ngram.layer == index => Some(NgramLayer::load(
-                loader,
-                &name("ple"),
-                ngram,
-                config,
-                separator,
-                files,
-            )?),
+        let ngram = match &config.ngram {
+            Some(ngram) if ngram.layer == index => NgramRows::open(loader, config, files)?
+                .map(|rows| NgramLayer::load(loader, &name("ple"), ngram, config, rows))
+                .transpose()?,
             _ => None,
         };
         let mixer = match kind {

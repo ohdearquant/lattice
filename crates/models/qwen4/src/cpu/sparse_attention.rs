@@ -20,20 +20,8 @@ struct Rotation {
 }
 
 impl Rotation {
-    /// Of every three frequencies the second follows the height position and the third the width
-    /// position, as far as their sections reach. All others follow the temporal position.
     fn new(rope: &RopeConfig, position: [usize; 3]) -> Self {
-        let (sin, cos) = (0..rope.rotary_dim / 2)
-            .map(|index| {
-                let axis = match index % 3 {
-                    axis @ (1 | 2) if index < 3 * rope.sections[axis] => axis,
-                    _ => 0,
-                };
-                let exponent = (2 * index) as f64 / rope.rotary_dim as f64;
-                let frequency = rope.theta.powf(-exponent) as f32;
-                (position[axis] as f32 * frequency).sin_cos()
-            })
-            .unzip();
+        let (cos, sin) = rope.turns(position).map(|[cos, sin]| (cos, sin)).unzip();
         Self { cos, sin }
     }
 

@@ -105,6 +105,26 @@ pub struct RopeConfig {
     pub sections: [usize; 3],
 }
 
+impl RopeConfig {
+    /// Cosine and sine of the turn of each pair of values at a temporal, height and width
+    /// position.
+    ///
+    /// Of every three frequencies the second follows the height position and the third the width
+    /// position, as far as their sections reach. All others follow the temporal position.
+    pub(crate) fn turns(&self, position: [usize; 3]) -> impl Iterator<Item = [f32; 2]> {
+        (0..self.rotary_dim / 2).map(move |index| {
+            let axis = match index % 3 {
+                axis @ (1 | 2) if index < 3 * self.sections[axis] => axis,
+                _ => 0,
+            };
+            let exponent = (2 * index) as f64 / self.rotary_dim as f64;
+            let frequency = self.theta.powf(-exponent) as f32;
+            let (sin, cos) = (position[axis] as f32 * frequency).sin_cos();
+            [cos, sin]
+        })
+    }
+}
+
 /// Geometry of the mixture-of-experts feed-forward block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoeConfig {

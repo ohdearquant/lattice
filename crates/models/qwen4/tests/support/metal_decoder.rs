@@ -12,7 +12,7 @@ use crate::{ModelPart, Qwen4Config, StoredElement, expected_tensors};
 mod generated;
 pub(crate) use generated::GeneratedTensors;
 
-const CONFIG: &str = include_str!("../fixtures/metal_decoder/config.json");
+pub(crate) const CONFIG: &str = include_str!("../fixtures/metal_decoder/config.json");
 
 // Fixed before measuring margins. EOS is an input here, never a stopping condition.
 const TOKENS: [u32; 40] = [
@@ -27,7 +27,14 @@ pub(crate) struct Reference {
 }
 
 pub(crate) fn reference() -> Reference {
-    let config = Qwen4Config::from_json(CONFIG).unwrap();
+    reference_of(Qwen4Config::from_json(CONFIG).unwrap(), |index| [index; 3])
+}
+
+/// The same tokens through another configuration, each at the position given for its index.
+pub(crate) fn reference_of(
+    config: Qwen4Config,
+    position: impl Fn(usize) -> [usize; 3],
+) -> Reference {
     let mut weights = GeneratedTensors::new(&config);
     for spec in expected_tensors(&config) {
         let name = &spec.name;
@@ -61,8 +68,9 @@ pub(crate) fn reference() -> Reference {
     let steps = TOKENS
         .into_iter()
         .enumerate()
-        .map(|(position, token)| {
-            let input = StepInput::text(token, position);
+        .map(|(index, token)| {
+            let position = position(index);
+            let input = StepInput { token, position };
             (input, decoder.step(input).unwrap())
         })
         .collect();
