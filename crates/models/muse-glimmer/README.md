@@ -6,12 +6,12 @@ This crate describes the main [Muse-Glimmer 1.5 30B checkpoint](https://huggingf
 
 `expected_tensors` labels each entry with its `ModelPart`. The vision adapter and the final projection into the text stream belong to the projector. `check_tensor_names` compares all shard names with the inventory, and `stored_bytes` counts tensor payload.
 
-| Part | Tensors | Bytes |
-| --- | ---: | ---: |
-| Text | 627 | 55,709,561,856 |
-| Vision | 806 | 3,705,279,488 |
-| Projector | 3 | 138,412,032 |
-| Total | 1,436 | 59,553,253,376 |
+| Part      | Tensors |          Bytes |
+| --------- | ------: | -------------: |
+| Text      |     627 | 55,709,561,856 |
+| Vision    |     806 |  3,705,279,488 |
+| Projector |       3 |    138,412,032 |
+| Total     |   1,436 | 59,553,253,376 |
 
 ## Offline fixtures
 
