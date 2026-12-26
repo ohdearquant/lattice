@@ -11,8 +11,8 @@ use lattice_weights::q4_weights::Q4Digest;
 
 use super::{Entry, json};
 
-const INDEX: &str = "quantize_index.json";
-const MAX_INDEX: usize = 16 << 20;
+pub(super) const INDEX: &str = "quantize_index.json";
+pub(super) const MAX_INDEX: usize = 16 << 20;
 
 fn exists(path: &Path, directory: bool) -> Result<bool, InferenceError> {
     match path.symlink_metadata() {

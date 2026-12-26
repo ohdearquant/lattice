@@ -18,7 +18,7 @@ use super::*;
 use crate::{ModelPart, Qwen4Config, StoredElement, expected_tensors};
 
 #[path = "../../tests/support/metal_decoder.rs"]
-mod metal_decoder;
+pub(crate) mod metal_decoder;
 use metal_decoder::{CONFIG, GeneratedTensors, Reference, reference_of};
 
 fn reference() -> &'static Reference {

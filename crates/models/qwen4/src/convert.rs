@@ -1,6 +1,8 @@
 //! Convert a local Qwen4 checkpoint without materialising its tensors or keeping shards mapped.
 
 mod destination;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub(crate) mod metal_weights;
 
 use std::collections::BTreeMap;
 use std::fs::File;

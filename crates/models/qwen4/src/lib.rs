@@ -28,6 +28,8 @@ pub use config::{
     Qwen4Config, Qwen4TextConfig, Qwen4VisionConfig, ResidualConfig, RopeConfig,
     SparseAttentionConfig,
 };
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub use convert::metal_weights::ConvertedWeights;
 pub use ngram::NgramTable;
 pub use tensors::{
     ModelPart, StoredElement, TensorSpec, check_tensor_names, expected_tensors, stored_bytes,

@@ -352,16 +352,80 @@ pub unsafe fn wrap_no_copy(
     bytes: u64,
     label: &str,
 ) -> Result<Buffer, String> {
+    wrap_region(device, ptr, bytes, label, None)
+}
+
+/// Register the page-aligned tail of a whole-file mapping as read-only weights.
+///
+/// The buffer keeps the mapping through the last retained Metal reference, including a
+/// command that still uses it. Only the logical file range may be addressed. The final
+/// VM page can contain padding. Keep the file immutable and never bind this as output.
+///
+/// # Errors
+///
+/// Rejects an empty or misaligned region, an unsupported size, or a failed no-copy binding.
+#[cfg(feature = "metal-gpu")]
+pub fn wrap_mapped(
+    device: &Device,
+    mapping: std::sync::Arc<memmap2::Mmap>,
+    offset: usize,
+    label: &str,
+) -> Result<Buffer, String> {
+    register_mapping(device, mapping, offset, label, || {})
+}
+
+#[cfg(feature = "metal-gpu")]
+fn register_mapping(
+    device: &Device,
+    mapping: std::sync::Arc<memmap2::Mmap>,
+    offset: usize,
+    label: &str,
+    on_release: impl Fn() + Send + Sync + 'static,
+) -> Result<Buffer, String> {
+    let tail = mapping
+        .get(offset..)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| format!("{label} has no mapped data at {offset}"))?;
+    let page = rustix::param::page_size();
+    let ptr = tail.as_ptr().cast::<std::ffi::c_void>();
+    if !(ptr as usize).is_multiple_of(page) {
+        return Err(format!("{label} does not start on a VM page"));
+    }
+    // mmap backs the last partial file page. Only the Metal registration covers its padding.
+    let bytes = tail
+        .len()
+        .checked_next_multiple_of(page)
+        .ok_or_else(|| format!("{label} overflows the page count"))?;
+    let release = block::ConcreteBlock::new(move |_: *const std::ffi::c_void, _: u64| {
+        let _keep_alive = &mapping;
+        on_release();
+    })
+    .copy();
+    wrap_region(device, ptr, bytes as u64, label, Some(&release))
+}
+
+#[cfg(feature = "metal-gpu")]
+#[inline(always)]
+fn wrap_region(
+    device: &Device,
+    ptr: *const std::ffi::c_void,
+    bytes: u64,
+    label: &str,
+    release: Option<&block::Block<(*const std::ffi::c_void, u64), ()>>,
+) -> Result<Buffer, String> {
     if bytes > device.max_buffer_length() {
         return Err(format!(
             "{label} ({bytes} bytes) exceeds the device buffer capacity"
         ));
     }
+    let deallocator = release.map_or(std::ptr::null::<std::ffi::c_void>(), |block| {
+        std::ptr::from_ref(block).cast()
+    });
     let selector =
         objc::runtime::Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:");
     // SAFETY: the selector takes a pointer, an NSUInteger length, resource options and a
-    // nullable block, and returns a nullable owned object; the raw return keeps nil until
-    // it is checked.
+    // nullable block, and returns a nullable owned object. The borrowed caller guarantees
+    // the lifetime. For a mapping Metal retains the block and its owner until release.
     let raw: *mut metal::MTLBuffer = unsafe {
         objc::Message::send_message(
             &**device,
@@ -370,7 +434,7 @@ pub unsafe fn wrap_no_copy(
                 ptr,
                 bytes,
                 MTLResourceOptions::StorageModeShared,
-                std::ptr::null::<std::ffi::c_void>(),
+                deallocator,
             ),
         )
     }
@@ -470,6 +534,69 @@ mod tests {
             assert_eq!(ZeroLengthPolicy::Exact.allocation_length(bytes), bytes);
             assert_eq!(ZeroLengthPolicy::MinimumF32.allocation_length(bytes), bytes);
         }
+    }
+
+    #[test]
+    fn the_last_metal_reference_keeps_the_mapping() {
+        let _lock = crate::measurement::gpu_test_lock();
+        let Some(device) = Device::system_default() else {
+            assert!(
+                std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+                "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device"
+            );
+            eprintln!("[METAL_TEST_SKIP] context=mapped_weights reason=no_device");
+            return;
+        };
+        let page = rustix::param::page_size();
+        let memory = memmap2::MmapMut::map_anon(page + 44).unwrap();
+        let map = std::sync::Arc::new(memory.make_read_only().unwrap());
+        for bad in [1, page - 1, page + 44, usize::MAX] {
+            assert!(wrap_mapped(&device, map.clone(), bad, "bad offset").is_err());
+        }
+        objc::rc::autoreleasepool(|| {
+            let whole = wrap_mapped(&device, map.clone(), 0, "whole file").unwrap();
+            assert_eq!(whole.length(), (2 * page) as u64);
+            assert_eq!(whole.contents().cast_const().cast::<u8>(), map.as_ptr());
+        });
+        objc::rc::autoreleasepool(|| {
+            let data = map[page..].as_ptr();
+            let buffer = wrap_mapped(&device, map, page, "partial page").unwrap();
+            assert_eq!(buffer.length(), page as u64);
+            assert_eq!(buffer.contents().cast_const().cast::<u8>(), data);
+        });
+
+        // Every byte we inspect is inside the initialized region, including the final byte.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (copy, weak) = objc::rc::autoreleasepool(|| {
+            let mut source = memmap2::MmapMut::map_anon(2 * page).unwrap();
+            source[..page].fill(0x5A);
+            for (i, byte) in source[page..].iter_mut().enumerate() {
+                *byte = (i % 127) as u8;
+            }
+            let map = std::sync::Arc::new(source.make_read_only().unwrap());
+            let weak = std::sync::Arc::downgrade(&map);
+            let original = register_mapping(&device, map, page, "kept weights", move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+            let copy = original.clone();
+            drop(original);
+            (copy, weak)
+        });
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert!(weak.upgrade().is_some());
+        let values = crate::testing::floats(&copy);
+        let bytes: &[u8] = bytemuck::cast_slice(&values);
+        assert_eq!(bytes.len(), page);
+        assert!(bytes.iter().copied().eq((0..page).map(|i| (i % 127) as u8)));
+        drop(copy);
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(timeout), Ok(()));
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(weak.upgrade().is_none());
     }
 
     /// A nil answer from Metal comes back as an error, never as a buffer. An empty region
