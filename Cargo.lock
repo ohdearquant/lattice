@@ -1978,6 +1978,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-model-qwen4"
+version = "0.21.0"
+dependencies = [
+ "lattice-inference-core",
+ "lattice-weights",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lattice-quant"
 version = "0.21.0"
 dependencies = [

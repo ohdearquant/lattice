@@ -83,7 +83,7 @@ for src in metal-runtime/src/lib.rs inference/src/rope.rs inference-core/src/err
   weights/src/f32_weights.rs quant/src/q4_manifest.rs arch/src/qwen35_config.rs \
   compute/src/rope.rs model-io/src/download.rs embed/src/lib.rs simd/src/dot_product.rs \
   lora/src/lib.rs fann/src/lib.rs router/src/lib.rs forecast/src/lib.rs \
-  models/{bert,embeddinggemma2,ernie45,gemma4,inkling2,qwen3-embedding,qwen35}/src/lib.rs; do
+  models/{bert,embeddinggemma2,ernie45,gemma4,inkling2,qwen3-embedding,qwen35,qwen4}/src/lib.rs; do
   crate="${src%%/src/*}"
   check "$crate source -> engine" true "$(classify "$ENGINE_RE" <<<"crates/$src")"
   check "$crate manifest -> engine" true "$(classify "$ENGINE_RE" <<<"crates/$crate/Cargo.toml")"
