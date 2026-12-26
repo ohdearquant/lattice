@@ -146,6 +146,20 @@ pub(super) fn build_pipelines(
             .map_err(|e| format!("pipeline for '{name}' failed: {e}"))
     };
 
+    // The prefill attention kernel splits its 256 threads into eight SIMD groups of 32.
+    let make_simd32 = |name: &str| -> Result<ComputePipelineState, String> {
+        let pipeline = make_pipeline(name)?;
+        let width = pipeline.thread_execution_width();
+        let threads = pipeline.max_total_threads_per_threadgroup();
+        if width != 32 || threads < 256 {
+            return Err(format!(
+                "pipeline for '{name}' needs SIMD groups of 32 and 256 threads per threadgroup, \
+                 this device gives {width} and {threads}"
+            ));
+        }
+        Ok(pipeline)
+    };
+
     // Each tiled library is optional and compiles independently on Apple7+.
     let make_tiled = |source: &str, name: &str| -> Option<ComputePipelineState> {
         if !device.supports_family(MTLGPUFamily::Apple7) {
@@ -246,7 +260,7 @@ pub(super) fn build_pipelines(
         per_head_rms_norm_batch: make_pipeline("per_head_rms_norm_batch")?,
         partial_rope_batch: make_pipeline("partial_rope_batch")?,
         copy_kv_cache_batch: make_pipeline("copy_kv_cache_batch")?,
-        prefill_attention_batched: make_pipeline(&format!(
+        prefill_attention_batched: make_simd32(&format!(
             "prefill_attention_batched_causal_{prefill_grp_suffix}{hd}"
         ))?,
         copy_offset_f16: make_pipeline("copy_buf_offset_f16")?,
@@ -256,7 +270,7 @@ pub(super) fn build_pipelines(
         decode_attn_partial_f16_gqa4: make_pipeline(&format!(
             "decode_attention_flash_partial_f16_gqa4{hd}"
         ))?,
-        prefill_attention_batched_f16: make_pipeline(&format!(
+        prefill_attention_batched_f16: make_simd32(&format!(
             "prefill_attention_batched_causal_{prefill_grp_suffix}_f16{hd}"
         ))?,
         lm_head_block_topk_q4: make_lm_head_block_pipelines(

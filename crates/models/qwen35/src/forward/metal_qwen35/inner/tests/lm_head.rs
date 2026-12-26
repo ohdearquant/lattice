@@ -658,7 +658,7 @@ fn load_real_qwen35_0_8b_q4_dir_or_skip() -> Option<(std::path::PathBuf, Qwen35C
 /// Test-only: recompile `MSL_SOURCE` and build the pipeline for a single
 /// named kernel, bypassing the group_size-based variant selection that
 /// `MetalQwen35Engine::new`/`from_q4_dir` perform at load time. Used to
-/// force the pre-specialization-equivalent g8 (`MAX_GRP=8`) prefill
+/// force the g8 (`MAX_GRP=8`) prefill
 /// attention variant onto an already-constructed state's pipeline table,
 /// so a live in-session reference is available without a second model
 /// checkpoint (see `prefill_g4_variant_matches_g8_reference_argmax_topk`).
@@ -768,9 +768,9 @@ fn finite_vocab_gap_checks_every_token() {
 /// qwen3.5-0.8b-q4 has group_size=4 (8 attention heads / 2 KV heads),
 /// so production loading now selects the g4 variant. This test builds
 /// a second, independently-loaded state and forces its prefill
-/// pipeline fields to the g8 variant (byte-for-byte equivalent to the
-/// pre-change `MAX_GRP=8` kernel) as a live in-session reference, then
-/// asserts the two variants agree exactly on a fixed synthetic prompt.
+/// pipeline fields to the g8 variant (the same kernel body with
+/// `MAX_GRP=8`) as a live in-session reference, then asserts the two
+/// variants agree exactly on a fixed synthetic prompt.
 /// Any divergence is a wiring bug (wrong variant name, broken
 /// selection) — NOT expected numeric drift, per the task's bit-identical
 /// claim: the real per-row compute (`group_size`-bounded loops) indexes
@@ -812,7 +812,7 @@ fn prefill_g4_variant_matches_g8_reference_argmax_topk() {
             .expect("load qwen3.5-0.8b-q4 (g4 production selection)");
 
     // Path B: independently-loaded state with its prefill pipelines
-    // forced to the g8 (pre-change-equivalent) variant.
+    // forced to the g8 variant.
     let mut state_g8 =
         MetalQwen35State::from_q4_dir(&q4_dir, tokenizer_path.as_path(), &cfg, max_cache_len)
             .expect("load qwen3.5-0.8b-q4 (forced g8 reference)");
