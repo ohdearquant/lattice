@@ -243,6 +243,86 @@ proptest! {
     }
 }
 
+/// The gate only scales the normalised output, so the recurrent state must not depend on it,
+/// and a step that ignores the geometry's gate gives the SiLU output.
+#[test]
+fn sigmoid_output_gate_is_used_by_both_steps_and_leaves_the_state_alone() {
+    let silu = geometry_of(GdnDimensions {
+        hidden_size: 32,
+        num_key_heads: 2,
+        num_value_heads: 4,
+        key_head_dim: 8,
+        value_head_dim: 6,
+        conv_kernel_dim: 4,
+        rms_norm_eps: 1e-6,
+    });
+    assert_eq!(silu.output_gate(), GdnOutputGate::Silu);
+    let sigmoid = silu.with_output_gate(GdnOutputGate::Sigmoid);
+    let (mut weights, _) = make_test_weights_for_cfg(silu, 11);
+    // An identity output projection exposes the gated heads themselves.
+    let (hidden, heads) = (silu.hidden_size(), silu.output_dim());
+    weights.out_proj = (0..hidden * heads)
+        .map(|i| f32::from(u8::from(i / heads == i % heads)))
+        .collect();
+    let mut rng = XorShift64::new(77);
+    let mut state_silu = GatedDeltaNetState::from_geometry(&silu);
+    let mut state_ref = state_silu.clone();
+    let mut state_fused = state_silu.clone();
+    let mut scratch_ref = GatedDeltaNetScratch::default();
+    let mut scratch_fused = GatedDeltaNetFusedScratch::default();
+    let mut input = vec![0.0f32; hidden];
+    let [mut out_silu, mut out_ref, mut out_fused] = [(); 3].map(|()| vec![0.0f32; hidden]);
+
+    for step in 0..6 {
+        rng.fill_gaussian(&mut input, 20.0);
+        gated_delta_net_step(
+            &input,
+            &mut state_silu,
+            &weights,
+            &silu,
+            &mut scratch_ref,
+            &mut out_silu,
+        );
+        gated_delta_net_step(
+            &input,
+            &mut state_ref,
+            &weights,
+            &sigmoid,
+            &mut scratch_ref,
+            &mut out_ref,
+        );
+        gated_delta_net_step_fused(
+            &input,
+            &mut state_fused,
+            &weights,
+            &sigmoid,
+            &mut scratch_fused,
+            &mut out_fused,
+            &crate::lora_hook::NoopLoraHook,
+            0,
+        );
+        assert_close_slice(&out_ref, &out_fused, 1e-4, &format!("output step {step}"));
+        assert_eq!(state_silu.s_matrices, state_ref.s_matrices, "step {step}");
+        // silu(z) = z * sigmoid(z), and z is the gate projection of this input.
+        let gate = weights.in_proj_z.to_f32();
+        for i in 0..heads {
+            let z: f32 = (0..hidden).map(|j| gate[i * hidden + j] * input[j]).sum();
+            assert!(
+                (out_silu[i] - z * out_ref[i]).abs() < 1e-4,
+                "step {step} output {i}: {} against {z} * {}",
+                out_silu[i],
+                out_ref[i]
+            );
+        }
+        assert!(
+            out_ref
+                .iter()
+                .zip(&out_silu)
+                .any(|(a, b)| (a - b).abs() > 0.1)
+        );
+    }
+}
+
 #[test]
 fn multi_step_accumulation_matches_reference() {
     let (weights, geometry) = make_test_weights(7);
