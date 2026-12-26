@@ -5,11 +5,10 @@ use lattice_compute::lora_hook::{LoraProjectionShape, LoraTargetGeometry};
 
 /// Return the LoRA projection shape for a Qwen3.5 layer and module.
 ///
-/// Full-attention modules are valid only on full-attention layers, Gated
-/// DeltaNet modules are valid only on linear-attention layers, and MLP modules
-/// are valid on both. The returned geometry includes `in_proj_a` and
-/// `in_proj_b`; a backend that cannot apply those projections must enforce that
-/// capability restriction separately.
+/// Attention and Gated DeltaNet targets follow the layer type. Dense MLP
+/// targets apply to either type only when the model has a dense feed-forward
+/// block. Backends that cannot apply `in_proj_a` or `in_proj_b` must enforce
+/// that restriction separately.
 pub fn qwen35_projection_shape(
     config: &Qwen35Config,
     layer_idx: usize,
@@ -34,6 +33,11 @@ pub fn qwen35_projection_shape(
         ("in_proj_z", false) => (hidden, config.linear_output_dim()),
         ("in_proj_b" | "in_proj_a", false) => (hidden, config.linear_num_value_heads()),
         ("out_proj", false) => (config.linear_output_dim(), hidden),
+        ("gate_proj" | "up_proj" | "down_proj", _) if config.is_moe() => {
+            return Err(format!(
+                "layer {layer_idx} has a mixture-of-experts (MoE) feed-forward block with no dense '{module}' matrix to adapt"
+            ));
+        }
         ("gate_proj", _) | ("up_proj", _) => (hidden, intermediate),
         ("down_proj", _) => (intermediate, hidden),
         ("q_proj" | "k_proj" | "v_proj" | "o_proj", false) => {
