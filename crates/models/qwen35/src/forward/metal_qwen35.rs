@@ -892,24 +892,9 @@ mod inner {
     /// 20-byte asymmetric block. See `weights::q3_weights` for the on-disk format.
     const MSL_Q3_TILED_SOURCE: &str = include_str!("shaders/gemm_q3_tiled.metal");
 
-    /// MSL source for the Q8_0 simdgroup-matrix tiled GEMM kernel.
-    ///
-    /// Block layout: each Q8_0 block is 34 bytes — 2-byte f16 scale (little-endian)
-    /// followed by 32 int8 values.  The kernel tiles BM=64 rows × BN=32 cols × BK=32
-    /// depth and uses simdgroup_half8x8/float8x8 MMA accumulation, keeping accumulators
-    /// in f32 while staging X and W as f16 in threadgroup memory.
-    ///
-    /// Threadgroup memory breakdown (~9.8 KB):
-    ///
-    /// ```text
-    ///   half  Xtg[64][32]  = 4096 bytes
-    ///   char  Qraw[32][32] = 1024 bytes
-    ///   half  Qscale[32]   =   64 bytes
-    ///   half  Wtg[32][40]  = 2560 bytes  (BN_PAD=40 avoids bank conflicts)
-    ///   float Ytg[32][16]  = 2048 bytes
-    ///   float Zero[8][8]   =  256 bytes
-    ///   Total              = 10048 bytes < 32 KB → 2× occupancy on M1
-    /// ```
+    /// Q8_0 tiles use 34-byte blocks and f32 matrix products. All four heights
+    /// share the transposed weight load. The 64-row tile stages 13,568 bytes
+    /// (64×32 activations, 32×40 weights and 64 zeros, all f32).
     const MSL_Q8_TILED_SOURCE: &str = include_str!("shaders/gemm_q8_tiled.metal");
 
     #[cfg(test)]
