@@ -56,11 +56,22 @@ pub(in crate::serving_provider) struct QwenProvider;
 
 struct QwenLatticeRoutePlan {
     evidence: CheckpointEvidence,
-    prepared: Option<cpu::PreparedLoad>,
-    /// Whether `prepared` reads the private copy `--mapped-weights` made.
-    mapped: bool,
-    /// That copy's decider configuration and tokenizer, until they are served.
-    mapped_decider: Option<(DeciderConfig, BpeTokenizer)>,
+    weights: PlannedWeights,
+}
+
+/// Where `open` takes safetensors weights from.
+enum PlannedWeights {
+    /// `open` reads the checkpoint itself.
+    Checkpoint,
+    /// Preparing the decider already opened the checkpoint.
+    Prepared(cpu::PreparedLoad),
+    /// The private copy `--mapped-weights` made.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    Mapped {
+        load: cpu::PreparedLoad,
+        /// The copy's decider configuration and tokenizer, until they are served.
+        decider: Option<(DeciderConfig, BpeTokenizer)>,
+    },
 }
 
 impl LatticeRoutePlan for QwenLatticeRoutePlan {
@@ -68,22 +79,25 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
         &mut self,
         directory: &Path,
     ) -> Result<Option<DeciderServing>, SystemOneError> {
-        if self.mapped {
-            let decider = self.mapped_decider.take();
-            return decider
-                .map(|(config, tokenizer)| DeciderServing::with_tokenizer(config, tokenizer))
-                .transpose();
-        }
         if self.evidence.format != ModelFormat::Safetensors {
             return DeciderServing::load(directory);
         }
-        if self.prepared.is_some() {
-            return Err(SystemOneError::Refused("decider already prepared".into()));
+        match &mut self.weights {
+            PlannedWeights::Checkpoint => {}
+            PlannedWeights::Prepared(_) => {
+                return Err(SystemOneError::Refused("decider already prepared".into()));
+            }
+            PlannedWeights::Mapped { decider, .. } => {
+                return decider
+                    .take()
+                    .map(|(config, tokenizer)| DeciderServing::with_tokenizer(config, tokenizer))
+                    .transpose();
+            }
         }
         DeciderServing::load_with(&self.evidence.directory, |_| {
             let (load, tokenizer) =
                 Qwen35Model::prepare_cpu_service(self.evidence.directory.clone())?;
-            self.prepared = Some(Box::new(load));
+            self.weights = PlannedWeights::Prepared(Box::new(load));
             Ok(tokenizer)
         })
     }
@@ -99,9 +113,10 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
             return Err(MAPPED_WEIGHTS_UNSUPPORTED.to_owned());
         }
         let mapped = mapped::prepare(&self.evidence.directory, listing, cache_root, requested)?;
-        self.prepared = Some(mapped.load);
-        self.mapped_decider = mapped.decider;
-        self.mapped = true;
+        self.weights = PlannedWeights::Mapped {
+            load: mapped.load,
+            decider: mapped.decider,
+        };
         Ok(())
     }
 
@@ -124,7 +139,7 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
     }
 
     fn implicit_embeddings(&self, model: &str) -> ImplicitPooledEmbeddingPlan {
-        if self.mapped {
+        if matches!(self.weights, PlannedWeights::Mapped { .. }) {
             // The embedder would load the checkpoint a second time, into memory.
             return ImplicitPooledEmbeddingPlan {
                 directory_to_try: None,
@@ -146,7 +161,12 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
     ) -> Result<ServingHandle, String> {
         match self.evidence.format {
             ModelFormat::Safetensors => {
-                let selection = if self.mapped {
+                let (prepared, mapped) = match self.weights {
+                    PlannedWeights::Checkpoint => (None, false),
+                    PlannedWeights::Prepared(load) => (Some(load), false),
+                    PlannedWeights::Mapped { load, .. } => (Some(load), true),
+                };
+                let selection = if mapped {
                     (CpuWeightStore::Bf16, "from --mapped-weights")
                 } else {
                     cpu::resolve_cpu_weight_store(
@@ -159,7 +179,7 @@ impl LatticeRoutePlan for QwenLatticeRoutePlan {
                     &self.evidence,
                     options.max_context,
                     selection,
-                    self.prepared,
+                    prepared,
                 )?;
                 Ok(ServingHandle::shared_cpu(cpu, cpu_admission))
             }
@@ -207,9 +227,7 @@ impl ServingProvider for QwenProvider {
         match evidence.format {
             ModelFormat::Safetensors | ModelFormat::Q4 => Ok(Box::new(QwenLatticeRoutePlan {
                 evidence: evidence.clone(),
-                prepared: None,
-                mapped: false,
-                mapped_decider: None,
+                weights: PlannedWeights::Checkpoint,
             })),
             _ => Err(RouteRefusal::UnrecognizedFormat),
         }
