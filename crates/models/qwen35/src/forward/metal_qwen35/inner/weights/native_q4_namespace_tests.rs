@@ -1,3 +1,4 @@
+use super::super::tests::snapshot_initialized_bytes;
 use super::*;
 use lattice_arch::qwen35_config::LayerType;
 use lattice_arch::qwen35_tensors::{FLAT_MODEL_PREFIX, LANGUAGE_MODEL_PREFIX};
@@ -364,22 +365,25 @@ impl Fixture {
                 &format!("layers.{i}.post_attention_layernorm.weight"),
             );
             let MetalFfnWeights::Dense {
-                gate_up_proj,
+                gate_proj,
+                up_proj,
                 down_proj,
             } = &common.ffn
             else {
                 panic!("dense fixture")
             };
-            let mut fused = self
-                .tensor(&format!("layers.{i}.mlp.gate_proj.weight"))
-                .payload();
-            fused.extend(
-                self.tensor(&format!("layers.{i}.mlp.up_proj.weight"))
-                    .payload(),
-            );
-            assert_eq!(gate_up_proj.payload_offset, 0);
-            assert_eq!(gate_up_proj.buffer.length(), fused.len() as u64);
-            self.assert_q4_storage(down_proj, &format!("layers.{i}.mlp.down_proj.weight"));
+            let payload = |name| {
+                self.tensor(&format!("layers.{i}.mlp.{name}.weight"))
+                    .payload()
+            };
+            assert_ne!(payload("gate_proj"), payload("up_proj"), "swap must show");
+            for (buf, name) in [
+                (gate_proj, "gate_proj"),
+                (up_proj, "up_proj"),
+                (down_proj, "down_proj"),
+            ] {
+                self.assert_q4_storage(buf, &format!("layers.{i}.mlp.{name}.weight"));
+            }
             match attn {
                 MetalLayerAttnWeights::Full(full) => {
                     assert_eq!(i, 0);
@@ -434,14 +438,18 @@ impl Fixture {
     }
 
     fn assert_q4_storage(&self, buf: &Q4WeightBuf, suffix: &str) {
-        let expected = self.tensor(suffix).payload();
-        assert!(
-            buf.payload_offset > 0,
+        let tensor = self.tensor(suffix);
+        // The file on disk, since one case rewrites a tensor before loading.
+        let source = std::fs::read(self.path(tensor, self.prefix)).unwrap();
+        let header = source.len() - tensor.payload().len();
+        assert_eq!(
+            buf.payload_offset, header as u64,
             "{suffix}: native Q4 mapping required"
         );
+        let stored = snapshot_initialized_bytes(&buf.buffer, source.len());
         assert!(
-            buf.buffer.length() >= buf.payload_offset + expected.len() as u64,
-            "{suffix}"
+            stored[header..] == source[header..],
+            "{suffix}: mapped payload differs"
         );
     }
 

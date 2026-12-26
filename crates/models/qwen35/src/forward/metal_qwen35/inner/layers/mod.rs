@@ -119,7 +119,7 @@ impl MetalQwen35State {
 
     /// Encode the MLP tail shared by every layer (both GDN and GQA).
     ///
-    /// Dispatches: fused residual-add-norm → gate_up_proj GEMV → LoRA(gate/up) →
+    /// Dispatches: fused residual-add-norm → gate_proj and up_proj GEMV pair → LoRA(gate/up) →
     /// silu_mul → down_proj GEMV → LoRA(down) → residual-add-copy.
     ///
     /// The caller completes the encoded norm before returning a fresh encoder
@@ -170,22 +170,19 @@ impl MetalQwen35State {
         // SAFETY: FFN weight buffers are live for the command buffer lifetime.
         match &common_w.ffn {
             MetalFfnWeights::Dense {
-                gate_up_proj,
+                gate_proj,
+                up_proj,
                 down_proj,
             } => {
-                let w_gate_up = gate_up_proj as *const Q4WeightBuf;
                 let w_down = down_proj as *const Q4WeightBuf;
-                unsafe {
-                    self.dispatch_matmul(
-                        enc,
-                        &self.session.activations.hidden,
-                        &*w_gate_up,
-                        &self.session.activations.gate,
-                        1,
-                        (2 * inter) as u32,
-                        hidden as u32,
-                    );
-                }
+                self.dispatch_matmul_pair(
+                    enc,
+                    &self.session.activations.hidden,
+                    [gate_proj, up_proj],
+                    &self.session.activations.gate,
+                    inter as u32,
+                    hidden as u32,
+                );
                 self.dispatch_lora_if_active(
                     enc,
                     &self.session.activations.hidden,

@@ -162,7 +162,6 @@ impl MetalQwen35State {
         x: &Buffer,
         x_offset: u64, // byte offset into x
         qw: &Q4WeightBuf,
-        wq_offset: u64,
         y: &Buffer,
         y_offset: u64, // byte offset into y
         m: u32,
@@ -176,6 +175,7 @@ impl MetalQwen35State {
             k > 0 && k.is_multiple_of(32),
             "dispatch_gemm_q8 requires K non-zero and divisible by 32, got {k}"
         );
+        let wq_offset = qw.payload_offset;
         if m <= 1 {
             // GEMV decode path (M=1)
             enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q8);
@@ -248,7 +248,51 @@ impl MetalQwen35State {
         n: u32,
         k: u32,
     ) {
-        self.dispatch_gemm_q4_at(enc, x, x_offset, qw, 0, y, y_offset, m, n, k);
+        if m == 0 || n == 0 {
+            return;
+        }
+        assert!(
+            k > 0 && k.is_multiple_of(32),
+            "dispatch_gemm_q4 requires K to be non-zero and divisible by 32, got {k}"
+        );
+        let wq_offset = qw.payload_offset;
+        if m == 1 {
+            enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q4);
+            enc.set_buffer(0, Some(x), x_offset);
+            enc.set_buffer(1, Some(&qw.buffer), wq_offset);
+            enc.set_buffer(2, Some(y), y_offset);
+            enc.set_bytes(3, 4, &n as *const u32 as *const _);
+            enc.set_bytes(4, 4, &k as *const u32 as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(2) as u64, 1, 1),
+                MTLSize::new(32, 4, 1),
+            );
+        } else if let Some(tiled) = &self.engine.pipelines.gemm_q4_tiled {
+            Self::dispatch_tiled(
+                enc,
+                tiled,
+                self.engine.pipelines.gemm_q4_short.as_ref(),
+                (x, x_offset),
+                (&qw.buffer, wq_offset),
+                (y, y_offset),
+                (m, n, k),
+            );
+        } else {
+            #[cfg(test)]
+            Q4_GEMM_FALLBACK_DISPATCHES_FOR_TEST
+                .with(|dispatches| dispatches.set(dispatches.get() + 1));
+            enc.set_compute_pipeline_state(&self.engine.pipelines.gemm_q4);
+            enc.set_buffer(0, Some(&qw.buffer), wq_offset);
+            enc.set_buffer(1, Some(x), x_offset);
+            enc.set_buffer(2, Some(y), y_offset);
+            enc.set_bytes(3, 4, &m as *const u32 as *const _);
+            enc.set_bytes(4, 4, &n as *const u32 as *const _);
+            enc.set_bytes(5, 4, &k as *const u32 as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new(n.div_ceil(2) as u64, m.div_ceil(4) as u64, 1),
+                MTLSize::new(32, 4, 1),
+            );
+        }
     }
 
     pub(super) fn dispatch_matmul(
@@ -265,6 +309,33 @@ impl MetalQwen35State {
             QuantFormat::Q8_0 => self.dispatch_matmul_q8(enc, x, qw, y, m, n, k),
             QuantFormat::Q4_0 => self.dispatch_matmul_q4(enc, x, qw, y, m, n, k),
         }
+    }
+
+    /// Multiplies one activation row by two `[n, k]` matrices in one dispatch. `y` receives the
+    /// `n` products of `first`, then those of `second`.
+    pub(super) fn dispatch_matmul_pair(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        [first, second]: [&Q4WeightBuf; 2],
+        y: &Buffer,
+        n: u32,
+        k: u32,
+    ) {
+        enc.set_compute_pipeline_state(match self.engine.quant_format {
+            QuantFormat::Q8_0 => &self.engine.pipelines.gemv_q8_pair,
+            QuantFormat::Q4_0 => &self.engine.pipelines.gemv_q4_pair,
+        });
+        enc.set_buffer(0, Some(x), 0);
+        enc.set_buffer(1, Some(&first.buffer), first.payload_offset);
+        enc.set_buffer(2, Some(y), 0);
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        enc.set_bytes(4, 4, &k as *const u32 as *const _);
+        enc.set_buffer(5, Some(&second.buffer), second.payload_offset);
+        enc.dispatch_thread_groups(
+            MTLSize::new(2 * n.div_ceil(2) as u64, 1, 1), // each group writes 2 rows of one matrix
+            MTLSize::new(32, 4, 1),
+        );
     }
 
     /// Dispatch a Q3 GEMV/GEMM (ADR-072 P1, #420 Stage 2), mirroring
@@ -599,9 +670,7 @@ impl MetalQwen35State {
         k: u32,
     ) {
         match self.engine.quant_format {
-            QuantFormat::Q8_0 => {
-                self.dispatch_gemm_q8(enc, x, x_offset, qw, 0, y, y_offset, m, n, k)
-            }
+            QuantFormat::Q8_0 => self.dispatch_gemm_q8(enc, x, x_offset, qw, y, y_offset, m, n, k),
             QuantFormat::Q4_0 => self.dispatch_gemm_q4(enc, x, x_offset, qw, y, y_offset, m, n, k),
         }
     }
@@ -1074,110 +1143,6 @@ impl MetalQwen35State {
             MTLSize::new(div_ceil(count as u64, wg) * wg, 1, 1),
             MTLSize::new(wg, 1, 1),
         );
-    }
-
-    // Variant of dispatch_gemm that adds qw_extra_offset bytes to the weight buffer binding.
-    // Used by batch Dense paths to access gate (offset=0) or up (offset=gate_byte_size)
-    // within the fused gate_up_proj buffer without modifying the MSL kernels.
-    pub(super) fn dispatch_gemm_at(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        x: &Buffer,
-        x_offset: u64,
-        qw: &Q4WeightBuf,
-        qw_extra_offset: u64,
-        y: &Buffer,
-        y_offset: u64,
-        m: u32,
-        n: u32,
-        k: u32,
-    ) {
-        match self.engine.quant_format {
-            QuantFormat::Q8_0 => self.dispatch_gemm_q8(
-                enc,
-                x,
-                x_offset,
-                qw,
-                qw.payload_offset + qw_extra_offset,
-                y,
-                y_offset,
-                m,
-                n,
-                k,
-            ),
-            QuantFormat::Q4_0 => self.dispatch_gemm_q4_at(
-                enc,
-                x,
-                x_offset,
-                qw,
-                qw_extra_offset,
-                y,
-                y_offset,
-                m,
-                n,
-                k,
-            ),
-        }
-    }
-
-    fn dispatch_gemm_q4_at(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        x: &Buffer,
-        x_offset: u64,
-        qw: &Q4WeightBuf,
-        qw_extra_offset: u64,
-        y: &Buffer,
-        y_offset: u64,
-        m: u32,
-        n: u32,
-        k: u32,
-    ) {
-        if m == 0 || n == 0 {
-            return;
-        }
-        assert!(
-            k > 0 && k.is_multiple_of(32),
-            "dispatch_gemm_q4_at requires K to be non-zero and divisible by 32, got {k}"
-        );
-        let wq_offset = qw.payload_offset + qw_extra_offset;
-        if m == 1 {
-            enc.set_compute_pipeline_state(&self.engine.pipelines.gemv_q4);
-            enc.set_buffer(0, Some(x), x_offset);
-            enc.set_buffer(1, Some(&qw.buffer), wq_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &n as *const u32 as *const _);
-            enc.set_bytes(4, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(2) as u64, 1, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        } else if let Some(tiled) = &self.engine.pipelines.gemm_q4_tiled {
-            Self::dispatch_tiled(
-                enc,
-                tiled,
-                self.engine.pipelines.gemm_q4_short.as_ref(),
-                (x, x_offset),
-                (&qw.buffer, wq_offset),
-                (y, y_offset),
-                (m, n, k),
-            );
-        } else {
-            #[cfg(test)]
-            Q4_GEMM_FALLBACK_DISPATCHES_FOR_TEST
-                .with(|dispatches| dispatches.set(dispatches.get() + 1));
-            enc.set_compute_pipeline_state(&self.engine.pipelines.gemm_q4);
-            enc.set_buffer(0, Some(&qw.buffer), wq_offset);
-            enc.set_buffer(1, Some(x), x_offset);
-            enc.set_buffer(2, Some(y), y_offset);
-            enc.set_bytes(3, 4, &m as *const u32 as *const _);
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &k as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new(n.div_ceil(2) as u64, m.div_ceil(4) as u64, 1),
-                MTLSize::new(32, 4, 1),
-            );
-        }
     }
 
     fn dispatch_tiled(

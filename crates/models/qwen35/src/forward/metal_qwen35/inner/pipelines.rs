@@ -190,7 +190,9 @@ pub(super) fn build_pipelines(
     Ok(MetalQwen35Pipelines {
         gemv_decode: make_pipeline("gemv_decode_m1")?,
         gemv_q8: make_pipeline("gemv_q8_decode")?,
+        gemv_q8_pair: make_pipeline("gemv_q8_pair_decode")?,
         gemv_q4: make_pipeline("gemv_q4_decode")?,
+        gemv_q4_pair: make_pipeline("gemv_q4_pair_decode")?,
         gemm_q4: make_pipeline("gemm_q4")?,
         gemm_q4_tiled,
         gemm_q4_short,

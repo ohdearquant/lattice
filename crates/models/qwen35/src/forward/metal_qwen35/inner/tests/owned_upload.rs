@@ -1,3 +1,4 @@
+use super::lm_head::finite_vocab_gap;
 use super::*;
 use crate::model::qwen35::{Qwen35Model, cpu_rope_table};
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
@@ -209,6 +210,51 @@ fn an_untied_checkpoint_scores_with_its_own_head() {
         assert!(
             to_own < apart / 10.0,
             "{upload}: {to_own} from the model's own head, {to_tied} from the embedding table"
+        );
+    }
+}
+
+/// The batched verify pass encodes both layer kinds on its own, so its rows are held to the CPU
+/// forward. The CPU rows after a gate and up swap say how close is close enough.
+#[test]
+fn batched_verify_rows_match_the_cpu_forward() {
+    let _gpu = gpu_test_lock();
+    if Device::system_default().is_none() {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    }
+    let tokens = [3, 9];
+    let cpu = |swap: bool| {
+        let (config, mut weights) = headed_model(false);
+        assert!(config.num_linear_attention_layers() > 0 && config.num_full_attention_layers() > 0);
+        for (_, common) in &mut weights.layers {
+            let FeedForwardWeights::Dense(ffn) = &mut common.ffn else {
+                panic!("the fixture has dense layers")
+            };
+            if swap {
+                std::mem::swap(&mut ffn.gate_proj, &mut ffn.up_proj);
+            }
+        }
+        let model = cpu_model(config, weights);
+        [1, 2].map(|n| model.forward_prompt_debug(&tokens[..n]).unwrap())
+    };
+    let (expected, swapped) = (cpu(false), cpu(true));
+    let (config, weights) = headed_model(false);
+    let mut state = MetalQwen35State::new(&weights, &config, 32).unwrap();
+    state.session.gdn_checkpoints = Some(MetalGdnCheckpointPool::new(
+        &state.engine.device,
+        2,
+        &state.session.gdn_gpu_state,
+    ));
+    let rows = state.verify_tokens_batch_gemm(&tokens, 0).unwrap().logits;
+    assert_eq!(rows.len(), tokens.len());
+    for (n, row) in rows.iter().enumerate() {
+        let gap = |cpu: &[f32]| finite_vocab_gap(row, cpu, 32).unwrap();
+        let (own, other) = (gap(&expected[n]), gap(&swapped[n]));
+        eprintln!("row {n}: {own} from the CPU forward, {other} after the swap");
+        assert!(
+            own < other / 10.0,
+            "row {n}: {own} from the CPU forward, {other} after the swap"
         );
     }
 }
