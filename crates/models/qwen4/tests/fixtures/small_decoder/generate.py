@@ -23,6 +23,8 @@ MASK = (1 << 64) - 1
 GAMMA = 0x9E3779B97F4A7C15
 # Logits recorded for each token; an error in the last hidden state shows in all of them.
 RECORDED_LOGITS = 8
+# Scores that decide a choice must differ by at least this much.
+CLOSEST_SCORES = 1e-5
 
 TOKENS = [7, 40, 3, 96, 0, 12, 5, 40, 3, 3, 71, 8, 8, 55, 20, 33, 7, 40, 61, 2, 90, 14, 3, 77]
 
@@ -94,7 +96,12 @@ def stream_norm(values, weight):
 
 
 def top(scores, count):
-    return sorted(range(len(scores)), key=lambda i: (-scores[i], i))[:count]
+    """Indices of the largest scores. Refuses scores that rounding could put in another order."""
+    order = sorted(range(len(scores)), key=lambda i: -scores[i])
+    for kept, after in zip(order[:count], order[1:]):
+        if scores[kept] - scores[after] < CLOSEST_SCORES:
+            raise ValueError(f"scores {scores[kept]} and {scores[after]} are too close to record")
+    return order[:count]
 
 
 def causal_convolution(inputs, weight, dilation):
@@ -389,13 +396,15 @@ def main():
             lambda x: mixture_of_experts(f"{prefix}.mlp", x, experts[-1]),
         )
     mixed, _ = mix(f"{DECODER}.hyper_connection_mixer", sequence, inject=False)
-    head = tensor("lm_head.weight", vocabulary, HIDDEN)[:RECORDED_LOGITS]
+    head = tensor("lm_head.weight", vocabulary, HIDDEN)
+    logits = [apply(head, x) for x in mixed]
     expected = {
         "tokens": TOKENS,
         "positions": positions,
         "groups": groups,
         "experts": experts,
-        "logits": [[round(value, 7) for value in apply(head, x)] for x in mixed],
+        "next": [top(scores, 1)[0] for scores in logits],
+        "logits": [[round(value, 7) for value in scores[:RECORDED_LOGITS]] for scores in logits],
     }
     lines = ",\n".join(f'  "{name}": {json.dumps(value)}' for name, value in expected.items())
     (HERE / "expected.json").write_text(f"{{\n{lines}\n}}\n")

@@ -8,7 +8,7 @@ use lattice_model_qwen4::{
 const CONFIG: &str = include_str!("fixtures/qwen4_35b_a3b_config.json");
 // Qwen/Qwen4-35B-A3B at c93e56b88723044caa5fb44d752795e41f7a0cc8.
 // Each row records name, type and shape from the 33 safetensors headers in name order.
-const HEADERS: &str = include_str!("fixtures/qwen4_35b_a3b_tensor_names.txt");
+const HEADERS: &str = include_str!("fixtures/qwen4_35b_a3b_tensor_headers.txt");
 /// `metadata.total_size` of the published safetensors index.
 const TOTAL_BYTES: u64 = 113_646_523_896;
 
