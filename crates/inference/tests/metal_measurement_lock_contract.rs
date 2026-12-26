@@ -317,10 +317,16 @@ const BENCH_HARNESSES: &[BenchHarness] = &[
                 guarded: false,
             },
         ],
-        constructions: &[(
-            "load_state_and_tokenizer",
-            CallSelector::Path(&["MetalQwen35State", "new"]),
-        )],
+        constructions: &[
+            (
+                "load_state_and_tokenizer",
+                CallSelector::Path(&["MetalQwen35State", "new"]),
+            ),
+            (
+                "load_state_and_tokenizer",
+                CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
+            ),
+        ],
     },
     BenchHarness {
         package: ".",
