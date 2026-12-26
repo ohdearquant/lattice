@@ -225,6 +225,38 @@ pub(crate) fn assert_matches_recorded(
     }
 }
 
+pub(crate) fn assert_unread_logits(
+    weights: StandaloneWeights<'_>,
+    cfg: &Qwen35Config,
+    tokenizer: &BpeTokenizer,
+    rope: &RopeTable,
+) {
+    let poison = f32::from_bits(0x7fc0_1234);
+    for (prompt, len) in [("w", 1), ("world", PROMPT_TOKENS)] {
+        let plan = plan_for(cfg, tokenizer, rope, prompt, &greedy_case());
+        assert_eq!(plan.prompt_len, len);
+        let mut session = StandaloneCpuSession::new(weights, cfg, rope, plan).unwrap();
+        session.scratch.logits = vec![poison; cfg.vocab_size];
+        for pos in 0..len {
+            session.forward(session.prompt_ids[pos], pos).unwrap();
+            let logits = &session.scratch.logits;
+            assert_eq!(logits.len(), cfg.vocab_size);
+            if pos + 1 == len {
+                assert!(
+                    logits.iter().all(|x| x.is_finite()),
+                    "missing logits for {prompt}"
+                );
+            } else {
+                assert!(
+                    logits.iter().all(|x| x.to_bits() == poison.to_bits()),
+                    "projected at prompt position {pos}"
+                );
+                session.kv_cache.seq_len += 1;
+            }
+        }
+    }
+}
+
 /// Replays the session step by step against a hand-driven copy of the wrapper's own forward
 /// step and requires bit-identical logits for the final prefill position and for each decode
 /// step's output. Comparing logits rather than tokens matters because a wrong position or
