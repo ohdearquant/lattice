@@ -1983,6 +1983,7 @@ version = "0.21.0"
 dependencies = [
  "lattice-compute",
  "lattice-inference-core",
+ "lattice-tokenizer",
  "lattice-weights",
  "serde",
  "serde_json",
