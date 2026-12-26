@@ -23,6 +23,8 @@ struct Expected {
     groups: Vec<Vec<usize>>,
     /// Experts for each layer and token, highest router weight first.
     experts: Vec<Vec<Vec<usize>>>,
+    /// The token with the highest score after each token.
+    next: Vec<usize>,
     /// The first scores of each token.
     logits: Vec<Vec<f32>>,
 }
@@ -133,6 +135,12 @@ fn largest_difference(a: &[f32], b: &[f32]) -> f32 {
 fn both_weight_stores_give_the_recorded_choices_and_logits() {
     let expected = expected();
     let config = small_config();
+    let group_size = config.text.sparse_attention.group_size;
+    let mut reads = (1..).zip(&expected.groups);
+    assert!(
+        reads.any(|(tokens, read)| read.len() < tokens / group_size),
+        "no token leaves a group out"
+    );
     for store in [CpuWeightStore::F32, CpuWeightStore::Bf16] {
         let steps = run(&mut decoder(&config, store), &expected.inputs());
         assert_eq!(steps.len(), expected.logits.len());
@@ -148,6 +156,9 @@ fn both_weight_stores_give_the_recorded_choices_and_logits() {
                 "{store}, token {token}"
             );
             assert_eq!(step.logits.len(), config.text.vocab_size);
+            let scores = step.logits.iter().enumerate();
+            let next = scores.max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0;
+            assert_eq!(next, expected.next[token], "{store}, token {token}");
             let recorded = &expected.logits[token];
             let difference = largest_difference(&step.logits[..recorded.len()], recorded);
             assert!(difference < 1e-4, "{store}, token {token}: {difference}");

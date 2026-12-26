@@ -96,8 +96,12 @@ pub(super) fn softmax(values: &mut [f32]) {
     }
 }
 
-/// Indices of the `count` largest scores, largest first. Equal scores keep the lower index first,
-/// and NaN ranks below every number. Returns every index if there are fewer than `count`.
+/// Indices of the `count` largest scores, largest first. NaN ranks below every number. Returns every
+/// index if there are fewer than `count`.
+///
+/// Equal scores keep the lower index first. That is a choice made here: the published model code
+/// does not define an order for them. Token groups do tie, because a group that no index query points
+/// towards scores exactly zero.
 pub(super) fn top_indices(scores: &[f32], count: usize) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..scores.len()).collect();
     indices.sort_by(|&a, &b| {
@@ -132,5 +136,6 @@ mod tests {
         let scores = [0.0, 2.0, f32::NAN, 2.0, -0.0, f32::NEG_INFINITY];
         assert_eq!(top_indices(&scores, 3), [1, 3, 0]);
         assert_eq!(top_indices(&scores, 9), [1, 3, 0, 4, 5, 2]);
+        assert_eq!(top_indices(&[0.0; 5], 2), [0, 1]);
     }
 }
