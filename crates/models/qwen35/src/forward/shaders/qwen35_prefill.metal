@@ -647,6 +647,8 @@ kernel void gdn_chunk_solve_c32(
 // Grid: (ceil(vd/32), num_value_heads, 1). Threads: (32, 4, 1) = 128 per TG.
 // A SIMD group owns eight value dimensions and shares nothing with the others. Its lanes split the
 // key dimensions (stride 32) and then the rows of the chunk.
+// Written for 128 key dimensions and a value size that is a multiple of eight. The only guard is
+// `supports_gdn_chunked_prefill`; do not widen it without changing this kernel.
 kernel void gdn_chunk_residual_output_c32(
     device const float* S_all      [[buffer(0)]],  // [num_value_heads, vd, kd] value-major
     device const float* q          [[buffer(1)]],  // [chunks, heads, C, key_dim]
@@ -733,6 +735,8 @@ kernel void gdn_chunk_residual_output_c32(
 // Kernel 4: S_end = gamma_end * S0 + R^T @ K_right (outer-product state update).
 // Dispatched per-chunk in sequential order after gdn_chunk_residual_output_c32.
 // Grid: (ceil(vd/8), num_value_heads, 1). Threads: (32, 4, 1) = 128 per TG, one per key dimension.
+// Written for 128 key dimensions and a value size that is a multiple of eight. The only guard is
+// `supports_gdn_chunked_prefill`; do not widen it without changing this kernel.
 kernel void gdn_chunk_state_update_c32(
     device float*       S_all      [[buffer(0)]],  // [num_value_heads, vd, kd] read/write
     device const float* r_sc       [[buffer(1)]],  // [chunks, heads, C, value_dim]
