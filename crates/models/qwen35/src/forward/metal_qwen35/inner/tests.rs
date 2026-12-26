@@ -25,6 +25,7 @@ mod prefix_cache_route;
 mod prefix_cache_slots;
 mod prompt_checkpoints;
 mod q3;
+mod q4_short_tiles;
 mod q4_signed_scale;
 mod q8_nan_guard;
 mod q8_tensorops;
