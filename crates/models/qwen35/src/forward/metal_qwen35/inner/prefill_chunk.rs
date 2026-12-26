@@ -93,6 +93,7 @@ impl MetalQwen35State {
                 emit_logits,
                 capture_hidden,
                 should_cancel,
+                None,
             )
         })
     }
@@ -115,8 +116,8 @@ impl MetalQwen35State {
     /// always discarded — pass `false`; every other caller passes `true`.
     ///
     /// `should_cancel` is asked only where an MTP head splits the chunk into two command
-    /// buffers, before the second; `None` means it fired.
-    fn forward_prefill_batched_chunk_with_cancel_dispatch(
+    /// buffers, before the second. A cancelled or incomplete capture returns `None`.
+    pub(super) fn forward_prefill_batched_chunk_with_cancel_dispatch(
         &mut self,
         token_ids: &[u32],
         start_pos: usize,
@@ -124,6 +125,7 @@ impl MetalQwen35State {
         emit_logits: bool,
         capture_hidden: bool,
         should_cancel: &mut dyn FnMut() -> bool,
+        capture: Option<&super::prefix_cache::capture::Capture<'_>>,
     ) -> Option<Vec<f32>> {
         let n = token_ids.len();
         debug_assert!(
@@ -191,6 +193,7 @@ impl MetalQwen35State {
                     &cfg,
                     n,
                     chunked_enabled,
+                    capture,
                 );
                 #[cfg(feature = "bench-internals")]
                 {
@@ -216,6 +219,7 @@ impl MetalQwen35State {
                     n,
                     m,
                     start_pos,
+                    capture.map(|cut| cut.rows),
                     #[cfg(feature = "bench-internals")]
                     Some(&mut spans),
                 );
@@ -247,6 +251,9 @@ impl MetalQwen35State {
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
+            if capture.is_some() && cmd.status() != metal::MTLCommandBufferStatus::Completed {
+                return None;
+            }
             if self.session.mtp_active {
                 // SAFETY: the command buffer just completed; `hidden` (the
                 // activations buffer, not the local `hidden: usize` row-length) is
@@ -407,6 +414,9 @@ impl MetalQwen35State {
         enc.end_encoding();
         cmd.commit();
         cmd.wait_until_completed();
+        if capture.is_some_and(|slot| !slot.complete(cmd)) {
+            return None;
+        }
         #[cfg(feature = "bench-internals")]
         spans.record(Group::Head);
 
@@ -629,6 +639,7 @@ impl MetalQwen35State {
                     &cfg,
                     n,
                     chunked_enabled,
+                    None,
                 );
 
                 gdn_enc.end_encoding();
@@ -670,6 +681,7 @@ impl MetalQwen35State {
                     n,
                     m,
                     start_pos,
+                    None,
                     None,
                 );
                 full_idx += 1;

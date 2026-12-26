@@ -1,6 +1,8 @@
 use super::*;
 use crate::forward::metal_qwen35::ChatHistoryReasoning;
 
+pub(super) mod capture;
+
 // ---------------------------------------------------------------------------
 // Cross-turn KV prefix cache (#462)
 // ---------------------------------------------------------------------------
@@ -37,9 +39,9 @@ pub struct CachedChatCompletionOutput {
 /// storing checkpoints inside `MetalCrossTurnPrefixEntry` and pruning
 /// on every save via `checkpoint_survives_save`.
 #[derive(Debug, Clone)]
-pub(super) struct MetalGdnCheckpoint {
+pub(crate) struct MetalGdnCheckpoint {
     pub(super) len: usize,
-    pub(super) snapshot: crate::attention::gdn::GdnSnapshot,
+    pub(super) snapshot: capture::Snapshot,
 }
 
 /// Maximum sparse checkpoints retained per entry (#590). Each GDN
@@ -424,7 +426,7 @@ impl MetalQwen35State {
                                  boundary"
                         ))
                     })?;
-                self.restore_gdn_states_checked(&checkpoint.snapshot)?;
+                checkpoint.snapshot.restore(self)?;
                 self.session.set_position(checkpoint_len);
                 Ok(Some(entry))
             }
@@ -614,7 +616,7 @@ impl MetalQwen35State {
             {
                 checkpoints.push(MetalGdnCheckpoint {
                     len: old.generic.represented_len,
-                    snapshot: old.gdn_snapshot,
+                    snapshot: capture::Snapshot::Host(old.gdn_snapshot),
                 });
             }
         }
