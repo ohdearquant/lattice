@@ -1,7 +1,7 @@
 //! Only the final index marks a complete model. A receipt precedes each payload rename,
 //! so a crash leaves either a verifiable file or one unfinished tensor to recompute.
 
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -133,18 +133,21 @@ impl Destination {
         Ok(())
     }
 
+    /// Write a tensor, or verify the file that is already there. The metadata of that file was
+    /// taken from the handle it was read on, before the first byte.
     pub(super) fn tensor(
         &self,
         entry: &mut Entry,
         input: &mut File,
         buffer: &mut [u8],
-    ) -> Result<bool, InferenceError> {
+    ) -> Result<Option<Metadata>, InferenceError> {
         // Only a validated config determines a path. No input index or receipt supplies one.
         let path = self.root.join(&entry.file);
         let receipt = self.work.join(format!("{}.json", entry.file));
         if exists(&path, false)? {
             entry.stream(input, None, buffer)?;
             let mut file = File::open(&path)?;
+            let meta = file.metadata()?;
             let mut digest = Q4Digest::default();
             loop {
                 let n = file.read(buffer)?;
@@ -161,7 +164,7 @@ impl Destination {
                 )));
             }
             verify(&receipt, &json(entry)?)?;
-            return Ok(true);
+            return Ok(Some(meta));
         }
         if self.published {
             return Err(InvalidInput(format!(
@@ -176,7 +179,7 @@ impl Destination {
         drop(file);
         self.record(&receipt, &json(entry)?)?;
         fs::rename(temp, path)?;
-        Ok(false)
+        Ok(None)
     }
 
     pub(super) fn finish(&self, entries: &[Entry]) -> Result<(), InferenceError> {

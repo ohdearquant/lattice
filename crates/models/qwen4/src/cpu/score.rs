@@ -230,5 +230,7 @@ fn compare(
     let plan = Plan::new(&pair.config, bf16_ids, q4_ids, width, stride)?;
     let bf16 = plan.run(&pair.config, &pair.bf16, |event| observe(0, event))?;
     let q4 = plan.run(&pair.config, &pair.q4, |event| observe(1, event))?;
+    pair.bf16.check_unchanged()?;
+    pair.q4.check_unchanged()?;
     Comparison::paired(plan.ids, &bf16, &q4)
 }

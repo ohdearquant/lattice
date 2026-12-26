@@ -20,7 +20,8 @@ mod score;
 mod sparse_attention;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs::File;
+use std::path::PathBuf;
 
 use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
 use lattice_inference_core::InferenceError;
@@ -226,9 +227,13 @@ pub struct DecoderLayer {
     width: usize,
 }
 
+/// A file and the path it was opened under.
+pub(crate) type Opened = Result<(File, PathBuf), InferenceError>;
+
 /// Files containing the BF16 n-gram shards of the same immutable checkpoint as the layer.
 pub(crate) struct NgramFiles<'a> {
-    pub(crate) root: &'a Path,
+    /// Opens one of the files.
+    pub(crate) open: Box<dyn Fn(&str) -> Opened + 'a>,
     pub(crate) weight_map: &'a HashMap<String, String>,
 }
 

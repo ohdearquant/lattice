@@ -78,9 +78,12 @@ fn both_arms_match_their_eager_decoder_at_every_step() {
     fs::write(root.join(SOURCE), shard(&specs)).unwrap();
     convert_q4(root, &out).unwrap();
     // The eager path uses the single file. Reopen the same tensors from two
-    // shards for the layer-wise path, including alternating table parts.
+    // shards for the layer-wise path, including alternating table parts. One of them lies in a
+    // subdirectory.
     let mut map = serde_json::json!({});
-    for (offset, name) in ["b.safetensors", "a.safetensors"].into_iter().enumerate() {
+    let names = ["parts/b.safetensors", "a.safetensors"];
+    fs::create_dir(root.join("parts")).unwrap();
+    for (offset, name) in names.into_iter().enumerate() {
         let part: Vec<_> = specs.iter().skip(offset).step_by(2).cloned().collect();
         for spec in &part {
             map[&spec.name] = serde_json::json!(name);
@@ -272,8 +275,82 @@ fn scoring_cannot_finish_or_repair_a_conversion() {
     assert_eq!(fs::read(&tensor).unwrap(), bytes);
     bytes[44] ^= 1;
     fs::write(&tensor, &bytes).unwrap();
-    assert!(Pair::open(root, &out).is_ok());
+    // A file that is replaced by an equal one after the last read, in either directory.
+    for path in [&source, &tensor] {
+        let pair = Pair::open(root, &out).unwrap();
+        let mut replaced = false;
+        let score = |change: bool, replaced: &mut bool| {
+            compare(&pair, &[1, 2, 3], &[1, 2, 3], 3, 1, |arm, event| {
+                if change && matches!((arm, event), (1, Observation::Logits(2, _))) {
+                    let copy = root.join("copy");
+                    fs::copy(path, &copy).unwrap();
+                    fs::rename(&copy, path).unwrap();
+                    *replaced = true;
+                }
+            })
+        };
+        assert_eq!(score(false, &mut replaced).unwrap().targets, 2);
+        let error = score(true, &mut replaced).unwrap_err().to_string();
+        assert!(replaced);
+        let expected = format!("{} changed after it was verified", path.display());
+        assert!(error.contains(&expected), "{error}");
+    }
     specs[0].shape.swap(0, 1);
     fs::write(&source, shard(&specs)).unwrap();
     assert!(Pair::open(root, &out).is_err());
+}
+
+/// A directory that is replaced while its files are read, and put back before the last check.
+#[cfg(unix)]
+#[test]
+fn only_the_files_that_were_verified_are_read() {
+    let dir = tempdir().unwrap();
+    let [root, out, aside] = ["model", "converted", "aside"].map(|name| dir.path().join(name));
+    fs::create_dir(&root).unwrap();
+    let specs = fixture(&root);
+    fs::write(root.join(SOURCE), shard(&specs)).unwrap();
+    convert_q4(&root, &out).unwrap();
+    let pair = Pair::open(&root, &out).unwrap();
+    let ids = [1, 2, 3];
+    let restore = |place: &Path| {
+        fs::remove_dir_all(place).unwrap();
+        fs::rename(&aside, place).unwrap();
+    };
+    // The other names lead to the verified files.
+    for (changed, place, copied) in [
+        (0, &root, SOURCE),
+        (1, &out, "lm_head_weight.q4"),
+        (1, &out, "ngram_embedding_shard_3_weight.safetensors"),
+    ] {
+        let replace = || {
+            fs::rename(place, &aside).unwrap();
+            fs::create_dir(place).unwrap();
+            let mut copies = 0;
+            for entry in fs::read_dir(&aside).unwrap() {
+                let (from, name) = entry
+                    .map(|entry| (entry.path(), entry.file_name()))
+                    .unwrap();
+                if name.to_str().unwrap().ends_with(copied) {
+                    fs::copy(from, place.join(name)).unwrap();
+                    copies += 1;
+                } else {
+                    std::os::unix::fs::symlink(from, place.join(name)).unwrap();
+                }
+            }
+            assert_eq!(copies, 1);
+        };
+        let result = compare(&pair, &ids, &ids, 3, 1, |arm, event| {
+            match (arm == changed, event) {
+                (true, Observation::Layer(0, 0, _)) => replace(),
+                (true, Observation::Logits(2, _)) => restore(place),
+                _ => {}
+            }
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(copied), "{error}");
+        assert!(error.contains("changed after it was verified"), "{error}");
+        restore(place);
+        let report = compare(&pair, &ids, &ids, 3, 1, |_, _| {}).unwrap();
+        assert_eq!(report.targets, 2);
+    }
 }
