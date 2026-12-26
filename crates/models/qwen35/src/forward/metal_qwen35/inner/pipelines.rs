@@ -70,6 +70,48 @@ fn make_lm_head_block_pipelines(
     })
 }
 
+fn short_q4_set<T>(mut build: impl FnMut(&str) -> Option<T>) -> Option<[T; 3]> {
+    Some([
+        build("gemm_q4_short_8")?,
+        build("gemm_q4_short_16")?,
+        build("gemm_q4_short_32")?,
+    ])
+}
+
+fn build_short_q4(device: &Device) -> Option<[ComputePipelineState; 3]> {
+    const SOURCE: &str = include_str!("../../shaders/gemm_q4_short.metal");
+    let opts = CompileOptions::new();
+    opts.set_language_version(MTLLanguageVersion::V3_0);
+    let library = device.new_library_with_source(SOURCE, &opts).ok()?;
+    short_q4_set(|name| {
+        let function = library.get_function(name, None).ok()?;
+        let pipeline = device
+            .new_compute_pipeline_state_with_function(&function)
+            .ok()?;
+        (pipeline.thread_execution_width() == 32
+            && pipeline.max_total_threads_per_threadgroup() >= 128
+            && pipeline.static_threadgroup_memory_length()
+                <= device.max_threadgroup_memory_length())
+        .then_some(pipeline)
+    })
+}
+
+fn q4_tile<'a, T>(m: u32, original: Option<&'a T>, short: Option<&'a [T; 3]>) -> Option<&'a T> {
+    let original = original?;
+    Some(match (m, short) {
+        (2..=8, Some(tiles)) => &tiles[0],
+        (9..=16, Some(tiles)) => &tiles[1],
+        (17..=32, Some(tiles)) => &tiles[2],
+        _ => original,
+    })
+}
+
+impl MetalQwen35Pipelines {
+    pub(super) fn q4_for_rows(&self, m: u32) -> Option<&ComputePipelineState> {
+        q4_tile(m, self.gemm_q4_tiled.as_ref(), self.gemm_q4_short.as_ref())
+    }
+}
+
 pub(super) fn build_pipelines(
     device: &Device,
     cfg: &Qwen35Config,
@@ -139,12 +181,15 @@ pub(super) fn build_pipelines(
         device.new_compute_pipeline_state_with_function(&func).ok()
     };
 
+    let gemm_q4_tiled = make_optional_gemm_q4_tiled();
+    let gemm_q4_short = gemm_q4_tiled.as_ref().and_then(|_| build_short_q4(device));
     Ok(MetalQwen35Pipelines {
         gemv_decode: make_pipeline("gemv_decode_m1")?,
         gemv_q8: make_pipeline("gemv_q8_decode")?,
         gemv_q4: make_pipeline("gemv_q4_decode")?,
         gemm_q4: make_pipeline("gemm_q4")?,
-        gemm_q4_tiled: make_optional_gemm_q4_tiled(),
+        gemm_q4_tiled,
+        gemm_q4_short,
         gemv_q3: make_pipeline("gemv_q3_decode")?,
         gemm_q3_tiled: make_optional_gemm_q3_tiled(),
         rms_norm: make_pipeline("rms_norm_qwen35")?,
@@ -241,4 +286,24 @@ pub(super) fn build_pipelines(
             cfg.hidden_size as u32,
         )?,
     })
+}
+
+#[test]
+fn short_q4_is_optional_as_a_set() {
+    let tiles = short_q4_set(|name| name.rsplit('_').next()?.parse::<u32>().ok()).unwrap();
+    for m in 0_u32..=65 {
+        let expected = match m {
+            2..=32 => m.next_power_of_two().max(8),
+            _ => 64,
+        };
+        assert_eq!(q4_tile(m, Some(&64), Some(&tiles)), Some(&expected));
+        assert_eq!(q4_tile(m, None, Some(&tiles)), None);
+    }
+    for missing in ["gemm_q4_short_8", "gemm_q4_short_16", "gemm_q4_short_32"] {
+        let failed = short_q4_set(|name| (name != missing).then_some(0));
+        assert!(failed.is_none());
+        for m in 2..=32 {
+            assert_eq!(q4_tile(m, Some(&64), failed.as_ref()), Some(&64));
+        }
+    }
 }

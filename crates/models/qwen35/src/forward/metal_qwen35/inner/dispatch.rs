@@ -234,7 +234,7 @@ impl MetalQwen35State {
                 MTLSize::new(n.div_ceil(2) as u64, 1, 1),
                 MTLSize::new(32, 4, 1),
             );
-        } else if let Some(tiled) = self.engine.pipelines.gemm_q4_tiled.as_ref() {
+        } else if let Some(tiled) = self.engine.pipelines.q4_for_rows(m) {
             enc.set_compute_pipeline_state(tiled);
             enc.set_buffer(0, Some(&qw.buffer), qw.payload_offset);
             enc.set_buffer(1, Some(x), x_offset);
@@ -1108,7 +1108,7 @@ impl MetalQwen35State {
                 MTLSize::new(n.div_ceil(2) as u64, 1, 1),
                 MTLSize::new(32, 4, 1),
             );
-        } else if let Some(tiled) = self.engine.pipelines.gemm_q4_tiled.as_ref() {
+        } else if let Some(tiled) = self.engine.pipelines.q4_for_rows(m) {
             enc.set_compute_pipeline_state(tiled);
             enc.set_buffer(0, Some(&qw.buffer), wq_offset);
             enc.set_buffer(1, Some(x), x_offset);
