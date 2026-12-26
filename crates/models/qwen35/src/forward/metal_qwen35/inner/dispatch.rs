@@ -417,12 +417,11 @@ impl MetalQwen35State {
         enc.set_buffer(3, Some(&sc.beta_log_alpha), 0);
         enc.set_buffer(4, Some(&sc.gamma), 0);
         enc.set_buffer(5, Some(&sc.gamma_end), 0);
-        enc.set_buffer(6, Some(&sc.kkt), 0);
-        enc.set_buffer(7, Some(&sc.qk_l), 0);
-        enc.set_buffer(8, Some(&sc.w), 0);
-        enc.set_buffer(9, Some(&sc.u), 0);
-        enc.set_buffer(10, Some(&sc.k_right), 0);
-        enc.set_bytes(11, p_bytes, &params as *const GdnChunkParams as *const _);
+        enc.set_buffer(6, Some(&sc.qk_l), 0);
+        enc.set_buffer(7, Some(&sc.w), 0);
+        enc.set_buffer(8, Some(&sc.u), 0);
+        enc.set_buffer(9, Some(&sc.k_right), 0);
+        enc.set_bytes(10, p_bytes, &params as *const GdnChunkParams as *const _);
         enc.dispatch_thread_groups(
             MTLSize::new(params.num_chunks as u64, params.num_value_heads as u64, 1),
             MTLSize::new(32, 4, 1),

@@ -1065,7 +1065,6 @@ mod inner {
         beta_log_alpha: Buffer, // [chunks, heads, C, 2]
         gamma: Buffer,          // [chunks, heads, C] log-cumulative decay
         gamma_end: Buffer,      // [chunks, heads]
-        kkt: Buffer,            // [chunks, heads, C, C]
         qk_l: Buffer,           // [chunks, heads, C, C]
         w: Buffer,              // [chunks, heads, C, key_dim]
         u: Buffer,              // [chunks, heads, C, value_dim]
