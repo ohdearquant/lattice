@@ -174,11 +174,11 @@ Scores and replies are those of `--cpu-weight-store bf16`. What changes is where
 the operating system can drop the pages of a mapped file and read them back from disk, so a request
 can take longer while other programs need the memory.
 
-Measured on an M4 Mac: with another process holding 10 GiB, the 95th percentile of 400 replies stayed
-within 1% of the in-memory store's beside 7 GiB. Where the system had dropped the pages, up to three
-replies in a row took longer, at most 1.1 s against the usual 0.17 s, while they were read back. That
-process held its memory steadily. One that keeps growing and shrinking makes the server pay this
-again each time.
+Measured on an M4 Mac with 16 GB: beside a process holding 10 GiB, the 95th percentile of 400 replies
+was within 1% of the in-memory store's, which had a process holding 7 GiB beside it. Where the system
+had dropped the pages, up to three replies in a row took longer while they were read back, at most
+1.1 s against the usual 0.17 s. That process held its memory steadily. One that keeps growing and
+shrinking makes the server pay this again each time.
 
 - **The listing.** Each line is a lower-case SHA-256, two spaces and a bare file name. It names
   `config.json`, `tokenizer.json`, `model.safetensors` and, when the directory has one,
