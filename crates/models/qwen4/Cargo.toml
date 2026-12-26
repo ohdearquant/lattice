@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Qwen4 mixture-of-experts models for Lattice: configuration and tensor layout"
+description = "Qwen4 mixture-of-experts models for Lattice: configuration, tensor layout and a CPU reference decoder"
 # Stays off crates.io until it can run a model.
 publish = false
 
@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+lattice-compute.workspace = true
 lattice-inference-core.workspace = true
 lattice-weights.workspace = true
 serde.workspace = true
