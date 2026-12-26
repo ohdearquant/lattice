@@ -1,10 +1,9 @@
 //! Prefill attention of one layer: the batched kernel against the matrix-product kernel.
 //!
 //! Both kernels run from the engine's shader sources with the engine's bindings, in the
-//! shape of Qwen3.5-0.8B: eight query heads, two key/value heads and a head size of 256,
-//! once with an FP32 and once with an FP16 key/value cache. Queries and caches are random.
-//! Each case is a number of rows after a history, and a row sees the history, the rows
-//! before it and itself.
+//! shape of Qwen3.5-0.8B: eight query heads, two key/value heads, a head size of 256 and an
+//! FP16 key/value cache. Queries and caches are random. Each case is a number of rows after
+//! a history, and a row sees the history, the rows before it and itself.
 //!
 //! A case is timed over seven rounds that swap the order of the two kernels, from the commit
 //! of a command buffer to its completion, and the medians are printed. Small cases put
@@ -63,7 +62,7 @@ fn run() -> Result<(), String> {
     const ERROR_LIMIT: f64 = 2e-6;
 
     /// The cache values are multiples of 1/1024 of at most 1 in size, which half precision
-    /// holds exactly, so both caches hold the same numbers.
+    /// holds exactly, so the reference sees the numbers of the cache.
     fn half_bits(x: f32) -> u16 {
         if x.is_nan() {
             return 0x7e00;
@@ -141,121 +140,113 @@ fn run() -> Result<(), String> {
     };
 
     let mut faults = 0_usize;
-    for kv in ["f16", "f32"] {
-        let suffix = if kv == "f16" { "_f16" } else { "" };
-        let batched = pipeline(
-            Q4_GEMV_SHADER_SOURCE,
-            &format!("prefill_attention_batched_causal_g4{suffix}"),
-        )?;
-        let matrix = pipeline(
-            PREFILL_ATTENTION_MATRIX_SHADER_SOURCE,
-            &format!("prefill_attention_matrix_{kv}"),
-        )?;
-        for history in HISTORY {
-            for rows in ROWS {
-                let keys = history + rows;
-                let cache = |values: &[f32]| -> Buffer {
-                    let mut values = values[..keys * KV_DIM].to_vec();
-                    values.resize((keys + POISON) * KV_DIM, f32::NAN);
-                    if kv == "f16" {
-                        let halves: Vec<u16> = values.iter().map(|&x| half_bits(x)).collect();
-                        upload(&device, &halves)
-                    } else {
-                        upload(&device, &values)
-                    }
-                };
-                let caches = [cache(&k), cache(&v)];
-                let len = (rows + GUARD) * Q_DIM;
-                let out = device.new_buffer(len as u64 * 4, MTLResourceOptions::StorageModeShared);
+    let batched = pipeline(
+        Q4_GEMV_SHADER_SOURCE,
+        "prefill_attention_batched_causal_g4_f16",
+    )?;
+    let matrix = pipeline(
+        PREFILL_ATTENTION_MATRIX_SHADER_SOURCE,
+        "prefill_attention_matrix_f16",
+    )?;
+    for history in HISTORY {
+        for rows in ROWS {
+            let keys = history + rows;
+            let cache = |values: &[f32]| -> Buffer {
+                let mut values = values[..keys * KV_DIM].to_vec();
+                values.resize((keys + POISON) * KV_DIM, f32::NAN);
+                let halves: Vec<u16> = values.iter().map(|&x| half_bits(x)).collect();
+                upload(&device, &halves)
+            };
+            let caches = [cache(&k), cache(&v)];
+            let len = (rows + GUARD) * Q_DIM;
+            let out = device.new_buffer(len as u64 * 4, MTLResourceOptions::StorageModeShared);
 
-                let dispatch = |index: usize, repeats: usize| -> Result<f64, String> {
-                    let (pipeline, grid, threads) = if index == 0 {
-                        (&batched, MTLSize::new(KV_HEADS as u64, rows as u64, 1), 256)
-                    } else {
-                        let blocks = rows.div_ceil(8) as u64;
-                        (&matrix, MTLSize::new(Q_HEADS as u64, blocks, 1), 128)
-                    };
-                    let command = queue.new_command_buffer();
-                    let encoder = command.new_compute_command_encoder();
-                    encoder.set_compute_pipeline_state(pipeline);
-                    for (slot, buffer) in [&q_buffer, &caches[0], &caches[1], &out]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        encoder.set_buffer(slot as u64, Some(buffer), 0);
-                    }
-                    let shape = [
-                        history, rows, keys, HEAD_DIM, Q_HEADS, KV_HEADS, Q_DIM, KV_DIM,
-                    ];
-                    for (slot, value) in shape.into_iter().enumerate() {
-                        let value = value as u32;
-                        encoder.set_bytes(4 + slot as u64, 4, std::ptr::from_ref(&value).cast());
-                    }
-                    encoder.set_bytes(12, 4, std::ptr::from_ref(&SCALE).cast());
-                    for _ in 0..repeats {
-                        encoder.dispatch_thread_groups(grid, MTLSize::new(threads, 1, 1));
-                    }
-                    encoder.end_encoding();
-                    let start = Instant::now();
-                    command.commit();
-                    command.wait_until_completed();
-                    let elapsed = start.elapsed().as_secs_f64() * 1e3;
-                    if command.status() != MTLCommandBufferStatus::Completed {
-                        return Err(format!("command buffer ended as {:?}", command.status()));
-                    }
-                    Ok(elapsed / repeats as f64)
+            let dispatch = |index: usize, repeats: usize| -> Result<f64, String> {
+                let (pipeline, grid, threads) = if index == 0 {
+                    (&batched, MTLSize::new(KV_HEADS as u64, rows as u64, 1), 256)
+                } else {
+                    let blocks = rows.div_ceil(8) as u64;
+                    (&matrix, MTLSize::new(Q_HEADS as u64, blocks, 1), 128)
                 };
+                let command = queue.new_command_buffer();
+                let encoder = command.new_compute_command_encoder();
+                encoder.set_compute_pipeline_state(pipeline);
+                for (slot, buffer) in [&q_buffer, &caches[0], &caches[1], &out]
+                    .into_iter()
+                    .enumerate()
+                {
+                    encoder.set_buffer(slot as u64, Some(buffer), 0);
+                }
+                let shape = [
+                    history, rows, keys, HEAD_DIM, Q_HEADS, KV_HEADS, Q_DIM, KV_DIM,
+                ];
+                for (slot, value) in shape.into_iter().enumerate() {
+                    let value = value as u32;
+                    encoder.set_bytes(4 + slot as u64, 4, std::ptr::from_ref(&value).cast());
+                }
+                encoder.set_bytes(12, 4, std::ptr::from_ref(&SCALE).cast());
+                for _ in 0..repeats {
+                    encoder.dispatch_thread_groups(grid, MTLSize::new(threads, 1, 1));
+                }
+                encoder.end_encoding();
+                let start = Instant::now();
+                command.commit();
+                command.wait_until_completed();
+                let elapsed = start.elapsed().as_secs_f64() * 1e3;
+                if command.status() != MTLCommandBufferStatus::Completed {
+                    return Err(format!("command buffer ended as {:?}", command.status()));
+                }
+                Ok(elapsed / repeats as f64)
+            };
 
-                let samples: Vec<(usize, usize, Vec<f64>)> = (0..6)
-                    .map(|i| {
-                        let (head, row) = ((i * 5 + 1) % Q_HEADS, (i * rows / 6 + rows - 1) % rows);
-                        (head, row, reference(head, row, history))
-                    })
-                    .collect();
-                let mut errors = [0.0_f64; 2];
-                for (index, error) in errors.iter_mut().enumerate() {
-                    // SAFETY: shared storage of `len` f32 values, and no command is in flight.
-                    unsafe { std::ptr::write_bytes(out.contents().cast::<u8>(), 0x7f, len * 4) };
-                    dispatch(index, 1)?;
-                    // SAFETY: as above; the command that wrote the buffer has completed.
-                    let got =
-                        unsafe { std::slice::from_raw_parts(out.contents().cast::<f32>(), len) };
-                    let (inside, past) = got.split_at(rows * Q_DIM);
-                    let bad = |x: &&f32| x.to_bits() == UNWRITTEN || !x.is_finite();
-                    let holes = inside.iter().filter(bad).count();
-                    let writes = past.iter().filter(|x| x.to_bits() != UNWRITTEN).count();
-                    for (head, row, want) in &samples {
-                        let at = &got[row * Q_DIM + head * HEAD_DIM..][..HEAD_DIM];
-                        for (&x, want) in at.iter().zip(want) {
-                            *error = error.max((f64::from(x) - want).abs());
-                        }
+            let samples: Vec<(usize, usize, Vec<f64>)> = (0..6)
+                .map(|i| {
+                    let (head, row) = ((i * 5 + 1) % Q_HEADS, (i * rows / 6 + rows - 1) % rows);
+                    (head, row, reference(head, row, history))
+                })
+                .collect();
+            let mut errors = [0.0_f64; 2];
+            for (index, error) in errors.iter_mut().enumerate() {
+                // SAFETY: shared storage of `len` f32 values, and no command is in flight.
+                unsafe { std::ptr::write_bytes(out.contents().cast::<u8>(), 0x7f, len * 4) };
+                dispatch(index, 1)?;
+                // SAFETY: as above; the command that wrote the buffer has completed.
+                let got = unsafe { std::slice::from_raw_parts(out.contents().cast::<f32>(), len) };
+                let (inside, past) = got.split_at(rows * Q_DIM);
+                let bad = |x: &&f32| x.to_bits() == UNWRITTEN || !x.is_finite();
+                let holes = inside.iter().filter(bad).count();
+                let writes = past.iter().filter(|x| x.to_bits() != UNWRITTEN).count();
+                for (head, row, want) in &samples {
+                    let at = &got[row * Q_DIM + head * HEAD_DIM..][..HEAD_DIM];
+                    for (&x, want) in at.iter().zip(want) {
+                        *error = error.max((f64::from(x) - want).abs());
                     }
-                    if holes + writes > 0 || *error > ERROR_LIMIT {
-                        faults += 1;
-                        println!(
-                            "PREFILL_ATTENTION fault kernel={index} kv={kv} rows={rows} \
+                }
+                if holes + writes > 0 || *error > ERROR_LIMIT {
+                    faults += 1;
+                    println!(
+                        "PREFILL_ATTENTION fault kernel={index} kv=f16 rows={rows} \
                              history={history} holes={holes} writes={writes} error={error:.2e}"
-                        );
-                    }
+                    );
                 }
+            }
 
-                let repeats = (400_000 / (rows * keys)).clamp(1, 64);
-                let mut times = [Vec::new(), Vec::new()];
-                for round in 0..ROUNDS {
-                    for index in [round % 2, 1 - round % 2] {
-                        times[index].push(dispatch(index, repeats)?);
-                    }
+            let repeats = (400_000 / (rows * keys)).clamp(1, 64);
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..ROUNDS {
+                for index in [round % 2, 1 - round % 2] {
+                    times[index].push(dispatch(index, repeats)?);
                 }
-                let [batched_ms, matrix_ms] = times.map(|mut times| median(&mut times));
-                println!(
-                    "PREFILL_ATTENTION kv={kv} history={history} rows={rows} \
+            }
+            let [batched_ms, matrix_ms] = times.map(|mut times| median(&mut times));
+            println!(
+                "PREFILL_ATTENTION kv=f16 history={history} rows={rows} \
                      batched_ms={batched_ms:.4} matrix_ms={matrix_ms:.4} ratio={:.3} \
                      batched_error={:.2e} matrix_error={:.2e}",
-                    matrix_ms / batched_ms,
-                    errors[0],
-                    errors[1],
-                );
-            }
+                matrix_ms / batched_ms,
+                errors[0],
+                errors[1],
+            );
         }
     }
     if faults > 0 {

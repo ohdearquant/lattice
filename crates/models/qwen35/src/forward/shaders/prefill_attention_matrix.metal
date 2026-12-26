@@ -2,9 +2,9 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
-// Causal prefill attention as products of 8x8 matrices, for head size 256.
+// Causal prefill attention as products of 8x8 matrices, for head size 256 and an FP16 cache.
 // Grid: [num_q_heads, ceil(num_tokens / 8), 1]. Threads: [128, 1, 1], four SIMD groups of 32.
-// The bindings are those of `prefill_attention_batched_causal_*` in qwen35_prefill.metal, except
+// The bindings are those of `prefill_attention_batched_causal_*_f16` in qwen35_prefill.metal, except
 // that the number of visible keys is base_pos + num_tokens and binding 6 is not read.
 //
 // A threadgroup computes one query head for eight consecutive rows, and each SIMD group holds 64
@@ -16,11 +16,10 @@ using namespace metal;
 // When num_tokens is not a multiple of eight, the last block starts at num_tokens - 8 and leaves
 // the rows that the block before it writes. The caller gives at least eight rows and refuses a
 // device whose SIMD groups are not 32 wide.
-template <typename KVT>
-kernel void prefill_attention_matrix(
+kernel void prefill_attention_matrix_f16(
     device const float* q        [[buffer(0)]],
-    device const KVT* k_cache    [[buffer(1)]],
-    device const KVT* v_cache    [[buffer(2)]],
+    device const half* k_cache   [[buffer(1)]],
+    device const half* v_cache   [[buffer(2)]],
     device float* out            [[buffer(3)]],
     constant uint& base_pos      [[buffer(4)]],
     constant uint& num_tokens    [[buffer(5)]],
@@ -53,8 +52,8 @@ kernel void prefill_attention_matrix(
     const uint full    = (base_pos + first) / TILE * TILE;
     const uint tail    = base_pos + first + ROWS - full;
     device const float* q_sg = q + first * q_dim + gid.x * HEAD_DIM + sg * SG_DIM;
-    device const KVT* k_sg = k_cache + kv_head * HEAD_DIM + sg * SG_DIM;
-    device const KVT* v_sg = v_cache + kv_head * HEAD_DIM + sg * SG_DIM;
+    device const half* k_sg = k_cache + kv_head * HEAD_DIM + sg * SG_DIM;
+    device const half* v_sg = v_cache + kv_head * HEAD_DIM + sg * SG_DIM;
 
     // Each SIMD group's share of the scores. The tiles alternate between two banks, so a group may
     // still read one tile while another writes the next, and a tile needs one threadgroup barrier.
@@ -148,15 +147,15 @@ kernel void prefill_attention_matrix(
     for (uint d = 0; d < DIM_MATS; d++) simdgroup_load(q_m[d], q_sg + d * 8, q_dim);
     uint bank = 0;
     for (uint tile = 0; tile < full; tile += TILE) {
-        device const KVT* k_t = k_sg + tile * kv_dim;
-        device const KVT* v_t = v_sg + tile * kv_dim;
+        device const half* k_t = k_sg + tile * kv_dim;
+        device const half* v_t = v_sg + tile * kv_dim;
         {
             simdgroup_float8x8 s_m[KEY_MATS];
             #pragma clang loop unroll(full)
             for (uint n = 0; n < KEY_MATS; n++) s_m[n] = zero;
             #pragma clang loop unroll(full)
             for (uint d = 0; d < DIM_MATS; d += BATCH) {
-                simdgroup_matrix<KVT, 8, 8> k_m[BATCH][KEY_MATS];
+                simdgroup_matrix<half, 8, 8> k_m[BATCH][KEY_MATS];
                 #pragma clang loop unroll(full)
                 for (uint b = 0; b < BATCH; b++) {
                     #pragma clang loop unroll(full)
@@ -216,7 +215,7 @@ kernel void prefill_attention_matrix(
             for (uint n = 0; n < KEY_MATS; n++) simdgroup_load(p_m[n], &prob[0][n * 8], TAIL);
             #pragma clang loop unroll(full)
             for (uint d = 0; d < DIM_MATS; d += BATCH) {
-                simdgroup_matrix<KVT, 8, 8> v_m[BATCH][KEY_MATS];
+                simdgroup_matrix<half, 8, 8> v_m[BATCH][KEY_MATS];
                 #pragma clang loop unroll(full)
                 for (uint b = 0; b < BATCH; b++) {
                     #pragma clang loop unroll(full)
@@ -255,11 +254,3 @@ kernel void prefill_attention_matrix(
         }
     }
 }
-
-#define PREFILL_ATTENTION_MATRIX(NAME, KVT) \
-    template [[host_name(NAME)]] kernel void prefill_attention_matrix<KVT>( \
-        device const float*, device const KVT*, device const KVT*, device float*, constant uint&, \
-        constant uint&, constant uint&, constant uint&, constant uint&, constant uint&, \
-        constant uint&, constant float&, uint3, uint, uint);
-PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_f32", float)
-PREFILL_ATTENTION_MATRIX("prefill_attention_matrix_f16", half)

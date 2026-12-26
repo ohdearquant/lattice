@@ -58,9 +58,9 @@ pub(super) fn prefill_ranges(m: u32, short: bool, mut emit: impl FnMut(u32, u32)
 pub(super) const MATRIX_ATTENTION_ROWS: u32 = 8;
 
 /// Whether matrix-product attention is the faster kernel for `rows` rows that see up to
-/// `keys` cache entries. With few rows or a short cache the other kernel wins.
+/// `keys` entries of an FP16 cache. With few rows or a short cache the other kernel wins.
 pub(super) fn matrix_attention_pays(rows: u32, keys: u32) -> bool {
-    rows >= MATRIX_ATTENTION_ROWS && (keys >= 4_096 || (rows >= 32 && keys >= 512))
+    rows >= MATRIX_ATTENTION_ROWS && (keys >= 1_024 || (rows >= 32 && keys >= 256))
 }
 
 impl MetalQwen35State {
@@ -862,20 +862,17 @@ impl MetalQwen35State {
     }
 
     /// The matrix-product attention pipeline when it is the faster one for `rows` rows
-    /// that see up to `keys` cache entries, and the device and head size allow it.
+    /// that see up to `keys` cache entries, and the cache precision, the device and the head
+    /// size allow it. An FP32 cache is twice the reads and gains less, so it keeps the other.
     pub(super) fn prefill_attention_matrix(
         &self,
         rows: u32,
         keys: u32,
     ) -> Option<&ComputePipelineState> {
-        if !matrix_attention_pays(rows, keys) {
+        if !self.use_kv_f16 || !matrix_attention_pays(rows, keys) {
             return None;
         }
-        if self.use_kv_f16 {
-            self.engine.pipelines.prefill_attention_matrix_f16.as_ref()
-        } else {
-            self.engine.pipelines.prefill_attention_matrix.as_ref()
-        }
+        self.engine.pipelines.prefill_attention_matrix_f16.as_ref()
     }
 
     #[allow(clippy::too_many_arguments)]

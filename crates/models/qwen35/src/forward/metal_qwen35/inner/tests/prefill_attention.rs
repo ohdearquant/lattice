@@ -259,18 +259,11 @@ fn matrix_attention_matches_the_reference() {
     let library = device
         .new_library_with_source(MSL_ATTENTION_MATRIX_SOURCE, &CompileOptions::new())
         .expect("production Metal source must compile");
-    let pipelines = [false, true].map(|kv_f16| {
-        let name = if kv_f16 {
-            "prefill_attention_matrix_f16"
-        } else {
-            "prefill_attention_matrix_f32"
-        };
-        let function = library.get_function(name, None).expect("kernel missing");
-        let pipeline = device
-            .new_compute_pipeline_state_with_function(&function)
-            .expect("kernel pipeline must compile");
-        (name, kv_f16, pipeline)
-    });
+    let name = "prefill_attention_matrix_f16";
+    let function = library.get_function(name, None).expect("kernel missing");
+    let pipeline = device
+        .new_compute_pipeline_state_with_function(&function)
+        .expect("kernel pipeline must compile");
 
     let mut data = random_data();
     for group in [1, 4, 8] {
@@ -306,16 +299,14 @@ fn matrix_attention_matches_the_reference() {
                 rows,
                 total,
             };
-            for (name, kv_f16, pipeline) in &pipelines {
-                let kernel = Kernel {
-                    name,
-                    pipeline,
-                    kv_f16: *kv_f16,
-                    grid: MTLSize::new((KV_HEADS * group) as u64, rows.div_ceil(8) as u64, 1),
-                    threads: 128,
-                };
-                assert_matches_reference(&device, &kernel, &case, [&q, &k, &v]);
-            }
+            let kernel = Kernel {
+                name,
+                pipeline: &pipeline,
+                kv_f16: true,
+                grid: MTLSize::new((KV_HEADS * group) as u64, rows.div_ceil(8) as u64, 1),
+                threads: 128,
+            };
+            assert_matches_reference(&device, &kernel, &case, [&q, &k, &v]);
         }
     }
 }
@@ -333,8 +324,8 @@ fn long_prefill_agrees_across_the_attention_kernels() {
     let ids: Vec<u32> = (0..1_100).map(|i| (i * 7 + i / 13) % vocab).collect();
     let mut states = [true, false].map(|matrix| {
         let mut state = MetalQwen35State::new(&weights, &cfg, 1_200).expect("Metal state");
+        state.use_kv_f16 = true;
         if !matrix {
-            state.engine.pipelines.prefill_attention_matrix = None;
             state.engine.pipelines.prefill_attention_matrix_f16 = None;
         }
         state
@@ -349,6 +340,9 @@ fn long_prefill_agrees_across_the_attention_kernels() {
         return;
     }
     assert!(states[1].prefill_attention_matrix(512, 1_024).is_none());
+    states[0].use_kv_f16 = false;
+    assert!(states[0].prefill_attention_matrix(512, 1_024).is_none());
+    states[0].use_kv_f16 = true;
     let logits = states.each_mut().map(|state| state.forward_prefill(&ids));
     let gap = finite_vocab_gap(&logits[0], &logits[1], cfg.vocab_size).expect("finite logits");
     let size = logits[1].iter().fold(0.0_f32, |max, x| max.max(x.abs()));
@@ -361,11 +355,11 @@ fn short_prefills_keep_the_batched_kernel() {
     for (rows, keys, matrix) in [
         (1, 30_000, false),
         (7, 30_000, false),
-        (8, 512, false),
-        (8, 10_008, true),
-        (31, 1_024, false),
-        (64, 64, false),
-        (64, 1_064, true),
+        (8, 1_023, false),
+        (8, 1_024, true),
+        (31, 1_023, false),
+        (32, 255, false),
+        (32, 256, true),
         (512, 512, true),
     ] {
         assert_eq!(
