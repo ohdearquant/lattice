@@ -2,9 +2,7 @@
 
 use crate::BertModel;
 use lattice_arch::__internal::encoder::{output_dimension, pair, usage};
-use lattice_arch::encoder::{
-    EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Normalization, Pooling,
-};
+use lattice_arch::encoder::{EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Pooling};
 use lattice_compute::pool::BertPooling;
 use lattice_inference_core::InferenceError;
 use std::num::NonZeroUsize;
@@ -42,7 +40,7 @@ impl BertEncoder {
             .min(model.config().max_positions());
         Ok(Self {
             capabilities: EncoderCapabilities::text(NonZeroUsize::new(limit)),
-            identity: EncoderIdentity::new(pooling, Normalization::L2, dimension)
+            identity: EncoderIdentity::new(pooling, model.normalization(), dimension)
                 .with_variant("cpu f32"),
             model,
         })

@@ -1077,7 +1077,7 @@ impl MetalQwen35State {
         Ok(())
     }
 
-    /// Batched prefill has no MoE schedule: `assert_batched_prefill_dense_only`
+    /// Batched prefill has no MoE schedule: `assert_dense_prefill_chunk`
     /// panics on it. Reported here as a typed error so a caller sees a rejection
     /// instead of the process aborting; the assert stays as the internal
     /// invariant for direct callers of the batched chunk schedulers.

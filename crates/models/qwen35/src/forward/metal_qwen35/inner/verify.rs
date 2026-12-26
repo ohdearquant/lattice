@@ -404,15 +404,13 @@ impl MetalQwen35State {
 
             if is_linear {
                 // GDN layer: batch projections + sequential recurrence (causal dependency).
-                let (w_qkv, w_z, w_b, w_a, w_alog, w_dtb, w_conv, w_norm, w_out) = {
+                let (w_b, w_a, w_alog, w_dtb, w_conv, w_norm, w_out) = {
                     let MetalLayerAttnWeights::Linear(gdn_w) =
                         &self.engine.layer_weights[compact_idx].0
                     else {
                         unreachable!()
                     };
                     (
-                        &gdn_w.in_proj_qkv as *const Q4WeightBuf,
-                        &gdn_w.in_proj_z as *const Q4WeightBuf,
                         &gdn_w.in_proj_b as *const Buffer,
                         &gdn_w.in_proj_a as *const Buffer,
                         &gdn_w.a_log as *const Buffer,
@@ -429,48 +427,7 @@ impl MetalQwen35State {
                 let val_d = cfg.linear_value_head_dim;
                 let ks = cfg.linear_conv_kernel_dim as u32;
 
-                // Batch: fused copy hidden → residual + norm hidden in-place.
-                // SAFETY: w_in_norm is a live layer-owned buffer pointer (dropped only when
-                // the model is destroyed). Activation buffers hidden/residual are sized for
-                // m * hidden f32 elements. The Metal command buffer enc is active.
-                unsafe {
-                    self.dispatch_copy_and_rms_norm_batch(
-                        enc,
-                        &self.session.activations.hidden,
-                        &self.session.activations.residual,
-                        &*w_in_norm,
-                        hidden as u32,
-                        m,
-                        cfg.rms_norm_eps,
-                    );
-                }
-
-                // Batch: QKV + Z projections (GEMM, M=K — one weight load for K outputs).
-                // SAFETY: w_qkv, w_z are live layer-owned buffers.
-                unsafe {
-                    self.dispatch_gemm(
-                        enc,
-                        &self.session.activations.hidden,
-                        0,
-                        &*w_qkv,
-                        &self.session.activations.gdn_qkv,
-                        0,
-                        m,
-                        qkv_d as u32,
-                        hidden as u32,
-                    );
-                    self.dispatch_gemm(
-                        enc,
-                        &self.session.activations.hidden,
-                        0,
-                        &*w_z,
-                        &self.session.activations.gdn_z,
-                        0,
-                        m,
-                        out_d as u32,
-                        hidden as u32,
-                    );
-                }
+                self.encode_gdn_inputs(enc, compact_idx, None, m);
 
                 // Sequential: conv1d + recurrence per token (inherently causal).
                 // SAFETY: Token offsets are within m-sized activation buffers;
@@ -1197,9 +1154,6 @@ impl MetalQwen35State {
             unsafe {
                 let dst = s_buf.contents() as *mut f32;
                 std::ptr::copy_nonoverlapping(s_snap.as_ptr(), dst, s_snap.len());
-            }
-            if i < self.session.gdn_states.len() {
-                self.session.gdn_states[i].restore_from(&(s_snap.clone(), conv_snap.clone()));
             }
         }
     }

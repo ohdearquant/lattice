@@ -81,6 +81,7 @@ jobs:
     outputs:
       engine: ${{ steps.filter.outputs.engine }}
       tune: ${{ steps.filter.outputs.tune }}
+      model_parity: ${{ steps.filter.outputs.model_parity }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,12 +90,14 @@ jobs:
         env:
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           CI_HEAD_SHA: ${{ github.event.merge_group.head_sha || github.sha }}
+          CI_DRAFT: ${{ github.event.pull_request.draft }}
         shell: /usr/bin/env -u BASH_ENV -u ENV PATH=/usr/bin:/bin /bin/bash --noprofile --norc -e -u -o pipefail {0}
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] || [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
             echo "tune=true" >> "$GITHUB_OUTPUT"
+            echo "model_parity=true" >> "$GITHUB_OUTPUT"
             echo "→ $GITHUB_EVENT_NAME trigger: full parity suite REQUIRED"
             exit 0
           fi
@@ -105,6 +108,7 @@ jobs:
           if [ "$CI_BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
             echo "tune=true" >> "$GITHUB_OUTPUT"
+            echo "model_parity=true" >> "$GITHUB_OUTPUT"
             echo "→ all-zero base revision: full parity suite REQUIRED"
             exit 0
           fi
@@ -128,6 +132,21 @@ jobs:
           CHANGED=$(<"$CHANGED_FILE")
           echo "Changed files:"
           echo "$CHANGED"
+          # Check the raw diff before any documentation exclusions. Only base code can opt out.
+          scope=full
+          serve_scope=full
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "${CI_DRAFT:-}" = false ]; then
+            scope=$(
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --no-replace-objects show "${CI_BASE_SHA}:scripts/ci-tune-scope.py" |
+              /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -IS - "$CI_HEAD_SHA" "$CHANGED_FILE"
+            ) || scope=full
+            if [[ "$CHANGED" == crates/serve/src/* ]]; then
+              serve_scope=$(
+                /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/git --no-replace-objects show "${CI_BASE_SHA}:scripts/ci-serve-scope.py" |
+                /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -IS - "$CI_BASE_SHA" "$CI_HEAD_SHA" "$CHANGED_FILE"
+              ) || serve_scope=full
+            fi
+          fi
           # Markdown is stripped BEFORE classification, and the reason is that
           # several alternations below are DIRECTORY PREFIXES rather than file
           # patterns: tests/fixtures/vision/, crates/embed/tests/wasm/,
@@ -177,12 +196,18 @@ jobs:
           # include fann and serve also builds Inkling 2.
           if grep -E '^crates/(inference|inference-core|metal-runtime|serve|tokenizer|grammar|weights|quant|arch|compute|model-io|embed|simd|lora|fann|router|forecast|models/[^/]+)/(src/|Cargo\.toml$)|^crates/models/(ernie45|qwen35)/tests/|^crates/inference/tests/fixtures/(paddleocr_vl/|gemma4/tokenizer/)|^Cargo\.(toml|lock)$|^scripts/(ci-changed-files\.sh|e2e_parity_check\.py)$|^\.github/workflows/e2e-parity\.yml$|^\.github/actions/provision-qwen35-0-8b/|^\.github/actions/rust-setup/|^\.github/actions/provision-paddleocr-vl/|^crates/inference/tests/fixtures/e2e_parity_reference_v1/|^tests/test_e2e_parity_reference\.py$|^crates/inference/tests/quarot_q4_composed_golden\.rs$|^crates/inference/tests/fixtures/quarot_q4_composed_v1/|^scripts/gen_quarot_q4_composed_golden\.py$|^scripts/wasm-parity\.sh$|^scripts/wasm-simd128-parity\.sh$|^crates/embed/tests/wasm/|^crates/embed/tests/fixtures/embed_parity_v1/|^crates/embed/examples/dump_parity_embeddings\.rs$|^scripts/ppl_gate_check\.py$|^scripts/ppl_gate_check_selftest\.sh$|^crates/inference/tests/fixtures/ppl_gate_v1/|^crates/inference/src/bin/eval_perplexity\.rs$|^crates/inference/src/bin/quantize_q4\.rs$|^docs/bench_results/wiki\.test\.raw$|^crates/inference/tests/vision_s3_vit_forward_test\.rs$|^crates/inference/tests/vision_s4_merger_test\.rs$|^crates/inference/tests/vision_s5b_e2e_gate_test\.rs$|^crates/serve/tests/vision_serve_e2e_test\.rs$|^tests/fixtures/vision/|^scripts/vision_goldens_qwen35\.py$|^crates/embed/tests/embed_drift_baseline\.rs$|^crates/embed/tests/fixtures/embed_drift_baseline_v1/' <<<"$CHANGED" >/dev/null; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
-            echo "→ engine surface changed: parity REQUIRED"
+            engine=true
           else
             echo "engine=false" >> "$GITHUB_OUTPUT"
+            engine=false
             echo "→ no engine change: parity not required"
           fi
-          if grep -E '^crates/tune/(src|tests)/|^crates/tune/Cargo\.toml$|^Cargo\.lock$|^scripts/ci-changed-files\.sh$|^\.github/workflows/e2e-parity\.yml$|^\.github/actions/provision-qwen35-0-8b/|^\.github/actions/rust-setup/' <<<"$CHANGED" >/dev/null; then
+          if [ "$engine" = true ] && [ "$serve_scope" != modules ]; then
+            echo "model_parity=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "model_parity=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -E '^crates/tune/(src|tests)/|^crates/tune/Cargo\.toml$|^Cargo\.lock$|^scripts/ci-changed-files\.sh$|^\.github/workflows/e2e-parity\.yml$|^\.github/actions/provision-qwen35-0-8b/|^\.github/actions/rust-setup/' <<<"$CHANGED" >/dev/null && [ "$scope" != isolated ]; then
             echo "tune=true" >> "$GITHUB_OUTPUT"
             echo "→ tune training surface changed: layer-23 golden REQUIRED"
           else
@@ -278,7 +303,7 @@ jobs:
   parity:
     name: e2e parity
     needs: changes
-    if: needs.changes.outputs.engine == 'true' && github.event.pull_request.draft != true
+    if: needs.changes.outputs.engine == 'true' && github.event.pull_request.draft != true && needs.changes.outputs.model_parity != 'false'
     runs-on: macos-latest
     # Budget 25 min per backend, not 15: typical runtime is ~12.5 min but shared-runner speed
     # variance exceeds the old ~17% headroom — two consecutive timeout
@@ -360,19 +385,11 @@ jobs:
       # after a 2-week clean streak: 89/89 executed main-branch runs green,
       # 2026-07-04 through 2026-07-15, zero reds of any kind).
       #
-      # RATCHET, not full-parity certification: scripts/e2e_parity_check.py
-      # carries a deliberate, content-anchored waiver (METAL_EXPECTED_DIVERGENCE)
-      # for the long-prefill prompt, where Metal deterministically diverges from
-      # HF at the first token (open issue #535). What this required step certifies
-      # is therefore: Metal dispatch path-proof, binary health, and greedy token
-      # parity on every prompt EXCEPT the #535-waived one. Any divergence on any
-      # NON-WAIVED prompt fails closed; the waiver is keyed by prompt content, so
-      # the entire waived prompt — including a different or new divergence on it —
-      # stays green while the entry exists. The waiver self-reports: if the waived
-      # prompt starts passing, the run prints XPASS and instructs a maintainer to
-      # delete the entry (advisory — nothing removes it automatically; see the
-      # METAL_EXPECTED_DIVERGENCE comment in the script). Do not read this gate
-      # as full Metal parity until #535 is fixed and the waiver removed.
+      # ADR-066 F2 requires Metal dispatch proof, binary health and agreement
+      # on all unwaived prompts. On the long merge_sort prefill, accumulation
+      # order can flip a near tie (#535, closed). METAL_EXPECTED_DIVERGENCE
+      # waives that entire prompt by content, including any new divergence.
+      # Both XPASS and KNOWN-DIVERGENT are observations outside the verdict.
       #
       # The CPU (qwen35_generate) path above cannot establish dispatch. This step exists
       # to prove the Metal attention/KV dispatch helpers actually ran, not just
@@ -968,7 +985,7 @@ jobs:
   paddleocr-metal-gate:
     name: PaddleOCR-VL ERNIE-4.5 Metal gate (macOS)
     needs: changes
-    if: needs.changes.outputs.engine == 'true' && github.event.pull_request.draft != true
+    if: needs.changes.outputs.engine == 'true' && github.event.pull_request.draft != true && needs.changes.outputs.model_parity != 'false'
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -1483,6 +1500,7 @@ jobs:
           CHANGES_RESULT="${{ needs.changes.result }}"
           ENGINE="${{ needs.changes.outputs.engine }}"
           TUNE="${{ needs.changes.outputs.tune }}"
+          MODEL_PARITY="${{ needs.changes.outputs.model_parity }}"
           PARITY_RESULT="${{ needs.parity.result }}"
           DRIFT_RESULT="${{ needs.embed-drift.result }}"
           DRIFT_X86_RESULT="${{ needs.embed-drift-x86.result }}"
@@ -1504,7 +1522,7 @@ jobs:
           # draft branch below must never fire on merge_group, push, schedule,
           # or workflow_dispatch.
           DRAFT="${{ github.event.pull_request.draft }}"
-          echo "changes=$CHANGES_RESULT engine=$ENGINE tune=$TUNE parity=$PARITY_RESULT cpu=$CPU_RESULT embed-drift=$DRIFT_RESULT embed-drift-x86=$DRIFT_X86_RESULT wasm-parity=$WASM_RESULT wasm-simd128-parity=$WASM_SIMD128_RESULT vision-cpu-gates=$VISION_CPU_RESULT paddleocr-decoder-gate=$POCR_DECODER_RESULT paddleocr-metal-gate=$POCR_METAL_RESULT quarot-artifact=$QUAROT_ARTIFACT_RESULT q4-vision-gates=$Q4VISION_RESULT ppl-gate-selftest=$PPL_SELFTEST_RESULT metal-parity=$METAL_RESULT layer23-golden=$LAYER23_RESULT event=$EVENT_NAME"
+          echo "changes=$CHANGES_RESULT engine=$ENGINE tune=$TUNE model_parity=$MODEL_PARITY parity=$PARITY_RESULT cpu=$CPU_RESULT embed-drift=$DRIFT_RESULT embed-drift-x86=$DRIFT_X86_RESULT wasm-parity=$WASM_RESULT wasm-simd128-parity=$WASM_SIMD128_RESULT vision-cpu-gates=$VISION_CPU_RESULT paddleocr-decoder-gate=$POCR_DECODER_RESULT paddleocr-metal-gate=$POCR_METAL_RESULT quarot-artifact=$QUAROT_ARTIFACT_RESULT q4-vision-gates=$Q4VISION_RESULT ppl-gate-selftest=$PPL_SELFTEST_RESULT metal-parity=$METAL_RESULT layer23-golden=$LAYER23_RESULT event=$EVENT_NAME"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::change-detection did not succeed — failing closed."
             exit 1
@@ -1517,12 +1535,16 @@ jobs:
             echo "::error::tune selector output is missing or invalid (value=$TUNE)."
             exit 1
           fi
+          if [ "$MODEL_PARITY" != "true" ] && [ "$MODEL_PARITY" != "false" ]; then
+            echo "::error::model_parity selector output is missing or invalid."
+            exit 1
+          fi
           # Drafts skip the resource-intensive parity jobs to keep hosted runner
           # capacity available to PRs that are ready to merge. Those skips reach
           # the arm checks below as result=skipped, which is correctly not "success",
           # so this gate would fail anyway. It short-circuits here only so the
           # failure explains itself instead of reading as a parity regression.
-          # This stays a FAILURE on purpose: a green gate has to mean parity ran.
+          # A green gate requires every selected job to have run.
           if [ "$DRAFT" = "true" ] && { [ "$ENGINE" = "true" ] || [ "$TUNE" = "true" ]; }; then
             echo "::error::Draft PR: resource-intensive parity jobs are deferred while this PR is a draft, so parity is UNVERIFIED and this gate fails by design. Mark the PR ready for review and these jobs run automatically on the ready_for_review event."
             exit 1
@@ -1532,10 +1554,22 @@ jobs:
             exit 1
           fi
           if [ "$ENGINE" = "false" ]; then
+            if [ "$MODEL_PARITY" != false ]; then
+              echo "::error::Model parity selected without an engine change."
+              exit 1
+            fi
             echo "No engine change — parity not required. PASS."
             exit 0
           fi
-          if [ "$PARITY_RESULT" != "success" ] || [ "$CPU_RESULT" != "success" ]; then
+          if [ "$MODEL_PARITY" = false ]; then
+            if [ "$EVENT_NAME" != pull_request ] || [ "$DRAFT" != false ] || [ "$TUNE" != false ] ||
+               [ "$PARITY_RESULT" != skipped ] || [ "$POCR_METAL_RESULT" != skipped ] ||
+               [ -n "$CPU_RESULT$METAL_RESULT" ]; then
+              echo "::error::Invalid service-only parity omission."
+              exit 1
+            fi
+            echo "Service modules only. Qwen and ERNIE Metal checks deferred."
+          elif [ "$PARITY_RESULT" != "success" ] || [ "$CPU_RESULT" != "success" ]; then
             echo "::error::Engine changed and parity did not succeed (job=$PARITY_RESULT cpu=$CPU_RESULT metal=$METAL_RESULT)."
             exit 1
           fi
@@ -1563,7 +1597,7 @@ jobs:
             echo "::error::Engine changed and the ARM Linux ERNIE-4.5 decoder gate did not succeed (result=$POCR_DECODER_RESULT)."
             exit 1
           fi
-          if [ "$POCR_METAL_RESULT" != "success" ]; then
+          if [ "$MODEL_PARITY" = true ] && [ "$POCR_METAL_RESULT" != "success" ]; then
             echo "::error::Engine changed and the ERNIE-4.5 Metal gate did not succeed (result=$POCR_METAL_RESULT)."
             exit 1
           fi
@@ -1579,7 +1613,7 @@ jobs:
             echo "::error::Engine changed and ppl-gate self-test did not succeed (result=$PPL_SELFTEST_RESULT)."
             exit 1
           fi
-          if [ "$METAL_RESULT" != "success" ]; then
+          if [ "$MODEL_PARITY" = true ] && [ "$METAL_RESULT" != "success" ]; then
             if [ "$EVENT_NAME" = "merge_group" ] && [ "$METAL_RESULT" = "skipped" ]; then
               echo "metal-parity skipped on merge_group by design — its enforcement point is the PR run."
             else
@@ -1587,5 +1621,5 @@ jobs:
               exit 1
             fi
           fi
-          echo "Engine changed; parity, embed-drift, embed-drift-x86, wasm-parity, wasm-simd128-parity, vision-cpu-gates, paddleocr-decoder-gate, paddleocr-metal-gate, quarot-artifact, q4-vision-gates, ppl-gate-selftest and required Metal checks PASSED."
+          echo "All selected engine checks passed."
           exit 0

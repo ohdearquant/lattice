@@ -24,7 +24,7 @@ fn stage_safetensors(
     requested_context: usize,
 ) -> Result<Qwen35Model, String> {
     // Let checkpoint errors precede Metal's own rejection of a zero window.
-    Qwen35Model::from_safetensors_with_max_context(model_dir, requested_context.max(1))
+    Qwen35Model::stage_for_metal(model_dir, requested_context.max(1))
         .map_err(|error| format!("safetensors load failed: {error}"))
 }
 
@@ -62,7 +62,7 @@ fn load_model(
         }
         ModelFormat::Safetensors => {
             let model = stage_safetensors(model_dir, requested_context)?;
-            let metal = MetalQwen35State::new(model.weights(), model.config(), requested_context)
+            let metal = MetalQwen35State::from_staged_model(model, requested_context)
                 .map_err(|error| format!("Metal init failed: {error}"))?;
             let model_max_context = metal.max_context();
             Ok(LoadedModel {
@@ -208,6 +208,26 @@ mod tests {
         let model = stage_safetensors(&dir, 17).expect("staged model");
         assert_eq!(model.config().max_position_embeddings, 1024);
         assert_eq!(model.max_context(), 17);
+        assert_eq!(
+            model.weight_load_report().store(),
+            lattice_model_qwen35::model::qwen35::CpuWeightStore::F32
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the pinned BF16 Decider 0.8B checkpoint and Q8_0 upload"]
+    fn standalone_decider_stages_the_compact_matrices() {
+        use lattice_model_qwen35::model::qwen35::CpuWeightStore::{Bf16, F32};
+        let dir = std::path::PathBuf::from(std::env::var_os("LATTICE_MODEL_DIR").unwrap());
+        let model = stage_safetensors(&dir, 1024).unwrap();
+        assert_eq!(model.max_context(), 1024);
+        let report = model.weight_load_report();
+        assert_eq!(report.store(), Bf16);
+        assert_eq!((report.held_as(F32), report.held_as(Bf16)), (169, 151));
+        assert_eq!(
+            (report.count("BF16", F32), report.count("BF16", Bf16)),
+            (169, 151)
+        );
     }
 
     #[test]
@@ -281,41 +301,5 @@ mod tests {
         for raw in ["0", "-1", "8k", ""] {
             assert!(parse_max_context(Some(raw)).is_err(), "{raw:?} accepted");
         }
-    }
-
-    #[test]
-    fn serve_context_defaults_to_the_cap_below_a_long_model_window() {
-        assert_eq!(
-            resolve_serve_context(262_144, None),
-            (DEFAULT_SERVE_MAX_CONTEXT, ServeContextSource::DefaultCap)
-        );
-    }
-
-    #[test]
-    fn serve_context_keeps_a_model_window_at_or_below_the_cap() {
-        assert_eq!(
-            resolve_serve_context(4096, None),
-            (4096, ServeContextSource::Model)
-        );
-        assert_eq!(
-            resolve_serve_context(DEFAULT_SERVE_MAX_CONTEXT, None),
-            (DEFAULT_SERVE_MAX_CONTEXT, ServeContextSource::Model)
-        );
-    }
-
-    #[test]
-    fn serve_context_honours_the_flag_up_to_the_model_window() {
-        assert_eq!(
-            resolve_serve_context(262_144, Some(8192)),
-            (8192, ServeContextSource::Flag)
-        );
-        assert_eq!(
-            resolve_serve_context(262_144, Some(262_144)),
-            (262_144, ServeContextSource::Flag)
-        );
-        assert_eq!(
-            resolve_serve_context(262_144, Some(1_000_000)),
-            (262_144, ServeContextSource::Model)
-        );
     }
 }

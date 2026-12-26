@@ -3,7 +3,13 @@
 set -euo pipefail
 
 fail() { echo "$*" >&2; exit 1; }
-[[ $# == 1 && -f "$1" && ! -L "$1" ]] || fail "usage: $0 controls.tsv"
+suite=false
+if [[ ${1:-} == --release-suite ]]; then
+    suite=true
+    shift
+elif [[ $# != 1 ]]; then
+    fail "usage: $0 controls.tsv | --release-suite [controls.tsv ...]"
+fi
 work=$(mktemp -d)
 active=
 digest() { shasum -a 256 < "$1"; }
@@ -20,25 +26,38 @@ tab=$'\t'
 fields="^([^$tab]+)$tab([^$tab]+)$tab([^$tab]*)$tab([A-Za-z_][A-Za-z_0-9]*/test[A-Za-z_0-9]+)$"
 count=0
 filter=
-while IFS= read -r row || [[ -n "$row" ]]; do
-    [[ -n "$row" && "$row" != '#'* ]] || continue
-    ((++count))
-    [[ "$row" =~ $fields ]] || fail "arm $count: invalid control"
-    paths[count]="${BASH_REMATCH[1]}"
-    old[count]="${BASH_REMATCH[2]}"
-    new[count]="${BASH_REMATCH[3]}"
-    tests[count]="${BASH_REMATCH[4]}"
-    filter="${filter:+$filter|}${tests[count]}"
-done < "$1"
-((count > 0)) || fail "no controls in $1"
+for tsv in "$@"; do
+    [[ -f "$tsv" && ! -L "$tsv" ]] || fail "invalid control file: $tsv"
+    previous=$count
+    while IFS= read -r row || [[ -n "$row" ]]; do
+        [[ -n "$row" && "$row" != '#'* ]] || continue
+        ((++count))
+        [[ "$row" =~ $fields ]] || fail "arm $count: invalid control"
+        paths[count]="${BASH_REMATCH[1]}"
+        old[count]="${BASH_REMATCH[2]}"
+        new[count]="${BASH_REMATCH[3]}"
+        tests[count]="${BASH_REMATCH[4]}"
+        filter="${filter:+$filter|}${tests[count]}"
+    done < "$tsv"
+    ((count > previous)) || fail "no controls in $tsv"
+done
 
 flags=(-c release --package-path apps/macos --disable-automatic-resolution)
 swift build "${flags[@]}"
-swift test "${flags[@]}" --filter "$filter" > "$work/base" 2>&1 || { cat "$work/base"; fail "baseline failed"; }
-for test in "${tests[@]}"; do
+if [[ $suite == true ]]; then
+    swift test "${flags[@]}" 2>&1 | tee "$work/base"
+else
+    swift test "${flags[@]}" --filter "$filter" > "$work/base" 2>&1 || { cat "$work/base"; fail "baseline failed"; }
+fi
+for ((i = 1; i <= count; i++)); do
+    test="${tests[i]}"
     grep -Eq "^Test Case '-\[([[:alnum:]_]+[.])?${test%/*} ${test#*/}]' passed " "$work/base" ||
         fail "baseline did not pass $test"
 done
+if [[ $suite == true ]]; then
+    echo "baseline=passed" >> "${GITHUB_OUTPUT:-/dev/null}"
+    ((count > 0)) || exit 0
+fi
 
 refused=0
 status=0
@@ -97,4 +116,7 @@ done
 summary="Studio regression controls: $refused of $count arms refused."
 echo "$summary"
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
+if [[ $suite == true && $status == 0 ]]; then
+    echo "controls=passed" >> "${GITHUB_OUTPUT:-/dev/null}"
+fi
 exit "$status"

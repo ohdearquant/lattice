@@ -3,7 +3,7 @@
 use crate::QwenModel;
 use lattice_arch::__internal::encoder::{output_dimension, pair};
 use lattice_arch::encoder::{
-    EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Normalization, Pooling, TokenUsage,
+    EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Pooling, TokenUsage,
 };
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::common::EmbeddingTokenCounts;
@@ -36,7 +36,7 @@ impl QwenEncoder {
             capabilities: EncoderCapabilities::text(NonZeroUsize::new(
                 model.tokenizer().max_seq_len(),
             )),
-            identity: EncoderIdentity::new(Pooling::LastToken, Normalization::L2, dimension)
+            identity: EncoderIdentity::new(Pooling::LastToken, model.normalization(), dimension)
                 .with_variant(variant),
             model,
         })

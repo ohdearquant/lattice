@@ -63,10 +63,22 @@ jobs:
           deno-version: v2.x
       # The source-marker lint inside `scripts/ci.sh` scans with ripgrep, which
       # ubuntu-latest does not ship; `rg --version` asserts the install worked.
+      # Use Ubuntu's sources alone when available, preserving other cached lists.
       - name: Install ripgrep (source-marker lint dependency)
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+          options=()
+          if [ -s "$ubuntu" ]; then
+            options=(-o "Dir::Etc::SourceList=$ubuntu" -o Dir::Etc::SourceParts=/dev/null
+                     -o APT::Get::List-Cleanup=false)
+          fi
+          sudo apt-get "${options[@]}" update
+          sudo apt-get "${options[@]}" install -y ripgrep
           rg --version
       - run: ./scripts/ci-scoped.sh HEAD^1
         env:
@@ -77,52 +89,48 @@ jobs:
     needs: linux
     if: needs.linux.outputs.swift == 'true'
     runs-on: macos-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cache Swift release build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apps/macos/.build
-          key: integration-swift-${{ runner.os }}-${{ hashFiles('apps/macos/Package.swift', 'apps/macos/Package.resolved') }}
-          restore-keys: |
-            integration-swift-${{ runner.os }}-
-      - run: swift build -c release --package-path apps/macos --disable-automatic-resolution
-      - run: swift test -c release --package-path apps/macos --disable-automatic-resolution
-
-  controls:
-    name: Studio regression controls
-    needs: [linux, swift]
-    if: needs.linux.outputs.arms == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    outputs:
+      baseline: ${{ steps.suite.outputs.baseline }}
+      controls: ${{ steps.suite.outputs.controls }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
       - name: Restore Swift release build
+        id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/macos/.build
           key: integration-swift-${{ runner.os }}-${{ hashFiles('apps/macos/Package.swift', 'apps/macos/Package.resolved') }}
           restore-keys: |
             integration-swift-${{ runner.os }}-
-      - name: Check each changed control file
+      - name: Run the release suite and selected regression controls
+        id: suite
+        env:
+          ARMS: ${{ needs.linux.outputs.arms }}
         run: |
           set -euo pipefail
-          files="$RUNNER_TEMP/studio-arms"
-          git diff --name-only --no-renames --diff-filter=AMT -z HEAD^1 HEAD -- ':(glob)apps/macos/Tests/arms/*.tsv' > "$files"
-          test -s "$files"
-          status=0
-          while IFS= read -r -d '' file; do
-            scripts/swift-line-removal-controls.sh "$file" || status=1
-          done < "$files"
-          exit "$status"
+          set --
+          if [[ "$ARMS" == true ]]; then
+            files=$(mktemp "$RUNNER_TEMP/studio-arms.XXXXXX")
+            git diff --name-only --no-renames --diff-filter=AMT -z HEAD^1 HEAD -- ':(glob)apps/macos/Tests/arms/*.tsv' > "$files"
+            while IFS= read -r -d '' file; do set -- "$@" "$file"; done < "$files"
+            (( $# > 0 ))
+          fi
+          scripts/swift-line-removal-controls.sh --release-suite "$@"
+      # The last test build can still contain an edit after the source is restored.
+      - name: Save an unmodified Swift release build
+        if: needs.linux.outputs.arms == 'false' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/macos/.build
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # Keep member check names distinct even when a train reuses this head SHA.
   summary:
     name: integration summary
-    needs: [linux, swift, controls]
+    needs: [linux, swift]
     if: always()
     runs-on: ubuntu-latest
     permissions: {}
@@ -133,7 +141,8 @@ jobs:
           SWIFT: ${{ needs.linux.outputs.swift }}
           ARMS: ${{ needs.linux.outputs.arms }}
           BUILD: ${{ needs.swift.result }}
-          CONTROLS: ${{ needs.controls.result }}
+          BASELINE: ${{ needs.swift.outputs.baseline }}
+          CONTROLS: ${{ needs.swift.outputs.controls }}
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
           ## Integration member
@@ -144,7 +153,7 @@ jobs:
           | --- | --- | --- |
           | ci-gate | Scoped Linux checks ($RESULT) | Full CI, feature-matrix including macOS, msrv (Metal), ios-cross |
           | parity-gate | Deferred | Linux parity, macOS e2e parity, Metal ratchet, layer-23 golden bridge, PaddleOCR Metal, Q4 and macOS vision |
-          | Studio | Swift release and tests ($BUILD), regression controls ($CONTROLS) | |
+          | Studio | Swift ($BUILD), baseline (${BASELINE:-absent}), controls selected ($ARMS), controls (${CONTROLS:-absent}) | |
           | app-binaries-gate | Deferred | App-shipped binaries and macOS Studio Swift release |
           | cargo-audit-gate | Deferred | Both dependency audits |
           | cargo-deny | Deferred | Dependency policy |
@@ -152,7 +161,7 @@ jobs:
           | actionlint | Deferred | Workflow checks |
           EOF
           test "$RESULT" = success
-          case "$SWIFT:$BUILD:$ARMS:$CONTROLS" in
-            false:skipped:false:skipped|true:success:false:skipped|true:success:true:success) ;;
+          case "$SWIFT:$BUILD:$BASELINE:$ARMS:$CONTROLS" in
+            false:skipped::false:|true:success:passed:false:|true:success:passed:true:passed) ;;
             *) echo "::error::Studio checks did not match the selected changes"; exit 1 ;;
           esac

@@ -712,9 +712,19 @@ fn initial_limit_reuses_state_and_copy_keeps_the_newline_table() {
     assert_eq!(Arc::as_ptr(&loaded.inner), state);
     assert_eq!(loaded.tokenize_to_ids("hello world"), [11]);
     let copy = loaded.with_max_seq_len(2);
+    assert!(
+        Arc::ptr_eq(&loaded.inner, &copy.inner),
+        "limit copied the BPE model"
+    );
     assert!(Arc::ptr_eq(&table, &copy.newline_boundary_table()));
     assert_eq!(copy.tokenize_to_ids("hello world"), [11, 16]);
     assert_eq!(loaded.max_seq_len(), 1);
+    assert_eq!(loaded.tokenize_to_ids("world"), [5]);
+    assert_eq!(copy.tokenize_to_ids("world"), [5, 3]);
+    assert_eq!(loaded.tokenize("world").pre_truncation_len, 5);
+    let changed = copy.with_unk_token("w");
+    assert!(!Arc::ptr_eq(&copy.inner, &changed.inner));
+    assert_eq!(changed.max_seq_len(), 2);
 }
 
 #[test]

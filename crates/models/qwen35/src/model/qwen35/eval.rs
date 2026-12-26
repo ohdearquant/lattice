@@ -21,7 +21,7 @@
 use super::cache::{ForwardScratch, KvCache};
 use super::model::Qwen35Model;
 use crate::attention::gdn::{GatedDeltaNetState, qwen35_gdn_geometry};
-use crate::forward::batch_prefill::{PackedRowsShape, not_cancelled};
+use crate::forward::batch_prefill::{PackedRowsScratch, PackedRowsShape, not_cancelled};
 use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_compute::option_scoring::{
@@ -201,18 +201,11 @@ impl Qwen35Model {
 
         let mut nlls = Vec::with_capacity(tokens.len() - 1);
 
-        for (pos, &token_id) in tokens.iter().enumerate() {
-            self.forward_step(token_id, pos, &mut gdn_states, &mut kv_cache, &mut scratch);
-
-            if pos + 1 < tokens.len() {
-                let next = tokens[pos + 1] as usize;
-                let nll = log_softmax_nll(&scratch.logits[..cfg.vocab_size], next);
-                nlls.push(nll);
-            }
-
-            if pos < tokens.len() - 1 {
-                kv_cache.seq_len += 1;
-            }
+        for (pos, pair) in tokens.windows(2).enumerate() {
+            self.forward_step(pair[0], pos, &mut gdn_states, &mut kv_cache, &mut scratch);
+            let next = pair[1] as usize;
+            nlls.push(log_softmax_nll(&scratch.logits[..cfg.vocab_size], next));
+            kv_cache.seq_len += 1;
         }
 
         Ok(nlls)
@@ -289,19 +282,7 @@ impl Qwen35Model {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<OptionScores>, InferenceError> {
         self.check_option_scoring_input(prompt_ids, letter_ids)?;
-        let cfg = &self.config;
-        let gdn_geometry = qwen35_gdn_geometry(cfg)?;
-        let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
-            .map(|_| GatedDeltaNetState::from_geometry(&gdn_geometry))
-            .collect();
-        let mut kv_cache = KvCache::new(cfg.num_full_attention_layers());
-        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
-            prompt_ids,
-            &mut gdn_states,
-            &mut kv_cache,
-            should_cancel,
-        )?
-        else {
+        let Some(logits) = self.prefill_for_score_with_cancel(prompt_ids, should_cancel)? else {
             return Ok(None);
         };
         option_scores_from_logits(&logits, letter_ids).map(Some)
@@ -367,7 +348,7 @@ impl Qwen35Model {
     /// **Unstable**: score `letter_ids` at the last position of `prompt_ids`,
     /// a prompt that continues `prefix`, prefilling only the tokens after it.
     ///
-    /// The prefix state is copied, so one prefix serves any number of calls.
+    /// One layer of prefix state is copied at a time. The prefix can be reused.
     /// The scores match [`Self::score_option_letters_batched`] on the whole
     /// prompt within floating-point rounding.
     ///
@@ -404,13 +385,10 @@ impl Qwen35Model {
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<OptionScores>, InferenceError> {
         let suffix = self.suffix_after_prefix(prefix, prompt_ids, letter_ids)?;
-        let kv_dim = self.config.checked_full_kv_dim()?;
-        let mut gdn_states = prefix.gdn_states.clone();
-        let mut kv_cache = prefix.kv_cache.fork(prompt_ids.len(), kv_dim);
-        let Some(logits) = self.prefill_tokens_batched_for_generate_with_cancel(
-            suffix,
-            &mut gdn_states,
-            &mut kv_cache,
+        let Some(logits) = self.prefill_rows_after_state_with_cancel(
+            &prefix.gdn_states,
+            &prefix.kv_cache,
+            &[suffix],
             should_cancel,
         )?
         else {
@@ -514,10 +492,9 @@ impl Qwen35Model {
     ///
     /// Each row's scores match [`Self::score_option_letters_after_prefix`] on that
     /// row within floating-point rounding, and come back in row order. The rows run
-    /// in batches whose working set, counted before any buffer is made, stays within
-    /// [`PACKED_SCORING_MAX_BYTES`]. A batch of one row, which is a request of one
-    /// row or a row too large to share a batch, is scored by
-    /// [`Self::score_option_letters_after_prefix`].
+    /// in batches. A row joins a batch only if the estimated working set stays
+    /// within [`PACKED_SCORING_MAX_BYTES`]. A row too large to share runs alone.
+    /// All batches of a call run in one set of buffers, sized for the largest.
     ///
     /// `should_cancel` is asked before each layer. `Ok(None)` means it returned
     /// true and no scores are returned; `prefix` is unchanged either way.
@@ -544,20 +521,22 @@ impl Qwen35Model {
         max_batch_bytes: usize,
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<OptionScores>>, InferenceError> {
+        if rows.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let suffixes = rows
             .iter()
             .map(|(prompt_ids, letter_ids)| {
                 self.suffix_after_prefix(prefix, prompt_ids, letter_ids)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let lens: Vec<usize> = suffixes.iter().map(|suffix| suffix.len()).collect();
         let cached_len = prefix.kv_cache.seq_len;
-        let mut scores = Vec::with_capacity(rows.len());
+        let mut batches = Vec::new();
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
-            let mut shape = PackedRowsShape::of_row(lens[start]);
-            while let Some(grown) = lens.get(end).and_then(|&len| shape.with_row(len)) {
+            let mut shape = PackedRowsShape::of_row(suffixes[start].len());
+            while let Some(grown) = suffixes.get(end).and_then(|s| shape.with_row(s.len())) {
                 if grown
                     .working_set(&self.config, cached_len)
                     .is_none_or(|bytes| bytes > max_batch_bytes)
@@ -567,37 +546,30 @@ impl Qwen35Model {
                 shape = grown;
                 end += 1;
             }
-            if end - start == 1 {
-                for (prompt_ids, letter_ids) in &rows[start..end] {
-                    let Some(row) = self.score_option_letters_after_prefix_with_cancel(
-                        prefix,
-                        prompt_ids,
-                        letter_ids,
-                        should_cancel,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    scores.push(row);
-                }
-            } else {
-                let Some(logits) = self.prefill_rows_after_state_with_cancel(
-                    &prefix.gdn_states,
-                    &prefix.kv_cache,
-                    &suffixes[start..end],
-                    should_cancel,
-                )?
-                else {
-                    return Ok(None);
-                };
-                for (row_logits, (_, letter_ids)) in logits
-                    .chunks_exact(self.config.vocab_size)
-                    .zip(&rows[start..end])
-                {
-                    scores.push(option_scores_from_logits(row_logits, letter_ids)?);
-                }
-            }
+            batches.push((start..end, shape));
             start = end;
+        }
+
+        let shapes = batches.iter().map(|(_, shape)| *shape);
+        let mut scratch = PackedRowsScratch::for_batches(&self.config, cached_len, shapes)?;
+        let mut scores = Vec::with_capacity(rows.len());
+        for (batch, _) in batches {
+            let Some(logits) = self.prefill_rows_in_scratch(
+                &mut scratch,
+                &prefix.gdn_states,
+                &prefix.kv_cache,
+                &suffixes[batch.clone()],
+                should_cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            for (row_logits, (_, letter_ids)) in logits
+                .chunks_exact(self.config.vocab_size)
+                .zip(&rows[batch])
+            {
+                scores.push(option_scores_from_logits(row_logits, letter_ids)?);
+            }
         }
         Ok(Some(scores))
     }
@@ -607,8 +579,8 @@ impl Qwen35Model {
     ///
     /// The longest prefix common to every row's prompt (leaving at least one
     /// token of each prompt after it) is prefilled once with
-    /// [`Self::prefill_scoring_prefix`], and each row is scored from it with
-    /// [`Self::score_option_letters_after_prefix`]. This is the layout of a
+    /// [`Self::prefill_scoring_prefix`], and the rows are scored from it with
+    /// [`Self::score_option_rows_after_prefix_with_cancel`]. This is the layout of a
     /// multi-question decision request, where every row is the same state
     /// followed by one question. The scores match
     /// [`Self::score_option_letters_batched`] row by row within floating-point
@@ -660,19 +632,31 @@ impl Qwen35Model {
         rows: &[(&[u32], &[u32])],
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        self.prepare_shared_scoring_prefix(rows, should_cancel, |_| {})
+    }
+
+    pub(crate) fn prepare_shared_scoring_prefix(
+        &self,
+        rows: &[(&[u32], &[u32])],
+        should_cancel: &mut dyn FnMut() -> bool,
+        before_prefill: impl FnOnce(usize),
+    ) -> Result<Option<Option<ScoringPrefix>>, InferenceError> {
+        let mut longest = 0;
         for (prompt_ids, letter_ids) in rows {
             self.check_option_scoring_input(prompt_ids, letter_ids)?;
+            longest = longest.max(prompt_ids.len());
         }
         let shared = shared_scoring_prefix_len(rows);
         if rows.len() < 2 || shared == 0 {
             return Ok(Some(None));
         }
+        before_prefill(longest);
         Ok(self
             .prefill_scoring_prefix_with_cancel(&rows[0].0[..shared], should_cancel)?
             .map(Some))
     }
 
-    fn check_option_scoring_input(
+    pub(crate) fn check_option_scoring_input(
         &self,
         prompt_ids: &[u32],
         letter_ids: &[u32],
@@ -1166,9 +1150,9 @@ pub(crate) fn log_softmax_nll(logits: &[f32], target: usize) -> f32 {
     (log_sum_exp - logits[target] as f64) as f32
 }
 
-/// **Unstable**: the most bytes one batch of
-/// [`Qwen35Model::score_option_rows_after_prefix_with_cancel`] allocates for its rows,
-/// counted before any buffer is made.
+/// **Unstable**: estimated working-set limit for grouping rows in
+/// [`Qwen35Model::score_option_rows_after_prefix_with_cancel`].
+/// A single row may exceed it.
 pub const PACKED_SCORING_MAX_BYTES: usize = 256 << 20;
 
 /// **Unstable**: the model state after a prompt prefix, built by

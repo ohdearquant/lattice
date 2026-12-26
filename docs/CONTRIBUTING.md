@@ -95,10 +95,11 @@ cargo fmt --all --check && cargo clippy --workspace -- -D warnings
 or reopens. This includes drafts. Linux compares the merge commit with its first parent. Any change under `apps/macos/`
 selects the Swift release build and test suite on a Mac.
 
-A second Mac job follows the suite if a file matching `apps/macos/Tests/arms/*.tsv` is added, modified or changes type.
-For each selected file, the [control script](../scripts/swift-line-removal-controls.sh) builds again and checks that every
-named test passes. Each edit must then build and fail the named test with an assertion. The script restores the source
-and verifies its checksum after each edit.
+On that same Mac, the [control script](../scripts/swift-line-removal-controls.sh) uses the fresh release suite
+to check every named test across all added, modified or type-changed `apps/macos/Tests/arms/*.tsv` files before the
+first edit. Each edit must build and fail the named assertion. The script restores the source and checks its
+checksum after each edit. The summary requires the selected checks to report success. Locally, pass a single TSV
+to the script to build and run a filtered baseline before its edits.
 
 ## Adding a New SIMD Kernel
 

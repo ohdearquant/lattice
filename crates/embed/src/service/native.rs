@@ -10,6 +10,7 @@ use super::{
 use crate::error::{EmbedError, Result};
 use crate::model::{EmbeddingModel, ModelConfig};
 use async_trait::async_trait;
+use lattice_arch::encoder::Normalization;
 use lattice_model_bert::BertModel;
 use lattice_model_embeddinggemma2::metal::MetalEmbeddingGemma2State;
 use lattice_model_embeddinggemma2::model::EmbeddingGemma2Model;
@@ -24,6 +25,21 @@ mod identity;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub(crate) use identity::identify_bytes;
 pub use identity::{EmbeddingBackend, EmbeddingSpaceIdentity, IdentifiedEmbeddings, IdentityMode};
+
+#[derive(Clone, Copy)]
+struct LoadPolicy {
+    mode: IdentityMode,
+    ordered_l2: bool,
+}
+
+impl From<IdentityMode> for LoadPolicy {
+    fn from(mode: IdentityMode) -> Self {
+        Self {
+            mode,
+            ordered_l2: false,
+        }
+    }
+}
 
 /// Loaded model: BERT-family (encoder), Qwen (decoder) or EmbeddingGemma 2 (bidirectional Gemma encoder).
 enum LoadedModel {
@@ -336,7 +352,7 @@ impl NativeEmbeddingService {
         };
         match model {
             LoadedModel::Qwen { model: m, .. } => {
-                let model_name = self.model_config.model.to_string();
+                let model_name = qwen_cache_name(self.model_config.model, m.normalization());
                 let config = m.effective_inference_config();
                 let path = match qwen_persistent_cache_path(
                     &model_name,
@@ -366,12 +382,40 @@ impl NativeEmbeddingService {
             .unwrap_or(0)
     }
 
+    /// Loads this service with ordered binary64 L2 normalization.
+    ///
+    /// Set the directory, output width and identity mode before calling this method.
+    /// Recreate any stored embeddings when changing normalization. The forward pass
+    /// can still depend on the backend and CPU instruction set.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an earlier load attempt, including a cancelled or failed one, and
+    /// propagates model loading errors.
+    pub async fn load_with_ordered_l2(self) -> Result<Self> {
+        if self.initialization_started.load(Ordering::Acquire) || self.model.get().is_some() {
+            return Err(EmbedError::InvalidInput(
+                "normalization must be selected before loading".into(),
+            ));
+        }
+        self.load(LoadPolicy {
+            mode: self.identity_mode,
+            ordered_l2: true,
+        })
+        .await?;
+        Ok(self)
+    }
+
     /// **Unstable**: preload the model without performing an encode pass.
     ///
     /// Returns the same loading errors as the first `embed` call.
     /// See [`docs/service.md`](../../docs/service.md#nativeembeddingservice-implementation-notes) for preload behavior.
     pub async fn ensure_loaded(&self) -> Result<()> {
         self.ensure_model().await.map(|_| ())
+    }
+
+    async fn ensure_model(&self) -> Result<&LoadedModel> {
+        self.load(self.identity_mode.into()).await
     }
 
     /// Ensures the shared model load has completed.
@@ -381,7 +425,7 @@ impl NativeEmbeddingService {
         clippy::expect_used,
         reason = "the OnceCell is initialized by the spawn_blocking call that precedes this read"
     )]
-    async fn ensure_model(&self) -> Result<&LoadedModel> {
+    async fn load(&self, policy: LoadPolicy) -> Result<&LoadedModel> {
         // Fast path: already loaded.
         if let Some(result) = self.model.get() {
             return result
@@ -393,7 +437,6 @@ impl NativeEmbeddingService {
         self.initialization_started.store(true, Ordering::Release);
         let model_lock = self.model.clone();
         let model_config = self.model_config;
-        let identity_mode = self.identity_mode;
         let model_directory = self.model_directory.clone();
         let restore_saved_embeddings = self.restore_saved_embeddings;
 
@@ -402,7 +445,7 @@ impl NativeEmbeddingService {
             model_lock.get_or_init(|| {
                 load_model_sync(
                     model_config,
-                    identity_mode,
+                    policy,
                     model_directory.as_deref(),
                     restore_saved_embeddings,
                 )
@@ -489,7 +532,7 @@ impl NativeEmbeddingService {
 /// Synchronous model loading (runs on blocking thread pool).
 fn load_model_sync(
     model_config: ModelConfig,
-    mode: IdentityMode,
+    policy: LoadPolicy,
     directory: Option<&std::path::Path>,
     restore_saved_embeddings: bool,
 ) -> std::result::Result<LoadedModel, String> {
@@ -497,11 +540,12 @@ fn load_model_sync(
         model_config.model,
         EmbeddingModel::Qwen3Embedding0_6B | EmbeddingModel::Qwen3Embedding4B
     ) {
-        return load_qwen_model(model_config, mode, directory, restore_saved_embeddings);
+        return load_qwen_model(model_config, policy, directory, restore_saved_embeddings);
     }
+    let mode = policy.mode;
     load_model_sync_with_bert_acquisition(
         model_config,
-        mode,
+        policy,
         directory,
         |model_name| {
             if identity::identity_family(model_config.model) == identity::IdentityFamily::BertSmall
@@ -561,7 +605,7 @@ fn reference_input_limit(model: EmbeddingModel) -> Option<usize> {
 
 fn load_model_sync_with_bert_acquisition(
     model_config: ModelConfig,
-    mode: IdentityMode,
+    policy: impl Into<LoadPolicy>,
     directory: Option<&std::path::Path>,
     acquire_bert: impl FnOnce(&str) -> std::result::Result<BertModel, String>,
     identify: impl FnOnce(
@@ -569,6 +613,8 @@ fn load_model_sync_with_bert_acquisition(
         IdentityMode,
     ) -> std::result::Result<EmbeddingSpaceIdentity, String>,
 ) -> std::result::Result<LoadedModel, String> {
+    let policy = policy.into();
+    let mode = policy.mode;
     match model_config.model {
         EmbeddingModel::BgeSmallEnV15
         | EmbeddingModel::BgeBaseEnV15
@@ -580,6 +626,9 @@ fn load_model_sync_with_bert_acquisition(
             let model_name = model_config.model.to_string();
             info!(model = %model_name, "loading native BERT embedding model");
             let mut bert = acquire_bert(&model_name)?;
+            if policy.ordered_l2 {
+                bert = bert.with_ordered_l2();
+            }
             // Route each model family through its correct pooling strategy.
             // BGE uses CLS pooling; E5 and MiniLM use mean pooling.
             if let Some(pooling) = model_config.model.bert_pooling() {
@@ -608,7 +657,7 @@ fn load_model_sync_with_bert_acquisition(
             })
         }
         EmbeddingModel::EmbeddingGemma2 => {
-            load_embeddinggemma2_model(model_config, mode, directory)
+            load_embeddinggemma2_model(model_config, policy, directory)
         }
         other => Err(format!("unsupported model: {other:?}")),
     }
@@ -616,11 +665,13 @@ fn load_model_sync_with_bert_acquisition(
 
 fn load_qwen_model(
     model_config: ModelConfig,
-    mode: IdentityMode,
+    policy: impl Into<LoadPolicy>,
     directory: Option<&std::path::Path>,
     restore_saved_embeddings: bool,
 ) -> std::result::Result<LoadedModel, String> {
     model_config.validate().map_err(|e| e.to_string())?;
+    let policy = policy.into();
+    let mode = policy.mode;
     let model_type = model_config.model;
     let model_name = model_type.to_string();
     info!(
@@ -638,12 +689,23 @@ fn load_qwen_model(
         QwenModel::from_directory(&model_dir)
     }
     .map_err(|e| e.to_string())?;
+    let hidden = model.config().hidden_size;
+    if let Some(width) = model_config.output_dim
+        && width > hidden
+    {
+        return Err(format!(
+            "embedding output dimension {width} exceeds checkpoint hidden size {hidden} for {model_name}"
+        ));
+    }
     model.set_output_dim(model_config.output_dim);
+    if policy.ordered_l2 {
+        model = model.with_ordered_l2();
+    }
     if restore_saved_embeddings {
         restore_qwen_cache(
             &model,
-            &model_name,
-            allow_legacy_cache(directory, env_override),
+            &qwen_cache_name(model_type, model.normalization()),
+            !policy.ordered_l2 && allow_legacy_cache(directory, env_override),
         );
     }
     let identity = identity::identify_qwen(&model, model_type, mode);
@@ -651,6 +713,14 @@ fn load_qwen_model(
         model: Arc::new(model),
         identity,
     })
+}
+
+fn qwen_cache_name(model: EmbeddingModel, normalization: Normalization) -> String {
+    if normalization == Normalization::L2 {
+        model.to_string()
+    } else {
+        format!("{model}_{}", normalization.policy_name(true))
+    }
 }
 
 fn restore_qwen_cache(model: &QwenModel, model_name: &str, managed: bool) {
@@ -688,7 +758,7 @@ fn restore_qwen_cache(model: &QwenModel, model_name: &str, managed: bool) {
 
 fn load_embeddinggemma2_model(
     model_config: ModelConfig,
-    mode: IdentityMode,
+    policy: LoadPolicy,
     directory: Option<&std::path::Path>,
 ) -> std::result::Result<LoadedModel, String> {
     model_config.validate().map_err(|e| e.to_string())?;
@@ -700,12 +770,16 @@ fn load_embeddinggemma2_model(
         Some(directory) => directory.to_path_buf(),
         None => snapshot_model_dir(EmbeddingModel::EmbeddingGemma2)?.0,
     };
-    let model = if mode == IdentityMode::Full {
+    let mode = policy.mode;
+    let mut model = if mode == IdentityMode::Full {
         EmbeddingGemma2Model::from_model_dir_with_full_report(&model_dir, &mut |_| {})
     } else {
         EmbeddingGemma2Model::from_model_dir(&model_dir)
     }
     .map_err(|e| e.to_string())?;
+    if policy.ordered_l2 {
+        model = model.with_ordered_l2();
+    }
     let identity = identity::identify_gemma(&model, model_config.output_dim, mode);
     let metal = gemma_metal_state(&model);
     Ok(LoadedModel::EmbeddingGemma2 {
@@ -955,6 +1029,45 @@ mod tests {
             service.without_saved_embeddings(),
             Err(EmbedError::InvalidInput(message)) if message == "saved embeddings must be disabled before loading"
         ));
+    }
+
+    #[tokio::test]
+    async fn qwen_width_is_checked_against_the_loaded_checkpoint() {
+        #[cfg(target_os = "macos")]
+        let _guard = lattice_metal_runtime::measurement::gpu_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        qwen_fixture::checkpoint(dir.path(), false);
+
+        for model in [
+            EmbeddingModel::Qwen3Embedding0_6B,
+            EmbeddingModel::Qwen3Embedding4B,
+        ] {
+            for mode in [IdentityMode::Full, IdentityMode::Header] {
+                let build = |width| {
+                    let config = ModelConfig::try_new(model, width).unwrap();
+                    let mut service = NativeEmbeddingService::with_model_config(config)
+                        .unwrap()
+                        .without_saved_embeddings()
+                        .unwrap()
+                        .with_identity_mode(mode)
+                        .unwrap();
+                    service.model_directory = Some(dir.path().to_path_buf());
+                    service
+                };
+                for width in [None, Some(32)] {
+                    build(width).ensure_loaded().await.unwrap();
+                }
+                let service = build(Some(33));
+                for _ in 0..2 {
+                    let result = service.ensure_loaded().await;
+                    assert!(
+                        matches!(&result, Err(EmbedError::ModelInitialization(reason))
+                            if reason.contains("embedding output dimension 33 exceeds checkpoint hidden size 32")),
+                        "{model} {mode:?} accepted or misreported an oversized width: {result:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

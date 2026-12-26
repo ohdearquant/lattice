@@ -91,7 +91,13 @@ const OWNERS: &[OwnerSpec] = &[
         "crate::forward::metal_qwen35::inner::MetalQwen35Engine",
         "new",
     ),
+    method(
+        "engine_upload",
+        "crate::forward::metal_qwen35::inner::MetalQwen35Engine",
+        "upload",
+    ),
     state("q4", "from_q4_dir"),
+    state("staged", "from_staged_model"),
     state("gqa", "encode_gqa_layer"),
     state("lora", "dispatch_lora_if_active"),
     state("mlp", "encode_mlp_block"),
@@ -216,7 +222,7 @@ const SAMPLING_CALLS: &[CallSpec] = &[
     call("select", "sample", 2),
 ];
 const PIPELINE_CALLS: &[CallSpec] = &[
-    call("engine_new", "pipelines", 1),
+    call("engine_upload", "pipelines", 1),
     call("q4", "pipelines", 1),
     call("partition_sweep", "pipelines", 1),
 ];
@@ -761,7 +767,13 @@ fn metal_constructors_share_one_pipeline_builder() {
             visit::visit_expr_struct(self, expr);
         }
     }
-    for owner in ["engine_new", "q4", "partition_sweep"] {
+    for (owner, builds) in [
+        ("engine_new", 0),
+        ("engine_upload", 1),
+        ("staged", 0),
+        ("q4", 1),
+        ("partition_sweep", 1),
+    ] {
         let block = body(&population, owner);
         let mut private = PrivateBuilder::default();
         private.visit_block(&block);
@@ -786,8 +798,8 @@ fn metal_constructors_share_one_pipeline_builder() {
         let mut build = BuildCall(0);
         build.visit_block(&block);
         assert_eq!(
-            build.0, 1,
-            "{owner} must propagate the shared builder result for device and cfg"
+            build.0, builds,
+            "{owner} must propagate the shared builder result for device and cfg exactly where it builds"
         );
     }
     let mut compilations = 0;

@@ -12,6 +12,8 @@ use lattice_inference::generation::GenerateOutput;
 use tokio::sync::{Semaphore, mpsc};
 use tower::ServiceExt as _;
 
+mod checkpoint;
+
 fn decider() -> Arc<DeciderServing> {
     Arc::new(unshared_decider())
 }
@@ -126,10 +128,8 @@ async fn a_request_is_scored_by_the_worker_and_answered() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["model"], "decider-0.8b-v1");
     assert_eq!(body["answers"]["colour"]["choice"], "green", "{body}");
-    let usage = &body["usage"];
-    assert!(usage["input_tokens"].as_u64().expect("usage.input_tokens") > 0);
-    assert_eq!(usage["output_tokens"], 0, "usage.output_tokens");
-    assert_eq!(usage.as_object().expect("usage").len(), 2, "{body}");
+    let usage = serde_json::json!({"input_tokens": 100, "output_tokens": 0});
+    assert_eq!(body["usage"], usage, "{body}");
     assert_eq!(body.as_object().expect("response").len(), 3, "{body}");
 }
 
@@ -396,13 +396,15 @@ async fn a_row_longer_than_the_served_window_is_refused_before_scoring() {
 
 #[tokio::test]
 async fn a_row_exactly_filling_the_served_window_is_scored() {
-    let len = one_choice_row_len().await;
     let (app, _worker) = served_with(
         4,
         Arc::new(Semaphore::new(MAX_CONCURRENT_PREPARATIONS)),
-        Some(len),
+        Some(one_choice_row_len().await),
         |rows| Ok(rows.iter().map(|row| vec![0.0; row.labels.len()]).collect()),
     );
-    let (status, body) = post_body(app, ONE_CHOICE).await;
+    let (status, body) = post_body(app.clone(), ONE_CHOICE).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_body(app, TWO_CHOICES).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["usage"]["input_tokens"], 144); // 100 + 91 minus the 47 shared bytes.
 }

@@ -367,68 +367,80 @@ fn acquire_machine_lock(
     poll_interval: Duration,
     supervisor_marker: Option<OsString>,
 ) -> File {
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path)
-        .unwrap_or_else(|e| panic!("gpu_test_lock: cannot open {}: {e}", lock_path.display()));
-    // Refresh the opened inode even while another process holds it; do not
-    // replace the path and split contenders across different lock files.
-    refresh_lock_file(&file).unwrap_or_else(|e| {
-        panic!(
-            "gpu_test_lock: cannot refresh timestamps for {}: {e}",
-            lock_path.display()
-        )
-    });
-    match file.try_lock() {
-        Ok(()) => return file,
-        Err(std::fs::TryLockError::WouldBlock) => {
-            if let Some(pid) = live_supervisor_pid(supervisor_marker.as_deref()) {
-                panic!(
-                    "gpu_test_lock: the benchmark supervisor (pid {pid}) running this \
-                     command holds {} and did not hand it to this process; this target \
-                     takes the GPU lock itself, so it can never acquire it here. Run it \
-                     through the admitted `--gpu-handoff` route for cargo bench targets, \
-                     or see the guidance in CLAUDE.md for other targets.",
-                    lock_path.display()
-                );
-            }
-        }
-        Err(std::fs::TryLockError::Error(e)) => {
+    let deadline = Instant::now() + timeout;
+    let mut last_identity_error: Option<String> = None;
+    let wait = |last_identity_error: Option<&str>| {
+        std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(Instant::now())));
+        if Instant::now() >= deadline {
+            let last_check = last_identity_error
+                .map(|error| {
+                    format!(
+                        "; a lock this process acquired was no longer the file at that \
+                         path: {error}"
+                    )
+                })
+                .unwrap_or_default();
             panic!(
-                "gpu_test_lock: flock on {} failed: {e}",
+                "gpu_test_lock: another process has held \
+                 {} for over {}s — a Metal \
+                 test run elsewhere on this machine is wedged or \
+                 genuinely that long; inspect `lsof {}`{}",
+                lock_path.display(),
+                timeout.as_secs(),
+                lock_path.display(),
+                last_check
+            );
+        }
+    };
+    loop {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap_or_else(|e| panic!("gpu_test_lock: cannot open {}: {e}", lock_path.display()));
+        // Refresh the opened inode even while another process holds it; do not
+        // replace the path and split contenders across different lock files.
+        refresh_lock_file(&file).unwrap_or_else(|e| {
+            panic!(
+                "gpu_test_lock: cannot refresh timestamps for {}: {e}",
                 lock_path.display()
             )
-        }
-    }
-    let deadline = Instant::now() + timeout;
-    loop {
-        match file.try_lock() {
-            Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    panic!(
-                        "gpu_test_lock: another process has held \
-                         {} for over {}s — a Metal \
-                         test run elsewhere on this machine is wedged or \
-                         genuinely that long; inspect `lsof {}`",
-                        lock_path.display(),
-                        timeout.as_secs(),
-                        lock_path.display()
-                    );
+        });
+        let mut marker = supervisor_marker.as_deref();
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if let Some(pid) = live_supervisor_pid(marker.take()) {
+                        panic!(
+                            "gpu_test_lock: the benchmark supervisor (pid {pid}) running this \
+                             command holds {} and did not hand it to this process; this target \
+                             takes the GPU lock itself, so it can never acquire it here. Run it \
+                             through the admitted `--gpu-handoff` route for cargo bench targets, \
+                             or see the guidance in CLAUDE.md for other targets.",
+                            lock_path.display()
+                        );
+                    }
                 }
-                std::thread::sleep(poll_interval);
+                Err(std::fs::TryLockError::Error(e)) => {
+                    panic!(
+                        "gpu_test_lock: flock on {} failed: {e}",
+                        lock_path.display()
+                    )
+                }
             }
-            Err(std::fs::TryLockError::Error(e)) => {
-                panic!(
-                    "gpu_test_lock: flock on {} failed: {e}",
-                    lock_path.display()
-                )
-            }
+            wait(last_identity_error.as_deref());
         }
+        // A waiter may have acquired an unlinked inode. Only the descriptor
+        // still named by the shared path excludes a new opener.
+        match lock_identity(&file, lock_path) {
+            Ok(_) => return file,
+            Err(error) => last_identity_error = Some(error),
+        }
+        drop(file);
+        wait(last_identity_error.as_deref());
     }
-    file
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use lattice_arch::qwen35_tensors::{
 };
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, bf16_store_holds_as_bits};
+use lattice_serve::serving_provider::resolve_cpu_weight_store;
 use lattice_weights::mmap_trust::{TrustedMmapFile, open_trusted_mmap_file};
 
 use super::diagnostics::write_report_diagnostic;
@@ -939,32 +940,33 @@ pub fn build_report(
         tokenizer_dir,
         requested_context,
         available_memory_override,
-        CpuWeightStore::F32,
+        None,
     )
 }
 
-/// [`build_report`] with the CPU weight estimate for `cpu_weight_store`.
+/// Estimate the same CPU weight store as `lattice serve`, including an omitted flag.
 pub fn build_report_in_store(
     model_dir: &Path,
     tokenizer_dir: Option<&Path>,
     requested_context: Option<usize>,
     available_memory_override: Option<u64>,
-    cpu_weight_store: CpuWeightStore,
+    requested_store: Option<CpuWeightStore>,
 ) -> Result<DoctorReport, String> {
     let format = crate::backend::detect_format(model_dir);
 
-    let (placement, cfg, inventory) = match format {
+    let (placement, cfg, inventory, cpu_weight_store) = match format {
         crate::backend::ModelFormat::Safetensors => {
             let cfg = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|e| format!("config.json load failed: {e}"))?;
-            let inventory = inspect_safetensors_dir_in_store(model_dir, &cfg, cpu_weight_store)?;
-            (Placement::Cpu, cfg, inventory)
+            let (store, _) = resolve_cpu_weight_store(model_dir, requested_store, Some(&cfg))?;
+            let inventory = inspect_safetensors_dir_in_store(model_dir, &cfg, store)?;
+            (Placement::Cpu, cfg, inventory, store)
         }
         crate::backend::ModelFormat::Q4 => {
             let cfg = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|e| format!("config.json load failed: {e}"))?;
             let inventory = inspect_q4_dir(model_dir, &cfg)?;
-            (Placement::Metal, cfg, inventory)
+            (Placement::Metal, cfg, inventory, CpuWeightStore::F32)
         }
         crate::backend::ModelFormat::Unknown => {
             return Err(crate::backend::unrecognized_format_message(model_dir));
@@ -1002,10 +1004,6 @@ pub fn build_report_in_store(
         None => (None, None),
     };
 
-    let cpu_weight_store = match placement {
-        Placement::Cpu => cpu_weight_store,
-        Placement::Metal => CpuWeightStore::F32,
-    };
     let mut blocking_reasons = Vec::new();
     if cpu_weight_store == CpuWeightStore::Bf16 && cfg.is_moe() {
         blocking_reasons.push(

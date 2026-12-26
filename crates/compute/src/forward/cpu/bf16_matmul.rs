@@ -1,7 +1,7 @@
 //! CPU matrix multiplication with weights held as bf16 bits.
 //!
 //! [`matmul_bt_bf16`] widens [`BF16_TILE_ROWS`] rows of `B` at a time into caller-owned f32
-//! scratch and multiplies each tile through [`matmul_bt`]. Widening a bf16 value to f32 is
+//! scratch. On macOS, wide products can write into the final rows. Widening bf16 to f32 is
 //! exact, so the kernel sees the same values an f32 copy of a BF16 checkpoint holds, at half
 //! the weight memory and the cost of one widen pass per call.
 //!
@@ -149,7 +149,7 @@ fn matmul_bt_bf16_dot(a: &[f32], b: &[u16], c: &mut [f32], m: usize, k: usize, n
 ///
 /// Buffers longer than their logical footprint are accepted, as by [`matmul_bt`]; content of
 /// `c` past `m * n` is not written. With more than 12 rows of `A`, each tile of `B` is widened
-/// and multiplied by [`matmul_bt`]; with 12 or fewer, each output is one dot product over the
+/// and multiplied in f32. With 12 or fewer, each output is one dot product over the
 /// bf16 row, accumulated in f32 in a fixed order, so that result does not depend on the thread
 /// count. Either way the result agrees with [`matmul_bt`] over the widened matrix to f32
 /// rounding. It is not guaranteed to be bit-identical: the summation order differs.
@@ -196,22 +196,24 @@ pub fn matmul_bt_bf16(
         return;
     }
 
-    let c_need = m * tile_rows;
-    if scratch.c_tile.len() < c_need {
-        scratch.c_tile.resize(c_need, 0.0);
-    }
-
-    let mut col = 0;
-    while col < n {
+    for col in (0..n).step_by(tile_rows) {
         let t = (n - col).min(BF16_TILE_ROWS);
         let b_tile = &mut scratch.b_tile[..t * k];
         widen_into(b_tile, &b[col * k..(col + t) * k]);
+        #[cfg(target_os = "macos")]
+        if i32::try_from(n).is_ok() {
+            super::blas::accelerate_matmul_bt_rows(a, b_tile, &mut c[col..m * n], m, t, k, n);
+            continue;
+        }
+        let c_need = m * tile_rows;
+        if scratch.c_tile.len() < c_need {
+            scratch.c_tile.resize(c_need, 0.0);
+        }
         let c_tile = &mut scratch.c_tile[..m * t];
         matmul_bt(a, b_tile, c_tile, m, k, t);
         for row in 0..m {
             c[row * n + col..row * n + col + t].copy_from_slice(&c_tile[row * t..(row + 1) * t]);
         }
-        col += t;
     }
 }
 

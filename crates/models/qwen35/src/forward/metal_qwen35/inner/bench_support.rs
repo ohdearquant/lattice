@@ -411,11 +411,13 @@ pub fn run_multimodal_prefill(
     cfg: &Qwen35Config,
     always_emit_head: bool,
 ) -> Result<Vec<f32>, String> {
+    let prompt_len = request.input_ids.len();
+    state
+        .check_forward_range_capacity(0, prompt_len, false)
+        .map_err(|e| e.to_string())?;
     let (_positions, tables) = request
         .build_mrope_tables(cfg)
         .map_err(|e| format!("build_mrope_tables: {e}"))?;
-    let prompt_len = request.input_ids.len();
-
     let mut visual_row = 0usize;
     let mut last_logits = Vec::new();
     for (pos, &token_id) in request.input_ids.iter().enumerate() {
