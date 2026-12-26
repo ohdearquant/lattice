@@ -427,15 +427,16 @@ fn long_prefill_agrees_across_the_attention_kernels() {
     for kv_f16 in [false, true] {
         let mut states = [true, false].map(|matrix| {
             let mut state = MetalQwen35State::new(&weights, &cfg, 1_200).expect("Metal state");
+            assert_eq!(
+                state.engine.prefill_matrix,
+                lattice_model_io::env_switch_enabled("LATTICE_QWEN35_PREFILL_MATRIX")
+            );
+            state.engine.prefill_matrix = matrix;
             let layers = cfg.num_full_attention_layers();
             let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
             state.session.kv_cache =
                 MetalKvCache::new(&state.engine.device, layers, kv_dim, 1_200, kv_f16);
             state.use_kv_f16 = kv_f16;
-            if !matrix {
-                state.engine.pipelines.prefill_attention_matrix = None;
-                state.engine.pipelines.prefill_attention_matrix_f16 = None;
-            }
             state
         });
         let block = |state: &MetalQwen35State, rows, keys| {

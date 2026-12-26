@@ -870,14 +870,18 @@ impl MetalQwen35State {
         }
     }
 
-    /// The matrix-product attention pipeline and the rows of its threadgroup, when it is the
-    /// fastest one for `rows` rows that see up to `keys` cache entries and the device and the
-    /// shape of the heads allow it.
+    /// The matrix-product attention pipeline and the rows of its threadgroup, when the engine
+    /// was built with `LATTICE_QWEN35_PREFILL_MATRIX`, the pipeline is the fastest one for
+    /// `rows` rows that see up to `keys` cache entries, and the device and the shape of the
+    /// heads allow it.
     pub(super) fn prefill_attention_matrix(
         &self,
         rows: u32,
         keys: u32,
     ) -> Option<(&ComputePipelineState, u32)> {
+        if !self.engine.prefill_matrix {
+            return None;
+        }
         let index = matrix_attention_index(rows, keys, self.use_kv_f16)?;
         let pipelines = if self.use_kv_f16 {
             self.engine.pipelines.prefill_attention_matrix_f16.as_ref()
