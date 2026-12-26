@@ -1468,6 +1468,9 @@ impl MetalQwen35State {
                 base_quarot_seed: quarot_seed_opt,
                 base_prefusion_norms,
                 has_moe_layer,
+                prefill_matrix: lattice_model_io::env_switch_enabled(
+                    "LATTICE_QWEN35_PREFILL_MATRIX",
+                ),
             },
             session: InferenceSession {
                 activations,

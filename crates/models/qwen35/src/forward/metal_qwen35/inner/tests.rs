@@ -1085,7 +1085,6 @@ fn tiny_moe_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     (cfg, weights)
 }
 
-#[cfg(feature = "bench-internals")]
 fn tiny_chunked_prefill_fixture() -> (Qwen35Config, ModelWeights) {
     use crate::attention::gdn::GatedDeltaNetWeights;
 

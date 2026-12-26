@@ -109,6 +109,11 @@ pub struct MetalQwen35Engine {
     /// attention projections, MTP weights are separate) — so the batched-prefill
     /// MoE guards read this instead of rescanning `layer_weights` per call.
     pub(crate) has_moe_layer: bool,
+    /// Whether prefill attention may take the kernels that share each cached key and value
+    /// among the query heads of its group, read once from `LATTICE_QWEN35_PREFILL_MATRIX`
+    /// when the engine is built. They sum in another order than the batched kernel, which
+    /// changes a few greedy continuations, so they are off unless asked for.
+    pub(crate) prefill_matrix: bool,
 }
 
 /// Per-request mutable inference state.
@@ -814,6 +819,7 @@ impl MetalQwen35Engine {
             base_quarot_seed: None,
             base_prefusion_norms: None,
             has_moe_layer,
+            prefill_matrix: lattice_model_io::env_switch_enabled("LATTICE_QWEN35_PREFILL_MATRIX"),
         })
     }
 

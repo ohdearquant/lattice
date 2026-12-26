@@ -1,6 +1,8 @@
+use super::dispatch::MATRIX_ATTENTION_ROWS;
 use super::{
-    LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, MSL_Q3_TILED_SOURCE, MSL_Q4_TILED_SOURCE,
-    MSL_Q8_TILED_SOURCE, MSL_SOURCE, MetalQwen35Pipelines, prefill_maxgrp_suffix,
+    LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, MSL_ATTENTION_MATRIX_SOURCE, MSL_Q3_TILED_SOURCE,
+    MSL_Q4_TILED_SOURCE, MSL_Q8_TILED_SOURCE, MSL_SOURCE, MetalQwen35Pipelines,
+    prefill_maxgrp_suffix,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
 use metal::{
@@ -173,6 +175,18 @@ pub(super) fn build_pipelines(
         .as_ref()
         .and(q8.as_ref())
         .and_then(|lib| short_set(Q8_SHORT, |name| checked_tile(device, lib, name)));
+    let matrix_library = (cfg.head_dim == 256
+        && cfg.num_attention_heads == 4 * cfg.num_key_value_heads)
+        .then(|| tiled_library(MSL_ATTENTION_MATRIX_SOURCE))
+        .flatten();
+    let matrix_attention = |precision: &str| -> Option<[ComputePipelineState; 2]> {
+        let build = |rows: u32| {
+            let name = format!("prefill_attention_matrix_{rows}{precision}");
+            checked_tile(device, matrix_library.as_ref()?, &name)
+        };
+        let [two, four] = MATRIX_ATTENTION_ROWS;
+        Some([build(two)?, build(four)?])
+    };
     Ok(MetalQwen35Pipelines {
         gemv_decode: make_pipeline("gemv_decode_m1")?,
         gemv_q8: make_pipeline("gemv_q8_decode")?,
@@ -266,6 +280,8 @@ pub(super) fn build_pipelines(
             &format!("prefill_attention_batched_causal_{prefill_grp_suffix}_f16{hd}"),
             256,
         )?,
+        prefill_attention_matrix: matrix_attention(""),
+        prefill_attention_matrix_f16: matrix_attention("_f16"),
         lm_head_block_topk_q4: make_lm_head_block_pipelines(
             device,
             &library,

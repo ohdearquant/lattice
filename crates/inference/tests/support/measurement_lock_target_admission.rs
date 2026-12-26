@@ -216,6 +216,12 @@ const RECORDS: &[Record] = &[
     },
     Record {
         package: ".",
+        path: "examples/bench_prefill_attention.rs",
+        standalone: None,
+        status: Status::Selected(&[Owner::Raw]),
+    },
+    Record {
+        package: ".",
         path: "examples/bench_profile.rs",
         standalone: None,
         status: Status::Pending("Qwen encode owner handed, pending integration"),
