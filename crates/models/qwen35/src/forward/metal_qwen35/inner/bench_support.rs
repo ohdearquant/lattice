@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(feature = "serving-support")]
+mod retained;
+#[cfg(feature = "serving-support")]
+pub use retained::{HistoryVisit, ThreeHistories};
+
 #[derive(Clone, Copy, Debug)]
 pub enum LmHeadBenchRoute {
     Full,

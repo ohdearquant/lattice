@@ -9,6 +9,12 @@
 //! entry point reports the first decoded delta, then the first nonblank text.
 //! Neither includes HTTP, worker queues or time to load the model. Accept a run
 //! only after CHECK passes for every arm and the final SUMMARY is present.
+//!
+//! To rotate three independent histories in one model, also enable
+//! bench-internals and set BENCH_HISTORIES=3. Each history has its own KV
+//! buffers and recurrent state. The queued series uses simultaneous arrival
+//! times with FIFO execution through completion. Require all THREE_CHECK
+//! lines and THREE_DONE. Memory figures cover history payload only.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -107,7 +113,20 @@ mod metal {
         layout
     }
 
+    enum Histories {
+        Single,
+        #[cfg(feature = "bench-internals")]
+        Three,
+    }
+
     pub(super) fn run() {
+        let histories = match env::var_os("BENCH_HISTORIES").as_deref() {
+            None => Histories::Single,
+            Some(value) if value == "1" => Histories::Single,
+            #[cfg(feature = "bench-internals")]
+            Some(value) if value == "3" => Histories::Three,
+            _ => panic!("BENCH_HISTORIES must be 1 or, with bench-internals, 3"),
+        };
         let f16 = configure_kv();
         let dir = PathBuf::from(env::var_os("LATTICE_MODEL_DIR").expect("Q4 model directory"));
         let path =
@@ -121,10 +140,9 @@ mod metal {
         assert_eq!(config.num_full_attention_layers(), 6);
         assert_eq!(config.num_key_value_heads * config.head_dim, 512);
         let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
-        let mut state =
-            MetalQwen35State::from_q4_dir(&dir, &path, &config, WINDOW).expect("Q4 state");
+        let state = MetalQwen35State::from_q4_dir(&dir, &path, &config, WINDOW).expect("Q4 state");
         assert_eq!(state.max_context(), WINDOW);
-        measure_turns(&mut state, &tokenizer, f16);
+        measure_turns(state, &tokenizer, f16, histories);
     }
 
     #[derive(Clone)]
@@ -187,6 +205,7 @@ mod metal {
     }
 
     struct Timing {
+        reused: usize,
         encode: Duration,
         start_prefill: Duration,
         end_prefill: Duration,
@@ -194,14 +213,93 @@ mod metal {
         first_text: Duration,
     }
 
-    struct Probe<'a> {
-        state: &'a mut MetalQwen35State,
+    struct Probe<'a, S> {
+        state: S,
         tokenizer: &'a BpeTokenizer,
         layout: &'static str,
         config: GenerateConfig,
     }
 
-    impl Probe<'_> {
+    enum Visit<'a> {
+        Single(&'a mut MetalQwen35State),
+        #[cfg(feature = "bench-internals")]
+        Three(lattice_inference::forward::metal_qwen35::bench_support::HistoryVisit<'a>),
+    }
+
+    fn timed(
+        visit: Visit<'_>,
+        slot: CrossTurnSlotId,
+        prompt: &Prompt,
+        mode: PrefixReuseMode,
+        tokenizer: &BpeTokenizer,
+        config: &GenerateConfig,
+        start: Instant,
+    ) -> (GenerateOutput, Timing) {
+        // Qwen uses the driver's two cancellation polls bracketing
+        // prefill. Reject a changed schedule before reporting timings.
+        let polls = Cell::new(0);
+        let mut bounds = [Duration::ZERO; 2];
+        let mut delta = None;
+        let mut visible = None;
+        let ids = prompt.encode(tokenizer);
+        let len = ids.len();
+        let encode = start.elapsed();
+        let emit = |text: &str, id: u32| {
+            if visible.is_none() && !text.is_empty() {
+                let time = start.elapsed();
+                delta.get_or_insert((time, id, polls.get()));
+                if !text.trim().is_empty() {
+                    visible = Some(time);
+                }
+            }
+            true
+        };
+        let cancelled = || {
+            if let Some(time) = bounds.get_mut(polls.get()) {
+                *time = start.elapsed();
+            }
+            polls.set(polls.get() + 1);
+            false
+        };
+        let result = match visit {
+            Visit::Single(state) => metal_generate_streaming_with_prefix_cache_ids_traced(
+                state, slot, ids, tokenizer, config, emit, cancelled,
+            )
+            .map(|(result, _)| result),
+            #[cfg(feature = "bench-internals")]
+            Visit::Three(visit) => visit.generate(slot, ids, tokenizer, config, emit, cancelled),
+        }
+        .expect("generation");
+        let output = result.output;
+        let cache = result.cache;
+        let (first_delta, id, before_delta) = delta.expect("no decoded delta");
+        assert_eq!(before_delta, 2, "first delta must come from the first ID");
+        assert_eq!(output.token_ids.first(), Some(&id));
+        assert_eq!(output.generated_tokens, output.token_ids.len());
+        assert_eq!(cache.slot_id, slot);
+        assert_eq!(cache.mode, mode, "slot {slot:?}, {len} IDs");
+        let reused = match mode {
+            PrefixReuseMode::FullRefill => 0,
+            PrefixReuseMode::ExactAppend => HISTORY,
+            PrefixReuseMode::ReplayFromCheckpoint { checkpoint_len } => checkpoint_len,
+            _ => panic!("unknown reuse mode"),
+        };
+        assert_eq!(cache.prompt_tokens, len);
+        assert_eq!(output.prompt_tokens, len);
+        assert_eq!(cache.reused_tokens, reused);
+        assert_eq!(cache.prefetched_tokens, len - reused);
+        let timing = Timing {
+            reused,
+            encode,
+            start_prefill: bounds[0],
+            end_prefill: bounds[1],
+            first_delta,
+            first_text: visible.expect("no visible text"),
+        };
+        (output, timing)
+    }
+
+    impl Probe<'_, &mut MetalQwen35State> {
         fn turn(
             &mut self,
             prompt: &Prompt,
@@ -213,78 +311,27 @@ mod metal {
                 self.state.clear_cross_turn_prefix_cache();
                 self.state.reset_state();
             }
-
-            // Qwen uses the driver's two cancellation polls bracketing
-            // prefill. Reject a changed schedule before reporting timings.
-            let polls = Cell::new(0);
-            let mut bounds = [Duration::ZERO; 2];
-            let mut delta = None;
-            let mut visible = None;
-            let start = Instant::now();
-            let ids = prompt.encode(self.tokenizer);
-            let len = ids.len();
-            let encode = start.elapsed();
-            let (result, _) = metal_generate_streaming_with_prefix_cache_ids_traced(
-                self.state,
+            let (output, timing) = timed(
+                Visit::Single(self.state),
                 CrossTurnSlotId::DEFAULT,
-                ids,
+                prompt,
+                mode,
                 self.tokenizer,
                 &self.config,
-                |text, id| {
-                    if visible.is_none() && !text.is_empty() {
-                        let time = start.elapsed();
-                        delta.get_or_insert((time, id, polls.get()));
-                        if !text.trim().is_empty() {
-                            visible = Some(time);
-                        }
-                    }
-                    true
-                },
-                || {
-                    if let Some(time) = bounds.get_mut(polls.get()) {
-                        *time = start.elapsed();
-                    }
-                    polls.set(polls.get() + 1);
-                    false
-                },
-            )
-            .expect("generation");
-            let output = result.output;
-            let cache = result.cache;
-            let (first_delta, id, before_delta) = delta.expect("no decoded delta");
-            assert_eq!(before_delta, 2, "first delta must come from the first ID");
-            assert_eq!(output.token_ids.first(), Some(&id));
-            assert_eq!(output.generated_tokens, output.token_ids.len());
-            assert_eq!(cache.slot_id, CrossTurnSlotId::DEFAULT);
-            assert_eq!(cache.mode, mode, "{label} sample {sample}");
-            let reused = match mode {
-                PrefixReuseMode::FullRefill => 0,
-                PrefixReuseMode::ExactAppend => HISTORY,
-                PrefixReuseMode::ReplayFromCheckpoint { checkpoint_len } => checkpoint_len,
-                _ => panic!("unknown reuse mode"),
-            };
-            assert_eq!(cache.prompt_tokens, len);
-            assert_eq!(output.prompt_tokens, len);
-            assert_eq!(cache.reused_tokens, reused);
-            assert_eq!(cache.prefetched_tokens, len - reused);
-            let timing = Timing {
-                encode,
-                start_prefill: bounds[0],
-                end_prefill: bounds[1],
-                first_delta,
-                first_text: visible.expect("no visible text"),
-            };
+                Instant::now(),
+            );
             if sample != 0 {
-                timing.report(self.layout, label, sample, reused, &output);
+                timing.report(self.layout, label, sample, &output);
             }
             output
         }
     }
 
     impl Timing {
-        fn report(&self, kv: &str, case: &str, n: usize, reused: usize, output: &GenerateOutput) {
+        fn report(&self, kv: &str, case: &str, n: usize, output: &GenerateOutput) {
             let ms = |time: Duration| time.as_secs_f64() * 1e3;
             let prompt = output.prompt_tokens;
+            let reused = self.reused;
             println!(
                 "FIRST_TEXT case={case} kv={kv} n={n} prompt={prompt} reused={reused} prefilled={} \
                 encode_ms={:.6} restore_ms={:.6} prefill_ms={:.6} first_step_ms={:.6} \
@@ -315,10 +362,14 @@ mod metal {
         }
     }
 
-    fn measure_turns(state: &mut MetalQwen35State, tokenizer: &BpeTokenizer, f16: bool) {
+    fn measure_turns(
+        mut state: MetalQwen35State,
+        tokenizer: &BpeTokenizer,
+        f16: bool,
+        histories: Histories,
+    ) {
         use PrefixReuseMode::{ExactAppend, FullRefill};
 
-        let layout = check_layout(state, f16);
         let mut config = GenerateConfig::default();
         config.max_new_tokens = REPLY;
         config.temperature = 0.0;
@@ -328,8 +379,14 @@ mod metal {
         config.seed = Some(7);
         config.enable_thinking = false;
         config.enable_mtp = Some(false);
+        match histories {
+            Histories::Single => {}
+            #[cfg(feature = "bench-internals")]
+            Histories::Three => return three::measure(state, tokenizer, f16, config),
+        }
+        let layout = check_layout(&mut state, f16);
         let mut probe = Probe {
-            state,
+            state: &mut state,
             tokenizer,
             layout,
             config,
@@ -412,5 +469,262 @@ mod metal {
             println!("CHECK case={label} kv={layout} matched={TRIALS}");
         }
         println!("SUMMARY kv={layout} history={HISTORY} cases=7 samples_per_case={TRIALS}");
+    }
+
+    #[cfg(feature = "bench-internals")]
+    mod three {
+        use super::*;
+        use lattice_inference::forward::metal_qwen35::bench_support::ThreeHistories;
+
+        const EXTRA: usize = 64;
+        const CLIENTS: usize = 3;
+        const BUDGET: u64 = 1536 << 20;
+
+        fn slot(index: usize) -> CrossTurnSlotId {
+            CrossTurnSlotId::new(101 + index as u64)
+        }
+
+        struct Sample {
+            output: GenerateOutput,
+            timing: Timing,
+            queue: Duration,
+            active: Duration,
+        }
+
+        impl Sample {
+            fn report(&self, kv: &str, case: &str, n: usize, lane: usize) {
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                let t = &self.timing;
+                println!(
+                    "THREE_TEXT kv={kv} case={case} n={n} lane={lane} prompt={} reused={HISTORY} prefilled={EXTRA} \
+            queue_ms={:.6} switch_ms={:.6} encode_ms={:.6} restore_ms={:.6} prefill_ms={:.6} \
+            first_step_ms={:.6} delta_ms={:.6} ttft_ms={:.6} ids={:?}",
+                    self.output.prompt_tokens,
+                    ms(self.queue),
+                    ms(self.active - self.queue),
+                    ms(t.encode - self.active),
+                    ms(t.start_prefill - t.encode),
+                    ms(t.end_prefill - t.start_prefill),
+                    ms(t.first_text - t.end_prefill),
+                    ms(t.first_delta),
+                    ms(t.first_text),
+                    self.output.token_ids
+                );
+            }
+        }
+
+        impl Probe<'_, ThreeHistories> {
+            fn turn(
+                &mut self,
+                lane: usize,
+                prompt: &Prompt,
+                mode: PrefixReuseMode,
+                queued: Option<Instant>,
+            ) -> Sample {
+                let start = Instant::now();
+                let arrived = queued.unwrap_or(start);
+                let mut visit = self.state.visit(lane).expect("history");
+                let active = arrived.elapsed();
+                if mode == PrefixReuseMode::FullRefill {
+                    visit.clear();
+                }
+                let (output, timing) = timed(
+                    Visit::Three(visit),
+                    slot(lane),
+                    prompt,
+                    mode,
+                    self.tokenizer,
+                    &self.config,
+                    arrived,
+                );
+                Sample {
+                    output,
+                    timing,
+                    queue: start.duration_since(arrived),
+                    active,
+                }
+            }
+        }
+
+        struct Conversation {
+            seed: Prompt,
+            reply: GenerateOutput,
+            follow_up: Prompt,
+        }
+
+        fn conversation(probe: &mut Probe<'_, ThreeHistories>, lane: usize) -> Conversation {
+            let prompt = Prompt {
+                turns: vec![(
+                    "system",
+                    format!(
+                        "You work on project {}. Follow the final instruction after the build log.",
+                        lane + 1
+                    ),
+                )],
+                history: ChatHistoryReasoning::Template,
+            };
+            let question = format!(
+                "List the numbers {} through 200 separated by commas. Start with {}. Output just the list.",
+                lane + 1,
+                lane + 1
+            );
+            let seed = prompt.user(probe.tokenizer, HISTORY - REPLY, &question);
+            let reply = probe
+                .turn(lane, &seed, PrefixReuseMode::FullRefill, None)
+                .output;
+            assert_eq!(reply.token_ids.len(), REPLY);
+            let mut ids = seed.encode(probe.tokenizer);
+            ids.extend_from_slice(&reply.token_ids);
+            let mut next = seed.clone();
+            next.turns.push(("assistant", reply.text.clone()));
+            next.history = ChatHistoryReasoning::RestoreEmpty;
+            let follow_up = next.user(probe.tokenizer, HISTORY + EXTRA, "Continue.");
+            let prompt_ids = follow_up.encode(probe.tokenizer);
+            assert_eq!(ids.len(), HISTORY);
+            assert!(
+                prompt_ids.starts_with(&ids),
+                "history failed to round-trip for lane {lane}"
+            );
+            let visit = probe.state.visit(lane).expect("seed");
+            let bytes = visit
+                .retained(slot(lane), HISTORY, &[HISTORY - REPLY - EMPTY_BLOCK])
+                .expect("seed checkpoint");
+            let plan = |index, prompt: &[u32]| visit.plan(slot(index), probe.tokenizer, prompt);
+            assert_eq!(plan(lane, &prompt_ids), PrefixReuseMode::ExactAppend);
+            assert_eq!(
+                plan((lane + 1) % CLIENTS, &prompt_ids),
+                PrefixReuseMode::FullRefill
+            );
+            let mut altered = prompt_ids;
+            altered[0] ^= 1;
+            assert_eq!(plan(lane, &altered), PrefixReuseMode::FullRefill);
+            println!(
+                "THREE_SEED lane={lane} prompt={} snapshot_and_id_bytes={bytes} ids={:?}",
+                reply.prompt_tokens, reply.token_ids
+            );
+            Conversation {
+                seed,
+                reply,
+                follow_up,
+            }
+        }
+
+        pub(super) fn measure(
+            state: MetalQwen35State,
+            tokenizer: &BpeTokenizer,
+            f16: bool,
+            config: GenerateConfig,
+        ) {
+            let layout = if f16 { "fp16" } else { "fp32" };
+            let kv = WINDOW as u64 * if f16 { 12_288 } else { 24_576 };
+            let gdn = 20_201_472;
+            let hidden = 1024 * size_of::<f32>() as u64;
+            let ids = (2 * WINDOW * size_of::<u32>()) as u64;
+            // A terminal snapshot and three retained boundaries per client, plus
+            // room for one in-flight turn to acquire two more snapshots before save.
+            let upper = CLIENTS as u64 * (kv + 5 * gdn + hidden + ids) + 2 * gdn;
+            assert!(upper <= BUDGET);
+            let mut probe = Probe {
+                state: ThreeHistories::new(state, kv, gdn).expect("history layout"),
+                tokenizer,
+                layout,
+                config,
+            };
+            let lanes = [0, 1, 2];
+            assert!(probe.state.visit(CLIENTS).is_none());
+            for lane in lanes {
+                assert_eq!(probe.state.visit(lane).expect("lane").layout(), (kv, gdn));
+            }
+            println!(
+                "THREE_LAYOUT kv={layout} clients={CLIENTS} window={WINDOW} kv_each={kv} recurrent_each={gdn} upper={upper} budget={BUDGET}"
+            );
+            let conversations = lanes.map(|lane| conversation(&mut probe, lane));
+            for lane in lanes {
+                let other = (lane + 1) % CLIENTS;
+                let foreign = conversations[other].follow_up.encode(tokenizer);
+                assert_eq!(
+                    probe
+                        .state
+                        .visit(lane)
+                        .expect("lane")
+                        .plan(slot(lane), tokenizer, &foreign),
+                    PrefixReuseMode::FullRefill
+                );
+            }
+            let mut baseline: [Option<GenerateOutput>; CLIENTS] = std::array::from_fn(|_| None);
+            for case in ["rotating", "queued"] {
+                for n in 0..=TRIALS {
+                    for lane in lanes {
+                        let chat = &conversations[lane];
+                        let restored = probe.turn(lane, &chat.seed, replay(HISTORY - REPLY), None);
+                        same(&chat.reply, &restored.output, "history");
+                    }
+                    // Only FIFO trials share an arrival time. Do no logging or
+                    // reference runs between arrivals in a trial.
+                    let arrival = (case == "queued").then(Instant::now);
+                    let samples = lanes.map(|lane| {
+                        probe.turn(
+                            lane,
+                            &conversations[lane].follow_up,
+                            PrefixReuseMode::ExactAppend,
+                            arrival,
+                        )
+                    });
+                    let mut resident = 0;
+                    for (lane, sample) in samples.into_iter().enumerate() {
+                        assert_eq!(sample.output.prompt_tokens, HISTORY + EXTRA);
+                        if let Some(original) = &baseline[lane] {
+                            same(original, &sample.output, case);
+                        } else {
+                            baseline[lane] = Some(sample.output.clone());
+                        }
+                        if n > 0 {
+                            sample.report(layout, case, n, lane);
+                        }
+                        let len = HISTORY + EXTRA + sample.output.generated_tokens;
+                        let expected = [
+                            HISTORY - REPLY - EMPTY_BLOCK,
+                            HISTORY,
+                            HISTORY + EXTRA - EMPTY_BLOCK,
+                        ];
+                        let bytes = probe
+                            .state
+                            .visit(lane)
+                            .expect("lane")
+                            .retained(slot(lane), len, &expected)
+                            .expect("turn checkpoints");
+                        resident += kv + gdn + hidden + bytes;
+                    }
+                    assert!(resident <= upper);
+                    if n == 0 {
+                        println!("THREE_RESIDENT kv={layout} case={case} retained={resident}");
+                    }
+                }
+            }
+
+            for lane in lanes {
+                let reference = probe.turn(
+                    lane,
+                    &conversations[lane].follow_up,
+                    PrefixReuseMode::FullRefill,
+                    None,
+                );
+                same(
+                    &reference.output,
+                    baseline[lane].as_ref().unwrap(),
+                    "refill",
+                );
+                println!(
+                    "THREE_CHECK kv={layout} lane={lane} matched={} ids={:?}",
+                    TRIALS * 2,
+                    reference.output.token_ids
+                );
+            }
+            println!(
+                "THREE_DONE kv={layout} rotating={} queued={}",
+                TRIALS * CLIENTS,
+                TRIALS * CLIENTS
+            );
+        }
     }
 }
