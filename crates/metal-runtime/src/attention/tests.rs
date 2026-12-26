@@ -1,0 +1,578 @@
+//! Each kernel against a 64-bit reference on the CPU.
+
+use super::*;
+use crate::measurement::gpu_test_lock;
+use crate::msl;
+use crate::testing::{Gpu, Random, bits, floats, largest_difference, wide};
+
+const SENTINEL: f32 = 12345.0;
+const FORMATS: [HistoryFormat; 2] = [HistoryFormat::F16, HistoryFormat::F32];
+
+fn kernels(gpu: &Gpu, format: HistoryFormat) -> ChosenAttention {
+    ChosenAttention::new(&gpu.device, &gpu.library, format, InferenceError::Inference).unwrap()
+}
+
+/// The 16-bit float equal to `value`, which has at most 11 significant bits and is not tiny.
+fn half_bits(value: f32) -> u16 {
+    if value == 0.0 || !value.is_finite() {
+        return if value.is_nan() { 0x7E00 } else { 0 };
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 23 & 0xFF) as i32 - 127 + 15;
+    assert!((1..31).contains(&exponent) && bits & 0x1FFF == 0, "{value}");
+    ((bits >> 16 & 0x8000) | (exponent as u32) << 10 | (bits >> 13 & 0x3FF)) as u16
+}
+
+fn half_value(bits: u16) -> f32 {
+    let sign = if bits >> 15 == 1 { -1.0 } else { 1.0 };
+    let fraction = f32::from(bits & 0x3FF) / 1024.0;
+    match bits >> 10 & 0x1F {
+        0 => sign * fraction * 2f32.powi(-14),
+        31 => f32::NAN,
+        exponent => sign * (1.0 + fraction) * 2f32.powi(i32::from(exponent) - 15),
+    }
+}
+
+fn history(gpu: &Gpu, format: HistoryFormat, values: &[f32]) -> Buffer {
+    match format {
+        HistoryFormat::F32 => gpu.buffer(values),
+        HistoryFormat::F16 => {
+            gpu.buffer(&values.iter().copied().map(half_bits).collect::<Vec<_>>())
+        }
+    }
+}
+
+fn from_history(buffer: &Buffer, format: HistoryFormat) -> Vec<f32> {
+    match format {
+        HistoryFormat::F32 => floats(buffer),
+        HistoryFormat::F16 => floats(buffer)
+            .into_iter()
+            .flat_map(|pair| [pair.to_bits() as u16, (pair.to_bits() >> 16) as u16])
+            .map(half_value)
+            .collect(),
+    }
+}
+
+fn rotation(random: &mut Random, pairs: usize) -> Vec<[f32; 2]> {
+    let angles = random.grid(pairs, 1.0 / 16.0);
+    angles.into_iter().map(|a| [a.cos(), a.sin()]).collect()
+}
+
+#[test]
+fn heads_are_normalized_and_rotated_as_in_the_reference() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let random = &mut Random(11);
+    for (heads, width, gap, rows, pairs) in [
+        (3, 128, 128, 1, 16),
+        (2, 20, 0, 1, 10),
+        (1, 128, 0, 4, 64),
+        (5, 64, 4, 3, 0),
+    ] {
+        let context = format!("{heads} heads of {width}, {rows} rows, {pairs} pairs");
+        let stride = width + gap;
+        let layout = HeadLayout {
+            rows,
+            row_stride: heads * stride,
+            ..HeadLayout::row(heads, stride)
+        };
+        let x = random.grid(3 + rows * heads * stride, 1.0 / 32.0);
+        let weight = random.grid(width, 1.0 / 256.0);
+        let turns = rotation(random, pairs);
+        let epsilon = 0.25;
+        let mut expected = Vec::new();
+        for head in 0..heads {
+            let mean: Vec<f64> = (0..width)
+                .map(|i| {
+                    let row = |row| f64::from(x[3 + row * heads * stride + head * stride + i]);
+                    (0..rows).map(row).sum::<f64>() / rows as f64
+                })
+                .collect();
+            let square = mean.iter().map(|v| v * v).sum::<f64>() / width as f64;
+            let normal: Vec<f64> = mean
+                .iter()
+                .zip(&weight)
+                .map(|(v, w)| v / (square + epsilon).sqrt() * (1.0 + f64::from(*w)))
+                .collect();
+            let mut turned = normal.clone();
+            for (i, turn) in turns.iter().enumerate() {
+                let [cos, sin] = turn.map(f64::from);
+                let (a, b) = (normal[i], normal[i + pairs]);
+                (turned[i], turned[i + pairs]) = (a * cos - b * sin, b * cos + a * sin);
+            }
+            expected.extend(turned);
+        }
+        let input = gpu.buffer(&x);
+        let input = At {
+            buffer: &input,
+            offset: 12,
+        };
+        let norm = HeadNorm::new(&gpu.buffer(&weight), width, epsilon as f32).unwrap();
+        for format in FORMATS {
+            let kernels = kernels(&gpu, format);
+            // Two heads before and one after stay as they were.
+            let blank = vec![2.0; (heads + 3) * width];
+            let (plain, stored) = (gpu.buffer(&blank), history(&gpu, format, &blank));
+            let at = |buffer, bytes: usize| At {
+                buffer,
+                offset: (2 * width * bytes) as u64,
+            };
+            gpu.run(|enc| {
+                kernels
+                    .encode_heads(enc, &norm, input, layout, &turns, at(&plain, 4))
+                    .unwrap();
+                let output = at(&stored, format.bytes());
+                kernels
+                    .encode_heads_to_history(enc, &norm, input, layout, &turns, output)
+                    .unwrap();
+            });
+            let limit = match format {
+                HistoryFormat::F16 => 2e-3,
+                HistoryFormat::F32 => 1e-5,
+            };
+            let outputs = [
+                (floats(&plain), 1e-5),
+                (from_history(&stored, format), limit),
+            ];
+            for (output, limit) in outputs {
+                let (before, rest) = output.split_at(2 * width);
+                let (output, after) = rest.split_at(heads * width);
+                let difference = largest_difference(output, &expected);
+                assert!(difference <= limit, "{context}, {format:?}: {difference}");
+                assert!(before.iter().chain(after).all(|&value| value == 2.0));
+            }
+        }
+    }
+}
+
+#[test]
+fn values_are_stored_at_their_position() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let values = Random(12).grid(300, 1.0 / 32.0);
+    for format in FORMATS {
+        let input = gpu.buffer(&[&values[..], &[7.0]].concat());
+        let output = history(&gpu, format, &[2.0; 304]);
+        let at = At {
+            buffer: &output,
+            offset: 2 * format.bytes() as u64,
+        };
+        gpu.run(|enc| {
+            kernels(&gpu, format)
+                .encode_store(enc, (&input).into(), 300, at)
+                .unwrap();
+        });
+        let expected = [&[2.0; 2], &values[..], &[2.0; 2]].concat();
+        assert_eq!(from_history(&output, format), expected, "{format:?}");
+    }
+}
+
+#[test]
+fn a_score_adds_the_positive_products_of_the_query_heads() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let random = &mut Random(13);
+    for (heads, width, keys) in [(4, 128, 700), (1, 4, 1), (3, 12, 256)] {
+        let queries = random.grid(heads * width, 1.0 / 32.0);
+        let index = random.grid(keys * width, 1.0 / 32.0);
+        let expected: Vec<f64> = index
+            .chunks_exact(width)
+            .map(|key| {
+                let product = |query: &[f32]| -> f64 {
+                    let pairs = wide(query).into_iter().zip(wide(key));
+                    pairs.map(|(q, k)| q * k).sum()
+                };
+                let products = queries.chunks_exact(width).map(product);
+                products.map(|product| product.max(0.0)).sum::<f64>() * 0.125
+            })
+            .collect();
+        assert!(keys == 1 || expected.iter().any(|&score| score > 1.0));
+        for format in FORMATS {
+            let index = IndexKeys {
+                keys: &history(&gpu, format, &index),
+                count: keys,
+                width,
+            };
+            let scores = gpu.buffer(&vec![SENTINEL; keys + 1]);
+            gpu.run(|enc| {
+                kernels(&gpu, format)
+                    .encode_scores(enc, &gpu.buffer(&queries), heads, index, 0.125, &scores)
+                    .unwrap();
+            });
+            // Products of these values are exact in 32 bits.
+            let scores = floats(&scores);
+            assert_eq!(wide(&scores[..keys]), expected, "{keys} keys, {format:?}");
+            assert_eq!(scores[keys], SENTINEL);
+        }
+    }
+    let queries = gpu.buffer(&[1.0f32, 0.0, 0.0, 0.0]);
+    let index = IndexKeys {
+        keys: &gpu.buffer(&[f32::NAN, 1.0, 1.0, 1.0]),
+        count: 1,
+        width: 4,
+    };
+    let scores = gpu.buffer(&[SENTINEL]);
+    gpu.run(|enc| {
+        kernels(&gpu, HistoryFormat::F32)
+            .encode_scores(enc, &queries, 1, index, 1.0, &scores)
+            .unwrap();
+    });
+    assert_eq!(floats(&scores), [0.0]);
+}
+
+/// The positions of the best `keep` groups by a stable sort, then the unfinished group.
+fn reference_choice(scores: &[f32], positions: usize, keep: usize, group: usize) -> Vec<usize> {
+    let mut groups: Vec<usize> = (0..positions / group).collect();
+    groups.sort_by(|&a, &b| {
+        let (a, b) = (scores[a], scores[b]);
+        let order = b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal);
+        a.is_nan().cmp(&b.is_nan()).then(order)
+    });
+    groups.truncate(keep);
+    groups.sort_unstable();
+    groups
+        .iter()
+        .flat_map(|at| at * group..(at + 1) * group)
+        .chain(positions - positions % group..positions)
+        .collect()
+}
+
+#[test]
+fn the_best_groups_and_the_unfinished_one_are_listed_in_order() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let kernels = kernels(&gpu, HistoryFormat::F16);
+    let random = &mut Random(14);
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let special = [
+        nan, -inf, inf, 0.0, -0.0, 1e-40, -1e-40, 3.0, 3.0, -2.0, 1.5, inf,
+    ];
+    for (keep, group) in [(512, 4), (512, 1), (3, 5), (1, 1)] {
+        let list = PositionList::new(&gpu.device, keep, group).unwrap();
+        for groups in [0, 1, 2, 12, 255, 511, 512, 513, 2_500, 25_001] {
+            let scores: [Vec<f32>; 6] = [
+                (0..groups).map(|_| random.next() as f32).collect(),
+                random.grid(groups, 0.25),
+                (0..groups).map(|_| (random.next() % 3) as f32).collect(),
+                (0..groups)
+                    .map(|n| if n % 3 == 0 { -0.0 } else { 0.0 })
+                    .collect(),
+                (0..groups).map(|n| special[n % 12]).collect(),
+                (0..groups)
+                    .map(|n| if n % 7 == 5 { 2.0 } else { nan })
+                    .collect(),
+            ];
+            for (kind, scores) in scores.iter().enumerate() {
+                let positions = groups * group + random.next() as usize % group;
+                let buffer = gpu.buffer(&[&scores[..], &[inf]].concat());
+                gpu.run(|enc| {
+                    kernels
+                        .encode_choice(enc, &buffer, positions, &list)
+                        .unwrap();
+                });
+                let expected = reference_choice(scores, positions, keep, group);
+                let context = format!("kind {kind}: {keep} of {groups} groups of {group}");
+                assert_eq!(list.read(), expected, "{context}");
+            }
+        }
+    }
+}
+
+struct Case {
+    sizes: AttentionSizes,
+    keep: usize,
+    group: usize,
+    positions: usize,
+}
+
+const CASES: [Case; 4] = [
+    Case {
+        sizes: AttentionSizes {
+            heads: 16,
+            key_heads: 2,
+            width: 256,
+            scale: 0.0625,
+        },
+        keep: 512,
+        group: 4,
+        positions: 5_003,
+    },
+    Case {
+        sizes: AttentionSizes {
+            heads: 6,
+            key_heads: 2,
+            width: 20,
+            scale: 0.25,
+        },
+        keep: 3,
+        group: 4,
+        positions: 40,
+    },
+    Case {
+        sizes: AttentionSizes {
+            heads: 2,
+            key_heads: 2,
+            width: 64,
+            scale: 0.125,
+        },
+        keep: 5,
+        group: 2,
+        positions: 1,
+    },
+    // Scores of more than 89, whose exponential does not fit 32 bits.
+    Case {
+        sizes: AttentionSizes {
+            heads: 2,
+            key_heads: 1,
+            width: 64,
+            scale: 32.0,
+        },
+        keep: 5,
+        group: 2,
+        positions: 31,
+    },
+];
+
+#[test]
+fn attention_reads_the_listed_positions_and_no_others() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let random = &mut Random(15);
+    for case in &CASES {
+        let AttentionSizes {
+            heads,
+            key_heads,
+            width,
+            scale,
+        } = case.sizes;
+        let positions = case.positions;
+        let row = key_heads * width;
+        let queries = random.grid(heads * width, 1.0 / 128.0);
+        let keys = random.grid(positions * row, 1.0 / 64.0);
+        let values = random.grid(positions * row, 1.0 / 64.0);
+        let scores = random.grid(positions / case.group + 1, 1.0);
+        let list = PositionList::new(&gpu.device, case.keep, case.group).unwrap();
+        let visible = reference_choice(&scores, positions, case.keep, case.group);
+
+        let reference = |visible: &[usize]| {
+            let mut outputs = Vec::new();
+            for (head, query) in queries.chunks_exact(width).enumerate() {
+                let query = wide(query);
+                let of = |history: &[f32], position: usize| {
+                    let start = position * row + head / (heads / key_heads) * width;
+                    wide(&history[start..start + width])
+                };
+                let score = |&position: &usize| -> f64 {
+                    let key = of(&keys, position);
+                    let products = query.iter().zip(&key).map(|(q, k)| q * k);
+                    products.sum::<f64>() * f64::from(scale)
+                };
+                let weights: Vec<f64> = visible.iter().map(|at| score(at).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                let mut output = vec![0.0; width];
+                for (&position, weight) in visible.iter().zip(weights) {
+                    for (output, value) in output.iter_mut().zip(of(&values, position)) {
+                        *output += value * weight / total;
+                    }
+                }
+                outputs.extend(output);
+            }
+            outputs
+        };
+        let expected = reference(&visible);
+        // The history may hold fewer positions than the list was made for.
+        let fewer = positions.div_ceil(2);
+        let within: Vec<usize> = visible.iter().copied().filter(|&at| at < fewer).collect();
+        let expected_within = reference(&within);
+
+        for format in FORMATS {
+            let kernels = kernels(&gpu, format);
+            let run = |keys: &[f32], values: &[f32], positions: usize| {
+                let history = History {
+                    keys: &history(&gpu, format, keys),
+                    values: &history(&gpu, format, values),
+                    positions,
+                };
+                let queries = gpu.buffer(&queries);
+                let output = gpu.buffer(&vec![SENTINEL; heads * width + 4]);
+                gpu.run(|enc| {
+                    kernels
+                        .encode_choice(enc, &gpu.buffer(&scores), case.positions, &list)
+                        .unwrap();
+                    kernels
+                        .encode_attention(enc, case.sizes, &queries, history, &list, &output)
+                        .unwrap();
+                });
+                assert_eq!(list.read(), visible);
+                let mut output = floats(&output);
+                assert_eq!(output.split_off(heads * width), [SENTINEL; 4]);
+                output
+            };
+            let output = run(&keys, &values, positions);
+            let difference = largest_difference(&output, &expected);
+            assert!(
+                difference <= 1e-5,
+                "{positions} positions, {format:?}: {difference}"
+            );
+
+            // Values that are not read may be anything.
+            let without = |history: &[f32], read: &[usize]| {
+                let mut history = history.to_vec();
+                for position in (0..positions).filter(|position| !read.contains(position)) {
+                    history[position * row..][..row].fill(f32::NAN);
+                }
+                history
+            };
+            let (some_keys, some_values) = (without(&keys, &visible), without(&values, &visible));
+            let again = run(&some_keys, &some_values, positions);
+            assert_eq!(bits(&again), bits(&output), "{format:?}");
+            let (some_keys, some_values) = (without(&keys, &within), without(&values, &within));
+            let output = run(&some_keys, &some_values, fewer);
+            let difference = largest_difference(&output, &expected_within);
+            assert!(
+                difference <= 1e-5,
+                "{fewer} positions, {format:?}: {difference}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sizes_that_do_not_fit_are_refused() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let device = &gpu.device;
+    for (keep, group) in [(0, 4), (4, 0), (0, 0), (514, 4), (usize::MAX, 2)] {
+        assert!(PositionList::new(device, keep, group).is_err(), "{keep}");
+    }
+    assert_eq!(PositionList::new(device, 512, 4).unwrap().length, 2051);
+    let list = PositionList::new(device, 2, 4).unwrap();
+    let kernels = kernels(&gpu, HistoryFormat::F16);
+    let words = |count: usize| gpu.buffer(&vec![0.0f32; count]);
+    let (w8, w16, w32, w260) = (words(8), words(16), words(32), words(260));
+    let (o8, o16, o32, o260) = (words(8), words(16), words(32), words(260));
+    assert!(HeadNorm::new(&w8, 9, 1e-6).is_err());
+    assert!(HeadNorm::new(&w8, 0, 1e-6).is_err());
+    let norm = HeadNorm::new(&w8, 8, 1e-6).unwrap();
+    let turn = [[1.0, 0.0]; 5];
+    let at = |buffer, offset| At { buffer, offset };
+    let row = HeadLayout::row;
+    let rows = |rows, row_stride| HeadLayout {
+        rows,
+        row_stride,
+        ..row(1, 8)
+    };
+    let index = |keys, count, width| IndexKeys { keys, count, width };
+    let sizes = |heads, key_heads, width| AttentionSizes {
+        heads,
+        key_heads,
+        width,
+        scale: 1.0,
+    };
+    let past = |keys, values, positions| History {
+        keys,
+        values,
+        positions,
+    };
+    let mut results = Vec::new();
+    gpu.run(|enc| {
+        let mut check = |name, expected: bool, result: Result<(), InferenceError>| {
+            results.push((name, expected, result.is_ok()));
+        };
+        let heads = |input, layout, turn: &[[f32; 2]], output| {
+            kernels.encode_heads(enc, &norm, input, layout, turn, output)
+        };
+        let (a, b) = (at(&w16, 0), at(&w32, 0));
+        check("heads", true, heads(a, row(2, 8), &turn[..4], b));
+        check("pairs", false, heads(a, row(2, 8), &turn, b));
+        check("input", false, heads(a, row(2, 9), &turn[..4], b));
+        check("offset", false, heads(at(&w16, 4), row(2, 8), &[], b));
+        check("aligned", false, heads(at(&w32, 2), row(1, 8), &[], b));
+        check("output", false, heads(b, row(2, 8), &[], at(&w16, 4)));
+        check("rows", true, heads(b, rows(4, 8), &[], a));
+        check("many rows", false, heads(b, rows(5, 8), &[], a));
+        check("no rows", false, heads(b, rows(0, 8), &[], a));
+        check("no heads", false, heads(b, row(0, 8), &[], a));
+        check("apart", true, heads(b, row(2, 8), &[], at(&w32, 64)));
+        check("overlap", false, heads(b, row(1, 8), &[], at(&w32, 28)));
+        let store = |values, output| kernels.encode_store(enc, a, values, output);
+        check("store", true, store(16, at(&w8, 0)));
+        check("store input", false, store(17, b));
+        check("store output", false, store(16, at(&w8, 4)));
+        check("store overlap", false, store(8, at(&w16, 28)));
+        check("store apart", true, store(8, at(&w16, 32)));
+        let scores = |queries, heads, index, output| {
+            kernels.encode_scores(enc, queries, heads, index, 1.0, output)
+        };
+        check("scores", true, scores(&w8, 2, index(&w16, 8, 4), &o8));
+        check("no keys", true, scores(&w8, 2, index(&w16, 0, 4), &o8));
+        check("queries", false, scores(&w8, 3, index(&w16, 8, 4), &o8));
+        check("keys", false, scores(&w8, 2, index(&w16, 9, 4), &o16));
+        check("score room", false, scores(&w8, 2, index(&w32, 9, 4), &o8));
+        check("width", false, scores(&w8, 2, index(&w16, 1, 2), &o8));
+        check("on queries", false, scores(&w8, 2, index(&w16, 8, 4), &w8));
+        check("on keys", false, scores(&w8, 2, index(&w16, 8, 4), &w16));
+        let choose = |positions| kernels.encode_choice(enc, &w8, positions, &list);
+        check("choice", true, choose(35));
+        check("few scores", false, choose(36));
+        let attend = |sizes, queries, history, output| {
+            kernels.encode_attention(enc, sizes, queries, history, &list, output)
+        };
+        // 32 words hold 64 history values: 8 positions of 2 heads of 4 values.
+        let (ok, whole) = (sizes(4, 2, 4), past(&w32, &w32, 8));
+        check("attention", true, attend(ok, &w16, whole, &o16));
+        for (name, keys, values, output) in [
+            ("on queries", &w32, &w32, &w16),
+            ("on keys", &o32, &w32, &o32),
+            ("on values", &w32, &o32, &o32),
+        ] {
+            check(name, false, attend(ok, &w16, past(keys, values, 8), output));
+        }
+        check(
+            "positions",
+            false,
+            attend(ok, &w16, past(&w32, &w32, 9), &o16),
+        );
+        check(
+            "short keys",
+            false,
+            attend(ok, &w16, past(&w8, &w32, 8), &o16),
+        );
+        check(
+            "short values",
+            false,
+            attend(ok, &w16, past(&w32, &w8, 8), &o16),
+        );
+        check("short queries", false, attend(ok, &w8, whole, &o16));
+        check("short output", false, attend(ok, &w16, whole, &w8));
+        for wrong in [
+            sizes(4, 3, 4),
+            sizes(4, 0, 4),
+            sizes(0, 1, 4),
+            sizes(1, 1, 0),
+            sizes(1, 1, 6),
+            sizes(1, 1, 260),
+        ] {
+            check(
+                "sizes",
+                false,
+                attend(wrong, &w260, past(&w32, &w32, 0), &o260),
+            );
+        }
+    });
+    for (name, expected, result) in results {
+        assert_eq!(result, expected, "{name}");
+    }
+}

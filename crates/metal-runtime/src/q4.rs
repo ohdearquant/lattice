@@ -6,7 +6,7 @@ use lattice_inference_core::InferenceError;
 use metal::foreign_types::ForeignType;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::{bind, make_pipeline, scalar};
+use crate::{At, make_pipeline, scalar};
 
 /// Weights of one row that share a scale and an offset.
 pub const Q4_BLOCK_WEIGHTS: usize = 32;
@@ -184,23 +184,24 @@ impl GemvQ4 {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a vector buffer is too short or if both vectors are in
-    /// one buffer.
-    pub fn encode(
+    /// Returns an error, encoding nothing, if a vector does not lie in its buffer or if the vectors
+    /// overlap.
+    pub fn encode<'a>(
         &self,
         enc: &ComputeCommandEncoderRef,
         matrix: &Q4Matrix,
-        input: &Buffer,
-        output: &Buffer,
+        input: impl Into<At<'a>>,
+        output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
         let GemvQ4Params { rows, columns } = matrix.size;
-        let read = check_words("4-bit product input", input, columns as usize)?;
-        let written = check_words("4-bit product output", output, rows as usize)?;
+        let (input, output) = (input.into(), output.into());
+        let read = input.check("4-bit product input", Some(columns as usize), 4)?;
+        let written = output.check("4-bit product output", Some(rows as usize), 4)?;
         check_apart("4-bit product input and output", read, written)?;
         enc.set_compute_pipeline_state(&self.pipeline);
-        bind(enc, 0, input);
+        input.bind(enc, 0);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
-        bind(enc, 2, output);
+        output.bind(enc, 2);
         scalar(enc, 3, &matrix.size);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(rows.div_ceil(2)), 1, 1),

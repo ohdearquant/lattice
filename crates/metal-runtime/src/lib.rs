@@ -13,6 +13,8 @@ use metal::{
 use lattice_inference_core::InferenceError;
 
 #[cfg(feature = "metal-gpu")]
+pub mod attention;
+#[cfg(feature = "metal-gpu")]
 pub mod experts;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
@@ -26,6 +28,8 @@ pub mod measurement;
 pub mod msl;
 #[cfg(feature = "metal-gpu")]
 pub mod q4;
+#[cfg(all(test, feature = "metal-gpu"))]
+mod testing;
 
 /// Threads per group for elementwise dispatch.
 #[cfg(feature = "metal-gpu")]
@@ -35,6 +39,44 @@ pub const ELEMENT_THREADS: u64 = 256;
 #[cfg(feature = "metal-gpu")]
 pub fn bind(enc: &ComputeCommandEncoderRef, index: u64, buffer: &Buffer) {
     enc.set_buffer(index, Some(buffer), 0);
+}
+
+/// A place in a buffer.
+#[cfg(feature = "metal-gpu")]
+#[derive(Debug, Clone, Copy)]
+pub struct At<'a> {
+    /// The buffer.
+    pub buffer: &'a Buffer,
+    /// Bytes before the first value.
+    pub offset: u64,
+}
+
+#[cfg(feature = "metal-gpu")]
+impl<'a> From<&'a Buffer> for At<'a> {
+    fn from(buffer: &'a Buffer) -> Self {
+        Self { buffer, offset: 0 }
+    }
+}
+
+#[cfg(feature = "metal-gpu")]
+impl<'a> At<'a> {
+    /// Refuse a place that is not aligned or not followed by `values` values of `bytes` bytes.
+    pub(crate) fn check(
+        &self,
+        name: &str,
+        values: Option<usize>,
+        bytes: usize,
+    ) -> Result<q4::Span<'a>, InferenceError> {
+        let bytes = values
+            .and_then(|values| values.checked_mul(bytes))
+            .ok_or_else(|| q4::invalid(format!("{name}: the size overflows")))?;
+        q4::check_aligned(name, self.offset)?;
+        q4::check_range(name, self.buffer, self.offset, bytes as u64)
+    }
+
+    pub(crate) fn bind(&self, enc: &ComputeCommandEncoderRef, index: u64) {
+        enc.set_buffer(index, Some(self.buffer), self.offset);
+    }
 }
 
 /// Copy one initialized value into a compute argument.

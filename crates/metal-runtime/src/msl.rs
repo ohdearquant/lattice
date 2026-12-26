@@ -20,6 +20,9 @@ pub const GEMV_Q4: &str = include_str!("../shaders/gemv_q4.metal");
 /// The mixture-of-experts step. It uses the helpers of [`GEMV_Q4`], which must come before it.
 pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
 
+/// Head norms, index scores, the choice of positions and the attention over them.
+pub const CHOSEN_ATTENTION: &str = include_str!("../shaders/chosen_attention.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {
