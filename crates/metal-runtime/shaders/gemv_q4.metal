@@ -18,7 +18,6 @@ constant constexpr uint Q4_BLOCKS_PER_PASS = Q4_SIMDGROUPS * Q4_BLOCKS_PER_SIMDG
 struct Q4Input {
     float4 low;
     float4 high;
-    float sum;
 };
 
 inline Q4Input q4_input(device const float* x)
@@ -28,19 +27,19 @@ inline Q4Input q4_input(device const float* x)
     Q4Input input;
     input.low = float4(a.xz, b.xz);
     input.high = float4(a.yw, b.yw);
-    input.sum = dot(input.low + input.high, float4(1.0f));
     return input;
 }
 
-// The 8 weights of `part` (0 to 3) of a block, times the input.
+// The 8 weights of `part` (0 to 3) of a block, times the input. The offset is added to the weights
+// and not to the product, so that a weight of zero adds exactly nothing.
 inline float q4_dot(device const uchar* block, uint part, Q4Input input)
 {
-    const float scale = float(*(device const half*)block);
-    const float offset = float(*(device const half*)(block + 2));
+    const float4 scale = float(*(device const half*)block);
+    const float4 offset = float(*(device const half*)(block + 2));
     const uchar4 nibbles = uchar4(*(device const packed_uchar4*)(block + 4 + part * 4));
-    const float4 low = float4(nibbles & 0xF);
-    const float4 high = float4(nibbles >> 4);
-    return (dot(low, input.low) + dot(high, input.high)) * scale + input.sum * offset;
+    const float4 low = fma(float4(nibbles & 0xF), scale, offset);
+    const float4 high = fma(float4(nibbles >> 4), scale, offset);
+    return dot(low, input.low) + dot(high, input.high);
 }
 
 struct GemvQ4Params {

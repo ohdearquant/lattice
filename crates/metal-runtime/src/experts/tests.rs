@@ -191,6 +191,24 @@ fn a_4_bit_product_matches_the_expanded_matrix() {
     }
 }
 
+#[test]
+fn a_weight_of_zero_adds_nothing_to_a_product() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new() else { return };
+    // Scale 1 and offset -8, so the code 8 stands for zero. Only weight 8 is not zero: it is one.
+    let mut block = vec![0x00u8, 0x3C, 0x00, 0xC8];
+    block.extend([0x88; 16]);
+    block[8] = 0x89;
+    let weights = Q4Matrix::new(&gpu.buffer(&block), 0, 1, 32).unwrap();
+    // Their sum, 2^-24, is lost if they are added in this order in 32 bits.
+    let mut x = [0.0f32; 32];
+    x[..3].copy_from_slice(&[1.0, 2f32.powi(-24), -1.0]);
+    x[8] = 2f32.powi(-8);
+    let (input, output) = (gpu.buffer(&x), gpu.buffer(&[SENTINEL]));
+    gpu.run(|enc| gpu.gemv.encode(enc, &weights, &input, &output).unwrap());
+    assert_eq!(floats(&output), [x[8]]);
+}
+
 /// The order of the scores and the weights of the best ones, by the rules of the kernel.
 fn reference_route(scores: &[f32], chosen: usize) -> (Vec<usize>, Vec<f64>) {
     let mut ids: Vec<usize> = (0..scores.len()).collect();
@@ -656,4 +674,61 @@ fn sizes_that_do_not_fit_are_refused() {
     });
     assert_eq!(products, [true, false]);
     assert_eq!(results, cases.map(|(_, _, expected)| expected));
+}
+
+#[test]
+fn weights_are_not_written() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new() else { return };
+    let words = |count: usize| gpu.buffer(&vec![0.0f32; count]);
+    let input = words(64);
+    // The three outputs of a product take 12 bytes.
+    let shared = words(33);
+    let matrices = [12, 8, 0].map(|offset| Q4Matrix::new(&shared, offset, 3, 64).unwrap());
+
+    let mut bank = Layer::new(&mut Random(8), [32, 32], 2).bank(&gpu, &[0, 1], true);
+    // The output of a step takes 128 bytes, the scratch space of one expert as many.
+    let stride = bank.down.stride;
+    bank.down = SlotMatrices {
+        buffer: words(32 + 2 * stride as usize / 4),
+        offset: 128,
+        stride,
+    };
+    let factors = words(64);
+    let layer = ExpertLayer::new(&gpu.device, bank.clone(), &factors, 2, 2).unwrap();
+    let gated = GatedExpert::new(bank.clone(), &factors).unwrap();
+    let [one, two] = [1, 2].map(|chosen| ExpertRoute::new(&gpu.device, chosen).unwrap());
+    let (inner, output) = (words(64), words(32));
+    let refused = (false, false);
+    let cases = [
+        ([&inner, &output], (true, true)),
+        ([&factors, &output], refused),
+        ([&inner, &factors], refused),
+        ([&bank.gate.buffer, &output], refused),
+        ([&inner, &bank.gate.buffer], refused),
+        ([&bank.up.buffer, &output], refused),
+        ([&inner, &bank.up.buffer], refused),
+        ([&bank.down.buffer, &output], (false, true)),
+        ([&inner, &bank.down.buffer], (true, true)),
+    ];
+    let mut products = Vec::new();
+    let mut results = Vec::new();
+    gpu.run(|enc| {
+        for matrix in &matrices {
+            products.push(gpu.gemv.encode(enc, matrix, &input, &shared).is_ok());
+        }
+        for ([inner, output], _) in cases {
+            let vectors = ExpertVectors {
+                input: &input,
+                inner,
+                output,
+            };
+            let mode = ExpertOutput::Replace;
+            let chosen = gpu.experts.encode_layer(enc, &layer, &two, vectors, mode);
+            let always = gpu.experts.encode_gated(enc, &gated, &one, vectors, mode);
+            results.push((chosen.is_ok(), always.is_ok()));
+        }
+    });
+    assert_eq!(products, [true, false, false]);
+    assert_eq!(results, cases.map(|(_, expected)| expected));
 }

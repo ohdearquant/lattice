@@ -88,8 +88,22 @@ impl Moe {
 /// Experts are ranked by score. The published code ranks the softmax. Both orders agree, except that
 /// rounding can make the softmax of two different scores equal, and then the published code does not
 /// define an order.
+///
+/// NaN weighs nothing beside a number. If the best score is infinite, the experts that share it
+/// share the weight. If every score is NaN, all experts weigh the same.
 fn choose(mut scores: Vec<f32>, count: usize) -> Vec<(usize, f32)> {
     let chosen = top_indices(&scores, count);
+    if let Some(best) = chosen.first().map(|&expert| scores[expert])
+        && scores.iter().any(|score| !score.is_finite())
+    {
+        for score in &mut scores {
+            if best.is_nan() || (best.is_infinite() && *score == best) {
+                *score = 0.0;
+            } else if best.is_infinite() || score.is_nan() {
+                *score = f32::NEG_INFINITY;
+            }
+        }
+    }
     softmax(&mut scores);
     let total: f32 = chosen.iter().map(|&expert| scores[expert]).sum();
     let weighted = |expert| (expert, scores[expert] / total);
@@ -111,5 +125,30 @@ mod tests {
         assert!((first.1 + second.1 + last.1 - 1.0).abs() < 1e-6);
         assert!((last.1 / first.1 - (-1.0f32).exp()).abs() < 1e-6);
         assert_eq!(choose(vec![120.0, -2.0, -1.0], 2), [(0, 1.0), (2, 0.0)]);
+    }
+
+    #[test]
+    fn scores_that_are_not_finite_give_finite_weights() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for (scores, expected) in [
+            (
+                [nan, 1.0, 0.0],
+                [(1, 0.731_058_6), (2, 0.268_941_4), (0, 0.0)],
+            ),
+            ([1.0, nan, -inf], [(0, 1.0), (2, 0.0), (1, 0.0)]),
+            ([-2.0, inf, inf], [(1, 0.5), (2, 0.5), (0, 0.0)]),
+            ([nan, 3.0, inf], [(2, 1.0), (1, 0.0), (0, 0.0)]),
+            ([-inf, nan, -inf], [(0, 0.5), (2, 0.5), (1, 0.0)]),
+            ([nan; 3], [(0, 1.0 / 3.0), (1, 1.0 / 3.0), (2, 1.0 / 3.0)]),
+        ] {
+            for count in 1..=3 {
+                let share: f32 = expected[..count].iter().map(|(_, weight)| weight).sum();
+                for (chosen, expected) in choose(scores.to_vec(), count).iter().zip(expected) {
+                    assert_eq!(chosen.0, expected.0, "{count} of {scores:?}");
+                    let difference = (chosen.1 - expected.1 / share).abs();
+                    assert!(difference < 1e-6, "{count} of {scores:?}: {chosen:?}");
+                }
+            }
+        }
     }
 }
