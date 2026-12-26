@@ -540,12 +540,11 @@ kernel void gdn_chunk_solve_c32(
     device const float* bla        [[buffer(3)]],  // [chunks, heads, C, 2] beta+log_alpha
     device float*       gamma      [[buffer(4)]],  // [chunks, heads, C] log cumulative gamma
     device float*       gamma_end  [[buffer(5)]],  // [chunks, heads]
-    device float*       kkt_out    [[buffer(6)]],  // [chunks, heads, C, C]
-    device float*       qk_l       [[buffer(7)]],  // [chunks, heads, C, C]
-    device float*       out_w      [[buffer(8)]],  // [chunks, heads, C, key_dim]
-    device float*       out_u      [[buffer(9)]],  // [chunks, heads, C, value_dim]
-    device float*       k_right    [[buffer(10)]], // [chunks, heads, C, key_dim]
-    constant GdnChunkParams& p     [[buffer(11)]],
+    device float*       qk_l       [[buffer(6)]],  // [chunks, heads, C, C]
+    device float*       out_w      [[buffer(7)]],  // [chunks, heads, C, key_dim]
+    device float*       out_u      [[buffer(8)]],  // [chunks, heads, C, value_dim]
+    device float*       k_right    [[buffer(9)]],  // [chunks, heads, C, key_dim]
+    constant GdnChunkParams& p     [[buffer(10)]],
     uint3 tgpig    [[threadgroup_position_in_grid]],
     uint3 tpitg    [[thread_position_in_threadgroup]],
     uint  simd_lane [[thread_index_in_simdgroup]],
@@ -615,7 +614,6 @@ kernel void gdn_chunk_solve_c32(
         float l_jk = exp(gamma_logs[j] - gamma_logs[kk]);
         kkt[j][kk]   = sk;
         decay[j][kk] = l_jk;
-        kkt_out[(row0 + j) * p.chunk_size + kk] = sk;
         qk_l[(row0 + j) * p.chunk_size + kk]    = kk == j ? sq : sq * l_jk;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

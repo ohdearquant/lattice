@@ -129,7 +129,7 @@ fn gdn_chunk_kernels_match_the_recurrence() {
             pack(2, |t| &t.gates),
         ];
         let [gamma, gamma_end] = [nan(slots), nan(chunks * HEADS)];
-        let [kkt, qk_l] = [nan(slots * CHUNK), nan(slots * CHUNK)];
+        let qk_l = nan(slots * CHUNK);
         let [w, u, k_right, r] = std::array::from_fn(|_| nan(slots * DIM));
         let state = f32_buf(&device, &start);
         let raw = nan(tokens * HEADS * DIM + GUARD);
@@ -172,7 +172,7 @@ fn gdn_chunk_kernels_match_the_recurrence() {
         dispatch(
             &solve,
             &[
-                &q, &k, &v, &gates, &gamma, &gamma_end, &kkt, &qk_l, &w, &u, &k_right,
+                &q, &k, &v, &gates, &gamma, &gamma_end, &qk_l, &w, &u, &k_right,
             ],
             0,
             [size(chunks, HEADS, 1), size(32, 4, 1)],

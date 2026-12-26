@@ -223,8 +223,8 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) gate_z: Buffer,      // [q_dim] gate after scatter
     pub(super) k: Buffer,           // [kv_dim]
     pub(super) v: Buffer,           // [kv_dim]
-    pub(super) gate: Buffer, // [2 * intermediate_size] for Dense decode gate||up; batch uses first bp rows
-    pub(super) up: Buffer,   // [intermediate_size] kept for batch separate-buffer paths
+    pub(super) gate: Buffer, // Dense decode packs gate||up into two rows. Prefill uses one per token.
+    pub(super) up: Buffer,   // Separate up rows for batched prefill and verification.
     pub(super) ffn_out: Buffer, // [hidden_size]
     // GDN projection buffers
     pub(super) gdn_qkv: Buffer, // [qkv_dim]  — used by batch/prefill and CPU paths
