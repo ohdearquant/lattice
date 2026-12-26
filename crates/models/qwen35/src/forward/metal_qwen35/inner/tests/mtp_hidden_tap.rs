@@ -774,11 +774,7 @@ fn generate_greedy_mtp_restores_correct_hidden_after_k1_reject() {
         expected_hidden.len(),
         "last_pre_final_hidden length changed unexpectedly"
     );
-    let max_abs_diff = actual_hidden
-        .iter()
-        .zip(expected_hidden.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(actual_hidden, &expected_hidden);
     assert!(
         max_abs_diff < 1e-5,
         "last_pre_final_hidden after a K=1 reject must equal the hidden state \

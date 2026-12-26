@@ -491,11 +491,7 @@ fn injected_embedding_logits_are_independent_of_token_id() {
         .logits;
 
     assert_eq!(logits_id0.len(), logits_id_other.len());
-    let max_abs_diff = logits_id0
-        .iter()
-        .zip(&logits_id_other)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&logits_id0, &logits_id_other);
     assert!(
         max_abs_diff < 1e-6,
         "an injected row's logits must be independent of the token_id occupying the \
@@ -611,11 +607,7 @@ fn forward_step_injected_mrope_logits_differ_by_position() {
         crate::forward::signpost::Scope::NotDecode,
     );
 
-    let max_abs_diff = logits_a
-        .iter()
-        .zip(&logits_b)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&logits_a, &logits_b);
     assert!(
         max_abs_diff > 1e-3,
         "the same injected row at two different M-RoPE (t,h,w) positions must \
@@ -708,11 +700,7 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
         }
     }
 
-    let max_abs_diff = last_logits_real
-        .iter()
-        .zip(&last_logits_forced)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&last_logits_real, &last_logits_forced);
     assert!(
         max_abs_diff > 1e-3,
         "generate_multimodal_vision's prefill must route image-token positions \
@@ -1443,11 +1431,7 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
 
     let logits_correct = manual_decode_logits(true);
     let logits_regressed = manual_decode_logits(false);
-    let max_abs_diff = logits_correct
-        .iter()
-        .zip(&logits_regressed)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let max_abs_diff = max_abs_diff(&logits_correct, &logits_regressed);
     assert!(
         max_abs_diff > 1e-3,
         "vacuity guard: the fixture's first decode-step logits must \

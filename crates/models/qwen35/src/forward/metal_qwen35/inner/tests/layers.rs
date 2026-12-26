@@ -263,11 +263,7 @@ fn test_metal_qwen35_golden_logit_snapshot_forward_step_token_42_pos_0() {
             );
         }
     }
-    let max_abs_diff = actual
-        .iter()
-        .zip(expected.iter())
-        .map(|(a, e)| (a - e).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(actual, &expected);
     assert!(
         max_abs_diff < 1e-4,
         "golden first-10 logits changed: actual={actual:?} expected={expected:?} max_abs_diff={max_abs_diff}"
@@ -318,11 +314,7 @@ fn test_metal_qwen35_kv_cache_determinism_replay_5_tokens() {
     assert_eq!(first_seq_len, tokens.len(), "first pass seq_len");
     assert_eq!(second_seq_len, tokens.len(), "second pass seq_len");
     for (step, (first, second)) in first_logits.iter().zip(second_logits.iter()).enumerate() {
-        let max_abs_diff = first
-            .iter()
-            .zip(second.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
+        let max_abs_diff = max_abs_diff(first, second);
         assert!(
             max_abs_diff < 1e-4,
             "replay logits diverged at step {step}: max_abs_diff={max_abs_diff}"

@@ -156,7 +156,7 @@ fn verify_tokens_with_hidden_rows_equal_independent_post_final_hidden() {
                     .sum::<f64>() as f32
             })
             .collect();
-        let scale = reference_logits.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = finite_max_abs(&reference_logits);
         let head_diff = max_abs_diff(&logits[i], &reference_logits);
         assert!(
             scale > 1.0,
@@ -1506,10 +1506,7 @@ fn mtp_generic_loop_on_real_checkpoint_matches_plain_greedy() {
         "the draft head here reads a tied head and one MTP layer"
     );
     let weights = model.weights();
-    let max_gamma = weights
-        .final_norm
-        .iter()
-        .fold(0.0f32, |m, g| m.max(g.abs()));
+    let max_gamma = finite_max_abs(&weights.final_norm);
     assert!(
         max_gamma > 1e-3,
         "final_norm is an identity on this checkpoint (max |gamma| = {max_gamma}), so a \
