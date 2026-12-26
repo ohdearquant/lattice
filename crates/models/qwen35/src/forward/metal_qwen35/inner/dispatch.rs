@@ -424,11 +424,62 @@ impl MetalQwen35State {
         linear_idx: usize,
         weights: GdnChunkedWeights<'_>,
         params: GdnChunkParams,
+        capture: Option<&super::prefix_cache::capture::Capture<'_>>,
     ) {
-        self.dispatch_gdn_chunk_materialize_c32(enc, linear_idx, weights, params);
+        if let Some(capture) = capture
+            && !capture.rows.is_multiple_of(params.chunk_size)
+        {
+            // Keep the two original triangular solves. The second view reuses
+            // scratch only after the first has consumed its local raw output.
+            let local = |n_tokens: u32| GdnChunkParams {
+                n_tokens,
+                num_chunks: n_tokens.div_ceil(params.chunk_size),
+                active_chunk: 0,
+                ..params
+            };
+            self.dispatch_gdn_c32_view(enc, linear_idx, weights, local(capture.rows), 0, None);
+            capture.save_layer(self, enc, linear_idx, None);
+            self.dispatch_gdn_c32_view(
+                enc,
+                linear_idx,
+                weights,
+                local(params.n_tokens - capture.rows),
+                capture.rows,
+                None,
+            );
+            return;
+        }
+        self.dispatch_gdn_c32_view(enc, linear_idx, weights, params, 0, capture);
+    }
+
+    fn dispatch_gdn_c32_view(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        linear_idx: usize,
+        weights: GdnChunkedWeights<'_>,
+        params: GdnChunkParams,
+        first_row: u32,
+        capture: Option<&super::prefix_cache::capture::Capture<'_>>,
+    ) {
+        let offset = |width: u32| u64::from(first_row) * u64::from(width) * 4;
+        let qkv_offset = offset(params.qkv_dim);
+        self.dispatch_gdn_chunk_materialize_c32(
+            enc,
+            linear_idx,
+            weights,
+            params,
+            qkv_offset,
+            offset(params.hidden_size),
+        );
         // MAJ-2 fix: conv_buf update runs in a separate dispatch AFTER the all-chunks
         // materialize completes, so chunk 0's read and the last chunk's write cannot race.
-        self.dispatch_gdn_chunk_conv_buf_update_c32(enc, linear_idx, params);
+        self.dispatch_gdn_chunk_conv_buf_update_c32(
+            enc,
+            self.session.gdn_gpu_state.layer(linear_idx).conv_buffer(),
+            0,
+            params,
+            qkv_offset,
+        );
         self.dispatch_gdn_chunk_solve_c32(enc, params);
 
         for chunk in 0..params.num_chunks {
@@ -436,9 +487,23 @@ impl MetalQwen35State {
             cp.active_chunk = chunk;
             self.dispatch_gdn_chunk_residual_output_c32(enc, linear_idx, cp);
             self.dispatch_gdn_chunk_state_update_c32(enc, linear_idx, cp);
+
+            if let Some(capture) = capture
+                && chunk + 1 == capture.rows / params.chunk_size
+            {
+                let mut prefix = params;
+                prefix.n_tokens = capture.rows;
+                prefix.num_chunks = chunk + 1;
+                capture.save_layer(self, enc, linear_idx, Some(prefix));
+            }
         }
 
-        self.dispatch_gdn_chunk_norm_silu_c32(enc, weights.norm_weight, params);
+        self.dispatch_gdn_chunk_norm_silu_c32(
+            enc,
+            weights.norm_weight,
+            params,
+            offset(params.output_dim),
+        );
     }
 
     fn dispatch_gdn_chunk_materialize_c32(
@@ -447,6 +512,8 @@ impl MetalQwen35State {
         linear_idx: usize,
         weights: GdnChunkedWeights<'_>,
         params: GdnChunkParams,
+        qkv_offset: u64,
+        hidden_offset: u64,
     ) {
         let sc = &self.session.activations.gdn_chunk;
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
@@ -456,9 +523,9 @@ impl MetalQwen35State {
             Some(self.session.gdn_gpu_state.layer(linear_idx).conv_buffer()),
             0,
         );
-        enc.set_buffer(1, Some(&self.session.activations.gdn_qkv), 0);
+        enc.set_buffer(1, Some(&self.session.activations.gdn_qkv), qkv_offset);
         enc.set_buffer(2, Some(weights.conv1d_weight), 0);
-        enc.set_buffer(3, Some(&self.session.activations.hidden), 0);
+        enc.set_buffer(3, Some(&self.session.activations.hidden), hidden_offset);
         enc.set_buffer(4, Some(weights.in_proj_b), 0);
         enc.set_buffer(5, Some(weights.in_proj_a), 0);
         enc.set_buffer(6, Some(weights.a_log), 0);
@@ -474,20 +541,18 @@ impl MetalQwen35State {
         );
     }
 
-    fn dispatch_gdn_chunk_conv_buf_update_c32(
+    pub(super) fn dispatch_gdn_chunk_conv_buf_update_c32(
         &self,
         enc: &ComputeCommandEncoderRef,
-        linear_idx: usize,
+        target: &Buffer,
+        byte_offset: u64,
         params: GdnChunkParams,
+        qkv_offset: u64,
     ) {
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_conv_buf_update_c32);
-        enc.set_buffer(
-            0,
-            Some(self.session.gdn_gpu_state.layer(linear_idx).conv_buffer()),
-            0,
-        );
-        enc.set_buffer(1, Some(&self.session.activations.gdn_qkv), 0);
+        enc.set_buffer(0, Some(target), byte_offset);
+        enc.set_buffer(1, Some(&self.session.activations.gdn_qkv), qkv_offset);
         enc.set_bytes(2, p_bytes, &params as *const GdnChunkParams as *const _);
         // Grid: (1, num_value_heads, 1) — single threadgroup for the serial conv-buf update.
         enc.dispatch_thread_groups(
@@ -576,14 +641,15 @@ impl MetalQwen35State {
         enc: &ComputeCommandEncoderRef,
         norm_weight: &Buffer,
         params: GdnChunkParams,
+        z_offset: u64,
     ) {
         let sc = &self.session.activations.gdn_chunk;
         let p_bytes = std::mem::size_of::<GdnChunkParams>() as u64;
         enc.set_compute_pipeline_state(&self.engine.pipelines.gdn_chunk_norm_silu_c32);
         enc.set_buffer(0, Some(&sc.raw_out), 0);
-        enc.set_buffer(1, Some(&self.session.activations.gdn_z), 0);
+        enc.set_buffer(1, Some(&self.session.activations.gdn_z), z_offset);
         enc.set_buffer(2, Some(norm_weight), 0);
-        enc.set_buffer(3, Some(&self.session.activations.gdn_z), 0);
+        enc.set_buffer(3, Some(&self.session.activations.gdn_z), z_offset);
         enc.set_bytes(4, p_bytes, &params as *const GdnChunkParams as *const _);
         enc.dispatch_thread_groups(
             MTLSize::new(params.n_tokens as u64, params.num_value_heads as u64, 1),
@@ -967,6 +1033,7 @@ impl MetalQwen35State {
         v_cache: &Buffer,
         base_pos: u32,
         num_tokens: u32,
+        checkpoint_rows: Option<u32>,
         head_dim: u32,
         num_q_heads: u32,
         num_kv_heads: u32,
@@ -984,37 +1051,67 @@ impl MetalQwen35State {
         let cache_len_total = base_pos.checked_add(num_tokens).ok_or_else(|| {
             "prefill_attention_batched: base_pos + num_tokens overflow".to_string()
         })?;
-        let matrix = self.prefill_attention_matrix(num_tokens, cache_len_total);
-        enc.set_compute_pipeline_state(match matrix {
-            Some((pipeline, _)) => pipeline,
-            None if self.use_kv_f16 => &self.engine.pipelines.prefill_attention_batched_f16,
-            None => &self.engine.pipelines.prefill_attention_batched,
-        });
-        enc.set_buffer(0, Some(&self.session.activations.q_separated), 0);
-        enc.set_buffer(1, Some(k_cache), 0);
-        enc.set_buffer(2, Some(v_cache), 0);
-        enc.set_buffer(3, Some(&self.session.activations.attn_out), 0);
-        enc.set_bytes(4, 4, &base_pos as *const u32 as *const _);
-        enc.set_bytes(5, 4, &num_tokens as *const u32 as *const _);
-        enc.set_bytes(6, 4, &cache_len_total as *const u32 as *const _);
-        enc.set_bytes(7, 4, &head_dim as *const u32 as *const _);
-        enc.set_bytes(8, 4, &num_q_heads as *const u32 as *const _);
-        enc.set_bytes(9, 4, &num_kv_heads as *const u32 as *const _);
-        enc.set_bytes(10, 4, &q_dim as *const u32 as *const _);
-        enc.set_bytes(11, 4, &kv_dim as *const u32 as *const _);
-        enc.set_bytes(12, 4, &scale as *const f32 as *const _);
-        let (blocks, threads) = match matrix {
-            Some((_, rows)) => (num_tokens.div_ceil(rows), 128),
-            None => (num_tokens, 256),
-        };
-        enc.dispatch_thread_groups(
-            MTLSize::new(num_kv_heads as u64, blocks as u64, 1),
-            MTLSize::new(threads, 1, 1),
-        );
-        if self.path_proof_enabled {
-            self.path_proof
-                .prefill_attn_batched
-                .fetch_add(1, Ordering::Relaxed);
+        // Select at the original cut. Joining even two ordinary spans can cross
+        // the matrix threshold, and regrouping matrix rows can change rounding.
+        let dispatch =
+            |first: u32, num_tokens: u32, matrix: Option<(&ComputePipelineState, u32)>| {
+                let offset = u64::from(first) * u64::from(q_dim) * 4;
+                let base_pos = base_pos + first;
+                let cache_len_total = base_pos + num_tokens;
+                let pipeline = match matrix {
+                    Some((pipeline, _)) => pipeline,
+                    None if self.use_kv_f16 => &self.engine.pipelines.prefill_attention_batched_f16,
+                    None => &self.engine.pipelines.prefill_attention_batched,
+                };
+                enc.set_compute_pipeline_state(pipeline);
+                enc.set_buffer(0, Some(&self.session.activations.q_separated), offset);
+                enc.set_buffer(1, Some(k_cache), 0);
+                enc.set_buffer(2, Some(v_cache), 0);
+                enc.set_buffer(3, Some(&self.session.activations.attn_out), offset);
+                enc.set_bytes(4, 4, &base_pos as *const u32 as *const _);
+                enc.set_bytes(5, 4, &num_tokens as *const u32 as *const _);
+                enc.set_bytes(6, 4, &cache_len_total as *const u32 as *const _);
+                enc.set_bytes(7, 4, &head_dim as *const u32 as *const _);
+                enc.set_bytes(8, 4, &num_q_heads as *const u32 as *const _);
+                enc.set_bytes(9, 4, &num_kv_heads as *const u32 as *const _);
+                enc.set_bytes(10, 4, &q_dim as *const u32 as *const _);
+                enc.set_bytes(11, 4, &kv_dim as *const u32 as *const _);
+                enc.set_bytes(12, 4, &scale as *const f32 as *const _);
+                let (blocks, threads) = match matrix {
+                    Some((_, rows)) => (num_tokens.div_ceil(rows), 128),
+                    None => (num_tokens, 256),
+                };
+                enc.dispatch_thread_groups(
+                    MTLSize::new(num_kv_heads as u64, blocks as u64, 1),
+                    MTLSize::new(threads, 1, 1),
+                );
+                if self.path_proof_enabled {
+                    #[cfg(all(test, feature = "bench-internals"))]
+                    super::prefix_cache::capture::observe_attention(
+                        self, pipeline, base_pos, num_tokens, offset, blocks, threads,
+                    );
+                    self.path_proof
+                        .prefill_attn_batched
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            };
+        if let Some(left) = checkpoint_rows {
+            debug_assert!(left > 0 && left < num_tokens);
+            let right = num_tokens - left;
+            let head = self.prefill_attention_matrix(left, base_pos + left);
+            let tail = self.prefill_attention_matrix(right, cache_len_total);
+            if head.is_some() || tail.is_some() {
+                dispatch(0, left, head);
+                dispatch(left, right, tail);
+            } else {
+                dispatch(0, num_tokens, None);
+            }
+        } else {
+            dispatch(
+                0,
+                num_tokens,
+                self.prefill_attention_matrix(num_tokens, cache_len_total),
+            );
         }
         Ok(())
     }

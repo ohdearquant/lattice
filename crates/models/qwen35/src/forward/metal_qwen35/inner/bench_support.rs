@@ -5,6 +5,37 @@ mod retained;
 #[cfg(feature = "serving-support")]
 pub use retained::{HistoryVisit, ThreeHistories};
 
+/// Enable counters and check which attention pipeline a 60-row follow-up selects.
+pub fn enable_path_proof(state: &mut MetalQwen35State) -> bool {
+    let matrix = state.prefill_attention_matrix(60, 10_060).is_some();
+    assert_eq!(
+        matrix, state.engine.prefill_matrix,
+        "requested matrix path unavailable"
+    );
+    for (base, rows) in [
+        (9996, 4),
+        (10000, 16),
+        (10000, 64),
+        (10000, 256),
+        (9986, 26),
+        (9986, 74),
+        (9986, 266),
+    ] {
+        let end = base + rows;
+        for (n, keys) in [(rows - 4, end - 4), (4, end)] {
+            if n != 0 {
+                assert_eq!(
+                    state.prefill_attention_matrix(n, keys).is_some(),
+                    matrix,
+                    "attention at {n}/{keys}"
+                );
+            }
+        }
+    }
+    state.path_proof_enabled = true;
+    matrix
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum LmHeadBenchRoute {
     Full,

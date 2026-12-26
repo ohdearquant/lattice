@@ -1515,7 +1515,7 @@ fn snapshot_cross_turn_cache(state: &MetalQwen35State) -> Option<CrossTurnCacheS
             entry
                 .checkpoints
                 .iter()
-                .map(|checkpoint| (checkpoint.len, checkpoint.snapshot.clone()))
+                .map(|checkpoint| (checkpoint.len, checkpoint.snapshot.host_copy()))
                 .collect(),
         )
     })

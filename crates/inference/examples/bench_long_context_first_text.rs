@@ -15,6 +15,11 @@
 //! buffers and recurrent state. The queued series uses simultaneous arrival
 //! times with FIFO execution through completion. Require all THREE_CHECK
 //! lines and THREE_DONE. Memory figures cover history payload only.
+//!
+//! With bench-internals, use BENCH_PREFILL_PROOF=split or capture in separate
+//! single-history runs before and after timing. It checks the observed path,
+//! never selects it. Match the seven PROOF records and PROOF_DONE to the
+//! timed run with the same binary, model, KV precision and settings.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -113,19 +118,39 @@ mod metal {
         layout
     }
 
+    #[derive(Clone, Copy)]
     enum Histories {
         Single,
+        #[cfg(feature = "bench-internals")]
+        Proof(&'static str),
         #[cfg(feature = "bench-internals")]
         Three,
     }
 
     pub(super) fn run() {
+        assert!(
+            !matches!(
+                env::var("LATTICE_METAL_PATH_PROOF").as_deref(),
+                Ok("1" | "true")
+            ),
+            "unset LATTICE_METAL_PATH_PROOF"
+        );
         let histories = match env::var_os("BENCH_HISTORIES").as_deref() {
             None => Histories::Single,
             Some(value) if value == "1" => Histories::Single,
             #[cfg(feature = "bench-internals")]
             Some(value) if value == "3" => Histories::Three,
             _ => panic!("BENCH_HISTORIES must be 1 or, with bench-internals, 3"),
+        };
+        let histories = match env::var_os("BENCH_PREFILL_PROOF").as_deref() {
+            None => histories,
+            #[cfg(feature = "bench-internals")]
+            Some(arm) if matches!(histories, Histories::Single) => match arm.to_str() {
+                Some("split") => Histories::Proof("split"),
+                Some("capture") => Histories::Proof("capture"),
+                _ => panic!("BENCH_PREFILL_PROOF must be split or capture"),
+            },
+            _ => panic!("BENCH_PREFILL_PROOF requires bench-internals and a single history"),
         };
         let f16 = configure_kv();
         let dir = PathBuf::from(env::var_os("LATTICE_MODEL_DIR").expect("Q4 model directory"));
@@ -300,6 +325,44 @@ mod metal {
     }
 
     impl Probe<'_, &mut MetalQwen35State> {
+        fn trial(
+            &mut self,
+            histories: Histories,
+            prompt: &Prompt,
+            mode: PrefixReuseMode,
+            label: &str,
+            sample: usize,
+            #[cfg(feature = "bench-internals")] matrix_for_60: bool,
+        ) -> GenerateOutput {
+            match histories {
+                Histories::Single => self.turn(prompt, mode, label, sample),
+                #[cfg(feature = "bench-internals")]
+                Histories::Three => unreachable!(),
+                #[cfg(feature = "bench-internals")]
+                Histories::Proof(arm) => {
+                    assert_eq!(sample, 0);
+                    self.state.reset_path_proof_counters();
+                    let output = self.turn(prompt, mode, label, 0);
+                    let proof = self.state.path_proof_snapshot();
+                    let followup = mode != replay(HISTORY);
+                    let kv = if followup && arm == "split" { 12 } else { 6 };
+                    let attention = if followup && matrix_for_60 { 12 } else { kv };
+                    assert_eq!(proof.kv_f16, self.layout == "fp16");
+                    assert_eq!(proof.prefill_kv_batch, kv, "{label} KV");
+                    assert_eq!(proof.prefill_attn_batched, attention, "{label} attention");
+                    println!(
+                        "PROOF case={label} arm={arm} kv={} prompt={} kv_batch={} attn={} ids={:?}",
+                        self.layout,
+                        output.prompt_tokens,
+                        proof.prefill_kv_batch,
+                        proof.prefill_attn_batched,
+                        output.token_ids
+                    );
+                    output
+                }
+            }
+        }
+
         fn turn(
             &mut self,
             prompt: &Prompt,
@@ -379,11 +442,19 @@ mod metal {
         config.seed = Some(7);
         config.enable_thinking = false;
         config.enable_mtp = Some(false);
-        match histories {
-            Histories::Single => {}
+        let (first, cold_trials, trials, matrix_for_60) = match histories {
+            Histories::Single => (1, 3, TRIALS, false),
             #[cfg(feature = "bench-internals")]
             Histories::Three => return three::measure(state, tokenizer, f16, config),
-        }
+            #[cfg(feature = "bench-internals")]
+            Histories::Proof(_) => {
+                let matrix =
+                    lattice_inference::forward::metal_qwen35::bench_support::enable_path_proof(
+                        &mut state,
+                    );
+                (0, 1, 0, matrix)
+            }
+        };
         let layout = check_layout(&mut state, f16);
         let mut probe = Probe {
             state: &mut state,
@@ -400,21 +471,31 @@ mod metal {
         };
         let question = "List the numbers 1 through 200 separated by commas. Start with 1. Output just the list.";
         let repeat = base.clone().user(tokenizer, HISTORY, question);
-        let cold = probe.turn(&repeat, FullRefill, "cold", 1);
-        for n in 2..=3 {
+        let cold = probe.turn(&repeat, FullRefill, "cold", first);
+        for n in 2..=cold_trials {
             same(&cold, &probe.turn(&repeat, FullRefill, "cold", n), "cold");
         }
-        for n in 0..=TRIALS {
+        for n in 0..=trials {
             same(
                 &cold,
-                &probe.turn(&repeat, replay(HISTORY), "repeat", n),
+                &probe.trial(
+                    histories,
+                    &repeat,
+                    replay(HISTORY),
+                    "repeat",
+                    n,
+                    #[cfg(feature = "bench-internals")]
+                    matrix_for_60,
+                ),
                 "repeat",
             );
         }
-        println!("CHECK case=repeat kv={layout} matched={TRIALS}");
+        if trials > 0 {
+            println!("CHECK case=repeat kv={layout} matched={trials}");
+        }
 
         let seed = base.user(tokenizer, HISTORY - REPLY, question);
-        let prior = probe.turn(&seed, FullRefill, "history", 1);
+        let prior = probe.turn(&seed, FullRefill, "history", first);
         assert_eq!(prior.token_ids.len(), REPLY);
         let mut represented = seed.encode(tokenizer);
         represented.extend_from_slice(&prior.token_ids);
@@ -451,14 +532,30 @@ mod metal {
                 let mut trial = |n| {
                     let restored = probe.turn(&seed, replay(HISTORY - REPLY), "restore_history", 0);
                     same(&prior, &restored, "history");
-                    probe.turn(&prompt, mode, &label, n)
+                    probe.trial(
+                        histories,
+                        &prompt,
+                        mode,
+                        &label,
+                        n,
+                        #[cfg(feature = "bench-internals")]
+                        matrix_for_60,
+                    )
                 };
                 let warm = trial(0);
-                for n in 1..=TRIALS {
+                for n in 1..=trials {
                     same(&warm, &trial(n), &label);
                 }
                 checks.push((label, prompt, warm));
             }
+        }
+
+        if trials == 0 {
+            println!(
+                "PROOF_DONE kv={layout} history={HISTORY} matrix_for_60={matrix_for_60} cases={}",
+                1 + checks.len()
+            );
+            return;
         }
 
         // Full refills replace the only live history. Defer them until all

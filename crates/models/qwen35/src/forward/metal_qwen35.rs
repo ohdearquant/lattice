@@ -847,7 +847,7 @@ mod inner {
     use metal::*;
     use pipelines::build_pipelines;
     use prefix_cache::MetalCrossTurnPrefixCache;
-    use prefix_cache::MetalGdnCheckpoint;
+    pub(crate) use prefix_cache::MetalGdnCheckpoint;
     pub use prefix_cache::{CachedChatCompletionOutput, CachedGenerateOutput, CrossTurnCacheStats};
     pub use prompt_checkpoints::{PromptCheckpointRestore, PromptCheckpointStats};
     pub(crate) use sampling::{
@@ -2149,9 +2149,9 @@ pub use inner::CachedGenerateOutput;
 /// `generate` and `generate_streaming_with_cancel` do.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) use inner::{
-    GpuTopkRoute, SamplingRouteEnvironment, SamplingRoutePlan, SpeculativeMetrics,
-    apply_sampling_route_plan, plan_sampling_route, sample_decode_traced, sample_from_candidates,
-    sample_token,
+    GpuTopkRoute, MetalGdnCheckpoint, SamplingRouteEnvironment, SamplingRoutePlan,
+    SpeculativeMetrics, apply_sampling_route_plan, plan_sampling_route, sample_decode_traced,
+    sample_from_candidates, sample_token,
 };
 
 #[cfg(all(
