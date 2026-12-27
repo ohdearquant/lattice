@@ -20,8 +20,9 @@ qwen2-audio-stem = ["dep:libm"]
 bench-internals = []
 x86-gemm = ["dep:gemm"]
 wgpu-gpu = ["dep:wgpu", "dep:pollster", "dep:tracing"]
-# Counts `matmul_into` calls for downstream crates' tests (`forward::cpu::observe_matmul_calls`). Off by default,
-# so ordinary builds compile no counter.
+# Counts `matmul_into` calls and `matmul_bt` row splits for downstream crates' tests and measurements
+# (`forward::cpu::observe_matmul_calls`, `forward::cpu::matmul_bt_row_splits`). Off by default, so ordinary builds
+# compile no counter.
 test-utils = []
 
 [dependencies]
