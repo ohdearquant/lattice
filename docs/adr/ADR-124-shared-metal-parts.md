@@ -20,7 +20,7 @@ Every size and rate below is arithmetic from the published configurations, tenso
 | Qwen4    | lattice Q4            | 21.94 GB     | 2.12 GB        | routed experts 30%, linear attention 30%, head 15%    | 145 tokens/s      | 567 tokens/s                 |
 | Inkling  | as published          | 18.89 GB     | 5.50 GB        | attention matrices 47%, experts 33%, head 17%         | 56 tokens/s       | 218 tokens/s                 |
 | Nemotron | lattice Q4            | 19.75 GB     | 2.03 GB        | routed experts 42%, Mamba 27%, shared experts 14%     | 151 tokens/s      | 591 tokens/s                 |
-| Muse     | lattice Q4, text only | 17.41 GB     | 16.57 GB       | feed-forward 78%, attention 17%, head 5%              | 18 tokens/s       | 72 tokens/s                  |
+| Muse     | lattice Q4, text only | 17.41 GB     | 16.57 GB       | feed-forward 78%, attention 17%, head 5%              | 19 tokens/s       | 72 tokens/s                  |
 | DeepSeek | as published          | 313.7 GB     | 12.5 GB        | attention 41%, routed experts 36%, shared experts 11% | does not fit      | 96 tokens/s if it all fitted |
 
 The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave out history, computation and drafting. Small matrices that stay BF16 are counted as such: 220 in Qwen4 (ADR-123) and the routing matrices of Nemotron.
@@ -55,7 +55,7 @@ A matrix is described by its buffer, byte offset, rows, columns and format, and 
 
 Published 4-bit and 8-bit weights are read as published. Converting them to lattice Q4 would add a second rounding.
 
-Rows, columns, strides and offsets come from configurations and file headers, so they are not trusted. For this format and every part below, the host wrapper computes sizes with overflow checks. It requires each range that a kernel reads or writes to end inside the actual length of its buffer, and each count to fit the integer type that the kernel receives. A dispatch that fails one of these checks is refused before it is encoded.
+Rows, columns, strides and offsets come from configurations and file headers, so they are not trusted. For this format and every part below, the host wrapper computes sizes with overflow checks. It requires each range that a kernel reads or writes to end inside the actual length of its buffer, and every count, offset and stride that the kernel receives to fit its integer type there. A dispatch that fails one of these checks is refused before it is encoded.
 
 ### 3. Experts
 
@@ -146,7 +146,7 @@ Each line is accepted by its own numbers. A limit is not moved after it has been
 3. **Attention.** In the configuration of each family, outputs differ from the CPU by at most 1e-4. Changing a position that must not be read changes no bit.
 4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores may change places if the gap between them is not larger than their two errors together. The test computes both errors against the exact scores and asserts this for every pair that changed places.
 5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged. This holds as well when the draft crosses the end of a full ring, both when all of it is rejected and when only its first token is accepted.
-6. **Ranges.** A buffer or a file that is one byte too short, a size whose product overflows, and a count that does not fit the kernel's integer type are each refused before anything is encoded or read.
+6. **Ranges.** A buffer or a file that is one byte too short, a size whose product overflows, and a count, an offset or a stride that does not fit the kernel's integer type are each refused before anything is encoded or read.
 
 One deliberate fault in each part must make its check fail.
 
