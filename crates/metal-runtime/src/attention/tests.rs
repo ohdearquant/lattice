@@ -669,6 +669,13 @@ fn sizes_that_do_not_fit_are_refused() {
     let least = room(sizes(4, 2, 4), 2).unwrap();
     let (parts, short) = (words(least), words(least - 1));
     let (large, other) = (words(8 * 262), words(8 * 262));
+    // `new` gives every list a buffer of its own. This one has the buffer of another vector.
+    let shared = PositionList {
+        buffer: large.clone(),
+        keep: 2,
+        group: 4,
+        length: 11,
+    };
     let mut results = Vec::new();
     gpu.run(|enc| {
         let mut check = |name, expected: bool, result: Result<(), InferenceError>| {
@@ -784,6 +791,20 @@ fn sizes_that_do_not_fit_are_refused() {
         check("parts on keys", false, through(&w16, l, &w32, l, &o16));
         check("parts on values", false, through(&w16, &w32, l, l, &o16));
         check("parts on output", false, through(&w16, &w32, &w32, l, l));
+        let choose = |scores| kernels.encode_choice(enc, scores, 35, &shared);
+        check("choice apart from scores", true, choose(o));
+        check("choice on scores", false, choose(l));
+        let listed = |parts, output| {
+            let buffers = AttentionBuffers {
+                queries: at(&w16, 0),
+                parts,
+                output: at(output, 0),
+            };
+            kernels.encode_attention(enc, ok, whole, &shared, buffers)
+        };
+        check("list apart", true, listed(o, &o16));
+        check("parts on list", false, listed(l, &o16));
+        check("output on list", false, listed(o, l));
         for wrong in [
             sizes(4, 3, 4),
             sizes(4, 0, 4),

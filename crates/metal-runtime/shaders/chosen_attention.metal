@@ -208,12 +208,12 @@ struct ChosenParams {
     float scale;
 };
 
-// Groups of four values in the part of a task: the sums of each head, the best score of each head
-// and the total weight of each head.
-inline uint chosen_stride(constant ChosenParams& p)
-{
-    return CHOSEN_HEADS * (p.width / 4u) + CHOSEN_HEADS / 2u;
-}
+// The part of a task holds groups of four values: the sums of each head, then the best scores of
+// the heads, then their total weights.
+constant constexpr uint CHOSEN_SCORES = CHOSEN_HEADS / 4u;
+inline uint chosen_best_at(constant ChosenParams& p) { return CHOSEN_HEADS * (p.width / 4u); }
+inline uint chosen_total_at(constant ChosenParams& p) { return chosen_best_at(p) + CHOSEN_SCORES; }
+inline uint chosen_stride(constant ChosenParams& p) { return chosen_total_at(p) + CHOSEN_SCORES; }
 
 // The first step of softmax(scale * query . keys) * values over the listed positions. A task takes
 // CHOSEN_BLOCK entries of the list, one for each lane, and up to CHOSEN_HEADS query heads that share
@@ -329,9 +329,9 @@ kernel void chosen_parts(
             if (has[i]) { part[h * quads + lane + 32u * i] = sum[h][i]; }
         }
     }
-    if (lane < 2u) {
-        part[CHOSEN_HEADS * quads + lane] = best[lane];
-        part[CHOSEN_HEADS * quads + 2u + lane] = total[lane];
+    if (lane < CHOSEN_SCORES) {
+        part[chosen_best_at(p) + lane] = best[lane];
+        part[chosen_total_at(p) + lane] = total[lane];
     }
 }
 CHOSEN_INSTANTIATE("chosen_parts_f32", chosen_parts, float4)
@@ -352,7 +352,8 @@ kernel void chosen_join(
     const uint place = head % p.heads_per_key;
     const uint chunk = head / p.heads_per_key * p.chunks + place / CHOSEN_HEADS;
     const uint h = place % CHOSEN_HEADS;
-    const uint best_at = CHOSEN_HEADS * quads + h / 4u;
+    const uint best_at = chosen_best_at(p) + h / 4u;
+    const uint total_at = chosen_total_at(p) + h / 4u;
     device const float4* first = parts + ulong(chunk) * p.blocks * stride;
 
     float best = -INFINITY;
@@ -372,7 +373,7 @@ kernel void chosen_join(
             device const float4* from = first + (s + j) * stride;
             if (here) {
                 high[j] = from[best_at][h % 4u];
-                weight[j] = from[best_at + 2u][h % 4u];
+                weight[j] = from[total_at][h % 4u];
             }
             for (uint i = 0u; i < 2u; i++) {
                 const uint quad = lane + 32u * i;

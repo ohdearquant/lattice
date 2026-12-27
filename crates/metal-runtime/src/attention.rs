@@ -531,8 +531,8 @@ impl ChosenAttention {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if there are fewer scores than whole groups or too many
-    /// positions.
+    /// Returns an error, encoding nothing, if there are fewer scores than whole groups, if the scores
+    /// lie in the list, or if there are too many positions.
     pub fn encode_choice(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -541,7 +541,9 @@ impl ChosenAttention {
         list: &PositionList,
     ) -> Result<(), InferenceError> {
         let groups = positions / list.group;
-        check_words("group scores", scores, groups)?;
+        let read = check_words("group scores", scores, groups)?;
+        let written = check_words("chosen positions", &list.buffer, list.length)?;
+        check_apart("group scores and chosen positions", read, written)?;
         // The kernel adds smaller counts to positions in 32 bits.
         count("twice the positions", positions.saturating_mul(2))?;
         let params = ChooseParams {
@@ -606,6 +608,7 @@ impl ChosenAttention {
             At::from(history.keys).check("attention keys", stored, bytes)?,
             At::from(history.values).check("attention values", stored, bytes)?,
             queries.check("attention queries", Some(values), 4)?,
+            check_words("attention positions", &list.buffer, list.length)?,
         ];
         let room = sizes.values_of_parts(list.length)?;
         let between = At::from(parts).check("attention parts", Some(room), 4)?;
