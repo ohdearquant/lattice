@@ -56,7 +56,7 @@ The main weights take 21.94 GB, so every expert fits in memory, and that is the 
 
 ### The n-gram table stays on disk
 
-A token reads 16 rows of 128 values. The table is kept as BF16, mapped, and read by row. Its hash parameters are 64-bit integers and never pass through a floating-point type.
+A token reads 16 rows of 128 values. The table is kept as BF16 and read by row from its file. Its hash parameters are 64-bit integers and never pass through a floating-point type.
 
 ### Prompts are grouped by expert
 
@@ -75,7 +75,7 @@ Each step is a separate change and is accepted by its own numbers. A limit is no
 3. **Tokenizer and chat format.** Ids identical on a fixed set of texts; rendered conversations identical byte for byte.
 4. **Converter.** Every tensor name is claimed by the list or the conversion is refused. Peak memory at most 1 GB. Perplexity of the 4-bit weights at most 0.3 above BF16, where the BF16 value comes from scoring one layer at a time.
 5. **Metal, one token at a time.** On the small model, logits differ from the CPU by at most 1e-3 and greedy ids are identical. With the real weights and a 32,768-token context, graphics memory peaks at most at 26 GB.
-6. **Expert path.** With every expert in memory, one wait for the GPU per token and at least 75 decoded tokens per second.
+6. **Expert path.** With every expert in memory, one wait for the GPU per token and at least 75 decoded tokens per second. That is a little more than half of the 145 that memory bandwidth allows.
 7. **Grouped prompt path.** A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids.
 8. **Sparse attention kernels.** Chosen groups identical to the CPU. Time per token with 100,000 tokens of context at most 1.25 times the time with 10,000.
 9. **N-gram rows from disk.** 99 percent of the reads for a token finish within 1 ms, and the table keeps at most 256 MB resident.

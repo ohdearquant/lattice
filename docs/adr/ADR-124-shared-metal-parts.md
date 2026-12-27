@@ -9,7 +9,7 @@
 
 Lattice is to run five recent model families on Apple GPUs: Qwen4-35B-A3B, Inkling-2-Mini, Nemotron-Labs-Cascade-3-30B-A3B, Muse-Glimmer-1.5-30B and DeepSeek-V4.1-Flash. Four of them are mixture-of-experts models, and no two use the same attention. Built one at a time, each would bring its own expert, attention and convolution kernels.
 
-This record decides which parts are written once, what those parts read from a model's configuration, what stays in the crate of a family, and how each part is accepted. It covers text decoding. Images and drafting networks get their own records. What only one family has is described in the record of that family: ADR-123 for Qwen4, ADR-106 for Inkling, and new records for the others.
+This record decides which parts are written once, what those parts read from a model's configuration, what stays in the crate of a family, and how each part is accepted. It covers text decoding. Images and drafting networks get their own records. What only one family has is described in the record of that family: ADR-123 for Qwen4, ADR-106 for Inkling, ADR-125 for Nemotron, ADR-126 for Muse, and a later record for DeepSeek.
 
 Every size and rate below is arithmetic from the published configurations, tensor lists and reference code. None is a measurement.
 
@@ -18,18 +18,18 @@ Every size and rate below is arithmetic from the published configurations, tenso
 | Model    | Weight formats        | Main weights | Read per token | Largest parts of that read                            | Bound at 307 GB/s | Bound at 1.2 TB/s            |
 | -------- | --------------------- | ------------ | -------------- | ----------------------------------------------------- | ----------------- | ---------------------------- |
 | Qwen4    | lattice Q4            | 21.94 GB     | 2.12 GB        | routed experts 30%, linear attention 30%, head 15%    | 145 tokens/s      | 567 tokens/s                 |
-| Inkling  | as published          | 18.89 GB     | 5.55 GB        | attention matrices 46%, experts 33%, head 17%         | 55 tokens/s       | 216 tokens/s                 |
+| Inkling  | as published          | 18.89 GB     | 5.50 GB        | attention matrices 47%, experts 33%, head 17%         | 56 tokens/s       | 218 tokens/s                 |
 | Nemotron | lattice Q4            | 19.75 GB     | 2.03 GB        | routed experts 42%, Mamba 27%, shared experts 14%     | 151 tokens/s      | 591 tokens/s                 |
-| Muse     | lattice Q4, text only | 17.41 GB     | 16.57 GB       | feed-forward 78%, attention 17%, head 5%              | 18 tokens/s       | 72 tokens/s                  |
+| Muse     | lattice Q4, text only | 17.41 GB     | 16.57 GB       | feed-forward 78%, attention 17%, head 5%              | 19 tokens/s       | 72 tokens/s                  |
 | DeepSeek | as published          | 313.7 GB     | 12.5 GB        | attention 41%, routed experts 36%, shared experts 11% | does not fit      | 96 tokens/s if it all fitted |
 
 The two bandwidths are those of the Apple M5 Pro and M5 Ultra. The bounds leave out history, computation and drafting. Small matrices that stay BF16 are counted as such: 220 in Qwen4 (ADR-123) and the routing matrices of Nemotron.
 
 ### What follows from the table
 
-1. **The experts are not always the first thing to speed up.** Inkling publishes its experts in 4 and 8 bits but its attention matrices and output head as BF16, and those make up 63 percent of the read. In lattice's 4-bit format they would bring the read down to 3.14 GB and the bound at 307 GB/s up to 98 tokens per second. That changes the weights, so it needs a quality check first.
+1. **The experts are not always the first thing to speed up.** Inkling publishes its experts in 4 and 8 bits but its attention matrices and output head as BF16, and those make up 64 percent of the read. In lattice's 4-bit format they would bring the read down to 3.09 GB and the bound at 307 GB/s up to 99 tokens per second. That changes the weights, so it needs a quality check first.
 2. **A loop saves memory, not reads.** Inkling runs layers 6 to 17 three times for each token. Storing them once saves 15.18 GB over 48 separate layers. Each pass still reads the weights again, and each pass keeps its own history.
-3. **History weighs very differently.** At 100,000 tokens with 16-bit histories, one token reads 3.44 GB of history in Inkling, 1.41 GB in Muse and 0.61 GB in Nemotron. Qwen4 and DeepSeek choose what they read with a small index, and scanning it takes 0.06 GB and 0.02 GB. For Inkling a long history adds 62 percent to the read, so smaller histories matter there first.
+3. **History weighs very differently.** At 100,000 tokens with 16-bit histories, one token reads 3.44 GB of history in Inkling, 1.41 GB in Muse and 0.61 GB in Nemotron. Qwen4 and DeepSeek choose what they read with a small index, and scanning it takes 0.06 GB and 0.02 GB. For Inkling a long history adds 63 percent to the read, so smaller histories matter there first.
 4. **Speed does not need the published weights.** The time of a kernel depends on shapes, formats and the number of experts, not on the values. A model of the real shape with random weights is enough to time decoding while every expert is in memory. Real weights are needed for output quality, for which experts are chosen together, and for how many drafted tokens are accepted.
 
 ## Decision
@@ -54,6 +54,8 @@ A matrix is described by its buffer, byte offset, rows, columns and format, and 
 | BF16              | plain                                                                         | Inkling, attention and head |
 
 Published 4-bit and 8-bit weights are read as published. Converting them to lattice Q4 would add a second rounding.
+
+Rows, columns, strides and offsets come from configurations and file headers, so they are not trusted. For this format and every part below, the host wrapper computes sizes with overflow checks. It requires each range that a kernel reads or writes to end inside the actual length of its buffer, and every count, offset and stride that the kernel receives to fit its integer type there. A dispatch that fails one of these checks is refused before it is encoded.
 
 ### 3. Experts
 
@@ -86,7 +88,7 @@ In a looped model the layers of the loop are read once per pass. Inkling's loop 
 |                          | Qwen4                                        | Inkling                                   | Nemotron | Muse                               | DeepSeek                                          |
 | ------------------------ | -------------------------------------------- | ----------------------------------------- | -------- | ---------------------------------- | ------------------------------------------------- |
 | Reads                    | best 512 groups of 4 tokens, plus open group | window of 1,024, or all                   | all      | window of 2,048, or all            | window of 128, plus best 512 compressed positions |
-| Position                 | rotary                                       | learned bias for the last 1,024 distances | none     | rotary in window layers, else none | rotary, undone on the output                      |
+| Position                 | rotary                                       | per-token bias, last 1,024 positions only | none     | rotary in window layers, else none | rotary, undone on the output                      |
 | Slot that absorbs weight | no                                           | yes                                       | no       | no                                 | yes                                               |
 | Output gate              | yes                                          | yes                                       | no       | yes                                | no                                                |
 | Keys and values          | separate                                     | separate                                  | separate | separate                           | one vector serves as both                         |
@@ -113,13 +115,15 @@ After the first correct version, its speed work goes in this order: attention ma
 
 ### 8. Tables on disk
 
-Qwen4 and DeepSeek look up rows of a very large table by hashing the last tokens. One reader serves both. It takes the row size, the row count and the hash parameters as 64-bit integers from the configuration, reads rows from the mapped file, and bounds how much stays resident.
+Qwen4 and DeepSeek look up rows of a very large table by hashing the last tokens. One reader serves both. It takes the row size, the row count and the hash parameters as 64-bit integers from the configuration, reads rows from the file, and bounds how much stays resident.
+
+When the table is opened, the reader computes where each part of it ends with overflow checks and requires that to lie inside the actual length of its file. Each row number is checked against the table before its offset is computed. A read that ends early is an error and never yields a partly filled row.
 
 ### 9. Prompts and draft checks use one grouped path
 
 The tokens of a group are sorted by expert on the GPU. The size of each expert's share is written to a buffer, and the products are dispatched with sizes read from that buffer, so the CPU does not wait in every layer. Checking drafted tokens is the same path with 2 to 8 tokens. A drafting network is published for four of the five models, so the path is timed at 8 tokens as well as at 1,024.
 
-When a draft is rejected, recurrent and convolution states are restored from a snapshot and the accepted tokens are run again, as in ADR-052. Histories are cut back to their earlier length.
+When a draft is rejected, recurrent and convolution states are restored from a snapshot and the accepted tokens are run again, as in ADR-052. A history that grows is cut back to its earlier length. A ring cannot be cut back once new positions have overwritten old ones that the window still needs. A ring for a window of `W` positions therefore holds `W - 1` positions and the largest group that may be taken back.
 
 ### Order
 
@@ -140,14 +144,15 @@ Each line is accepted by its own numbers. A limit is not moved after it has been
 1. **Formats.** Every code with every valid scale decodes exactly as on the CPU. A product differs from the CPU by at most 1e-5 of its largest output value.
 2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. A score that is written out has the same bits as on the CPU for every 32-bit input except NaN. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit. A case whose outputs cancel gives the sum in rank order.
 3. **Attention.** In the configuration of each family, outputs differ from the CPU by at most 1e-4. Changing a position that must not be read changes no bit.
-4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores may change places if the gap between them is not larger than their two errors together.
-5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged.
+4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores may change places if the gap between them is not larger than their two errors together. The test computes both errors against the exact scores and asserts this for every pair that changed places.
+5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged. This holds as well when the draft crosses the end of a full ring, both when all of it is rejected and when only its first token is accepted.
+6. **Ranges.** A buffer or a file that is one byte too short, a size whose product overflows, and a count, an offset or a stride that does not fit the kernel's integer type are each refused before anything is encoded or read.
 
 One deliberate fault in each part must make its check fail.
 
 ### Families
 
-For each family, a small model with random weights gives the same greedy ids as its CPU implementation, with logits within 1e-3. The other limits are set for the M5 Pro, with a 32,768-token context for memory. The speed limits are half of the bounds in the first table, rounded down.
+For each family, a small model with random weights gives the same greedy ids as its CPU implementation, with logits within 1e-3. The other limits are set for the M5 Pro, with a 32,768-token context for memory. The speed limits are half of the bounds in the first table before those were rounded, and are then rounded down.
 
 | Model    | Graphics memory at most | Decoding at least                    |
 | -------- | ----------------------- | ------------------------------------ |
