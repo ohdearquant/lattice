@@ -35,6 +35,8 @@ pub(super) struct LinearAttention {
     filter: CausalConv,
     scale: Buffer,
     output: Projection,
+    #[cfg(test)]
+    pub(super) poison_inputs: Option<(Buffer, [Buffer; 3])>,
 }
 
 impl LinearAttention {
@@ -49,6 +51,8 @@ impl LinearAttention {
         let name = |tensor: &str| format!("{prefix}.{tensor}");
         let filter = loader.f32(&name("conv1d.weight"), &[projected, 1, linear.conv_kernel])?;
         Ok(Self {
+            #[cfg(test)]
+            poison_inputs: None,
             params: LinearParams {
                 key_width: linear.key_head_dim as u32,
                 value_width: linear.value_head_dim as u32,
@@ -129,6 +133,17 @@ impl LinearAttention {
                 ..self.params
             },
         );
+        #[cfg(test)]
+        if let Some((poison, seen)) = &self.poison_inputs {
+            for (input, saved) in [filtered, &streams.alpha, &streams.beta]
+                .into_iter()
+                .zip(seen)
+            {
+                let len = (input.length() / 4) as usize;
+                kernels.copy(enc, poison.into(), input.into(), len)?;
+                kernels.copy(enc, input.into(), saved.into(), len)?;
+            }
+        }
         if !history_only {
             self.output.encode(pass, heads, &streams.output)?;
         }
