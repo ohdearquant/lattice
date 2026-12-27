@@ -8,12 +8,10 @@
 //   [3K]      number of chosen experts that have no slot
 // An expert without a slot makes the output NaN. No other expert takes its place.
 
-constant constexpr uint EXPERT_MAX = 1024u;
 constant constexpr uint EXPERT_MAX_CHOSEN = 16u;
 constant constexpr uint EXPERT_NO_SLOT = 0xffffffffu;
 
 struct ExpertRouteParams {
-    uint hidden;
     uint experts;
     uint chosen;
 };
@@ -33,35 +31,19 @@ inline bool expert_ranks_above(float a, uint ia, float b, uint ib)
     return ia < ib;
 }
 
-// Scores every expert, keeps the best K and weighs them by a softmax over their scores, which
+// Keeps the K experts with the best scores and weighs them by a softmax over these scores, which
 // equals a softmax over all scores divided by the share of the chosen ones. Experts are ranked by
 // score, because the rounding of a softmax can make two different scores equal.
 // Dispatch: threadgroups=(1, 1, 1), threads=(256, 1, 1).
 kernel void expert_route(
-    device const float*          x       [[buffer(0)]],
-    device const float*          router  [[buffer(1)]],
-    device const uint*           slots   [[buffer(2)]],
-    device uint*                 route   [[buffer(3)]],
-    constant ExpertRouteParams&  p       [[buffer(4)]],
-    uint tid        [[thread_index_in_threadgroup]],
-    uint tcount     [[threads_per_threadgroup]],
-    uint lane       [[thread_index_in_simdgroup]],
-    uint lanes      [[threads_per_simdgroup]],
-    uint simdgroup  [[simdgroup_index_in_threadgroup]],
-    uint simdgroups [[simdgroups_per_threadgroup]])
+    device const float*          scores  [[buffer(0)]],
+    device const uint*           slots   [[buffer(1)]],
+    device uint*                 route   [[buffer(2)]],
+    constant ExpertRouteParams&  p       [[buffer(3)]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint tcount  [[threads_per_threadgroup]])
 {
-    threadgroup float scores[EXPERT_MAX];
     threadgroup uint ranked[EXPERT_MAX_CHOSEN];
-
-    for (uint e = simdgroup; e < p.experts; e += simdgroups) {
-        device const float* row = router + ulong(e) * p.hidden;
-        float sum = 0.0f;
-        for (uint i = lane; i < p.hidden; i += lanes) { sum = fma(x[i], row[i], sum); }
-        sum = simd_sum(sum);
-        if (lane == 0u) { scores[e] = sum; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     for (uint e = tid; e < p.experts; e += tcount) {
         const float score = scores[e];
         uint rank = 0u;

@@ -405,10 +405,24 @@ fn every_weight_of_the_decoder_is_read_once() {
     assert_eq!(uploads.reads, expected);
 }
 
+fn published() -> Qwen4TextConfig {
+    let json = include_str!("../../tests/fixtures/qwen4_35b_a3b_config.json");
+    Qwen4Config::from_json(json).unwrap().text
+}
+
+#[test]
+fn the_expert_scratch_space_has_room_for_every_score() {
+    let Some(device) = device() else { return };
+    let mut config = published();
+    let values = |config: &Qwen4TextConfig| moe::inner(&device, config).unwrap().length() / 4;
+    assert_eq!(values(&config), 8 * 512);
+    config.moe.num_experts = 5000;
+    assert_eq!(values(&config), 5000);
+}
+
 #[test]
 fn sizes_the_kernels_do_not_support_are_refused() {
-    let published = include_str!("../../tests/fixtures/qwen4_35b_a3b_config.json");
-    let config = Qwen4Config::from_json(published).unwrap().text;
+    let config = published();
     check_sizes(&config).unwrap();
     let refused = |change: fn(&mut Qwen4TextConfig)| {
         let mut config = config.clone();
