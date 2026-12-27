@@ -373,6 +373,52 @@ for this work at the time of writing. The ARM rows of the measurement plan wait 
 Until then Linux ARM keeps its current NEON/scalar paths, checked for correctness by the
 existing aarch64 CI jobs only.
 
+**Amendment 2 (2026-12-26): three candidates for Linux aarch64, none on by default.** The first
+target is a Linux guest on an Apple M5 Pro Mac, where small encoder models (embedding,
+re-ranking, classification) run inside the process that needs them. The rule above does not
+change: Linux aarch64 keeps its NEON kernels by default until a quiet Linux ARM machine passes
+the measurement plan. The source lands first, so that one commit can be built and measured there.
+
+1. **Documents in parallel.** `CrossEncoderModel::score_batch_parallel` scores documents as
+   independent tasks on the caller's Rayon pool. It is a separate method: `score_batch` stays
+   serial, and in the same calling context both return the same bits. It makes at most as many
+   tasks as the pool has threads, because each task holds its own scratch space. The batch
+   method that takes a LoRA hook stays serial, since a hook may depend on the order of calls.
+2. **Row and column splits.** The two splits of `matmul_bt`, so far compiled for x86_64 only,
+   are compiled for Linux aarch64 as well. Their thresholds are unset there, so neither runs
+   until one is measured. A split keeps every output on the kernel it has without the split, so
+   no bit changes.
+3. **Stock `gemm`.** The cargo feature `aarch64-gemm`, off by default, sends every product with
+   more than one row to `gemm` 0.18.2 on the calling thread, as `x86-gemm` does on x86_64. The
+   exception of F1, one allocation per call, covers it with the same counting test. Like
+   `x86-gemm` it also moves decoder prefill, so enable it only where no decoder runs.
+
+F2 forbids a parallel product below parallel sub-batches. One such case remains, on x86_64:
+inside a document task, a product large enough for the row split still splits. With a hidden
+width of 384 and a feed-forward width of 1,536 that starts at 200 tokens. It uses the same pool,
+starts no thread and changes no bit. This amendment admits it for the explicit method until it
+is measured; if it loses, the split is turned off inside a task.
+
+These limits for the guest were fixed before any number from it existed. They hold for an
+encoder with 6 layers, a hidden width of 384 and a feed-forward width of 1,536:
+
+| Check                                           | Limit                 |
+| ----------------------------------------------- | --------------------- |
+| Re-rank 50 passages of 100 words, four threads  | at most 600 ms        |
+| Embed one text of 24 words, one thread          | at most 10 ms         |
+| Order of the passages, against the NEON kernels | unchanged             |
+| Any score, against the NEON kernels             | moves by at most 1e-5 |
+
+They decide whether the path is fast enough to use in process. They do not replace the
+measurement plan: a default on Linux aarch64 still needs its ABBA blocks, the drift gates and
+the decoder coverage.
+
+The candidates were chosen by a screening run that did not use Linux. The aarch64 code that
+Linux runs was compiled for macOS on a shared Apple M6. For 50 passages on one thread, `gemm`
+took 0.50 to 0.63 of the time of the NEON kernels. Four document tasks took 0.34 to 0.37 of the
+serial time. No score moved by more than 3.6e-7 and no order changed. This ranks the candidates
+and is not a Linux result.
+
 **MAY:** stage x86 and ARM enablement separately. **MAY NOT:** publish a generic ARM
 speedup or enable an unmeasured ARM default. **Verify by:** the same ABBA matrix on
 Linux aarch64, using 1, 2, 4 and available higher thread counts, plus both drift gates.
