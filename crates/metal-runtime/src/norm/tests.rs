@@ -13,40 +13,79 @@ fn each_group_is_scaled_by_its_own_mean_square() {
     let Some(gpu) = Gpu::new(msl::GROUP_NORM) else {
         return;
     };
-    let kernel = kernel(&gpu);
-    let random = &mut Random(23);
-    for (groups, width) in [(4, 2048), (2, 1030), (3, 33), (2, 7), (1, 1)] {
-        let mut x = random.grid(groups * width, 1.0 / 32.0);
-        // Groups of different sizes, so that a mean over all of them is wrong.
-        for (group, values) in x.chunks_exact_mut(width).enumerate() {
-            for value in values {
-                *value *= (1 << group) as f32;
+    for mode in [NormScale::OnePlus, NormScale::Direct, NormScale::Unit] {
+        let kernel =
+            GroupNormKernel::with_scale(&gpu.device, &gpu.library, mode, InferenceError::Inference)
+                .unwrap();
+        let random = &mut Random(23);
+        for (groups, width) in [
+            (4, 2048),
+            (2, 1030),
+            (3, 33),
+            (2, 7),
+            (1, 1),
+            (1, 2304),
+            (24, 128),
+            (2, 256),
+        ] {
+            let mut x = random.grid(groups * width, 1.0 / 32.0);
+            // Groups of different sizes, so that a mean over all of them is wrong.
+            for (group, values) in x.chunks_exact_mut(width).enumerate() {
+                for value in values {
+                    *value *= (1 << (group % 4)) as f32;
+                }
             }
+            let weight = random.grid(groups * width, 1.0 / 256.0);
+            let epsilon = if width == 2304 { 1e-6_f32 } else { 0.25 };
+            let n = x.len();
+            x.extend_from_within(..);
+            for value in &mut x[n..] {
+                *value *= -0.125;
+            }
+            x.resize(3 * n, 0.0);
+            let expected: Vec<f64> = x
+                .chunks_exact(width)
+                .zip(weight.chunks_exact(width).cycle())
+                .flat_map(|(x, weight)| {
+                    let square =
+                        x.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / width as f64;
+                    let scale = (square + f64::from(epsilon)).sqrt().recip();
+                    let values = x.iter().zip(weight);
+                    values.map(move |(&x, &w)| {
+                        let factor = match mode {
+                            NormScale::OnePlus => 1.0 + f64::from(w),
+                            NormScale::Direct => f64::from(w),
+                            NormScale::Unit => 1.0,
+                        };
+                        f64::from(x) * scale * factor
+                    })
+                })
+                .collect();
+            let sides = [groups, width];
+            let weights = (mode != NormScale::Unit).then(|| gpu.buffer(&weight));
+            let norm = GroupNorm::with_scale(mode, weights.as_ref(), sides, epsilon).unwrap();
+            let input = gpu.buffer(&[&[f32::NAN], &x[..], &[f32::NAN]].concat());
+            let output = gpu.buffer(&vec![7.0f32; x.len() + 2]);
+            let at = |buffer| At { buffer, offset: 4 };
+            let mut result = None;
+            gpu.run(|enc| {
+                result = Some(kernel.encode_rows(enc, &norm, 3, at(&input), at(&output)));
+            });
+            result.unwrap().unwrap();
+            let output = floats(&output);
+            let difference = largest_difference(&output[1..=x.len()], &expected);
+            let limit = expected
+                .iter()
+                .map(|x| x.abs())
+                .fold(0.0, f64::max)
+                .min(1.0)
+                * 1e-5;
+            assert!(
+                difference <= limit,
+                "{mode:?} {groups} by {width}: {difference} > {limit}"
+            );
+            assert_eq!([output[0], output[x.len() + 1]], [7.0; 2]);
         }
-        let weight = random.grid(groups * width, 1.0 / 256.0);
-        let epsilon = 0.25;
-        let expected: Vec<f64> = x
-            .chunks_exact(width)
-            .zip(weight.chunks_exact(width))
-            .flat_map(|(x, weight)| {
-                let square = x.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / width as f64;
-                let scale = (square + epsilon).sqrt().recip();
-                let values = x.iter().zip(weight);
-                values.map(move |(&x, &w)| f64::from(x) * scale * (1.0 + f64::from(w)))
-            })
-            .collect();
-        let sides = [groups, width];
-        let norm = GroupNorm::new(&gpu.buffer(&weight), sides, epsilon as f32).unwrap();
-        let input = gpu.buffer(&[&[f32::NAN], &x[..], &[f32::NAN]].concat());
-        let output = gpu.buffer(&vec![7.0f32; groups * width + 2]);
-        let at = |buffer| At { buffer, offset: 4 };
-        gpu.run(|enc| {
-            kernel.encode(enc, &norm, at(&input), at(&output)).unwrap();
-        });
-        let output = floats(&output);
-        let difference = largest_difference(&output[1..=groups * width], &expected);
-        assert!(difference <= 1e-5, "{groups} by {width}: {difference}");
-        assert_eq!([output[0], output[groups * width + 1]], [7.0; 2]);
     }
 }
 
@@ -114,6 +153,7 @@ fn each_input_reuses_the_same_groups_of_weights() {
         let short = gpu.buffer(&vec![0f32; 9 * n - 1]);
         // A panic inside `run` would drop an open encoder, which ends the process without a message.
         let (mut too_large, mut refused) = (None, Vec::new());
+        let mut accepted = Vec::new();
         gpu.run(|enc| {
             let large = u32::MAX as usize / n + 1;
             too_large = kernel
@@ -128,15 +168,18 @@ fn each_input_reuses_the_same_groups_of_weights() {
             ] {
                 refused.push(kernel.encode_rows(enc, &norm, rows, x, y).is_err());
             }
-            kernel.encode_rows(enc, &norm, 9, &input, &grouped).unwrap();
+            accepted.push(kernel.encode_rows(enc, &norm, 9, &input, &grouped));
             for row in 0..9 {
                 let at = |buffer| At {
                     buffer,
                     offset: (4 * row * n) as u64,
                 };
-                kernel.encode(enc, &norm, at(&input), at(&single)).unwrap();
+                accepted.push(kernel.encode(enc, &norm, at(&input), at(&single)));
             }
         });
+        for result in accepted {
+            result.unwrap();
+        }
         let error = too_large.unwrap().to_string();
         assert!(error.contains("exceeds u32 indexing"), "{error}");
         assert_eq!(refused, [true; 5]);
@@ -144,4 +187,60 @@ fn each_input_reuses_the_same_groups_of_weights() {
         assert!(single.iter().all(|v| v.is_finite()));
         assert_eq!(bits(&single), bits(&floats(&grouped)));
     }
+}
+
+#[test]
+fn invalid_scales_and_ranges_leave_buffers_untouched() {
+    use NormScale::{Direct, OnePlus, Unit};
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::GROUP_NORM) else {
+        return;
+    };
+    let weights = gpu.buffer(&[3.0f32; 6]);
+    let input = gpu.buffer(&[2.0f32; 12]);
+    let output = gpu.buffer(&[7.0f32; 12]);
+    let short = gpu.buffer(&[0u8; 15]);
+    let modes = [OnePlus, Direct, Unit];
+    let norms = modes.map(|mode| {
+        let new = |w| GroupNorm::with_scale(mode, w, [2, 2], 1e-6);
+        assert!(new((mode == Unit).then_some(&weights)).is_err());
+        assert!(new(Some(&short)).is_err());
+        new((mode != Unit).then_some(&weights)).unwrap()
+    });
+    let at = |buffer, offset| At { buffer, offset };
+    let a = at(&input, 0);
+    let b = at(&output, 0);
+    let mut results = Vec::new();
+    for mode in modes {
+        let kernel =
+            GroupNormKernel::with_scale(&gpu.device, &gpu.library, mode, InferenceError::Inference)
+                .unwrap();
+        gpu.run(|enc| {
+            for norm in &norms {
+                if norm.scale != mode {
+                    results.push(("mode", kernel.encode(enc, norm, a, b)));
+                    continue;
+                }
+                for (name, x, y) in [
+                    ("input short", at(&short, 0), b),
+                    ("output short", a, at(&short, 0)),
+                    ("input alignment", at(&input, 2), b),
+                    ("output alignment", a, at(&output, 2)),
+                    ("overlap", a, at(&input, 12)),
+                ] {
+                    results.push((name, kernel.encode(enc, norm, x, y)));
+                }
+                if mode != Unit {
+                    results.push(("weights", kernel.encode(enc, norm, a, at(&weights, 8))));
+                }
+            }
+        });
+    }
+    for (name, result) in results {
+        assert!(result.is_err(), "accepted {name}");
+    }
+    assert_eq!(floats(&input), [2.0; 12]);
+    assert_eq!(floats(&output), [7.0; 12]);
+    assert_eq!(floats(&weights), [3.0; 6]);
+    assert_eq!(floats(&short), [0.0; 3]);
 }

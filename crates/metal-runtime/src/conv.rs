@@ -94,9 +94,41 @@ impl CausalConv {
     }
 }
 
+/// Choose a convolution kernel once, before encoding any rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvMode {
+    /// Use only the stored taps.
+    Plain,
+    /// Add the current input to the sum, then divide.
+    Skip,
+    /// Add per-head taps supplied with each input.
+    TokenTaps,
+    /// Use per-head taps and the skip connection.
+    TokenTapsAndSkip,
+}
+
+impl ConvMode {
+    fn select(skip: bool, taps: bool) -> Self {
+        match (skip, taps) {
+            (false, false) => Self::Plain,
+            (true, false) => Self::Skip,
+            (false, true) => Self::TokenTaps,
+            (true, true) => Self::TokenTapsAndSkip,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct ConvExtra {
+    per_head: u32,
+    divisor: f32,
+}
+
 /// Runs a [`CausalConv`].
 pub struct ConvKernel {
     pipeline: ComputePipelineState,
+    mode: ConvMode,
 }
 
 impl ConvKernel {
@@ -111,8 +143,29 @@ impl ConvKernel {
         library: &Library,
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
+        Self::with_mode(device, library, ConvMode::Plain, runtime)
+    }
+
+    /// Build the specialization that accepts the options in `mode`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the library lacks this kernel or the device cannot run it.
+    pub fn with_mode(
+        device: &Device,
+        library: &Library,
+        mode: ConvMode,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        let name = match mode {
+            ConvMode::Plain => "causal_conv",
+            ConvMode::Skip => "causal_conv_skip",
+            ConvMode::TokenTaps => "causal_conv_token",
+            ConvMode::TokenTapsAndSkip => "causal_conv_token_skip",
+        };
         Ok(Self {
-            pipeline: make_pipeline(device, library, "causal_conv", ELEMENT_THREADS, runtime)?,
+            pipeline: make_pipeline(device, library, name, ELEMENT_THREADS, runtime)?,
+            mode,
         })
     }
 
@@ -156,6 +209,39 @@ impl ConvKernel {
         kept: &Buffer,
         output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
+        self.encode_with_options(enc, conv, tokens, count, input, kept, output, None, None)
+    }
+
+    /// Like [`Self::encode_rows`], with options matching [`Self::with_mode`].
+    /// `skip_divisor` adds the current input and divides by this positive value before activation.
+    /// `token_taps` supplies the head count and f32 additions in [row, head, lag] order,
+    /// lag zero first. Each head covers an equal, contiguous group of channels.
+    /// The stored weights still use [channel, tap] order with the newest input last.
+    ///
+    /// # Errors
+    ///
+    /// Also refuses mismatched modes, invalid divisors or head counts, and additions
+    /// outside the buffer or overlapping either write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_options<'a>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        conv: &CausalConv,
+        tokens: usize,
+        count: usize,
+        input: impl Into<At<'a>>,
+        kept: &Buffer,
+        output: impl Into<At<'a>>,
+        skip_divisor: Option<f32>,
+        token_taps: Option<(usize, At<'a>)>,
+    ) -> Result<(), InferenceError> {
+        if self.mode != ConvMode::select(skip_divisor.is_some(), token_taps.is_some()) {
+            return Err(invalid("convolution options differ from the kernel".into()));
+        }
+        let divisor = skip_divisor.unwrap_or(1.0);
+        if !divisor.is_finite() || divisor <= 0.0 {
+            return Err(invalid("invalid convolution divisor".into()));
+        }
         let (input, output) = (input.into(), output.into());
         let ConvParams {
             channels,
@@ -167,6 +253,23 @@ impl ConvKernel {
         if size == 0 {
             return Err(invalid("empty convolution batch".into()));
         }
+        let (per_head, extra, additions) = if let Some((heads, at)) = token_taps {
+            let channels = channels as usize;
+            if heads == 0 || !channels.is_multiple_of(heads) {
+                return Err(invalid("convolution heads must divide the channels".into()));
+            }
+            // heads <= channels, and channels * taps was checked at construction.
+            let values = elements(
+                "convolution token taps",
+                count,
+                heads * taps as usize,
+                invalid,
+            )?;
+            let additions = at.check("convolution token taps", Some(values), 4)?;
+            ((channels / heads) as u32, at, Some(additions))
+        } else {
+            (channels, input, None)
+        };
         let read = input.check("convolution input", Some(size), 4)?;
         let state = check_words("kept convolution inputs", kept, conv.kept_values())?;
         let written = output.check("convolution output", Some(size), 4)?;
@@ -177,6 +280,10 @@ impl ConvKernel {
         let weights = check_words("convolution weights", &conv.weights, values)?;
         for written in [state, written] {
             check_apart("convolution weights and a written vector", weights, written)?;
+        }
+        if let Some(additions) = additions {
+            check_apart("convolution token taps and output", additions, written)?;
+            check_apart("convolution token taps and kept inputs", additions, state)?;
         }
         let params = ConvParams {
             count: count as u32,
@@ -190,6 +297,10 @@ impl ConvKernel {
         bind(enc, 2, kept);
         output.bind(enc, 3);
         scalar(enc, 4, &params);
+        if self.mode != ConvMode::Plain {
+            extra.bind(enc, 5);
+            scalar(enc, 6, &ConvExtra { per_head, divisor });
+        }
         element_dispatch(enc, channels);
         Ok(())
     }

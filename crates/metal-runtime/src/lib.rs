@@ -31,6 +31,8 @@ mod gemm;
 #[doc(hidden)]
 pub mod measurement;
 #[cfg(feature = "metal-gpu")]
+pub mod mixture;
+#[cfg(feature = "metal-gpu")]
 pub mod msl;
 #[cfg(feature = "metal-gpu")]
 pub mod norm;
