@@ -400,11 +400,13 @@ starts no thread and changes no bit. This amendment admits it for the explicit m
 is measured; if it loses, the split is turned off inside a task.
 
 These limits for the guest were fixed before any number from it existed. They hold for an
-encoder with 6 layers, a hidden width of 384 and a feed-forward width of 1,536:
+encoder with 12 layers, a hidden width of 384 and a feed-forward width of 1,536 (BGE-small),
+except where a row names another one:
 
 | Check                                           | Limit                 |
 | ----------------------------------------------- | --------------------- |
 | Re-rank 50 passages of 100 words, four threads  | at most 600 ms        |
+| The same with 6 layers (MiniLM-L6)              | at most 300 ms        |
 | Embed one text of 24 words, one thread          | at most 10 ms         |
 | Order of the passages, against the NEON kernels | unchanged             |
 | Any score, against the NEON kernels             | moves by at most 1e-5 |
@@ -414,10 +416,11 @@ measurement plan: a default on Linux aarch64 still needs its ABBA blocks, the dr
 the decoder coverage.
 
 The candidates were chosen by a screening run that did not use Linux. The aarch64 code that
-Linux runs was compiled for macOS on a shared Apple M6. For 50 passages on one thread, `gemm`
-took 0.50 to 0.63 of the time of the NEON kernels. Four document tasks took 0.34 to 0.37 of the
-serial time. No score moved by more than 3.6e-7 and no order changed. This ranks the candidates
-and is not a Linux result.
+Linux runs was compiled for macOS on a shared Apple M6. The model was BGE-small with a synthetic
+output head, the input 50 passages of 24, 100 and 200 words. On one thread `gemm` took 0.50 to
+0.63 of the time of the NEON kernels. Four document tasks took 0.34 to 0.37 of the serial time.
+No score moved by more than 3.6e-7 and no order changed. This ranks the candidates and is not a
+Linux result.
 
 **MAY:** stage x86 and ARM enablement separately. **MAY NOT:** publish a generic ARM
 speedup or enable an unmeasured ARM default. **Verify by:** the same ABBA matrix on
