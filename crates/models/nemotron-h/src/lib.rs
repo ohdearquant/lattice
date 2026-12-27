@@ -1,9 +1,10 @@
-//! Configuration and on-disk tensor layout of Nemotron Labs Cascade 3.
+//! Configuration, tensor layout and CPU reference for Nemotron Labs Cascade 3.
 //!
 //! [`NemotronHConfig`] parses the checkpoint metadata. [`expected_tensors`] lists the
 //! names, shapes and element types before any weight data is read.
 
 mod config;
+pub mod cpu;
 mod tensors;
 
 pub use config::{LayerKind, NemotronHConfig};
