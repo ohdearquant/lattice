@@ -830,3 +830,368 @@ fn sizes_that_do_not_fit_are_refused() {
         assert_eq!(result, expected, "{name}");
     }
 }
+
+/// The same encoder normally consumes scores immediately. Stop after selection
+/// here so the comparison also sees skipped scores before parts overwrite them.
+#[test]
+fn each_query_uses_only_its_own_prefix() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let random = &mut Random(27);
+    for format in FORMATS {
+        let a = kernels(&gpu, format);
+        for (start, rows, keep, group, width, heads, key_heads) in [
+            (2044, 16, 512, 4, 256, 4, 2),
+            (0, 16, 2, 4, 64, 9, 1),
+            (28, 15, 12, 4, 64, 18, 2),
+            (2, 3, 1, 1, 4, 1, 1),
+            (8976, 16, 512, 4, 16, 4, 2),
+            (31744, 16, 512, 4, 8, 2, 1),
+        ] {
+            let end = start + rows;
+            let groups = end / group;
+            let sizes = AttentionSizes {
+                heads,
+                key_heads,
+                width,
+                scale: 0.125,
+            };
+            let stride = heads * width;
+            let parts = sizes.part_values(keep, group).unwrap();
+            let list = PositionList::new(&gpu.device, keep, group).unwrap();
+            let one = PositionList::new(&gpu.device, keep, group).unwrap();
+            let length = list.length;
+            let keys = history(
+                &gpu,
+                format,
+                &random.grid(end * key_heads * width, 0.0078125),
+            );
+            let values = history(
+                &gpu,
+                format,
+                &random.grid(end * key_heads * width, 0.015625),
+            );
+            let past = |positions| History {
+                keys: &keys,
+                values: &values,
+                positions,
+            };
+            let projected = gpu.buffer(&random.grid(rows * 2 * stride, 0.015625));
+            let layout = HeadLayout {
+                row_stride: 2 * stride,
+                ..HeadLayout::row(heads, 2 * width)
+            };
+            let pairs = (width / 2).min(32);
+            let turns = rotation(random, rows * pairs);
+            let weights = gpu.buffer(&random.grid(width, 0.00390625));
+            let norm = HeadNorm::new(&weights, width, 1e-6).unwrap();
+
+            // The new group at 2,052 wins outright. Every earlier group ties.
+            let mut index = random.grid(4 * groups, 0.03125);
+            let mut raw = random.grid(8 * rows, 0.25);
+            if start == 2044 {
+                raw.fill(1.0);
+                index.fill(0.0);
+                index[512 * 4] = 1.0;
+            }
+            let index = history(&gpu, format, &index);
+            let visible = |count| IndexKeys {
+                keys: &index,
+                count,
+                width: 4,
+            };
+            let query = gpu.buffer(&raw);
+            let earlier = (rows - 1) * length;
+            let words = rows * parts.max(groups);
+            let at = |buffer, n: usize| At {
+                buffer,
+                offset: (4 * n) as u64,
+            };
+            let q = 4;
+            let l = q + rows * stride + 4;
+            let w = (l + earlier).next_multiple_of(4) + 4;
+            let b = gpu.buffer(&vec![SENTINEL; w + words + 4]);
+            let (queries, lists, work) = (at(&b, q), at(&b, l), at(&b, w));
+            let batch = a.batch(&list, rows, end, lists).unwrap();
+            let output = gpu.buffer(&vec![SENTINEL; rows * stride + 8]);
+            let mut result = Ok(());
+            gpu.run(|enc| {
+                result = batch
+                    .encode_scores(enc, (&query).into(), 2, visible(groups), 0.5, work)
+                    .and_then(|()| batch.encode_choice(enc, work));
+            });
+            result.unwrap();
+            let scored = floats(&b);
+            let mut result = Ok(());
+            gpu.run(|enc| {
+                result = batch
+                    .encode_heads(enc, &norm, (&projected).into(), layout, &turns, queries)
+                    .and_then(|()| {
+                        batch.encode_attention(enc, sizes, past(end), queries, work, at(&output, 4))
+                    });
+            });
+            result.unwrap();
+            let after = floats(&b);
+            let got = floats(&output);
+            for data in [&scored, &after] {
+                for guard in [0..q, l - 4..l, l + earlier..w, w + words..data.len()] {
+                    assert!(data[guard].iter().all(|&x| x == SENTINEL));
+                }
+            }
+            assert!(scored[w + rows * groups..].iter().all(|&x| x == SENTINEL));
+            assert_eq!(&got[..4], &[SENTINEL; 4]);
+            assert_eq!(&got[got.len() - 4..], &[SENTINEL; 4]);
+            let mut all = bits(&after[l..l + earlier]);
+            assert_eq!(all, bits(&scored[l..l + earlier]));
+            all.extend(bits(&floats(&list.buffer)));
+            for row in 0..rows {
+                let n = start + row + 1;
+                let full = n / group;
+                let context = format!("{format:?} {start}+{rows} row {row}");
+                let raw = gpu.buffer(&raw[8 * row..8 * (row + 1)]);
+                let scores = gpu.buffer(&vec![SENTINEL; groups]);
+                let vectors = Vectors::new(&gpu, &vec![0.0; stride], parts);
+                let buffers = vectors.buffers();
+                let mut result = Ok(());
+                let input = at(&projected, row * 2 * stride);
+                let rotation = &turns[row * pairs..(row + 1) * pairs];
+                let run = |enc: &ComputeCommandEncoderRef| {
+                    if full > keep {
+                        a.encode_scores(enc, &raw, 2, visible(full), 0.5, &scores)?;
+                    }
+                    a.encode_choice(enc, &scores, n, &one)?;
+                    a.encode_heads(enc, &norm, input, layout, rotation, buffers.queries)?;
+                    a.encode_attention(enc, sizes, past(n), &one, buffers)
+                };
+                gpu.run(|enc| result = run(enc));
+                result.unwrap();
+                let expected = floats(&scores);
+                let from = w + row * groups;
+                assert_eq!(
+                    bits(&scored[from..from + groups]),
+                    bits(&expected),
+                    "{context}"
+                );
+                let positions = reference_choice(&expected, n, keep, group);
+                check_positions(&one, &positions, &context);
+                let blocks = end.min(length).div_ceil(TASK_ENTRIES);
+                let live = positions.len().div_ceil(TASK_ENTRIES);
+                let span = TASK_HEADS * (width + 2);
+                let chunks = sizes.key_heads * sizes.chunks();
+                for chunk in 0..chunks {
+                    let base = w + (row * chunks + chunk) * blocks * span;
+                    let unused = base + live * span..base + blocks * span;
+                    assert_eq!(
+                        bits(&after[unused.clone()]),
+                        bits(&scored[unused]),
+                        "{context}"
+                    );
+                }
+                if n == 2051 {
+                    assert!(positions.iter().copied().eq(0..2051));
+                } else if n == 2052 {
+                    assert!(positions.iter().copied().eq((0..2044).chain(2048..2052)));
+                }
+                assert_eq!(
+                    &all[row * length..(row + 1) * length],
+                    bits(&floats(&one.buffer)),
+                    "{context}"
+                );
+                let from = q + row * stride;
+                assert_eq!(
+                    bits(&after[from..from + stride]),
+                    bits(&floats(&vectors.queries)[4..]),
+                    "{context}"
+                );
+                let from = 4 + row * stride;
+                assert_eq!(
+                    bits(&got[from..from + stride]),
+                    bits(&vectors.output()),
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_batch_checks_every_row_before_dispatch() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let a = kernels(&gpu, HistoryFormat::F32);
+    let list = PositionList::new(&gpu.device, 2, 4).unwrap();
+    let words = |n| gpu.buffer(&vec![SENTINEL; n]);
+    let at = |buffer, offset| At { buffer, offset };
+    let lists = words(22);
+    for (rows, end, earlier) in [
+        (0, 12, at(&lists, 0)),
+        (3, 2, at(&lists, 0)),
+        (3, 12, at(&lists, 4)),
+        (3, 12, at(&lists, 2)),
+        (3, 12, at(&lists, u64::MAX - 3)),
+        (3, usize::MAX, at(&lists, 0)),
+        (2, 12, at(&list.buffer, 0)),
+    ] {
+        assert!(a.batch(&list, rows, end, earlier).is_err());
+    }
+    let input = words(1024);
+    assert!(a.batch(&list, 17, 20, (&input).into()).is_err());
+    let batch = a.batch(&list, 3, 12, (&lists).into()).unwrap();
+    let sizes = AttentionSizes {
+        heads: 1,
+        key_heads: 1,
+        width: 4,
+        scale: 0.5,
+    };
+    let index = |count| IndexKeys {
+        keys: &input,
+        count,
+        width: 4,
+    };
+    let past = |positions| History {
+        keys: &input,
+        values: &input,
+        positions,
+    };
+    let (q, out, parts) = (
+        words(12),
+        words(12),
+        words(3 * sizes.part_values(2, 4).unwrap()),
+    );
+    let (scores, raw) = (words(9), words(20));
+    let norm = HeadNorm::new(&input, 4, 1e-6).unwrap();
+    let wide = HeadNorm::new(&input, 258, 1e-6).unwrap();
+    let big = words(1024);
+    let layout = HeadLayout {
+        row_stride: 8,
+        ..HeadLayout::row(1, 4)
+    };
+    let large = HeadLayout {
+        row_stride: 258,
+        ..HeadLayout::row(1, 258)
+    };
+    let turns = [[1.0, 0.0]; 6];
+    let (query, saved, tmp, output) = (at(&q, 0), at(&scores, 0), at(&parts, 0), at(&out, 0));
+
+    // Invalid commands must never run, even if a check is removed.
+    let queue = gpu.device.new_command_queue();
+    let command = queue.new_command_buffer();
+    let enc = command.new_compute_command_encoder();
+    let heads = |x, l, r: &[[f32; 2]], y| batch.encode_heads(enc, &norm, x, l, r, y);
+    let score = |x, n, y| batch.encode_scores(enc, x, 1, index(n), 0.5, y);
+    let attend = |n, x, t, y| batch.encode_attention(enc, sizes, past(n), x, t, y);
+    let checks = [
+        ("heads", true, heads(at(&raw, 0), layout, &turns, query)),
+        (
+            "mean",
+            false,
+            heads(at(&raw, 0), HeadLayout { rows: 2, ..layout }, &turns, query),
+        ),
+        ("input", false, heads(at(&raw, 4), layout, &turns, query)),
+        (
+            "output",
+            false,
+            heads(at(&raw, 0), layout, &turns, at(&q, 4)),
+        ),
+        (
+            "alias",
+            false,
+            heads(at(&input, 0), layout, &turns, at(&input, 64)),
+        ),
+        (
+            "turns",
+            false,
+            heads(at(&raw, 0), layout, &turns[..5], query),
+        ),
+        (
+            "split",
+            false,
+            batch.encode_heads(
+                enc,
+                &wide,
+                at(&input, 0),
+                large,
+                &[[1.0, 0.0]; 387],
+                at(&big, 0),
+            ),
+        ),
+        ("score", true, score(query, 3, saved)),
+        ("groups", false, score(query, 2, saved)),
+        ("alignment", false, score(at(&input, 4), 3, saved)),
+        ("query", false, score(at(&q, 16), 3, saved)),
+        ("scores", false, score(query, 3, at(&scores, 4))),
+        ("score alias", false, score(at(&big, 0), 3, at(&big, 40))),
+        ("choice", true, batch.encode_choice(enc, saved)),
+        (
+            "few scores",
+            false,
+            batch.encode_choice(enc, at(&scores, 4)),
+        ),
+        ("earlier", false, batch.encode_choice(enc, at(&lists, 0))),
+        ("attention", true, attend(12, query, tmp, output)),
+        ("prefix", false, attend(11, query, tmp, output)),
+        ("short queries", false, attend(12, at(&q, 16), tmp, output)),
+        (
+            "short parts",
+            false,
+            attend(12, query, at(&parts, 16), output),
+        ),
+        ("short output", false, attend(12, query, tmp, at(&out, 16))),
+        (
+            "parts alignment",
+            false,
+            attend(12, query, at(&big, 4), output),
+        ),
+        ("lists", false, attend(12, query, tmp, at(&lists, 32))),
+        (
+            "overlap",
+            false,
+            attend(12, at(&big, 0), at(&big, 32), output),
+        ),
+    ];
+    enc.end_encoding();
+    for (name, wanted, got) in checks {
+        assert_eq!(got.is_ok(), wanted, "{name}: {got:?}");
+    }
+}
+
+/// A stale position may be in the buffer and still be in the future for this row.
+#[test]
+fn later_keys_are_invisible_even_if_listed() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
+        return;
+    };
+    let a = kernels(&gpu, HistoryFormat::F32);
+    let list = PositionList::new(&gpu.device, 1, 1).unwrap();
+    let earlier = gpu.buffer(&[1u32]);
+    let keys = gpu.buffer(&[0.0f32; 8]);
+    let values = gpu.buffer(&[1.0f32; 8]);
+    let past = History {
+        keys: &keys,
+        values: &values,
+        positions: 2,
+    };
+    let scores = gpu.buffer(&[0.0f32, 1.0]);
+    let sizes = AttentionSizes {
+        heads: 1,
+        key_heads: 1,
+        width: 4,
+        scale: 0.5,
+    };
+    let v = Vectors::new(&gpu, &[1.0; 8], 2 * sizes.part_values(1, 1).unwrap());
+    let b = v.buffers();
+    let batch = a.batch(&list, 2, 2, (&earlier).into()).unwrap();
+    let mut result = Ok(());
+    gpu.run(|enc| {
+        result = a.encode_choice(enc, &scores, 2, &list).and_then(|()| {
+            batch.encode_attention(enc, sizes, past, b.queries, b.parts.into(), b.output)
+        });
+    });
+    result.unwrap();
+    assert_eq!(v.output(), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+}
