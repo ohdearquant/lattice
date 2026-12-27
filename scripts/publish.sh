@@ -109,18 +109,14 @@ publish_crate lattice-fann
 
 echo "--- Tier 2: tokenizer, grammar, weights, metal-runtime and model-io (depend on inference-core) ---"
 publish_crate lattice-tokenizer
-# lattice-grammar's tests depend on the lattice-tokenizer release just uploaded.
+publish_crate lattice-weights
+# The tests of lattice-grammar and lattice-metal-runtime depend on the lattice-tokenizer
+# and lattice-weights releases just uploaded.
 if [ -z "$FLAG" ]; then
     echo "Waiting for crates.io indexing..."
     sleep 30
 fi
 publish_crate lattice-grammar
-publish_crate lattice-weights
-# lattice-metal-runtime's tests depend on the lattice-weights release just uploaded.
-if [ -z "$FLAG" ]; then
-    echo "Waiting for crates.io indexing..."
-    sleep 30
-fi
 publish_crate lattice-metal-runtime
 publish_crate lattice-model-io
 
