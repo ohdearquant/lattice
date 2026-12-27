@@ -80,3 +80,35 @@ kernel void gemv_q4(
     y[row] = sum.x;
     if (pair) { y[row + 1u] = sum.y; }
 }
+
+// y = weights * x for rows of at most Q4_BLOCKS_PER_SIMDGROUP blocks. One simdgroup covers such a
+// row, so each of the four computes two rows of its own.
+// Dispatch: threadgroups=(ceil(rows / 8), 1, 1), threads=(128, 1, 1).
+kernel void gemv_q4_narrow(
+    device const float*     x        [[buffer(0)]],
+    device const uchar*     weights  [[buffer(1)]],
+    device float*           y        [[buffer(2)]],
+    constant GemvQ4Params&  p        [[buffer(3)]],
+    uint group     [[threadgroup_position_in_grid]],
+    uint lane      [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = (group * Q4_SIMDGROUPS + simdgroup) * 2u;
+    if (row >= p.rows) { return; }
+    const bool pair = row + 1u < p.rows;
+    const uint blocks = p.columns / Q4_BLOCK_WEIGHTS;
+    const uint row_bytes = blocks * Q4_BLOCK_BYTES;
+    const uint part = lane % 4u;
+    const uint b = lane / 4u;
+    float2 sum = 0.0f;
+    if (b < blocks) {
+        const Q4Input input = q4_input(x + b * Q4_BLOCK_WEIGHTS + part * 8u);
+        device const uchar* block = weights + ulong(row) * row_bytes + b * Q4_BLOCK_BYTES;
+        sum.x += q4_dot(block, part, input);
+        if (pair) { sum.y += q4_dot(block + row_bytes, part, input); }
+    }
+    sum = simd_sum(sum);
+    if (lane != 0u) { return; }
+    y[row] = sum.x;
+    if (pair) { y[row + 1u] = sum.y; }
+}
