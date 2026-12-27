@@ -391,8 +391,8 @@ fn initial_limit_reuses_state_and_same_limit_copy_resets_cache() {
     assert_eq!(Arc::as_ptr(&loaded.inner), state);
     assert_eq!(loaded.tokenize("a a").input_ids, [2, 5, 3]);
     let copy = loaded.with_max_seq_len(3);
-    assert!(loaded.inner.cache.get(&"a".to_owned()).is_some());
-    assert!(copy.inner.cache.get(&"a".to_owned()).is_none());
+    assert!(loaded.inner.cache.get_borrowed("a").is_some());
+    assert!(copy.inner.cache.get_borrowed("a").is_none());
     assert_eq!(copy.inner.cache.capacity(), 3);
 }
 
@@ -408,14 +408,14 @@ fn wordpiece_over_limit_words_do_not_enter_cache() {
     ] {
         let input = tokenizer.tokenize(word);
         assert_eq!(&input.input_ids[..input.real_length], expected.as_slice());
-        assert!(tokenizer.inner.cache.get(&word.to_string()).is_some());
+        assert!(tokenizer.inner.cache.get_borrowed(word).is_some());
         let cached = tokenizer.tokenize(word);
         assert_eq!(&cached.input_ids[..cached.real_length], expected.as_slice());
     }
     for word in ["aaaa", "яяяя"] {
         let input = tokenizer.tokenize(word);
         assert_eq!(&input.input_ids[..input.real_length], &[2, 1, 3]);
-        assert!(tokenizer.inner.cache.get(&word.to_string()).is_none());
+        assert!(tokenizer.inner.cache.get_borrowed(word).is_none());
     }
 }
 
@@ -423,8 +423,8 @@ fn wordpiece_over_limit_words_do_not_enter_cache() {
 fn wordpiece_over_limit_skips_existing_cache_entry_but_short_words_use_it() {
     let json = r###"{"model":{"type":"WordPiece","max_input_chars_per_word":3,"vocab":{"[PAD]":0,"[UNK]":1,"[CLS]":2,"[SEP]":3,"[MASK]":4,"a":5,"##a":6}}}"###;
     let tokenizer = WordPieceTokenizer::from_tokenizer_json_str(json).unwrap();
-    tokenizer.inner.cache.insert("aaaa".to_owned(), vec![5]);
-    tokenizer.inner.cache.insert("aa".to_owned(), vec![5]);
+    tokenizer.inner.cache.insert("aaaa".into(), vec![5]);
+    tokenizer.inner.cache.insert("aa".into(), vec![5]);
     let over = tokenizer.tokenize("aaaa");
     assert_eq!(&over.input_ids[..over.real_length], &[2, 1, 3]);
     let short = tokenizer.tokenize("aa");
@@ -437,7 +437,7 @@ fn wordpiece_zero_limit_never_caches_nonempty_words() {
     let tokenizer = WordPieceTokenizer::from_tokenizer_json_str(json).unwrap();
     let input = tokenizer.tokenize("a");
     assert_eq!(&input.input_ids[..input.real_length], &[2, 1, 3]);
-    assert!(tokenizer.inner.cache.get(&"a".to_string()).is_none());
+    assert!(tokenizer.inner.cache.get_borrowed("a").is_none());
 }
 
 #[test]
