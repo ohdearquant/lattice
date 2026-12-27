@@ -5,6 +5,7 @@ use lattice_metal_runtime::attention::{ChosenAttention, HistoryFormat};
 use lattice_metal_runtime::conv::ConvKernel;
 use lattice_metal_runtime::dense::{GemmBf16, GemvDense};
 use lattice_metal_runtime::experts::{ExpertKernels, GroupedExperts};
+use lattice_metal_runtime::half::HalfGemmQ4;
 use lattice_metal_runtime::norm::GroupNormKernel;
 use lattice_metal_runtime::q4::{GemmQ4, GemvQ4};
 use lattice_metal_runtime::{
@@ -45,6 +46,8 @@ const GROUPED: &str = concat_msl!(SOURCE, msl::GEMM, msl::GROUPED_EXPERTS);
 
 pub(super) struct Products {
     pub(super) q4: GemmQ4,
+    /// Takes the place of `q4` where the GPU has matrix units.
+    pub(super) half: Option<HalfGemmQ4>,
     pub(super) dense: GemmBf16,
     pub(super) experts: GroupedExperts,
 }
@@ -104,6 +107,7 @@ impl Kernels {
             products: if grouped {
                 Some(Products {
                     q4: GemmQ4::new(device, library, runtime)?,
+                    half: HalfGemmQ4::new(device, runtime)?,
                     dense: GemmBf16::new(device, library, runtime)?,
                     experts: GroupedExperts::new(device, library, runtime)?,
                 })
@@ -127,6 +131,12 @@ impl Kernels {
             ngram_gate: simd_pipeline(device, library, "qwen4_ngram_gate", SIMD_LANES, runtime)?,
             ngram_add: element("qwen4_ngram_add")?,
         })
+    }
+
+    /// Whether prompts round the factors of their 4-bit products to half precision.
+    pub(super) fn round(&self) -> bool {
+        let products = self.products.as_ref();
+        products.is_some_and(|products| products.half.is_some())
     }
 
     pub(super) fn copy(

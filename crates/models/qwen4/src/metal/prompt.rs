@@ -26,7 +26,7 @@ impl Prompt {
         }
         Ok(Self {
             capacity,
-            streams: Streams::new(device, &decoder.config, capacity)?,
+            streams: Streams::new(device, &decoder.config, capacity, decoder.kernels.round())?,
             records,
         })
     }

@@ -32,6 +32,10 @@ pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
 /// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
 pub const GEMM: &str = include_str!("../shaders/gemm.metal");
 
+/// Grouped Q4 products on half-precision factors. Compile it alone. Requires Metal 4, and gains
+/// from the matrix units of Apple10 and later.
+pub const GEMM_HALF: &str = include_str!("../shaders/gemm_half.metal");
+
 /// A convolution over the latest tokens, each channel on its own.
 pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
 

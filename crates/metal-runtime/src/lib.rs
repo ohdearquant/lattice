@@ -24,6 +24,8 @@ pub mod dense;
 pub mod experts;
 #[cfg(feature = "metal-gpu")]
 mod gemm;
+#[cfg(feature = "metal-gpu")]
+pub mod half;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
 /// This module is hidden from generated documentation and is not a supported

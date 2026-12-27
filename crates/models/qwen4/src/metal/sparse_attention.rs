@@ -477,7 +477,7 @@ mod tests {
             let words =
                 |b: &Buffer, n| read(b, n).into_iter().map(f32::to_bits).collect::<Vec<_>>();
             let run = |chunks: &[usize], capacity: usize| {
-                let streams = Streams::new(&device, &d.config, capacity).unwrap();
+                let streams = Streams::new(&device, &d.config, capacity, false).unwrap();
                 let mut lists = Vec::new();
                 let state = a.state(&device, N, format).unwrap();
                 let mut b = 0;

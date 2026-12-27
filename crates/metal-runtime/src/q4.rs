@@ -161,6 +161,16 @@ impl Q4Matrix {
             },
         })
     }
+
+    /// Where the blocks lie, how many bytes they take, and the rows and columns.
+    pub(crate) fn stored(&self) -> Result<(At<'_>, u64, [usize; 2]), InferenceError> {
+        let sizes = [self.size.rows as usize, self.size.columns as usize];
+        let place = At {
+            buffer: &self.buffer,
+            offset: self.offset,
+        };
+        Ok((place, q4_matrix_bytes(sizes[0], sizes[1])?, sizes))
+    }
 }
 
 /// Columns that one simdgroup covers: 8 blocks. The kernel for narrow matrices takes no more.
@@ -276,16 +286,11 @@ impl GemmQ4 {
         output: impl Into<At<'a>>,
         group: crate::GemmGroup,
     ) -> Result<(), InferenceError> {
-        let rows = matrix.size.rows as usize;
-        let columns = matrix.size.columns as usize;
-        let bytes = q4_matrix_bytes(rows, columns)?;
+        let (weights, bytes, [rows, columns]) = matrix.stored()?;
         self.0.encode(
             enc,
             group.plan(rows, columns)?,
-            At {
-                buffer: &matrix.buffer,
-                offset: matrix.offset,
-            },
+            weights,
             bytes,
             input.into(),
             output.into(),
