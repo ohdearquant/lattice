@@ -5,8 +5,8 @@
 //! performs Viterbi decoding with optional byte fallback.
 
 use crate::common::{
-    JsonValue, ThreadSafeLruCache, TokenizedInput, Tokenizer, json_path, pad_ids,
-    parse_added_tokens, parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
+    JsonValue, TokenCache, TokenizedInput, Tokenizer, json_path, pad_ids, parse_added_tokens,
+    parse_post_processor_flags, parse_typed_json, push_eos_preserving_limit,
 };
 use lattice_inference_core::InferenceError;
 use std::collections::HashMap;
@@ -84,7 +84,7 @@ struct SentencePieceInner {
     byte_fallback_ids: Vec<Option<u32>>,
     added_tokens: HashMap<String, u32>,
     added_tokens_sorted: Vec<String>,
-    cache: ThreadSafeLruCache<String, Vec<u32>>,
+    cache: TokenCache,
 }
 
 /// **Unstable**: SentencePiece unigram tokenizer; protobuf parsing and Viterbi internals evolving.
@@ -444,7 +444,7 @@ impl SentencePieceTokenizer {
             byte_fallback_ids,
             added_tokens: model.added_tokens,
             added_tokens_sorted,
-            cache: ThreadSafeLruCache::new(cache_capacity),
+            cache: TokenCache::new(cache_capacity),
         };
 
         Ok(Self {
@@ -661,13 +661,15 @@ impl SentencePieceTokenizer {
             return;
         }
 
-        if let Some(cached) = self.inner.cache.get(&normalized) {
+        if let Some(cached) = self.inner.cache.get_borrowed(normalized.as_str()) {
             ids.extend(cached.iter().copied());
             return;
         }
 
         let segment_ids = self.viterbi_encode(&normalized);
-        self.inner.cache.insert(normalized, segment_ids.clone());
+        self.inner
+            .cache
+            .insert(normalized.into(), segment_ids.clone());
         ids.extend(segment_ids);
     }
 

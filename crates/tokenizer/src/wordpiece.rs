@@ -8,7 +8,7 @@
 pub use crate::common::{TokenizedInput, Tokenizer};
 
 use crate::common::{
-    JsonValue, ThreadSafeLruCache, invert_vocab, json_object_to_vocab, json_path, pad_ids,
+    JsonValue, TokenCache, invert_vocab, json_object_to_vocab, json_path, pad_ids,
     pad_ids_with_token_types, parse_added_tokens, parse_typed_json,
 };
 use lattice_inference_core::InferenceError;
@@ -49,7 +49,7 @@ struct WordPieceInner {
     max_seq_len: usize,
     max_input_chars_per_word: usize,
     continuing_subword_prefix: String,
-    cache: ThreadSafeLruCache<String, Vec<u32>>,
+    cache: TokenCache,
 }
 
 /// **Unstable**: double-array trie for O(text-length) WordPiece lookup; DAT construction algorithm may change.
@@ -497,7 +497,7 @@ impl WordPieceTokenizer {
             max_seq_len,
             max_input_chars_per_word,
             continuing_subword_prefix: continuing_subword_prefix.to_owned(),
-            cache: ThreadSafeLruCache::new(cache_capacity),
+            cache: TokenCache::new(cache_capacity),
         };
 
         Ok(Self {
@@ -631,7 +631,7 @@ impl WordPieceTokenizer {
                 out.push(self.inner.unk_id);
                 continue;
             }
-            if let Some(cached) = self.inner.cache.get(word) {
+            if let Some(cached) = self.inner.cache.get_borrowed(word.as_str()) {
                 out.extend(cached.iter().copied());
                 continue;
             }
@@ -639,7 +639,7 @@ impl WordPieceTokenizer {
             self.wordpiece_tokenize_word_into(word, &mut scratch.piece_ids);
             self.inner
                 .cache
-                .insert(word.clone(), scratch.piece_ids.clone());
+                .insert(word.as_str().into(), scratch.piece_ids.clone());
             out.extend(scratch.piece_ids.iter().copied());
         }
     }

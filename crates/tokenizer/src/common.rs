@@ -1375,6 +1375,9 @@ fn resolve_template_token_id(special_tokens: Option<&JsonValue>, name: &str) -> 
     ids.first()?.as_u64().and_then(|v| u32::try_from(v).ok())
 }
 
+// A long text can appear in many pending LRU records. Keep only one copy per live key.
+pub(crate) type TokenCache = ThreadSafeLruCache<Arc<str>, Vec<u32>>;
+
 /// **Unstable**: internal LRU cache used by tokenizer implementations;
 /// not part of the public embedding API.
 ///
@@ -1428,18 +1431,27 @@ where
 
     /// **Unstable**: get a cached value by key.
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
+        self.get_borrowed(key)
+    }
+
+    pub(crate) fn get_borrowed<Q: ?Sized + Hash + Eq>(&self, key: &Q) -> Option<Arc<V>>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         if self.capacity == 0 {
             return None;
         }
 
         let mut state = self.state.lock().ok()?;
-        let value = state.map.get(key)?.value.clone();
+        let (stored, entry) = state.map.get_key_value(key)?;
+        let queued = stored.clone();
+        let value = entry.value.clone();
         state.clock = state.clock.wrapping_add(1);
         let stamp = state.clock;
         if let Some(entry) = state.map.get_mut(key) {
             entry.stamp = stamp;
         }
-        state.order.push_back((key.clone(), stamp));
+        state.order.push_back((queued, stamp));
         Self::evict_if_needed(self.capacity, &mut state);
         Some(value)
     }
@@ -1460,13 +1472,8 @@ where
         if let Ok(mut state) = self.state.lock() {
             state.clock = state.clock.wrapping_add(1);
             let stamp = state.clock;
-            state.map.insert(
-                key.clone(),
-                LruEntry {
-                    stamp,
-                    value: value.clone(),
-                },
-            );
+            let entry = state.map.entry(key).insert_entry(LruEntry { stamp, value });
+            let key = entry.key().clone();
             state.order.push_back((key, stamp));
             Self::evict_if_needed(self.capacity, &mut state);
         }
