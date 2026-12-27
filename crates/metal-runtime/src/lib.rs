@@ -15,6 +15,8 @@ use lattice_inference_core::InferenceError;
 #[cfg(feature = "metal-gpu")]
 pub mod attention;
 #[cfg(feature = "metal-gpu")]
+pub mod context;
+#[cfg(feature = "metal-gpu")]
 pub mod conv;
 #[cfg(feature = "metal-gpu")]
 pub mod dense;

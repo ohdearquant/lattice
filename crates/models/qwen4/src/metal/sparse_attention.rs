@@ -9,10 +9,10 @@ use lattice_metal_runtime::attention::{
     AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, IndexKeys, MAX_PAIRS,
     MAX_QUERIES, PositionList,
 };
+use lattice_metal_runtime::context::floats;
 use metal::{Buffer, Device};
 
 use super::Pass;
-use super::context::floats;
 use super::kernels::Rows;
 use super::weights::{Loader, Projection};
 use crate::config::{Qwen4TextConfig, SparseAttentionConfig};
@@ -447,8 +447,8 @@ impl SparseAttention {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{device, load, reference, spread};
-    use super::super::{Mixer, Streams, read, write_at};
+    use super::super::tests::{device, load, read, reference, spread, write_at};
+    use super::super::{Mixer, Streams};
     use super::*;
     use lattice_metal_runtime::measurement::gpu_test_lock;
 

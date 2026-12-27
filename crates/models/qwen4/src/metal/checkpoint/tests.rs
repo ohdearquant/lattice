@@ -1,6 +1,6 @@
 use lattice_metal_runtime::measurement::gpu_test_lock;
 
-use super::super::tests::{device, load, reference, same};
+use super::super::tests::{device, load, read, reference, same};
 use super::*;
 
 fn scores(values: &[f32]) -> Vec<u32> {

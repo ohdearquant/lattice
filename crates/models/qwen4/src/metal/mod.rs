@@ -8,7 +8,6 @@
 //! weights come from a [`MetalWeights`].
 
 mod checkpoint;
-mod context;
 mod kernels;
 mod linear_attention;
 mod moe;
@@ -25,6 +24,7 @@ use std::sync::Arc;
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::attention::{MAX_HEAD_WIDTH, MAX_PAIRS};
+use lattice_metal_runtime::context::{self, Context, floats};
 use lattice_metal_runtime::q4::{Q4_BLOCK_BYTES, Q4_BLOCK_WEIGHTS, Q4Matrix};
 use lattice_weights::q4_weights::dequantize_row_q4_0;
 use metal::{Buffer, ComputeCommandEncoderRef, Device};
@@ -33,7 +33,6 @@ pub use lattice_metal_runtime::attention::HistoryFormat;
 
 pub use self::weights::MetalWeights;
 
-use self::context::{Context, floats, invalid, read, write_at};
 use self::kernels::{Kernels, MAX_LINEAR_WIDTH};
 use self::linear_attention::{LinearAttention, LinearState};
 use self::moe::Moe;
@@ -45,6 +44,10 @@ use self::weights::{Loader, Projection};
 use crate::config::{MixerKind, Qwen4TextConfig};
 use crate::cpu::{DecoderStep, LayerChoices, NgramRows, StepInput, check_token};
 use crate::tensors::DECODER;
+
+fn invalid(message: String) -> InferenceError {
+    InferenceError::InvalidInput(message)
+}
 
 /// What a token is run for.
 #[derive(Clone, Copy, PartialEq, Eq)]

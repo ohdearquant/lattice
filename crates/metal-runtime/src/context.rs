@@ -1,27 +1,30 @@
-//! The device, its queue and the buffers of a decoder.
+//! Command submission for a decoder that waits for every step, and the f32 buffers it shares with
+//! the CPU.
 
 use lattice_inference_core::InferenceError;
-use lattice_metal_runtime::{BufferPolicy, ZeroLengthPolicy, allocate};
 use metal::{
     BlitCommandEncoderRef, Buffer, CommandBuffer, CommandBufferRef, CommandQueue, CommandQueueRef,
     ComputeCommandEncoderRef, Device, MTLCommandBufferStatus, NSRange, foreign_types,
 };
 use objc::runtime::Sel;
 
-pub(super) fn invalid(message: String) -> InferenceError {
-    InferenceError::InvalidInput(message)
-}
+use crate::q4::invalid;
+use crate::{BufferPolicy, ZeroLengthPolicy, allocate};
 
-pub(super) fn runtime(message: String) -> InferenceError {
+fn runtime(message: String) -> InferenceError {
     InferenceError::Inference(message)
 }
 
-/// Upper bound on the number of successive submissions of a block of inputs.
-pub(super) const COMMANDS: usize = 4;
+/// Most parts of one [`Context::run_parts`].
+pub const COMMANDS: usize = 4;
 
-/// A single queue orders access to the scratch buffers.
-pub(super) struct Context {
-    pub(super) device: Device,
+/// A device and its queues.
+///
+/// [`Self::run`] and [`Self::run_parts`] submit to one queue in order and return once the GPU is
+/// done, so successive calls can use the same scratch buffers.
+pub struct Context {
+    /// The device.
+    pub device: Device,
     queue: CommandQueue,
     /// For a command that shares no buffer with those of `queue` while both run.
     aside: CommandQueue,
@@ -57,11 +60,15 @@ fn command(queue: &CommandQueueRef) -> Result<&CommandBufferRef, InferenceError>
 
 /// A submitted command. The GPU is done with its buffers once this is gone.
 #[must_use]
-pub(super) struct Touch(CommandBuffer);
+pub struct Touch(CommandBuffer);
 
 impl Touch {
     /// Wait and refuse a command that failed.
-    pub(super) fn finish(self) -> Result<(), InferenceError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command did not complete.
+    pub fn finish(self) -> Result<(), InferenceError> {
         self.0.wait_until_completed();
         match self.0.status() {
             MTLCommandBufferStatus::Completed => Ok(()),
@@ -77,7 +84,12 @@ impl Drop for Touch {
 }
 
 impl Context {
-    pub(super) fn new(device: &Device) -> Result<Self, InferenceError> {
+    /// Create the queues.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device cannot create a queue.
+    pub fn new(device: &Device) -> Result<Self, InferenceError> {
         // SAFETY: newCommandQueue takes no arguments and returns a nullable owned MTLCommandQueue.
         // Nil is rejected before its ownership passes to the wrapper.
         let queue = || unsafe {
@@ -98,7 +110,11 @@ impl Context {
 
     /// Write zeros to the first four bytes of new buffers, without waiting. The commands of other
     /// calls run beside this one, so they must not use the buffers before it is over.
-    pub(super) fn touch(&self, buffers: &[Buffer]) -> Result<Touch, InferenceError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command or its encoder cannot be created.
+    pub fn touch(&self, buffers: &[Buffer]) -> Result<Touch, InferenceError> {
         objc::rc::autoreleasepool(|| {
             let command = command(&self.aside)?;
             // SAFETY: blitCommandEncoder takes no arguments and returns a nullable, autoreleased
@@ -114,15 +130,26 @@ impl Context {
     }
 
     /// Encode into one compute encoder, submit it and wait. If `encode` fails, nothing is submitted.
-    pub(super) fn run(
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `encode`, or an error if the command cannot be created or fails.
+    pub fn run(
         &self,
         encode: impl FnOnce(&ComputeCommandEncoderRef) -> Result<(), InferenceError>,
     ) -> Result<(), InferenceError> {
         self.run_parts(std::iter::once(encode), &mut false, |enc, f| f(enc))
     }
 
-    /// Always drain the queue, including when a later encoder refuses a buffer.
-    pub(super) fn run_parts<T>(
+    /// Encode one to [`COMMANDS`] parts, each into a command of its own that is submitted before
+    /// the next part is encoded, and wait for all of them. `submitted` becomes true with the first
+    /// one. Always drain the queue, including when a later encoder refuses a buffer.
+    ///
+    /// # Errors
+    ///
+    /// Refuses any other number of parts. Returns the first error of `encode`, after which no
+    /// further part is encoded, or an error if a command cannot be created or fails.
+    pub fn run_parts<T>(
         &self,
         parts: impl ExactSizeIterator<Item = T>,
         submitted: &mut bool,
@@ -166,11 +193,11 @@ impl Context {
 }
 
 /// A shared buffer with room for the product of `sizes` f32 values.
-pub(super) fn floats(
-    device: &Device,
-    label: &str,
-    sizes: &[usize],
-) -> Result<Buffer, InferenceError> {
+///
+/// # Errors
+///
+/// Returns an error if the size overflows or the device cannot allocate the buffer.
+pub fn floats(device: &Device, label: &str, sizes: &[usize]) -> Result<Buffer, InferenceError> {
     let count = sizes
         .iter()
         .try_fold(1usize, |product, &size| product.checked_mul(size))
@@ -183,12 +210,21 @@ pub(super) fn floats(
     allocate(device, count, label, policy)
 }
 
-/// Copy `values` at an offset in floats into a buffer from [`floats`]. No submitted command may use it.
-pub(super) fn write_at(buffer: &Buffer, offset: usize, values: &[f32]) {
+/// Copy `values` into a buffer from [`floats`], `offset` values after its start.
+///
+/// # Panics
+///
+/// Panics if the values do not fit.
+///
+/// # Safety
+///
+/// `buffer` must be in shared memory, `values` must lie outside it, and no submitted command or
+/// other thread may use it during the call.
+pub unsafe fn write_at(buffer: &Buffer, offset: usize, values: &[f32]) {
     let capacity = buffer.length() as usize / size_of::<f32>();
     assert!(offset <= capacity && values.len() <= capacity - offset);
-    // SAFETY: the checked range lies in shared memory, distinct from the CPU input,
-    // and no submitted command is using it.
+    // SAFETY: the checked range lies in shared memory. The caller passes values from outside it
+    // and keeps every other user away.
     unsafe {
         std::ptr::copy_nonoverlapping(
             values.as_ptr(),
@@ -198,50 +234,34 @@ pub(super) fn write_at(buffer: &Buffer, offset: usize, values: &[f32]) {
     }
 }
 
-/// The first `count` values of a buffer from [`floats`], once the command that writes them is done.
-pub(super) fn read(buffer: &Buffer, count: usize) -> Vec<f32> {
-    assert!((count * size_of::<f32>()) as u64 <= buffer.length());
-    // SAFETY: the buffer is shared memory that holds the values, and no command uses it.
+/// The first `count` values of a buffer from [`floats`].
+///
+/// # Panics
+///
+/// Panics if the buffer is shorter.
+///
+/// # Safety
+///
+/// `buffer` must be in shared memory, and no submitted command or other thread may write it during
+/// the call.
+pub unsafe fn read(buffer: &Buffer, count: usize) -> Vec<f32> {
+    assert!(count <= buffer.length() as usize / size_of::<f32>());
+    // SAFETY: the values lie in shared memory, and the caller keeps every writer away.
     unsafe { std::slice::from_raw_parts(buffer.contents().cast::<f32>(), count) }.to_vec()
 }
 
-/// Fill a buffer from [`floats`] with zeros. No submitted command may use it.
-pub(super) fn clear(buffer: &Buffer) {
-    // SAFETY: the buffer is shared memory of this length, and no command uses it.
+/// Fill a buffer from [`floats`] with zeros.
+///
+/// # Safety
+///
+/// `buffer` must be in shared memory, and no submitted command or other thread may use it during
+/// the call.
+pub unsafe fn clear(buffer: &Buffer) {
+    // SAFETY: the buffer is shared memory of this length, and the caller keeps every user away.
     unsafe {
         std::ptr::write_bytes(buffer.contents().cast::<u8>(), 0, buffer.length() as usize);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use lattice_metal_runtime::measurement::gpu_test_lock;
-
-    use super::super::tests::device;
-    use super::*;
-
-    #[test]
-    fn a_touch_writes_four_bytes_and_is_over_when_it_is_gone() {
-        let Some(device) = device() else { return };
-        let _gpu = gpu_test_lock();
-        let context = Context::new(&device).unwrap();
-        for finish in [false, true] {
-            let new = |_| floats(&device, "touched", &[1 << 18]).unwrap();
-            let buffers: Vec<_> = (0..64).map(new).collect();
-            for buffer in &buffers {
-                write_at(buffer, 0, &[1.0; 3]);
-            }
-            let touch = context.touch(&buffers).unwrap();
-            let command = touch.0.clone();
-            if finish {
-                touch.finish().unwrap();
-            } else {
-                drop(touch);
-            }
-            assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
-            for buffer in &buffers {
-                assert_eq!(read(buffer, 4), [0.0, 1.0, 1.0, 0.0]);
-            }
-        }
-    }
-}
+mod tests;

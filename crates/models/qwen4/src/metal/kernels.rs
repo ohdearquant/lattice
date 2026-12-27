@@ -15,7 +15,11 @@ use metal::{
     Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLGPUFamily, MTLSize,
 };
 
-use super::context::{invalid, runtime};
+use super::invalid;
+
+fn runtime(message: String) -> InferenceError {
+    InferenceError::Inference(message)
+}
 
 // Keep the private array extent and the grid in agreement.
 macro_rules! columns {
