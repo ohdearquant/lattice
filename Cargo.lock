@@ -1816,11 +1816,14 @@ dependencies = [
 name = "lattice-metal-runtime"
 version = "0.21.0"
 dependencies = [
+ "block",
  "bytemuck",
  "lattice-inference-core",
  "libc",
+ "memmap2",
  "metal 0.33.0",
  "objc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
