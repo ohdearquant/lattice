@@ -20,6 +20,8 @@ pub mod conv;
 pub mod dense;
 #[cfg(feature = "metal-gpu")]
 pub mod experts;
+#[cfg(feature = "metal-gpu")]
+mod gemm;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
 /// This module is hidden from generated documentation and is not a supported
@@ -36,6 +38,9 @@ pub mod norm;
 pub mod q4;
 #[cfg(all(test, feature = "metal-gpu"))]
 mod testing;
+
+#[cfg(feature = "metal-gpu")]
+pub use gemm::GemmGroup;
 
 /// Threads per group for elementwise dispatch.
 #[cfg(feature = "metal-gpu")]

@@ -133,5 +133,60 @@ impl GemvDense {
     }
 }
 
+/// Multiplies a BF16 matrix by 2 to 1,024 vectors in one dispatch.
+pub struct GemmBf16(crate::gemm::Products);
+
+impl GemmBf16 {
+    /// Build the two tile sizes from a library containing [`msl::GEMM`](crate::msl::GEMM).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a kernel is missing or the device cannot run it.
+    pub fn new(
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        crate::gemm::Products::new(device, library, runtime, ["gemm_bf16_8", "gemm_bf16_32"])
+            .map(Self)
+    }
+
+    /// Multiply the consecutive FP32 inputs of `group` by `matrix` and write the results
+    /// consecutively in the same order. Each input has one float per matrix column, each
+    /// output one per row. Both offsets are byte offsets divisible by four.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error before encoding if the matrix is not BF16,
+    /// the dispatch or element counts exceed 32 bits, a buffer range is invalid,
+    /// or the output overlaps either input.
+    pub fn encode<'a>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        matrix: &DenseMatrix,
+        input: impl Into<At<'a>>,
+        output: impl Into<At<'a>>,
+        group: crate::GemmGroup,
+    ) -> Result<(), InferenceError> {
+        if matrix.format != DenseFormat::Bf16 {
+            return Err(invalid("the grouped product needs BF16 weights".into()));
+        }
+        let (rows, columns) = (matrix.rows, matrix.columns);
+        // DenseMatrix::new bounds the element count by u32::MAX.
+        let bytes = (rows * columns * matrix.format.bytes()) as u64;
+        self.0.encode(
+            enc,
+            group.plan(rows, columns)?,
+            At {
+                buffer: &matrix.buffer,
+                offset: matrix.offset,
+            },
+            bytes,
+            input.into(),
+            output.into(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;
