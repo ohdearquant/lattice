@@ -14,6 +14,7 @@
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
+use crate::dense::{DenseMatrix, GemvDense};
 use crate::q4::{
     Q4_THREADS, Span, check_aligned, check_apart, check_range, check_words, invalid,
     q4_matrix_bytes, q4_pipeline,
@@ -119,7 +120,7 @@ impl ExpertBank {
 #[derive(Debug)]
 pub struct ExpertLayer {
     bank: ExpertBank,
-    router: Buffer,
+    router: DenseMatrix,
     slots: Buffer,
     params: RouteParams,
 }
@@ -127,26 +128,25 @@ pub struct ExpertLayer {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::NoUninit)]
 struct RouteParams {
-    hidden: u32,
     experts: u32,
     chosen: u32,
 }
 
 impl ExpertLayer {
-    /// `router` holds one row of `hidden` f32 values for each of the `experts` experts, of which
-    /// `chosen` run for each token. The first experts take the slots of `bank` in order.
+    /// `router` has one row of `hidden` values for each expert, and `chosen` experts run for each
+    /// token. The first experts take the slots of `bank` in order.
     ///
     /// # Errors
     ///
-    /// Returns an error if a count is out of range, if `router` is too short, or if the slot table
-    /// cannot be allocated.
+    /// Returns an error if a count is out of range, if the rows of `router` have another length, or
+    /// if the slot table cannot be allocated.
     pub fn new(
         device: &Device,
         bank: ExpertBank,
-        router: &Buffer,
-        experts: usize,
+        router: DenseMatrix,
         chosen: usize,
     ) -> Result<Self, InferenceError> {
+        let [experts, columns] = router.sides();
         if experts > MAX_EXPERTS || chosen == 0 || chosen > MAX_CHOSEN.min(experts) {
             return Err(invalid(format!(
                 "cannot choose {chosen} of {experts} experts: the limits are {MAX_CHOSEN} of {MAX_EXPERTS}"
@@ -158,15 +158,19 @@ impl ExpertLayer {
                 bank.slots
             )));
         }
-        check_words("expert router", router, experts * bank.hidden as usize)?;
+        if columns != bank.hidden as usize {
+            return Err(invalid(format!(
+                "a router with {columns} columns cannot score inputs of {} values",
+                bank.hidden
+            )));
+        }
         let table: Vec<u32> = (0..experts)
             .map(|id| if id < bank.slots { id as u32 } else { NO_SLOT })
             .collect();
         Ok(Self {
-            router: router.clone(),
+            router,
             slots: words(device, "expert slots", &table)?,
             params: RouteParams {
-                hidden: bank.hidden,
                 experts: experts as u32,
                 chosen: chosen as u32,
             },
@@ -314,20 +318,21 @@ pub enum ExpertOutput {
 pub struct ExpertVectors<'a> {
     /// `hidden` f32 values.
     pub input: &'a Buffer,
-    /// Room for `chosen * width` f32 values.
+    /// Room for `chosen * width` f32 values, and for as many as the layer has experts.
     pub inner: &'a Buffer,
     /// Room for `hidden` f32 values.
     pub output: &'a Buffer,
 }
 
 impl ExpertVectors<'_> {
-    /// `factors` are the values that decide the weights of the experts.
+    /// `factors` are the values that decide the weights of the experts, `scores` is how many of
+    /// them are kept in the scratch space.
     fn check(
         &self,
         bank: &ExpertBank,
         factors: Span<'_>,
         route: &ExpertRoute,
-        chosen: usize,
+        [chosen, scores]: [usize; 2],
     ) -> Result<(), InferenceError> {
         if route.chosen != chosen {
             return Err(invalid(format!(
@@ -336,7 +341,8 @@ impl ExpertVectors<'_> {
             )));
         }
         let input = check_words("expert input", self.input, bank.hidden as usize)?;
-        let inner = check_words("expert scratch", self.inner, chosen * bank.width as usize)?;
+        let scratch = scores.max(chosen * bank.width as usize);
+        let inner = check_words("expert scratch", self.inner, scratch)?;
         let output = check_words("expert output", self.output, bank.hidden as usize)?;
         check_apart("expert input and scratch", input, inner)?;
         check_apart("expert scratch and output", inner, output)?;
@@ -358,6 +364,7 @@ impl ExpertVectors<'_> {
 
 /// The kernels of a step.
 pub struct ExpertKernels {
+    dense: GemvDense,
     route: ComputePipelineState,
     gate: ComputePipelineState,
     first: ComputePipelineState,
@@ -365,7 +372,8 @@ pub struct ExpertKernels {
 }
 
 impl ExpertKernels {
-    /// Build the kernels from a library that contains [`msl::GEMV_Q4`](crate::msl::GEMV_Q4)
+    /// Build the kernels from a library that contains
+    /// [`msl::GEMV_DENSE`](crate::msl::GEMV_DENSE), and [`msl::GEMV_Q4`](crate::msl::GEMV_Q4)
     /// followed by [`msl::EXPERTS`](crate::msl::EXPERTS).
     ///
     /// # Errors
@@ -377,6 +385,7 @@ impl ExpertKernels {
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
         Ok(Self {
+            dense: GemvDense::new(device, library, runtime)?,
             route: make_pipeline(device, library, "expert_route", ROUTE_THREADS, runtime)?,
             gate: simd_pipeline(device, library, "expert_gate", SIMD_LANES, runtime)?,
             first: q4_pipeline(device, library, "expert_first_q4", runtime)?,
@@ -384,7 +393,7 @@ impl ExpertKernels {
         })
     }
 
-    /// Encode one step of `layer`: three dispatches. `route` receives the chosen experts.
+    /// Encode one step of `layer`: four dispatches. `route` receives the chosen experts.
     ///
     /// # Errors
     ///
@@ -399,18 +408,10 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) -> Result<(), InferenceError> {
-        let RouteParams {
-            hidden,
-            experts,
-            chosen,
-        } = layer.params;
-        let router = check_words(
-            "expert router",
-            &layer.router,
-            experts as usize * hidden as usize,
-        )?;
-        vectors.check(&layer.bank, router, route, chosen as usize)?;
-        self.dispatch_route(enc, layer, vectors.input, route);
+        let RouteParams { experts, chosen } = layer.params;
+        let counts = [chosen, experts].map(|count| count as usize);
+        vectors.check(&layer.bank, layer.router.span()?, route, counts)?;
+        self.encode_route(enc, layer, [vectors.input, vectors.inner], route)?;
         self.dispatch_products(enc, &layer.bank, route, vectors, output);
         Ok(())
     }
@@ -431,7 +432,7 @@ impl ExpertKernels {
         output: ExpertOutput,
     ) -> Result<(), InferenceError> {
         let gate = check_words("expert gate", &expert.gate, expert.bank.hidden as usize)?;
-        vectors.check(&expert.bank, gate, route, 1)?;
+        vectors.check(&expert.bank, gate, route, [1, 0])?;
         enc.set_compute_pipeline_state(&self.gate);
         bind(enc, 0, vectors.input);
         bind(enc, 1, &expert.gate);
@@ -442,20 +443,22 @@ impl ExpertKernels {
         Ok(())
     }
 
-    fn dispatch_route(
+    /// Score every expert for `input` into `scores`, then choose: two dispatches.
+    fn encode_route(
         &self,
         enc: &ComputeCommandEncoderRef,
         layer: &ExpertLayer,
-        input: &Buffer,
+        [input, scores]: [&Buffer; 2],
         route: &ExpertRoute,
-    ) {
+    ) -> Result<(), InferenceError> {
+        self.dense.encode(enc, &layer.router, input, scores)?;
         enc.set_compute_pipeline_state(&self.route);
-        bind(enc, 0, input);
-        bind(enc, 1, &layer.router);
-        bind(enc, 2, &layer.slots);
-        bind(enc, 3, &route.buffer);
-        scalar(enc, 4, &layer.params);
+        bind(enc, 0, scores);
+        bind(enc, 1, &layer.slots);
+        bind(enc, 2, &route.buffer);
+        scalar(enc, 3, &layer.params);
         enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(ROUTE_THREADS, 1, 1));
+        Ok(())
     }
 
     fn dispatch_products(

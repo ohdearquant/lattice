@@ -12,14 +12,15 @@ use super::context::floats;
 use super::weights::Loader;
 use crate::config::Qwen4TextConfig;
 
-/// Room for the inner values of the experts of one token.
+/// Room for the inner values of the experts of one token, or for the scores of all experts.
 pub(super) fn inner(device: &Device, config: &Qwen4TextConfig) -> Result<Buffer, InferenceError> {
     let moe = &config.moe;
     let widest = moe.shared_width.max(moe.expert_width);
+    let values = moe.experts_per_token.saturating_mul(widest);
     floats(
         device,
         "expert inner values",
-        &[moe.experts_per_token, widest],
+        &[values.max(moe.num_experts)],
     )
 }
 
@@ -62,7 +63,7 @@ impl Moe {
             offset,
             stride: q4_matrix_bytes(hidden, width)?,
         };
-        let router = loader.f32(&name("gate.weight"), &[experts, hidden])?;
+        let router = loader.bf16(&name("gate.weight"), experts, hidden)?;
         let bank = ExpertBank::new([hidden, width], experts, gate, up, down)?;
 
         let width = moe.shared_width;
@@ -86,7 +87,7 @@ impl Moe {
         Ok(Self {
             shared: GatedExpert::new(shared, &shared_gate)?,
             shared_route: ExpertRoute::new(device, 1)?,
-            experts: ExpertLayer::new(device, bank, &router, experts, moe.experts_per_token)?,
+            experts: ExpertLayer::new(device, bank, router, moe.experts_per_token)?,
             route: ExpertRoute::new(device, moe.experts_per_token)?,
         })
     }

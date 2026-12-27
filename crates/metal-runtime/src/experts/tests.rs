@@ -1,12 +1,13 @@
 //! The 4-bit products and the expert step against a 64-bit reference on the CPU.
 
 use super::*;
+use crate::dense::DenseFormat;
 use crate::measurement::gpu_test_lock;
 use crate::q4::{GemvQ4, Q4Matrix};
 use crate::testing::{self, Random, bits, floats, largest_difference, wide};
 use crate::{At, concat_msl, msl};
 
-const SHADERS: &str = concat_msl!(msl::GEMV_Q4, msl::EXPERTS);
+const SHADERS: &str = concat_msl!(msl::GEMV_DENSE, msl::GEMV_Q4, msl::EXPERTS);
 const SENTINEL: f32 = 12345.0;
 
 struct Gpu {
@@ -154,6 +155,19 @@ fn a_weight_of_zero_adds_nothing_to_a_product() {
     assert_eq!(floats(&output), [x[8]]);
 }
 
+/// One row of `values` for each expert.
+fn router(gpu: &Gpu, values: &[f32], experts: usize, format: DenseFormat) -> DenseMatrix {
+    let upper = |value: &f32| {
+        assert_eq!(value.to_bits() & 0xFFFF, 0);
+        (value.to_bits() >> 16) as u16
+    };
+    let buffer = match format {
+        DenseFormat::F32 => gpu.buffer(values),
+        DenseFormat::Bf16 => gpu.buffer(&Vec::from_iter(values.iter().map(upper))),
+    };
+    DenseMatrix::new(&buffer, 0, [experts, values.len() / experts], format).unwrap()
+}
+
 /// The order of the scores and the weights of the best ones, by the rules of the kernel.
 fn reference_route(scores: &[f32], chosen: usize) -> (Vec<usize>, Vec<f64>) {
     let mut ids: Vec<usize> = (0..scores.len()).collect();
@@ -294,8 +308,12 @@ fn ten_thousand_rows_choose_the_same_experts_as_the_reference() {
     let bank = Layer::new(random, [hidden, 32], 1).bank(&gpu, &[0], false);
     // The scores are exact in 32 bits, so that rounding cannot change an order.
     let weights = random.grid(experts * hidden, 1.0 / 512.0);
-    let layer =
-        ExpertLayer::new(&gpu.device, bank, &gpu.buffer(&weights), experts, chosen).unwrap();
+    let layers = [DenseFormat::F32, DenseFormat::Bf16].map(|format| {
+        let router = router(&gpu, &weights, experts, format);
+        ExpertLayer::new(&gpu.device, bank.clone(), router, chosen).unwrap()
+    });
+    // Every row of a batch writes its scores to the same place.
+    let stored = gpu.buffer(&vec![SENTINEL; experts + 1]);
     let mut ties = 0;
     for batch in 0..ROWS / BATCH {
         let rows: Vec<_> = (0..BATCH)
@@ -307,9 +325,13 @@ fn ten_thousand_rows_choose_the_same_experts_as_the_reference() {
             .collect();
         gpu.run(|enc| {
             for (input, route, _) in &rows {
-                gpu.experts.dispatch_route(enc, &layer, input, route);
+                let vectors = [input, &stored];
+                gpu.experts
+                    .encode_route(enc, &layers[batch % 2], vectors, route)
+                    .unwrap();
             }
         });
+        assert_eq!(floats(&stored)[experts], SENTINEL);
         for (row, (_, route, x)) in rows.iter().enumerate() {
             let scores: Vec<f32> = product(&weights, &wide(x))
                 .into_iter()
@@ -357,11 +379,17 @@ fn ties_and_non_finite_scores_follow_the_written_rules() {
         for (row, score) in weights.chunks_exact_mut(hidden).zip(scores) {
             row[0] = score;
         }
-        let router = gpu.buffer(&weights);
+        let router = router(&gpu, &weights, 7, DenseFormat::F32);
+        let stored = gpu.buffer(&[SENTINEL; 7]);
         for chosen in [1, 4, 7] {
-            let layer = ExpertLayer::new(&gpu.device, bank.clone(), &router, 7, chosen).unwrap();
+            let router = router.clone();
+            let layer = ExpertLayer::new(&gpu.device, bank.clone(), router, chosen).unwrap();
             let route = ExpertRoute::new(&gpu.device, chosen).unwrap();
-            gpu.run(|enc| gpu.experts.dispatch_route(enc, &layer, &x, &route));
+            gpu.run(|enc| {
+                gpu.experts
+                    .encode_route(enc, &layer, [&x, &stored], &route)
+                    .unwrap();
+            });
             assert_route(&route, &scores, &format!("{chosen} of {scores:?}"));
         }
     }
@@ -382,8 +410,8 @@ fn a_step_adds_the_weighted_outputs_of_the_chosen_experts() {
         let source = Layer::new(random, [hidden, width], experts);
         let bank = source.bank(&gpu, &Vec::from_iter(0..experts), false);
         let weights = random.grid(experts * hidden, 1.0 / 2048.0);
-        let router = gpu.buffer(&weights);
-        let layer = ExpertLayer::new(&gpu.device, bank, &router, experts, chosen).unwrap();
+        let router = router(&gpu, &weights, experts, DenseFormat::F32);
+        let layer = ExpertLayer::new(&gpu.device, bank, router, chosen).unwrap();
         let x = random.grid(hidden, 1.0 / 32.0);
         let input = gpu.buffer(&x);
         let (output, route) = step(&gpu, &layer, &input);
@@ -428,8 +456,8 @@ fn outputs_are_added_in_rank_order_from_the_former_output() {
             .collect(),
     };
     let bank = source.bank(&gpu, &Vec::from_iter(0..8), false);
-    let router = gpu.buffer(&vec![0.0f32; 8 * hidden]);
-    let layer = ExpertLayer::new(&gpu.device, bank, &router, 8, 8).unwrap();
+    let router = router(&gpu, &vec![0.0; 8 * hidden], 8, DenseFormat::F32);
+    let layer = ExpertLayer::new(&gpu.device, bank, router, 8).unwrap();
     let mut x = vec![0.0f32; hidden];
     x[0] = 1.0;
     let input = gpu.buffer(&x);
@@ -498,9 +526,10 @@ fn moving_experts_changes_no_bit_and_a_missing_one_is_reported() {
     let random = &mut Random(6);
     let (hidden, width, experts, chosen) = (128, 96, 7, 3);
     let source = Layer::new(random, [hidden, width], experts);
-    let weights = gpu.buffer(&random.grid(experts * hidden, 1.0 / 2048.0));
+    let weights = random.grid(experts * hidden, 1.0 / 2048.0);
+    let router = router(&gpu, &weights, experts, DenseFormat::F32);
     let x = gpu.buffer(&random.grid(hidden, 1.0 / 32.0));
-    let layer_of = |bank| ExpertLayer::new(&gpu.device, bank, &weights, experts, chosen).unwrap();
+    let layer_of = |bank| ExpertLayer::new(&gpu.device, bank, router.clone(), chosen).unwrap();
     let whole = layer_of(source.bank(&gpu, &Vec::from_iter(0..experts), false));
     let (expected, route) = step(&gpu, &whole, &x);
     let ids: Vec<usize> = route.read().iter().map(|expert| expert.id).collect();
@@ -567,13 +596,22 @@ fn sizes_that_do_not_fit_are_refused() {
     assert!(rebuild(2, |down| down.stride = u64::MAX - 3).is_err());
     assert!(rebuild(1, |down| down.stride = 0).is_ok());
 
-    let router = gpu.buffer(&vec![0.0f32; 4 * 32]);
-    let layer =
-        |experts, chosen| ExpertLayer::new(&gpu.device, bank.clone(), &router, experts, chosen);
-    for (experts, chosen) in [(4, 0), (4, 5), (5, 1), (1, 1), (MAX_EXPERTS + 1, 1)] {
-        assert!(layer(experts, chosen).is_err(), "{chosen} of {experts}");
+    let zeros = gpu.buffer(&vec![0.0f32; (MAX_EXPERTS + 1) * 32]);
+    let layer = |sides: [usize; 2], chosen| {
+        let router = DenseMatrix::new(&zeros, 0, sides, DenseFormat::F32).unwrap();
+        ExpertLayer::new(&gpu.device, bank.clone(), router, chosen)
+    };
+    for (experts, chosen) in [(4, 0), (4, 5), (1, 1), (MAX_EXPERTS + 1, 1)] {
+        assert!(
+            layer([experts, 32], chosen).is_err(),
+            "{chosen} of {experts}"
+        );
     }
-    let mut layer = layer(4, 2).unwrap();
+    for columns in [31, 33, 64] {
+        assert!(layer([4, columns], 2).is_err(), "{columns} columns");
+    }
+    let many = layer([65, 32], 1).unwrap();
+    let mut layer = layer([4, 32], 2).unwrap();
     assert!(layer.set_slot(4, None).is_err());
     assert!(layer.set_slot(0, Some(2)).is_err());
     layer.set_slot(3, Some(1)).unwrap();
@@ -599,6 +637,9 @@ fn sizes_that_do_not_fit_are_refused() {
         (&pair, [&long, &inner, &inner], refused),
     ];
     let mut results = Vec::new();
+    // The scratch space of one expert takes 32 values, the scores take one value for each expert.
+    let room = [64, 65].map(|count| gpu.buffer(&vec![0.0f32; count]));
+    let mut scored = Vec::new();
     let matrix = Q4Matrix::new(&bytes, 4, 3, 64).unwrap();
     let both = gpu.buffer(&[0.0f32; 72]);
     let mut products = Vec::new();
@@ -621,7 +662,19 @@ fn sizes_that_do_not_fit_are_refused() {
             let always = gpu.experts.encode_gated(enc, &gated, route, vectors, mode);
             results.push((chosen.is_ok(), always.is_ok()));
         }
+        for inner in &room {
+            let vectors = ExpertVectors {
+                input: &long,
+                inner,
+                output: &output,
+            };
+            let step = gpu
+                .experts
+                .encode_layer(enc, &many, &single, vectors, ExpertOutput::Add);
+            scored.push(step.is_ok());
+        }
     });
+    assert_eq!(scored, [false, true]);
     assert_eq!(products, [true, false, true, false]);
     assert_eq!(results, cases.map(|(_, _, expected)| expected));
 }
@@ -645,10 +698,15 @@ fn weights_are_not_written() {
         stride,
     };
     let factors = words(64);
-    let layer = ExpertLayer::new(&gpu.device, bank.clone(), &factors, 2, 2).unwrap();
+    let router = DenseMatrix::new(&factors, 0, [2, 32], DenseFormat::F32).unwrap();
+    let layer = ExpertLayer::new(&gpu.device, bank.clone(), router, 2).unwrap();
     let gated = GatedExpert::new(bank.clone(), &factors).unwrap();
     let [one, two] = [1, 2].map(|chosen| ExpertRoute::new(&gpu.device, chosen).unwrap());
     let (inner, output) = (words(64), words(32));
+    // Of 65 experts one runs. Its inner values end where the weights begin, the scores do not.
+    let router = DenseMatrix::new(&words(65 * 32), 0, [65, 32], DenseFormat::F32).unwrap();
+    let many = ExpertLayer::new(&gpu.device, bank.clone(), router, 1).unwrap();
+    let mut scored = Vec::new();
     let refused = (false, false);
     let cases = [
         ([&inner, &output], (true, true)),
@@ -678,7 +736,19 @@ fn weights_are_not_written() {
             let always = gpu.experts.encode_gated(enc, &gated, &one, vectors, mode);
             results.push((chosen.is_ok(), always.is_ok()));
         }
+        for inner in [&words(65), &bank.down.buffer] {
+            let vectors = ExpertVectors {
+                input: &input,
+                inner,
+                output: &output,
+            };
+            let step = gpu
+                .experts
+                .encode_layer(enc, &many, &one, vectors, ExpertOutput::Replace);
+            scored.push(step.is_ok());
+        }
     });
+    assert_eq!(scored, [true, false]);
     assert_eq!(products, [true, false, false]);
     assert_eq!(results, cases.map(|(_, expected)| expected));
 }

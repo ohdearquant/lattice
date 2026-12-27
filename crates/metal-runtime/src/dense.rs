@@ -6,7 +6,7 @@
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::q4::{check_apart, check_lanes, invalid};
+use crate::q4::{Span, check_apart, check_lanes, invalid};
 use crate::{At, SIMD_LANES, elements, scalar, simd_pipeline};
 
 /// How the values of a [`DenseMatrix`] are stored.
@@ -66,6 +66,25 @@ impl DenseMatrix {
             format,
         })
     }
+
+    /// How many rows and columns the matrix has.
+    pub(crate) fn sides(&self) -> [usize; 2] {
+        [self.rows, self.columns]
+    }
+
+    fn start(&self) -> At<'_> {
+        At {
+            buffer: &self.buffer,
+            offset: self.offset,
+        }
+    }
+
+    /// The bytes of the matrix.
+    pub(crate) fn span(&self) -> Result<Span<'_>, InferenceError> {
+        let values = Some(self.rows * self.columns);
+        self.start()
+            .check("dense matrix", values, self.format.bytes())
+    }
 }
 
 /// Multiplies a matrix of plain floats with one vector.
@@ -107,12 +126,7 @@ impl GemvDense {
         output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
         let (input, output) = (input.into(), output.into());
-        let weights = At {
-            buffer: &matrix.buffer,
-            offset: matrix.offset,
-        };
-        let values = Some(matrix.rows * matrix.columns);
-        let stored = weights.check("dense matrix", values, matrix.format.bytes())?;
+        let stored = matrix.span()?;
         let read = input.check("dense product input", Some(matrix.columns), 4)?;
         let written = output.check("dense product output", Some(matrix.rows), 4)?;
         check_apart("dense product input and output", read, written)?;
@@ -122,7 +136,7 @@ impl GemvDense {
             DenseFormat::Bf16 => &self.bf16,
         });
         input.bind(enc, 0);
-        weights.bind(enc, 1);
+        matrix.start().bind(enc, 1);
         output.bind(enc, 2);
         scalar(enc, 3, &(matrix.columns as u32));
         enc.dispatch_thread_groups(
@@ -177,10 +191,7 @@ impl GemmBf16 {
         self.0.encode(
             enc,
             group.plan(rows, columns)?,
-            At {
-                buffer: &matrix.buffer,
-                offset: matrix.offset,
-            },
+            matrix.start(),
             bytes,
             input.into(),
             output.into(),
