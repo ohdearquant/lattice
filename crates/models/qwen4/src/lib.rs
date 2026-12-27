@@ -17,6 +17,7 @@ mod config;
 pub mod convert;
 pub mod cpu;
 mod json;
+mod lora;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub mod metal;
 mod ngram;

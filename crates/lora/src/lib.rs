@@ -35,8 +35,8 @@ pub use error::LoraError;
 pub use factors::{LoraLayer, LoraLayerData, apply_lora};
 
 pub use geometry::{
-    GDN_LORA_MODULES, GDN_LORA_MODULES_SERVABLE, LoraProjectionShape, LoraTargetGeometry,
-    gdn_lora_module_is_servable,
+    GDN_LORA_MODULES, GDN_LORA_MODULES_SERVABLE, LoraLayout, LoraProjectionShape,
+    LoraTargetGeometry, gdn_lora_module_is_servable,
 };
 
 /// A LoRA adapter's static identity: rank, scaling factor, target modules,
