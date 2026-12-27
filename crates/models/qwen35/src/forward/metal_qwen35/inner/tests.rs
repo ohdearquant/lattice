@@ -27,6 +27,7 @@ mod prefill_attention;
 mod prefix_cache_disposition;
 mod prefix_cache_route;
 mod prefix_cache_slots;
+pub(super) mod prefix_pipelines;
 mod prompt_checkpoints;
 mod q3;
 mod q4_short_tiles;
