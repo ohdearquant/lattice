@@ -25,7 +25,7 @@ Every size below is arithmetic from the published `config.json`, tensor headers 
 - Published: 1,436 tensors, 59.55 GB as BF16. The text model has 627 of them, 55.71 GB. The rest is the vision tower and its projector.
 - Text model converted: 418 matrices in lattice Q4 and 209 norm weights as BF16, 17.41 GB together.
 - Read for one decoded token: 16.57 GB. The feed-forward blocks take 78 percent of it, attention 17 and the output head 5.
-- History with 16-bit keys and values: 1,024 bytes per layer and position. The window layers hold 81.8 MB together, whatever the length of the context. The other 13 add 13,312 bytes per token. That is 0.52 GB at 32,768 tokens and 1.41 GB at 100,000.
+- History with 16-bit keys and values: 1,024 bytes per layer and position. The window layers hold 81.8 MB together when tokens run one at a time and 122.6 MB with chunks of 1,024, whatever the length of the context. The other 13 add 13,312 bytes per token. That is 0.52 GB at 32,768 tokens and 1.41 GB at 100,000.
 
 ## Decision
 
@@ -41,7 +41,7 @@ The 1e-8 under the root is smaller than the smallest positive 16-bit float, abou
 
 ### 3. Window histories are rings
 
-A window layer keeps its keys and values in a ring. When a prompt is run in chunks, the first token of a chunk still needs the 2,047 positions before it, so the ring holds 2,047 positions and one chunk. Rotations use the absolute position of a token, not its place in the ring. The attention kernel is given the start and length of the run and may wrap once.
+A window layer keeps its keys and values in a ring. When a prompt is run in chunks, the first token of a chunk still needs the 2,047 positions before it, so the ring holds 2,047 positions and one chunk. A group of drafted tokens counts as a chunk. Rotations use the absolute position of a token, not its place in the ring. The attention kernel is given the start and length of the run and may wrap once.
 
 The layers without a window grow with the context like any other history.
 
@@ -67,7 +67,7 @@ Each step is a separate change and is accepted by its own numbers. A limit is no
 2. **CPU reference.** Checked against the published reference code on a small random model whose window is shorter than the prompt. Largest difference of any layer output at most 1e-4. One deliberate fault in each new part must make the check fail, and swapping the two kinds of attention layers must too.
 3. **Tokenizer and chat format.** Ids identical on a fixed set of texts. Rendered conversations identical byte for byte.
 4. **Converter.** Every tensor name is claimed by the list or the conversion is refused. Peak memory at most 1 GB. Perplexity of the 4-bit weights at most 0.3 above BF16.
-5. **Metal, one token at a time.** On the small model, logits differ from the CPU by at most 1e-3 and greedy ids are identical, over a sequence in which the ring wraps at least twice. Changing a position that has left the window changes no bit. The CPU waits for the GPU once per token. Memory as in ADR-124.
+5. **Metal, one token at a time.** On the small model, logits differ from the CPU by at most 1e-3 and greedy ids are identical, over a sequence in which the ring wraps at least twice. For one window layer, with its query and the positions inside the window held fixed, changing a slot outside the window changes no bit of the output. The CPU waits for the GPU once per token. Memory as in ADR-124.
 6. **Speed.** As in ADR-124.
 7. **Grouped prompt path.** A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids, also when the ring wraps inside a chunk.
 
@@ -79,7 +79,7 @@ Agreement with the reference on real text and perplexity after conversion need t
 
 ## Alternatives considered
 
-- **A window history that keeps every position and masks the old ones.** Simpler, but at 100,000 tokens the 39 window layers would hold 3.99 GB instead of 0.08 GB.
+- **A window history that keeps every position and masks the old ones.** Simpler, but at 100,000 tokens the 39 window layers would hold 3.99 GB instead of 0.12 GB.
 - **Skip the cap when only the most likely token is wanted.** Faster by one small operation, but two scores that the cap makes equal could then be resolved differently from the reference.
 - **Keep the feed-forward matrices in 8 bits.** They would lose less precision, but the read per token would grow by at least 7.8 GB. The perplexity limit of step 4 decides whether 4 bits are good enough.
 

@@ -40,7 +40,7 @@ A token reads and writes the whole recurrent state, 96.5 MB, which adds about 5 
 
 A prompt chunk runs the recurrence as a loop over its tokens inside one kernel. The 4,096 rows of a layer do not depend on each other, so they run in parallel and only the tokens are in order. The projections, the convolution and the experts of the chunk use the grouped path of ADR-124.
 
-The reference computes a prompt differently: in blocks of 128 tokens, each as a product with a triangular matrix. That form exists to replace a loop by matrix products. It does not save arithmetic here, about 1.4 million multiplications per layer and token instead of 1.6 million, and it adds the values in another order. The loop performs the same operations in the same order as decoding does. For the same inputs, a chunk therefore leaves exactly the state that single steps leave, and a test can compare bits.
+The reference computes a prompt differently: in blocks of 128 tokens, each as a product with a triangular matrix. That form exists to replace a loop by matrix products. It saves almost no arithmetic here: about 1.4 million multiplications per layer and token instead of 1.6 million, which is less than 1 percent of the 38.7 million in the projections. It also adds the values in another order. The loop performs the same operations in the same order as decoding does. For the same inputs, a chunk therefore leaves exactly the state that single steps leave, and a test can compare bits.
 
 The matrix form is reconsidered only if the recurrence takes more than a tenth of the time of a 1,024-token prompt, and is adopted only if it is then faster.
 

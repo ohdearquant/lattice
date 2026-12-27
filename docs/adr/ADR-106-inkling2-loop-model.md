@@ -13,15 +13,15 @@ Every size here is arithmetic from the published configuration and tensor shapes
 
 ### Where the reads go
 
-- One decoded token reads 5.55 GB of weights: attention matrices 46 percent, experts 33, the output head 17. The 12 layers of the loop are stored once and read three times.
-- With 16-bit keys and values, a position takes 4,096 bytes in each cache slot. The 40 sliding slots hold 1,024 positions each, 0.17 GB together. The 8 global slots add 32,768 bytes per token, 1.07 GB at 32,768 tokens.
+- One decoded token reads 5.50 GB of weights: attention matrices 47 percent, experts 33, the output head 17. The 12 layers of the loop are stored once and read three times, except for their message gates, which the first pass does not use.
+- With 16-bit keys and values, a position takes 4,096 bytes in each cache slot. The 40 sliding slots take 0.17 GB together when tokens run one at a time, and 0.34 GB with chunks of 1,024. The 8 global slots add 32,768 bytes per token, 1.07 GB at 32,768 tokens.
 - The convolution states of all 48 slots take 3.8 MB in 32-bit floats.
 
 ### Decisions
 
 1. **The loop is a list.** The crate builds a list of 48 applications from the configuration. Each entry names the layer whose weights it uses, its own cache slot, its pass, and whether it takes messages. All entries of a token are encoded into one command buffer. The pre-loop state, the block states and the two message sources stay in GPU buffers.
-2. **A prompt chunk finishes one application for all its tokens before the next one starts.** Messages pass between two passes of the same token, so all tokens of a chunk can share a pass.
-3. **Attention** uses the shared kernel that reads a run of positions, with the additive bias and the absorbing slot. The bias depends only on the distance between two positions, so each application computes 24 rows of 1,024 values for a token and passes them to the kernel. Beyond that distance the bias is zero.
+2. **A prompt chunk finishes one application for all its tokens before the next one starts.** Messages pass between two passes of the same token, so all tokens of a chunk can share a pass. The ring of a sliding slot holds 1,023 positions and one chunk. A group of drafted tokens counts as a chunk.
+3. **Attention** uses the shared kernel that reads a run of positions, with the additive bias and the absorbing slot. The bias depends on the token as well as on the distance. Each application projects the token's query-side input into 24 vectors of 16 values, scales and clips them, and multiplies them by the layer's distance profiles. That gives 24 rows of 1,024 values for this token in this application. The kernel looks up a key's bias in them by backward distance and uses zero for a distance of 1,024 or more. The rows are never reused for another token or another application.
 4. **The logarithmic query scale is computed on the CPU** from the position of each token and passed to the kernels. The GPU computes no logarithm, so both sides use the same factor.
 5. **Experts** are multiplied directly from the NVFP4 and MXFP8 blocks. Gate and up rows alternate in `w13`, and the expert step reads them in place.
 6. **Routing scores are written out as ADR-124 asks**, because a bias is added before experts are chosen. The CPU code adopts the same operations. That may change the last bits of its logits, so the checks of this record run again.
@@ -33,11 +33,11 @@ Every size here is arithmetic from the published configuration and tensor shapes
 Each step is a separate change and is accepted by its own numbers. A limit is not moved after it has been measured.
 
 1. **Formats.** The NVFP4 and MXFP8 products meet the limits of ADR-124, with alternating gate and up rows included.
-2. **One token at a time.** On the small configuration, logits differ from the CPU by at most 1e-3, and chosen experts and greedy ids are identical, over a sequence that fills the sliding window at least twice. The CPU waits for the GPU once per token. Reading the history of another pass, and leaving out one message, must each make the check fail.
+2. **One token at a time.** On the small configuration, logits differ from the CPU by at most 1e-3, and chosen experts and greedy ids are identical, over a sequence that fills the sliding window at least twice. The CPU waits for the GPU once per token. Reading the history of another pass, leaving out one message, and reusing the bias rows of the token before must each make the check fail.
 3. **Memory.** As in ADR-124.
 4. **Speed in the published formats.** As in ADR-124.
 5. **Grouped prompt path.** A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids.
-6. **Attention matrices and head in 4 bits.** This lowers the read to 3.14 GB per token. It changes the weights, so perplexity may rise by at most 0.3 over the published formats. Its speed limit is registered before it is measured. It becomes the default only if both are met.
+6. **Attention matrices and head in 4 bits.** This lowers the read to 3.09 GB per token. It changes the weights, so perplexity may rise by at most 0.3 over the published formats. Its speed limit is registered before it is measured. It becomes the default only if both are met.
 
 `lattice serve` offers Metal for this model once steps 2 and 3 have passed. Drafting comes after these steps and gets its own record. Adapters are accepted separately, after step 4, under the conditions of ADR-123.
 
