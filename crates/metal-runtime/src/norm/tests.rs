@@ -15,7 +15,7 @@ fn each_group_is_scaled_by_its_own_mean_square() {
     };
     let kernel = kernel(&gpu);
     let random = &mut Random(23);
-    for (groups, width) in [(4, 2048), (3, 33), (2, 5), (1, 1)] {
+    for (groups, width) in [(4, 2048), (2, 1030), (3, 33), (2, 7), (1, 1)] {
         let mut x = random.grid(groups * width, 1.0 / 32.0);
         // Groups of different sizes, so that a mean over all of them is wrong.
         for (group, values) in x.chunks_exact_mut(width).enumerate() {

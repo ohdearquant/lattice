@@ -15,6 +15,8 @@ struct GroupNormParams {
     epsilon: f32,
 }
 
+const THREADS: u64 = 8 * SIMD_LANES;
+
 /// The weights of an RMS norm that treats each group of values on its own. A stored weight is the
 /// scale minus one.
 #[derive(Debug, Clone)]
@@ -71,7 +73,7 @@ impl GroupNormKernel {
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
         Ok(Self {
-            pipeline: simd_pipeline(device, library, "group_norm", SIMD_LANES, runtime)?,
+            pipeline: simd_pipeline(device, library, "group_norm", THREADS, runtime)?,
         })
     }
 
@@ -103,7 +105,7 @@ impl GroupNormKernel {
         scalar(enc, 3, &norm.params);
         enc.dispatch_thread_groups(
             MTLSize::new(norm.groups as u64, 1, 1),
-            MTLSize::new(SIMD_LANES, 1, 1),
+            MTLSize::new(THREADS, 1, 1),
         );
         Ok(())
     }

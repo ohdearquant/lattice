@@ -19,7 +19,7 @@ use crate::q4::{
     Q4_THREADS, Span, check_aligned, check_apart, check_range, check_words, invalid,
     q4_matrix_bytes, q4_pipeline,
 };
-use crate::{SIMD_LANES, bind, make_pipeline, scalar, simd_pipeline, upload_bytes};
+use crate::{bind, make_pipeline, scalar, upload_bytes};
 
 /// Most experts a router can score.
 pub const MAX_EXPERTS: usize = 1024;
@@ -204,21 +204,24 @@ impl ExpertLayer {
 #[derive(Debug)]
 pub struct GatedExpert {
     bank: ExpertBank,
-    gate: Buffer,
+    gate: DenseMatrix,
 }
 
 impl GatedExpert {
-    /// The expert in slot 0 of `bank`. `gate` holds `hidden` f32 values.
+    /// The expert in slot 0 of `bank`. `gate` is one row of `hidden` values.
     ///
     /// # Errors
     ///
-    /// Returns an error if `gate` is too short.
-    pub fn new(bank: ExpertBank, gate: &Buffer) -> Result<Self, InferenceError> {
-        check_words("expert gate", gate, bank.hidden as usize)?;
-        Ok(Self {
-            bank,
-            gate: gate.clone(),
-        })
+    /// Returns an error if `gate` has other sides.
+    pub fn new(bank: ExpertBank, gate: DenseMatrix) -> Result<Self, InferenceError> {
+        let [rows, columns] = gate.sides();
+        if [rows, columns] != [1, bank.hidden as usize] {
+            return Err(invalid(format!(
+                "a gate of {rows} by {columns} cannot score inputs of {} values",
+                bank.hidden
+            )));
+        }
+        Ok(Self { bank, gate })
     }
 }
 
@@ -325,14 +328,13 @@ pub struct ExpertVectors<'a> {
 }
 
 impl ExpertVectors<'_> {
-    /// `factors` are the values that decide the weights of the experts, `scores` is how many of
-    /// them are kept in the scratch space.
+    /// Each row of `scoring` gives one score, kept in the scratch space until the experts run.
     fn check(
         &self,
         bank: &ExpertBank,
-        factors: Span<'_>,
+        scoring: &DenseMatrix,
         route: &ExpertRoute,
-        [chosen, scores]: [usize; 2],
+        chosen: usize,
     ) -> Result<(), InferenceError> {
         if route.chosen != chosen {
             return Err(invalid(format!(
@@ -341,6 +343,7 @@ impl ExpertVectors<'_> {
             )));
         }
         let input = check_words("expert input", self.input, bank.hidden as usize)?;
+        let [scores, _] = scoring.sides();
         let scratch = scores.max(chosen * bank.width as usize);
         let inner = check_words("expert scratch", self.inner, scratch)?;
         let output = check_words("expert output", self.output, bank.hidden as usize)?;
@@ -348,7 +351,7 @@ impl ExpertVectors<'_> {
         check_apart("expert scratch and output", inner, output)?;
         let (hidden, width) = (bank.hidden as usize, bank.width as usize);
         let weights = [
-            factors,
+            scoring.span()?,
             bank.gate.span("expert gate", bank.slots, width, hidden)?,
             bank.up.span("expert up", bank.slots, width, hidden)?,
             bank.down.span("expert down", bank.slots, hidden, width)?,
@@ -387,7 +390,7 @@ impl ExpertKernels {
         Ok(Self {
             dense: GemvDense::new(device, library, runtime)?,
             route: make_pipeline(device, library, "expert_route", ROUTE_THREADS, runtime)?,
-            gate: simd_pipeline(device, library, "expert_gate", SIMD_LANES, runtime)?,
+            gate: make_pipeline(device, library, "expert_gate", 1, runtime)?,
             first: q4_pipeline(device, library, "expert_first_q4", runtime)?,
             second: q4_pipeline(device, library, "expert_second_q4", runtime)?,
         })
@@ -408,15 +411,14 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) -> Result<(), InferenceError> {
-        let RouteParams { experts, chosen } = layer.params;
-        let counts = [chosen, experts].map(|count| count as usize);
-        vectors.check(&layer.bank, layer.router.span()?, route, counts)?;
+        let chosen = layer.params.chosen as usize;
+        vectors.check(&layer.bank, &layer.router, route, chosen)?;
         self.encode_route(enc, layer, [vectors.input, vectors.inner], route)?;
         self.dispatch_products(enc, &layer.bank, route, vectors, output);
         Ok(())
     }
 
-    /// Encode an expert that always runs: three dispatches. `route` receives its weight.
+    /// Encode an expert that always runs: four dispatches. `route` receives its weight.
     ///
     /// # Errors
     ///
@@ -431,14 +433,13 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) -> Result<(), InferenceError> {
-        let gate = check_words("expert gate", &expert.gate, expert.bank.hidden as usize)?;
-        vectors.check(&expert.bank, gate, route, [1, 0])?;
+        vectors.check(&expert.bank, &expert.gate, route, 1)?;
+        self.dense
+            .encode(enc, &expert.gate, vectors.input, vectors.inner)?;
         enc.set_compute_pipeline_state(&self.gate);
-        bind(enc, 0, vectors.input);
-        bind(enc, 1, &expert.gate);
-        bind(enc, 2, &route.buffer);
-        scalar(enc, 3, &expert.bank.hidden);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(SIMD_LANES, 1, 1));
+        bind(enc, 0, vectors.inner);
+        bind(enc, 1, &route.buffer);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
         self.dispatch_products(enc, &expert.bank, route, vectors, output);
         Ok(())
     }

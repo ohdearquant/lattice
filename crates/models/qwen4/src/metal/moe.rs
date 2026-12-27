@@ -83,9 +83,9 @@ impl Moe {
             single("up", [width, hidden])?,
             single("down", [hidden, width])?,
         )?;
-        let shared_gate = loader.f32(&name("shared_expert_gate.weight"), &[1, hidden])?;
+        let shared_gate = loader.bf16(&name("shared_expert_gate.weight"), 1, hidden)?;
         Ok(Self {
-            shared: GatedExpert::new(shared, &shared_gate)?,
+            shared: GatedExpert::new(shared, shared_gate)?,
             shared_route: ExpertRoute::new(device, 1)?,
             experts: ExpertLayer::new(device, bank, router, moe.experts_per_token)?,
             route: ExpertRoute::new(device, moe.experts_per_token)?,
