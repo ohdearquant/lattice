@@ -21,6 +21,9 @@ use crate::q4::{
 };
 use crate::{bind, make_pipeline, scalar, upload_bytes};
 
+mod grouped;
+pub use grouped::{ExpertBatch, GroupedExperts};
+
 /// Most experts a router can score.
 pub const MAX_EXPERTS: usize = 1024;
 /// Most experts one token can use.
@@ -243,6 +246,28 @@ pub struct ExpertRoute {
     chosen: usize,
 }
 
+// Only for initialized route and work buffers, after the GPU writes complete.
+fn route_words(buffer: &Buffer, start: usize, count: usize) -> &[u32] {
+    let words = buffer.length() as usize / size_of::<u32>();
+    assert!(start <= words && count <= words - start);
+    // SAFETY: callers use aligned shared storage, wait for the last writer and
+    // supply a range inside the buffer as checked above.
+    unsafe { std::slice::from_raw_parts(buffer.contents().cast::<u32>().add(start), count) }
+}
+
+fn read_choices(words: &[u32], chosen: usize) -> Vec<ChosenExpert> {
+    (0..chosen)
+        .map(|rank| ChosenExpert {
+            id: words[rank] as usize,
+            weight: f32::from_bits(words[chosen + rank]),
+            slot: match words[2 * chosen + rank] {
+                NO_SLOT => None,
+                slot => Some(slot as usize),
+            },
+        })
+        .collect()
+}
+
 impl ExpertRoute {
     /// Room for `chosen` experts.
     ///
@@ -263,34 +288,13 @@ impl ExpertRoute {
 
     /// The chosen experts, best first. Call it after the step has completed.
     pub fn read(&self) -> Vec<ChosenExpert> {
-        // SAFETY: the buffer was allocated with 3 * chosen + 1 initialized u32 values, and the
-        // caller waits for the command that writes them.
-        let words = unsafe {
-            std::slice::from_raw_parts(self.buffer.contents().cast::<u32>(), 3 * self.chosen)
-        };
-        (0..self.chosen)
-            .map(|rank| ChosenExpert {
-                id: words[rank] as usize,
-                weight: f32::from_bits(words[self.chosen + rank]),
-                slot: match words[2 * self.chosen + rank] {
-                    NO_SLOT => None,
-                    slot => Some(slot as usize),
-                },
-            })
-            .collect()
+        read_choices(route_words(&self.buffer, 0, 3 * self.chosen), self.chosen)
     }
 
-    /// How many chosen experts were not in memory. If it is not zero, the output of the step is not
-    /// valid. Call it after the step has completed.
+    /// How many chosen experts were not in memory. A nonzero count invalidates the output.
+    /// Call it after the step has completed.
     pub fn missing(&self) -> usize {
-        // SAFETY: as in `read`; this is the last of the 3 * chosen + 1 values.
-        unsafe {
-            self.buffer
-                .contents()
-                .cast::<u32>()
-                .add(3 * self.chosen)
-                .read() as usize
-        }
+        route_words(&self.buffer, 3 * self.chosen, 1)[0] as usize
     }
 }
 
@@ -304,6 +308,20 @@ struct ExpertParams {
     width: u32,
     chosen: u32,
     add: u32,
+}
+
+impl ExpertParams {
+    fn new(bank: &ExpertBank, chosen: u32, output: ExpertOutput) -> Self {
+        Self {
+            gate_stride: bank.gate.stride,
+            up_stride: bank.up.stride,
+            down_stride: bank.down.stride,
+            hidden: bank.hidden,
+            width: bank.width,
+            chosen,
+            add: u32::from(output == ExpertOutput::Add),
+        }
+    }
 }
 
 /// What a step does with the values already in its output.
@@ -342,11 +360,22 @@ impl ExpertVectors<'_> {
                 route.chosen
             )));
         }
-        let input = check_words("expert input", self.input, bank.hidden as usize)?;
         let [scores, _] = scoring.sides();
-        let scratch = scores.max(chosen * bank.width as usize);
+        self.check_buffers(bank, scoring, 1, scores.max(chosen * bank.width as usize))
+    }
+
+    /// The same for `count` rows and `scratch` values of scratch space.
+    fn check_buffers(
+        &self,
+        bank: &ExpertBank,
+        scoring: &DenseMatrix,
+        count: usize,
+        scratch: usize,
+    ) -> Result<(), InferenceError> {
+        let words = count * bank.hidden as usize;
+        let input = check_words("expert input", self.input, words)?;
         let inner = check_words("expert scratch", self.inner, scratch)?;
-        let output = check_words("expert output", self.output, bank.hidden as usize)?;
+        let output = check_words("expert output", self.output, words)?;
         check_apart("expert input and scratch", input, inner)?;
         check_apart("expert scratch and output", inner, output)?;
         let (hidden, width) = (bank.hidden as usize, bank.width as usize);
@@ -363,6 +392,25 @@ impl ExpertVectors<'_> {
         }
         Ok(())
     }
+}
+
+fn rank_rows(
+    enc: &ComputeCommandEncoderRef,
+    pipeline: &ComputePipelineState,
+    layer: &ExpertLayer,
+    scores: &Buffer,
+    routes: &Buffer,
+    count: u32,
+) {
+    enc.set_compute_pipeline_state(pipeline);
+    bind(enc, 0, scores);
+    bind(enc, 1, &layer.slots);
+    bind(enc, 2, routes);
+    scalar(enc, 3, &layer.params);
+    enc.dispatch_thread_groups(
+        MTLSize::new(count.into(), 1, 1),
+        MTLSize::new(ROUTE_THREADS, 1, 1),
+    );
 }
 
 /// The kernels of a step.
@@ -453,12 +501,7 @@ impl ExpertKernels {
         route: &ExpertRoute,
     ) -> Result<(), InferenceError> {
         self.dense.encode(enc, &layer.router, input, scores)?;
-        enc.set_compute_pipeline_state(&self.route);
-        bind(enc, 0, scores);
-        bind(enc, 1, &layer.slots);
-        bind(enc, 2, &route.buffer);
-        scalar(enc, 3, &layer.params);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(ROUTE_THREADS, 1, 1));
+        rank_rows(enc, &self.route, layer, scores, &route.buffer, 1);
         Ok(())
     }
 
@@ -470,15 +513,7 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) {
-        let params = ExpertParams {
-            gate_stride: bank.gate.stride,
-            up_stride: bank.up.stride,
-            down_stride: bank.down.stride,
-            hidden: bank.hidden,
-            width: bank.width,
-            chosen: route.chosen as u32,
-            add: u32::from(output == ExpertOutput::Add),
-        };
+        let params = ExpertParams::new(bank, route.chosen as u32, output);
         let threads = MTLSize::new(Q4_THREADS, 1, 1);
 
         enc.set_compute_pipeline_state(&self.first);

@@ -10,16 +10,31 @@ use metal::Buffer;
 
 const SHADERS: &str = concat_msl!(msl::GEMV_Q4, msl::GEMV_DENSE, msl::GEMM);
 
-fn gpu() -> Option<Gpu> {
-    if Device::system_default().is_some_and(|d| !d.supports_family(MTLGPUFamily::Apple7)) {
+#[test]
+fn expert_router_groups_from_16_vectors_below_the_standalone_cutoff() {
+    for m in 1..16 {
         assert!(
-            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
-            "grouped products require Apple7"
+            GemmGroup::router(256, m).unwrap().is_none(),
+            "router GEMV at {m}"
         );
-        eprintln!("[METAL_TEST_SKIP] context=metal-runtime reason=requires_apple7");
-        return None;
     }
-    Gpu::new(SHADERS)
+    for (m, b) in [
+        (16, 8),
+        (17, 8),
+        (32, 8),
+        (63, 8),
+        (64, 8),
+        (96, 8),
+        (97, 32),
+        (1024, 32),
+    ] {
+        let group = GemmGroup::router(256, m).unwrap().unwrap();
+        assert_eq!(group.vectors, m, "router group length");
+        assert_eq!(group.tile, b, "router tile for {m} vectors");
+    }
+    for m in [0, 1025] {
+        assert!(GemmGroup::router(256, m).is_err(), "router length {m}");
+    }
 }
 
 #[test]
@@ -78,14 +93,14 @@ fn standalone_and_expert_crossovers() {
     assert_eq!(standalone(32, 64), Some((64, 8)), "grouped at 64");
     assert_eq!(standalone(192, 128), Some((128, 8)), "24 groups");
     assert_eq!(standalone(129, 129), Some((129, 32)), "25 groups");
-    assert_eq!(expert(3), None, "expert GEMV at 3");
-    assert_eq!(expert(4), Some((4, 8)), "expert grouped at 4");
+    assert_eq!(expert(2), None, "expert GEMV at 2");
+    assert_eq!(expert(3), Some((3, 8)), "expert grouped at 3");
     assert_eq!(expert(16), Some((16, 8)), "expert B8 at 16");
     assert_eq!(expert(17), Some((17, 32)), "expert B32 at 17");
     for m in 1usize..=1024 {
         let choice = match m {
-            1..=3 => None,
-            4..=16 => Some((m, 8)),
+            1..=2 => None,
+            3..=16 => Some((m, 8)),
             _ => Some((m, 32)),
         };
         assert_eq!(expert(m), choice, "expert at {m}");
@@ -242,7 +257,9 @@ fn inputs(random: &mut Random, m: usize, k: usize) -> Vec<f32> {
 #[test]
 fn q4_products_match_single_vectors_and_cpu() {
     let _gpu = gpu_test_lock();
-    let Some(gpu) = gpu() else { return };
+    let Some(gpu) = Gpu::new_apple7(SHADERS) else {
+        return;
+    };
     let runtime = InferenceError::Inference;
     let gemm = GemmQ4::new(&gpu.device, &gpu.library, runtime).unwrap();
     let gemv = GemvQ4::new(&gpu.device, &gpu.library, runtime).unwrap();
@@ -304,7 +321,9 @@ fn q4_products_match_single_vectors_and_cpu() {
 #[test]
 fn bf16_products_match_single_vectors_and_cpu() {
     let _gpu = gpu_test_lock();
-    let Some(gpu) = gpu() else { return };
+    let Some(gpu) = Gpu::new_apple7(SHADERS) else {
+        return;
+    };
     let runtime = InferenceError::Inference;
     let gemm = GemmBf16::new(&gpu.device, &gpu.library, runtime).unwrap();
     let gemv = GemvDense::new(&gpu.device, &gpu.library, runtime).unwrap();
@@ -354,7 +373,9 @@ fn bf16_products_match_single_vectors_and_cpu() {
 #[test]
 fn invalid_ranges_aliases_and_formats_are_refused() {
     let _gpu = gpu_test_lock();
-    let Some(gpu) = gpu() else { return };
+    let Some(gpu) = Gpu::new_apple7(SHADERS) else {
+        return;
+    };
     let runtime = InferenceError::Inference;
     let q4 = GemmQ4::new(&gpu.device, &gpu.library, runtime).unwrap();
     let bf16 = GemmBf16::new(&gpu.device, &gpu.library, runtime).unwrap();

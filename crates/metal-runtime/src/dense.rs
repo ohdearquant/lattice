@@ -74,6 +74,10 @@ impl DenseMatrix {
         [self.rows, self.columns]
     }
 
+    pub(crate) fn format(&self) -> DenseFormat {
+        self.format
+    }
+
     fn start(&self) -> At<'_> {
         At {
             buffer: &self.buffer,
@@ -184,7 +188,7 @@ impl GemmBf16 {
         output: impl Into<At<'a>>,
         group: crate::GemmGroup,
     ) -> Result<(), InferenceError> {
-        if matrix.format != DenseFormat::Bf16 {
+        if matrix.format() != DenseFormat::Bf16 {
             return Err(invalid("the grouped product needs BF16 weights".into()));
         }
         let (rows, columns) = (matrix.rows, matrix.columns);
