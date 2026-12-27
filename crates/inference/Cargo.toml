@@ -72,8 +72,10 @@ metal-gpu = ["dep:metal", "dep:objc", "dep:lattice-fann", "dep:lattice-metal-run
 # `src/lib.rs` names both this feature and `metal-gpu`; keep the two in step.
 wgpu-gpu = ["dep:lattice-metal-runtime", "lattice-metal-runtime/measurement", "lattice-compute/wgpu-gpu", "dep:lattice-model-qwen3-embedding", "lattice-model-qwen3-embedding/wgpu-gpu"]
 bench-internals = ["lattice-compute/bench-internals", "lattice-grammar/bench-internals", "lattice-model-qwen35?/bench-internals"]
-# Stock `gemm` for multi-row `matmul_bt` on Linux x86_64 (ADR-099 F1, step 1). Off by default.
+# Opt in per architecture to stock `gemm` for multi-row `matmul_bt` outside macOS (ADR-099).
+# These features also change decoder prefill. Use them in encoder-only applications.
 x86-gemm = ["lattice-compute/x86-gemm", "lattice-model-bert?/x86-gemm", "lattice-model-qwen3-embedding?/x86-gemm", "lattice-model-gemma4?/x86-gemm", "lattice-model-ernie45?/x86-gemm"]
+aarch64-gemm = ["lattice-compute/aarch64-gemm", "lattice-model-bert?/aarch64-gemm", "lattice-model-qwen3-embedding?/aarch64-gemm", "lattice-model-gemma4?/aarch64-gemm", "lattice-model-ernie45?/aarch64-gemm"]
 bench-ort = ["dep:ort", "dep:tokenizers", "f16"]
 backfill = ["dep:rusqlite", "f16"]
 download = ["lattice-model-io/download", "lattice-model-bert?/download", "lattice-model-qwen3-embedding?/download"]

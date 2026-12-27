@@ -280,8 +280,11 @@ pub fn matmul_bt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usi
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        // ADR-099 F1 step 1 sends multi-row products to stock gemm on x86_64 only.
-        #[cfg(all(target_arch = "x86_64", feature = "x86-gemm"))]
+        // ADR-099 F1: with the target's own feature, every multi-row product goes to stock gemm.
+        #[cfg(any(
+            all(target_arch = "aarch64", feature = "aarch64-gemm"),
+            all(target_arch = "x86_64", feature = "x86-gemm")
+        ))]
         {
             if m > 1 {
                 matmul_bt_gemm(a, b, c, m, k, n);
@@ -323,10 +326,16 @@ fn arm_split_threshold(m: usize) -> Option<u64> {
     threshold.filter(|_| rayon::current_thread_index().is_none())
 }
 
-/// `matmul_bt` through stock `gemm` 0.18.2 (ADR-099 F1). It allocates its packing storage
-/// inside the call, the one allocation per call that ADR-099 admits. It runs on the calling
-/// thread: `gemm`'s parallel path allocates once per worker, which that exception does not admit.
-#[cfg(all(not(target_os = "macos"), target_arch = "x86_64", feature = "x86-gemm"))]
+/// `matmul_bt` through stock `gemm` 0.18.2 (ADR-099 F1). Inside the call it makes at most one packing
+/// buffer and one small table, which ADR-099 admits. It runs on the calling thread: `gemm`'s
+/// parallel path allocates once more per worker, which it does not.
+#[cfg(all(
+    not(target_os = "macos"),
+    any(
+        all(target_arch = "aarch64", feature = "aarch64-gemm"),
+        all(target_arch = "x86_64", feature = "x86-gemm")
+    )
+))]
 fn matmul_bt_gemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
     if m == 0 || n == 0 {
         return;
@@ -335,6 +344,8 @@ fn matmul_bt_gemm(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: us
         c[..m * n].fill(0.0);
         return;
     }
+    #[cfg(test)]
+    tests::GEMM_CALLS.set(tests::GEMM_CALLS.get() + 1);
     // SAFETY: `matmul_bt` validated that a holds m*k, b holds n*k and c holds m*n elements,
     // with no overflow. C is m x n row-major (column stride 1, row stride n), A is m x k
     // row-major, and B^T is read from the n x k row-major B (row stride 1, column stride k).
@@ -741,6 +752,36 @@ fn matmul_bt_scalar_m1(a: &[f32], b: &[f32], c: &mut [f32], k: usize, n: usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        pub(super) static GEMM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn gemm_only_for_enabled_nonempty_multi_row_products() {
+        let enabled = cfg!(all(
+            not(target_os = "macos"),
+            any(
+                all(target_arch = "aarch64", feature = "aarch64-gemm"),
+                all(target_arch = "x86_64", feature = "x86-gemm")
+            )
+        ));
+        for (m, k, n) in [
+            (0, 3, 2),
+            (2, 3, 0),
+            (2, 0, 3),
+            (1, 37, 19),
+            (2, 37, 19),
+            (32, 128, 256),
+        ] {
+            let mut c = vec![f32::NAN; m * n + 1];
+            GEMM_CALLS.set(0);
+            matmul_bt(&vec![1.0; m * k], &vec![1.0; n * k], &mut c, m, k, n);
+            let expected = usize::from(enabled && m > 1 && k > 0 && n > 0);
+            assert_eq!(GEMM_CALLS.get(), expected, "m={m} k={k} n={n}");
+            assert!(c[..m * n].iter().all(|&x| x == k as f32));
+        }
+    }
 
     // --- release-active bounds guards (#368) ---
 

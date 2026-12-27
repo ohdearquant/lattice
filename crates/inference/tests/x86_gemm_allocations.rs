@@ -1,25 +1,78 @@
-//! ADR-099 F1 allocation exception: with `x86-gemm`, a multi-row `matmul_bt` allocates at most
-//! once per call, and a single-row call (the existing kernel) not at all. One test function, so
-//! no other test thread allocates while the counter runs.
-#![cfg(all(feature = "x86-gemm", target_arch = "x86_64", not(target_os = "macos")))]
+//! ADR-099 F1: what a `matmul_bt` call may allocate. The default kernels allocate nothing. With the
+//! target's `gemm` feature a multi-row call makes one small table and, for some shapes, one packing
+//! buffer. A single-row call keeps the existing kernel and still allocates nothing.
+//! The counts and the table's size belong to `gemm` 0.18.2, the version `lattice-compute` pins:
+//! measure them again before that pin moves.
+//!
+//! Only the thread that asks for the products is counted: the test harness and idle Rayon workers
+//! allocate for themselves at any time. The products run on one thread of a pool of two whose other
+//! thread is kept busy. If a product were handed to the pool, this thread would have to run all of
+//! it and would make the table of every worker.
+#![cfg(all(
+    not(target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::mpsc::channel;
 
 use lattice_compute::forward::cpu::matmul_bt;
 
-struct Counting;
+const GEMM: bool = cfg!(any(
+    all(target_arch = "aarch64", feature = "aarch64-gemm"),
+    all(target_arch = "x86_64", feature = "x86-gemm")
+));
 
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+/// Largest table `gemm` 0.18.2 may make: one flag for each 16-row panel of a cache block. A block
+/// has at most 8 panels once either output dimension is above 64. Below that it is sized from the
+/// L2 cache alone, `l2 / (64 * k)` flags; this allows 16 MiB of L2 per core.
+fn table_limit(m: usize, k: usize, n: usize) -> usize {
+    if m > 64 || n > 64 {
+        8
+    } else {
+        (16 << 20) / (64 * k.min(512))
+    }
+}
+
+/// Packing buffers `gemm` 0.18.2 makes for one multi-row call: always one on AArch64, on x86_64 one
+/// up to 256 output columns and one again above 2,048.
+fn packing_buffers(n: usize) -> usize {
+    usize::from(cfg!(target_arch = "aarch64") || n <= 256 || n > 2048)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Allocations {
+    buffers: usize,
+    tables: usize,
+    table_bytes: usize,
+}
+
+thread_local! {
+    static SEEN: Cell<Option<Allocations>> = const { Cell::new(None) };
+}
+
+/// The packing buffer is aligned for SIMD loads; the table is a `Vec<bool>`.
+fn record(layout: Layout, size: usize) {
+    let Some(mut seen) = SEEN.get() else {
+        return;
+    };
+    if layout.align() == 1 {
+        seen.tables += 1;
+        seen.table_bytes = seen.table_bytes.max(size);
+    } else {
+        seen.buffers += 1;
+    }
+    SEEN.set(Some(seen));
+}
+
+struct Counting;
 
 // SAFETY: every call is forwarded unchanged to the system allocator; the counter is a side
 // effect only.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
+        record(layout, layout.size());
         // SAFETY: forwarded with the caller's layout.
         unsafe { System.alloc(layout) }
     }
@@ -30,9 +83,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
+        record(layout, new_size);
         // SAFETY: forwarded unchanged.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -41,18 +92,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn allocations_per_call(m: usize, k: usize, n: usize, calls: usize) -> (usize, Vec<f32>) {
+fn allocations(m: usize, k: usize, n: usize, calls: usize) -> (Allocations, Vec<f32>) {
     let a: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
     let b: Vec<f32> = (0..n * k).map(|i| ((i % 7) as f32 - 3.0) * 0.02).collect();
     let mut c = vec![0.0f32; m * n];
     matmul_bt(&a, &b, &mut c, m, k, n);
-    ALLOCATIONS.store(0, Ordering::SeqCst);
-    COUNTING.store(true, Ordering::SeqCst);
+    SEEN.set(Some(Allocations::default()));
     for _ in 0..calls {
         matmul_bt(&a, &b, &mut c, m, k, n);
     }
-    COUNTING.store(false, Ordering::SeqCst);
-    (ALLOCATIONS.load(Ordering::SeqCst), c)
+    let seen = SEEN.take().unwrap();
+    (seen, c)
 }
 
 fn scalar(m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -71,38 +121,80 @@ fn scalar(m: usize, k: usize, n: usize) -> Vec<f32> {
     c
 }
 
-#[test]
-fn gemm_allocates_at_most_once_per_call() {
-    let calls = 8;
-    // (m, k, n): BERT-small shapes at batch 1 and 8, a single-row control, and a large product
-    // that takes the parallel path on a multi-thread pool.
+fn check_all_shapes() {
+    let calls = 4;
     for &(m, k, n) in &[
+        // Below the tiling threshold, then attention scores with a head width of 32: the table is
+        // sized from the L2 cache up to 64 by 64 and from the shape above that.
+        (2, 37, 19),
+        (24, 32, 24),
+        (64, 32, 64),
+        (65, 32, 65),
+        (2, 0, 19),
         (22, 384, 384),
         (22, 384, 1536),
         (22, 1536, 384),
         (176, 384, 1152),
         (512, 384, 1536),
+        // Above 2,048 output columns, as in a feed-forward layer of BGE-base.
+        (4, 768, 3072),
+        // A single row keeps the existing kernel.
         (1, 384, 384),
     ] {
-        let (count, c) = allocations_per_call(m, k, n, calls);
+        let (seen, c) = allocations(m, k, n, calls);
         let reference = scalar(m, k, n);
+        assert!(c.iter().all(|x| x.is_finite()), "m={m} k={k} n={n}");
         let max_err = c
             .iter()
             .zip(&reference)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
         println!(
-            "shape m={m} k={k} n={n} threads={} allocations={count} calls={calls} max_err={max_err:e}",
+            "shape m={m} k={k} n={n} gemm={GEMM} threads={} calls={calls} {seen:?} max_err={max_err:e}",
             rayon::current_num_threads()
         );
         assert!(max_err < 1e-4, "m={m} k={k} n={n}: max error {max_err}");
-        if m == 1 {
-            assert_eq!(count, 0, "single-row call allocated {count} times");
+        let (buffers, tables, limit) = if GEMM && m > 1 && k > 0 {
+            (packing_buffers(n), 1, table_limit(m, k, n))
         } else {
-            assert!(
-                count <= calls,
-                "m={m} k={k} n={n}: {count} allocations over {calls} calls"
-            );
-        }
+            (0, 0, 0)
+        };
+        assert_eq!(
+            (seen.buffers, seen.tables),
+            (buffers * calls, tables * calls),
+            "m={m} k={k} n={n}: buffers and tables over {calls} calls"
+        );
+        assert!(
+            seen.table_bytes <= limit,
+            "m={m} k={k} n={n}: a table of {} bytes, above {limit}",
+            seen.table_bytes
+        );
+    }
+}
+
+fn pool(threads: usize) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn matmul_bt_allocates_within_the_limits_of_gemm_0_18_2() {
+    if GEMM {
+        let pool = pool(2);
+        let (started, busy) = channel();
+        let (release, wait) = channel::<()>();
+        pool.spawn(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        busy.recv().unwrap();
+        pool.install(check_all_shapes);
+        drop(release);
+    } else {
+        // One thread: the row split of the default x86_64 path hands work to the pool, and what the
+        // pool allocates is not part of a kernel.
+        pool(1).install(check_all_shapes);
     }
 }

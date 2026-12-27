@@ -34,6 +34,11 @@ LATTICE_GEMMA4_GATE_SKIP=1 cargo test --workspace
 # Example targets are compiled by the workspace run but their unit tests are
 # not executed there, so the embedding producer's request-reading tests run here.
 cargo test -p lattice-model-bert --example embedding_pair_producer
+# The workspace run counts the allocations of the default kernels. The `gemm` kernels exist only
+# behind these features and only outside macOS.
+if [ "$(uname -s)" = Linux ]; then
+    cargo test --locked -p lattice-inference --features x86-gemm,aarch64-gemm --test x86_gemm_allocations -- --nocapture
+fi
 
 echo "=== Tokenizer Parity Gate ==="
 tmp_tokenizer_log="$(mktemp)"

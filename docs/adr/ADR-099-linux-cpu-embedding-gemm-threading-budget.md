@@ -133,7 +133,7 @@ each call. This decision admits exactly one such allocation per GEMM call, no ot
 size is computed from `(m, n, k)` before the call and charged to the F3 memory envelope.
 An allocation-count test over repeated calls passes on exactly one allocation per call and
 fails on two or more. This narrows the preallocation rule for this call site only; every
-other hot-path loop stays allocation-free.
+other hot-path loop stays allocation-free. Amendment 2 corrects the count.
 
 **Scope.** Linux x86_64 `Auto` execution only. macOS (Accelerate), wasm, Linux aarch64 and
 decoder callers keep their current kernels; decoder adoption requires its own path-proven
@@ -389,9 +389,33 @@ the measurement plan. The source lands first, so that one commit can be built an
    until one is measured. A split keeps every output on the kernel it has without the split, so
    no bit changes.
 3. **Stock `gemm`.** The cargo feature `aarch64-gemm`, off by default, sends every product with
-   more than one row to `gemm` 0.18.2 on the calling thread, as `x86-gemm` does on x86_64. The
-   exception of F1, one allocation per call, covers it with the same counting test. Like
+   more than one row to `gemm` 0.18.2 on the calling thread, as `x86-gemm` does on x86_64. Like
    `x86-gemm` it also moves decoder prefill, so enable it only where no decoder runs.
+
+**Correction to the allocation exception in F1, for both features.** F1 admits exactly one
+allocation per `gemm` call. For `gemm` 0.18.2 that count is wrong. Every call makes a small table,
+one byte for each 16-row panel of a cache block, and for many shapes a packing buffer as well. The
+exception now admits one packing buffer and one table per call and nothing else. It is bound to
+0.18.2, which the manifest pins with `=`: a new version is counted again before the pin moves.
+With n output columns:
+
+| Build           | Packing buffer                       | Table      |
+| --------------- | ------------------------------------ | ---------- |
+| Default kernels | none                                 | none       |
+| `aarch64-gemm`  | every call                           | every call |
+| `x86-gemm`      | when n is at most 256 or above 2,048 | every call |
+
+The first two rows were counted on aarch64, with the Linux code path built on an Apple M6. The
+`x86-gemm` row was read from the source and has not been measured yet. The counting test asserts all
+three rows, and CI runs it on Linux.
+
+The table has an upper bound. With m or n above 64 it holds at most 8 bytes, and the largest product
+in this ADR, 512 by 384 by 1,536, takes all 8. With both at most 64 its size depends only on the L2
+cache per core and on k: `l2 / (64 * min(k, 512))` bytes. That is 256 bytes for k = 32 and the
+512 KiB that `gemm` assumes when it cannot read the cache size. The test allows 16 MiB of L2 per
+core, `262144 / min(k, 512)` bytes, and fails above that.
+
+F1's reversal threshold of 5% now covers both allocations together.
 
 F2 forbids a parallel product below parallel sub-batches. One such case remains, on x86_64:
 inside a document task, a product large enough for the row split still splits. With a hidden
@@ -491,8 +515,9 @@ All criteria apply before enabling the affected path by default.
    Any upstream adapter must review stride order and coefficient conventions explicitly.
    Require manual SIMD/raw-pointer review and the repository safety inventory update.
 4. **Allocation and resources.** Zero new heap allocations within provisioned GEMM and
-   parallel layer/head loops, including dependency code, except the F1 exception: exactly
-   one charged packing allocation per stock-`gemm` call, counted by test. Output/request
+   parallel layer/head loops, including dependency code, except the F1 exception as
+   Amendment 2 corrects it: one charged packing buffer and one small table per stock-`gemm`
+   call, counted by test. Output/request
    setup is measured separately. No uncharged scratch growth, CPU width above the domain, deadlocks,
    permit leaks or early release on cancellation. Under the registered resource stress
    workloads, zero OOM kills and no accounted-byte overshoot. Test quota 0.5, 1, 2 and 8
