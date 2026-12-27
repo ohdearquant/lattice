@@ -35,6 +35,8 @@ pub mod msl;
 #[cfg(feature = "metal-gpu")]
 pub mod norm;
 #[cfg(feature = "metal-gpu")]
+pub mod packed;
+#[cfg(feature = "metal-gpu")]
 pub mod q4;
 #[cfg(all(test, feature = "metal-gpu"))]
 mod testing;

@@ -1820,6 +1820,7 @@ dependencies = [
  "block",
  "bytemuck",
  "lattice-inference-core",
+ "lattice-weights",
  "libc",
  "memmap2",
  "metal 0.33.0",
