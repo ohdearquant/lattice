@@ -1,8 +1,8 @@
 //! Encode a prompt one layer at a time. The sequence owns all persistent state.
 
 use lattice_metal_runtime::At;
+use lattice_metal_runtime::context::COMMANDS;
 
-use super::context::COMMANDS;
 use super::moe::Records;
 use super::*;
 
@@ -107,7 +107,12 @@ impl Decoder {
         for (i, input) in inputs.iter().enumerate() {
             if let (Some(rows), Some(embedding)) = (&mut self.rows, &streams.embedding) {
                 match rows.look_up(input.token, &self.before) {
-                    Ok(values) => write_at(embedding, i * values.len(), values),
+                    // SAFETY: the buffer comes from `floats`, in shared memory, and the values from
+                    // the CPU. The commands of earlier inputs are over, and those of these inputs
+                    // are not submitted yet.
+                    Ok(values) => unsafe {
+                        context::write_at(embedding, i * values.len(), values);
+                    },
                     Err(e) => {
                         failed = Some(e);
                         break;
@@ -118,17 +123,16 @@ impl Decoder {
             let embedding = self.embedding.row(input.token);
             let copies = self.config.residual.streams;
             for stream in 0..copies {
-                write_at(
-                    &streams.values,
-                    (i * copies + stream) * embedding.len(),
-                    &embedding,
-                );
+                let offset = (i * copies + stream) * embedding.len();
+                // SAFETY: as for the row above.
+                unsafe { context::write_at(&streams.values, offset, &embedding) };
             }
             self.rotations
                 .extend(self.config.rope.turns(input.position));
             count += 1;
         }
         if count != 0 {
+            sequence.prepare_save();
             // When pre-reading stopped early, all successful rows are context. Only
             // publish after every command and every expert record has been checked.
             let turns = Turns {
@@ -187,6 +191,9 @@ impl Decoder {
         for row in 0..block.count {
             let logits = block.purpose == Purpose::Logits && row + 1 == block.count;
             self.context.run(|enc| {
+                if row == 0 {
+                    sequence.copy_saved(&self.kernels, enc)?;
+                }
                 let pass = Pass {
                     enc,
                     kernels: &self.kernels,
@@ -269,6 +276,9 @@ impl Decoder {
         let len = self.layers.len();
         let parts = len.min(COMMANDS);
         self.context.run_parts(0..parts, submitted, |enc, part| {
+            if part == 0 {
+                sequence.copy_saved(&self.kernels, enc)?;
+            }
             let pass = Pass {
                 enc,
                 kernels: &self.kernels,
@@ -358,10 +368,10 @@ impl Decoder {
             };
             choices.push(LayerChoices { groups, experts });
         }
-        Ok(Some(DecoderStep {
-            logits: read(&self.logits, self.config.vocab_size),
-            choices,
-        }))
+        // SAFETY: the buffer comes from `floats`, in shared memory, and the commands that write it
+        // are over.
+        let logits = unsafe { context::read(&self.logits, self.config.vocab_size) };
+        Ok(Some(DecoderStep { logits, choices }))
     }
 }
 

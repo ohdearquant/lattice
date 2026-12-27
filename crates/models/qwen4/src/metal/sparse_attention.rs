@@ -6,13 +6,13 @@
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::At;
 use lattice_metal_runtime::attention::{
-    AttentionBuffers, AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, IndexKeys,
-    PositionList,
+    AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, IndexKeys, MAX_PAIRS,
+    MAX_QUERIES, PositionList,
 };
+use lattice_metal_runtime::context::floats;
 use metal::{Buffer, Device};
 
 use super::Pass;
-use super::context::floats;
 use super::kernels::Rows;
 use super::weights::{Loader, Projection};
 use crate::config::{Qwen4TextConfig, SparseAttentionConfig};
@@ -35,7 +35,16 @@ fn sizes(sparse: &SparseAttentionConfig) -> AttentionSizes {
     }
 }
 
-/// Both single steps and grouped prompts attend to one query at a time.
+#[derive(Clone, Copy)]
+struct QuerySpace<'a> {
+    rows: usize,
+    query: At<'a>,
+    lists: At<'a>,
+    scores: At<'a>,
+    parts: At<'a>,
+}
+
+/// Single steps and blocks too small for a second query.
 pub(super) struct SparseVectors {
     query: Buffer,
     /// What the attention leaves between its two steps.
@@ -55,12 +64,12 @@ impl SparseVectors {
 
 /// What a sequence keeps for one layer.
 pub(super) struct SparseState {
-    keys: Buffer,
-    values: Buffer,
+    pub(super) keys: Buffer,
+    pub(super) values: Buffer,
     /// Index queries and key of every token of the open group.
-    open: Buffer,
+    pub(super) open: Buffer,
     /// Keys of the whole groups.
-    index: Buffer,
+    pub(super) index: Buffer,
 }
 
 /// Rotations are shared by all layers. The open group may start in an earlier block.
@@ -278,8 +287,17 @@ impl SparseAttention {
         let [query_gates, _, attended] = &pass.streams.scratch;
         self.query_gates
             .encode(pass, &pass.streams.mixed, query_gates)?;
-        for i in 0..pass.count {
-            self.attend(pass, state, turns.token(i), scores, i)?;
+        let space = self
+            .grouped_space(pass, turns.pairs, scores)
+            .unwrap_or(QuerySpace {
+                rows: 1,
+                query: (&pass.sparse.query).into(),
+                lists: scores.into(),
+                scores: scores.into(),
+                parts: (&pass.sparse.parts).into(),
+            });
+        for i in (0..pass.count).step_by(space.rows) {
+            self.attend(pass, state, turns, space, i)?;
         }
         pass.kernels.head_gate(
             pass.enc,
@@ -294,20 +312,59 @@ impl SparseAttention {
         self.output.encode(pass, attended, &pass.streams.output)
     }
 
-    /// One score buffer and list suffice because each query consumes both before the next.
+    /// Preserve all index projections at the start of the buffer. The two
+    /// query projections take turns, as do scores and attention parts.
+    fn grouped_space<'a>(
+        &self,
+        pass: &'a Pass<'_>,
+        pairs: usize,
+        scores: &Buffer,
+    ) -> Option<QuerySpace<'a>> {
+        if pass.count < 2 {
+            return None;
+        }
+        let b = &pass.streams.scratch[1];
+        let raw = pass.count.checked_mul(self.index_row())?.checked_mul(F32)?;
+        let available = (b.length() as usize).checked_sub(raw)?;
+        let query = pass.sparse.query.length() as usize;
+        let length = self.config.token_budget + self.config.group_size - 1;
+        let list = (length * F32).next_multiple_of(16);
+        let work = scores.length().max(pass.sparse.parts.length()) as usize;
+        let per_row = query.checked_add(list)?.checked_add(work)?;
+        let rows = pass
+            .count
+            .min(MAX_QUERIES)
+            .min(2 * (MAX_PAIRS / pairs.max(1)))
+            .min(available / per_row);
+        if rows < 2 {
+            return None;
+        }
+        // rows * per_row <= available. Projections have widths divisible by four.
+        let lists = raw + rows * query;
+        let shared = at(b, lists + rows * list);
+        Some(QuerySpace {
+            rows,
+            query: at(b, raw),
+            lists: at(b, lists),
+            scores: shared,
+            parts: shared,
+        })
+    }
+
     fn attend(
         &self,
         pass: &Pass<'_>,
         state: &SparseState,
-        turn: &[[f32; 2]],
-        scores: &Buffer,
+        turns: Turns<'_>,
+        space: QuerySpace<'_>,
         i: usize,
     ) -> Result<(), InferenceError> {
         let (a, s, enc) = (&pass.kernels.attention, &self.config, pass.enc);
         let [query_gates, index, attended] = &pass.streams.scratch;
-        let query = &pass.sparse.query;
-        // Later rows may already have written keys, including a complete group.
-        let positions = pass.tokens + i + 1;
+        let rows = space.rows.min(pass.count - i);
+        let positions = pass.tokens + i + rows;
+        let batch = a.batch(&self.list, rows, positions, space.lists)?;
+        let rotations = &turns.tokens[i * turns.pairs..(i + rows) * turns.pairs];
         let whole = positions / s.group_size;
         if whole > s.token_budget / s.group_size {
             let (heads, width) = (s.index_query_heads, s.index_head_dim);
@@ -319,17 +376,20 @@ impl SparseAttention {
             } else {
                 at(index, i * self.index_row() * F32)
             };
-            a.encode_heads(
+            batch.encode_heads(
                 enc,
                 &self.index_query_norm,
                 from,
-                HeadLayout::row(heads, width),
-                turn,
-                query.into(),
+                HeadLayout {
+                    row_stride: self.index_row(),
+                    ..HeadLayout::row(heads, width)
+                },
+                rotations,
+                space.query,
             )?;
-            a.encode_scores(
+            batch.encode_scores(
                 enc,
-                query,
+                space.query,
                 heads,
                 IndexKeys {
                     keys: &state.index,
@@ -337,21 +397,24 @@ impl SparseAttention {
                     width,
                 },
                 (width as f32).sqrt().recip(),
-                scores,
+                space.scores,
             )?;
         }
-        a.encode_choice(enc, scores, positions, &self.list)?;
+        batch.encode_choice(enc, space.scores)?;
         let width = s.head_dim;
         let values = s.num_heads * width;
-        a.encode_heads(
+        batch.encode_heads(
             enc,
             &self.query_norm,
             at(query_gates, i * 2 * values * F32),
-            HeadLayout::row(s.num_heads, 2 * width),
-            turn,
-            query.into(),
+            HeadLayout {
+                row_stride: 2 * values,
+                ..HeadLayout::row(s.num_heads, 2 * width)
+            },
+            rotations,
+            space.query,
         )?;
-        a.encode_attention(
+        batch.encode_attention(
             enc,
             sizes(s),
             History {
@@ -359,12 +422,9 @@ impl SparseAttention {
                 values: &state.values,
                 positions,
             },
-            &self.list,
-            AttentionBuffers {
-                queries: query.into(),
-                parts: &pass.sparse.parts,
-                output: at(attended, i * values * F32),
-            },
+            space.query,
+            space.parts,
+            at(attended, i * values * F32),
         )
     }
 
@@ -387,8 +447,8 @@ impl SparseAttention {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{device, load, reference, spread};
-    use super::super::{Mixer, Streams, read, write_at};
+    use super::super::tests::{device, load, read, reference, spread, write_at};
+    use super::super::{Mixer, Streams};
     use super::*;
     use lattice_metal_runtime::measurement::gpu_test_lock;
 
@@ -408,7 +468,6 @@ mod tests {
             let g = a.config.group_size;
             assert_eq!(g, 4);
             let x = spread(N * width, 792);
-            let streams = Streams::new(&device, &d.config, N).unwrap();
             let scores = floats(&device, "scores", &[N / g]).unwrap();
             let rope = &d.config.rope;
             let pairs = rope.rotary_dim / 2;
@@ -417,7 +476,9 @@ mod tests {
                 .collect();
             let words =
                 |b: &Buffer, n| read(b, n).into_iter().map(f32::to_bits).collect::<Vec<_>>();
-            let run = |chunks: &[usize]| {
+            let run = |chunks: &[usize], capacity: usize| {
+                let streams = Streams::new(&device, &d.config, capacity).unwrap();
+                let mut lists = Vec::new();
                 let state = a.state(&device, N, format).unwrap();
                 let mut b = 0;
                 let mut out = Vec::new();
@@ -432,6 +493,7 @@ mod tests {
                         first: b,
                         size: g,
                     };
+                    let mut trace = None;
                     d.context
                         .run(|enc| {
                             let pass = Pass {
@@ -442,9 +504,27 @@ mod tests {
                                 tokens: b,
                                 count,
                             };
+                            if capacity == 32 {
+                                trace = a
+                                    .grouped_space(&pass, pairs, &scores)
+                                    .map(|space| (space.rows, space.lists.offset as usize / F32));
+                            }
                             a.encode(&pass, &state, turns, &scores, false)
                         })
                         .unwrap();
+                    if capacity == 32 {
+                        let (rows, at) = trace.unwrap();
+                        assert_eq!(rows, count);
+                        let length = a.config.token_budget + g - 1;
+                        let scratch = words(&streams.scratch[1], at + (rows - 1) * length);
+                        lists.extend_from_slice(&scratch[at..]);
+                    }
+                    if count == 1 || capacity == 32 {
+                        let mut last: Vec<_> =
+                            a.list.read().into_iter().map(|n| n as u32).collect();
+                        last.resize(a.config.token_budget + g - 1, u32::MAX);
+                        lists.extend(last);
+                    }
                     out.extend(words(&streams.output, count * width));
                     b = end;
                 }
@@ -453,12 +533,15 @@ mod tests {
                     out.extend(words(buffer, buffer.length() as usize / F32));
                 }
                 out.extend(words(&state.open, (N % g) * a.index_row()));
-                (out, a.groups(N))
+                (out, a.groups(N), lists)
             };
-            let (expected, choices) = run(&[1; N]);
+            let (expected, choices, lists) = run(&[1; N], N);
+            let (grouped, _, packed) = run(&[16, 7], 32);
+            assert_eq!(lists, packed, "{format:?} lists");
+            assert_eq!(expected, grouped, "{format:?} outputs and state");
             assert_eq!(choices.len(), 2);
             for chunks in [&[N][..], &[1, 9, 13], &[1, 1, 8, 13], &[1, 1, 1, 9, 11]] {
-                let (got, selected) = run(chunks);
+                let (got, selected, _) = run(chunks, N);
                 assert_eq!(choices, selected, "{format:?} {chunks:?}");
                 assert_eq!(got.len(), expected.len());
                 if let Some(i) = got.iter().zip(&expected).position(|(a, b)| a != b) {

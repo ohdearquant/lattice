@@ -12,7 +12,6 @@ use lattice_weights::TensorSource;
 use lattice_weights::q4_weights::q4_block_bytes;
 use serde_json::json;
 
-use super::context::clear;
 use super::kernels::{LinearParams, Rows};
 use super::*;
 use crate::cpu::metal_decoder::{self, CONFIG, GeneratedTensors, Reference, reference_of};
@@ -30,6 +29,18 @@ pub(super) fn device() -> Option<Device> {
         "no Metal device"
     );
     device
+}
+
+/// The first values of a buffer from [`floats`]. Every run of a test is over when it returns.
+pub(super) fn read(buffer: &Buffer, count: usize) -> Vec<f32> {
+    // SAFETY: the buffer is in shared memory, and no command uses it any more.
+    unsafe { context::read(buffer, count) }
+}
+
+/// Write into a buffer from [`floats`] between two runs of a test.
+pub(super) fn write_at(buffer: &Buffer, offset: usize, values: &[f32]) {
+    // SAFETY: as for `read`.
+    unsafe { context::write_at(buffer, offset, values) }
 }
 
 /// Uploads the blocks and values of a reference.
@@ -265,7 +276,8 @@ pub(super) fn same(step: &DecoderStep, expected: &DecoderStep, limit: f32, what:
 }
 
 /// Inputs 1..=7 take single steps, 8..=40 and 63..=65 take grouped experts
-/// on Apple7 and later. Standalone products can tile from 64 rows.
+/// on Apple7 and later. The linear attention's input product, with 256 outputs, tiles from
+/// 24 vectors and the narrower products from 64.
 #[test]
 fn a_prompt_leaves_what_its_steps_leave() {
     let Some(device) = device() else { return };
@@ -587,7 +599,7 @@ fn linear_attention_keeps_its_memory_finite() {
 
     for silu_gate in [0, 1] {
         let memory = floats(&device, "memory", &[VALUES, WIDTH]).unwrap();
-        clear(&memory);
+        write_at(&memory, 0, &[0.0; VALUES * WIDTH]);
         let mut expected = vec![0.0f32; VALUES * WIDTH];
         for step in 0..5 {
             let mut qkv = spread(2 * KEYS + VALUES, step);
