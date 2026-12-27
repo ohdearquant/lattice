@@ -49,9 +49,6 @@ pub(super) struct Products {
     pub(super) experts: GroupedExperts,
 }
 
-/// Threads that share one head of the linear attention.
-const LINEAR_THREADS: u64 = 4 * SIMD_LANES;
-
 /// The largest head of the linear attention, as the shader has room for it.
 pub(super) const MAX_LINEAR_WIDTH: usize = 256;
 
@@ -95,7 +92,6 @@ pub(super) struct Kernels {
     head_gate: ComputePipelineState,
     ngram_gate: ComputePipelineState,
     ngram_add: ComputePipelineState,
-    linear_attention: ComputePipelineState,
 }
 
 impl Kernels {
@@ -130,13 +126,6 @@ impl Kernels {
             head_gate: element("qwen4_head_gate")?,
             ngram_gate: simd_pipeline(device, library, "qwen4_ngram_gate", SIMD_LANES, runtime)?,
             ngram_add: element("qwen4_ngram_add")?,
-            linear_attention: simd_pipeline(
-                device,
-                library,
-                "qwen4_linear_attention",
-                LINEAR_THREADS,
-                runtime,
-            )?,
         })
     }
 
@@ -239,32 +228,24 @@ impl Kernels {
         self.scan.max_total_threads_per_threadgroup()
     }
 
-    /// The grouped preparation consumes qkv, alpha and beta in place.
+    /// Preparation consumes qkv, alpha and beta in place, even for a single token.
     pub(super) fn linear_attention(
         &self,
         enc: &ComputeCommandEncoderRef,
         buffers: [&Buffer; 9],
         params: &LinearParams,
     ) {
-        if params.count > 1 {
-            let [qkv, z, a, b, rate, bias, scale, memory, out] = buffers;
-            let heads = u64::from(params.value_heads);
-            let grid = MTLSize::new(heads, u64::from(params.count), 1);
-            let simd = MTLSize::new(SIMD_LANES, 1, 1);
-            arguments(enc, &self.prepare, &[qkv, a, b, rate, bias], params);
-            enc.dispatch_thread_groups(grid, simd);
-            arguments(enc, &self.scan, &[qkv, a, b, memory, out], params);
-            let tiles = u64::from(params.value_width.div_ceil(COLUMNS));
-            enc.dispatch_thread_groups(MTLSize::new(tiles, heads, 1), simd);
-            arguments(enc, &self.finish, &[out, z, scale], params);
-            enc.dispatch_thread_groups(grid, simd);
-            return;
-        }
-        arguments(enc, &self.linear_attention, &buffers, params);
-        enc.dispatch_thread_groups(
-            MTLSize::new(u64::from(params.value_heads), 1, 1),
-            MTLSize::new(LINEAR_THREADS, 1, 1),
-        );
+        let [qkv, z, a, b, rate, bias, scale, memory, out] = buffers;
+        let heads = u64::from(params.value_heads);
+        let grid = MTLSize::new(heads, u64::from(params.count), 1);
+        let simd = MTLSize::new(SIMD_LANES, 1, 1);
+        arguments(enc, &self.prepare, &[qkv, a, b, rate, bias], params);
+        enc.dispatch_thread_groups(grid, simd);
+        arguments(enc, &self.scan, &[qkv, a, b, memory, out], params);
+        let tiles = u64::from(params.value_width.div_ceil(COLUMNS));
+        enc.dispatch_thread_groups(MTLSize::new(tiles, heads, 1), simd);
+        arguments(enc, &self.finish, &[out, z, scale], params);
+        enc.dispatch_thread_groups(grid, simd);
     }
 }
 
