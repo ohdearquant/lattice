@@ -298,7 +298,8 @@ fn q8_projection_staging_precision() {
                 *w *= scale;
             }
         }
-        let qw = make_buffer_q8_0(&device, &weights, "q8 projection").unwrap();
+        let matrix = weights.iter().copied().collect();
+        let qw = make_buffer_q8_0(&device, &[&matrix], "q8 projection").unwrap();
         for exact_x in [false, true] {
             let value = |x, round| if round { half(x) } else { x };
             let row: Vec<_> = x.iter().map(|&x| value(x, exact_x)).collect();

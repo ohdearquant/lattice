@@ -812,7 +812,7 @@ impl MetalQwen35State {
         } else {
             None
         };
-        if let Some(params) = chunk_params {
+        if let Some((params, sc)) = chunk_params.zip(self.session.activations.gdn_chunk.as_ref()) {
             let weights = GdnChunkedWeights {
                 conv1d_weight: &gdn_w.conv1d_weight,
                 in_proj_b: &gdn_w.in_proj_b,
@@ -821,7 +821,7 @@ impl MetalQwen35State {
                 dt_bias: &gdn_w.dt_bias,
                 norm_weight: &gdn_w.norm_weight,
             };
-            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params, capture);
+            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, sc, params, capture);
             return;
         }
 

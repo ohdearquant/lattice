@@ -1376,13 +1376,13 @@ fn read_f16_payload(
 // The original cache-validity check compared only the merged file's *size*
 // against the current source files' sizes (`#504`, second slice): a
 // same-size stale or bit-rotted merged artifact would load silently. The
-// functions below add a fail-closed content hash on top of that size check,
-// mirroring `model::qwen`'s embedding-cache manifest guard (#504 first
-// slice): hash the *current* source payloads and the merged file's on-disk
-// payload, and only accept the cache when they match byte-for-byte via
-// SHA-256. Any read/parse error is treated as invalid (reject, don't warn)
-// so the caller always falls back to rebuilding the merge from trusted
-// sources rather than trusting a file it could not fully verify.
+// functions below add a fail-closed content check on top of that size check:
+// the merged file's payload is compared byte for byte with the *current*
+// source payloads. Layers are checked in parallel, so the comparison streams
+// through small fixed buffers instead of holding the files in memory. Any
+// read/parse error is treated as invalid (reject, don't warn) so the caller
+// always falls back to rebuilding the merge from trusted sources rather than
+// trusting a file it could not fully verify.
 
 /// File-name prefix of the merge-on-first-load cache files.
 /// See [`merged_qkvz_cache_filename`] for the complete generated layout.
@@ -1421,79 +1421,93 @@ pub fn is_merged_qkvz_cache_filename(name: &str) -> bool {
     merged_qkvz_cache_filename(layer, qkv_file_len, z_file_len) == name
 }
 
-/// Upper bound on a single `.q4` payload this module will read fully into
-/// memory for content-integrity hashing (merge-on-first-load source
-/// fingerprinting and merged-artifact verification). Generous relative to
-/// any single per-layer GatedDeltaNet `in_proj_qkv`/`in_proj_z` tensor, while
-/// still bounding the read so a corrupted or hostile file cannot drive an
-/// unbounded allocation.
+/// Upper bound on a single `.q4` payload the merge-on-first-load cache will
+/// compare or copy. Generous relative to any single per-layer GatedDeltaNet
+/// `in_proj_qkv`/`in_proj_z` tensor, while still bounding the work a corrupted
+/// or hostile file can cause.
 pub(crate) const MAX_Q4_MERGE_PAYLOAD_LEN: u64 = 1 << 31; // 2 GiB
 
-/// Read and validate a `.q4` file's header via [`read_q4_header`], then read
-/// its payload (everything after the header) bounded by `max_len`.
-///
-/// The stat (via the header's file metadata) is only a fast-path; the read
-/// itself is bounded via `take(max_len + 1)`, so a file that grows or is
-/// swapped after the size check still cannot drive an allocation past the
-/// cap. Mirrors `model::qwen::read_embedding_cache_file_bounded`.
-///
-/// Its callers are this module's merged-QKVZ cache checks
-/// (`merged_qkvz_source_fingerprint`, `merged_qkvz_file_fingerprint`) and
-/// `write_merged_qkvz`.
-pub(crate) fn read_q4_payload_bounded(
-    path: &std::path::Path,
-    max_len: u64,
-) -> Result<(Q4FileHeader, Vec<u8>), Box<dyn std::error::Error>> {
-    use std::io::{Read, Seek, SeekFrom};
+/// Buffer size for comparing a merged cache file with its sources.
+const Q4_MERGE_COMPARE_BUFFER_LEN: usize = 64 * 1024;
 
-    let mut file = crate::mmap_trust::open_regular_file_no_hang(path)?;
-    let header = read_q4_header(&mut file)?;
-    let file_len = file.metadata()?.len();
-    if file_len < header.payload_offset {
-        return Err(format!(
-            "{}: file truncated below header ({file_len} bytes < payload_offset {})",
-            path.display(),
-            header.payload_offset
-        )
-        .into());
-    }
-    let payload_len = file_len - header.payload_offset;
-    if payload_len > max_len {
-        return Err(format!(
-            "{}: payload too large: {payload_len} bytes exceeds cap of {max_len} bytes",
-            path.display()
-        )
-        .into());
-    }
-
-    file.seek(SeekFrom::Start(0))?;
-    let header = validate_q4_file(&mut file, path, None)?;
-
-    let mut buf = Vec::new();
-    file.take(max_len.saturating_add(1)).read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_len {
-        return Err(format!(
-            "{}: payload too large: read exceeds cap of {max_len} bytes",
-            path.display()
-        )
-        .into());
-    }
-    Ok((header, buf))
+/// A validated `.q4` file whose cursor is at the first payload byte.
+pub(crate) struct Q4PayloadStream {
+    pub(crate) header: Q4FileHeader,
+    file: std::fs::File,
+    /// Exact payload length: `validate_q4_file` refuses a file that is longer
+    /// or shorter than its header declares.
+    payload_len: u64,
 }
 
-/// SHA-256 of `bytes`, formatted as lowercase hex. Mirrors
-/// `model::qwen::embedding_cache_sha256_hex` / `download::sha256_hex`.
-pub(crate) fn q4_sha256_hex(bytes: &[u8]) -> String {
-    use sha2_11::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest.as_slice() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+impl Q4PayloadStream {
+    /// Open `path`, refuse a payload above `max_len`, and validate the header
+    /// against the file's length. Reads no payload byte.
+    pub(crate) fn open(
+        path: &std::path::Path,
+        max_len: u64,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::io::{Seek, SeekFrom};
+
+        let mut file = crate::mmap_trust::open_regular_file_no_hang(path)?;
+        let header = read_q4_header(&mut file)?;
+        let file_len = file.metadata()?.len();
+        let payload_len = file_len.checked_sub(header.payload_offset).ok_or_else(|| {
+            format!(
+                "{}: file truncated below header ({file_len} bytes < payload_offset {})",
+                path.display(),
+                header.payload_offset
+            )
+        })?;
+        if payload_len > max_len {
+            return Err(format!(
+                "{}: payload too large: {payload_len} bytes exceeds cap of {max_len} bytes",
+                path.display()
+            )
+            .into());
+        }
+
+        file.seek(SeekFrom::Start(0))?;
+        let header = validate_q4_file(&mut file, path, None)?;
+        Ok(Self {
+            header,
+            file,
+            payload_len,
+        })
     }
-    hex
+
+    /// Append the whole payload to `out`. A file that shrank after it was
+    /// opened is an error; bytes appended since are not copied.
+    fn copy_to<W: std::io::Write>(self, out: &mut W) -> std::io::Result<()> {
+        use std::io::Read;
+
+        let copied = std::io::copy(&mut self.file.take(self.payload_len), out)?;
+        if copied != self.payload_len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
+    /// Whether this whole payload equals the next `payload_len` bytes of `merged`.
+    fn matches_next(
+        mut self,
+        merged: &mut std::fs::File,
+        expected: &mut [u8],
+        actual: &mut [u8],
+    ) -> std::io::Result<bool> {
+        use std::io::Read;
+
+        let mut remaining = self.payload_len;
+        while remaining > 0 {
+            let len = remaining.min(expected.len() as u64) as usize;
+            self.file.read_exact(&mut expected[..len])?;
+            merged.read_exact(&mut actual[..len])?;
+            if expected[..len] != actual[..len] {
+                return Ok(false);
+            }
+            remaining -= len as u64;
+        }
+        Ok(true)
+    }
 }
 
 /// Expected byte length of a `merged_qkvz_*.q4` file built from `qkv_file_len`
@@ -1516,42 +1530,33 @@ pub fn merged_qkvz_expected_size(qkv_file_len: u64, z_file_len: u64) -> Result<u
     Ok(HEADER_LEN + qkv_payload_len + z_payload_len)
 }
 
-/// Content fingerprint (SHA-256 hex) of the *current* `qkv_path`/`z_path`
-/// source payloads, in write order (qkv then z) — i.e. exactly the bytes
-/// [`write_merged_qkvz`] would concatenate into a fresh merged file.
-///
-/// Reads both source payloads bounded by [`MAX_Q4_MERGE_PAYLOAD_LEN`].
-pub(crate) fn merged_qkvz_source_fingerprint(
+/// Whether the payload of `merged_path` is exactly the current `qkv_path`
+/// payload followed by the current `z_path` payload, which is what
+/// [`write_merged_qkvz`] writes.
+fn merged_qkvz_payload_matches(
+    merged_path: &std::path::Path,
     qkv_path: &std::path::Path,
     z_path: &std::path::Path,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let (_qkv_hdr, mut qkv_payload) = read_q4_payload_bounded(qkv_path, MAX_Q4_MERGE_PAYLOAD_LEN)?;
-    let (_z_hdr, z_payload) = read_q4_payload_bounded(z_path, MAX_Q4_MERGE_PAYLOAD_LEN)?;
-    // Concatenate in write order (qkv then z) so this hashes exactly the
-    // bytes `write_merged_qkvz` would produce as the merged payload.
-    qkv_payload.extend_from_slice(&z_payload);
-    Ok(q4_sha256_hex(&qkv_payload))
-}
-
-/// Content fingerprint (SHA-256 hex) of an existing merged file's on-disk
-/// payload. Since [`write_merged_qkvz`] writes exactly `qkv_payload ||
-/// z_payload` after its header, a valid, uncorrupted merged file's
-/// fingerprint equals [`merged_qkvz_source_fingerprint`] computed from the
-/// same source files at write time.
-///
-/// Reads the merged payload bounded by [`MAX_Q4_MERGE_PAYLOAD_LEN`].
-pub(crate) fn merged_qkvz_file_fingerprint(
-    merged_path: &std::path::Path,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let (_hdr, payload) = read_q4_payload_bounded(merged_path, MAX_Q4_MERGE_PAYLOAD_LEN)?;
-    Ok(q4_sha256_hex(&payload))
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let qkv = Q4PayloadStream::open(qkv_path, MAX_Q4_MERGE_PAYLOAD_LEN)?;
+    let z = Q4PayloadStream::open(z_path, MAX_Q4_MERGE_PAYLOAD_LEN)?;
+    let mut merged = Q4PayloadStream::open(merged_path, MAX_Q4_MERGE_PAYLOAD_LEN)?;
+    if qkv.payload_len.checked_add(z.payload_len) != Some(merged.payload_len) {
+        return Ok(false);
+    }
+    let mut expected = vec![0u8; Q4_MERGE_COMPARE_BUFFER_LEN];
+    let mut actual = vec![0u8; Q4_MERGE_COMPARE_BUFFER_LEN];
+    Ok(
+        qkv.matches_next(&mut merged.file, &mut expected, &mut actual)?
+            && z.matches_next(&mut merged.file, &mut expected, &mut actual)?,
+    )
 }
 
 /// Fail-closed validity check for a `merged_qkvz_*.q4` cache entry.
 ///
 /// Returns `true` only when `merged_path` exists, its size matches
-/// `expected_size`, and its content fingerprint matches a fingerprint
-/// freshly derived from the *current* `qkv_path`/`z_path` source files. Any
+/// `expected_size`, and its payload is byte for byte the *current*
+/// `qkv_path` payload followed by the current `z_path` payload. Any
 /// I/O error, oversized payload, or malformed header on either side is
 /// treated as invalid — this never warns-and-continues on a mismatch, it
 /// always reports "rebuild from source" via `false`, so the caller
@@ -1569,20 +1574,14 @@ pub fn merged_qkvz_cache_is_valid(
     if metadata.len() != expected_size {
         return false;
     }
-    let Ok(source_fp) = merged_qkvz_source_fingerprint(qkv_path, z_path) else {
-        return false;
-    };
-    let Ok(file_fp) = merged_qkvz_file_fingerprint(merged_path) else {
-        return false;
-    };
-    source_fp == file_fp
+    merged_qkvz_payload_matches(merged_path, qkv_path, z_path).unwrap_or(false)
 }
 
 /// Merge two Q4 files into a single concatenated Q4 file and write it to
 /// `out_path`.
 ///
-/// Reads only the raw bytes (no deserialization) and prepends a new KHQ4
-/// header reflecting the merged shape. Uses a temp-file + atomic rename so a
+/// Copies the raw payload bytes (no deserialization) after a new KHQ4 header
+/// reflecting the merged shape, without holding a payload in memory. Uses a temp-file + atomic rename so a
 /// crashed mid-write never leaves a partial file at the final path.
 ///
 /// Returns `Err` if the model directory is read-only or I/O fails — callers
@@ -1594,14 +1593,11 @@ pub fn write_merged_qkvz(
 ) -> Result<(), String> {
     use std::io::Write;
 
-    // Bounded reads with the same cap as the validator: a stat-then-
-    // `read_to_end` here would let a source file that grows between the
-    // metadata check and the read drive an unbounded allocation during a
-    // cache rebuild.
-    let (qkv_hdr, qkv_payload) = read_q4_payload_bounded(qkv_path, MAX_Q4_MERGE_PAYLOAD_LEN)
+    let qkv = Q4PayloadStream::open(qkv_path, MAX_Q4_MERGE_PAYLOAD_LEN)
         .map_err(|e| format!("read {}: {e}", qkv_path.display()))?;
-    let (z_hdr, z_payload) = read_q4_payload_bounded(z_path, MAX_Q4_MERGE_PAYLOAD_LEN)
+    let z = Q4PayloadStream::open(z_path, MAX_Q4_MERGE_PAYLOAD_LEN)
         .map_err(|e| format!("read {}: {e}", z_path.display()))?;
+    let (qkv_hdr, z_hdr) = (&qkv.header, &z.header);
 
     // Merged shape: rows = qkv_rows + z_rows, cols = hidden (shared). Both
     // source headers are untrusted on-disk data — a crafted or corrupt
@@ -1672,8 +1668,10 @@ pub fn write_merged_qkvz(
             .map_err(|e| e.to_string())?;
         f.write_all(&(original_len as u64).to_le_bytes())
             .map_err(|e| e.to_string())?;
-        f.write_all(&qkv_payload).map_err(|e| e.to_string())?;
-        f.write_all(&z_payload).map_err(|e| e.to_string())?;
+        qkv.copy_to(&mut f)
+            .map_err(|e| format!("copy {}: {e}", qkv_path.display()))?;
+        z.copy_to(&mut f)
+            .map_err(|e| format!("copy {}: {e}", z_path.display()))?;
         // Dropping a `BufWriter` flushes but discards the error, so flush
         // explicitly and sync before the rename makes the file visible.
         let file = f
