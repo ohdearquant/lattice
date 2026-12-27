@@ -243,7 +243,19 @@ name = "bench_metal"
 required-features = ["f16", "metal-gpu", "qwen3", "test-utils"]
 
 [[example]]
+name = "bench_decode_partition_sweep"
+required-features = ["metal-gpu", "bench-internals", "qwen35"]
+
+[[example]]
 name = "bench_decode_streaming"
+required-features = ["f16", "metal-gpu", "qwen35"]
+
+[[example]]
+name = "bench_long_context_first_text"
+required-features = ["f16", "metal-gpu", "qwen35", "serving-support"]
+
+[[example]]
+name = "bench_prompt_checkpoints"
 required-features = ["f16", "metal-gpu", "qwen35"]
 
 [[example]]
@@ -309,6 +321,10 @@ required-features = ["f16", "metal-gpu", "qwen35"]
 [[example]]
 name = "bench_gemm_shapes"
 required-features = ["f16", "metal-gpu", "embeddinggemma2", "qwen35"]
+
+[[example]]
+name = "bench_prefill_attention"
+required-features = ["f16", "metal-gpu", "qwen35"]
 
 [[example]]
 name = "decode_profile"

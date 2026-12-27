@@ -762,6 +762,7 @@ mod inner {
     mod prefill_chunk;
     mod prefix_cache;
     mod prefix_generation;
+    mod prompt_checkpoints;
     mod sampling;
     mod spec_types;
     mod speculative;
@@ -843,8 +844,9 @@ mod inner {
     use metal::*;
     use pipelines::build_pipelines;
     use prefix_cache::MetalCrossTurnPrefixCache;
-    use prefix_cache::MetalGdnCheckpoint;
+    pub(crate) use prefix_cache::MetalGdnCheckpoint;
     pub use prefix_cache::{CachedChatCompletionOutput, CachedGenerateOutput, CrossTurnCacheStats};
+    pub use prompt_checkpoints::{PromptCheckpointRestore, PromptCheckpointStats};
     pub(crate) use sampling::{
         GpuTopkRoute, LM_HEAD_LOCAL_KS, LM_HEAD_ROWS_PER_TG, SamplingRouteEnvironment,
         SamplingRoutePlan, apply_sampling_route_plan, plan_sampling_route, sample_decode_traced,
@@ -874,7 +876,7 @@ mod inner {
     // translation unit). The batched prefill kernels continue the same unit
     // from `qwen35_prefill.metal`, which uses `qwen35.metal` definitions
     // (`gdn_softplus`, `GDN_QK_NORM_EPS`) and so follows it.
-    const MSL_SOURCE: &str = lattice_metal_runtime::concat_msl!(
+    pub(super) const MSL_SOURCE: &str = lattice_metal_runtime::concat_msl!(
         lattice_metal_runtime::msl::RMS_REDUCE,
         include_str!("shaders/qwen35.metal"),
         include_str!("shaders/qwen35_prefill.metal")
@@ -888,25 +890,16 @@ mod inner {
     /// 20-byte asymmetric block. See `weights::q3_weights` for the on-disk format.
     const MSL_Q3_TILED_SOURCE: &str = include_str!("shaders/gemm_q3_tiled.metal");
 
-    /// MSL source for the Q8_0 simdgroup-matrix tiled GEMM kernel.
-    ///
-    /// Block layout: each Q8_0 block is 34 bytes — 2-byte f16 scale (little-endian)
-    /// followed by 32 int8 values.  The kernel tiles BM=64 rows × BN=32 cols × BK=32
-    /// depth and uses simdgroup_half8x8/float8x8 MMA accumulation, keeping accumulators
-    /// in f32 while staging X and W as f16 in threadgroup memory.
-    ///
-    /// Threadgroup memory breakdown (~9.8 KB):
-    ///
-    /// ```text
-    ///   half  Xtg[64][32]  = 4096 bytes
-    ///   char  Qraw[32][32] = 1024 bytes
-    ///   half  Qscale[32]   =   64 bytes
-    ///   half  Wtg[32][40]  = 2560 bytes  (BN_PAD=40 avoids bank conflicts)
-    ///   float Ytg[32][16]  = 2048 bytes
-    ///   float Zero[8][8]   =  256 bytes
-    ///   Total              = 10048 bytes < 32 KB → 2× occupancy on M1
-    /// ```
+    /// Q8_0 tiles use 34-byte blocks and f32 matrix products. All four heights
+    /// share the transposed weight load. The 64-row tile stages 13,568 bytes
+    /// (64×32 activations, 32×40 weights and 64 zeros, all f32).
     const MSL_Q8_TILED_SOURCE: &str = include_str!("shaders/gemm_q8_tiled.metal");
+
+    /// Prefill attention as 8x8 matrix products, for head size 256 and four query heads per
+    /// key/value head. Compiled like the tiled GEMM kernels, so it is optional and needs an
+    /// Apple7 GPU.
+    pub(super) const MSL_ATTENTION_MATRIX_SOURCE: &str =
+        include_str!("shaders/prefill_attention_matrix.metal");
 
     #[cfg(test)]
     std::thread_local! {
@@ -1076,7 +1069,6 @@ mod inner {
         beta_log_alpha: Buffer, // [chunks, heads, C, 2]
         gamma: Buffer,          // [chunks, heads, C] log-cumulative decay
         gamma_end: Buffer,      // [chunks, heads]
-        kkt: Buffer,            // [chunks, heads, C, C]
         qk_l: Buffer,           // [chunks, heads, C, C]
         w: Buffer,              // [chunks, heads, C, key_dim]
         u: Buffer,              // [chunks, heads, C, value_dim]
@@ -1105,6 +1097,7 @@ mod inner {
         gemv_q4: ComputePipelineState,
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
+        gemm_q4_short: Option<[ComputePipelineState; 3]>,
         gemv_q3: ComputePipelineState,
         gemm_q3_tiled: Option<ComputePipelineState>,
         conv1d_silu: ComputePipelineState,
@@ -1122,6 +1115,7 @@ mod inner {
         fused_residual_add_norm_batch: ComputePipelineState,
         gemm_q8: ComputePipelineState,
         gemm_q8_tiled: Option<ComputePipelineState>,
+        gemm_q8_short: Option<[ComputePipelineState; 3]>,
         topk_merge_pass: ComputePipelineState,
         argmax_first: ComputePipelineState,
         argmax_merge: ComputePipelineState,
@@ -1168,6 +1162,9 @@ mod inner {
         decode_attn_partial_f16: ComputePipelineState,
         decode_attn_partial_f16_gqa4: ComputePipelineState,
         prefill_attention_batched_f16: ComputePipelineState,
+        // Matrix-product prefill attention, indexed like `MATRIX_ATTENTION_ROWS`.
+        prefill_attention_matrix: Option<[ComputePipelineState; 2]>,
+        prefill_attention_matrix_f16: Option<[ComputePipelineState; 2]>,
         // lm_head two-stage block top-k (issue #171): Stage 1 fused GEMV +
         // block-local argmax/top-k. Indexed by LM_HEAD_LOCAL_KS position.
         lm_head_block_topk_q4: [ComputePipelineState; 5],
@@ -1278,8 +1275,35 @@ mod inner {
     // and 1024 after a 2065-token prompt, and within 1.5% of the fastest after
     // 145- and 529-token prompts.
     const METAL_FLASH_PARTITION_TOKENS: usize = 128;
+    // From a 32K cache on, 256-token partitions halve the partials the reduce
+    // pass reads. At a 32,768-token cache over six full-attention layers with
+    // an f32 cache, decode attention took 12.2 ms per step at 256 against
+    // 15.4 ms at 128.
+    const METAL_FLASH_LONG_PARTITION_TOKENS: usize = 256;
+    const METAL_FLASH_LONG_CACHE: usize = 32_768;
     // A cache that fits in one partition needs no reduce pass.
     const METAL_FLASH_DIRECT_MAX_TOKENS: usize = METAL_FLASH_PARTITION_TOKENS;
+
+    fn flash_partition_tokens(cache_len: u32) -> u32 {
+        if cache_len as usize >= METAL_FLASH_LONG_CACHE {
+            METAL_FLASH_LONG_PARTITION_TOKENS as u32
+        } else {
+            METAL_FLASH_PARTITION_TOKENS as u32
+        }
+    }
+
+    fn flash_partition_capacity(max_cache_len: usize) -> usize {
+        // The live count drops from 256 to 128 at 32K. Keep room for both regimes.
+        max_cache_len
+            .min(METAL_FLASH_LONG_CACHE - 1)
+            .div_ceil(METAL_FLASH_PARTITION_TOKENS)
+            .max(max_cache_len.div_ceil(METAL_FLASH_LONG_PARTITION_TOKENS))
+    }
+
+    fn flash_partials(device: &Device, cfg: &Qwen35Config, max_cache_len: usize) -> Buffer {
+        let rows = flash_partition_capacity(max_cache_len) * cfg.num_attention_heads;
+        make_zero_buffer(device, rows * (cfg.head_dim + 2), "attn_partials")
+    }
 
     fn validate_flash_decode_shape(
         head_dim: usize,
@@ -2101,8 +2125,8 @@ mod gdn_state_traffic_tests;
 pub use inner::{
     ChatCompletionOutput, HiddenReadbackPathProofSnapshot, LayerImportanceScore, LayerPruningPlan,
     LogitReadbackPathProofSnapshot, LoraLayerData, MetalQwen35State, MoeRoutingTraceRecord,
-    PathProofSnapshot, arm_moe_routing_trace, blend_lora_layer_data, dump_moe_routing_trace_jsonl,
-    take_moe_routing_trace,
+    PathProofSnapshot, PromptCheckpointRestore, PromptCheckpointStats, arm_moe_routing_trace,
+    blend_lora_layer_data, dump_moe_routing_trace_jsonl, take_moe_routing_trace,
 };
 
 /// Existing prefix-cache result used by the version-coupled serving operations.
@@ -2119,9 +2143,9 @@ pub use inner::CachedGenerateOutput;
 /// `generate` and `generate_streaming_with_cancel` do.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 pub(crate) use inner::{
-    GpuTopkRoute, SamplingRouteEnvironment, SamplingRoutePlan, SpeculativeMetrics,
-    apply_sampling_route_plan, plan_sampling_route, sample_decode_traced, sample_from_candidates,
-    sample_token,
+    GpuTopkRoute, MetalGdnCheckpoint, SamplingRouteEnvironment, SamplingRoutePlan,
+    SpeculativeMetrics, apply_sampling_route_plan, plan_sampling_route, sample_decode_traced,
+    sample_from_candidates, sample_token,
 };
 
 #[cfg(all(
@@ -2455,3 +2479,13 @@ mod self_spec_eos_tests;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 #[doc(hidden)]
 pub const Q4_TILED_GEMM_SHADER_SOURCE: &str = inner::MSL_Q4_TILED_SOURCE;
+
+/// Q4 decode shader source for measurement targets. This is not a stable API.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[doc(hidden)]
+pub const Q4_GEMV_SHADER_SOURCE: &str = inner::MSL_SOURCE;
+
+/// Matrix-product prefill attention for measurement targets. This is not a stable API.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[doc(hidden)]
+pub const PREFILL_ATTENTION_MATRIX_SHADER_SOURCE: &str = inner::MSL_ATTENTION_MATRIX_SOURCE;

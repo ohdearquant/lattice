@@ -9,7 +9,7 @@ from pathlib import Path
 # Refresh after rechecking compiler inputs and runtime file reads for both jobs.
 AUDIT = "41de2e16dd79444af99340a960cf81c6d917dcca"
 WORKFLOW = ".github/workflows/e2e-parity.yml"
-REVIEWED = "11aa9ac242e5750368a943184bc2568b9f927b6b"
+REVIEWED = "3b65cb223b424bfa55523e178fb538085f43be5d"
 ROOTS = ("lattice-inference", "lattice-model-ernie45")
 SERVICE = "lattice-serve"
 

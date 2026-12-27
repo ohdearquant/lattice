@@ -2459,6 +2459,40 @@ fn one_image_request(visual_rows: Vec<f32>) -> Qwen35VisionRequest {
 }
 
 #[test]
+fn untied_f16_keeps_hidden_states_and_refuses_only_generation() {
+    use lattice_inference_core::InferenceError;
+
+    let (mut cfg, weights) = tiny_vision_splice_model_with_vision_cfg();
+    let request = one_image_request(vec![0.3; 4 * cfg.hidden_size]);
+    let embed = |cfg: &Qwen35Config| {
+        embed_image_f16(&weights, cfg, &request, PoolingStrategy::LastToken).unwrap()
+    };
+    let expected = embed(&cfg);
+    cfg.tie_word_embeddings = false;
+    assert_eq!(embed(&cfg), expected);
+
+    let tok = nonzero_fixture_tokenizer();
+    let rope = call_rope_table(&cfg, 8);
+    let mut options = GenerateConfig::default();
+    for (budget, logprobs) in [(0, None), (1, None), (1, Some(0))] {
+        options.max_new_tokens = budget;
+        options.logprobs = logprobs;
+        for result in [
+            generate_f16(&weights, &cfg, &tok, &rope, "h", &options),
+            generate_multimodal_f16(&weights, &cfg, &request, &options),
+        ] {
+            if budget == 0 {
+                assert!(result.unwrap().token_ids.is_empty());
+            } else if logprobs.is_some() {
+                assert!(matches!(result, Err(InferenceError::InvalidInput(_))));
+            } else {
+                assert!(matches!(result, Err(InferenceError::UnsupportedModel(_))));
+            }
+        }
+    }
+}
+
+#[test]
 fn embed_image_f16_is_deterministic() {
     let (cfg, weights) = tiny_vision_splice_model_with_vision_cfg();
     let request = one_image_request(vec![0.3f32; 4 * cfg.hidden_size]);

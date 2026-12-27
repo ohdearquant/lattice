@@ -12,7 +12,7 @@ use crate::attention::gdn_fused::{
     GatedDeltaNetFusedScratch, conv1d_silu_fused, simd_decay_and_rank1_update, simd_gated_rms_norm,
     simd_l2_normalize, simd_matvec_transpose,
 };
-use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace};
+use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace, require_tied_head};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::{
     ForwardScratch, KvCache, qwen35_rms_norm, resize, sample_token, should_stop_token,
@@ -999,12 +999,8 @@ fn cache_idx_of(full_idx: usize) -> usize {
 
 /// **Unstable**: f16-weight generate; function signature will likely merge with model struct API.
 ///
-/// Generate text from a prompt using f16 weight matrices.
-///
-/// Equivalent to `Qwen35Model::generate` but runs the shared decoder driver over a
-/// standalone CPU session whose forward step is `forward_step_f16`. The tokenizer,
-/// RoPE table, and generate config are passed explicitly since we operate as
-/// standalone functions rather than methods on the model struct.
+/// Generate text using F16 weights. Nonempty generation requires tied
+/// embeddings because the output projection reuses the input table.
 pub fn generate_f16(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
@@ -1041,103 +1037,88 @@ fn call_rope_table(cfg: &Qwen35Config, positions: usize) -> RopeTable {
     )
 }
 
-/// Greedy-decode a Qwen3.5 vision-language prompt through the CPU f16 forward
-/// path (ADR-069 Stage 5b): the decoder splice on top of [`generate_f16`].
+fn validate_multimodal_request(
+    cfg: &Qwen35Config,
+    request: &Qwen35VisionRequest,
+) -> Result<bool, lattice_inference_core::InferenceError> {
+    use lattice_inference_core::InferenceError::InvalidInput;
+
+    request
+        .validate()
+        .map_err(|e| InvalidInput(format!("multimodal request failed validation: {e}")))?;
+
+    // Token IDs index the embedding table directly.
+    if let Some(&bad_id) = request
+        .input_ids
+        .iter()
+        .find(|&&id| id as usize >= cfg.vocab_size)
+    {
+        return Err(InvalidInput(format!(
+            "input_ids contains out-of-vocabulary token id {bad_id} (vocab_size={})",
+            cfg.vocab_size
+        )));
+    }
+
+    let has_image = !request.image_grids.is_empty();
+
+    // Internally consistent image slots can still belong to a different checkpoint.
+    if has_image {
+        let cfg_image_token_id = cfg.image_token_id.ok_or_else(|| {
+            InvalidInput(
+                "multimodal request supplied but checkpoint has no image_token_id".to_string(),
+            )
+        })?;
+        if cfg_image_token_id != request.image_token_id {
+            return Err(InvalidInput(format!(
+                "request image_token_id {} does not match checkpoint image_token_id {cfg_image_token_id}",
+                request.image_token_id
+            )));
+        }
+        let vision_cfg = cfg.vision_config.as_ref().ok_or_else(|| {
+            InvalidInput(
+                "multimodal request supplied but checkpoint has no vision_config".to_string(),
+            )
+        })?;
+        if vision_cfg.spatial_merge_size != request.spatial_merge_size {
+            return Err(InvalidInput(format!(
+                "request spatial_merge_size {} does not match checkpoint \
+                 vision_config.spatial_merge_size {}",
+                request.spatial_merge_size, vision_cfg.spatial_merge_size
+            )));
+        }
+        if request.decoder_hidden_size != cfg.hidden_size {
+            return Err(InvalidInput(format!(
+                "request decoder_hidden_size {} does not match checkpoint hidden_size {}",
+                request.decoder_hidden_size, cfg.hidden_size
+            )));
+        }
+        if vision_cfg.out_hidden_size != cfg.hidden_size {
+            return Err(InvalidInput(format!(
+                "checkpoint vision_config.out_hidden_size {} does not match decoder \
+                 hidden_size {}",
+                vision_cfg.out_hidden_size, cfg.hidden_size
+            )));
+        }
+    }
+    Ok(has_image)
+}
+
+/// Generate from a validated Qwen3.5 vision-language prompt (ADR-069 Stage 5b).
 ///
-/// Mirrors the serial prefill and decode sequence `generate_f16` runs, but drives it from
-/// [`crate::vision::multimodal::Qwen35VisionRequest`]'s already-expanded
-/// `input_ids` instead of a tokenizer call, injects each post-merger visual
-/// row at its `<|image_pad|>` slot (masked REPLACE, not add), and threads a
-/// per-token M-RoPE cos/sin row into every full-attention (GQA) layer in
-/// place of the 1-D `RopeTable`. GDN layers are untouched — they never
-/// receive rope. Fails closed via `request.validate()` before any decoder
-/// work begins.
+/// Each image slot uses its post-merger row in place of the token embedding.
+/// Full-attention layers use the per-token M-RoPE rows for image prompts.
+/// GDN layers do not consume RoPE. As in [`generate_f16`], producing tokens
+/// requires tied embeddings.
 ///
-/// No tokenizer is available here (the request already carries expanded
-/// token ids), so `GenerateOutput.text` is always empty; callers that need
-/// decoded text detokenize `token_ids` themselves.
+/// The request contains expanded token IDs. The output text is empty because
+/// this entry has no tokenizer. Decode `token_ids` to obtain text.
 pub fn generate_multimodal_f16(
     weights: &F16ModelWeights,
     cfg: &Qwen35Config,
     request: &crate::vision::multimodal::Qwen35VisionRequest,
     gen_cfg: &GenerateConfig,
 ) -> Result<GenerateOutput, lattice_inference_core::InferenceError> {
-    request.validate().map_err(|e| {
-        lattice_inference_core::InferenceError::InvalidInput(format!(
-            "multimodal request failed validation: {e}"
-        ))
-    })?;
-
-    // Caller-supplied `input_ids` must be bounded against the
-    // checkpoint vocabulary before any decoder allocation/work begins — an
-    // out-of-range id would otherwise panic in `forward_step_f16`'s embedding-table
-    // slice (`token_id * hidden`) instead of failing closed.
-    if let Some(&bad_id) = request
-        .input_ids
-        .iter()
-        .find(|&&id| id as usize >= cfg.vocab_size)
-    {
-        return Err(lattice_inference_core::InferenceError::InvalidInput(
-            format!(
-                "input_ids contains out-of-vocabulary token id {bad_id} (vocab_size={})",
-                cfg.vocab_size
-            ),
-        ));
-    }
-
-    let has_image = !request.image_grids.is_empty();
-
-    // `request.validate()` proves only internal consistency —
-    // bind the request to the *loaded checkpoint's* vision metadata before
-    // selecting image slots or building M-RoPE tables, otherwise an internally
-    // consistent request targeting the wrong checkpoint silently injects rows at
-    // the wrong slots / applies image M-RoPE where HF would treat them as text.
-    if has_image {
-        let cfg_image_token_id = cfg.image_token_id.ok_or_else(|| {
-            lattice_inference_core::InferenceError::InvalidInput(
-                "multimodal request supplied but checkpoint has no image_token_id".to_string(),
-            )
-        })?;
-        if cfg_image_token_id != request.image_token_id {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "request image_token_id {} does not match checkpoint image_token_id {cfg_image_token_id}",
-                    request.image_token_id
-                ),
-            ));
-        }
-        let vision_cfg = cfg.vision_config.as_ref().ok_or_else(|| {
-            lattice_inference_core::InferenceError::InvalidInput(
-                "multimodal request supplied but checkpoint has no vision_config".to_string(),
-            )
-        })?;
-        if vision_cfg.spatial_merge_size != request.spatial_merge_size {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "request spatial_merge_size {} does not match checkpoint \
-                 vision_config.spatial_merge_size {}",
-                    request.spatial_merge_size, vision_cfg.spatial_merge_size
-                ),
-            ));
-        }
-        if request.decoder_hidden_size != cfg.hidden_size {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "request decoder_hidden_size {} does not match checkpoint hidden_size {}",
-                    request.decoder_hidden_size, cfg.hidden_size
-                ),
-            ));
-        }
-        if vision_cfg.out_hidden_size != cfg.hidden_size {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "checkpoint vision_config.out_hidden_size {} does not match decoder \
-                 hidden_size {}",
-                    vision_cfg.out_hidden_size, cfg.hidden_size
-                ),
-            ));
-        }
-    }
+    let has_image = validate_multimodal_request(cfg, request)?;
 
     let (positions, tables) = request.build_mrope_tables(cfg)?;
 
@@ -1188,24 +1169,9 @@ pub fn generate_multimodal_f16(
             gen_cfg.max_new_tokens
         )));
     }
+    require_tied_head(cfg.tie_word_embeddings)?;
 
-    let mut rng_state = match gen_cfg.seed {
-        Some(s) => {
-            if s == 0 {
-                1
-            } else {
-                s
-            }
-        }
-        None => {
-            use std::time::SystemTime;
-            let t = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x12345678_9abcdef0);
-            if t == 0 { 1 } else { t }
-        }
-    };
+    let mut rng_state = crate::model::qwen35::initial_rng_state(gen_cfg.seed);
 
     let num_linear = cfg.num_linear_attention_layers();
     let num_full = cfg.num_full_attention_layers();
@@ -1438,75 +1404,7 @@ pub fn prefill_hidden_states_f16(
     cfg: &Qwen35Config,
     request: &Qwen35VisionRequest,
 ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
-    request.validate().map_err(|e| {
-        lattice_inference_core::InferenceError::InvalidInput(format!(
-            "multimodal request failed validation: {e}"
-        ))
-    })?;
-
-    if let Some(&bad_id) = request
-        .input_ids
-        .iter()
-        .find(|&&id| id as usize >= cfg.vocab_size)
-    {
-        return Err(lattice_inference_core::InferenceError::InvalidInput(
-            format!(
-                "input_ids contains out-of-vocabulary token id {bad_id} (vocab_size={})",
-                cfg.vocab_size
-            ),
-        ));
-    }
-
-    let has_image = !request.image_grids.is_empty();
-
-    // Mirrors generate_multimodal_f16's checkpoint-binding guard: an
-    // internally consistent request can still target the wrong checkpoint.
-    if has_image {
-        let cfg_image_token_id = cfg.image_token_id.ok_or_else(|| {
-            lattice_inference_core::InferenceError::InvalidInput(
-                "multimodal request supplied but checkpoint has no image_token_id".to_string(),
-            )
-        })?;
-        if cfg_image_token_id != request.image_token_id {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "request image_token_id {} does not match checkpoint image_token_id {cfg_image_token_id}",
-                    request.image_token_id
-                ),
-            ));
-        }
-        let vision_cfg = cfg.vision_config.as_ref().ok_or_else(|| {
-            lattice_inference_core::InferenceError::InvalidInput(
-                "multimodal request supplied but checkpoint has no vision_config".to_string(),
-            )
-        })?;
-        if vision_cfg.spatial_merge_size != request.spatial_merge_size {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "request spatial_merge_size {} does not match checkpoint \
-                 vision_config.spatial_merge_size {}",
-                    request.spatial_merge_size, vision_cfg.spatial_merge_size
-                ),
-            ));
-        }
-        if request.decoder_hidden_size != cfg.hidden_size {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "request decoder_hidden_size {} does not match checkpoint hidden_size {}",
-                    request.decoder_hidden_size, cfg.hidden_size
-                ),
-            ));
-        }
-        if vision_cfg.out_hidden_size != cfg.hidden_size {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                format!(
-                    "checkpoint vision_config.out_hidden_size {} does not match decoder \
-                 hidden_size {}",
-                    vision_cfg.out_hidden_size, cfg.hidden_size
-                ),
-            ));
-        }
-    }
+    let has_image = validate_multimodal_request(cfg, request)?;
 
     // Reject empty and over-context prompts before build_mrope_tables, which
     // otherwise materializes a position entry plus cos/sin rows per supplied

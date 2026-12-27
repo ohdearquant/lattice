@@ -18,6 +18,11 @@
 //!   device that reports the Apple7 GPU family. Buffers 0/1/2 are QW, X, Y;
 //!   constants 3/4/5 are M, N, K; the grid is `(ceil(N/32), ceil(M/64), 1)` with
 //!   32x4 threads per threadgroup.
+//! - `gemv_q4_decode` (`q4_gemv`) measures a single decode row. It uses the
+//!   engine's Qwen3.5 library, f32 activations and the same Q4 payload. Buffers
+//!   0/1/2 are X, QW, Y. Constants 3/4 are N, K. Each group of 32x4 threads
+//!   computes two output rows. The distinct payload rate counts QW, X and Y
+//!   once each per dispatch, independent of caches and repeated loads.
 //! - `gemm_f32_sg` (`Y[M,N] = X[M,K] . W[N,K]^T`, all f32) runs the same tile as
 //!   `gemm_q4_tiled` with f32 operands and accumulators on simdgroup matrices.
 //!   It is compiled like `gemm_q4_tiled` (Metal 3.0, Apple7 family); buffers
@@ -69,6 +74,8 @@
 //! `--kernel matmul_bt|q4_tiled|f32_sg|attn_vec|attn_sg|all` (default all),
 //! `--attn-seq N` (repeatable; defaults to 2304 and 2394), `--reps N` (default
 //! 20), `--warmup N` (default 3).
+//! Select `--kernel q4_gemv` separately for `--shape 1xNxK` with K divisible by
+//! 32. It defaults to 1x7168x1024 and 1x1024x3584 and is excluded from `all`.
 
 #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
 fn main() {
@@ -99,8 +106,10 @@ fn run() -> Result<(), String> {
         KernelSelection::MatmulBt | KernelSelection::All => Some(build_matmul_pipeline(&device)?),
         _ => None,
     };
-    let q4_tiled = match options.kernel {
-        KernelSelection::Q4Tiled | KernelSelection::All => Some(build_q4_tiled_pipeline(&device)?),
+    let q4 = match options.kernel {
+        KernelSelection::Q4Gemv | KernelSelection::Q4Tiled | KernelSelection::All => {
+            Some(build_q4_pipeline(&device, options.kernel)?)
+        }
         _ => None,
     };
     let f32_sg = match options.kernel {
@@ -123,8 +132,8 @@ fn run() -> Result<(), String> {
         {
             failed = true;
         }
-        if let Some(pipeline) = q4_tiled.as_ref()
-            && !run_q4_tiled(&device, &queue, pipeline, *shape, &options)?
+        if let Some(pipeline) = q4.as_ref()
+            && !run_q4(&device, &queue, pipeline, *shape, &options)?
         {
             failed = true;
         }
@@ -179,6 +188,7 @@ fn run() -> Result<(), String> {
 enum KernelSelection {
     MatmulBt,
     Q4Tiled,
+    Q4Gemv,
     F32Sg,
     AttnVec,
     AttnSg,
@@ -251,6 +261,7 @@ const MATMUL_REL_BOUND: f64 = 1.0e-3;
 /// the remaining difference is f32 accumulation order, at most about
 /// `K * 2^-24` of the summed term magnitudes (1.8e-4 at K=3072). 5e-3 keeps a
 /// margin over that while a decode, layout or dispatch mistake lands far above it.
+/// `gemv_q4_decode` shares this bound and groups scale and bias terms in f32.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 const Q4_REL_BOUND: f64 = 5.0e-3;
 /// Relative-error bound for `gemm_f32_sg`: f32 operands and accumulation, so the
@@ -295,18 +306,19 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
             }
             "--kernel" => {
                 let value = args.next().ok_or(
-                    "--kernel needs matmul_bt, q4_tiled, f32_sg, attn_vec, attn_sg or all",
+                    "--kernel needs matmul_bt, q4_tiled, q4_gemv, f32_sg, attn_vec, attn_sg or all",
                 )?;
                 options.kernel = match value.as_str() {
                     "matmul_bt" => KernelSelection::MatmulBt,
                     "q4_tiled" => KernelSelection::Q4Tiled,
+                    "q4_gemv" => KernelSelection::Q4Gemv,
                     "f32_sg" => KernelSelection::F32Sg,
                     "attn_vec" => KernelSelection::AttnVec,
                     "attn_sg" => KernelSelection::AttnSg,
                     "all" => KernelSelection::All,
                     other => {
                         return Err(format!(
-                            "--kernel must be matmul_bt, q4_tiled, f32_sg, attn_vec, attn_sg or all, got {other}"
+                            "--kernel must be matmul_bt, q4_tiled, q4_gemv, f32_sg, attn_vec, attn_sg or all, got {other}"
                         ));
                     }
                 };
@@ -330,7 +342,16 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options, String> 
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if options.shapes.is_empty() {
+    if matches!(options.kernel, KernelSelection::Q4Gemv) {
+        if options.shapes.is_empty() {
+            options
+                .shapes
+                .extend([(7168, 1024), (1024, 3584)].map(|(n, k)| Shape { m: 1, n, k }));
+        }
+        for &shape in &options.shapes {
+            q4_gemv_bytes(shape)?;
+        }
+    } else if options.shapes.is_empty() {
         options.shapes.extend_from_slice(&DEFAULT_SHAPES);
     }
     if options.attn_seqs.is_empty() {
@@ -365,6 +386,22 @@ fn parse_shape(value: &str) -> Result<Shape, String> {
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn q4_gemv_bytes(Shape { m, n, k }: Shape) -> Result<u64, String> {
+    if m != 1 || !k.is_multiple_of(32) {
+        return Err(format!(
+            "q4_gemv needs 1xNxK with K divisible by 32, got {m}x{n}x{k}"
+        ));
+    }
+    let n = u32::try_from(n).map_err(|_| "N exceeds u32 indexing")?;
+    let k = u32::try_from(k).map_err(|_| "K exceeds u32 indexing")?;
+    // The Metal kernel addresses packed rows with a uint byte offset.
+    let weights = n
+        .checked_mul(k / 32 * 20)
+        .ok_or("Q4 weights exceed u32 indexing")?;
+    Ok(u64::from(weights) + 4 * (u64::from(n) + u64::from(k)))
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn parse_count(value: &str, flag: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
@@ -389,25 +426,37 @@ fn build_matmul_pipeline(device: &metal::Device) -> Result<metal::ComputePipelin
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn build_q4_tiled_pipeline(device: &metal::Device) -> Result<metal::ComputePipelineState, String> {
+fn build_q4_pipeline(
+    device: &metal::Device,
+    kernel: KernelSelection,
+) -> Result<metal::ComputePipelineState, String> {
     use metal::{CompileOptions, MTLGPUFamily, MTLLanguageVersion};
 
-    if !device.supports_family(MTLGPUFamily::Apple7) {
-        return Err(
-            "gemm_q4_tiled needs the Apple7 GPU family (simdgroup matrix operations)".to_string(),
-        );
-    }
     let options = CompileOptions::new();
-    options.set_language_version(MTLLanguageVersion::V3_0);
+    let (name, source) = if matches!(kernel, KernelSelection::Q4Gemv) {
+        (
+            "gemv_q4_decode",
+            lattice_model_qwen35::forward::metal_qwen35::Q4_GEMV_SHADER_SOURCE,
+        )
+    } else {
+        if !device.supports_family(MTLGPUFamily::Apple7) {
+            return Err(
+                "gemm_q4_tiled needs the Apple7 GPU family (simdgroup matrix operations)"
+                    .to_string(),
+            );
+        }
+        options.set_language_version(MTLLanguageVersion::V3_0);
+        ("gemm_q4_tiled", Q4_TILED_SOURCE)
+    };
     let library = device
-        .new_library_with_source(Q4_TILED_SOURCE, &options)
-        .map_err(|error| format!("gemm_q4_tiled shader compilation failed: {error}"))?;
+        .new_library_with_source(source, &options)
+        .map_err(|error| format!("{name} shader compilation failed: {error}"))?;
     let function = library
-        .get_function("gemm_q4_tiled", None)
-        .map_err(|error| format!("gemm_q4_tiled kernel missing: {error}"))?;
+        .get_function(name, None)
+        .map_err(|error| format!("{name} kernel missing: {error}"))?;
     device
         .new_compute_pipeline_state_with_function(&function)
-        .map_err(|error| format!("gemm_q4_tiled pipeline failed: {error}"))
+        .map_err(|error| format!("{name} pipeline failed: {error}"))
 }
 
 /// The shader source `matmul_bt` is compiled from in the EmbeddingGemma 2
@@ -504,7 +553,10 @@ fn q4_weight_payload(shape: Shape, seed: u64) -> Result<Vec<u8>, String> {
     use lattice_weights::q4_weights::quantize_row_q4_0;
 
     if !shape.k.is_multiple_of(32) {
-        return Err(q4_block_width_error(shape.k));
+        let k = shape.k;
+        return Err(format!(
+            "q4_tiled needs K divisible by 32 (one Q4 block per 32 inputs), got K={k}"
+        ));
     }
     let mut rng = Rng::new(seed);
     let mut payload = Vec::with_capacity(shape.n * (shape.k / 32) * 20);
@@ -518,11 +570,6 @@ fn q4_weight_payload(shape: Shape, seed: u64) -> Result<Vec<u8>, String> {
         payload.extend_from_slice(&encoded);
     }
     Ok(payload)
-}
-
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn q4_block_width_error(k: usize) -> String {
-    format!("q4_tiled needs K divisible by 32 (one Q4 block per 32 inputs), got K={k}")
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -631,8 +678,18 @@ fn summary(kernel: &str, shape: Shape, spans_us: &[f64]) -> Result<(), String> {
     } else {
         0.0
     };
+    let payload = if kernel == "q4_gemv" {
+        if spans_us.iter().any(|t| !t.is_finite() || *t <= 0.0) {
+            return Err("q4_gemv needs finite positive GPU spans".into());
+        }
+        let bytes = q4_gemv_bytes(shape)?;
+        let rate = bytes as f64 * 1.0e6 / median;
+        format!(" distinct_payload_bytes={bytes} distinct_payload_bytes_per_second={rate:.3}")
+    } else {
+        String::new()
+    };
     println!(
-        "@@gemm kernel={kernel} m={m} n={n} k={k} reps={reps} median_us={median:.3} min_us={min:.3} max_us={max:.3} tflops={tflops:.4}"
+        "@@gemm kernel={kernel} m={m} n={n} k={k} reps={reps} median_us={median:.3} min_us={min:.3} max_us={max:.3} tflops={tflops:.4}{payload}"
     );
     Ok(())
 }
@@ -755,16 +812,15 @@ fn run_matmul_bt(
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn run_q4_tiled(
+fn run_q4(
     device: &metal::Device,
     queue: &metal::CommandQueue,
     pipeline: &metal::ComputePipelineState,
     shape: Shape,
     options: &Options,
 ) -> Result<bool, String> {
-    if !shape.k.is_multiple_of(32) {
-        return Err(q4_block_width_error(shape.k));
-    }
+    let gemv = matches!(options.kernel, KernelSelection::Q4Gemv);
+    let kernel = if gemv { "q4_gemv" } else { "q4_tiled" };
     let m = u32::try_from(shape.m).map_err(|_| "M exceeds u32 indexing".to_string())?;
     let n = u32::try_from(shape.n).map_err(|_| "N exceeds u32 indexing".to_string())?;
     let k = u32::try_from(shape.k).map_err(|_| "K exceeds u32 indexing".to_string())?;
@@ -776,19 +832,29 @@ fn run_q4_tiled(
     let x_buffer = shared_buffer(device, shape.m * shape.k * 4);
     let y_buffer = shared_buffer(device, shape.m * shape.n * 4);
     write_slice(&x_buffer, &x_values);
+    if gemv {
+        // An undersized grid must leave an unmistakable unwritten tail.
+        write_slice(&y_buffer, &vec![f32::NAN; shape.n]);
+    }
 
     let encode = |encoder: &metal::ComputeCommandEncoderRef| {
         encoder.set_compute_pipeline_state(pipeline);
-        encoder.set_buffer(0, Some(&qw_buffer), 0);
-        encoder.set_buffer(1, Some(&x_buffer), 0);
         encoder.set_buffer(2, Some(&y_buffer), 0);
-        encoder.set_bytes(3, 4, std::ptr::from_ref(&m).cast());
-        encoder.set_bytes(4, 4, std::ptr::from_ref(&n).cast());
-        encoder.set_bytes(5, 4, std::ptr::from_ref(&k).cast());
-        encoder.dispatch_thread_groups(
-            metal::MTLSize::new(u64::from(n).div_ceil(32), u64::from(m).div_ceil(64), 1),
-            metal::MTLSize::new(32, 4, 1),
-        );
+        let grid = if gemv {
+            encoder.set_buffer(0, Some(&x_buffer), 0);
+            encoder.set_buffer(1, Some(&qw_buffer), 0);
+            encoder.set_bytes(3, 4, std::ptr::from_ref(&n).cast());
+            encoder.set_bytes(4, 4, std::ptr::from_ref(&k).cast());
+            metal::MTLSize::new(u64::from(n).div_ceil(2), 1, 1)
+        } else {
+            encoder.set_buffer(0, Some(&qw_buffer), 0);
+            encoder.set_buffer(1, Some(&x_buffer), 0);
+            encoder.set_bytes(3, 4, std::ptr::from_ref(&m).cast());
+            encoder.set_bytes(4, 4, std::ptr::from_ref(&n).cast());
+            encoder.set_bytes(5, 4, std::ptr::from_ref(&k).cast());
+            metal::MTLSize::new(u64::from(n).div_ceil(32), u64::from(m).div_ceil(64), 1)
+        };
+        encoder.dispatch_thread_groups(grid, metal::MTLSize::new(32, 4, 1));
     };
 
     for _ in 0..options.warmup {
@@ -798,14 +864,15 @@ fn run_q4_tiled(
     for _ in 0..options.reps {
         spans.push(timed_dispatch(queue, encode)?);
     }
-    summary("q4_tiled", shape, &spans)?;
-
     let y = read_slice(&y_buffer, shape.m * shape.n);
-    let (max_abs, max_rel) = q4_reference_error(&x_values, &payload, &y, shape)?;
-    report_check("q4_tiled", shape, max_abs, max_rel);
-    if max_rel > Q4_REL_BOUND {
+    let (max_abs, max_rel) = q4_reference_error(&x_values, &payload, &y, shape, gemv)?;
+    if !gemv || max_rel <= Q4_REL_BOUND {
+        summary(kernel, shape, &spans)?;
+    }
+    report_check(kernel, shape, max_abs, max_rel);
+    if !max_rel.is_finite() || max_rel > Q4_REL_BOUND {
         let bound = Q4_REL_BOUND;
-        eprintln!("q4_tiled {m}x{n}x{k} relative error {max_rel:.6e} exceeds {bound:.1e}");
+        eprintln!("{kernel} {m}x{n}x{k} relative error {max_rel:.6e} exceeds {bound:.1e}");
         return Ok(false);
     }
     Ok(true)
@@ -903,52 +970,29 @@ fn matmul_reference_error(x: &[f32], w: &[f32], y: &[f32], shape: Shape) -> (f64
 /// and their f32 product is summed in f64. The kernel accumulates the same
 /// products in f32, which the single f16 staging leaves as sub-unit-roundoff
 /// summation-order noise inside [`Q4_REL_BOUND`].
+/// `gemv_q4_decode` uses f32 X and decoded weights without half staging.
+///
+/// Decode the payload with the crate's own Q4 row decoder, the host mirror of the
+/// shader's block decode: f16 scale and bias from the first four bytes of a
+/// 20-byte block, then `nibble * scale + bias` with the low nibble of each byte
+/// first.
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn q4_reference_error(
     x: &[f32],
     payload: &[u8],
     y: &[f32],
     shape: Shape,
+    gemv: bool,
 ) -> Result<(f64, f64), String> {
     use lattice_weights::f16_weights::F16;
-
-    let blocks_per_row = shape.k / 32;
-    let weights = dequantized_q4_weights(payload, shape)?;
-    let mut max_abs = 0.0f64;
-    let mut max_rel = 0.0f64;
-    for index in sample_indices(shape) {
-        let row = index / shape.n;
-        let col = index % shape.n;
-        let mut reference = 0.0f64;
-        let mut magnitude = 0.0f64;
-        for block in 0..blocks_per_row {
-            let block_values = &weights[col * blocks_per_row + block];
-            for slot in 0..32 {
-                let step = block * 32 + slot;
-                let x_half = F16::from_f32(x[row * shape.k + step]).to_f32();
-                let w_half = F16::from_f32(block_values[slot]).to_f32();
-                let term = f64::from(x_half) * f64::from(w_half);
-                reference += term;
-                magnitude += term.abs();
-            }
-        }
-        let difference = (f64::from(y[index]) - reference).abs();
-        max_abs = max_abs.max(difference);
-        max_rel = max_rel.max(difference / magnitude.max(f64::MIN_POSITIVE));
-    }
-    Ok((max_abs, max_rel))
-}
-
-/// Decode the payload with the crate's own Q4 row decoder, the host mirror of the
-/// shader's block decode: f16 scale and bias from the first four bytes of a
-/// 20-byte block, then `nibble * scale + bias` with the low nibble of each byte
-/// first.
-#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn dequantized_q4_weights(payload: &[u8], shape: Shape) -> Result<Vec<[f32; 32]>, String> {
     use lattice_weights::q4_weights::dequantize_row_q4_0;
 
-    let blocks_per_row = shape.k / 32;
-    let row_bytes = blocks_per_row * 20;
+    if let Some(index) = y.iter().position(|v| !v.is_finite()) {
+        return Err(format!(
+            "Q4 reference check: output {index} is non-finite or unwritten"
+        ));
+    }
+    let row_bytes = shape.k / 32 * 20;
     let expected = shape.n * row_bytes;
     if payload.len() != expected {
         let actual = payload.len();
@@ -958,17 +1002,26 @@ fn dequantized_q4_weights(payload: &[u8], shape: Shape) -> Result<Vec<[f32; 32]>
             "Q4 payload is {actual} bytes, expected {expected} for N={rows} K={width}"
         ));
     }
-    let mut decoded = Vec::with_capacity(shape.n * blocks_per_row);
-    for row in 0..shape.n {
-        let channel = &payload[row * row_bytes..(row + 1) * row_bytes];
-        let values = dequantize_row_q4_0(channel, shape.k);
-        for block in 0..blocks_per_row {
-            let mut slots = [0.0f32; 32];
-            slots.copy_from_slice(&values[block * 32..block * 32 + 32]);
-            decoded.push(slots);
+    let stage = |v| f64::from(if gemv { v } else { F16::from_f32(v).to_f32() });
+    let mut max_abs = 0.0f64;
+    let mut max_rel = 0.0f64;
+    for index in sample_indices(shape) {
+        let row = index / shape.n;
+        let col = index % shape.n;
+        let mut reference = 0.0f64;
+        let mut magnitude = 0.0f64;
+        let channel = &payload[col * row_bytes..(col + 1) * row_bytes];
+        let weights = dequantize_row_q4_0(channel, shape.k);
+        for (step, weight) in weights.into_iter().enumerate() {
+            let term = stage(x[row * shape.k + step]) * stage(weight);
+            reference += term;
+            magnitude += term.abs();
         }
+        let difference = (f64::from(y[index]) - reference).abs();
+        max_abs = max_abs.max(difference);
+        max_rel = max_rel.max(difference / magnitude.max(f64::MIN_POSITIVE));
     }
-    Ok(decoded)
+    Ok((max_abs, max_rel))
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -1305,4 +1358,50 @@ fn clock_warmup(device: &metal::Device, queue: &metal::CommandQueue) -> Result<(
         "@@warmup kernel=f32_sg m={m} n={n} k={k} dispatches={dispatches} first_us={first:.3} last_us={last:.3}"
     );
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[test]
+fn q4_gemv_shapes_and_payload() {
+    let parse = |args: &[&str]| parse_options(args.iter().map(|s| (*s).to_owned()));
+    let opts = parse(&["--kernel", "q4_gemv"]).unwrap();
+    assert!(matches!(opts.kernel, KernelSelection::Q4Gemv));
+    let shapes: Vec<_> = opts
+        .shapes
+        .iter()
+        .map(|&s| (s.m, s.n, s.k, q4_gemv_bytes(s).unwrap()))
+        .collect();
+    assert_eq!(
+        shapes,
+        [(1, 7168, 1024, 4_620_288), (1, 1024, 3584, 2_312_192)]
+    );
+    for bad in ["2x32x32", "1x32x31", "1x4294967295x64"] {
+        assert!(parse(&["--shape", bad, "--kernel", "q4_gemv"]).is_err());
+    }
+    let odd = parse(&["--shape", "1x5x32", "--kernel", "q4_gemv"]).unwrap();
+    assert_eq!(q4_gemv_bytes(odd.shapes[0]).unwrap(), 248);
+    let all = parse(&["--kernel", "all"]).unwrap();
+    assert!(matches!(all.kernel, KernelSelection::All));
+    assert_eq!(all.shapes.len(), DEFAULT_SHAPES.len());
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+#[test]
+fn q4_gemv_checks_f32_and_rejects_unwritten_rows() {
+    let shape = Shape { m: 1, n: 5, k: 32 };
+    let mut payload = [0u8; 100];
+    for block in payload.chunks_exact_mut(20) {
+        block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        block[4] = 1;
+    }
+    let x = [1.000_2_f32; 32];
+    let mut y = [x[0]; 5];
+    let check = |y: &[f32], gemv| q4_reference_error(&x, &payload, y, shape, gemv);
+    assert!(check(&y, true).unwrap().1 < f64::EPSILON);
+    assert!(q4_reference_error(&x, &payload[..99], &y, shape, true).is_err());
+    assert!(check(&y, false).unwrap().1 > 0.0);
+    y[4] = 0.0;
+    assert!(check(&y, true).unwrap().1 > Q4_REL_BOUND);
+    y[4] = f32::NAN;
+    assert!(check(&y, true).is_err());
 }

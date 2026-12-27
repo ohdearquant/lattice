@@ -1,9 +1,9 @@
 use super::{
     EmbeddingTable, GDN_CHUNK_SIZE, GdnChunkScratch, GpuTopkRoute, InferenceSession,
-    METAL_FLASH_PARTITION_TOKENS, MTP_VERIFY_MAX_TOKENS, MetalCommonLayerWeights,
-    MetalCrossTurnPrefixCache, MetalFfnWeights, MetalFullLayerWeights, MetalGdnCheckpointPool,
-    MetalGdnLayerWeights, MetalGdnState, MetalKvCache, MetalLayerAttnWeights, MetalMtpActivations,
-    MetalMtpCache, MetalMtpDenseMlpWeights, MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights,
+    MTP_VERIFY_MAX_TOKENS, MetalCommonLayerWeights, MetalCrossTurnPrefixCache, MetalFfnWeights,
+    MetalFullLayerWeights, MetalGdnCheckpointPool, MetalGdnLayerWeights, MetalGdnState,
+    MetalKvCache, MetalLayerAttnWeights, MetalMtpActivations, MetalMtpCache,
+    MetalMtpDenseMlpWeights, MetalMtpLayerWeights, MetalMtpSession, MetalMtpWeights,
     MetalQwen35Activations, MetalQwen35Engine, MetalQwen35State, MoeMetalBuffers, MtpHiddenTap,
     MtpLoadErr, MtpQ4LoadResult, MtpTensorSource, PathProofCounters, Q4Embedding, Q4WeightBuf,
     QuantFormat, Qwen35Config, RoutedExpertStorage, SELF_SPEC_MAX_DRAFT, active_gdn_layer_indices,
@@ -1235,7 +1235,7 @@ impl MetalQwen35State {
             gate_z: make_zero_buffer(&device, bp * q_dim, "act_gate_z"),
             k: make_zero_buffer(&device, bp * kv_dim, "act_k"),
             v: make_zero_buffer(&device, bp * kv_dim, "act_v"),
-            gate: make_zero_buffer(&device, bp * 2 * inter, "act_gate"),
+            gate: make_zero_buffer(&device, bp.max(2) * inter, "act_gate"),
             up: make_zero_buffer(&device, bp * inter, "act_up"),
             ffn_out: make_zero_buffer(&device, bp * hidden, "act_ffn_out"),
             gdn_qkv: make_zero_buffer(&device, bp * qkv_dim, "act_gdn_qkv"),
@@ -1266,7 +1266,6 @@ impl MetalQwen35State {
                         num_chunks * num_vh,
                         "gdn_chunk_gamma_end",
                     ),
-                    kkt: make_zero_buffer(&device, c2, "gdn_chunk_kkt"),
                     qk_l: make_zero_buffer(&device, c2, "gdn_chunk_qkl"),
                     w: make_zero_buffer(&device, chunk_rows * kd, "gdn_chunk_w"),
                     u: make_zero_buffer(&device, chunk_rows * vd, "gdn_chunk_u"),
@@ -1284,15 +1283,7 @@ impl MetalQwen35State {
                 let groups = cfg.vocab_size.div_ceil(1024);
                 make_zero_byte_buffer(&device, groups * 256 * 8, "topk_scratch_b")
             },
-            attn_partials: {
-                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
-                let stride = cfg.head_dim + 2;
-                make_zero_buffer(
-                    &device,
-                    max_partitions * cfg.num_attention_heads * stride,
-                    "attn_partials",
-                )
-            },
+            attn_partials: super::flash_partials(&device, cfg, max_cache_len),
             pre_final_hidden: make_zero_buffer(&device, hidden, "act_pre_final_hidden"),
             final_hidden: make_zero_buffer(&device, hidden, "act_final_hidden"),
             verify_logits: make_zero_buffer(
@@ -1477,6 +1468,9 @@ impl MetalQwen35State {
                 base_quarot_seed: quarot_seed_opt,
                 base_prefusion_norms,
                 has_moe_layer,
+                prefill_matrix: lattice_model_io::env_switch_enabled(
+                    "LATTICE_QWEN35_PREFILL_MATRIX",
+                ),
             },
             session: InferenceSession {
                 activations,

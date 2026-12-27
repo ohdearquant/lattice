@@ -1036,6 +1036,14 @@ fn call_site_shapes_are_counted_or_refused_by_rule() {
                 expect: Expect::Refused(&["unsupported value alias"]),
             },
             Row {
+                name: "a destructured parameter shadowing the guarded function refuses",
+                files: &[(
+                    ROOT,
+                    "pub fn sample() {}\npub fn generate((_, r#sample): ((), fn())) { sample(); }\n",
+                )],
+                expect: Expect::Refused(&["local binding shadows guarded call sample"]),
+            },
+            Row {
                 name: "a nested function shadowing the guarded name refuses",
                 files: &[(
                     ROOT,

@@ -1316,8 +1316,42 @@ fn test_non_boolean_special_flag_fails_closed_to_special() {
 }
 
 #[test]
+fn byte_alphabet_covers_exactly_the_gpt2_symbols() {
+    let encoded = bytes_to_unicode();
+    let mut reverse = HashMap::new();
+    for byte in 0..=u8::MAX {
+        let code = match byte {
+            0..=32 => 256 + u32::from(byte),
+            127..=160 => 289 + u32::from(byte - 127),
+            173 => 323,
+            _ => u32::from(byte),
+        };
+        let ch = char::from_u32(code).unwrap();
+        assert_eq!(encoded[usize::from(byte)], ch);
+        assert!(reverse.insert(ch, byte).is_none());
+    }
+    for ch in ('\0'..='\u{144}').chain(['好', '🦀', char::MAX]) {
+        assert_eq!(decoded_byte(ch), reverse.get(&ch).copied(), "{ch:?}");
+    }
+    assert_eq!(byte_decode_token_bytes("a好Ġb"), b"a b");
+    assert_eq!(byte_decode_token("a好Ġb"), "a b");
+    assert_eq!(byte_decode_token_bytes("ÿ"), [255]);
+    assert_eq!(byte_decode_token("ÿ"), "\u{fffd}");
+    assert_eq!(crate::__internal::bytes_to_unicode(), encoded);
+}
+
+#[test]
+fn invalid_suffix_leaves_previously_decoded_bytes_intact() {
+    let vocab = HashMap::from([("valid好".to_string(), 0)]);
+    let tokenizer = BpeTokenizer::from_vocab_and_merges(vocab, Vec::new()).unwrap();
+    let mut out = b"earlier".to_vec();
+    assert!(!tokenizer.append_token_bytes(0, &mut out));
+    assert_eq!(out, b"earlier");
+}
+
+#[test]
 fn test_base_vocab_token_with_unmappable_char_masked_not_rejected() {
-    // Regression (#1722): `append_byte_decoded_token_bytes`'s `filter_map`
+    // Regression (#1722): `byte_decode_token_bytes`'s `filter_map`
     // silently drops any character outside the 256-entry GPT-2 byte-level
     // alphabet, so a base-vocab token containing one unmappable character
     // among otherwise-mappable ones used to decode to only the mappable

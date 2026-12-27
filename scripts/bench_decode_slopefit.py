@@ -10,7 +10,9 @@ Reads stdout lines produced by the `bench_decode_slopefit` binary:
 Fits  per_tok_ms = intercept_ms + slope_ms_per_ctx_tok * ctx  via Theil-Sen
 (rank-based, outlier resistant) on the raw per-repeat pairs, then bootstraps a
 1-sided 95% CI (5th/95th percentile bounds) via 2000 resamples from the same
-raw pairs.
+raw pairs. Both series use the requested context as the fit axis. The repro
+section lists measured requests, their actual lengths and the source of each
+reported throughput point. FULL requires the long contexts even on custom grids.
 
 per_tok_ms is the decode cost per decode step. A full run of T tokens times the
 prefill plus T - 1 decode steps, and the one-token run timed beside it in the
@@ -23,6 +25,10 @@ Mandatory TBV self-checks run BEFORE any success JSON is emitted (see
 docs/adr/ADR-064 harness spec). Any failure prints a JSON error object and
 exits nonzero -- this is what catches the KV-cache-cap / EOS self-corruption
 class of bug where the harness silently reports tokens=1.
+
+The live pipeline reads the local Apple chip from sysctl. When processing a
+saved stream elsewhere, set BENCH_SLOPEFIT_ARCH to the producer's Metal label
+(e.g. m4pro-metal). SLOPEFIT_ARCH is accepted when the prefixed name is unset.
 
 Emits the ADR-064 perf-baselines-compatible JSON schema (`benches` map keyed
 by `<category>/<metric>[/<ctx>]`) to stdout, and to --out if given.
@@ -58,7 +64,8 @@ PREFILL1_RE = re.compile(
 
 LEGACY_PREFIX = "legacy/prefill_inclusive/"
 
-REPORT_CTXS = [64, 256, 512, 1024, 2048, 4096, 8192, 16384]
+FULL_TAIL = (1024, 2048, 4096, 8192, 16384)
+REPORT_CTXS = [64, 256, 512, *FULL_TAIL]
 N_BOOT = 2000
 CI_LOW_PCT = 5.0
 CI_HIGH_PCT = 95.0
@@ -261,12 +268,33 @@ def decode_only_per_tok_ms(
     return out
 
 
+def measurement_arch() -> tuple[str, str]:
+    for name in ("BENCH_SLOPEFIT_ARCH", "SLOPEFIT_ARCH"):
+        if name in os.environ:
+            label = os.environ[name].strip()
+            if not label:
+                raise ValueError(f"{name} cannot be empty")
+            return label, name
+
+    key = "machdep.cpu.brand_string"
+    try:
+        chip = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        chip = ""
+    brand = "".join(chip.removeprefix("Apple ").lower().split())
+    if not chip.startswith("Apple ") or not brand:
+        raise ValueError("set BENCH_SLOPEFIT_ARCH to the measurement host's Metal label")
+    return f"{brand}-metal", f"sysctl {key}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=str, default=None)
     args = parser.parse_args()
 
-    is_full = os.environ.get("SLOPEFIT_FULL", "") == "1"
+    is_full = os.environ.get("BENCH_SLOPEFIT_FULL", os.environ.get("SLOPEFIT_FULL")) == "1"
 
     try:
         raw, tokens_by_ctx, meta_ctx, meta_run, paired = parse_stream(sys.stdin)
@@ -317,9 +345,13 @@ def main() -> None:
                     ctx=ctx,
                     n_repeats=len(ptm_list),
                 )
+        missing = [ctx for ctx in FULL_TAIL if ctx not in raw]
+        if missing:
+            fail("missing required contexts in production mode", missing_contexts=missing)
 
     try:
         decode_raw = decode_only_per_tok_ms(paired)
+        arch, arch_source = measurement_arch()
     except ValueError as error:
         fail(str(error))
 
@@ -348,9 +380,7 @@ def main() -> None:
     benches["quality/topk_exact"] = null_bench("ratio", True)
     benches["contention/loss_pp/w4"] = null_bench("pp", False)
     benches["contention/loss_frac/w10"] = null_bench("fraction", False)
-    # This harness's own TBV self-checks (tokens sanity, KV-cache-cap, fit
-    # sanity) all passed by construction if execution reached this point.
-    benches["runtime/kv_layout_assertion"] = bench_entry(1.0, 1.0, 1.0, "bool01", True)
+    benches["runtime/kv_layout_assertion"] = null_bench("bool01", True)
 
     repo_root = Path(__file__).resolve().parent.parent
     try:
@@ -366,7 +396,7 @@ def main() -> None:
     result = {
         "commit": commit,
         "date": datetime.now(timezone.utc).isoformat(),
-        "arch": "m2max-metal",
+        "arch": arch,
         "benches": benches,
         "kernel_metrics": [
             {
@@ -374,7 +404,7 @@ def main() -> None:
                 "op": "decode_total",
                 "layer": None,
                 "calls": total_calls,
-                "gpu_ns_total": 0,
+                "gpu_ns_total": None,
                 "modeled_flops_total": None,
                 "modeled_bytes_total": None,
                 "achieved_gbps": None,
@@ -389,8 +419,21 @@ def main() -> None:
             "model_dir": os.environ.get(
                 "LATTICE_MODEL_DIR", str(Path.home() / ".lattice/models/qwen3.5-0.8b")
             ),
-            "timing_mode": "CommandBufferAggregate",
+            "arch_source": arch_source,
+            "timing_mode": "WallClock",
+            "timer": "std::time::Instant",
+            "fit_axis": "requested_context_tokens",
             "contexts": ctx_vals,
+            "tok_s_source_by_context": {
+                ctx: "measured" if ctx in raw else "projected"
+                for ctx in REPORT_CTXS
+                if f"decode/tok_s/{ctx}" in benches
+            },
+            "actual_prompt_tokens": meta_ctx,
+            "generated_tokens_by_repeat": {
+                ctx: [runs[rep]["tokens"] for rep in sorted(runs)]
+                for ctx, runs in paired.items()
+            },
             "warmup": warmup_n,
             "measure": measure_target,
             "repeats": meta_run["repeats"],

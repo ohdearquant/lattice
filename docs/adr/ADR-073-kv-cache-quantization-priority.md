@@ -83,8 +83,9 @@ its arithmetic assumes shapes this engine does not have.
   RoPE-GQA but explicitly **NEEDS-EXPERIMENT for Qwen-family magnitude**. K is stored post-RoPE today.
 - **int4 KV needs rotation** (#123) — cites Qwen2.5-7B unrotated int4 KV at +638 PPL (unusable);
   reuses the shipped QuaRot Hadamard machinery (ADR-072 W6). Deep in the ladder, not a first target.
-- **FP8-KV not first on Metal** (no low-precision matrix unit) and **GDN state must not share the KV
-  quant track** — both match this engine's constraints and ADR-071's separate GDN-state track.
+- **FP8-KV not first on Metal** (the kernels in use compute in 16-bit or 32-bit floats; the matrix
+  hardware of M5 and later GPUs is not measured) and **GDN state must not share the KV quant track** —
+  both match this engine's constraints and ADR-071's separate GDN-state track.
 
 ## Decision
 
@@ -134,7 +135,8 @@ KV-quant does not address it (ADR-062). These stay out of this ADR's scope.
   and long-context traffic measurements.
 - **Risk.** If live measurements show KV stays below 1% of traffic even at long context,
   close the throughput case for #120/#122/#123 on those models. The capacity case can
-  still be evaluated separately.
+  still be evaluated separately. (Amendment 1: the share does not stay below 1%, so this branch
+  does not apply to the 0.8B model.)
 
 ## Follow-ups
 
@@ -144,3 +146,59 @@ KV-quant does not address it (ADR-062). These stay out of this ADR's scope.
 - #118 / #120 / #122 / #123 → **P2**. Require the int8-K CPU experiment and long-context evidence before kernel work.
 - #618 and KV12 → establish long-context quality alongside PPL.
 - ADR-062 (metal FA2 prefill, KvFormat sketch) → its Phase-4/5 `KvFormat` design is the never-implemented origin of this family; this ADR supersedes its KV-quant sequencing at the priority level.
+
+## Amendment 1 (2026-12-26): the KV share of decode bandwidth, corrected
+
+**What was wrong.** Earlier text of this record put KV reads below 1% of the per-token weight reads
+at 1k context and called the survey's 16% refuted. That share was an estimate in PR #238, not a
+measurement, and it assumed about 6 MB of KV per step at 1,000 cached tokens. The tested KV9 formula
+gives 24,576 bytes per cached token for the 0.8B model in f32, so a step over 1,000 cached tokens
+reads 24.6 MB. The measured part of KV3 stands: f16 and f32 decode at the same rate at 1k context.
+
+**Corrected share, derived.** A Q4 step of the 0.8B model reads about 471 MB of weights: 312 MB in
+the layers and 159 MB in the tied output head. Q4 stores 32 weights in 20 bytes (16 bytes of codes, a
+2-byte scale and a 2-byte bias), which is 5 bits per weight:
+
+- Output head: 248,320 x 1,024 weights, 158.9 MB.
+- MLP, 24 layers: three matrices of 3,584 x 1,024 each, 165.2 MB.
+- GatedDeltaNet, 18 layers: 10,240 x 1,024 in all (query, key and value 6,144 rows, gate 2,048,
+  output 2,048), 118.0 MB.
+- Attention, 6 layers: 7,168 x 1,024 in all (query with its gate 4,096 rows, key 512, value 512,
+  output 2,048), 27.5 MB.
+- Norms, convolutions and small projections: 1.4 MB.
+
+| Cached tokens | KV read per step, f32 | KV read per step, f16 | f32 KV / Q4 weights |
+| ------------- | --------------------- | --------------------- | ------------------- |
+| 1,000         | 24.6 MB               | 12.3 MB               | 5%                  |
+| 10,000        | 245.8 MB              | 122.9 MB              | 52%                 |
+| 32,768        | 805.3 MB              | 402.7 MB              | 171%                |
+
+The share is smaller on larger models. The 27B shape reads 131,072 bytes per cached token in f32
+against roughly 17 GB of Q4 weights, so about 8% at 10,000 tokens and 25% at 32,768.
+
+At 8,192 cached tokens the f32 KV of the 0.8B model is 201 MB, about 30% of the weight
+and KV bytes a Q4 step reads (201 of 672 MB). The survey's 16% at 8K is therefore not refuted by this
+engine. Only its reason, a generic dense shape, does not fit.
+
+**Measured.** Apple M4, commit `b16bf2ee1fe2`, `bench_decode_partition_sweep` with 128-token
+partitions: the decode attention of the six full-attention layers of the 0.8B shape on synthetic K/V,
+three rounds per layout in ABBA order, median of the per-round medians. The rest of the decode step is
+not in these times.
+
+| Cached tokens | f32       | f16      | f16 / f32 |
+| ------------- | --------- | -------- | --------- |
+| 1,000         | 0.402 ms  | 0.352 ms | 0.876     |
+| 10,000        | 3.316 ms  | 2.078 ms | 0.627     |
+| 32,768        | 10.664 ms | 6.720 ms | 0.630     |
+
+**What changes.**
+
+- KV width is neutral for a whole step at 1k because the share is 5% there, not because the share
+  stays small. At 10,000 cached tokens KV reads are about half of the weight reads.
+- P1 (f16 by default) shortens decode attention at long context as well as halving KV memory. The
+  rate of a whole decode step at long context is not measured here. The rank of P1 does not change.
+- The bandwidth question behind P2 (#491) is answered for the 0.8B model: in f32, KV passes a tenth of
+  the weight reads at about 1,900 cached tokens. The branch that closes the int8 and int4 kernels when
+  the share stays under 1% at long context does not apply.
+- The int8-K quality experiment is still required before any int8 or int4 kernel work. Nothing here
+  measures quality below f16.

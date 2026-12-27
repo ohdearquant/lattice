@@ -109,6 +109,11 @@ pub struct MetalQwen35Engine {
     /// attention projections, MTP weights are separate) — so the batched-prefill
     /// MoE guards read this instead of rescanning `layer_weights` per call.
     pub(crate) has_moe_layer: bool,
+    /// Whether prefill attention may take the kernels that share each cached key and value
+    /// among the query heads of its group, read once from `LATTICE_QWEN35_PREFILL_MATRIX`
+    /// when the engine is built. They sum in another order than the batched kernel, which
+    /// changes a few greedy continuations, so they are off unless asked for.
+    pub(crate) prefill_matrix: bool,
 }
 
 /// Per-request mutable inference state.
@@ -160,11 +165,12 @@ pub struct InferenceSession {
     pub(crate) last_hidden_cursor: Option<usize>,
     /// Raw (pre-final-RMSNorm) target hidden states captured by
     /// `forward_prefill_batched_chunk` for every prompt position in the most
-    /// recent `forward_prefill`/`forward_prefill_all_logits` call, laid out as
-    /// `n * hidden_size` f32 values in prompt order (#1340). Cleared at the top
-    /// of `forward_prefill_impl` and drained by `mtp_prefill`, which rebuilds
-    /// the MTP draft head's KV cache from it so the first draft attends to the
-    /// prompt prefix instead of a single row.
+    /// recent `forward_prefill`/`forward_prefill_all_logits` call of a request
+    /// that uses MTP (`mtp_active`), laid out as `n * hidden_size` f32 values in
+    /// prompt order (#1340). Cleared at the top of `forward_prefill_impl` and
+    /// drained by `mtp_prefill`, which rebuilds the MTP draft head's KV cache
+    /// from it so the first draft attends to the prompt prefix instead of a
+    /// single row. A request that does not use MTP leaves it empty.
     pub(crate) mtp_prefill_hidden: Vec<f32>,
     /// Opt-in: when set, every forward path that applies the final RMSNorm
     /// also copies the last token's normed hidden state into
@@ -813,6 +819,7 @@ impl MetalQwen35Engine {
             base_quarot_seed: None,
             base_prefusion_norms: None,
             has_moe_layer,
+            prefill_matrix: lattice_model_io::env_switch_enabled("LATTICE_QWEN35_PREFILL_MATRIX"),
         })
     }
 
@@ -864,7 +871,7 @@ impl MetalQwen35Engine {
             gate_z: make_zero_buffer(device, bp * q_dim, "act_gate_z"),
             k: make_zero_buffer(device, bp * kv_dim, "act_k"),
             v: make_zero_buffer(device, bp * kv_dim, "act_v"),
-            gate: make_zero_buffer(device, bp * 2 * inter, "act_gate"),
+            gate: make_zero_buffer(device, bp.max(2) * inter, "act_gate"),
             up: make_zero_buffer(device, bp * inter, "act_up"),
             ffn_out: make_zero_buffer(device, bp * hidden, "act_ffn_out"),
             gdn_qkv: make_zero_buffer(device, bp * qkv_dim, "act_gdn_qkv"),
@@ -891,7 +898,6 @@ impl MetalQwen35Engine {
                     beta_log_alpha: make_zero_buffer(device, chunk_rows * 2, "gdn_chunk_bla"),
                     gamma: make_zero_buffer(device, chunk_rows, "gdn_chunk_gamma"),
                     gamma_end: make_zero_buffer(device, num_chunks * num_vh, "gdn_chunk_gamma_end"),
-                    kkt: make_zero_buffer(device, c2, "gdn_chunk_kkt"),
                     qk_l: make_zero_buffer(device, c2, "gdn_chunk_qkl"),
                     w: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_w"),
                     u: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_u"),
@@ -922,15 +928,7 @@ impl MetalQwen35Engine {
                 let groups = cfg.vocab_size.div_ceil(1024);
                 make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
             },
-            attn_partials: {
-                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
-                let stride = cfg.head_dim + 2;
-                make_zero_buffer(
-                    device,
-                    max_partitions * cfg.num_attention_heads * stride,
-                    "attn_partials",
-                )
-            },
+            attn_partials: flash_partials(device, cfg, max_cache_len),
             pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
             final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
             verify_logits: make_zero_buffer(
@@ -1166,13 +1164,14 @@ impl MetalQwen35State {
     /// `false` = serial per-token. Construction reads `LATTICE_GDN_CHUNKED`; this lets
     /// callers (benchmarks, A/B tests) flip the path on a live state without rebuilding.
     ///
-    /// Flipping the mode invalidates any retained cross-turn cache entry: the two
-    /// scans are not bit-exact (measured logit drift up to ~2e-1 at chunk boundaries),
+    /// Switching scans invalidates the cross-turn entry and all owned prompt
+    /// checkpoints. The scans differ numerically (logit drift up to ~2e-1 at chunk boundaries),
     /// so a snapshot produced under one mode must not seed a prefix that the current
     /// mode's full-refill reference would have prefilled differently.
     pub fn set_gdn_chunked(&mut self, enabled: bool) {
         if self.use_gdn_chunked != enabled {
             self.cross_turn_prefix_cache.clear();
+            self.clear_prompt_checkpoints();
         }
         self.use_gdn_chunked = enabled;
     }

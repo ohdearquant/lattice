@@ -208,6 +208,10 @@ fn reused_q8_overwrites_poisoned_scratch_and_preserves_output_tails() {
     ] {
         scratch.poison();
         compare_shape(m, k, n, &mut scratch);
+        #[cfg(target_os = "macos")]
+        if m == 1 {
+            assert!(scratch.c_tile.iter().all(|value| value.is_nan()));
+        }
         assert_eq!(scratch.storage_snapshot(), storage);
     }
     assert_eq!(scratch.call_count(), 5);

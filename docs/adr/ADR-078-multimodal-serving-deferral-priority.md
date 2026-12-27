@@ -36,7 +36,7 @@ Every load-bearing row below is source-read or issue-state against `origin/main 
 
 ## [Prior, unvalidated on our hardware] — the external survey
 
-Folded from the external survey (`fleet_atlas_lat_multimodal_001` harvest) as **data**, not as a
+Folded from the external survey as **data**, not as a
 ranking input. Its verdict — "REFUTED for current head" — is corroborated by R1–R4 above, which are
 the load-bearing evidence. The survey adds no capability the repo does not already show; it is cited
 only for completeness of the bundle's provenance chain.

@@ -570,10 +570,11 @@ impl MetalQwen35State {
     ///
     /// No-op when the session has no MTP head, when the prompt is too short to
     /// yield a pair, or when `mtp_prefill_hidden` was not populated for this
-    /// exact prompt (e.g. the LoRA-active prefill path, which forwards token by
-    /// token via `forward_step` and does not feed the accumulator) — captured
-    /// length is asserted against `prompt_ids.len() * hidden_size` and anything
-    /// else is treated as "nothing to prefill" rather than misinterpreted.
+    /// exact prompt (e.g. a request that did not set `mtp_active` before
+    /// prefill, or the LoRA-active prefill path, which forwards token by token
+    /// via `forward_step` and does not feed the accumulator) — captured length
+    /// is asserted against `prompt_ids.len() * hidden_size` and anything else
+    /// is treated as "nothing to prefill" rather than misinterpreted.
     pub(super) fn mtp_prefill(&mut self, prompt_ids: &[u32]) {
         let captured = std::mem::take(&mut self.session.mtp_prefill_hidden);
         if self.session.mtp.is_none() {
