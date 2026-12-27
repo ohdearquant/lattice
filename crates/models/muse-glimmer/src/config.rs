@@ -210,11 +210,11 @@ pub(crate) struct Text {
     bos_token_id: usize,
     eos_token_id: usize,
     pad_token_id: usize,
-    final_logit_softcapping: f64,
-    qk_scale_factor: f64,
-    rms_norm_eps: f64,
-    post_norm_eps: f64,
-    output_multiplier: f64,
+    pub(crate) final_logit_softcapping: f64,
+    pub(crate) qk_scale_factor: f64,
+    pub(crate) rms_norm_eps: f64,
+    pub(crate) post_norm_eps: f64,
+    pub(crate) output_multiplier: f64,
     #[serde(rename = "attention_dropout")]
     _dropout: Option<f64>,
     #[serde(rename = "initializer_range")]
