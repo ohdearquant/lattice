@@ -126,15 +126,24 @@ impl LoadedModel {
 
     /// Embeddings from the same computation as [`LoadedModel::encode_batch`], plus counts.
     ///
-    /// EmbeddingGemma 2 tokenizes once and embeds those ids, which is exactly what its
-    /// `encode` does. BERT and Qwen tokenize for the counts and again inside their
-    /// encode entry points, which take text rather than ids.
+    /// BERT and EmbeddingGemma 2 report counts from the inputs they encode.
+    /// Qwen still counts separately because its cache accepts text.
     fn encode_batch_with_report(
         &self,
         texts: &[&str],
     ) -> std::result::Result<(Vec<Vec<f32>>, Vec<TokenCount>), String> {
         match self {
-            LoadedModel::Bert { .. } | LoadedModel::Qwen { .. } => {
+            LoadedModel::Bert { model, .. } => {
+                let mut counts = Vec::with_capacity(texts.len());
+                let vectors = model
+                    .encode_batch_reporting(texts, |input| {
+                        counts.push(token_count(input));
+                        Ok(())
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok((vectors, counts))
+            }
+            LoadedModel::Qwen { .. } => {
                 let counts = self.count_batch(texts)?;
                 Ok((self.encode_batch(texts)?, counts))
             }

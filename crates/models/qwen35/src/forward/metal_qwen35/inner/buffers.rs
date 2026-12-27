@@ -254,8 +254,8 @@ pub(crate) struct MetalQwen35Activations {
     pub(super) gate_z: Buffer,      // [q_dim] gate after scatter
     pub(super) k: Buffer,           // [kv_dim]
     pub(super) v: Buffer,           // [kv_dim]
-    pub(super) gate: Buffer, // [2 * intermediate_size] for Dense decode gate||up; batch uses first bp rows
-    pub(super) up: Buffer,   // [intermediate_size] kept for batch separate-buffer paths
+    pub(super) gate: Buffer, // Dense decode packs gate||up into two rows. Prefill uses one per token.
+    pub(super) up: Buffer,   // Separate up rows for batched prefill and verification.
     pub(super) ffn_out: Buffer, // [hidden_size]
     // GDN projection buffers
     pub(super) gdn_qkv: Buffer, // [qkv_dim]  — used by batch/prefill and CPU paths
@@ -308,7 +308,7 @@ impl MetalQwen35Activations {
             gate_z: make_zero_buffer(device, bp * q_dim, "act_gate_z"),
             k: make_zero_buffer(device, bp * kv_dim, "act_k"),
             v: make_zero_buffer(device, bp * kv_dim, "act_v"),
-            gate: make_zero_buffer(device, bp * 2 * inter, "act_gate"),
+            gate: make_zero_buffer(device, bp.max(2) * inter, "act_gate"),
             up: make_zero_buffer(device, bp * inter, "act_up"),
             ffn_out: make_zero_buffer(device, bp * hidden, "act_ffn_out"),
             gdn_qkv: make_zero_buffer(device, bp * qkv_dim, "act_gdn_qkv"),
@@ -336,7 +336,6 @@ impl MetalQwen35Activations {
                     beta_log_alpha: make_zero_buffer(device, chunk_rows * 2, "gdn_chunk_bla"),
                     gamma: make_zero_buffer(device, chunk_rows, "gdn_chunk_gamma"),
                     gamma_end: make_zero_buffer(device, num_chunks * num_vh, "gdn_chunk_gamma_end"),
-                    kkt: make_zero_buffer(device, c2, "gdn_chunk_kkt"),
                     qk_l: make_zero_buffer(device, c2, "gdn_chunk_qkl"),
                     w: make_zero_buffer(device, chunk_rows * kd, "gdn_chunk_w"),
                     u: make_zero_buffer(device, chunk_rows * vd, "gdn_chunk_u"),
@@ -367,15 +366,7 @@ impl MetalQwen35Activations {
                 let groups = cfg.vocab_size.div_ceil(1024);
                 make_zero_byte_buffer(device, groups * 256 * 8, "topk_scratch_b")
             },
-            attn_partials: {
-                let max_partitions = max_cache_len.div_ceil(METAL_FLASH_PARTITION_TOKENS);
-                let stride = cfg.head_dim + 2;
-                make_zero_buffer(
-                    device,
-                    max_partitions * cfg.num_attention_heads * stride,
-                    "attn_partials",
-                )
-            },
+            attn_partials: flash_partials(device, cfg, max_cache_len),
             pre_final_hidden: make_zero_buffer(device, hidden, "act_pre_final_hidden"),
             final_hidden: make_zero_buffer(device, hidden, "act_final_hidden"),
             verify_logits: make_zero_buffer(

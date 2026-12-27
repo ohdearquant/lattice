@@ -64,7 +64,7 @@ committed test or bench enforces it), **source-read** (a structural fact from me
 
 ## Prior / unvalidated on our hardware
 
-Folded from the external survey (`fleet_atlas_lat_prunedistill_001` harvest) as **data**. Unlike the
+Folded from the external survey as **data**. Unlike the
 fully repo-blind packets folded by ADR-073/074/075, this packet is **genuinely repo-grounded**: it
 cites a real commit (`f8c302f9e`, a verified ancestor of `origin/main`) and its file-level claims
 cross-check true against the table above. It is used only as corroboration; the ADR's proof rests on

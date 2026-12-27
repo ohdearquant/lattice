@@ -1305,9 +1305,11 @@ pub fn contained_shard_path(model_dir: &Path, shard_file: &str) -> Result<PathBu
     Ok(model_dir.join(rel))
 }
 
+const INDEX_FILE: &str = "model.safetensors.index.json";
+
 /// Parse `model.safetensors.index.json` from a model directory.
 pub fn parse_index(model_dir: &Path) -> Result<SafetensorsIndex, InferenceError> {
-    parse_index_recording(model_dir, None)
+    parse_index_file(&model_dir.join(INDEX_FILE), false).map(|(index, _)| index)
 }
 
 /// Capture the bounded bytes consumed by a single-shard index parse.
@@ -1315,22 +1317,20 @@ pub fn parse_index(model_dir: &Path) -> Result<SafetensorsIndex, InferenceError>
 pub fn parse_index_with_report(
     model_dir: &Path,
 ) -> Result<(SafetensorsIndex, ShardedFullReport), InferenceError> {
-    let mut report = None;
-    let index = parse_index_recording(model_dir, Some(&mut report))?;
+    let (index, report) = parse_index_file(&model_dir.join(INDEX_FILE), true)?;
     let report = report.ok_or_else(|| {
         InferenceError::InvalidSafetensors("index parser returned no load report".into())
     })?;
     Ok((index, report))
 }
 
-fn parse_index_recording(
-    model_dir: &Path,
-    report: Option<&mut Option<ShardedFullReport>>,
-) -> Result<SafetensorsIndex, InferenceError> {
-    let index_path = model_dir.join("model.safetensors.index.json");
+fn parse_index_file(
+    index_path: &Path,
+    record: bool,
+) -> Result<(SafetensorsIndex, Option<ShardedFullReport>), InferenceError> {
     // The shared reader checks the open handle and bounds its read to the same handle.
     let json =
-        read_text_bounded(&index_path, MAX_SAFETENSORS_INDEX_BYTES).map_err(
+        read_text_bounded(index_path, MAX_SAFETENSORS_INDEX_BYTES).map_err(
             |error| match error {
                 BoundedReadError::TooLarge { len, cap } => {
                     InferenceError::InvalidSafetensors(format!(
@@ -1349,20 +1349,20 @@ fn parse_index_recording(
     let index = serde_json::from_str(&json).map_err(|e| {
         InferenceError::InvalidSafetensors(format!("failed to parse {}: {e}", index_path.display()))
     })?;
-    if let Some(slot) = report {
+    let report = record.then(|| {
         let mut requests = Vec::new();
         let index_report = crate::consumed::ConsumedBytes::capture(
             json.as_bytes(),
-            "model.safetensors.index.json",
+            &index_path.file_name().unwrap_or_default().to_string_lossy(),
             &mut |request| requests.push(request),
         );
-        *slot = Some(ShardedFullReport {
+        ShardedFullReport {
             index: index_report,
             shards: Default::default(),
             requests,
-        });
-    }
-    Ok(index)
+        }
+    });
+    Ok((index, report))
 }
 
 /// Open a manifest-derived shard entry exactly once, returning the open [`File`] and the
@@ -1488,34 +1488,28 @@ pub fn load_sharded(model_dir: &Path) -> Result<HashMap<String, Tensor>, Inferen
 }
 
 impl ShardedSafetensors {
-    /// Parse `model.safetensors.index.json` and set up the lazy shard reader.
+    /// Parse the specified index file and resolve shards relative to its directory.
     pub fn open_index(index_path: &Path) -> Result<Self, InferenceError> {
-        let root = index_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let index = parse_index(&root)?;
-        Ok(Self {
-            root,
-            index,
-            shards: HashMap::new(),
-            full_report: None,
-        })
+        Self::open_index_file(index_path, false)
     }
 
     /// Open a lazy reader that captures Full evidence for its index and opened shards.
     #[doc(hidden)]
     pub fn open_index_with_full_report(index_path: &Path) -> Result<Self, InferenceError> {
+        Self::open_index_file(index_path, true)
+    }
+
+    fn open_index_file(index_path: &Path, record: bool) -> Result<Self, InferenceError> {
+        let (index, full_report) = parse_index_file(index_path, record)?;
         let root = index_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let (index, report) = parse_index_with_report(&root)?;
         Ok(Self {
             root,
             index,
             shards: HashMap::new(),
-            full_report: Some(report),
+            full_report,
         })
     }
 

@@ -111,12 +111,20 @@ fn plan_memory_weight_bytes_exceeding_available_yields_zero_context() {
 fn plan_memory_kv_bytes_per_token_matches_qwen35_0_8b_doc_identity() {
     // Cross-check against `Qwen35Config::kv_bytes_per_token`'s own
     // doc-comment worked example: 6 full-attention layers * 2 (K+V)
-    // * 512 full_kv_dim * 2 bytes (f16) = 12_288 bytes/token.
+    // * 512 full_kv_dim * 2 bytes (f16) = 12_288 bytes/token. Only Metal
+    // with `LATTICE_KV_F16` stores f16; every other case is f32, 24_576.
     let cfg = Qwen35Config::qwen35_0_8b();
     assert_eq!(cfg.num_full_attention_layers(), 6);
     assert_eq!(cfg.full_kv_dim(), 512);
-    assert_eq!(cfg.kv_bytes_per_token(2), 12_288);
-    assert_eq!(cfg.kv_bytes_per_token(4), 24_576);
+    let bytes = |backend, flag| cfg.kv_bytes_per_token(kv_cache_dtype_bytes(backend, flag));
+    for flag in [None, Some("0"), Some("false"), Some("TRUE"), Some("")] {
+        assert_eq!(bytes(Placement::Metal, flag), 24_576);
+        assert_eq!(bytes(Placement::Cpu, flag), 24_576);
+    }
+    for flag in [Some("1"), Some("true")] {
+        assert_eq!(bytes(Placement::Metal, flag), 12_288);
+        assert_eq!(bytes(Placement::Cpu, flag), 24_576);
+    }
 }
 
 // ---- safetensors header parsing ---------------------------------
@@ -1974,13 +1982,9 @@ fn build_report_zero_feasible_context_fails_without_explicit_context() {
     let cfg = Qwen35Config::qwen35_0_8b();
     write_complete_safetensors_fixture(&dir, &cfg);
     let weight_bytes = required_tensor_fixture(&cfg).len() as u64 * 64;
-    let kv_bytes_per_token = cfg.kv_bytes_per_token(kv_cache_dtype_bytes()) as u64;
-    assert!(
-        kv_bytes_per_token > 1,
-        "fixture assumption: at least 2 bytes/token of KV cache"
-    );
-
-    let report = build_report(&dir, None, None, Some(weight_bytes + 1)).unwrap();
+    // One byte short of a CPU token, even when Metal would fit one.
+    let report = build_report(&dir, None, None, Some(weight_bytes + 24_575)).unwrap();
+    assert_eq!(report.kv_bytes_per_token, 24_576);
     assert_eq!(report.max_context_len, Some(0));
     assert!(!report.is_ready());
     assert_eq!(report.requested_context, None);
@@ -1992,6 +1996,9 @@ fn build_report_zero_feasible_context_fails_without_explicit_context() {
         "blocking reasons: {:?}",
         report.blocking_reasons
     );
+    let exact = build_report(&dir, None, Some(1), Some(weight_bytes + 24_576)).unwrap();
+    assert_eq!(exact.max_context_len, Some(1));
+    assert_eq!(exact.requested_fits, Some(true));
     fs::remove_dir_all(&dir).ok();
 }
 

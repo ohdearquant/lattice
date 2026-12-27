@@ -398,7 +398,13 @@ impl Inkling2Checkpoint {
     }
 
     fn bytes(&self, name: &str, dtype: &str) -> Result<Vec<u8>, InferenceError> {
-        Ok(self.payload(name, dtype)?.to_vec())
+        let data = self.payload(name, dtype)?;
+        if dtype == F8_E4M3
+            && let Some(index) = data.iter().position(|&byte| byte & 0x7f == 0x7f)
+        {
+            return Err(bad_tensor(name, &format!("element {index} is not finite")));
+        }
+        Ok(data.to_vec())
     }
 
     fn expert_format(&self, layer: usize) -> Result<ExpertFormat, InferenceError> {

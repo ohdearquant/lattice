@@ -456,8 +456,8 @@ fn top_n_sigma_runs_after_repetition_penalty() {
     sampler.seed_history(&[0]);
 
     assert_eq!(sampler.sample(&[10.0, 9.0, 0.0, 0.0]), 1);
-    assert_eq!(sampler.logit_scratch[0], f32::NEG_INFINITY);
-    assert_eq!(sampler.logit_scratch[1], 9.0);
+    assert_eq!(sampler.scratch.logit_scratch[0], f32::NEG_INFINITY);
+    assert_eq!(sampler.scratch.logit_scratch[1], 9.0);
 }
 
 #[test]
@@ -1172,12 +1172,12 @@ fn test_sampler_reset() {
 
 fn check_argmax_parity(logits: &[f32]) {
     let scalar = argmax_f32_scalar(logits);
-    let dispatch = argmax_f32(logits);
+    let len = logits.len();
+    assert_eq!(argmax_f32(logits), scalar, "dispatch for len={len}");
     assert_eq!(
+        argmax_f32_first_wins(logits),
         scalar,
-        dispatch,
-        "argmax_f32 dispatch differs from scalar for len={}",
-        logits.len()
+        "shared for len={len}"
     );
 }
 
@@ -1204,6 +1204,18 @@ fn test_argmax_lower_id_tie_wins() {
     logits[5] = 5.0;
     assert_eq!(argmax_f32_scalar(&logits), 2, "scalar tie");
     assert_eq!(argmax_f32(&logits), 2, "dispatch tie");
+}
+
+#[test]
+fn test_argmax_ties_across_lanes_and_tail() {
+    let mut logits = [f32::NAN; 11];
+    logits[1] = -0.0;
+    logits[4..].fill(0.0);
+    for len in 8..=11 {
+        assert_eq!(argmax_f32_first_wins(&logits[..len]), 1);
+    }
+    logits[9..].fill(f32::INFINITY);
+    assert_eq!(argmax_f32_first_wins(&logits), 9);
 }
 
 #[test]
@@ -1786,15 +1798,17 @@ fn sampler_sample_scales_without_centering_when_inv_le_one() {
     };
     let mut sampler = Sampler::new(config).with_seed(7);
     sampler.sample(&HUGE_LOGITS_BOTH_SIGNS);
-    assert_eq!(sampler.candidate_scratch.len(), 2);
-    for c in &sampler.candidate_scratch {
+    assert_eq!(sampler.scratch.candidate_scratch.len(), 2);
+    for c in &sampler.scratch.candidate_scratch {
         assert!(
             c.logit.is_finite(),
             "logit for token {} must be finite",
             c.token_id
         );
     }
-    let diff = (sampler.candidate_scratch[0].logit - sampler.candidate_scratch[1].logit).abs();
+    let diff = (sampler.scratch.candidate_scratch[0].logit
+        - sampler.scratch.candidate_scratch[1].logit)
+        .abs();
     assert!(
         (diff - 2.0).abs() < 1e-3,
         "logit difference must be ~2.0, got {diff}"
@@ -2458,6 +2472,109 @@ fn old_full_vocab_sample(
 }
 
 #[test]
+fn dense_sampling_matches_reference_and_borrows_clean_rows() {
+    let logits = [2.0, 1.0, 0.0, -1.0, 2.0, -2.0];
+    let repeated = &[0, 0, u32::MAX][..];
+    let sentinel = [123.0];
+    for (history, penalty, copy) in [
+        (&[][..], 1.1, false),
+        (repeated, 1.0, false),
+        (repeated, f32::NAN, false),
+        (repeated, 0.0, false),
+        (repeated, 1.1, true),
+        (repeated, 0.5, true),
+    ] {
+        for (temperature, top_k) in [(0.0, 1), (1.0, 0), (1.0, 3)] {
+            let config = SamplingConfig {
+                temperature,
+                top_k,
+                top_p: 1.0,
+                repetition_penalty: penalty,
+                min_p: 1.0,
+            };
+            let cfg = GenerateConfig {
+                temperature,
+                top_k,
+                top_p: 1.0,
+                repetition_penalty: penalty,
+                min_p: 1.0,
+                ..Default::default()
+            };
+            for i in 1..=16u64 {
+                let seed = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut expected_state = seed;
+                let id = old_full_vocab_sample(
+                    &logits,
+                    temperature,
+                    top_k,
+                    1.0,
+                    penalty,
+                    history,
+                    &mut expected_state,
+                );
+                let mut sampler = Sampler::new(config.clone()).with_seed(seed).with_min_p(0.0);
+                sampler.seed_history(history);
+                sampler.scratch.logit_scratch = sentinel.to_vec();
+                let sampled = sampler.sample(&logits);
+                assert_eq!((sampled, sampler.rng.state), (id, expected_state));
+                assert_eq!(sampler.recent_tokens.last(), Some(&id));
+                assert_eq!(sampler.scratch.logit_scratch != sentinel, copy);
+
+                FULL_LOGIT_SCRATCH.with_borrow_mut(|s| s.logit_scratch = sentinel.to_vec());
+                let mut state = seed;
+                let sampled = sample_full_logits(&logits, &cfg, history, &mut state, 0.0, 0.0);
+                assert_eq!((sampled, state), (id, expected_state));
+                FULL_LOGIT_SCRATCH.with_borrow(|s| {
+                    assert_eq!(s.logit_scratch, sampler.scratch.logit_scratch);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_sampling_keeps_lazy_draw_and_distinct_zero_seed_contracts() {
+    let logits = [1.0, 2.0, -1.0];
+    let mut cfg = GenerateConfig {
+        temperature: 1.0,
+        top_k: 1,
+        top_p: 1.0,
+        repetition_penalty: 1.1,
+        ..Default::default()
+    };
+    let mut state = 7;
+    FULL_LOGIT_SCRATCH.with_borrow_mut(|s| s.logit_scratch.clear());
+    // An unpenalized winner survives demotion of other tokens. Greedy bypasses sigma.
+    assert_eq!(
+        sample_full_logits(&logits, &cfg, &[0], &mut state, 0.0, 0.5),
+        1
+    );
+    assert_eq!(state, 7);
+    FULL_LOGIT_SCRATCH.with_borrow(|s| assert!(s.logit_scratch.is_empty()));
+
+    cfg.top_k = 0;
+    let mut raw = 0;
+    assert_eq!(
+        sample_full_logits(&logits, &cfg, &[], &mut raw, 0.0, 0.0),
+        1
+    );
+    assert_eq!(raw, 0);
+    let mut sampler = Sampler::new(SamplingConfig {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        ..Default::default()
+    })
+    .with_seed(0);
+    let mut remapped = 0x853c_49e6_748f_ea9b;
+    let expected = old_full_vocab_sample(&logits, 1.0, 0, 1.0, 1.1, &[], &mut remapped);
+    assert_eq!(
+        (sampler.sample(&logits), sampler.rng.state),
+        (expected, remapped)
+    );
+}
+
+#[test]
 #[ignore = "perf microbench, not a correctness check; run explicitly with --ignored"]
 fn microbench_sample_full_logits_default_issue_config() {
     const VOCAB_SIZE: usize = 248_320; // Qwen3.5 real vocab (issue #650).
@@ -2628,7 +2745,11 @@ mod positive_support {
         let actual = sampler.sample(&logits(1));
         assert_eq!(sampler.rng.state, u64::MAX, "TAIL_SUPPORT_SAMPLER_ONE_DRAW");
         assert_eq!(sampler.recent_tokens, [actual]);
-        assert_gap(&sampler.candidate_scratch, &sampler.prob_scratch, 1);
+        assert_gap(
+            &sampler.scratch.candidate_scratch,
+            &sampler.scratch.prob_scratch,
+            1,
+        );
         assert_eq!(actual, 11, "TAIL_SUPPORT_SAMPLER");
         eprintln!("TAIL_SUPPORT_SAMPLER_COMPLETE");
     }
@@ -2713,5 +2834,85 @@ mod positive_support {
         assert_eq!(probs, [0.5, 0.5]);
         assert_eq!(selected, 1, "TAIL_SUPPORT_NUCLEUS");
         eprintln!("TAIL_SUPPORT_FILTERS_COMPLETE");
+    }
+}
+
+#[test]
+fn dense_sampling_seeded_ties_after_one_penalty() {
+    // Applying the penalty once gives a tie. When both candidates survive,
+    // the high bit alone decides the draw. Fixed xorshift64 vectors keep
+    // the oracle independent of the shared sampler and probability helpers.
+    const SEED: u64 = 0x1234_5678_9abc_def0;
+    const DRAWS: [(u64, u32); 8] = [
+        (0xfe80_0d65_69fa_1b4d, 1),
+        (0x0ce7_c497_a6b0_9c3b, 0),
+        (0x41df_b69a_11db_93c3, 0),
+        (0x6cf2_af81_492c_b424, 0),
+        (0x3e23_af87_5e8f_644c, 0),
+        (0x8ef8_dc1b_cc6a_e984, 1),
+        (0x31ea_2a2c_06d6_dd57, 0),
+        (0x9f00_942e_ba9c_c52d, 1),
+    ];
+    let history = [0, 0, u32::MAX];
+    for (first, second, penalty) in [
+        (4.0, 2.0, 2.0),
+        (-1.0, -2.0, 2.0),
+        (1.0, 2.0, 0.5),
+        (-4.0, -2.0, 0.5),
+        (2.0, 2.0, 1.0),
+    ] {
+        let logits = [first, second, f32::NEG_INFINITY];
+        for (temperature, top_k, top_p, min_p, sigma) in [
+            (0.0, 0, 1.0, 0.0, 0.0),
+            (0.8, 1, 0.9, 0.05, 0.5),
+            (1.0, 0, 1.0, 0.0, 0.0),
+            (0.7, 2, 0.9, 0.05, 0.0),
+            (2.0, 3, 1.0, 1.0, 0.5),
+            (1.0, 40, 0.5, 0.0, 0.0),
+        ] {
+            let config = SamplingConfig {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: penalty,
+            };
+            let request = GenerateConfig {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                repetition_penalty: penalty,
+                ..Default::default()
+            };
+            let mut sampler = Sampler::new(config).with_seed(SEED).with_top_n_sigma(sigma);
+            // Greedy settings take the first candidate and draw nothing. A nucleus
+            // of 0.5 holds only the first of two equal candidates, but still draws.
+            let greedy = temperature == 0.0 || top_k == 1;
+            let nucleus_keeps_one = top_p == 0.5;
+            // Each setting starts again from the seed, on both routes.
+            let mut state = SEED;
+            for (after, pick) in DRAWS {
+                sampler.reset();
+                sampler.seed_history(&history);
+                let expected = match (greedy, nucleus_keeps_one) {
+                    (true, _) => (0, SEED),
+                    (false, true) => (0, after),
+                    (false, false) => (pick, after),
+                };
+                let token =
+                    sample_full_logits(&logits, &request, &history, &mut state, min_p, sigma);
+                assert_eq!(
+                    (token, state),
+                    expected,
+                    "raw {logits:?} penalty={penalty} k={top_k}"
+                );
+                assert_eq!(
+                    (sampler.sample(&logits), sampler.rng.state),
+                    expected,
+                    "stateful {logits:?} penalty={penalty} k={top_k}"
+                );
+            }
+        }
     }
 }

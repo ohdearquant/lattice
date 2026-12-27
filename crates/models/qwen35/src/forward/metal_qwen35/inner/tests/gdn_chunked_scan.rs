@@ -67,7 +67,6 @@ fn run_gdn_prefill_scheduler_pair(
         &sc.beta_log_alpha,
         &sc.gamma,
         &sc.gamma_end,
-        &sc.kkt,
         &sc.qk_l,
         &sc.w,
         &sc.u,
@@ -80,8 +79,8 @@ fn run_gdn_prefill_scheduler_pair(
     assert_eq!(
         sizes,
         [
-            262_144, 262_144, 262_144, 4096, 2048, 64, 65_536, 65_536, 262_144, 262_144, 262_144,
-            262_144, 131_072,
+            262_144, 262_144, 262_144, 4096, 2048, 64, 65_536, 262_144, 262_144, 262_144, 262_144,
+            131_072,
         ]
     );
     production.use_gdn_chunked = chunked;

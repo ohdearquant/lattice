@@ -55,6 +55,7 @@ pub(super) fn gqa_backward(
     lora_b_v: Option<&[f32]>,
     lora_rank: usize,
     lora_scale: f32,
+    norm_eps: f32,
 ) -> Result<AttnGrads, ForcedExecutionError> {
     let op = Operation::GqaBackward;
     let t = cache.seq_len;
@@ -144,7 +145,7 @@ pub(super) fn gqa_backward(
     }
     let result = gqa_backward_with::<ScalarMath>(
         dy_out, cache, w_q, w_k, w_v, w_o, q_norm_w, k_norm_w, lora_a_q, lora_b_q, lora_a_v,
-        lora_b_v, lora_rank, lora_scale, 1e-6,
+        lora_b_v, lora_rank, lora_scale, norm_eps,
     );
     completion.finish(op)?;
     Ok(result)

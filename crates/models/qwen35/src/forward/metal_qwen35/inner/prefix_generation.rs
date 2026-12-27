@@ -415,7 +415,7 @@ impl MetalQwen35State {
                     metadata,
                     represented_token_ids,
                     retained,
-                    turn_checkpoint.map(|(len, snapshot)| MetalGdnCheckpoint { len, snapshot }),
+                    turn_checkpoint,
                 );
             }
         }

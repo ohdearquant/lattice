@@ -12,6 +12,7 @@ use metal_source_guards::{CallSpec, GuardPopulation, OwnerKind, OwnerSpec, Scope
 use proc_macro2::TokenTree;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::LazyLock;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -153,6 +154,8 @@ const OWNERS: &[OwnerSpec] = &[
     state("hidden_prefill", "forward_prefill_with_hidden"),
     state("all_logits", "forward_prefill_all_logits"),
     state("prefill_from", "forward_prefill_from"),
+    state("prefill_checkpoint", "forward_prefill_to_checkpoint"),
+    state("prefill_segment", "prefill_segment"),
     state("live_cursor", "check_live_cursor"),
     state("raw_fresh", "check_raw_prefill_fresh_session"),
     state("hidden_fresh", "check_hidden_prefill_fresh_session"),
@@ -191,6 +194,10 @@ const OWNERS: &[OwnerSpec] = &[
         "bench_preflight",
         "crate::forward::metal_qwen35::inner::bench_support::preflight_bench_prefill",
     ),
+    function(
+        "partition_sweep",
+        "crate::forward::metal_qwen35::inner::bench_support::decode_attention_partition_sweep_dispatch",
+    ),
     trait_method("drop", SESSION, "std::ops::Drop", "drop"),
     trait_method(
         "finish",
@@ -218,6 +225,7 @@ const SAMPLING_CALLS: &[CallSpec] = &[
 const PIPELINE_CALLS: &[CallSpec] = &[
     call("engine_upload", "pipelines", 1),
     call("q4", "pipelines", 1),
+    call("partition_sweep", "pipelines", 1),
 ];
 const ROUTE_CALLS: &[CallSpec] = &[
     call("generate_prepared", "plan", 1),
@@ -237,7 +245,9 @@ const PREFLIGHT_CALLS: &[CallSpec] = &[
     call("score_prefix", "raw_fresh", 1),
     call("hidden_prefill", "hidden_fresh", 1),
     call("all_logits", "raw_fresh", 1),
-    call("prefill_from", "reject_moe", 1),
+    call("prefill_from", "prefill_segment", 1),
+    call("prefill_checkpoint", "prefill_segment", 1),
+    call("prefill_segment", "reject_moe", 1),
     call("generate_prepared", "handoff", 1),
     call("stream_prepared", "session_new", 1),
     call("prefix", "restored", 1),
@@ -278,26 +288,26 @@ const RETIRED: &[&str] = &[
     "softplus",
 ];
 
-fn population() -> GuardPopulation {
+static POPULATION: LazyLock<GuardPopulation> = LazyLock::new(|| {
     GuardPopulation::load(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../models/qwen35"),
         OWNERS,
     )
     .expect("guarded owners and production sources must reconcile")
-}
+});
 
-fn body(population: &GuardPopulation, id: &str) -> syn::Block {
+fn body(id: &str) -> syn::Block {
     syn::parse_str(
-        population
+        POPULATION
             .owner_body(id)
             .expect("declared owner must resolve"),
     )
     .expect("production owner body must parse")
 }
 
-fn count(population: &GuardPopulation, caller: &str, callee: &str, expected: usize) {
+fn count(caller: &str, callee: &str, expected: usize) {
     assert_eq!(
-        population
+        POPULATION
             .call_sites(caller, callee)
             .expect("calls must resolve")
             .len(),
@@ -382,8 +392,8 @@ impl<'ast> Visit<'ast> for Functions<'ast> {
     }
 }
 
-fn definitions(population: &GuardPopulation, name: &str) -> usize {
-    population
+fn definitions(name: &str) -> usize {
+    POPULATION
         .production_sources()
         .map(|(_, source)| {
             let syntax = syn::parse_file(source).expect("production view must parse");
@@ -409,8 +419,7 @@ fn has_named_call(block: &syn::Block, name: &str) -> bool {
 
 #[test]
 fn sample_decode_traced_opens_the_decode_sample_interval() {
-    let population = population();
-    let block = body(&population, "sample");
+    let block = body("sample");
     assert!(
         calls(&block).functions.iter().any(|call| {
             path(&call.func).as_deref() == Some("crate::forward::signpost::interval")
@@ -424,9 +433,8 @@ fn sample_decode_traced_opens_the_decode_sample_interval() {
 
 #[test]
 fn mtp_verify_phase_selector_goes_through_adapter_guard() {
-    let population = population();
     let mut readers = 0;
-    for (_, source) in population.production_sources() {
+    for (_, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         let mut scan = Calls::default();
         scan.visit_file(&syntax);
@@ -443,8 +451,8 @@ fn mtp_verify_phase_selector_goes_through_adapter_guard() {
         readers, 1,
         "the batch verifier switch must have one production reader"
     );
-    count(&population, "mtp", "batch_guard", 1);
-    let block = body(&population, "mtp");
+    count("mtp", "batch_guard", 1);
+    let block = body("mtp");
     assert!(
         calls(&block).functions.iter().any(|guard| {
             path_ends(&guard.func, "use_batch_gemm_verifier")
@@ -460,12 +468,11 @@ fn mtp_verify_phase_selector_goes_through_adapter_guard() {
 
 #[test]
 fn all_five_decode_loops_call_sample_decode_traced() {
-    let population = population();
-    assert_eq!(definitions(&population, "sample_decode_traced"), 1);
-    population
+    assert_eq!(definitions("sample_decode_traced"), 1);
+    POPULATION
         .require_calls(SAMPLING_CALLS)
         .expect("every decode sampler caller must match its manifest");
-    let block = body(&population, "select");
+    let block = body("select");
     struct ReadbackArms(BTreeSet<String>);
     impl<'ast> Visit<'ast> for ReadbackArms {
         fn visit_arm(&mut self, arm: &'ast syn::Arm) {
@@ -557,7 +564,7 @@ fn shared_shader(name: &str) -> String {
     found.pop().expect("one shared shader")
 }
 
-fn assembled_shader(population: &GuardPopulation) -> String {
+fn assembled_shader() -> String {
     #[derive(Default)]
     struct Sources<'a>(Vec<&'a syn::ItemConst>);
     impl<'ast> Visit<'ast> for Sources<'ast> {
@@ -569,7 +576,7 @@ fn assembled_shader(population: &GuardPopulation) -> String {
         }
     }
     let mut assemblies = Vec::new();
-    for (file, source) in population.production_sources() {
+    for (file, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         let mut constants = Sources::default();
         constants.visit_file(&syntax);
@@ -637,11 +644,10 @@ fn assembled_shader(population: &GuardPopulation) -> String {
 
 #[test]
 fn retired_closed_call_chains_stay_deleted() {
-    let population = population();
-    population
+    POPULATION
         .reject_declared_functions(RETIRED)
         .expect("retired declarations must remain absent");
-    for (file, source) in population.production_sources() {
+    for (file, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         let mut retired = RetiredPipeline::default();
         retired.visit_file(&syntax);
@@ -651,11 +657,11 @@ fn retired_closed_call_chains_stay_deleted() {
         );
     }
     assert!(
-        !assembled_shader(&population).contains("kernel void add_buf("),
+        !assembled_shader().contains("kernel void add_buf("),
         "the retired standalone add kernel must remain absent from the assembled shader"
     );
 
-    let block = body(&population, "injected");
+    let block = body("injected");
     assert!(
         calls(&block).functions.iter().any(|call| {
             path_ends(&call.func, "env_switch_enabled")
@@ -687,28 +693,28 @@ fn retired_closed_call_chains_stay_deleted() {
         "encode_mlp_block",
     ] {
         assert_eq!(
-            definitions(&population, name),
+            definitions(name),
             1,
             "{name} must have one production owner"
         );
     }
-    let gqa = population.owner("gqa").expect("GQA owner");
+    let gqa = POPULATION.owner("gqa").expect("GQA owner");
     for helper in ["lora", "mlp"] {
         assert_ne!(
             gqa.file,
-            population.owner(helper).expect("shared helper owner").file,
+            POPULATION.owner(helper).expect("shared helper owner").file,
             "the GQA encoder must not duplicate its shared helpers"
         );
     }
     assert_eq!(
-        population.owner("lora").unwrap().file,
-        population.owner("mlp").unwrap().file,
+        POPULATION.owner("lora").unwrap().file,
+        POPULATION.owner("mlp").unwrap().file,
         "shared layer helpers must retain one common owner module"
     );
-    count(&population, "gqa", "lora", 4);
-    count(&population, "gqa", "mlp", 0);
-    count(&population, "injected", "mlp", 2);
-    let block = body(&population, "gqa");
+    count("gqa", "lora", 4);
+    count("gqa", "mlp", 0);
+    count("injected", "mlp", 2);
+    let block = body("gqa");
     let projections = calls(&block)
         .methods
         .iter()
@@ -733,9 +739,8 @@ fn retired_closed_call_chains_stay_deleted() {
 
 #[test]
 fn metal_constructors_share_one_pipeline_builder() {
-    let population = population();
-    assert_eq!(definitions(&population, "build_pipelines"), 1);
-    population
+    assert_eq!(definitions("build_pipelines"), 1);
+    POPULATION
         .require_calls(PIPELINE_CALLS)
         .expect("pipeline constructors must match their manifest");
     #[derive(Default)]
@@ -763,8 +768,9 @@ fn metal_constructors_share_one_pipeline_builder() {
         ("engine_upload", 1),
         ("staged", 0),
         ("q4", 1),
+        ("partition_sweep", 1),
     ] {
-        let block = body(&population, owner);
+        let block = body(owner);
         let mut private = PrivateBuilder::default();
         private.visit_block(&block);
         assert!(
@@ -793,7 +799,7 @@ fn metal_constructors_share_one_pipeline_builder() {
         );
     }
     let mut compilations = 0;
-    for (_, source) in population.production_sources() {
+    for (_, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         let mut scan = Calls::default();
         scan.visit_file(&syntax);
@@ -813,7 +819,7 @@ fn metal_constructors_share_one_pipeline_builder() {
         compilations, 1,
         "the main shader must have one production compilation site"
     );
-    let block = body(&population, "pipelines");
+    let block = body("pipelines");
     assert_eq!(
         calls(&block)
             .methods
@@ -832,11 +838,10 @@ fn metal_constructors_share_one_pipeline_builder() {
 
 #[test]
 fn sampling_route_configurator_owns_all_three_generation_call_sites() {
-    let population = population();
-    population
+    POPULATION
         .reject_declared_functions(&["configure_sampling_route"])
         .expect("the retired sampling configurator must remain absent");
-    for (_, source) in population.production_sources() {
+    for (_, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         struct ConfiguratorName(bool);
         impl<'ast> Visit<'ast> for ConfiguratorName {
@@ -856,14 +861,14 @@ fn sampling_route_configurator_owns_all_three_generation_call_sites() {
             "the retired sampling configurator must have no production references"
         );
     }
-    population
+    POPULATION
         .require_calls(ROUTE_CALLS)
         .expect("route helper callers must match their manifest");
-    count(&population, "prefix", "plan", 0);
-    count(&population, "prefix", "apply", 0);
-    count(&population, "prefix", "restored", 1);
-    count(&population, "generate_prepared", "handoff", 1);
-    let block = body(&population, "plan");
+    count("prefix", "plan", 0);
+    count("prefix", "apply", 0);
+    count("prefix", "restored", 1);
+    count("generate_prepared", "handoff", 1);
+    let block = body("plan");
     struct RouteBinding(bool);
     impl<'ast> Visit<'ast> for RouteBinding {
         fn visit_local(&mut self, local: &'ast syn::Local) {
@@ -900,8 +905,7 @@ fn token_identifiers(tokens: proc_macro2::TokenStream, names: &mut BTreeSet<Stri
 
 #[test]
 fn injected_embedding_never_falls_back_to_token_lookup() {
-    let population = population();
-    let block = body(&population, "injected");
+    let block = body("injected");
     struct Injection {
         arms: usize,
         forbidden: BTreeSet<String>,
@@ -976,13 +980,12 @@ fn final_norm_argument(expr: &Expr) -> bool {
 
 #[test]
 fn hidden_state_every_final_norm_dispatch_is_followed_by_a_capture() {
-    let population = population();
     for owner in ["verify_dispatch", "prefill_dispatch", "head"] {
-        count(&population, owner, "capture", 1);
+        count(owner, "capture", 1);
     }
     let mut total = 0;
     let mut uncovered = Vec::new();
-    for (file, source) in population.production_sources() {
+    for (file, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         let mut functions = Functions::default();
         functions.visit_file(&syntax);
@@ -1100,7 +1103,6 @@ fn scan_for_token_macros(functions: &[&syn::ItemFn], offenders: &mut Vec<String>
 
 #[test]
 fn every_public_stateful_scheduling_entry_point_has_preflight() {
-    let population = population();
     let sinks = [
         "forward_step_inner",
         "forward_prefill_impl",
@@ -1109,7 +1111,7 @@ fn every_public_stateful_scheduling_entry_point_has_preflight() {
         "verify_tokens_batched",
     ];
     let mut discovered = BTreeSet::new();
-    for (_, source) in population.production_sources() {
+    for (_, source) in POPULATION.production_sources() {
         let syntax = syn::parse_file(source).expect("production source must parse");
         let mut functions = Functions::default();
         functions.visit_file(&syntax);
@@ -1156,25 +1158,20 @@ fn every_public_stateful_scheduling_entry_point_has_preflight() {
         "public scheduling population changed"
     );
     for obligation in PREFLIGHT_CALLS {
-        count(
-            &population,
-            obligation.caller,
-            obligation.callee,
-            obligation.count,
-        );
+        count(obligation.caller, obligation.callee, obligation.count);
     }
-    population
+    POPULATION
         .require_calls(ENTRY_CALLS)
         .expect("generation entry callers must match their manifest");
-    count(&population, "prefix_chat", "prefix_chat_cancel", 1);
-    count(&population, "prefix_chat_cancel", "prefix_ids", 1);
-    count(&population, "prefix_ids", "prefix_generation", 1);
+    count("prefix_chat", "prefix_chat_cancel", 1);
+    count("prefix_chat_cancel", "prefix_ids", 1);
+    count("prefix_ids", "prefix_generation", 1);
     for entry in PUBLIC_GENERATION_ENTRIES {
         for gate in ["handoff", "session_new", "restored", "plan", "apply"] {
-            count(&population, entry, gate, 0);
+            count(entry, gate, 0);
         }
     }
-    let block = body(&population, "generate_prepared");
+    let block = body("generate_prepared");
     struct CompactBranch(bool);
     impl<'ast> Visit<'ast> for CompactBranch {
         fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
@@ -1188,8 +1185,8 @@ fn every_public_stateful_scheduling_entry_point_has_preflight() {
         !compact.0,
         "direct generation must leave compact routing to the session"
     );
-    count(&population, "generate_prepared", "disengage_compact", 0);
-    count(&population, "drop", "disengage", 1);
-    count(&population, "finish", "disengage", 1);
-    count(&population, "disengage", "disengage_compact", 1);
+    count("generate_prepared", "disengage_compact", 0);
+    count("drop", "disengage", 1);
+    count("finish", "disengage", 1);
+    count("disengage", "disengage_compact", 1);
 }

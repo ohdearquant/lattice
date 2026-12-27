@@ -768,9 +768,9 @@ jobs:
               exit 1
             }
           done
-          count=$(grep -Ec '^test result: ok\. 95 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log" || true)
+          count=$(grep -Ec '^test result: ok\. 96 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log" || true)
           if [ "$count" -ne 1 ]; then
-            echo "GUARD FAILED: expected one complete 95-test router-state result."
+            echo "GUARD FAILED: expected one complete 96-test router-state result."
             exit 1
           fi
       - name: inference — image decoding compiled out (CPU, no default features but qwen35)
@@ -2305,7 +2305,7 @@ jobs:
           pin-cargo-path: true
           shared-key: actionlint
           cache-on-failure: true
-      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
         with:
           version: '1.7.12'
       - name: Install workflow parser

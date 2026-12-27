@@ -47,6 +47,37 @@ fn direct_state(stmt: &Stmt, constructor: &str, args: usize) -> bool {
         && path_is(&call.func, &["MetalQwen35State", constructor])
 }
 
+fn direct_probe(stmt: &Stmt) -> bool {
+    let Stmt::Expr(Expr::If(branch), None) = stmt else {
+        return false;
+    };
+    let [attr] = branch.attrs.as_slice() else {
+        return false;
+    };
+    let Ok(syn::Meta::NameValue(feature)) = attr.parse_args::<syn::Meta>() else {
+        return false;
+    };
+    let Expr::MethodCall(expect) = branch.cond.as_ref() else {
+        return false;
+    };
+    let Expr::MethodCall(probe) = expect.receiver.as_ref() else {
+        return false;
+    };
+    attr.path().is_ident("cfg")
+        && feature.path.is_ident("feature")
+        && matches!(feature.value, Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(value), .. }) if value.value() == "bench-internals")
+        && probe.attrs.is_empty()
+        && probe.method == "bench_prefill_groups"
+        && probe.turbofish.is_none()
+        && path_is(&probe.receiver, &["state"])
+        && probe.args.is_empty()
+        && expect.method == "expect"
+        && matches!(expect.args.first(), Some(Expr::Lit(_)))
+        && expect.args.len() == 1
+        && branch.else_branch.is_none()
+        && matches!(branch.then_branch.stmts.as_slice(), [Stmt::Expr(Expr::Return(ret), Some(_))] if ret.expr.is_none())
+}
+
 fn expected_metal_cfg(attrs: &[syn::Attribute]) -> bool {
     lock_contract::metal_cfg(attrs, false)
 }
@@ -125,18 +156,30 @@ fn check(source: &str, constructor: &str, args: usize) -> Result<(), String> {
     if guard_index >= state_index {
         return Err("guard must precede state".into());
     }
+    let probes = usize::from(constructor == "from_q4_dir");
+    if probes == 1
+        && !run
+            .block
+            .stmts
+            .get(*state_index + 1)
+            .is_some_and(direct_probe)
+    {
+        return Err("expected direct bench-internals probe after state".into());
+    }
     if all.bad || inside.bad {
         return Err("unreviewed guard, state, work, or entrypoint use".into());
     }
     lock_contract::check_counts(&[
-        ("inside.attributes", inside.attributes, 0),
+        ("all.group_probes", all.group_probes, probes),
+        ("inside.group_probes", inside.group_probes, probes),
+        ("inside.attributes", inside.attributes, probes),
         ("all.guard_calls", all.guard_calls, 1),
         ("all.guard_bindings", all.guard_bindings, 1),
         ("inside.guard_bindings", inside.guard_bindings, 1),
         ("all.state_bindings", all.state_bindings, 1),
         ("inside.state_bindings", inside.state_bindings, 1),
-        ("all.receiver_paths", all.receiver_paths, 4),
-        ("inside.receiver_paths", inside.receiver_paths, 4),
+        ("all.receiver_paths", all.receiver_paths, 4 + probes),
+        ("inside.receiver_paths", inside.receiver_paths, 4 + probes),
         ("all.prefill", all.prefill, 2),
         ("inside.prefill", inside.prefill, 2),
         ("all.reset", all.reset, 2),
@@ -209,12 +252,20 @@ fn prefill_contract_rejects_real_source_mutations() {
             (
                 "removed reset",
                 source.replacen(reset, "", 1),
-                "all.receiver_paths: observed 3, expected 4",
+                if constructor == "from_q4_dir" {
+                    "all.receiver_paths: observed 4, expected 5"
+                } else {
+                    "all.receiver_paths: observed 3, expected 4"
+                },
             ),
             (
                 "duplicated reset",
                 source.replacen(reset, &format!("{reset}\n{reset}"), 1),
-                "all.receiver_paths: observed 5, expected 4",
+                if constructor == "from_q4_dir" {
+                    "all.receiver_paths: observed 6, expected 5"
+                } else {
+                    "all.receiver_paths: observed 5, expected 4"
+                },
             ),
             (
                 "other prefill receiver",
@@ -258,6 +309,75 @@ fn prefill_contract_rejects_real_source_mutations() {
             let error = check(&mutated, constructor, args).expect_err(name);
             assert_eq!(error, expected, "{name}");
         }
+    }
+}
+
+#[test]
+fn q4_probe_needs_its_feature_guard_and_direct_state() {
+    let probe = r#"    #[cfg(feature = "bench-internals")]
+    if state.bench_prefill_groups().expect("Q4 prefill groups") {
+        return;
+    }
+"#;
+    let guard = "    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n";
+    assert_eq!(Q4.matches(probe).count(), 1);
+    let misplaced = "expected direct bench-internals probe after state";
+    let bare = Q4.replacen(probe, "", 1);
+    for (name, mutated, expected) in [
+        (
+            "moved",
+            bare.replacen(guard, &format!("{guard}{probe}"), 1),
+            misplaced,
+        ),
+        (
+            "aliased",
+            Q4.replacen(
+                probe,
+                &format!(
+                    "    let alias = &mut state;\n{}",
+                    probe.replace("state.", "alias.")
+                ),
+                1,
+            ),
+            misplaced,
+        ),
+        (
+            "unguarded",
+            Q4.replacen(guard, &format!("{guard}    drop(_gpu_lock);\n"), 1),
+            "unreviewed guard, state, work, or entrypoint use",
+        ),
+        (
+            "doubled",
+            Q4.replacen(probe, &probe.repeat(2), 1),
+            "all.group_probes: observed 2, expected 1",
+        ),
+        (
+            "feature removed",
+            Q4.replacen("    #[cfg(feature = \"bench-internals\")]\n", "", 1),
+            misplaced,
+        ),
+        (
+            "wrong feature",
+            Q4.replacen("feature = \"bench-internals\"", "feature = \"f16\"", 1),
+            misplaced,
+        ),
+        ("absent", bare, misplaced),
+        (
+            "hidden second call",
+            Q4.replacen(
+                probe,
+                &format!("{probe}    let _ = other.bench_prefill_groups();\n"),
+                1,
+            ),
+            "unreviewed guard, state, work, or entrypoint use",
+        ),
+    ] {
+        assert!(syn::parse_file(&mutated).is_ok(), "{name} must parse");
+        assert_eq!(
+            check(&mutated, "from_q4_dir", 4).expect_err(name),
+            expected,
+            "{name}"
+        );
     }
 }
 

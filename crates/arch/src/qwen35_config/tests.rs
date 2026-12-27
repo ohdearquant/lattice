@@ -2038,6 +2038,36 @@ fn present_eos_token_id_is_read_unchanged() {
     );
 }
 
+#[test]
+fn explicit_layer_mask_must_match_the_layer_count() {
+    for (json, prefix) in [
+        (wrapped_config_json(), "text_config."),
+        (flat_config_json(), ""),
+    ] {
+        let parse = |mask: &str| {
+            let json = json.replace(
+                r#""num_hidden_layers": 4,"#,
+                &format!(r#""num_hidden_layers": 4, "layer_mask": {mask},"#),
+            );
+            Qwen35Config::from_config_json_str(&json)
+        };
+        assert_eq!(
+            Qwen35Config::from_config_json_str(&json)
+                .unwrap()
+                .layer_mask,
+            vec![true; 4]
+        );
+        assert!(!parse("[false,true,true,true]").unwrap().is_layer_active(0));
+        for mask in ["[false,true,true]", "[]", "[false,true,true,true,true]"] {
+            let err = parse(mask).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("{prefix}layer_mask has")),
+                "{err}"
+            );
+        }
+    }
+}
+
 mod validation_bounds;
 
 /// A `layer_types` array the file supplies is the checkpoint's own layer mix. When its
