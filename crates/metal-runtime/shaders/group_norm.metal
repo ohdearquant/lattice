@@ -10,11 +10,12 @@ struct GroupNormParams {
     float epsilon;
 };
 
-// output = input / sqrt(mean of the squares of its group + epsilon) * (1 + weight)
+// Scale 0 uses 1 + weight, 1 uses the weight, 2 omits the weight.
 // Each thread takes every 256th run of four values. The first threads take the one to three values
 // after the last run.
 // Dispatch: threadgroups=(groups, rows, 1), threads=(256, 1, 1).
-kernel void group_norm(
+template <uint Scale>
+kernel void norm_rows(
     device const float*        input   [[buffer(0)]],
     device const float*        weight  [[buffer(1)]],
     device float*              output  [[buffer(2)]],
@@ -53,7 +54,16 @@ kernel void group_norm(
     const float inverse = 1.0f / sqrt(squares / float(p.width) + p.epsilon);
 
     for (uint i = tid; i < runs; i += tcount) {
-        y4[i] = packed_float4(float4(x4[i]) * inverse * (1.0f + float4(w4[i])));
+        const float4 factor = Scale == 2u ? float4(1.0f)
+                            : Scale == 1u ? float4(w4[i]) : 1.0f + float4(w4[i]);
+        y4[i] = packed_float4(float4(x4[i]) * inverse * factor);
     }
-    if (tail) { y[last] = x[last] * inverse * (1.0f + w[last]); }
+    if (tail) {
+        const float factor = Scale == 2u ? 1.0f : Scale == 1u ? w[last] : 1.0f + w[last];
+        y[last] = x[last] * inverse * factor;
+    }
 }
+
+template [[host_name("group_norm")]] kernel decltype(norm_rows<0>) norm_rows<0>;
+template [[host_name("group_norm_direct")]] kernel decltype(norm_rows<1>) norm_rows<1>;
+template [[host_name("group_norm_unit")]] kernel decltype(norm_rows<2>) norm_rows<2>;

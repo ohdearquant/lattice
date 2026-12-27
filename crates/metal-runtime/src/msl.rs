@@ -49,6 +49,9 @@ pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
 /// The RMS norm of consecutive groups.
 pub const GROUP_NORM: &str = include_str!("../shaders/group_norm.metal");
 
+/// Attention over RMS-normalized states for a single token.
+pub const STATE_MIXTURE: &str = include_str!("../shaders/state_mixture.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {
