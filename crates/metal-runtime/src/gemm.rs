@@ -32,12 +32,20 @@ impl GemmGroup {
                 "unsupported grouped product {rows} rows, {vectors} vectors"
             )));
         }
-        if vectors < 64 {
+        // Where one grouped product overtakes one product per vector, timed on an Apple M6 with
+        // the matrices of Qwen4. Few output rows keep only a few threadgroups busy.
+        let from = match rows {
+            512.. => 8,
+            256.. => 24,
+            _ => 64,
+        };
+        if vectors < from {
             return Ok(None);
         }
-        // Compare both dimensions on the same 32-by-32 grid before selecting a tile.
+        // Up to 16 vectors leave at least half of a tile of 32 empty. Beyond that, compare both
+        // dimensions on the same 32-by-32 grid.
         let groups = (rows as u64).div_ceil(32) * (vectors as u64).div_ceil(32);
-        let tile = if groups <= 24 { 8 } else { 32 };
+        let tile = if vectors <= 16 || groups <= 24 { 8 } else { 32 };
         Ok(Some(Self { vectors, tile }))
     }
 
@@ -56,8 +64,8 @@ impl GemmGroup {
         Ok(Some(Self { vectors, tile }))
     }
 
-    // Routing scores change over earlier than other dense products. With 256 rows of 2,048
-    // columns on an Apple M6, single products win at 8 vectors and tiles of 8 from 16.
+    // A router with 256 rows of 2,048 columns changes over before the 24 vectors above. On an
+    // Apple M6, single products win at 8 vectors and tiles of 8 from 16.
     pub(crate) fn router(rows: usize, vectors: usize) -> Result<Option<Self>, InferenceError> {
         let group = Self::standalone(rows, vectors)?.unwrap_or(Self { vectors, tile: 8 });
         Ok((vectors >= 16).then_some(group))

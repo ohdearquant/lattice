@@ -265,7 +265,8 @@ pub(super) fn same(step: &DecoderStep, expected: &DecoderStep, limit: f32, what:
 }
 
 /// Inputs 1..=7 take single steps, 8..=40 and 63..=65 take grouped experts
-/// on Apple7 and later. Standalone products can tile from 64 rows.
+/// on Apple7 and later. The linear attention's input product, with 256 outputs, tiles from
+/// 24 rows and the narrower products from 64.
 #[test]
 fn a_prompt_leaves_what_its_steps_leave() {
     let Some(device) = device() else { return };
