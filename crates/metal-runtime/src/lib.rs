@@ -5,8 +5,8 @@
 
 #[cfg(feature = "metal-gpu")]
 use metal::{
-    Buffer, CompileOptions, ComputeCommandEncoderRef, ComputePipelineState, Device, Library,
-    MTLResourceOptions, MTLSize,
+    Buffer, CompileOptions, ComputeCommandEncoderRef, ComputePipelineState, Device,
+    FunctionConstantValues, Library, MTLDataType, MTLResourceOptions, MTLSize,
 };
 
 #[cfg(feature = "metal-gpu")]
@@ -486,8 +486,20 @@ pub fn make_pipeline(
     threads: u64,
     runtime: fn(String) -> InferenceError,
 ) -> Result<ComputePipelineState, InferenceError> {
+    build_pipeline(device, library, name, None, threads, runtime)
+}
+
+#[cfg(feature = "metal-gpu")]
+fn build_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    constants: Option<FunctionConstantValues>,
+    threads: u64,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
     let function = library
-        .get_function(name, None)
+        .get_function(name, constants)
         .map_err(|error| runtime(format!("missing {name} kernel: {error}")))?;
     let pipeline = device
         .new_compute_pipeline_state_with_function(&function)
@@ -520,6 +532,45 @@ pub fn simd_pipeline(
     runtime: fn(String) -> InferenceError,
 ) -> Result<ComputePipelineState, InferenceError> {
     let pipeline = make_pipeline(device, library, name, threads, runtime)?;
+    check_simd(name, pipeline, runtime)
+}
+
+/// The value of a function constant.
+#[derive(Clone, Copy)]
+#[cfg(feature = "metal-gpu")]
+pub(crate) enum Constant {
+    U32(u32),
+    Bool(bool),
+}
+
+/// Like [`simd_pipeline`], for a kernel with function constants, given by their numbers.
+#[cfg(feature = "metal-gpu")]
+pub(crate) fn constants_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    constants: &[(u64, Constant)],
+    threads: u64,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
+    let values = FunctionConstantValues::new();
+    for (index, constant) in constants {
+        let (value, kind) = match constant {
+            Constant::U32(value) => (std::ptr::from_ref(value).cast(), MTLDataType::UInt),
+            Constant::Bool(value) => (std::ptr::from_ref(value).cast(), MTLDataType::Bool),
+        };
+        values.set_constant_value_at_index(value, kind, *index);
+    }
+    let pipeline = build_pipeline(device, library, name, Some(values), threads, runtime)?;
+    check_simd(name, pipeline, runtime)
+}
+
+#[cfg(feature = "metal-gpu")]
+fn check_simd(
+    name: &str,
+    pipeline: ComputePipelineState,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
     let lanes = pipeline.thread_execution_width();
     if lanes != SIMD_LANES {
         return Err(runtime(format!(

@@ -26,6 +26,10 @@ pub const GROUPED_EXPERTS: &str = include_str!("../shaders/grouped_experts.metal
 /// Head norms, index scores, the choice of positions and the attention over them.
 pub const CHOSEN_ATTENTION: &str = include_str!("../shaders/chosen_attention.metal");
 
+/// The attention over the latest positions of a ring, for pipelines built with function constants
+/// 64 to 67. No other source of the same library may use these numbers.
+pub const RUN_ATTENTION: &str = include_str!("../shaders/run_attention.metal");
+
 /// The product of a matrix of f32 or BF16 values and a vector.
 pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
 

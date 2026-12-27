@@ -6,14 +6,14 @@ use crate::msl;
 use crate::testing::{Gpu, Random, bits, floats, largest_difference, wide};
 
 const SENTINEL: f32 = 12345.0;
-const FORMATS: [HistoryFormat; 2] = [HistoryFormat::F16, HistoryFormat::F32];
+pub(super) const FORMATS: [HistoryFormat; 2] = [HistoryFormat::F16, HistoryFormat::F32];
 
 fn kernels(gpu: &Gpu, format: HistoryFormat) -> ChosenAttention {
     ChosenAttention::new(&gpu.device, &gpu.library, format, InferenceError::Inference).unwrap()
 }
 
 /// The 16-bit float equal to `value`, which has at most 11 significant bits and is not tiny.
-fn half_bits(value: f32) -> u16 {
+pub(super) fn half_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = (bits >> 16 & 0x8000) as u16;
     if value == 0.0 || !value.is_finite() {
