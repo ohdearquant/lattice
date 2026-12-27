@@ -94,7 +94,7 @@ fn first_values(rows: usize, columns: usize, listed: &[(usize, f32)]) -> Packed 
     packed
 }
 
-fn product(matrix: &[f32], x: &[f64]) -> Vec<f64> {
+pub(super) fn product(matrix: &[f32], x: &[f64]) -> Vec<f64> {
     matrix
         .chunks_exact(x.len())
         .map(|row| row.iter().zip(x).map(|(w, x)| f64::from(*w) * x).sum())
@@ -156,7 +156,12 @@ fn a_weight_of_zero_adds_nothing_to_a_product() {
 }
 
 /// One row of `values` for each expert.
-fn router(gpu: &Gpu, values: &[f32], experts: usize, format: DenseFormat) -> DenseMatrix {
+pub(super) fn router(
+    gpu: &testing::Gpu,
+    values: &[f32],
+    experts: usize,
+    format: DenseFormat,
+) -> DenseMatrix {
     let upper = |value: &f32| {
         assert_eq!(value.to_bits() & 0xFFFF, 0);
         (value.to_bits() >> 16) as u16
@@ -169,7 +174,7 @@ fn router(gpu: &Gpu, values: &[f32], experts: usize, format: DenseFormat) -> Den
 }
 
 /// The order of the scores and the weights of the best ones, by the rules of the kernel.
-fn reference_route(scores: &[f32], chosen: usize) -> (Vec<usize>, Vec<f64>) {
+pub(super) fn reference_route(scores: &[f32], chosen: usize) -> (Vec<usize>, Vec<f64>) {
     let mut ids: Vec<usize> = (0..scores.len()).collect();
     ids.sort_by(|&a, &b| {
         let (a, b) = (scores[a], scores[b]);
@@ -202,7 +207,7 @@ fn assert_route(route: &ExpertRoute, scores: &[f32], context: &str) {
 }
 
 /// A layer with random experts and its reference.
-struct Layer {
+pub(super) struct Layer {
     hidden: usize,
     width: usize,
     gate_up: Vec<Packed>,
@@ -210,7 +215,7 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(random: &mut Random, [hidden, width]: [usize; 2], experts: usize) -> Self {
+    pub(super) fn new(random: &mut Random, [hidden, width]: [usize; 2], experts: usize) -> Self {
         Self {
             hidden,
             width,
@@ -225,7 +230,7 @@ impl Layer {
 
     /// A bank that holds `experts` in the order given. Gates and ups lie in one buffer, or in two
     /// with other distances between the slots.
-    fn bank(&self, gpu: &Gpu, experts: &[usize], split: bool) -> ExpertBank {
+    pub(super) fn bank(&self, gpu: &testing::Gpu, experts: &[usize], split: bool) -> ExpertBank {
         let matrices = |header: usize, padding: usize, part: &dyn Fn(usize) -> Vec<u8>| {
             let mut file = vec![0xFF; header];
             let mut stride = 0;
@@ -267,7 +272,27 @@ impl Layer {
         product(&self.down[expert].values, &inner)
     }
 
-    fn weighted(&self, experts: &[(usize, f64)], x: &[f64]) -> Vec<f64> {
+    pub(super) fn cancellation(hidden: usize, width: usize) -> Self {
+        // Eight experts of equal weight add 8192, 2^-11, -8192 and 2^-11 to the first output, then
+        // zeros. The sum rounds to another value in another order.
+        let small = 2f32.powi(-13);
+        let ups = [(0, 32.0), (width, 1.0)];
+        Self {
+            hidden,
+            width,
+            gate_up: (0..8)
+                .map(|_| first_values(2 * width, hidden, &ups))
+                .collect(),
+            down: [2048.0, small, -2048.0, small]
+                .map(|down| vec![(0, down)])
+                .into_iter()
+                .chain(vec![Vec::new(); 4])
+                .map(|down| first_values(hidden, width, &down))
+                .collect(),
+        }
+    }
+
+    pub(super) fn weighted(&self, experts: &[(usize, f64)], x: &[f64]) -> Vec<f64> {
         let mut sum = vec![0.0; self.hidden];
         for &(expert, weight) in experts {
             for (sum, value) in sum.iter_mut().zip(self.expert(expert, x)) {
@@ -471,24 +496,8 @@ fn a_step_adds_the_weighted_outputs_of_the_chosen_experts() {
 fn outputs_are_added_in_rank_order_from_the_former_output() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new() else { return };
-    // Eight experts of equal weight add 8192, 2^-11, -8192 and 2^-11 to the first output, then
-    // zeros. The sum rounds to another value in another order.
-    let small = 2f32.powi(-13);
     let (hidden, width) = (32, 512);
-    let ups = [(0, 32.0), (width, 1.0)];
-    let source = Layer {
-        hidden,
-        width,
-        gate_up: (0..8)
-            .map(|_| first_values(2 * width, hidden, &ups))
-            .collect(),
-        down: [2048.0, small, -2048.0, small]
-            .map(|down| vec![(0, down)])
-            .into_iter()
-            .chain(vec![Vec::new(); 4])
-            .map(|down| first_values(hidden, width, &down))
-            .collect(),
-    };
+    let source = Layer::cancellation(hidden, width);
     let bank = source.bank(&gpu, &Vec::from_iter(0..8), false);
     let router = router(&gpu, &vec![0.0; 8 * hidden], 8, DenseFormat::F32);
     let layer = ExpertLayer::new(&gpu.device, bank, router, 8).unwrap();

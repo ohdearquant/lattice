@@ -14,6 +14,19 @@ pub(crate) struct Gpu {
 }
 
 impl Gpu {
+    pub(crate) fn new_apple7(source: &str) -> Option<Gpu> {
+        if Device::system_default().is_some_and(|d| !d.supports_family(metal::MTLGPUFamily::Apple7))
+        {
+            assert!(
+                std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+                "grouped products require Apple7"
+            );
+            eprintln!("[METAL_TEST_SKIP] context=metal-runtime reason=requires_apple7");
+            return None;
+        }
+        Self::new(source)
+    }
+
     /// The default device and the library of `source`, or `None` on a machine without a GPU.
     pub(crate) fn new(source: &str) -> Option<Self> {
         let Some(device) = Device::system_default() else {

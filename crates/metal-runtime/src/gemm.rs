@@ -48,12 +48,19 @@ impl GemmGroup {
     /// Returns an error outside 1..=1024 vectors.
     pub fn expert(vectors: usize) -> Result<Option<Self>, InferenceError> {
         let tile = match vectors {
-            1..=3 => return Ok(None),
-            4..=16 => 8,
+            1..=2 => return Ok(None),
+            3..=16 => 8,
             17..=1024 => 32,
             _ => return Err(invalid(format!("unsupported expert group {vectors}"))),
         };
         Ok(Some(Self { vectors, tile }))
+    }
+
+    // Routing scores change over earlier than other dense products. With 256 rows of 2,048
+    // columns on an Apple M6, single products win at 8 vectors and tiles of 8 from 16.
+    pub(crate) fn router(rows: usize, vectors: usize) -> Result<Option<Self>, InferenceError> {
+        let group = Self::standalone(rows, vectors)?.unwrap_or(Self { vectors, tile: 8 });
+        Ok((vectors >= 16).then_some(group))
     }
 
     #[cfg(test)]

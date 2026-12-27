@@ -34,16 +34,19 @@ inline bool expert_ranks_above(float a, uint ia, float b, uint ib)
 // Keeps the K experts with the best scores and weighs them by a softmax over these scores, which
 // equals a softmax over all scores divided by the share of the chosen ones. Experts are ranked by
 // score, because the rounding of a softmax can make two different scores equal.
-// Dispatch: threadgroups=(1, 1, 1), threads=(256, 1, 1).
+// Dispatch: threadgroups=(vectors, 1, 1), threads=(256, 1, 1).
 kernel void expert_route(
-    device const float*          scores  [[buffer(0)]],
+    device const float*          all_scores [[buffer(0)]],
     device const uint*           slots   [[buffer(1)]],
-    device uint*                 route   [[buffer(2)]],
+    device uint*                 all_routes [[buffer(2)]],
     constant ExpertRouteParams&  p       [[buffer(3)]],
+    uint token   [[threadgroup_position_in_grid]],
     uint tid     [[thread_index_in_threadgroup]],
     uint tcount  [[threads_per_threadgroup]])
 {
     threadgroup uint ranked[EXPERT_MAX_CHOSEN];
+    device const float* scores = all_scores + token * p.experts;
+    device uint* route = all_routes + token * (3u * p.chosen + 1u);
     for (uint e = tid; e < p.experts; e += tcount) {
         const float score = scores[e];
         uint rank = 0u;
@@ -109,6 +112,47 @@ struct ExpertParams {
     uint add;
 };
 
+inline void expert_first_row(device const float* x, device const uchar* gate,
+                             device const uchar* up, device float* inner,
+                             constant ExpertParams& p, threadgroup float2* partial,
+                             uint slot, uint n, uint lane, uint simdgroup)
+{
+    const uint blocks = p.hidden / Q4_BLOCK_WEIGHTS;
+    const ulong row = ulong(n) * (blocks * Q4_BLOCK_BYTES);
+    device const uchar* gate_row = gate + slot * p.gate_stride + row;
+    device const uchar* up_row = up + slot * p.up_stride + row;
+    const uint part = lane % 4u;
+    float2 sum = 0.0f;
+    for (uint b = simdgroup * Q4_BLOCKS_PER_SIMDGROUP + lane / 4u; b < blocks; b += Q4_BLOCKS_PER_PASS) {
+        const Q4Input input = q4_input(x + b * Q4_BLOCK_WEIGHTS + part * 8u);
+        sum.x += q4_dot(gate_row + b * Q4_BLOCK_BYTES, part, input);
+        sum.y += q4_dot(up_row + b * Q4_BLOCK_BYTES, part, input);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) { partial[simdgroup] = sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0u || simdgroup != 0u) { return; }
+    sum = partial[0] + partial[1] + partial[2] + partial[3];
+    inner[n] = sum.x / (1.0f + exp(-sum.x)) * sum.y;
+}
+
+inline float2 expert_down_pair(device const float* values, device const uchar* down,
+                               constant ExpertParams& p, uint slot, uint row, uint lane)
+{
+    const uint blocks = p.width / Q4_BLOCK_WEIGHTS;
+    const uint row_bytes = blocks * Q4_BLOCK_BYTES;
+    const uint part = lane % 4u;
+    device const uchar* first = down + slot * p.down_stride + ulong(row) * row_bytes;
+    float2 product = 0.0f;
+    for (uint b = lane / 4u; b < blocks; b += Q4_BLOCKS_PER_SIMDGROUP) {
+        const Q4Input input = q4_input(values + b * Q4_BLOCK_WEIGHTS + part * 8u);
+        device const uchar* block = first + b * Q4_BLOCK_BYTES;
+        product.x += q4_dot(block, part, input);
+        product.y += q4_dot(block + row_bytes, part, input);
+    }
+    return simd_sum(product);
+}
+
 // inner[rank][n] = silu(gate[n] . x) * (up[n] . x), for every chosen expert.
 // Dispatch: threadgroups=(width, chosen, 1), threads=(128, 1, 1).
 kernel void expert_first_q4(
@@ -126,23 +170,8 @@ kernel void expert_first_q4(
     const uint rank = group.y;
     const uint slot = route[2u * p.chosen + rank];
     if (slot == EXPERT_NO_SLOT) { return; }
-    const uint blocks = p.hidden / Q4_BLOCK_WEIGHTS;
-    const ulong row = ulong(group.x) * (blocks * Q4_BLOCK_BYTES);
-    device const uchar* gate_row = gate + slot * p.gate_stride + row;
-    device const uchar* up_row = up + slot * p.up_stride + row;
-    const uint part = lane % 4u;
-    float2 sum = 0.0f;
-    for (uint b = simdgroup * Q4_BLOCKS_PER_SIMDGROUP + lane / 4u; b < blocks; b += Q4_BLOCKS_PER_PASS) {
-        const Q4Input input = q4_input(x + b * Q4_BLOCK_WEIGHTS + part * 8u);
-        sum.x += q4_dot(gate_row + b * Q4_BLOCK_BYTES, part, input);
-        sum.y += q4_dot(up_row + b * Q4_BLOCK_BYTES, part, input);
-    }
-    sum = simd_sum(sum);
-    if (lane == 0u) { partial[simdgroup] = sum; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane != 0u || simdgroup != 0u) { return; }
-    sum = partial[0] + partial[1] + partial[2] + partial[3];
-    inner[ulong(rank) * p.width + group.x] = sum.x / (1.0f + exp(-sum.x)) * sum.y;
+    expert_first_row(x, gate, up, inner + ulong(rank) * p.width, p, partial,
+                     slot, group.x, lane, simdgroup);
 }
 
 // out[n] = sum over the ranks of weight * (down[n] . inner[rank]), added to out if `add` is set.
@@ -161,24 +190,13 @@ kernel void expert_second_q4(
     uint simdgroup [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float2 products[EXPERT_MAX_CHOSEN];
-    const uint blocks = p.width / Q4_BLOCK_WEIGHTS;
-    const uint row_bytes = blocks * Q4_BLOCK_BYTES;
     const uint row = group * 2u;
-    const uint part = lane % 4u;
     for (uint rank = simdgroup; rank < p.chosen; rank += Q4_SIMDGROUPS) {
         const uint slot = route[2u * p.chosen + rank];
         float2 product = NAN;
         if (slot != EXPERT_NO_SLOT) {
             device const float* values = inner + ulong(rank) * p.width;
-            device const uchar* first = down + slot * p.down_stride + ulong(row) * row_bytes;
-            product = 0.0f;
-            for (uint b = lane / 4u; b < blocks; b += Q4_BLOCKS_PER_SIMDGROUP) {
-                const Q4Input input = q4_input(values + b * Q4_BLOCK_WEIGHTS + part * 8u);
-                device const uchar* block = first + b * Q4_BLOCK_BYTES;
-                product.x += q4_dot(block, part, input);
-                product.y += q4_dot(block + row_bytes, part, input);
-            }
-            product = simd_sum(product);
+            product = expert_down_pair(values, down, p, slot, row, lane);
         }
         if (lane == 0u) { products[rank] = product; }
     }
