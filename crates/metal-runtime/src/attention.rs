@@ -4,9 +4,9 @@
 //! their positions only. The kernels are in
 //! [`msl::CHOSEN_ATTENTION`](crate::msl::CHOSEN_ATTENTION).
 //!
-//! Each function encodes one dispatch. One that reads what another wrote needs a serial encoder, the
-//! kind `new_compute_command_encoder` returns. What a dispatch reads must not overlap what it
-//! writes.
+//! A function that reads what another wrote needs a serial encoder, the kind
+//! `new_compute_command_encoder` returns. So does [`ChosenAttention::encode_attention`], which
+//! encodes two dispatches. What a function reads must not overlap what it writes.
 
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
@@ -24,6 +24,10 @@ pub const MAX_HEAD_WIDTH: usize = 256;
 pub const MAX_PAIRS: usize = 256;
 const NO_POSITION: u32 = u32::MAX;
 const GROUP_THREADS: u64 = 256;
+/// Entries of a list that one task of the attention reads.
+const TASK_ENTRIES: usize = 32;
+/// Most query heads of one task. They share a key head.
+const TASK_HEADS: usize = 8;
 
 /// How keys and values are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,18 @@ struct HeadsParams {
     epsilon: f32,
 }
 
+/// Entries of a list of `keep` groups of `group` positions and of an unfinished group.
+fn list_length(keep: usize, group: usize) -> Result<usize, InferenceError> {
+    keep.checked_mul(group)
+        .and_then(|kept| kept.checked_add(group.checked_sub(1)?))
+        .filter(|&length| length > 0 && keep > 0 && length <= MAX_POSITIONS)
+        .ok_or_else(|| {
+            invalid(format!(
+                "a list of {keep} groups of {group} positions does not hold 1 to {MAX_POSITIONS}"
+            ))
+        })
+}
+
 /// Positions chosen by [`ChosenAttention::encode_choice`], in ascending order.
 #[derive(Debug)]
 pub struct PositionList {
@@ -135,15 +151,7 @@ impl PositionList {
     /// Returns an error if a count is zero, if the list is longer than [`MAX_POSITIONS`], or if it
     /// cannot be allocated.
     pub fn new(device: &Device, keep: usize, group: usize) -> Result<Self, InferenceError> {
-        let length = keep
-            .checked_mul(group)
-            .and_then(|kept| kept.checked_add(group.checked_sub(1)?))
-            .filter(|&length| length > 0 && keep > 0 && length <= MAX_POSITIONS)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "a list of {keep} groups of {group} positions does not hold 1 to {MAX_POSITIONS}"
-                ))
-            })?;
+        let length = list_length(keep, group)?;
         let empty = vec![NO_POSITION; length];
         let bytes: &[u8] = bytemuck::cast_slice(&empty);
         Ok(Self {
@@ -220,13 +228,77 @@ pub struct AttentionSizes {
     pub scale: f32,
 }
 
+impl AttentionSizes {
+    fn check(&self) -> Result<(), InferenceError> {
+        let &Self {
+            heads,
+            key_heads,
+            width,
+            ..
+        } = self;
+        if width == 0
+            || width > MAX_HEAD_WIDTH
+            || !width.is_multiple_of(4)
+            || heads == 0
+            || !heads.is_multiple_of(key_heads)
+        {
+            return Err(invalid(format!(
+                "attention cannot have {heads} heads on {key_heads} key heads of {width} values"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Values that [`AttentionBuffers::parts`] must hold for a [`PositionList`] of `keep` groups of
+    /// `group` positions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if these are not the sizes of an attention layer or of a list, or if the
+    /// kernels cannot count the values in 32 bits.
+    pub fn part_values(&self, keep: usize, group: usize) -> Result<usize, InferenceError> {
+        self.check()?;
+        self.values_of_parts(list_length(keep, group)?)
+    }
+
+    /// Tasks that share the query heads of one key head.
+    fn chunks(&self) -> usize {
+        (self.heads / self.key_heads).div_ceil(TASK_HEADS)
+    }
+
+    /// A task leaves the sums of its heads, their best scores and their total weights.
+    fn values_of_parts(&self, length: usize) -> Result<usize, InferenceError> {
+        let blocks = length.div_ceil(TASK_ENTRIES);
+        let tasks = (self.key_heads * self.chunks()).saturating_mul(blocks);
+        elements(
+            "attention parts",
+            tasks,
+            TASK_HEADS * (self.width + 2),
+            invalid,
+        )
+    }
+}
+
+/// The vectors of one use of [`ChosenAttention::encode_attention`].
+#[derive(Clone, Copy)]
+pub struct AttentionBuffers<'a> {
+    /// `[heads, width]` f32 values.
+    pub queries: At<'a>,
+    /// Room for [`AttentionSizes::part_values`] f32 values. Its content is overwritten.
+    pub parts: &'a Buffer,
+    /// `[heads, width]` f32 values.
+    pub output: At<'a>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
 struct ChosenParams {
     length: u32,
+    blocks: u32,
     stored: u32,
     key_heads: u32,
     heads_per_key: u32,
+    chunks: u32,
     width: u32,
     scale: f32,
 }
@@ -239,7 +311,8 @@ pub struct ChosenAttention {
     store: ComputePipelineState,
     scores: ComputePipelineState,
     choose: ComputePipelineState,
-    attention: ComputePipelineState,
+    parts: ComputePipelineState,
+    join: ComputePipelineState,
 }
 
 fn count(name: &str, value: usize) -> Result<u32, InferenceError> {
@@ -271,7 +344,8 @@ impl ChosenAttention {
             store: pipeline(&format!("attention_store_{suffix}"), GROUP_THREADS)?,
             scores: pipeline(&format!("index_scores_{suffix}"), GROUP_THREADS)?,
             choose: pipeline("choose_positions", GROUP_THREADS)?,
-            attention: pipeline(&format!("chosen_attention_{suffix}"), GROUP_THREADS)?,
+            parts: pipeline(&format!("chosen_parts_{suffix}"), SIMD_LANES)?,
+            join: pipeline("chosen_join", SIMD_LANES)?,
         })
     }
 
@@ -457,8 +531,8 @@ impl ChosenAttention {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if there are fewer scores than whole groups or too many
-    /// positions.
+    /// Returns an error, encoding nothing, if there are fewer scores than whole groups, if the scores
+    /// lie in the list, or if there are too many positions.
     pub fn encode_choice(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -467,7 +541,9 @@ impl ChosenAttention {
         list: &PositionList,
     ) -> Result<(), InferenceError> {
         let groups = positions / list.group;
-        check_words("group scores", scores, groups)?;
+        let read = check_words("group scores", scores, groups)?;
+        let written = check_words("chosen positions", &list.buffer, list.length)?;
+        check_apart("group scores and chosen positions", read, written)?;
         // The kernel adds smaller counts to positions in 32 bits.
         count("twice the positions", positions.saturating_mul(2))?;
         let params = ChooseParams {
@@ -485,39 +561,42 @@ impl ChosenAttention {
     }
 
     /// Encode `softmax(scale * query . keys) * values` over the listed positions for every head.
-    /// `queries` and `output` hold `[heads, width]` f32 values.
     ///
     /// A head is zero if the history holds none of the listed positions, if one of its scores is NaN
     /// or positive infinity, or if all of them are negative infinity.
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a buffer is too short, if `output` is also an input, or
-    /// if the sizes are not valid.
+    /// Returns an error, encoding nothing, if a buffer is too short, if `parts` or `output` overlaps
+    /// another buffer, if queries or output do not start at a multiple of 16 bytes, or if the sizes
+    /// are not valid.
     pub fn encode_attention(
         &self,
         enc: &ComputeCommandEncoderRef,
         sizes: AttentionSizes,
-        queries: &Buffer,
         history: History<'_>,
         list: &PositionList,
-        output: &Buffer,
+        buffers: AttentionBuffers<'_>,
     ) -> Result<(), InferenceError> {
+        sizes.check()?;
         let AttentionSizes {
             heads,
             key_heads,
             width,
             scale,
         } = sizes;
-        if width == 0
-            || width > MAX_HEAD_WIDTH
-            || !width.is_multiple_of(4)
-            || heads == 0
-            || !heads.is_multiple_of(key_heads)
-        {
-            return Err(invalid(format!(
-                "attention cannot have {heads} heads on {key_heads} key heads of {width} values"
-            )));
+        let AttentionBuffers {
+            queries,
+            parts,
+            output,
+        } = buffers;
+        for (name, at) in [("queries", queries), ("output", output)] {
+            if !at.offset.is_multiple_of(16) {
+                return Err(invalid(format!(
+                    "attention {name}: {} is not a multiple of 16 bytes",
+                    at.offset
+                )));
+            }
         }
         let stored = history
             .positions
@@ -528,31 +607,46 @@ impl ChosenAttention {
         let reads = [
             At::from(history.keys).check("attention keys", stored, bytes)?,
             At::from(history.values).check("attention values", stored, bytes)?,
-            At::from(queries).check("attention queries", Some(values), 4)?,
+            queries.check("attention queries", Some(values), 4)?,
+            check_words("attention positions", &list.buffer, list.length)?,
         ];
-        let written = At::from(output).check("attention output", Some(values), 4)?;
+        let room = sizes.values_of_parts(list.length)?;
+        let between = At::from(parts).check("attention parts", Some(room), 4)?;
+        let written = output.check("attention output", Some(values), 4)?;
+        check_apart("attention parts and output", between, written)?;
         for read in reads {
+            check_apart("attention parts and input", read, between)?;
             check_apart("attention output and input", read, written)?;
         }
+        // The list ascends, so entry n is at least n. The entries from the number of positions on are
+        // not in the history.
+        let length = history.positions.clamp(1, list.length);
+        let (blocks, chunks) = (length.div_ceil(TASK_ENTRIES), sizes.chunks());
         let params = ChosenParams {
-            length: list.length as u32,
+            length: length as u32,
+            blocks: blocks as u32,
             stored: count("positions", history.positions)?,
             key_heads: count("key heads", key_heads)?,
             heads_per_key: count("heads", heads / key_heads)?,
+            chunks: count("tasks", chunks)?,
             width: width as u32,
             scale,
         };
-        enc.set_compute_pipeline_state(&self.attention);
-        bind(enc, 0, queries);
+        let threads = MTLSize::new(SIMD_LANES, 1, 1);
+        enc.set_compute_pipeline_state(&self.parts);
+        queries.bind(enc, 0);
         bind(enc, 1, history.keys);
         bind(enc, 2, history.values);
         bind(enc, 3, &list.buffer);
-        bind(enc, 4, output);
+        bind(enc, 4, parts);
         scalar(enc, 5, &params);
-        enc.dispatch_thread_groups(
-            MTLSize::new(heads as u64, 1, 1),
-            MTLSize::new(GROUP_THREADS, 1, 1),
-        );
+        let tasks = key_heads * chunks * blocks;
+        enc.dispatch_thread_groups(MTLSize::new(tasks as u64, 1, 1), threads);
+        enc.set_compute_pipeline_state(&self.join);
+        bind(enc, 0, parts);
+        output.bind(enc, 1);
+        scalar(enc, 2, &params);
+        enc.dispatch_thread_groups(MTLSize::new(heads as u64, 1, 1), threads);
         Ok(())
     }
 }

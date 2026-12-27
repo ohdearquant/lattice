@@ -421,6 +421,15 @@ fn the_expert_scratch_space_has_room_for_every_score() {
 }
 
 #[test]
+fn the_space_between_the_attention_steps_has_room_for_a_full_list() {
+    let Some(device) = device() else { return };
+    let vectors = SparseVectors::new(&device, &published()).unwrap();
+    // 512 groups of 4 and an open one list up to 2,051 positions, which is 65 tasks for each of
+    // the 2 key heads. A task has 8 heads of 256 values, a sum of weights and a largest score.
+    assert_eq!(vectors.parts.length() / 4, 2 * 65 * 8 * 258);
+}
+
+#[test]
 fn sizes_the_kernels_do_not_support_are_refused() {
     let config = published();
     check_sizes(&config).unwrap();
