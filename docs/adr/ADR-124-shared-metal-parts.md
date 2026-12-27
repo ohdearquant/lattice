@@ -152,7 +152,7 @@ One deliberate fault in each part must make its check fail.
 
 ### Families
 
-For each family, a small model with random weights gives the same greedy ids as its CPU implementation, with logits within 1e-3. The other limits are set for the M5 Pro, with a 32,768-token context for memory. The speed limits are half of the bounds in the first table, rounded down.
+For each family, a small model with random weights gives the same greedy ids as its CPU implementation, with logits within 1e-3. The other limits are set for the M5 Pro, with a 32,768-token context for memory. The speed limits are half of the bounds in the first table before those were rounded, and are then rounded down.
 
 | Model    | Graphics memory at most | Decoding at least                    |
 | -------- | ----------------------- | ------------------------------------ |
