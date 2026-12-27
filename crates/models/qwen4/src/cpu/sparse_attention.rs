@@ -121,6 +121,12 @@ impl GroupIndex {
                 let heads = queries.chunks_exact(width);
                 heads.map(|query| dot(query, key).max(0.0)).sum::<f32>() * scale
             }));
+        #[cfg(test)]
+        super::margins::observe(
+            super::margins::Kind::Groups,
+            &scratch.scores,
+            self.max_groups,
+        );
         scratch.groups(self.max_groups)
     }
 

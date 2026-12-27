@@ -92,6 +92,8 @@ impl Moe {
 /// NaN weighs nothing beside a number. If the best score is infinite, the experts that share it
 /// share the weight. If every score is NaN, all experts weigh the same.
 fn choose(mut scores: Vec<f32>, count: usize) -> Vec<(usize, f32)> {
+    #[cfg(test)]
+    super::margins::observe(super::margins::Kind::Experts, &scores, count);
     let chosen = top_indices(&scores, count);
     if let Some(best) = chosen.first().map(|&expert| scores[expert])
         && scores.iter().any(|score| !score.is_finite())
