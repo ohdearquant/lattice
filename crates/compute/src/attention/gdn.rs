@@ -411,6 +411,41 @@ pub fn gated_delta_net_step(
     scratch: &mut GatedDeltaNetScratch,
     output: &mut [f32],
 ) {
+    gated_delta_net_step_with(
+        input,
+        state,
+        weights,
+        geometry,
+        scratch,
+        output,
+        |_, _, _| {},
+    );
+}
+
+/// **Unstable**: the matrix products a scalar GatedDeltaNet step can adjust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdnProjection {
+    /// Concatenated queries, keys and values, before the causal convolution.
+    Qkv,
+    /// Gate values before the gated normalization.
+    Z,
+    /// The final projection of the normalized, gated heads.
+    Output,
+}
+
+/// **Unstable**: [`gated_delta_net_step`] with an in-place adjustment after each
+/// [`GdnProjection`]. The callback receives that matrix's input and output rows.
+/// The update and decay projections are unchanged.
+#[inline(always)]
+pub fn gated_delta_net_step_with(
+    input: &[f32],
+    state: &mut GatedDeltaNetState,
+    weights: &GatedDeltaNetWeights,
+    geometry: &GdnGeometry,
+    scratch: &mut GatedDeltaNetScratch,
+    output: &mut [f32],
+    mut adjust: impl FnMut(GdnProjection, &[f32], &mut [f32]),
+) {
     let hidden = geometry.hidden_size();
     let num_heads = geometry.num_key_heads();
     let value_heads = geometry.num_value_heads();
@@ -424,23 +459,19 @@ pub fn gated_delta_net_step(
     scratch.ensure_capacity(qkv_dim, output_dim, value_heads, hidden);
 
     // 1. Projections (BLAS: input [1, hidden] @ weight^T [qkv_dim, hidden])
-    weights.in_proj_qkv.matmul_bt(
-        input,
-        &mut scratch.qkv_proj[..qkv_dim],
-        1,
-        hidden,
-        qkv_dim,
-        &mut scratch.bf16,
-    );
+    let qkv = &mut scratch.qkv_proj[..qkv_dim];
+    weights
+        .in_proj_qkv
+        .matmul_bt(input, qkv, 1, hidden, qkv_dim, &mut scratch.bf16);
 
-    weights.in_proj_z.matmul_bt(
-        input,
-        &mut scratch.z_proj[..output_dim],
-        1,
-        hidden,
-        output_dim,
-        &mut scratch.bf16,
-    );
+    adjust(GdnProjection::Qkv, input, qkv);
+
+    let z = &mut scratch.z_proj[..output_dim];
+    weights
+        .in_proj_z
+        .matmul_bt(input, z, 1, hidden, output_dim, &mut scratch.bf16);
+
+    adjust(GdnProjection::Z, input, z);
 
     matmul_bt(
         input,
@@ -569,14 +600,12 @@ pub fn gated_delta_net_step(
     }
 
     // Output projection: [1, output_dim] @ out_proj^T [hidden, output_dim]
-    weights.out_proj.matmul_bt(
-        &scratch.gated_norm_buf[..output_dim],
-        &mut output[..hidden],
-        1,
-        output_dim,
-        hidden,
-        &mut scratch.bf16,
-    );
+    let heads = &scratch.gated_norm_buf[..output_dim];
+    let output = &mut output[..hidden];
+    weights
+        .out_proj
+        .matmul_bt(heads, output, 1, output_dim, hidden, &mut scratch.bf16);
+    adjust(GdnProjection::Output, heads, output);
 }
 
 /// Apply causal depthwise conv1d.

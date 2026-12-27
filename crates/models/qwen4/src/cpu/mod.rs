@@ -9,6 +9,7 @@
 //! The integer tensors stored beside the n-gram table are not read. The rows are computed from
 //! the configuration.
 
+mod adapter;
 mod linear_attention;
 mod load;
 #[cfg(test)]
@@ -33,6 +34,7 @@ use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix}
 use lattice_inference_core::InferenceError;
 use lattice_weights::TensorSource;
 
+pub use self::adapter::LoraAdapter;
 use self::linear_attention::LinearAttention;
 use self::load::Loader;
 use self::moe::Moe;
@@ -269,6 +271,17 @@ impl DecoderLayer {
         store: CpuWeightStore,
         files: Option<NgramFiles<'_>>,
     ) -> Result<Self, InferenceError> {
+        Self::load_with(config, index, source, store, files, None)
+    }
+
+    fn load_with(
+        config: &Qwen4TextConfig,
+        index: usize,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+        files: Option<NgramFiles<'_>>,
+        adapter: Option<&LoraAdapter<'_>>,
+    ) -> Result<Self, InferenceError> {
         let Some(kind) = config.layers.get(index) else {
             return Err(invalid(format!(
                 "layer {index} does not exist in a decoder of {} layers",
@@ -276,6 +289,7 @@ impl DecoderLayer {
             )));
         };
         let mut loader = Loader::new(config, source, store);
+        loader.adapter = adapter;
         let loader = &mut loader;
         let name = |part: &str| format!("{DECODER}.layers.{index}.{part}");
         let ngram = match &config.ngram {
@@ -363,10 +377,19 @@ impl Decoder {
         source: &mut dyn TensorSource,
         store: CpuWeightStore,
     ) -> Result<Self, InferenceError> {
+        Self::load_with(config, source, store, None)
+    }
+
+    fn load_with(
+        config: &Qwen4TextConfig,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+        adapter: Option<&LoraAdapter<'_>>,
+    ) -> Result<Self, InferenceError> {
         Ok(Self {
             ends: DecoderEnds::load(config, source, store)?,
             layers: (0..config.layers.len())
-                .map(|index| DecoderLayer::load(config, index, source, store))
+                .map(|index| DecoderLayer::load_with(config, index, source, store, None, adapter))
                 .collect::<Result<_, _>>()?,
         })
     }
