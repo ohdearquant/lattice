@@ -28,15 +28,19 @@ impl Linear {
 
     pub(super) fn apply(&self, input: &[f32]) -> Vec<f32> {
         let mut output = vec![0.0; self.outputs];
+        self.apply_into(input, &mut output);
+        output
+    }
+
+    pub(super) fn apply_into(&self, input: &[f32], output: &mut [f32]) {
         self.weight.matmul_bt(
             input,
-            &mut output,
+            output,
             1,
             self.inputs,
             self.outputs,
             &mut Bf16MatmulScratch::default(),
         );
-        output
     }
 }
 
@@ -110,6 +114,26 @@ pub(super) fn softmax(values: &mut [f32]) {
     }
 }
 
+fn by_score(scores: &[f32]) -> impl Fn(&usize, &usize) -> Ordering {
+    move |&i: &usize, &j: &usize| {
+        let (a, b) = (scores[i], scores[j]);
+        a.is_nan()
+            .cmp(&b.is_nan())
+            .then(b.partial_cmp(&a).unwrap_or(Ordering::Equal))
+            .then(i.cmp(&j))
+    }
+}
+
+/// Fill `indices` with the best `count` indices, in unspecified order.
+pub(super) fn select_top(scores: &[f32], count: usize, indices: &mut Vec<usize>) {
+    indices.clear();
+    indices.extend(0..scores.len());
+    if count < indices.len() {
+        indices.select_nth_unstable_by(count, by_score(scores));
+        indices.truncate(count);
+    }
+}
+
 /// Indices of the `count` largest scores, largest first. NaN ranks below every number. Returns every
 /// index if there are fewer than `count`.
 ///
@@ -117,14 +141,9 @@ pub(super) fn softmax(values: &mut [f32]) {
 /// does not define an order for them. Token groups do tie, because a group that no index query points
 /// towards scores exactly zero.
 pub(super) fn top_indices(scores: &[f32], count: usize) -> Vec<usize> {
-    let mut indices: Vec<usize> = (0..scores.len()).collect();
-    indices.sort_by(|&a, &b| {
-        let (a, b) = (scores[a], scores[b]);
-        a.is_nan()
-            .cmp(&b.is_nan())
-            .then(b.partial_cmp(&a).unwrap_or(Ordering::Equal))
-    });
-    indices.truncate(count);
+    let mut indices = Vec::new();
+    select_top(scores, count, &mut indices);
+    indices.sort_unstable_by(by_score(scores));
     indices
 }
 

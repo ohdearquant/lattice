@@ -6,15 +6,14 @@ use lattice_inference_core::InferenceError;
 use metal::foreign_types::ForeignType;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
-use crate::{bind, make_pipeline, scalar};
+use crate::{At, SIMD_LANES, scalar, simd_pipeline};
 
 /// Weights of one row that share a scale and an offset.
 pub const Q4_BLOCK_WEIGHTS: usize = 32;
 /// Bytes of one block.
 pub const Q4_BLOCK_BYTES: usize = 20;
 /// Threads of the kernels that read 4-bit blocks: four simdgroups.
-pub(crate) const Q4_THREADS: u64 = 128;
-const SIMD_WIDTH: u64 = 32;
+pub(crate) const Q4_THREADS: u64 = 4 * SIMD_LANES;
 
 pub(crate) fn invalid(message: String) -> InferenceError {
     InferenceError::InvalidInput(message)
@@ -67,6 +66,18 @@ pub(crate) fn check_aligned(name: &str, bytes: u64) -> Result<(), InferenceError
     )))
 }
 
+/// Refuse a vector that is too long for a kernel in which every lane steps from one of its values to
+/// another one [`SIMD_LANES`] further on. The step past the end must not wrap.
+pub(crate) fn check_lanes(name: &str, width: usize) -> Result<(), InferenceError> {
+    const LONGEST: usize = u32::MAX as usize - (SIMD_LANES as usize - 1);
+    if width <= LONGEST {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{name}: {width} values are more than {LONGEST}"
+    )))
+}
+
 /// Refuse a buffer that holds fewer than `count` 32-bit values.
 pub(crate) fn check_words<'a>(
     name: &str,
@@ -107,14 +118,7 @@ pub(crate) fn q4_pipeline(
     name: &str,
     runtime: fn(String) -> InferenceError,
 ) -> Result<ComputePipelineState, InferenceError> {
-    let pipeline = make_pipeline(device, library, name, Q4_THREADS, runtime)?;
-    if pipeline.thread_execution_width() != SIMD_WIDTH {
-        return Err(runtime(format!(
-            "{name} needs simdgroups of {SIMD_WIDTH} lanes, the device has {}",
-            pipeline.thread_execution_width()
-        )));
-    }
-    Ok(pipeline)
+    simd_pipeline(device, library, name, Q4_THREADS, runtime)
 }
 
 /// A 4-bit matrix inside a buffer.
@@ -186,24 +190,25 @@ impl GemvQ4 {
     ///
     /// Returns an error, encoding nothing, if a vector does not lie in its buffer or if the output
     /// overlaps the input or the matrix.
-    pub fn encode(
+    pub fn encode<'a>(
         &self,
         enc: &ComputeCommandEncoderRef,
         matrix: &Q4Matrix,
-        input: &Buffer,
-        output: &Buffer,
+        input: impl Into<At<'a>>,
+        output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
         let GemvQ4Params { rows, columns } = matrix.size;
-        let read = check_words("4-bit product input", input, columns as usize)?;
-        let written = check_words("4-bit product output", output, rows as usize)?;
+        let (input, output) = (input.into(), output.into());
+        let read = input.check("4-bit product input", Some(columns as usize), 4)?;
+        let written = output.check("4-bit product output", Some(rows as usize), 4)?;
         check_apart("4-bit product input and output", read, written)?;
         let bytes = q4_matrix_bytes(rows as usize, columns as usize)?;
         let stored = check_range("4-bit matrix", &matrix.buffer, matrix.offset, bytes)?;
         check_apart("4-bit matrix and product", stored, written)?;
         enc.set_compute_pipeline_state(&self.pipeline);
-        bind(enc, 0, input);
+        input.bind(enc, 0);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
-        bind(enc, 2, output);
+        output.bind(enc, 2);
         scalar(enc, 3, &matrix.size);
         enc.dispatch_thread_groups(
             MTLSize::new(u64::from(rows.div_ceil(2)), 1, 1),

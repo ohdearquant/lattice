@@ -3,80 +3,35 @@
 use super::*;
 use crate::measurement::gpu_test_lock;
 use crate::q4::{GemvQ4, Q4Matrix};
-use crate::{compile_library, concat_msl, msl};
-use metal::{CommandQueue, MTLCommandBufferStatus};
+use crate::testing::{self, Random, bits, floats, largest_difference, wide};
+use crate::{At, concat_msl, msl};
 
 const SHADERS: &str = concat_msl!(msl::GEMV_Q4, msl::EXPERTS);
 const SENTINEL: f32 = 12345.0;
 
 struct Gpu {
-    device: Device,
-    queue: CommandQueue,
+    base: testing::Gpu,
     gemv: GemvQ4,
     experts: ExpertKernels,
 }
 
+impl std::ops::Deref for Gpu {
+    type Target = testing::Gpu;
+
+    fn deref(&self) -> &testing::Gpu {
+        &self.base
+    }
+}
+
 impl Gpu {
     fn new() -> Option<Self> {
-        let Some(device) = Device::system_default() else {
-            assert!(
-                std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
-                "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device"
-            );
-            eprintln!("[METAL_TEST_SKIP] context=experts reason=no_device");
-            return None;
-        };
-        let library = compile_library(&device, SHADERS, InferenceError::Inference).unwrap();
+        let base = testing::Gpu::new(SHADERS)?;
+        let (device, library) = (&base.device, &base.library);
         Some(Self {
-            queue: device.new_command_queue(),
-            gemv: GemvQ4::new(&device, &library, InferenceError::Inference).unwrap(),
-            experts: ExpertKernels::new(&device, &library, InferenceError::Inference).unwrap(),
-            device,
+            gemv: GemvQ4::new(device, library, InferenceError::Inference).unwrap(),
+            experts: ExpertKernels::new(device, library, InferenceError::Inference).unwrap(),
+            base,
         })
-    }
-
-    fn buffer<T: bytemuck::NoUninit>(&self, values: &[T]) -> Buffer {
-        let bytes: &[u8] = bytemuck::cast_slice(values);
-        upload_bytes(&self.device, bytes.len(), "test", [Ok(bytes)]).unwrap()
-    }
-
-    fn run(&self, encode: impl FnOnce(&ComputeCommandEncoderRef)) {
-        let command = self.queue.new_command_buffer();
-        let encoder = command.new_compute_command_encoder();
-        encode(encoder);
-        encoder.end_encoding();
-        command.commit();
-        command.wait_until_completed();
-        assert_eq!(command.status(), MTLCommandBufferStatus::Completed);
-    }
-}
-
-fn floats(buffer: &Buffer) -> Vec<f32> {
-    let count = buffer.length() as usize / 4;
-    // SAFETY: the test buffers hold initialized 32-bit values and no command is running.
-    unsafe { std::slice::from_raw_parts(buffer.contents().cast::<f32>(), count) }.to_vec()
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|value| value.to_bits()).collect()
-}
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        value ^ (value >> 31)
-    }
-
-    /// `count` multiples of `step` in `[-128 * step, 128 * step)`.
-    fn grid(&mut self, count: usize, step: f32) -> Vec<f32> {
-        (0..count)
-            .map(|_| ((self.next() >> 56) as f32 - 128.0) * step)
-            .collect()
     }
 }
 
@@ -145,22 +100,6 @@ fn product(matrix: &[f32], x: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn wide(values: &[f32]) -> Vec<f64> {
-    values.iter().copied().map(f64::from).collect()
-}
-
-fn largest_difference(values: &[f32], expected: &[f64]) -> f64 {
-    assert_eq!(values.len(), expected.len());
-    values
-        .iter()
-        .zip(expected)
-        .map(|(value, expected)| (f64::from(*value) - expected).abs())
-        .fold(0.0, |largest, difference| {
-            assert!(!difference.is_nan());
-            largest.max(difference)
-        })
-}
-
 fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -176,10 +115,16 @@ fn a_4_bit_product_matches_the_expanded_matrix() {
         let mut file = vec![0xFF; 36];
         file.extend(&matrix.blocks);
         let weights = Q4Matrix::new(&gpu.buffer(&file), 36, rows, columns).unwrap();
-        let input = gpu.buffer(&x);
-        let output = gpu.buffer(&vec![SENTINEL; rows + 1]);
-        gpu.run(|enc| gpu.gemv.encode(enc, &weights, &input, &output).unwrap());
+        let input = gpu.buffer(&[&[SENTINEL; 3], &x[..]].concat());
+        let output = gpu.buffer(&vec![SENTINEL; rows + 3]);
+        let at = |buffer, offset| At { buffer, offset };
+        gpu.run(|enc| {
+            let (input, output) = (at(&input, 12), at(&output, 8));
+            gpu.gemv.encode(enc, &weights, input, output).unwrap();
+        });
         let output = floats(&output);
+        assert_eq!(output[..2], [SENTINEL; 2]);
+        let output = &output[2..];
         let expected = product(&matrix.values, &wide(&x));
         let largest = expected.iter().fold(0.0, |a: f64, b| a.max(b.abs()));
         let difference = largest_difference(&output[..rows], &expected);
@@ -655,9 +600,14 @@ fn sizes_that_do_not_fit_are_refused() {
     ];
     let mut results = Vec::new();
     let matrix = Q4Matrix::new(&bytes, 4, 3, 64).unwrap();
+    let both = gpu.buffer(&[0.0f32; 72]);
     let mut products = Vec::new();
     gpu.run(|enc| {
-        for (input, output) in [(&long, &output), (&long, &long)] {
+        for (input, output) in [(0, 256), (0, 252), (12, 0), (8, 0)] {
+            let [input, output] = [input, output].map(|offset| At {
+                buffer: &both,
+                offset,
+            });
             products.push(gpu.gemv.encode(enc, &matrix, input, output).is_ok());
         }
         for (route, [input, inner, output], _) in cases {
@@ -672,7 +622,7 @@ fn sizes_that_do_not_fit_are_refused() {
             results.push((chosen.is_ok(), always.is_ok()));
         }
     });
-    assert_eq!(products, [true, false]);
+    assert_eq!(products, [true, false, true, false]);
     assert_eq!(results, cases.map(|(_, _, expected)| expected));
 }
 
