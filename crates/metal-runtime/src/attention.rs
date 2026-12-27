@@ -8,6 +8,8 @@
 //! `new_compute_command_encoder` returns. So does [`ChosenAttention::encode_attention`], which
 //! encodes two dispatches. What a function reads must not overlap what it writes.
 
+pub mod run;
+
 use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
