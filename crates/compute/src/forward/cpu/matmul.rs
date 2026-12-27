@@ -327,7 +327,7 @@ fn arm_split_threshold(m: usize) -> Option<u64> {
 }
 
 /// `matmul_bt` through stock `gemm` 0.18.2 (ADR-099 F1). Inside the call it makes at most one packing
-/// buffer and one small table, which ADR-099 admits. It runs on the calling thread: `gemm`'s
+/// buffer and one small table, and each thread keeps one buffer, which ADR-099 admits. It runs on the calling thread: `gemm`'s
 /// parallel path allocates once more per worker, which it does not.
 #[cfg(all(
     not(target_os = "macos"),

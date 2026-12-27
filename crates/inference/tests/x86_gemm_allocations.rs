@@ -1,6 +1,8 @@
 //! ADR-099 F1: what a `matmul_bt` call may allocate. The default kernels allocate nothing. With the
 //! target's `gemm` feature a call makes at most one packing buffer and one small table; `expected`
 //! says for which shapes. A single-row call keeps the existing kernel and still allocates nothing.
+//! Besides, each thread keeps one buffer the size of the L2 cache from its first product with more
+//! output columns than two cache blocks.
 //! The counts and the table's size belong to `gemm` 0.18.2, the version `lattice-compute` pins:
 //! measure them again before that pin moves.
 //!
@@ -35,10 +37,12 @@ fn table_limit(m: usize, k: usize, n: usize) -> usize {
     }
 }
 
-/// Packing buffers and tables for one call of the NEON or FMA kernel of `gemm` 0.18.2. It makes
-/// neither for one output column, for `k` up to 2, and on x86_64 for up to 256 outputs, which it
-/// computes as dot products. Every other multi-row call makes a table. It also makes a buffer:
-/// always on AArch64, on x86_64 up to 256 output columns and again above 2,048.
+/// Packing buffers and tables for one call of the NEON or FMA kernel of `gemm` 0.18.2, for the shapes
+/// below. It makes neither for one output column, for `k` up to 2, and on x86_64 for up to 256
+/// outputs, which it computes as dot products. Every other multi-row call makes a table. It also
+/// makes a buffer: always on AArch64, on x86_64 up to two cache blocks of output columns and again
+/// above 2,048. Two blocks are 256 columns at the `k` used below with so few columns, and less for a
+/// larger `k` on a small L2 cache.
 fn expected(m: usize, k: usize, n: usize) -> (usize, usize) {
     let x86 = cfg!(target_arch = "x86_64");
     if !GEMM || m == 1 || n == 1 || k <= 2 || (x86 && m * n <= 256) {
@@ -110,17 +114,24 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn allocations(m: usize, k: usize, n: usize, calls: usize) -> (Allocations, Vec<f32>) {
+fn counted(products: impl FnOnce()) -> Allocations {
+    SEEN.set(Some(Allocations::default()));
+    products();
+    SEEN.take().unwrap()
+}
+
+/// What the first call allocates and what the next `calls` do.
+fn allocations(m: usize, k: usize, n: usize, calls: usize) -> ([Allocations; 2], Vec<f32>) {
     let a: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
     let b: Vec<f32> = (0..n * k).map(|i| ((i % 7) as f32 - 3.0) * 0.02).collect();
     let mut c = vec![0.0f32; m * n];
-    matmul_bt(&a, &b, &mut c, m, k, n);
-    SEEN.set(Some(Allocations::default()));
-    for _ in 0..calls {
-        matmul_bt(&a, &b, &mut c, m, k, n);
-    }
-    let seen = SEEN.take().unwrap();
-    (seen, c)
+    let first = counted(|| matmul_bt(&a, &b, &mut c, m, k, n));
+    let next = counted(|| {
+        for _ in 0..calls {
+            matmul_bt(&a, &b, &mut c, m, k, n);
+        }
+    });
+    ([first, next], c)
 }
 
 fn scalar(m: usize, k: usize, n: usize) -> Vec<f32> {
@@ -141,6 +152,9 @@ fn scalar(m: usize, k: usize, n: usize) -> Vec<f32> {
 
 fn check_all_shapes() {
     let calls = 4;
+    // The first product of a process also reads the cache sizes.
+    allocations(16, 37, 17, 1);
+    let mut kept = 0;
     for &(m, k, n) in &[
         // Up to 256 outputs and one more row of them, then the two sides of the k = 2 limit.
         (2, 37, 19),
@@ -165,7 +179,7 @@ fn check_all_shapes() {
         // A single row keeps the existing kernel.
         (1, 384, 384),
     ] {
-        let (seen, c) = allocations(m, k, n, calls);
+        let ([first, seen], c) = allocations(m, k, n, calls);
         let reference = scalar(m, k, n);
         assert!(c.iter().all(|x| x.is_finite()), "m={m} k={k} n={n}");
         let max_err = c
@@ -197,6 +211,14 @@ fn check_all_shapes() {
             "m={m} k={k} n={n}: a table of {} bytes, above {limit}",
             seen.table_bytes
         );
+        assert!(
+            first.tables == tables && first.buffers >= buffers,
+            "m={m} k={k} n={n}: first call {first:?}"
+        );
+        kept += first.buffers - buffers;
+    }
+    if exact_counts() {
+        assert_eq!(kept, usize::from(GEMM), "buffers the thread keeps");
     }
 }
 
