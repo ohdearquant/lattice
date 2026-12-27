@@ -68,14 +68,16 @@ The tests below also report queries in 8 bits against passages in 32. That numbe
 
 Two lines of ADR-099 cannot hold for 8-bit arithmetic: scores within 1e-5 of the NEON kernels, and an unchanged order of passages. For this path only, they are replaced by retrieval quality on labelled data, compared with the 32-bit path on the same texts:
 
-| Task                    | Models                              | Data                                      | Limit                                                                |
-| ----------------------- | ----------------------------------- | ----------------------------------------- | -------------------------------------------------------------------- |
-| Embedding, exact search | BGE-small-en-v1.5, all-MiniLM-L6-v2 | ArguAna; one CQADupStack forum            | nDCG@10 falls by at most 0.005 and Recall@10 by at most 0.01 in each |
-| Re-ranking the first 50 | ms-marco-MiniLM-L-6-v2              | the same forum, candidates from BGE-small | nDCG@10 falls by at most 0.005                                       |
+| Task                    | Models                              | Data                                             | Limit                                                                |
+| ----------------------- | ----------------------------------- | ------------------------------------------------ | -------------------------------------------------------------------- |
+| Embedding, exact search | BGE-small-en-v1.5, all-MiniLM-L6-v2 | ArguAna; CQADupStack `android`                   | nDCG@10 falls by at most 0.005 and Recall@10 by at most 0.01 in each |
+| Re-ranking the first 50 | ms-marco-MiniLM-L-6-v2              | CQADupStack `android`, candidates from BGE-small | nDCG@10 falls by at most 0.005                                       |
 
 Queries and passages are both embedded in 8 bits. The mean difference decides. Its 95% interval from resampled queries is reported next to it, with the share of queries whose first ten results change. If the mean meets the limit and the lower end of the interval does not, the result still passes, and the sentence that states the result also states the interval.
 
-ArguAna has 8,674 passages and 1,406 queries, which are long. The forum brings short questions. It is chosen and its files are fixed by checksum before the first run. The data sets are downloaded for the test. They are not stored in this repository.
+The data come from two archives of the BEIR collection, with the checksums it publishes: `arguana.zip` (MD5 `8ad3e3c2a5867cdced806d6503f29b99`) and `cqadupstack.zip` (MD5 `4e41456d7df8ee7760a7f866133bda78`), from which only the forum `android` is used. An archive with another checksum is not used. ArguAna has 8,674 passages and 1,406 queries, which are long. The forum has 22,998 passages and 699 queries, which are short questions.
+
+The archives are downloaded for this test only. They carry licenses of their own, so they are not stored in this repository and not passed on.
 
 A published 8-bit conversion of BGE-small lost 0.003: its model card reports 0.5138 against 0.5168 on the MTEB retrieval tasks. It uses fixed input scales, so this is a guide for the limit and not a prediction.
 
@@ -83,7 +85,7 @@ A published 8-bit conversion of BGE-small lost 0.003: its model card reports 0.5
 
 Each step is a separate change. A limit is not moved after it has been measured.
 
-1. **Kernels.** The three kernels give equal bits for all row counts from 1 to 17, all remainders of the tile in both other sides, and the shapes of the two models. Each output differs from the 32-bit product by no more than the bound that follows from the two rounding steps. Deliberate faults in the rounding, the packing, the remainders and the special rows must each make a test fail.
+1. **Kernels.** The three kernels give equal bits for all row counts from 1 to 17, all remainders of the tile in both other sides, and the shapes of the two models. Rounding moves a value by at most half a step, so an output for the input row a and the weight row w differs from the exact product by at most the sum over all columns k of `|a[k]| * s_w / 2 + (|w[k]| + s_w / 2) * s_a / 2`. The tests allow one part in 10,000 more for the float operations. Deliberate faults in the rounding, the packing, the remainders and the special rows must each make a test fail.
 2. **Quality of the feed-forward step.** The table above. If it fails, one change is allowed: the input of the second feed-forward matrix, which comes out of GELU and is never below -0.17, is stored in unsigned 8 bits with an offset. If the table fails again, this record is closed as failed and nothing of it is offered.
 3. **Speed of the feed-forward step.** The three limits of ADR-099, on the target machine, in alternating runs against the 32-bit path of the same commit.
 4. **Attention matrices.** Only if step 3 misses a limit. The quality table again, compared with the 32-bit path and not with step 2, and then the speed limits again.
