@@ -12,7 +12,7 @@ fn invalid(message: String) -> InferenceError {
 }
 
 #[derive(Debug, Clone)]
-enum Elements {
+pub(crate) enum Elements {
     F32(Vec<f32>),
     Bf16(Vec<u16>),
 }
@@ -96,6 +96,11 @@ impl DenseMatrix {
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn elements(&self) -> &Elements {
+        &self.elements
+    }
+
     /// `out[r] = row r . x` for the first `out.len()` rows; `x` has `cols` elements.
     pub(crate) fn matvec(&self, x: &[f32], out: &mut [f32]) {
         match &self.elements {
@@ -132,7 +137,7 @@ fn check_shape(rows: usize, cols: usize, len: usize) -> Result<(), InferenceErro
 }
 
 #[derive(Debug, Clone)]
-enum Packed {
+pub(crate) enum Packed {
     Nvfp4 {
         codes: Vec<u8>,
         scales: Vec<u8>,
@@ -257,6 +262,11 @@ impl ExpertBank {
     /// Columns of each expert matrix.
     pub fn cols(&self) -> usize {
         self.cols
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn packed(&self) -> &Packed {
+        &self.packed
     }
 
     /// `out = W_expert x`, with `x` of `cols` and `out` of `rows` elements.

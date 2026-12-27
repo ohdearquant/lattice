@@ -5,12 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Inkling 2 looped mixture-of-experts text decoder for Lattice, on the CPU"
+description = "Inkling 2 looped mixture-of-experts text decoder for Lattice, on the CPU and Apple GPUs"
 
 [lints]
 workspace = true
 
 [features]
+# The decoder of `metal`, on macOS.
+metal-gpu = ["dep:metal", "dep:bytemuck", "dep:lattice-metal-runtime", "lattice-metal-runtime/metal-gpu"]
 # The synthetic model of `synthetic`, for the tests of crates that serve Inkling 2.
 test-utils = []
 
@@ -19,3 +21,8 @@ lattice-arch.workspace = true
 lattice-inference-core.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+bytemuck = { workspace = true, optional = true }
+lattice-metal-runtime = { workspace = true, optional = true }
+metal = { workspace = true, optional = true }
