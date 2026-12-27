@@ -50,8 +50,8 @@ impl MixtureKernel {
     /// The softmax of the dot products times `scale` weights these normalized states.
     ///
     /// The values are not inspected. As in a plain softmax, an output row is NaN if one of its
-    /// scores is NaN or positive infinity, or if all of them are negative infinity. Finite inputs
-    /// reach this only if a sum in a score overflows an f32. Such a query changes no other row.
+    /// scores is NaN or positive infinity, or if all of them are negative infinity. The dot product
+    /// or its scaling can overflow an f32 even for finite inputs. Such a query changes no other row.
     ///
     /// # Errors
     ///
