@@ -1,7 +1,7 @@
 use super::*;
 use crate::convert::{PAGE, convert_q4};
 use crate::cpu::DecoderStep;
-use crate::metal::tests::metal_decoder as fixture;
+use crate::cpu::metal_decoder as fixture;
 use crate::metal::{Decoder, HistoryFormat};
 use lattice_metal_runtime::measurement::gpu_test_lock;
 use lattice_weights::TensorSource;

@@ -15,7 +15,7 @@ mod ngram_layer;
 mod residual;
 mod sparse_attention;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 mod weights;
 
 use std::collections::VecDeque;

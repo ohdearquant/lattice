@@ -15,11 +15,8 @@ use serde_json::json;
 use super::context::clear;
 use super::kernels::{LinearParams, Rows};
 use super::*;
+use crate::cpu::metal_decoder::{self, CONFIG, GeneratedTensors, Reference, reference_of};
 use crate::{ModelPart, Qwen4Config, StoredElement, expected_tensors};
-
-#[path = "../../tests/support/metal_decoder.rs"]
-pub(crate) mod metal_decoder;
-use metal_decoder::{CONFIG, GeneratedTensors, Reference, reference_of};
 
 fn reference() -> &'static Reference {
     static REFERENCE: OnceLock<Reference> = OnceLock::new();

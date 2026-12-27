@@ -11,6 +11,12 @@
 
 mod linear_attention;
 mod load;
+#[cfg(test)]
+#[path = "../../tests/support/margins.rs"]
+mod margins;
+#[cfg(test)]
+#[path = "../../tests/support/metal_decoder.rs"]
+pub(crate) mod metal_decoder;
 mod moe;
 mod ngram_layer;
 mod ops;
