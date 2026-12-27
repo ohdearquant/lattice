@@ -82,3 +82,5 @@ impl LoraTargetGeometry for Qwen4TextConfig {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::small_projections;

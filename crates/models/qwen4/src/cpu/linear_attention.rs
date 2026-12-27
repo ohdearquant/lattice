@@ -2,10 +2,11 @@
 
 use lattice_compute::attention::gdn::{
     GatedDeltaNetScratch, GatedDeltaNetState, GatedDeltaNetWeights, GdnDimensions, GdnGeometry,
-    GdnOutputGate, gated_delta_net_step,
+    GdnOutputGate, GdnProjection, gated_delta_net_step_with,
 };
 use lattice_inference_core::InferenceError;
 
+use super::adapter::Update;
 use super::load::Loader;
 use crate::config::{OutputGate, Qwen4TextConfig};
 
@@ -13,6 +14,7 @@ use crate::config::{OutputGate, Qwen4TextConfig};
 pub(super) struct LinearAttention {
     geometry: GdnGeometry,
     weights: GatedDeltaNetWeights,
+    updates: [Update; 3],
     state: GatedDeltaNetState,
     scratch: GatedDeltaNetScratch,
 }
@@ -42,11 +44,12 @@ impl LinearAttention {
             OutputGate::Silu => GdnOutputGate::Silu,
         });
         let name = |tensor: &str| format!("{prefix}.{tensor}");
+        let names = ["in_proj_qkv.weight", "in_proj_z.weight", "out_proj.weight"].map(name);
         let weights = GatedDeltaNetWeights {
-            in_proj_qkv: loader.matrix(&name("in_proj_qkv.weight"), &[qkv, hidden])?,
+            in_proj_qkv: loader.matrix(&names[0], &[qkv, hidden])?,
             in_proj_qkv_rows: qkv,
             in_proj_qkv_cols: hidden,
-            in_proj_z: loader.matrix(&name("in_proj_z.weight"), &[values, hidden])?,
+            in_proj_z: loader.matrix(&names[1], &[values, hidden])?,
             in_proj_z_rows: values,
             in_proj_z_cols: hidden,
             in_proj_b: loader.values(&name("in_proj_b.weight"), &[heads, hidden])?,
@@ -61,7 +64,7 @@ impl LinearAttention {
             conv_dim: qkv,
             kernel_size: linear.conv_kernel,
             norm_weight: loader.values(&name("norm.weight"), &[linear.value_head_dim])?,
-            out_proj: loader.matrix(&name("out_proj.weight"), &[hidden, values])?,
+            out_proj: loader.matrix(&names[2], &[hidden, values])?,
             out_proj_rows: hidden,
             out_proj_cols: values,
         };
@@ -72,6 +75,7 @@ impl LinearAttention {
             state: GatedDeltaNetState::from_geometry(&geometry),
             geometry,
             weights,
+            updates: names.map(|key| loader.update(&key)),
         })
     }
 
@@ -81,13 +85,22 @@ impl LinearAttention {
 
     pub(super) fn step(&mut self, input: &[f32]) -> Vec<f32> {
         let mut output = vec![0.0; self.geometry.hidden_size()];
-        gated_delta_net_step(
+        let [qkv, z, out] = &self.updates;
+        gated_delta_net_step_with(
             input,
             &mut self.state,
             &self.weights,
             &self.geometry,
             &mut self.scratch,
             &mut output,
+            |projection, x, y| {
+                let update = match projection {
+                    GdnProjection::Qkv => qkv,
+                    GdnProjection::Z => z,
+                    GdnProjection::Output => out,
+                };
+                update.apply(x, y);
+            },
         );
         output
     }
