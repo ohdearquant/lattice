@@ -2167,43 +2167,60 @@ mod tests {
         (cfg, model)
     }
 
-    /// The load-bearing equivalence check: `forward_embeds_last_logits`
-    /// must equal the last `vocab_size` values of `forward_embeds_trace`'s
-    /// logits bit-for-bit (same arithmetic, same order), at `s == 1`.
     #[test]
     fn forward_embeds_last_logits_matches_trace_last_row_s1() {
-        let (cfg, model) = equiv_model();
-        let s = 1usize;
-        let embeds = pseudo_random_vec(s * cfg.hidden_size, 111);
-        let positions: Vec<[u32; 3]> = (0..s as u32).map(|i| [i, i, i]).collect();
-        let trace = model.forward_embeds_trace(&embeds, &positions).unwrap();
-        let last = model
-            .forward_embeds_last_logits(&embeds, &positions)
-            .unwrap();
-        let vocab = cfg.vocab_size;
-        assert_eq!(&last[..], &trace.logits[(s - 1) * vocab..][..vocab]);
+        check_last_logits(1, 111);
     }
 
-    /// Same equivalence check at a multi-row sequence length, so a mutation
-    /// that reads the wrong row (e.g. row 0 instead of row `s - 1`) is
-    /// actually distinguishable — at `s == 1` row 0 and row `s - 1` are the
-    /// same row.
+    // At least two rows are needed to distinguish the first from the last.
     #[test]
     #[cfg_attr(
         all(feature = "x86-gemm", target_arch = "x86_64", not(target_os = "macos")),
         ignore = "x86-gemm runs multi-row products through gemm and single rows through the existing kernel, so they agree to about 1e-7, not bit for bit"
     )]
     fn forward_embeds_last_logits_matches_trace_last_row_s5() {
+        check_last_logits(5, 222);
+    }
+
+    fn check_last_logits(s: usize, seed: u64) {
         let (cfg, model) = equiv_model();
-        let s = 5usize;
-        let embeds = pseudo_random_vec(s * cfg.hidden_size, 222);
+        let (h, vocab) = (cfg.hidden_size, cfg.vocab_size);
+        let embeds = pseudo_random_vec(s * h, seed);
         let positions: Vec<[u32; 3]> = (0..s as u32).map(|i| [i, i, i]).collect();
         let trace = model.forward_embeds_trace(&embeds, &positions).unwrap();
         let last = model
             .forward_embeds_last_logits(&embeds, &positions)
             .unwrap();
-        let vocab = cfg.vocab_size;
-        assert_eq!(&last[..], &trace.logits[(s - 1) * vocab..][..vocab]);
+        if s == 1
+            || !cfg!(all(
+                target_arch = "aarch64",
+                feature = "aarch64-gemm",
+                not(target_os = "macos")
+            ))
+        {
+            assert_eq!(&last[..], &trace.logits[(s - 1) * vocab..][..vocab]);
+            return;
+        }
+        // Replay the projection one row at a time to isolate kernel drift from row selection.
+        let greedy = |v: &[f32]| (0..v.len()).max_by(|&i, &j| v[i].total_cmp(&v[j]));
+        let mut replay = vec![f32::NAN; vocab];
+        let mut max_diff = 0.0_f32;
+        for i in 0..s {
+            let hidden = &trace.final_norm[i * h..][..h];
+            let row = &trace.logits[i * vocab..][..vocab];
+            matmul_bt(hidden, &model.weights.lm_head, &mut replay, 1, h, vocab);
+            for (&x, &y) in replay.iter().zip(row) {
+                assert!(x.is_finite() && y.is_finite());
+                max_diff = max_diff.max((x - y).abs());
+            }
+            assert_eq!(greedy(&replay), greedy(row), "row {i}");
+        }
+        assert!(max_diff <= 1e-5, "largest difference {max_diff:e}");
+        assert!(
+            last.iter()
+                .map(|x| x.to_bits())
+                .eq(replay.iter().map(|x| x.to_bits()))
+        );
     }
 
     #[test]
