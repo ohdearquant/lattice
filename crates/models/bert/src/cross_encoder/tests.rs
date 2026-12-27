@@ -272,6 +272,72 @@ fn score_batch_is_bit_identical_to_sequential_score_calls() {
     }
 }
 
+#[test]
+fn parallel_scores_match_serial_bits_in_document_order() {
+    let dir = checkpoint();
+    let model = CrossEncoderModel::from_directory(dir.path()).unwrap();
+    let long = "long document ".repeat(24);
+    let documents = [
+        "short",
+        long.as_str(),
+        "",
+        "long",
+        "query document pair",
+        "short",
+        "document",
+    ];
+
+    for width in [1, 2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(width)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let expected = model.score_batch("query", &documents);
+            assert_ne!(expected[0].to_bits(), expected[1].to_bits());
+            for count in 0..=documents.len() {
+                let scores = model.score_batch_parallel("query", &documents[..count]);
+                assert_eq!(scores.len(), count);
+                for (i, score) in scores.iter().enumerate() {
+                    assert_eq!(
+                        score.to_bits(),
+                        expected[i].to_bits(),
+                        "{width}/{count}/{i}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn parallel_batches_bound_the_number_of_active_documents() {
+    for width in [1, 2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(width)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for count in 0..=65 {
+                match document_chunk_size(count) {
+                    None => assert!(width == 1 || count < 2),
+                    Some(chunk) => {
+                        assert!(width > 1 && count > 1);
+                        assert!((2..=width).contains(&count.div_ceil(chunk)));
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn parallel_scoring_preserves_the_callers_matrix_path_outside_rayon() {
+    assert_eq!(rayon::current_thread_index(), None);
+    assert_eq!(document_chunk_size(8), None);
+}
+
 /// (b) an empty document list returns an empty vec.
 #[test]
 fn score_batch_empty_documents_returns_empty_vec() {

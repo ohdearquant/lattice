@@ -15,6 +15,7 @@ lattice-inference-core.workspace = true
 lattice-model-io.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
+rayon.workspace = true
 tracing.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
