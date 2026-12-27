@@ -245,7 +245,11 @@ fn check_options(
         taps,
         dilation,
     };
-    let conv = CausalConv::new(&stored, sizes, activation).unwrap();
+    let mut conv = CausalConv::new(&stored, sizes, activation).unwrap();
+    let bias = (mode == ConvMode::Bias).then(|| random.grid(channels, 1.0 / 48.0));
+    if let Some(bias) = &bias {
+        conv = conv.with_bias(&gpu.buffer(bias)).unwrap();
+    }
     for rows in [1, 3, 12, 64, 1024] {
         let mut x = random.grid(rows * channels + 1, 1.0 / 80.0);
         let mut plus = random.grid(rows * heads * taps + 1, 1.0 / 128.0);
@@ -305,7 +309,7 @@ fn check_options(
         for (i, &actual) in y[1..=rows * channels].iter().enumerate() {
             let (t, c) = (i / channels, i % channels);
             let head = c / (channels / heads);
-            let mut sum = 0.0;
+            let mut sum = bias.as_ref().map_or(0.0, |bias| f64::from(bias[c]));
             for lag in 0..taps {
                 let Some(row) = t.checked_sub(lag * dilation) else {
                     break;
@@ -337,12 +341,12 @@ fn check_options(
 
 #[test]
 fn all_tap_and_skip_options_match_the_input_history() {
-    use ConvMode::{Plain, Skip, TokenTaps, TokenTapsAndSkip};
+    use ConvMode::{Bias, Plain, Skip, TokenTaps, TokenTapsAndSkip};
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::CAUSAL_CONV) else {
         return;
     };
-    for mode in [Plain, Skip, TokenTaps, TokenTapsAndSkip] {
+    for mode in [Plain, Bias, Skip, TokenTaps, TokenTapsAndSkip] {
         let skip = matches!(mode, Skip | TokenTapsAndSkip).then_some(2.75);
         check_options(&gpu, mode, [15, 4, 2, 3], ConvActivation::Silu, skip);
     }
@@ -353,11 +357,12 @@ fn all_tap_and_skip_options_match_the_input_history() {
         ConvActivation::None,
         Some(3.0_f32.sqrt()),
     );
+    check_options(&gpu, Bias, [5, 1, 1, 1], ConvActivation::None, None);
 }
 
 #[test]
 fn published_widths_match_the_input_history() {
-    use ConvMode::{Plain, Skip, TokenTapsAndSkip};
+    use ConvMode::{Bias, Plain, Skip, TokenTapsAndSkip};
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::CAUSAL_CONV) else {
         return;
@@ -378,10 +383,10 @@ fn published_widths_match_the_input_history() {
         ConvActivation::None,
         Some(3.0),
     );
-    for dilation in [1, 3] {
+    for (mode, dilation) in [(Plain, 1), (Plain, 3), (Bias, 1)] {
         check_options(
             &gpu,
-            Plain,
+            mode,
             [8192, 4, dilation, 1],
             ConvActivation::Silu,
             None,
@@ -391,13 +396,13 @@ fn published_widths_match_the_input_history() {
 
 #[test]
 fn invalid_options_and_ranges_leave_buffers_untouched() {
-    use ConvMode::{Plain, Skip, TokenTaps, TokenTapsAndSkip};
+    use ConvMode::{Bias, Plain, Skip, TokenTaps, TokenTapsAndSkip};
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::CAUSAL_CONV) else {
         return;
     };
-    let [weights, input, kept, output, extra] =
-        [1.0f32, 2.0, 3.0, 4.0, 5.0].map(|x| gpu.buffer(&[x; 24]));
+    let [weights, input, kept, output, extra, bias] =
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0].map(|x| gpu.buffer(&[x; 24]));
     let short = gpu.buffer(&[0u8; 31]);
     let short_taps = gpu.buffer(&[0u8; 47]);
     let sizes = ConvSizes {
@@ -408,6 +413,9 @@ fn invalid_options_and_ranges_leave_buffers_untouched() {
     let make = |w| CausalConv::new(w, sizes, ConvActivation::None);
     assert!(make(&short_taps).is_err());
     let conv = make(&weights).unwrap();
+    let three = gpu.buffer(&[0.0f32; 3]);
+    assert!(make(&weights).unwrap().with_bias(&three).is_err());
+    let biased = |bias| make(&weights).unwrap().with_bias(bias).unwrap();
     let at = |buffer, offset| At { buffer, offset };
     let (x, y, t) = (at(&input, 0), at(&output, 0), at(&extra, 0));
     let taps = Some((2, t));
@@ -430,6 +438,11 @@ fn invalid_options_and_ranges_leave_buffers_untouched() {
                         kernel.encode_with_options(enc, &conv, 0, 2, x, &kept, y, skip, plus),
                     ));
                 }
+                // No kernel combines a bias with another option.
+                results.push((
+                    "bias",
+                    kernel.encode_with_options(enc, &biased(&bias), 0, 2, x, &kept, y, skip, plus),
+                ));
             }
             if mode != TokenTapsAndSkip {
                 return;
@@ -488,6 +501,25 @@ fn invalid_options_and_ranges_leave_buffers_untouched() {
             }
         });
     }
+    let kernel =
+        ConvKernel::with_mode(&gpu.device, &gpu.library, Bias, InferenceError::Inference).unwrap();
+    gpu.run(|enc| {
+        for (_, skip, plus) in cases {
+            for (name, conv) in [("no bias", &conv), ("bias option", &biased(&bias))] {
+                if name == "no bias" || skip.is_some() || plus.is_some() {
+                    let result =
+                        kernel.encode_with_options(enc, conv, 0, 2, x, &kept, y, skip, plus);
+                    results.push((name, result));
+                }
+            }
+        }
+        for (name, conv) in [
+            ("bias vs kept", biased(&kept)),
+            ("bias vs output", biased(&output)),
+        ] {
+            results.push((name, kernel.encode_rows(enc, &conv, 0, 2, x, &kept, y)));
+        }
+    });
     for (name, result) in results {
         let Err(error) = result else {
             panic!("accepted {name}");
@@ -501,7 +533,7 @@ fn invalid_options_and_ranges_leave_buffers_untouched() {
             );
         }
     }
-    for (i, buffer) in [&weights, &input, &kept, &output, &extra]
+    for (i, buffer) in [&weights, &input, &kept, &output, &extra, &bias]
         .iter()
         .enumerate()
     {

@@ -14,14 +14,14 @@ struct CausalConvParams {
     uint count;
 };
 
-// output[n] = sum over the taps of weights[n][tap] * the input (taps - 1 - tap) * dilation tokens
-// ago. Inputs from before the sequence count as 0, whatever their row holds.
+// output[n] = start + the sum over the taps of weights[n][tap] * the input
+// (taps - 1 - tap) * dilation tokens ago. Inputs from before the sequence count as 0, whatever their row holds.
 // Dispatch: elementwise over the channels.
 template <bool Skip, bool Dynamic>
 inline void conv_channel(
     device const float* input, device const float* weights, device float* kept,
     device float* output, constant CausalConvParams& p, uint n,
-    device const float* additions, uint per_head, float divisor)
+    device const float* additions, uint per_head, float divisor, float start)
 {
     if (n >= p.channels) { return; }
     device const float* taps = weights + ulong(n) * p.taps;
@@ -32,7 +32,7 @@ inline void conv_channel(
         const uint at = i * p.channels + n;
         const float newest = input[at];
         const ulong offset = ulong(at / per_head) * p.taps;
-        float sum = 0.0f;
+        float sum = start;
         if (Dynamic) {
             sum = fma(taps[last] + additions[offset], newest, sum);
         }
@@ -65,7 +65,20 @@ kernel void causal_conv(
     constant CausalConvParams&  p        [[buffer(4)]],
     uint n [[thread_position_in_grid]])
 {
-    conv_channel<false, false>(input, weights, kept, output, p, n, input, 1u, 1.0f);
+    conv_channel<false, false>(input, weights, kept, output, p, n, input, 1u, 1.0f, 0.0f);
+}
+
+kernel void causal_conv_bias(
+    device const float*         input    [[buffer(0)]],
+    device const float*         weights  [[buffer(1)]],  // [channels, taps]
+    device float*               kept     [[buffer(2)]],  // [rows, channels]
+    device float*               output   [[buffer(3)]],
+    constant CausalConvParams&  p        [[buffer(4)]],
+    device const float*         bias     [[buffer(5)]],  // [channels]
+    uint n [[thread_position_in_grid]])
+{
+    if (n >= p.channels) { return; }
+    conv_channel<false, false>(input, weights, kept, output, p, n, input, 1u, 1.0f, bias[n]);
 }
 
 struct ConvExtra {
@@ -85,7 +98,7 @@ kernel void conv_options(
     uint n [[thread_position_in_grid]])
 {
     conv_channel<Skip, Dynamic>(input, weights, kept, output, p, n,
-                                additions, extra.per_head, extra.divisor);
+                                additions, extra.per_head, extra.divisor, 0.0f);
 }
 
 template [[host_name("causal_conv_skip")]] kernel
