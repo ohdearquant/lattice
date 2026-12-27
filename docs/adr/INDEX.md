@@ -147,6 +147,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [107](ADR-107-cpu-bf16-weight-store.md)                       | An opt-in bf16 weight store for the Qwen3.5 CPU path                                                         | Proposed (2026-11-26) | ADR-098                                                                        |
 | [118](ADR-118-prompt-fork-checkpoints.md)                     | Owned prompt checkpoints for repeated requests over one document                                             | Proposed (2026-12-20) | ADR-047, ADR-062, ADR-071, ADR-073, ADR-102                                    |
 | [122](ADR-122-mapped-bf16-weights.md)                         | Read-only BF16 weights for dense CPU inference                                                               | Proposed (2026-12-23) | ADR-107                                                                        |
+| [123](ADR-123-qwen4-moe-metal.md)                             | Running Qwen4-35B-A3B on Metal                                                                               | Proposed (2026-12-26) | ADR-053, ADR-072, ADR-073, ADR-075, ADR-081, ADR-103                           |
 
 ## pretraining (ADR-108 to ADR-117)
 
