@@ -246,6 +246,31 @@ fn reference_choice(scores: &[f32], positions: usize, keep: usize, group: usize)
 }
 
 #[test]
+fn position_and_thread_limits_match_the_shader() {
+    for (name, value) in [
+        ("CHOSEN_MAX_POSITIONS", MAX_POSITIONS as u64),
+        ("CHOOSE_THREADS", GROUP_THREADS),
+        ("CHOOSE_SIMDGROUPS", GROUP_THREADS / SIMD_LANES),
+    ] {
+        let declaration = format!("constant constexpr uint {name} = {value}u;");
+        assert!(
+            msl::CHOSEN_ATTENTION
+                .lines()
+                .any(|line| line.trim() == declaration),
+            "{declaration}"
+        );
+    }
+}
+
+fn check_positions(list: &PositionList, expected: &[usize], context: &str) {
+    assert_eq!(list.read(), expected, "{context}");
+    // read() filters sentinels, so it cannot catch a hole before the final position.
+    let mut slots: Vec<u32> = expected.iter().map(|&n| n as u32).collect();
+    slots.resize(list.length, NO_POSITION);
+    assert_eq!(bits(&floats(&list.buffer)), slots, "{context}");
+}
+
+#[test]
 fn the_best_groups_and_the_unfinished_one_are_listed_in_order() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::CHOSEN_ATTENTION) else {
@@ -282,8 +307,18 @@ fn the_best_groups_and_the_unfinished_one_are_listed_in_order() {
                 });
                 let expected = reference_choice(scores, positions, keep, group);
                 let context = format!("kind {kind}: {keep} of {groups} groups of {group}");
-                assert_eq!(list.read(), expected, "{context}");
+                check_positions(&list, &expected, &context);
             }
+        }
+        // A shorter sequence may reuse a list whose last slot was live.
+        let scores = gpu.buffer(&vec![f32::NAN; keep]);
+        for positions in [list.length, keep * group, group - 1, 0] {
+            gpu.run(|enc| {
+                kernels
+                    .encode_choice(enc, &scores, positions, &list)
+                    .unwrap()
+            });
+            check_positions(&list, &(0..positions).collect::<Vec<_>>(), "reuse");
         }
     }
 }

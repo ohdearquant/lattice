@@ -136,7 +136,15 @@ kernel void choose_positions(
 {
     threadgroup uint reached[32][CHOOSE_SIMDGROUPS];
     threadgroup uint2 found[CHOOSE_THREADS];
-    const uint keep = min(p.keep, p.groups);
+    const uint length = p.keep * p.group + p.group - 1u;
+    if (p.groups <= p.keep) {
+        const uint stored = p.groups * p.group + p.tail;
+        for (uint i = tid; i < length; i += CHOOSE_THREADS) {
+            positions[i] = i < stored ? i : NO_POSITION;
+        }
+        return;
+    }
+
     const uint share = (p.groups + CHOOSE_THREADS - 1u) / CHOOSE_THREADS;
     const uint begin = min(tid * share, p.groups);
     const uint end = min(begin + share, p.groups);
@@ -152,7 +160,7 @@ kernel void choose_positions(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         count = 0u;
         for (uint s = 0u; s < CHOOSE_SIMDGROUPS; s++) { count += reached[round][s]; }
-        if (count >= keep) { threshold = candidate; }
+        if (count >= p.keep) { threshold = candidate; }
     }
 
     // Groups above the threshold are all kept, groups at the threshold as far as there is room.
@@ -169,7 +177,7 @@ kernel void choose_positions(
         above += found[t].x;
         if (t < tid) { before += found[t]; }
     }
-    const uint room = keep - above;
+    const uint room = p.keep - above;
     uint equal = before.y;
     uint rank = before.x + min(equal, room);
     for (uint n = begin; n < end; n++) {
@@ -180,8 +188,8 @@ kernel void choose_positions(
         rank++;
     }
 
-    const uint listed = keep * p.group;
-    for (uint i = listed + tid; i < p.keep * p.group + p.group - 1u; i += CHOOSE_THREADS) {
+    const uint listed = p.keep * p.group;
+    for (uint i = listed + tid; i < length; i += CHOOSE_THREADS) {
         positions[i] = i - listed < p.tail ? p.groups * p.group + i - listed : NO_POSITION;
     }
 }
