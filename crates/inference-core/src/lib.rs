@@ -4,5 +4,7 @@
 //! inference, tokenizer, and model-loading boundaries.
 
 mod error;
+mod routing;
 
 pub use error::InferenceError;
+pub use routing::routing_sigmoid;

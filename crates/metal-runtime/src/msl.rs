@@ -32,6 +32,10 @@ pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
 /// Matrix-vector products on NVFP4 and MXFP8 blocks.
 pub const GEMV_PACKED: &str = include_str!("../shaders/gemv_packed.metal");
 
+/// Biased expert selection and capped, interleaved products. Compile after
+/// [`GEMV_Q4`], [`EXPERTS`] and [`GEMV_PACKED`] with fast math off.
+pub const PACKED_EXPERTS: &str = include_str!("../shaders/packed_experts.metal");
+
 /// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
 pub const GEMM: &str = include_str!("../shaders/gemm.metal");
 
