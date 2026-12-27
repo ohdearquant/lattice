@@ -81,10 +81,16 @@ impl ProjectionWeight {
     /// # Panics
     ///
     /// Panics as [`matmul`](Self::matmul) does, and when `rows` is shorter than the weight.
+    /// Release builds check only the length of `rows`; debug builds also compare the four
+    /// corner elements with this weight and panic when one differs.
     pub fn matmul_or_rows(&self, rows: &[f32], a: &[f32], c: &mut [f32], m: usize) {
         assert!(
             rows.len() >= self.out_features * self.in_features,
             "ProjectionWeight::matmul_or_rows: rows shorter than the weight"
+        );
+        debug_assert!(
+            self.corners_match(rows),
+            "ProjectionWeight::matmul_or_rows: rows differ from the weight"
         );
         #[cfg(target_os = "macos")]
         if super::matmul::dot_path_applies(m, self.in_features, self.out_features) {
@@ -92,6 +98,23 @@ impl ProjectionWeight {
             return;
         }
         self.matmul(a, c, m);
+    }
+
+    /// Whether the four corner elements of row-major `rows` have the bits this weight stores.
+    fn corners_match(&self, rows: &[f32]) -> bool {
+        let (n, k) = (self.out_features, self.in_features);
+        if n == 0 || k == 0 {
+            return true;
+        }
+        [(0, 0), (0, k - 1), (n - 1, 0), (n - 1, k - 1)]
+            .into_iter()
+            .all(|(i, j)| {
+                #[cfg(target_os = "macos")]
+                let stored = self.data[j * n + i];
+                #[cfg(not(target_os = "macos"))]
+                let stored = self.data[i * k + j];
+                rows[i * k + j].to_bits() == stored.to_bits()
+            })
     }
 }
 
@@ -214,6 +237,19 @@ mod tests {
         let projection = ProjectionWeight::from_rows(vec![0.0; 12], 3, 4);
         let mut c = vec![0.0f32; 6];
         projection.matmul_or_rows(&[0.0; 11], &[0.0; 8], &mut c, 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "rows differ from the weight")]
+    fn matmul_or_rows_refuses_other_rows_in_debug_builds() {
+        let w = values(12, 1);
+        let projection = ProjectionWeight::from_rows(w.clone(), 3, 4);
+        let mut other = w;
+        // Row 2, column 0: a corner whose stored position differs between the two layouts.
+        other[8] += 1.0;
+        let mut c = vec![0.0f32; 6];
+        projection.matmul_or_rows(&other, &[0.0; 8], &mut c, 2);
     }
 
     #[test]

@@ -158,6 +158,20 @@ fn matmul_bt_bf16_takes_the_dot_product_path_up_to_twelve_rows() {
 }
 
 #[test]
+fn scratch_capacity_checks_its_shape_only_above_the_dot_path_rows() {
+    assert_eq!(
+        Bf16MatmulScratch::with_capacity(FUSED_MAX_M, usize::MAX).held_elements(),
+        0
+    );
+}
+
+#[test]
+#[should_panic(expected = "tile*k")]
+fn scratch_capacity_panics_on_an_overflowing_shape_above_the_dot_path_rows() {
+    let _ = Bf16MatmulScratch::with_capacity(FUSED_MAX_M + 1, usize::MAX);
+}
+
+#[test]
 fn matmul_bt_bf16_places_every_tile_in_its_own_columns() {
     // Three full tiles and a partial one. Row j of B is (j % 256, j / 256, 1, 0), all exact in
     // bf16, and row r of A picks out entry r % 3, so the output rows name the B row each column

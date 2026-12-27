@@ -107,16 +107,19 @@ impl MetalQwen35State {
                 &mut self.session.compact_topk,
                 &mut self.session.compact_result,
             );
+            // Whether this request takes the MTP path (#1336 round 2) is set
+            // before prefill: downstream pre-final-hidden-capture gates, the
+            // prompt-row capture in prefill among them, key off this, not off
+            // `self.session.mtp.is_some()` (which only reports whether the
+            // checkpoint carries MTP weights, not whether this request uses
+            // them). A refused prefill clears it again.
+            self.session.mtp_active = use_mtp;
             // Through the fallible entry point: a multi-token prompt on an MoE model
             // has no batched schedule and must come back as `UnsupportedModel`.
-            let prefill_logits = self.try_forward_prefill(&prompt_ids)?;
+            let prefill_logits = self
+                .try_forward_prefill(&prompt_ids)
+                .inspect_err(|_| self.session.mtp_active = false)?;
             if use_mtp {
-                // This request has committed to the MTP path (#1336 round 2) —
-                // downstream pre-final-hidden-capture gates key off this, not
-                // off `self.session.mtp.is_some()` (which only reports whether
-                // the checkpoint carries MTP weights, not whether this request
-                // uses them).
-                self.session.mtp_active = true;
                 // #1340: rebuild the MTP draft head's KV cache from the prompt
                 // before the first draft round, so it attends to the prompt prefix
                 // instead of the single row `reset_state` left it with.

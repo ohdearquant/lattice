@@ -66,7 +66,7 @@ tempfile = { workspace = true }
 # HTTP client for the end-to-end tests and the HTTP serving bench example.
 ureq = "3"
 
-# Page faults and the memory pressure level, for the bench_systemone_cpu_memory example.
+# Process memory and page faults in bench_systemone_evidence and bench_systemone_cpu_memory.
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 

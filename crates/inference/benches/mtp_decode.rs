@@ -14,6 +14,12 @@
 //!   Both arms require a loaded MTP head and report the hidden tap before timing.
 //! - `LATTICE_TOKENIZER_DIR` — path to dir with `tokenizer.json`
 //!   (default `~/.lattice/models/qwen3.5-0.8b`).
+//! - `BENCH_MTP_ARM` — select `baseline` or `mtp` for a fresh process per arm.
+//!   Unset runs both in order. The second session then shares a warmed process.
+//!
+//! `MTP_LOAD` covers Q4 construction and `MTP_FIRST_REQUEST` covers the full first
+//! chat call. RSS and Metal allocations are separate snapshots outside the timers.
+//! Neither timer isolates the GDN pool. Criterion measures subsequent requests.
 //!
 //! # Run
 //! ```text
@@ -34,7 +40,11 @@ use {
         model::qwen35_config::Qwen35Config,
         tokenizer::bpe::BpeTokenizer,
     },
-    std::{path::PathBuf, time::Duration},
+    std::{
+        path::PathBuf,
+        process::Command,
+        time::{Duration, Instant},
+    },
 };
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -93,18 +103,49 @@ fn inputs(label: &str) -> Option<(PathBuf, PathBuf, Qwen35Config, BpeTokenizer)>
 }
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn measure(
-    c: &mut Criterion,
-    mut state: MetalQwen35State,
-    tokenizer: BpeTokenizer,
-    enable_mtp: bool,
-) {
+fn snapshot(device: &metal::Device) -> (String, u64) {
+    let rss = Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| mtp_input::rss_bytes(&output.stdout))
+        .map_or_else(|| "unavailable".to_owned(), |bytes| bytes.to_string());
+    (rss, device.current_allocated_size())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn measure(c: &mut Criterion, enable_mtp: bool) {
     let label = if enable_mtp { "mtp" } else { "baseline" };
-    let Some(tap) = mtp_input::active_tap(state.has_mtp(), state.mtp_hidden_tap()) else {
-        eprintln!("SKIP mtp_decode/{label}: no active MTP head with a known hidden tap");
+    let Some((dir, tok_path, cfg, tokenizer)) = inputs(label) else {
+        eprintln!("MTP_TAP arm={label} state=unavailable stage=inputs");
         return;
     };
-    eprintln!("mtp_decode/{label}: hidden tap={tap:?}");
+    let Some(device) = metal::Device::system_default() else {
+        eprintln!("MTP_TAP arm={label} state=unavailable stage=device");
+        return;
+    };
+    let (rss_before, metal_before) = snapshot(&device);
+    let start = Instant::now();
+    let mut state = match MetalQwen35State::from_q4_dir(&dir, &tok_path, &cfg, 4096) {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("MTP_TAP arm={label} state=unavailable stage=load");
+            eprintln!("SKIP mtp_decode/{label}: Metal Q4 init failed: {e}");
+            return;
+        }
+    };
+    let load_ns = start.elapsed().as_nanos();
+    let Some(tap) = mtp_input::active_tap(state.has_mtp(), state.mtp_hidden_tap()) else {
+        eprintln!("MTP_TAP arm={label} state=inactive");
+        return;
+    };
+    eprintln!("MTP_TAP arm={label} state=active tap={tap:?}");
+    let (rss_loaded, metal_loaded) = snapshot(&device);
+    if lattice_model_io::env_switch_enabled("LATTICE_SELF_SPEC") {
+        eprintln!("SKIP mtp_decode/{label}: LATTICE_SELF_SPEC changes the baseline route");
+        return;
+    }
 
     let mut gen_cfg = GenerateConfig::default();
     gen_cfg.max_new_tokens = N_TOKENS;
@@ -120,11 +161,30 @@ fn measure(
     let history = vec![ChatMessage::user(BENCH_PROMPT)];
 
     state.reset_state();
+    let start = Instant::now();
     let Ok(warmup) = state.chat_completion(&history, &tokenizer, &gen_cfg) else {
         eprintln!("SKIP mtp_decode/{label}: warmup generation failed");
         return;
     };
+    let first_ns = start.elapsed().as_nanos();
+    let (rss_first, metal_first) = snapshot(&device);
     let actual_tokens = warmup.completion_tokens;
+    let prompt_tokens = warmup.prompt_tokens;
+    if !mtp_input::usable_request(prompt_tokens, actual_tokens, N_TOKENS) {
+        eprintln!(
+            "SKIP mtp_decode/{label}: need a prompt and a multi-token completion ({prompt_tokens} prompt, {actual_tokens} generated)"
+        );
+        return;
+    }
+    eprintln!(
+        "MTP_LOAD arm={label} elapsed_ns={load_ns} rss_before_bytes={rss_before} \
+         rss_loaded_bytes={rss_loaded} metal_before_bytes={metal_before} metal_loaded_bytes={metal_loaded}"
+    );
+    eprintln!(
+        "MTP_FIRST_REQUEST arm={label} elapsed_ns={first_ns} prompt_tokens={prompt_tokens} \
+         completion_tokens={actual_tokens} stopped={} rss_bytes={rss_first} metal_bytes={metal_first}",
+        warmup.stopped
+    );
     if actual_tokens < N_TOKENS {
         eprintln!(
             "WARN mtp_decode/{label}: warmup produced {actual_tokens}/{N_TOKENS} tokens \
@@ -144,6 +204,11 @@ fn measure(
             let out = state
                 .chat_completion(&history, &tokenizer, &gen_cfg)
                 .expect("generation failed");
+            assert_eq!(
+                (out.prompt_tokens, out.completion_tokens, out.stopped),
+                (prompt_tokens, actual_tokens, warmup.stopped),
+                "request changed after warmup"
+            );
             out.completion_tokens
         });
     });
@@ -151,49 +216,21 @@ fn measure(
     group.finish();
 }
 
-fn bench_baseline(c: &mut Criterion) {
+fn bench_arms(c: &mut Criterion) {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
         let _ = c;
-        eprintln!("SKIP mtp_decode/baseline: requires macOS + metal-gpu feature");
+        eprintln!("MTP_TAP state=unavailable stage=platform");
+        eprintln!("SKIP mtp_decode: requires macOS + metal-gpu feature");
     }
 
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     {
-        let Some((dir, tok_path, cfg, tokenizer)) = inputs("baseline") else {
-            return;
-        };
-        let state = match MetalQwen35State::from_q4_dir(&dir, &tok_path, &cfg, 4096) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("SKIP mtp_decode/baseline: Metal Q4 init failed: {e}");
-                return;
-            }
-        };
-        measure(c, state, tokenizer, false);
-    }
-}
-
-fn bench_mtp(c: &mut Criterion) {
-    #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
-    {
-        let _ = c;
-        eprintln!("SKIP mtp_decode/mtp: requires macOS + metal-gpu feature");
-    }
-
-    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-    {
-        let Some((dir, tok_path, cfg, tokenizer)) = inputs("mtp") else {
-            return;
-        };
-        let state = match MetalQwen35State::from_q4_dir(&dir, &tok_path, &cfg, 4096) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("SKIP mtp_decode/mtp: Metal Q4 init failed: {e}");
-                return;
-            }
-        };
-        measure(c, state, tokenizer, true);
+        let arms = mtp_input::arms(std::env::var_os("BENCH_MTP_ARM").as_deref())
+            .expect("BENCH_MTP_ARM must be baseline or mtp when set");
+        for &enable_mtp in arms {
+            measure(c, enable_mtp);
+        }
     }
 }
 
@@ -201,8 +238,7 @@ fn bench_locked_mtp_decode(c: &mut Criterion) {
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
 
-    bench_baseline(c);
-    bench_mtp(c);
+    bench_arms(c);
 }
 
 criterion_group!(benches, bench_locked_mtp_decode);

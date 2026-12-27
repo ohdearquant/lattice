@@ -109,6 +109,9 @@ struct BpeInner {
     /// The file declares NFC normalization, applied to the text between added tokens
     /// before pre-tokenization.
     nfc: bool,
+    /// `merges.txt` lists a pair starting with `#`. Such pairs were once read as comments, so the
+    /// embedding identity reports them.
+    hash_merges: bool,
     cache: ThreadSafeLruCache<String, Vec<u32>>,
     newline_boundary: OnceLock<Arc<[bool]>>,
 }
@@ -221,7 +224,11 @@ impl BpeTokenizer {
             VocabFormat::Json => json_object_to_vocab(&parse_json(vocab_text)?)?,
             VocabFormat::Text => vocab_txt_to_map(vocab_text),
         };
-        Self::from_vocab_and_merges(vocab, parse_merges_txt(merges_text))
+        let merges = parse_merges_txt(merges_text);
+        let hash_merges = merges.iter().any(|(left, _)| left.starts_with('#'));
+        let mut tokenizer = Self::from_vocab_and_merges(vocab, merges)?;
+        loading_inner(&mut tokenizer)?.hash_merges = hash_merges;
+        Ok(tokenizer)
     }
 
     /// **Unstable**: load from plain vocab.txt + merges.txt.
@@ -508,6 +515,7 @@ impl BpeTokenizer {
             // the hand-rolled fallback.
             pre_tokenize_mode: PreTokenizeMode::Gpt4Regex,
             nfc: false,
+            hash_merges: false,
             cache: ThreadSafeLruCache::new(cache_capacity),
             newline_boundary: OnceLock::new(),
         };
@@ -694,11 +702,10 @@ impl BpeTokenizer {
             )));
         }
 
-        let byte_decoder = byte_decoder();
         let mut vocab_bytes = Vec::with_capacity(vocab_size);
         for id in 0..vocab_size {
             let mut bytes = Vec::new();
-            self.append_token_bytes(id as u32, &byte_decoder, &mut bytes);
+            self.append_token_bytes(id as u32, &mut bytes);
             vocab_bytes.push(bytes);
         }
         Ok(vocab_bytes)
@@ -712,10 +719,8 @@ impl BpeTokenizer {
     /// base-vocab entry containing a character outside the byte-level alphabet
     /// also returns `None` rather than a partial decode (#1722).
     pub fn token_bytes_for_id(&self, id: u32) -> Option<Vec<u8>> {
-        let byte_decoder = byte_decoder();
         let mut bytes = Vec::new();
-        self.append_token_bytes(id, &byte_decoder, &mut bytes)
-            .then_some(bytes)
+        self.append_token_bytes(id, &mut bytes).then_some(bytes)
     }
 
     /// **Unstable**: per-id newline table for reasoning-close deferral.
@@ -728,7 +733,6 @@ impl BpeTokenizer {
         self.inner
             .newline_boundary
             .get_or_init(|| {
-                let byte_decoder = byte_decoder();
                 let mut len = self.inner.id_to_token.len();
                 if let Some(max_added) = self.inner.added_render.keys().max() {
                     let required = (*max_added as usize).saturating_add(1);
@@ -740,7 +744,7 @@ impl BpeTokenizer {
                 let mut bytes = Vec::new();
                 for (id, boundary) in table.iter_mut().enumerate() {
                     bytes.clear();
-                    if self.append_token_bytes(id as u32, &byte_decoder, &mut bytes) {
+                    if self.append_token_bytes(id as u32, &mut bytes) {
                         *boundary = bytes.contains(&b'\n');
                     }
                 }
@@ -749,12 +753,7 @@ impl BpeTokenizer {
             .clone()
     }
 
-    pub(crate) fn append_token_bytes(
-        &self,
-        id: u32,
-        byte_decoder: &HashMap<char, u8>,
-        out: &mut Vec<u8>,
-    ) -> bool {
+    pub(crate) fn append_token_bytes(&self, id: u32, out: &mut Vec<u8>) -> bool {
         // An id `added_tokens` marks special must contribute no bytes even when
         // it also exists in the base `vocab` -- checked before the base-vocab
         // fallback below so that case can never leak the base-vocab spelling
@@ -773,21 +772,12 @@ impl BpeTokenizer {
         let Some(token_str) = self.inner.id_to_token.get(id as usize) else {
             return false;
         };
-        // A base-vocab token containing a character outside the 256-entry
-        // GPT-2 byte-level alphabet is masked in full rather than partially
-        // decoded: `append_byte_decoded_token_bytes`'s `filter_map` drops only
-        // the unmappable characters, which would let this token decode to
-        // fewer bytes than its spelling implies and collide with an unrelated
-        // token that decodes to that same shortened sequence (#1722). Masking
-        // the whole token here -- exactly like a special id above -- closes
-        // that gap without refusing tokenizers this loader already accepts:
-        // non-byte-level test/synthetic vocabularies (e.g. a raw `" "` token)
-        // construct and tokenize as before, they just never contribute bytes
-        // to decode/grammar output for that one id.
-        if !token_str.chars().all(|ch| byte_decoder.contains_key(&ch)) {
+        // A partial spelling could collide with a valid token in the grammar (#1722).
+        // Validate before extending so a rejected spelling cannot inflate streaming scratch.
+        if token_str.chars().any(|ch| decoded_byte(ch).is_none()) {
             return false;
         }
-        append_byte_decoded_token_bytes(token_str, byte_decoder, out);
+        out.extend(token_str.chars().filter_map(decoded_byte));
         true
     }
 
@@ -801,12 +791,11 @@ impl BpeTokenizer {
     /// while the token id itself may decode to fewer bytes than that (a control
     /// token marked special decodes to none at all).
     pub(crate) fn max_token_byte_span(&self) -> usize {
-        let byte_decoder = byte_decoder();
         let mut span = 0usize;
         let mut bytes = Vec::new();
         for id in 0..self.inner.id_to_token.len() {
             bytes.clear();
-            if self.append_token_bytes(id as u32, &byte_decoder, &mut bytes) {
+            if self.append_token_bytes(id as u32, &mut bytes) {
                 span = span.max(bytes.len());
             }
         }
@@ -873,10 +862,9 @@ impl BpeTokenizer {
     /// `lattice-byte-bpe-v1` file every returned id is at least 4.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, InferenceError> {
         let ids = self.encode_text_without_added_tokens(text);
-        let byte_decoder = byte_decoder();
         let mut bytes = Vec::with_capacity(text.len());
         for &id in &ids {
-            if !self.append_token_bytes(id, &byte_decoder, &mut bytes) {
+            if !self.append_token_bytes(id, &mut bytes) {
                 return Err(InferenceError::Tokenizer(format!(
                     "ordinary text encoded to id {id}, which spells no bytes"
                 )));
@@ -1186,6 +1174,10 @@ impl Tokenizer for BpeTokenizer {
         if self.inner.nfc {
             settings.push(("normalizer".into(), V::String("nfc".into())));
         }
+        // Reported only when present, so a tokenizer whose ids did not change keeps its identity.
+        if self.inner.hash_merges {
+            settings.push(("hash_merges".into(), V::Boolean(true)));
+        }
         report_tokens(&mut settings, "special", &self.inner.special_tokens);
         // Reported only when declared, so a tokenizer whose ids did not change keeps its identity.
         if !self.inner.normalized_tokens.is_empty() {
@@ -1223,12 +1215,7 @@ impl Tokenizer for BpeTokenizer {
     }
 
     fn decode(&self, ids: &[u32]) -> Option<String> {
-        let byte_decoder = byte_decoder();
-        let mut bytes = Vec::new();
-        for &id in ids {
-            self.append_token_bytes(id, &byte_decoder, &mut bytes);
-        }
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(crate::detokenize::decode_tokens(self, ids))
     }
 
     fn vocab_size(&self) -> usize {
@@ -1281,12 +1268,11 @@ fn validate_bpe_model_fields(root: &JsonValue) -> Result<(), InferenceError> {
 fn parse_merges_txt(text: &str) -> Vec<(String, String)> {
     let mut merges = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
         let mut parts = line.split_whitespace();
         let Some(left) = parts.next() else { continue };
+        if merges.is_empty() && left == "#version:" {
+            continue;
+        }
         let Some(right) = parts.next() else { continue };
         merges.push((left.to_string(), right.to_string()));
     }
@@ -1332,32 +1318,41 @@ pub(crate) fn parse_merges_json(
     Ok(merges)
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "the byte-to-unicode table is built from a fixed list of valid scalar values"
-)]
+struct ByteAlphabet {
+    encoded: [char; 256],
+    decoded: [Option<u8>; 324],
+}
+
+// GPT-2 keeps 188 visible characters and assigns the remaining 68 bytes to U+0100..=U+0143.
+static BYTE_ALPHABET: ByteAlphabet = {
+    let mut encoded = ['\0'; 256];
+    let mut decoded = [None; 324];
+    let mut next = 256;
+    let mut byte = 0;
+    while byte < encoded.len() {
+        let code = match byte {
+            33..=126 | 161..=172 | 174..=255 => byte,
+            _ => {
+                next += 1;
+                next - 1
+            }
+        };
+        let Some(symbol) = char::from_u32(code as u32) else {
+            unreachable!()
+        };
+        encoded[byte] = symbol;
+        decoded[code] = Some(byte as u8);
+        byte += 1;
+    }
+    ByteAlphabet { encoded, decoded }
+};
+
 pub(crate) fn bytes_to_unicode() -> Vec<char> {
-    let mut bs = Vec::new();
-    bs.extend(33u16..=126);
-    bs.extend(161u16..=172);
-    bs.extend(174u16..=255);
+    BYTE_ALPHABET.encoded.to_vec()
+}
 
-    let mut cs = bs.clone();
-    let mut n = 0u16;
-    for b in 0u16..=255u16 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-
-    let mut table = vec!['\0'; 256];
-    for (b, c) in bs.into_iter().zip(cs) {
-        table[b as usize] =
-            char::from_u32(c as u32).expect("invariant: byte-to-unicode codepoint is valid");
-    }
-    table
+fn decoded_byte(ch: char) -> Option<u8> {
+    BYTE_ALPHABET.decoded.get(ch as usize).copied().flatten()
 }
 
 /// **Unstable**: byte-decode helper; encoding table and fallback behavior may change.
@@ -1371,30 +1366,7 @@ pub(crate) fn bytes_to_unicode() -> Vec<char> {
 /// text). Used by the `logprobs`/`top_logprobs` response `bytes` field
 /// (#585), where callers reconstruct the original output byte-for-byte.
 pub fn byte_decode_token_bytes(token_str: &str) -> Vec<u8> {
-    let decoder = byte_decoder();
-    let mut bytes = Vec::new();
-    append_byte_decoded_token_bytes(token_str, &decoder, &mut bytes);
-    bytes
-}
-
-fn byte_decoder() -> HashMap<char, u8> {
-    bytes_to_unicode()
-        .into_iter()
-        .enumerate()
-        .map(|(byte, ch)| (ch, byte as u8))
-        .collect()
-}
-
-fn append_byte_decoded_token_bytes(
-    token_str: &str,
-    byte_decoder: &HashMap<char, u8>,
-    out: &mut Vec<u8>,
-) {
-    out.extend(
-        token_str
-            .chars()
-            .filter_map(|ch| byte_decoder.get(&ch).copied()),
-    );
+    token_str.chars().filter_map(decoded_byte).collect()
 }
 
 /// **Unstable**: byte-decode helper; encoding table and fallback behavior may change.

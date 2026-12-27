@@ -12,6 +12,135 @@ use super::*;
 // Measured in optimizations.md: max_abs_diff < 1e-7 for all 6 configs.
 // -----------------------------------------------------------------------
 
+#[test]
+fn flash_partition_capacity_covers_the_peak_across_the_switch() {
+    let mut peak = 0;
+    for len in 1..=65_537u32 {
+        let expected = if len < 32_768 { 128 } else { 256 };
+        assert_eq!(flash_partition_tokens(len), expected, "live length {len}");
+        peak = peak.max(len.div_ceil(expected));
+        assert_eq!(
+            flash_partition_capacity(len as usize),
+            peak as usize,
+            "capacity {len}"
+        );
+    }
+}
+
+/// The decode dispatch takes its partition width from the live cache length,
+/// so the partials it writes and the rows the reduce pass reads change shape at
+/// 32K. On each side of the switch the dispatch must write exactly the
+/// partitions that width implies, inside the buffer sized at construction, and
+/// reduce them to the value every V row carries.
+#[test]
+fn dispatch_decode_attention_partitions_follow_the_live_cache_length() {
+    let _gpu_guard = gpu_test_lock();
+    if Device::system_default().is_none() {
+        return;
+    }
+    const MAX_CACHE: usize = 32_769;
+    let (mut cfg, weights) = tiny_metal_qwen35_fixture();
+    cfg.max_position_embeddings = MAX_CACHE;
+    let state = MetalQwen35State::new(&weights, &cfg, MAX_CACHE).expect("tiny Metal state");
+
+    let head_dim = cfg.head_dim;
+    let q_heads = cfg.num_attention_heads;
+    let kv_heads = cfg.num_key_value_heads;
+    let q_dim = q_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+    let stride = head_dim + 2;
+    let partials = &state.session.activations.attn_partials;
+    let rows = partials.length() as usize / (stride * 4);
+    assert_eq!(rows, flash_partition_capacity(MAX_CACHE) * q_heads);
+
+    let k = &state.session.kv_cache.k_bufs[0];
+    let v = &state.session.kv_cache.v_bufs[0];
+    let q = &state.session.activations.q_separated;
+    let out = &state.session.activations.attn_out;
+    // Zero queries and keys give every position the same score, and every V
+    // row is 1.0, so the reduced output is 1.0 whatever the partition count.
+    // SAFETY: StorageModeShared buffers, no GPU work in flight, writes stay
+    // inside each buffer's length.
+    unsafe {
+        std::ptr::write_bytes(k.contents() as *mut u8, 0, k.length() as usize);
+        std::ptr::write_bytes(q.contents() as *mut u8, 0, q.length() as usize);
+        let elems = MAX_CACHE * kv_dim;
+        if state.use_kv_f16 {
+            std::slice::from_raw_parts_mut(v.contents() as *mut u16, elems).fill(0x3C00);
+        } else {
+            std::slice::from_raw_parts_mut(v.contents() as *mut f32, elems).fill(1.0);
+        }
+    }
+
+    // Rows left from an earlier, longer step stay finite, and the reduce pass
+    // folds in every finite row it is told to read. Stale rows carry an
+    // accumulator no written row can hold, so a row count read past the
+    // written partitions moves the output away from 1.0.
+    const STALE_ACC: f32 = -5.0;
+    for len in [32_767u32, 32_768, 32_769] {
+        let partition = flash_partition_tokens(len);
+        let expected = len.div_ceil(partition) as usize * q_heads;
+        assert!(expected <= rows, "length {len}: {expected} rows > {rows}");
+        // SAFETY: StorageModeShared f32 buffers, no GPU work in flight.
+        unsafe {
+            for row in
+                std::slice::from_raw_parts_mut(partials.contents() as *mut f32, rows * stride)
+                    .chunks_mut(stride)
+            {
+                row[0] = 0.0;
+                row[1] = 1.0;
+                row[2..].fill(STALE_ACC);
+            }
+            std::slice::from_raw_parts_mut(out.contents() as *mut f32, q_dim).fill(f32::NAN);
+        }
+
+        let cmd = state.engine.queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        state.dispatch_decode_attention(
+            enc,
+            k,
+            v,
+            len,
+            head_dim as u32,
+            q_heads as u32,
+            kv_heads as u32,
+            q_dim as u32,
+            kv_dim as u32,
+            1.0 / (head_dim as f32).sqrt(),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+
+        // SAFETY: StorageModeShared f32 buffers, GPU work completed.
+        let (written, output) = unsafe {
+            (
+                std::slice::from_raw_parts(partials.contents() as *const f32, rows * stride),
+                std::slice::from_raw_parts(out.contents() as *const f32, q_dim),
+            )
+        };
+        let filled: Vec<bool> = written
+            .chunks(stride)
+            .map(|row| row[2] != STALE_ACC)
+            .collect();
+        assert!(
+            filled[..expected].iter().all(|&f| f),
+            "length {len}: a partition row below {expected} was not written"
+        );
+        assert_eq!(
+            filled.iter().filter(|&&f| f).count(),
+            expected,
+            "length {len}: partition width {partition} implies {expected} rows"
+        );
+        for (index, &value) in output.iter().enumerate() {
+            assert!(
+                (value - 1.0).abs() < 1e-5,
+                "length {len}: output {index} is {value}, expected 1.0"
+            );
+        }
+    }
+}
+
 fn xorshift32_parity(state: &mut u32) -> f32 {
     let mut x = *state;
     x ^= x << 13;
@@ -35,12 +164,12 @@ fn parity_check(
     cache_len: u32,
 ) -> (f32, f32, usize) {
     const HEAD_DIM: u32 = 256;
-    const PARTITION_TOKENS: u32 = METAL_FLASH_PARTITION_TOKENS as u32;
+    let partition = flash_partition_tokens(cache_len);
     const DIRECT_THRESHOLD: u32 = METAL_FLASH_DIRECT_MAX_TOKENS as u32;
     let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
     let q_dim = num_q_heads * HEAD_DIM;
     let kv_dim = num_kv_heads * HEAD_DIM;
-    let num_partitions = cache_len.div_ceil(PARTITION_TOKENS);
+    let num_partitions = cache_len.div_ceil(partition);
 
     let q_buf = device.new_buffer((q_dim as u64) * 4, MTLResourceOptions::StorageModeShared);
     let k_buf = device.new_buffer(
@@ -141,7 +270,7 @@ fn parity_check(
             enc.set_bytes(8, 4, &q_dim as *const u32 as *const _);
             enc.set_bytes(9, 4, &kv_dim as *const u32 as *const _);
             enc.set_bytes(10, 4, &scale as *const f32 as *const _);
-            enc.set_bytes(11, 4, &PARTITION_TOKENS as *const u32 as *const _);
+            enc.set_bytes(11, 4, &partition as *const u32 as *const _);
             enc.dispatch_thread_groups(
                 MTLSize::new(num_kv_heads as u64, num_partitions as u64, 1),
                 MTLSize::new(256, 1, 1),
@@ -311,7 +440,7 @@ fn gqa4_partial_matches_generic_and_cpu_reference() {
             gqa4.static_threadgroup_memory_length()
         );
 
-        for cache_len in [129u32, 256, 1024, 4096] {
+        for cache_len in [129u32, 256, 257, 1024, 4096] {
             gqa4_parity_case(
                 &device, &queue, &generic, &gqa4, &reduce, 8, cache_len, use_f16,
             );
@@ -343,14 +472,12 @@ fn gqa4_parity_case(
     const HEAD_DIM: u32 = 256;
     const KV_HEADS: u32 = 2;
     const KV_DIM: u32 = KV_HEADS * HEAD_DIM;
-    const PARTITION: u32 = METAL_FLASH_PARTITION_TOKENS as u32;
     assert!(
         cache_len > METAL_FLASH_DIRECT_MAX_TOKENS as u32,
         "cache length {cache_len} takes the direct kernel, not the partial kernel"
     );
     let q_dim = q_heads * HEAD_DIM;
     let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
-    let num_parts = cache_len.div_ceil(PARTITION);
     let mut rng = 0xA92F_176Bu32;
     let mut q: Vec<f32> = (0..q_dim).map(|_| xorshift32_parity(&mut rng)).collect();
     let mut k: Vec<f32> = (0..cache_len * KV_DIM)
@@ -404,7 +531,8 @@ fn gqa4_parity_case(
         )
     };
 
-    let run = |partial: &ComputePipelineState| {
+    let run = |partial: &ComputePipelineState, partition: u32| {
+        let num_parts = cache_len.div_ceil(partition);
         let sentinel = vec![f32::NAN; q_dim as usize];
         let output =
             device.new_buffer_with_data(sentinel.as_ptr() as *const _, (q_dim * 4) as u64, options);
@@ -424,7 +552,7 @@ fn gqa4_parity_case(
         enc.set_bytes(8, 4, &q_dim as *const u32 as *const _);
         enc.set_bytes(9, 4, &KV_DIM as *const u32 as *const _);
         enc.set_bytes(10, 4, &scale as *const f32 as *const _);
-        enc.set_bytes(11, 4, &PARTITION as *const u32 as *const _);
+        enc.set_bytes(11, 4, &partition as *const u32 as *const _);
         enc.dispatch_thread_groups(
             MTLSize::new(KV_HEADS as u64, num_parts as u64, 1),
             MTLSize::new(256, 1, 1),
@@ -446,8 +574,6 @@ fn gqa4_parity_case(
         }
     };
 
-    let generic_out = run(generic);
-    let specialized_out = run(gqa4);
     let mut expected = vec![0.0f64; q_dim as usize];
     for qh in 0..q_heads as usize {
         let kvh = qh / (q_heads / KV_HEADS) as usize;
@@ -471,21 +597,36 @@ fn gqa4_parity_case(
             expected[qh * HEAD_DIM as usize + d] /= norm;
         }
     }
-    for (index, ((&baseline, &candidate), &reference)) in generic_out
-        .iter()
-        .zip(&specialized_out)
-        .zip(&expected)
-        .enumerate()
-    {
-        assert!(baseline.is_finite() && candidate.is_finite());
-        assert!(
-            (baseline - candidate).abs() < STRICT_MAX_ABS_TOL,
-            "generic mismatch {cache_len} {use_f16} {index}"
-        );
-        assert!(
-            (f64::from(candidate) - reference).abs() < f64::from(STRICT_MAX_ABS_TOL),
-            "CPU mismatch {cache_len} {use_f16} {index}"
-        );
+    // A 257-row cache leaves a one-row tail at either width.
+    let tolerance = if cache_len == 257 {
+        8.0 * f32::EPSILON
+    } else {
+        STRICT_MAX_ABS_TOL
+    };
+    for partition in [
+        flash_partition_tokens(32_767),
+        flash_partition_tokens(32_768),
+    ] {
+        let generic_out = run(generic, partition);
+        let specialized_out = run(gqa4, partition);
+        for (index, ((&baseline, &candidate), &reference)) in generic_out
+            .iter()
+            .zip(&specialized_out)
+            .zip(&expected)
+            .enumerate()
+        {
+            assert!(
+                (baseline - candidate).abs() < STRICT_MAX_ABS_TOL,
+                "generic mismatch {cache_len} {partition} {use_f16} {index}"
+            );
+            for value in [baseline, candidate] {
+                assert!(value.is_finite());
+                assert!(
+                    (f64::from(value) - reference).abs() < f64::from(tolerance),
+                    "CPU mismatch {cache_len} {partition} {use_f16} {index}: {value} vs {reference}"
+                );
+            }
+        }
     }
 }
 

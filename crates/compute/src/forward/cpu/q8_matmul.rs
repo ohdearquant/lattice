@@ -188,21 +188,14 @@ pub fn matmul_bt_q8_with_scratch(
                 }
             }
 
-            // Accelerate BLAS GEMM: C_tile[m, tile_n] = A[m, k] @ B_tile[tile_n, k]^T
-            lattice_compute::forward::cpu::matmul_bt(
-                a,
-                &b_f32[..tile_n * k],
-                &mut c_tile[..m * tile_n],
-                m,
-                k,
-                tile_n,
-            );
-
-            // Scatter tile results into correct columns of c.
-            if m == 1 {
-                // Fast path for decode: c is [1, n], tile writes a contiguous run.
-                c[tile_start..tile_start + tile_n].copy_from_slice(&c_tile[..tile_n]);
+            let output = if m == 1 {
+                &mut c[tile_start..tile_start + tile_n]
             } else {
+                &mut c_tile[..m * tile_n]
+            };
+            lattice_compute::forward::cpu::matmul_bt(a, &b_f32[..tile_n * k], output, m, k, tile_n);
+
+            if m > 1 {
                 for i in 0..m {
                     let c_row = &mut c[i * n + tile_start..i * n + tile_start + tile_n];
                     let tile_row = &c_tile[i * tile_n..(i + 1) * tile_n];

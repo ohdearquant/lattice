@@ -63,6 +63,11 @@ const RAW_HARNESS_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
     ),
     (
         ".",
+        "benches/mtp_decode.rs",
+        CallSelector::Path(&["bench_arms"]),
+    ),
+    (
+        ".",
         "benches/topk_readback.rs",
         CallSelector::Path(&["bench_topk_parity"]),
     ),
@@ -79,6 +84,11 @@ const RAW_HARNESS_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
         CallSelector::Path(&["run"]),
     ),
     (".", "examples/bench_mps_gemm.rs", DEVICE_SYSTEM_DEFAULT),
+    (
+        ".",
+        "examples/bench_prefill_attention.rs",
+        CallSelector::Path(&["run"]),
+    ),
     (".", "examples/bench_simdgroup.rs", DEVICE_SYSTEM_DEFAULT),
     (
         ".",
@@ -95,8 +105,18 @@ const ADDITIONAL_GUARDED_ENTRYPOINTS: &[(&str, &str, CallSelector)] = &[
     ),
     (
         ".",
+        "examples/bench_long_context_first_text.rs",
+        CallSelector::Path(&["measure_turns"]),
+    ),
+    (
+        ".",
         "examples/bench_metal.rs",
         CallSelector::Path(&["QwenModel", "from_directory"]),
+    ),
+    (
+        ".",
+        "examples/bench_decode_partition_sweep.rs",
+        CallSelector::Path(&["decode_attention_partition_sweep"]),
     ),
 ];
 /// Methods that drive Metal GPU work directly on an already-constructed
@@ -193,6 +213,14 @@ const GENERATE_WORK_TARGETS: &[GenerateWorkTarget] = &[
     GenerateWorkTarget {
         package: ".",
         path: "examples/bench_decode_streaming.rs",
+        owner: "run",
+        receiver: "metal",
+        method: "generate_streaming_with_cancel",
+        calls: 1,
+    },
+    GenerateWorkTarget {
+        package: ".",
+        path: "examples/bench_prompt_checkpoints.rs",
         owner: "run",
         receiver: "metal",
         method: "generate_streaming_with_cancel",
@@ -299,10 +327,16 @@ const BENCH_HARNESSES: &[BenchHarness] = &[
                 guarded: false,
             },
         ],
-        constructions: &[(
-            "load_state_and_tokenizer",
-            CallSelector::Path(&["MetalQwen35State", "new"]),
-        )],
+        constructions: &[
+            (
+                "load_state_and_tokenizer",
+                CallSelector::Path(&["MetalQwen35State", "new"]),
+            ),
+            (
+                "load_state_and_tokenizer",
+                CallSelector::Path(&["MetalQwen35State", "from_q4_dir"]),
+            ),
+        ],
     },
     BenchHarness {
         package: ".",
@@ -342,17 +376,17 @@ const BENCH_HARNESSES: &[BenchHarness] = &[
         registered: &["bench_locked_mtp_decode"],
         calls: &[
             BenchHarnessCall {
-                selector: CallSelector::Path(&["bench_baseline"]),
+                selector: CallSelector::Path(&["bench_arms"]),
                 callers: &["bench_locked_mtp_decode"],
                 guarded: true,
             },
             BenchHarnessCall {
-                selector: CallSelector::Path(&["bench_mtp"]),
-                callers: &["bench_locked_mtp_decode"],
-                guarded: true,
+                selector: CallSelector::Path(&["measure"]),
+                callers: &["bench_arms"],
+                guarded: false,
             },
         ],
-        constructions: &[("bench_baseline", MTP_LOAD), ("bench_mtp", MTP_LOAD)],
+        constructions: &[("measure", MTP_LOAD)],
     },
     BenchHarness {
         package: ".",
@@ -455,11 +489,14 @@ const TARGETS_WITH_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "examples/bench_gdn_state.rs"),
     (".", "examples/bench_gemm_shapes.rs"),
     (".", "examples/bench_gpu.rs"),
+    (".", "examples/bench_long_context_first_text.rs"),
     (".", "examples/bench_metal.rs"),
     (".", "examples/bench_metal_forward_allocation.rs"),
     (".", "examples/bench_mps_gemm.rs"),
     (".", "examples/bench_persistent_state.rs"),
+    (".", "examples/bench_prefill_attention.rs"),
     (".", "examples/bench_profile.rs"),
+    (".", "examples/bench_prompt_checkpoints.rs"),
     (".", "examples/bench_pruning.rs"),
     (".", "examples/bench_q4_prefill.rs"),
     (".", "examples/bench_q8_prefill.rs"),
@@ -515,6 +552,7 @@ const TARGETS_WITHOUT_RECOGNIZED_METAL_MARKERS: &[(&str, &str)] = &[
     (".", "benches/tokenizer_bench.rs"),
     (".", "examples/bench_bf16_projection_shapes.rs"),
     ("../serve", "examples/bench_decider_pair.rs"),
+    (".", "examples/bench_decode_partition_sweep.rs"),
     (".", "examples/bench_gdn.rs"),
     (".", "examples/bench_qwen35_image_embed_paths.rs"),
     ("../models/qwen35", "examples/bench_rerank.rs"),
@@ -563,6 +601,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/q8_tensorops.rs::q8_projection_staging_precision",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/q3.rs::gemv_q3_decode_matches_cpu_reference_across_shapes",
     ),
     (
@@ -576,6 +618,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     (
         "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/q3.rs::gemv_q3_decode_mutation_sensitive_high_plane_bit",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/checkpoint_refusals.rs::gemm_q8_short_matches_tiled_bits_at_both_offsets",
     ),
     (
         "../models/qwen35",
@@ -596,6 +642,30 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     (
         "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests/dispatch.rs::dispatch_matmul_q4_writes_all_rows",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/decode_attention.rs::dispatch_decode_attention_partitions_follow_the_live_cache_length",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/q4_short_tiles.rs::q4_prefill_tail_matches_naive_at_both_offsets",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/prefill_attention.rs::prefill_attention_matches_the_reference",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/prefill_attention.rs::matrix_attention_matches_the_reference",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/prefill_attention.rs::matrix_attention_writes_every_output_once",
+    ),
+    (
+        "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/gdn_chunk_kernels.rs::gdn_chunk_kernels_match_the_recurrence",
     ),
     (
         "../models/qwen35",

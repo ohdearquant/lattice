@@ -1150,7 +1150,12 @@ fn mtp_prefill_builds_kv_cache_from_prompt_prefix() {
     let prompt_ids: Vec<u32> = vec![3, 7, 11, 19];
     let prompt_len = prompt_ids.len();
 
+    state.session.mtp_active = true;
     let _ = state.forward_prefill(&prompt_ids);
+    assert_eq!(
+        state.session.mtp_prefill_hidden.len(),
+        prompt_len * cfg.hidden_size
+    );
     state.mtp_prefill(&prompt_ids);
 
     // One cache entry per prompt position beyond the first (position 0 has
@@ -1510,7 +1515,7 @@ fn snapshot_cross_turn_cache(state: &MetalQwen35State) -> Option<CrossTurnCacheS
             entry
                 .checkpoints
                 .iter()
-                .map(|checkpoint| (checkpoint.len, checkpoint.snapshot.clone()))
+                .map(|checkpoint| (checkpoint.len, checkpoint.snapshot.host_copy()))
                 .collect(),
         )
     })
@@ -2353,6 +2358,31 @@ fn validate_live_cursor_rejects_mismatched_position() {
     assert!(message.contains("test"), "{message}");
     assert!(message.contains("supplied position 4"), "{message}");
     assert!(message.contains("live cache cursor 3"), "{message}");
+}
+
+#[test]
+fn any_nonzero_matches_the_scalar_comparison() {
+    for len in [0, 1, 1023, 1024, 1025, 3000] {
+        let mut values = vec![0.0f32; len];
+        assert!(!MetalQwen35State::any_nonzero(&values), "{len} zeros");
+        values.fill(-0.0);
+        assert!(
+            !MetalQwen35State::any_nonzero(&values),
+            "{len} negative zeros"
+        );
+        for at in [0, len / 2, len.saturating_sub(1)] {
+            for value in [1.0, -1.0, f32::from_bits(1), f32::NAN, f32::INFINITY] {
+                if let Some(slot) = values.get_mut(at) {
+                    *slot = value;
+                    assert!(
+                        MetalQwen35State::any_nonzero(&values),
+                        "{value} at {at} of {len}"
+                    );
+                    values[at] = 0.0;
+                }
+            }
+        }
+    }
 }
 
 #[test]

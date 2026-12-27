@@ -1,6 +1,6 @@
 //! Qwen3.5 model type, safetensors loader, accessors, LoRA setter, train-backward weight accessors, and layer weight statistics.
 use super::loading::{
-    WeightLoadReport, load_mapped_weights, load_weights_with_store, validate_required_tensor_names,
+    WeightLoadReport, WeightReader, load_mapped_weights, validate_required_tensor_names,
 };
 #[cfg(feature = "train-backward")]
 use super::weights::AttentionWeights;
@@ -131,6 +131,62 @@ fn compact_staging(cfg: &Qwen35Config, upload: Option<Q8Upload>) -> bool {
         && uses_q8(cfg)
 }
 
+/// **Unstable**: a checkpoint whose config and tensor names have been checked and whose weights
+/// have not been read. `Qwen35Model::stage_for_metal` returns one for the Metal upload to read.
+#[doc(hidden)]
+pub struct Qwen35Checkpoint {
+    pub(crate) source: Box<dyn TensorSource>,
+    pub(crate) config: ValidatedQwen35Config,
+    pub(crate) store: CpuWeightStore,
+    pub(crate) report: WeightLoadReport,
+}
+
+impl Qwen35Checkpoint {
+    /// `store` holds the large matrices unless `upload` allows compact staging.
+    fn open(
+        path: &Path,
+        store: CpuWeightStore,
+        upload: Option<Q8Upload>,
+    ) -> Result<Self, InferenceError> {
+        let (mut source, metal) = open_weights(path, upload)?;
+
+        // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
+        // this directory's tensors are ever touched, and `validate_required_tensor_names` /
+        // `WeightReader::new` both require the resulting `ValidatedQwen35Config` -- an
+        // unvalidated config cannot reach either. See the CLASS C ingress table in the PR
+        // body.
+        let config = Qwen35Config::from_model_dir_validated(path)?;
+
+        validate_required_tensor_names(source.as_mut(), &config)?;
+
+        let store = if compact_staging(&config, metal) {
+            CpuWeightStore::Bf16
+        } else {
+            store
+        };
+        Ok(Self {
+            source,
+            config,
+            store,
+            report: WeightLoadReport::new(store),
+        })
+    }
+
+    pub(crate) fn reader(&mut self) -> Result<WeightReader<'_, dyn TensorSource>, InferenceError> {
+        WeightReader::new(self.source.as_mut(), &self.config, self.store)
+    }
+
+    /// **Unstable**: the checkpoint's configuration.
+    pub fn config(&self) -> &Qwen35Config {
+        &self.config
+    }
+
+    /// **Unstable**: how the tensors read so far were held; empty until the weights are read.
+    pub fn weight_load_report(&self) -> &WeightLoadReport {
+        &self.report
+    }
+}
+
 fn check_max_positions(max_positions: Option<usize>) -> Result<(), InferenceError> {
     if max_positions == Some(0) {
         return Err(InferenceError::InvalidInput(
@@ -203,7 +259,7 @@ impl Qwen35Model {
         path: &Path,
         options: Qwen35LoadOptions,
     ) -> Result<Self, InferenceError> {
-        Self::load_with_source(path, options, None)
+        Self::load_with_tokenizer(path, options, BpeTokenizer::from_tokenizer_json)
     }
 
     /// Parse once for label validation and return a one-shot loader for the same directory.
@@ -223,7 +279,7 @@ impl Qwen35Model {
             input.ok_or_else(|| InferenceError::Tokenizer("missing tokenizer input".into()))?;
         let http = tokenizer.clone();
         let load = move |options| {
-            Self::load_with_tokenizer(&directory, options, None, |path| {
+            Self::load_with_tokenizer(&directory, options, |path| {
                 let bytes = read_bytes_bounded(path, input.size()).map_err(|err| {
                     InferenceError::Tokenizer(format!(
                         "failed to recheck {}: {err:?}",
@@ -293,56 +349,30 @@ impl Qwen35Model {
         Self::from_safetensors_with_options(path, options)
     }
 
-    /// Stage a standalone Metal upload, preserving BF16 only for the measured Q8_0 layout.
-    /// The same validated file supplies eligibility and bounded reads for all-BF16 input.
-    #[cfg(all(
-        target_os = "macos",
-        feature = "metal-gpu",
-        feature = "serving-support"
-    ))]
+    /// Open and check a checkpoint for a standalone Metal upload, which then reads the weights
+    /// one layer at a time. With no `store` given, BF16 is preserved only for the measured Q8_0
+    /// layout. The same validated file supplies eligibility and bounded reads for all-BF16 input.
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     #[doc(hidden)]
-    pub fn stage_for_metal(path: &Path, max_positions: usize) -> Result<Self, InferenceError> {
-        Self::load_with_source(
-            path,
-            Qwen35LoadOptions::default().with_max_positions(max_positions),
-            Some(Self::uploads_q8),
-        )
-    }
-
-    fn load_with_source(
+    pub fn stage_for_metal(
         path: &Path,
-        options: Qwen35LoadOptions,
-        upload: Option<Q8Upload>,
-    ) -> Result<Self, InferenceError> {
-        Self::load_with_tokenizer(path, options, upload, BpeTokenizer::from_tokenizer_json)
+        store: Option<CpuWeightStore>,
+    ) -> Result<Qwen35Checkpoint, InferenceError> {
+        match store {
+            Some(store) => Qwen35Checkpoint::open(path, store, None),
+            None => Qwen35Checkpoint::open(path, CpuWeightStore::F32, Some(Self::uploads_q8)),
+        }
     }
 
     fn load_with_tokenizer(
         path: &Path,
         options: Qwen35LoadOptions,
-        upload: Option<Q8Upload>,
         load_tokenizer: impl FnOnce(&Path) -> Result<BpeTokenizer, InferenceError>,
     ) -> Result<Self, InferenceError> {
         check_max_positions(options.max_positions)?;
-        let (mut source, metal) = open_weights(path, upload)?;
-
-        // CLASS C ingress: `from_model_dir_validated` runs `Qwen35Config::validate` before
-        // this directory's tensors are ever touched, and `validate_required_tensor_names` /
-        // `load_weights` both require the resulting `ValidatedQwen35Config` -- an
-        // unvalidated config cannot reach either. See the CLASS C ingress table in the PR
-        // body.
-        let validated_config = Qwen35Config::from_model_dir_validated(path)?;
-
-        validate_required_tensor_names(source.as_mut(), &validated_config)?;
-
-        let store = if compact_staging(&validated_config, metal) {
-            CpuWeightStore::Bf16
-        } else {
-            options.cpu_weight_store
-        };
-        let (weights, load_report) =
-            load_weights_with_store(source.as_mut(), &validated_config, store)?;
-        let config = validated_config.into_inner();
+        let mut checkpoint = Qwen35Checkpoint::open(path, options.cpu_weight_store, None)?;
+        let (weights, load_report) = checkpoint.reader()?.all()?;
+        let config = checkpoint.config.into_inner();
 
         let tokenizer = load_tokenizer(&path.join("tokenizer.json"))?;
         Ok(Self::assemble(

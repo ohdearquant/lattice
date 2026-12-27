@@ -29,6 +29,17 @@ use lattice_compute::option_scoring::{
 };
 use lattice_inference_core::InferenceError;
 
+pub(crate) const OPTION_PROMPT_LABEL: &str = "score_option_letters: prompt_ids";
+pub(crate) const SCORING_PREFIX_LABEL: &str = "prefill_scoring_prefix: prefix_ids";
+
+pub(crate) fn check_scoring_prompt(label: &str, ids: &[u32]) -> Result<(), InferenceError> {
+    if ids.is_empty() {
+        let message = format!("{label} must not be empty");
+        return Err(InferenceError::InvalidInput(message));
+    }
+    Ok(())
+}
+
 /// **Unstable**: input for [`Qwen35Model::prefill_readout`].
 #[derive(Debug)]
 #[non_exhaustive]
@@ -312,7 +323,7 @@ impl Qwen35Model {
                 self.max_context()
             )));
         }
-        self.check_prompt_ids("prefill_scoring_prefix: prefix_ids", prefix_ids)?;
+        self.check_prompt_ids(SCORING_PREFIX_LABEL, prefix_ids)?;
         let cfg = &self.config;
         let gdn_geometry = qwen35_gdn_geometry(cfg)?;
         let mut gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
@@ -650,7 +661,7 @@ impl Qwen35Model {
         prompt_ids: &[u32],
         letter_ids: &[u32],
     ) -> Result<(), InferenceError> {
-        self.check_prompt_ids("score_option_letters: prompt_ids", prompt_ids)?;
+        self.check_prompt_ids(OPTION_PROMPT_LABEL, prompt_ids)?;
         check_letter_ids(self.config.vocab_size, letter_ids)
     }
 
@@ -659,11 +670,7 @@ impl Qwen35Model {
     /// `"score_option_letters: prompt_ids"`, and starts every message.
     fn check_prompt_ids(&self, label: &str, ids: &[u32]) -> Result<(), InferenceError> {
         let vocab_size = self.config.vocab_size;
-        if ids.is_empty() {
-            return Err(InferenceError::InvalidInput(format!(
-                "{label} must not be empty"
-            )));
-        }
+        check_scoring_prompt(label, ids)?;
         if ids.len() > self.max_context() {
             return Err(InferenceError::InvalidInput(format!(
                 "{label}.len() ({}) exceeds RoPE capacity ({})",

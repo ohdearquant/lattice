@@ -1,4 +1,4 @@
-//! Qwen3.5 shape-checked owned tensor loading, required-tensor validation, layer-specific weight loaders, and `load_weights`.
+//! Shape-checked Qwen3.5 loading from owned tensors and mapped matrices.
 use super::weights::{
     AttentionWeights, CommonLayerWeights, DenseFfnWeights, FeedForwardWeights,
     FullAttentionLayerWeights, MappedLinearWeights, ModelMatrix, ModelWeights, MoeLayerWeights,
@@ -168,7 +168,7 @@ pub struct WeightLoadReport {
 }
 
 impl WeightLoadReport {
-    fn new(store: CpuWeightStore) -> Self {
+    pub(super) fn new(store: CpuWeightStore) -> Self {
         Self {
             store,
             counts: BTreeMap::new(),
@@ -613,82 +613,90 @@ fn load_linear_attention_weights<T: TensorSource + ?Sized>(
     }))
 }
 
-/// Load all per-model and per-layer tensors, shape-validating each one against a
-/// config-derived expected shape via [`load_owned_tensor_checked`]. A checkpoint
-/// tensor whose shape does not match returns `Err(InferenceError::ShapeMismatch)`
-/// rather than being accepted and later panicking downstream (e.g. in a GEMM
-/// bounds assertion during the forward pass).
-/// CLASS C ingress: takes `&ValidatedQwen35Config` rather than a raw `&Qwen35Config`, so an
-/// unvalidated config cannot reach tensor materialization on this (non-Metal) load path.
-/// See the CLASS C ingress table in the PR body.
-///
-/// `store` decides how the projection, feed-forward, embedding and head matrices are held
-/// ([`RecordingSource::matrix`]); the returned report counts every tensor read by its declared
-/// dtype and its store. A MoE checkpoint refuses [`CpuWeightStore::Bf16`] before any tensor
-/// is read: that store has not been measured on the MoE path.
-pub(super) fn load_weights_with_store<T: TensorSource + ?Sized>(
-    source: &mut T,
-    validated_cfg: &ValidatedQwen35Config,
-    store: CpuWeightStore,
-) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
-    let source = RecordingSource {
-        inner: source,
-        map: None,
-        report: WeightLoadReport::new(store),
-    };
-    load_recorded(source, validated_cfg)
+/// Reads a checkpoint's weights one piece at a time and keeps none of them, so a caller that
+/// drops each layer before asking for the next holds one layer at a time.
+/// The same config and source select the shape checks and backing for every matrix.
+pub(crate) struct WeightReader<'a, T: ?Sized> {
+    source: RecordingSource<'a, T>,
+    cfg: &'a Qwen35Config,
+    tensor_prefix: &'static str,
 }
 
-fn load_recorded<T: TensorSource + ?Sized>(
-    mut source: RecordingSource<'_, T>,
-    validated_cfg: &ValidatedQwen35Config,
-) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
-    let cfg: &Qwen35Config = validated_cfg;
-    if source.report.store == CpuWeightStore::Bf16 && cfg.is_moe() {
-        return Err(InferenceError::InvalidInput(
-            "the bf16 CPU weight store is not measured for mixture-of-experts checkpoints; \
-             load this checkpoint with the f32 store"
-                .to_string(),
-        ));
+impl<'a, T: TensorSource + ?Sized> WeightReader<'a, T> {
+    pub(super) fn new(
+        source: &'a mut T,
+        validated_cfg: &'a ValidatedQwen35Config,
+        store: CpuWeightStore,
+    ) -> Result<Self, InferenceError> {
+        Self::recorded(
+            RecordingSource {
+                inner: source,
+                map: None,
+                report: WeightLoadReport::new(store),
+            },
+            validated_cfg,
+        )
     }
-    let weights = load_weights_from(&mut source, cfg)?;
-    Ok((weights, source.report))
-}
 
-/// [`load_weights_with_store`] in the f32 store, without the report.
-#[cfg(test)]
-pub(super) fn load_weights<T: TensorSource + ?Sized>(
-    source: &mut T,
-    validated_cfg: &ValidatedQwen35Config,
-) -> Result<ModelWeights, InferenceError> {
-    load_weights_with_store(source, validated_cfg, CpuWeightStore::F32).map(|(weights, _)| weights)
-}
+    fn recorded(
+        source: RecordingSource<'a, T>,
+        validated_cfg: &'a ValidatedQwen35Config,
+    ) -> Result<Self, InferenceError> {
+        let cfg: &Qwen35Config = validated_cfg;
+        if source.report.store == CpuWeightStore::Bf16 && cfg.is_moe() {
+            return Err(InferenceError::InvalidInput(
+                "the bf16 CPU weight store is not measured for mixture-of-experts checkpoints; \
+                 load this checkpoint with the f32 store"
+                    .to_string(),
+            ));
+        }
+        let tensor_prefix = source_tensor_prefix(source.inner)?;
+        Ok(Self {
+            source,
+            cfg,
+            tensor_prefix,
+        })
+    }
 
-fn load_weights_from<T: TensorSource + ?Sized>(
-    source: &mut RecordingSource<'_, T>,
-    cfg: &Qwen35Config,
-) -> Result<ModelWeights, InferenceError> {
-    let hidden = cfg.hidden_size;
-    let tensor_prefix = source_tensor_prefix(source)?;
+    pub(crate) fn into_report(self) -> WeightLoadReport {
+        self.source.report
+    }
 
-    let embed_tokens = source.matrix(
-        &format!("{tensor_prefix}embed_tokens.weight"),
-        [cfg.vocab_size, hidden],
-    )?;
+    pub(crate) fn embedding(&mut self) -> Result<ModelMatrix, InferenceError> {
+        self.source.matrix(
+            &format!("{}embed_tokens.weight", self.tensor_prefix),
+            [self.cfg.vocab_size, self.cfg.hidden_size],
+        )
+    }
 
-    let lm_head = if cfg.tie_word_embeddings {
-        None
-    } else {
-        Some(source.matrix("lm_head.weight", [cfg.vocab_size, hidden])?)
-    };
+    /// The checkpoint's own output matrix; `None` when the config ties it to the embedding.
+    pub(crate) fn lm_head(&mut self) -> Result<Option<ModelMatrix>, InferenceError> {
+        if self.cfg.tie_word_embeddings {
+            return Ok(None);
+        }
+        self.source
+            .matrix(
+                "lm_head.weight",
+                [self.cfg.vocab_size, self.cfg.hidden_size],
+            )
+            .map(Some)
+    }
 
-    let final_norm =
-        load_owned_tensor_checked(source, &format!("{tensor_prefix}norm.weight"), &[hidden])?;
+    pub(crate) fn final_norm(&mut self) -> Result<Vec<f32>, InferenceError> {
+        load_owned_tensor_checked(
+            &mut self.source,
+            &format!("{}norm.weight", self.tensor_prefix),
+            &[self.cfg.hidden_size],
+        )
+    }
 
-    let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-
-    for i in 0..cfg.num_hidden_layers {
-        let prefix = qwen_layer_tensor_prefix_with_prefix(tensor_prefix, i);
+    pub(crate) fn layer(
+        &mut self,
+        i: usize,
+    ) -> Result<(AttentionWeights, CommonLayerWeights), InferenceError> {
+        let (source, cfg) = (&mut self.source, self.cfg);
+        let hidden = cfg.hidden_size;
+        let prefix = qwen_layer_tensor_prefix_with_prefix(self.tensor_prefix, i);
 
         let iln = load_owned_tensor_checked(
             source,
@@ -719,15 +727,52 @@ fn load_weights_from<T: TensorSource + ?Sized>(
             load_linear_attention_weights(source, cfg, &prefix)?
         };
 
-        layers.push((attn, common));
+        Ok((attn, common))
     }
 
-    Ok(ModelWeights {
-        embed_tokens,
-        lm_head,
-        final_norm,
-        layers,
-    })
+    /// Reads every weight and holds them all.
+    pub(super) fn all(mut self) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
+        let embed_tokens = self.embedding()?;
+        let lm_head = self.lm_head()?;
+        let final_norm = self.final_norm()?;
+        let mut layers = Vec::with_capacity(self.cfg.num_hidden_layers);
+        for i in 0..self.cfg.num_hidden_layers {
+            layers.push(self.layer(i)?);
+        }
+        let weights = ModelWeights {
+            embed_tokens,
+            lm_head,
+            final_norm,
+            layers,
+        };
+        Ok((weights, self.into_report()))
+    }
+}
+
+fn load_recorded<T: TensorSource + ?Sized>(
+    source: RecordingSource<'_, T>,
+    validated_cfg: &ValidatedQwen35Config,
+) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
+    WeightReader::recorded(source, validated_cfg)?.all()
+}
+
+/// Every weight of `source`, with the report of how each tensor is held.
+#[cfg(test)]
+pub(super) fn load_weights_with_store<T: TensorSource + ?Sized>(
+    source: &mut T,
+    validated_cfg: &ValidatedQwen35Config,
+    store: CpuWeightStore,
+) -> Result<(ModelWeights, WeightLoadReport), InferenceError> {
+    WeightReader::new(source, validated_cfg, store)?.all()
+}
+
+/// [`load_weights_with_store`] in the f32 store, without the report.
+#[cfg(test)]
+pub(super) fn load_weights<T: TensorSource + ?Sized>(
+    source: &mut T,
+    validated_cfg: &ValidatedQwen35Config,
+) -> Result<ModelWeights, InferenceError> {
+    load_weights_with_store(source, validated_cfg, CpuWeightStore::F32).map(|(weights, _)| weights)
 }
 
 #[cfg(test)]
