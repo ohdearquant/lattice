@@ -83,10 +83,8 @@ fn projection_paths_match_the_checkpoint_on_every_layer() {
     }
 }
 
-#[test]
-fn all_small_projections_round_trip_in_the_original_model_tree() {
-    let config = Qwen4Config::from_json(SMALL).unwrap();
-    let layout = config.text.lora_layout();
+pub(crate) fn small_projections(config: &Qwen4TextConfig) -> Vec<(usize, &'static str, LoraLayer)> {
+    let layout = config.lora_layout();
     let mut rows = Vec::new();
     for i in 0..4 {
         for module in TARGETS {
@@ -122,6 +120,14 @@ fn all_small_projections_round_trip_in_the_original_model_tree() {
         }
     }
     assert_eq!(rows.len(), 26);
+    rows
+}
+
+#[test]
+fn all_small_projections_round_trip_in_the_original_model_tree() {
+    let config = Qwen4Config::from_json(SMALL).unwrap();
+    let layout = config.text.lora_layout();
+    let rows = small_projections(&config.text);
     let bytes = layout
         .encode(
             rows.iter().map(|(i, path, l)| (*i, *path, l)),

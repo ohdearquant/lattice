@@ -7,10 +7,13 @@ use lattice_compute::forward::cpu::bf16_matmul::{Bf16MatmulScratch, matmul_bt_bf
 use lattice_compute::forward::cpu::matmul_bt;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
+use super::adapter::Update;
+
 /// A dense matrix applied to one vector.
 #[derive(Debug)]
 pub(super) struct Linear {
     weight: WeightMatrix,
+    pub(super) update: Update,
     outputs: usize,
     inputs: usize,
 }
@@ -21,6 +24,7 @@ impl Linear {
         debug_assert_eq!(weight.len(), outputs * inputs);
         Self {
             weight,
+            update: Update::default(),
             outputs,
             inputs,
         }
@@ -41,6 +45,7 @@ impl Linear {
             self.outputs,
             &mut Bf16MatmulScratch::default(),
         );
+        self.update.apply(input, output);
     }
 }
 

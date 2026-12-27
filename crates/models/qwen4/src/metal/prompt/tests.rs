@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::super::tests::{device, load, reference, same};
+use super::super::tests::{device, load, read, reference, same};
 use super::*;
 use crate::cpu::{NgramFiles, metal_decoder::GeneratedTensors};
 use crate::{ModelPart, expected_tensors};
@@ -327,6 +327,46 @@ fn three_sequences_resume_independently_when_one_read_fails_and_another_starts_o
                     &format!("{format:?} lane {lane} output {i}"),
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn a_failed_replacement_keeps_the_previous_position() {
+    use super::super::checkpoint::tests::matching;
+
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    for format in [HistoryFormat::F16, HistoryFormat::F32] {
+        let dir = tempfile::tempdir().unwrap();
+        let (rows, path, image, end) = table(dir.path());
+        let mut d = load(&device, reference(), format);
+        d.rows = Some(rows);
+        for j in [0, 1, 5, 8, 9, 1025] {
+            let data = failures(j);
+            let mut seq = d.sequence(data.len()).unwrap();
+            let mut clean = d.sequence(data.len()).unwrap();
+            let expected = d.prefill(&mut clean, &data[..4]).unwrap();
+            d.prefill_and_save(&mut seq, &data[..4]).unwrap();
+            assert!(d.prefill_and_save(&mut seq, &[]).is_err());
+            assert!(d.prefill_and_save(&mut seq, &data).is_err());
+            assert_eq!(seq.tokens(), 4);
+            fs::write(&path, &image[..end - 1]).unwrap();
+            let error = d.prefill_and_save(&mut seq, &data[4..]).unwrap_err();
+            fs::write(&path, &image).unwrap();
+            assert!(matches!(error, InferenceError::Io(_)), "{error}");
+            assert_eq!(seq.tokens(), 4 + j);
+            let raw = seq.restore().unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(raw),
+                bytemuck::cast_slice::<_, u32>(&expected.logits)
+            );
+            assert_eq!(seq.tokens(), 4);
+            matching(&d, &seq, &clean);
+            let replay = d.prefill(&mut seq, &data[4..]).unwrap();
+            let fresh = d.prefill(&mut clean, &data[4..]).unwrap();
+            same(&replay, &fresh, 0.0, "retry from the saved position");
+            matching(&d, &seq, &clean);
         }
     }
 }

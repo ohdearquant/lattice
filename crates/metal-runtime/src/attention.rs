@@ -15,7 +15,8 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Libr
 
 use crate::q4::{check_apart, check_lanes, check_words, invalid};
 use crate::{
-    At, SIMD_LANES, bind, element_dispatch, elements, scalar, simd_pipeline, upload_bytes,
+    At, ELEMENT_THREADS, SIMD_LANES, bind, element_dispatch, elements, scalar, simd_pipeline,
+    upload_bytes,
 };
 
 /// Most entries of a [`PositionList`].
@@ -24,6 +25,8 @@ pub const MAX_POSITIONS: usize = 2056;
 pub const MAX_HEAD_WIDTH: usize = 256;
 /// Most pairs of a [`HeadNorm`] rotation.
 pub const MAX_PAIRS: usize = 256;
+/// Most independent rows of one [query batch](QueryBatch).
+pub const MAX_QUERIES: usize = 16;
 const NO_POSITION: u32 = u32::MAX;
 const GROUP_THREADS: u64 = 256;
 /// Entries of a list that one task of the attention reads.
@@ -181,6 +184,9 @@ impl PositionList {
 #[derive(Clone, Copy, bytemuck::NoUninit)]
 struct IndexParams {
     keys: u32,
+    first: u32,
+    group: u32,
+    keep: u32,
     heads: u32,
     width: u32,
     scale: f32,
@@ -189,10 +195,10 @@ struct IndexParams {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
 struct ChooseParams {
-    groups: u32,
+    first: u32,
     keep: u32,
     group: u32,
-    tail: u32,
+    last: u32,
 }
 
 /// The keys of an index.
@@ -297,7 +303,9 @@ pub struct AttentionBuffers<'a> {
 struct ChosenParams {
     length: u32,
     blocks: u32,
-    stored: u32,
+    first: u32,
+    last: u32,
+    group: u32,
     key_heads: u32,
     heads_per_key: u32,
     chunks: u32,
@@ -309,6 +317,7 @@ struct ChosenParams {
 pub struct ChosenAttention {
     format: HistoryFormat,
     heads: ComputePipelineState,
+    query_rows: ComputePipelineState,
     heads_to_history: ComputePipelineState,
     store: ComputePipelineState,
     scores: ComputePipelineState,
@@ -342,6 +351,7 @@ impl ChosenAttention {
         Ok(Self {
             format,
             heads: pipeline("attention_heads_f32", SIMD_LANES)?,
+            query_rows: pipeline("attention_queries", SIMD_LANES)?,
             heads_to_history: pipeline(&format!("attention_heads_{suffix}"), SIMD_LANES)?,
             store: pipeline(&format!("attention_store_{suffix}"), GROUP_THREADS)?,
             scores: pipeline(&format!("index_scores_{suffix}"), GROUP_THREADS)?,
@@ -374,7 +384,15 @@ impl ChosenAttention {
         rotation: &[[f32; 2]],
         output: At<'_>,
     ) -> Result<(), InferenceError> {
-        Self::dispatch_heads(enc, &self.heads, 4, norm, (input, layout), rotation, output)
+        Self::dispatch_heads(
+            enc,
+            &self.heads,
+            4,
+            norm,
+            (input, layout, 1),
+            rotation,
+            output,
+        )
     }
 
     /// Like [`Self::encode_heads`], into the format of the history.
@@ -398,7 +416,7 @@ impl ChosenAttention {
             pipeline,
             bytes,
             norm,
-            (input, layout),
+            (input, layout, 1),
             rotation,
             output,
         )
@@ -409,19 +427,29 @@ impl ChosenAttention {
         pipeline: &ComputePipelineState,
         bytes: usize,
         norm: &HeadNorm,
-        (input, layout): (At<'_>, HeadLayout),
+        (input, layout, queries): (At<'_>, HeadLayout, usize),
         rotation: &[[f32; 2]],
         output: At<'_>,
     ) -> Result<(), InferenceError> {
-        let pairs = rotation.len();
-        if pairs > MAX_PAIRS || 2 * pairs > norm.width {
+        let pairs = rotation.len() / queries;
+        let split = queries.div_ceil(2) * pairs;
+        if !rotation.len().is_multiple_of(queries) || split > MAX_PAIRS || 2 * pairs > norm.width {
             return Err(invalid(format!(
                 "{pairs} rotated pairs do not fit a head of {} values",
                 norm.width
             )));
         }
-        let read = input.check("heads", layout.values(norm.width), 4)?;
-        let values = elements("normalized heads", layout.heads, norm.width, invalid)?;
+        let span = if queries == 1 {
+            layout
+        } else {
+            HeadLayout {
+                rows: queries,
+                ..layout
+            }
+        };
+        let read = input.check("heads", span.values(norm.width), 4)?;
+        let heads = elements("heads", layout.heads, queries, invalid)?;
+        let values = elements("normalized heads", heads, norm.width, invalid)?;
         let written = output.check("normalized heads", Some(values), bytes)?;
         let weight = check_words("head norm", &norm.weight, norm.width)?;
         for read in [read, weight] {
@@ -436,15 +464,20 @@ impl ChosenAttention {
             epsilon: norm.epsilon,
         };
         let mut turns = [[0.0f32; 2]; MAX_PAIRS];
-        turns[..pairs].copy_from_slice(rotation);
+        turns[..split].copy_from_slice(&rotation[..split]);
         enc.set_compute_pipeline_state(pipeline);
         input.bind(enc, 0);
         bind(enc, 1, &norm.weight);
         scalar(enc, 2, &turns);
+        if queries > 1 {
+            let rest = &rotation[split..];
+            turns[..rest.len()].copy_from_slice(rest);
+            scalar(enc, 5, &turns);
+        }
         output.bind(enc, 3);
         scalar(enc, 4, &params);
         enc.dispatch_thread_groups(
-            MTLSize::new(layout.heads as u64, 1, 1),
+            MTLSize::new(layout.heads as u64, queries as u64, 1),
             MTLSize::new(SIMD_LANES, 1, 1),
         );
         Ok(())
@@ -490,39 +523,68 @@ impl ChosenAttention {
         scale: f32,
         scores: &Buffer,
     ) -> Result<(), InferenceError> {
-        let IndexKeys {
-            keys,
-            count: scored,
-            width,
-        } = index;
+        let scored = count("index keys", index.count)?;
+        self.dispatch_scores(
+            enc,
+            queries.into(),
+            index.keys,
+            scores.into(),
+            1,
+            IndexParams {
+                keys: scored,
+                first: scored,
+                group: 1,
+                keep: 0,
+                heads: count("index heads", heads)?,
+                width: count("index width", index.width)?,
+                scale,
+            },
+        )
+    }
+
+    fn dispatch_scores(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        queries: At<'_>,
+        keys: &Buffer,
+        scores: At<'_>,
+        rows: usize,
+        params: IndexParams,
+    ) -> Result<(), InferenceError> {
+        let (scored, width) = (params.keys as usize, params.width as usize);
+        if !queries.offset.is_multiple_of(16) {
+            return Err(invalid("index queries need 16-byte alignment".into()));
+        }
         if width == 0 || !width.is_multiple_of(4) {
             return Err(invalid(format!("an index key cannot have {width} values")));
         }
         let bytes = self.format.bytes();
-        let values = elements("index queries", heads, width, invalid)?;
+        let row = elements("index queries", params.heads as usize, width, invalid)?;
+        let values = elements("index query rows", rows, row, invalid)?;
         let reads = [
-            At::from(queries).check("index queries", Some(values), 4)?,
+            queries.check("index queries", Some(values), 4)?,
             At::from(keys).check("index keys", scored.checked_mul(width), bytes)?,
         ];
-        let written = At::from(scores).check("index scores", Some(scored), 4)?;
+        let written = scores.check("index scores", scored.checked_mul(rows), 4)?;
         for read in reads {
             check_apart("index scores and what they are made from", read, written)?;
         }
-        let params = IndexParams {
-            keys: count("index keys", scored)?,
-            heads: count("index heads", heads)?,
-            width: count("index width", width)?,
-            scale,
-        };
         if scored == 0 {
             return Ok(());
         }
         enc.set_compute_pipeline_state(&self.scores);
-        bind(enc, 0, queries);
+        queries.bind(enc, 0);
         bind(enc, 1, keys);
-        bind(enc, 2, scores);
+        scores.bind(enc, 2);
         scalar(enc, 3, &params);
-        element_dispatch(enc, params.keys);
+        enc.dispatch_thread_groups(
+            MTLSize::new(
+                u64::from(params.keys).div_ceil(ELEMENT_THREADS),
+                rows as u64,
+                1,
+            ),
+            MTLSize::new(ELEMENT_THREADS, 1, 1),
+        );
         Ok(())
     }
 
@@ -542,24 +604,8 @@ impl ChosenAttention {
         positions: usize,
         list: &PositionList,
     ) -> Result<(), InferenceError> {
-        let groups = positions / list.group;
-        let read = check_words("group scores", scores, groups)?;
-        let written = check_words("chosen positions", &list.buffer, list.length)?;
-        check_apart("group scores and chosen positions", read, written)?;
-        // The kernel adds smaller counts to positions in 32 bits.
-        count("twice the positions", positions.saturating_mul(2))?;
-        let params = ChooseParams {
-            groups: groups as u32,
-            keep: list.keep as u32,
-            group: list.group as u32,
-            tail: (positions % list.group) as u32,
-        };
-        enc.set_compute_pipeline_state(&self.choose);
-        bind(enc, 0, scores);
-        bind(enc, 1, &list.buffer);
-        scalar(enc, 2, &params);
-        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(GROUP_THREADS, 1, 1));
-        Ok(())
+        self.batch(list, 1, positions, (&list.buffer).into())?
+            .encode_choice(enc, scores.into())
     }
 
     /// Encode `softmax(scale * query . keys) * values` over the listed positions for every head.
@@ -580,6 +626,194 @@ impl ChosenAttention {
         list: &PositionList,
         buffers: AttentionBuffers<'_>,
     ) -> Result<(), InferenceError> {
+        self.batch(list, 1, history.positions, (&list.buffer).into())?
+            .encode_attention(
+                enc,
+                sizes,
+                history,
+                buffers.queries,
+                buffers.parts.into(),
+                buffers.output,
+            )
+    }
+
+    /// Work on consecutive queries whose last row sees `positions` history entries.
+    /// `earlier` holds one packed list of u32 positions per row except the last.
+    /// Only the last writes to `list`. A single query ignores `earlier`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid position counts, short storage or more than [`MAX_QUERIES`] rows.
+    pub fn batch<'a>(
+        &'a self,
+        list: &'a PositionList,
+        rows: usize,
+        positions: usize,
+        earlier: At<'a>,
+    ) -> Result<QueryBatch<'a>, InferenceError> {
+        if !(1..=MAX_QUERIES).contains(&rows) || (rows > 1 && rows > positions) {
+            return Err(invalid(format!("{rows} queries for {positions} positions")));
+        }
+        let first = count("positions", positions)? - (rows - 1) as u32;
+        let earlier = if rows == 1 {
+            (&list.buffer).into()
+        } else {
+            earlier
+        };
+        let previous = earlier.check("earlier lists", Some((rows - 1) * list.length), 4)?;
+        let last = check_words("chosen positions", &list.buffer, list.length)?;
+        check_apart("earlier and final lists", previous, last)?;
+        Ok(QueryBatch {
+            kernels: self,
+            list,
+            earlier,
+            lists: [previous, last],
+            rows,
+            positions,
+            first,
+        })
+    }
+}
+
+/// A group of consecutive queries. Use the same serial encoder for all its steps.
+#[derive(Clone, Copy)]
+pub struct QueryBatch<'a> {
+    kernels: &'a ChosenAttention,
+    list: &'a PositionList,
+    earlier: At<'a>,
+    lists: [crate::q4::Span<'a>; 2],
+    rows: usize,
+    positions: usize,
+    first: u32,
+}
+
+impl QueryBatch<'_> {
+    /// Normalize and rotate the heads of each query, writing consecutive f32 rows.
+    /// `layout.row_stride` separates queries and `layout.rows` must be one.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid sizes, overlapping output or more than [`MAX_PAIRS`] pairs in
+    /// the larger of two halves of the batch. The rotations are in query order.
+    pub fn encode_heads(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        norm: &HeadNorm,
+        input: At<'_>,
+        layout: HeadLayout,
+        rotations: &[[f32; 2]],
+        output: At<'_>,
+    ) -> Result<(), InferenceError> {
+        if layout.rows != 1 {
+            return Err(invalid("a query head needs a single row".into()));
+        }
+        let pipeline = if self.rows == 1 {
+            &self.kernels.heads
+        } else {
+            &self.kernels.query_rows
+        };
+        ChosenAttention::dispatch_heads(
+            enc,
+            pipeline,
+            4,
+            norm,
+            (input, layout, self.rows),
+            rotations,
+            output,
+        )
+    }
+
+    /// Score whole groups visible to each row. Rows that keep all groups write nothing.
+    /// The score stride is the number of whole groups visible to the last row.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a different stride, invalid sizes, misaligned queries or overlapping output.
+    pub fn encode_scores(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        queries: At<'_>,
+        heads: usize,
+        index: IndexKeys<'_>,
+        scale: f32,
+        scores: At<'_>,
+    ) -> Result<(), InferenceError> {
+        if index.count != self.positions / self.list.group {
+            return Err(invalid("wrong number of index keys".into()));
+        }
+        self.kernels.dispatch_scores(
+            enc,
+            queries,
+            index.keys,
+            scores,
+            self.rows,
+            IndexParams {
+                keys: index.count as u32,
+                first: self.first,
+                group: self.list.group as u32,
+                keep: self.list.keep as u32,
+                heads: count("index heads", heads)?,
+                width: count("index width", index.width)?,
+                scale,
+            },
+        )
+    }
+
+    /// Select the visible positions of each row in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a short or overlapping score range or too many positions.
+    pub fn encode_choice(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        scores: At<'_>,
+    ) -> Result<(), InferenceError> {
+        let list = self.list;
+        let groups = self.positions / list.group;
+        let read = scores.check("group scores", groups.checked_mul(self.rows), 4)?;
+        for written in self.lists {
+            check_apart("group scores and chosen positions", read, written)?;
+        }
+        // The kernel adds smaller counts to positions in 32 bits.
+        count("twice the positions", self.positions.saturating_mul(2))?;
+        let params = ChooseParams {
+            first: self.first,
+            keep: list.keep as u32,
+            group: list.group as u32,
+            last: (self.rows - 1) as u32,
+        };
+        enc.set_compute_pipeline_state(&self.kernels.choose);
+        scores.bind(enc, 0);
+        bind(enc, 1, &list.buffer);
+        scalar(enc, 2, &params);
+        self.earlier.bind(enc, 3);
+        enc.dispatch_thread_groups(
+            MTLSize::new(self.rows as u64, 1, 1),
+            MTLSize::new(GROUP_THREADS, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Attend to the lists chosen for this batch. Queries and outputs are packed rows.
+    /// Allow [`AttentionSizes::part_values`] f32 values per row for `parts`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a different history length, invalid sizes, misalignment or overlapping writes.
+    pub fn encode_attention(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        sizes: AttentionSizes,
+        history: History<'_>,
+        queries: At<'_>,
+        parts: At<'_>,
+        output: At<'_>,
+    ) -> Result<(), InferenceError> {
+        if self.positions != history.positions {
+            return Err(invalid("query and history lengths differ".into()));
+        }
+        let list = self.list;
         sizes.check()?;
         let AttentionSizes {
             heads,
@@ -587,12 +821,7 @@ impl ChosenAttention {
             width,
             scale,
         } = sizes;
-        let AttentionBuffers {
-            queries,
-            parts,
-            output,
-        } = buffers;
-        for (name, at) in [("queries", queries), ("output", output)] {
+        for (name, at) in [("queries", queries), ("output", output), ("parts", parts)] {
             if !at.offset.is_multiple_of(16) {
                 return Err(invalid(format!(
                     "attention {name}: {} is not a multiple of 16 bytes",
@@ -604,16 +833,19 @@ impl ChosenAttention {
             .positions
             .checked_mul(key_heads)
             .and_then(|heads| heads.checked_mul(width));
-        let bytes = self.format.bytes();
-        let values = elements("attention queries", heads, width, invalid)?;
+        let bytes = self.kernels.format.bytes();
+        let row = elements("attention queries", heads, width, invalid)?;
+        let values = elements("attention query rows", self.rows, row, invalid)?;
+        let [earlier, last] = self.lists;
         let reads = [
             At::from(history.keys).check("attention keys", stored, bytes)?,
             At::from(history.values).check("attention values", stored, bytes)?,
             queries.check("attention queries", Some(values), 4)?,
-            check_words("attention positions", &list.buffer, list.length)?,
+            earlier,
+            last,
         ];
         let room = sizes.values_of_parts(list.length)?;
-        let between = At::from(parts).check("attention parts", Some(room), 4)?;
+        let between = parts.check("attention parts", room.checked_mul(self.rows), 4)?;
         let written = output.check("attention output", Some(values), 4)?;
         check_apart("attention parts and output", between, written)?;
         for read in reads {
@@ -625,9 +857,11 @@ impl ChosenAttention {
         let length = history.positions.clamp(1, list.length);
         let (blocks, chunks) = (length.div_ceil(TASK_ENTRIES), sizes.chunks());
         let params = ChosenParams {
-            length: length as u32,
+            length: list.length as u32,
             blocks: blocks as u32,
-            stored: count("positions", history.positions)?,
+            first: self.first,
+            last: (self.rows - 1) as u32,
+            group: list.group as u32,
             key_heads: count("key heads", key_heads)?,
             heads_per_key: count("heads", heads / key_heads)?,
             chunks: count("tasks", chunks)?,
@@ -635,20 +869,21 @@ impl ChosenAttention {
             scale,
         };
         let threads = MTLSize::new(SIMD_LANES, 1, 1);
-        enc.set_compute_pipeline_state(&self.parts);
+        enc.set_compute_pipeline_state(&self.kernels.parts);
         queries.bind(enc, 0);
         bind(enc, 1, history.keys);
         bind(enc, 2, history.values);
         bind(enc, 3, &list.buffer);
-        bind(enc, 4, parts);
+        parts.bind(enc, 4);
+        self.earlier.bind(enc, 6);
         scalar(enc, 5, &params);
         let tasks = key_heads * chunks * blocks;
-        enc.dispatch_thread_groups(MTLSize::new(tasks as u64, 1, 1), threads);
-        enc.set_compute_pipeline_state(&self.join);
-        bind(enc, 0, parts);
+        enc.dispatch_thread_groups(MTLSize::new(tasks as u64, self.rows as u64, 1), threads);
+        enc.set_compute_pipeline_state(&self.kernels.join);
+        parts.bind(enc, 0);
         output.bind(enc, 1);
         scalar(enc, 2, &params);
-        enc.dispatch_thread_groups(MTLSize::new(heads as u64, 1, 1), threads);
+        enc.dispatch_thread_groups(MTLSize::new(heads as u64, self.rows as u64, 1), threads);
         Ok(())
     }
 }

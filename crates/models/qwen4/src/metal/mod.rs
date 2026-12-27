@@ -7,7 +7,7 @@
 //! The rows of the n-gram table are looked up on the CPU before the token is submitted. The other
 //! weights come from a [`MetalWeights`].
 
-mod context;
+mod checkpoint;
 mod kernels;
 mod linear_attention;
 mod moe;
@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::attention::{MAX_HEAD_WIDTH, MAX_PAIRS};
+use lattice_metal_runtime::context::{self, Context, floats};
 use lattice_metal_runtime::q4::{Q4_BLOCK_BYTES, Q4_BLOCK_WEIGHTS, Q4Matrix};
 use lattice_weights::q4_weights::dequantize_row_q4_0;
 use metal::{Buffer, ComputeCommandEncoderRef, Device};
@@ -32,7 +33,6 @@ pub use lattice_metal_runtime::attention::HistoryFormat;
 
 pub use self::weights::MetalWeights;
 
-use self::context::{Context, floats, invalid, read, write_at};
 use self::kernels::{Kernels, MAX_LINEAR_WIDTH};
 use self::linear_attention::{LinearAttention, LinearState};
 use self::moe::Moe;
@@ -44,6 +44,10 @@ use self::weights::{Loader, Projection};
 use crate::config::{MixerKind, Qwen4TextConfig};
 use crate::cpu::{DecoderStep, LayerChoices, NgramRows, StepInput, check_token};
 use crate::tensors::DECODER;
+
+fn invalid(message: String) -> InferenceError {
+    InferenceError::InvalidInput(message)
+}
 
 /// What a token is run for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,7 +164,10 @@ pub struct Sequence {
     /// The turns of the first token of the open group.
     group_turns: Vec<[f32; 2]>,
     scores: Buffer,
-    layers: Vec<LayerState>,
+    layers: Box<[LayerState]>,
+    saved: Option<Box<checkpoint::Checkpoint>>,
+    /// Room for the tails of a saved position, from the first save on.
+    spare: Box<[Buffer]>,
 }
 
 impl Sequence {
@@ -169,8 +176,9 @@ impl Sequence {
         self.tokens
     }
 
-    /// Start over with an empty sequence.
+    /// Start over with an empty sequence, discarding any saved position.
     pub fn reset(&mut self) {
+        self.saved = None;
         self.tokens = 0;
         self.failed = false;
         self.before.clear();
@@ -333,6 +341,8 @@ impl Decoder {
             group_turns: Vec::new(),
             scores: floats(device, "group scores", &[groups])?,
             layers: self.layers.iter().map(layer).collect::<Result<_, _>>()?,
+            saved: None,
+            spare: Box::default(),
         };
         sequence.reset();
         Ok(sequence)
@@ -372,15 +382,15 @@ impl Decoder {
         sequence: &mut Sequence,
         inputs: &[StepInput],
     ) -> Result<DecoderStep, InferenceError> {
-        if inputs.is_empty() {
-            return Err(invalid("a prompt needs at least one token".into()));
-        }
         self.check(sequence, inputs)?;
         self.run_prompt(sequence, inputs)
     }
 
-    /// Refuse tokens that the sequence cannot take.
+    /// Refuse tokens that the sequence cannot take, or none at all.
     fn check(&self, sequence: &Sequence, inputs: &[StepInput]) -> Result<(), InferenceError> {
+        if inputs.is_empty() {
+            return Err(invalid("a prompt needs at least one token".into()));
+        }
         if !Arc::ptr_eq(&self.identity, &sequence.decoder) {
             return Err(invalid("the sequence belongs to another decoder".into()));
         }

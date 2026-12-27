@@ -1,11 +1,11 @@
 //! The parallel residual streams and the gates that mix them.
 
 use lattice_inference_core::InferenceError;
+use lattice_metal_runtime::context::floats;
 use lattice_metal_runtime::norm::GroupNorm;
 use metal::{Buffer, Device};
 
 use super::Pass;
-use super::context::floats;
 use super::kernels::Rows;
 use super::weights::{Loader, Projection};
 use crate::config::Qwen4TextConfig;

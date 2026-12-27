@@ -89,8 +89,14 @@ fn standalone_and_expert_crossovers() {
             .map(|g| (g.vectors, g.tile))
     };
     let expert = |m| GemmGroup::expert(m).unwrap().map(|g| (g.vectors, g.tile));
-    assert_eq!(standalone(32, 63), None, "single at 63");
-    assert_eq!(standalone(32, 64), Some((64, 8)), "grouped at 64");
+    assert_eq!(standalone(255, 63), None, "few rows, single at 63");
+    assert_eq!(standalone(255, 64), Some((64, 8)), "few rows, 64");
+    assert_eq!(standalone(256, 23), None, "256 rows, single at 23");
+    assert_eq!(standalone(256, 24), Some((24, 8)), "256 rows, 24");
+    assert_eq!(standalone(512, 7), None, "512 rows, single at 7");
+    assert_eq!(standalone(512, 8), Some((8, 8)), "512 rows, 8");
+    assert_eq!(standalone(8192, 16), Some((16, 8)), "B8 at 16");
+    assert_eq!(standalone(8192, 17), Some((17, 32)), "B32 at 17");
     assert_eq!(standalone(192, 128), Some((128, 8)), "24 groups");
     assert_eq!(standalone(129, 129), Some((129, 32)), "25 groups");
     assert_eq!(expert(2), None, "expert GEMV at 2");
@@ -106,11 +112,30 @@ fn standalone_and_expert_crossovers() {
         assert_eq!(expert(m), choice, "expert at {m}");
         // The last row count that still fits in 24 wide blocks.
         let last = 32 * (24 / m.div_ceil(32));
-        for n in [1, 32, 33, last.max(1), last + 1, 512, 513, 2048] {
-            let b = if n <= last { 8 } else { 32 };
+        for n in [
+            1,
+            32,
+            33,
+            255,
+            256,
+            511,
+            last.max(1),
+            last + 1,
+            512,
+            513,
+            2048,
+        ] {
+            let b = if m <= 16 || n <= last { 8 } else { 32 };
+            let from = if n < 256 {
+                64
+            } else if n < 512 {
+                24
+            } else {
+                8
+            };
             assert_eq!(
                 standalone(n, m),
-                (m >= 64).then_some((m, b)),
+                (m >= from).then_some((m, b)),
                 "standalone {n} by {m}"
             );
         }
@@ -281,6 +306,10 @@ fn q4_products_match_single_vectors_and_cpu() {
         [63, 17, 32],
         [64, 384, 32],
         [129, 129, 64],
+        [8, 512, 32],
+        [17, 512, 64],
+        [24, 256, 64],
+        [63, 513, 32],
     ] {
         let mut packed = vec![0xffu8; 4];
         let mut weights = Vec::with_capacity(n * k);
@@ -345,6 +374,10 @@ fn bf16_products_match_single_vectors_and_cpu() {
         [63, 17, 31],
         [64, 384, 31],
         [129, 129, 63],
+        [8, 512, 31],
+        [17, 512, 63],
+        [24, 256, 65],
+        [63, 513, 33],
     ] {
         let mut weights = random.grid(n * k, 1.0 / 128.0);
         if k == 1 {

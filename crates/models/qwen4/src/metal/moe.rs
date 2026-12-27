@@ -9,7 +9,7 @@ use lattice_metal_runtime::q4::q4_matrix_bytes;
 use metal::Device;
 
 use super::Pass;
-use super::context::invalid;
+use super::invalid;
 use super::weights::Loader;
 use crate::config::Qwen4TextConfig;
 

@@ -4,6 +4,7 @@ use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix}
 use lattice_inference_core::InferenceError;
 use lattice_weights::TensorSource;
 
+use super::adapter::{LoraAdapter, Update};
 use super::ops::{Linear, RmsNorm};
 use crate::config::Qwen4TextConfig;
 
@@ -12,6 +13,7 @@ pub(super) struct Loader<'a> {
     /// How the matrices are held. Vectors are always 32-bit floats.
     store: CpuWeightStore,
     pub(super) norm_epsilon: f32,
+    pub(super) adapter: Option<&'a LoraAdapter<'a>>,
 }
 
 fn checked<T>(
@@ -39,6 +41,7 @@ impl<'a> Loader<'a> {
             source,
             store,
             norm_epsilon: config.rms_norm_eps as f32,
+            adapter: None,
         }
     }
 
@@ -63,6 +66,10 @@ impl<'a> Loader<'a> {
         Ok(WeightMatrix::F32(self.values(name, shape)?))
     }
 
+    pub(super) fn update(&self, name: &str) -> Update {
+        self.adapter.map(|a| a.update(name)).unwrap_or_default()
+    }
+
     pub(super) fn linear(
         &mut self,
         name: &str,
@@ -70,7 +77,9 @@ impl<'a> Loader<'a> {
         inputs: usize,
     ) -> Result<Linear, InferenceError> {
         let weight = self.matrix(name, &[outputs, inputs])?;
-        Ok(Linear::new(weight, outputs, inputs))
+        let mut linear = Linear::new(weight, outputs, inputs);
+        linear.update = self.update(name);
+        Ok(linear)
     }
 
     /// A norm of `width` values that treats every `group` of them on its own.
