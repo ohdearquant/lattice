@@ -1,0 +1,137 @@
+//! Matrices of plain floats, multiplied on the GPU where they lie.
+//!
+//! A model keeps some small matrices out of the 4-bit format. Their BF16 values are read from the
+//! checkpoint as they are stored. The kernel is [`msl::GEMV_DENSE`](crate::msl::GEMV_DENSE).
+
+use lattice_inference_core::InferenceError;
+use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
+
+use crate::q4::{check_apart, check_lanes, invalid};
+use crate::{At, SIMD_LANES, elements, scalar, simd_pipeline};
+
+/// How the values of a [`DenseMatrix`] are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseFormat {
+    /// 32-bit floats.
+    F32,
+    /// The upper halves of 32-bit floats.
+    Bf16,
+}
+
+impl DenseFormat {
+    fn bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+        }
+    }
+}
+
+/// A matrix of plain floats inside a buffer. Rows are packed without padding.
+#[derive(Debug, Clone)]
+pub struct DenseMatrix {
+    buffer: Buffer,
+    offset: u64,
+    rows: usize,
+    columns: usize,
+    format: DenseFormat,
+}
+
+impl DenseMatrix {
+    /// The matrix whose first value starts `offset` bytes into `buffer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a side is zero or too large, if `offset` is not a multiple of 4, or if
+    /// the matrix does not lie in the buffer.
+    pub fn new(
+        buffer: &Buffer,
+        offset: u64,
+        [rows, columns]: [usize; 2],
+        format: DenseFormat,
+    ) -> Result<Self, InferenceError> {
+        let values = elements("dense matrix", rows, columns, invalid)?;
+        if values == 0 {
+            return Err(invalid(format!(
+                "a dense matrix of {rows} by {columns} is empty"
+            )));
+        }
+        check_lanes("dense matrix", columns)?;
+        At { buffer, offset }.check("dense matrix", Some(values), format.bytes())?;
+        Ok(Self {
+            buffer: buffer.clone(),
+            offset,
+            rows,
+            columns,
+            format,
+        })
+    }
+}
+
+/// Multiplies a matrix of plain floats with one vector.
+pub struct GemvDense {
+    f32: ComputePipelineState,
+    bf16: ComputePipelineState,
+}
+
+impl GemvDense {
+    /// Build the kernels from a library that contains
+    /// [`msl::GEMV_DENSE`](crate::msl::GEMV_DENSE).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the library lacks a kernel or the device cannot run it.
+    pub fn new(
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        let pipeline = |name| simd_pipeline(device, library, name, SIMD_LANES, runtime);
+        Ok(Self {
+            f32: pipeline("gemv_dense_f32")?,
+            bf16: pipeline("gemv_dense_bf16")?,
+        })
+    }
+
+    /// Encode `output = matrix * input`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, encoding nothing, if a vector does not lie in its buffer or if the output
+    /// overlaps the input or the matrix.
+    pub fn encode<'a>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        matrix: &DenseMatrix,
+        input: impl Into<At<'a>>,
+        output: impl Into<At<'a>>,
+    ) -> Result<(), InferenceError> {
+        let (input, output) = (input.into(), output.into());
+        let weights = At {
+            buffer: &matrix.buffer,
+            offset: matrix.offset,
+        };
+        let values = Some(matrix.rows * matrix.columns);
+        let stored = weights.check("dense matrix", values, matrix.format.bytes())?;
+        let read = input.check("dense product input", Some(matrix.columns), 4)?;
+        let written = output.check("dense product output", Some(matrix.rows), 4)?;
+        check_apart("dense product input and output", read, written)?;
+        check_apart("dense matrix and product", stored, written)?;
+        enc.set_compute_pipeline_state(match matrix.format {
+            DenseFormat::F32 => &self.f32,
+            DenseFormat::Bf16 => &self.bf16,
+        });
+        input.bind(enc, 0);
+        weights.bind(enc, 1);
+        output.bind(enc, 2);
+        scalar(enc, 3, &(matrix.columns as u32));
+        enc.dispatch_thread_groups(
+            MTLSize::new(matrix.rows as u64, 1, 1),
+            MTLSize::new(SIMD_LANES, 1, 1),
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

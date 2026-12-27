@@ -536,6 +536,11 @@ fn sizes_that_do_not_fit_are_refused() {
     assert!(HeadNorm::new(&w8, 9, 1e-6).is_err());
     assert!(HeadNorm::new(&w8, 0, 1e-6).is_err());
     assert!(HeadNorm::new(&w8, 1 << 62, 1e-6).is_err());
+    let too_long = |width| {
+        let error = HeadNorm::new(&w8, width, 1e-6).unwrap_err().to_string();
+        error.contains("more than 4294967264")
+    };
+    assert_eq!([4_294_967_264, 4_294_967_265].map(too_long), [false, true]);
     let most = u32::MAX as usize;
     assert_eq!(HeadLayout::row(2, most - 8).values(8), Some(most));
     assert_eq!(HeadLayout::row(2, most - 7).values(8), None);
