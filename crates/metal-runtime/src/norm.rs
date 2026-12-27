@@ -90,11 +90,33 @@ impl GroupNormKernel {
         input: impl Into<At<'a>>,
         output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
+        self.encode_rows(enc, norm, 1, input, output)
+    }
+
+    /// Apply the same scale to each of several consecutive inputs.
+    /// The input and output each hold `count` consecutive rows. The weights have one row.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an empty or oversized batch, a short range, or an output overlapping
+    /// an input or the weights before encoding anything.
+    pub fn encode_rows<'a>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        norm: &GroupNorm,
+        count: usize,
+        input: impl Into<At<'a>>,
+        output: impl Into<At<'a>>,
+    ) -> Result<(), InferenceError> {
         let (input, output) = (input.into(), output.into());
-        let values = norm.groups * norm.params.width as usize;
+        let width = norm.groups * norm.params.width as usize;
+        let values = elements("group norm rows", count, width, invalid)?;
+        if values == 0 {
+            return Err(invalid("empty group norm batch".into()));
+        }
         let read = input.check("group norm input", Some(values), 4)?;
         let written = output.check("group norm output", Some(values), 4)?;
-        let weight = check_words("group norm", &norm.weight, values)?;
+        let weight = check_words("group norm", &norm.weight, width)?;
         for read in [read, weight] {
             check_apart("normalized groups and an input", read, written)?;
         }
@@ -104,7 +126,7 @@ impl GroupNormKernel {
         output.bind(enc, 2);
         scalar(enc, 3, &norm.params);
         enc.dispatch_thread_groups(
-            MTLSize::new(norm.groups as u64, 1, 1),
+            MTLSize::new(norm.groups as u64, count as u64, 1),
             MTLSize::new(THREADS, 1, 1),
         );
         Ok(())

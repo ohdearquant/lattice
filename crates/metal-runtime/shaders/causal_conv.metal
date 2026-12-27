@@ -11,6 +11,7 @@ struct CausalConvParams {
     uint cursor;    // row of the oldest one, which the new input replaces
     uint held;      // rows the sequence has written
     uint silu;
+    uint count;
 };
 
 // output[n] = sum over the taps of weights[n][tap] * the input (taps - 1 - tap) * dilation tokens
@@ -27,15 +28,24 @@ kernel void causal_conv(
     if (n >= p.channels) { return; }
     device const float* taps = weights + ulong(n) * p.taps;
     const uint last = p.taps - 1u;
-    float sum = 0.0f;
-    for (uint tap = 0u; tap < last; tap++) {
-        const uint back = (last - tap) * p.dilation;
-        if (back > p.held) { continue; }
-        const uint row = p.cursor >= back ? p.cursor - back : p.cursor + (p.rows - back);
-        sum = fma(taps[tap], kept[ulong(row) * p.channels + n], sum);
+    uint cursor = p.cursor, held = p.held;
+    // One thread owns this channel of the entire ring, even across a wrap.
+    for (uint i = 0u; i < p.count; ++i) {
+        float sum = 0.0f;
+        for (uint tap = 0u; tap < last; tap++) {
+            const uint back = (last - tap) * p.dilation;
+            if (back > held) { continue; }
+            const uint row = cursor >= back ? cursor - back : cursor + (p.rows - back);
+            sum = fma(taps[tap], kept[ulong(row) * p.channels + n], sum);
+        }
+        const uint at = i * p.channels + n;
+        const float newest = input[at];
+        sum = fma(taps[last], newest, sum);
+        if (p.rows != 0u) {
+            kept[ulong(cursor) * p.channels + n] = newest;
+            if (++cursor == p.rows) { cursor = 0u; }
+            if (held < p.rows) { ++held; }
+        }
+        output[at] = p.silu != 0u ? sum / (1.0f + exp(-sum)) : sum;
     }
-    const float newest = input[n];
-    sum = fma(taps[last], newest, sum);
-    if (p.rows != 0u) { kept[ulong(p.cursor) * p.channels + n] = newest; }
-    output[n] = p.silu != 0u ? sum / (1.0f + exp(-sum)) : sum;
 }

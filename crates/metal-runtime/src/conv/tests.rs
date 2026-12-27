@@ -128,8 +128,91 @@ fn sizes_that_do_not_fit_are_refused() {
         check("weights kept", false, at(&o8, 0), &f8, at(&o8, 8));
         check("output in weights", false, at(&o8, 0), &w8, at(&f8, 20));
         check("output after weights", true, at(&o8, 0), &w8, at(&f8, 24));
+        for (name, expected, kept) in [
+            ("two rows", true, &w8),
+            ("two rows, weights kept", false, &f8),
+        ] {
+            let (input, output) = (at(&o8, 0), at(&o8, 16));
+            let result = kernel.encode_rows(enc, &conv, 0, 2, input, kept, output);
+            results.push((name, expected, result.is_ok()));
+        }
     });
     for (name, expected, result) in results {
         assert_eq!(result, expected, "{name}");
+    }
+}
+
+#[test]
+fn a_group_wraps_the_filter_like_its_steps() {
+    use crate::testing::bits;
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::CAUSAL_CONV) else {
+        return;
+    };
+    let kernel = kernel(&gpu);
+    let mut random = Random(326);
+    let channels = 257;
+    for (taps, dilation) in [(4, 1), (3, 3), (1, 1)] {
+        let weights = gpu.buffer(&random.grid(channels * taps, 1.0 / 64.0));
+        let conv = CausalConv::new(
+            &weights,
+            ConvSizes {
+                channels,
+                taps,
+                dilation,
+            },
+            ConvActivation::Silu,
+        )
+        .unwrap();
+        let ring = || gpu.buffer(&vec![f32::NAN; conv.kept_values() + 1]);
+        let (a, b) = (ring(), ring());
+        let values = 23 * channels;
+        let all = gpu.buffer(&random.grid(values, 1.0 / 32.0));
+        let short = gpu.buffer(&vec![0f32; values - 1]);
+        let single = gpu.buffer(&vec![7f32; values + 1]);
+        let grouped = gpu.buffer(&vec![7f32; values + 1]);
+        // A panic inside `run` would drop an open encoder, which ends the process without a message.
+        let (mut too_large, mut refused) = (None, Vec::new());
+        gpu.run(|enc| {
+            let large = u32::MAX as usize / channels + 1;
+            too_large = kernel
+                .encode_rows(enc, &conv, 0, large, &all, &b, &grouped)
+                .err();
+            for (n, input, output) in [
+                (0, &all, &grouped),
+                (usize::MAX, &all, &grouped),
+                (23, &short, &grouped),
+                (23, &all, &short),
+                (23, &all, &all),
+            ] {
+                let result = kernel.encode_rows(enc, &conv, 0, n, input, &b, output);
+                refused.push(result.is_err());
+            }
+            for row in 0..23 {
+                let at = |buffer| At {
+                    buffer,
+                    offset: (4 * row * channels) as u64,
+                };
+                kernel
+                    .encode(enc, &conv, row, at(&all), &a, at(&single))
+                    .unwrap();
+            }
+            for (start, n) in [(0, 3), (3, 17), (20, 3)] {
+                let at = |buffer| At {
+                    buffer,
+                    offset: (4 * start * channels) as u64,
+                };
+                kernel
+                    .encode_rows(enc, &conv, start, n, at(&all), &b, at(&grouped))
+                    .unwrap();
+            }
+        });
+        let error = too_large.unwrap().to_string();
+        assert!(error.contains("exceeds u32 indexing"), "{error}");
+        assert_eq!(refused, [true; 5]);
+        assert!(floats(&single).iter().all(|x| x.is_finite()));
+        assert_eq!(bits(&floats(&single)), bits(&floats(&grouped)));
+        assert_eq!(bits(&floats(&a)), bits(&floats(&b)));
+        assert_eq!(floats(&grouped)[values], 7.0);
     }
 }

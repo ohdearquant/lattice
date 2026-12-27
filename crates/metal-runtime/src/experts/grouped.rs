@@ -97,10 +97,40 @@ pub struct ExpertBatch {
     contributions: Buffer,
 }
 
+#[derive(Clone, Copy)]
+struct Weights<'a> {
+    bank: &'a ExpertBank,
+    router: &'a DenseMatrix,
+    routed: Option<&'a ExpertLayer>,
+}
+
+impl<'a> From<&'a ExpertLayer> for Weights<'a> {
+    fn from(layer: &'a ExpertLayer) -> Self {
+        Self {
+            bank: &layer.bank,
+            router: &layer.router,
+            routed: Some(layer),
+        }
+    }
+}
+
+impl<'a> From<&'a GatedExpert> for Weights<'a> {
+    fn from(shared: &'a GatedExpert) -> Self {
+        Self {
+            bank: &shared.bank,
+            router: &shared.gate,
+            routed: None,
+        }
+    }
+}
+
 impl Shape {
-    fn new(layer: &ExpertLayer, vectors: usize) -> Result<Self, InferenceError> {
-        let bank = &layer.bank;
-        let (experts, chosen) = (layer.params.experts, layer.params.chosen);
+    fn new<'a>(layer: impl Into<Weights<'a>>, vectors: usize) -> Result<Self, InferenceError> {
+        let layer = layer.into();
+        let bank = layer.bank;
+        let (experts, chosen) = layer
+            .routed
+            .map_or((1, 1), |r| (r.params.experts, r.params.chosen));
         let bad = || {
             invalid(format!(
                 "unsupported expert batch {vectors} rows, {chosen} of {experts} experts, {} by {}",
@@ -150,29 +180,86 @@ impl ExpertBatch {
         capacity: usize,
     ) -> Result<Self, InferenceError> {
         let p = Shape::new(layer, capacity)?;
+        Self::allocate(device, p, None)
+    }
+
+    /// Keep a second set of choices and indirect grids for a later, serialized layer.
+    /// The ballot, index and product buffers have a single writer across the whole set.
+    /// Use the same device and serialize the batches. With a gate, size the routing
+    /// record for one shared expert. Otherwise keep the current routing geometry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the gate cannot use the shared storage or allocation fails.
+    pub fn next_layer(
+        &self,
+        device: &Device,
+        gate: Option<&GatedExpert>,
+    ) -> Result<Self, InferenceError> {
+        let limit = self.limit;
+        let p = match gate {
+            Some(gate) => Shape::new(gate, limit.vectors as usize)?,
+            None => limit,
+        };
+        if p.stripe > limit.stripe {
+            return Err(invalid("shared expert needs a wider product buffer".into()));
+        }
+        Self::allocate(device, p, Some(self))
+    }
+
+    fn allocate(device: &Device, p: Shape, reuse: Option<&Self>) -> Result<Self, InferenceError> {
         let policy = crate::BufferPolicy {
             zero_length: crate::ZeroLengthPolicy::Exact,
             invalid,
             runtime: InferenceError::Inference,
         };
-        let allocate = |label, n| crate::allocate(device, n, label, policy);
+        let storage = |label, n, source: fn(&Self) -> &Buffer| match reuse {
+            Some(previous) => Ok(source(previous).clone()),
+            None => crate::allocate(device, n, label, policy),
+        };
         let ranks = (p.vectors * p.chosen) as usize;
         Ok(Self {
             limit: p,
             active: 0,
             routes: words(device, "grouped routes", &vec![0; p.route_words()])?,
             tables: Tables {
-                masks: allocate("expert ballots", p.mask_words())?,
+                masks: storage("expert ballots", p.mask_words(), |a| &a.tables.masks)?,
                 work: words(device, "expert grids and tasks", &[u32::MAX; WORK_WORDS])?,
-                index: allocate("input ranks", ranks.div_ceil(2))?,
+                index: storage("input ranks", ranks.div_ceil(2), |a| &a.tables.index)?,
             },
-            contributions: allocate("expert contributions", ranks * p.stripe as usize)?,
+            contributions: storage("expert contributions", ranks * p.stripe as usize, |a| {
+                &a.contributions
+            })?,
         })
     }
 
     /// Number of f32 values needed in `ExpertVectors::inner` at capacity.
     pub fn inner_values(&self) -> usize {
         self.limit.inner()
+    }
+
+    /// Check every encoded row after completion, without allocating a vector per token.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a missing or invalid table, a different row count or an unavailable expert.
+    pub fn check_rows(&self, expected: usize) -> Result<(), InferenceError> {
+        if expected == 0 || self.active != expected || route_words(&self.tables.work, 0, 4)[3] != 0
+        {
+            return Err(invalid(format!("invalid expert table for {expected} rows")));
+        }
+        let k = self.limit.chosen as usize;
+        let stride = 3 * k + 1;
+        let words = route_words(&self.routes, 0, expected * stride);
+        for (i, row) in words.chunks_exact(stride).enumerate() {
+            if row[3 * k] != 0
+                || row[2 * k..3 * k].contains(&NO_SLOT)
+                || row[..k].iter().any(|&id| id >= self.limit.experts)
+            {
+                return Err(invalid(format!("unavailable expert in row {i}")));
+            }
+        }
+        Ok(())
     }
 
     /// Read one row in rank order after the command has completed successfully.
@@ -203,12 +290,13 @@ impl ExpertBatch {
 impl GroupedExperts {
     fn step<'a>(
         &'a self,
-        layer: &'a ExpertLayer,
+        layer: impl Into<Weights<'a>>,
         batch: &'a ExpertBatch,
         vectors: ExpertVectors<'a>,
         output: ExpertOutput,
         count: usize,
     ) -> Result<Step<'a>, InferenceError> {
+        let layer = layer.into();
         let p = Shape::new(layer, count)?;
         let limit = batch.limit;
         if p.vectors > limit.vectors
@@ -219,8 +307,8 @@ impl GroupedExperts {
         {
             return Err(invalid("workspace does not fit this expert batch".into()));
         }
-        let bank = &layer.bank;
-        vectors.check_buffers(bank, &layer.router, count, p.inner())?;
+        let bank = layer.bank;
+        vectors.check_buffers(bank, layer.router, count, p.inner())?;
         let tile = GemmGroup::router(p.experts as usize, count)?;
         Ok(Step {
             kernels: self,
@@ -247,6 +335,8 @@ pub struct GroupedExperts {
     single: GemvDense,
     product: GemmBf16,
     route: ComputePipelineState,
+    gate: ComputePipelineState,
+    zero_slot: Buffer,
     group: Grouping,
     first: [ComputePipelineState; 3],
     down: [ComputePipelineState; 3],
@@ -271,6 +361,8 @@ impl GroupedExperts {
             single: GemvDense::new(device, library, runtime)?,
             product: GemmBf16::new(device, library, runtime)?,
             route: make_pipeline(device, library, "expert_route", ROUTE_THREADS, runtime)?,
+            gate: make_pipeline(device, library, "expert_gate", 1, runtime)?,
+            zero_slot: words(device, "shared expert slot", &[0])?,
             group: Grouping::new(device, library, runtime)?,
             first: [
                 pipeline("expert_first_1")?,
@@ -306,21 +398,36 @@ impl GroupedExperts {
     ) -> Result<(), InferenceError> {
         batch.active = 0;
         let step = self.step(layer, batch, vectors, output, count)?;
-        step.scores(enc)?;
-        step.select(enc);
-        let (p, t, r) = (step.p, &batch.tables, &batch.routes);
-        self.group.ballots(enc, p, r, t);
-        self.group.jobs(enc, p, t);
-        self.group.indices(enc, p, r, t);
-        for tier in 0..3 {
-            step.first(enc, tier);
-        }
-        for start in (0..layer.bank.hidden).step_by(p.stripe as usize) {
-            for tier in 0..3 {
-                step.down(enc, tier, start);
-            }
-            step.reduce(enc, start);
-        }
+        step.encode(enc)?;
+        batch.active = count;
+        Ok(())
+    }
+
+    /// One always-on expert with a sigmoid gate, over the same row layout.
+    /// Feed it the gate record from [`ExpertBatch::next_layer`]. The gate scores
+    /// occupy the start of `inner` until selection. This replaces the output.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unsupported shape, mismatched record, short buffer, write to weights
+    /// or overlapping vectors before encoding anything.
+    pub fn encode_gated(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        gate: &GatedExpert,
+        batch: &mut ExpertBatch,
+        vectors: ExpertVectors<'_>,
+        count: usize,
+    ) -> Result<(), InferenceError> {
+        batch.active = 0;
+        let step = self.step(gate, batch, vectors, ExpertOutput::Replace, count)?;
+        let values = count * gate.bank.hidden as usize;
+        check_apart(
+            "shared expert input and output",
+            check_words("shared input", step.vectors.input, values)?,
+            check_words("shared output", step.vectors.output, values)?,
+        )?;
+        step.encode(enc)?;
         batch.active = count;
         Ok(())
     }
@@ -328,7 +435,7 @@ impl GroupedExperts {
 
 struct Step<'a> {
     kernels: &'a GroupedExperts,
-    layer: &'a ExpertLayer,
+    layer: Weights<'a>,
     batch: &'a ExpertBatch,
     vectors: ExpertVectors<'a>,
     p: Shape,
@@ -337,13 +444,33 @@ struct Step<'a> {
 }
 
 impl Step<'_> {
+    fn encode(&self, enc: &ComputeCommandEncoderRef) -> Result<(), InferenceError> {
+        self.scores(enc)?;
+        self.select(enc);
+        let (p, t, r) = (self.p, &self.batch.tables, &self.batch.routes);
+        let group = &self.kernels.group;
+        group.ballots(enc, p, r, t);
+        group.jobs(enc, p, t);
+        group.indices(enc, p, r, t);
+        for tier in 0..3 {
+            self.first(enc, tier);
+        }
+        for start in (0..self.layer.bank.hidden).step_by(p.stripe as usize) {
+            for tier in 0..3 {
+                self.down(enc, tier, start);
+            }
+            self.reduce(enc, start);
+        }
+        Ok(())
+    }
+
     fn scores(&self, enc: &ComputeCommandEncoderRef) -> Result<(), InferenceError> {
         let Some(tile) = self.tile else {
             return self.single_scores(enc);
         };
         self.kernels.product.encode(
             enc,
-            &self.layer.router,
+            self.layer.router,
             self.vectors.input,
             self.vectors.inner,
             tile,
@@ -362,16 +489,26 @@ impl Step<'_> {
             };
             self.kernels
                 .single
-                .encode(enc, &self.layer.router, input, scores)?;
+                .encode(enc, self.layer.router, input, scores)?;
         }
         Ok(())
     }
 
     fn select(&self, enc: &ComputeCommandEncoderRef) {
+        let Some(layer) = self.layer.routed else {
+            enc.set_compute_pipeline_state(&self.kernels.gate);
+            bind(enc, 0, self.vectors.inner);
+            bind(enc, 1, &self.batch.routes);
+            enc.dispatch_thread_groups(
+                MTLSize::new(self.p.vectors.into(), 1, 1),
+                MTLSize::new(1, 1, 1),
+            );
+            return;
+        };
         rank_rows(
             enc,
             &self.kernels.route,
-            self.layer,
+            layer,
             self.vectors.inner,
             &self.batch.routes,
             self.p.vectors,
@@ -395,7 +532,7 @@ impl Step<'_> {
     }
 
     fn dispatch(&self, enc: &ComputeCommandEncoderRef, tier: usize, start: Option<u32>) {
-        let (bank, t) = (&self.layer.bank, &self.batch.tables);
+        let (bank, t) = (self.layer.bank, &self.batch.tables);
         let (stage, pipeline, input, matrix, dest) = if start.is_some() {
             (
                 3,
@@ -417,7 +554,11 @@ impl Step<'_> {
         bind(enc, 0, input);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
         enc.set_buffer(2, Some(&bank.up.buffer), bank.up.offset);
-        bind(enc, 3, &self.layer.slots);
+        let slots = self
+            .layer
+            .routed
+            .map_or(&self.kernels.zero_slot, |layer| &layer.slots);
+        bind(enc, 3, slots);
         bind(enc, 4, &t.work);
         bind(enc, 5, &t.index);
         bind(enc, 6, dest);
