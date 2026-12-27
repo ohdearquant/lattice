@@ -116,6 +116,11 @@ if [ -z "$FLAG" ]; then
 fi
 publish_crate lattice-grammar
 publish_crate lattice-weights
+# lattice-metal-runtime's tests depend on the lattice-weights release just uploaded.
+if [ -z "$FLAG" ]; then
+    echo "Waiting for crates.io indexing..."
+    sleep 30
+fi
 publish_crate lattice-metal-runtime
 publish_crate lattice-model-io
 
