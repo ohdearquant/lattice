@@ -845,6 +845,7 @@ mod inner {
     use lora::MetalLoraAdapter;
     pub use lora::{LoraLayerData, blend_lora_layer_data};
     use metal::*;
+    #[cfg(not(test))]
     use pipelines::build_pipelines;
     use prefix_cache::MetalCrossTurnPrefixCache;
     pub(crate) use prefix_cache::MetalGdnCheckpoint;
@@ -868,6 +869,8 @@ mod inner {
         MetalVerifyOutput, MtpQ4LoadResult,
     };
     use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    use tests::prefix_pipelines::for_upload as build_pipelines;
 
     // ---------------------------------------------------------------------------
     // MSL Compute Shaders
@@ -1085,6 +1088,7 @@ mod inner {
     const SELF_SPEC_MAX_DRAFT: usize = 4;
 
     /// Compiled MSL pipeline state objects.
+    #[cfg_attr(test, derive(Clone))]
     pub(crate) struct MetalQwen35Pipelines {
         gemv_decode: ComputePipelineState,
         gemv_q8: ComputePipelineState,
