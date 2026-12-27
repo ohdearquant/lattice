@@ -15,7 +15,8 @@ fn a_product_matches_the_reference_in_both_formats() {
     };
     let kernels = kernels(&gpu);
     let random = &mut Random(21);
-    for (rows, columns) in [(4, 8192), (32, 2048), (5, 33), (3, 7), (1, 1)] {
+    let sizes = [(4, 8192), (32, 2048), (2, 1030), (5, 33), (3, 7), (1, 1)];
+    for (rows, columns) in sizes {
         // BF16 holds these values exactly.
         let weights = random.grid(rows * columns, 1.0 / 256.0);
         let x = random.grid(columns, 1.0 / 32.0);
