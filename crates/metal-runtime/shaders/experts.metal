@@ -86,22 +86,14 @@ kernel void expert_route(
     route[3u * p.chosen] = missing;
 }
 
-// The route of an expert that always runs: id and slot 0, weighted by sigmoid(gate . x).
-// Dispatch: threadgroups=(1, 1, 1), threads=(32, 1, 1).
+// The route of an expert that always runs: id and slot 0, weighted by the sigmoid of its score.
+// Dispatch: threadgroups=(1, 1, 1), threads=(1, 1, 1).
 kernel void expert_gate(
-    device const float*  x       [[buffer(0)]],
-    device const float*  gate    [[buffer(1)]],
-    device uint*         route   [[buffer(2)]],
-    constant uint&       hidden  [[buffer(3)]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint lanes [[threads_per_simdgroup]])
+    device const float*  score  [[buffer(0)]],
+    device uint*         route  [[buffer(1)]])
 {
-    float sum = 0.0f;
-    for (uint i = lane; i < hidden; i += lanes) { sum = fma(x[i], gate[i], sum); }
-    sum = simd_sum(sum);
-    if (lane != 0u) { return; }
     route[0] = 0u;
-    route[1] = as_type<uint>(1.0f / (1.0f + exp(-sum)));
+    route[1] = as_type<uint>(1.0f / (1.0f + exp(-score[0])));
     route[2] = 0u;
     route[3] = 0u;
 }
