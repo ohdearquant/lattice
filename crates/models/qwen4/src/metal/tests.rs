@@ -121,7 +121,7 @@ fn agrees(device: &Device, reference: &Reference, format: HistoryFormat) {
         assert_eq!(step.choices, expected.choices, "{format:?} step {index}");
         assert_eq!(step.logits.len(), expected.logits.len());
         for (value, expected) in step.logits.iter().zip(&expected.logits) {
-            assert!(value.is_finite());
+            assert!(value.is_finite() && expected.is_finite());
             largest = largest.max((value - expected).abs());
         }
         assert_eq!(
@@ -258,9 +258,22 @@ fn every_weight_of_the_decoder_is_read_once() {
     let _gpu = gpu_test_lock();
     let config = &reference().config;
     let mut uploads = Uploads::new(&device, &reference().weights);
-    let mut rows = || NgramRows::load(&config.text, &mut uploads.tensors, CpuWeightStore::F32);
-    let [rows, spare] = [(); 2].map(|()| rows().unwrap());
+    let mut load_rows =
+        || NgramRows::load(&config.text, &mut uploads.tensors, CpuWeightStore::F32).unwrap();
+    let [rows, spare] = [(); 2].map(|()| load_rows());
     assert!(rows.is_some());
+    let changes: [fn(&mut Qwen4TextConfig); 4] = [
+        |config| config.eos_token_ids.rotate_left(1),
+        |config| config.vocab_size -= 1,
+        |config| config.ngram.as_mut().unwrap().seed += 1,
+        |config| config.ngram.as_mut().unwrap().embed_dim *= 2,
+    ];
+    let others = changes.map(|change| {
+        let mut other = config.text.clone();
+        change(&mut other);
+        assert_ne!(other, config.text);
+        (other, load_rows())
+    });
     let format = HistoryFormat::F16;
     let missing = Decoder::load(&device, &config.text, &mut uploads, None, format);
     assert!(missing.is_err() && uploads.reads.is_empty());
@@ -268,6 +281,10 @@ fn every_weight_of_the_decoder_is_read_once() {
     plain.ngram = None;
     let unused = Decoder::load(&device, &plain, &mut uploads, spare, format);
     assert!(unused.is_err() && uploads.reads.is_empty());
+    for (index, (other, rows)) in others.into_iter().enumerate() {
+        let mismatched = Decoder::load(&device, &other, &mut uploads, rows, format);
+        assert!(mismatched.is_err() && uploads.reads.is_empty(), "{index}");
+    }
 
     Decoder::load(&device, &config.text, &mut uploads, rows, format).unwrap();
     let mut expected: Vec<_> = expected_tensors(config)

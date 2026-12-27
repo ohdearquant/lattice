@@ -1,98 +1,27 @@
 //! Convert synthetic BF16 and I64 shards and exercise the CPU decoder on the files.
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 use std::process::Command;
 
 use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
-use lattice_inference_core::InferenceError;
 use lattice_model_qwen4::convert::{ConversionReport, convert_q4};
 use lattice_model_qwen4::cpu::{Decoder, StepInput};
 use lattice_model_qwen4::{ModelPart, Qwen4Config, StoredElement, TensorSpec, expected_tensors};
+use lattice_weights::SafetensorsFile;
 use lattice_weights::q4_weights::{
     dequantize_q4_to_f32, load_q4_file_checked, q4_block_bytes, quantize_bf16_to_q4, save_q4_file,
 };
-use lattice_weights::{SafetensorsFile, TensorSource};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
+#[path = "common/checkpoint.rs"]
+mod checkpoint;
+use checkpoint::{Matrices, fixture, packed, shard};
+
 const INDEX: &str = "quantize_index.json";
 const SOURCE: &str = "model.safetensors";
 const MAP: &str = "model.safetensors.index.json";
-
-fn fixture(root: &Path) -> Vec<TensorSpec> {
-    let mut config: Value =
-        serde_json::from_str(include_str!("fixtures/small_decoder/config.json")).unwrap();
-    for key in [
-        "hidden_size",
-        "moe_intermediate_size",
-        "shared_expert_intermediate_size",
-    ] {
-        config["text_config"][key] = json!(32);
-    }
-    // Even n-gram rows now span a full block. They must still stay BF16.
-    config["text_config"]["ple_embed_dim"] = json!(128);
-    fs::write(root.join("config.json"), config.to_string()).unwrap();
-    expected_tensors(&Qwen4Config::from_dir(root).unwrap())
-}
-
-fn shard(specs: &[TensorSpec]) -> Vec<u8> {
-    let mut header = json!({});
-    let mut data = Vec::new();
-    for spec in specs {
-        let start = data.len();
-        let n = spec.shape.iter().product::<usize>();
-        let dtype = match spec.element {
-            StoredElement::Float => {
-                let mut state = spec
-                    .name
-                    .bytes()
-                    .fold(1_u32, |s, b| s.wrapping_mul(31) ^ u32::from(b));
-                for _ in 0..n {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    let value = ((state >> 24) as f32 - 128.0) / 512.0;
-                    data.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
-                }
-                "BF16"
-            }
-            StoredElement::Int64 => {
-                for i in 0..n {
-                    data.extend_from_slice(&(i64::MAX - i as i64).to_le_bytes());
-                }
-                "I64"
-            }
-        };
-        header[&spec.name] =
-            json!({"shape":spec.shape, "dtype":dtype, "data_offsets":[start, data.len()]});
-    }
-    let mut bytes = serde_json::to_vec(&header).unwrap();
-    bytes.resize(bytes.len().next_multiple_of(8), b' ');
-    let mut result = (bytes.len() as u64).to_le_bytes().to_vec();
-    result.extend(bytes);
-    result.extend(data);
-    result
-}
-
-#[derive(Default)]
-struct Matrices(BTreeMap<String, (Vec<f32>, Vec<usize>)>);
-
-impl TensorSource for Matrices {
-    fn has_tensor(&mut self, name: &str) -> Result<bool, InferenceError> {
-        Ok(self.0.contains_key(name))
-    }
-    fn tensor_shape(&mut self, name: &str) -> Result<Option<Vec<usize>>, InferenceError> {
-        Ok(self.0.get(name).map(|(_, shape)| shape.clone()))
-    }
-    fn get_f32_tensor_owned(
-        &mut self,
-        name: &str,
-    ) -> Result<(Vec<f32>, Vec<usize>), InferenceError> {
-        self.0
-            .remove(name)
-            .ok_or_else(|| InferenceError::MissingTensor(name.to_owned()))
-    }
-}
 
 #[test]
 fn direct_and_streamed_weights_give_identical_files_routes_and_logit_bits() {
@@ -128,19 +57,7 @@ fn direct_and_streamed_weights_give_identical_files_routes_and_logit_bits() {
         assert_eq!(entry["numel"], spec.shape.iter().product::<usize>());
         assert_eq!(entry["source_sha256"], format!("{:x}", Sha256::digest(raw)));
         assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&bytes)));
-        let pack = spec.part == ModelPart::Decoder
-            && !matches!(
-                name.rsplit('.').nth(1),
-                Some(
-                    "gate"
-                        | "in_proj_a"
-                        | "in_proj_b"
-                        | "block_inject_weight"
-                        | "shared_expert_gate"
-                )
-            )
-            && (spec.shape.len() == 2 || name.contains(".experts."))
-            && spec.shape.last().unwrap().is_multiple_of(32);
+        let pack = packed(spec);
         assert_eq!(entry["quantized"], pack, "{name}");
         let (expected, actual) = if pack {
             assert_eq!(entry["dtype"], "Q4");
