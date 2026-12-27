@@ -7,7 +7,8 @@
 use lattice_arch::encoder::Normalization;
 use lattice_compute::attention::standard::{AttentionBuffers, AttentionProjections};
 use lattice_compute::forward::cpu::{
-    ProjectionWeight, add_bias, add_bias_gelu, layer_norm, matmul_bt, residual_add_layer_norm,
+    ProjectionWeight, Q8Projection, Q8ProjectionScratch, add_bias, add_bias_gelu, layer_norm,
+    matmul_bt, residual_add_layer_norm,
 };
 use lattice_compute::lora_hook::{LoraHook, NoopLoraHook, apply_lora_rows};
 use lattice_compute::pool::{BertPooling, cls_pool, mean_pool, normalize_embedding};
@@ -17,6 +18,7 @@ use lattice_tokenizer::common::{
     EmbeddingTokenCounts, TokenizedInput, Tokenizer, load_tokenizer,
     load_tokenizer_capped_by_config,
 };
+use lattice_weights::q8_weights::quantize_named_matrix;
 use lattice_weights::{BertWeights, SafetensorsFile, Tensor2D, TransformerLayerWeights};
 use std::fs;
 use std::path::Path;
@@ -122,21 +124,60 @@ fn owned_projection(weight: Tensor2D<'_>) -> ProjectionWeight {
     ProjectionWeight::from_rows(weight.data.to_vec(), weight.rows, weight.cols)
 }
 
-/// `c = a · Wᵀ` from the owned copy when there is one, and from the mapped rows otherwise.
+/// One layer's feed-forward weights in 8 bits, built by [`BertModel::with_q8_feed_forward`].
+struct LayerQ8FeedForward {
+    intermediate: Q8Projection,
+    output: Q8Projection,
+}
+
+impl LayerQ8FeedForward {
+    fn build(index: usize, layer: &TransformerLayerWeights<'_>) -> Result<Self, InferenceError> {
+        let projection = |name: &str, weight: Tensor2D<'_>| {
+            let name = format!("layer {index} {name}");
+            let matrix = quantize_named_matrix(
+                weight.data,
+                weight.rows,
+                weight.cols,
+                "BERT encoder",
+                &name,
+            )?;
+            Q8Projection::new(&matrix)
+        };
+        Ok(Self {
+            intermediate: projection("intermediate.dense.weight", layer.ffn_intermediate_weight)?,
+            output: projection("output.dense.weight", layer.ffn_output_weight)?,
+        })
+    }
+}
+
+/// What a feed-forward product reads its weight from.
+#[derive(Clone, Copy)]
+enum FeedForwardWeight<'a> {
+    Mapped(&'a [f32]),
+    /// The owned copy, and the mapped rows it was made from.
+    Copied(&'a ProjectionWeight, &'a [f32]),
+    Q8(&'a Q8Projection),
+}
+
+/// `c = a · Wᵀ` for `m` rows of `a`, which have `k` values each. Rows of `c` have `n` values.
 fn project(
-    copy: Option<&ProjectionWeight>,
-    rows: &[f32],
+    weight: FeedForwardWeight<'_>,
     a: &[f32],
     c: &mut [f32],
     m: usize,
     k: usize,
     n: usize,
+    scratch: &mut Q8ProjectionScratch,
 ) {
     #[cfg(test)]
-    cls_terminal_tests::observe(|t| t.products.push((m, k, n, copy.is_some())));
-    match copy {
-        Some(weight) => weight.matmul_or_rows(rows, a, c, m),
-        None => matmul_bt(a, rows, c, m, k, n),
+    cls_terminal_tests::observe(|t| {
+        let copied = matches!(weight, FeedForwardWeight::Copied(..));
+        t.products.push((m, k, n, copied));
+    });
+    match weight {
+        FeedForwardWeight::Mapped(rows) => matmul_bt(a, rows, c, m, k, n),
+        FeedForwardWeight::Copied(copy, rows) => copy.matmul_or_rows(rows, a, c, m),
+        FeedForwardWeight::Q8(weight) => weight.apply(a, c, scratch),
     }
 }
 
@@ -303,6 +344,8 @@ pub struct BertModel {
     fused_qkv: Vec<LayerFusedQkv>,
     /// Empty unless [`BertModel::with_owned_projection_weights`] built one entry per layer.
     projection_copies: Vec<LayerProjectionCopies>,
+    /// Empty unless [`BertModel::with_q8_feed_forward`] built one entry per layer.
+    q8_feed_forward: Vec<LayerQ8FeedForward>,
     load_report: Option<load_report::BertLoadReport>,
 }
 
@@ -509,6 +552,7 @@ impl BertModel {
             normalization: Normalization::L2,
             fused_qkv,
             projection_copies: Vec::new(),
+            q8_feed_forward: Vec::new(),
             load_report: None,
         })
     }
@@ -670,7 +714,51 @@ impl BertModel {
         }
     }
 
-    /// Bytes of weight data this model holds outside the mapped checkpoint.
+    /// Compute the feed-forward products of every layer in 8-bit integers, as ADR-127 decides.
+    ///
+    /// The weights are rounded here, once. Each input row of a product is rounded with a scale of
+    /// its own while the model runs, so a text gets the same embedding alone and in a batch as far
+    /// as these products go. Everything else stays in `f32`.
+    ///
+    /// The embeddings belong to a vector space of their own. Do not compare them with embeddings
+    /// of the model as it was loaded, and do not store the two together. The load report, which
+    /// identifies the space of the loaded model, is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this CPU has no kernel for the products, which need an `aarch64` CPU
+    /// with the feature `i8mm` or `dotprod`, or if a weight is not finite.
+    #[doc(hidden)]
+    pub fn with_q8_feed_forward(mut self) -> Result<Self, InferenceError> {
+        let layers = self.weights.layers.iter().enumerate();
+        self.q8_feed_forward = layers
+            .map(|(index, layer)| LayerQ8FeedForward::build(index, layer))
+            .collect::<Result<_, _>>()?;
+        self.load_report = None;
+        Ok(self)
+    }
+
+    /// The weights of the two feed-forward products of a layer, for an input of `rows` rows.
+    fn feed_forward_weights(&self, layer_idx: usize, rows: usize) -> [FeedForwardWeight<'_>; 2] {
+        use FeedForwardWeight::{Copied, Mapped, Q8};
+        if let Some(layer) = self.q8_feed_forward.get(layer_idx) {
+            return [Q8(&layer.intermediate), Q8(&layer.output)];
+        }
+        let layer = &self.weights.layers[layer_idx];
+        let mapped = [
+            layer.ffn_intermediate_weight.data,
+            layer.ffn_output_weight.data,
+        ];
+        match self.projection_copies_for(layer_idx, rows) {
+            Some(copies) => [
+                Copied(&copies.ffn_intermediate, mapped[0]),
+                Copied(&copies.ffn_output, mapped[1]),
+            ],
+            None => mapped.map(Mapped),
+        }
+    }
+
+    /// Bytes of `f32` weights this model holds outside the mapped checkpoint.
     #[cfg(test)]
     pub(crate) fn owned_weight_bytes(&self) -> usize {
         let fused: usize = self
@@ -983,10 +1071,13 @@ impl BertModel {
             self.config.layer_norm_eps,
         );
 
+        let mut q8_scratch = Q8ProjectionScratch::default();
         for layer_idx in 0..self.config.num_hidden_layers {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
             let copies = self.projection_copies_for(layer_idx, seq_len);
+            let [intermediate_weight, output_weight] =
+                self.feed_forward_weights(layer_idx, seq_len);
 
             lattice_compute::__internal::multi_head_attention_in_place(
                 &hidden,
@@ -1020,13 +1111,13 @@ impl BertModel {
             {
                 let ffn_intermediate = &mut buffers.ffn_intermediate[..used_intermediate];
                 project(
-                    copies.map(|layer| &layer.ffn_intermediate),
-                    layer.ffn_intermediate_weight.data,
+                    intermediate_weight,
                     &hidden,
                     ffn_intermediate,
                     seq_len,
                     hidden_size,
                     intermediate_size,
+                    &mut q8_scratch,
                 );
                 // #675: adapter add-in before the fused bias+GELU pass (see
                 // `forward_with_hook`'s doc comment for the accepted
@@ -1050,13 +1141,13 @@ impl BertModel {
                 let ffn_intermediate = &buffers.ffn_intermediate[..used_intermediate];
                 let temp = &mut buffers.temp[..used_hidden];
                 project(
-                    copies.map(|layer| &layer.ffn_output),
-                    layer.ffn_output_weight.data,
+                    output_weight,
                     ffn_intermediate,
                     temp,
                     seq_len,
                     intermediate_size,
                     hidden_size,
+                    &mut q8_scratch,
                 );
                 add_bias(temp, layer.ffn_output_bias.data, hidden_size);
                 apply_lora_rows(
@@ -1187,10 +1278,12 @@ impl BertModel {
         let mut scores_head = vec![0.0f32; max_seq_len * max_seq_len];
         let mut context_head = vec![0.0f32; copy_len(max_seq_len * head_dim)];
 
+        let mut q8_scratch = Q8ProjectionScratch::default();
         for layer_idx in 0..self.config.num_hidden_layers {
             let layer = &self.weights.layers[layer_idx];
             let fused = &self.fused_qkv[layer_idx];
             let copies = self.projection_copies_for(layer_idx, total);
+            let [intermediate_weight, output_weight] = self.feed_forward_weights(layer_idx, total);
 
             let (qkv, concat) = work[..4 * used_hidden].split_at_mut(3 * used_hidden);
             lattice_compute::__internal::multi_head_attention_batched_fused_qkv(
@@ -1235,13 +1328,13 @@ impl BertModel {
 
             let intermediate = &mut work[..used_intermediate];
             project(
-                copies.map(|layer| &layer.ffn_intermediate),
-                layer.ffn_intermediate_weight.data,
+                intermediate_weight,
                 &hidden,
                 intermediate,
                 total,
                 hidden_size,
                 intermediate_size,
+                &mut q8_scratch,
             );
             // #675: route through the shared `apply_ffn_intermediate_lora_and_activation`
             // helper so this batched path and `forward_with_hook` cannot drift.
@@ -1259,13 +1352,13 @@ impl BertModel {
             );
 
             project(
-                copies.map(|layer| &layer.ffn_output),
-                layer.ffn_output_weight.data,
+                output_weight,
                 intermediate,
                 &mut temp,
                 total,
                 intermediate_size,
                 hidden_size,
+                &mut q8_scratch,
             );
             add_bias(&mut temp, layer.ffn_output_bias.data, hidden_size);
             apply_lora_rows(
@@ -1711,6 +1804,8 @@ mod drop_order_tests;
 
 #[cfg(test)]
 mod projection_copies_tests;
+#[cfg(test)]
+mod q8_feed_forward_tests;
 
 #[cfg(test)]
 mod padded_reference;

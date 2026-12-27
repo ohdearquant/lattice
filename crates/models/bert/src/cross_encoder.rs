@@ -76,6 +76,19 @@ impl CrossEncoderModel {
         Ok(Self { bert, classifier })
     }
 
+    /// Compute the feed-forward products of the encoder in 8-bit integers; see
+    /// [`BertModel::with_q8_feed_forward`]. Scores move a little, so a threshold chosen with the
+    /// model as it was loaded has to be chosen again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this CPU has no kernel for the products or if a weight is not finite.
+    #[doc(hidden)]
+    pub fn with_q8_feed_forward(mut self) -> Result<Self, InferenceError> {
+        self.bert = self.bert.with_q8_feed_forward()?;
+        Ok(self)
+    }
+
     /// Score a single (query, document) pair; returns sigmoid probability in [0, 1].
     /// The constructor bounds the attention working set at the tokenizer's pair limit.
     pub fn score(&self, query: &str, document: &str) -> f32 {
