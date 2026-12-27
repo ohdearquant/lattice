@@ -85,6 +85,24 @@ impl HeadLayout {
     }
 }
 
+/// A table of (cosine, sine) pairs shared by the heads of each input row.
+/// A group of rows uses the rotation of its first row after averaging.
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryRotations<'a> {
+    /// Consecutive f32 pairs for every source row, at an 8-byte boundary.
+    pub table: At<'a>,
+    /// Pairs per source row, up to [`MAX_PAIRS`].
+    pub pairs: usize,
+    /// Number of independent output rows.
+    pub groups: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Rotations<'a> {
+    Inline(&'a [[f32; 2]]),
+    Table(At<'a>, usize),
+}
+
 /// An RMS norm over each head. Its stored weight is the scale minus one.
 #[derive(Debug)]
 pub struct HeadNorm {
@@ -317,6 +335,7 @@ pub struct ChosenAttention {
     heads: ComputePipelineState,
     query_rows: ComputePipelineState,
     heads_to_history: ComputePipelineState,
+    history_rows: ComputePipelineState,
     store: ComputePipelineState,
     scores: ComputePipelineState,
     choose: ComputePipelineState,
@@ -351,6 +370,7 @@ impl ChosenAttention {
             heads: pipeline("attention_heads_f32", SIMD_LANES)?,
             query_rows: pipeline("attention_queries", SIMD_LANES)?,
             heads_to_history: pipeline(&format!("attention_heads_{suffix}"), SIMD_LANES)?,
+            history_rows: pipeline(&format!("attention_history_{suffix}"), SIMD_LANES)?,
             store: pipeline(&format!("attention_store_{suffix}"), GROUP_THREADS)?,
             scores: pipeline(&format!("index_scores_{suffix}"), GROUP_THREADS)?,
             choose: pipeline("choose_positions", GROUP_THREADS)?,
@@ -388,7 +408,7 @@ impl ChosenAttention {
             4,
             norm,
             (input, layout, 1),
-            rotation,
+            Rotations::Inline(rotation),
             output,
         )
     }
@@ -415,7 +435,38 @@ impl ChosenAttention {
             bytes,
             norm,
             (input, layout, 1),
-            rotation,
+            Rotations::Inline(rotation),
+            output,
+        )
+    }
+
+    /// Normalize and rotate groups of consecutive input rows into packed history.
+    ///
+    /// Each output row averages `layout.rows` source rows, one head at a time.
+    /// `layout.row_stride` separates every two source rows, including across groups.
+    /// The rotation table contains a row for each source row. With zero pairs,
+    /// bind at least one unused pair.
+    ///
+    /// # Errors
+    ///
+    /// Refuses empty groups, invalid sizes or offsets, and any overlap of the
+    /// destination with an input, including the rotation table, before encoding.
+    pub fn encode_history_rows(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        norm: &HeadNorm,
+        input: At<'_>,
+        layout: HeadLayout,
+        rotations: HistoryRotations<'_>,
+        output: At<'_>,
+    ) -> Result<(), InferenceError> {
+        Self::dispatch_heads(
+            enc,
+            &self.history_rows,
+            self.format.bytes(),
+            norm,
+            (input, layout, rotations.groups),
+            Rotations::Table(rotations.table, rotations.pairs),
             output,
         )
     }
@@ -426,32 +477,45 @@ impl ChosenAttention {
         bytes: usize,
         norm: &HeadNorm,
         (input, layout, queries): (At<'_>, HeadLayout, usize),
-        rotation: &[[f32; 2]],
+        rotations: Rotations<'_>,
         output: At<'_>,
     ) -> Result<(), InferenceError> {
-        let pairs = rotation.len() / queries;
-        let split = queries.div_ceil(2) * pairs;
-        if !rotation.len().is_multiple_of(queries) || split > MAX_PAIRS || 2 * pairs > norm.width {
+        let span = HeadLayout {
+            rows: elements("head rows", queries, layout.rows, invalid)?,
+            ..layout
+        };
+        let read = input.check("heads", span.values(norm.width), 4)?;
+        let pairs = match rotations {
+            Rotations::Inline(values) => {
+                let pairs = values.len() / queries;
+                if !values.len().is_multiple_of(queries) || pairs > MAX_PAIRS / queries.div_ceil(2)
+                {
+                    return Err(invalid("rotation rows do not fit the inline tables".into()));
+                }
+                pairs
+            }
+            Rotations::Table(_, pairs) => pairs,
+        };
+        if pairs > MAX_PAIRS || pairs > norm.width / 2 {
             return Err(invalid(format!(
                 "{pairs} rotated pairs do not fit a head of {} values",
                 norm.width
             )));
         }
-        let span = if queries == 1 {
-            layout
-        } else {
-            HeadLayout {
-                rows: queries,
-                ..layout
-            }
-        };
-        let read = input.check("heads", span.values(norm.width), 4)?;
         let heads = elements("heads", layout.heads, queries, invalid)?;
         let values = elements("normalized heads", heads, norm.width, invalid)?;
         let written = output.check("normalized heads", Some(values), bytes)?;
         let weight = check_words("head norm", &norm.weight, norm.width)?;
         for read in [read, weight] {
             check_apart("normalized heads and an input", read, written)?;
+        }
+        if let Rotations::Table(table, _) = rotations {
+            if !table.offset.is_multiple_of(8) || (span.rows > 1 && layout.row_stride == 0) {
+                return Err(invalid("invalid rotation offset or head row stride".into()));
+            }
+            let n = elements("history rotations", span.rows, pairs, invalid)?;
+            let turns = table.check("history rotations", Some(n.max(1)), 8)?;
+            check_apart("normalized heads and rotations", turns, written)?;
         }
         let params = HeadsParams {
             width: count("head width", norm.width)?,
@@ -461,16 +525,22 @@ impl ChosenAttention {
             pairs: pairs as u32,
             epsilon: norm.epsilon,
         };
-        let mut turns = [[0.0f32; 2]; MAX_PAIRS];
-        turns[..split].copy_from_slice(&rotation[..split]);
         enc.set_compute_pipeline_state(pipeline);
         input.bind(enc, 0);
         bind(enc, 1, &norm.weight);
-        scalar(enc, 2, &turns);
-        if queries > 1 {
-            let rest = &rotation[split..];
-            turns[..rest.len()].copy_from_slice(rest);
-            scalar(enc, 5, &turns);
+        match rotations {
+            Rotations::Table(table, _) => table.bind(enc, 2),
+            Rotations::Inline(values) => {
+                let split = queries.div_ceil(2) * pairs;
+                let mut turns = [[0.0f32; 2]; MAX_PAIRS];
+                turns[..split].copy_from_slice(&values[..split]);
+                scalar(enc, 2, &turns);
+                if queries > 1 {
+                    let rest = &values[split..];
+                    turns[..rest.len()].copy_from_slice(rest);
+                    scalar(enc, 5, &turns);
+                }
+            }
         }
         output.bind(enc, 3);
         scalar(enc, 4, &params);
@@ -716,7 +786,7 @@ impl QueryBatch<'_> {
             4,
             norm,
             (input, layout, self.rows),
-            rotations,
+            Rotations::Inline(rotations),
             output,
         )
     }

@@ -370,3 +370,59 @@ fn a_failed_replacement_keeps_the_previous_position() {
         }
     }
 }
+
+#[test]
+fn the_prompt_reuses_one_current_rotation_table() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    if !device.supports_family(metal::MTLGPUFamily::Apple7) {
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "needs grouped prompts"
+        );
+        return;
+    }
+    let inputs = failures(72);
+    for format in [HistoryFormat::F32, HistoryFormat::F16] {
+        let mut decoder = load(&device, reference(), format);
+        let mut seq = decoder.sequence(inputs.len()).unwrap();
+        let mut start = 0;
+        let mut saved = None;
+        let mut capacity = 0;
+        for count in [7, 9, 1, 8, 17, 16, 7] {
+            let end = start + count;
+            let rows = &inputs[start..end];
+            decoder.prefill(&mut seq, rows).unwrap();
+            assert_eq!(seq.tokens(), end);
+            let rope = &decoder.config.rope;
+            let group = decoder.config.sparse_attention.group_size;
+            let first = (end - 1) / group * group;
+            let expected: Vec<_> = rope.turns(inputs[first].position).collect();
+            assert_eq!(seq.group_turns, expected, "open rotation");
+            if count >= MIN_ROWS {
+                let stage = decoder.prompt.as_ref().unwrap();
+                if count <= capacity {
+                    assert_eq!(saved, Some(stage.rotations.contents()), "table reuse");
+                }
+                capacity = capacity.max(count);
+                assert_eq!(stage.capacity, capacity);
+                saved = Some(stage.rotations.contents());
+                let expected: Vec<_> = rows
+                    .iter()
+                    .flat_map(|r| rope.turns(r.position))
+                    .flatten()
+                    .map(f32::to_bits)
+                    .collect();
+                let actual: Vec<_> = read(&stage.rotations, expected.len())
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(actual, expected, "prompt rotation table");
+            } else if saved.is_none() {
+                assert!(decoder.prompt.is_none(), "no single step allocation");
+            }
+            println!("@@prompt {format:?} start={start} rows={count} capacity={capacity}");
+            start = end;
+        }
+    }
+}
