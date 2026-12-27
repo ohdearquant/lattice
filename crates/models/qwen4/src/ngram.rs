@@ -56,18 +56,24 @@ impl NgramTable {
     /// The row each head reads for the first of `tokens`, which are newest first and lie inside
     /// the vocabulary. The first `separator` among the older tokens hides everything before it:
     /// hidden and absent tokens count as the separator.
-    pub(crate) fn rows(&self, tokens: &[u32], separator: u32) -> Vec<u64> {
+    pub(crate) fn rows<'a>(
+        &self,
+        tokens: impl IntoIterator<Item = &'a u32>,
+        separator: u32,
+        rows: &mut Vec<u64>,
+    ) {
+        let mut tokens = tokens.into_iter();
         // One group of heads for every n-gram length from two tokens up.
         let heads = self.head_rows.len() / (self.multipliers.len() - 1);
         let mut groups = self
             .head_rows
             .chunks_exact(heads)
             .zip(self.head_offsets.chunks_exact(heads));
-        let mut rows = Vec::with_capacity(self.head_rows.len());
+        rows.clear();
         let mut hash = 0u64;
         let mut hidden = false;
         for (age, multiplier) in self.multipliers.iter().enumerate() {
-            let token = match tokens.get(age) {
+            let token = match tokens.next() {
                 Some(&token) if !hidden => token,
                 _ => separator,
             };
@@ -84,7 +90,6 @@ impl NgramTable {
                 }
             }
         }
-        rows
     }
 }
 
@@ -150,7 +155,9 @@ mod tests {
         ];
         for (end, expected) in (1..).zip(expected) {
             let newest_first: Vec<u32> = sequence[..end].iter().rev().copied().collect();
-            assert_eq!(table.rows(&newest_first, 3), expected, "{newest_first:?}");
+            let mut rows = Vec::new();
+            table.rows(&newest_first, 3, &mut rows);
+            assert_eq!(rows, expected, "{newest_first:?}");
         }
     }
 }
