@@ -149,6 +149,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [122](ADR-122-mapped-bf16-weights.md)                         | Read-only BF16 weights for dense CPU inference                                                               | Proposed (2026-12-23) | ADR-107                                                                        |
 | [123](ADR-123-qwen4-moe-metal.md)                             | Running Qwen4-35B-A3B on Metal                                                                               | Proposed (2026-12-26) | ADR-053, ADR-072, ADR-073, ADR-075, ADR-081, ADR-103                           |
 | [124](ADR-124-shared-metal-parts.md)                          | Shared Metal parts for five model families                                                                   | Proposed (2026-12-26) | ADR-052, ADR-053, ADR-081, ADR-102, ADR-103, ADR-106, ADR-123                  |
+| [127](ADR-127-q8-projections-for-bert-encoders.md)            | 8-bit projections for BERT encoders on aarch64                                                               | Proposed (2026-12-27) | ADR-099, ADR-104                                                               |
 
 ### Model families on Metal
 
