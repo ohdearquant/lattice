@@ -1934,9 +1934,12 @@ dependencies = [
 name = "lattice-model-nemotron-h"
 version = "0.21.0"
 dependencies = [
+ "bytemuck",
  "lattice-compute",
  "lattice-inference-core",
+ "lattice-metal-runtime",
  "lattice-weights",
+ "metal 0.33.0",
  "serde",
  "serde_json",
 ]

@@ -5,6 +5,8 @@
 
 mod config;
 pub mod cpu;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub mod metal;
 mod tensors;
 
 pub use config::{LayerKind, NemotronHConfig};
