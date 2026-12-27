@@ -7,7 +7,7 @@ mod load;
 mod mamba;
 mod moe;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use lattice_compute::attention::{decode::decode_attention, gqa::GqaConfig};
 use lattice_compute::forward::cpu::{
@@ -72,6 +72,8 @@ impl Attention {
         out: &mut [f32],
         work: &mut [f32],
     ) {
+        // Nemotron-H uses no position embeddings (arXiv:2504.03624, p. 4).
+        // The published rope_theta and partial_rotary_factor are read but unused.
         let (keys, values) = kv.split_at_mut(kv.len() / 2);
         let start = pos * cfg.kv_dim();
         let end = start + cfg.kv_dim();

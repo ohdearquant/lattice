@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod metal;
 mod reference;
 
 use std::collections::BTreeMap;
@@ -26,7 +28,7 @@ fn tiny_json() -> Value {
     raw
 }
 
-fn tiny() -> NemotronHConfig {
+pub(crate) fn tiny() -> NemotronHConfig {
     NemotronHConfig::from_json(&tiny_json().to_string()).unwrap()
 }
 
