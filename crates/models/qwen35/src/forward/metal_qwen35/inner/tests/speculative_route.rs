@@ -1081,7 +1081,7 @@ fn generate_multimodal_text_patch_keeps_its_declared_driver_bypass() {
 
 #[test]
 #[ignore = "requires LATTICE_MODEL_DIR with an MTP Q4 checkpoint and a real Metal device"]
-fn real_q4_sequential_mtp_matches_greedy_replay() {
+fn real_sequential_mtp_matches_greedy_replay() {
     use crate::speculative::MtpTargetVerifier as _;
     use std::path::PathBuf;
 
