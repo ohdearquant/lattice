@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 
 use lattice_compute::attention::gdn::sigmoid;
-use lattice_compute::forward::cpu::bf16_matmul::Bf16MatmulScratch;
+use lattice_compute::forward::cpu::bf16_matmul::{Bf16MatmulScratch, matmul_bt_bf16};
+use lattice_compute::forward::cpu::matmul_bt;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 
 /// A dense matrix applied to one vector.
@@ -40,6 +41,19 @@ impl Linear {
             self.outputs,
             &mut Bf16MatmulScratch::default(),
         );
+    }
+}
+
+/// Apply one matrix from a stack without making a separate copy for each expert.
+pub(super) fn project(weight: &WeightMatrix, index: usize, input: &[f32], output: &mut [f32]) {
+    let (n, k) = (output.len(), input.len());
+    let len = n * k;
+    let span = index * len..(index + 1) * len;
+    match weight {
+        WeightMatrix::F32(w) => matmul_bt(input, &w[span], output, 1, k, n),
+        WeightMatrix::Bf16(w) => {
+            matmul_bt_bf16(input, &w[span], output, 1, k, n, &mut Default::default())
+        }
     }
 }
 
@@ -136,6 +150,37 @@ pub(super) fn top_indices(scores: &[f32], count: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_expert_projection_matches_its_own_matrix_bit_for_bit() {
+        let (n, k) = (17, 35);
+        let len = n * k;
+        let input: Vec<_> = (0..k).map(|i| (i as f32 - 15.0) / 64.0).collect();
+        // Dyadic values keep the sum exact even if a borrowed row is less aligned.
+        let values: Vec<_> = (0..len * 6)
+            .map(|i| ((i * 73 % 863) as f32 - 401.0) / 256.0)
+            .collect();
+        let bits: Vec<_> = values.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+        let mut out = vec![f32::NAN; n];
+        for stack in [WeightMatrix::F32(values), WeightMatrix::Bf16(bits)] {
+            for i in [5, 1, 2, 0, 4, 3, 5] {
+                let values = match &stack {
+                    WeightMatrix::F32(w) => {
+                        WeightMatrix::F32(w.chunks_exact(len).nth(i).unwrap().to_vec())
+                    }
+                    WeightMatrix::Bf16(w) => {
+                        WeightMatrix::Bf16(w.chunks_exact(len).nth(i).unwrap().to_vec())
+                    }
+                };
+                let expected = Linear::new(values, n, k).apply(&input);
+                project(&stack, i, &input, &mut out);
+                for (a, b) in out.iter().zip(expected) {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits(), "matrix {i}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_norm_scales_each_group_on_its_own_and_adds_one_to_the_weight() {
