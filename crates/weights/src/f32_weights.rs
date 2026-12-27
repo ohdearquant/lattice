@@ -559,7 +559,17 @@ impl SafetensorsFile {
         self.tensors.get(name).map(|m| m.dtype.name())
     }
 
-    fn payload_bytes(&self, meta: &TensorMeta) -> Result<&[u8], InferenceError> {
+    /// Byte range on the same open file, for dropping the mapping before streaming its data.
+    #[doc(hidden)]
+    pub fn tensor_file_range(&self, name: &str) -> Result<std::ops::Range<usize>, InferenceError> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| InferenceError::MissingTensor(name.to_owned()))?;
+        self.payload_range(meta)
+    }
+
+    fn payload_range(&self, meta: &TensorMeta) -> Result<std::ops::Range<usize>, InferenceError> {
         let start = self
             .data_offset
             .checked_add(meta.start)
@@ -568,7 +578,11 @@ impl SafetensorsFile {
             .data_offset
             .checked_add(meta.end)
             .ok_or_else(|| InferenceError::InvalidSafetensors("tensor end overflow".into()))?;
-        Ok(&self.data.as_slice()[start..end])
+        Ok(start..end)
+    }
+
+    fn payload_bytes(&self, meta: &TensorMeta) -> Result<&[u8], InferenceError> {
+        Ok(&self.data.as_slice()[self.payload_range(meta)?])
     }
 
     pub(crate) fn u8_payload(&self, name: &str) -> Result<&[u8], InferenceError> {
@@ -909,7 +923,9 @@ fn validate_bf16_payload(
     validate_bf16_chunk(&validator, 0, bytes)
 }
 
-fn validate_bf16_chunk(
+/// Check a whole number of little-endian BF16 values at a given element offset.
+#[doc(hidden)]
+pub fn validate_bf16_chunk(
     validator: &crate::ingress::DecodedTensorValidator<'_>,
     first: usize,
     bytes: &[u8],

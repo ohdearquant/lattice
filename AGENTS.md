@@ -10,20 +10,22 @@ Pure Rust inference engine. MIT OR Apache-2.0. github.com/ohdearquant/lattice
   intrinsic correctness.
 - Include `cargo test` and `cargo bench` output for performance-sensitive
   changes.
-- **Agent-authored GitHub content must say so.** When an AI agent writes a PR
-  body, issue, or comment, the content must start with one fixed line so
-  reviewers can distinguish agent-written prose from human-written prose. The
-  line is the same for PRs, issues and comments, whichever model wrote them:
+- **Agent-authored GitHub content must be attributed.** When an AI agent
+  (Claude, codex, etc.) authors a PR body, issue, or comment via a human's `gh`
+  CLI session, the content must start with an attribution line so reviewers can
+  distinguish agent-written prose from human-written prose. Required format:
 
   ```
-  > _Written by khive fleet (https://khive.ai)._
+  > _Comment authored by <Agent name> (<provider>) on behalf of @<github-handle>._
   ```
 
-  An agent outside the khive fleet uses `> _Written by an AI agent._` instead.
+  Examples:
+  - `> _Comment authored by Claude (Anthropic agent) on behalf of @ohdearquant._`
+  - `> _PR description authored by Codex (OpenAI agent) on behalf of @ohdearquant._`
 
-  The line goes at the top of the body, in blockquote-italic form so it renders
-  distinctly on GitHub. It applies to GitHub prose only: commit messages carry no
-  `Co-authored-by` trailer.
+  The attribution goes at the top of the body, in blockquote-italic form so it
+  renders distinctly on GitHub. It applies to GitHub prose only: commit messages
+  carry no `Co-authored-by` trailer.
 
 ## Common Rules
 

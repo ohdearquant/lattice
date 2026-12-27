@@ -640,25 +640,37 @@ pub fn save_new_q4_file(path: &std::path::Path, tensor: &Q4Tensor) -> std::io::R
 
 fn write_q4_tensor(mut f: std::fs::File, tensor: &Q4Tensor) -> std::io::Result<()> {
     use std::io::Write;
+    write_q4_header(&mut f, &tensor.shape, tensor.original_len)?;
+    f.write_all(q4_block_bytes(&tensor.blocks))
+}
+
+/// Write just the v2 header so a converter can emit complete blocks in bounded windows.
+#[doc(hidden)]
+pub fn write_q4_header(
+    mut f: impl std::io::Write,
+    shape: &[usize],
+    original_len: usize,
+) -> std::io::Result<()> {
     f.write_all(b"KHQ4")?;
     f.write_all(&2u32.to_le_bytes())?;
-    f.write_all(&(tensor.shape.len() as u32).to_le_bytes())?;
-    for &dim in &tensor.shape {
+    f.write_all(&(shape.len() as u32).to_le_bytes())?;
+    for &dim in shape {
         f.write_all(&(dim as u64).to_le_bytes())?;
     }
-    f.write_all(&(tensor.original_len as u64).to_le_bytes())?;
+    f.write_all(&(original_len as u64).to_le_bytes())
+}
+
+/// Borrow packed v2 payload bytes without another copy of the blocks.
+#[doc(hidden)]
+pub fn q4_block_bytes(blocks: &[Q4Block]) -> &[u8] {
     // SAFETY: Q4Block is #[repr(C)] with size 20; its alignment is 2 (the
     // alignment of the leading `scale: u16` per the Rust Reference's repr(C)
     // rule). Casting to a `&[u8]` is valid because the target element type is
     // `u8` (alignment 1 ≤ source alignment 2). The resulting slice has length
     // `blocks.len() * 20` matching the source contiguous storage.
-    let block_bytes: &[u8] = unsafe {
-        std::slice::from_raw_parts(
-            tensor.blocks.as_ptr().cast::<u8>(),
-            tensor.blocks.len() * 20,
-        )
-    };
-    f.write_all(block_bytes)
+    unsafe {
+        std::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), std::mem::size_of_val(blocks))
+    }
 }
 
 /// Header metadata returned by [`read_q4_header`] without allocating blocks.
@@ -1481,19 +1493,36 @@ pub(crate) fn read_q4_payload_bounded(
     Ok((header, buf))
 }
 
-/// SHA-256 of `bytes`, formatted as lowercase hex. Mirrors
-/// `model::qwen::embedding_cache_sha256_hex` / `download::sha256_hex`.
-pub(crate) fn q4_sha256_hex(bytes: &[u8]) -> String {
-    use sha2_11::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest.as_slice() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
+/// Incremental version of the Q4 cache fingerprint. The weights crate uses the same
+/// hardware-dispatched SHA-256 for full-content load checks.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Q4Digest(sha2_11::Sha256);
+
+impl Q4Digest {
+    /// Append one window of the source or destination.
+    pub fn update(&mut self, bytes: &[u8]) {
+        use sha2_11::Digest;
+        self.0.update(bytes);
     }
-    hex
+
+    /// Complete the SHA-256 in lowercase hexadecimal.
+    pub fn finish(self) -> String {
+        use sha2_11::Digest;
+        let digest = self.0.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest.as_slice() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+}
+
+pub(crate) fn q4_sha256_hex(bytes: &[u8]) -> String {
+    let mut hash = Q4Digest::default();
+    hash.update(bytes);
+    hash.finish()
 }
 
 /// Expected byte length of a `merged_qkvz_*.q4` file built from `qkv_file_len`

@@ -14,6 +14,44 @@ pub const FLASH_ATTENTION: &str = include_str!("../shaders/flash_attention.metal
 /// The rotary-embedding kernel over compact cosine and sine tables.
 pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 
+/// The product of a 4-bit matrix and a vector, and the block helpers behind it.
+pub const GEMV_Q4: &str = include_str!("../shaders/gemv_q4.metal");
+
+/// The mixture-of-experts step. It uses the helpers of [`GEMV_Q4`], which must come before it.
+pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
+
+/// Group up to 1,024 tokens by expert. Compile after [`GEMV_Q4`], [`EXPERTS`] and [`GEMM`].
+pub const GROUPED_EXPERTS: &str = include_str!("../shaders/grouped_experts.metal");
+
+/// Head norms, index scores, the choice of positions and the attention over them.
+pub const CHOSEN_ATTENTION: &str = include_str!("../shaders/chosen_attention.metal");
+
+/// The attention over the latest positions of a ring, for pipelines built with function constants
+/// 64 to 67. No other source of the same library may use these numbers.
+pub const RUN_ATTENTION: &str = include_str!("../shaders/run_attention.metal");
+
+/// The product of a matrix of f32 or BF16 values and a vector.
+pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
+
+/// Matrix-vector products on NVFP4 and MXFP8 blocks.
+pub const GEMV_PACKED: &str = include_str!("../shaders/gemv_packed.metal");
+
+/// Biased expert selection and capped, interleaved products. Compile after
+/// [`GEMV_Q4`], [`EXPERTS`] and [`GEMV_PACKED`] with fast math off.
+pub const PACKED_EXPERTS: &str = include_str!("../shaders/packed_experts.metal");
+
+/// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
+pub const GEMM: &str = include_str!("../shaders/gemm.metal");
+
+/// A convolution over the latest tokens, each channel on its own.
+pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
+
+/// The RMS norm of consecutive groups.
+pub const GROUP_NORM: &str = include_str!("../shaders/group_norm.metal");
+
+/// Attention over RMS-normalized states for a single token.
+pub const STATE_MIXTURE: &str = include_str!("../shaders/state_mixture.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {

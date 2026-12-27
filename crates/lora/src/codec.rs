@@ -19,6 +19,8 @@ use safetensors::tensor::{SafeTensors, TensorView, serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
+mod paths;
+
 /// Maximum in-memory adapter file size (10 GiB).
 pub const MAX_ADAPTER_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
@@ -93,7 +95,7 @@ enum LoraMatrix {
     B,
 }
 
-fn parse_peft_key_parts(key: &str) -> Option<(PeftKey<'_>, &str)> {
+fn factor_suffix(key: &str) -> Option<(&str, LoraMatrix, bool)> {
     let (key, matrix, transposed) = if let Some(k) = key
         .strip_suffix(".lora_A.weight")
         .or_else(|| key.strip_suffix(".lora_A"))
@@ -117,7 +119,11 @@ fn parse_peft_key_parts(key: &str) -> Option<(PeftKey<'_>, &str)> {
     } else {
         return None;
     };
+    Some((key, matrix, transposed))
+}
 
+fn parse_peft_key_parts(key: &str) -> Option<(PeftKey<'_>, &str)> {
+    let (key, matrix, transposed) = factor_suffix(key)?;
     const TEXT_PREFIXES: &[&str] = &[
         "base_model.model.model.language_model.layers.",
         PEFT_EXPORT_PREFIX,
@@ -175,78 +181,114 @@ fn classify_peft_key(key: &str) -> Result<Option<PeftKey<'_>>, LoraError> {
         .ok_or_else(|| LoraError::Format(format!("unsupported LoRA factor key '{key}'")))
 }
 
-/// Read a tensor from a safetensors file as a Vec<f32>.
-///
-/// Handles f32 and f16 dtypes (converting f16 to f32).
+#[cfg(test)]
+thread_local! {
+    static FACTOR_BUFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Expand F32, F16 or BF16, normalizing transposed MLX factors to PEFT order.
 fn read_tensor_f32(
     tensors: &SafeTensors<'_>,
     name: &str,
+    transposed: bool,
 ) -> Result<(Vec<f32>, Vec<usize>), LoraError> {
     let tensor = tensors
         .tensor(name)
         .map_err(|e| LoraError::Format(format!("failed to read tensor '{name}': {e}")))?;
 
-    let shape: Vec<usize> = tensor.shape().to_vec();
+    let mut shape = tensor.shape().to_vec();
     let data = tensor.data();
+    let values = match tensor.dtype() {
+        Dtype::F32 => expand(
+            name,
+            data,
+            &mut shape,
+            transposed,
+            "f32",
+            f32::from_le_bytes,
+        ),
+        Dtype::F16 => expand(name, data, &mut shape, transposed, "f16", |b| {
+            f16_to_f32(u16::from_le_bytes(b))
+        }),
+        Dtype::BF16 => expand(name, data, &mut shape, transposed, "bf16", |b| {
+            bf16_to_f32(u16::from_le_bytes(b))
+        }),
+        other => Err(LoraError::Format(format!(
+            "tensor '{name}' has unsupported dtype {other:?}, expected F32/F16/BF16"
+        ))),
+    }?;
+    Ok((values, shape))
+}
 
-    let values: Vec<f32> = match tensor.dtype() {
-        Dtype::F32 => {
-            if data.len() % 4 != 0 {
-                return Err(LoraError::Format(format!(
-                    "tensor '{name}' f32 data length {} not aligned to 4 bytes",
-                    data.len()
-                )));
-            }
-            data.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
-        }
-        Dtype::F16 => {
-            if data.len() % 2 != 0 {
-                return Err(LoraError::Format(format!(
-                    "tensor '{name}' f16 data length {} not aligned to 2 bytes",
-                    data.len()
-                )));
-            }
-            data.chunks_exact(2)
-                .map(|c| {
-                    let bits = u16::from_le_bytes([c[0], c[1]]);
-                    f16_to_f32(bits)
-                })
-                .collect()
-        }
-        Dtype::BF16 => {
-            if data.len() % 2 != 0 {
-                return Err(LoraError::Format(format!(
-                    "tensor '{name}' bf16 data length {} not aligned to 2 bytes",
-                    data.len()
-                )));
-            }
-            data.chunks_exact(2)
-                .map(|c| {
-                    let bits = u16::from_le_bytes([c[0], c[1]]);
-                    bf16_to_f32(bits)
-                })
-                .collect()
-        }
-        other => {
-            return Err(LoraError::Format(format!(
-                "tensor '{name}' has unsupported dtype {other:?}, expected F32/F16/BF16"
-            )));
-        }
-    };
+fn expand<const N: usize>(
+    name: &str,
+    data: &[u8],
+    shape: &mut [usize],
+    transposed: bool,
+    dtype: &str,
+    value: impl Fn([u8; N]) -> f32,
+) -> Result<Vec<f32>, LoraError> {
+    let (words, tail) = data.as_chunks::<N>();
+    if !tail.is_empty() {
+        return Err(LoraError::Format(format!(
+            "tensor '{name}' {dtype} data length {} not aligned to {N} bytes",
+            data.len()
+        )));
+    }
+    if !transposed || shape.len() != 2 {
+        let values: Vec<_> = words.iter().copied().map(value).collect();
+        #[cfg(test)]
+        FACTOR_BUFFERS.set(FACTOR_BUFFERS.get() + usize::from(!values.is_empty()));
+        check_finite(name, &values)?;
+        return Ok(values);
+    }
 
-    if let Some((idx, value)) = values
+    // Expand directly into PEFT order but report errors at the original MLX index.
+    let (rows, cols) = (shape[0], shape[1]);
+    let expected = rows.checked_mul(cols).ok_or_else(|| {
+        LoraError::Format(format!(
+            "tensor '{name}' shape [{rows}, {cols}] overflows usize"
+        ))
+    })?;
+    if words.len() != expected {
+        return Err(LoraError::Format(format!(
+            "tensor '{name}' shape [{rows}, {cols}] implies {expected} elements but data has {}",
+            words.len()
+        )));
+    }
+    let mut result = vec![0.0; expected];
+    #[cfg(test)]
+    FACTOR_BUFFERS.set(FACTOR_BUFFERS.get() + usize::from(!result.is_empty()));
+    if cols != 0 {
+        for (r, row) in words.chunks_exact(cols).enumerate() {
+            for (c, &word) in row.iter().enumerate() {
+                let x = value(word);
+                if !x.is_finite() {
+                    return Err(non_finite(name, r * cols + c, x));
+                }
+                result[c * rows + r] = x;
+            }
+        }
+    }
+    shape.swap(0, 1);
+    Ok(result)
+}
+
+fn non_finite(name: &str, idx: usize, value: f32) -> LoraError {
+    LoraError::Format(format!(
+        "tensor '{name}' contains non-finite value at index {idx}: {value}"
+    ))
+}
+
+fn check_finite(name: &str, values: &[f32]) -> Result<(), LoraError> {
+    if let Some((idx, &value)) = values
         .iter()
         .enumerate()
         .find(|(_, value)| !value.is_finite())
     {
-        return Err(LoraError::Format(format!(
-            "tensor '{name}' contains non-finite value at index {idx}: {value}"
-        )));
+        return Err(non_finite(name, idx, value));
     }
-
-    Ok((values, shape))
+    Ok(())
 }
 
 /// Convert IEEE 754 half-precision (f16) to f32.
@@ -281,6 +323,32 @@ fn f16_to_f32(bits: u16) -> f32 {
 /// Convert bfloat16 to f32 (simply shift left by 16 bits).
 fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
+}
+
+fn header_alpha(
+    alpha_metadata: Option<String>,
+    rank: usize,
+) -> Result<(f32, AlphaSource), LoraError> {
+    let alpha_source = if alpha_metadata.is_some() {
+        AlphaSource::Header
+    } else {
+        AlphaSource::RankDefault
+    };
+    let alpha = match alpha_metadata {
+        Some(value) => {
+            let alpha = value.parse::<f32>().map_err(|e| {
+                LoraError::Format(format!("invalid LoRA alpha metadata '{value}': {e}"))
+            })?;
+            if !alpha.is_finite() {
+                return Err(LoraError::Format(format!(
+                    "LoRA alpha metadata must be finite, got '{value}'"
+                )));
+            }
+            alpha
+        }
+        None => rank as f32,
+    };
+    Ok((alpha, alpha_source))
 }
 
 /// Decode raw PEFT or MLX safetensors bytes into factor pairs and identity.
@@ -360,39 +428,13 @@ pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError
                     )));
                 }
             }
-            let (data, shape) = read_tensor_f32(&tensors, name)?;
+            let (data, shape) = read_tensor_f32(&tensors, name, peft_key.transposed)?;
             target_modules.insert(peft_key.module.to_owned());
             if peft_key.transposed {
                 has_mlx_factors = true;
             } else {
                 peft_module_paths.insert(peft_key.module_path.to_owned());
             }
-
-            // MLX format stores transposed: A=(d_in, rank), B=(rank, d_out)
-            // PEFT format (what we expect): A=(rank, d_in), B=(d_out, rank)
-            let (data, shape) = if peft_key.transposed && shape.len() == 2 {
-                let (rows, cols) = (shape[0], shape[1]);
-                let expected = rows.checked_mul(cols).ok_or_else(|| {
-                    LoraError::Format(format!(
-                        "tensor '{name}' shape [{rows}, {cols}] overflows usize"
-                    ))
-                })?;
-                if data.len() != expected {
-                    return Err(LoraError::Format(format!(
-                        "tensor '{name}' shape [{rows}, {cols}] implies {expected} elements but data has {}",
-                        data.len()
-                    )));
-                }
-                let mut transposed = vec![0.0f32; data.len()];
-                for r in 0..rows {
-                    for c in 0..cols {
-                        transposed[c * rows + r] = data[r * cols + c];
-                    }
-                }
-                (transposed, vec![cols, rows])
-            } else {
-                (data, shape)
-            };
 
             let factors = match peft_key.matrix {
                 LoraMatrix::A => &mut a_tensors,
@@ -533,32 +575,7 @@ pub fn decode_peft_safetensors(bytes: &[u8]) -> Result<DecodedAdapter, LoraError
 
     let rank = rank.unwrap_or(0);
 
-    let alpha_metadata = SafeTensors::read_metadata(bytes)
-        .ok()
-        .and_then(|(_, meta)| {
-            meta.metadata()
-                .as_ref()
-                .and_then(|m| m.get("alpha").cloned())
-        });
-    let alpha_source = if alpha_metadata.is_some() {
-        AlphaSource::Header
-    } else {
-        AlphaSource::RankDefault
-    };
-    let alpha = match alpha_metadata {
-        Some(value) => {
-            let alpha = value.parse::<f32>().map_err(|e| {
-                LoraError::Format(format!("invalid LoRA alpha metadata '{value}': {e}"))
-            })?;
-            if !alpha.is_finite() {
-                return Err(LoraError::Format(format!(
-                    "LoRA alpha metadata must be finite, got '{value}'"
-                )));
-            }
-            alpha
-        }
-        None => rank as f32,
-    };
+    let (alpha, alpha_source) = header_alpha(read_header_metadata_value(bytes, "alpha"), rank)?;
 
     Ok(DecodedAdapter {
         layers,

@@ -5,13 +5,25 @@
 
 #[cfg(feature = "metal-gpu")]
 use metal::{
-    Buffer, CompileOptions, ComputeCommandEncoderRef, ComputePipelineState, Device, Library,
-    MTLResourceOptions, MTLSize,
+    Buffer, CompileOptions, ComputeCommandEncoderRef, ComputePipelineState, Device,
+    FunctionConstantValues, Library, MTLDataType, MTLResourceOptions, MTLSize,
 };
 
 #[cfg(feature = "metal-gpu")]
 use lattice_inference_core::InferenceError;
 
+#[cfg(feature = "metal-gpu")]
+pub mod attention;
+#[cfg(feature = "metal-gpu")]
+pub mod context;
+#[cfg(feature = "metal-gpu")]
+pub mod conv;
+#[cfg(feature = "metal-gpu")]
+pub mod dense;
+#[cfg(feature = "metal-gpu")]
+pub mod experts;
+#[cfg(feature = "metal-gpu")]
+mod gemm;
 /// Repository-internal guards shared by GPU tests and measurement targets.
 ///
 /// This module is hidden from generated documentation and is not a supported
@@ -21,7 +33,20 @@ use lattice_inference_core::InferenceError;
 #[doc(hidden)]
 pub mod measurement;
 #[cfg(feature = "metal-gpu")]
+pub mod mixture;
+#[cfg(feature = "metal-gpu")]
 pub mod msl;
+#[cfg(feature = "metal-gpu")]
+pub mod norm;
+#[cfg(feature = "metal-gpu")]
+pub mod packed;
+#[cfg(feature = "metal-gpu")]
+pub mod q4;
+#[cfg(all(test, feature = "metal-gpu"))]
+mod testing;
+
+#[cfg(feature = "metal-gpu")]
+pub use gemm::GemmGroup;
 
 /// Threads per group for elementwise dispatch.
 #[cfg(feature = "metal-gpu")]
@@ -31,6 +56,44 @@ pub const ELEMENT_THREADS: u64 = 256;
 #[cfg(feature = "metal-gpu")]
 pub fn bind(enc: &ComputeCommandEncoderRef, index: u64, buffer: &Buffer) {
     enc.set_buffer(index, Some(buffer), 0);
+}
+
+/// A place in a buffer.
+#[cfg(feature = "metal-gpu")]
+#[derive(Debug, Clone, Copy)]
+pub struct At<'a> {
+    /// The buffer.
+    pub buffer: &'a Buffer,
+    /// Bytes before the first value.
+    pub offset: u64,
+}
+
+#[cfg(feature = "metal-gpu")]
+impl<'a> From<&'a Buffer> for At<'a> {
+    fn from(buffer: &'a Buffer) -> Self {
+        Self { buffer, offset: 0 }
+    }
+}
+
+#[cfg(feature = "metal-gpu")]
+impl<'a> At<'a> {
+    /// Refuse a place that is not aligned or not followed by `values` values of `bytes` bytes.
+    pub(crate) fn check(
+        &self,
+        name: &str,
+        values: Option<usize>,
+        bytes: usize,
+    ) -> Result<q4::Span<'a>, InferenceError> {
+        let bytes = values
+            .and_then(|values| values.checked_mul(bytes))
+            .ok_or_else(|| q4::invalid(format!("{name}: the size overflows")))?;
+        q4::check_aligned(name, self.offset)?;
+        q4::check_range(name, self.buffer, self.offset, bytes as u64)
+    }
+
+    pub(crate) fn bind(&self, enc: &ComputeCommandEncoderRef, index: u64) {
+        enc.set_buffer(index, Some(self.buffer), self.offset);
+    }
 }
 
 /// Copy one initialized value into a compute argument.
@@ -300,16 +363,80 @@ pub unsafe fn wrap_no_copy(
     bytes: u64,
     label: &str,
 ) -> Result<Buffer, String> {
+    wrap_region(device, ptr, bytes, label, None)
+}
+
+/// Register the page-aligned tail of a whole-file mapping as read-only weights.
+///
+/// The buffer keeps the mapping through the last retained Metal reference, including a
+/// command that still uses it. Only the logical file range may be addressed. The final
+/// VM page can contain padding. Keep the file immutable and never bind this as output.
+///
+/// # Errors
+///
+/// Rejects an empty or misaligned region, an unsupported size, or a failed no-copy binding.
+#[cfg(feature = "metal-gpu")]
+pub fn wrap_mapped(
+    device: &Device,
+    mapping: std::sync::Arc<memmap2::Mmap>,
+    offset: usize,
+    label: &str,
+) -> Result<Buffer, String> {
+    register_mapping(device, mapping, offset, label, || {})
+}
+
+#[cfg(feature = "metal-gpu")]
+fn register_mapping(
+    device: &Device,
+    mapping: std::sync::Arc<memmap2::Mmap>,
+    offset: usize,
+    label: &str,
+    on_release: impl Fn() + Send + Sync + 'static,
+) -> Result<Buffer, String> {
+    let tail = mapping
+        .get(offset..)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| format!("{label} has no mapped data at {offset}"))?;
+    let page = rustix::param::page_size();
+    let ptr = tail.as_ptr().cast::<std::ffi::c_void>();
+    if !(ptr as usize).is_multiple_of(page) {
+        return Err(format!("{label} does not start on a VM page"));
+    }
+    // mmap backs the last partial file page. Only the Metal registration covers its padding.
+    let bytes = tail
+        .len()
+        .checked_next_multiple_of(page)
+        .ok_or_else(|| format!("{label} overflows the page count"))?;
+    let release = block::ConcreteBlock::new(move |_: *const std::ffi::c_void, _: u64| {
+        let _keep_alive = &mapping;
+        on_release();
+    })
+    .copy();
+    wrap_region(device, ptr, bytes as u64, label, Some(&release))
+}
+
+#[cfg(feature = "metal-gpu")]
+#[inline(always)]
+fn wrap_region(
+    device: &Device,
+    ptr: *const std::ffi::c_void,
+    bytes: u64,
+    label: &str,
+    release: Option<&block::Block<(*const std::ffi::c_void, u64), ()>>,
+) -> Result<Buffer, String> {
     if bytes > device.max_buffer_length() {
         return Err(format!(
             "{label} ({bytes} bytes) exceeds the device buffer capacity"
         ));
     }
+    let deallocator = release.map_or(std::ptr::null::<std::ffi::c_void>(), |block| {
+        std::ptr::from_ref(block).cast()
+    });
     let selector =
         objc::runtime::Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:");
     // SAFETY: the selector takes a pointer, an NSUInteger length, resource options and a
-    // nullable block, and returns a nullable owned object; the raw return keeps nil until
-    // it is checked.
+    // nullable block, and returns a nullable owned object. The borrowed caller guarantees
+    // the lifetime. For a mapping Metal retains the block and its owner until release.
     let raw: *mut metal::MTLBuffer = unsafe {
         objc::Message::send_message(
             &**device,
@@ -318,7 +445,7 @@ pub unsafe fn wrap_no_copy(
                 ptr,
                 bytes,
                 MTLResourceOptions::StorageModeShared,
-                std::ptr::null::<std::ffi::c_void>(),
+                deallocator,
             ),
         )
     }
@@ -363,8 +490,20 @@ pub fn make_pipeline(
     threads: u64,
     runtime: fn(String) -> InferenceError,
 ) -> Result<ComputePipelineState, InferenceError> {
+    build_pipeline(device, library, name, None, threads, runtime)
+}
+
+#[cfg(feature = "metal-gpu")]
+fn build_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    constants: Option<FunctionConstantValues>,
+    threads: u64,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
     let function = library
-        .get_function(name, None)
+        .get_function(name, constants)
         .map_err(|error| runtime(format!("missing {name} kernel: {error}")))?;
     let pipeline = device
         .new_compute_pipeline_state_with_function(&function)
@@ -383,6 +522,68 @@ pub fn make_pipeline(
     Ok(pipeline)
 }
 
+/// Lanes of a simdgroup in the kernels that add up over one.
+#[cfg(feature = "metal-gpu")]
+pub const SIMD_LANES: u64 = 32;
+
+/// Like [`make_pipeline`], for a kernel that needs simdgroups of [`SIMD_LANES`] lanes.
+#[cfg(feature = "metal-gpu")]
+pub fn simd_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    threads: u64,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
+    let pipeline = make_pipeline(device, library, name, threads, runtime)?;
+    check_simd(name, pipeline, runtime)
+}
+
+/// The value of a function constant.
+#[derive(Clone, Copy)]
+#[cfg(feature = "metal-gpu")]
+pub(crate) enum Constant {
+    U32(u32),
+    Bool(bool),
+}
+
+/// Like [`simd_pipeline`], for a kernel with function constants, given by their numbers.
+#[cfg(feature = "metal-gpu")]
+pub(crate) fn constants_pipeline(
+    device: &Device,
+    library: &Library,
+    name: &str,
+    constants: &[(u64, Constant)],
+    threads: u64,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
+    let values = FunctionConstantValues::new();
+    for (index, constant) in constants {
+        let (value, kind) = match constant {
+            Constant::U32(value) => (std::ptr::from_ref(value).cast(), MTLDataType::UInt),
+            Constant::Bool(value) => (std::ptr::from_ref(value).cast(), MTLDataType::Bool),
+        };
+        values.set_constant_value_at_index(value, kind, *index);
+    }
+    let pipeline = build_pipeline(device, library, name, Some(values), threads, runtime)?;
+    check_simd(name, pipeline, runtime)
+}
+
+#[cfg(feature = "metal-gpu")]
+fn check_simd(
+    name: &str,
+    pipeline: ComputePipelineState,
+    runtime: fn(String) -> InferenceError,
+) -> Result<ComputePipelineState, InferenceError> {
+    let lanes = pipeline.thread_execution_width();
+    if lanes != SIMD_LANES {
+        return Err(runtime(format!(
+            "{name} needs simdgroups of {SIMD_LANES} lanes, the device has {lanes}"
+        )));
+    }
+    Ok(pipeline)
+}
+
 #[cfg(all(test, feature = "metal-gpu"))]
 mod tests {
     use super::*;
@@ -395,6 +596,69 @@ mod tests {
             assert_eq!(ZeroLengthPolicy::Exact.allocation_length(bytes), bytes);
             assert_eq!(ZeroLengthPolicy::MinimumF32.allocation_length(bytes), bytes);
         }
+    }
+
+    #[test]
+    fn the_last_metal_reference_keeps_the_mapping() {
+        let _lock = crate::measurement::gpu_test_lock();
+        let Some(device) = Device::system_default() else {
+            assert!(
+                std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+                "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device"
+            );
+            eprintln!("[METAL_TEST_SKIP] context=mapped_weights reason=no_device");
+            return;
+        };
+        let page = rustix::param::page_size();
+        let memory = memmap2::MmapMut::map_anon(page + 44).unwrap();
+        let map = std::sync::Arc::new(memory.make_read_only().unwrap());
+        for bad in [1, page - 1, page + 44, usize::MAX] {
+            assert!(wrap_mapped(&device, map.clone(), bad, "bad offset").is_err());
+        }
+        objc::rc::autoreleasepool(|| {
+            let whole = wrap_mapped(&device, map.clone(), 0, "whole file").unwrap();
+            assert_eq!(whole.length(), (2 * page) as u64);
+            assert_eq!(whole.contents().cast_const().cast::<u8>(), map.as_ptr());
+        });
+        objc::rc::autoreleasepool(|| {
+            let data = map[page..].as_ptr();
+            let buffer = wrap_mapped(&device, map, page, "partial page").unwrap();
+            assert_eq!(buffer.length(), page as u64);
+            assert_eq!(buffer.contents().cast_const().cast::<u8>(), data);
+        });
+
+        // Every byte we inspect is inside the initialized region, including the final byte.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (copy, weak) = objc::rc::autoreleasepool(|| {
+            let mut source = memmap2::MmapMut::map_anon(2 * page).unwrap();
+            source[..page].fill(0x5A);
+            for (i, byte) in source[page..].iter_mut().enumerate() {
+                *byte = (i % 127) as u8;
+            }
+            let map = std::sync::Arc::new(source.make_read_only().unwrap());
+            let weak = std::sync::Arc::downgrade(&map);
+            let original = register_mapping(&device, map, page, "kept weights", move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+            let copy = original.clone();
+            drop(original);
+            (copy, weak)
+        });
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert!(weak.upgrade().is_some());
+        let values = crate::testing::floats(&copy);
+        let bytes: &[u8] = bytemuck::cast_slice(&values);
+        assert_eq!(bytes.len(), page);
+        assert!(bytes.iter().copied().eq((0..page).map(|i| (i % 127) as u8)));
+        drop(copy);
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(timeout), Ok(()));
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(weak.upgrade().is_none());
     }
 
     /// A nil answer from Metal comes back as an error, never as a buffer. An empty region

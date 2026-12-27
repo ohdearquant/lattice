@@ -6,10 +6,10 @@ labels: bug
 ---
 
 <!--
-Attribution: if you are an AI agent filing this issue, START the body with the
-line AGENTS.md requires. The khive fleet writes:
+Attribution: if you are an AI agent filing this issue via someone's gh CLI,
+START the body with a blockquote attribution line per AGENTS.md. Example:
 
-> _Written by khive fleet (https://khive.ai)._
+> _Issue authored by Claude (Anthropic agent) on behalf of @<handle>._
 
 Delete this comment block for human-filed issues.
 -->
