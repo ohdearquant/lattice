@@ -194,93 +194,201 @@ kernel void choose_positions(
     }
 }
 
-constant constexpr uint CHOSEN_MAX_POSITIONS = 2056u;
-constant constexpr uint CHOSEN_MAX_QUADS = 64u;
-constant constexpr uint CHOSEN_SIMDGROUPS = 8u;
+constant constexpr uint CHOSEN_BLOCK = 32u;
+constant constexpr uint CHOSEN_HEADS = 8u;
 
 struct ChosenParams {
-    uint length;           // entries of the list
+    uint length;           // entries of the list that are read
+    uint blocks;           // tasks that share them
     uint stored;           // positions in the history
     uint key_heads;
     uint heads_per_key;    // query heads that share a key head
+    uint chunks;           // tasks that share those
     uint width;
     float scale;
 };
 
-// out[head] = softmax(scale * query[head] . keys) * values over the listed positions. Entries that
-// are not positions of the history are skipped. A head with nothing left, or with a score that is
-// NaN or +infinity, is zero. One query head per threadgroup.
-// Dispatch: threadgroups=(heads, 1, 1), threads=(256, 1, 1).
+// Groups of four values in the part of a task: the sums of each head, the best score of each head
+// and the total weight of each head.
+inline uint chosen_stride(constant ChosenParams& p)
+{
+    return CHOSEN_HEADS * (p.width / 4u) + CHOSEN_HEADS / 2u;
+}
+
+// The first step of softmax(scale * query . keys) * values over the listed positions. A task takes
+// CHOSEN_BLOCK entries of the list, one for each lane, and up to CHOSEN_HEADS query heads that share
+// a key head, so it reads a key once for all of them. It weighs an entry relative to the best score
+// of its own block. Entries that are not positions of the history weigh nothing.
+// Dispatch: threadgroups=(key_heads * chunks * blocks, 1, 1), threads=(32, 1, 1).
 template <typename T>
-kernel void chosen_attention(
+kernel void chosen_parts(
     device const float4*    queries    [[buffer(0)]],
     device const T*         keys       [[buffer(1)]],  // [stored, key_heads, width]
     device const T*         values     [[buffer(2)]],
     device const uint*      positions  [[buffer(3)]],
-    device float4*          output     [[buffer(4)]],
+    device float4*          parts      [[buffer(4)]],
     constant ChosenParams&  p          [[buffer(5)]],
-    uint head      [[threadgroup_position_in_grid]],
-    uint tid       [[thread_index_in_threadgroup]],
-    uint tcount    [[threads_per_threadgroup]],
-    uint lane      [[thread_index_in_simdgroup]],
-    uint lanes     [[threads_per_simdgroup]],
-    uint simdgroup [[simdgroup_index_in_threadgroup]])
+    uint task [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
 {
-    threadgroup float weights[CHOSEN_MAX_POSITIONS];
-    threadgroup float reduced[CHOSEN_SIMDGROUPS];
-    threadgroup float4 partial[CHOSEN_SIMDGROUPS][CHOSEN_MAX_QUADS];
+    threadgroup float4 weights[CHOSEN_BLOCK][2];
+    const uint begin = task % p.blocks * CHOSEN_BLOCK;
+    const uint count = min(CHOSEN_BLOCK, p.length - begin);
+    const uint chunk = task / p.blocks % p.chunks;
+    const uint key_head = task / p.blocks / p.chunks;
+    const uint first_head = key_head * p.heads_per_key + chunk * CHOSEN_HEADS;
+    const uint heads = min(CHOSEN_HEADS, p.heads_per_key - chunk * CHOSEN_HEADS);
+    // A lane takes up to two groups of four values of a head.
     const uint quads = p.width / 4u;
+    const bool has[2] = {lane < quads, lane + 32u < quads};
     const ulong stride = ulong(p.key_heads) * quads;
-    const ulong first = head / p.heads_per_key * quads;
-    device const float4* query = queries + head * quads;
+    const ulong first = ulong(key_head) * quads + lane;
+    device const uint* listed = positions + begin;
 
-    float best = -INFINITY;
-    for (uint n = tid; n < p.length; n += tcount) {
-        float score = -INFINITY;
-        if (positions[n] < p.stored) {
-            device const T* key = keys + positions[n] * stride + first;
-            score = 0.0f;
-            for (uint i = 0u; i < quads; i++) { score += dot(query[i], float4(key[i])); }
-            score *= p.scale;
+    float4 query[CHOSEN_HEADS][2];
+    for (uint h = 0u; h < CHOSEN_HEADS; h++) {
+        for (uint i = 0u; i < 2u; i++) {
+            const uint quad = lane + 32u * i;
+            query[h][i] = h < heads && has[i]
+                ? queries[(first_head + h) * quads + quad] * p.scale : float4(0.0f);
         }
-        weights[n] = score;
-        best = max(best, score);
     }
-    best = simd_max(best);
-    if (lane == 0u) { reduced[simdgroup] = best; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 0u; s < CHOSEN_SIMDGROUPS; s++) { best = max(best, reduced[s]); }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float total = 0.0f;
-    for (uint n = tid; n < p.length; n += tcount) {
-        weights[n] = exp(weights[n] - best);
-        total += weights[n];
-    }
-    total = simd_sum(total);
-    if (lane == 0u) { reduced[simdgroup] = total; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Each simdgroup sums its share of the positions, each lane every 32nd group of four values.
-    for (uint quad = lane; quad < quads; quad += lanes) {
-        float4 sum = 0.0f;
-        for (uint n = simdgroup; n < p.length; n += CHOSEN_SIMDGROUPS) {
-            if (positions[n] >= p.stored) { continue; }
-            sum += weights[n] * float4(values[positions[n] * stride + first + quad]);
+    // Four entries at a time. Every lane has every score, four of them store the scores.
+    float4 best[2] = {float4(-INFINITY), float4(-INFINITY)};
+    for (uint n = 0u; n < count; n += 4u) {
+        bool here[4];
+        float4x4 key[2];
+        for (uint j = 0u; j < 4u; j++) {
+            const uint position = n + j < count ? listed[n + j] : NO_POSITION;
+            here[j] = position < p.stored;
+            for (uint i = 0u; i < 2u; i++) {
+                key[i][j] = here[j] && has[i]
+                    ? float4(keys[position * stride + first + 32u * i]) : float4(0.0f);
+            }
         }
-        partial[simdgroup][quad] = sum;
+        key[0] = transpose(key[0]);
+        key[1] = transpose(key[1]);
+        float4 score[CHOSEN_HEADS];
+        for (uint h = 0u; h < CHOSEN_HEADS; h++) {
+            float4 sum = query[h][0][0] * key[0][0];
+            for (uint c = 1u; c < 4u; c++) { sum = fma(float4(query[h][0][c]), key[0][c], sum); }
+            for (uint c = 0u; c < 4u; c++) { sum = fma(float4(query[h][1][c]), key[1][c], sum); }
+            score[h] = simd_sum(sum);
+        }
+        for (uint j = 0u; j < 4u; j++) {
+            float4 low = float4(score[0][j], score[1][j], score[2][j], score[3][j]);
+            float4 high = float4(score[4][j], score[5][j], score[6][j], score[7][j]);
+            if (!here[j]) { low = high = float4(-INFINITY); }
+            best[0] = max(best[0], low);
+            best[1] = max(best[1], high);
+            if (lane == j) { weights[n + j][0] = low; weights[n + j][1] = high; }
+        }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simdgroup != 0u) { return; }
-    total = 0.0f;
-    for (uint s = 0u; s < CHOSEN_SIMDGROUPS; s++) { total += reduced[s]; }
-    // The best finite score weighs 1. A total that is not positive is NaN.
-    const bool valid = total > 0.0f;
-    for (uint quad = lane; quad < quads; quad += lanes) {
-        float4 sum = 0.0f;
-        for (uint s = 0u; s < CHOSEN_SIMDGROUPS; s++) { sum += partial[s][quad]; }
-        output[head * quads + quad] = valid ? sum / total : float4(0.0f);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 total[2] = {float4(0.0f), float4(0.0f)};
+    if (lane < count) {
+        for (uint i = 0u; i < 2u; i++) {
+            // If nothing in the block has a score, all of its weights are 0.
+            const float4 base = select(best[i], float4(0.0f), best[i] == -INFINITY);
+            total[i] = exp(weights[lane][i] - base);
+            weights[lane][i] = total[i];
+        }
+    }
+    total[0] = simd_sum(total[0]);
+    total[1] = simd_sum(total[1]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 sum[CHOSEN_HEADS][2];
+    for (uint h = 0u; h < CHOSEN_HEADS; h++) { sum[h][0] = sum[h][1] = float4(0.0f); }
+    for (uint n = 0u; n < count; n += 4u) {
+        float4 value[4][2];
+        float4 weight[4][2];
+        for (uint j = 0u; j < 4u; j++) {
+            const uint position = n + j < count ? listed[n + j] : NO_POSITION;
+            const bool here = position < p.stored;
+            for (uint i = 0u; i < 2u; i++) {
+                value[j][i] = here && has[i]
+                    ? float4(values[position * stride + first + 32u * i]) : float4(0.0f);
+                weight[j][i] = here ? weights[n + j][i] : float4(0.0f);
+            }
+        }
+        for (uint h = 0u; h < CHOSEN_HEADS; h++) {
+            for (uint i = 0u; i < 2u; i++) {
+                for (uint j = 0u; j < 4u; j++) {
+                    sum[h][i] = fma(float4(weight[j][h / 4u][h % 4u]), value[j][i], sum[h][i]);
+                }
+            }
+        }
+    }
+
+    device float4* part = parts + ulong(task) * chosen_stride(p);
+    for (uint h = 0u; h < heads; h++) {
+        for (uint i = 0u; i < 2u; i++) {
+            if (has[i]) { part[h * quads + lane + 32u * i] = sum[h][i]; }
+        }
+    }
+    if (lane < 2u) {
+        part[CHOSEN_HEADS * quads + lane] = best[lane];
+        part[CHOSEN_HEADS * quads + 2u + lane] = total[lane];
     }
 }
-CHOSEN_INSTANTIATE("chosen_attention_f32", chosen_attention, float4)
-CHOSEN_INSTANTIATE("chosen_attention_f16", chosen_attention, half4)
+CHOSEN_INSTANTIATE("chosen_parts_f32", chosen_parts, float4)
+CHOSEN_INSTANTIATE("chosen_parts_f16", chosen_parts, half4)
+
+// The second step: joins the parts of each query head. A head with nothing left, or with a score
+// that is NaN or +infinity, is zero.
+// Dispatch: threadgroups=(heads, 1, 1), threads=(32, 1, 1).
+kernel void chosen_join(
+    device const float4*    parts   [[buffer(0)]],
+    device float4*          output  [[buffer(1)]],
+    constant ChosenParams&  p       [[buffer(2)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint quads = p.width / 4u;
+    const uint stride = chosen_stride(p);
+    const uint place = head % p.heads_per_key;
+    const uint chunk = head / p.heads_per_key * p.chunks + place / CHOSEN_HEADS;
+    const uint h = place % CHOSEN_HEADS;
+    const uint best_at = CHOSEN_HEADS * quads + h / 4u;
+    device const float4* first = parts + ulong(chunk) * p.blocks * stride;
+
+    float best = -INFINITY;
+    for (uint s = lane; s < p.blocks; s += 32u) {
+        best = max(best, first[s * stride + best_at][h % 4u]);
+    }
+    best = simd_max(best);
+
+    float total = 0.0f;
+    float4 sum[2] = {float4(0.0f), float4(0.0f)};
+    for (uint s = 0u; s < p.blocks; s += 4u) {
+        float4 high = float4(-INFINITY);
+        float4 weight = 0.0f;
+        float4 part[4][2];
+        for (uint j = 0u; j < 4u; j++) {
+            const bool here = s + j < p.blocks;
+            device const float4* from = first + (s + j) * stride;
+            if (here) {
+                high[j] = from[best_at][h % 4u];
+                weight[j] = from[best_at + 2u][h % 4u];
+            }
+            for (uint i = 0u; i < 2u; i++) {
+                const uint quad = lane + 32u * i;
+                part[j][i] = here && quad < quads ? from[h * quads + quad] : float4(0.0f);
+            }
+        }
+        const float4 factor = exp(high - best);
+        for (uint j = 0u; j < 4u; j++) {
+            total = fma(factor[j], weight[j], total);
+            for (uint i = 0u; i < 2u; i++) { sum[i] = fma(float4(factor[j]), part[j][i], sum[i]); }
+        }
+    }
+    // The best finite score weighs 1. A total that is not positive is NaN.
+    const bool valid = total > 0.0f;
+    for (uint i = 0u; i < 2u; i++) {
+        const uint quad = lane + 32u * i;
+        if (quad < quads) { output[head * quads + quad] = valid ? sum[i] / total : float4(0.0f); }
+    }
+}

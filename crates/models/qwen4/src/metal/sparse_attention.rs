@@ -6,7 +6,8 @@
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::At;
 use lattice_metal_runtime::attention::{
-    AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, IndexKeys, PositionList,
+    AttentionBuffers, AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, IndexKeys,
+    PositionList,
 };
 use lattice_metal_runtime::q4::Q4Matrix;
 use metal::{Buffer, Device};
@@ -26,6 +27,15 @@ fn at(buffer: &Buffer, bytes: usize) -> At<'_> {
     }
 }
 
+fn sizes(sparse: &SparseAttentionConfig) -> AttentionSizes {
+    AttentionSizes {
+        heads: sparse.num_heads,
+        key_heads: sparse.num_kv_heads,
+        width: sparse.head_dim,
+        scale: (sparse.head_dim as f32).sqrt().recip(),
+    }
+}
+
 /// Vectors between the kernels of one token.
 pub(super) struct SparseVectors {
     keys: Buffer,
@@ -34,6 +44,8 @@ pub(super) struct SparseVectors {
     query_gates: Buffer,
     queries: Buffer,
     index_queries: Buffer,
+    /// What the attention leaves between its two steps.
+    pub(super) parts: Buffer,
     attended: Buffer,
 }
 
@@ -43,6 +55,8 @@ impl SparseVectors {
         let queries = [sparse.num_heads, sparse.head_dim];
         let keys = [sparse.num_kv_heads, sparse.head_dim];
         let index = [sparse.index_query_heads, sparse.index_head_dim];
+        let (kept, group) = (sparse.token_budget / sparse.group_size, sparse.group_size);
+        let parts = sizes(sparse).part_values(kept, group)?;
         Ok(Self {
             keys: floats(device, "attention keys", &keys)?,
             values: floats(device, "attention values", &keys)?,
@@ -53,6 +67,7 @@ impl SparseVectors {
             )?,
             queries: floats(device, "attention queries", &queries)?,
             index_queries: floats(device, "index queries", &index)?,
+            parts: floats(device, "attention parts", &[parts])?,
             attended: floats(device, "attention heads", &queries)?,
         })
     }
@@ -252,20 +267,18 @@ impl SparseAttention {
         )?;
         attention.encode_attention(
             enc,
-            AttentionSizes {
-                heads: sparse.num_heads,
-                key_heads: sparse.num_kv_heads,
-                width,
-                scale: (width as f32).sqrt().recip(),
-            },
-            &vectors.queries,
+            sizes(sparse),
             History {
                 keys: &state.keys,
                 values: &state.values,
                 positions: tokens + 1,
             },
             &self.list,
-            &vectors.attended,
+            AttentionBuffers {
+                queries: at(&vectors.queries, 0),
+                parts: &vectors.parts,
+                output: at(&vectors.attended, 0),
+            },
         )?;
         kernels.head_gate(
             enc,

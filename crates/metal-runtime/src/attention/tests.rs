@@ -246,9 +246,10 @@ fn reference_choice(scores: &[f32], positions: usize, keep: usize, group: usize)
 }
 
 #[test]
-fn position_and_thread_limits_match_the_shader() {
+fn task_sizes_and_thread_limits_match_the_shader() {
     for (name, value) in [
-        ("CHOSEN_MAX_POSITIONS", MAX_POSITIONS as u64),
+        ("CHOSEN_BLOCK", TASK_ENTRIES as u64),
+        ("CHOSEN_HEADS", TASK_HEADS as u64),
         ("CHOOSE_THREADS", GROUP_THREADS),
         ("CHOOSE_SIMDGROUPS", GROUP_THREADS / SIMD_LANES),
     ] {
@@ -330,7 +331,7 @@ struct Case {
     positions: usize,
 }
 
-const CASES: [Case; 4] = [
+const CASES: [Case; 5] = [
     Case {
         sizes: AttentionSizes {
             heads: 16,
@@ -376,7 +377,56 @@ const CASES: [Case; 4] = [
         group: 2,
         positions: 31,
     },
+    // More heads on a key head than one task takes, a head that gives a second group of four values
+    // to one lane only, and a list of more than one block.
+    Case {
+        sizes: AttentionSizes {
+            heads: 20,
+            key_heads: 2,
+            width: 132,
+            scale: 0.125,
+        },
+        keep: 9,
+        group: 4,
+        positions: 60,
+    },
 ];
+
+/// Queries and an output that follow four other values, and room for the parts.
+struct Vectors {
+    queries: Buffer,
+    parts: Buffer,
+    output: Buffer,
+}
+
+impl Vectors {
+    fn new(gpu: &Gpu, queries: &[f32], parts: usize) -> Self {
+        Self {
+            queries: gpu.buffer(&[&[f32::NAN; 4], queries].concat()),
+            parts: gpu.buffer(&[vec![f32::NAN; parts], vec![SENTINEL; 4]].concat()),
+            output: gpu.buffer(&vec![SENTINEL; queries.len() + 8]),
+        }
+    }
+
+    fn buffers(&self) -> AttentionBuffers<'_> {
+        let at = |buffer| At { buffer, offset: 16 };
+        AttentionBuffers {
+            queries: at(&self.queries),
+            parts: &self.parts,
+            output: at(&self.output),
+        }
+    }
+
+    /// The output, once nothing around it or behind the parts has changed.
+    fn output(&self) -> Vec<f32> {
+        let (parts, mut output) = (floats(&self.parts), floats(&self.output));
+        assert_eq!(parts[parts.len() - 4..], [SENTINEL; 4]);
+        assert_eq!(output.split_off(output.len() - 4), [SENTINEL; 4]);
+        let values = output.split_off(4);
+        assert_eq!(output, [SENTINEL; 4]);
+        values
+    }
+}
 
 #[test]
 fn attention_reads_the_listed_positions_and_no_others() {
@@ -440,20 +490,18 @@ fn attention_reads_the_listed_positions_and_no_others() {
                     values: &history(&gpu, format, values),
                     positions,
                 };
-                let queries = gpu.buffer(&queries);
-                let output = gpu.buffer(&vec![SENTINEL; heads * width + 4]);
+                let parts = case.sizes.part_values(case.keep, case.group).unwrap();
+                let vectors = Vectors::new(&gpu, &queries, parts);
                 gpu.run(|enc| {
                     kernels
                         .encode_choice(enc, &gpu.buffer(&scores), case.positions, &list)
                         .unwrap();
                     kernels
-                        .encode_attention(enc, case.sizes, &queries, history, &list, &output)
+                        .encode_attention(enc, case.sizes, history, &list, vectors.buffers())
                         .unwrap();
                 });
                 assert_eq!(list.read(), visible);
-                let mut output = floats(&output);
-                assert_eq!(output.split_off(heads * width), [SENTINEL; 4]);
-                output
+                vectors.output()
             };
             let output = run(&keys, &values, positions);
             let difference = largest_difference(&output, &expected);
@@ -497,57 +545,65 @@ fn a_head_without_a_finite_score_is_zero() {
         width: 4,
         scale: 0.5,
     };
-    // The score of each head at both positions. Position 0 holds the value 2 and position 1 holds 4.
+    // The score of each head at the first and the last position, which hold the values 2 and 4.
     let scores = [
         [0.0, nan, inf, -inf, -inf, 0.0],
         [0.0, 0.0, 0.0, -inf, 0.0, 0.0],
     ];
-    let keys: Vec<f32> = scores
-        .iter()
-        .flatten()
-        .flat_map(|&score| [score, 0.0, 0.0, 0.0])
-        .collect();
-    let values = [[2.0f32; 24], [4.0; 24]].concat();
-    let queries = gpu.buffer(&[[1.0f32, 0.0, 0.0, 0.0]; 6].concat());
-    for format in FORMATS {
+    let queries = [[1.0f32, 0.0, 0.0, 0.0]; 6].concat();
+    // One task reads both positions, two tasks read one each, or many tasks lie between those two.
+    let cases = [1, 40, 1_100].map(|end| FORMATS.map(|format| (end, format)));
+    for (end, format) in cases.into_iter().flatten() {
+        let between = vec![[-inf; 6]; end - 1];
+        let rows = [&scores[..1], &between, &scores[1..]].concat();
+        let keys = rows
+            .iter()
+            .flatten()
+            .flat_map(|&score| [score, 0.0, 0.0, 0.0]);
+        let keys: Vec<f32> = keys.collect();
+        let mut values = vec![0.0f32; 24 * (end + 1)];
+        values[..24].fill(2.0);
+        values[24 * end..].fill(4.0);
+        let order: Vec<f32> = (0..=end).map(|position| position as f32).collect();
         let kernels = kernels(&gpu, format);
         let list = |keep| PositionList::new(&gpu.device, keep, 1).unwrap();
-        let (both, last, unwritten) = (list(2), list(1), list(2));
+        let (both, last, unwritten) = (list(end + 1), list(1), list(end + 1));
         let (keys, values) = (history(&gpu, format, &keys), history(&gpu, format, &values));
         gpu.run(|enc| {
             for list in [&both, &last] {
                 kernels
-                    .encode_choice(enc, &gpu.buffer(&[0.0f32, 1.0]), 2, list)
+                    .encode_choice(enc, &gpu.buffer(&order), end + 1, list)
                     .unwrap();
             }
         });
-        assert_eq!((both.read(), last.read()), (vec![0, 1], vec![1]));
+        assert_eq!((both.read(), last.read()), ((0..=end).collect(), vec![end]));
         for (name, list, positions, expected) in [
-            ("both", &both, 2, [3.0, 0.0, 0.0, 0.0, 4.0, 3.0]),
+            ("both", &both, end + 1, [3.0, 0.0, 0.0, 0.0, 4.0, 3.0]),
             (
                 "the first of both",
                 &both,
                 1,
                 [2.0, 0.0, 0.0, 0.0, 0.0, 2.0],
             ),
-            ("the last", &last, 2, [4.0, 4.0, 4.0, 0.0, 4.0, 4.0]),
-            ("none of one", &last, 1, [0.0; 6]),
+            ("the last", &last, end + 1, [4.0, 4.0, 4.0, 0.0, 4.0, 4.0]),
+            ("none of one", &last, end, [0.0; 6]),
             ("none of both", &both, 0, [0.0; 6]),
-            ("an unwritten list", &unwritten, 2, [0.0; 6]),
+            ("an unwritten list", &unwritten, end + 1, [0.0; 6]),
         ] {
             let past = History {
                 keys: &keys,
                 values: &values,
                 positions,
             };
-            let output = gpu.buffer(&[SENTINEL; 24]);
+            let parts = sizes.part_values(end + 1, 1).unwrap();
+            let vectors = Vectors::new(&gpu, &queries, parts);
             gpu.run(|enc| {
                 kernels
-                    .encode_attention(enc, sizes, &queries, past, list, &output)
+                    .encode_attention(enc, sizes, past, list, vectors.buffers())
                     .unwrap();
             });
             let expected = expected.map(|value| [value; 4]).concat();
-            assert_eq!(floats(&output), expected, "{name}, {format:?}");
+            assert_eq!(vectors.output(), expected, "{name} of {end}, {format:?}");
         }
     }
 }
@@ -602,6 +658,17 @@ fn sizes_that_do_not_fit_are_refused() {
         values,
         positions,
     };
+    let room = |sizes: AttentionSizes, keep| sizes.part_values(keep, 4).ok();
+    assert_eq!(room(sizes(16, 2, 256), 512), Some(2 * 65 * 8 * 258));
+    assert_eq!(room(sizes(18, 2, 4), 8), Some(2 * 2 * 2 * 8 * 6));
+    assert_eq!(room(sizes(4, 2, 4), 514), None);
+    assert_eq!(room(sizes(4, 2, 6), 2), None);
+    assert_eq!(room(sizes(4, 0, 4), 2), None);
+    assert_eq!(room(sizes(1 << 27, 1 << 27, 4), 2), None);
+    assert_eq!(room(sizes(usize::MAX, usize::MAX, 4), 512), None);
+    let least = room(sizes(4, 2, 4), 2).unwrap();
+    let (parts, short) = (words(least), words(least - 1));
+    let (large, other) = (words(8 * 262), words(8 * 262));
     let mut results = Vec::new();
     gpu.run(|enc| {
         let mut check = |name, expected: bool, result: Result<(), InferenceError>| {
@@ -648,8 +715,16 @@ fn sizes_that_do_not_fit_are_refused() {
         let choose = |positions| kernels.encode_choice(enc, &many, positions, &long);
         check("most positions", true, choose((1 << 31) - 1));
         check("more positions", false, choose(1 << 31));
+        let attend_at = |sizes, queries, history, parts, output| {
+            let buffers = AttentionBuffers {
+                queries,
+                parts,
+                output,
+            };
+            kernels.encode_attention(enc, sizes, history, &list, buffers)
+        };
         let attend = |sizes, queries, history, output| {
-            kernels.encode_attention(enc, sizes, queries, history, &list, output)
+            attend_at(sizes, at(queries, 0), history, &parts, at(output, 0))
         };
         // 32 words hold 64 history values: 8 positions of 2 heads of 4 values.
         let (ok, whole) = (sizes(4, 2, 4), past(&w32, &o32, 8));
@@ -678,6 +753,37 @@ fn sizes_that_do_not_fit_are_refused() {
         );
         check("short queries", false, attend(ok, &w8, whole, &o16));
         check("short output", false, attend(ok, &w16, whole, &w8));
+        let from = |queries, output| attend_at(ok, queries, whole, &parts, output);
+        check("attention offsets", true, from(at(&w32, 16), at(&o260, 16)));
+        check("query offset", false, from(at(&w32, 8), at(&o260, 16)));
+        check("output offset", false, from(at(&w32, 16), at(&o260, 8)));
+        check(
+            "queries past the end",
+            false,
+            from(at(&w16, 16), at(&o260, 16)),
+        );
+        check(
+            "output past the end",
+            false,
+            from(at(&w32, 16), at(&o16, 16)),
+        );
+        let through = |queries, keys, values, parts, output| {
+            attend_at(
+                ok,
+                at(queries, 0),
+                past(keys, values, 8),
+                parts,
+                at(output, 0),
+            )
+        };
+        let (l, o) = (&large, &other);
+        check("parts", true, through(l, l, l, o, &o16));
+        check("parts and output", true, through(&w16, &w32, &w32, l, o));
+        check("short parts", false, through(l, l, l, &short, &o16));
+        check("parts on queries", false, through(l, &w32, &w32, l, &o16));
+        check("parts on keys", false, through(&w16, l, &w32, l, &o16));
+        check("parts on values", false, through(&w16, &w32, l, l, &o16));
+        check("parts on output", false, through(&w16, &w32, &w32, l, l));
         for wrong in [
             sizes(4, 3, 4),
             sizes(4, 0, 4),
@@ -689,7 +795,13 @@ fn sizes_that_do_not_fit_are_refused() {
             check(
                 "sizes",
                 false,
-                attend(wrong, &w260, past(&w32, &w32, 0), &o260),
+                attend_at(
+                    wrong,
+                    at(&w260, 0),
+                    past(&w32, &w32, 0),
+                    &large,
+                    at(&o260, 0),
+                ),
             );
         }
     });
