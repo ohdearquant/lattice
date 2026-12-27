@@ -1993,7 +1993,6 @@ dependencies = [
  "lattice-tokenizer",
  "lattice-weights",
  "metal 0.33.0",
- "objc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

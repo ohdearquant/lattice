@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::super::tests::{device, load, reference, same};
+use super::super::tests::{device, load, read, reference, same};
 use super::*;
 use crate::cpu::{NgramFiles, metal_decoder::GeneratedTensors};
 use crate::{ModelPart, expected_tensors};

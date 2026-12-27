@@ -1,12 +1,13 @@
 //! Adds rows of the n-gram table to the residual streams.
 
 use lattice_inference_core::InferenceError;
+use lattice_metal_runtime::context::floats;
 use lattice_metal_runtime::conv::{CausalConv, ConvActivation, ConvSizes};
 use lattice_metal_runtime::norm::GroupNorm;
 use metal::{Buffer, Device};
 
 use super::Pass;
-use super::context::{floats, invalid};
+use super::invalid;
 use super::weights::{Loader, Projection};
 use crate::config::{NgramConfig, Qwen4TextConfig};
 

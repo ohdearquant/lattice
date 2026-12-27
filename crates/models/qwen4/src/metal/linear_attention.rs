@@ -1,11 +1,11 @@
 //! Gated linear attention.
 
 use lattice_inference_core::InferenceError;
+use lattice_metal_runtime::context::{self, floats};
 use lattice_metal_runtime::conv::{CausalConv, ConvActivation, ConvSizes};
 use metal::{Buffer, Device};
 
 use super::Pass;
-use super::context::{clear, floats};
 use super::kernels::LinearParams;
 use super::weights::{Loader, Projection};
 use crate::config::{OutputGate, Qwen4TextConfig};
@@ -18,7 +18,9 @@ pub(super) struct LinearState {
 
 impl LinearState {
     pub(super) fn clear(&self) {
-        clear(&self.memory);
+        // SAFETY: the memory comes from `floats`, in shared memory. A decoder waits for its commands
+        // before it returns, so none of them uses the sequence here.
+        unsafe { context::clear(&self.memory) };
     }
 }
 
