@@ -70,6 +70,10 @@ pub(crate) fn attention(
         rms_normalize_into(head, p.eps, &mut normalized);
         head.copy_from_slice(&normalized);
     }
+    #[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
+    for history in [&mut keys, &mut values] {
+        crate::probe::round_history(history);
+    }
     slot.keys.extend_from_slice(&keys);
     slot.values.extend_from_slice(&values);
 
