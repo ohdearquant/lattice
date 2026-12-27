@@ -37,6 +37,16 @@ pub struct GdnDimensions {
     pub rms_norm_eps: f32,
 }
 
+/// **Unstable**: activation of the output gate of a GatedDeltaNet layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GdnOutputGate {
+    /// `x * sigmoid(x)`, as Qwen3.5 uses.
+    #[default]
+    Silu,
+    /// `1 / (1 + exp(-x))`, as Qwen4 uses.
+    Sigmoid,
+}
+
 /// **Unstable**: validated geometry of one GatedDeltaNet layer.
 ///
 /// Built only by [`GdnGeometry::new`], which checks that every dimension is non-zero, that the
@@ -47,6 +57,7 @@ pub struct GdnDimensions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GdnGeometry {
     dims: GdnDimensions,
+    output_gate: GdnOutputGate,
 }
 
 impl GdnGeometry {
@@ -111,7 +122,26 @@ impl GdnGeometry {
                 )));
             }
         }
-        Ok(Self { dims })
+        Ok(Self {
+            dims,
+            output_gate: GdnOutputGate::default(),
+        })
+    }
+
+    /// **Unstable**: the same geometry with `gate` as the activation of the output gate. A new
+    /// geometry uses SiLU.
+    #[must_use]
+    pub fn with_output_gate(self, gate: GdnOutputGate) -> Self {
+        Self {
+            output_gate: gate,
+            ..self
+        }
+    }
+
+    /// **Unstable**: activation of the output gate.
+    #[inline]
+    pub fn output_gate(&self) -> GdnOutputGate {
+        self.output_gate
     }
 
     /// **Unstable**: the dimensions this geometry was built from.
@@ -381,6 +411,41 @@ pub fn gated_delta_net_step(
     scratch: &mut GatedDeltaNetScratch,
     output: &mut [f32],
 ) {
+    gated_delta_net_step_with(
+        input,
+        state,
+        weights,
+        geometry,
+        scratch,
+        output,
+        |_, _, _| {},
+    );
+}
+
+/// **Unstable**: the matrix products a scalar GatedDeltaNet step can adjust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdnProjection {
+    /// Concatenated queries, keys and values, before the causal convolution.
+    Qkv,
+    /// Gate values before the gated normalization.
+    Z,
+    /// The final projection of the normalized, gated heads.
+    Output,
+}
+
+/// **Unstable**: [`gated_delta_net_step`] with an in-place adjustment after each
+/// [`GdnProjection`]. The callback receives that matrix's input and output rows.
+/// The update and decay projections are unchanged.
+#[inline(always)]
+pub fn gated_delta_net_step_with(
+    input: &[f32],
+    state: &mut GatedDeltaNetState,
+    weights: &GatedDeltaNetWeights,
+    geometry: &GdnGeometry,
+    scratch: &mut GatedDeltaNetScratch,
+    output: &mut [f32],
+    mut adjust: impl FnMut(GdnProjection, &[f32], &mut [f32]),
+) {
     let hidden = geometry.hidden_size();
     let num_heads = geometry.num_key_heads();
     let value_heads = geometry.num_value_heads();
@@ -394,23 +459,19 @@ pub fn gated_delta_net_step(
     scratch.ensure_capacity(qkv_dim, output_dim, value_heads, hidden);
 
     // 1. Projections (BLAS: input [1, hidden] @ weight^T [qkv_dim, hidden])
-    weights.in_proj_qkv.matmul_bt(
-        input,
-        &mut scratch.qkv_proj[..qkv_dim],
-        1,
-        hidden,
-        qkv_dim,
-        &mut scratch.bf16,
-    );
+    let qkv = &mut scratch.qkv_proj[..qkv_dim];
+    weights
+        .in_proj_qkv
+        .matmul_bt(input, qkv, 1, hidden, qkv_dim, &mut scratch.bf16);
 
-    weights.in_proj_z.matmul_bt(
-        input,
-        &mut scratch.z_proj[..output_dim],
-        1,
-        hidden,
-        output_dim,
-        &mut scratch.bf16,
-    );
+    adjust(GdnProjection::Qkv, input, qkv);
+
+    let z = &mut scratch.z_proj[..output_dim];
+    weights
+        .in_proj_z
+        .matmul_bt(input, z, 1, hidden, output_dim, &mut scratch.bf16);
+
+    adjust(GdnProjection::Z, input, z);
 
     matmul_bt(
         input,
@@ -523,29 +584,28 @@ pub fn gated_delta_net_step(
 
     // 8. Gated RMSNorm + output projection
     // norm_weight is [value_dim] (per-head), applied to each head independently
-    // Then gated with z: out = z * (x / rms(x)) * gamma (per head)
+    // Then gated with z: out = gate(z) * (x / rms(x)) * gamma (per head)
     let value_dim = geometry.value_head_dim();
+    let gamma = &weights.norm_weight[..value_dim];
+    let eps = geometry.rms_norm_eps();
     for h in 0..value_heads {
-        let start = h * value_dim;
-        let end = start + value_dim;
-        gated_rms_norm(
-            &scratch.output_heads[start..end],
-            &scratch.z_proj[start..end],
-            &weights.norm_weight[..value_dim],
-            &mut scratch.gated_norm_buf[start..end],
-            geometry.rms_norm_eps(),
-        );
+        let head = h * value_dim..(h + 1) * value_dim;
+        let x = &scratch.output_heads[head.clone()];
+        let z = &scratch.z_proj[head.clone()];
+        let out = &mut scratch.gated_norm_buf[head];
+        match geometry.output_gate() {
+            GdnOutputGate::Silu => gated_rms_norm(x, z, gamma, out, eps),
+            GdnOutputGate::Sigmoid => sigmoid_gated_rms_norm(x, z, gamma, out, eps),
+        }
     }
 
     // Output projection: [1, output_dim] @ out_proj^T [hidden, output_dim]
-    weights.out_proj.matmul_bt(
-        &scratch.gated_norm_buf[..output_dim],
-        &mut output[..hidden],
-        1,
-        output_dim,
-        hidden,
-        &mut scratch.bf16,
-    );
+    let heads = &scratch.gated_norm_buf[..output_dim];
+    let output = &mut output[..hidden];
+    weights
+        .out_proj
+        .matmul_bt(heads, output, 1, output_dim, hidden, &mut scratch.bf16);
+    adjust(GdnProjection::Output, heads, output);
 }
 
 /// Apply causal depthwise conv1d.
@@ -657,7 +717,7 @@ pub fn sigmoid(x: f32) -> f32 {
 
 /// **Unstable**: gated RMSNorm scalar reference path; used in tests as parity baseline.
 ///
-/// Gated RMSNorm: out = z * (x / rms(x)) * gamma
+/// Gated RMSNorm: out = silu(z) * (x / rms(x)) * gamma
 ///
 /// `x`: input `[dim]`
 /// `z`: output gate `[dim]` (NOT sigmoided — raw projection output used as gate)
@@ -665,6 +725,24 @@ pub fn sigmoid(x: f32) -> f32 {
 /// `out`: output buffer `[dim]`
 /// `eps`: epsilon for numerical stability
 pub fn gated_rms_norm(x: &[f32], z: &[f32], gamma: &[f32], out: &mut [f32], eps: f32) {
+    // silu(z) = z * sigmoid(z) = z / (1 + exp(-z))
+    rms_norm_gated_by(x, z, gamma, out, eps, |z| z / (1.0 + (-z).exp()));
+}
+
+/// **Unstable**: [`gated_rms_norm`] with a sigmoid gate: out = sigmoid(z) * (x / rms(x)) * gamma
+pub fn sigmoid_gated_rms_norm(x: &[f32], z: &[f32], gamma: &[f32], out: &mut [f32], eps: f32) {
+    rms_norm_gated_by(x, z, gamma, out, eps, sigmoid);
+}
+
+#[inline]
+fn rms_norm_gated_by(
+    x: &[f32],
+    z: &[f32],
+    gamma: &[f32],
+    out: &mut [f32],
+    eps: f32,
+    gate: impl Fn(f32) -> f32,
+) {
     let dim = x.len();
     debug_assert_eq!(z.len(), dim);
     debug_assert_eq!(gamma.len(), dim);
@@ -675,11 +753,9 @@ pub fn gated_rms_norm(x: &[f32], z: &[f32], gamma: &[f32], out: &mut [f32], eps:
     let rms = (sum_sq / dim as f32 + eps).sqrt();
     let inv_rms = 1.0 / rms;
 
-    // Reference: hidden = weight * rms_norm(x) * silu(gate)
-    // silu(z) = z * sigmoid(z) = z / (1 + exp(-z))
+    // Reference: hidden = weight * rms_norm(x) * activation(gate)
     for i in 0..dim {
-        let silu_z = z[i] / (1.0 + (-z[i]).exp());
-        out[i] = (x[i] * inv_rms) * gamma[i] * silu_z;
+        out[i] = (x[i] * inv_rms) * gamma[i] * gate(z[i]);
     }
 }
 
