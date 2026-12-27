@@ -43,6 +43,9 @@ pub use matmul::observe_matmul_calls;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use matmul::{MatmulBackendCounts, observe_matmul_backends, with_scalar_matmul_fallback};
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use matmul::{RowSplitCounts, matmul_bt_row_splits};
 pub use matmul::{matmul, matmul_bt, matmul_into, matmul_scalar};
 pub use norm::{layer_norm, residual_add_layer_norm};
 pub use projection::ProjectionWeight;
