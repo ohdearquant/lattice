@@ -117,6 +117,12 @@ fn a_changed_field_is_refused_by_name() {
             "more than one layer",
         ),
         ("/text_config/ple_embed_dim", json!(2047), "ple_embed_dim"),
+        ("/text_config/vocab_size", json!(0), "vocab_size is 0"),
+        (
+            "/text_config/make_ngram_vocab_size_divisible_by",
+            json!(0),
+            "make_ngram_vocab_size_divisible_by is 0",
+        ),
         ("/text_config/ngram_size", json!(1), "n-gram head count"),
         (
             "/text_config/split_ngram_parts",
@@ -223,7 +229,7 @@ fn a_model_without_optional_parts_is_accepted() {
     text.remove("mtp_num_hidden_layers");
     let config = Qwen4Config::from_json(&config.to_string()).unwrap();
     assert!(config.vision.is_none());
-    assert!(config.text.ngram.is_none() && config.text.prediction.is_none());
+    assert!(config.text.ngram().is_none() && config.text.prediction.is_none());
     let specs = lattice_model_qwen4::expected_tensors(&config);
     assert!(specs.iter().all(|spec| {
         !spec.name.contains(".ple.")
