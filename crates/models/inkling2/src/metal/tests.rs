@@ -88,6 +88,47 @@ fn compare(
 }
 
 #[test]
+fn a_kept_history_value_is_close_to_that_of_the_cpu() {
+    // The value under test is the second of a row. The first one is the largest or close to it.
+    let keep = |value: f32, kept: f32| {
+        let result = std::panic::catch_unwind(|| {
+            probe::set_half_history([vec![1.0, kept]]);
+            let mut row = [1.0, value];
+            probe::round_history(&mut row);
+            row[1]
+        });
+        result.ok()
+    };
+    for sign in [1.0, -1.0] {
+        // Between 1 and 2 the 16-bit values are this far apart.
+        let step = sign * 2.0f32.powi(-10);
+        let middle = sign + step / 2.0;
+        for (kept, taken) in [
+            (sign - step / 2.0, false),
+            (sign, true),
+            (sign + step, true),
+            (sign + 2.0 * step, false),
+        ] {
+            assert_eq!(keep(middle, kept), taken.then_some(kept));
+        }
+        // Away from the middle only the nearest one.
+        assert_eq!(keep(sign + step / 4.0, sign), Some(sign));
+        assert_eq!(keep(sign + step / 4.0, sign + step), None);
+        // Below 2^-13 they are 2^-24 apart, and 1e-5 is 167.8 of these steps.
+        let step = sign * 2.0f32.powi(-24);
+        for (steps, taken) in [
+            (820.0, false),
+            (840.0, true),
+            (1160.0, true),
+            (1180.0, false),
+        ] {
+            let kept = steps * step;
+            assert_eq!(keep(1000.25 * step, kept), taken.then_some(kept));
+        }
+    }
+}
+
+#[test]
 fn greedy_tokens_match_the_cpu_decoder() {
     let Some(device) = device() else { return };
     let _gpu = gpu_test_lock();

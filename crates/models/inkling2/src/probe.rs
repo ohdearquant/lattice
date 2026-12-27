@@ -35,7 +35,9 @@ pub(crate) fn half_history_left() -> usize {
 
 /// Go on with the values that the other decoder kept, if there are any. A value near the middle of
 /// two 16-bit ones may go either way, and the step between them is much more than the decoders
-/// differ by. So each must be what a value next to that of the CPU rounds to.
+/// differ by. So each must be what a value within 1e-5 of the largest from that of the CPU rounds
+/// to. Where the step is more than 2e-5 of the largest, only the two 16-bit values next to that of
+/// the CPU can be. Small values have finer steps, and more of them pass.
 pub(crate) fn round_history(values: &mut [f32]) {
     let Some(kept) = HALF_HISTORY.with_borrow_mut(VecDeque::pop_front) else {
         return;
