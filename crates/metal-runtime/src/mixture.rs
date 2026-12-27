@@ -8,6 +8,7 @@ use metal::{ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTL
 use crate::q4::{check_apart, invalid};
 use crate::{At, SIMD_LANES, elements, scalar, simd_pipeline};
 
+// The array sizes and strides in `shaders/state_mixture.metal` repeat these limits.
 const STATES: usize = 8;
 const QUERIES: usize = 4;
 const THREADS: u64 = STATES as u64 * SIMD_LANES;
@@ -47,6 +48,10 @@ impl MixtureKernel {
     /// Each input holds `width` f32 values. Output rows are consecutive in query order.
     /// Each state is divided by the square root of its mean square plus `epsilon`.
     /// The softmax of the dot products times `scale` weights these normalized states.
+    ///
+    /// The values are not inspected. As in a plain softmax, an output row is NaN if one of its
+    /// scores is NaN or positive infinity, or if all of them are negative infinity. Finite inputs
+    /// reach this only if a sum in a score overflows an f32. Such a query changes no other row.
     ///
     /// # Errors
     ///

@@ -167,6 +167,39 @@ fn zero_nan_and_extreme_scores() {
 }
 
 #[test]
+fn an_overflowing_score_marks_only_its_own_row() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::STATE_MIXTURE) else {
+        return;
+    };
+    let kernel = kernel(&gpu);
+    let big = f32::MAX;
+    let queries = [big, big, 0.0, 0.0, -big, -big];
+    let run = |states: &[f32]| mix(&gpu, &kernel, 2, 1e-6, 1.0, states, &queries);
+
+    // Scores of the first query: infinity and minus infinity. Of the last: the reverse.
+    let y = run(&[1.0, 1.0, -1.0, -1.0]);
+    assert!(y[..2].iter().chain(&y[4..]).all(|x| x.is_nan()), "{y:?}");
+    assert_eq!(y[2..4], [0.0; 2]);
+
+    // Every score of the last query is minus infinity.
+    let y = run(&[1.0, 1.0, 1.0, 1.0]);
+    assert!(y[4..].iter().all(|x| x.is_nan()), "{y:?}");
+    assert!(largest_difference(&y[2..4], &[1.0; 2]) < 1e-5, "{y:?}");
+
+    // Minus infinity beside a finite score takes no weight.
+    let y = run(&[1.0, 1.0, 1.0, -1.0]);
+    assert!(largest_difference(&y[4..], &[1.0, -1.0]) < 1e-5, "{y:?}");
+
+    // Partial sums overflow in both directions, so this score is NaN beside a score of zero.
+    let states = [[1.0; 64], [0.0; 64]].concat();
+    let queries = [[big, -big].repeat(32), vec![0.0; 64]].concat();
+    let y = mix(&gpu, &kernel, 64, 1e-6, 1.0, &states, &queries);
+    assert!(y[..64].iter().all(|x| x.is_nan()), "{y:?}");
+    assert!(largest_difference(&y[64..], &[0.5; 64]) < 1e-5, "{y:?}");
+}
+
+#[test]
 fn invalid_mixtures_leave_the_buffers_untouched() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new(msl::STATE_MIXTURE) else {
