@@ -9,6 +9,8 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Libr
 use crate::q4::{Span, check_apart, check_lanes, invalid};
 use crate::{At, SIMD_LANES, elements, scalar, simd_pipeline};
 
+const THREADS: u64 = 8 * SIMD_LANES;
+
 /// How the values of a [`DenseMatrix`] are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenseFormat {
@@ -105,7 +107,7 @@ impl GemvDense {
         library: &Library,
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
-        let pipeline = |name| simd_pipeline(device, library, name, SIMD_LANES, runtime);
+        let pipeline = |name| simd_pipeline(device, library, name, THREADS, runtime);
         Ok(Self {
             f32: pipeline("gemv_dense_f32")?,
             bf16: pipeline("gemv_dense_bf16")?,
@@ -141,7 +143,7 @@ impl GemvDense {
         scalar(enc, 3, &(matrix.columns as u32));
         enc.dispatch_thread_groups(
             MTLSize::new(matrix.rows as u64, 1, 1),
-            MTLSize::new(SIMD_LANES, 1, 1),
+            MTLSize::new(THREADS, 1, 1),
         );
         Ok(())
     }
