@@ -73,7 +73,7 @@ Two lines of ADR-099 cannot hold for 8-bit arithmetic: scores within 1e-5 of the
 | Embedding, exact search | BGE-small-en-v1.5, all-MiniLM-L6-v2 | ArguAna; one CQADupStack forum            | nDCG@10 falls by at most 0.005 and Recall@10 by at most 0.01 in each |
 | Re-ranking the first 50 | ms-marco-MiniLM-L-6-v2              | the same forum, candidates from BGE-small | nDCG@10 falls by at most 0.005                                       |
 
-Queries and passages are both embedded in 8 bits. The mean difference decides. Its 95% interval from resampled queries is reported next to it, with the share of queries whose first ten results change.
+Queries and passages are both embedded in 8 bits. The mean difference decides. Its 95% interval from resampled queries is reported next to it, with the share of queries whose first ten results change. If the mean meets the limit and the lower end of the interval does not, the result still passes, and the sentence that states the result also states the interval.
 
 ArguAna has 8,674 passages and 1,406 queries, which are long. The forum brings short questions. It is chosen and its files are fixed by checksum before the first run. The data sets are downloaded for the test. They are not stored in this repository.
 
