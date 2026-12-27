@@ -128,6 +128,14 @@ fn sizes_that_do_not_fit_are_refused() {
         check("weights kept", false, at(&o8, 0), &f8, at(&o8, 8));
         check("output in weights", false, at(&o8, 0), &w8, at(&f8, 20));
         check("output after weights", true, at(&o8, 0), &w8, at(&f8, 24));
+        for (name, expected, kept) in [
+            ("two rows", true, &w8),
+            ("two rows, weights kept", false, &f8),
+        ] {
+            let (input, output) = (at(&o8, 0), at(&o8, 16));
+            let result = kernel.encode_rows(enc, &conv, 0, 2, input, kept, output);
+            results.push((name, expected, result.is_ok()));
+        }
     });
     for (name, expected, result) in results {
         assert_eq!(result, expected, "{name}");

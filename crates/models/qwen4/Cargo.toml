@@ -19,6 +19,7 @@ metal-gpu = ["dep:metal", "dep:objc", "dep:bytemuck", "dep:lattice-metal-runtime
 [dependencies]
 lattice-compute.workspace = true
 lattice-inference-core.workspace = true
+lattice-lora.workspace = true
 lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
 serde.workspace = true
@@ -31,5 +32,6 @@ metal = { workspace = true, optional = true }
 objc = { workspace = true, optional = true }
 
 [dev-dependencies]
+lattice-lora = { workspace = true, features = ["safetensors"] }
 sha2.workspace = true
 tempfile.workspace = true
