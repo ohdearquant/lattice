@@ -94,3 +94,54 @@ fn sizes_that_do_not_fit_are_refused() {
         assert_eq!(result, expected, "{name}");
     }
 }
+
+#[test]
+fn each_input_reuses_the_same_groups_of_weights() {
+    use crate::testing::bits;
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new(msl::GROUP_NORM) else {
+        return;
+    };
+    let kernel = kernel(&gpu);
+    let mut random = Random(305);
+    for (groups, width) in [(3, 33), (4, 2048), (1, 1)] {
+        let n = groups * width;
+        let weight = gpu.buffer(&random.grid(n, 1.0 / 32.0));
+        let norm = GroupNorm::new(&weight, [groups, width], 1e-5).unwrap();
+        let input = gpu.buffer(&random.grid(9 * n, 1.0 / 32.0));
+        let single = gpu.buffer(&vec![f32::NAN; 9 * n]);
+        let grouped = gpu.buffer(&vec![f32::NAN; 9 * n]);
+        let short = gpu.buffer(&vec![0f32; 9 * n - 1]);
+        // A panic inside `run` would drop an open encoder, which ends the process without a message.
+        let (mut too_large, mut refused) = (None, Vec::new());
+        gpu.run(|enc| {
+            let large = u32::MAX as usize / n + 1;
+            too_large = kernel
+                .encode_rows(enc, &norm, large, &input, &grouped)
+                .err();
+            for (rows, x, y) in [
+                (0, &input, &grouped),
+                (usize::MAX, &input, &grouped),
+                (9, &short, &grouped),
+                (9, &input, &short),
+                (9, &input, &input),
+            ] {
+                refused.push(kernel.encode_rows(enc, &norm, rows, x, y).is_err());
+            }
+            kernel.encode_rows(enc, &norm, 9, &input, &grouped).unwrap();
+            for row in 0..9 {
+                let at = |buffer| At {
+                    buffer,
+                    offset: (4 * row * n) as u64,
+                };
+                kernel.encode(enc, &norm, at(&input), at(&single)).unwrap();
+            }
+        });
+        let error = too_large.unwrap().to_string();
+        assert!(error.contains("exceeds u32 indexing"), "{error}");
+        assert_eq!(refused, [true; 5]);
+        let single = floats(&single);
+        assert!(single.iter().all(|v| v.is_finite()));
+        assert_eq!(bits(&single), bits(&floats(&grouped)));
+    }
+}

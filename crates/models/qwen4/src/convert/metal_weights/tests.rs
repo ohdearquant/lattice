@@ -306,11 +306,6 @@ fn a_prompt_stops_at_a_row_it_cannot_read_and_goes_on_from_there() {
     let reference = fixture::reference();
     let inputs: Vec<_> = reference.steps.iter().map(|(input, _)| *input).collect();
     let (prompt, next) = (&inputs[..12], inputs[12]);
-    let mut whole = decoder.sequence(13).unwrap();
-    let expected = [
-        decoder.prefill(&mut whole, prompt).unwrap(),
-        decoder.step(&mut whole, next).unwrap(),
-    ];
 
     // A row that a token inside the prompt needs and none before it.
     let table = config.text.ngram_table().unwrap();
@@ -326,6 +321,14 @@ fn a_prompt_stops_at_a_row_it_cannot_read_and_goes_on_from_there() {
             rows_of(last).into_iter().find(fresh).map(|row| (last, row))
         })
         .unwrap();
+    // Where a prompt is cut decides which rows share a product, and so how sums are rounded. This one
+    // is cut where the other one stops.
+    let mut whole = decoder.sequence(13).unwrap();
+    decoder.prefill(&mut whole, &prompt[..stop]).unwrap();
+    let expected = [
+        decoder.prefill(&mut whole, &prompt[stop..]).unwrap(),
+        decoder.step(&mut whole, next).unwrap(),
+    ];
     let shape = &weights.table[0].shape;
     let (shard, local) = (row as usize / shape[0], row as usize % shape[0]);
     let entry = weights

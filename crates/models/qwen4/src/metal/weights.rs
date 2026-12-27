@@ -4,7 +4,10 @@ use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::dense::{DenseFormat, DenseMatrix};
 use lattice_metal_runtime::norm::GroupNorm;
 use lattice_metal_runtime::q4::Q4Matrix;
+use lattice_metal_runtime::{At, GemmGroup};
 use metal::{Buffer, Device};
+
+use super::Pass;
 
 use crate::config::Qwen4TextConfig;
 
@@ -36,6 +39,52 @@ pub trait MetalWeights {
     fn f32(&mut self, name: &str, shape: &[usize]) -> Result<Buffer, InferenceError>;
 }
 
+enum Matrix {
+    Q4(Q4Matrix),
+    Bf16(DenseMatrix),
+}
+
+/// The same projection can use standalone tiles or consecutive vector products.
+pub(super) struct Projection {
+    matrix: Matrix,
+    rows: usize,
+    columns: usize,
+}
+
+impl Projection {
+    pub(super) fn encode<'a>(
+        &self,
+        pass: &Pass<'_>,
+        input: &Buffer,
+        output: impl Into<At<'a>>,
+    ) -> Result<(), InferenceError> {
+        let (k, enc, to) = (pass.kernels, pass.enc, output.into());
+        if let Some(group) = GemmGroup::standalone(self.rows, pass.count)?
+            && let Some(products) = &k.products
+        {
+            return match &self.matrix {
+                Matrix::Q4(m) => products.q4.encode(enc, m, input, to, group),
+                Matrix::Bf16(m) => products.dense.encode(enc, m, input, to, group),
+            };
+        }
+        for i in 0..pass.count {
+            let x = At {
+                buffer: input,
+                offset: (i * self.columns * 4) as u64,
+            };
+            let y = At {
+                offset: to.offset + (i * self.rows * 4) as u64,
+                ..to
+            };
+            match &self.matrix {
+                Matrix::Q4(m) => k.q4.encode(enc, m, x, y)?,
+                Matrix::Bf16(m) => k.dense.encode(enc, m, x, y)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Loader<'a> {
     pub(super) device: &'a Device,
     pub(super) source: &'a mut dyn MetalWeights,
@@ -60,9 +109,28 @@ impl<'a> Loader<'a> {
         name: &str,
         rows: usize,
         columns: usize,
-    ) -> Result<Q4Matrix, InferenceError> {
+    ) -> Result<Projection, InferenceError> {
         let (buffer, offset) = self.source.q4(name, &[rows, columns])?;
-        Q4Matrix::new(&buffer, offset, rows, columns)
+        let matrix = Matrix::Q4(Q4Matrix::new(&buffer, offset, rows, columns)?);
+        Ok(Projection {
+            matrix,
+            rows,
+            columns,
+        })
+    }
+
+    pub(super) fn dense(
+        &mut self,
+        name: &str,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Projection, InferenceError> {
+        let matrix = Matrix::Bf16(self.bf16(name, rows, columns)?);
+        Ok(Projection {
+            matrix,
+            rows,
+            columns,
+        })
     }
 
     pub(super) fn bf16(

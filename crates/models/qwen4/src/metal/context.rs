@@ -15,7 +15,10 @@ pub(super) fn runtime(message: String) -> InferenceError {
     InferenceError::Inference(message)
 }
 
-/// Submits one command buffer at a time and waits for it.
+/// Upper bound on the number of successive submissions of a block of inputs.
+pub(super) const COMMANDS: usize = 4;
+
+/// A single queue orders access to the scratch buffers.
 pub(super) struct Context {
     pub(super) device: Device,
     queue: CommandQueue,
@@ -45,42 +48,72 @@ impl Context {
         &self,
         encode: impl FnOnce(&ComputeCommandEncoderRef) -> Result<(), InferenceError>,
     ) -> Result<(), InferenceError> {
+        self.run_parts(std::iter::once(encode), &mut false, |enc, f| f(enc))
+    }
+
+    /// Always drain the queue, including when a later encoder refuses a buffer.
+    pub(super) fn run_parts<T>(
+        &self,
+        parts: impl ExactSizeIterator<Item = T>,
+        submitted: &mut bool,
+        mut encode: impl FnMut(&ComputeCommandEncoderRef, T) -> Result<(), InferenceError>,
+    ) -> Result<(), InferenceError> {
+        if !(1..=COMMANDS).contains(&parts.len()) {
+            return Err(invalid("invalid command count".into()));
+        }
         // Command buffers and encoders are autoreleased, also on threads Rust starts.
         objc::rc::autoreleasepool(|| {
-            // SAFETY: commandBuffer takes no arguments and returns a nullable, autoreleased
-            // MTLCommandBuffer. Nil is rejected, and the reference stays inside this pool.
-            let command = unsafe {
-                let raw: *mut metal::MTLCommandBuffer =
-                    objc::Message::send_message(&*self.queue, Sel::register("commandBuffer"), ())
-                        .map_err(|error| runtime(format!("command creation failed: {error}")))?;
-                if raw.is_null() {
-                    return Err(runtime("command buffer allocation failed".into()));
+            let mut pending = [None; COMMANDS];
+            let mut encoded = parts.enumerate().try_for_each(|(i, part)| {
+                // SAFETY: commandBuffer takes no arguments and returns a nullable, autoreleased
+                // MTLCommandBuffer. Nil is rejected, and the reference stays inside this pool.
+                let command = unsafe {
+                    let raw: *mut metal::MTLCommandBuffer = objc::Message::send_message(
+                        &*self.queue,
+                        Sel::register("commandBuffer"),
+                        (),
+                    )
+                    .map_err(|error| runtime(format!("command creation failed: {error}")))?;
+                    if raw.is_null() {
+                        return Err(runtime("command buffer allocation failed".into()));
+                    }
+                    <metal::CommandBufferRef as foreign_types::ForeignTypeRef>::from_ptr(raw)
+                };
+                // SAFETY: computeCommandEncoder takes no arguments and returns a nullable, autoreleased
+                // encoder of this command. Nil is rejected, and the reference stays inside this pool.
+                let encoder = unsafe {
+                    let raw: *mut metal::MTLComputeCommandEncoder = objc::Message::send_message(
+                        command,
+                        Sel::register("computeCommandEncoder"),
+                        (),
+                    )
+                    .map_err(|error| runtime(format!("encoder creation failed: {error}")))?;
+                    if raw.is_null() {
+                        return Err(runtime("compute encoder allocation failed".into()));
+                    }
+                    <ComputeCommandEncoderRef as foreign_types::ForeignTypeRef>::from_ptr(raw)
+                };
+                let encoded = encode(encoder, part);
+                encoder.end_encoding();
+                encoded?;
+                pending[i] = Some(command);
+                command.commit();
+                *submitted = true;
+                Ok::<_, InferenceError>(())
+            });
+            // Wait on the tail. If any earlier buffer still reports a nonterminal
+            // status (including after an error), drain it before scratch is reused.
+            for (i, command) in pending.into_iter().flatten().rev().enumerate() {
+                use MTLCommandBufferStatus::{Completed, Error};
+                if i == 0 || !matches!(command.status(), Completed | Error) {
+                    command.wait_until_completed();
                 }
-                <metal::CommandBufferRef as foreign_types::ForeignTypeRef>::from_ptr(raw)
-            };
-            // SAFETY: computeCommandEncoder takes no arguments and returns a nullable, autoreleased
-            // encoder of this command. Nil is rejected, and the reference stays inside this pool.
-            let encoder = unsafe {
-                let raw: *mut metal::MTLComputeCommandEncoder = objc::Message::send_message(
-                    command,
-                    Sel::register("computeCommandEncoder"),
-                    (),
-                )
-                .map_err(|error| runtime(format!("encoder creation failed: {error}")))?;
-                if raw.is_null() {
-                    return Err(runtime("compute encoder allocation failed".into()));
+                let status = command.status();
+                if status != Completed {
+                    encoded = Err(runtime(format!("command buffer ended with {status:?}")));
                 }
-                <ComputeCommandEncoderRef as foreign_types::ForeignTypeRef>::from_ptr(raw)
-            };
-            let encoded = encode(encoder);
-            encoder.end_encoding();
-            encoded?;
-            command.commit();
-            command.wait_until_completed();
-            match command.status() {
-                MTLCommandBufferStatus::Completed => Ok(()),
-                status => Err(runtime(format!("command buffer ended with {status:?}"))),
             }
+            encoded
         })
     }
 }
@@ -103,12 +136,18 @@ pub(super) fn floats(
     allocate(device, count, label, policy)
 }
 
-/// Copy `values` to the start of a buffer from [`floats`]. No submitted command may use it.
-pub(super) fn write(buffer: &Buffer, values: &[f32]) {
-    assert!(size_of_val(values) as u64 <= buffer.length());
-    // SAFETY: the buffer is shared memory with room for the values, and no command uses it.
+/// Copy `values` at an offset in floats into a buffer from [`floats`]. No submitted command may use it.
+pub(super) fn write_at(buffer: &Buffer, offset: usize, values: &[f32]) {
+    let capacity = buffer.length() as usize / size_of::<f32>();
+    assert!(offset <= capacity && values.len() <= capacity - offset);
+    // SAFETY: the checked range lies in shared memory, distinct from the CPU input,
+    // and no submitted command is using it.
     unsafe {
-        std::ptr::copy_nonoverlapping(values.as_ptr(), buffer.contents().cast(), values.len());
+        std::ptr::copy_nonoverlapping(
+            values.as_ptr(),
+            buffer.contents().cast::<f32>().add(offset),
+            values.len(),
+        );
     }
 }
 

@@ -2,41 +2,13 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::conv::{CausalConv, ConvActivation, ConvSizes};
-use lattice_metal_runtime::dense::DenseMatrix;
-use lattice_metal_runtime::q4::Q4Matrix;
 use metal::{Buffer, Device};
 
 use super::Pass;
 use super::context::{clear, floats};
 use super::kernels::LinearParams;
-use super::weights::Loader;
+use super::weights::{Loader, Projection};
 use crate::config::{OutputGate, Qwen4TextConfig};
-
-/// Vectors between the kernels of one token.
-pub(super) struct LinearVectors {
-    projected: Buffer,
-    filtered: Buffer,
-    gates: Buffer,
-    alpha: Buffer,
-    beta: Buffer,
-    heads: Buffer,
-}
-
-impl LinearVectors {
-    pub(super) fn new(device: &Device, config: &Qwen4TextConfig) -> Result<Self, InferenceError> {
-        let linear = &config.linear_attention;
-        let (values, heads) = (linear.value_width(), linear.num_value_heads);
-        let projected = 2 * linear.key_width() + values;
-        Ok(Self {
-            projected: floats(device, "linear attention projection", &[projected])?,
-            filtered: floats(device, "filtered projection", &[projected])?,
-            gates: floats(device, "linear attention gates", &[values])?,
-            alpha: floats(device, "linear attention decay", &[heads])?,
-            beta: floats(device, "linear attention write gates", &[heads])?,
-            heads: floats(device, "linear attention heads", &[values])?,
-        })
-    }
-}
 
 /// What a sequence keeps for one layer.
 pub(super) struct LinearState {
@@ -52,15 +24,15 @@ impl LinearState {
 
 pub(super) struct LinearAttention {
     params: LinearParams,
-    projection: Q4Matrix,
-    gates: Q4Matrix,
-    alpha: DenseMatrix,
-    beta: DenseMatrix,
+    projection: Projection,
+    gates: Projection,
+    alpha: Projection,
+    beta: Projection,
     a_log: Buffer,
     dt_bias: Buffer,
     filter: CausalConv,
     scale: Buffer,
-    output: Q4Matrix,
+    output: Projection,
 }
 
 impl LinearAttention {
@@ -81,12 +53,13 @@ impl LinearAttention {
                 key_heads: linear.num_key_heads as u32,
                 value_heads: heads as u32,
                 epsilon: loader.epsilon,
+                count: 1,
                 silu_gate: u32::from(linear.output_gate == OutputGate::Silu),
             },
             projection: loader.q4(&name("in_proj_qkv.weight"), projected, hidden)?,
             gates: loader.q4(&name("in_proj_z.weight"), values, hidden)?,
-            alpha: loader.bf16(&name("in_proj_a.weight"), heads, hidden)?,
-            beta: loader.bf16(&name("in_proj_b.weight"), heads, hidden)?,
+            alpha: loader.dense(&name("in_proj_a.weight"), heads, hidden)?,
+            beta: loader.dense(&name("in_proj_b.weight"), heads, hidden)?,
             a_log: loader.f32(&name("A_log"), &[heads])?,
             dt_bias: loader.f32(&name("dt_bias"), &[heads])?,
             filter: CausalConv::new(
@@ -115,51 +88,48 @@ impl LinearAttention {
     pub(super) fn encode(
         &self,
         pass: &Pass<'_>,
-        vectors: &LinearVectors,
         state: &LinearState,
+        history_only: bool,
     ) -> Result<(), InferenceError> {
-        let Pass {
-            enc,
-            kernels,
-            streams,
-            tokens,
-        } = pass;
+        let (enc, kernels, streams) = (pass.enc, pass.kernels, pass.streams);
+        let [projection, filtered, gates] = &streams.scratch;
         let input = &streams.mixed;
-        kernels
-            .q4
-            .encode(enc, &self.projection, input, &vectors.projected)?;
-        kernels.q4.encode(enc, &self.gates, input, &vectors.gates)?;
-        kernels
-            .dense
-            .encode(enc, &self.alpha, input, &vectors.alpha)?;
-        kernels
-            .dense
-            .encode(enc, &self.beta, input, &vectors.beta)?;
-        kernels.conv.encode(
+        self.projection.encode(pass, input, projection)?;
+        self.gates.encode(pass, input, gates)?;
+        self.alpha.encode(pass, input, &streams.alpha)?;
+        self.beta.encode(pass, input, &streams.beta)?;
+        kernels.conv.encode_rows(
             enc,
             &self.filter,
-            *tokens,
-            &vectors.projected,
+            pass.tokens,
+            pass.count,
+            projection,
             &state.filter,
-            &vectors.filtered,
+            filtered,
         )?;
+        // The convolution has consumed the projection. Reuse it for the smaller readout.
+        let heads = projection;
         kernels.linear_attention(
             enc,
             [
-                &vectors.filtered,
-                &vectors.gates,
-                &vectors.alpha,
-                &vectors.beta,
+                filtered,
+                gates,
+                &streams.alpha,
+                &streams.beta,
                 &self.a_log,
                 &self.dt_bias,
                 &self.scale,
                 &state.memory,
-                &vectors.heads,
+                heads,
             ],
-            &self.params,
+            &LinearParams {
+                count: pass.count as u32,
+                ..self.params
+            },
         );
-        kernels
-            .q4
-            .encode(enc, &self.output, &vectors.heads, &streams.output)
+        if !history_only {
+            self.output.encode(pass, heads, &streams.output)?;
+        }
+        Ok(())
     }
 }

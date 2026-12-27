@@ -1,59 +1,101 @@
 //! The parallel residual streams and the gates that mix them.
 
 use lattice_inference_core::InferenceError;
-use lattice_metal_runtime::dense::DenseMatrix;
 use lattice_metal_runtime::norm::GroupNorm;
-use lattice_metal_runtime::q4::Q4Matrix;
 use metal::{Buffer, Device};
 
 use super::Pass;
 use super::context::floats;
 use super::kernels::Rows;
-use super::weights::Loader;
+use super::weights::{Loader, Projection};
 use crate::config::Qwen4TextConfig;
 
-/// The residual streams of one token, and the vectors on the way into and out of a block.
+/// Scratch has one writer. Each block borrows the same three large vectors
+/// once the previous block's last reader has finished on the serial encoder.
 pub(super) struct Streams {
-    /// One row of values for each stream.
     pub(super) values: Buffer,
-    normalized: Buffer,
+    pub(super) scratch: [Buffer; 3],
     narrow: Buffer,
-    gates: Buffer,
     weights: Buffer,
-    /// Input of a block.
     pub(super) mixed: Buffer,
-    /// Output of a block.
     pub(super) output: Buffer,
+    pub(super) alpha: Buffer,
+    pub(super) beta: Buffer,
+    pub(super) embedding: Option<Buffer>,
     pub(super) rows: Rows,
     rank: u32,
 }
 
 impl Streams {
-    pub(super) fn new(device: &Device, config: &Qwen4TextConfig) -> Result<Self, InferenceError> {
+    pub(super) fn new(
+        device: &Device,
+        config: &Qwen4TextConfig,
+        capacity: usize,
+    ) -> Result<Self, InferenceError> {
         let (hidden, residual) = (config.hidden_size, &config.residual);
-        let streams = [residual.streams, hidden];
+        let width = config.residual_width();
+        let (l, s) = (&config.linear_attention, &config.sparse_attention);
+        let values = l.value_width();
+        let projected = 2 * l.key_width() + values;
+        let q = s.num_heads * s.head_dim;
+        let index = s.index_query_heads * s.index_head_dim;
+        let inner = super::moe::inner(config);
+        let large = width.max(projected);
+        let rows = |name, n| floats(device, name, &[capacity, n]);
+        let scratch = [
+            rows(
+                "projections and expert products",
+                large.max(2 * q).max(inner),
+            )?,
+            rows(
+                "filtered projections and index",
+                large.max(index + s.index_head_dim),
+            )?,
+            rows(
+                "gates and attention outputs",
+                values
+                    .max(q)
+                    .max(if config.ngram.is_some() { width } else { 0 }),
+            )?,
+        ];
         Ok(Self {
-            values: floats(device, "residual streams", &streams)?,
-            normalized: floats(device, "normalized streams", &streams)?,
-            narrow: floats(device, "narrow mixing gates", &[residual.rank])?,
-            gates: floats(device, "mixing gates", &streams)?,
-            weights: floats(device, "stream weights", &[residual.streams])?,
-            mixed: floats(device, "block input", &[hidden])?,
-            output: floats(device, "block output", &[hidden])?,
+            values: rows("residual streams", width)?,
+            scratch,
+            narrow: rows("narrow mixing gates", residual.rank)?,
+            weights: rows("stream weights", residual.streams)?,
+            mixed: rows("block input", hidden)?,
+            output: rows("block output", hidden)?,
+            alpha: rows("linear decay", l.num_value_heads)?,
+            beta: rows("linear write gates", l.num_value_heads)?,
+            embedding: config
+                .ngram
+                .as_ref()
+                .map(|n| rows("n-gram rows", n.embed_dim))
+                .transpose()?,
             rows: Rows {
                 width: hidden as u32,
                 rows: residual.streams as u32,
+                count: 1,
             },
             rank: residual.rank as u32,
         })
     }
 }
 
+impl Pass<'_> {
+    pub(super) fn rows(&self) -> Rows {
+        Rows {
+            count: self.count as u32,
+            ..self.streams.rows
+        }
+    }
+}
+
 /// Mixes the residual streams into one vector as wide as the hidden size.
 pub(super) struct ResidualMixer {
     norm: GroupNorm,
-    down: Q4Matrix,
-    up: Q4Matrix,
+    down: Projection,
+    up: Projection,
 }
 
 impl ResidualMixer {
@@ -88,24 +130,16 @@ impl ResidualMixer {
         } = pass;
         let narrow = Rows {
             width: streams.rank,
-            ..streams.rows
+            ..pass.rows()
         };
+        let [normalized, gates, _] = &streams.scratch;
         kernels
             .norm
-            .encode(enc, &self.norm, &streams.values, &streams.normalized)?;
-        kernels
-            .q4
-            .encode(enc, &self.down, &streams.normalized, &streams.narrow)?;
+            .encode_rows(enc, &self.norm, pass.count, &streams.values, normalized)?;
+        self.down.encode(pass, normalized, &streams.narrow)?;
         kernels.silu_mean(enc, &streams.narrow, narrow);
-        kernels
-            .q4
-            .encode(enc, &self.up, &streams.narrow, &streams.gates)?;
-        kernels.mix(
-            enc,
-            [&streams.normalized, &streams.gates],
-            &streams.mixed,
-            streams.rows,
-        );
+        self.up.encode(pass, &streams.narrow, gates)?;
+        kernels.mix(enc, [normalized, gates], &streams.mixed, pass.rows());
         Ok(())
     }
 }
@@ -113,7 +147,7 @@ impl ResidualMixer {
 /// Runs one block on the mixed streams and adds its output back to every stream.
 pub(super) struct ResidualBlock {
     mixer: ResidualMixer,
-    inject: DenseMatrix,
+    inject: Projection,
 }
 
 impl ResidualBlock {
@@ -124,7 +158,7 @@ impl ResidualBlock {
     ) -> Result<Self, InferenceError> {
         Ok(Self {
             mixer: ResidualMixer::load(loader, prefix, config)?,
-            inject: loader.bf16(
+            inject: loader.dense(
                 &format!("{prefix}.block_inject_weight.weight"),
                 config.residual.streams,
                 config.residual_width(),
@@ -150,15 +184,14 @@ impl ResidualBlock {
             ..
         } = pass;
         self.mixer.encode(pass)?;
-        kernels
-            .dense
-            .encode(enc, &self.inject, &streams.normalized, &streams.weights)?;
+        self.inject
+            .encode(pass, &streams.scratch[0], &streams.weights)?;
         block()?;
         kernels.inject(
             enc,
             &streams.values,
             [&streams.output, &streams.weights],
-            streams.rows,
+            pass.rows(),
         );
         Ok(())
     }

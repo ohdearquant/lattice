@@ -804,3 +804,173 @@ fn all_experts_compete_across_the_router_tile_boundary() {
         }
     }
 }
+
+#[test]
+fn a_gate_uses_one_sigmoid_per_input_and_keeps_other_layers_routes() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = gpu() else { return };
+    let kernels =
+        GroupedExperts::new(&gpu.device, &gpu.library, InferenceError::Inference).unwrap();
+    let mut random = Random(271);
+    let (h, w, m) = (64, 32, 65);
+    let source = Layer::new(&mut random, [h, w], 2);
+    let layer = ExpertLayer::new(
+        &gpu.device,
+        source.bank(&gpu, &[0, 1], true),
+        router(&gpu, 2, h),
+        2,
+    )
+    .unwrap();
+    let gate = GatedExpert::new(source.bank(&gpu, &[0], true), router(&gpu, 1, h)).unwrap();
+    let mut first = ExpertBatch::new(&gpu.device, &layer, m).unwrap();
+    let mut next = first.next_layer(&gpu.device, None).unwrap();
+    let mut shared = first.next_layer(&gpu.device, Some(&gate)).unwrap();
+    assert!(first.check_rows(0).is_err());
+    assert!(first.check_rows(8).is_err());
+    assert_eq!(shared.inner_values(), m * w);
+    let wider = Layer::new(&mut random, [2 * h, w], 1);
+    let big = GatedExpert::new(wider.bank(&gpu, &[0], true), router(&gpu, 1, 2 * h)).unwrap();
+    assert!(first.next_layer(&gpu.device, Some(&big)).is_err());
+    let full = DenseMatrix::new(&gpu.buffer(&vec![0f32; h]), 0, [1, h], DenseFormat::F32).unwrap();
+    let full = GatedExpert::new(source.bank(&gpu, &[0], true), full).unwrap();
+    assert!(first.next_layer(&gpu.device, Some(&full)).is_err());
+    for other in [&next, &shared] {
+        assert_eq!(other.tables.index.contents(), first.tables.index.contents());
+        assert_eq!(other.tables.masks.contents(), first.tables.masks.contents());
+        assert_eq!(
+            other.contributions.contents(),
+            first.contributions.contents()
+        );
+        assert_ne!(other.tables.work.contents(), first.tables.work.contents());
+        assert_ne!(other.routes.contents(), first.routes.contents());
+    }
+    let mut x = random.grid(m * h, 1.0 / 256.0);
+    let mut expected = Vec::new();
+    let mut weights = Vec::new();
+    for (i, row) in x.chunks_exact_mut(h).enumerate() {
+        row[0] = i as f32 / 16.0 - 2.0;
+        row[1] = 0.0;
+        let weight = 1.0 / (1.0 + (-f64::from(row[0])).exp());
+        weights.push(weight);
+        expected.extend(source.weighted(&[(0, weight)], &wide(row)));
+    }
+    let input = gpu.buffer(&x);
+    let other = gpu.buffer(&x.iter().map(|v| -v).collect::<Vec<_>>());
+    let inner = gpu.buffer(&vec![0f32; first.inner_values()]);
+    let output = gpu.buffer(&vec![0f32; m * h]);
+    let scratch = gpu.buffer(&vec![f32::NAN; m * h]);
+    let v = ExpertVectors {
+        input: &input,
+        inner: &inner,
+        output: &output,
+    };
+    for count in [m, 8, 16, 33] {
+        gpu.run(|enc| {
+            let mode = ExpertOutput::Replace;
+            kernels
+                .encode(
+                    enc,
+                    &layer,
+                    &mut first,
+                    ExpertVectors {
+                        output: &scratch,
+                        ..v
+                    },
+                    mode,
+                    count,
+                )
+                .unwrap();
+            kernels
+                .encode_gated(enc, &gate, &mut shared, v, count)
+                .unwrap();
+            kernels
+                .encode(
+                    enc,
+                    &layer,
+                    &mut next,
+                    ExpertVectors {
+                        input: &other,
+                        output: &scratch,
+                        ..v
+                    },
+                    mode,
+                    count,
+                )
+                .unwrap();
+        });
+        for record in [&first, &next, &shared] {
+            record.check_rows(count).unwrap();
+            assert!(record.check_rows(count - 1).is_err());
+            assert!(record.check_rows(count + 1).is_err());
+        }
+        for (i, &weight) in weights[..count].iter().enumerate() {
+            let choice = shared.read(i).unwrap()[0];
+            assert_eq!((choice.id, choice.slot), (0, Some(0)));
+            assert!((weight - f64::from(choice.weight)).abs() < 1e-6, "gate {i}");
+            assert_eq!(first.read(i).unwrap()[0].id, usize::from(x[i * h] < 0.0));
+            assert_eq!(next.read(i).unwrap()[0].id, usize::from(x[i * h] > 0.0));
+        }
+        close(
+            &floats(&output)[..count * h],
+            &expected[..count * h],
+            "gated expert",
+        );
+    }
+    let short = gpu.buffer(&vec![0f32; m * h - 1]);
+    let small = gpu.buffer(&vec![0f32; m * w - 1]);
+    let prior = bits(&floats(&output));
+    // A panic inside `run` would drop an open encoder, which ends the process without a message.
+    let mut refused = Vec::new();
+    gpu.run(|enc| {
+        for (rows, invalid) in [
+            (0, v),
+            (1, v),
+            (m + 1, v),
+            (usize::MAX, v),
+            (m, ExpertVectors { input: &short, ..v }),
+            (
+                m,
+                ExpertVectors {
+                    output: &short,
+                    ..v
+                },
+            ),
+            (m, ExpertVectors { inner: &small, ..v }),
+            (
+                m,
+                ExpertVectors {
+                    output: &input,
+                    ..v
+                },
+            ),
+            (m, ExpertVectors { inner: &input, ..v }),
+            (
+                m,
+                ExpertVectors {
+                    inner: &output,
+                    ..v
+                },
+            ),
+        ] {
+            let result = kernels.encode_gated(enc, &gate, &mut shared, invalid, rows);
+            refused.push(result.is_err());
+        }
+        let other_layer = kernels.encode_gated(enc, &gate, &mut next, v, m);
+        refused.push(other_layer.is_err());
+    });
+    assert_eq!(refused, [true; 11]);
+    assert!(shared.check_rows(0).is_err());
+    assert!(shared.check_rows(33).is_err());
+    assert_eq!(prior, bits(&floats(&output)));
+    let valid = route_words(&first.routes, 0, 33 * 7).to_vec();
+    for (row, field, value) in [(0, 6, 1), (17, 5, NO_SLOT), (32, 1, 2)] {
+        let mut bad = valid.clone();
+        bad[row * 7 + field] = value;
+        first.routes = words(&gpu.device, "unavailable expert", &bad).unwrap();
+        let err = first.check_rows(33).unwrap_err();
+        assert!(err.to_string().contains(&format!("row {row}")));
+    }
+    first.routes = words(&gpu.device, "routes", &valid).unwrap();
+    first.tables.work = words(&gpu.device, "invalid table", &[0, 0, 0, 1]).unwrap();
+    assert!(first.check_rows(33).is_err());
+}
