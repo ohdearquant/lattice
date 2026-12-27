@@ -85,6 +85,7 @@ class PublishScriptArgs(_PublishScriptFixture):
                 "sleep 30",
                 "cargo publish -p lattice-grammar",
                 "cargo publish -p lattice-weights",
+                "sleep 30",
                 "cargo publish -p lattice-metal-runtime",
                 "cargo publish -p lattice-model-io",
                 "sleep 30",
