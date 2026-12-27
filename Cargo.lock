@@ -1981,10 +1981,14 @@ dependencies = [
 name = "lattice-model-qwen4"
 version = "0.21.0"
 dependencies = [
+ "bytemuck",
  "lattice-compute",
  "lattice-inference-core",
+ "lattice-metal-runtime",
  "lattice-tokenizer",
  "lattice-weights",
+ "metal 0.33.0",
+ "objc",
  "serde",
  "serde_json",
  "sha2 0.10.9",

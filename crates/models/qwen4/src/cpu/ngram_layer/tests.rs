@@ -92,8 +92,8 @@ fn compare(eager: &mut DecoderLayer, disk: &mut DecoderLayer, position: usize, t
     let mut right = left.clone();
     let choices = eager.step(&mut left, input).unwrap();
     assert_eq!(disk.step(&mut right, input).unwrap(), choices);
-    let a = &eager.ngram.as_ref().unwrap().embedding;
-    let b = &disk.ngram.as_ref().unwrap().embedding;
+    let a = &eager.ngram.as_ref().unwrap().rows.embedding;
+    let b = &disk.ngram.as_ref().unwrap().rows.embedding;
     assert_eq!(b.len(), 16 * 128);
     assert_eq!(bits(a), bits(b));
     assert_eq!(bits(&left), bits(&right));
@@ -127,9 +127,9 @@ fn failure_on_the_sixteenth_row_allows_an_exact_retry() {
     let input = StepInput::text(3, 4);
     let n = disk.ngram.as_ref().unwrap();
     let mut rows = Vec::new();
-    n.table.rows(
+    n.rows.table.rows(
         std::iter::once(&input.token).chain(&n.tokens),
-        n.separator,
+        n.rows.separator,
         &mut rows,
     );
     assert_eq!(
@@ -138,9 +138,9 @@ fn failure_on_the_sixteenth_row_allows_an_exact_retry() {
             7, 19, 26, 58, 64, 91, 121, 165, 189, 231, 302, 330, 412, 451, 499, 575
         ]
     );
-    assert_eq!(n.shard_rows, 156);
+    assert_eq!(n.rows.shard_rows, 156);
     let row = rows[15] as usize;
-    assert_eq!(row / n.shard_rows, 3);
+    assert_eq!(row / n.rows.shard_rows, 3);
     let path = dir.path().join("a.safetensors");
     let image = fs::read(&path).unwrap();
     let header = SafetensorsFile::from_bytes(image.clone()).unwrap();
@@ -149,7 +149,7 @@ fn failure_on_the_sixteenth_row_allows_an_exact_retry() {
         .find(|s| s.ends_with(".shard_3.weight"))
         .unwrap();
     let start = header.tensor_file_range(name).unwrap().start;
-    let end = start + (row % n.shard_rows + 1) * 128 * 2;
+    let end = start + (row % n.rows.shard_rows + 1) * 128 * 2;
     let tokens = n.tokens.clone();
     let conv = n.conv_inputs.clone();
     let mut streams = vec![0.125; disk.width];

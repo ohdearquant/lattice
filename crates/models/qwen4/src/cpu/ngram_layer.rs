@@ -7,8 +7,9 @@ mod tests;
 use std::collections::VecDeque;
 
 use lattice_compute::attention::gdn::sigmoid;
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_compute::forward::cpu::weight_matrix::{CpuWeightStore, WeightMatrix};
 use lattice_inference_core::InferenceError;
+use lattice_weights::TensorSource;
 
 use self::file_rows::FileRows;
 use super::NgramFiles;
@@ -16,6 +17,7 @@ use super::load::Loader;
 use super::ops::{Linear, RmsNorm, dot, silu};
 use crate::config::{NgramConfig, Qwen4TextConfig};
 use crate::ngram::NgramTable;
+use crate::tensors::DECODER;
 
 #[derive(Debug)]
 enum Rows {
@@ -23,17 +25,122 @@ enum Rows {
     Disk(FileRows),
 }
 
+/// Reads the rows of the n-gram table that belong to a token.
 #[derive(Debug)]
-pub(super) struct NgramLayer {
-    config: NgramConfig,
+pub struct NgramRows {
     table: NgramTable,
     /// The token that ends a sequence. It also stands in for tokens before the first one.
     separator: u32,
     /// Consecutive rows of the table.
     shards: Rows,
     shard_rows: usize,
+    row_width: usize,
+    /// How many tokens before the current one a row depends on.
+    reach: usize,
     row_ids: Vec<u64>,
     embedding: Vec<f32>,
+}
+
+impl NgramRows {
+    /// Hold the whole table in memory. Returns `None` if the model has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a tensor cannot be read or has another shape than the configuration
+    /// gives it.
+    pub fn load(
+        config: &Qwen4TextConfig,
+        source: &mut dyn TensorSource,
+        store: CpuWeightStore,
+    ) -> Result<Option<Self>, InferenceError> {
+        Self::open(&mut Loader::new(config, source, store), config, None)
+    }
+
+    /// Without `files` the whole table is held in memory.
+    pub(super) fn open(
+        loader: &mut Loader<'_>,
+        config: &Qwen4TextConfig,
+        files: Option<NgramFiles<'_>>,
+    ) -> Result<Option<Self>, InferenceError> {
+        let (Some(ngram), Some(&separator)) = (&config.ngram, config.eos_token_ids.first()) else {
+            return Ok(None);
+        };
+        let table = NgramTable::new(ngram, config.vocab_size);
+        let shard_rows = table.table_rows as usize / ngram.shards;
+        let shape = [shard_rows, ngram.head_dim()];
+        let names = (0..ngram.shards).map(|shard| {
+            format!(
+                "{DECODER}.layers.{}.ple.ple_embedding.ngram_embedding.shard_{shard}.weight",
+                ngram.layer
+            )
+        });
+        let shards = match files {
+            Some(files) => Rows::Disk(FileRows::open(files, names, shape)?),
+            None => Rows::Resident(
+                names
+                    .map(|name| loader.matrix(&name, &shape))
+                    .collect::<Result<_, _>>()?,
+            ),
+        };
+        Ok(Some(Self {
+            table,
+            separator,
+            shards,
+            shard_rows,
+            row_width: ngram.head_dim(),
+            reach: ngram.max_ngram - 1,
+            row_ids: Vec::with_capacity(ngram.num_heads()),
+            embedding: vec![0.0; ngram.embed_dim],
+        }))
+    }
+
+    /// Whether a model with `config` reads the same rows for every token. Another checkpoint of
+    /// the same shape does too, and its values are not compared.
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn fits(&self, config: &Qwen4TextConfig) -> bool {
+        config.eos_token_ids.first() == Some(&self.separator)
+            && config.ngram_table().as_ref() == Some(&self.table)
+            && config
+                .ngram
+                .as_ref()
+                .is_some_and(|ngram| ngram.head_dim() == self.row_width)
+    }
+
+    /// The rows for `token`, one after another. `before` holds the tokens of its sequence before
+    /// it, newest first, and like it they lie inside the vocabulary.
+    pub(crate) fn look_up(
+        &mut self,
+        token: u32,
+        before: &VecDeque<u32>,
+    ) -> Result<&[f32], InferenceError> {
+        self.table.rows(
+            std::iter::once(&token).chain(before),
+            self.separator,
+            &mut self.row_ids,
+        );
+        let rows = self.row_ids.iter();
+        for (&row, values) in rows.zip(self.embedding.chunks_exact_mut(self.row_width)) {
+            let row = row as usize;
+            let (shard, local) = (row / self.shard_rows, row % self.shard_rows);
+            match &mut self.shards {
+                Rows::Resident(matrices) => matrices[shard].copy_row_into(local, values),
+                Rows::Disk(files) => files.read(shard, local, values)?,
+            }
+        }
+        Ok(&self.embedding)
+    }
+
+    /// Add `token` to `before`, and drop the tokens that no later row depends on.
+    pub(crate) fn remember(&self, token: u32, before: &mut VecDeque<u32>) {
+        before.push_front(token);
+        before.truncate(self.reach);
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct NgramLayer {
+    config: NgramConfig,
+    rows: NgramRows,
     key: Linear,
     value: Linear,
     key_norm: RmsNorm,
@@ -48,37 +155,17 @@ pub(super) struct NgramLayer {
 }
 
 impl NgramLayer {
-    /// `separator` is the first end-of-sequence token of the configuration.
     pub(super) fn load(
         loader: &mut Loader<'_>,
         prefix: &str,
         ngram: &NgramConfig,
         config: &Qwen4TextConfig,
-        separator: u32,
-        files: Option<NgramFiles<'_>>,
+        rows: NgramRows,
     ) -> Result<Self, InferenceError> {
         let (width, hidden) = (config.residual_width(), config.hidden_size);
-        let table = NgramTable::new(ngram, config.vocab_size);
-        let shard_rows = table.table_rows as usize / ngram.shards;
-        let shape = [shard_rows, ngram.head_dim()];
-        let names = (0..ngram.shards)
-            .map(|shard| format!("{prefix}.ple_embedding.ngram_embedding.shard_{shard}.weight"));
-        let shards = match files {
-            Some(files) => Rows::Disk(FileRows::open(files, names, shape)?),
-            None => Rows::Resident(
-                names
-                    .map(|name| loader.matrix(&name, &shape))
-                    .collect::<Result<_, _>>()?,
-            ),
-        };
         let name = |tensor: &str| format!("{prefix}.{tensor}.weight");
         Ok(Self {
-            table,
-            separator,
-            shards,
-            shard_rows,
-            row_ids: Vec::with_capacity(ngram.num_heads()),
-            embedding: vec![0.0; ngram.embed_dim],
+            rows,
             key: loader.linear(&name("key_proj"), width, ngram.embed_dim)?,
             value: loader.linear(&name("value_proj"), hidden, ngram.embed_dim)?,
             key_norm: loader.norm(&name("norm_key"), width, hidden)?,
@@ -99,15 +186,14 @@ impl NgramLayer {
 
     pub(super) fn step(&mut self, streams: &mut [f32], token: u32) -> Result<(), InferenceError> {
         // A failed read must leave the previous token and every recurrent state available for retry.
-        self.prepare_embedding(token)?;
-        self.tokens.push_front(token);
-        self.tokens.truncate(self.config.max_ngram - 1);
+        let embedding = self.rows.look_up(token, &self.tokens)?;
+        let mut keys = self.key.apply(embedding);
+        let value = self.value.apply(embedding);
+        self.rows.remember(token, &mut self.tokens);
 
-        let mut keys = self.key.apply(&self.embedding);
         self.key_norm.normalize(&mut keys);
         let mut queries = streams.to_vec();
         self.query_norm.normalize(&mut queries);
-        let value = self.value.apply(&self.embedding);
         let scale = (self.hidden as f32).sqrt().recip();
         let gated: Vec<f32> = keys
             .chunks_exact(self.hidden)
@@ -135,28 +221,6 @@ impl NgramLayer {
                 .map(|(tap, input)| tap * input[index])
                 .sum();
             *stream += gated + silu(filtered);
-        }
-        Ok(())
-    }
-
-    /// The rows the latest token reads, one after another.
-    fn prepare_embedding(&mut self, token: u32) -> Result<(), InferenceError> {
-        self.table.rows(
-            std::iter::once(&token).chain(&self.tokens),
-            self.separator,
-            &mut self.row_ids,
-        );
-        for (&row, values) in self
-            .row_ids
-            .iter()
-            .zip(self.embedding.chunks_exact_mut(self.config.head_dim()))
-        {
-            let row = row as usize;
-            let (shard, local) = (row / self.shard_rows, row % self.shard_rows);
-            match &mut self.shards {
-                Rows::Resident(matrices) => matrices[shard].copy_row_into(local, values),
-                Rows::Disk(files) => files.read(shard, local, values)?,
-            }
         }
         Ok(())
     }
