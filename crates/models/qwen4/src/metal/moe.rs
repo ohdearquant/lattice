@@ -2,26 +2,40 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::experts::{
-    ExpertBank, ExpertLayer, ExpertOutput, ExpertRoute, ExpertVectors, GatedExpert, SlotMatrices,
+    ExpertBank, ExpertBatch, ExpertLayer, ExpertOutput, ExpertRoute, ExpertVectors, GatedExpert,
+    SlotMatrices,
 };
 use lattice_metal_runtime::q4::q4_matrix_bytes;
-use metal::{Buffer, Device};
+use metal::Device;
 
 use super::Pass;
-use super::context::floats;
+use super::context::invalid;
 use super::weights::Loader;
 use crate::config::Qwen4TextConfig;
 
 /// Room for the inner values of the experts of one token, or for the scores of all experts.
-pub(super) fn inner(device: &Device, config: &Qwen4TextConfig) -> Result<Buffer, InferenceError> {
-    let moe = &config.moe;
-    let widest = moe.shared_width.max(moe.expert_width);
-    let values = moe.experts_per_token.saturating_mul(widest);
-    floats(
-        device,
-        "expert inner values",
-        &[values.max(moe.num_experts)],
-    )
+pub(super) fn inner(config: &Qwen4TextConfig) -> usize {
+    let m = &config.moe;
+    m.expert_width
+        .saturating_mul(m.experts_per_token)
+        .max(m.shared_width)
+        .max(m.num_experts)
+}
+
+pub(super) struct Records {
+    routed: ExpertBatch,
+    gate: ExpertBatch,
+}
+
+impl Records {
+    pub(super) fn check(&self, count: usize) -> Result<(), InferenceError> {
+        self.gate.check_rows(count)?;
+        self.routed.check_rows(count)
+    }
+
+    pub(super) fn chosen(&self, row: usize) -> Result<Vec<usize>, InferenceError> {
+        Ok(self.routed.read(row)?.into_iter().map(|e| e.id).collect())
+    }
 }
 
 pub(super) struct Moe {
@@ -92,22 +106,73 @@ impl Moe {
         })
     }
 
-    pub(super) fn encode(&self, pass: &Pass<'_>, inner: &Buffer) -> Result<(), InferenceError> {
-        let (enc, experts) = (pass.enc, &pass.kernels.experts);
-        let vectors = || ExpertVectors {
+    pub(super) fn records(
+        &self,
+        device: &Device,
+        capacity: usize,
+        first: Option<&Records>,
+    ) -> Result<Records, InferenceError> {
+        let routed = match first {
+            Some(other) => other.routed.next_layer(device, None)?,
+            None => ExpertBatch::new(device, &self.experts, capacity)?,
+        };
+        let gate = routed.next_layer(device, Some(&self.shared))?;
+        Ok(Records { routed, gate })
+    }
+
+    pub(super) fn encode(
+        &self,
+        pass: &Pass<'_>,
+        records: Option<&mut Records>,
+    ) -> Result<(), InferenceError> {
+        let enc = pass.enc;
+        let vectors = ExpertVectors {
             input: &pass.streams.mixed,
-            inner,
+            inner: &pass.streams.scratch[0],
             output: &pass.streams.output,
         };
-        let (shared, route) = (&self.shared, &self.shared_route);
-        experts.encode_gated(enc, shared, route, vectors(), ExpertOutput::Replace)?;
-        experts.encode_layer(
-            enc,
-            &self.experts,
-            &self.route,
-            vectors(),
-            ExpertOutput::Add,
-        )
+        if let Some(records) = records {
+            let products = pass
+                .kernels
+                .products
+                .as_ref()
+                .ok_or_else(|| invalid("grouped products unavailable".into()))?;
+            products.experts.encode_gated(
+                enc,
+                &self.shared,
+                &mut records.gate,
+                vectors,
+                pass.count,
+            )?;
+            products.experts.encode(
+                enc,
+                &self.experts,
+                &mut records.routed,
+                vectors,
+                ExpertOutput::Add,
+                pass.count,
+            )
+        } else {
+            if pass.count != 1 {
+                return Err(invalid("missing grouped expert records".into()));
+            }
+            let kernels = &pass.kernels.experts;
+            kernels.encode_gated(
+                enc,
+                &self.shared,
+                &self.shared_route,
+                vectors,
+                ExpertOutput::Replace,
+            )?;
+            kernels.encode_layer(enc, &self.experts, &self.route, vectors, ExpertOutput::Add)
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), InferenceError> {
+        if self.route.missing() != 0 || self.shared_route.missing() != 0 {
+            return Err(invalid("an expert is missing".into()));
+        }
+        Ok(())
     }
 
     /// The experts of the last token, highest router weight first.

@@ -18,12 +18,12 @@ use super::*;
 use crate::cpu::metal_decoder::{self, CONFIG, GeneratedTensors, Reference, reference_of};
 use crate::{ModelPart, Qwen4Config, StoredElement, expected_tensors};
 
-fn reference() -> &'static Reference {
+pub(super) fn reference() -> &'static Reference {
     static REFERENCE: OnceLock<Reference> = OnceLock::new();
     REFERENCE.get_or_init(metal_decoder::reference)
 }
 
-fn device() -> Option<Device> {
+pub(super) fn device() -> Option<Device> {
     let device = Device::system_default();
     assert!(
         device.is_some() || std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
@@ -87,7 +87,7 @@ impl MetalWeights for Uploads<'_> {
     }
 }
 
-fn load(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
+pub(super) fn load(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
     let config = &reference.config.text;
     let mut uploads = Uploads::new(device, &reference.weights);
     let rows = NgramRows::load(config, &mut uploads.tensors, CpuWeightStore::F32).unwrap();
@@ -249,47 +249,124 @@ fn a_refused_step_leaves_the_sequence_as_it_was() {
     assert_eq!(bits(&step), expected[0]);
 }
 
-/// The steps after a prompt read everything a sequence keeps.
+pub(super) fn same(step: &DecoderStep, expected: &DecoderStep, limit: f32, what: &str) {
+    assert_eq!(step.choices, expected.choices, "{what}");
+    assert_eq!(greedy(&step.logits), greedy(&expected.logits), "{what}");
+    assert_eq!(step.logits.len(), expected.logits.len(), "{what}");
+    for (a, b) in step.logits.iter().zip(&expected.logits) {
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() <= limit,
+            "{what}: {a} vs {b}"
+        );
+    }
+    if limit == 0.0 {
+        assert_eq!(bits(step), bits(expected), "{what}");
+    }
+}
+
+/// Inputs 1..=7 take single steps, 8..=40 and 63..=65 take grouped experts
+/// on Apple7 and later. Standalone products can tile from 64 rows.
 #[test]
 fn a_prompt_leaves_what_its_steps_leave() {
     let Some(device) = device() else { return };
     let _gpu = gpu_test_lock();
-    let inputs: Vec<_> = reference().steps.iter().map(|(input, _)| *input).collect();
-    let same = |step: DecoderStep, expected: &DecoderStep, what: &str| {
-        assert_eq!(step.choices, expected.choices, "{what}");
-        assert_eq!(bits(&step), bits(expected), "{what}");
-    };
+    let r = reference();
+    let inputs: Vec<_> = (0..66)
+        .map(|i| StepInput::text(r.steps[i % 40].0.token, i))
+        .collect();
+    let mut uploads = Uploads::new(&device, &r.weights);
+    let mut cpu =
+        crate::cpu::Decoder::load(&r.config.text, &mut uploads.tensors, CpuWeightStore::F32)
+            .unwrap();
+    let cpu: Vec<_> = inputs.iter().map(|&x| cpu.step(x).unwrap()).collect();
+    let supported = device.supports_family(metal::MTLGPUFamily::Apple7);
     for format in [HistoryFormat::F32, HistoryFormat::F16] {
-        let mut decoder = load(&device, reference(), format);
+        let mut decoder = load(&device, r, format);
         let mut sequence = decoder.sequence(inputs.len()).unwrap();
         let expected: Vec<_> = inputs
             .iter()
-            .map(|input| decoder.step(&mut sequence, *input).unwrap())
+            .map(|&input| decoder.step(&mut sequence, input).unwrap())
             .collect();
-        for prompt in 1..=inputs.len() {
+        assert!(decoder.prompt.is_none());
+        assert_eq!(expected[11].choices[2].groups.as_ref().unwrap().len(), 2);
+        let compare = |step: &DecoderStep, i: usize, grouped: bool, what: &str| {
+            same(step, &expected[i], if grouped { 1e-4 } else { 0.0 }, what);
+            same(step, &cpu[i], 1e-3, what);
+        };
+        for prompt in (1..=40).chain(63..=65) {
             let what = format!("{format:?}, a prompt of {prompt}");
-            // A sequence that ran these tokens before could still hold what a prompt leaves out.
             let mut sequence = decoder.sequence(inputs.len()).unwrap();
             let step = decoder.prefill(&mut sequence, &inputs[..prompt]).unwrap();
+            let grouped = supported && prompt >= 8;
             assert_eq!(sequence.tokens(), prompt);
-            same(step, &expected[prompt - 1], &what);
-            for index in prompt..inputs.len() {
-                let step = decoder.step(&mut sequence, inputs[index]).unwrap();
-                same(step, &expected[index], &format!("{what}, step {index}"));
+            assert_eq!(decoder.prompt.is_some(), grouped, "{what}");
+            if let Some(stage) = &decoder.prompt {
+                assert_eq!(stage.capacity, prompt);
+                assert_eq!(stage.records.len(), 3);
+                for (layer, records) in stage.records.iter().enumerate() {
+                    for (i, row) in expected[..prompt].iter().enumerate() {
+                        assert_eq!(
+                            records.chosen(i).unwrap(),
+                            row.choices[layer].experts,
+                            "{what}, row {i} layer {layer}"
+                        );
+                    }
+                    assert!(records.chosen(prompt).is_err());
+                }
+            }
+            compare(&step, prompt - 1, grouped, &what);
+            for (i, &input) in inputs.iter().enumerate().skip(prompt) {
+                let step = decoder.step(&mut sequence, input).unwrap();
+                compare(&step, i, grouped, &format!("{what}, step {i}"));
             }
         }
-        // A prompt in parts, as a conversation brings it.
         let mut sequence = decoder.sequence(inputs.len()).unwrap();
-        for end in [5, 6, 18, inputs.len()] {
+        for end in [5, 6, 18, 40, inputs.len()] {
             let part = &inputs[sequence.tokens()..end];
             let step = decoder.prefill(&mut sequence, part).unwrap();
-            same(
-                step,
-                &expected[end - 1],
+            compare(
+                &step,
+                end - 1,
+                supported && end >= 18,
                 &format!("{format:?}, up to {end}"),
             );
+            if let Some(stage) = &decoder.prompt {
+                assert_eq!(stage.capacity, 65);
+            }
         }
     }
+}
+
+#[test]
+fn decoder_copies_check_both_ranges_before_dispatch() {
+    use lattice_metal_runtime::At;
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let a = buffer(&device, &[1.0, 2.0, 3.0, 4.0]);
+    let b = buffer(&device, &[7.0; 4]);
+    let at = |buffer, offset| At { buffer, offset };
+    // A panic in the closure would drop an open encoder, which ends the process without a message.
+    let mut refused = Vec::new();
+    on_gpu(&device, |k, enc| {
+        for (from, to, n) in [
+            (at(&a, 0), at(&b, 0), 0),
+            (at(&a, 0), at(&b, 0), u32::MAX as usize + 2),
+            (at(&a, 0), at(&b, 0), usize::MAX),
+            (at(&a, 2), at(&b, 0), 1),
+            (at(&a, 0), at(&b, 2), 1),
+            (at(&a, u64::MAX - 3), at(&b, 0), 1),
+            (at(&a, 0), at(&b, u64::MAX - 3), 1),
+            (at(&a, 4), at(&b, 0), 4),
+            (at(&a, 0), at(&b, 4), 4),
+            (at(&b, 0), at(&b, 4), 3),
+        ] {
+            refused.push(k.copy(enc, from, to, n).is_err());
+        }
+        k.copy(enc, at(&a, 8), at(&b, 4), 2).unwrap();
+    });
+    assert_eq!(refused, [true; 10]);
+    assert_eq!(read(&a, 4), [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(read(&b, 4), [7.0, 3.0, 4.0, 7.0]);
 }
 
 #[test]
@@ -316,9 +393,12 @@ fn tokens_inside_a_prompt_skip_what_only_logits_need() {
     let first = kept(&decoder);
     let mut others = 0;
     for (index, (input, expected)) in steps.iter().enumerate().skip(1) {
-        decoder
-            .run(&mut sequence, *input, Purpose::Context)
-            .unwrap();
+        assert!(
+            decoder
+                .run(&mut sequence, *input, Purpose::Context)
+                .unwrap()
+                .is_none()
+        );
         assert!(kept(&decoder) == first, "token {index}");
         for (layer, choices) in decoder.layers[..last].iter().zip(&expected.choices) {
             assert_eq!(layer.moe.chosen(), choices.experts, "token {index}");
@@ -336,7 +416,11 @@ fn a_refused_prompt_runs_none_of_its_tokens() {
     let mut decoder = load(&device, reference(), HistoryFormat::F32);
     let mut foreign = load(&device, reference(), HistoryFormat::F32);
     let mut whole = decoder.sequence(16).unwrap();
-    let expected = bits(&decoder.prefill(&mut whole, &inputs[..16]).unwrap());
+    let all = decoder.prefill(&mut whole, &inputs[..16]).unwrap();
+    whole.reset();
+    decoder.prefill(&mut whole, &inputs[..3]).unwrap();
+    let expected = decoder.prefill(&mut whole, &inputs[3..16]).unwrap();
+    same(&expected, &all, 1e-4, "split and whole");
 
     let mut sequence = decoder.sequence(16).unwrap();
     decoder.prefill(&mut sequence, &inputs[..3]).unwrap();
@@ -352,7 +436,7 @@ fn a_refused_prompt_runs_none_of_its_tokens() {
     refused(&mut decoder, &outside, "97");
     refused(&mut foreign, &inputs[3..16], "another decoder");
     let step = decoder.prefill(&mut sequence, &inputs[3..16]).unwrap();
-    assert_eq!(bits(&step), expected);
+    same(&step, &expected, 0.0, "retry after refused prompt");
 
     sequence.reset();
     sequence.failed = true;
@@ -412,9 +496,8 @@ fn published() -> Qwen4TextConfig {
 
 #[test]
 fn the_expert_scratch_space_has_room_for_every_score() {
-    let Some(device) = device() else { return };
     let mut config = published();
-    let values = |config: &Qwen4TextConfig| moe::inner(&device, config).unwrap().length() / 4;
+    let values = moe::inner;
     assert_eq!(values(&config), 8 * 512);
     config.moe.num_experts = 5000;
     assert_eq!(values(&config), 5000);
@@ -423,7 +506,7 @@ fn the_expert_scratch_space_has_room_for_every_score() {
 #[test]
 fn the_space_between_the_attention_steps_has_room_for_a_full_list() {
     let Some(device) = device() else { return };
-    let vectors = SparseVectors::new(&device, &published()).unwrap();
+    let vectors = SparseVectors::new(&device, &published().sparse_attention).unwrap();
     // 512 groups of 4 and an open one list up to 2,051 positions, which is 65 tasks for each of
     // the 2 key heads. A task has 8 heads of 256 values, a sum of weights and a largest score.
     assert_eq!(vectors.parts.length() / 4, 2 * 65 * 8 * 258);
@@ -438,6 +521,7 @@ fn sizes_the_kernels_do_not_support_are_refused() {
         change(&mut config);
         assert!(check_sizes(&config).is_err(), "{config:?}");
     };
+    refused(|config| config.layers.clear());
     refused(|config| config.linear_attention.key_head_dim = 257);
     refused(|config| config.linear_attention.value_head_dim = 257);
     refused(|config| config.sparse_attention.head_dim = 260);
@@ -460,12 +544,12 @@ fn on_gpu(device: &Device, encode: impl FnOnce(&Kernels, &ComputeCommandEncoderR
 
 fn buffer(device: &Device, values: &[f32]) -> Buffer {
     let buffer = floats(device, "test values", &[values.len()]).unwrap();
-    write(&buffer, values);
+    write_at(&buffer, 0, values);
     buffer
 }
 
 /// Numbers in [-2, 2) that repeat only after a long while.
-fn spread(count: usize, seed: usize) -> Vec<f32> {
+pub(super) fn spread(count: usize, seed: usize) -> Vec<f32> {
     (0..count)
         .map(|index| ((index * 7919 + seed * 104_729) % 8191) as f32 / 2048.0 - 2.0)
         .collect()
@@ -531,6 +615,7 @@ fn linear_attention_keeps_its_memory_finite() {
                 value_heads: HEADS as u32,
                 epsilon: EPSILON,
                 silu_gate,
+                count: 1,
             };
             on_gpu(&device, |kernels, enc| {
                 kernels.linear_attention(enc, [a, b, c, d, e, f, g, &memory, &output], &params);
@@ -600,6 +685,7 @@ fn ngram_gates_follow_each_stream() {
         let rows = Rows {
             width: WIDTH as u32,
             rows: 4,
+            count: 1,
         };
         kernels.ngram_gate(enc, inputs.each_ref(), &gated, rows);
     });
@@ -624,4 +710,152 @@ fn ngram_gates_follow_each_stream() {
     assert_eq!(gates[1], 0.5);
     assert!((gates[2] - 0.5).abs() > 2e-4, "{gates:?}");
     close(&read(&gated, 4 * WIDTH), &expected, "gated");
+}
+
+#[test]
+fn grouped_linear_attention_keeps_each_column_in_order() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let kernels = Kernels::new(&device, HistoryFormat::F32).unwrap();
+    let context = Context::new(&device).unwrap();
+    println!(
+        "qwen4_linear_scan maxTotalThreadsPerThreadgroup = {}",
+        kernels.scan_threads()
+    );
+    // Include a partial SIMD group, a final strip narrower than four columns,
+    // the published widths, and the largest private-array extent.
+    for (kw, vw, heads, silu_gate) in [(37, 19, 4, 1), (128, 128, 32, 0), (256, 256, 2, 1)] {
+        let (n, h) = (11, heads / 2);
+        let (keys, values) = (kw * h, vw * heads);
+        let width = keys * 2 + values;
+        let params = LinearParams {
+            key_width: kw as u32,
+            value_width: vw as u32,
+            key_heads: h as u32,
+            value_heads: heads as u32,
+            epsilon: 1e-6,
+            silu_gate,
+            count: 1,
+        };
+        let mut qkv = spread(n * width, 5);
+        let z = spread(n * values, 73);
+        let a = spread(n * heads, 79);
+        let b = spread(n * heads, 811);
+        let fixed =
+            [spread(heads, 12), spread(heads, 13), spread(vw, 14)].map(|x| buffer(&device, &x));
+        let [rate, bias, gamma] = &fixed;
+        let mid = 5 * width;
+        qkv[mid..mid + kw].fill(0.0);
+        qkv[mid + 2 * keys - kw..mid + 2 * keys].fill(0.0);
+        let singles: Vec<_> = (0..n)
+            .map(|r| {
+                [
+                    buffer(&device, &qkv[r * width..(r + 1) * width]),
+                    buffer(&device, &z[r * values..(r + 1) * values]),
+                    buffer(&device, &a[r * heads..(r + 1) * heads]),
+                    buffer(&device, &b[r * heads..(r + 1) * heads]),
+                    buffer(&device, &vec![f32::NAN; values]),
+                ]
+            })
+            .collect();
+        // Non-finite Q and K must have exactly the effect of zeroing those heads alone.
+        qkv[mid + kw - 1] = f32::NAN;
+        qkv[mid + 2 * keys - 1] = f32::INFINITY;
+        let batch = [&qkv, &z, &a, &b].map(|x| buffer(&device, x));
+        let [x, gates, alpha, beta] = &batch;
+        let initial = spread(values * kw, 8);
+        let m1 = buffer(&device, &initial);
+        let m2 = buffer(&device, &initial);
+        let out = buffer(&device, &vec![f32::NAN; values * n]);
+        context
+            .run(|enc| {
+                for [x, g, d, w, o] in &singles {
+                    kernels.linear_attention(enc, [x, g, d, w, rate, bias, gamma, &m1, o], &params);
+                }
+                kernels.linear_attention(
+                    enc,
+                    [x, gates, alpha, beta, rate, bias, gamma, &m2, &out],
+                    &LinearParams {
+                        count: n as u32,
+                        ..params
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+        let equal = |left: &[f32], right: &[f32]| {
+            assert!(left.iter().all(|x| x.is_finite()));
+            assert_eq!(left.len(), right.len());
+            if let Some(i) = left
+                .iter()
+                .zip(right)
+                .position(|(x, y)| x.to_bits() != y.to_bits())
+            {
+                panic!("K={kw}, V={vw}, {i}: {} vs {}", left[i], right[i]);
+            }
+        };
+        let all = read(&out, values * n);
+        for (r, one) in singles.iter().enumerate() {
+            equal(&read(&one[4], values), &all[r * values..(r + 1) * values]);
+        }
+        equal(&read(&m1, initial.len()), &read(&m2, initial.len()));
+    }
+}
+
+/// Exercise the token stride independently of matrix products. Include an
+/// incomplete element grid and a second iteration of the SIMD dot product.
+#[test]
+fn grouped_mixing_and_gates_are_bitwise_single_rows() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    const N: usize = 9;
+    const W: usize = 37;
+    const H: usize = 3;
+    let sizes = [W, H * W, H * W, H, 2 * H * W, W, H * W];
+    let inputs: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| spread(N * n, i + 1))
+        .collect();
+    let make = |first: usize, count: usize| {
+        std::array::from_fn::<_, 7, _>(|i| {
+            let n = sizes[i];
+            buffer(&device, &inputs[i][first * n..(first + count) * n])
+        })
+    };
+    let one: Vec<_> = (0..N).map(|i| make(i, 1)).collect();
+    let group = make(0, N);
+    on_gpu(&device, |kernels, enc| {
+        let run = |[x, values, gates, w, q, mixed, gated]: &[Buffer; 7], count| {
+            let rows = Rows {
+                width: W as u32,
+                rows: H as u32,
+                count,
+            };
+            kernels.silu_mean(enc, x, rows);
+            kernels.mix(enc, [values, gates], mixed, rows);
+            kernels.inject(enc, values, [x, w], rows);
+            kernels.head_gate(enc, gates, q, rows);
+            kernels.ngram_gate(enc, [values, gates, mixed], gated, rows);
+            kernels.ngram_add(enc, values, [gated, gates], rows);
+        };
+        for token in &one {
+            run(token, 1);
+        }
+        run(&group, N as u32);
+    });
+    for i in [0, 1, 2, 5, 6] {
+        let all = read(&group[i], N * sizes[i]);
+        for (row, single) in one.iter().enumerate() {
+            let step = read(&single[i], sizes[i]);
+            for (j, &value) in step.iter().enumerate() {
+                assert!(value.is_finite());
+                assert_eq!(
+                    value.to_bits(),
+                    all[row * sizes[i] + j].to_bits(),
+                    "buffer {i} row {row} column {j}"
+                );
+            }
+        }
+    }
 }

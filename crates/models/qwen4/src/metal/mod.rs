@@ -1,8 +1,8 @@
-//! The text decoder on the GPU, one token at a time.
+//! The text decoder on the GPU.
 //!
-//! [`Decoder`] holds the weights and the vectors of the token it is running. A [`Sequence`] holds
-//! what one sequence keeps between its tokens, so one decoder can run several of them in turn. Each
-//! token is one command buffer.
+//! [`Decoder`] holds the weights and the vectors for its current inputs. A [`Sequence`] holds
+//! what one sequence keeps between its tokens, so one decoder can run several of them in turn. A
+//! step is one command buffer. A prompt shares weights and scratch across several rows.
 //!
 //! The rows of the n-gram table are looked up on the CPU before the token is submitted. The other
 //! weights come from a [`MetalWeights`].
@@ -12,6 +12,7 @@ mod kernels;
 mod linear_attention;
 mod moe;
 mod ngram_layer;
+mod prompt;
 mod residual;
 mod sparse_attention;
 #[cfg(test)]
@@ -31,14 +32,15 @@ pub use lattice_metal_runtime::attention::HistoryFormat;
 
 pub use self::weights::MetalWeights;
 
-use self::context::{Context, floats, invalid, read, write};
+use self::context::{Context, floats, invalid, read, write_at};
 use self::kernels::{Kernels, MAX_LINEAR_WIDTH};
-use self::linear_attention::{LinearAttention, LinearState, LinearVectors};
+use self::linear_attention::{LinearAttention, LinearState};
 use self::moe::Moe;
 use self::ngram_layer::NgramLayer;
+use self::prompt::Prompt;
 use self::residual::{ResidualBlock, ResidualMixer, Streams};
 use self::sparse_attention::{SparseAttention, SparseState, SparseVectors, Turns};
-use self::weights::Loader;
+use self::weights::{Loader, Projection};
 use crate::config::{MixerKind, Qwen4TextConfig};
 use crate::cpu::{DecoderStep, LayerChoices, NgramRows, StepInput, check_token};
 use crate::tensors::DECODER;
@@ -52,13 +54,16 @@ enum Purpose {
     Logits,
 }
 
-/// What the encoders of one token share.
+/// A run of consecutive tokens, all in one sequence.
+#[derive(Clone, Copy)]
 struct Pass<'a> {
     enc: &'a ComputeCommandEncoderRef,
     kernels: &'a Kernels,
     streams: &'a Streams,
-    /// Tokens of the sequence before this one.
+    sparse: &'a SparseVectors,
+    /// Tokens of the sequence before the first input row.
     tokens: usize,
+    count: usize,
 }
 
 enum Mixer {
@@ -135,11 +140,12 @@ pub struct Decoder {
     embedding: Embedding,
     layers: Vec<Layer>,
     mixer: ResidualMixer,
-    head: Q4Matrix,
+    head: Projection,
     streams: Streams,
-    linear: LinearVectors,
     sparse: SparseVectors,
-    inner: Buffer,
+    prompt: Option<Prompt>,
+    rotations: Vec<[f32; 2]>,
+    before: VecDeque<u32>,
     logits: Buffer,
 }
 
@@ -179,6 +185,9 @@ impl Sequence {
 
 /// Refuse sizes that the kernels do not support, before anything is loaded.
 fn check_sizes(config: &Qwen4TextConfig) -> Result<(), InferenceError> {
+    if config.layers.is_empty() {
+        return Err(invalid("a decoder needs at least one layer".into()));
+    }
     let (linear, sparse) = (&config.linear_attention, &config.sparse_attention);
     let linear_width = linear.key_head_dim.max(linear.value_head_dim);
     if linear_width > MAX_LINEAR_WIDTH {
@@ -249,10 +258,11 @@ impl Decoder {
             layers,
             mixer: ResidualMixer::load(loader, &mixer, config)?,
             head: loader.q4("lm_head.weight", vocab_size, hidden)?,
-            streams: Streams::new(device, config)?,
-            linear: LinearVectors::new(device, config)?,
-            sparse: SparseVectors::new(device, config)?,
-            inner: moe::inner(device, config)?,
+            streams: Streams::new(device, config, 1)?,
+            sparse: SparseVectors::new(device, &config.sparse_attention)?,
+            prompt: None,
+            rotations: Vec::new(),
+            before: VecDeque::new(),
             logits: floats(device, "logits", &[vocab_size])?,
             config: config.clone(),
         })
@@ -341,14 +351,14 @@ impl Decoder {
         input: StepInput,
     ) -> Result<DecoderStep, InferenceError> {
         self.check(sequence, &[input])?;
-        self.run(sequence, input, Purpose::Logits)?;
-        Ok(self.outcome(sequence))
+        self.run(sequence, input, Purpose::Logits)?
+            .ok_or_else(|| invalid("missing step result".into()))
     }
 
     /// Run tokens that follow each other, such as a prompt, and return the step of the last one.
     ///
-    /// The sequence is left as [`Self::step`] leaves it after the same tokens. What only the logits
-    /// of the tokens before the last one need is not computed.
+    /// Consecutive tokens share matrix products on supported devices. As with [`Self::step`],
+    /// all their history remains available to the next step. Only the last token needs logits.
     ///
     /// # Errors
     ///
@@ -362,15 +372,11 @@ impl Decoder {
         sequence: &mut Sequence,
         inputs: &[StepInput],
     ) -> Result<DecoderStep, InferenceError> {
-        let Some((&last, context)) = inputs.split_last() else {
+        if inputs.is_empty() {
             return Err(invalid("a prompt needs at least one token".into()));
-        };
-        self.check(sequence, inputs)?;
-        for &input in context {
-            self.run(sequence, input, Purpose::Context)?;
         }
-        self.run(sequence, last, Purpose::Logits)?;
-        Ok(self.outcome(sequence))
+        self.check(sequence, inputs)?;
+        self.run_prompt(sequence, inputs)
     }
 
     /// Refuse tokens that the sequence cannot take.
@@ -392,115 +398,5 @@ impl Decoder {
         inputs
             .iter()
             .try_for_each(|input| check_token(input.token, self.config.vocab_size))
-    }
-
-    /// Run one token that [`Self::check`] let through.
-    fn run(
-        &mut self,
-        sequence: &mut Sequence,
-        input: StepInput,
-        purpose: Purpose,
-    ) -> Result<(), InferenceError> {
-        let ngram = self.layers.iter().find_map(|layer| layer.ngram.as_ref());
-        if let (Some(rows), Some(ngram)) = (&mut self.rows, ngram) {
-            write(
-                &ngram.embedding,
-                rows.look_up(input.token, &sequence.before)?,
-            );
-        }
-        let embedding = self.embedding.row(input.token);
-        write(
-            &self.streams.values,
-            &embedding.repeat(self.config.residual.streams),
-        );
-
-        let token_turns: Vec<_> = self.config.rope.turns(input.position).collect();
-        let opens_group = sequence
-            .tokens
-            .is_multiple_of(self.config.sparse_attention.group_size);
-        let turns = Turns {
-            group: if opens_group {
-                token_turns.clone()
-            } else {
-                sequence.group_turns.clone()
-            },
-            token: token_turns,
-        };
-        let mut submitted = false;
-        let result = self.context.run(|enc| {
-            self.encode(enc, sequence, &turns, purpose)?;
-            submitted = true;
-            Ok(())
-        });
-        sequence.failed = submitted && result.is_err();
-        result?;
-
-        sequence.tokens += 1;
-        sequence.group_turns = turns.group;
-        if let Some(rows) = &self.rows {
-            rows.remember(input.token, &mut sequence.before);
-        }
-        Ok(())
-    }
-
-    /// The logits and choices of the token that was run last, for its logits.
-    fn outcome(&self, sequence: &Sequence) -> DecoderStep {
-        let choices = self.layers.iter().map(|layer| LayerChoices {
-            groups: match &layer.mixer {
-                Mixer::Linear(_) => None,
-                Mixer::Sparse(attention) => Some(attention.groups(sequence.tokens)),
-            },
-            experts: layer.moe.chosen(),
-        });
-        DecoderStep {
-            logits: read(&self.logits, self.config.vocab_size),
-            choices: choices.collect(),
-        }
-    }
-
-    fn encode(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        sequence: &Sequence,
-        turns: &Turns,
-        purpose: Purpose,
-    ) -> Result<(), InferenceError> {
-        let pass = Pass {
-            enc,
-            kernels: &self.kernels,
-            streams: &self.streams,
-            tokens: sequence.tokens,
-        };
-        for (index, (layer, state)) in self.layers.iter().zip(&sequence.layers).enumerate() {
-            if let (Some(ngram), Some(kept)) = (&layer.ngram, &state.ngram) {
-                ngram.encode(&pass, kept)?;
-            }
-            // Nothing after the last layer keeps anything, so its output is only for the logits.
-            let ends = purpose == Purpose::Context && index + 1 == self.layers.len();
-            let mixer = || match (&layer.mixer, &state.mixer) {
-                (Mixer::Linear(attention), MixerState::Linear(state)) => {
-                    attention.encode(&pass, &self.linear, state)
-                }
-                (Mixer::Sparse(attention), MixerState::Sparse(state)) if ends => {
-                    attention.encode_history(&pass, &self.sparse, state, turns)
-                }
-                (Mixer::Sparse(attention), MixerState::Sparse(state)) => {
-                    attention.encode(&pass, &self.sparse, state, turns, &sequence.scores)
-                }
-                _ => Err(invalid("the sequence was made for other layers".into())),
-            };
-            if ends {
-                layer.attention.encode_input(&pass)?;
-                return mixer();
-            }
-            layer.attention.encode(&pass, mixer)?;
-            layer
-                .feed_forward
-                .encode(&pass, || layer.moe.encode(&pass, &self.inner))?;
-        }
-        self.mixer.encode(&pass)?;
-        self.kernels
-            .q4
-            .encode(enc, &self.head, &self.streams.mixed, &self.logits)
     }
 }
