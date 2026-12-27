@@ -158,14 +158,13 @@ impl SparseAttention {
         })
     }
 
-    /// `scores` has room for one value for each whole group.
-    pub(super) fn encode(
+    /// Take in what later tokens read of this one: its key, its value and its part of the index.
+    pub(super) fn encode_history(
         &self,
         pass: &Pass<'_>,
         vectors: &SparseVectors,
         state: &SparseState,
         turns: &Turns,
-        scores: &Buffer,
     ) -> Result<(), InferenceError> {
         let &Pass {
             enc,
@@ -193,12 +192,56 @@ impl SparseAttention {
             .encode(enc, &self.value, input, &vectors.values)?;
         attention.encode_store(enc, at(&vectors.values, 0), kept, at(&state.values, place))?;
 
-        self.encode_index(pass, vectors, state, turns, scores)?;
-        attention.encode_choice(enc, scores, tokens + 1, &self.list)?;
+        let (width, group) = (sparse.index_head_dim, sparse.group_size);
+        let row = self.index_row();
+        kernels.q4.encode(
+            enc,
+            &self.index,
+            input,
+            at(&state.open, tokens % group * row * F32),
+        )?;
+        if !(tokens + 1).is_multiple_of(group) {
+            return Ok(());
+        }
+        attention.encode_heads_to_history(
+            enc,
+            &self.index_key_norm,
+            at(&state.open, sparse.index_query_heads * width * F32),
+            HeadLayout {
+                heads: 1,
+                stride: width,
+                rows: group,
+                row_stride: row,
+            },
+            &turns.group,
+            at(&state.index, tokens / group * width * bytes),
+        )
+    }
 
+    /// `scores` has room for one value for each whole group.
+    pub(super) fn encode(
+        &self,
+        pass: &Pass<'_>,
+        vectors: &SparseVectors,
+        state: &SparseState,
+        turns: &Turns,
+        scores: &Buffer,
+    ) -> Result<(), InferenceError> {
+        self.encode_history(pass, vectors, state, turns)?;
+        self.encode_scores(pass, vectors, state, turns, scores)?;
+
+        let &Pass {
+            enc,
+            kernels,
+            streams,
+            tokens,
+        } = pass;
+        let (sparse, attention) = (&self.config, &kernels.attention);
+        let width = sparse.head_dim;
+        attention.encode_choice(enc, scores, tokens + 1, &self.list)?;
         kernels
             .q4
-            .encode(enc, &self.query_gates, input, &vectors.query_gates)?;
+            .encode(enc, &self.query_gates, &streams.mixed, &vectors.query_gates)?;
         attention.encode_heads(
             enc,
             &self.query_norm,
@@ -238,8 +281,13 @@ impl SparseAttention {
             .encode(enc, &self.output, &vectors.attended, &streams.output)
     }
 
-    /// Take in the token's index key, and score the whole groups if some must be left out.
-    fn encode_index(
+    /// Index values of one token: the query heads, then the only key head.
+    fn index_row(&self) -> usize {
+        (self.config.index_query_heads + 1) * self.config.index_head_dim
+    }
+
+    /// Score the whole groups if some must be left out.
+    fn encode_scores(
         &self,
         pass: &Pass<'_>,
         vectors: &SparseVectors,
@@ -250,8 +298,8 @@ impl SparseAttention {
         let &Pass {
             enc,
             kernels,
-            streams,
             tokens,
+            ..
         } = pass;
         let (sparse, attention) = (&self.config, &kernels.attention);
         let (heads, width, group) = (
@@ -259,38 +307,14 @@ impl SparseAttention {
             sparse.index_head_dim,
             sparse.group_size,
         );
-        // The query heads, then the only key head.
-        let row = (heads + 1) * width;
-        let place = tokens % group * row * F32;
-        kernels
-            .q4
-            .encode(enc, &self.index, &streams.mixed, at(&state.open, place))?;
         let whole = (tokens + 1) / group;
-        if (tokens + 1).is_multiple_of(group) {
-            attention.encode_heads_to_history(
-                enc,
-                &self.index_key_norm,
-                at(&state.open, heads * width * F32),
-                HeadLayout {
-                    heads: 1,
-                    stride: width,
-                    rows: group,
-                    row_stride: row,
-                },
-                &turns.group,
-                at(
-                    &state.index,
-                    (whole - 1) * width * attention.format().bytes(),
-                ),
-            )?;
-        }
         if whole <= sparse.token_budget / group {
             return Ok(());
         }
         attention.encode_heads(
             enc,
             &self.index_query_norm,
-            at(&state.open, place),
+            at(&state.open, tokens % group * self.index_row() * F32),
             HeadLayout::row(heads, width),
             &turns.token,
             at(&vectors.index_queries, 0),

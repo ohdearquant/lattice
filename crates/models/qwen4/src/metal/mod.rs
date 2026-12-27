@@ -43,6 +43,15 @@ use crate::config::{MixerKind, Qwen4TextConfig};
 use crate::cpu::{DecoderStep, LayerChoices, NgramRows, StepInput, check_token};
 use crate::tensors::DECODER;
 
+/// What a token is run for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Only what the tokens after it read of it.
+    Context,
+    /// Its logits as well.
+    Logits,
+}
+
 /// What the encoders of one token share.
 struct Pass<'a> {
     enc: &'a ComputeCommandEncoderRef,
@@ -331,19 +340,67 @@ impl Decoder {
         sequence: &mut Sequence,
         input: StepInput,
     ) -> Result<DecoderStep, InferenceError> {
+        self.check(sequence, &[input])?;
+        self.run(sequence, input, Purpose::Logits)?;
+        Ok(self.outcome(sequence))
+    }
+
+    /// Run tokens that follow each other, such as a prompt, and return the step of the last one.
+    ///
+    /// The sequence is left as [`Self::step`] leaves it after the same tokens. What only the logits
+    /// of the tokens before the last one need is not computed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, leaving the sequence unchanged, if there is no token, if the sequence
+    /// belongs to another decoder or has no room for all tokens, or if one is outside the
+    /// vocabulary. If a row of the n-gram table cannot be read, the tokens before it stay in the
+    /// sequence, and [`Sequence::tokens`] counts them. If the GPU fails, the sequence is lost and
+    /// takes no more tokens until it is reset.
+    pub fn prefill(
+        &mut self,
+        sequence: &mut Sequence,
+        inputs: &[StepInput],
+    ) -> Result<DecoderStep, InferenceError> {
+        let Some((&last, context)) = inputs.split_last() else {
+            return Err(invalid("a prompt needs at least one token".into()));
+        };
+        self.check(sequence, inputs)?;
+        for &input in context {
+            self.run(sequence, input, Purpose::Context)?;
+        }
+        self.run(sequence, last, Purpose::Logits)?;
+        Ok(self.outcome(sequence))
+    }
+
+    /// Refuse tokens that the sequence cannot take.
+    fn check(&self, sequence: &Sequence, inputs: &[StepInput]) -> Result<(), InferenceError> {
         if !Arc::ptr_eq(&self.identity, &sequence.decoder) {
             return Err(invalid("the sequence belongs to another decoder".into()));
         }
         if sequence.failed {
             return Err(invalid("the sequence was lost when a step failed".into()));
         }
-        if sequence.tokens == sequence.capacity {
+        if inputs.len() > sequence.capacity - sequence.tokens {
             return Err(invalid(format!(
-                "the sequence is full with {} tokens",
+                "{} more tokens do not fit into a sequence with {} of {} tokens",
+                inputs.len(),
+                sequence.tokens,
                 sequence.capacity
             )));
         }
-        check_token(input.token, self.config.vocab_size)?;
+        inputs
+            .iter()
+            .try_for_each(|input| check_token(input.token, self.config.vocab_size))
+    }
+
+    /// Run one token that [`Self::check`] let through.
+    fn run(
+        &mut self,
+        sequence: &mut Sequence,
+        input: StepInput,
+        purpose: Purpose,
+    ) -> Result<(), InferenceError> {
         let ngram = self.layers.iter().find_map(|layer| layer.ngram.as_ref());
         if let (Some(rows), Some(ngram)) = (&mut self.rows, ngram) {
             write(
@@ -371,7 +428,7 @@ impl Decoder {
         };
         let mut submitted = false;
         let result = self.context.run(|enc| {
-            self.encode(enc, sequence, &turns)?;
+            self.encode(enc, sequence, &turns, purpose)?;
             submitted = true;
             Ok(())
         });
@@ -383,6 +440,11 @@ impl Decoder {
         if let Some(rows) = &self.rows {
             rows.remember(input.token, &mut sequence.before);
         }
+        Ok(())
+    }
+
+    /// The logits and choices of the token that was run last, for its logits.
+    fn outcome(&self, sequence: &Sequence) -> DecoderStep {
         let choices = self.layers.iter().map(|layer| LayerChoices {
             groups: match &layer.mixer {
                 Mixer::Linear(_) => None,
@@ -390,10 +452,10 @@ impl Decoder {
             },
             experts: layer.moe.chosen(),
         });
-        Ok(DecoderStep {
+        DecoderStep {
             logits: read(&self.logits, self.config.vocab_size),
             choices: choices.collect(),
-        })
+        }
     }
 
     fn encode(
@@ -401,6 +463,7 @@ impl Decoder {
         enc: &ComputeCommandEncoderRef,
         sequence: &Sequence,
         turns: &Turns,
+        purpose: Purpose,
     ) -> Result<(), InferenceError> {
         let pass = Pass {
             enc,
@@ -408,21 +471,29 @@ impl Decoder {
             streams: &self.streams,
             tokens: sequence.tokens,
         };
-        for (layer, state) in self.layers.iter().zip(&sequence.layers) {
+        for (index, (layer, state)) in self.layers.iter().zip(&sequence.layers).enumerate() {
             if let (Some(ngram), Some(kept)) = (&layer.ngram, &state.ngram) {
                 ngram.encode(&pass, kept)?;
             }
-            layer
-                .attention
-                .encode(&pass, || match (&layer.mixer, &state.mixer) {
-                    (Mixer::Linear(attention), MixerState::Linear(state)) => {
-                        attention.encode(&pass, &self.linear, state)
-                    }
-                    (Mixer::Sparse(attention), MixerState::Sparse(state)) => {
-                        attention.encode(&pass, &self.sparse, state, turns, &sequence.scores)
-                    }
-                    _ => Err(invalid("the sequence was made for other layers".into())),
-                })?;
+            // Nothing after the last layer keeps anything, so its output is only for the logits.
+            let ends = purpose == Purpose::Context && index + 1 == self.layers.len();
+            let mixer = || match (&layer.mixer, &state.mixer) {
+                (Mixer::Linear(attention), MixerState::Linear(state)) => {
+                    attention.encode(&pass, &self.linear, state)
+                }
+                (Mixer::Sparse(attention), MixerState::Sparse(state)) if ends => {
+                    attention.encode_history(&pass, &self.sparse, state, turns)
+                }
+                (Mixer::Sparse(attention), MixerState::Sparse(state)) => {
+                    attention.encode(&pass, &self.sparse, state, turns, &sequence.scores)
+                }
+                _ => Err(invalid("the sequence was made for other layers".into())),
+            };
+            if ends {
+                layer.attention.encode_input(&pass)?;
+                return mixer();
+            }
+            layer.attention.encode(&pass, mixer)?;
             layer
                 .feed_forward
                 .encode(&pass, || layer.moe.encode(&pass, &self.inner))?;

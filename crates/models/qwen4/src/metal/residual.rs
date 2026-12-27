@@ -132,6 +132,11 @@ impl ResidualBlock {
         })
     }
 
+    /// Only the way from the streams to the input of the block, [`Streams::mixed`].
+    pub(super) fn encode_input(&self, pass: &Pass<'_>) -> Result<(), InferenceError> {
+        self.mixer.encode(pass)
+    }
+
     /// `block` encodes the way from [`Streams::mixed`] to [`Streams::output`].
     pub(super) fn encode(
         &self,
