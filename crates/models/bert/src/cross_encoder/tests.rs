@@ -13,6 +13,11 @@ fn tensor(name: impl Into<String>, shape: &[usize], values: &[f32]) -> Tensor {
 
 /// A poolerless BERT checkpoint where the CLS row attends to document tokens.
 fn checkpoint() -> tempfile::TempDir {
+    checkpoint_with_feed_forward([0.0; HIDDEN * HIDDEN])
+}
+
+/// The same checkpoint with these values in both feed-forward weights.
+fn checkpoint_with_feed_forward(feed_forward: [f32; HIDDEN * HIDDEN]) -> tempfile::TempDir {
     const VOCAB: [&str; 9] = [
         "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "query", "short", "long", "document",
     ];
@@ -79,10 +84,10 @@ fn checkpoint() -> tempfile::TempDir {
     ] {
         // Zero query and key weights give uniform attention. Identity value
         // and output weights let the document embeddings reach the CLS row.
-        let weights = if matches!(module, "attention.self.value" | "attention.output.dense") {
-            &identity
-        } else {
-            &[0.0; HIDDEN * HIDDEN]
+        let weights = match module {
+            "attention.self.value" | "attention.output.dense" => &identity,
+            "intermediate.dense" | "output.dense" => &feed_forward,
+            _ => &[0.0; HIDDEN * HIDDEN],
         };
         tensors.push(tensor(
             format!("encoder.layer.0.{module}.weight"),
@@ -247,6 +252,28 @@ fn pair_working_set_guard_refuses_before_hooked_allocation() {
         assert!(error.contains("intermediate_size="), "{error}");
         assert!(error.contains("cap_bytes=4294967296"), "{error}");
     }
+}
+
+#[test]
+fn q8_feed_forward_products_move_the_scores_a_little() {
+    let weights = std::array::from_fn(|index| (index * 7 % 16) as f32 / 9.0 - 0.7);
+    let dir = checkpoint_with_feed_forward(weights);
+    let load = || CrossEncoderModel::from_directory(dir.path()).unwrap();
+    // The tests of the encoder check where the conversion is refused.
+    let Ok(model) = load().with_q8_feed_forward() else {
+        return;
+    };
+    let documents = ["short", "long document", "", "query document pair"];
+    let before = load().score_batch("query", &documents);
+    let after = model.score_batch("query", &documents);
+    assert_ne!(before, after);
+    for (before, after) in before.iter().zip(&after) {
+        assert!((before - after).abs() < 0.01, "{before} {after}");
+    }
+    assert_eq!(after, model.score_batch_parallel("query", &documents));
+    let hook = lattice_compute::lora_hook::NoopLoraHook;
+    let hooked = model.score_batch_with_hook("query", &documents, &hook);
+    assert_eq!(after, hooked.unwrap());
 }
 
 /// (a) score_batch must be bit-identical to N sequential score() calls.
