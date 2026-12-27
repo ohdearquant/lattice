@@ -127,6 +127,34 @@ impl CrossEncoderModel {
         documents.iter().map(|doc| self.score(query, doc)).collect()
     }
 
+    /// Score independent documents in the current Rayon pool, in input order.
+    ///
+    /// Each score has the same bits as [`score_batch`](Self::score_batch) in the same
+    /// calling context. Use `pool.install(|| model.score_batch_parallel(query, docs))`
+    /// to bound the number of workers. Peak scratch space grows with the number of
+    /// workers scoring documents at once. The model weights are shared.
+    ///
+    /// On macOS, call this inside a Rayon pool to parallelize documents. Outside the
+    /// pool it preserves the serial call's choice of matrix kernels. Apple's
+    /// Accelerate library can already use several cores, so this may not be faster.
+    pub fn score_batch_parallel(&self, query: &str, documents: &[&str]) -> Vec<f32> {
+        use rayon::prelude::*;
+
+        let Some(chunk) = document_chunk_size(documents.len()) else {
+            return self.score_batch(query, documents);
+        };
+        let mut scores = vec![0.0; documents.len()];
+        scores
+            .par_chunks_mut(chunk)
+            .zip_eq(documents.par_chunks(chunk))
+            .for_each(|(out, docs)| {
+                for (slot, doc) in out.iter_mut().zip(docs) {
+                    *slot = self.score(query, doc);
+                }
+            });
+        scores
+    }
+
     /// Score a single (query, document) pair with a LoRA hook applied during the forward pass.
     ///
     /// Geometry validation is *delegated* to the hook: this method calls
@@ -179,7 +207,8 @@ impl CrossEncoderModel {
     /// Score a query against a batch of documents with a LoRA hook applied during each forward pass.
     ///
     /// Validates the hook's geometry once at the batch boundary, including
-    /// for an empty document slice.
+    /// for an empty document slice. Documents are processed serially because a
+    /// hook can depend on the order of calls to [`LoraHook::apply`].
     pub fn score_batch_with_hook(
         &self,
         query: &str,
@@ -224,6 +253,14 @@ impl CrossEncoderModel {
     pub fn bert(&self) -> &BertModel {
         &self.bert
     }
+}
+
+fn document_chunk_size(count: usize) -> Option<usize> {
+    if count < 2 || (cfg!(target_os = "macos") && rayon::current_thread_index().is_none()) {
+        return None;
+    }
+    let width = rayon::current_num_threads();
+    (width > 1).then(|| count.div_ceil(width))
 }
 
 fn check_pair_working_set(bert: &BertModel) -> Result<(), InferenceError> {
