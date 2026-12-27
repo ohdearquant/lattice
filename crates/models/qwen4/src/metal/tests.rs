@@ -224,7 +224,7 @@ fn a_refused_step_leaves_the_sequence_as_it_was() {
         assert!(error.contains(reason), "{error}");
     };
     let next = steps[16].0;
-    refused(decoder.step(&mut whole, next), "full with 16 tokens");
+    refused(decoder.step(&mut whole, next), "16 of 16 tokens");
     assert_eq!(whole.tokens(), 16);
 
     let mut foreign = load(&device, reference(), HistoryFormat::F32);
@@ -250,6 +250,117 @@ fn a_refused_step_leaves_the_sequence_as_it_was() {
     sequence.reset();
     let step = decoder.step(&mut sequence, steps[0].0).unwrap();
     assert_eq!(bits(&step), expected[0]);
+}
+
+/// The steps after a prompt read everything a sequence keeps.
+#[test]
+fn a_prompt_leaves_what_its_steps_leave() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let inputs: Vec<_> = reference().steps.iter().map(|(input, _)| *input).collect();
+    let same = |step: DecoderStep, expected: &DecoderStep, what: &str| {
+        assert_eq!(step.choices, expected.choices, "{what}");
+        assert_eq!(bits(&step), bits(expected), "{what}");
+    };
+    for format in [HistoryFormat::F32, HistoryFormat::F16] {
+        let mut decoder = load(&device, reference(), format);
+        let mut sequence = decoder.sequence(inputs.len()).unwrap();
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|input| decoder.step(&mut sequence, *input).unwrap())
+            .collect();
+        for prompt in 1..=inputs.len() {
+            let what = format!("{format:?}, a prompt of {prompt}");
+            // A sequence that ran these tokens before could still hold what a prompt leaves out.
+            let mut sequence = decoder.sequence(inputs.len()).unwrap();
+            let step = decoder.prefill(&mut sequence, &inputs[..prompt]).unwrap();
+            assert_eq!(sequence.tokens(), prompt);
+            same(step, &expected[prompt - 1], &what);
+            for index in prompt..inputs.len() {
+                let step = decoder.step(&mut sequence, inputs[index]).unwrap();
+                same(step, &expected[index], &format!("{what}, step {index}"));
+            }
+        }
+        // A prompt in parts, as a conversation brings it.
+        let mut sequence = decoder.sequence(inputs.len()).unwrap();
+        for end in [5, 6, 18, inputs.len()] {
+            let part = &inputs[sequence.tokens()..end];
+            let step = decoder.prefill(&mut sequence, part).unwrap();
+            same(
+                step,
+                &expected[end - 1],
+                &format!("{format:?}, up to {end}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn tokens_inside_a_prompt_skip_what_only_logits_need() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let steps = &reference().steps;
+    let mut decoder = load(&device, reference(), HistoryFormat::F16);
+    let mut sequence = decoder.sequence(steps.len()).unwrap();
+    decoder.step(&mut sequence, steps[0].0).unwrap();
+    let last = decoder.layers.len() - 1;
+    // The values and choices that only the last token of a prompt may change.
+    let kept = |decoder: &Decoder| {
+        let layer = &decoder.layers[last];
+        let Mixer::Sparse(attention) = &layer.mixer else {
+            panic!("the last layer is sparse")
+        };
+        (
+            read(&decoder.logits, decoder.config.vocab_size),
+            attention.groups(usize::MAX),
+            layer.moe.chosen(),
+        )
+    };
+    let first = kept(&decoder);
+    let mut others = 0;
+    for (index, (input, expected)) in steps.iter().enumerate().skip(1) {
+        decoder
+            .run(&mut sequence, *input, Purpose::Context)
+            .unwrap();
+        assert!(kept(&decoder) == first, "token {index}");
+        for (layer, choices) in decoder.layers[..last].iter().zip(&expected.choices) {
+            assert_eq!(layer.moe.chosen(), choices.experts, "token {index}");
+        }
+        others += usize::from(expected.choices[last].experts != first.2);
+    }
+    assert!(others > 0, "every token chooses the same experts");
+}
+
+#[test]
+fn a_refused_prompt_runs_none_of_its_tokens() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let inputs: Vec<_> = reference().steps.iter().map(|(input, _)| *input).collect();
+    let mut decoder = load(&device, reference(), HistoryFormat::F32);
+    let mut foreign = load(&device, reference(), HistoryFormat::F32);
+    let mut whole = decoder.sequence(16).unwrap();
+    let expected = bits(&decoder.prefill(&mut whole, &inputs[..16]).unwrap());
+
+    let mut sequence = decoder.sequence(16).unwrap();
+    decoder.prefill(&mut sequence, &inputs[..3]).unwrap();
+    let mut outside = inputs[3..16].to_vec();
+    outside.last_mut().unwrap().token = 97;
+    let mut refused = |decoder: &mut Decoder, prompt: &[StepInput], reason: &str| {
+        let error = decoder.prefill(&mut sequence, prompt).err().unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(sequence.tokens(), 3, "{reason}");
+    };
+    refused(&mut decoder, &[], "at least one token");
+    refused(&mut decoder, &inputs[3..17], "3 of 16 tokens");
+    refused(&mut decoder, &outside, "97");
+    refused(&mut foreign, &inputs[3..16], "another decoder");
+    let step = decoder.prefill(&mut sequence, &inputs[3..16]).unwrap();
+    assert_eq!(bits(&step), expected);
+
+    sequence.reset();
+    sequence.failed = true;
+    let lost = decoder.prefill(&mut sequence, &inputs[..2]).err().unwrap();
+    assert!(lost.to_string().contains("was lost"), "{lost}");
 }
 
 #[test]
