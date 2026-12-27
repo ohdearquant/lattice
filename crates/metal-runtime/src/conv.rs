@@ -46,6 +46,7 @@ struct ConvParams {
 #[derive(Debug, Clone)]
 pub struct CausalConv {
     weights: Buffer,
+    bias: Option<Buffer>,
     params: ConvParams,
 }
 
@@ -75,6 +76,7 @@ impl CausalConv {
         check_words("convolution weights", weights, values)?;
         Ok(Self {
             weights: weights.clone(),
+            bias: None,
             params: ConvParams {
                 channels: channels as u32,
                 taps: taps as u32,
@@ -85,6 +87,20 @@ impl CausalConv {
                 silu: u32::from(activation == ConvActivation::Silu),
                 count: 1,
             },
+        })
+    }
+
+    /// Start the sum of each channel from one of the f32 values in `bias`, before the activation.
+    /// Such a convolution runs with [`ConvMode::Bias`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `bias` holds fewer values than there are channels.
+    pub fn with_bias(self, bias: &Buffer) -> Result<Self, InferenceError> {
+        check_words("convolution bias", bias, self.params.channels as usize)?;
+        Ok(Self {
+            bias: Some(bias.clone()),
+            ..self
         })
     }
 
@@ -99,6 +115,8 @@ impl CausalConv {
 pub enum ConvMode {
     /// Use only the stored taps.
     Plain,
+    /// Start from the values given to [`CausalConv::with_bias`].
+    Bias,
     /// Add the current input to the sum, then divide.
     Skip,
     /// Add per-head taps supplied with each input.
@@ -108,12 +126,14 @@ pub enum ConvMode {
 }
 
 impl ConvMode {
-    fn select(skip: bool, taps: bool) -> Self {
-        match (skip, taps) {
-            (false, false) => Self::Plain,
-            (true, false) => Self::Skip,
-            (false, true) => Self::TokenTaps,
-            (true, true) => Self::TokenTapsAndSkip,
+    fn select(bias: bool, skip: bool, taps: bool) -> Option<Self> {
+        match (bias, skip, taps) {
+            (false, false, false) => Some(Self::Plain),
+            (true, false, false) => Some(Self::Bias),
+            (false, true, false) => Some(Self::Skip),
+            (false, false, true) => Some(Self::TokenTaps),
+            (false, true, true) => Some(Self::TokenTapsAndSkip),
+            (true, ..) => None,
         }
     }
 }
@@ -159,6 +179,7 @@ impl ConvKernel {
     ) -> Result<Self, InferenceError> {
         let name = match mode {
             ConvMode::Plain => "causal_conv",
+            ConvMode::Bias => "causal_conv_bias",
             ConvMode::Skip => "causal_conv_skip",
             ConvMode::TokenTaps => "causal_conv_token",
             ConvMode::TokenTapsAndSkip => "causal_conv_token_skip",
@@ -177,7 +198,8 @@ impl ConvKernel {
     /// # Errors
     ///
     /// Returns an error, encoding nothing, if a vector does not lie in its buffer, if two of them
-    /// overlap, or if one that is written overlaps the weights.
+    /// overlap, if one that is written overlaps the weights or the bias, or if the kernel was built
+    /// for another [`ConvMode`].
     pub fn encode<'a>(
         &self,
         enc: &ComputeCommandEncoderRef,
@@ -235,7 +257,12 @@ impl ConvKernel {
         skip_divisor: Option<f32>,
         token_taps: Option<(usize, At<'a>)>,
     ) -> Result<(), InferenceError> {
-        if self.mode != ConvMode::select(skip_divisor.is_some(), token_taps.is_some()) {
+        let mode = ConvMode::select(
+            conv.bias.is_some(),
+            skip_divisor.is_some(),
+            token_taps.is_some(),
+        );
+        if mode != Some(self.mode) {
             return Err(invalid("convolution options differ from the kernel".into()));
         }
         let divisor = skip_divisor.unwrap_or(1.0);
@@ -281,6 +308,12 @@ impl ConvKernel {
         for written in [state, written] {
             check_apart("convolution weights and a written vector", weights, written)?;
         }
+        if let Some(bias) = &conv.bias {
+            let bias = check_words("convolution bias", bias, channels as usize)?;
+            for written in [state, written] {
+                check_apart("convolution bias and a written vector", bias, written)?;
+            }
+        }
         if let Some(additions) = additions {
             check_apart("convolution token taps and output", additions, written)?;
             check_apart("convolution token taps and kept inputs", additions, state)?;
@@ -297,7 +330,9 @@ impl ConvKernel {
         bind(enc, 2, kept);
         output.bind(enc, 3);
         scalar(enc, 4, &params);
-        if self.mode != ConvMode::Plain {
+        if let Some(bias) = &conv.bias {
+            bind(enc, 5, bias);
+        } else if self.mode != ConvMode::Plain {
             extra.bind(enc, 5);
             scalar(enc, 6, &ConvExtra { per_head, divisor });
         }
