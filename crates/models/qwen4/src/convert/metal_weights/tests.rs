@@ -1,13 +1,13 @@
 use super::*;
 use crate::convert::{PAGE, convert_q4};
-use crate::cpu::NgramRows;
+use crate::cpu::DecoderStep;
 use crate::metal::tests::metal_decoder as fixture;
 use crate::metal::{Decoder, HistoryFormat};
-use lattice_compute::forward::cpu::weight_matrix::CpuWeightStore;
 use lattice_metal_runtime::measurement::gpu_test_lock;
 use lattice_weights::TensorSource;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::os::unix::fs::FileExt;
 use tempfile::{TempDir, tempdir};
 
 const HEAD: &str = "lm_head.weight";
@@ -24,7 +24,11 @@ fn device() -> Option<Device> {
 }
 
 fn checkpoint() -> TempDir {
-    let config = Qwen4Config::from_json(fixture::CONFIG).unwrap();
+    checkpoint_for(fixture::CONFIG)
+}
+
+fn checkpoint_for(text: &str) -> TempDir {
+    let config = Qwen4Config::from_json(text).unwrap();
     let mut weights = fixture::GeneratedTensors::new(&config);
     let mut header = serde_json::json!({});
     let mut data = Vec::new();
@@ -48,7 +52,7 @@ fn checkpoint() -> TempDir {
     let len = (bytes.len() as u64).to_le_bytes();
     let input = tempdir().unwrap();
     let output = tempdir().unwrap();
-    fs::write(input.path().join("config.json"), fixture::CONFIG).unwrap();
+    fs::write(input.path().join("config.json"), text).unwrap();
     fs::write(
         input.path().join("model.safetensors"),
         [len.as_slice(), &bytes, &data].concat(),
@@ -85,7 +89,13 @@ fn the_index_covers_the_whole_model_but_only_decoder_floats_can_be_bound() {
     all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let write = |entries: &[Entry]| fs::write(&index, json(&entries).unwrap()).unwrap();
     write(&all);
-    let entries = read().unwrap();
+    let (entries, table) = read().unwrap();
+    assert_eq!(table.len(), 128);
+    assert!(
+        table
+            .iter()
+            .all(|e| e.dtype == "BF16" && e.shape == [1_250_028, 128])
+    );
     assert_eq!(entries.len(), 971);
     assert_eq!(entries.iter().filter(|e| e.quantized).count(), 506);
     assert!(entries.iter().map(|e| &e.name).eq(&expected));
@@ -127,19 +137,19 @@ fn the_decoder_keeps_the_files_after_the_source_is_gone() {
     let Some(device) = device() else { return };
     let _gpu = gpu_test_lock();
     let root = checkpoint();
-    let mut reference = fixture::reference();
+    let reference = fixture::reference();
     let greedy = |values: &[f32]| {
         (1..values.len()).fold(0, |best, i| if values[i] > values[best] { i } else { best })
     };
     for format in [HistoryFormat::F32, HistoryFormat::F16] {
         let mut decoder = {
             let (config, mut weights) = ConvertedWeights::open(&device, root.path()).unwrap();
-            let rows = NgramRows::load(
-                &reference.config.text,
-                &mut reference.weights,
-                CpuWeightStore::F32,
-            )
-            .unwrap();
+            assert_eq!(config.text, reference.config.text);
+            assert_eq!(
+                weights.entries.iter().filter(|e| e.quantized).count(),
+                reference.weights.q4.len()
+            );
+            let rows = weights.ngram_rows().unwrap();
             Decoder::load(&device, &config.text, &mut weights, rows, format).unwrap()
         };
         let mut sequence = decoder.sequence(reference.steps.len()).unwrap();
@@ -231,4 +241,166 @@ fn malformed_data_is_rejected_even_with_a_matching_digest() {
             assert!(refuse(&changed).contains("wrong BF16 layout"));
         }
     }
+}
+
+#[test]
+fn only_selected_rows_are_checked_on_the_original_handles() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let root = checkpoint();
+    let (_, weights) = ConvertedWeights::open(&device, root.path()).unwrap();
+    fs::rename(root.path().join(INDEX), root.path().join("saved.json")).unwrap();
+    let entry = &weights.table[0];
+    assert!(entry.name.ends_with("shard_0.weight"));
+    let path = root.path().join(&entry.file);
+    let mut image = fs::read(&path).unwrap();
+    let mut rows = weights.ngram_rows().unwrap().unwrap();
+    let prior = std::collections::VecDeque::new();
+    let expected = rows.look_up(7, &prior).unwrap().to_vec();
+
+    // Replacing the directory entry leaves the original handle and all its bytes intact.
+    fs::rename(&path, root.path().join("saved.safetensors")).unwrap();
+    assert!(weights.ngram_rows().is_err());
+    for pair in image[PAGE..].chunks_exact_mut(2) {
+        pair.copy_from_slice(&0x7fc1_u16.to_le_bytes());
+    }
+    fs::write(&path, &image).unwrap();
+    assert_eq!(rows.look_up(7, &prior).unwrap(), expected);
+    let mut other = weights.ngram_rows().unwrap().unwrap();
+    let error = other.look_up(7, &prior).unwrap_err().to_string();
+    assert!(
+        error.contains(&entry.name) && error.contains("non-finite"),
+        "{error}"
+    );
+    drop(other);
+
+    fs::write(&path, &image[..image.len() - 1]).unwrap();
+    assert!(weights.ngram_rows().is_err());
+    image[PAGE - 1] = 0;
+    fs::write(&path, &image).unwrap();
+    assert!(
+        weights
+            .verify_ngram_digests()
+            .unwrap_err()
+            .to_string()
+            .contains("wrong BF16 layout")
+    );
+    assert!(weights.ngram_rows().is_err());
+}
+
+#[test]
+fn a_prompt_stops_at_a_row_it_cannot_read_and_goes_on_from_there() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let root = checkpoint();
+    let (config, mut weights) = ConvertedWeights::open(&device, root.path()).unwrap();
+    let rows = weights.ngram_rows().unwrap();
+    let mut decoder = Decoder::load(
+        &device,
+        &config.text,
+        &mut weights,
+        rows,
+        HistoryFormat::F32,
+    )
+    .unwrap();
+    let reference = fixture::reference();
+    let inputs: Vec<_> = reference.steps.iter().map(|(input, _)| *input).collect();
+    let (prompt, next) = (&inputs[..12], inputs[12]);
+    let mut whole = decoder.sequence(13).unwrap();
+    let expected = [
+        decoder.prefill(&mut whole, prompt).unwrap(),
+        decoder.step(&mut whole, next).unwrap(),
+    ];
+
+    // A row that a token inside the prompt needs and none before it.
+    let table = config.text.ngram_table().unwrap();
+    let rows_of = |last: usize| {
+        let mut rows = Vec::new();
+        let newest_first = prompt[..=last].iter().rev().map(|input| &input.token);
+        table.rows(newest_first, config.text.eos_token_ids[0], &mut rows);
+        rows
+    };
+    let (stop, row) = (4..prompt.len() - 1)
+        .find_map(|last| {
+            let fresh = |row: &u64| (0..last).all(|earlier| !rows_of(earlier).contains(row));
+            rows_of(last).into_iter().find(fresh).map(|row| (last, row))
+        })
+        .unwrap();
+    let shape = &weights.table[0].shape;
+    let (shard, local) = (row as usize / shape[0], row as usize % shape[0]);
+    let entry = weights
+        .table
+        .iter()
+        .find(|entry| entry.name.ends_with(&format!("shard_{shard}.weight")))
+        .unwrap();
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root.path().join(&entry.file))
+        .unwrap();
+    let offset = (PAGE + local * shape[1] * 2) as u64;
+    let mut good = [0; 2];
+    file.read_exact_at(&mut good, offset).unwrap();
+    file.write_all_at(&0x7fc1_u16.to_le_bytes(), offset)
+        .unwrap();
+
+    let mut sequence = decoder.sequence(13).unwrap();
+    let error = decoder.prefill(&mut sequence, prompt).unwrap_err();
+    assert!(error.to_string().contains("non-finite"), "{error}");
+    assert_eq!(sequence.tokens(), stop);
+    let error = decoder.step(&mut sequence, prompt[stop]).unwrap_err();
+    assert!(error.to_string().contains("non-finite"), "{error}");
+    assert_eq!(sequence.tokens(), stop);
+
+    file.write_all_at(&good, offset).unwrap();
+    let resumed = [
+        decoder.prefill(&mut sequence, &prompt[stop..]).unwrap(),
+        decoder.step(&mut sequence, next).unwrap(),
+    ];
+    let bits = |step: &DecoderStep| step.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    for (resumed, expected) in resumed.iter().zip(&expected) {
+        assert_eq!(resumed.choices, expected.choices);
+        assert_eq!(bits(resumed), bits(expected));
+    }
+}
+
+#[test]
+fn table_digests_are_explicit_and_cover_the_last_byte() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let mut json: serde_json::Value = serde_json::from_str(fixture::CONFIG).unwrap();
+    json["text_config"]["ngram_vocab_size_base"] = 16_384.into();
+    let root = checkpoint_for(&json.to_string());
+    let (_, weights) = ConvertedWeights::open(&device, root.path()).unwrap();
+    assert_eq!(weights.table.len(), 4);
+    weights.verify_ngram_digests().unwrap();
+    let entry = &weights.table[3];
+    let path = root.path().join(&entry.file);
+    let mut image = fs::read(&path).unwrap();
+    assert!(image.len() > WINDOW + PAGE);
+    *image.last_mut().unwrap() ^= 1;
+    fs::write(&path, &image).unwrap();
+    let (_, changed) = ConvertedWeights::open(&device, root.path()).unwrap();
+    assert!(changed.ngram_rows().unwrap().is_some());
+    let error = changed.verify_ngram_digests().unwrap_err().to_string();
+    assert!(
+        error.contains(&entry.name) && error.contains("digest mismatch"),
+        "{error}"
+    );
+    image.push(0);
+    fs::write(&path, &image).unwrap();
+    assert!(weights.ngram_rows().is_err());
+    assert!(
+        weights
+            .verify_ngram_digests()
+            .unwrap_err()
+            .to_string()
+            .contains("wrong file size")
+    );
+
+    json["text_config"]["ple_layer_ids"] = serde_json::json!([]);
+    let empty = checkpoint_for(&json.to_string());
+    let (_, weights) = ConvertedWeights::open(&device, empty.path()).unwrap();
+    assert!(weights.ngram_rows().unwrap().is_none());
+    weights.verify_ngram_digests().unwrap();
 }

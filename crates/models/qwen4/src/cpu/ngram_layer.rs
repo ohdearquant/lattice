@@ -62,26 +62,43 @@ impl NgramRows {
         config: &Qwen4TextConfig,
         files: Option<NgramFiles<'_>>,
     ) -> Result<Option<Self>, InferenceError> {
+        if let Some(files) = files {
+            return Self::from_files(config, files);
+        }
+        Self::build(config, |names, shape| {
+            names
+                .map(|name| loader.matrix(&name, &shape))
+                .collect::<Result<_, _>>()
+                .map(Rows::Resident)
+        })
+    }
+
+    pub(crate) fn from_files(
+        config: &Qwen4TextConfig,
+        files: NgramFiles<'_>,
+    ) -> Result<Option<Self>, InferenceError> {
+        Self::build(config, |names, shape| {
+            FileRows::open(files, names, shape).map(Rows::Disk)
+        })
+    }
+
+    fn build(
+        config: &Qwen4TextConfig,
+        load: impl FnOnce(&mut dyn Iterator<Item = String>, [usize; 2]) -> Result<Rows, InferenceError>,
+    ) -> Result<Option<Self>, InferenceError> {
         let (Some(ngram), Some(&separator)) = (&config.ngram, config.eos_token_ids.first()) else {
             return Ok(None);
         };
         let table = NgramTable::new(ngram, config.vocab_size);
         let shard_rows = table.table_rows as usize / ngram.shards;
         let shape = [shard_rows, ngram.head_dim()];
-        let names = (0..ngram.shards).map(|shard| {
+        let mut names = (0..ngram.shards).map(|shard| {
             format!(
                 "{DECODER}.layers.{}.ple.ple_embedding.ngram_embedding.shard_{shard}.weight",
                 ngram.layer
             )
         });
-        let shards = match files {
-            Some(files) => Rows::Disk(FileRows::open(files, names, shape)?),
-            None => Rows::Resident(
-                names
-                    .map(|name| loader.matrix(&name, &shape))
-                    .collect::<Result<_, _>>()?,
-            ),
-        };
+        let shards = load(&mut names, shape)?;
         Ok(Some(Self {
             table,
             separator,
