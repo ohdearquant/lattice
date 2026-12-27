@@ -1809,6 +1809,7 @@ version = "0.21.0"
 dependencies = [
  "regex",
  "safetensors",
+ "serde",
  "serde_json",
 ]
 
@@ -1987,6 +1988,7 @@ dependencies = [
  "bytemuck",
  "lattice-compute",
  "lattice-inference-core",
+ "lattice-lora",
  "lattice-metal-runtime",
  "lattice-tokenizer",
  "lattice-weights",
