@@ -64,12 +64,12 @@ impl SparseVectors {
 
 /// What a sequence keeps for one layer.
 pub(super) struct SparseState {
-    keys: Buffer,
-    values: Buffer,
+    pub(super) keys: Buffer,
+    pub(super) values: Buffer,
     /// Index queries and key of every token of the open group.
-    open: Buffer,
+    pub(super) open: Buffer,
     /// Keys of the whole groups.
-    index: Buffer,
+    pub(super) index: Buffer,
 }
 
 /// Rotations are shared by all layers. The open group may start in an earlier block.

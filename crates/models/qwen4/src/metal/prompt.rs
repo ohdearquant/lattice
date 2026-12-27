@@ -129,6 +129,7 @@ impl Decoder {
             count += 1;
         }
         if count != 0 {
+            sequence.prepare_save();
             // When pre-reading stopped early, all successful rows are context. Only
             // publish after every command and every expert record has been checked.
             let turns = Turns {
@@ -187,6 +188,9 @@ impl Decoder {
         for row in 0..block.count {
             let logits = block.purpose == Purpose::Logits && row + 1 == block.count;
             self.context.run(|enc| {
+                if row == 0 {
+                    sequence.copy_saved(&self.kernels, enc)?;
+                }
                 let pass = Pass {
                     enc,
                     kernels: &self.kernels,
@@ -269,6 +273,9 @@ impl Decoder {
         let len = self.layers.len();
         let parts = len.min(COMMANDS);
         self.context.run_parts(0..parts, submitted, |enc, part| {
+            if part == 0 {
+                sequence.copy_saved(&self.kernels, enc)?;
+            }
             let pass = Pass {
                 enc,
                 kernels: &self.kernels,

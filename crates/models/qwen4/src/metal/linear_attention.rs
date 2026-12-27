@@ -12,8 +12,8 @@ use crate::config::{OutputGate, Qwen4TextConfig};
 
 /// What a sequence keeps for one layer.
 pub(super) struct LinearState {
-    memory: Buffer,
-    filter: Buffer,
+    pub(super) memory: Buffer,
+    pub(super) filter: Buffer,
 }
 
 impl LinearState {

@@ -7,6 +7,7 @@
 //! The rows of the n-gram table are looked up on the CPU before the token is submitted. The other
 //! weights come from a [`MetalWeights`].
 
+mod checkpoint;
 mod context;
 mod kernels;
 mod linear_attention;
@@ -160,7 +161,10 @@ pub struct Sequence {
     /// The turns of the first token of the open group.
     group_turns: Vec<[f32; 2]>,
     scores: Buffer,
-    layers: Vec<LayerState>,
+    layers: Box<[LayerState]>,
+    saved: Option<Box<checkpoint::Checkpoint>>,
+    /// Room for the tails of a saved position, from the first save on.
+    spare: Box<[Buffer]>,
 }
 
 impl Sequence {
@@ -169,8 +173,9 @@ impl Sequence {
         self.tokens
     }
 
-    /// Start over with an empty sequence.
+    /// Start over with an empty sequence, discarding any saved position.
     pub fn reset(&mut self) {
+        self.saved = None;
         self.tokens = 0;
         self.failed = false;
         self.before.clear();
@@ -333,6 +338,8 @@ impl Decoder {
             group_turns: Vec::new(),
             scores: floats(device, "group scores", &[groups])?,
             layers: self.layers.iter().map(layer).collect::<Result<_, _>>()?,
+            saved: None,
+            spare: Box::default(),
         };
         sequence.reset();
         Ok(sequence)
@@ -372,15 +379,15 @@ impl Decoder {
         sequence: &mut Sequence,
         inputs: &[StepInput],
     ) -> Result<DecoderStep, InferenceError> {
-        if inputs.is_empty() {
-            return Err(invalid("a prompt needs at least one token".into()));
-        }
         self.check(sequence, inputs)?;
         self.run_prompt(sequence, inputs)
     }
 
-    /// Refuse tokens that the sequence cannot take.
+    /// Refuse tokens that the sequence cannot take, or none at all.
     fn check(&self, sequence: &Sequence, inputs: &[StepInput]) -> Result<(), InferenceError> {
+        if inputs.is_empty() {
+            return Err(invalid("a prompt needs at least one token".into()));
+        }
         if !Arc::ptr_eq(&self.identity, &sequence.decoder) {
             return Err(invalid("the sequence belongs to another decoder".into()));
         }
