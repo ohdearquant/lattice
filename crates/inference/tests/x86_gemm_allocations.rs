@@ -1,6 +1,6 @@
 //! ADR-099 F1: what a `matmul_bt` call may allocate. The default kernels allocate nothing. With the
-//! target's `gemm` feature a multi-row call makes one small table and, for some shapes, one packing
-//! buffer. A single-row call keeps the existing kernel and still allocates nothing.
+//! target's `gemm` feature a call makes at most one packing buffer and one small table; `expected`
+//! says for which shapes. A single-row call keeps the existing kernel and still allocates nothing.
 //! The counts and the table's size belong to `gemm` 0.18.2, the version `lattice-compute` pins:
 //! measure them again before that pin moves.
 //!
@@ -31,14 +31,32 @@ fn table_limit(m: usize, k: usize, n: usize) -> usize {
     if m > 64 || n > 64 {
         8
     } else {
-        (16 << 20) / (64 * k.min(512))
+        (16 << 20) / (64 * k.clamp(1, 512))
     }
 }
 
-/// Packing buffers `gemm` 0.18.2 makes for one multi-row call: always one on AArch64, on x86_64 one
-/// up to 256 output columns and one again above 2,048.
-fn packing_buffers(n: usize) -> usize {
-    usize::from(cfg!(target_arch = "aarch64") || n <= 256 || n > 2048)
+/// Packing buffers and tables for one call of the NEON or FMA kernel of `gemm` 0.18.2. It makes
+/// neither for one output column, for `k` up to 2, and on x86_64 for up to 256 outputs, which it
+/// computes as dot products. Every other multi-row call makes a table. It also makes a buffer:
+/// always on AArch64, on x86_64 up to 256 output columns and again above 2,048.
+fn expected(m: usize, k: usize, n: usize) -> (usize, usize) {
+    let x86 = cfg!(target_arch = "x86_64");
+    if !GEMM || m == 1 || n == 1 || k <= 2 || (x86 && m * n <= 256) {
+        return (0, 0);
+    }
+    (usize::from(!x86 || n <= 256 || n > 2048), 1)
+}
+
+/// Without FMA `gemm` runs a scalar kernel with other block sizes, so only the limit of one buffer
+/// and one table is checked.
+#[cfg(target_arch = "x86_64")]
+fn exact_counts() -> bool {
+    !GEMM || std::arch::is_x86_feature_detected!("fma")
+}
+
+#[cfg(target_arch = "aarch64")]
+fn exact_counts() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,9 +142,15 @@ fn scalar(m: usize, k: usize, n: usize) -> Vec<f32> {
 fn check_all_shapes() {
     let calls = 4;
     for &(m, k, n) in &[
-        // Below the tiling threshold, then attention scores with a head width of 32: the table is
-        // sized from the L2 cache up to 64 by 64 and from the shape above that.
+        // Up to 256 outputs and one more row of them, then the two sides of the k = 2 limit.
         (2, 37, 19),
+        (16, 37, 16),
+        (16, 37, 17),
+        (16, 2, 17),
+        (16, 3, 17),
+        (16, 37, 1),
+        // Attention scores with a head width of 32: the table is sized from the L2 cache up to
+        // 64 by 64 and from the shape above that.
         (24, 32, 24),
         (64, 32, 64),
         (65, 32, 65),
@@ -154,11 +178,15 @@ fn check_all_shapes() {
             rayon::current_num_threads()
         );
         assert!(max_err < 1e-4, "m={m} k={k} n={n}: max error {max_err}");
-        let (buffers, tables, limit) = if GEMM && m > 1 && k > 0 {
-            (packing_buffers(n), 1, table_limit(m, k, n))
-        } else {
-            (0, 0, 0)
-        };
+        if !exact_counts() {
+            assert!(
+                seen.buffers <= calls && seen.tables <= calls,
+                "m={m} k={k} n={n}: {seen:?} over {calls} calls"
+            );
+            continue;
+        }
+        let (buffers, tables) = expected(m, k, n);
+        let limit = table_limit(m, k, n);
         assert_eq!(
             (seen.buffers, seen.tables),
             (buffers * calls, tables * calls),

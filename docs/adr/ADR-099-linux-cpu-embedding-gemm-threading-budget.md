@@ -393,21 +393,26 @@ the measurement plan. The source lands first, so that one commit can be built an
    `x86-gemm` it also moves decoder prefill, so enable it only where no decoder runs.
 
 **Correction to the allocation exception in F1, for both features.** F1 admits exactly one
-allocation per `gemm` call. For `gemm` 0.18.2 that count is wrong. Every call makes a small table,
-one byte for each 16-row panel of a cache block, and for many shapes a packing buffer as well. The
-exception now admits one packing buffer and one table per call and nothing else. It is bound to
-0.18.2, which the manifest pins with `=`: a new version is counted again before the pin moves.
-With n output columns:
+allocation per `gemm` call. For `gemm` 0.18.2 that count is wrong. A call makes at most one packing
+buffer and one small table, which holds one byte for each 16-row panel of a cache block. The
+exception now admits those two per call and nothing else. It is bound to 0.18.2, which the manifest
+pins with `=`: a new version is counted again before the pin moves. For an m by k by n product with
+n output columns, the NEON and FMA kernels of `gemm` make:
 
-| Build           | Packing buffer                       | Table      |
-| --------------- | ------------------------------------ | ---------- |
-| Default kernels | none                                 | none       |
-| `aarch64-gemm`  | every call                           | every call |
-| `x86-gemm`      | when n is at most 256 or above 2,048 | every call |
+| Build           | Product                     | Packing buffer | Table |
+| --------------- | --------------------------- | -------------- | ----- |
+| Default kernels | any                         | none           | none  |
+| Either feature  | m = 1, n = 1 or k at most 2 | none           | none  |
+| `aarch64-gemm`  | any other                   | one            | one   |
+| `x86-gemm`      | m times n at most 256       | none           | none  |
+| `x86-gemm`      | larger, n from 257 to 2,048 | none           | one   |
+| `x86-gemm`      | larger, any other n         | one            | one   |
 
-The first two rows were counted on aarch64, with the Linux code path built on an Apple M6. The
-`x86-gemm` row was read from the source and has not been measured yet. The counting test asserts all
-three rows, and CI runs it on Linux.
+The rows for the default kernels and for aarch64 were counted on aarch64, with the Linux code path
+built on an Apple M6. The three `x86-gemm` rows were read from the source and have not been measured
+yet. The counting test asserts every row, and CI runs it on Linux. On an x86_64 CPU without FMA
+`gemm` runs a scalar kernel with other block sizes; there the test checks only the limit of one
+buffer and one table.
 
 The table has an upper bound. With m or n above 64 it holds at most 8 bytes, and the largest product
 in this ADR, 512 by 384 by 1,536, takes all 8. With both at most 64 its size depends only on the L2
