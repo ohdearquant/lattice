@@ -1,0 +1,104 @@
+# ADR-125: Running Nemotron-Labs-Cascade-3-30B-A3B on Metal
+
+**Status**: Proposed
+**Date**: 2026-12-26
+**Crates**: lattice-model-nemotron-h, with the shared parts of ADR-124
+**Depends on**: ADR-052, ADR-103, ADR-118, ADR-124
+
+## Context
+
+Nemotron-Labs-Cascade-3-30B-A3B is a mixture-of-experts model in which most layers that mix tokens are recurrent. Its 52 layers of width 2,688 are 23 Mamba-2 layers, 23 mixture-of-experts layers and 6 attention layers. Each layer is one norm, one of these three blocks and a plain residual sum.
+
+ADR-124 decides the parts this model shares with others and sets its limits for memory and speed. This record covers what only this model has: its recurrent layers, their state, and what the state means for prompts, sessions and drafts.
+
+Every size below is arithmetic from the published `config.json`, tensor headers and reference code (revision `382ac0c7`). None is a measurement.
+
+### What is new
+
+1. **Mamba-2.** One projection of the 2,688 inputs gives 10,304 values: a gate of 4,096, an input of 4,096, two groups of 1,024 values called `B` and `C`, and 64 time steps. The input, `B` and `C` pass through a causal convolution over 4 tokens with a bias, then through SiLU. The recurrence has 64 heads. Each keeps a state of 64 rows by 128 columns, and 8 neighbouring heads read the same 128 values of `B` and of `C`.
+2. **The recurrence.** For each head, the step is `dt = softplus(time + bias)`. The state becomes `state * exp(-dt * exp(A_log)) + dt * B * x`. The output is the state times `C`, plus `D * x`. Each output is multiplied by the SiLU of its gate and normalized in 8 groups of 512 before the output projection.
+3. **Attention without positions.** The 6 attention layers have 32 query heads and 2 key and value heads and apply no rotation. The order of the tokens reaches them only through the recurrent layers.
+4. **Experts without a gate.** The function of an expert is a squared ReLU. Experts are chosen by a sigmoid score plus a bias, 6 of 128, and weighted by their share times 2.5.
+
+### Sizes
+
+- Published: 6,243 tensors, 31.58 billion values, 63.16 GB as BF16.
+- Converted: 6,006 matrices in lattice Q4 and 237 other tensors as BF16 or 32-bit floats, 19.75 GB together.
+- Read for one decoded token: 2.03 GB. Routed experts take 42.4 percent of it, Mamba 27.5, shared experts 14.1, the output head 10.8, attention 4.3 and the routing matrices 0.8.
+- Recurrent state of one session: 48.23 MB for the recurrences and 1.70 MB for the convolutions, in 32-bit floats. It does not grow with the context.
+- Attention history: 6,144 bytes per token with 16-bit keys and values, 0.20 GB at 32,768 tokens.
+
+A token reads and writes the whole recurrent state, 96.5 MB, which adds about 5 percent to the weights it reads. The arithmetic of the recurrence is about 1.6 million multiplications per layer and token, against 38.7 million in the two projections of the same layer.
+
+## Decision
+
+### 1. What the crate holds
+
+`lattice-model-nemotron-h` holds the configuration, the tensor list, the Mamba-2 kernels, the order of the layers, the session state and the chat format. From `lattice-metal-runtime` it takes the Q4 products, the expert step, the attention kernel that reads a run of positions, the short convolution with its bias and activation options, the RMS norm and the group norm.
+
+### 2. The recurrence is computed one token at a time
+
+A prompt chunk runs the recurrence as a loop over its tokens inside one kernel. The 4,096 rows of a layer do not depend on each other, so they run in parallel and only the tokens are in order. The projections, the convolution and the experts of the chunk use the grouped path of ADR-124.
+
+The reference computes a prompt differently: in blocks of 128 tokens, each as a product with a triangular matrix. That form exists to replace a loop by matrix products. It does not save arithmetic here, about 1.4 million multiplications per layer and token instead of 1.6 million, and it adds the values in another order. The loop performs the same operations in the same order as decoding does. For the same inputs, a chunk therefore leaves exactly the state that single steps leave, and a test can compare bits.
+
+The matrix form is reconsidered only if the recurrence takes more than a tenth of the time of a 1,024-token prompt, and is adopted only if it is then faster.
+
+### 3. The state stays in 32-bit floats
+
+The published configuration draws time steps between 0.001 and 0.1, so decays can be close to 1 and small contributions add up over many tokens. A 16-bit state would lose them and save only 24 MB per session.
+
+### 4. Sessions, prefixes and drafts
+
+An attention history can be cut back to an earlier length. A recurrent state cannot. A session can therefore continue only from a point at which its state was saved.
+
+- A saved point holds the 49.93 MB of recurrent and convolution state and the length of the attention history. It is owned by the caller, as in ADR-118.
+- A prefix shared by several requests is reused only up to a saved point. The serving layer saves one at the end of a prompt.
+- Before drafted tokens are checked, the state is saved. If some of them are rejected, it is restored and the accepted tokens run again, as in ADR-124.
+
+The published files contain no drafting network. Drafting from the prompt text remains possible and is not part of this record.
+
+### 5. Adapters
+
+Adapters are accepted on attention `q_proj`, `k_proj`, `v_proj` and `o_proj`, on Mamba-2 `in_proj` and `out_proj`, and on the `up_proj` and `down_proj` of the shared expert. At rank 16 that is 13.86 million values, 28 MB in 16 bits. An adapter that names a routed expert or any other matrix is refused at load with the name in the message.
+
+## Steps and acceptance
+
+Each step is a separate change and is accepted by its own numbers. A limit is not moved after it has been measured.
+
+1. **Configuration and tensor list.** Each of the 6,243 published names is listed exactly once, and the shapes add up to 63,155,886,464 bytes.
+2. **CPU reference.** Checked against the published reference code on a small random model with all three kinds of layers. Largest difference of any layer output at most 1e-4, chosen experts identical, both for a whole prompt longer than two blocks of 128 tokens and for one token at a time. One deliberate fault in each new part must make the check fail.
+3. **Tokenizer and chat format.** Ids identical on a fixed set of texts. Rendered conversations identical byte for byte.
+4. **Converter.** Every tensor name is claimed by the list or the conversion is refused. Peak memory at most 1 GB. Perplexity of the 4-bit weights at most 0.3 above BF16.
+5. **Metal, one token at a time.** On the small model, logits differ from the CPU by at most 1e-3 and greedy ids are identical, over the first 64 tokens and over the last 64 of 4,096. The CPU waits for the GPU once per token. Memory as in ADR-124.
+6. **Speed.** As in ADR-124.
+7. **Grouped prompt path.** Given the same inputs, the recurrence of a chunk leaves the same bits in the state as single steps. A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids.
+8. **Saved states.** A session continued from a saved point gives the same logits, bit for bit, as one that was never interrupted. Rejecting drafted tokens leaves the next 32 ids unchanged.
+
+Adapters are accepted separately, after step 6, under the conditions of ADR-123.
+
+### What cannot be measured yet
+
+Agreement with the reference on real text, perplexity after conversion, and which experts real text chooses need the published weights. Speed and memory can be measured on the target machine with random weights of the real shape.
+
+## Alternatives considered
+
+- **The block form of the reference for prompts.** See section 2.
+- **A 16-bit state.** See section 3.
+- **Save the state after every token, so that any prefix can be reused.** At 49.93 MB each, 1,000 tokens would take 50 GB.
+- **Put the Mamba-2 kernels in `lattice-metal-runtime`.** They have one user among the planned families. They can move when a second one needs them.
+
+## Consequences
+
+- The history of a long session is small: 0.66 GB at 100,000 tokens with the recurrent state included. That suits many sessions at once.
+- Reusing a prefix costs 49.93 MB for each saved point, whatever its length. For prefixes shorter than about 8,000 tokens that is more than their attention history takes.
+- The limits are estimates. If one cannot be met, the step is reported as failed and this record is amended before its code becomes a default.
+
+## References
+
+- ADR-052: drafting with recurrent state.
+- ADR-118: prompt checkpoints owned by the caller.
+- ADR-123: the steps of the first model of this kind.
+- ADR-124: the parts shared with other model families, and the limits for memory and speed.
+- Nemotron-Labs-Cascade-3-30B-A3B model files: <https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B>
+- Mamba-2: <https://arxiv.org/abs/2405.21060>

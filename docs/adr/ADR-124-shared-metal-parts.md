@@ -9,7 +9,7 @@
 
 Lattice is to run five recent model families on Apple GPUs: Qwen4-35B-A3B, Inkling-2-Mini, Nemotron-Labs-Cascade-3-30B-A3B, Muse-Glimmer-1.5-30B and DeepSeek-V4.1-Flash. Four of them are mixture-of-experts models, and no two use the same attention. Built one at a time, each would bring its own expert, attention and convolution kernels.
 
-This record decides which parts are written once, what those parts read from a model's configuration, what stays in the crate of a family, and how each part is accepted. It covers text decoding. Images and drafting networks get their own records. What only one family has is described in the record of that family: ADR-123 for Qwen4, ADR-106 for Inkling, and new records for the others.
+This record decides which parts are written once, what those parts read from a model's configuration, what stays in the crate of a family, and how each part is accepted. It covers text decoding. Images and drafting networks get their own records. What only one family has is described in the record of that family: ADR-123 for Qwen4, ADR-106 for Inkling, ADR-125 for Nemotron, ADR-126 for Muse, and a later record for DeepSeek.
 
 Every size and rate below is arithmetic from the published configurations, tensor lists and reference code. None is a measurement.
 
@@ -54,6 +54,8 @@ A matrix is described by its buffer, byte offset, rows, columns and format, and 
 | BF16              | plain                                                                         | Inkling, attention and head |
 
 Published 4-bit and 8-bit weights are read as published. Converting them to lattice Q4 would add a second rounding.
+
+Rows, columns, strides and offsets come from configurations and file headers, so they are not trusted. For this format and every part below, the host wrapper computes sizes with overflow checks. It requires each range that a kernel reads or writes to end inside the actual length of its buffer, and each count to fit the integer type that the kernel receives. A dispatch that fails one of these checks is refused before it is encoded.
 
 ### 3. Experts
 
@@ -113,7 +115,9 @@ After the first correct version, its speed work goes in this order: attention ma
 
 ### 8. Tables on disk
 
-Qwen4 and DeepSeek look up rows of a very large table by hashing the last tokens. One reader serves both. It takes the row size, the row count and the hash parameters as 64-bit integers from the configuration, reads rows from the mapped file, and bounds how much stays resident.
+Qwen4 and DeepSeek look up rows of a very large table by hashing the last tokens. One reader serves both. It takes the row size, the row count and the hash parameters as 64-bit integers from the configuration, reads rows from the file, and bounds how much stays resident.
+
+When the table is opened, the reader computes where each part of it ends with overflow checks and requires that to lie inside the actual length of its file. Each row number is checked against the table before its offset is computed. A read that ends early is an error and never yields a partly filled row.
 
 ### 9. Prompts and draft checks use one grouped path
 
@@ -140,8 +144,9 @@ Each line is accepted by its own numbers. A limit is not moved after it has been
 1. **Formats.** Every code with every valid scale decodes exactly as on the CPU. A product differs from the CPU by at most 1e-5 of its largest output value.
 2. **Expert step.** Ids and their order are identical to the CPU on 10,000 random rows and on rows with ties and non-finite scores. A score that is written out has the same bits as on the CPU for every 32-bit input except NaN. Outputs differ by at most 1e-4. The number of dispatches is the same for one chosen expert and for eight. Moving experts to other slots changes no bit. A case whose outputs cancel gives the sum in rank order.
 3. **Attention.** In the configuration of each family, outputs differ from the CPU by at most 1e-4. Changing a position that must not be read changes no bit.
-4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores may change places if the gap between them is not larger than their two errors together.
+4. **Convolution, scoring and selection.** Outputs differ by at most 1e-5. Given the same scores, chosen positions are identical. Queries and keys are already rounded differently on the CPU and the GPU, so two scores may change places if the gap between them is not larger than their two errors together. The test computes both errors against the exact scores and asserts this for every pair that changed places.
 5. **Grouped path.** Groups of 8 and of 1,024 tokens give the same ids as one token at a time, and a rejected draft leaves the next 32 ids unchanged.
+6. **Ranges.** A buffer or a file that is one byte too short, a size whose product overflows, and a count that does not fit the kernel's integer type are each refused before anything is encoded or read.
 
 One deliberate fault in each part must make its check fail.
 

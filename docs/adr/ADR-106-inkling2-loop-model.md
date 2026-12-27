@@ -5,6 +5,44 @@
 **Crates**: lattice-model-inkling2 (new), lattice-arch, lattice-weights, lattice-tokenizer, lattice-serve
 **Depends on**: ADR-092, ADR-100, ADR-103
 
+## Amendment 1 (2026-12-26): Metal
+
+The text decoder below runs on the CPU. This amendment says how it runs on Metal. ADR-124 decides the parts it shares with other model families and sets its limits for memory and speed. The behaviour described in this record does not change.
+
+Every size here is arithmetic from the published configuration and tensor shapes. None is a measurement.
+
+### Where the reads go
+
+- One decoded token reads 5.55 GB of weights: attention matrices 46 percent, experts 33, the output head 17. The 12 layers of the loop are stored once and read three times.
+- With 16-bit keys and values, a position takes 4,096 bytes in each cache slot. The 40 sliding slots hold 1,024 positions each, 0.17 GB together. The 8 global slots add 32,768 bytes per token, 1.07 GB at 32,768 tokens.
+- The convolution states of all 48 slots take 3.8 MB in 32-bit floats.
+
+### Decisions
+
+1. **The loop is a list.** The crate builds a list of 48 applications from the configuration. Each entry names the layer whose weights it uses, its own cache slot, its pass, and whether it takes messages. All entries of a token are encoded into one command buffer. The pre-loop state, the block states and the two message sources stay in GPU buffers.
+2. **A prompt chunk finishes one application for all its tokens before the next one starts.** Messages pass between two passes of the same token, so all tokens of a chunk can share a pass.
+3. **Attention** uses the shared kernel that reads a run of positions, with the additive bias and the absorbing slot. The bias depends only on the distance between two positions, so each application computes 24 rows of 1,024 values for a token and passes them to the kernel. Beyond that distance the bias is zero.
+4. **The logarithmic query scale is computed on the CPU** from the position of each token and passed to the kernels. The GPU computes no logarithm, so both sides use the same factor.
+5. **Experts** are multiplied directly from the NVFP4 and MXFP8 blocks. Gate and up rows alternate in `w13`, and the expert step reads them in place.
+6. **Routing scores are written out as ADR-124 asks**, because a bias is added before experts are chosen. The CPU code adopts the same operations. That may change the last bits of its logits, so the checks of this record run again.
+7. **Block and message mixtures** use the shared weighted sum. A mixture has at most four block states and the current state, a message two states.
+8. **Adapters** are accepted on `attn.wq_du`, `attn.wk_dv`, `attn.wv_dv` and `attn.wo_ud`. An adapter of a loop layer acts in all three passes. At rank 16 that is 6.68 million values, 13 MB in 16 bits. An adapter that names another matrix is refused at load with the name in the message.
+
+### Steps and acceptance
+
+Each step is a separate change and is accepted by its own numbers. A limit is not moved after it has been measured.
+
+1. **Formats.** The NVFP4 and MXFP8 products meet the limits of ADR-124, with alternating gate and up rows included.
+2. **One token at a time.** On the small configuration, logits differ from the CPU by at most 1e-3, and chosen experts and greedy ids are identical, over a sequence that fills the sliding window at least twice. The CPU waits for the GPU once per token. Reading the history of another pass, and leaving out one message, must each make the check fail.
+3. **Memory.** As in ADR-124.
+4. **Speed in the published formats.** As in ADR-124.
+5. **Grouped prompt path.** A 1,024-token prompt runs at least 10 times as fast as the one-token loop, with identical ids.
+6. **Attention matrices and head in 4 bits.** This lowers the read to 3.14 GB per token. It changes the weights, so perplexity may rise by at most 0.3 over the published formats. Its speed limit is registered before it is measured. It becomes the default only if both are met.
+
+`lattice serve` offers Metal for this model once steps 2 and 3 have passed. Drafting comes after these steps and gets its own record. Adapters are accepted separately, after step 4, under the conditions of ADR-123.
+
+Steps 1 and 2 need only small weights. Steps 3 to 5 need the target machine and can use random weights of the real shape. Step 6 needs the published weights, and so does the first-token bar of this record.
+
 ## Context
 
 Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`, Apache-2.0) is a mixture-of-experts model of about 26 billion parameters with a text decoder and a vision tower. Its text decoder differs from every decoder lattice runs today:
