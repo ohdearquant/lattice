@@ -26,6 +26,9 @@ pub const CHOSEN_ATTENTION: &str = include_str!("../shaders/chosen_attention.met
 /// The product of a matrix of f32 or BF16 values and a vector.
 pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
 
+/// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
+pub const GEMM: &str = include_str!("../shaders/gemm.metal");
+
 /// A convolution over the latest tokens, each channel on its own.
 pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
 
