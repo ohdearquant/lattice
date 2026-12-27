@@ -90,13 +90,15 @@ kernel void expert_route(
 }
 
 // The route of an expert that always runs: id and slot 0, weighted by the sigmoid of its score.
-// Dispatch: threadgroups=(1, 1, 1), threads=(1, 1, 1).
+// Dispatch: one thread per token.
 kernel void expert_gate(
     device const float*  score  [[buffer(0)]],
-    device uint*         route  [[buffer(1)]])
+    device uint*         routes [[buffer(1)]],
+    uint i [[thread_position_in_grid]])
 {
+    device uint* route = routes + 4u * i;
     route[0] = 0u;
-    route[1] = as_type<uint>(1.0f / (1.0f + exp(-score[0])));
+    route[1] = as_type<uint>(1.0f / (1.0f + exp(-score[i])));
     route[2] = 0u;
     route[3] = 0u;
 }

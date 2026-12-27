@@ -13,22 +13,24 @@ struct GroupNormParams {
 // output = input / sqrt(mean of the squares of its group + epsilon) * (1 + weight)
 // Each thread takes every 256th run of four values. The first threads take the one to three values
 // after the last run.
-// Dispatch: threadgroups=(groups, 1, 1), threads=(256, 1, 1).
+// Dispatch: threadgroups=(groups, rows, 1), threads=(256, 1, 1).
 kernel void group_norm(
     device const float*        input   [[buffer(0)]],
     device const float*        weight  [[buffer(1)]],
     device float*              output  [[buffer(2)]],
     constant GroupNormParams&  p       [[buffer(3)]],
-    uint group     [[threadgroup_position_in_grid]],
+    uint2 at       [[threadgroup_position_in_grid]],
+    uint2 grid     [[threadgroups_per_grid]],
     uint tid       [[thread_index_in_threadgroup]],
-    uint tcount    [[threads_per_threadgroup]],
+    uint2 threads  [[threads_per_threadgroup]],
     uint lane      [[thread_index_in_simdgroup]],
     uint simdgroup [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float partial[NORM_SIMDGROUPS];
-    const ulong start = ulong(group) * p.width;
+    const uint tcount = threads.x;
+    const ulong start = (ulong(at.y) * grid.x + at.x) * p.width;
     device const float* x = input + start;
-    device const float* w = weight + start;
+    device const float* w = weight + ulong(at.x) * p.width;
     device float* y = output + start;
     device const packed_float4* x4 = (device const packed_float4*)x;
     device const packed_float4* w4 = (device const packed_float4*)w;

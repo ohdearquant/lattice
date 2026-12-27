@@ -1,6 +1,6 @@
 //! Convolutions over the latest tokens of a sequence, each channel on its own.
 //!
-//! A sequence runs one token at a time and keeps the inputs that later tokens read again. The
+//! A sequence keeps the inputs that later tokens read again. The
 //! kernel is [`msl::CAUSAL_CONV`](crate::msl::CAUSAL_CONV).
 
 use lattice_inference_core::InferenceError;
@@ -39,6 +39,7 @@ struct ConvParams {
     cursor: u32,
     held: u32,
     silu: u32,
+    count: u32,
 }
 
 /// The weights of a convolution.
@@ -82,6 +83,7 @@ impl CausalConv {
                 cursor: 0,
                 held: 0,
                 silu: u32::from(activation == ConvActivation::Silu),
+                count: 1,
             },
         })
     }
@@ -132,6 +134,28 @@ impl ConvKernel {
         kept: &Buffer,
         output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
+        self.encode_rows(enc, conv, tokens, 1, input, kept, output)
+    }
+
+    /// Run consecutive tokens of the same sequence, starting after `tokens` earlier ones.
+    /// Both input and output hold `count` rows of channels. The ring has the same
+    /// length as for [one token](Self::encode).
+    ///
+    /// # Errors
+    ///
+    /// Refuses an empty or oversized batch, a short range, overlapping vectors
+    /// or a write to weights before encoding anything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_rows<'a>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        conv: &CausalConv,
+        tokens: usize,
+        count: usize,
+        input: impl Into<At<'a>>,
+        kept: &Buffer,
+        output: impl Into<At<'a>>,
+    ) -> Result<(), InferenceError> {
         let (input, output) = (input.into(), output.into());
         let ConvParams {
             channels,
@@ -139,9 +163,13 @@ impl ConvKernel {
             rows,
             ..
         } = conv.params;
-        let read = input.check("convolution input", Some(channels as usize), 4)?;
+        let size = elements("convolution rows", count, channels as usize, invalid)?;
+        if size == 0 {
+            return Err(invalid("empty convolution batch".into()));
+        }
+        let read = input.check("convolution input", Some(size), 4)?;
         let state = check_words("kept convolution inputs", kept, conv.kept_values())?;
-        let written = output.check("convolution output", Some(channels as usize), 4)?;
+        let written = output.check("convolution output", Some(size), 4)?;
         check_apart("convolution input and output", read, written)?;
         check_apart("convolution input and kept inputs", read, state)?;
         check_apart("kept convolution inputs and output", state, written)?;
@@ -151,6 +179,7 @@ impl ConvKernel {
             check_apart("convolution weights and a written vector", weights, written)?;
         }
         let params = ConvParams {
+            count: count as u32,
             cursor: tokens.checked_rem(rows as usize).unwrap_or(0) as u32,
             held: tokens.min(rows as usize) as u32,
             ..conv.params
