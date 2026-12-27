@@ -107,8 +107,9 @@ impl Decoder {
         for (i, input) in inputs.iter().enumerate() {
             if let (Some(rows), Some(embedding)) = (&mut self.rows, &streams.embedding) {
                 match rows.look_up(input.token, &self.before) {
-                    // SAFETY: the buffer comes from `floats`, in shared memory. The commands of
-                    // earlier inputs are over, and those of these inputs are not submitted yet.
+                    // SAFETY: the buffer comes from `floats`, in shared memory, and the values from
+                    // the CPU. The commands of earlier inputs are over, and those of these inputs
+                    // are not submitted yet.
                     Ok(values) => unsafe {
                         context::write_at(embedding, i * values.len(), values);
                     },

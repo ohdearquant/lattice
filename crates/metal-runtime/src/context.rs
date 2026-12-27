@@ -218,13 +218,13 @@ pub fn floats(device: &Device, label: &str, sizes: &[usize]) -> Result<Buffer, I
 ///
 /// # Safety
 ///
-/// `buffer` must be in shared memory, and no submitted command or other thread may use it during
-/// the call.
+/// `buffer` must be in shared memory, `values` must lie outside it, and no submitted command or
+/// other thread may use it during the call.
 pub unsafe fn write_at(buffer: &Buffer, offset: usize, values: &[f32]) {
     let capacity = buffer.length() as usize / size_of::<f32>();
     assert!(offset <= capacity && values.len() <= capacity - offset);
-    // SAFETY: the checked range lies in shared memory, distinct from the CPU input,
-    // and the caller keeps every other user away.
+    // SAFETY: the checked range lies in shared memory. The caller passes values from outside it
+    // and keeps every other user away.
     unsafe {
         std::ptr::copy_nonoverlapping(
             values.as_ptr(),
