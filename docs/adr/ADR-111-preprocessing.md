@@ -24,6 +24,10 @@ Run a Rust preprocessor offline before rental. T owns training and tokenizer.jso
 6. **Publish.** For ledgers and split manifests use versioned compact UTF-8 JSON, keys sorted by UTF-8 bytes, unique keys, decimal integers, lowercase hex digests, one final LF and no volatile run fields. Escape only quotes, backslashes and U+0000–001F (lowercase `\u00xx` for controls). Pin split ID, input, approval, split-table, recipe, code, lockfile and tokenizer hashes, controls, shard cap, ordered shard names, D, N, trailer digests, ledger and sidecar hashes. Record S, L, M, tail, target budget and valid capacity M(S−1). Hash exact manifest bytes outside the manifest. Verify files in a fresh generation, sync files and directories and atomically publish the generation pointer last. Restrict test material separately.
 7. **Rebuild.** Any change to tokenizer bytes, controls, normalization or encoder revision creates a new generation. Reject policies incompatible with the selected profile. Reuse verified cleaned inputs and frozen splits, regenerate all IDs, ledgers, offsets, sidecars, checksums and target counts. Reject mixed generations and old cursors. A changed train set requires renewed review and fitting. Stop on a budget shortfall.
 
+### Publication authority
+
+For steps 1 through 6, one publisher under the run's control checks the [ADR-108 review records](ADR-108-corpus-rights.md) outside the supplied data. It creates the ledgers and shards in private staging that excludes other writers. Before publishing the pointer or handing off the generation, it records that generation's approval hash and exact manifest digest in private run storage outside the generation. Verify the manifest against those pins before passing its expected shard digests to the [immutable snapshot reader](ADR-109-token-shards.md). Internal consistency alone cannot establish approval.
+
 ### Alternatives Considered
 
 | Alternative               | Pros          | Cons                            | Why Not                    |
@@ -49,6 +53,7 @@ Run a Rust preprocessor offline before rental. T owns training and tokenizer.jso
 
 - Compare single-worker and reversed parallel completion byte for byte, including a long book, literal control spelling, combining marks, split UTF-8 scalar and CRLF. Place repeated IDs in two families sharing a window. Move the shard boundary and require identical per-family NLL and byte totals. Fail malformed UTF-8 and stale approval.
 - Reject a cross-split edition and an exact duplicate bridging two split families. In T1 fixtures require identical IDs before and after reload. Change held-out text alone and require identical fitted JSON. Change a merge at fixed vocabulary size and reject all old cursors. Interrupt publication and reopen the previous generation.
+- Publish a synthetic generation from private staging with matching independent approval and reopen it from the run's pins. Keep all internal hashes consistent and require publication to fail in three separate runs. Supply an imported ledger that asserts its own approval, give a second writer access to staging, or remove the independent approval. In each case leave the prior pins and generation pointer unchanged.
 
 ## References
 

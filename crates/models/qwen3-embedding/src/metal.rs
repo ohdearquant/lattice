@@ -186,6 +186,8 @@ mod inner {
         rope_sin: Buffer,
         activations: MetalActivations,
         config: Qwen3GpuConfig,
+        #[cfg(test)]
+        pub(crate) next_status: Option<MTLCommandBufferStatus>,
         // Declared last, so it records only after every buffer above is released.
         #[cfg(test)]
         _drop_probe: crate::weight_loading::drop_log::Probe,
@@ -571,6 +573,8 @@ mod inner {
                 activations,
                 config: gpu_config,
                 #[cfg(test)]
+                next_status: None,
+                #[cfg(test)]
                 _drop_probe: crate::weight_loading::drop_log::Probe(
                     crate::weight_loading::drop_log::METAL_PASS,
                 ),
@@ -817,14 +821,20 @@ mod inner {
             // Submit and wait.
             cmd.commit();
             cmd.wait_until_completed();
+            let status = cmd.status();
+            #[cfg(test)]
+            let status = self.next_status.take().map_or(status, |forced| {
+                assert_eq!(status, MTLCommandBufferStatus::Completed);
+                forced
+            });
+            if status != MTLCommandBufferStatus::Completed {
+                return Err(format!("Qwen3 Metal command buffer ended with {status:?}"));
+            }
 
-            // SAFETY: Read back from the same unified memory buffer we wrote to above.
-            // The GPU command buffer has completed (wait_until_completed), so the data
-            // is coherent. Buffer size >= max_seq_len * hidden_size from allocation.
             let out_len = seq_len * hidden;
             let mut output = vec![0.0f32; out_len];
-            // SAFETY: out_len is within the allocated hidden activation buffer and
-            // output has the same number of f32 slots.
+            // SAFETY: the GPU finished successfully before this shared-memory read.
+            // The activation holds max_seq_len rows and output holds out_len elements.
             unsafe {
                 let src = self.activations.hidden.contents() as *const f32;
                 std::ptr::copy_nonoverlapping(src, output.as_mut_ptr(), out_len);

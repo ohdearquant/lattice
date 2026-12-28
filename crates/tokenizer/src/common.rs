@@ -950,6 +950,13 @@ impl<'a> JsonParser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| InferenceError::Tokenizer("truncated JSON unicode escape".into()))?;
+        // `from_str_radix` also accepts a leading `+`, which JSON does not allow here.
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(InferenceError::Tokenizer(format!(
+                "invalid JSON unicode escape at offset {}",
+                self.pos
+            )));
+        }
         self.pos += 4;
         let raw = std::str::from_utf8(digits)
             .map_err(|e| InferenceError::Tokenizer(format!("invalid JSON unicode escape: {e}")))?;

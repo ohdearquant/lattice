@@ -106,13 +106,6 @@ impl ServingProvider for Inkling2Provider {
         embeddings_disabled(model)
     }
 
-    fn load_lattice_cpu(
-        &self,
-        evidence: &CheckpointEvidence,
-    ) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        cpu::load(evidence, None)
-    }
-
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     fn validate_standalone_options(
         &self,

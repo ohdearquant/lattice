@@ -4,7 +4,8 @@
 use crate::serve::lora::ResidencyLimits;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serve::prepare::PreparationHandle;
-use crate::serve::route::{RouteRefusal, ServedBackend, ServedRoute};
+use crate::serve::route::{RouteRefusal, ServedRoute};
+use crate::serve::systemone::{SystemOneError, http::DeciderServing};
 use crate::serving_embeddings::{PooledEmbeddingHandle, TextEmbeddingHandle};
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use crate::serving_factory::ServingFactory;
@@ -18,6 +19,7 @@ use lattice_inference::forward::metal_qwen35::MetalQwen35State;
 use lattice_inference::model_format::ModelFormat;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -29,6 +31,8 @@ pub use providers::qwen::context::{
     DEFAULT_SERVE_MAX_CONTEXT, FALLBACK_MODEL_MAX_CONTEXT, ServeContextSource,
     model_context_from_config, parse_max_context, resolve_serve_context,
 };
+#[doc(hidden)]
+pub use providers::qwen::cpu::resolve_cpu_weight_store;
 
 /// A binary's serving route policy.
 #[doc(hidden)]
@@ -66,13 +70,12 @@ pub struct LatticeOpenOptions {
     /// earlier assistant turn without reasoning is rendered with the empty block the generation
     /// prompt held, which departs from the published chat template. Off by default.
     pub restore_empty_reasoning: bool,
-    /// `--max-context` for a CPU model: caps the served context window.
-    /// `None` serves the smaller of the model window and
-    /// [`DEFAULT_SERVE_MAX_CONTEXT`].
+    /// Qwen3.5 `--max-context`, capped at the model limit. The CPU default
+    /// is [`DEFAULT_SERVE_MAX_CONTEXT`]. Metal defaults to [`Self::context_window`].
     pub max_context: Option<usize>,
-    /// `--cpu-weight-store` for a Qwen3.5 CPU model: how its large matrices are held.
-    pub cpu_weight_store: lattice_model_qwen35::model::qwen35::CpuWeightStore,
-    /// Fixed context cap used by the `lattice` command.
+    /// An explicit `--cpu-weight-store` override. `None` selects the Qwen3.5 CPU checkpoint default.
+    pub cpu_weight_store: Option<CpuWeightStore>,
+    /// Default Q4 Metal window when `--max-context` is omitted.
     pub context_window: usize,
 }
 
@@ -217,7 +220,42 @@ pub struct ImplicitPooledEmbeddingPlan {
     pub disabled_line: Option<String>,
 }
 
+const MAPPED_WEIGHTS_UNSUPPORTED: &str = "unsupported_feature: --mapped-weights needs a dense Qwen3.5 safetensors checkpoint, on Linux or macOS";
+
+/// `~/.lattice`, made if missing: `--mapped-weights` keeps its private copies under it.
+///
+/// # Errors
+/// Returns an error when `HOME` is not set or the directory cannot be made.
+#[doc(hidden)]
+pub fn mapped_weights_root() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or(
+            "--mapped-weights keeps its private copy in the home directory, and HOME is not set",
+        )?;
+    let root = Path::new(&home).join(".lattice");
+    std::fs::create_dir_all(&root)
+        .and_then(|()| root.canonicalize())
+        .map_err(|error| format!("--mapped-weights: {}: {error}", root.display()))
+}
+
 pub(crate) trait LatticeRoutePlan {
+    fn prepare_decider(
+        &mut self,
+        directory: &Path,
+    ) -> Result<Option<DeciderServing>, SystemOneError> {
+        DeciderServing::load(directory)
+    }
+    /// Copy and check the files `listing` pins, and read the weights in place from that copy.
+    fn map_weights(
+        &mut self,
+        listing: &Path,
+        cache_root: &Path,
+        requested: Option<CpuWeightStore>,
+    ) -> Result<(), String> {
+        let _ = (listing, cache_root, requested);
+        Err(MAPPED_WEIGHTS_UNSUPPORTED.to_owned())
+    }
     fn supports_reasoning_budget(&self) -> bool {
         false
     }
@@ -457,6 +495,37 @@ pub struct SelectedProvider<'a> {
 }
 
 impl SelectedProvider<'_> {
+    /// Validate a decider checkpoint before opening weights for this route.
+    #[doc(hidden)]
+    pub fn prepare_decider(mut self) -> Result<(Self, Option<DeciderServing>), SystemOneError> {
+        let dir = &self.evidence.directory;
+        let decider = match &mut self.lattice_plan {
+            Some(plan) => plan.prepare_decider(dir)?,
+            None => DeciderServing::load(dir)?,
+        };
+        Ok((self, decider))
+    }
+
+    /// Serve from a private copy, under `cache_root`, of the files `listing` pins. The large
+    /// matrices are read in place from the copy, which lasts until the opened model is dropped.
+    ///
+    /// # Errors
+    /// Returns an error when this route cannot map its weights, when `requested` asks for another
+    /// store, and when the listing, the checkpoint or its copy fails a check.
+    #[doc(hidden)]
+    pub fn with_mapped_weights(
+        mut self,
+        listing: &Path,
+        cache_root: &Path,
+        requested: Option<CpuWeightStore>,
+    ) -> Result<Self, String> {
+        self.lattice_plan
+            .as_mut()
+            .ok_or(MAPPED_WEIGHTS_UNSUPPORTED)?
+            .map_weights(listing, cache_root, requested)?;
+        Ok(self)
+    }
+
     /// Set a default for requests that use thinking, before opening the selected model.
     ///
     /// # Errors
@@ -509,22 +578,6 @@ impl SelectedProvider<'_> {
         self.lattice_plan
             .as_ref()
             .map(|plan| plan.selection_marker())
-    }
-
-    /// Load the selected provider's CPU route for `lattice serve`. A Qwen3.5
-    /// checkpoint serves at most `DEFAULT_SERVE_MAX_CONTEXT` positions here; the
-    /// `--max-context` flag reaches the CPU route through `LatticeOpenOptions`.
-    pub fn load_lattice_cpu(&self) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        if self.entry != ServingEntry::Lattice {
-            return Err("CPU loading requested for a non-lattice entry".to_owned());
-        }
-        if self
-            .legacy_route()
-            .is_none_or(|route| route.backend != ServedBackend::Cpu)
-        {
-            return Err("CPU loading requested for a non-CPU route".to_owned());
-        }
-        self.provider.load_lattice_cpu(&self.evidence)
     }
 
     /// Open the selected route for the `lattice serve` command.
@@ -622,13 +675,6 @@ pub(crate) trait ServingProvider: Sync {
             directory_to_try: Some(evidence.directory.clone()),
             disabled_line: None,
         }
-    }
-
-    fn load_lattice_cpu(
-        &self,
-        _evidence: &CheckpointEvidence,
-    ) -> Result<crate::serving_cpu_host::SharedCpuHandle, String> {
-        Err("selected provider does not load a lattice CPU route".to_owned())
     }
 
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]

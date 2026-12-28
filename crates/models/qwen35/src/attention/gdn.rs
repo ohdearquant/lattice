@@ -8,6 +8,7 @@
 use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_inference_core::InferenceError;
 
+pub(crate) use lattice_compute::attention::gdn::GatedDeltaNetWeightsView;
 #[doc(inline)]
 pub use lattice_compute::attention::gdn::{
     GatedDeltaNetScratch, GatedDeltaNetState, GatedDeltaNetWeights, GdnDimensions, GdnGeometry,

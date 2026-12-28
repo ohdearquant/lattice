@@ -1809,6 +1809,7 @@ version = "0.21.0"
 dependencies = [
  "regex",
  "safetensors",
+ "serde",
  "serde_json",
 ]
 
@@ -1816,11 +1817,15 @@ dependencies = [
 name = "lattice-metal-runtime"
 version = "0.21.0"
 dependencies = [
+ "block",
  "bytemuck",
  "lattice-inference-core",
+ "lattice-weights",
  "libc",
+ "memmap2",
  "metal 0.33.0",
  "objc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -1905,10 +1910,13 @@ dependencies = [
 name = "lattice-model-inkling2"
 version = "0.21.0"
 dependencies = [
+ "bytemuck",
  "lattice-arch",
  "lattice-inference-core",
+ "lattice-metal-runtime",
  "lattice-tokenizer",
  "lattice-weights",
+ "metal 0.33.0",
 ]
 
 [[package]]
@@ -1978,6 +1986,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-model-qwen4"
+version = "0.21.0"
+dependencies = [
+ "bytemuck",
+ "lattice-compute",
+ "lattice-inference-core",
+ "lattice-lora",
+ "lattice-metal-runtime",
+ "lattice-tokenizer",
+ "lattice-weights",
+ "metal 0.33.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "lattice-quant"
 version = "0.21.0"
 dependencies = [
@@ -2033,6 +2059,7 @@ dependencies = [
  "lattice-model-qwen35",
  "lattice-tokenizer",
  "lattice-weights",
+ "libc",
  "metal 0.33.0",
  "mime",
  "proptest",
@@ -2094,6 +2121,7 @@ dependencies = [
  "lattice-fann",
  "lattice-inference",
  "lattice-lora",
+ "lattice-tokenizer",
  "lattice-weights",
  "memmap2",
  "parking_lot",
@@ -2118,6 +2146,7 @@ dependencies = [
  "lattice-inference-core",
  "libc",
  "memmap2",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

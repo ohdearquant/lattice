@@ -392,15 +392,15 @@ fn choice_criteria(
     }
 }
 
-/// A score's criteria as an ordered list of level descriptions. A dict legend is
-/// sorted by `float(key)`; the sort is stable, so keys that parse to the same
-/// float keep their document order.
+/// Sort dictionary levels numerically and keep their order on ties.
+/// As with Python's `float()`, outer whitespace is allowed. Rust's parser still
+/// requires ASCII digits and rejects underscores.
 fn score_criteria(criteria: Option<&PyValue>) -> Result<Vec<PyValue>, SystemOneError> {
     match criteria {
         Some(PyValue::Object(entries)) => {
             let mut keyed: Vec<(f64, &PyValue)> = Vec::with_capacity(entries.len());
             for (key, value) in entries {
-                let Ok(order) = key.parse::<f64>() else {
+                let Ok(order) = key.trim().parse::<f64>() else {
                     return Err(SystemOneError::Refused(format!(
                         "could not convert string to float: {}",
                         python_repr_str(key)

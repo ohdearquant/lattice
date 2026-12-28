@@ -2,9 +2,7 @@
 
 use crate::BertModel;
 use lattice_arch::__internal::encoder::{output_dimension, pair, usage};
-use lattice_arch::encoder::{
-    EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Normalization, Pooling,
-};
+use lattice_arch::encoder::{EncodedText, Encoder, EncoderCapabilities, EncoderIdentity, Pooling};
 use lattice_compute::pool::BertPooling;
 use lattice_inference_core::InferenceError;
 use std::num::NonZeroUsize;
@@ -42,7 +40,7 @@ impl BertEncoder {
             .min(model.config().max_positions());
         Ok(Self {
             capabilities: EncoderCapabilities::text(NonZeroUsize::new(limit)),
-            identity: EncoderIdentity::new(pooling, Normalization::L2, dimension)
+            identity: EncoderIdentity::new(pooling, model.normalization(), dimension)
                 .with_variant("cpu f32"),
             model,
         })
@@ -63,17 +61,11 @@ impl Encoder for BertEncoder {
     }
 
     fn encode_texts(&self, prepared: &[&str]) -> Result<Vec<EncodedText>, InferenceError> {
-        let usages = prepared
-            .iter()
-            .map(|text| {
-                let counts = self.model.embedding_token_counts(text);
-                usage(counts.before_truncation, counts.embedded)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        pair(
-            self.model.encode_batch(prepared)?,
-            usages,
-            self.output_dimension(),
-        )
+        let mut usages = Vec::with_capacity(prepared.len());
+        let vectors = self.model.encode_batch_reporting(prepared, |counts| {
+            usages.push(usage(counts.before_truncation, counts.embedded)?);
+            Ok(())
+        })?;
+        pair(vectors, usages, self.output_dimension())
     }
 }

@@ -43,6 +43,11 @@ impl Inkling2Model {
         &self.config
     }
 
+    #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+    pub(crate) fn into_parts(self) -> (Inkling2TextConfig, Inkling2Weights) {
+        (self.config, self.weights)
+    }
+
     /// An empty cache for this decoder.
     pub fn new_cache(&self) -> Inkling2Cache {
         Inkling2Cache::new(&self.config)

@@ -4,9 +4,13 @@
 //! - `x` is quantized to int8 with a single global scale
 //! - `W` is in Q8_0 format: blocks of `[f32_scale, 32×i8]` (36 bytes per 32 weights)
 //!
-//! Uses ARM NEON `vdotq_s32` to process 16 int8 elements per instruction
-//! WITHOUT converting to f32 first. This avoids the CPU format conversion trap
+//! On NEON, multiplies int8 codes into widened int16 products and accumulates
+//! them in int32 (`vmull_s8`, `vmlal_s8`, `vpadalq_s16`), WITHOUT converting
+//! to f32 first. This avoids the CPU format conversion trap
 //! that made dequant-then-BLAS slower than native f32.
+//!
+//! Projections of the same input can share a [`Q8Activation`]. The codes
+//! borrow the caller's scratch until the last projection has finished.
 
 use lattice_inference_core::InferenceError;
 
@@ -344,27 +348,13 @@ unsafe fn matvec_q8_avx2_inner(
 /// ```
 pub fn matmul_q8_neon(x: &[f32], weights: &[u8], n: usize, k: usize) -> Vec<f32> {
     assert_eq!(x.len(), k, "x.len() must equal k");
-    let (x_q, x_scale) = quantize_vec_q8(x);
+    let (codes, scale) = quantize_vec_q8(x);
     let mut output = vec![0.0f32; n];
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        // NEON is mandatory on AArch64, no runtime detection needed.
-        // SAFETY: This block is compiled only for aarch64 where NEON is
-        // available, and validate_q8_args checks buffer lengths and k lane width.
-        unsafe {
-            matvec_q8_neon_inner(&x_q, x_scale, weights, n, k, &mut output);
-        }
+    Q8Activation {
+        codes: &codes,
+        scale,
     }
-
-    #[cfg(target_arch = "x86_64")]
-    matvec_q8_x86(&x_q, x_scale, weights, n, k, &mut output);
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        matvec_q8_scalar(&x_q, x_scale, weights, n, k, &mut output);
-    }
-
+    .project(weights, n, &mut output);
     output
 }
 
@@ -416,22 +406,39 @@ pub fn matmul_q8_neon_into(
     x_q_scratch: &mut Vec<i8>,
 ) {
     assert_eq!(x.len(), k, "x.len() must equal k");
-    let x_scale = quantize_vec_q8_into(x, x_q_scratch);
+    Q8Activation::quantize(x, x_q_scratch).project(weights, n, output);
+}
 
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: AArch64 always has NEON; validate_q8_args checks buffer sizes.
-        unsafe {
-            matvec_q8_neon_inner(x_q_scratch, x_scale, weights, n, k, output);
+/// Quantized input shared by Q8_0 projections with the same column count.
+pub struct Q8Activation<'a> {
+    codes: &'a [i8],
+    scale: f32,
+}
+
+impl<'a> Q8Activation<'a> {
+    /// Quantize once, reusing the storage in `scratch`.
+    pub fn quantize(x: &[f32], scratch: &'a mut Vec<i8>) -> Self {
+        let scale = quantize_vec_q8_into(x, scratch);
+        Self {
+            codes: scratch,
+            scale,
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
-    matvec_q8_x86(x_q_scratch, x_scale, weights, n, k, output);
+    /// Multiply by `n` packed rows and write the first `n` elements of `output`.
+    pub fn project(&self, weights: &[u8], n: usize, output: &mut [f32]) {
+        let k = self.codes.len();
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: AArch64 always has NEON. The kernel validates all buffer extents.
+        unsafe {
+            matvec_q8_neon_inner(self.codes, self.scale, weights, n, k, output);
+        }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        matvec_q8_scalar(x_q_scratch, x_scale, weights, n, k, output);
+        #[cfg(target_arch = "x86_64")]
+        matvec_q8_x86(self.codes, self.scale, weights, n, k, output);
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        matvec_q8_scalar(self.codes, self.scale, weights, n, k, output);
     }
 }
 

@@ -2037,3 +2037,18 @@ fn the_version_label_carries_both_halves() {
     changed.gate_bytes.push(0);
     assert_ne!(a.version_label(), changed.version_label());
 }
+
+#[test]
+fn softmax_temperature_must_be_positive_even_at_its_floor() {
+    let mut p = policy();
+    for tau in [0.0, -0.0, -1.0, 1e-9] {
+        p.tau = Some(tau);
+        p.tau_floor = tau;
+        assert_eq!(p.validate().is_ok(), tau > 0.0, "tau={tau}");
+    }
+    p.tau_floor = 0.0;
+    for tau in [f64::INFINITY, f64::NAN] {
+        p.tau = Some(tau);
+        assert!(p.validate().is_err());
+    }
+}

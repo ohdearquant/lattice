@@ -34,9 +34,9 @@ struct MetalChatBackend {
 
 #[cfg(feature = "metal-gpu")]
 impl MetalChatBackend {
-    /// `max_cache_len` bounds the KV cache (and therefore the usable context
-    /// window). 4096 matches the cap used by `chat_metal.rs`.
-    const MAX_CACHE_LEN: usize = 4096;
+    /// Interactive chat always opens the default window. Only `serve` and
+    /// `chat_metal` accept a different size.
+    const MAX_CACHE_LEN: usize = lattice_arch::qwen35_config::METAL_DEFAULT_CONTEXT;
 
     /// `tokenizer_dir` overrides where `tokenizer.json` is read from, for Q4
     /// directories that were produced without a co-located tokenizer. `None`
@@ -49,7 +49,11 @@ impl MetalChatBackend {
         let tokenizer =
             lattice_inference::tokenizer::bpe::BpeTokenizer::from_tokenizer_json(&tokenizer_path)
                 .map_err(|e| format!("tokenizer load failed ({}): {e}", tokenizer_path.display()))?;
-        let cfg = load_q4_config(dir)?;
+        let mut cfg = load_q4_config(dir)?;
+        // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+        if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+            cfg.mtp_num_hidden_layers = 0;
+        }
         let state = lattice_inference::forward::metal_qwen35::MetalQwen35State::from_q4_dir(
             dir,
             &tokenizer_path,

@@ -86,8 +86,20 @@ pub(super) fn accelerate_matmul_bt(
     n: usize,
     k: usize,
 ) {
-    // Release-active, overflow-first, oversized-scratch-allowed contract (ADR-080 C4) —
-    // validated BEFORE the unsafe Accelerate FFI call below.
+    accelerate_matmul_bt_rows(a, b, output, m, n, k, n);
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn accelerate_matmul_bt_rows(
+    a: &[f32],
+    b: &[f32],
+    output: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    ldc: usize,
+) {
+    // ADR-080 C4 checks shape overflow and minimum lengths in release, allowing oversized scratch.
     validate_gemm_bt(
         a.len(),
         b.len(),
@@ -97,51 +109,27 @@ pub(super) fn accelerate_matmul_bt(
         n,
         "accelerate_matmul_bt",
     );
-
-    // The i32 ABI limit applies to an empty GEMM too (see `cblas_dim`), so the conversions
-    // precede the early returns below.
-    let (m_i, n_i, k_i) = (
-        cblas_dim(m, "m", "accelerate_matmul_bt"),
-        cblas_dim(n, "n", "accelerate_matmul_bt"),
-        cblas_dim(k, "k", "accelerate_matmul_bt"),
-    );
-
-    // cblas_sgemm rejects a zero leading dimension (lda = ldb = k, ldc = n) and aborts the
-    // process, so an empty GEMM never reaches it. m == 0 or n == 0 leaves nothing to write;
-    // k == 0 is an empty inner product, so every output element is zero.
-    if m == 0 || n == 0 {
-        return;
+    if m != 0 && n != 0 {
+        // The last row needs its logical columns only. Division avoids a wrapping stride product.
+        assert!(
+            ldc >= n && m - 1 <= (output.len() - n) / ldc,
+            "accelerate_matmul_bt: invalid output stride or span"
+        );
     }
-    if k == 0 {
-        output[..m * n].fill(0.0);
-        return;
-    }
-
-    // Note: cblas_sgemv was benchmarked for M=1 and was SLOWER than sgemm
-    // (4.98 vs 5.57 tok/s). Accelerate's sgemm appears to use multi-threaded
-    // AMX tiling even for M=1, while sgemv dispatches single-threaded.
-    // Keeping sgemm for all M values.
-
-    // SAFETY: Pointers are valid for the dimensions specified, verified by
-    // the assertions above. cblas_sgemm reads exactly m*k from A, n*k from B,
-    // and writes exactly m*n to C. The Accelerate framework is thread-safe
-    // for non-overlapping output regions.
+    // Keep SGEMM even for M=1. The original SGEMV trial measured 4.98 vs 5.57 tok/s for SGEMM.
+    // SAFETY: A and B contain m*k and n*k contiguous elements. For nonempty C the bound
+    // above proves (m-1)*ldc+n fits and rows cannot overlap. C is exclusively borrowed.
     unsafe {
-        accelerate::cblas_sgemm(
-            accelerate::CBLAS_ROW_MAJOR,
-            accelerate::CBLAS_NO_TRANS,
-            accelerate::CBLAS_TRANS,
-            m_i,
-            n_i,
-            k_i,
-            1.0,
+        sgemm_bt_strided(
             a.as_ptr(),
-            k_i,
+            k,
             b.as_ptr(),
-            k_i,
-            0.0,
+            k,
             output.as_mut_ptr(),
-            n_i,
+            ldc,
+            m,
+            n,
+            k,
         );
     }
 }

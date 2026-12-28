@@ -472,7 +472,7 @@ fn generate_streaming_with_prefix_cache_rejects_empty_prompt() {
     let warm_checkpoints: Vec<(usize, crate::attention::gdn::GdnSnapshot)> = warm_entry
         .checkpoints
         .iter()
-        .map(|c| (c.len, c.snapshot.clone()))
+        .map(|c| (c.len, c.snapshot.host_copy()))
         .collect();
 
     let rejected_cfg = cross_turn_test_gen_cfg(9, 2);
@@ -509,7 +509,7 @@ fn generate_streaming_with_prefix_cache_rejects_empty_prompt() {
     let after_checkpoints: Vec<(usize, crate::attention::gdn::GdnSnapshot)> = entry_after
         .checkpoints
         .iter()
-        .map(|c| (c.len, c.snapshot.clone()))
+        .map(|c| (c.len, c.snapshot.host_copy()))
         .collect();
     assert_eq!(
         after_checkpoints, warm_checkpoints,

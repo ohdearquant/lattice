@@ -10,7 +10,7 @@
 //! represent the HF reference at the time of generation.
 //!
 //! **Tolerances** (constants at top of file — adjust here if needed):
-//! - BGE, E5, MiniLM (full f32 inference): cosine ≥ 0.99999, max-abs-diff ≤ 5e-3
+//! - BGE, E5, MiniLM, EmbeddingGemma 2 (full f32 inference): cosine ≥ 0.99999, max-abs-diff ≤ 5e-3
 //! - Qwen3 (may have bf16 in path): cosine ≥ 0.9950, max-abs-diff ≤ 5e-3
 //!
 //! Note: max-abs-diff is observed at 1.8–3.5e-3 on current hardware (f32 → f64
@@ -32,6 +32,7 @@
 //!   cargo test -p lattice-embed --test embed_parity_vs_hf
 //!   ```
 //!   (also wired into `make ci`)
+//!   Run the two local EmbeddingGemma 2 cases with `-- --ignored embeddinggemma_2 --test-threads=1`.
 #![cfg(feature = "native")]
 
 // ---------------------------------------------------------------------------
@@ -44,7 +45,7 @@ const COS_SIM_MIN_F32: f64 = 0.99999;
 /// Minimum cosine similarity for Qwen3 (bf16 in forward pass).
 const COS_SIM_MIN_QWEN: f64 = 0.9950;
 
-/// Maximum element-wise absolute difference for BGE, E5, and MiniLM (full f32 inference).
+/// Maximum element-wise absolute difference for full f32 paths.
 const MAX_ABS_DIFF_F32: f64 = 5e-3;
 
 /// Maximum element-wise absolute difference for Qwen3 (bf16 in forward pass).
@@ -54,70 +55,10 @@ const MAX_ABS_DIFF_QWEN: f64 = 5e-3;
 // Helpers
 // ---------------------------------------------------------------------------
 
-use lattice_embed::{EmbeddingModel, EmbeddingService, NativeEmbeddingService};
-use serde::Deserialize;
-use std::path::PathBuf;
+use lattice_embed::{EmbeddingModel, EmbeddingRole, EmbeddingService, NativeEmbeddingService};
 
-/// Single (model, input) golden record as written by gen_embed_parity_goldens.py.
-#[derive(Deserialize)]
-struct Golden {
-    /// HuggingFace model ID recorded for provenance / human readability.
-    #[allow(dead_code)]
-    model_id: String,
-    pooling: String,
-    prompt_prefix: String,
-    input: String,
-    /// Stored for cross-checking tokenizer output against HF reference (informational).
-    #[allow(dead_code)]
-    input_ids: Vec<u32>,
-    embedding: Vec<f64>,
-    embedding_dim: usize,
-}
-
-fn fixture_dir() -> PathBuf {
-    // Resolved relative to the crate root at test time.
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("embed_parity_v1")
-}
-
-fn load_fixture(filename: &str) -> Vec<Golden> {
-    let path = fixture_dir().join(filename);
-    assert!(
-        path.exists(),
-        "committed fixture not found at {path} — run scripts/gen_embed_parity_goldens.py and commit the output",
-        path = path.display()
-    );
-    let data = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    serde_json::from_str(&data).unwrap_or_else(|e| panic!("bad JSON in {filename}: {e}"))
-}
-
-/// Handle the no-weights case: skip locally, but FAIL CLOSED in CI.
-///
-/// Locally and in the workspace-wide `cargo test` job the weights are usually
-/// absent, so each parity test calls this and `return`s — a clean skip. The
-/// dedicated release-cadence gate (`.github/workflows/embed-parity-release.yml`)
-/// provisions the weights AND sets `LATTICE_PARITY_GATE_ENFORCE=1`; there a
-/// missing model means provisioning failed and a silent skip would be pure
-/// theater (a green gate that verified nothing). Under the enforce flag this
-/// panics instead of returning, so the gate fails loudly. Mirrors the
-/// `LATTICE_DRIFT_GATE_ENFORCE` guard in `embed_drift_baseline.rs`.
-fn record_vector_weight_skip(test_name: &str, model_dir: &std::path::Path) {
-    if std::env::var("LATTICE_PARITY_GATE_ENFORCE").is_ok() {
-        panic!(
-            "parity gate weights missing despite LATTICE_PARITY_GATE_ENFORCE=1 — \
-             provisioning failed for {test_name} (expected weights at {}). A silent \
-             skip here would make the release parity gate verify nothing.",
-            model_dir.display()
-        );
-    }
-    eprintln!(
-        "LATTICE_VECTOR_PARITY_SKIPPED test={test_name} reason=missing_weights path={}",
-        model_dir.display()
-    );
-}
+#[path = "fixtures/parity.rs"]
+mod parity;
 
 /// Cosine similarity between two f32 vectors, returned as f64 for comparison.
 fn cosine_sim(a: &[f32], b: &[f64]) -> f64 {
@@ -240,35 +181,6 @@ fn parity_observation_keeps_thresholds_inclusive() {
 // Per-model test helpers
 // ---------------------------------------------------------------------------
 
-/// Run the embed service for a single text, using the role implied by the golden's
-/// prompt_prefix.  Returns the raw f32 embedding vector.
-async fn embed_text(
-    service: &NativeEmbeddingService,
-    text: &str,
-    model: EmbeddingModel,
-) -> Vec<f32> {
-    let texts = vec![text.to_string()];
-    let mut vecs = service
-        .embed(&texts, model)
-        .await
-        .unwrap_or_else(|e| panic!("embed failed for '{text}': {e}"));
-    vecs.pop().expect("empty embed result")
-}
-
-/// Embed with the passage role (prepends model's document_instruction() if any).
-async fn embed_passage_text(
-    service: &NativeEmbeddingService,
-    text: &str,
-    model: EmbeddingModel,
-) -> Vec<f32> {
-    let texts = vec![text.to_string()];
-    let mut vecs = service
-        .embed_passage(&texts, model)
-        .await
-        .unwrap_or_else(|e| panic!("embed_passage failed for '{text}': {e}"));
-    vecs.pop().expect("empty embed result")
-}
-
 #[tokio::test]
 async fn bge_small_parity_vs_hf() {
     check_parity(
@@ -350,66 +262,111 @@ async fn check_parity(
     label: &str,
     expected_rows: usize,
 ) {
-    let goldens = load_fixture(fixture);
-    assert_eq!(
-        goldens.len(),
-        expected_rows,
-        "[{label}] reference row count"
-    );
-    let mut inputs = std::collections::HashSet::with_capacity(expected_rows);
-    for golden in &goldens {
-        assert!(
-            inputs.insert(golden.input.as_str()),
-            "[{label}] duplicate reference input: {:?}",
-            golden.input
+    let goldens = parity::load_fixture(fixture, label, expected_rows);
+    let role = match model {
+        EmbeddingModel::MultilingualE5Small | EmbeddingModel::MultilingualE5Base => {
+            EmbeddingRole::Passage
+        }
+        _ => EmbeddingRole::Generic,
+    };
+    compare_vectors(test_name, model, label, role, &goldens).await;
+}
+
+#[test]
+fn embeddinggemma_2_fixture_roles() {
+    let queries = parity::embeddinggemma_2_rows(EmbeddingRole::Query);
+    let passages = parity::embeddinggemma_2_rows(EmbeddingRole::Passage);
+    for query in &queries {
+        let passage = passages
+            .iter()
+            .find(|row| row.input == query.input)
+            .expect("matching passage");
+        assert_ne!(
+            query.input_ids, passage.input_ids,
+            "identical role ids for {:?}",
+            query.input
         );
     }
+}
 
-    let qwen = model == EmbeddingModel::Qwen3Embedding0_6B;
-    let model_dir = if qwen {
-        PathBuf::from(std::env::var("HOME").unwrap()).join(".lattice/models/qwen3-embedding-0.6b")
-    } else {
-        lattice_model_io::default_cache_dir()
-            .expect("resolve model cache for F32 parity")
-            .join(model.to_string())
-    };
-    if !model_dir.join("model.safetensors").exists() {
-        record_vector_weight_skip(test_name, &model_dir);
+#[tokio::test]
+#[ignore = "requires the local EmbeddingGemma 2 snapshot"]
+async fn embeddinggemma_2_query_parity_vs_hf() {
+    check_embeddinggemma_2("embeddinggemma_2_query_parity_vs_hf", EmbeddingRole::Query).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local EmbeddingGemma 2 snapshot"]
+async fn embeddinggemma_2_passage_parity_vs_hf() {
+    check_embeddinggemma_2(
+        "embeddinggemma_2_passage_parity_vs_hf",
+        EmbeddingRole::Passage,
+    )
+    .await;
+}
+
+async fn check_embeddinggemma_2(test_name: &str, role: EmbeddingRole) {
+    let goldens = parity::embeddinggemma_2_rows(role);
+    compare_vectors(
+        test_name,
+        EmbeddingModel::EmbeddingGemma2,
+        test_name,
+        role,
+        &goldens,
+    )
+    .await;
+}
+
+async fn compare_vectors(
+    test_name: &str,
+    model: EmbeddingModel,
+    label: &str,
+    role: EmbeddingRole,
+    goldens: &[parity::Golden],
+) {
+    let Some(dir) = parity::model_dir(test_name, model) else {
         return;
-    }
-
-    let (service, floor, ceiling) = if qwen {
-        let service = NativeEmbeddingService::with_model_directory(model, model_dir)
-            .without_saved_embeddings()
-            .expect("saved embeddings are disabled before the first load");
-        (service, COS_SIM_MIN_QWEN, MAX_ABS_DIFF_QWEN)
-    } else {
-        (
-            NativeEmbeddingService::with_model(model),
-            COS_SIM_MIN_F32,
-            MAX_ABS_DIFF_F32,
-        )
     };
-    let passage = matches!(
-        model,
-        EmbeddingModel::MultilingualE5Small | EmbeddingModel::MultilingualE5Base
-    );
-    let prefix = if passage { "passage: " } else { "" };
+    let qwen = model == EmbeddingModel::Qwen3Embedding0_6B;
+    let service = if qwen || model == EmbeddingModel::EmbeddingGemma2 {
+        NativeEmbeddingService::with_model_directory(model, dir)
+            .without_saved_embeddings()
+            .expect("saved embeddings are disabled before the first load")
+    } else {
+        NativeEmbeddingService::with_model(model)
+    };
+    let (floor, ceiling) = if qwen {
+        (COS_SIM_MIN_QWEN, MAX_ABS_DIFF_QWEN)
+    } else {
+        (COS_SIM_MIN_F32, MAX_ABS_DIFF_F32)
+    };
     let mut failures = 0;
     let mut min_cos = 1.0_f64;
     let mut max_diff = 0.0_f64;
 
-    for golden in &goldens {
-        assert_eq!(
-            golden.prompt_prefix, prefix,
-            "[{label}] prompt prefix for {:?}",
-            golden.input
-        );
-        let lattice_vec = if passage {
-            embed_passage_text(&service, &golden.input, model).await
-        } else {
-            embed_text(&service, &golden.input, model).await
-        };
+    for golden in goldens {
+        if model != EmbeddingModel::EmbeddingGemma2 {
+            let prefix = if role == EmbeddingRole::Passage {
+                "passage: "
+            } else {
+                ""
+            };
+            assert_eq!(
+                golden.prompt_prefix, prefix,
+                "[{label}] prompt prefix for {:?}",
+                golden.input
+            );
+        }
+        let texts = std::slice::from_ref(&golden.input);
+        let mut vectors = match role {
+            EmbeddingRole::Query => service.embed_query(texts, model).await,
+            EmbeddingRole::Passage => service.embed_passage(texts, model).await,
+            EmbeddingRole::Generic => service.embed(texts, model).await,
+            _ => panic!("unexpected parity role"),
+        }
+        .unwrap_or_else(|e| panic!("[{label}] embed failed for {:?}: {e}", golden.input));
+        assert_eq!(vectors.len(), 1, "[{label}] vector count");
+        let lattice_vec = vectors.pop().expect("one embedding");
 
         assert_eq!(
             lattice_vec.len(),

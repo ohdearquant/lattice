@@ -188,6 +188,18 @@ pub(super) struct StepProfile {
     pub(super) gpu_gdn_mixer_us: u128,
     pub(super) gpu_gqa_attn_us: u128,
     pub(super) gpu_mlp_us: u128,
+    // GPU-side spans (GPUStartTime to GPUEndTime) of the same per-group command buffers, in
+    // milliseconds. Unlike the fields above they exclude commit and completion latency.
+    pub(super) gpu_span_gdn_mixer_ms: f64,
+    pub(super) gpu_span_gqa_attn_ms: f64,
+    pub(super) gpu_span_mlp_ms: f64,
+    pub(super) gpu_span_lm_head_ms: f64,
+    // The three parts of `gpu_span_gqa_attn_ms`: projections up to the KV cache write, the
+    // attention with its output gate, and the output projection.
+    pub(super) gpu_span_gqa_proj_ms: f64,
+    pub(super) gpu_span_gqa_core_ms: f64,
+    pub(super) gpu_span_gqa_out_ms: f64,
+    pub(super) gpu_span_buffers: usize,
 }
 
 #[cfg(test)]
@@ -603,12 +615,15 @@ impl MetalQwen35State {
             // Process all tokens; capture pre-final hidden for the last one.
             for (pos, &id) in token_ids.iter().enumerate() {
                 let is_last = pos == n - 1;
-                let _ = self.forward_step_inner(
+                if let Err(error) = self.forward_step_inner(
                     id,
                     pos,
                     is_last,
                     crate::forward::signpost::Scope::NotDecode,
-                );
+                ) {
+                    self.engine.config.layer_mask = orig_cfg.layer_mask;
+                    return Err(error);
+                }
             }
 
             // last_pre_final_hidden = post-last-active-layer hidden for the last token.

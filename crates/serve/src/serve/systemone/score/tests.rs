@@ -96,34 +96,34 @@ fn each_row_is_scored_with_its_own_ids_and_first_labels() {
     assert_eq!(response.model, "decider-0.8b-v1");
     assert_eq!(response.input_tokens, request.prompt.unique_tokens());
     assert_eq!(response.output_tokens, 0);
-    let answer = response
-        .answers
-        .get("colour")
-        .expect("answered")
-        .to_serde_json();
+    let answer = response.answers["colour"].to_serde_json();
     assert_eq!(answer["choice"], serde_json::json!("green"), "{answer}");
 }
 
 #[test]
 fn the_scorer_is_called_once_per_row_in_row_order() {
-    let request = prepared(TWO_CHOICES, 1.0);
-    assert!(
-        request.prompt.rows.len() >= 2,
-        "the fixture plans several rows"
-    );
-    let mut seen = Vec::new();
-    score_prepared(&request, |ids, labels| {
-        seen.push(ids.to_vec());
-        Ok::<_, String>(vec![0.0; labels.len()])
+    let request = prepared(TWO_CHOICES, 2.0);
+    let mut rows = request.prompt.rows.iter().enumerate();
+    assert_eq!(rows.len(), 2);
+    let response = score_prepared(&request, |ids, labels| {
+        let (row, prompt) = rows.next().expect("one call per row");
+        assert_eq!(ids, prompt.ids);
+        Ok::<_, String>(match (row, labels) {
+            (0, [1000, 1001, 1002]) => vec![0.0, 3.0, 1.0],
+            (1, [1000, 1001]) => vec![1.0, 1.0_f32.next_up()],
+            _ => panic!("unexpected labels {labels:?} for row {row}"),
+        })
     })
     .expect("scores");
-    let rows: Vec<Vec<u32>> = request
-        .prompt
-        .rows
-        .iter()
-        .map(|row| row.ids.clone())
-        .collect();
-    assert_eq!(seen, rows);
+    assert_eq!(rows.len(), 0);
+    let answers = &response.to_serde_json()["answers"];
+    assert_eq!(answers["colour"]["choice"], "green");
+    assert_eq!(answers["colour"]["confidence"], 0.6285);
+    assert_eq!(answers["size"]["choice"], "large");
+    assert_eq!(
+        answers["size"]["probabilities"],
+        serde_json::json!({"small": 0.5, "large": 0.5})
+    );
 }
 
 #[test]

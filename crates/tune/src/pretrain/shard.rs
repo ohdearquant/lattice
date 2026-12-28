@@ -362,12 +362,14 @@ fn layout(documents: u64, tokens: u64) -> Option<(u64, u64, u64)> {
 /// A shard opened, mapped and checked in full.
 #[derive(Debug)]
 pub struct ShardReader {
+    spec: ShardSpec,
     map: Mmap,
     path: PathBuf,
     documents: u64,
     tokens: u64,
     payload_start: usize,
     shard_sha256: [u8; 32],
+    ledger_sha256: [u8; 32],
 }
 
 impl ShardReader {
@@ -489,14 +491,16 @@ impl ShardReader {
         }
 
         let reader = Self {
+            spec: spec.clone(),
             map,
             path: path.to_owned(),
             documents: header.documents,
             tokens: header.tokens,
             payload_start,
             shard_sha256: digest,
+            ledger_sha256: header.ledger_sha256,
         };
-        reader.check_documents(spec)?;
+        reader.check_documents()?;
         Ok(reader)
     }
 
@@ -508,7 +512,12 @@ impl ShardReader {
         le_u32(&self.map, self.payload_start + 4 * position as usize)
     }
 
-    fn check_documents(&self, spec: &ShardSpec) -> Result<(), ShardError> {
+    pub(super) fn spec(&self) -> &ShardSpec {
+        &self.spec
+    }
+
+    fn check_documents(&self) -> Result<(), ShardError> {
+        let spec = &self.spec;
         let index_at = |index: u64| Some(HEADER as u64 + 8 * index);
         let id_at = |position: u64| Some(self.payload_start as u64 + 4 * position);
         let first = self.offset(0);
@@ -574,15 +583,31 @@ impl ShardReader {
         self.shard_sha256
     }
 
+    /// The ledger digest the header binds.
+    pub fn ledger_sha256(&self) -> [u8; 32] {
+        self.ledger_sha256
+    }
+
     /// The token range of document `document`, its separator included.
     pub fn document(&self, document: u64) -> Option<std::ops::Range<u64>> {
         (document < self.documents).then(|| self.offset(document)..self.offset(document + 1))
     }
 
+    /// The file the shard was opened from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The SHA-256 of the mapped bytes before the trailer, computed now.
+    pub fn mapped_sha256(&self) -> [u8; 32] {
+        let trailer_start = self.map.len().saturating_sub(DIGEST);
+        Sha256::digest(&self.map[..trailer_start]).into()
+    }
+
     /// Hash the mapped bytes again and compare them with the digest checked at open.
     pub fn verify(&self) -> Result<(), ShardError> {
         let trailer_start = self.map.len().saturating_sub(DIGEST);
-        let digest: [u8; 32] = Sha256::digest(&self.map[..trailer_start]).into();
+        let digest = self.mapped_sha256();
         if digest != self.shard_sha256 || self.map[trailer_start..] != digest {
             return Err(fail(
                 &self.path,

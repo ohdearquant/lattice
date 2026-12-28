@@ -1,8 +1,9 @@
 use super::{
-    GDN_CHUNK_SIZE, GdnChunkParams, GdnChunkedWeights, MetalCommonLayerWeights, MetalFfnWeights,
-    MetalLayerAttnWeights, MetalQwen35State, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QK4_0, QK8_0,
-    QuantFormat, Qwen35Config, div_ceil,
+    CommandResult, GDN_CHUNK_SIZE, GdnChunkParams, GdnChunkedWeights, MetalCommonLayerWeights,
+    MetalFfnWeights, MetalLayerAttnWeights, MetalQwen35State, Q4_0_BLOCK_SIZE, Q8_0_BLOCK_SIZE,
+    QK4_0, QK8_0, QuantFormat, Qwen35Config, div_ceil,
 };
+use crate::model::qwen35::{OPTION_PROMPT_LABEL, SCORING_PREFIX_LABEL, check_scoring_prompt};
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 
 impl MetalQwen35State {
@@ -42,7 +43,7 @@ impl MetalQwen35State {
             token_ids,
             false,
             &mut || false,
-        ))
+        )?)
     }
 
     /// **Unstable**: batch prompt prefill; prefill kernel and fallback threshold may change.
@@ -70,8 +71,8 @@ impl MetalQwen35State {
     ///
     /// Panics when [`Self::try_forward_prefill`] returns an error: the session
     /// is not fresh, a token is outside the vocabulary, or the token range
-    /// exceeds capacity. New code should use the fallible route and handle its
-    /// typed input error. This compatibility wrapper preserves the existing
+    /// exceeds capacity. A failed Metal command also panics after resetting
+    /// the state. This compatibility wrapper preserves the existing
     /// return type for callers that treat those conditions as contract
     /// violations.
     ///
@@ -149,11 +150,7 @@ impl MetalQwen35State {
         Option<lattice_compute::option_scoring::OptionScores>,
         lattice_inference_core::InferenceError,
     > {
-        if prompt_ids.is_empty() {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                "score_option_letters: prompt_ids must not be empty".into(),
-            ));
-        }
+        check_scoring_prompt(OPTION_PROMPT_LABEL, prompt_ids)?;
         lattice_compute::option_scoring::check_letter_ids(
             self.engine.config.vocab_size,
             letter_ids,
@@ -164,7 +161,7 @@ impl MetalQwen35State {
         self.reset_state();
         self.check_raw_prefill_fresh_session("score_option_letters")?;
         self.cross_turn_prefix_cache.clear();
-        let Some(logits) = self.forward_prefill_impl(prompt_ids, false, should_cancel) else {
+        let Some(logits) = self.forward_prefill_impl(prompt_ids, false, should_cancel)? else {
             self.reset_state();
             return Ok(None);
         };
@@ -195,18 +192,14 @@ impl MetalQwen35State {
         prefix_ids: &[u32],
         should_cancel: &mut dyn FnMut() -> bool,
     ) -> Result<bool, lattice_inference_core::InferenceError> {
-        if prefix_ids.is_empty() {
-            return Err(lattice_inference_core::InferenceError::InvalidInput(
-                "prefill_scoring_prefix: prefix_ids must not be empty".into(),
-            ));
-        }
+        check_scoring_prompt(SCORING_PREFIX_LABEL, prefix_ids)?;
         self.check_forward_token_ids("prefill_scoring_prefix", prefix_ids)?;
         self.check_forward_range_capacity(0, prefix_ids.len() + 1, false)?;
         self.check_prefill_moe_batched_unsupported("prefill_scoring_prefix", prefix_ids.len())?;
         self.reset_state();
         self.check_raw_prefill_fresh_session("prefill_scoring_prefix")?;
         if self
-            .forward_prefill_impl(prefix_ids, false, should_cancel)
+            .forward_prefill_impl(prefix_ids, false, should_cancel)?
             .is_none()
         {
             self.reset_state();
@@ -308,7 +301,7 @@ impl MetalQwen35State {
             return Err(error);
         }
         self.session.set_position(prefix_len);
-        let logits = self.forward_prefill_suffix(suffix, prefix_len, should_cancel);
+        let logits = self.forward_prefill_suffix(suffix, prefix_len, should_cancel)?;
         // The suffix wrote only KV rows at and above `prefix_len`, and the
         // snapshot is unchanged, so the prefix still describes the state.
         self.cross_turn_prefix_cache.scoring = Some(prefix);
@@ -327,13 +320,13 @@ impl MetalQwen35State {
         token_ids: &[u32],
         start_pos: usize,
         should_cancel: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<f32>> {
+    ) -> CommandResult<Option<Vec<f32>>> {
         self.session.mtp_prefill_hidden.clear();
         if token_ids.len() == 1 || (self.lora.is_some() && self.engine.has_moe_layer) {
             let mut last_logits = Vec::new();
             for (offset, &id) in token_ids.iter().enumerate() {
                 if should_cancel() {
-                    return None;
+                    return Ok(None);
                 }
                 last_logits = self
                     .forward_step_inner(
@@ -341,30 +334,34 @@ impl MetalQwen35State {
                         start_pos + offset,
                         false,
                         crate::forward::signpost::Scope::NotDecode,
-                    )
+                    )?
                     .logits;
             }
-            return Some(last_logits);
+            return Ok(Some(last_logits));
         }
         let end = start_pos + token_ids.len();
         let mut last_logits = Vec::new();
         let mut pos = start_pos;
         for chunk in token_ids.chunks(self.session.max_prefill) {
             if should_cancel() {
-                return None;
+                return Ok(None);
             }
             let is_last = pos + chunk.len() == end;
-            last_logits = self.forward_prefill_batched_chunk_with_cancel(
+            let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                 chunk,
                 pos,
                 false,
                 is_last,
                 false,
                 should_cancel,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
+            last_logits = logits;
             pos += chunk.len();
         }
-        Some(last_logits)
+        Ok(Some(last_logits))
     }
 
     /// **Unstable**: fallible prompt prefill with explicit hidden readback.
@@ -428,7 +425,7 @@ impl MetalQwen35State {
 
         let max_prefill = self.session.max_prefill;
         if token_ids.len() <= max_prefill {
-            let logits = self.forward_prefill_batched_chunk(token_ids, 0, false, true, true);
+            let logits = self.forward_prefill_batched_chunk(token_ids, 0, false, true, true)?;
             return Ok((logits, self.session.last_pre_final_hidden.clone()));
         }
 
@@ -437,7 +434,7 @@ impl MetalQwen35State {
         for chunk in token_ids.chunks(max_prefill) {
             let is_last = start_pos + chunk.len() == token_ids.len();
             last_logits =
-                self.forward_prefill_batched_chunk(chunk, start_pos, false, is_last, is_last);
+                self.forward_prefill_batched_chunk(chunk, start_pos, false, is_last, is_last)?;
             start_pos += chunk.len();
         }
         Ok((last_logits, self.session.last_pre_final_hidden.clone()))
@@ -496,7 +493,7 @@ impl MetalQwen35State {
             token_ids,
             true,
             &mut || false,
-        ))
+        )?)
     }
 
     /// Asks `should_cancel` before each chunk or token and, with an MTP head, before a chunk's
@@ -506,7 +503,7 @@ impl MetalQwen35State {
         token_ids: &[u32],
         all_positions: bool,
         should_cancel: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<f32>> {
+    ) -> CommandResult<Option<Vec<f32>>> {
         // Start of a fresh prompt pass: drop any hidden states captured by a
         // previous prefill so `mtp_prefill` never pairs this prompt's tokens
         // with a stale prior prompt's hidden states (#1340).
@@ -523,28 +520,28 @@ impl MetalQwen35State {
             );
         }
         if n == 0 {
-            return Some(if all_positions {
+            return Ok(Some(if all_positions {
                 vec![]
             } else {
                 vec![0.0; vocab]
-            });
+            }));
         }
         if n == 1 {
             if should_cancel() {
-                return None;
+                return Ok(None);
             }
-            return Some(self.forward_step(token_ids[0], 0));
+            return self.try_forward_step(token_ids[0], 0).map(Some);
         }
         if self.lora.is_some() && self.engine.has_moe_layer {
             // The batched schedulers have no MoE schedule; per-token steps do.
             let mut last_logits = Vec::new();
             for (pos, &id) in token_ids.iter().enumerate() {
                 if should_cancel() {
-                    return None;
+                    return Ok(None);
                 }
-                last_logits = self.forward_step(id, pos);
+                last_logits = self.try_forward_step(id, pos)?;
             }
-            return Some(last_logits);
+            return Ok(Some(last_logits));
         }
         assert!(
             n <= self.session.kv_cache.max_cache_len,
@@ -555,7 +552,7 @@ impl MetalQwen35State {
         let max_prefill = self.session.max_prefill;
         if n <= max_prefill {
             if should_cancel() {
-                return None;
+                return Ok(None);
             }
             // Only/last chunk — its logits are always the caller's answer.
             return self.forward_prefill_batched_chunk_with_cancel(
@@ -576,42 +573,50 @@ impl MetalQwen35State {
             let mut start_pos = 0usize;
             for chunk in token_ids.chunks(max_prefill) {
                 if should_cancel() {
-                    return None;
+                    return Ok(None);
                 }
                 // Perplexity needs every chunk's per-position logits.
-                all_logits.extend(self.forward_prefill_batched_chunk_with_cancel(
+                let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                     chunk,
                     start_pos,
                     true,
                     true,
                     false,
                     should_cancel,
-                )?);
+                )?
+                else {
+                    return Ok(None);
+                };
+                all_logits.extend(logits);
                 start_pos += chunk.len();
             }
-            Some(all_logits)
+            Ok(Some(all_logits))
         } else {
             let mut last_logits = Vec::new();
             let mut start_pos = 0usize;
             for chunk in token_ids.chunks(max_prefill) {
                 if should_cancel() {
-                    return None;
+                    return Ok(None);
                 }
                 // Only the LAST chunk's tail (RMSNorm+lm_head+MTP+top-k) is ever kept —
                 // intermediate chunks still commit their layer work and advance
                 // set_position, they just skip the terminal tail (Experiment B).
                 let is_last = start_pos + chunk.len() == n;
-                last_logits = self.forward_prefill_batched_chunk_with_cancel(
+                let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                     chunk,
                     start_pos,
                     false,
                     is_last,
                     false,
                     should_cancel,
-                )?;
+                )?
+                else {
+                    return Ok(None);
+                };
+                last_logits = logits;
                 start_pos += chunk.len();
             }
-            Some(last_logits)
+            Ok(Some(last_logits))
         }
     }
 
@@ -750,75 +755,55 @@ impl MetalQwen35State {
         );
     }
 
-    pub(super) fn encode_gdn_prefill_before_recurrence(
+    pub(super) fn encode_gdn_inputs(
         &self,
         enc: &ComputeCommandEncoderRef,
         compact_idx: usize,
-        layer_idx: usize,
-        cfg: &Qwen35Config,
+        lora_layer: Option<usize>,
         m: u32,
     ) {
+        let cfg = &self.engine.config;
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
             unreachable!()
         };
+        let a = &self.session.activations;
+        let k = cfg.hidden_size as u32;
         self.dispatch_copy_and_rms_norm_batch(
             enc,
-            &self.session.activations.hidden,
-            &self.session.activations.residual,
+            &a.hidden,
+            &a.residual,
             &common_w.input_layernorm,
-            cfg.hidden_size as u32,
+            k,
             m,
             cfg.rms_norm_eps,
         );
-        self.dispatch_gemm(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            &gdn_w.in_proj_qkv,
-            &self.session.activations.gdn_qkv,
-            0,
-            m,
-            cfg.linear_qkv_dim() as u32,
-            cfg.hidden_size as u32,
-        );
-        self.dispatch_lora_rows_if_active(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            cfg.hidden_size as u32,
-            &self.session.activations.gdn_qkv,
-            0,
-            cfg.linear_qkv_dim() as u32,
-            m,
-            layer_idx,
-            "in_proj_qkv",
-        );
-        self.dispatch_gemm(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            &gdn_w.in_proj_z,
-            &self.session.activations.gdn_z,
-            0,
-            m,
-            cfg.linear_output_dim() as u32,
-            cfg.hidden_size as u32,
-        );
-        // The recurrence reads and then overwrites gdn_z, so the in_proj_z delta must
-        // be in place before it runs.
-        self.dispatch_lora_rows_if_active(
-            enc,
-            &self.session.activations.hidden,
-            0,
-            cfg.hidden_size as u32,
-            &self.session.activations.gdn_z,
-            0,
-            cfg.linear_output_dim() as u32,
-            m,
-            layer_idx,
-            "in_proj_z",
-        );
+        let views =
+            self.engine.quant_format == QuantFormat::Q8_0 && gdn_w.in_proj_z.payload_offset != 0;
+        for (weight, y, n, module) in [
+            (
+                &gdn_w.in_proj_qkv,
+                &a.gdn_qkv,
+                cfg.linear_qkv_dim() as u32,
+                "in_proj_qkv",
+            ),
+            (
+                &gdn_w.in_proj_z,
+                &a.gdn_z,
+                cfg.linear_output_dim() as u32,
+                "in_proj_z",
+            ),
+        ] {
+            if views {
+                self.dispatch_gemm_at(enc, &a.hidden, 0, weight, 0, y, 0, m, n, k);
+            } else {
+                self.dispatch_gemm(enc, &a.hidden, 0, weight, y, 0, m, n, k);
+            }
+            // Only prefill applies adapters here, before recurrence overwrites Z.
+            if let Some(layer) = lora_layer {
+                self.dispatch_lora_rows_if_active(enc, &a.hidden, 0, k, y, 0, n, m, layer, module);
+            }
+        }
     }
 
     pub(super) fn encode_gdn_prefill_recurrence(
@@ -829,6 +814,7 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         n: usize,
         chunked_enabled: bool,
+        capture: Option<&super::prefix_cache::capture::Capture<'_>>,
     ) {
         let MetalLayerAttnWeights::Linear(gdn_w) = &self.engine.layer_weights[compact_idx].0 else {
             unreachable!()
@@ -838,7 +824,7 @@ impl MetalQwen35State {
         } else {
             None
         };
-        if let Some(params) = chunk_params {
+        if let Some((params, sc)) = chunk_params.zip(self.session.activations.gdn_chunk.as_ref()) {
             let weights = GdnChunkedWeights {
                 conv1d_weight: &gdn_w.conv1d_weight,
                 in_proj_b: &gdn_w.in_proj_b,
@@ -847,7 +833,7 @@ impl MetalQwen35State {
                 dt_bias: &gdn_w.dt_bias,
                 norm_weight: &gdn_w.norm_weight,
             };
-            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, params);
+            self.dispatch_gdn_chunked_prefill_layer(enc, linear_idx, weights, sc, params, capture);
             return;
         }
 
@@ -929,14 +915,15 @@ impl MetalQwen35State {
         }
     }
 
-    pub(super) fn encode_gdn_prefill_after_recurrence(
+    pub(super) fn encode_gdn_prefill_after_recurrence<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         cfg: &Qwen35Config,
         m: u32,
-    ) {
+        #[cfg(feature = "bench-internals")] spans: Option<&mut groups::Chunk<'a>>,
+    ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let (attn_w, common_w) = &self.engine.layer_weights[compact_idx];
         let MetalLayerAttnWeights::Linear(gdn_w) = attn_w else {
             unreachable!()
@@ -966,6 +953,8 @@ impl MetalQwen35State {
             layer_idx,
             "out_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = spans.map_or(Ok(enc), |s| s.split(enc, groups::Group::GdnOut))?;
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -974,12 +963,13 @@ impl MetalQwen35State {
             layer_idx,
             m,
         );
+        Ok(enc)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn encode_full_attention_prefill_layer(
+    pub(super) fn encode_full_attention_prefill_layer<'a>(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: &'a ComputeCommandEncoderRef,
         compact_idx: usize,
         layer_idx: usize,
         full_idx: usize,
@@ -987,7 +977,9 @@ impl MetalQwen35State {
         n: usize,
         m: u32,
         start_pos: usize,
-    ) {
+        checkpoint_rows: Option<u32>,
+        #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
+    ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let hidden = cfg.hidden_size;
         let kv_dim = cfg.full_kv_dim();
         let q_dim = cfg.full_q_dim();
@@ -1081,6 +1073,10 @@ impl MetalQwen35State {
             "v_proj",
         );
 
+        #[cfg(feature = "bench-internals")]
+        let enc = spans
+            .as_deref_mut()
+            .map_or(Ok(enc), |s| s.split(enc, groups::Group::AttentionIn))?;
         let base_pos = start_pos as u32;
         let nqh = num_q_heads as u32;
         let nkh = num_kv_heads as u32;
@@ -1141,6 +1137,8 @@ impl MetalQwen35State {
                 &self.session.kv_cache.v_bufs[full_idx],
                 base_pos,
                 m,
+                checkpoint_rows,
+                compact_idx + 1 == self.engine.layer_weights.len(),
                 hd,
                 nqh,
                 nkh,
@@ -1178,6 +1176,10 @@ impl MetalQwen35State {
         }
 
         self.dispatch_sigmoid_gate(enc, m * q_dim as u32);
+        #[cfg(feature = "bench-internals")]
+        let enc = spans
+            .as_deref_mut()
+            .map_or(Ok(enc), |s| s.split(enc, groups::Group::Attention))?;
         self.dispatch_gemm(
             enc,
             &self.session.activations.attn_out,
@@ -1203,6 +1205,8 @@ impl MetalQwen35State {
             layer_idx,
             "o_proj",
         );
+        #[cfg(feature = "bench-internals")]
+        let enc = spans.map_or(Ok(enc), |s| s.split(enc, groups::Group::AttentionOut))?;
         self.encode_prefill_dense_mlp(
             enc,
             common_w,
@@ -1211,13 +1215,21 @@ impl MetalQwen35State {
             layer_idx,
             m,
         );
+        Ok(enc)
     }
+}
 
+#[cfg(feature = "bench-internals")]
+pub(super) mod groups;
+
+impl MetalQwen35State {
     // -----------------------------------------------------------------------
     // GDN chunked-scan helpers (default ON; LATTICE_GDN_CHUNKED=0 opts out)
     // -----------------------------------------------------------------------
 
-    pub(super) fn supports_gdn_chunked_prefill(cfg: &Qwen35Config) -> bool {
+    /// Whether the chunked GDN scan supports this model's projection and convolution geometry.
+    #[doc(hidden)]
+    pub fn supports_gdn_chunked_prefill(cfg: &Qwen35Config) -> bool {
         cfg.hidden_size == 1024
             && cfg.linear_num_key_heads == 16
             && cfg.linear_num_value_heads() == 16

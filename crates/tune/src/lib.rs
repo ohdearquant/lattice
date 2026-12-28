@@ -18,6 +18,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(test)]
+mod checked_edit;
 pub mod data;
 pub mod distill;
 pub mod error;

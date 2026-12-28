@@ -51,6 +51,12 @@ pub(super) const CONSTRUCTION_EXEMPTIONS: &[ConstructionExemption] = &[
     },
     ConstructionExemption {
         package: "../serve",
+        site: "example:bench_systemone_evidence:examples/bench_systemone_evidence.rs=>examples/bench_systemone_evidence.rs::run_metal::MetalQwen35State::from_staged_model()#1",
+        recorded_position: "examples/bench_systemone_evidence.rs:90:51",
+        reason: "run_metal constructs the state inside the worker loader closure; the shared lock is acquired on the worker thread before construction by bench_support::spawn_with_measurement_lock, so no caller-side lexical binding encloses this site",
+    },
+    ConstructionExemption {
+        package: "../serve",
         site: "example:bench_systemone_metal:examples/bench_systemone_metal.rs=>examples/bench_systemone_metal.rs::run_metal::MetalQwen35State::new()#1",
         recorded_position: "examples/bench_systemone_metal.rs:287:51",
         reason: "run_metal constructs the state inside the worker loader closure; the shared lock is acquired on the worker thread before construction by bench_support::spawn_with_measurement_lock, so no caller-side lexical binding encloses this site",
@@ -70,37 +76,37 @@ pub(super) const CONSTRUCTION_EXEMPTIONS: &[ConstructionExemption] = &[
     ConstructionExemption {
         package: ".",
         site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/bin/chat_metal.rs:474:39",
+        recorded_position: "src/bin/chat_metal.rs:519:35",
         reason: "run Q4 initialization belongs to a long-running interactive process outside the bounded measurement-harness contract",
     },
     ConstructionExemption {
         package: ".",
-        site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::new()#1",
-        recorded_position: "src/bin/chat_metal.rs:499:39",
+        site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::from_staged_model()#1",
+        recorded_position: "src/bin/chat_metal.rs:533:39",
         reason: "run safetensors initialization belongs to a long-running interactive process outside the bounded measurement-harness contract",
     },
     ConstructionExemption {
         package: "../serve",
         site: "bin:lattice:src/bin/lattice/main.rs=>src/bin/lattice/chat.rs::MetalChatBackend::load::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/bin/lattice/chat.rs:53:81",
+        recorded_position: "src/bin/lattice/chat.rs:57:81",
         reason: "MetalChatBackend::load belongs to an interactive or one-shot product process outside the measurement-harness contract",
     },
     ConstructionExemption {
         package: "../serve",
         site: "bin:lattice:src/bin/lattice/main.rs=>src/serving_provider/providers/qwen/lattice_worker.rs::open::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/serving_provider/providers/qwen/lattice_worker.rs:64:47",
+        recorded_position: "src/serving_provider/providers/qwen/lattice_worker.rs:56:47",
         reason: "the Qwen lattice worker initializes a long-running server worker outside the bounded measurement-harness contract",
     },
     ConstructionExemption {
         package: "../serve",
         site: "bin:lattice_serve:src/bin/lattice_serve/main.rs=>src/serving_provider/providers/qwen/worker.rs::load_model::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/serving_provider/providers/qwen/worker.rs:48:43",
+        recorded_position: "src/serving_provider/providers/qwen/worker.rs:49:43",
         reason: "load_model Q4 initialization belongs to a long-running server outside the bounded measurement-harness contract",
     },
     ConstructionExemption {
         package: "../serve",
-        site: "bin:lattice_serve:src/bin/lattice_serve/main.rs=>src/serving_provider/providers/qwen/worker.rs::load_model::MetalQwen35State::new()#1",
-        recorded_position: "src/serving_provider/providers/qwen/worker.rs:65:43",
+        site: "bin:lattice_serve:src/bin/lattice_serve/main.rs=>src/serving_provider/providers/qwen/worker.rs::load_model::MetalQwen35State::from_staged_model()#1",
+        recorded_position: "src/serving_provider/providers/qwen/worker.rs:66:43",
         reason: "load_model safetensors initialization belongs to a long-running server outside the bounded measurement-harness contract",
     },
 ];

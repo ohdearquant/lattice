@@ -6,8 +6,7 @@ use super::super::q4_embed_lookup::Q4Embedding;
 
 /// Where `embed_tokens` rows come from for the CPU embedding lookup.
 pub(crate) enum EmbeddingTable {
-    /// f16 rows in a shared Metal buffer: the safetensors upload and every
-    /// Q8_0 build. GPU logits on a Q8_0 build read the Q8_0 table instead.
+    /// F16 rows for CPU lookups. GPU logits read a separate quantized table.
     F16(F16Embedding),
     /// Q4 blocks in a read-only mapping of the checkpoint's own file,
     /// decoded per row. GPU logits for a Q4 checkpoint read a separate
@@ -15,9 +14,14 @@ pub(crate) enum EmbeddingTable {
     Q4(Q4Embedding),
 }
 
-/// Checked geometry for the shared f16 embedding buffer.
+enum F16Rows {
+    Shared(Buffer),
+    Owned(Vec<u16>),
+}
+
+/// Checked geometry for the f16 lookup.
 pub(crate) struct F16Embedding {
-    buffer: Buffer,
+    data: F16Rows,
     rows: usize,
     cols: usize,
 }
@@ -25,14 +29,37 @@ pub(crate) struct F16Embedding {
 impl EmbeddingTable {
     /// Bind the dimensions of an f16 embedding buffer.
     pub(crate) fn f16(buffer: Buffer, rows: usize, cols: usize) -> Result<Self, String> {
+        Self::bind(F16Rows::Shared(buffer), rows, cols)
+    }
+
+    pub(super) fn owned_f16(words: Vec<u16>, rows: usize, cols: usize) -> Result<Self, String> {
+        Self::bind(F16Rows::Owned(words), rows, cols)
+    }
+
+    #[cfg(test)]
+    pub(super) fn owned_words(&self) -> Option<&Vec<u16>> {
+        match self {
+            Self::F16(F16Embedding {
+                data: F16Rows::Owned(words),
+                ..
+            }) => Some(words),
+            _ => None,
+        }
+    }
+
+    fn bind(data: F16Rows, rows: usize, cols: usize) -> Result<Self, String> {
+        let len = match &data {
+            F16Rows::Shared(buffer) => buffer.length(),
+            F16Rows::Owned(words) => std::mem::size_of_val(words.as_slice()) as u64,
+        };
         let bytes = rows
             .checked_mul(cols)
             .and_then(|elements| elements.checked_mul(std::mem::size_of::<u16>()))
             .ok_or_else(|| "f16 embedding geometry overflows usize".to_string())?;
-        if rows == 0 || cols == 0 || u64::try_from(bytes).ok() != Some(buffer.length()) {
+        if rows == 0 || cols == 0 || u64::try_from(bytes).ok() != Some(len) {
             return Err("f16 embedding dimensions do not match the buffer length".to_string());
         }
-        Ok(Self::F16(F16Embedding { buffer, rows, cols }))
+        Ok(Self::F16(F16Embedding { data, rows, cols }))
     }
 
     /// Write row `id` as f32 values to `dst`.
@@ -44,7 +71,7 @@ impl EmbeddingTable {
     ///
     /// # Safety
     ///
-    /// The f16 buffer must hold initialized, CPU-readable shared storage.
+    /// A Metal buffer must hold initialized, CPU-readable shared storage.
     /// No CPU or GPU writer may access the source while it is read, and
     /// `dst` must not overlap the embedding storage.
     pub(crate) unsafe fn write_row(&self, id: usize, dst: &mut [f32]) {
@@ -59,11 +86,21 @@ impl EmbeddingTable {
         assert_eq!(dst.len(), cols, "embedding destination width mismatch");
         match self {
             Self::F16(embedding) => {
+                let buffer = match &embedding.data {
+                    F16Rows::Shared(buffer) => buffer,
+                    F16Rows::Owned(words) => {
+                        for (value, &bits) in dst.iter_mut().zip(&words[id * cols..(id + 1) * cols])
+                        {
+                            *value = lattice_weights::half_bits::f16_bits_to_f32(bits);
+                        }
+                        return;
+                    }
+                };
                 // SAFETY: construction checked the full geometry against the buffer;
                 // id and dst bounds are checked above. The caller guarantees readable,
                 // initialized storage with no concurrent writes or destination overlap.
                 unsafe {
-                    let src = (embedding.buffer.contents() as *const u16).add(id * cols);
+                    let src = (buffer.contents() as *const u16).add(id * cols);
                     for (i, value) in dst.iter_mut().enumerate() {
                         *value = lattice_weights::half_bits::f16_bits_to_f32(*src.add(i));
                     }
@@ -102,11 +139,14 @@ mod tests {
             (8, 0, "do not match"),
             (usize::MAX, 2, "overflows"),
         ] {
+            let Err(host_error) = EmbeddingTable::owned_f16(vec![0; 8], rows, cols) else {
+                panic!("bad host geometry");
+            };
             let Err(err) = EmbeddingTable::f16(f16_buffer(&device, &[0; 8]), rows, cols) else {
                 panic!("[{rows}, {cols}] must not bind an 8-element buffer");
             };
             assert!(
-                err.contains(expected),
+                host_error == err && err.contains(expected),
                 "[{rows}, {cols}]: unexpected error: {err}"
             );
         }
@@ -119,13 +159,22 @@ mod tests {
         let _gpu_guard = gpu_test_lock();
         let device = Device::system_default().expect("Metal device");
         let bits: [u16; 6] = [0x3c00, 0x4000, 0xbc00, 0x3800, 0x0000, 0x7bff];
-        let table = EmbeddingTable::f16(f16_buffer(&device, &bits), 3, 2).expect("bind table");
+        check_rows(EmbeddingTable::f16(f16_buffer(&device, &bits), 3, 2).expect("bind table"));
+        check_rows(EmbeddingTable::owned_f16(bits.to_vec(), 3, 2).unwrap());
+    }
 
+    fn check_rows(table: EmbeddingTable) {
         let mut row = [0.0f32; 2];
-        // SAFETY: the buffer was initialized from `bits`, nothing writes it, and
-        // `row` is a separate stack array.
-        unsafe { table.write_row(1, &mut row) };
-        assert_eq!(row, [-1.0, 0.5]);
+        for (id, expected) in [
+            (1, [-1.0, 0.5]),
+            (0, [1.0, 2.0]),
+            (2, [0.0, 65504.0]),
+            (1, [-1.0, 0.5]),
+        ] {
+            // SAFETY: both tables are initialized and immutable, and row is disjoint.
+            unsafe { table.write_row(id, &mut row) };
+            assert_eq!(row, expected);
+        }
 
         for (id, len, expected) in [
             (3, 2, "embedding row 3 is out of range for 3 rows"),

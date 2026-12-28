@@ -28,6 +28,41 @@ async fn result(service: &NativeEmbeddingService) -> IdentifiedEmbeddings {
 }
 
 #[tokio::test]
+async fn ordered_l2_separates_qwen_identities_and_persistent_cache_names() {
+    #[cfg(target_os = "macos")]
+    let _guard = lattice_metal_runtime::measurement::gpu_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    checkpoint(dir.path(), false);
+    let fresh = || {
+        service(dir.path(), IdentityMode::Full)
+            .without_saved_embeddings()
+            .unwrap()
+    };
+    let ordinary = result(&fresh()).await;
+    let ordered = fresh().load_with_ordered_l2().await.unwrap();
+    let changed = result(&ordered).await;
+    assert!(matches!(
+        ordinary.identity,
+        EmbeddingSpaceIdentity::Known(_)
+    ));
+    assert!(matches!(changed.identity, EmbeddingSpaceIdentity::Known(_)));
+    assert!(!ordinary.identity.known_match(&changed.identity));
+    let LoadedModel::Qwen { model, .. } = ordered.ensure_model().await.unwrap() else {
+        panic!("Qwen load arm required")
+    };
+    let name = EmbeddingModel::Qwen3Embedding0_6B;
+    let cache_name = |policy| super::super::qwen_cache_name(name, policy);
+    assert_eq!(
+        cache_name(lattice_arch::encoder::Normalization::L2),
+        name.to_string()
+    );
+    assert_eq!(
+        cache_name(model.normalization()),
+        format!("{name}_l2-ordered-f64-v1-after-prefix-dimension")
+    );
+}
+
+#[tokio::test]
 async fn qwen_index_mapping_and_copy_bind_identified_vectors() {
     #[cfg(target_os = "macos")]
     let _guard = lattice_metal_runtime::measurement::gpu_test_lock();

@@ -126,6 +126,27 @@ fn accepts_finite_q8_source_and_quantized_payload() {
 }
 
 #[test]
+fn decoder_counts_distinguish_input_from_output() {
+    let validator = || DecodedTensorValidator::safetensors("model", "q", &[3], "BF16", 3).unwrap();
+    let mut input = validator();
+    input.observe_finite();
+    input.observe_finite();
+    for (result, expected) in [
+        (input.finish(), "observed 2"),
+        (validator().finish_count(2), "produced 2"),
+        (validator().finish_count(4), "produced 4"),
+    ] {
+        let InferenceError::InvalidSafetensors(message) = result.unwrap_err() else {
+            panic!("expected InvalidSafetensors");
+        };
+        assert_eq!(
+            message,
+            format!("model: tensor q (BF16) decoder {expected} elements, expected 3 for shape [3]")
+        );
+    }
+}
+
+#[test]
 fn rejects_element_count_mismatch() {
     let values = [1.0f32, 2.0, 3.0];
     // Shape says 4 elements, payload only has 3.

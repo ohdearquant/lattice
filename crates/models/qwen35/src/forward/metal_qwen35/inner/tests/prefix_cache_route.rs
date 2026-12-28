@@ -213,6 +213,7 @@ pub(super) fn patterned_model() -> (Qwen35Config, ModelWeights) {
                 full.v_proj = projection(full.v_proj.len(), next_seed(), hidden, 1.0).into();
                 full.o_proj = projection(full.o_proj.len(), next_seed(), q_dim, 0.7).into();
             }
+            AttentionWeights::LinearMapped(_) => unreachable!("the fixture owns its weights"),
         }
         if let FeedForwardWeights::Dense(ffn) = &mut common.ffn {
             let intermediate = cfg.intermediate_size;
@@ -645,6 +646,59 @@ const CUTS: [Cut; 9] = [
     Cut::RefuseFromDelivery(3),
     Cut::CancelAfterFirstDelta,
 ];
+
+#[test]
+fn only_terminal_checkpoint_reads_dense_logits() {
+    let _guard = gpu_test_lock();
+    if !metal_device_present() {
+        return;
+    }
+    let f = plain_fixture();
+    let mut state = MetalQwen35State::new(&f.weights, &f.cfg, 64).unwrap();
+    state.path_proof_enabled = true;
+    let mut run = |terminal| {
+        state.reset_state();
+        state.reset_path_proof_counters();
+        let head = state
+            .forward_prefill_to_checkpoint(&[3, 1, 2], 0, terminal)
+            .unwrap();
+        assert_eq!(state.session.position(), 3);
+        assert_eq!(head.len(), if terminal { f.cfg.vocab_size } else { 0 });
+        let kv = live_kv_rows(&state, 3)
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>();
+        let gdn = snapshot_gdn_bytes(&state);
+        let tail = state.forward_prefill_from(&[5, 7], 3, false).unwrap();
+        assert_eq!(
+            state
+                .logit_readback_path_proof_snapshot()
+                .prefill_full_vocab,
+            if terminal { 2 } else { 1 }
+        );
+        (
+            kv,
+            gdn,
+            tail.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        )
+    };
+    let expected = run(true);
+    assert_eq!(run(false), expected);
+    state.reset_state();
+    assert!(
+        state
+            .forward_prefill_to_checkpoint(&[0, u32::MAX], 0, false)
+            .is_err()
+    );
+    assert_eq!(state.session.position(), 0);
+    assert_eq!(
+        state
+            .forward_prefill_to_checkpoint(&[3], 0, false)
+            .unwrap()
+            .len(),
+        f.cfg.vocab_size
+    );
+}
 
 #[test]
 fn prefix_cache_entry_runs_through_driver() {

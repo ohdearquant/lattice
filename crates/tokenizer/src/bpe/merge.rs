@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
 pub(crate) type Ranks = HashMap<String, HashMap<String, usize>>;
@@ -12,148 +12,156 @@ pub(crate) fn build_ranks(merges: Vec<(String, String)>) -> Ranks {
     ranks
 }
 
-#[derive(Debug, Clone)]
 struct Node {
-    token: String,
-    prev: Option<usize>,
-    next: Option<usize>,
-    alive: bool,
-    version: u64,
+    start: usize,
+    prev: usize,
+    next: usize,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct Candidate {
-    rank: usize,
-    left: usize,
-    right: usize,
-    left_version: u64,
-    right_version: u64,
-}
-
-impl Ord for Candidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .rank
-            .cmp(&self.rank)
-            .then_with(|| other.left.cmp(&self.left))
-            .then_with(|| other.right.cmp(&self.right))
+impl Node {
+    fn at(start: usize, index: usize) -> Self {
+        Self {
+            start,
+            prev: index.saturating_sub(1),
+            next: index + 1,
+        }
     }
 }
 
-impl PartialOrd for Candidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn push_candidate(ranks: &Ranks, nodes: &[Node], heap: &mut BinaryHeap<Candidate>, left: usize) {
-    let Some(right) = nodes[left].next else {
-        return;
-    };
-    if !nodes[left].alive || !nodes[right].alive {
-        return;
-    }
-    let Some(rank) = ranks
-        .get(nodes[left].token.as_str())
-        .and_then(|inner| inner.get(nodes[right].token.as_str()))
-        .copied()
-    else {
-        return;
-    };
-    heap.push(Candidate {
-        rank,
-        left,
-        right,
-        left_version: nodes[left].version,
-        right_version: nodes[right].version,
-    });
+fn pair_rank(ranks: &Ranks, combined: &str, split: usize) -> Option<usize> {
+    let (left, right) = combined.split_at(split);
+    ranks.get(left)?.get(right).copied()
 }
 
 pub(crate) fn apply(ranks: &Ranks, symbols: impl IntoIterator<Item = String>) -> Vec<String> {
-    let nodes = symbols
-        .into_iter()
-        .enumerate()
-        .map(|(idx, token)| Node {
-            token,
-            prev: idx.checked_sub(1),
-            next: None,
-            alive: true,
-            version: 0,
-        })
-        .collect();
-    merge_nodes(ranks, nodes)
+    // Gemma byte fallbacks such as <0xA9> are indivisible symbols.
+    let symbols = symbols.into_iter();
+    let count = symbols.size_hint().0;
+    let mut text = String::with_capacity(count);
+    let mut nodes = Vec::with_capacity(count + 1);
+    for symbol in symbols {
+        nodes.push(Node::at(text.len(), nodes.len()));
+        text.push_str(&symbol);
+    }
+    merge_nodes(&text, nodes, |s, at| pair_rank(ranks, s, at))
+        .map(str::to_owned)
+        .collect()
 }
 
-fn merge_nodes(ranks: &Ranks, mut nodes: Vec<Node>) -> Vec<String> {
-    if nodes.is_empty() {
-        return Vec::new();
+pub(super) fn encoded<'a>(
+    text: &'a str,
+    pairs: Option<&'a Ranks>,
+    vocab: &'a HashMap<String, u32>,
+) -> impl Iterator<Item = &'a str> {
+    // Each scalar in the byte alphabet stands for one input byte.
+    let mut nodes = Vec::with_capacity(text.len() + 1);
+    for (start, _) in text.char_indices() {
+        nodes.push(Node::at(start, nodes.len()));
     }
-    for idx in 0..nodes.len().saturating_sub(1) {
-        nodes[idx].next = Some(idx + 1);
-    }
+    merge_nodes(text, nodes, move |s, at| match pairs {
+        Some(ranks) => pair_rank(ranks, s, at),
+        None => vocab.get(s).map(|&id| id as usize),
+    })
+}
 
+fn merge_nodes(
+    text: &str,
+    mut nodes: Vec<Node>,
+    rank: impl Fn(&str, usize) -> Option<usize>,
+) -> impl Iterator<Item = &str> {
+    let end = nodes.len();
+    nodes.push(Node::at(text.len(), end));
+    let queue = |heap: &mut BinaryHeap<_>, nodes: &[Node], left: usize| {
+        let right = nodes[left].next;
+        if right == end {
+            return;
+        }
+        let after = nodes[right].next;
+        let start = nodes[left].start;
+        let token = &text[start..nodes[after].start];
+        if let Some(r) = rank(token, nodes[right].start - start) {
+            heap.push(Reverse((r, left, right, after)));
+        }
+    };
     let mut heap = BinaryHeap::new();
-    for idx in 0..nodes.len().saturating_sub(1) {
-        push_candidate(ranks, &nodes, &mut heap, idx);
+    for left in 0..end {
+        queue(&mut heap, &nodes, left);
     }
-
-    while let Some(candidate) = heap.pop() {
-        if candidate.left >= nodes.len() || candidate.right >= nodes.len() {
+    while let Some(Reverse((_, left, right, after))) = heap.pop() {
+        // Starts never move. A dead node points to itself, and a live end
+        // only advances, so these two links identify both original spans.
+        if nodes[left].next != right || nodes[right].next != after {
             continue;
         }
-        let left = &nodes[candidate.left];
-        let right = &nodes[candidate.right];
-        if !left.alive
-            || !right.alive
-            || left.next != Some(candidate.right)
-            || left.version != candidate.left_version
-            || right.version != candidate.right_version
-        {
-            continue;
+        nodes[right].next = right;
+        nodes[left].next = after;
+        nodes[after].prev = left;
+        if left != 0 {
+            queue(&mut heap, &nodes, nodes[left].prev);
         }
-
-        let right_next = nodes[candidate.right].next;
-        let right_token = nodes[candidate.right].token.clone();
-        nodes[candidate.left].token.push_str(right_token.as_str());
-        nodes[candidate.left].version = nodes[candidate.left].version.wrapping_add(1);
-        nodes[candidate.left].next = right_next;
-
-        if let Some(next) = right_next {
-            nodes[next].prev = Some(candidate.left);
-            // Changing only prev leaves the queued (next, next.next) pair valid.
+        queue(&mut heap, &nodes, left);
+    }
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        if i == end {
+            return None;
         }
-
-        nodes[candidate.right].alive = false;
-        nodes[candidate.right].version = nodes[candidate.right].version.wrapping_add(1);
-
-        if let Some(prev) = nodes[candidate.left].prev {
-            push_candidate(ranks, &nodes, &mut heap, prev);
-        }
-        push_candidate(ranks, &nodes, &mut heap, candidate.left);
-    }
-
-    let mut first = 0usize;
-    while first < nodes.len() && !nodes[first].alive {
-        first += 1;
-    }
-    if first >= nodes.len() {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    let mut current = Some(first);
-    while let Some(idx) = current {
-        if nodes[idx].alive {
-            out.push(nodes[idx].token.clone());
-        }
-        current = nodes[idx].next;
-    }
-    out
+        let start = nodes[i].start;
+        i = nodes[i].next;
+        Some(&text[start..nodes[i].start])
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_matches_repeated_minimum_across_overlapping_candidates() {
+        let pairs = [
+            ("bb", "a"),
+            ("a", "a"),
+            ("b", "b"),
+            ("a", "b"),
+            ("aa", "b"),
+            ("a", "bb"),
+            ("a", "a"),
+        ];
+        let ranks = build_ranks(pairs.iter().map(|&(a, b)| (a.into(), b.into())).collect());
+        let vocab: HashMap<_, _> = ["bba", "aa", "bb", "ab", "aab", "abb"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, token)| (token.to_string(), i as u32))
+            .collect();
+        // Every binary word up to length eight, including the empty word.
+        for bits in 1..512_u32 {
+            let word: String = (0..bits.ilog2())
+                .rev()
+                .map(|i| if (bits >> i) & 1 == 0 { 'a' } else { 'b' })
+                .collect();
+            for explicit in [false, true] {
+                let mut expected: Vec<_> = word.chars().map(|c| c.to_string()).collect();
+                while let Some((_, i)) = expected
+                    .windows(2)
+                    .enumerate()
+                    .filter_map(|(i, w)| {
+                        let rank = if explicit {
+                            pairs.iter().position(|&(a, b)| w[0] == a && w[1] == b)?
+                        } else {
+                            *vocab.get(&w.concat())? as usize
+                        };
+                        Some((rank, i))
+                    })
+                    .min()
+                {
+                    let tail = expected.remove(i + 1);
+                    expected[i].push_str(&tail);
+                }
+                let actual = encoded(&word, explicit.then_some(&ranks), &vocab).collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{word} explicit={explicit}");
+            }
+        }
+    }
 
     #[test]
     fn merge_keeps_leftmost_ties_and_rechecks_only_changed_neighbors() {

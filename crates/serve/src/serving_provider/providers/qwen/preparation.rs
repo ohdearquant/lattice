@@ -237,6 +237,17 @@ impl QwenPreparation {
             Self::Worker { tokenizer, .. } => tokenizer,
         }
     }
+
+    fn restore_empty_reasoning(&self) -> bool {
+        match self {
+            Self::Cpu(_) => false,
+            #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+            Self::Worker {
+                restore_empty_reasoning,
+                ..
+            } => *restore_empty_reasoning,
+        }
+    }
 }
 
 impl RequestPreparation for QwenPreparation {
@@ -259,14 +270,7 @@ impl RequestPreparation for QwenPreparation {
     }
 
     fn messages_history(&self) -> Option<bool> {
-        Some(match self {
-            Self::Cpu(_) => false,
-            #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-            Self::Worker {
-                restore_empty_reasoning,
-                ..
-            } => *restore_empty_reasoning,
-        })
+        Some(self.restore_empty_reasoning())
     }
 
     fn prepare_lattice_with_thinking(
@@ -285,10 +289,11 @@ impl RequestPreparation for QwenPreparation {
                 .with_vision_support(vision)
                 .with_logprobs_support(false),
         };
-        prepare_chat_request_with_profile(
+        prepare_chat_with_history(
             req,
             defaults,
             profile,
+            self.restore_empty_reasoning(),
             |prompt| self.tokenize_len(prompt),
             || self.max_context(),
         )
@@ -436,23 +441,14 @@ pub(crate) fn prepare_chat_request(
     tokenize_len: impl FnOnce(&str) -> usize,
     max_context: impl FnOnce() -> usize,
 ) -> Result<(PreparedChatRequest, bool), ApiError> {
-    prepare_chat_request_with_profile(
+    prepare_chat_with_history(
         req,
         defaults,
         ServeProfile::lattice(model_id, max_tokens_cap).with_vision_support(vision_supported),
+        false,
         tokenize_len,
         max_context,
     )
-}
-
-fn prepare_chat_request_with_profile(
-    req: &ChatRequest,
-    defaults: GenerationDefaults,
-    profile: ServeProfile<'_>,
-    tokenize_len: impl FnOnce(&str) -> usize,
-    max_context: impl FnOnce() -> usize,
-) -> Result<(PreparedChatRequest, bool), ApiError> {
-    prepare_chat_with_history(req, defaults, profile, false, tokenize_len, max_context)
 }
 
 fn prepare_chat_with_history(
@@ -469,7 +465,8 @@ fn prepare_chat_with_history(
         profile,
         |messages, max_tokens, reasoning_budget, enable_thinking, total_cap| {
             refuse_reserved_characters(messages)?;
-            let prompt = if restore_empty_reasoning {
+            // The vision worker builds its own prompt without text history restoration.
+            let prompt = if restore_empty_reasoning && messages.iter().all(|m| m.image.is_none()) {
                 super::framed::render_framed_with_thinking_and_history(
                     messages
                         .iter()

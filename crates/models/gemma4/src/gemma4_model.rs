@@ -42,7 +42,7 @@ use lattice_compute::gemma_ops::{
 use lattice_compute::option_scoring::token_log_prob;
 use lattice_inference_core::InferenceError;
 use lattice_tokenizer::common::Tokenizer;
-use lattice_tokenizer::gemma_bpe::GemmaBpeTokenizer;
+use lattice_tokenizer::gemma_bpe::{GemmaBpeTokenizer, IncrementalByteFallbackDetokenizer};
 use lattice_weights::SafetensorsFile;
 use std::path::Path;
 #[cfg(test)]
@@ -177,71 +177,6 @@ pub struct Gemma4Model {
     /// would be a semver-major break. `generate_greedy`/`generate_greedy_with_probe` do not read
     /// this at all -- they remain the fixed-count diagnostic entry points that never check EOS.
     stop_token_ids: Vec<u32>,
-}
-
-/// UTF-8-boundary-safe streaming detokenizer for [`Gemma4Model::generate_streaming_via_driver`].
-/// `GemmaBpeTokenizer::decode` is stateless and re-walks its whole input on every call, so
-/// decoding one fresh id in isolation flushes every trailing `<0xXX>` byte-fallback run as
-/// incomplete (`U+FFFD` per byte) even when a later token would have completed it, garbling any
-/// multi-byte character split across byte-fallback tokens in both the stream and the final text.
-///
-/// The fix re-decodes the full `ids` list every call and holds back a trailing `U+FFFD` run until
-/// it resolves or generation ends -- O(n) per call / O(n^2) total, accepted for this **Unstable**
-/// path. Sound because an earlier run's flush is fixed once a later real token closes it, so the
-/// safe (non-`U+FFFD`-tail) prefix only grows and `emitted_len` can track it as a byte offset.
-struct IncrementalByteFallbackDetokenizer<'t> {
-    tokenizer: &'t GemmaBpeTokenizer,
-    /// Generated token ids seen so far, in order (excludes the prompt).
-    ids: Vec<u32>,
-    /// Byte offset of text already returned; always a valid `char` boundary of the current decode.
-    emitted_len: usize,
-}
-
-impl<'t> IncrementalByteFallbackDetokenizer<'t> {
-    fn new(tokenizer: &'t GemmaBpeTokenizer) -> Self {
-        Self {
-            tokenizer,
-            ids: Vec::new(),
-            emitted_len: 0,
-        }
-    }
-
-    /// Appends `next_id`, re-decodes the full id list, and returns only the newly safe suffix --
-    /// empty when `next_id` only extended a still-unresolved trailing byte-fallback run.
-    fn push(&mut self, next_id: u32) -> String {
-        self.ids.push(next_id);
-        let full = self.tokenizer.decode(&self.ids).unwrap_or_default();
-        let safe_len = safe_prefix_len(&full);
-        debug_assert!(
-            safe_len >= self.emitted_len,
-            "the safe (non-U+FFFD-tail) prefix can only grow as more ids are appended"
-        );
-        let delta = full[self.emitted_len..safe_len].to_string();
-        self.emitted_len = safe_len;
-        delta
-    }
-
-    /// End-of-generation flush: emits whatever is still held back, `U+FFFD` and all.
-    fn finish(&self) -> String {
-        let full = self.tokenizer.decode(&self.ids).unwrap_or_default();
-        full[self.emitted_len..].to_string()
-    }
-}
-
-/// Byte length of `full` after stripping a trailing run of `U+FFFD`. `U+FFFD` has exactly one
-/// source here: `flush_byte_fallback_run`'s error branch, one per byte of a fallback run that
-/// never assembled into valid UTF-8. Only a run at the tail is still open to more ids; an earlier
-/// run is already closed by a following real token and cannot change.
-fn safe_prefix_len(full: &str) -> usize {
-    let mut end = full.len();
-    for (byte_idx, ch) in full.char_indices().rev() {
-        if ch == '\u{FFFD}' {
-            end = byte_idx;
-        } else {
-            break;
-        }
-    }
-    end
 }
 
 impl Gemma4Model {
@@ -1135,12 +1070,9 @@ impl Gemma4Model {
     /// stop_reason: Some(StopReason::Interrupt)`, matching the Qwen CPU/Metal
     /// contract.
     ///
-    /// Deltas are UTF-8-boundary-safe: `IncrementalByteFallbackDetokenizer`
-    /// re-decodes the full generated-id list on every call and holds back a
-    /// trailing incomplete byte-fallback run (see that type's doc comment).
-    /// The concatenation of every streamed delta plus the `driver::run`
-    /// end-of-generation flush equals `Tokenizer::decode(&output.token_ids)`
-    /// -- the same text [`Self::generate`] returns for the same ids.
+    /// A later malformed byte invalidates an entire fallback run. Those bytes
+    /// are held until a text token or natural completion. Concatenating the
+    /// deltas, including that final flush, gives the batch decode on completion.
     pub fn generate_streaming_with_cancel<F, C>(
         &self,
         prompt_ids: &[u32],
@@ -1240,16 +1172,12 @@ impl Gemma4Model {
             true,
             &cancel,
             |_generated_len| {},
-            // See this method's own doc comment on `generate_streaming_with_cancel` and
-            // `IncrementalByteFallbackDetokenizer`'s own doc comment for why a stateful,
-            // full-re-decode-per-call detokenizer (not a per-token `decode` call) is required
-            // for a correct, UTF-8-boundary-safe stream.
             |next_id| detok_cell.borrow_mut().push(next_id),
             &mut text,
             &mut token_logprob_end_offsets,
             |delta, _next_id| on_token(delta),
             || {},
-            || detok_cell.borrow().finish(),
+            || detok_cell.borrow_mut().finish(),
         )?;
 
         Ok((
@@ -1983,41 +1911,33 @@ mod tests {
         );
     }
 
-    // These four byte-fallback ids -- 478, 382, 378, 366 (`<0xF0><0x90><0x8C><0x80>`), verified
-    // against the committed tokenizer fixture -- are the 4-byte UTF-8 encoding of U+10300; no
-    // proper prefix of them is valid UTF-8 alone. Reverting `push` to decode each id in isolation
-    // instead of re-decoding the accumulated `ids` list must fail the assertions below.
+    #[test]
+    fn adjacent_fallback_scalars_match_batch_decode_at_every_end() {
+        let model = tiny_zero_model();
+        let ids = [478, 382, 378, 366, 478, 382, 378, 366];
+        let tokenizer = &model.tokenizer;
+        assert_eq!(tokenizer.decode(&ids).unwrap(), "\u{10300}\u{10300}");
+        assert_eq!(tokenizer.decode(&ids[..5]).unwrap(), "\u{FFFD}".repeat(5));
+        for end in (0..=ids.len()).rev() {
+            let mut stream = IncrementalByteFallbackDetokenizer::new(tokenizer);
+            let mut text = String::new();
+            for &id in &ids[..end] {
+                text.push_str(&stream.push(id));
+            }
+            text.push_str(&stream.finish());
+            assert_eq!(text, tokenizer.decode(&ids[..end]).unwrap(), "end {end}");
+        }
+    }
+
     #[test]
     fn incremental_detokenizer_resolves_a_byte_fallback_run_split_across_tokens() {
         let model = tiny_zero_model();
         let mut detok = IncrementalByteFallbackDetokenizer::new(&model.tokenizer);
-
-        assert_eq!(
-            detok.push(478),
-            "",
-            "1/4 bytes of a 4-byte sequence must not resolve yet"
-        );
-        assert_eq!(detok.push(382), "", "2/4 bytes must still be held back");
-        assert_eq!(detok.push(378), "", "3/4 bytes must still be held back");
-        assert_eq!(
-            detok.push(366),
-            "\u{10300}",
-            "the 4th byte completes the sequence: the delta must be the resolved \
-             character, not four individually-flushed U+FFFD replacement characters"
-        );
-        assert_eq!(
-            detok.finish(),
-            "",
-            "nothing left to flush once the sequence resolved"
-        );
-
-        // Cross-check: streamed text must equal the non-streaming path's full-batch decode
-        // of the same ids.
-        let ids = [478u32, 382, 378, 366];
-        assert_eq!(
-            model.tokenizer.decode(&ids).unwrap_or_default(),
-            "\u{10300}"
-        );
+        for id in [478, 382, 378, 366] {
+            assert_eq!(detok.push(id), "");
+        }
+        assert_eq!(detok.finish(), "\u{10300}");
+        assert_eq!(detok.finish(), "");
     }
 
     /// A run that never completes must flush at `finish()` exactly as a full-batch decode

@@ -21,6 +21,7 @@ rust_inventory_limitation = "does not discover Rust tests, except the one tracke
 confirmed_outside_rust_inventory = [
     "crates/embed/examples/identity_load_time.rs",
     "crates/metal-runtime/tests/tensorops_gemm_timing.rs",
+    "crates/models/qwen35/examples/bench_rerank.rs",
     "crates/tune/tests/bench_backward_737.rs",
 ]
 
@@ -77,6 +78,7 @@ reason = "Rust examples whose basenames match bench*.rs are outside this local s
 paths = [
     "crates/inference/examples/bench_bf16_projection_shapes.rs",
     "crates/inference/examples/bench_concurrent.rs",
+    "crates/inference/examples/bench_decode_partition_sweep.rs",
     "crates/inference/examples/bench_decode_streaming.rs",
     "crates/inference/examples/bench_dispatch.rs",
     "crates/inference/examples/bench_dispatch2.rs",
@@ -89,18 +91,24 @@ paths = [
     "crates/inference/examples/bench_gdn_state.rs",
     "crates/inference/examples/bench_gemm_shapes.rs",
     "crates/inference/examples/bench_gpu.rs",
+    "crates/inference/examples/bench_long_context_first_text.rs",
     "crates/inference/examples/bench_metal.rs",
     "crates/inference/examples/bench_metal_forward_allocation.rs",
     "crates/inference/examples/bench_mps_gemm.rs",
     "crates/inference/examples/bench_persistent_state.rs",
+    "crates/inference/examples/bench_prefill_attention.rs",
     "crates/inference/examples/bench_profile.rs",
+    "crates/inference/examples/bench_prompt_checkpoints.rs",
     "crates/inference/examples/bench_pruning.rs",
     "crates/inference/examples/bench_q4_prefill.rs",
     "crates/inference/examples/bench_q8_prefill.rs",
     "crates/inference/examples/bench_quality.rs",
     "crates/inference/examples/bench_qwen35_image_embed_paths.rs",
+    "crates/serve/examples/bench_decider_pair.rs",
     "crates/serve/examples/bench_serve_http.rs",
     "crates/serve/examples/bench_serve_prepare.rs",
+    "crates/serve/examples/bench_systemone_cpu_memory.rs",
+    "crates/serve/examples/bench_systemone_evidence.rs",
     "crates/serve/examples/bench_systemone_metal.rs",
     "crates/serve/examples/bench_systemone_scoring.rs",
     "crates/inference/examples/bench_simdgroup.rs",
@@ -246,6 +254,10 @@ reason = "Golden/correctness dump utility, not a timed benchmark."
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/moe_admission_sim.rs"
 reason = "Admission simulation utility, not a Metal measurement harness."
+
+[[non_measurement_surface]]
+path = "crates/serve/src/bin/moe_admission_sim/history.rs"
+reason = "Module of the admission simulator: counts the attention history groups that recorded selections would miss at each window size. No timing, no Criterion, no Metal dispatch."
 
 [[non_measurement_surface]]
 path = "crates/serve/src/bin/quantize_q4.rs"

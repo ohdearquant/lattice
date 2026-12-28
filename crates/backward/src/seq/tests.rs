@@ -304,6 +304,51 @@ fn bad_inputs_and_oversized_tiles_are_refused() {
 }
 
 #[test]
+fn scored_rows_match_the_training_fold_and_the_dense_head() {
+    let h = values(ROWS * DIM, 1, 1.0);
+    let w = values(VOCAB * DIM, 2, 1.0);
+    let (h64, w64) = (widen(&h), widen(&w));
+    for rows in [1, 2, ROWS] {
+        for cols in [1, 3, VOCAB, 64] {
+            let tile = Tile { rows, cols };
+            let losses = chunked_row_nll(&h, &w, &TARGETS, &MASK, ROWS, DIM, VOCAB, tile)
+                .expect("scored rows");
+            assert!(losses.iter().map(|&(r, _)| r).eq([0, 2, 3]));
+            let mut total = 0.0f32;
+            for (row, loss) in losses {
+                let p = softmax64(&logits64(&h64, &w64, row))[TARGETS[row] as usize];
+                assert!((f64::from(loss) + p.ln()).abs() < 1e-5);
+                total += loss;
+            }
+            assert_eq!(total.to_bits(), run(&h, &w, tile).nll_sum.to_bits());
+        }
+    }
+}
+
+#[test]
+fn row_losses_need_neither_gradients_nor_a_finite_f32_total() {
+    let tile = Tile { rows: 4, cols: 2 };
+    let score = |x, w: &[f32]| chunked_row_nll(&[x; 4], w, &[0; 4], &[true; 4], 4, 1, 2, tile);
+    assert_eq!(score(2.0e38, &[0., 0.]).expect("finite rows").len(), 4);
+    let losses = score(1.0e38, &[-1., 1.]).expect("finite rows");
+    assert!(losses.iter().all(|&(_, loss)| loss == 2.0e38));
+    assert!(matches!(
+        score(2.0e38, &[-1., 1.]),
+        Err(SeqError::NonFinite(_))
+    ));
+    assert!(score(f32::NAN, &[0., 0.]).is_err());
+    let masked = |tile| chunked_row_nll(&[1.], &[1.], &[99], &[false], 1, 1, 1, tile);
+    assert_eq!(masked(tile), Ok(Vec::new()));
+    assert!(matches!(
+        masked(Tile {
+            rows: 1024,
+            cols: 257
+        }),
+        Err(SeqError::TileTooLarge { .. })
+    ));
+}
+
+#[test]
 fn finite_inputs_whose_gradient_overflows_are_refused() {
     let h = [2.0e38f32; 4];
     let w = [0.0f32; 2];

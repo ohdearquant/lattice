@@ -13,7 +13,7 @@ use crate::attention::gdn_fused::{
     GatedDeltaNetFusedScratch, conv1d_silu_fused, simd_decay_and_rank1_update, simd_gated_rms_norm,
     simd_l2_normalize, simd_matvec_transpose,
 };
-use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace};
+use crate::decoder::standalone_cpu::{StandaloneWeights, generate_with_trace, require_tied_head};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::Qwen35Model;
 use crate::model::qwen35::{ForwardScratch, KvCache, qwen35_rms_norm, resize};
@@ -38,13 +38,12 @@ use lattice_tokenizer::bpe::BpeTokenizer;
 /// norms are numerically sensitive). All large projection matrices are quantized
 /// per-row symmetric INT8.
 ///
-/// Returns `Err(InferenceError::UnsupportedModel)` for checkpoints that contain MoE
-/// layers, which Q8 quantization does not support.
+/// Returns `InferenceError::UnsupportedModel` for MoE layers or a separate output head.
 pub fn quantize_from_model(
     model: &Qwen35Model,
 ) -> Result<Q8ModelWeights, lattice_inference_core::InferenceError> {
-    let cfg = model.config.clone();
-    crate::weights::q8_weights::quantize_model_weights(&model.weights, &cfg)
+    require_tied_head(model.config.tie_word_embeddings && model.weights.lm_head.is_none())?;
+    crate::weights::q8_weights::quantize_model_weights(&model.weights, &model.config)
 }
 
 // ---------------------------------------------------------------------------
@@ -767,12 +766,8 @@ fn cache_idx_of(full_idx: usize) -> usize {
 
 /// **Unstable**: Q8-weight generate; function signature will likely merge with model struct API.
 ///
-/// Generate text from a prompt using Q8 weight matrices.
-///
-/// Equivalent to `Qwen35Model::generate` but runs the shared decoder driver over a
-/// standalone CPU session whose forward step is `forward_step_q8_with_scratch`. The tokenizer,
-/// RoPE table, and generate config are passed explicitly since we operate as
-/// standalone functions rather than methods on the model struct.
+/// Generate text using row-Q8 weights. Nonempty generation requires tied
+/// embeddings because the output projection reuses the input table.
 pub fn generate_q8(
     weights: &Q8ModelWeights,
     cfg: &Qwen35Config,
