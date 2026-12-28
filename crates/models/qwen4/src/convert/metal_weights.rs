@@ -1,118 +1,21 @@
 //! Bind the verified bytes themselves so no file has to be reopened after validation.
 
-use std::io::Read;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use lattice_inference_core::InferenceError::{self, InvalidSafetensors};
+use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::dense::DenseFormat;
 use lattice_metal_runtime::{upload_bytes, wrap_mapped};
-use lattice_weights::bounded_read::read_bytes_bounded;
+use lattice_weights::converted::{Converted, Entry, Packing, Stored};
 use lattice_weights::half_bits::bf16_bits_to_f32;
-use lattice_weights::ingress::DecodedTensorValidator;
-use lattice_weights::mmap_trust::{
-    map_and_verify_trusted, open_trusted_mmap_file, verify_mmap_target_unchanged,
-};
-use lattice_weights::q4_weights::{Q4BlockCheck, Q4Digest, open_and_mmap_q4_file};
-use lattice_weights::{open_manifest_entry_once, validate_bf16_chunk};
+use lattice_weights::open_manifest_entry_once;
 use metal::{Buffer, Device};
-use serde::Deserialize;
 
-use super::destination::{INDEX, MAX_INDEX};
-use super::{Entry, WINDOW, json};
+use super::{FAMILY, output};
 use crate::cpu::{NgramFiles, NgramRows};
 use crate::metal::MetalWeights;
-use crate::{
-    ModelPart, Qwen4Config, Qwen4TextConfig, StoredElement, expected_tensors, stored_bytes,
-};
-
-#[derive(Deserialize)]
-struct Digests<'a> {
-    source_sha256: &'a str,
-    sha256: &'a str,
-}
-
-fn valid_digest(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn decoder_entries(
-    root: &Path,
-    config: &Qwen4Config,
-) -> Result<(Vec<Entry>, Vec<Entry>), InferenceError> {
-    let bytes = read_bytes_bounded(&root.join(INDEX), MAX_INDEX as u64)
-        .map_err(|e| InvalidSafetensors(format!("{INDEX}: {e:?}")))?;
-    let hashes: Vec<Digests<'_>> =
-        serde_json::from_slice(&bytes).map_err(|e| InvalidSafetensors(format!("{INDEX}: {e}")))?;
-    let mut specs = expected_tensors(config);
-    if specs.len() != hashes.len() {
-        return Err(InvalidSafetensors(format!("{INDEX}: wrong tensor count")));
-    }
-    // Only the two digests come from disk. Rebuild paths, formats, shapes and order just as
-    // the converter does, including the entries outside the decoder.
-    specs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let mut entries = Vec::with_capacity(specs.len());
-    let mut keep = Vec::with_capacity(specs.len());
-    for (spec, hashes) in specs.into_iter().zip(hashes) {
-        if !valid_digest(hashes.source_sha256) || !valid_digest(hashes.sha256) {
-            return Err(InvalidSafetensors(format!(
-                "{INDEX}: invalid digest for {}",
-                spec.name
-            )));
-        }
-        keep.push((spec.element == StoredElement::Float).then_some(spec.part));
-        let size = stored_bytes(std::slice::from_ref(&spec))
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| InvalidSafetensors(format!("{} is too large", spec.name)))?;
-        let mut entry = Entry::new(spec, size);
-        entry.source_sha256 = hashes.source_sha256.into();
-        entry.sha256 = hashes.sha256.into();
-        entries.push(entry);
-    }
-    if json(&entries)? != bytes {
-        return Err(InvalidSafetensors(format!(
-            "{INDEX} disagrees with the conversion layout"
-        )));
-    }
-    let mut decoder = Vec::new();
-    let mut table = Vec::new();
-    for (entry, part) in entries.into_iter().zip(keep) {
-        match part {
-            Some(ModelPart::Decoder) => decoder.push(entry),
-            Some(ModelPart::NgramTable) => table.push(entry),
-            _ => {}
-        }
-    }
-    Ok((decoder, table))
-}
-
-fn bf16_header(entry: &Entry, len: u64) -> Result<Vec<u8>, InferenceError> {
-    let bytes = entry.numel * 2;
-    let header = entry.header(bytes)?;
-    if (header.len() as u64).checked_add(bytes as u64) != Some(len) {
-        return Err(InvalidSafetensors(format!(
-            "{}: wrong file size",
-            entry.name
-        )));
-    }
-    Ok(header)
-}
-
-fn verify(entry: &Entry, mapped: &[u8]) -> Result<(), InferenceError> {
-    let mut hash = Q4Digest::default();
-    hash.update(mapped);
-    verify_digest(entry, hash)
-}
-
-fn verify_digest(entry: &Entry, hash: Q4Digest) -> Result<(), InferenceError> {
-    if hash.finish() != entry.sha256 {
-        return Err(InvalidSafetensors(format!(
-            "{}: file digest mismatch",
-            entry.name
-        )));
-    }
-    Ok(())
-}
+use crate::{ModelPart, Qwen4Config, Qwen4TextConfig, StoredElement, expected_tensors};
 
 fn widened(data: &[u8]) -> impl Iterator<Item = [u8; 4]> {
     data.chunks_exact(2)
@@ -127,7 +30,7 @@ fn widened(data: &[u8]) -> impl Iterator<Item = [u8; 4]> {
 pub struct ConvertedWeights<'a> {
     device: &'a Device,
     root: &'a Path,
-    entries: Vec<Entry>,
+    files: Converted,
     config: Qwen4TextConfig,
     table: Vec<Entry>,
 }
@@ -142,13 +45,24 @@ impl<'a> ConvertedWeights<'a> {
     /// Refuses an unreadable, incomplete or inconsistent conversion index or configuration.
     pub fn open(device: &'a Device, root: &'a Path) -> Result<(Qwen4Config, Self), InferenceError> {
         let config = Qwen4Config::from_dir(root)?;
-        let (entries, table) = decoder_entries(root, &config)?;
+        let specs = expected_tensors(&config);
+        let rows: BTreeSet<String> = specs
+            .iter()
+            .filter(|spec| {
+                spec.part == ModelPart::NgramTable && spec.element == StoredElement::Float
+            })
+            .map(|spec| spec.name.clone())
+            .collect();
+        let outputs: Vec<_> = specs.into_iter().map(output).collect();
+        let files = Converted::open(FAMILY, root, &outputs)?;
+        let table = files.entries().iter();
+        let table = table.filter(|entry| rows.contains(&entry.name)).cloned();
         let weights = Self {
             device,
             root,
-            entries,
+            table: table.collect(),
+            files,
             config: config.text.clone(),
-            table,
         };
         Ok((config, weights))
     }
@@ -183,47 +97,10 @@ impl<'a> ConvertedWeights<'a> {
     ///
     /// Refuses a missing, unreadable or altered shard.
     pub fn verify_ngram_digests(&self) -> Result<(), InferenceError> {
-        if self.table.is_empty() {
-            return Ok(());
-        }
-        let mut buffer = vec![0; WINDOW];
-        for entry in &self.table {
-            let (mut file, path) = open_manifest_entry_once(self.root, &entry.file)?;
-            let before = file.metadata()?;
-            let header = bf16_header(entry, before.len())?;
-            let mut hash = Q4Digest::default();
-            let mut remaining = before.len();
-            while remaining > 0 {
-                let chunk = &mut buffer[..remaining.min(WINDOW as u64) as usize];
-                file.read_exact(chunk)?;
-                if remaining == before.len() && !chunk.starts_with(&header) {
-                    return Err(InvalidSafetensors(format!(
-                        "{}: wrong BF16 layout",
-                        entry.name
-                    )));
-                }
-                hash.update(chunk);
-                remaining -= chunk.len() as u64;
-            }
-            verify_mmap_target_unchanged(&file, &before, &path).map_err(InvalidSafetensors)?;
-            verify_digest(entry, hash)?;
-        }
-        Ok(())
-    }
-
-    fn entry(&self, name: &str, shape: &[usize], dtype: &str) -> Result<&Entry, InferenceError> {
-        let index = self
-            .entries
-            .binary_search_by(|e| e.name.as_str().cmp(name))
-            .map_err(|_| InferenceError::MissingTensor(name.into()))?;
-        let entry = &self.entries[index];
-        if entry.shape != shape || entry.dtype != dtype {
-            return Err(InvalidSafetensors(format!(
-                "{name}: expected {dtype} {shape:?}, found {} {:?}",
-                entry.dtype, entry.shape
-            )));
-        }
-        Ok(entry)
+        let mut window = Vec::new();
+        self.table
+            .iter()
+            .try_for_each(|entry| self.files.check_plain_file(entry, &mut window))
     }
 
     fn plain(
@@ -232,26 +109,12 @@ impl<'a> ConvertedWeights<'a> {
         shape: &[usize],
         format: DenseFormat,
     ) -> Result<Buffer, InferenceError> {
-        let entry = self.entry(name, shape, "BF16")?;
-        let file =
-            open_trusted_mmap_file(&self.root.join(&entry.file)).map_err(InvalidSafetensors)?;
-        let header = bf16_header(entry, file.len()?)?;
-        let map = map_and_verify_trusted(&file).map_err(InvalidSafetensors)?;
-        let data = map
-            .strip_prefix(header.as_slice())
-            .filter(|v| v.len() == entry.numel * 2)
-            .ok_or_else(|| InvalidSafetensors(format!("{name}: wrong BF16 layout")))?;
-        verify(entry, &map)?;
-        let check = DecodedTensorValidator::safetensors("Qwen4", name, shape, "BF16", entry.numel)?;
-        validate_bf16_chunk(&check, 0, data)?;
+        let (map, start) = self.files.plain(name, shape, Stored::Bf16)?;
         match format {
-            DenseFormat::Bf16 => wrap_mapped(self.device, Arc::new(map), header.len(), name),
+            DenseFormat::Bf16 => wrap_mapped(self.device, Arc::new(map), start, name),
             DenseFormat::F32 => {
-                let size = entry
-                    .numel
-                    .checked_mul(4)
-                    .ok_or_else(|| InvalidSafetensors(format!("{name}: f32 size overflow")))?;
-                upload_bytes(self.device, size, name, widened(data).map(Ok))
+                let data = &map[start..];
+                upload_bytes(self.device, 2 * data.len(), name, widened(data).map(Ok))
             }
         }
         .map_err(InferenceError::Inference)
@@ -260,18 +123,10 @@ impl<'a> ConvertedWeights<'a> {
 
 impl MetalWeights for ConvertedWeights<'_> {
     fn q4(&mut self, name: &str, shape: &[usize]) -> Result<(Buffer, u64), InferenceError> {
-        let entry = self.entry(name, shape, "Q4")?;
-        let (header, map, checked) = open_and_mmap_q4_file(
-            &self.root.join(&entry.file),
-            Some(shape),
-            Q4BlockCheck::Now { tensor_name: name },
-        )
-        .map_err(InvalidSafetensors)?;
-        checked.ok_or_else(|| InvalidSafetensors(format!("{name}: unchecked Q4 blocks")))?;
-        verify(entry, &map)?;
+        let (map, start) = self.files.packed(name, shape, Packing::Q4)?;
         let buffer =
             wrap_mapped(self.device, Arc::new(map), 0, name).map_err(InferenceError::Inference)?;
-        Ok((buffer, header.payload_offset))
+        Ok((buffer, start))
     }
 
     fn bf16(&mut self, name: &str, shape: &[usize]) -> Result<Buffer, InferenceError> {

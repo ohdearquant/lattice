@@ -6,13 +6,14 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lattice_inference_core::InferenceError::{self, InvalidInput};
-use lattice_weights::bounded_read::read_bytes_bounded;
-use lattice_weights::q4_weights::Q4Digest;
 
-use super::{Entry, json};
+use super::{Entry, Input, Layout, json};
+use crate::bounded_read::read_bytes_bounded;
+use crate::q4_weights::Q4Digest;
 
 pub(super) const INDEX: &str = "quantize_index.json";
 pub(super) const MAX_INDEX: usize = 16 << 20;
+const LOCK: &str = "khq4-v2.lock";
 
 fn exists(path: &Path, directory: bool) -> Result<bool, InferenceError> {
     match path.symlink_metadata() {
@@ -52,11 +53,10 @@ pub(super) struct Destination {
 }
 
 impl Destination {
-    // Scoring must never resume a conversion or create any files.
-    #[cfg(test)]
-    pub(super) fn published(root: &Path, config: &[u8]) -> Result<Self, InferenceError> {
-        let work = root.join(".qwen4");
-        let lock = work.join("khq4-v2.lock");
+    // A check must never resume a conversion or create any files.
+    pub(super) fn published(root: &Path, layout: &Layout<'_>) -> Result<Self, InferenceError> {
+        let work = root.join(layout.records);
+        let lock = work.join(LOCK);
         if !exists(root, true)?
             || !exists(&work, true)?
             || !exists(&lock, false)?
@@ -71,7 +71,7 @@ impl Destination {
         handle
             .try_lock_shared()
             .map_err(|e| InvalidInput(format!("cannot lock {}: {e}", root.display())))?;
-        verify(&root.join("config.json"), config)?;
+        verify(&root.join("config.json"), layout.config.as_bytes())?;
         Ok(Self {
             root: root.to_owned(),
             work,
@@ -80,11 +80,11 @@ impl Destination {
         })
     }
 
-    pub(super) fn open(root: &Path, config: &[u8]) -> Result<Self, InferenceError> {
+    pub(super) fn open(root: &Path, layout: &Layout<'_>) -> Result<Self, InferenceError> {
         if !exists(root, true)? {
             fs::create_dir_all(root)?;
         }
-        let work = root.join(".qwen4");
+        let work = root.join(layout.records);
         if !exists(&work, true)? {
             if fs::read_dir(root)?.next().is_some() {
                 return Err(InvalidInput(format!(
@@ -94,7 +94,7 @@ impl Destination {
             }
             fs::create_dir(&work)?;
         }
-        let lock = work.join("khq4-v2.lock");
+        let lock = work.join(LOCK);
         let handle = if exists(&lock, false)? {
             File::open(&lock)?
         } else {
@@ -116,7 +116,7 @@ impl Destination {
             published,
             _lock: handle,
         };
-        dest.record(&root.join("config.json"), config)?;
+        dest.record(&root.join("config.json"), layout.config.as_bytes())?;
         Ok(dest)
     }
 
@@ -138,7 +138,7 @@ impl Destination {
     pub(super) fn tensor(
         &self,
         entry: &mut Entry,
-        input: &mut File,
+        input: &Input<'_>,
         buffer: &mut [u8],
     ) -> Result<Option<Metadata>, InferenceError> {
         // Only a validated config determines a path. No input index or receipt supplies one.
