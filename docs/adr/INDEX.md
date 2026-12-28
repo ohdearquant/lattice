@@ -159,8 +159,8 @@ The parts these families share are decided in ADR-124. The order is the order of
 | Order | Family                          | Record        | Metal state                    |
 | ----- | ------------------------------- | ------------- | ------------------------------ |
 | 1     | Qwen4-35B-A3B                   | ADR-123       | in progress                    |
-| 2     | Inkling-2-Mini                  | ADR-106       | planned; text runs on the CPU  |
-| 3     | Nemotron-Labs-Cascade-3-30B-A3B | ADR-125       | planned                        |
+| 2     | Inkling-2-Mini                  | ADR-106       | in progress                    |
+| 3     | Nemotron-Labs-Cascade-3-30B-A3B | ADR-125       | in progress                    |
 | 4     | Muse-Glimmer-1.5-30B            | ADR-126       | planned                        |
 | 5     | DeepSeek-V4.1-Flash             | to be written | planned; needs experts on disk |
 

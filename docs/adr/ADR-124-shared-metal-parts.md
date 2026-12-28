@@ -5,6 +5,42 @@
 **Crates**: lattice-metal-runtime, lattice-weights, and one model crate per family
 **Depends on**: ADR-052, ADR-053, ADR-081, ADR-102, ADR-103, ADR-106, ADR-123
 
+## Amendment 1 (2026-12-28): 8-bit blocks, and prompts that round
+
+### 8-bit blocks
+
+Section 2 gains one format. ADR-125, Amendment 1, says why Nemotron needs it.
+
+| Format    | Layout                                                 | Used by                                                        |
+| --------- | ------------------------------------------------------ | -------------------------------------------------------------- |
+| U8 blocks | 32 weights in 36 bytes, with a 16-bit scale and offset | Nemotron, everything but routed experts, routers and embedding |
+
+The row of Nemotron in the first table changes to:
+
+| Model    | Weight formats           | Main weights | Read per token | Largest parts of that read                        | Bound at 307 GB/s | Bound at 1.2 TB/s |
+| -------- | ------------------------ | ------------ | -------------- | ------------------------------------------------- | ----------------- | ----------------- |
+| Nemotron | lattice Q4 and U8 blocks | 21.15 GB     | 2.95 GB        | Mamba 34%, routed experts 29%, shared experts 18% | 104 tokens/s      | 407 tokens/s      |
+
+Its limits of 22 GB and 75 tokens per second stay.
+
+### Prompts that round
+
+The matrix units of recent Apple GPUs (ADR-081) take 16-bit factors. A product of the grouped path may use them: it rounds its factors to 16-bit floats and keeps its sums in 32 bits. Below, such a product is called rounded, and one that computes in 32 bits throughout is called exact.
+
+Rounding can change the next token where two choices are almost equal, so a rounded product cannot promise identical ids. The acceptance of a grouped prompt therefore has two rules, here and in ADR-106, ADR-123, ADR-125 and ADR-126:
+
+1. **Exact products keep the rule of identical ids.**
+2. **A rounded product has to pass a comparison of quality instead.** The grouped prompt runs with it and with exact products, on the same weights and on fresh text. Each window has a prompt of 1,024 tokens, and the next 33 tokens of the text are scored. All three conditions must hold:
+   - the average loss rises by at most 0.005;
+   - the share of right first choices falls by at most 0.5 percentage points;
+   - where the first choice of the exact form leads the second by more than 0.5 in the logits, at least 99.5 percent of the first choices stay the same.
+
+Each condition is read at the unfavourable end of a 95 percent interval. The interval comes from drawing whole windows again, once one by one and once in runs of eight neighbours, and the wider of the two counts. The number of windows is fixed before the run, from a trial on other windows. It is large enough that a change without any effect passes the first two conditions, and a change like the one in the trial passes the third, each with a chance of at least 95 percent. One run decides. After a miss the product stays exact.
+
+The record of a family names its rounded products and their results. A pass of one family does not carry over to another, and a family that names none keeps identical ids. The limit of 10 times the one-token loop is the same for both rules.
+
+The second rule covers prompts only. Checking drafted tokens keeps the rule of identical ids.
+
 ## Context
 
 Lattice is to run five recent model families on Apple GPUs: Qwen4-35B-A3B, Inkling-2-Mini, Nemotron-Labs-Cascade-3-30B-A3B, Muse-Glimmer-1.5-30B and DeepSeek-V4.1-Flash. Four of them are mixture-of-experts models, and no two use the same attention. Built one at a time, each would bring its own expert, attention and convolution kernels.
