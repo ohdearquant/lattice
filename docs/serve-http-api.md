@@ -156,6 +156,52 @@ hard exit is a last resort: because it skips Rust destructors, it can truncate i
 leave files partially written, and discard unflushed telemetry. A second signal does not shorten
 these fixed shutdown intervals.
 
+### Reading CPU weights in place
+
+`--mapped-weights` serves a dense Qwen3.5 BF16 checkpoint with its large matrices read from a mapped
+file instead of held in memory. It works on Linux and macOS, for a checkpoint with a single
+`model.safetensors`. Its value is a `sha256sum` listing of the checkpoint's files:
+
+```bash
+cd ~/.lattice/models/decider-0.8b
+# On macOS, `shasum -a 256` writes the same listing.
+sha256sum config.json tokenizer.json model.safetensors decider_config.json > ../decider-0.8b.sha256
+lattice serve --model ~/.lattice/models/decider-0.8b \
+  --mapped-weights ~/.lattice/models/decider-0.8b.sha256
+```
+
+Scores and replies are those of `--cpu-weight-store bf16`. What changes is where the matrices live:
+the operating system can drop the pages of a mapped file and read them back from disk, so a request
+can take longer while other programs need the memory.
+
+Measured on an M4 Mac with 16 GB: beside a process holding 10 GiB, the 95th percentile of 400 replies
+was within 1% of the in-memory store's, which had a process holding 7 GiB beside it. Where the system
+had dropped the pages, up to three replies in a row took longer while they were read back, at most
+1.1 s against the usual 0.17 s. That process held its memory steadily. One that keeps growing and
+shrinking makes the server pay this again each time.
+
+- **The listing.** Each line is a lower-case SHA-256, two spaces and a bare file name. It names
+  `config.json`, `tokenizer.json`, `model.safetensors` and, when the directory has one,
+  `decider_config.json`, each once and nothing else. A line that is not in this form is refused with
+  its number.
+- **The copy.** Startup copies the listed files into `~/.lattice/weight-snapshots`, checks the copy
+  against the listing, and from then on reads nothing from the checkpoint directory. A mismatch is
+  refused and the copy is removed. Every start copies again.
+- **The source files.** They belong to the user running the server and have one link each. Symbolic
+  links are refused, so a download cache that keeps its files elsewhere has to be copied into a plain
+  directory first.
+- **Disk.** The copy takes the checkpoint's size. All copies together are limited to 4 GiB, and
+  startup is refused when the volume does not have the room. The volume is a local APFS one on macOS,
+  and ext4, XFS or Btrfs on Linux. A container's own overlay and tmpfs are refused, so mount a volume
+  at `~/.lattice` there.
+- **Removal.** An orderly shutdown removes the copy. One left by a killed server, by the hard exit
+  above, or by an error later in startup is removed by the next start with files of the same names
+  and lengths. One whose files have other lengths counts against the limit until you delete it, with
+  no server running. If the server was killed while it was still copying such files, the next start is
+  refused and names the directory to delete.
+- **Embeddings.** The model's own pooled embeddings are off in this mode. `--embedding-model <DIR>`
+  loads an embedder of its own, held in memory.
+
 ## Auth, rate limiting, and concurrency
 
 Auth and rate limiting are not implemented today — worth stating explicitly, since issue #601

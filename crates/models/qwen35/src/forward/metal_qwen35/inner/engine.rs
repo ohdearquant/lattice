@@ -1,7 +1,9 @@
 use super::layers::moe_device_route::MoeRouteLayout;
 use super::*;
-use crate::model::qwen35::{CommonLayerWeights, Qwen35Checkpoint, Qwen35Model, WeightReader};
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use crate::model::qwen35::{
+    AttentionView, CommonLayerWeights, ModelMatrix, Qwen35Checkpoint, Qwen35Model, WeightReader,
+};
+use lattice_compute::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 use lattice_weights::TensorSource;
 use std::borrow::Cow;
 
@@ -335,6 +337,13 @@ pub(super) enum CpuUpload<'a> {
     Checkpoint(WeightReader<'a, dyn TensorSource>),
 }
 
+/// The embedding matrix as the upload reads it.
+enum EmbeddingSource<'a> {
+    /// The checkpoint's own bf16 words, which become the lookup table.
+    Owned(Vec<u16>),
+    Borrowed(WeightView<'a>),
+}
+
 /// Reads each layer after the one before it was uploaded and freed.
 pub(super) fn upload_each_layer<T>(
     count: usize,
@@ -354,14 +363,14 @@ fn read_failed(error: lattice_inference_core::InferenceError) -> String {
 
 impl<'a> CpuUpload<'a> {
     /// The checkpoint's own output matrix; `None` when it scores with the embedding table.
-    fn output_head(&mut self) -> Result<Option<Cow<'a, WeightMatrix>>, String> {
+    fn output_head(&mut self) -> Result<Option<Cow<'a, ModelMatrix>>, String> {
         match self {
             Self::Borrowed(weights) => Ok(weights.lm_head.as_ref().map(Cow::Borrowed)),
             Self::Checkpoint(reader) => Ok(reader.lm_head().map_err(read_failed)?.map(Cow::Owned)),
         }
     }
 
-    fn embedding(&mut self) -> Result<Cow<'a, WeightMatrix>, String> {
+    fn embedding(&mut self) -> Result<Cow<'a, ModelMatrix>, String> {
         match self {
             Self::Borrowed(weights) => Ok(Cow::Borrowed(&weights.embed_tokens)),
             Self::Checkpoint(reader) => reader.embedding().map(Cow::Owned).map_err(read_failed),
@@ -400,11 +409,11 @@ impl MetalQwen35Engine {
     /// `max_cache_len` is NOT accepted here; pass it to `new_session` instead.
     pub fn new(weights: &ModelWeights, cfg: &Qwen35Config) -> Result<Self, String> {
         let window = cfg.max_position_embeddings;
-        Self::upload(CpuUpload::Borrowed(weights), cfg, window)
+        Self::upload(&mut CpuUpload::Borrowed(weights), cfg, window)
     }
 
     fn upload(
-        mut source: CpuUpload<'_>,
+        source: &mut CpuUpload<'_>,
         cfg: &Qwen35Config,
         window: usize,
     ) -> Result<Self, String> {
@@ -438,7 +447,7 @@ impl MetalQwen35Engine {
             QuantFormat::Q8_0 => "q8",
             QuantFormat::Q4_0 => "q4",
         };
-        let make_buffer_quant = |parts: &[&WeightMatrix], name: &str| {
+        let make_buffer_quant = |parts: &[WeightView<'_>], name: &str| {
             let label = format!("{name}.{quant_tag}");
             match quant_format {
                 QuantFormat::Q8_0 => make_buffer_q8_0(&device, parts, &label),
@@ -447,7 +456,7 @@ impl MetalQwen35Engine {
             .map(Q4WeightBuf::from_buffer)
         };
 
-        let checkpoint = matches!(&source, CpuUpload::Checkpoint(_));
+        let checkpoint = matches!(source, CpuUpload::Checkpoint(_));
         let dense_q8 = !cfg.is_moe() && quant_format == QuantFormat::Q8_0;
         let mut layer_weights = Vec::with_capacity(cfg.num_hidden_layers);
         source.upload_layers(cfg.num_hidden_layers, |i, (attn_w, common_w)| {
@@ -458,10 +467,10 @@ impl MetalQwen35Engine {
                     debug_assert_eq!(d.up_proj.len(), cfg.intermediate_size * cfg.hidden_size);
                     MetalFfnWeights::Dense {
                         gate_up_proj: make_buffer_quant(
-                            &[&d.gate_proj, &d.up_proj],
+                            &[d.gate_proj.view(), d.up_proj.view()],
                             &format!("L{i}.gate_up"),
                         )?,
-                        down_proj: make_buffer_quant(&[&d.down_proj], &format!("L{i}.down"))?,
+                        down_proj: make_buffer_quant(&[d.down_proj.view()], &format!("L{i}.down"))?,
                     }
                 }
                 crate::model::qwen35::FeedForwardWeights::Moe(m) => {
@@ -588,10 +597,10 @@ impl MetalQwen35Engine {
                 ffn: metal_ffn,
             };
 
-            let attn = match attn_w {
-                AttentionWeights::Linear(gdn_w) => {
-                    let qkv = &gdn_w.in_proj_qkv;
-                    let z = &gdn_w.in_proj_z;
+            let attn = match attn_w.view() {
+                AttentionView::Linear(gdn_w) => {
+                    let qkv = gdn_w.in_proj_qkv;
+                    let z = gdn_w.in_proj_z;
                     let in_proj_qkvz = make_buffer_quant(&[qkv, z], &format!("L{i}.gdn.qkvz"))?;
                     let views = || {
                         let k = cfg.hidden_size;
@@ -612,7 +621,7 @@ impl MetalQwen35Engine {
                     // Only staged BF16 required aligned rows before sharing. Other sources
                     // can still pack whole matrices when individual rows straddle blocks.
                     let required = checkpoint
-                        && matches!((qkv, z), (WeightMatrix::Bf16(_), WeightMatrix::Bf16(_)));
+                        && matches!((qkv, z), (WeightView::Bf16(_), WeightView::Bf16(_)));
                     let (in_proj_qkv, in_proj_z) = match dense_q8.then(views) {
                         Some(Ok(pair)) => pair,
                         Some(Err(err)) if required => return Err(err),
@@ -628,37 +637,49 @@ impl MetalQwen35Engine {
                         // in_proj_b/a: keep f16 — CPU reads these for GDN recurrence
                         in_proj_b: make_buffer_f16(
                             &device,
-                            &gdn_w.in_proj_b,
+                            gdn_w.in_proj_b,
                             &format!("L{i}.gdn.b.f16"),
                         ),
                         in_proj_a: make_buffer_f16(
                             &device,
-                            &gdn_w.in_proj_a,
+                            gdn_w.in_proj_a,
                             &format!("L{i}.gdn.a.f16"),
                         ),
                         // Small scalars stay f32 (precision-sensitive, CPU-read)
-                        a_log: make_buffer(&device, &gdn_w.a_log, &format!("L{i}.gdn.a_log")),
-                        dt_bias: make_buffer(&device, &gdn_w.dt_bias, &format!("L{i}.gdn.dt_bias")),
+                        a_log: make_buffer(&device, gdn_w.a_log, &format!("L{i}.gdn.a_log")),
+                        dt_bias: make_buffer(&device, gdn_w.dt_bias, &format!("L{i}.gdn.dt_bias")),
                         // Conv1d and norm: f32 (small, read by CPU directly)
                         conv1d_weight: make_buffer(
                             &device,
-                            &gdn_w.conv1d_weight,
+                            gdn_w.conv1d_weight,
                             &format!("L{i}.gdn.conv1d"),
                         ),
                         norm_weight: make_buffer(
                             &device,
-                            &gdn_w.norm_weight,
+                            gdn_w.norm_weight,
                             &format!("L{i}.gdn.norm"),
                         ),
-                        out_proj: make_buffer_quant(&[&gdn_w.out_proj], &format!("L{i}.gdn.out"))?,
+                        out_proj: make_buffer_quant(&[gdn_w.out_proj], &format!("L{i}.gdn.out"))?,
                     })
                 }
-                AttentionWeights::Full(full_w) => {
+                AttentionView::Full(full_w) => {
                     MetalLayerAttnWeights::Full(MetalFullLayerWeights {
-                        q_proj: make_buffer_quant(&[&full_w.q_proj], &format!("L{i}.full.q"))?,
-                        k_proj: make_buffer_quant(&[&full_w.k_proj], &format!("L{i}.full.k"))?,
-                        v_proj: make_buffer_quant(&[&full_w.v_proj], &format!("L{i}.full.v"))?,
-                        o_proj: make_buffer_quant(&[&full_w.o_proj], &format!("L{i}.full.o"))?,
+                        q_proj: make_buffer_quant(
+                            &[full_w.q_proj.view()],
+                            &format!("L{i}.full.q"),
+                        )?,
+                        k_proj: make_buffer_quant(
+                            &[full_w.k_proj.view()],
+                            &format!("L{i}.full.k"),
+                        )?,
+                        v_proj: make_buffer_quant(
+                            &[full_w.v_proj.view()],
+                            &format!("L{i}.full.v"),
+                        )?,
+                        o_proj: make_buffer_quant(
+                            &[full_w.o_proj.view()],
+                            &format!("L{i}.full.o"),
+                        )?,
                         // Norm weights stay f32 (small, precision-sensitive)
                         q_norm: make_buffer(&device, &full_w.q_norm, &format!("L{i}.full.q_norm")),
                         k_norm: make_buffer(&device, &full_w.k_norm, &format!("L{i}.full.k_norm")),
@@ -674,7 +695,7 @@ impl MetalQwen35Engine {
         // the embedding table otherwise.
         let own_head = source
             .output_head()?
-            .map(|head| make_buffer_quant(&[&*head], "lm_head"))
+            .map(|head| make_buffer_quant(&[head.view()], "lm_head"))
             .transpose()?;
         // Embedding matrix: f16 for the CPU row lookup. The largest matrix, so it is read last of
         // the large ones, after every layer has been freed.
@@ -683,35 +704,72 @@ impl MetalQwen35Engine {
             && own_head.is_none()
             && !cfg.is_moe();
         let mut rope_max = cfg.max_position_embeddings;
-        let (embed_tokens, embed_tokens_q8) = match source.embedding()? {
-            Cow::Owned(WeightMatrix::Bf16(words)) if tied_q8 => {
-                // Only the consuming constructor knows the session window at upload.
-                if (1..rope_max).contains(&window) {
-                    rope_max = window;
+        let (embed_tokens, embed_tokens_q8) = {
+            let table = source.embedding()?;
+            // A reader can own a handle to a read-only mapping. Only owned BF16
+            // storage can become the lookup allocation after the head is packed.
+            let embedding = match table {
+                Cow::Owned(ModelMatrix::Owned(WeightMatrix::Bf16(words))) if tied_q8 => {
+                    EmbeddingSource::Owned(words)
                 }
-                let (lookup, head) =
-                    buffers::owned_bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
-                (lookup, Q4WeightBuf::from_buffer(head))
-            }
-            Cow::Borrowed(WeightMatrix::Bf16(words)) if tied_q8 => {
-                let (lookup, head) =
-                    buffers::bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
-                (
-                    EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?,
-                    Q4WeightBuf::from_buffer(head),
-                )
-            }
-            matrix => {
-                let embed_tokens = EmbeddingTable::f16(
-                    make_buffer_f16(&device, &matrix.to_f32(), "embed_tokens.f16"),
-                    cfg.vocab_size,
-                    cfg.hidden_size,
-                )?;
-                let head = match own_head {
-                    Some(head) => head,
-                    None => make_buffer_quant(&[&*matrix], "embed_tokens")?,
-                };
-                (embed_tokens, head)
+                ref other => EmbeddingSource::Borrowed(other.view()),
+            };
+            match embedding {
+                EmbeddingSource::Owned(words) => {
+                    // Only the consuming constructor knows the session window at upload.
+                    if (1..rope_max).contains(&window) {
+                        rope_max = window;
+                    }
+                    let (lookup, head) = buffers::owned_bf16_tables(
+                        &device,
+                        words,
+                        cfg.vocab_size,
+                        cfg.hidden_size,
+                    )?;
+                    (lookup, Q4WeightBuf::from_buffer(head))
+                }
+                EmbeddingSource::Borrowed(WeightView::Bf16(words)) if tied_q8 => {
+                    let (lookup, head) =
+                        buffers::bf16_tables(&device, words, cfg.vocab_size, cfg.hidden_size)?;
+                    (
+                        EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?,
+                        Q4WeightBuf::from_buffer(head),
+                    )
+                }
+                EmbeddingSource::Borrowed(matrix) => {
+                    let lookup = match matrix {
+                        WeightView::F32(values) => {
+                            make_buffer_f16(&device, values, "embed_tokens.f16")
+                        }
+                        WeightView::Bf16(words) => {
+                            let (blocks, tail) = words.as_chunks::<QK8_0>();
+                            if tail.is_empty() {
+                                buffers::bf16_lookup(&device, blocks)?
+                            } else {
+                                // An untied lookup need not fill the output head's quantization blocks.
+                                let halves = words.iter().map(|&v| {
+                                    Ok(buffers::f32_to_f16(
+                                        lattice_weights::half_bits::bf16_bits_to_f32(v),
+                                    )
+                                    .to_ne_bytes())
+                                });
+                                lattice_metal_runtime::upload_bytes(
+                                    &device,
+                                    std::mem::size_of_val(words),
+                                    "embed_tokens.f16",
+                                    halves,
+                                )?
+                            }
+                        }
+                    };
+                    let embed_tokens =
+                        EmbeddingTable::f16(lookup, cfg.vocab_size, cfg.hidden_size)?;
+                    let head = match own_head {
+                        Some(head) => head,
+                        None => make_buffer_quant(&[matrix], "embed_tokens")?,
+                    };
+                    (embed_tokens, head)
+                }
             }
         };
         // Final norm: f32 (small, precision-sensitive)
@@ -890,9 +948,13 @@ impl MetalQwen35State {
         max_cache_len: usize,
     ) -> Result<Self, String> {
         let cfg = checkpoint.config().clone();
-        let source = CpuUpload::Checkpoint(checkpoint.reader().map_err(read_failed)?);
-        let engine = MetalQwen35Engine::upload(source, &cfg, max_cache_len)?;
-        Self::with_engine(engine, max_cache_len)
+        let mut source = CpuUpload::Checkpoint(checkpoint.reader().map_err(read_failed)?);
+        let engine = MetalQwen35Engine::upload(&mut source, &cfg, max_cache_len);
+        // Preserve partial read counts on an upload error as well.
+        if let CpuUpload::Checkpoint(reader) = source {
+            checkpoint.report = reader.into_report();
+        }
+        Self::with_engine(engine?, max_cache_len)
     }
 
     fn with_engine(engine: MetalQwen35Engine, max_cache_len: usize) -> Result<Self, String> {

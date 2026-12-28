@@ -1,5 +1,7 @@
 use super::*;
-use crate::model::qwen35::{CpuWeightStore, Qwen35Checkpoint, Qwen35Model, cpu_rope_table};
+use crate::model::qwen35::{
+    CpuWeightStore, ModelMatrix, Qwen35Checkpoint, Qwen35Model, cpu_rope_table,
+};
 use lattice_arch::qwen35_tensors::{
     LANGUAGE_MODEL_EMBED, LANGUAGE_MODEL_PREFIX, qwen_layer_tensor_prefix,
 };
@@ -105,6 +107,13 @@ impl TensorSource for Held {
 
 /// `weights` as an opened checkpoint, with the log of what is read from it.
 fn held(config: Qwen35Config, weights: ModelWeights) -> (Qwen35Checkpoint, Reads) {
+    fn owned(matrix: ModelMatrix) -> WeightMatrix {
+        let ModelMatrix::Owned(data) = matrix else {
+            panic!("a mapped matrix cannot back the consuming fixture");
+        };
+        data
+    }
+
     let mut tensors = HashMap::new();
     // The last dimension is what `lead` leaves of the length.
     let mut put = |name: String, data: WeightMatrix, lead: &[usize]| {
@@ -115,11 +124,11 @@ fn held(config: Qwen35Config, weights: ModelWeights) -> (Qwen35Checkpoint, Reads
     let (hidden, inter) = (config.hidden_size, config.intermediate_size);
     put(
         LANGUAGE_MODEL_EMBED.into(),
-        weights.embed_tokens,
+        owned(weights.embed_tokens),
         &[config.vocab_size],
     );
     if let Some(head) = weights.lm_head {
-        put("lm_head.weight".into(), head, &[config.vocab_size]);
+        put("lm_head.weight".into(), owned(head), &[config.vocab_size]);
     }
     let norm = format!("{LANGUAGE_MODEL_PREFIX}norm.weight");
     put(norm, weights.final_norm.into(), &[]);
@@ -134,9 +143,9 @@ fn held(config: Qwen35Config, weights: ModelWeights) -> (Qwen35Checkpoint, Reads
         let FeedForwardWeights::Dense(ffn) = common.ffn else {
             panic!("the fixtures are dense");
         };
-        put("mlp.gate_proj.weight", ffn.gate_proj, &[inter]);
-        put("mlp.up_proj.weight", ffn.up_proj, &[inter]);
-        put("mlp.down_proj.weight", ffn.down_proj, &[hidden]);
+        put("mlp.gate_proj.weight", owned(ffn.gate_proj), &[inter]);
+        put("mlp.up_proj.weight", owned(ffn.up_proj), &[inter]);
+        put("mlp.down_proj.weight", owned(ffn.down_proj), &[hidden]);
         match attention {
             AttentionWeights::Linear(w) => {
                 let (qkv, out) = (w.in_proj_qkv_rows, w.in_proj_z_rows);
@@ -155,12 +164,15 @@ fn held(config: Qwen35Config, weights: ModelWeights) -> (Qwen35Checkpoint, Reads
                 put("linear_attn.norm.weight", w.norm_weight.into(), &[]);
                 put("linear_attn.out_proj.weight", w.out_proj, &[hidden]);
             }
+            AttentionWeights::LinearMapped(_) => {
+                panic!("the consuming fixture needs owned GDN weights")
+            }
             AttentionWeights::Full(w) => {
                 let (q, kv) = (2 * config.full_q_dim(), config.full_kv_dim());
-                put("self_attn.q_proj.weight", w.q_proj, &[q]);
-                put("self_attn.k_proj.weight", w.k_proj, &[kv]);
-                put("self_attn.v_proj.weight", w.v_proj, &[kv]);
-                put("self_attn.o_proj.weight", w.o_proj, &[hidden]);
+                put("self_attn.q_proj.weight", owned(w.q_proj), &[q]);
+                put("self_attn.k_proj.weight", owned(w.k_proj), &[kv]);
+                put("self_attn.v_proj.weight", owned(w.v_proj), &[kv]);
+                put("self_attn.o_proj.weight", owned(w.o_proj), &[hidden]);
                 put("self_attn.q_norm.weight", w.q_norm.into(), &[]);
                 put("self_attn.k_norm.weight", w.k_norm.into(), &[]);
             }
@@ -225,6 +237,12 @@ fn staged(config: Qwen35Config, weights: ModelWeights) -> MetalQwen35State {
     let (mut checkpoint, reads) = held(config, weights);
     let state = MetalQwen35State::from_staged_model(&mut checkpoint, 32).unwrap();
     assert_eq!(read_order(&reads), ["0", "1", "2", "3", "weight"]);
+    let report = checkpoint.weight_load_report();
+    assert_eq!(report.store(), CpuWeightStore::Bf16);
+    assert_eq!(
+        report.held_as(CpuWeightStore::F32) + report.held_as(CpuWeightStore::Bf16),
+        reads.borrow().len()
+    );
     state
 }
 
@@ -282,7 +300,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
     for compact in [false, true] {
         let (config, mut weights) = option_scoring_fixture();
         if compact {
-            keep_bf16(&mut weights.embed_tokens);
+            keep_bf16(weights.embed_tokens.owned_mut());
         }
         let mut borrowed = MetalQwen35State::new(&weights, &config, 32).unwrap();
         assert!(borrowed.engine.embed_tokens.owned_words().is_none());
@@ -294,7 +312,7 @@ fn owned_and_borrowed_uploads_match_for_both_tables() {
         let edge = edge_logits(&mut borrowed);
         drop(borrowed);
         let allocation = |words: &Vec<u16>| (words.as_ptr(), words.len(), words.capacity());
-        let original = match &weights.embed_tokens {
+        let original = match weights.embed_tokens.owned_mut() {
             WeightMatrix::Bf16(words) => Some(allocation(words)),
             _ => None,
         };
@@ -481,7 +499,7 @@ fn split_gdn_projections(state: &mut MetalQwen35State, weights: &ModelWeights) {
         ] {
             assert_eq!(view.buffer.contents(), joined.contents());
             assert_eq!(view.payload_offset, offset);
-            let buf = make_buffer_q8_0(&state.engine.device, &[part], "split").unwrap();
+            let buf = make_buffer_q8_0(&state.engine.device, &[part.view()], "split").unwrap();
             offset += buf.length();
             *view = Q4WeightBuf::from_buffer(buf);
         }

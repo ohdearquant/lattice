@@ -17,6 +17,76 @@ fn geometry_of(dims: GdnDimensions) -> GdnGeometry {
 }
 
 #[test]
+fn weights_view_borrows_each_field_under_its_own_name() {
+    let w = GatedDeltaNetWeights {
+        in_proj_qkv: vec![1.0; 2].into(),
+        in_proj_qkv_rows: 11,
+        in_proj_qkv_cols: 12,
+        in_proj_z: WeightMatrix::Bf16(vec![2; 3]),
+        in_proj_z_rows: 13,
+        in_proj_z_cols: 14,
+        in_proj_b: vec![3.0; 4],
+        in_proj_b_rows: 15,
+        in_proj_b_cols: 16,
+        in_proj_a: vec![4.0; 5],
+        in_proj_a_rows: 17,
+        in_proj_a_cols: 18,
+        a_log: vec![5.0; 6],
+        dt_bias: vec![6.0; 7],
+        conv1d_weight: vec![7.0; 8],
+        conv_dim: 19,
+        kernel_size: 20,
+        norm_weight: vec![8.0; 9],
+        out_proj: vec![9.0; 10].into(),
+        out_proj_rows: 21,
+        out_proj_cols: 22,
+    };
+    let v = w.view();
+    for (name, view, owned) in [
+        ("in_proj_qkv", v.in_proj_qkv, &w.in_proj_qkv),
+        ("in_proj_z", v.in_proj_z, &w.in_proj_z),
+        ("out_proj", v.out_proj, &w.out_proj),
+    ] {
+        let same = match (view, owned) {
+            (WeightView::F32(a), WeightMatrix::F32(b)) => std::ptr::eq(a, b.as_slice()),
+            (WeightView::Bf16(a), WeightMatrix::Bf16(b)) => std::ptr::eq(a, b.as_slice()),
+            _ => false,
+        };
+        assert!(same, "{name} is not a borrow of the owned matrix");
+    }
+    for (name, view, owned) in [
+        ("in_proj_b", v.in_proj_b, &w.in_proj_b),
+        ("in_proj_a", v.in_proj_a, &w.in_proj_a),
+        ("a_log", v.a_log, &w.a_log),
+        ("dt_bias", v.dt_bias, &w.dt_bias),
+        ("conv1d_weight", v.conv1d_weight, &w.conv1d_weight),
+        ("norm_weight", v.norm_weight, &w.norm_weight),
+    ] {
+        assert!(
+            std::ptr::eq(view, owned.as_slice()),
+            "{name} is not a borrow of the owned tensor"
+        );
+    }
+    assert_eq!(
+        [
+            v.in_proj_qkv_rows,
+            v.in_proj_qkv_cols,
+            v.in_proj_z_rows,
+            v.in_proj_z_cols,
+            v.in_proj_b_rows,
+            v.in_proj_b_cols,
+            v.in_proj_a_rows,
+            v.in_proj_a_cols,
+            v.conv_dim,
+            v.kernel_size,
+            v.out_proj_rows,
+            v.out_proj_cols,
+        ],
+        [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+    );
+}
+
+#[test]
 fn test_l2_normalization_correctness() {
     let mut v = vec![3.0, 4.0];
     l2_normalize_vec(&mut v);
