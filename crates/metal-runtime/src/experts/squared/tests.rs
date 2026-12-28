@@ -383,4 +383,51 @@ fn sizes_and_vectors_that_do_not_fit_are_refused() {
     });
     assert_eq!(results, cases.map(|(_, _, expected)| expected));
     assert_eq!(scored, [false, true]);
+
+    // Check both ends of the scores beyond the chosen product. Never submit
+    // these commands, even if a missing check would accept an overlap.
+    let queue = gpu.device.new_command_queue();
+    let scratch = zeros(512);
+    for up in [true, false] {
+        for offset in [128, 256, 260] {
+            let mut shifted = bank.clone();
+            let weight = if up {
+                &mut shifted.up
+            } else {
+                &mut shifted.down
+            };
+            weight.buffer = scratch.clone();
+            weight.offset = offset;
+            let moved = rebuild(2, &shifted.up, &shifted.down).unwrap();
+            let shifted = ExpertLayer::squared(
+                &gpu.device,
+                moved,
+                many.router.clone(),
+                1,
+                &[0.0; 65],
+                SCALE,
+            )
+            .unwrap();
+            let vectors = ExpertVectors {
+                input: &long,
+                inner: &scratch,
+                output: &output,
+            };
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.new_compute_command_encoder();
+            let step =
+                gpu.kernels
+                    .encode_layer(enc, &shifted, &one, vectors, ExpertOutput::Replace);
+            enc.end_encoding();
+            if offset == 260 {
+                step.unwrap();
+            } else {
+                assert!(
+                    matches!(step, Err(InferenceError::InvalidInput(ref msg))
+                    if msg.contains("expert weights and a written vector overlap")),
+                    "SCORE_SPAN up={up} offset={offset}"
+                );
+            }
+        }
+    }
 }
