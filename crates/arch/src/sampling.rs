@@ -64,7 +64,8 @@ pub struct SamplingConfig {
     pub temperature: f32,
     /// Top-k: keep only the k highest-probability tokens. 0 = disabled.
     pub top_k: usize,
-    /// Top-p (nucleus): keep tokens whose cumulative probability <= p. 1.0 = disabled.
+    /// Top-p (nucleus): keep the most likely tokens until their probabilities
+    /// add up to at least p. 1.0 = disabled.
     pub top_p: f32,
     /// Min-p: keep tokens with probability at least `min_p * max_probability`,
     /// applied before top-p. 0.0 or NaN = disabled; other values clamp to
@@ -440,28 +441,16 @@ impl CandidateSet {
         }
         let max_logit = order_min.logit;
 
-        // `ln` and `exp` are not exact float32 inverses, so `logit_threshold`
-        // can differ from the true real-valued cutoff by a few ULPs. `margin`
-        // widens the threshold *downward* (toward keeping more candidates) by
-        // well over an order of magnitude more than that rounding error,
-        // scaled by the magnitude of the values that produced it, so the
-        // survivors retained below are guaranteed to be a superset of
-        // whatever the exact p-space test further down the caller would
-        // keep, never a subset — every survivor still runs through that
-        // untouched, byte-identical `exp` + `weight < min_p` comparison, so
-        // the boundary inclusion decision is unchanged. The logit threshold
-        // only decides how many definitely-rejected candidates can skip
-        // `exp()` (and now the sort) entirely. `min_p` is clamped by the
-        // caller to `(0.0, 1.0]` here, so `log_min_p <= 0.0`, and `margin` is
-        // never negative, so `margin >= log_min_p` always holds -- which
-        // makes `max_logit >= safe_threshold` algebraically guaranteed:
-        // `order_min` always survives its own threshold, so `retain` below
-        // can never empty the candidate set.
-        let log_min_p = min_p.ln();
-        let logit_threshold = max_logit + log_min_p;
-        let margin = 256.0 * f32::EPSILON * (max_logit.abs() + log_min_p.abs()).max(1.0);
-        let safe_threshold = logit_threshold - margin;
-        self.candidates.retain(|c| c.logit >= safe_threshold);
+        // A weight barely above half the smallest subnormal still rounds
+        // up to it. Leave subnormals to the exact weight comparison.
+        // For normal thresholds widen the log-space cut for ln/exp rounding.
+        if min_p.is_normal() {
+            let log_min_p = min_p.ln();
+            let logit_threshold = max_logit + log_min_p;
+            let margin = 256.0 * f32::EPSILON * (max_logit.abs() + log_min_p.abs()).max(1.0);
+            let safe_threshold = logit_threshold - margin;
+            self.candidates.retain(|c| c.logit >= safe_threshold);
+        }
 
         // The strict gap across the threshold keeps equal logits together.
         self.candidates.sort_by(candidate_order);
