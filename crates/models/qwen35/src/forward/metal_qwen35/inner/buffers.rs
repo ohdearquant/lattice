@@ -328,8 +328,14 @@ impl MetalQwen35Activations {
             k: make_zero_buffer(device, bp * kv_dim, "act_k"),
             v: make_zero_buffer(device, bp * kv_dim, "act_v"),
             gate,
+            // O is consumed before up, which the activation consumes before down.
+            // The projection scratch can borrow gate, never up.
+            ffn_out: if hidden <= inter {
+                up.clone()
+            } else {
+                make_zero_buffer(device, bp * hidden, "act_ffn_out")
+            },
             up,
-            ffn_out: make_zero_buffer(device, bp * hidden, "act_ffn_out"),
             gdn_qkv: projection,
             gdn_z: z,
             gdn_qkvz: make_zero_buffer(device, qkv_dim + output_dim, "act_gdn_qkvz"),

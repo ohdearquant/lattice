@@ -1585,4 +1585,14 @@ fn attention_scratch_reuses_the_two_mlp_buffers() {
             borrowed.map(|i| ids[i])
         );
     }
+    for inter in [64, 1023, 1024, 1025, 3584, 6144] {
+        let mut cfg = small.clone();
+        cfg.intermediate_size = inter;
+        let a = MetalQwen35Activations::new(&device, &cfg, 1, 1);
+        assert_eq!(a.up.length(), (4 * inter) as u64);
+        assert_eq!(a.ffn_out.contents() == a.up.contents(), inter >= 1024);
+        assert!(a.ffn_out.length() >= 4096);
+        assert_ne!(a.attn_out.contents(), a.ffn_out.contents());
+        assert_ne!(a.gate.contents(), a.ffn_out.contents());
+    }
 }
