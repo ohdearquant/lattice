@@ -974,6 +974,7 @@ impl MetalQwen35State {
         base_pos: u32,
         num_tokens: u32,
         checkpoint_rows: Option<u32>,
+        last_layer: bool,
         head_dim: u32,
         num_q_heads: u32,
         num_kv_heads: u32,
@@ -1040,12 +1041,23 @@ impl MetalQwen35State {
             let right = num_tokens - left;
             let head = self.prefill_attention_matrix(left, base_pos + left);
             let tail = self.prefill_attention_matrix(right, cache_len_total);
-            if head.is_some() || tail.is_some() {
+            if last_layer {
+                // A turn capture emits only the last logit row. All KV rows are
+                // already stored. Initialize the unused rows for the row-local
+                // gate, output projection and MLP without reading old scratch.
+                self.dispatch_copy(
+                    enc,
+                    &self.session.activations.q_separated,
+                    &self.session.activations.attn_out,
+                    left * q_dim,
+                );
+            } else if head.is_some() || tail.is_some() {
                 dispatch(0, left, head);
-                dispatch(left, right, tail);
             } else {
                 dispatch(0, num_tokens, None);
+                return Ok(());
             }
+            dispatch(left, right, tail);
         } else {
             dispatch(
                 0,
