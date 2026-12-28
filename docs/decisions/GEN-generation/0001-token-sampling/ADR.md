@@ -31,11 +31,11 @@ asked for. So every shortcut below is held to the result of the plain method, bi
 
 ## Assumptions
 
-| id  | statement                                                                                                           | where it was read                                           | fails with it                       |
-| --- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------- |
-| A1  | Choosing from one row is faster on the CPU than on the GPU.                                                         | [appendix 03](appendix/03-selection-on-the-gpu.md)          | D12                                 |
-| A2  | In ordinary text few words carry the weight: 7 to 19,742 of 248,320 on 256 recorded rows, half of them below 2,080. | [appendix 05](appendix/05-collect-only-the-likely-words.md) | the speed of D8, not its result     |
-| A3  | No score of a trained decoder is larger than 10,000 in size.                                                        | `MAX_PLAUSIBLE_ABS_LOGIT` in `crates/arch/src/sampling.rs`  | the smallest temperature D5 accepts |
+| id | statement                                                                                                           | where it was read                                           | fails with it                       |
+| -- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------- |
+| A1 | Choosing from one row is faster on the CPU than on the GPU.                                                         | [appendix 03](appendix/03-selection-on-the-gpu.md)          | D12                                 |
+| A2 | In ordinary text few words carry the weight: 7 to 19,742 of 248,320 on 256 recorded rows, half of them below 2,080. | [appendix 05](appendix/05-collect-only-the-likely-words.md) | the speed of D8, not its result     |
+| A3 | No score of a trained decoder is larger than 10,000 in size.                                                        | `MAX_PLAUSIBLE_ABS_LOGIT` in `crates/arch/src/sampling.rs`  | the smallest temperature D5 accepts |
 
 ## Decisions
 
@@ -93,8 +93,9 @@ penalised.
 With `top_k` 1, or a temperature that cannot scale the scores, the sampler returns the word with the highest
 score after the penalty, the lowest id among equals, and draws no random number. A temperature cannot scale
 the scores when it is zero, negative or not finite, or when a score of 10,000 divided by it would
-overflow. The direct entry of the Metal decoder of Qwen3.5 runs the same search over the GPU's buffer without
-calling the sampler, for a greedy request that has no penalty and no grammar.
+overflow. For every word after the first, the direct entry of the Metal decoder of Qwen3.5 runs the same search
+over the GPU's buffer without calling the sampler. It does so when the temperature is zero or below, `top_k` is
+0 or 1, the penalty is 1 and there is no grammar.
 
 Violated when: a greedy request returns anything but the first highest score, or moves the random state.
 
@@ -243,9 +244,10 @@ Violated when: a request without these switches chooses from a row the GPU has c
 
 ## Open
 
-- D5, D10: with `LATTICE_COMPACT_TOPK` set, a request with `top_k` 1 and a temperature above zero still draws a
-  random number, because the step after the GPU looks only at the temperature. There is one word to draw from,
-  so the token does not depend on it, but the random state moves. `lattice-model-qwen35`.
+- D5, D10: with `LATTICE_COMPACT_TOPK` set, the GPU can return a single word for `top_k` 1, if `top_p` is 1 or
+  `LATTICE_COMPACT_TOPP_APPROX` is set too. The step after it then still draws a random number, unless the
+  temperature makes the request greedy. There is one word to draw from, so the token does not depend on the
+  number, but the random state moves. `lattice-model-qwen35`.
 - D11: the Metal decoder still copies the row out of the GPU's buffer for the first word of a reply, for greedy
   chat replies, for requests with a grammar, and in its other entries except for direct greedy decoding.
   `lattice-model-qwen35`.
