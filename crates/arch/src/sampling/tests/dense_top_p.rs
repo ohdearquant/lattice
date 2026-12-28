@@ -20,6 +20,26 @@ fn row() -> Vec<f32> {
 }
 
 #[test]
+fn min_p_subnormal_threshold_preserves_the_last_positive_weight() {
+    let draw = uniform_f32_from_u64(u64::MAX);
+    for (bits, tail) in [(1, -103.5), (2, -102.75), (3, -102.25)] {
+        let min_p = f32::from_bits(bits);
+        let logits = [0.0, -2.703125, tail, -130.0];
+        let mut full = CandidateSet::from_full_logits(&logits);
+        let mut fast = CandidateSet::from_full_logits(&logits);
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        let want = sample_min_p_top_p_reference(&mut full, min_p, 1.0, draw, &mut expected);
+        let got = fast.sample_min_p_top_p_with_scratch(min_p, 1.0, draw, &mut actual);
+        assert_eq!(got, want, "MIN_P_SUBNORMAL_DRAW {bits}");
+        assert_eq!(
+            fast.candidates, full.candidates,
+            "MIN_P_SUBNORMAL_SET {bits}"
+        );
+        assert_eq!(actual, expected, "MIN_P_SUBNORMAL_PROBS {bits}");
+    }
+}
+
+#[test]
 fn dense_draw_uses_only_the_ordered_prefix() {
     let mut scratch = FullLogitScratch::default();
     let mut x = vec![-32.0; 4096];
