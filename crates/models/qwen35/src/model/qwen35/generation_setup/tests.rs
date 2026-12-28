@@ -467,6 +467,42 @@ fn metal_prefix_cache_streaming_contract_rejects_capabilities_before_zero_budget
 }
 
 #[test]
+fn prefix_zero_total_finishes_before_restoring_a_slot() {
+    let tokenizer = tokenizer(&[("a", 0)]);
+    let prepare = |cfg: &GenerateConfig| {
+        prepare_with_contract(
+            &tokenizer,
+            "a",
+            cfg,
+            1,
+            2,
+            GenerationEntryContract::MetalPrefixCacheStreaming,
+        )
+    };
+    let mut cfg = GenerateConfig::default();
+    cfg.enable_mtp = Some(false);
+    cfg.max_new_tokens = 8;
+    cfg.total_token_cap = Some(0);
+    let GenerationPreparation::Complete(out) = prepare(&cfg).unwrap() else {
+        panic!("PREFIX_ZERO_TOTAL");
+    };
+    assert_eq!(out.prompt_tokens, 1);
+    assert_eq!(out.generated_tokens, 0);
+    assert_eq!(out.stop_reason, Some(StopReason::Length));
+
+    cfg.enable_mtp = Some(true);
+    assert!(
+        matches!(prepare(&cfg), Err(InferenceError::InvalidInput(message)) if message.contains("enable_mtp"))
+    );
+    cfg.enable_mtp = Some(false);
+    cfg.total_token_cap = Some(1);
+    assert!(
+        matches!(prepare(&cfg), Ok(GenerationPreparation::Ready(_))),
+        "PREFIX_POSITIVE_TOTAL"
+    );
+}
+
+#[test]
 fn metal_streaming_context_uses_reasoning_aware_decode_cap() {
     let tokenizer = tokenizer(&[("a", 0)]);
     let gen_cfg = {
