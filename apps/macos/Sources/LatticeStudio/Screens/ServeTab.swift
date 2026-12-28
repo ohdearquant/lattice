@@ -85,7 +85,7 @@ struct ServeTab: View {
             "model": \(model),
             "stream": true,
             "messages": [
-              {"role": "user", "content": "Explain the hybrid layer stripe."}
+              {"role": "user", "content": "Name three uses for a paper clip."}
             ]
           }'
         """
@@ -102,7 +102,7 @@ struct ServeTab: View {
 
         stream = client.chat.completions.create(
             model=\(modelLiteral),
-            messages=[{"role": "user", "content": "What is a GDN layer?"}],
+            messages=[{"role": "user", "content": "Name three uses for a paper clip."}],
             stream=True,
         )
 
@@ -460,6 +460,7 @@ struct ServeTab: View {
                 }
                 if let reply = store.serve?.response { ServeReplyView(reply: reply) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Theme.Space.lg)
             .font(Theme.Fonts.caption)
         }

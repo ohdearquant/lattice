@@ -414,6 +414,14 @@ final class AppStore {
     var defaultModel: ModelInfo? { models.first(where: \.canServe) ?? models.first }
     // The effective target a screen should drive: explicit working model, else the default.
     var targetModel: ModelInfo? { workingModel ?? defaultModel }
+    /// The model the open page works on. The header names it and the sidebar marks it.
+    var shownModel: ModelInfo? {
+        switch selection {
+        case .embed: embedModel
+        case .chat: model(named: chatSelectedModelName) ?? targetModel
+        default: targetModel
+        }
+    }
 
     func use(_ model: ModelInfo, on screen: Screen) {
         defer { selection = screen }
@@ -437,6 +445,10 @@ final class AppStore {
         // Embedding models aren't chat targets; keep the last valid chat model so switching to
         // an embedding for Inspect doesn't strand the Chat tab on a non-generative model.
         if model.canServe { chatSelectedModelName = model.name }
+        // Chat and Embed keep a model they can run. Open a page that works on this one instead.
+        if shownModel?.id != model.id {
+            selection = model.canServe ? .chat : model.canEmbedText ? .embed : .inspect
+        }
     }
 
     /// The library model a command argument names: a case-insensitive exact name match wins,

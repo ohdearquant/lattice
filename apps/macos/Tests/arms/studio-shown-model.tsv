@@ -1,0 +1,5 @@
+# Source	Unique literal	Replacement	XCTest
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	        case .embed: embedModel	        case .embed: targetModel	ModelLibraryTests/testOpenPageAndSidebarAgreeOnTheModel
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	        case .chat: model(named: chatSelectedModelName) ?? targetModel	        case .chat: targetModel	ModelLibraryTests/testOpenPageAndSidebarAgreeOnTheModel
+apps/macos/Sources/LatticeStudio/Store/AppStore.swift	            selection = model.canServe ? .chat : model.canEmbedText ? .embed : .inspect		ModelLibraryTests/testOpenPageAndSidebarAgreeOnTheModel
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	parts.append("\(linear) linear")	parts.append("\(linear) linear_attention")	ModelLibraryTests/testLayerKindsHaveReadableNames

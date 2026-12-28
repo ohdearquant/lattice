@@ -4,7 +4,8 @@ import SwiftUI
 //
 // The model-centric spine of the redesign: every discovered model, grouped into generative models
 // and embeddings. Selecting a row makes that model the working target for every verb tab (Chat,
-// Serve, Quantize, Train, Inspect). The green dot marks the model currently resident in GPU memory;
+// Serve, Quantize, Train, Inspect, Embed). The marked row is the model the open page works on.
+// The green dot marks the model currently resident in GPU memory;
 // hovering a non-resident generative model reveals a Load pill that warms it. Footer counts are
 // live — jobs running through the engine and discovered LoRA adapters.
 
@@ -131,7 +132,7 @@ private struct SidebarModelRow: View {
     let model: ModelInfo
     @State private var hovered = false
 
-    private var selected: Bool { store.targetModel?.id == model.id }
+    private var selected: Bool { store.shownModel?.id == model.id }
     private var resident: Bool { store.loadedForChat(model) }
     private var loading: Bool {
         model.canServe && store.isChatModelLoading && store.chatWarmModelName == model.name
