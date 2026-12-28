@@ -108,18 +108,20 @@ kernel void qwen4_ngram_add(
 }
 
 struct Qwen4LinearParams {
-    uint  key_width;
-    uint  value_width;
-    uint  key_heads;
-    uint  value_heads;
     float epsilon;
     uint  silu_gate;
     uint  count;
 };
 
-// The host refuses heads of more than 256 values.
-constant uint QWEN4_LINEAR_WIDTH = 256;
-constant uint QWEN4_LANE_KEYS = QWEN4_LINEAR_WIDTH / 32;
+constant uint QWEN4_LANE_KEYS = (QWEN4_KEY_WIDTH + QWEN4_LANES - 1u) / QWEN4_LANES;
+
+// The last partial round belongs to the first lanes. They must all take part
+// in the two reductions, including lanes with no key.
+template<uint Width>
+inline uint qwen4_lane_elements(uint lane)
+{
+    return Width / QWEN4_LANES + uint(lane < Width % QWEN4_LANES);
+}
 
 // log(1 + exp(x)), which keeps a small exp(x) that 1 + exp(x) rounds away.
 inline float qwen4_softplus(float x)
@@ -138,24 +140,26 @@ kernel void qwen4_linear_prepare(
     device float*               beta    [[buffer(2)]],
     device const float*         a_log   [[buffer(3)]],
     device const float*         dt_bias [[buffer(4)]],
-    constant Qwen4LinearParams& p       [[buffer(5)]],
     uint2 at   [[threadgroup_position_in_grid]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint lanes [[threads_per_simdgroup]])
+    uint lane  [[thread_index_in_simdgroup]])
 {
-    const uint head = at.x, i = at.y * p.value_heads + head;
+    const uint head = at.x;
+    const ulong i = ulong(at.y) * QWEN4_VALUE_HEADS + head;
     if (lane == 0u) {
         const float rate = min(exp(a_log[head]), FLT_MAX);
         alpha[i] = exp(-rate * qwen4_softplus(alpha[i] + dt_bias[head]));
         beta[i] = qwen4_sigmoid(beta[i]);
     }
-    if (head >= p.key_heads) { return; }
-    const uint keys = p.key_heads * p.key_width;
-    const uint stride = 2u * keys + p.value_heads * p.value_width;
-    device float* query = qkv + at.y * stride + head * p.key_width;
+    if (head >= QWEN4_KEY_HEADS) { return; }
+    const uint keys = QWEN4_KEY_HEADS * QWEN4_KEY_WIDTH;
+    const uint stride = 2u * keys + QWEN4_VALUE_HEADS * QWEN4_VALUE_WIDTH;
+    device float* query = qkv + ulong(at.y) * stride + head * QWEN4_KEY_WIDTH;
     device float* key = query + keys;
+    const uint slots = qwen4_lane_elements<QWEN4_KEY_WIDTH>(lane);
     float qs = 0.0f, ks = 0.0f;
-    for (uint j = lane; j < p.key_width; j += lanes) {
+    #pragma unroll
+    for (uint n = 0u; n < slots; ++n) {
+        const uint j = n * QWEN4_LANES + lane;
         qs = fma(query[j], query[j], qs);
         ks = fma(key[j], key[j], ks);
     }
@@ -163,7 +167,9 @@ kernel void qwen4_linear_prepare(
     ks = simd_sum(ks);
     const float qf = 1.0f / sqrt(qs + 1e-6f);
     const float kf = 1.0f / sqrt(ks + 1e-6f);
-    for (uint j = lane; j < p.key_width; j += lanes) {
+    #pragma unroll
+    for (uint n = 0u; n < slots; ++n) {
+        const uint j = n * QWEN4_LANES + lane;
         query[j] = isfinite(qs) ? query[j] * qf : 0.0f;
         key[j] = isfinite(ks) ? key[j] * kf : 0.0f;
     }
@@ -179,70 +185,74 @@ kernel void qwen4_linear_scan(
     device float*               reads   [[buffer(4)]],
     constant Qwen4LinearParams& p       [[buffer(5)]],
     uint2 at   [[threadgroup_position_in_grid]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint lanes [[threads_per_simdgroup]])
+    uint lane  [[thread_index_in_simdgroup]])
 {
     const uint head = at.y;
     const uint first = at.x * QWEN4_COLUMNS;
-    const uint key_head = head / (p.value_heads / p.key_heads);
-    const uint keys = p.key_heads * p.key_width;
-    const uint values = p.value_heads * p.value_width;
-    const uint start = head * p.value_width + first;
-    device float* base = memory + ulong(start) * p.key_width;
-    // Both subscripts have static bounds, including for narrow or odd-sized heads.
+    const uint key_head = head / (QWEN4_VALUE_HEADS / QWEN4_KEY_HEADS);
+    const uint keys = QWEN4_KEY_HEADS * QWEN4_KEY_WIDTH;
+    const uint values = QWEN4_VALUE_HEADS * QWEN4_VALUE_WIDTH;
+    const uint start = head * QWEN4_VALUE_WIDTH + first;
+    const uint slots = qwen4_lane_elements<QWEN4_KEY_WIDTH>(lane);
+#if QWEN4_VALUE_WIDTH % QWEN4_COLUMNS
+    const uint columns = min(QWEN4_COLUMNS, QWEN4_VALUE_WIDTH - first);
+#else
+    constexpr uint columns = QWEN4_COLUMNS;
+#endif
+    device float* base = memory + ulong(start) * QWEN4_KEY_WIDTH;
     float state[QWEN4_COLUMNS][QWEN4_LANE_KEYS];
     #pragma unroll
-    for (uint c = 0u; c < QWEN4_COLUMNS; ++c) {
-        if (first + c < p.value_width) {
-            #pragma unroll
-            for (uint n = 0u; n < QWEN4_LANE_KEYS; ++n) {
-                const uint i = n * lanes + lane;
-                if (i >= p.key_width) { continue; }
-                state[c][n] = base[c * p.key_width + i];
-            }
+    for (uint c = 0u; c < columns; ++c) {
+        #pragma unroll
+        for (uint n = 0u; n < slots; ++n) {
+            state[c][n] = base[c * QWEN4_KEY_WIDTH + n * QWEN4_LANES + lane];
         }
     }
-    const float root = 1.0f / sqrt(float(p.key_width));
+    const float root = 1.0f / sqrt(float(QWEN4_KEY_WIDTH));
     for (uint row = 0u; row < p.count; ++row) {
-        device const float* x = qkv + row * (2u * keys + values);
-        device const float* q = x + key_head * p.key_width;
-        device const float* k = q + keys;
-        const uint coeff = row * p.value_heads + head;
+        device const float* x = qkv + ulong(row) * (2u * keys + values);
+        device const float* query = x + key_head * QWEN4_KEY_WIDTH;
+        device const float* key = query + keys;
+        const ulong coeff = ulong(row) * QWEN4_VALUE_HEADS + head;
+        // Share key loads across columns without reordering any column's additions.
+        float recalled[QWEN4_COLUMNS] = {0.0f};
         #pragma unroll
-        for (uint c = 0u; c < QWEN4_COLUMNS; ++c) {
-            if (first + c < p.value_width) {
-                float recalled = 0.0f;
-                #pragma unroll
-                for (uint n = 0u; n < QWEN4_LANE_KEYS; ++n) {
-                    const uint i = n * lanes + lane;
-                    if (i >= p.key_width) { continue; }
-                    state[c][n] *= decay[coeff];
-                    recalled = fma(state[c][n], k[i], recalled);
-                }
-                const float change = (x[2u * keys + start + c] - simd_sum(recalled)) * write[coeff];
-                float read = 0.0f;
-                #pragma unroll
-                for (uint n = 0u; n < QWEN4_LANE_KEYS; ++n) {
-                    const uint i = n * lanes + lane;
-                    if (i >= p.key_width) { continue; }
-                    const float next = fma(k[i], change, state[c][n]);
-                    state[c][n] = next;
-                    read = fma(next, q[i], read);
-                }
-                read = simd_sum(read);
-                if (lane == 0u) { reads[row * values + start + c] = read * root; }
+        for (uint n = 0u; n < slots; ++n) {
+            const float k = key[n * QWEN4_LANES + lane];
+            #pragma unroll
+            for (uint c = 0u; c < columns; ++c) {
+                state[c][n] *= decay[coeff];
+                recalled[c] = fma(state[c][n], k, recalled[c]);
             }
+        }
+        float change[QWEN4_COLUMNS];
+        #pragma unroll
+        for (uint c = 0u; c < columns; ++c) {
+            change[c] = (x[2u * keys + start + c] - simd_sum(recalled[c])) * write[coeff];
+        }
+        float read[QWEN4_COLUMNS] = {0.0f};
+        #pragma unroll
+        for (uint n = 0u; n < slots; ++n) {
+            const float k = key[n * QWEN4_LANES + lane];
+            const float q = query[n * QWEN4_LANES + lane];
+            #pragma unroll
+            for (uint c = 0u; c < columns; ++c) {
+                const float next = fma(k, change[c], state[c][n]);
+                state[c][n] = next;
+                read[c] = fma(next, q, read[c]);
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < columns; ++c) {
+            const float sum = simd_sum(read[c]);
+            if (lane == 0u) { reads[ulong(row) * values + start + c] = sum * root; }
         }
     }
     #pragma unroll
-    for (uint c = 0u; c < QWEN4_COLUMNS; ++c) {
-        if (first + c < p.value_width) {
-            #pragma unroll
-            for (uint n = 0u; n < QWEN4_LANE_KEYS; ++n) {
-                const uint i = n * lanes + lane;
-                if (i >= p.key_width) { continue; }
-                base[c * p.key_width + i] = state[c][n];
-            }
+    for (uint c = 0u; c < columns; ++c) {
+        #pragma unroll
+        for (uint n = 0u; n < slots; ++n) {
+            base[c * QWEN4_KEY_WIDTH + n * QWEN4_LANES + lane] = state[c][n];
         }
     }
 }
@@ -254,17 +264,21 @@ kernel void qwen4_linear_finish(
     device const float*         scale [[buffer(2)]],
     constant Qwen4LinearParams& p     [[buffer(3)]],
     uint2 at   [[threadgroup_position_in_grid]],
-    uint lane  [[thread_index_in_simdgroup]],
-    uint lanes [[threads_per_simdgroup]])
+    uint lane  [[thread_index_in_simdgroup]])
 {
-    const uint start = (at.y * p.value_heads + at.x) * p.value_width;
+    const ulong start = (ulong(at.y) * QWEN4_VALUE_HEADS + at.x) * QWEN4_VALUE_WIDTH;
+    const uint slots = qwen4_lane_elements<QWEN4_VALUE_WIDTH>(lane);
     float squares = 0.0f;
-    for (uint j = lane; j < p.value_width; j += lanes) {
+    #pragma unroll
+    for (uint n = 0u; n < slots; ++n) {
+        const uint j = n * QWEN4_LANES + lane;
         float read = reads[start + j];
         squares = fma(read, read, squares);
     }
-    const float inverse = 1.0f / sqrt(simd_sum(squares) / float(p.value_width) + p.epsilon);
-    for (uint j = lane; j < p.value_width; j += lanes) {
+    const float inverse = 1.0f / sqrt(simd_sum(squares) / float(QWEN4_VALUE_WIDTH) + p.epsilon);
+    #pragma unroll
+    for (uint n = 0u; n < slots; ++n) {
+        const uint j = n * QWEN4_LANES + lane;
         const float x = z[start + j];
         const float gate = p.silu_gate != 0 ? x * qwen4_sigmoid(x) : qwen4_sigmoid(x);
         reads[start + j] = reads[start + j] * inverse * scale[j] * gate;
