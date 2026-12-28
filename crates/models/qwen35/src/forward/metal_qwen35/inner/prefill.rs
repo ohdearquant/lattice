@@ -1126,6 +1126,7 @@ impl MetalQwen35State {
                 base_pos,
                 m,
                 checkpoint_rows,
+                compact_idx + 1 == self.engine.layer_weights.len(),
                 hd,
                 nqh,
                 nkh,
