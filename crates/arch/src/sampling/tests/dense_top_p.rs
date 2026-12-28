@@ -112,3 +112,109 @@ fn dense_exceptional_maxima_use_the_original_path() {
         1
     );
 }
+
+#[test]
+fn dense_collection_reuses_only_the_space_it_needs() {
+    let mut scratch = FullLogitScratch::default();
+    let cfg = config(1.0);
+    let mut x = vec![-100.0; 8193];
+    x[8191] = 0.0;
+    x[2] = -1.0;
+    for _ in 0..2 {
+        assert_eq!(scratch.sample(&x, &cfg, &[], 0.0, || 0.0), 8191);
+        assert!(
+            scratch.candidate_scratch.capacity() < x.len(),
+            "COLLECT_SPARSE"
+        );
+    }
+
+    // Force a capacity above half the vocabulary, both expanding and retrying.
+    for late_tie in [false, true] {
+        scratch.candidate_scratch = Vec::with_capacity(5000);
+        x.fill(-1.0);
+        x[0] = 0.0;
+        x[5000] = if late_tie { 0.0 } else { -1.0 };
+        assert_eq!(scratch.sample(&x, &cfg, &[], 0.0, || 0.0), 0);
+        assert_eq!(scratch.candidate_scratch.len(), x.len());
+        assert!(
+            scratch.candidate_scratch.capacity() <= x.len(),
+            "COLLECT_WIDE {late_tie}"
+        );
+    }
+}
+
+#[test]
+fn dense_collection_keeps_the_scaled_boundary_and_original_ids() {
+    let mut scratch = FullLogitScratch::default();
+    let mut cfg = config(1.0);
+    for (temp, x, expected) in [
+        (
+            0.5,
+            [-40.0, 0.875, 0.874999, 10.0, 9.0],
+            [0.0f32, -2.0, -18.25],
+        ),
+        (
+            2.0,
+            [-40.0, -26.5, -26.50001, 10.0, 6.0],
+            [5.0, 3.0, -13.25],
+        ),
+    ] {
+        cfg.temperature = temp;
+        assert_eq!(scratch.sample(&x, &cfg, &[], 0.0, || 0.0), 3, "COLLECT_ID");
+        assert_eq!(scratch.candidate_scratch.len(), 3, "COLLECT_EDGE");
+        for ((i, logit), actual) in [3, 4, 1]
+            .into_iter()
+            .zip(expected)
+            .zip(&scratch.candidate_scratch)
+        {
+            assert_eq!(
+                (actual.token_id, actual.logit.to_bits()),
+                (i, logit.to_bits()),
+                "COLLECT_LOGIT"
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_collection_rebuilds_the_masked_penalized_row_once() {
+    let mut cfg = config(1.0);
+    cfg.repetition_penalty = 2.0;
+    let mut x = row();
+    x[12] = -12.5;
+    x[13] = -24.0;
+    let mut scratch = FullLogitScratch::default();
+    for (sigma, count) in [(0.0, 17), (1.5, 14)] {
+        let mut draws = 0;
+        let id = scratch.sample(&x, &cfg, &[12, 12, u32::MAX], sigma, || {
+            draws += 1;
+            LAST
+        });
+        assert_eq!((id, draws), (12, 1), "COLLECT_RETRY");
+        assert_eq!(scratch.candidate_scratch.len(), count, "COLLECT_MASK");
+        assert_eq!(
+            scratch.candidate_scratch[13],
+            Candidate {
+                token_id: 12,
+                logit: -25.0
+            }
+        );
+    }
+}
+
+#[test]
+fn dense_collection_respects_top_k_and_min_p() {
+    let mut scratch = FullLogitScratch::default();
+    let x = [-90.0, -0.25, 0.0, -0.5];
+    let mut cfg = config(1.0);
+    for (k, p, expected, count) in [(2, 0.0, 1, 2), (0, 0.9, 2, 1), (0, 0.0, 3, 3)] {
+        cfg.top_k = k;
+        cfg.min_p = p;
+        assert_eq!(
+            scratch.sample(&x, &cfg, &[], 0.0, || 0.95),
+            expected,
+            "COLLECT_GATE {k} {p}"
+        );
+        assert_eq!(scratch.candidate_scratch.len(), count);
+    }
+}

@@ -260,57 +260,46 @@ impl CandidateSet {
         self.sample_min_p_top_p_with_scratch(0.0, top_p, r, probs)
     }
 
-    // Only disposable dense scratch can change order. Public sets may be sampled again.
-    // `FullLogitScratch::sample` has already answered a row with a NaN or an infinite maximum.
-    fn sample_dense(
-        &mut self,
-        cfg: &SamplingConfig,
-        raw_max: f32,
-        scaled_max: f32,
-        r: f32,
-        probs: &mut Vec<f32>,
-    ) -> u32 {
-        if cfg.top_k == 0
-            && cfg.min_p == 0.0
-            && raw_max.to_bits() != (-0.0f32).to_bits()
-            && let Some(n) = self.dense_prefix(scaled_max)
-        {
-            let head = &mut self.candidates[..n];
-            // Token indices break ties, so the dense prefix needs no stable sort.
-            head.sort_unstable_by(candidate_order);
-            if let Some(id) = Self::draw_sorted(head, 0.0, cfg.top_p, r, probs, true) {
-                self.candidates.truncate(probs.len());
-                return id;
-            }
-        }
-        self.sample_min_p_top_p_with_scratch(cfg.min_p, cfg.top_p, r, probs)
-    }
-
     // The sorted f32 sum starts at exp(0) = 1. Each omitted addend is below
-    // 2^-26 (exp(-18.25)), less than half an ulp even at 1. Preserve every
-    // candidate for the full sort if the nucleus or the draw misses the prefix.
-    fn dense_prefix(&mut self, max: f32) -> Option<usize> {
-        if !max.is_finite() || max.to_bits() == (-0.0f32).to_bits() {
-            return None;
+    // 2^-26, less than half an ulp even at 1. Retain the source row until
+    // both the nucleus and the draw have succeeded on this prefix.
+    fn collect_dense_prefix(
+        &mut self,
+        logits: &[f32],
+        raw_max: f32,
+        inv_temp: f32,
+        center: f32,
+    ) -> bool {
+        let max = (raw_max - center) * inv_temp;
+        if raw_max.to_bits() == (-0.0f32).to_bits()
+            || !max.is_finite()
+            || max.to_bits() == (-0.0f32).to_bits()
+        {
+            return false;
         }
+        self.candidates.clear();
         let mut found = false;
-        let mut n = 0;
-        for i in 0..self.candidates.len() {
-            let logit = self.candidates[i].logit;
-            if logit == max {
-                if found {
-                    return None;
-                }
-                found = true;
-            }
+        for (i, &raw) in logits.iter().enumerate() {
+            let logit = (raw - center) * inv_temp;
             if logit - max >= -18.25 {
-                if n != i {
-                    self.candidates.swap(n, i);
+                if logit == max {
+                    if found {
+                        return false;
+                    }
+                    found = true;
                 }
-                n += 1;
+                // Bound geometric growth by the vocabulary on wide rows.
+                let n = self.candidates.len();
+                if n == self.candidates.capacity() && n > logits.len() / 2 {
+                    self.candidates.reserve_exact(logits.len() - n);
+                }
+                self.candidates.push(Candidate {
+                    token_id: i as u32,
+                    logit,
+                });
             }
         }
-        (found && n < self.candidates.len()).then_some(n)
+        found
     }
 
     /// Same as [`CandidateSet::sample_min_p_top_p`] but reuses the caller's
@@ -630,7 +619,6 @@ struct FullLogitScratch {
     logit_scratch: Vec<f32>,
     candidate_scratch: Vec<Candidate>,
     prob_scratch: Vec<f32>,
-    penalty_seen: std::collections::HashSet<u32>,
 }
 
 impl FullLogitScratch {
@@ -660,12 +648,11 @@ impl FullLogitScratch {
             self.logit_scratch.clear();
             self.logit_scratch.extend_from_slice(logits);
             if penalize {
-                self.penalty_seen.clear();
+                // Always read the original logit so duplicate IDs cannot compound the penalty.
                 for &id in previous_ids {
-                    if let Some(v) = self.logit_scratch.get_mut(id as usize)
-                        && self.penalty_seen.insert(id)
-                    {
-                        *v = penalized_logit(*v, penalty);
+                    let i = id as usize;
+                    if let Some(&raw) = logits.get(i) {
+                        self.logit_scratch[i] = penalized_logit(raw, penalty);
                     }
                 }
             }
@@ -682,62 +669,44 @@ impl FullLogitScratch {
             return argmax_f32(logits);
         }
 
-        // Fail-closed guard: `select_top_k`'s scalar/NEON seed phases rewrite a
-        // NaN scaled logit to NEG_INFINITY so the min-heap root is never NaN
-        // (a NaN root would reject every finite candidate in the NEON prefilter).
-        // That sanitization is correct for the heap's internal ordering, but it
-        // erases the NaN *before* the softmax degeneracy guard in
-        // `CandidateSet::sample_min_p_top_p_with_scratch` ever sees it, silently
-        // turning a "poisoned distribution" case into "normal sampling over a
-        // masked candidate" — exactly the regression this scan closes.
-        //
-        // Mirror the old full-logit contract (`build_softmax_probs` returning
-        // `None` on a non-finite max or a NaN-poisoned sum, both of which fall
-        // back to argmax) with a single pass over the pre-scaled logits: any
-        // NaN anywhere forces degeneracy (a NaN can never become the max, so it
-        // would otherwise poison the softmax sum from a non-max position,
-        // #322-class); a non-finite max (every logit `-inf`, or a `+inf` logit)
-        // also forces degeneracy, matching `sample_min_p_top_p_with_scratch`'s
-        // non-finite-max short-circuit. Scaling alone does NOT preserve
-        // finiteness: `logit * inv_temp` overflows to +inf for any finite logit
-        // above `temperature * f32::MAX`. The fused top-k therefore subtracts
-        // the finite `max_logit` found here before multiplying by the positive
-        // finite `inv_temp` (guaranteed by the `temperature_degenerate` check
-        // above) -- but only when `inv_temp > 1.0` (see `select_top_k`'s doc
-        // comment for the full reasoning): that is the only regime where scaling
-        // first can overflow upward, and centering when `inv_temp <= 1.0` would
-        // trade that away for a downward overflow instead. That preserves
-        // NaN-ness and, when centering applies, maps the maximum to exactly 0.0,
-        // so the scaled maximum stays finite and scanning before the fused
-        // top-k scale is equivalent to scanning after it. A poisoned
-        // distribution consumes no draw.
+        // Reject poison before drawing or dropping any tail. In particular the
+        // heap seed maps NaNs to -inf, hiding a non-max NaN from the softmax.
+        // Center only when the reciprocal exceeds one, exactly as in select_top_k.
+        // This prevents positive overflow without introducing negative overflow
+        // from subtracting opposite-signed extrema before scaling down.
         let (has_nan, max_logit) = scan_nan_or_nonfinite_max(logits);
         if has_nan || !max_logit.is_finite() {
             return argmax_f32(logits);
         }
         let inv_temp = 1.0 / cfg.temperature;
         let center = if inv_temp > 1.0 { max_logit } else { 0.0 };
-        select_top_k(
-            logits,
-            cfg.top_k,
-            inv_temp,
-            center,
-            &mut self.candidate_scratch,
-        );
-        if filter {
-            // There may be fewer survivors than heap slots.
-            self.candidate_scratch
-                .retain(|c| c.logit != f32::NEG_INFINITY);
-        }
-
+        let r = draw();
         let mut cs = CandidateSet::from_candidates(std::mem::take(&mut self.candidate_scratch));
-        let token = cs.sample_dense(
-            cfg,
-            max_logit,
-            (max_logit - center) * inv_temp,
-            draw(),
-            &mut self.prob_scratch,
-        );
+        let probs = &mut self.prob_scratch;
+        let dense = cfg.top_k == 0 && cfg.min_p == 0.0;
+        let prefix = if dense && cs.collect_dense_prefix(logits, max_logit, inv_temp, center) {
+            // Token indices break ties. Only disposable scratch can change order.
+            cs.candidates.sort_unstable_by(candidate_order);
+            CandidateSet::draw_sorted(&cs.candidates, 0.0, cfg.top_p, r, probs, true)
+        } else {
+            None
+        };
+        let token = if let Some(id) = prefix {
+            cs.candidates.truncate(probs.len());
+            id
+        } else {
+            if dense {
+                // A late tie or a missed draw can leave a nearly full allocation.
+                cs.candidates.clear();
+                cs.candidates.reserve_exact(logits.len());
+            }
+            select_top_k(logits, cfg.top_k, inv_temp, center, &mut cs.candidates);
+            if filter {
+                // There may be fewer survivors than heap slots.
+                cs.candidates.retain(|c| c.logit != f32::NEG_INFINITY);
+            }
+            cs.sample_min_p_top_p_with_scratch(cfg.min_p, cfg.top_p, r, probs)
+        };
         self.candidate_scratch = cs.candidates;
         token
     }
