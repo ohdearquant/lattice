@@ -6,7 +6,9 @@
 //! normal half-precision value.
 
 use lattice_inference_core::InferenceError;
-use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLSize};
+use metal::{
+    Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLSize, MTLStorageMode,
+};
 use objc::runtime::{BOOL, NO, Sel};
 
 use crate::context::floats;
@@ -51,13 +53,16 @@ fn matrix_units(
 /// The buffer holds `bytes` bytes from `at` on, and no submitted command or other thread writes
 /// them during the call.
 pub(crate) unsafe fn blocks_fit(at: At<'_>, bytes: u64) -> Result<bool, InferenceError> {
-    let start = at.buffer.contents().cast::<u8>();
-    if start.is_null() {
+    // The address of private memory is not always null, and the CPU can see an older copy of managed
+    // memory than the GPU reads.
+    if at.buffer.storage_mode() != MTLStorageMode::Shared {
         return Err(invalid("a 4-bit matrix is not in shared memory".into()));
     }
     // SAFETY: the caller vouches for the range and keeps every writer away.
-    let blocks =
-        unsafe { std::slice::from_raw_parts(start.add(at.offset as usize), bytes as usize) };
+    let blocks = unsafe {
+        let start = at.buffer.contents().cast::<u8>();
+        std::slice::from_raw_parts(start.add(at.offset as usize), bytes as usize)
+    };
     // Both are half values. 0x1400 carries the magnitudes from 4,096 = 0x6c00 on into the sign.
     let carried = blocks.chunks_exact(Q4_BLOCK_BYTES).fold(0, |all, block| {
         let pair = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);

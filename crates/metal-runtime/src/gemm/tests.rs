@@ -1,14 +1,22 @@
 //! Grouped products at both tile sizes against single-vector Metal and independent FP64 sums.
 
 use super::*;
+use crate::blocks::{BLOCK_WEIGHTS, BlockFormat, BlockMatrix, GemmBlocks, GemvBlocks};
 use crate::dense::{DenseFormat, DenseMatrix, GemmBf16, GemvDense};
 use crate::measurement::gpu_test_lock;
-use crate::q4::{GemmQ4, GemvQ4, Q4Matrix};
-use crate::testing::{Gpu, Random, floats, largest_difference, wide};
+use crate::q4::{GemmQ4, Q4Matrix};
+use crate::testing::{Gpu, Random, both_formats, floats, largest_difference, push_block, wide};
+use crate::u8_blocks::{GemmU8, U8Matrix};
 use crate::{concat_msl, msl};
 use metal::Buffer;
 
-const SHADERS: &str = concat_msl!(msl::GEMV_Q4, msl::GEMV_DENSE, msl::GEMM);
+const SHADERS: &str = concat_msl!(
+    msl::GEMV_Q4,
+    msl::GEMV_U8,
+    msl::GEMV_DENSE,
+    msl::GEMM,
+    msl::GEMM_U8
+);
 
 #[test]
 fn expert_router_groups_from_16_vectors_below_the_standalone_cutoff() {
@@ -279,15 +287,14 @@ fn inputs(random: &mut Random, m: usize, k: usize) -> Vec<f32> {
     x
 }
 
-#[test]
-fn q4_products_match_single_vectors_and_cpu() {
+fn products_of_blocks_match_single_vectors_and_cpu<F: BlockFormat>() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new_apple7(SHADERS) else {
         return;
     };
     let runtime = InferenceError::Inference;
-    let gemm = GemmQ4::new(&gpu.device, &gpu.library, runtime).unwrap();
-    let gemv = GemvQ4::new(&gpu.device, &gpu.library, runtime).unwrap();
+    let gemm = GemmBlocks::<F>::new(&gpu.device, &gpu.library, runtime).unwrap();
+    let gemv = GemvBlocks::<F>::new(&gpu.device, &gpu.library, runtime).unwrap();
     let mut random = Random(25);
     for [m, n, k] in [
         [2, 1, 32],
@@ -313,27 +320,22 @@ fn q4_products_match_single_vectors_and_cpu() {
     ] {
         let mut packed = vec![0xffu8; 4];
         let mut weights = Vec::with_capacity(n * k);
-        for block in 0..n * k / 32 {
-            let (scale, offset, a, b) = if block % 2 == 0 {
-                (1.0 + 1.0 / 1024.0, -0.5, 0x3c01u16, 0xb800u16)
+        for block in 0..n * k / BLOCK_WEIGHTS {
+            let format = if block % 2 == 0 {
+                [(1.0 + 1.0 / 1024.0, 0x3c01), (-0.5, 0xb800)]
             } else {
-                (-0.25, 0.25, 0xb400, 0x3400)
+                [(-0.25, 0xb400), (0.25, 0x3400)]
             };
-            packed.extend(a.to_le_bytes());
-            packed.extend(b.to_le_bytes());
-            for byte in 0..16u8 {
-                let codes = if block == 0 {
-                    byte | ((15 - byte) << 4)
-                } else {
-                    random.next() as u8
-                };
-                packed.push(codes);
-                for code in [codes & 15, codes >> 4] {
-                    weights.push(f32::from(code) * scale + offset);
-                }
-            }
+            let codes = if block == 0 {
+                // Codes from the smallest to the largest at the even places, back at the odd ones.
+                let step = ((1 << F::BITS) - 1) / 15;
+                std::array::from_fn(|i| (if i % 2 == 0 { i / 2 } else { 15 - i / 2 } * step) as u8)
+            } else {
+                random.codes::<F>()
+            };
+            push_block::<F>(&mut packed, &mut weights, format, codes);
         }
-        let matrix = Q4Matrix::new(&gpu.buffer(&packed), 4, n, k).unwrap();
+        let matrix = BlockMatrix::<F>::new(&gpu.buffer(&packed), 4, n, k).unwrap();
         compare(
             &gpu,
             [m, n, k],
@@ -346,6 +348,8 @@ fn q4_products_match_single_vectors_and_cpu() {
         );
     }
 }
+
+both_formats!(products_of_blocks_match_single_vectors_and_cpu);
 
 #[test]
 fn bf16_products_match_single_vectors_and_cpu() {
@@ -411,10 +415,12 @@ fn invalid_ranges_aliases_and_formats_are_refused() {
     };
     let runtime = InferenceError::Inference;
     let q4 = GemmQ4::new(&gpu.device, &gpu.library, runtime).unwrap();
+    let u8 = GemmU8::new(&gpu.device, &gpu.library, runtime).unwrap();
     let bf16 = GemmBf16::new(&gpu.device, &gpu.library, runtime).unwrap();
-    let storage = gpu.buffer(&[0u32; 20]);
+    let storage = gpu.buffer(&[0u32; 28]);
     let io = gpu.buffer(&[0u32; 68]);
     let quant = Q4Matrix::new(&storage, 16, 2, 32).unwrap();
+    let bytes = U8Matrix::new(&storage, 16, 2, 32).unwrap();
     let dense = |format| DenseMatrix::new(&storage, 16, [2, 3], format).unwrap();
     let half = dense(DenseFormat::Bf16);
     let full = dense(DenseFormat::F32);
@@ -423,13 +429,11 @@ fn invalid_ranges_aliases_and_formats_are_refused() {
     let enc = queue.new_command_buffer().new_compute_command_encoder();
     let accepted = bf16.encode(enc, &full, &io, at(&io, 24), group).is_ok();
     let mut seen = vec![("BF16", "F32 weights", accepted, false)];
-    for (name, input_bytes, weight_end) in [("Q4", 256, 56), ("BF16", 24, 28)] {
-        let encode = |x, y| {
-            if name == "Q4" {
-                q4.encode(enc, &quant, x, y, group)
-            } else {
-                bf16.encode(enc, &half, x, y, group)
-            }
+    for (name, input_bytes, weight_end) in [("Q4", 256, 56), ("U8", 256, 88), ("BF16", 24, 28)] {
+        let encode = |x, y| match name {
+            "Q4" => q4.encode(enc, &quant, x, y, group),
+            "U8" => u8.encode(enc, &bytes, x, y, group),
+            _ => bf16.encode(enc, &half, x, y, group),
         };
         for (case, x, y, ok) in [
             ("adjacent", at(&io, 0), at(&io, input_bytes), true),
@@ -439,7 +443,7 @@ fn invalid_ranges_aliases_and_formats_are_refused() {
                 at(&storage, 0),
                 false,
             ),
-            ("short output", at(&io, 0), at(&storage, 68), false),
+            ("short output", at(&io, 0), at(&storage, 100), false),
             ("last input", at(&io, 0), at(&io, input_bytes - 4), false),
             ("before weights", at(&io, 0), at(&storage, 0), true),
             ("first weight", at(&io, 0), at(&storage, 4), false),
@@ -451,7 +455,12 @@ fn invalid_ranges_aliases_and_formats_are_refused() {
             ),
             ("after weights", at(&io, 0), at(&storage, weight_end), true),
             ("input alignment", at(&io, 2), at(&storage, 0), false),
-            ("output alignment", at(&io, 0), at(&storage, 58), false),
+            (
+                "output alignment",
+                at(&io, 0),
+                at(&storage, weight_end + 2),
+                false,
+            ),
             (
                 "input overflow",
                 at(&io, u64::MAX - 3),

@@ -17,6 +17,9 @@ pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 /// The product of a 4-bit matrix and a vector, and the block helpers behind it.
 pub const GEMV_Q4: &str = include_str!("../shaders/gemv_q4.metal");
 
+/// The product of an 8-bit matrix and a vector. Compile after [`GEMV_Q4`].
+pub const GEMV_U8: &str = include_str!("../shaders/gemv_u8.metal");
+
 /// The mixture-of-experts step. It uses the helpers of [`GEMV_Q4`], which must come before it.
 pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
 
@@ -42,6 +45,9 @@ pub const PACKED_EXPERTS: &str = include_str!("../shaders/packed_experts.metal")
 
 /// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
 pub const GEMM: &str = include_str!("../shaders/gemm.metal");
+
+/// Grouped products of 8-bit matrices. Compile after [`GEMM`], with the same requirements.
+pub const GEMM_U8: &str = include_str!("../shaders/gemm_u8.metal");
 
 /// Grouped Q4 products on half-precision factors. Compile it in a library of its own. Requires
 /// Metal 4, and gains from the matrix units of Apple10 and later.
