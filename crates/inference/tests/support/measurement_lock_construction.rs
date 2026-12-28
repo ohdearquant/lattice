@@ -76,13 +76,13 @@ pub(super) const CONSTRUCTION_EXEMPTIONS: &[ConstructionExemption] = &[
     ConstructionExemption {
         package: ".",
         site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/bin/chat_metal.rs:478:39",
+        recorded_position: "src/bin/chat_metal.rs:520:35",
         reason: "run Q4 initialization belongs to a long-running interactive process outside the bounded measurement-harness contract",
     },
     ConstructionExemption {
         package: ".",
         site: "bin:chat_metal:src/bin/chat_metal.rs=>src/bin/chat_metal.rs::run::MetalQwen35State::from_staged_model()#1",
-        recorded_position: "src/bin/chat_metal.rs:496:39",
+        recorded_position: "src/bin/chat_metal.rs:534:39",
         reason: "run safetensors initialization belongs to a long-running interactive process outside the bounded measurement-harness contract",
     },
     ConstructionExemption {
@@ -94,7 +94,7 @@ pub(super) const CONSTRUCTION_EXEMPTIONS: &[ConstructionExemption] = &[
     ConstructionExemption {
         package: "../serve",
         site: "bin:lattice:src/bin/lattice/main.rs=>src/serving_provider/providers/qwen/lattice_worker.rs::open::MetalQwen35State::from_q4_dir()#1",
-        recorded_position: "src/serving_provider/providers/qwen/lattice_worker.rs:68:47",
+        recorded_position: "src/serving_provider/providers/qwen/lattice_worker.rs:57:47",
         reason: "the Qwen lattice worker initializes a long-running server worker outside the bounded measurement-harness contract",
     },
     ConstructionExemption {

@@ -321,13 +321,12 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// outside these pools. Ignored by the Q4/Metal backend.
         #[arg(long)]
         cpu_threads: Option<std::num::NonZeroUsize>,
-        /// Context window a Qwen3.5 safetensors (CPU) checkpoint serves, in
-        /// tokens. Chat completions and `/v1/systemone` refuse input longer
-        /// than this, and each admitted request reserves KV memory for its length,
-        /// so the window is a resource bound. Omitted, the server serves the
-        /// smaller of the model's `max_position_embeddings` and 32768. A value
-        /// above the model's window serves the model's window. Other backends
-        /// ignore it: the Q4/Metal window is fixed.
+        /// Qwen3.5 context window in tokens. This option previously applied
+        /// only to CPU and now also applies to Q4/Metal. Defaults to 4096 on
+        /// Metal and 32768 on CPU, capped at the model's position limit.
+        /// Metal allocates KV for the window at startup. CPU requests reserve
+        /// KV for their admitted length. The window also bounds CPU
+        /// /v1/systemone input. Other backends ignore this option.
         #[arg(
             long,
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)

@@ -862,19 +862,22 @@ authenticating proxy when exposing the service.
 
 ## Context window and token-budget limits
 
-`lattice serve` enforces a **hardcoded `max_tokens_cap` of 4096** — this is not a CLI flag; it's a
-literal in `main()`'s `Command::Serve` handling. A request asking for more is rejected:
+`lattice serve` limits `max_tokens` to 4096 on both backends. A larger reply request fails with
 
 ```
 {"error":{"message":"max_tokens 8000 exceeds server limit 4096","type":"invalid_request_error","code":"max_tokens_exceeds_limit","param":null}}
 ```
 
-Separately, for the Metal/Q4 backend specifically, the usable context window is capped at
-`MetalChatBackend::MAX_CACHE_LEN` (4096 tokens) regardless of the loaded model's actual
-`max_position_embeddings` (Qwen3.5-0.8B's config reports 262144) — `lattice doctor` will show you
-this cap directly (see [`docs/q4-quantization.md`](q4-quantization.md)). If your rendered prompt's
-token count plus `max_tokens` plus `reasoning_budget` and the delimiter allowance (#831's
-full-window formula) exceeds the effective context window, you get:
+The Qwen3.5 `--max-context` option previously applied only to CPU. It now also sets the Q4/Metal
+window. Check existing launch scripts before upgrading. Metal allocates KV for the window at startup.
+
+Use `lattice serve --max-context 16384` for a 16384-token window shared by the prompt and generation.
+The default is 4096 on Q4/Metal and 32768 on CPU. Both use the smaller of the chosen window and the
+model's `max_position_embeddings`. Metal prints the effective size to stderr. The reply limit stays
+at 4096. `chat_metal` accepts the same option and has the same Metal default.
+
+Allow room for the complete rendered prompt, `max_tokens`, `reasoning_budget` and delimiter tokens.
+The server returns HTTP 400 when their sum exceeds the window.
 
 ```
 {"error":{"message":"prompt (X tokens) plus max_tokens (Y) plus reasoning_budget (R) exceeds model context window (Z): N tokens required","type":"invalid_request_error","code":"context_length_exceeded","param":null}}
@@ -886,9 +889,6 @@ requests that never touched the field.
 When `max_completion_tokens` is supplied, context admission instead checks the rendered prompt plus
 the total cap, without adding a separate reasoning or delimiter allowance. An overflow is reported
 with `context_length_exceeded` and names `max_completion_tokens`.
-
-The CPU (safetensors) backend doesn't have this particular cap — its `max_context()` comes from
-the model's own config — but the 4096 `max_tokens_cap` still applies to both backends equally.
 
 The standalone `lattice_serve` daemon serves Qwen checkpoints with a 32768-token context window by
 default, or the model's `max_position_embeddings` when that is smaller. Its Metal worker allocates
@@ -955,8 +955,8 @@ not read; reasoning is taken only from a `<think>...</think>` block in `content`
   per-token log probabilities. The Metal/Q4 backend returns HTTP 400 `unsupported_feature` before
   worker submission because its cross-turn-cache-aware generation path does not implement it —
   see "logprobs" above.
-- `max_tokens` is hard-capped at 4096 server-wide; the Metal/Q4 backend additionally caps total
-  context at 4096 regardless of the model's own configured maximum.
+- `max_tokens` is hard-capped at 4096 server-wide. The total context is the window chosen with
+  `--max-context`, 4096 by default on Metal/Q4, and never more than the model's own maximum.
 - The Metal/Q4 backend has cross-turn KV/GDN prefix caching and a bounded pending-job admission
   cap (`server_busy`, HTTP 503, at 32 outstanding jobs by default, configurable via
   `--max-pending`); the CPU backend has a bounded admission cap of its own, shared by chat
