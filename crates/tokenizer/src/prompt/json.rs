@@ -1,7 +1,7 @@
 //! JSON text as Python's `json.dumps(value, ensure_ascii=False)` writes it.
 //!
-//! The conversation format quotes tool schemas and tool arguments in that spelling, so the same
-//! value has to give the same bytes here: a space after each comma and colon, members in the
+//! Conversation formats quote tool schemas and tool arguments in that spelling, so the same value
+//! has to give the same bytes here: a space after each comma and colon, members in the
 //! order they were given, integers of any length unchanged and Python's spelling of a float.
 
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ const MAX_DEPTH: usize = 128;
 
 /// The members of a JSON object in the order their names first appear. A name that appears again
 /// replaces the value and keeps the place, as in a Python `dict`.
-pub(crate) struct Members<'a>(pub(crate) Vec<(String, &'a RawValue)>);
+pub struct Members<'a>(pub Vec<(String, &'a RawValue)>);
 
 impl<'de> Deserialize<'de> for Members<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -51,12 +51,20 @@ impl<'de> Deserialize<'de> for Members<'de> {
 }
 
 /// `text` read as `T`.
-pub(crate) fn parse<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, InferenceError> {
+///
+/// # Errors
+///
+/// Returns [`InferenceError::InvalidInput`] when `text` is not JSON of that shape.
+pub fn parse<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, InferenceError> {
     serde_json::from_str(text).map_err(|error| invalid(&error.to_string()))
 }
 
 /// The JSON value `text` in Python's spelling.
-pub(crate) fn dumps(text: &str) -> Result<String, InferenceError> {
+///
+/// # Errors
+///
+/// Returns [`InferenceError::InvalidInput`] when `text` is not JSON or is nested too deeply.
+pub fn dumps(text: &str) -> Result<String, InferenceError> {
     let mut out = String::with_capacity(text.len());
     write_value(parse::<&RawValue>(text)?.get(), 0, &mut out)?;
     Ok(out)
@@ -116,20 +124,32 @@ fn write_number(text: &str, out: &mut String) -> Result<(), InferenceError> {
         out.push_str(if value > 0.0 { "Infinity" } else { "-Infinity" });
         return Ok(());
     }
-    // `Debug` and Python change to an exponent at the same magnitudes and both write the fewest
-    // digits that read back as the same value. Python signs the exponent and pads it to two digits.
-    let shortest = format!("{value:?}");
-    match shortest.split_once('e') {
-        None => out.push_str(&shortest),
-        Some((digits, exponent)) => {
-            let (sign, exponent) = match exponent.strip_prefix('-') {
-                Some(exponent) => ('-', exponent),
-                None => ('+', exponent),
-            };
-            out.push_str(&format!("{digits}e{sign}{exponent:0>2}"));
-        }
+    if value.is_sign_negative() {
+        out.push('-');
     }
+    out.push_str(&magnitude(value.abs())?);
     Ok(())
+}
+
+/// A finite float of at least zero as Python's `repr` writes it.
+fn magnitude(value: f64) -> Result<String, InferenceError> {
+    // Between two shortest spellings that are equally near, `serde_json` takes the one with an even
+    // last digit, as Python does. Rust's own formatting takes the higher one.
+    let spelled = serde_json::to_string(&value).map_err(|error| invalid(&error.to_string()))?;
+    if let Some((number, exponent)) = spelled.split_once('e') {
+        // Python signs the exponent and pads it to two digits.
+        let exponent: i32 = exponent
+            .parse()
+            .map_err(|_| invalid(&format!("{spelled} has no exponent")))?;
+        return Ok(format!("{number}e{exponent:+03}"));
+    }
+    if value == 0.0 || value >= 1e-4 {
+        return Ok(spelled);
+    }
+    // From here down Python writes an exponent, `serde_json` only from one magnitude further.
+    let (first, rest) = spelled.trim_start_matches(['0', '.']).split_at(1);
+    let point = if rest.is_empty() { "" } else { "." };
+    Ok(format!("{first}{point}{rest}e-05"))
 }
 
 fn invalid(reason: &str) -> InferenceError {
@@ -150,9 +170,17 @@ mod tests {
             ("1E5", "100000.0"),
             ("0.0001", "0.0001"),
             ("0.00001", "1e-05"),
+            ("0.0000099", "9.9e-06"),
             ("1.50e-7", "1.5e-07"),
             ("123456789012345.6", "123456789012345.6"),
             ("9999999999999998.0", "9999999999999998.0"),
+            // Halfway between two spellings of the same length.
+            ("1000000000000000.25", "1000000000000000.2"),
+            ("-1000000000000000.75", "-1000000000000000.8"),
+            ("135461273521454.125", "135461273521454.12"),
+            ("1200.0", "1200.0"),
+            ("0.00012", "0.00012"),
+            ("0.000099", "9.9e-05"),
             ("1e16", "1e+16"),
             ("-2.5e+300", "-2.5e+300"),
             ("5e-324", "5e-324"),

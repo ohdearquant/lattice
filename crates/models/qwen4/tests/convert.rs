@@ -155,7 +155,16 @@ fn an_interruption_rechecks_source_and_output_before_resuming() {
     let second = root.join("b.safetensors");
     let mut source = shard(&specs[..1]);
     fs::write(&first, &source).unwrap();
+    // All files are opened before anything is written.
     assert!(convert_q4(root, &out).is_err());
+    assert!(!out.exists());
+    // Stop at the first value of the second file, when the first file is converted.
+    let mut rest = shard(&specs[1..]);
+    let start = 8 + u64::from_le_bytes(rest[..8].try_into().unwrap()) as usize;
+    rest[start..start + 2].copy_from_slice(&0x7fc1_u16.to_le_bytes());
+    fs::write(&second, rest).unwrap();
+    let e = convert_q4(root, &out).unwrap_err().to_string();
+    assert!(e.contains("non-finite"), "{e}");
     assert!(!out.join(INDEX).exists());
     let target = out.join("lm_head_weight.q4");
     let mut bytes = fs::read(&target).unwrap();

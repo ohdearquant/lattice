@@ -163,9 +163,14 @@ struct ExpertSlice {
 
 static_assert(sizeof(ExpertSlice) == 48, "expert product layout");
 
+// The two products under the gate, the single one of an expert without a gate,
+// or the projection back to the hidden size.
+enum ExpertStage : uint { EXPERT_GATED, EXPERT_SQUARED, EXPERT_DOWN };
+
 // Each task owns one expert and 1, 8, or 32 input ranks. The first pass
 // gathers original tokens. Both passes write directly in original rank order.
-template <uint B, bool First>
+// An expert without a gate has its up matrix in both weight buffers.
+template <uint B, ExpertStage S>
 kernel void expert_product(
     device const float*      x       [[buffer(0)]],
     device const uchar*      weights [[buffer(1)]],
@@ -180,8 +185,9 @@ kernel void expert_product(
     uint lane   [[thread_index_in_simdgroup]],
     uint sg     [[simdgroup_index_in_threadgroup]])
 {
+    constexpr bool First = S != EXPERT_DOWN;
     constexpr uint tier = B == 1 ? 0 : B == 8 ? 1 : 2;
-    constexpr uint rows = B == 1 ? (First ? 1 : 8) : 32;
+    constexpr uint rows = B > 1 ? 32 : S == EXPERT_GATED ? 1 : S == EXPERT_SQUARED ? 2 : 8;
     const uint row = group.x * rows;
     constant ExpertParams& p = slice.p;
     if (group.y >= work->counts[tier] || (!First && slice.start + row >= p.hidden)) { return; }
@@ -197,9 +203,12 @@ kernel void expert_product(
     threadgroup float2 partial[Q4_SIMDGROUPS];
     if (B == 1) {
         const uint id = ranks[0];
-        if (First) {
+        if (S == EXPERT_GATED) {
             expert_first_row(x + (id / p.chosen) * p.hidden, weights, up,
                              y + id * p.width, p, partial, slot, row, lane, sg);
+        } else if (S == EXPERT_SQUARED) {
+            expert_squared_pair(x + (id / p.chosen) * p.hidden, weights,
+                                y + id * p.width, p, partial, slot, row, lane, sg);
         } else {
             const uint r = row + 2u * sg;
             const float2 value = expert_down_pair(x + id * p.width, weights, p,
@@ -213,13 +222,14 @@ kernel void expert_product(
         return;
     }
 
-    constexpr uint products = First ? 2 : 1;
+    constexpr uint products = S == EXPERT_GATED ? 2 : 1;
     constexpr uint fragments = (B + 7) / 8;
     constexpr uint stride = 40;
     const uint columns = First ? p.hidden : p.width;
     const uint n = (First ? 0u : slice.start) + row + tid / 4u;
     const uint part = (tid % 4u) * 8u;
-    device const uchar* w = weights + slot * (First ? p.gate_stride : p.down_stride);
+    device const uchar* w = weights + slot *
+        (S == EXPERT_GATED ? p.gate_stride : S == EXPERT_SQUARED ? p.up_stride : p.down_stride);
     threadgroup float input_tile[fragments * 8 * 32];
     threadgroup float tile[products][32 * stride];
     simdgroup_float8x8 sums[products][fragments];
@@ -279,23 +289,33 @@ kernel void expert_product(
     for (uint i = tid; i < count * 32u; i += 128u) {
         const uint id = ranks[i / 32u];
         float result = tile[0][i];
-        if (First) { result = result / (1.0f + exp(-result)) * tile[products - 1][i]; }
+        if (S == EXPERT_GATED) {
+            result = result / (1.0f + exp(-result)) * tile[products - 1][i];
+        } else if (S == EXPERT_SQUARED) {
+            result = expert_squared_relu(result);
+        }
         y[id * (First ? p.width : slice.stripe) + row + i % 32u] = result;
     }
 }
 
 template [[host_name("expert_first_1")]] kernel
-    decltype(expert_product<1, true>) expert_product<1, true>;
+    decltype(expert_product<1, EXPERT_GATED>) expert_product<1, EXPERT_GATED>;
 template [[host_name("expert_first_8")]] kernel
-    decltype(expert_product<8, true>) expert_product<8, true>;
+    decltype(expert_product<8, EXPERT_GATED>) expert_product<8, EXPERT_GATED>;
 template [[host_name("expert_first_32")]] kernel
-    decltype(expert_product<32, true>) expert_product<32, true>;
+    decltype(expert_product<32, EXPERT_GATED>) expert_product<32, EXPERT_GATED>;
+template [[host_name("expert_squared_1")]] kernel
+    decltype(expert_product<1, EXPERT_SQUARED>) expert_product<1, EXPERT_SQUARED>;
+template [[host_name("expert_squared_8")]] kernel
+    decltype(expert_product<8, EXPERT_SQUARED>) expert_product<8, EXPERT_SQUARED>;
+template [[host_name("expert_squared_32")]] kernel
+    decltype(expert_product<32, EXPERT_SQUARED>) expert_product<32, EXPERT_SQUARED>;
 template [[host_name("expert_down_1")]] kernel
-    decltype(expert_product<1, false>) expert_product<1, false>;
+    decltype(expert_product<1, EXPERT_DOWN>) expert_product<1, EXPERT_DOWN>;
 template [[host_name("expert_down_8")]] kernel
-    decltype(expert_product<8, false>) expert_product<8, false>;
+    decltype(expert_product<8, EXPERT_DOWN>) expert_product<8, EXPERT_DOWN>;
 template [[host_name("expert_down_32")]] kernel
-    decltype(expert_product<32, false>) expert_product<32, false>;
+    decltype(expert_product<32, EXPERT_DOWN>) expert_product<32, EXPERT_DOWN>;
 
 // Never consume the scratch of an absent expert. As in the single-vector
 // product, add in increasing rank starting with the optional shared result.

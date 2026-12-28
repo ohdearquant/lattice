@@ -6,22 +6,22 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_model_qwen4::chat::{
-    self, ChatOptions, ContentPart, ControlToken, Message, Piece, ReasoningEffort, ToolCall,
+    self, ChatOptions, ContentPart, Message, Piece, ReasoningEffort, ToolCall,
 };
 use lattice_tokenizer::bpe::BpeTokenizer;
 use serde::Deserialize;
 
-const CONTROL_TOKENS: [ControlToken; 10] = [
-    ControlToken::TurnOpen,
-    ControlToken::TurnClose,
-    ControlToken::ReasoningOpen,
-    ControlToken::ReasoningClose,
-    ControlToken::CallOpen,
-    ControlToken::CallClose,
-    ControlToken::VisionOpen,
-    ControlToken::VisionClose,
-    ControlToken::Image,
-    ControlToken::Video,
+const CONTROL_TOKENS: [&str; 10] = [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
 ];
 
 #[derive(Deserialize)]
@@ -156,7 +156,7 @@ fn piece((kind, text): &(String, String)) -> Piece {
         "control" => Piece::Control(
             CONTROL_TOKENS
                 .into_iter()
-                .find(|token| token.spelling() == text)
+                .find(|token| token == text)
                 .unwrap(),
         ),
         "text" => Piece::Text(text.clone()),
@@ -211,7 +211,7 @@ const BRACE_AND_BREAK: u32 = 100;
 
 /// Every printable ASCII character, the space and the line break as one token each, one merge, and
 /// the control tokens without `missing`.
-fn tokenizer(missing: Option<ControlToken>) -> BpeTokenizer {
+fn tokenizer(missing: Option<&str>) -> BpeTokenizer {
     let mut vocabulary = serde_json::Map::new();
     for (id, byte) in (b'!'..=b'~').enumerate() {
         vocabulary.insert(char::from(byte).to_string(), id.into());
@@ -221,10 +221,8 @@ fn tokenizer(missing: Option<ControlToken>) -> BpeTokenizer {
     vocabulary.insert("}\u{10a}".to_owned(), BRACE_AND_BREAK.into());
     let added: Vec<_> = (FIRST_CONTROL..)
         .zip(CONTROL_TOKENS)
-        .filter(|(_, token)| Some(*token) != missing)
-        .map(|(id, token)| {
-            serde_json::json!({"id": id, "content": token.spelling(), "special": true})
-        })
+        .filter(|&(_, token)| Some(token) != missing)
+        .map(|(id, token)| serde_json::json!({"id": id, "content": token, "special": true}))
         .collect();
     let json = serde_json::json!({
         "model": {"type": "BPE", "vocab": vocabulary, "merges": ["} \u{10a}"]},
@@ -239,9 +237,7 @@ fn spelled(id: u32) -> String {
         94 => " ".to_owned(),
         95 => "\n".to_owned(),
         BRACE_AND_BREAK => "}\n".to_owned(),
-        id => CONTROL_TOKENS[(id - FIRST_CONTROL) as usize]
-            .spelling()
-            .to_owned(),
+        id => CONTROL_TOKENS[(id - FIRST_CONTROL) as usize].to_owned(),
     }
 }
 
@@ -261,8 +257,8 @@ fn only_the_format_writes_control_tokens_and_each_text_piece_is_encoded_alone() 
     let expected: String = pieces
         .iter()
         .map(|piece| match piece {
-            Piece::Control(token) => token.spelling(),
-            Piece::Text(text) => text,
+            Piece::Control(spelling) => *spelling,
+            Piece::Text(text) => text.as_str(),
         })
         .collect();
     assert_eq!(text, expected);
@@ -293,7 +289,7 @@ fn only_the_format_writes_control_tokens_and_each_text_piece_is_encoded_alone() 
 #[test]
 fn a_vocabulary_without_a_control_token_is_refused_by_name() {
     let pieces = chat::render(&[], &[], &ChatOptions::default()).unwrap();
-    let error = chat::encode(&pieces, &tokenizer(Some(ControlToken::ReasoningOpen)))
+    let error = chat::encode(&pieces, &tokenizer(Some("<think>")))
         .unwrap_err()
         .to_string();
     assert!(error.contains("no token <think>"), "{error}");

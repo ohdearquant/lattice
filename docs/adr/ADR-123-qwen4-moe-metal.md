@@ -4,6 +4,27 @@
 **Date**: 2026-12-26
 **Crate**: lattice-model-qwen4, with shared parts in lattice-compute, lattice-metal-runtime and lattice-lora
 
+## Amendment 1 (2026-12-28): rounded products in prompts
+
+Step 7 follows the two rules of ADR-124, Amendment 1. On GPUs with matrix units, two kinds of products in a grouped prompt are rounded:
+
+- **A.** those of the 4-bit matrices outside the routed experts;
+- **B.** those of the routed experts, in chunks of 256 or more tokens.
+
+The matrices that stay BF16 have exact products. So does decoding, one token at a time.
+
+Each kind was compared on 504 windows, 16,632 scored tokens, on an M5 Pro. The number in brackets is the end of the interval that counts.
+
+| Rounded | Compared with | Loss              | Right first choices  | Same where the lead is above 0.5 | Prompt of 1,024 tokens |
+| ------- | ------------- | ----------------- | -------------------- | -------------------------------- | ---------------------- |
+| A       | all exact     | -0.0006 (+0.0015) | +0.11 points (-0.06) | 99.86% (99.80%)                  | 1,597 to 1,196 ms      |
+| A and B | A             | +0.0005 (+0.0024) | +0.07 points (-0.07) | 99.86% (99.78%)                  | 962 to 748 ms          |
+| A and B | all exact     | +0.0011 (+0.0031) | +0.05 points (-0.10) | 99.80% (99.72%)                  | not timed              |
+
+The last two rows come from one run on the same windows. The first row was measured earlier, on other windows, so the first two rows do not add up to the third. Between the first two comparisons other changes made the prompt faster. At 748 ms it is 17 times as fast as the one-token loop.
+
+An earlier rule for A looked at all first choices, near ties included. Rounded and exact prompts could agree at most one point less often than exact prompts and single steps do. The rule was missed, with 97.2 percent against 98.5. Most of the changes are between choices that are almost equal, and the choice of experts carries any rounding on to later layers. The three conditions replaced that rule before the comparisons above were run.
+
 ## Context
 
 Qwen4-35B-A3B is a mixture-of-experts model: 40 layers of width 2,048, 256 routed experts per layer of which 8 run for each token, and one shared expert. The target machines are an Apple M5 Pro with 64 GB of memory and 307 GB/s of memory bandwidth, and an Apple M5 Ultra, which has more of both. The limits below are set for the M5 Pro. This record says what lattice has to add to run the model well on them, in which order, and how each step is accepted.

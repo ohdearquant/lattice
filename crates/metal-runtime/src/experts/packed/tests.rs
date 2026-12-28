@@ -1,3 +1,4 @@
+use super::super::tests::ranked;
 use super::*;
 use crate::dense::DenseFormat;
 use crate::measurement::gpu_test_lock;
@@ -27,6 +28,7 @@ fn gpu() -> Option<Gpu> {
             msl::GEMV_DENSE,
             msl::GEMV_Q4,
             msl::EXPERTS,
+            msl::BIASED_ROUTE,
             msl::GEMV_PACKED,
             msl::PACKED_EXPERTS,
             PROBE,
@@ -201,23 +203,6 @@ impl Setup {
     }
 }
 
-fn ranked(products: &[f32], bias: &[f32], chosen: usize) -> Vec<usize> {
-    let keys: Vec<_> = products
-        .iter()
-        .zip(bias)
-        .map(|(&p, &b)| routing_sigmoid(p) + b)
-        .collect();
-    let mut ids: Vec<_> = (0..keys.len()).collect();
-    ids.sort_by(|&a, &b| match (keys[a].is_nan(), keys[b].is_nan()) {
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (true, true) => std::cmp::Ordering::Equal,
-        (false, false) => keys[b].partial_cmp(&keys[a]).unwrap(),
-    });
-    ids.truncate(chosen);
-    ids
-}
-
 fn check_routes(
     gpu: &Gpu,
     kernels: &PackedExpertKernels,
@@ -234,7 +219,15 @@ fn check_routes(
     let scores = gpu.buffer(rows);
     let step = 3 * chosen + 1;
     let routes = gpu.buffer(&vec![0xdead_beefu32; count * step + 16]);
-    gpu.run(|enc| kernels.choose(enc, &layer, &scores, &routes, count as u32));
+    gpu.run(|enc| {
+        layer.bank.route.encode(
+            enc,
+            &kernels.route,
+            &layer,
+            [&scores, &routes],
+            count as u32,
+        );
+    });
     let words = route_words(&routes, 0, count * step + 16);
     assert_eq!(&words[count * step..], &[0xdead_beef; 16]);
     for (i, row) in rows.chunks_exact(experts).enumerate() {

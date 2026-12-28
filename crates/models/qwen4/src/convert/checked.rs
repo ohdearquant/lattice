@@ -9,14 +9,15 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use lattice_inference_core::InferenceError;
+use lattice_weights::converted;
 use lattice_weights::q4_weights::{dequantize_q4_to_f32, load_q4_from_open_file};
 use lattice_weights::{
     __internal::safetensors_from_open_file, TensorSource, open_manifest_entry_once,
 };
 
-use super::{Destination, Source, process};
+use super::{FAMILY, layout, read_config};
 use crate::cpu::{NgramFiles, Opened};
-use crate::{ModelPart, Qwen4Config, Qwen4TextConfig, StoredElement};
+use crate::{ModelPart, Qwen4Config, Qwen4TextConfig, StoredElement, expected_tensors};
 
 pub(crate) struct Pair<'a> {
     pub(crate) config: Qwen4TextConfig,
@@ -58,19 +59,15 @@ impl Stamp {
 
 impl<'a> Pair<'a> {
     pub(crate) fn open(input: &'a Path, output: &'a Path) -> Result<Self, InferenceError> {
-        let source = Source::read(input)?;
+        let text = read_config(input)?;
+        let config = Qwen4Config::from_json(&text)?;
         let mut stamps = [HashMap::new(), HashMap::new()];
         // The converter derives and verifies the final index from the actual tensors,
         // including the per-tensor source and destination hashes. It refuses equal directories.
-        let (_, entries) = process(
-            &source,
-            output,
-            Destination::published,
-            |root, file, meta| {
-                stamps[usize::from(root != input)].insert(file.to_owned(), Stamp::of(meta)?);
-                Ok(())
-            },
-        )?;
+        let entries = converted::verify(&layout(&text)?, input, output, |root, file, meta| {
+            stamps[usize::from(root != input)].insert(file.to_owned(), Stamp::of(meta)?);
+            Ok(())
+        })?;
         let [mut bf16, mut q4] = [input, output].map(|root| Checkpoint {
             root,
             files: HashMap::new(),
@@ -78,12 +75,15 @@ impl<'a> Pair<'a> {
             stamps: HashMap::new(),
         });
         [bf16.stamps, q4.stamps] = stamps;
-        for (file, specs) in source.shards {
-            for spec in specs {
-                if spec.part == ModelPart::Decoder && spec.element == StoredElement::Float {
-                    bf16.matrices.insert(spec.name.clone(), (spec.shape, false));
-                }
-                bf16.files.insert(spec.name, file.clone());
+        let specs = expected_tensors(&config);
+        let names = specs.iter().map(|spec| spec.name.as_str());
+        for (file, names) in converted::source_files(FAMILY, input, names)? {
+            let owned = |name: &str| (name.to_owned(), file.clone());
+            bf16.files.extend(names.into_iter().map(owned));
+        }
+        for spec in specs {
+            if spec.part == ModelPart::Decoder && spec.element == StoredElement::Float {
+                bf16.matrices.insert(spec.name, (spec.shape, false));
             }
         }
         for entry in entries {
@@ -94,7 +94,7 @@ impl<'a> Pair<'a> {
             q4.files.insert(entry.name, entry.file);
         }
         Ok(Self {
-            config: Qwen4Config::from_json(&source.config)?.text,
+            config: config.text,
             bf16,
             q4,
         })

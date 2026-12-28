@@ -41,7 +41,10 @@ struct HalfExpert {
     uint reserved;
 };
 
-// The vectors after the last one of a task belong to other experts.
+// The vectors after the last one of a task belong to other experts. An expert without a gate has
+// SQUARED for its values, which keeps the square of the positive ones. It is a parameter because a
+// further case below costs the other experts time in every value.
+template <bool SQUARED>
 struct HalfExpertValues {
     device float*        y;
     device const ushort* ranks;
@@ -54,6 +57,10 @@ struct HalfExpertValues {
         if (m >= vectors) { return; }
         const float value = sum * scales[m];
         device float& at = y[ulong(ranks[m]) * p->span + n - p->start];
+        if (SQUARED) {
+            at = value < 0.0f ? 0.0f : value * value;
+            return;
+        }
         switch (p->stage) {
         case 0: at = value / (1.0f + exp(-value)); break;
         case 1: at *= value; break;
@@ -63,7 +70,7 @@ struct HalfExpertValues {
 };
 
 // Each task owns one expert and up to M of its inputs.
-template <int M>
+template <int M, bool SQUARED>
 kernel void expert_half(
     device half*         x       [[buffer(0)]],
     device const uchar*  weights [[buffer(1)]],
@@ -86,11 +93,17 @@ kernel void expert_half(
     if (slot == ~0u) { return; }
     alignas(16) threadgroup half tiles[2 * SIDE * SIDE];
     const uint m0 = offsets[e] + ((job >> 10u) & 1023u);
-    const HalfExpertValues store{y, index + m0, scales + m0, (job >> 20u) + 1u, &p};
+    const HalfExpertValues<SQUARED> store{y, index + m0, scales + m0, (job >> 20u) + 1u, &p};
     half_tile<M>(x + ulong(m0) * padded(p.columns), weights + slot * p.stride, p.rows, p.columns,
                  p.start + group.x * SIDE, tiles, tid, store);
 }
 
-template [[host_name("expert_half_32")]] kernel decltype(expert_half<32>) expert_half<32>;
-template [[host_name("expert_half_64")]] kernel decltype(expert_half<64>) expert_half<64>;
-template [[host_name("expert_half_128")]] kernel decltype(expert_half<128>) expert_half<128>;
+#define EXPERT_HALF(NAME, M, SQUARED)                                                              \
+    template [[host_name(NAME)]] kernel decltype(expert_half<M, SQUARED>) expert_half<M, SQUARED>;
+EXPERT_HALF("expert_half_32", 32, false)
+EXPERT_HALF("expert_half_64", 64, false)
+EXPERT_HALF("expert_half_128", 128, false)
+EXPERT_HALF("expert_half_squared_32", 32, true)
+EXPERT_HALF("expert_half_squared_64", 64, true)
+EXPERT_HALF("expert_half_squared_128", 128, true)
+#undef EXPERT_HALF

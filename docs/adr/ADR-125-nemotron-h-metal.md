@@ -5,6 +5,35 @@
 **Crates**: lattice-model-nemotron-h, with the shared parts of ADR-124
 **Depends on**: ADR-052, ADR-103, ADR-118, ADR-124
 
+## Amendment 1 (2026-12-28): 8 bits outside the experts, and rounded products in prompts
+
+The published weights and an M5 Pro are now available. Two decisions change after the first measurements. Sizes and shares below are arithmetic, and everything called measured was measured on that machine.
+
+### Weight formats
+
+Step 4 was missed with every matrix in lattice Q4. On the first 2,048 tokens of the WikiText-2 test text, perplexity rose from 9.04 in the published weights to 9.87. The limit is 0.3.
+
+1. The routed experts stay in lattice Q4: 5,888 matrices, stored in 46 files.
+2. The input and output projections of Mamba-2, the shared experts, the attention matrices and the output head use the U8 blocks of ADR-124, Amendment 1: 117 matrices.
+3. The routing matrices and the embedding stay BF16. A token reads one row of the embedding, so its 0.70 GB take memory and add almost nothing to the reads.
+4. The other tensors keep their published values. Together with point 3 that makes 238 tensors.
+
+With these formats perplexity is 9.22 on the same tokens, 0.18 above the published weights. On the next 2,048 tokens, which had no part in the choice, it is 11.88 against 11.77. That meets the perplexity limit of step 4. Its other two conditions, that every tensor name is claimed and that the conversion takes at most 1 GB, are checked with the converter.
+
+- Converted: 21.15 GB together.
+- Read for one decoded token: 2.95 GB. Mamba takes 34.0 percent of it, routed experts 29.2, shared experts 17.5, the output head 13.4, attention 5.4 and the routing matrices 0.5.
+- Measured: 21.4 GB of memory at most, for a limit of 22, and 80 decoded tokens per second, for a limit of 75.
+
+### Prompts
+
+Step 7 follows the two rules of ADR-124, Amendment 1. On GPUs with matrix units, the products of the routed experts are rounded in chunks of 256 or more tokens. Every other product is exact. The rule for the state does not change: for the same inputs, the recurrence of a chunk leaves the same bits as single steps.
+
+- With every product exact, a prompt of 1,024 tokens ran 8.0 to 9.0 times as fast as single steps, below the limit of 10.
+- With every matrix rounded it ran 17 times as fast. The 32 tokens after the prompt were not the same as after single steps, so the rule of identical ids was missed.
+- With only the routed experts rounded it runs 11.5 times as fast, in 1.09 s. On 504 windows, 16,632 scored tokens, the loss rises by 0.0005 (0.0028 at the end of the interval that counts), right first choices rise by 0.12 points (0.01), and 99.77 percent of the first choices with a lead above 0.5 stay the same (99.58). All three conditions hold. Of the 504 windows, 25 share text with a window of the trial before them. This was found after the run. Without them, on 479 windows, all three conditions hold as well: at the ends that count, the loss rises by 0.0032, right first choices rise by 0.04 points and 99.56 percent stay the same. The runs of eight keep their places in the text, so a run that lost windows is shorter.
+
+In a separate look at eight prompts, two of them went on with other tokens within the next 32.
+
 ## Context
 
 Nemotron-Labs-Cascade-3-30B-A3B is a mixture-of-experts model in which most layers that mix tokens are recurrent. Its 52 layers of width 2,688 are 23 Mamba-2 layers, 23 mixture-of-experts layers and 6 attention layers. Each layer is one norm, one of these three blocks and a plain residual sum.

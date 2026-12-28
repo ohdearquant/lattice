@@ -6,6 +6,7 @@ use crate::measurement::gpu_test_lock;
 use crate::q4::{GemvQ4, Q4Matrix};
 use crate::testing::{self, Random, bits, floats, largest_difference, wide};
 use crate::{At, concat_msl, msl};
+use lattice_inference_core::routing_sigmoid;
 
 const SHADERS: &str = concat_msl!(msl::GEMV_DENSE, msl::GEMV_Q4, msl::EXPERTS);
 const SENTINEL: f32 = 12345.0;
@@ -37,13 +38,13 @@ impl Gpu {
 }
 
 /// A 4-bit matrix and the values it stands for.
-struct Packed {
-    blocks: Vec<u8>,
-    values: Vec<f32>,
+pub(super) struct Packed {
+    pub(super) blocks: Vec<u8>,
+    pub(super) values: Vec<f32>,
 }
 
 /// Blocks with scales of both signs from 2^-9 to 2^-7, offsets of -8 or -6 scales and every nibble.
-fn packed(random: &mut Random, rows: usize, columns: usize) -> Packed {
+pub(super) fn packed(random: &mut Random, rows: usize, columns: usize) -> Packed {
     let mut packed = Packed {
         blocks: Vec::new(),
         values: Vec::new(),
@@ -193,6 +194,24 @@ pub(super) fn reference_route(scores: &[f32], chosen: usize) -> (Vec<usize>, Vec
         .collect();
     let total: f64 = weights.iter().sum();
     (ids, weights.iter().map(|weight| weight / total).collect())
+}
+
+/// The best experts by the sigmoid of their score plus a bias.
+pub(super) fn ranked(products: &[f32], bias: &[f32], chosen: usize) -> Vec<usize> {
+    let keys: Vec<_> = products
+        .iter()
+        .zip(bias)
+        .map(|(&p, &b)| routing_sigmoid(p) + b)
+        .collect();
+    let mut ids: Vec<_> = (0..keys.len()).collect();
+    ids.sort_by(|&a, &b| match (keys[a].is_nan(), keys[b].is_nan()) {
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (true, true) => std::cmp::Ordering::Equal,
+        (false, false) => keys[b].partial_cmp(&keys[a]).unwrap(),
+    });
+    ids.truncate(chosen);
+    ids
 }
 
 fn assert_route(route: &ExpertRoute, scores: &[f32], context: &str) {

@@ -13,7 +13,11 @@ use metal::{
 use lattice_inference_core::InferenceError;
 
 #[cfg(feature = "metal-gpu")]
+pub mod add;
+#[cfg(feature = "metal-gpu")]
 pub mod attention;
+#[cfg(feature = "metal-gpu")]
+pub mod blocks;
 #[cfg(feature = "metal-gpu")]
 pub mod context;
 #[cfg(feature = "metal-gpu")]
@@ -46,6 +50,8 @@ pub mod packed;
 pub mod q4;
 #[cfg(all(test, feature = "metal-gpu"))]
 mod testing;
+#[cfg(feature = "metal-gpu")]
+pub mod u8_blocks;
 
 #[cfg(feature = "metal-gpu")]
 pub use gemm::GemmGroup;

@@ -202,7 +202,7 @@ impl<'a> DecodedTensorValidator<'a> {
     }
 
     #[cold]
-    fn reject_non_finite_at(&self, index: usize, value: f64) -> InferenceError {
+    pub(crate) fn reject_non_finite_at(&self, index: usize, value: f64) -> InferenceError {
         self.error_kind.error(format!(
             "{}: tensor {} ({}) has non-finite value {value} at element index \
              {} of {} (shape {:?})",

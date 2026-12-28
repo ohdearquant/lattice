@@ -197,6 +197,35 @@ inline float2 expert_down_pair(device const float* values, device const uchar* d
     return simd_sum(product);
 }
 
+// max(v, 0)^2, except that a NaN stays one.
+template <typename T>
+inline T expert_squared_relu(T v) { return select(v * v, T(0.0f), v < T(0.0f)); }
+
+// Two rows of an expert without a gate, from the even row n on.
+inline void expert_squared_pair(device const float* x, device const uchar* up, device float* inner,
+                                constant ExpertParams& p, threadgroup float2* partial,
+                                uint slot, uint n, uint lane, uint simdgroup)
+{
+    const uint blocks = p.hidden / Q4_BLOCK_WEIGHTS;
+    const uint row_bytes = blocks * Q4_BLOCK_BYTES;
+    const uint part = lane % 4u;
+    device const uchar* first = up + slot * p.up_stride + ulong(n) * row_bytes;
+    float2 sum = 0.0f;
+    for (uint b = simdgroup * Q4_BLOCKS_PER_SIMDGROUP + lane / 4u; b < blocks; b += Q4_BLOCKS_PER_PASS) {
+        const Q4Input input = q4_input(x + b * Q4_BLOCK_WEIGHTS + part * 8u);
+        device const uchar* block = first + b * Q4_BLOCK_BYTES;
+        sum.x += q4_dot(block, part, input);
+        sum.y += q4_dot(block + row_bytes, part, input);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0u) { partial[simdgroup] = sum; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0u || simdgroup != 0u) { return; }
+    sum = expert_squared_relu(partial[0] + partial[1] + partial[2] + partial[3]);
+    inner[n] = sum.x;
+    inner[n + 1u] = sum.y;
+}
+
 // inner[rank][n] = silu(gate[n] . x) * (up[n] . x), for every chosen expert.
 // Dispatch: threadgroups=(width, chosen, 1), threads=(128, 1, 1).
 kernel void expert_first_q4(

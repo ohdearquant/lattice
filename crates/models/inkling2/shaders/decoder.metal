@@ -85,15 +85,6 @@ kernel void inkling2_output_gate(
     if (n < count) values[n] *= expert_sigmoid(gates[n]);
 }
 
-kernel void inkling2_add(
-    device float* values       [[buffer(0)]],
-    device const float* addend [[buffer(1)]],
-    constant uint& count       [[buffer(2)]],
-    uint n [[thread_position_in_grid]])
-{
-    if (n < count) values[n] += addend[n];
-}
-
 struct Inkling2CapParams {
     uint count;
     float cap;
