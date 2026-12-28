@@ -1,6 +1,7 @@
 pub(super) use crate::reference_scoring_fixture::{option_scoring_fixture, tiny_hybrid_fixture};
 mod checkpoint_refusals;
 mod chunked_prefill;
+mod command_failures;
 mod cross_turn_kv_cache;
 mod decode_attention;
 mod dispatch;

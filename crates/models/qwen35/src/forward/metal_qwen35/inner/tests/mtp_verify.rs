@@ -671,6 +671,34 @@ fn cpu_head_fixture(hidden: usize, vocab: usize, draft_length: usize) -> CpuHead
     }
 }
 
+pub(super) fn generic_round_under_fault(state: &mut MetalQwen35State) -> CommandResult<()> {
+    use crate::speculative::{MtpTargetVerifier as _, MtpVerifier, mtp_verify_draft_with_seed};
+    let cfg = &state.engine.config;
+    let head = cpu_head_fixture(cfg.hidden_size, cfg.vocab_size, 3);
+    let mut verifier =
+        MtpVerifier::new(head.cfg, &head.weights, &head.embed, &head.lm_head, 32).unwrap();
+    state.forward_step_with_hidden(ROUND_PREVIOUS_TOKEN, 0)?;
+    let predictor = state.last_hidden().unwrap();
+    let (logits, _) = state.forward_step_with_hidden(ROUND_PENDING_TOKEN, 1)?;
+    assert_gdn_state_is_nonzero(
+        &state.snapshot_gdn_states(),
+        "before generic MTP verification",
+    );
+    let result = mtp_verify_draft_with_seed(
+        &mut verifier,
+        ROUND_PENDING_TOKEN,
+        1,
+        &predictor,
+        &logits,
+        None,
+        state,
+        ROUND_TEMPERATURE,
+        Some(7),
+    );
+    assert_eq!(verifier.cache.seq_len(), 0);
+    result.map(drop)
+}
+
 fn mtp_kv_row(
     v: &crate::speculative::MtpVerifier<'_>,
     row: usize,

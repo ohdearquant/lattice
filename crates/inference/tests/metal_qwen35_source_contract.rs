@@ -66,6 +66,15 @@ const fn trait_method(
 }
 
 const OWNERS: &[OwnerSpec] = &[
+    method(
+        "command_submit",
+        "crate::forward::metal_command::Commands",
+        "submit_in",
+    ),
+    function(
+        "gemm_dispatch",
+        "crate::forward::metal_gemm::gpu::run_gemm_dispatch",
+    ),
     function(
         "sample",
         "crate::forward::metal_qwen35::sample_decode_traced",
@@ -1189,4 +1198,95 @@ fn every_public_stateful_scheduling_entry_point_has_preflight() {
     count("drop", "disengage", 1);
     count("finish", "disengage", 1);
     count("disengage", "disengage_compact", 1);
+}
+
+// Inspect macro arguments too. The production view already removes cfg(test)
+// items, including inline test modules in otherwise live files.
+fn raw_fences(tokens: proc_macro2::TokenStream) -> Vec<String> {
+    use syn::ext::IdentExt;
+    let mut out = Vec::new();
+    let mut tokens = tokens.into_iter().peekable();
+    let mut colon = false;
+    while let Some(token) = tokens.next() {
+        if let TokenTree::Ident(name) = &token {
+            let name = name.unraw().to_string();
+            if matches!(name.as_str(), "commit" | "wait_until_completed")
+                && (colon
+                    || matches!(tokens.peek(),Some(TokenTree::Group(args))
+                    if args.delimiter() == proc_macro2::Delimiter::Parenthesis))
+            {
+                out.push(name);
+            }
+        }
+        colon = matches!(&token,TokenTree::Punct(p) if p.as_char() == ':');
+        if let TokenTree::Group(group) = token {
+            out.extend(raw_fences(group.stream()));
+        }
+    }
+    out
+}
+
+fn checked_submission(block: &syn::Block) -> bool {
+    let scan = calls(block);
+    let ops = scan
+        .methods
+        .iter()
+        .filter(|call| path(&call.receiver).as_deref() == Some("cmd"))
+        .map(|call| call.method.to_string())
+        .collect::<Vec<_>>();
+    ops == ["commit", "wait_until_completed", "status"]
+        && block.stmts.iter().any(|stmt| {
+            matches!(stmt, syn::Stmt::Expr(Expr::If(branch), _)
+            if matches!(branch.cond.as_ref(),Expr::Binary(test)
+                if matches!(test.op,syn::BinOp::Ne(_))
+                    && path(&test.left).as_deref()==Some("status")
+                    && path_ends(&test.right,"MTLCommandBufferStatus::Completed"))
+                && has_named_call(&branch.then_branch,"set"))
+        })
+        && has_named_call(block, "check")
+}
+
+#[test]
+fn qwen_metal_submission_has_one_checked_owner() {
+    let owner = POPULATION.owner("command_submit").unwrap();
+    for (file, source) in POPULATION.production_sources() {
+        let ops = raw_fences(source.parse().unwrap());
+        if file == owner.file {
+            assert_eq!(ops, ["commit", "wait_until_completed"], "{file}");
+        } else {
+            assert!(ops.is_empty(), "use Commands::submit in {file}: {ops:?}");
+        }
+    }
+    assert!(checked_submission(&body("command_submit")));
+}
+
+#[test]
+fn submission_guard_rejects_bypass_and_ignored_status() {
+    assert_eq!(
+        raw_fences(
+            "trace!(cmd.commit()); Buffer::wait_until_completed(cmd);"
+                .parse()
+                .unwrap()
+        ),
+        ["commit", "wait_until_completed"]
+    );
+    assert!(
+        raw_fences(
+            r#"// cmd.commit()
+        let _ = "cmd.wait_until_completed()"; match run.commit {}"#
+                .parse()
+                .unwrap()
+        )
+        .is_empty()
+    );
+    for code in [
+        "{ cmd.commit(); cmd.wait_until_completed(); }",
+        "{ cmd.commit(); cmd.wait_until_completed(); let _ = cmd.status(); self.check() }",
+        "{ cmd.commit(); let status = cmd.status(); cmd.wait_until_completed(); if status != MTLCommandBufferStatus::Completed { self.0.set(status); } self.check() }",
+    ] {
+        assert!(
+            !checked_submission(&syn::parse_str(code).unwrap()),
+            "{code}"
+        );
+    }
 }

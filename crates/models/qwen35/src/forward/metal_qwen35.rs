@@ -774,6 +774,7 @@ mod inner {
     use super::mtp_missing_weights_warning;
     use super::{MtpRoundOutcome, mtp_greedy_round, use_batch_gemm_verifier};
     use super::{mtp_route_active, multimodal_generate_preflight, self_spec_route_active};
+    use crate::forward::metal_command::{Commands, Result as CommandResult};
     #[cfg(feature = "bench-internals")]
     use buffers::read_buffer_offset;
     use buffers::{

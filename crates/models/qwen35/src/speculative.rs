@@ -1769,6 +1769,14 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
     // target GDN state through all draft tokens; we must restore it on rejection so that
     // post-rejection forward steps start from the correct recurrent state.
     let gdn_snap = target.snapshot_gdn_states();
+    // A target may reset to an empty cache on device failure. Attaching the old
+    // recurrent state to that cursor would poison even the next full refill.
+    let restore_target = |target: &mut T| {
+        if target.rollback_cache_to(target_start).is_ok() && target.cache_position() == target_start
+        {
+            target.restore_gdn_states(&gdn_snap);
+        }
+    };
 
     // ADR-050 needs proposals drawn from the same q used to test acceptance.
     // #282: if draft generation fails after advancing the verifier cache, restore both
@@ -1808,8 +1816,7 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
             Ok(l) => l,
             Err(e) => {
                 let _ = verifier.rollback_cache_to(mtp_start);
-                let _ = target.rollback_cache_to(target_start);
-                target.restore_gdn_states(&gdn_snap);
+                restore_target(target);
                 return Err(e);
             }
         };
@@ -1818,8 +1825,7 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
         && rows.len() != draft_len
     {
         let _ = verifier.rollback_cache_to(mtp_start);
-        let _ = target.rollback_cache_to(target_start);
-        target.restore_gdn_states(&gdn_snap);
+        restore_target(target);
         return Err(lattice_inference_core::InferenceError::InvalidInput(
             format!(
                 "verify_tokens_with_hidden returned {} hidden rows for {draft_len} tokens",
@@ -1840,8 +1846,7 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
         Ok(r) => r,
         Err(e) => {
             let _ = verifier.rollback_cache_to(mtp_start);
-            let _ = target.rollback_cache_to(target_start);
-            target.restore_gdn_states(&gdn_snap);
+            restore_target(target);
             return Err(e);
         }
     };
@@ -1881,7 +1886,10 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
         mtp_start + accepted_count
     };
     verifier.rollback_cache_to(mtp_keep)?;
-    target.rollback_cache_to(target_start + accepted_count)?;
+    if let Err(error) = target.rollback_cache_to(target_start + accepted_count) {
+        let _ = verifier.rollback_cache_to(mtp_start);
+        return Err(error);
+    }
 
     // Drafting writes one MTP row per draft INPUT (the current token and every draft token but
     // the last) and takes the hidden state of every row after the first from the draft head
@@ -1902,8 +1910,7 @@ pub fn mtp_verify_draft_with_seed<T: MtpTargetVerifier>(
             };
             if let Err(e) = verifier.append_kv_row(draft[k - 1], position, predictor) {
                 let _ = verifier.rollback_cache_to(mtp_start);
-                let _ = target.rollback_cache_to(target_start);
-                target.restore_gdn_states(&gdn_snap);
+                restore_target(target);
                 return Err(e);
             }
         }

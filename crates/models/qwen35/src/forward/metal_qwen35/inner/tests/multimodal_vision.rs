@@ -318,9 +318,9 @@ fn forward_step_injected_logits_differ_by_row_content() {
     let mut state =
         MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
     state.reset_state();
-    let logits_a = state.forward_step_injected(&row_a, 0);
+    let logits_a = state.forward_step_injected(&row_a, 0).unwrap();
     state.reset_state();
-    let logits_b = state.forward_step_injected(&row_b, 0);
+    let logits_b = state.forward_step_injected(&row_b, 0).unwrap();
 
     let diff: f32 = logits_a
         .iter()
@@ -472,6 +472,7 @@ fn injected_embedding_logits_are_independent_of_token_id() {
             None,
             crate::forward::signpost::Scope::NotDecode,
         )
+        .unwrap()
         .logits;
 
     state.reset_state();
@@ -488,6 +489,7 @@ fn injected_embedding_logits_are_independent_of_token_id() {
             None,
             crate::forward::signpost::Scope::NotDecode,
         )
+        .unwrap()
         .logits;
 
     assert_eq!(logits_id0.len(), logits_id_other.len());
@@ -595,21 +597,25 @@ fn forward_step_injected_mrope_logits_differ_by_position() {
     };
 
     prime(&mut state);
-    let logits_a = state.forward_step_injected_mrope(
-        &row,
-        2,
-        Some((&cos_a, &sin_a)),
-        true,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let logits_a = state
+        .forward_step_injected_mrope(
+            &row,
+            2,
+            Some((&cos_a, &sin_a)),
+            true,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
     prime(&mut state);
-    let logits_b = state.forward_step_injected_mrope(
-        &row,
-        2,
-        Some((&cos_b, &sin_b)),
-        true,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let logits_b = state
+        .forward_step_injected_mrope(
+            &row,
+            2,
+            Some((&cos_b, &sin_b)),
+            true,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
 
     let max_abs_diff = logits_a
         .iter()
@@ -671,21 +677,25 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
             let end = start + request.decoder_hidden_size;
             let row = &request.post_merger_rows[start..end];
             visual_row += 1;
-            last_logits_real = state_real.forward_step_injected_mrope(
-                row,
-                pos,
-                cos_sin,
-                true,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            last_logits_real = state_real
+                .forward_step_injected_mrope(
+                    row,
+                    pos,
+                    cos_sin,
+                    true,
+                    crate::forward::signpost::Scope::NotDecode,
+                )
+                .unwrap();
         } else {
-            last_logits_real = state_real.forward_step_mrope(
-                token_id,
-                pos,
-                cos_sin,
-                true,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            last_logits_real = state_real
+                .forward_step_mrope(
+                    token_id,
+                    pos,
+                    cos_sin,
+                    true,
+                    crate::forward::signpost::Scope::NotDecode,
+                )
+                .unwrap();
         }
     }
 
@@ -702,7 +712,7 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
             let end = start + request.decoder_hidden_size;
             let row = &request.post_merger_rows[start..end];
             visual_row += 1;
-            last_logits_forced = state_forced.forward_step_injected(row, pos);
+            last_logits_forced = state_forced.forward_step_injected(row, pos).unwrap();
         } else {
             last_logits_forced = state_forced.forward_step(token_id, pos);
         }
@@ -780,8 +790,9 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch() {
     // Control: emit_head=true must overwrite the poison.
     state.reset_state();
     poison(&state);
-    let control_logits =
-        state.forward_step_mrope(7, 0, None, true, crate::forward::signpost::Scope::NotDecode);
+    let control_logits = state
+        .forward_step_mrope(7, 0, None, true, crate::forward::signpost::Scope::NotDecode)
+        .unwrap();
     assert!(
         !control_logits.is_empty(),
         "emit_head=true must return full vocab logits"
@@ -797,13 +808,15 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch() {
     // Subject: emit_head=false must leave the poison untouched.
     state.reset_state();
     poison(&state);
-    let subject_logits = state.forward_step_mrope(
-        7,
-        0,
-        None,
-        false,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let subject_logits = state
+        .forward_step_mrope(
+            7,
+            0,
+            None,
+            false,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
     assert!(
         subject_logits.is_empty(),
         "emit_head=false must return no logits: nothing was computed this step"
@@ -908,13 +921,15 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch_with_mtp_weig
     );
     poison(&state);
 
-    let subject_logits = state.forward_step_mrope(
-        7,
-        0,
-        None,
-        false,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let subject_logits = state
+        .forward_step_mrope(
+            7,
+            0,
+            None,
+            false,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
     assert!(
         subject_logits.is_empty(),
         "emit_head=false must return no logits regardless of whether MTP weights are \
@@ -988,21 +1003,25 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
                 let end = start + request.decoder_hidden_size;
                 let row = &request.post_merger_rows[start..end];
                 visual_row += 1;
-                last_logits = state.forward_step_injected_mrope(
-                    row,
-                    pos,
-                    cos_sin,
-                    emit_head,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_injected_mrope(
+                        row,
+                        pos,
+                        cos_sin,
+                        emit_head,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             } else {
-                last_logits = state.forward_step_mrope(
-                    token_id,
-                    pos,
-                    cos_sin,
-                    emit_head,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_mrope(
+                        token_id,
+                        pos,
+                        cos_sin,
+                        emit_head,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             }
         }
         (last_logits, state)
@@ -1079,20 +1098,24 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
         "KV cursor position diverged between the two prefill arms"
     );
     let decode_token = 5u32;
-    let decode_logits_ref = state_reference.forward_step_mrope(
-        decode_token,
-        physical_pos_ref,
-        None,
-        true,
-        crate::forward::signpost::Scope::Decode,
-    );
-    let decode_logits_opt = state_optimized.forward_step_mrope(
-        decode_token,
-        physical_pos_opt,
-        None,
-        true,
-        crate::forward::signpost::Scope::Decode,
-    );
+    let decode_logits_ref = state_reference
+        .forward_step_mrope(
+            decode_token,
+            physical_pos_ref,
+            None,
+            true,
+            crate::forward::signpost::Scope::Decode,
+        )
+        .unwrap();
+    let decode_logits_opt = state_optimized
+        .forward_step_mrope(
+            decode_token,
+            physical_pos_opt,
+            None,
+            true,
+            crate::forward::signpost::Scope::Decode,
+        )
+        .unwrap();
     assert_eq!(decode_logits_ref.len(), decode_logits_opt.len());
     for (i, (a, b)) in decode_logits_ref.iter().zip(&decode_logits_opt).enumerate() {
         assert_eq!(
@@ -1214,13 +1237,15 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
 
     let mut bits_last = Vec::new();
     for (pos, &token_id) in input_ids.iter().enumerate() {
-        let a = state_mrope_none.forward_step_mrope(
-            token_id,
-            pos,
-            None,
-            true,
-            crate::forward::signpost::Scope::NotDecode,
-        );
+        let a = state_mrope_none
+            .forward_step_mrope(
+                token_id,
+                pos,
+                None,
+                true,
+                crate::forward::signpost::Scope::NotDecode,
+            )
+            .unwrap();
         let b = state_plain_bits.forward_step(token_id, pos);
         assert_bits_equal(&a, &b, pos);
         bits_last = a;
@@ -1235,13 +1260,15 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
             physical_pos, state_plain_bits.session.kv_cache.seq_len,
             "physical KV positions diverged before decode step {step}"
         );
-        let a = state_mrope_none.forward_step_mrope(
-            next_id,
-            physical_pos,
-            None,
-            true,
-            crate::forward::signpost::Scope::NotDecode,
-        );
+        let a = state_mrope_none
+            .forward_step_mrope(
+                next_id,
+                physical_pos,
+                None,
+                true,
+                crate::forward::signpost::Scope::NotDecode,
+            )
+            .unwrap();
         let b = state_plain_bits.forward_step(next_id, physical_pos);
         assert_bits_equal(&a, &b, input_ids.len() + step);
         bits_last = a;
@@ -1394,21 +1421,25 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
                 let end = start + request.decoder_hidden_size;
                 let row = &request.post_merger_rows[start..end];
                 visual_row += 1;
-                last_logits = state.forward_step_injected_mrope(
-                    row,
-                    pos,
-                    cos_sin,
-                    true,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_injected_mrope(
+                        row,
+                        pos,
+                        cos_sin,
+                        true,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             } else {
-                last_logits = state.forward_step_mrope(
-                    token_id,
-                    pos,
-                    cos_sin,
-                    true,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_mrope(
+                        token_id,
+                        pos,
+                        cos_sin,
+                        true,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             }
         }
         let mut all_ids = request.input_ids.clone();
@@ -1432,13 +1463,15 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
         } else {
             None
         };
-        state.forward_step_mrope(
-            first_id,
-            physical_pos,
-            cos_sin,
-            true,
-            crate::forward::signpost::Scope::NotDecode,
-        )
+        state
+            .forward_step_mrope(
+                first_id,
+                physical_pos,
+                cos_sin,
+                true,
+                crate::forward::signpost::Scope::NotDecode,
+            )
+            .unwrap()
     };
 
     let logits_correct = manual_decode_logits(true);

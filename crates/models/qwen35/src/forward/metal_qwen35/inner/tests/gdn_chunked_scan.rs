@@ -84,7 +84,9 @@ fn run_gdn_prefill_scheduler_pair(
         ]
     );
     production.use_gdn_chunked = chunked;
-    let _ = production.forward_prefill_batched_chunk(tokens, 0, true, false, false);
+    let _ = production
+        .forward_prefill_batched_chunk(tokens, 0, true, false, false)
+        .unwrap();
     let production_artifacts = prefill_scheduler_artifacts(&mut production, tokens, 9);
 
     let mut isolated = MetalQwen35State::new(weights, cfg, 16).expect("isolated scheduler fixture");
@@ -97,8 +99,9 @@ fn run_gdn_prefill_scheduler_pair(
     } else {
         vec![]
     };
-    let (timing, captures) =
-        isolated.forward_prefill_chunk_gdn_isolated(tokens, 0, &capture_requests);
+    let (timing, captures) = isolated
+        .forward_prefill_chunk_gdn_isolated(tokens, 0, &capture_requests)
+        .unwrap();
     let isolated_artifacts = prefill_scheduler_artifacts(&mut isolated, tokens, 9);
     (production_artifacts, isolated_artifacts, timing, captures)
 }
@@ -175,7 +178,9 @@ fn gdn_prefill_schedulers_preserve_unsupported_chunked_policy() {
         MetalQwen35State::new(&weights, &cfg, 8).expect("production fallback fixture");
     assert!(production.session.activations.gdn_chunk.is_none());
     production.use_gdn_chunked = true;
-    let _ = production.forward_prefill_batched_chunk(&[1, 2], 0, true, false, false);
+    let _ = production
+        .forward_prefill_batched_chunk(&[1, 2], 0, true, false, false)
+        .unwrap();
     assert_eq!(production.session.position(), 2);
     assert_eq!(production.session.kv_cache.seq_len, 2);
 
@@ -195,7 +200,9 @@ fn gdn_prefill_schedulers_preserve_unsupported_chunked_policy() {
     assert_eq!(isolated.session.kv_cache.seq_len, 0);
     assert_eq!(isolated.snapshot_gdn_states(), before);
     isolated.use_gdn_chunked = false;
-    let _ = isolated.forward_prefill_batched_chunk(&[1, 2], 0, true, false, false);
+    let _ = isolated
+        .forward_prefill_batched_chunk(&[1, 2], 0, true, false, false)
+        .unwrap();
     assert_eq!(
         production.snapshot_gdn_states(),
         isolated.snapshot_gdn_states()
