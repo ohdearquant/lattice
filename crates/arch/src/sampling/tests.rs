@@ -2988,3 +2988,5 @@ fn dense_sampling_seeded_ties_after_one_penalty() {
         }
     }
 }
+
+mod dense_top_p;
