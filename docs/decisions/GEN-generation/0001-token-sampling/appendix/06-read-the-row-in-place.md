@@ -27,8 +27,8 @@ before the runs. The third row comes from a later run than the first two.
 
 ## Numbers
 
-ms per token. In [appendix 09](09-processes.csv) the base is `copy` and `copy-2`, the change is `no-copy`, and the
-timings are `no-copy` and, for the third row, `whole-vocabulary`.
+ms per token, computed from the four decimals kept in [appendix 09](09-processes.csv). There the base is `copy` and
+`copy-2`, the change is `no-copy`, and the timings are `no-copy` and, for the third row, `whole-vocabulary`.
 
 | settings            | tokens | processes | base, two copies | change | ratio  | limit |
 | ------------------- | ------ | --------- | ---------------- | ------ | ------ | ----- |

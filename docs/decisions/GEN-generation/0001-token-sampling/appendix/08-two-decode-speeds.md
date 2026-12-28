@@ -39,9 +39,9 @@ until the GPU is done, or raise the priority of the waiting thread. That build i
 ## Numbers
 
 **How often.** [Appendix 09](09-processes.csv) has 330 processes with top-k 50 or greedy. 225 took 3.13 to 3.46 ms per
-token and 105 took 3.53 to 4.03, with only 10 of them all between 3.2 and 3.9. A slow process says nothing about the
-next one: after a slow one 27 of 93 were slow, after a fast one 75 of 205. The pause does not decide it either: without
-a pause 2 of 10 were slow, after 2 s 1 of 10, after 10 s 4 of 10.
+token and 105 took 3.53 to 4.03, with only 10 of them all between 3.2 and 3.9. Slow processes did not come in a row more
+often than chance: right after a slow one 27 of 93 were slow, right after a fast one 75 of 205. The pause does not
+decide it either: without a pause 2 of 10 were slow, after 2 s 1 of 10, after 10 s 4 of 10.
 
 **Where the time goes.** Medians in ms from [appendix 13](13-two-speeds.csv), run `parts`. CPU is the time between two
 commands, start the time from handing over a command until the GPU begins, wake the time until the thread runs again.
@@ -63,13 +63,13 @@ both runs together, 16 took 3.081 to 3.098 and two took 3.357 and 3.433.
 
 ## Outcome
 
-The slow speed is the GPU. It begins 0.55 ms later and takes 0.31 ms longer for the same work, while the CPU takes the
+The slow speed is the GPU. It begins 0.55 ms later and takes 0.32 ms longer for the same work, while the CPU takes the
 same time in both. With greedy decoding both losses are gone when a core stays awake, either because the thread asks in
 a loop or because another process keeps one busy. A higher priority does not help.
 
-Without top-k every process is slow. That is most of what such a token costs above one with top-k 50, more than the
-choice of the word itself. Asking in a loop brought the early start back in 6 of 8 processes there, but the GPU
-stayed slow.
+Without top-k all 16 processes whose thread slept were in the slow state. Against a fast greedy process the GPU began
+0.51 ms later and took 0.30 ms longer, while the CPU needed 0.09 ms more. Asking in a loop brought the early start back
+in 6 of 8 processes there, but the GPU stayed slow.
 
 ## Cause
 
@@ -79,6 +79,7 @@ everything pauses for a moment. That state was not read.
 ## Not measured
 
 - The energy that a thread asking in a loop costs.
+- The parts of a step with top-k 50. Only greedy decoding and top-p 0.9 were taken apart.
 - Other chips and longer answers.
 - A decoder that hands over the next step before the last one ends, so that the GPU never runs dry.
 - Whether a program can be slow more often than another. In the first row of

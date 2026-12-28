@@ -20,9 +20,10 @@ the list.
 
 ## Method
 
-`scripts/bench-compare.sh --full`, in the order base, change, change, base, on an Apple silicon Mac mini. Bench
-`inference_perf`, arm `sampler_allocation/topk0_topp0.9_minp0.05_full_vocab`: 151,936 made-up scores, spread evenly
-from -2 to 2, temperature 0.7, min-p 0.05, top-p 0.9.
+Bench `inference_perf`, arm `sampler_allocation/topk0_topp0.9_minp0.05_full_vocab`: 151,936 made-up scores, spread
+evenly from -2 to 2, temperature 0.7, min-p 0.05, top-p 0.9. The description names neither the machine nor the order
+of the runs for this version. For the one that went in it names an Apple silicon Mac mini and
+`scripts/bench-compare.sh --full`, in the order base, change, change, base.
 
 ## Numbers
 

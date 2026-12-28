@@ -128,10 +128,10 @@ Violated when: a row, a seed and settings give another token than a complete sor
 ### D9: Min-p drops the tail before the sort
 
 With min-p on, the sampler first drops the words that are clearly below the limit, comparing scores instead
-of weights, then sorts the rest and applies the exact limit. The first cut sits lower than the limit by 256
-rounding steps of the scores, so it cannot drop a word the exact limit would keep. A min-p below the
-smallest normal float has weights that round too coarsely for that margin, so it skips the first cut
-([appendix 07](appendix/07-min-p-before-the-sort.md)).
+of weights, then sorts the rest and applies the exact limit. The first cut sits below the limit by a margin
+for rounding, which grows with the best score and with the logarithm of min-p, so it cannot drop a word the
+exact limit would keep. A min-p below the smallest normal float has weights that round too coarsely for that
+margin, so it skips the first cut ([appendix 07](appendix/07-min-p-before-the-sort.md)).
 
 Violated when: the first cut removes a word that the exact limit keeps.
 
@@ -188,7 +188,7 @@ Violated when: a request without these switches chooses from a row the GPU has c
   [appendix 12](appendix/12-steps-m6.csv).
 - One and the same program decodes at one of two speeds on an M5 Pro, about a quarter apart. A timing of the
   sampler has to allow for that ([appendix 08](appendix/08-two-decode-speeds.md),
-  [appendix 13](appendix/13-two-speeds.csv)). With top-k off every process runs at the slow one.
+  [appendix 13](appendix/13-two-speeds.csv)). With top-k off, the processes measured there ran at the slow one.
 - A row whose scores lie close together gains little, because nearly every word is likely
   ([appendix 05](appendix/05-collect-only-the-likely-words.md)).
 - D2 to D7 and D10 define which text a seed gives. A change to one of them changes the text of saved seeds and

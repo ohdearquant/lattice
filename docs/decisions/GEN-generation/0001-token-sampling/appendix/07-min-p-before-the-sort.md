@@ -24,8 +24,9 @@ and a margin, and sorts the rest. The exact limit is applied to the weights afte
 ## Method
 
 The numbers of the first table are copied from the description of pull request
-[1750](https://github.com/ohdearquant/lattice/pull/1750). Order of the runs: base, change, change, base. The bench has
-151,936 made-up scores, spread evenly from -2 to 2, at temperature 0.7.
+[1750](https://github.com/ohdearquant/lattice/pull/1750), which compared its commit `39c780f6e1` with `2be754a26b`. The
+commit above is the one that brought it into main. Order of the runs: base, change, change, base. The bench has 151,936
+made-up scores, spread evenly from -2 to 2, at temperature 0.7.
 
 ## Numbers
 

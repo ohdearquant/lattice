@@ -40,7 +40,7 @@ ms per token. In [appendix 09](09-processes.csv) the base is `sort-likely` and `
 | -------------------------------- | ------ | ---------------- | --------------- | ------ |
 | top-p 0.9, penalty 1.1           | 512    | 5.649, 5.650     | 5.643           | 0.9985 |
 | top-k 50, top-p 0.9, penalty 1.1 | 1,024  | 3.161, 3.155     | 3.159           | 1.0004 |
-| top-p 0.9, no penalty            | 512    | 5.690, 5.680     | 5.663           | 0.9985 |
+| top-p 0.9, no penalty            | 512    | 5.690, 5.680     | 5.663           | 0.9984 |
 | top-k 50, top-p 0.9, no penalty  | 1,024  | 3.134, 3.141     | 3.141           | 1.0009 |
 
 The changed code does not run in the last two rows. They show how far such a ratio moves by itself.

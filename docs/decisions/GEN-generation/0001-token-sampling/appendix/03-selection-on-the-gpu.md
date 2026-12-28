@@ -46,5 +46,5 @@ other picks 50 in two steps without sorting. This page has no numbers for either
 ## When to try again
 
 On a newer GPU, with the two later routes, against today's CPU code. The bar has moved: on an M5 Pro the complete
-sampling step with top-k 50 takes 0.055 ms at the same vocabulary
+sampling step with top-k 50 takes 0.055 ms on a made-up row of the same vocabulary
 ([appendix 10](10-benches.csv), `sampling_pipeline/default_k50_topp0.9`).

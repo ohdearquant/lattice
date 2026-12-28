@@ -27,8 +27,12 @@ enter the list. The ways back to the complete row stay as they were.
 program from before appendix 04 in the first row. The limits were written down before the run.
 
 **The step alone.** Before is the code after appendix 04. 256 rows of scores recorded from a real answer, three
-times, and the nine made-up rows of appendix 04, 36 trials each in three processes. This part had no limit. The
-program that timed single rows is not in the repository.
+times, and the nine made-up rows of appendix 04, 36 trials each in three processes. The time is that of the whole
+sampler, from the row of scores to the drawn word. In appendix 04 it leaves out building the list, so the two tables
+cannot be read side by side. This part had no limit. The program that timed single rows is not in the repository.
+
+**The same result.** The 1,500 comparisons of appendix 04 with the complete sort, and 42,000 with the code after
+appendix 04 on rows of 519 scores, with penalties, filters, top-k, min-p, damaged scores and settings out of range.
 
 ## Numbers
 
@@ -45,7 +49,7 @@ ms per token. In [appendix 09](09-processes.csv) the timing is `collect-likely`,
 | greedy                           | 1,024  | 12        | 3.160, 3.159     | 3.162  | 1.0008 | 1.005 |
 
 **One limit was missed.** Against the program from before appendix 04, at 20.109 ms, the first row had to reach
-0.200. It reached 0.2021, which is 4.95 times as fast. Three of the twelve rounds were below 0.200.
+0.200. It reached 0.202, which is 4.95 times as fast. Three of the twelve rounds were below 0.200.
 
 The step alone, medians in ms ([appendix 11](11-steps-m5.csv)):
 
@@ -62,26 +66,28 @@ The step alone, medians in ms ([appendix 11](11-steps-m5.csv)):
 | `steep`     | 0.552  | 0.087  | 0.157 |
 | `recorded`  | 1.620  | 0.173  | 0.107 |
 
-The 256 recorded rows collected 7 to 19,742 words, with a median of 2,080. A quarter of them stayed at 802 or below
-and a quarter reached 4,790.
+The ratio is that of the two medians. The 256 recorded rows collected 7 to 19,742 words, with a median of 2,080.
+About a quarter of them stayed at 802 or below and about a quarter reached 4,790.
 
 The existing sampler benches do not take the new way. Their eight arms stayed between 0.9848 and 1.0052 of the base
 ([appendix 10](10-benches.csv), change `collect-likely`).
 
-1,500 comparisons on rows of 248,320 scores, and 42,000 more on filtered and penalised rows, gave the same result as
-the complete sort. 29 faults put into the code on purpose each turned a test red.
+The 1,500 comparisons gave the token of the complete sort, and its kept words and probabilities as in appendix 04. The
+42,000 gave the token of the code before this change and left the random state the same. 29 faults put into the code on
+purpose each turned a test red.
 
 ## Outcome
 
-It helps where few words are likely, which is the case in ordinary text. No made-up row got slower by more than
-0.1%.
+It helps where few words are likely, which is the case in ordinary text. No made-up row got slower by more than 0.1%
+at the median.
 
 ## Cause
 
 The list. The step alone lost 1.45 ms on the recorded rows, and a token got 1.63 ms faster.
 
-A token still takes 4.06 ms here and 3.14 ms with top-k 50. Most of that difference is the GPU, which starts later and
-runs slower in every process without top-k ([appendix 08](08-two-decode-speeds.md)).
+A token still takes 4.06 ms here and 3.14 ms with top-k 50, and the sampling step is only 0.17 ms of it. Without top-k
+the GPU started later and ran slower than in a fast greedy process ([appendix 08](08-two-decode-speeds.md)). A step with
+top-k 50 was not taken apart, so the difference between the two is not divided up here.
 
 ## Not measured
 
