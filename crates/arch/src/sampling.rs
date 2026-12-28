@@ -261,6 +261,7 @@ impl CandidateSet {
     }
 
     // Only disposable dense scratch can change order. Public sets may be sampled again.
+    // `FullLogitScratch::sample` has already answered a row with a NaN or an infinite maximum.
     fn sample_dense(
         &mut self,
         cfg: &SamplingConfig,
