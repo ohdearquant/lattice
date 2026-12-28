@@ -1,0 +1,553 @@
+run,order,settings,build,tokens,rest_s,ms_per_token,text
+no-copy,1,"top-k 50, top-p 0.9",copy,1024,2,3.9560,ce2e347bb8a2
+no-copy,2,"top-k 50, top-p 0.9",no-copy,1024,2,3.1309,ce2e347bb8a2
+no-copy,3,"top-k 50, top-p 0.9",copy-2,1024,2,3.5825,ce2e347bb8a2
+no-copy,4,greedy,no-copy,1024,2,3.1535,82692a8ad1ca
+no-copy,5,greedy,copy-2,1024,2,3.1486,82692a8ad1ca
+no-copy,6,greedy,copy,1024,2,3.1486,82692a8ad1ca
+no-copy,7,top-p 0.9,copy-2,256,2,19.0573,2567973c2c06
+no-copy,8,top-p 0.9,copy,256,2,19.0180,2567973c2c06
+no-copy,9,top-p 0.9,no-copy,256,2,19.0259,2567973c2c06
+no-copy,10,"top-k 50, top-p 0.9",copy-2,1024,2,3.1484,ce2e347bb8a2
+no-copy,11,"top-k 50, top-p 0.9",no-copy,1024,2,3.1318,ce2e347bb8a2
+no-copy,12,"top-k 50, top-p 0.9",copy,1024,2,3.9179,ce2e347bb8a2
+no-copy,13,greedy,copy,1024,2,3.1446,82692a8ad1ca
+no-copy,14,greedy,copy-2,1024,2,3.1512,82692a8ad1ca
+no-copy,15,greedy,no-copy,1024,2,3.1482,82692a8ad1ca
+no-copy,16,top-p 0.9,copy,256,2,19.1980,2567973c2c06
+no-copy,17,top-p 0.9,no-copy,256,2,19.0965,2567973c2c06
+no-copy,18,top-p 0.9,copy-2,256,2,19.0965,2567973c2c06
+no-copy,19,"top-k 50, top-p 0.9",no-copy,1024,2,3.1270,ce2e347bb8a2
+no-copy,20,"top-k 50, top-p 0.9",copy,1024,2,3.9271,ce2e347bb8a2
+no-copy,21,"top-k 50, top-p 0.9",copy-2,1024,2,3.9500,ce2e347bb8a2
+no-copy,22,greedy,copy-2,1024,2,3.1446,82692a8ad1ca
+no-copy,23,greedy,copy,1024,2,3.1435,82692a8ad1ca
+no-copy,24,greedy,no-copy,1024,2,3.9929,82692a8ad1ca
+no-copy,25,top-p 0.9,copy-2,256,2,19.3890,2567973c2c06
+no-copy,26,top-p 0.9,no-copy,256,2,19.3227,2567973c2c06
+no-copy,27,top-p 0.9,copy,256,2,19.2580,2567973c2c06
+no-copy,28,"top-k 50, top-p 0.9",no-copy,1024,2,3.1319,ce2e347bb8a2
+no-copy,29,"top-k 50, top-p 0.9",copy-2,1024,2,3.9353,ce2e347bb8a2
+no-copy,30,"top-k 50, top-p 0.9",copy,1024,2,3.1494,ce2e347bb8a2
+no-copy,31,greedy,copy,1024,2,3.1494,82692a8ad1ca
+no-copy,32,greedy,no-copy,1024,2,3.1511,82692a8ad1ca
+no-copy,33,greedy,copy-2,1024,2,3.9960,82692a8ad1ca
+no-copy,34,top-p 0.9,no-copy,256,2,19.5690,2567973c2c06
+no-copy,35,top-p 0.9,copy,256,2,19.4976,2567973c2c06
+no-copy,36,top-p 0.9,copy-2,256,2,19.3933,2567973c2c06
+no-copy,37,"top-k 50, top-p 0.9",copy,1024,2,3.2431,ce2e347bb8a2
+no-copy,38,"top-k 50, top-p 0.9",copy-2,1024,2,4.0293,ce2e347bb8a2
+no-copy,39,"top-k 50, top-p 0.9",no-copy,1024,2,3.1316,ce2e347bb8a2
+no-copy,40,greedy,copy-2,1024,2,3.9125,82692a8ad1ca
+no-copy,41,greedy,no-copy,1024,2,3.1511,82692a8ad1ca
+no-copy,42,greedy,copy,1024,2,3.1511,82692a8ad1ca
+no-copy,43,top-p 0.9,no-copy,256,2,19.7369,2567973c2c06
+no-copy,44,top-p 0.9,copy-2,256,2,19.6004,2567973c2c06
+no-copy,45,top-p 0.9,copy,256,2,19.4749,2567973c2c06
+no-copy,46,"top-k 50, top-p 0.9",copy-2,1024,2,3.1490,ce2e347bb8a2
+no-copy,47,"top-k 50, top-p 0.9",copy,1024,2,3.9730,ce2e347bb8a2
+no-copy,48,"top-k 50, top-p 0.9",no-copy,1024,2,3.1303,ce2e347bb8a2
+no-copy,49,greedy,no-copy,1024,2,3.1501,82692a8ad1ca
+no-copy,50,greedy,copy,1024,2,3.9161,82692a8ad1ca
+no-copy,51,greedy,copy-2,1024,2,3.9212,82692a8ad1ca
+no-copy,52,top-p 0.9,copy,256,2,19.8694,2567973c2c06
+no-copy,53,top-p 0.9,copy-2,256,2,19.6773,2567973c2c06
+no-copy,54,top-p 0.9,no-copy,256,2,19.5651,2567973c2c06
+no-copy,55,"top-k 50, top-p 0.9",copy,1024,2,3.1587,ce2e347bb8a2
+no-copy,56,"top-k 50, top-p 0.9",no-copy,1024,2,3.9497,ce2e347bb8a2
+no-copy,57,"top-k 50, top-p 0.9",copy-2,1024,2,3.1519,ce2e347bb8a2
+no-copy,58,greedy,no-copy,1024,2,3.9293,82692a8ad1ca
+no-copy,59,greedy,copy-2,1024,2,3.1511,82692a8ad1ca
+no-copy,60,greedy,copy,1024,2,4.0051,82692a8ad1ca
+no-copy,61,"top-k 50, top-p 0.9",copy-2,1024,2,3.9046,ce2e347bb8a2
+no-copy,62,"top-k 50, top-p 0.9",no-copy,1024,2,3.1305,ce2e347bb8a2
+no-copy,63,"top-k 50, top-p 0.9",copy,1024,2,3.9643,ce2e347bb8a2
+no-copy,64,greedy,copy,1024,2,3.1539,82692a8ad1ca
+no-copy,65,greedy,copy-2,1024,2,3.9399,82692a8ad1ca
+no-copy,66,greedy,no-copy,1024,2,3.1667,82692a8ad1ca
+no-copy,67,"top-k 50, top-p 0.9",no-copy,1024,2,3.1371,ce2e347bb8a2
+no-copy,68,"top-k 50, top-p 0.9",copy,1024,2,3.9259,ce2e347bb8a2
+no-copy,69,"top-k 50, top-p 0.9",copy-2,1024,2,3.1605,ce2e347bb8a2
+no-copy,70,greedy,copy-2,1024,2,3.1578,82692a8ad1ca
+no-copy,71,greedy,copy,1024,2,3.9280,82692a8ad1ca
+no-copy,72,greedy,no-copy,1024,2,3.1569,82692a8ad1ca
+no-copy,73,"top-k 50, top-p 0.9",no-copy,1024,2,3.1404,ce2e347bb8a2
+no-copy,74,"top-k 50, top-p 0.9",copy-2,1024,2,3.1666,ce2e347bb8a2
+no-copy,75,"top-k 50, top-p 0.9",copy,1024,2,3.9630,ce2e347bb8a2
+no-copy,76,greedy,copy,1024,2,3.1612,82692a8ad1ca
+no-copy,77,greedy,no-copy,1024,2,3.9716,82692a8ad1ca
+no-copy,78,greedy,copy-2,1024,2,3.9943,82692a8ad1ca
+no-copy,79,"top-k 50, top-p 0.9",copy,1024,2,3.1682,ce2e347bb8a2
+no-copy,80,"top-k 50, top-p 0.9",copy-2,1024,2,3.9309,ce2e347bb8a2
+no-copy,81,"top-k 50, top-p 0.9",no-copy,1024,2,3.1419,ce2e347bb8a2
+no-copy,82,greedy,copy-2,1024,2,3.9827,82692a8ad1ca
+no-copy,83,greedy,no-copy,1024,2,3.1638,82692a8ad1ca
+no-copy,84,greedy,copy,1024,2,3.1696,82692a8ad1ca
+no-copy,85,"top-k 50, top-p 0.9",copy-2,1024,2,3.9476,ce2e347bb8a2
+no-copy,86,"top-k 50, top-p 0.9",copy,1024,2,3.1646,ce2e347bb8a2
+no-copy,87,"top-k 50, top-p 0.9",no-copy,1024,2,3.1459,ce2e347bb8a2
+no-copy,88,greedy,no-copy,1024,2,3.1638,82692a8ad1ca
+no-copy,89,greedy,copy,1024,2,3.9736,82692a8ad1ca
+no-copy,90,greedy,copy-2,1024,2,3.1656,82692a8ad1ca
+no-copy,91,"top-k 50, top-p 0.9",copy,1024,2,3.9310,ce2e347bb8a2
+no-copy,92,"top-k 50, top-p 0.9",no-copy,1024,2,3.1494,ce2e347bb8a2
+no-copy,93,"top-k 50, top-p 0.9",copy-2,1024,2,3.1655,ce2e347bb8a2
+no-copy,94,greedy,no-copy,1024,2,3.9712,82692a8ad1ca
+no-copy,95,greedy,copy-2,1024,2,3.4636,82692a8ad1ca
+no-copy,96,greedy,copy,1024,2,3.9340,82692a8ad1ca
+no-copy,97,"top-k 50, top-p 0.9",copy-2,1024,2,3.9643,ce2e347bb8a2
+no-copy,98,"top-k 50, top-p 0.9",no-copy,1024,2,3.1475,ce2e347bb8a2
+no-copy,99,"top-k 50, top-p 0.9",copy,1024,2,3.1674,ce2e347bb8a2
+no-copy,100,greedy,copy,1024,2,3.1685,82692a8ad1ca
+no-copy,101,greedy,copy-2,1024,2,3.9686,82692a8ad1ca
+no-copy,102,greedy,no-copy,1024,2,3.9475,82692a8ad1ca
+no-copy,103,"top-k 50, top-p 0.9",no-copy,1024,2,3.1488,ce2e347bb8a2
+no-copy,104,"top-k 50, top-p 0.9",copy,1024,2,3.1635,ce2e347bb8a2
+no-copy,105,"top-k 50, top-p 0.9",copy-2,1024,2,3.9769,ce2e347bb8a2
+no-copy,106,greedy,copy-2,1024,2,3.9613,82692a8ad1ca
+no-copy,107,greedy,copy,1024,2,3.9330,82692a8ad1ca
+no-copy,108,greedy,no-copy,1024,2,3.9962,82692a8ad1ca
+no-copy,109,"top-k 50, top-p 0.9",no-copy,1024,2,3.1443,ce2e347bb8a2
+no-copy,110,"top-k 50, top-p 0.9",copy-2,1024,2,3.1647,ce2e347bb8a2
+no-copy,111,"top-k 50, top-p 0.9",copy,1024,2,4.0346,ce2e347bb8a2
+no-copy,112,greedy,copy,1024,2,3.1617,82692a8ad1ca
+no-copy,113,greedy,no-copy,1024,2,3.1655,82692a8ad1ca
+no-copy,114,greedy,copy-2,1024,2,3.1618,82692a8ad1ca
+two-speeds,1,greedy,copy,1024,2,3.1515,
+two-speeds,2,greedy,copy-2,1024,2,3.1494,
+two-speeds,3,greedy,copy,1024,2,3.1571,
+two-speeds,4,greedy,copy-2,1024,2,3.1524,
+two-speeds,5,greedy,copy,1024,2,3.9499,
+two-speeds,6,greedy,copy-2,1024,2,3.1454,
+two-speeds,7,greedy,copy,1024,2,3.1464,
+two-speeds,8,greedy,copy-2,1024,2,3.1512,
+two-speeds,9,greedy,copy,1024,2,3.1472,
+two-speeds,10,greedy,copy-2,1024,2,3.1501,
+two-speeds,11,greedy,copy,1024,0,3.9517,
+two-speeds,12,greedy,copy-2,1024,0,3.9691,
+two-speeds,13,greedy,copy,1024,0,3.1440,
+two-speeds,14,greedy,copy-2,1024,0,3.1429,
+two-speeds,15,greedy,copy,1024,0,3.1431,
+two-speeds,16,greedy,copy-2,1024,0,3.1466,
+two-speeds,17,greedy,copy,1024,0,3.1489,
+two-speeds,18,greedy,copy-2,1024,0,3.1537,
+two-speeds,19,greedy,copy,1024,0,3.1530,
+two-speeds,20,greedy,copy-2,1024,0,3.1597,
+two-speeds,21,greedy,copy,1024,10,3.1504,
+two-speeds,22,greedy,copy-2,1024,10,3.9878,
+two-speeds,23,greedy,copy,1024,10,3.9711,
+two-speeds,24,greedy,copy-2,1024,10,3.9486,
+two-speeds,25,greedy,copy,1024,10,3.1434,
+two-speeds,26,greedy,copy-2,1024,10,3.1473,
+two-speeds,27,greedy,copy,1024,10,3.1486,
+two-speeds,28,greedy,copy-2,1024,10,3.1465,
+two-speeds,29,greedy,copy,1024,10,3.8962,
+two-speeds,30,greedy,copy-2,1024,10,3.1537,
+whole-vocabulary,1,top-p 0.9,copy,512,2,19.0524,f6348c7c4c36
+whole-vocabulary,2,top-p 0.9,no-copy,512,2,19.0227,f6348c7c4c36
+whole-vocabulary,3,top-p 0.9,sort-likely,512,2,5.6309,f6348c7c4c36
+whole-vocabulary,4,top-p 0.9,copy-2,512,2,19.0421,f6348c7c4c36
+whole-vocabulary,5,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1300,ce2e347bb8a2
+whole-vocabulary,6,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1279,ce2e347bb8a2
+whole-vocabulary,7,"top-k 50, top-p 0.9",no-copy,1024,2,3.1310,ce2e347bb8a2
+whole-vocabulary,8,greedy,sort-likely,1024,2,3.1497,82692a8ad1ca
+whole-vocabulary,9,greedy,no-copy-2,1024,2,3.1489,82692a8ad1ca
+whole-vocabulary,10,greedy,no-copy,1024,2,3.1475,82692a8ad1ca
+whole-vocabulary,11,top-p 1.0,no-copy-2,512,2,19.0888,d55ef1238d2a
+whole-vocabulary,12,top-p 1.0,no-copy,512,2,19.0634,d55ef1238d2a
+whole-vocabulary,13,top-p 1.0,sort-likely,512,2,5.5832,d55ef1238d2a
+whole-vocabulary,14,top-p 0.9,no-copy,512,2,19.0759,f6348c7c4c36
+whole-vocabulary,15,top-p 0.9,sort-likely,512,2,5.6106,f6348c7c4c36
+whole-vocabulary,16,top-p 0.9,copy-2,512,2,19.0967,f6348c7c4c36
+whole-vocabulary,17,top-p 0.9,copy,512,2,19.0832,f6348c7c4c36
+whole-vocabulary,18,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1291,ce2e347bb8a2
+whole-vocabulary,19,"top-k 50, top-p 0.9",no-copy,1024,2,3.1281,ce2e347bb8a2
+whole-vocabulary,20,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1359,ce2e347bb8a2
+whole-vocabulary,21,greedy,no-copy,1024,2,3.1463,82692a8ad1ca
+whole-vocabulary,22,greedy,no-copy-2,1024,2,3.1446,82692a8ad1ca
+whole-vocabulary,23,greedy,sort-likely,1024,2,3.1432,82692a8ad1ca
+whole-vocabulary,24,top-p 1.0,no-copy,512,2,19.3411,d55ef1238d2a
+whole-vocabulary,25,top-p 1.0,sort-likely,512,2,5.5826,d55ef1238d2a
+whole-vocabulary,26,top-p 1.0,no-copy-2,512,2,19.2399,d55ef1238d2a
+whole-vocabulary,27,top-p 0.9,sort-likely,512,2,5.6247,f6348c7c4c36
+whole-vocabulary,28,top-p 0.9,copy-2,512,2,19.1810,f6348c7c4c36
+whole-vocabulary,29,top-p 0.9,copy,512,2,19.1260,f6348c7c4c36
+whole-vocabulary,30,top-p 0.9,no-copy,512,2,19.1225,f6348c7c4c36
+whole-vocabulary,31,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1277,ce2e347bb8a2
+whole-vocabulary,32,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1309,ce2e347bb8a2
+whole-vocabulary,33,"top-k 50, top-p 0.9",no-copy,1024,2,3.1258,ce2e347bb8a2
+whole-vocabulary,34,greedy,no-copy-2,1024,2,3.1496,82692a8ad1ca
+whole-vocabulary,35,greedy,no-copy,1024,2,3.1513,82692a8ad1ca
+whole-vocabulary,36,greedy,sort-likely,1024,2,3.9349,82692a8ad1ca
+whole-vocabulary,37,top-p 1.0,no-copy-2,512,2,19.5344,d55ef1238d2a
+whole-vocabulary,38,top-p 1.0,sort-likely,512,2,5.5753,d55ef1238d2a
+whole-vocabulary,39,top-p 1.0,no-copy,512,2,19.3808,d55ef1238d2a
+whole-vocabulary,40,top-p 0.9,copy-2,512,2,19.3090,f6348c7c4c36
+whole-vocabulary,41,top-p 0.9,copy,512,2,19.3043,f6348c7c4c36
+whole-vocabulary,42,top-p 0.9,no-copy,512,2,19.2689,f6348c7c4c36
+whole-vocabulary,43,top-p 0.9,sort-likely,512,2,5.6243,f6348c7c4c36
+whole-vocabulary,44,"top-k 50, top-p 0.9",no-copy,1024,2,3.1299,ce2e347bb8a2
+whole-vocabulary,45,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1327,ce2e347bb8a2
+whole-vocabulary,46,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1318,ce2e347bb8a2
+whole-vocabulary,47,greedy,no-copy,1024,2,3.9207,82692a8ad1ca
+whole-vocabulary,48,greedy,sort-likely,1024,2,3.1542,82692a8ad1ca
+whole-vocabulary,49,greedy,no-copy-2,1024,2,3.9455,82692a8ad1ca
+whole-vocabulary,50,top-p 1.0,sort-likely,512,2,5.5986,d55ef1238d2a
+whole-vocabulary,51,top-p 1.0,no-copy,512,2,19.6403,d55ef1238d2a
+whole-vocabulary,52,top-p 1.0,no-copy-2,512,2,19.4902,d55ef1238d2a
+whole-vocabulary,53,top-p 0.9,copy-2,512,2,19.3710,f6348c7c4c36
+whole-vocabulary,54,top-p 0.9,sort-likely,512,2,5.6235,f6348c7c4c36
+whole-vocabulary,55,top-p 0.9,no-copy,512,2,19.3335,f6348c7c4c36
+whole-vocabulary,56,top-p 0.9,copy,512,2,19.2397,f6348c7c4c36
+whole-vocabulary,57,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1319,ce2e347bb8a2
+whole-vocabulary,58,"top-k 50, top-p 0.9",no-copy,1024,2,3.1309,ce2e347bb8a2
+whole-vocabulary,59,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1297,ce2e347bb8a2
+whole-vocabulary,60,greedy,no-copy-2,1024,2,3.9659,82692a8ad1ca
+whole-vocabulary,61,greedy,sort-likely,1024,2,3.1483,82692a8ad1ca
+whole-vocabulary,62,greedy,no-copy,1024,2,4.0197,82692a8ad1ca
+whole-vocabulary,63,top-p 1.0,sort-likely,512,2,5.5943,d55ef1238d2a
+whole-vocabulary,64,top-p 1.0,no-copy-2,512,2,19.7045,d55ef1238d2a
+whole-vocabulary,65,top-p 1.0,no-copy,512,2,19.5675,d55ef1238d2a
+whole-vocabulary,66,top-p 0.9,sort-likely,512,2,5.6123,f6348c7c4c36
+whole-vocabulary,67,top-p 0.9,no-copy,512,2,19.4779,f6348c7c4c36
+whole-vocabulary,68,top-p 0.9,copy,512,2,19.3607,f6348c7c4c36
+whole-vocabulary,69,top-p 0.9,copy-2,512,2,19.3094,f6348c7c4c36
+whole-vocabulary,70,"top-k 50, top-p 0.9",no-copy,1024,2,3.1266,ce2e347bb8a2
+whole-vocabulary,71,"top-k 50, top-p 0.9",sort-likely,1024,2,4.0049,ce2e347bb8a2
+whole-vocabulary,72,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.8834,ce2e347bb8a2
+whole-vocabulary,73,greedy,sort-likely,1024,2,3.1501,82692a8ad1ca
+whole-vocabulary,74,greedy,no-copy,1024,2,3.2449,82692a8ad1ca
+whole-vocabulary,75,greedy,no-copy-2,1024,2,3.1530,82692a8ad1ca
+whole-vocabulary,76,top-p 1.0,no-copy,512,2,19.7534,d55ef1238d2a
+whole-vocabulary,77,top-p 1.0,no-copy-2,512,2,19.6190,d55ef1238d2a
+whole-vocabulary,78,top-p 1.0,sort-likely,512,2,5.5642,d55ef1238d2a
+whole-vocabulary,79,top-p 0.9,no-copy,512,2,19.5466,f6348c7c4c36
+whole-vocabulary,80,top-p 0.9,copy,512,2,19.4057,f6348c7c4c36
+whole-vocabulary,81,top-p 0.9,copy-2,512,2,19.3742,f6348c7c4c36
+whole-vocabulary,82,top-p 0.9,sort-likely,512,2,5.6374,f6348c7c4c36
+whole-vocabulary,83,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1348,ce2e347bb8a2
+whole-vocabulary,84,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1326,ce2e347bb8a2
+whole-vocabulary,85,"top-k 50, top-p 0.9",no-copy,1024,2,3.9380,ce2e347bb8a2
+whole-vocabulary,86,greedy,sort-likely,1024,2,3.1581,82692a8ad1ca
+whole-vocabulary,87,greedy,no-copy-2,1024,2,3.9497,82692a8ad1ca
+whole-vocabulary,88,greedy,no-copy,1024,2,3.1511,82692a8ad1ca
+whole-vocabulary,89,top-p 1.0,no-copy-2,512,2,19.8096,d55ef1238d2a
+whole-vocabulary,90,top-p 1.0,no-copy,512,2,19.6802,d55ef1238d2a
+whole-vocabulary,91,top-p 1.0,sort-likely,512,2,5.5967,d55ef1238d2a
+whole-vocabulary,92,top-p 0.9,copy,512,2,19.5188,f6348c7c4c36
+whole-vocabulary,93,top-p 0.9,copy-2,512,2,19.5188,f6348c7c4c36
+whole-vocabulary,94,top-p 0.9,sort-likely,512,2,5.6196,f6348c7c4c36
+whole-vocabulary,95,top-p 0.9,no-copy,512,2,19.3765,f6348c7c4c36
+whole-vocabulary,96,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1282,ce2e347bb8a2
+whole-vocabulary,97,"top-k 50, top-p 0.9",no-copy,1024,2,3.1318,ce2e347bb8a2
+whole-vocabulary,98,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1306,ce2e347bb8a2
+whole-vocabulary,99,greedy,no-copy,1024,2,3.1470,82692a8ad1ca
+whole-vocabulary,100,greedy,no-copy-2,1024,2,3.9754,82692a8ad1ca
+whole-vocabulary,101,greedy,sort-likely,1024,2,3.1655,82692a8ad1ca
+whole-vocabulary,102,top-p 1.0,no-copy,512,2,19.8589,d55ef1238d2a
+whole-vocabulary,103,top-p 1.0,sort-likely,512,2,5.5804,d55ef1238d2a
+whole-vocabulary,104,top-p 1.0,no-copy-2,512,2,19.6577,d55ef1238d2a
+whole-vocabulary,105,top-p 0.9,copy,512,2,19.5898,f6348c7c4c36
+whole-vocabulary,106,top-p 0.9,no-copy,512,2,19.4661,f6348c7c4c36
+whole-vocabulary,107,top-p 0.9,sort-likely,512,2,5.6313,f6348c7c4c36
+whole-vocabulary,108,top-p 0.9,copy-2,512,2,19.4542,f6348c7c4c36
+whole-vocabulary,109,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1356,ce2e347bb8a2
+whole-vocabulary,110,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1374,ce2e347bb8a2
+whole-vocabulary,111,"top-k 50, top-p 0.9",no-copy,1024,2,3.1377,ce2e347bb8a2
+whole-vocabulary,112,greedy,no-copy-2,1024,2,3.1536,82692a8ad1ca
+whole-vocabulary,113,greedy,no-copy,1024,2,4.0103,82692a8ad1ca
+whole-vocabulary,114,greedy,sort-likely,1024,2,3.9593,82692a8ad1ca
+whole-vocabulary,115,top-p 0.9,no-copy,512,2,19.8080,f6348c7c4c36
+whole-vocabulary,116,top-p 0.9,sort-likely,512,2,5.6178,f6348c7c4c36
+whole-vocabulary,117,top-p 0.9,copy-2,512,2,19.7043,f6348c7c4c36
+whole-vocabulary,118,top-p 0.9,copy,512,2,19.5503,f6348c7c4c36
+whole-vocabulary,119,"top-k 50, top-p 0.9",no-copy,1024,2,3.1353,ce2e347bb8a2
+whole-vocabulary,120,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1356,ce2e347bb8a2
+whole-vocabulary,121,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1308,ce2e347bb8a2
+whole-vocabulary,122,greedy,no-copy,1024,2,3.1530,82692a8ad1ca
+whole-vocabulary,123,greedy,sort-likely,1024,2,3.9592,82692a8ad1ca
+whole-vocabulary,124,greedy,no-copy-2,1024,2,3.9241,82692a8ad1ca
+whole-vocabulary,125,top-p 0.9,sort-likely,512,2,5.6450,f6348c7c4c36
+whole-vocabulary,126,top-p 0.9,copy-2,512,2,19.8859,f6348c7c4c36
+whole-vocabulary,127,top-p 0.9,copy,512,2,19.7290,f6348c7c4c36
+whole-vocabulary,128,top-p 0.9,no-copy,512,2,19.6260,f6348c7c4c36
+whole-vocabulary,129,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1325,ce2e347bb8a2
+whole-vocabulary,130,"top-k 50, top-p 0.9",no-copy,1024,2,3.1295,ce2e347bb8a2
+whole-vocabulary,131,"top-k 50, top-p 0.9",sort-likely,1024,2,3.9272,ce2e347bb8a2
+whole-vocabulary,132,greedy,no-copy-2,1024,2,3.9634,82692a8ad1ca
+whole-vocabulary,133,greedy,sort-likely,1024,2,4.0041,82692a8ad1ca
+whole-vocabulary,134,greedy,no-copy,1024,2,3.1497,82692a8ad1ca
+whole-vocabulary,135,top-p 0.9,copy-2,512,2,19.9403,f6348c7c4c36
+whole-vocabulary,136,top-p 0.9,copy,512,2,19.8237,f6348c7c4c36
+whole-vocabulary,137,top-p 0.9,no-copy,512,2,19.6339,f6348c7c4c36
+whole-vocabulary,138,top-p 0.9,sort-likely,512,2,5.6292,f6348c7c4c36
+whole-vocabulary,139,"top-k 50, top-p 0.9",no-copy,1024,2,3.9495,ce2e347bb8a2
+whole-vocabulary,140,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1305,ce2e347bb8a2
+whole-vocabulary,141,"top-k 50, top-p 0.9",no-copy-2,1024,2,3.1314,ce2e347bb8a2
+whole-vocabulary,142,greedy,sort-likely,1024,2,3.1499,82692a8ad1ca
+whole-vocabulary,143,greedy,no-copy,1024,2,3.1500,82692a8ad1ca
+whole-vocabulary,144,greedy,no-copy-2,1024,2,3.1539,82692a8ad1ca
+collect-likely,1,top-p 0.9,no-copy,512,2,19.0047,4c2355531743
+collect-likely,2,top-p 0.9,sort-likely,512,2,5.6280,4c2355531743
+collect-likely,3,top-p 0.9,sort-likely-2,512,2,5.6106,4c2355531743
+collect-likely,4,top-p 0.9,penalty,512,2,5.6223,4c2355531743
+collect-likely,5,top-p 0.9,collect-likely,512,2,4.0245,4c2355531743
+collect-likely,6,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6141,1a48366427fc
+collect-likely,7,"top-p 0.9, penalty 1.1",penalty,512,2,5.6264,1a48366427fc
+collect-likely,8,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.1055,1a48366427fc
+collect-likely,9,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6020,1a48366427fc
+collect-likely,10,top-p 1.0,collect-likely,512,2,3.9558,44d53c7d1178
+collect-likely,11,top-p 1.0,sort-likely,512,2,5.6004,44d53c7d1178
+collect-likely,12,top-p 1.0,sort-likely-2,512,2,5.5906,44d53c7d1178
+collect-likely,13,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1325,36e41656c408
+collect-likely,14,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1276,36e41656c408
+collect-likely,15,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.9114,36e41656c408
+collect-likely,16,"top-k 50, top-p 0.9",penalty,1024,2,3.1285,36e41656c408
+collect-likely,17,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1481,aa15160b550a
+collect-likely,18,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.9093,aa15160b550a
+collect-likely,19,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1517,aa15160b550a
+collect-likely,20,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1526,aa15160b550a
+collect-likely,21,greedy,sort-likely-2,1024,2,3.9357,e39a16d1d0ed
+collect-likely,22,greedy,sort-likely,1024,2,3.1497,e39a16d1d0ed
+collect-likely,23,greedy,collect-likely,1024,2,3.1488,e39a16d1d0ed
+collect-likely,24,top-p 0.9,sort-likely,512,2,5.6192,4c2355531743
+collect-likely,25,top-p 0.9,sort-likely-2,512,2,5.6270,4c2355531743
+collect-likely,26,top-p 0.9,penalty,512,2,5.6327,4c2355531743
+collect-likely,27,top-p 0.9,collect-likely,512,2,4.0624,4c2355531743
+collect-likely,28,top-p 0.9,no-copy,512,2,19.1068,4c2355531743
+collect-likely,29,"top-p 0.9, penalty 1.1",penalty,512,2,5.6070,1a48366427fc
+collect-likely,30,"top-p 0.9, penalty 1.1",collect-likely,512,2,3.9583,1a48366427fc
+collect-likely,31,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6129,1a48366427fc
+collect-likely,32,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6442,1a48366427fc
+collect-likely,33,top-p 1.0,collect-likely,512,2,3.9994,44d53c7d1178
+collect-likely,34,top-p 1.0,sort-likely-2,512,2,5.5955,44d53c7d1178
+collect-likely,35,top-p 1.0,sort-likely,512,2,5.5875,44d53c7d1178
+collect-likely,36,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1288,36e41656c408
+collect-likely,37,"top-k 50, top-p 0.9",penalty,1024,2,3.1311,36e41656c408
+collect-likely,38,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.9864,36e41656c408
+collect-likely,39,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1321,36e41656c408
+collect-likely,40,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.9502,aa15160b550a
+collect-likely,41,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1466,aa15160b550a
+collect-likely,42,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.1436,aa15160b550a
+collect-likely,43,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1456,aa15160b550a
+collect-likely,44,greedy,sort-likely,1024,2,3.9640,e39a16d1d0ed
+collect-likely,45,greedy,sort-likely-2,1024,2,3.1504,e39a16d1d0ed
+collect-likely,46,greedy,collect-likely,1024,2,3.7577,e39a16d1d0ed
+collect-likely,47,top-p 0.9,sort-likely-2,512,2,5.6401,4c2355531743
+collect-likely,48,top-p 0.9,penalty,512,2,5.6127,4c2355531743
+collect-likely,49,top-p 0.9,collect-likely,512,2,4.0131,4c2355531743
+collect-likely,50,top-p 0.9,no-copy,512,2,19.3006,4c2355531743
+collect-likely,51,top-p 0.9,sort-likely,512,2,5.6268,4c2355531743
+collect-likely,52,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0115,1a48366427fc
+collect-likely,53,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.5990,1a48366427fc
+collect-likely,54,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6325,1a48366427fc
+collect-likely,55,"top-p 0.9, penalty 1.1",penalty,512,2,5.6162,1a48366427fc
+collect-likely,56,top-p 1.0,sort-likely,512,2,5.5969,44d53c7d1178
+collect-likely,57,top-p 1.0,collect-likely,512,2,3.9722,44d53c7d1178
+collect-likely,58,top-p 1.0,sort-likely-2,512,2,5.5757,44d53c7d1178
+collect-likely,59,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1316,36e41656c408
+collect-likely,60,"top-k 50, top-p 0.9",collect-likely,1024,2,3.5259,36e41656c408
+collect-likely,61,"top-k 50, top-p 0.9",penalty,1024,2,3.9801,36e41656c408
+collect-likely,62,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1392,36e41656c408
+collect-likely,63,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1508,aa15160b550a
+collect-likely,64,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1598,aa15160b550a
+collect-likely,65,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1517,aa15160b550a
+collect-likely,66,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.9092,aa15160b550a
+collect-likely,67,greedy,sort-likely-2,1024,2,3.1558,e39a16d1d0ed
+collect-likely,68,greedy,collect-likely,1024,2,3.1615,e39a16d1d0ed
+collect-likely,69,greedy,sort-likely,1024,2,3.9200,e39a16d1d0ed
+collect-likely,70,top-p 0.9,penalty,512,2,5.6307,4c2355531743
+collect-likely,71,top-p 0.9,collect-likely,512,2,4.0706,4c2355531743
+collect-likely,72,top-p 0.9,no-copy,512,2,19.6235,4c2355531743
+collect-likely,73,top-p 0.9,sort-likely,512,2,5.6311,4c2355531743
+collect-likely,74,top-p 0.9,sort-likely-2,512,2,5.6227,4c2355531743
+collect-likely,75,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0117,1a48366427fc
+collect-likely,76,"top-p 0.9, penalty 1.1",penalty,512,2,5.6133,1a48366427fc
+collect-likely,77,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6170,1a48366427fc
+collect-likely,78,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6288,1a48366427fc
+collect-likely,79,top-p 1.0,sort-likely-2,512,2,5.5996,44d53c7d1178
+collect-likely,80,top-p 1.0,sort-likely,512,2,5.5973,44d53c7d1178
+collect-likely,81,top-p 1.0,collect-likely,512,2,3.8781,44d53c7d1178
+collect-likely,82,"top-k 50, top-p 0.9",sort-likely-2,1024,2,4.0088,36e41656c408
+collect-likely,83,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1360,36e41656c408
+collect-likely,84,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1363,36e41656c408
+collect-likely,85,"top-k 50, top-p 0.9",penalty,1024,2,3.1425,36e41656c408
+collect-likely,86,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.9816,aa15160b550a
+collect-likely,87,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1583,aa15160b550a
+collect-likely,88,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.9372,aa15160b550a
+collect-likely,89,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.9320,aa15160b550a
+collect-likely,90,greedy,collect-likely,1024,2,3.9492,e39a16d1d0ed
+collect-likely,91,greedy,sort-likely,1024,2,3.1562,e39a16d1d0ed
+collect-likely,92,greedy,sort-likely-2,1024,2,3.1543,e39a16d1d0ed
+collect-likely,93,top-p 0.9,collect-likely,512,2,4.0327,4c2355531743
+collect-likely,94,top-p 0.9,no-copy,512,2,19.8444,4c2355531743
+collect-likely,95,top-p 0.9,sort-likely,512,2,5.6793,4c2355531743
+collect-likely,96,top-p 0.9,sort-likely-2,512,2,5.6268,4c2355531743
+collect-likely,97,top-p 0.9,penalty,512,2,5.6245,4c2355531743
+collect-likely,98,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6223,1a48366427fc
+collect-likely,99,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0090,1a48366427fc
+collect-likely,100,"top-p 0.9, penalty 1.1",penalty,512,2,5.6342,1a48366427fc
+collect-likely,101,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6380,1a48366427fc
+collect-likely,102,top-p 1.0,sort-likely,512,2,5.5953,44d53c7d1178
+collect-likely,103,top-p 1.0,sort-likely-2,512,2,5.5971,44d53c7d1178
+collect-likely,104,top-p 1.0,collect-likely,512,2,4.0072,44d53c7d1178
+collect-likely,105,"top-k 50, top-p 0.9",penalty,1024,2,3.1413,36e41656c408
+collect-likely,106,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1407,36e41656c408
+collect-likely,107,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1396,36e41656c408
+collect-likely,108,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1368,36e41656c408
+collect-likely,109,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1559,aa15160b550a
+collect-likely,110,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.9991,aa15160b550a
+collect-likely,111,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.1556,aa15160b550a
+collect-likely,112,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1536,aa15160b550a
+collect-likely,113,greedy,collect-likely,1024,2,3.1574,e39a16d1d0ed
+collect-likely,114,greedy,sort-likely-2,1024,2,3.1623,e39a16d1d0ed
+collect-likely,115,greedy,sort-likely,1024,2,3.1589,e39a16d1d0ed
+collect-likely,116,top-p 0.9,collect-likely,512,2,4.0536,4c2355531743
+collect-likely,117,top-p 0.9,penalty,512,2,5.7141,4c2355531743
+collect-likely,118,top-p 0.9,sort-likely-2,512,2,5.7194,4c2355531743
+collect-likely,119,top-p 0.9,sort-likely,512,2,5.7004,4c2355531743
+collect-likely,120,top-p 0.9,no-copy,512,2,19.9607,4c2355531743
+collect-likely,121,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6434,1a48366427fc
+collect-likely,122,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6477,1a48366427fc
+collect-likely,123,"top-p 0.9, penalty 1.1",collect-likely,512,2,3.9894,1a48366427fc
+collect-likely,124,"top-p 0.9, penalty 1.1",penalty,512,2,5.6395,1a48366427fc
+collect-likely,125,top-p 1.0,sort-likely-2,512,2,5.6227,44d53c7d1178
+collect-likely,126,top-p 1.0,collect-likely,512,2,4.0125,44d53c7d1178
+collect-likely,127,top-p 1.0,sort-likely,512,2,5.5832,44d53c7d1178
+collect-likely,128,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1396,36e41656c408
+collect-likely,129,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1424,36e41656c408
+collect-likely,130,"top-k 50, top-p 0.9",penalty,1024,2,3.1408,36e41656c408
+collect-likely,131,"top-k 50, top-p 0.9",collect-likely,1024,2,4.0137,36e41656c408
+collect-likely,132,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1579,aa15160b550a
+collect-likely,133,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.9607,aa15160b550a
+collect-likely,134,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1608,aa15160b550a
+collect-likely,135,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,4.0280,aa15160b550a
+collect-likely,136,greedy,sort-likely,1024,2,3.9722,e39a16d1d0ed
+collect-likely,137,greedy,collect-likely,1024,2,3.9528,e39a16d1d0ed
+collect-likely,138,greedy,sort-likely-2,1024,2,3.9154,e39a16d1d0ed
+collect-likely,139,top-p 0.9,no-copy,512,2,20.2577,4c2355531743
+collect-likely,140,top-p 0.9,collect-likely,512,2,3.9914,4c2355531743
+collect-likely,141,top-p 0.9,penalty,512,2,5.6589,4c2355531743
+collect-likely,142,top-p 0.9,sort-likely-2,512,2,5.6648,4c2355531743
+collect-likely,143,top-p 0.9,sort-likely,512,2,5.6750,4c2355531743
+collect-likely,144,"top-p 0.9, penalty 1.1",penalty,512,2,5.6472,1a48366427fc
+collect-likely,145,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6628,1a48366427fc
+collect-likely,146,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6511,1a48366427fc
+collect-likely,147,"top-p 0.9, penalty 1.1",collect-likely,512,2,3.9967,1a48366427fc
+collect-likely,148,top-p 1.0,collect-likely,512,2,3.9558,44d53c7d1178
+collect-likely,149,top-p 1.0,sort-likely,512,2,5.6006,44d53c7d1178
+collect-likely,150,top-p 1.0,sort-likely-2,512,2,5.6002,44d53c7d1178
+collect-likely,151,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1395,36e41656c408
+collect-likely,152,"top-k 50, top-p 0.9",penalty,1024,2,4.0104,36e41656c408
+collect-likely,153,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1405,36e41656c408
+collect-likely,154,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1441,36e41656c408
+collect-likely,155,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.1589,aa15160b550a
+collect-likely,156,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1590,aa15160b550a
+collect-likely,157,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.9798,aa15160b550a
+collect-likely,158,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.9114,aa15160b550a
+collect-likely,159,greedy,sort-likely-2,1024,2,3.1629,e39a16d1d0ed
+collect-likely,160,greedy,sort-likely,1024,2,3.9458,e39a16d1d0ed
+collect-likely,161,greedy,collect-likely,1024,2,3.1627,e39a16d1d0ed
+collect-likely,162,top-p 0.9,sort-likely,512,2,5.7742,4c2355531743
+collect-likely,163,top-p 0.9,no-copy,512,2,20.2806,4c2355531743
+collect-likely,164,top-p 0.9,collect-likely,512,2,4.0697,4c2355531743
+collect-likely,165,top-p 0.9,penalty,512,2,5.6669,4c2355531743
+collect-likely,166,top-p 0.9,sort-likely-2,512,2,5.6959,4c2355531743
+collect-likely,167,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6994,1a48366427fc
+collect-likely,168,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6554,1a48366427fc
+collect-likely,169,"top-p 0.9, penalty 1.1",penalty,512,2,5.6568,1a48366427fc
+collect-likely,170,"top-p 0.9, penalty 1.1",collect-likely,512,2,3.9577,1a48366427fc
+collect-likely,171,top-p 1.0,collect-likely,512,2,4.0202,44d53c7d1178
+collect-likely,172,top-p 1.0,sort-likely-2,512,2,5.5924,44d53c7d1178
+collect-likely,173,top-p 1.0,sort-likely,512,2,5.6485,44d53c7d1178
+collect-likely,174,"top-k 50, top-p 0.9",penalty,1024,2,3.1413,36e41656c408
+collect-likely,175,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1402,36e41656c408
+collect-likely,176,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1385,36e41656c408
+collect-likely,177,"top-k 50, top-p 0.9",sort-likely-2,1024,2,4.0170,36e41656c408
+collect-likely,178,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1570,aa15160b550a
+collect-likely,179,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1625,aa15160b550a
+collect-likely,180,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.9478,aa15160b550a
+collect-likely,181,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.1598,aa15160b550a
+collect-likely,182,greedy,sort-likely,1024,2,3.1617,e39a16d1d0ed
+collect-likely,183,greedy,sort-likely-2,1024,2,3.1628,e39a16d1d0ed
+collect-likely,184,greedy,collect-likely,1024,2,3.1638,e39a16d1d0ed
+collect-likely,185,top-p 0.9,sort-likely-2,512,2,5.7744,4c2355531743
+collect-likely,186,top-p 0.9,sort-likely,512,2,5.7705,4c2355531743
+collect-likely,187,top-p 0.9,no-copy,512,2,20.2810,4c2355531743
+collect-likely,188,top-p 0.9,collect-likely,512,2,4.0769,4c2355531743
+collect-likely,189,top-p 0.9,penalty,512,2,5.6980,4c2355531743
+collect-likely,190,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.7231,1a48366427fc
+collect-likely,191,"top-p 0.9, penalty 1.1",penalty,512,2,5.6824,1a48366427fc
+collect-likely,192,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0708,1a48366427fc
+collect-likely,193,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.6705,1a48366427fc
+collect-likely,194,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1404,36e41656c408
+collect-likely,195,"top-k 50, top-p 0.9",sort-likely,1024,2,3.9387,36e41656c408
+collect-likely,196,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1422,36e41656c408
+collect-likely,197,"top-k 50, top-p 0.9",penalty,1024,2,3.1434,36e41656c408
+collect-likely,198,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.9272,aa15160b550a
+collect-likely,199,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.8705,aa15160b550a
+collect-likely,200,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.9820,aa15160b550a
+collect-likely,201,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1697,aa15160b550a
+collect-likely,202,greedy,sort-likely-2,1024,2,3.1627,e39a16d1d0ed
+collect-likely,203,greedy,collect-likely,1024,2,4.0097,e39a16d1d0ed
+collect-likely,204,greedy,sort-likely,1024,2,3.1628,e39a16d1d0ed
+collect-likely,205,top-p 0.9,penalty,512,2,5.7742,4c2355531743
+collect-likely,206,top-p 0.9,sort-likely-2,512,2,5.7781,4c2355531743
+collect-likely,207,top-p 0.9,sort-likely,512,2,5.7861,4c2355531743
+collect-likely,208,top-p 0.9,no-copy,512,2,20.3530,4c2355531743
+collect-likely,209,top-p 0.9,collect-likely,512,2,4.0577,4c2355531743
+collect-likely,210,"top-p 0.9, penalty 1.1",penalty,512,2,5.7080,1a48366427fc
+collect-likely,211,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0166,1a48366427fc
+collect-likely,212,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.7429,1a48366427fc
+collect-likely,213,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.6840,1a48366427fc
+collect-likely,214,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1432,36e41656c408
+collect-likely,215,"top-k 50, top-p 0.9",penalty,1024,2,3.1403,36e41656c408
+collect-likely,216,"top-k 50, top-p 0.9",sort-likely-2,1024,2,4.0200,36e41656c408
+collect-likely,217,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1432,36e41656c408
+collect-likely,218,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1666,aa15160b550a
+collect-likely,219,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1628,aa15160b550a
+collect-likely,220,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.9447,aa15160b550a
+collect-likely,221,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.9524,aa15160b550a
+collect-likely,222,greedy,collect-likely,1024,2,3.1637,e39a16d1d0ed
+collect-likely,223,greedy,sort-likely,1024,2,3.1666,e39a16d1d0ed
+collect-likely,224,greedy,sort-likely-2,1024,2,3.9907,e39a16d1d0ed
+collect-likely,225,top-p 0.9,no-copy,512,2,20.3049,4c2355531743
+collect-likely,226,top-p 0.9,sort-likely,512,2,5.7661,4c2355531743
+collect-likely,227,top-p 0.9,sort-likely-2,512,2,5.7746,4c2355531743
+collect-likely,228,top-p 0.9,penalty,512,2,5.7603,4c2355531743
+collect-likely,229,top-p 0.9,collect-likely,512,2,4.0401,4c2355531743
+collect-likely,230,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0511,1a48366427fc
+collect-likely,231,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.7605,1a48366427fc
+collect-likely,232,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.7603,1a48366427fc
+collect-likely,233,"top-p 0.9, penalty 1.1",penalty,512,2,5.7372,1a48366427fc
+collect-likely,234,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1432,36e41656c408
+collect-likely,235,"top-k 50, top-p 0.9",collect-likely,1024,2,3.1424,36e41656c408
+collect-likely,236,"top-k 50, top-p 0.9",penalty,1024,2,3.1481,36e41656c408
+collect-likely,237,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1490,36e41656c408
+collect-likely,238,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1627,aa15160b550a
+collect-likely,239,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1713,aa15160b550a
+collect-likely,240,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1655,aa15160b550a
+collect-likely,241,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.1646,aa15160b550a
+collect-likely,242,greedy,collect-likely,1024,2,3.1725,e39a16d1d0ed
+collect-likely,243,greedy,sort-likely-2,1024,2,3.9265,e39a16d1d0ed
+collect-likely,244,greedy,sort-likely,1024,2,3.1638,e39a16d1d0ed
+collect-likely,245,top-p 0.9,sort-likely,512,2,5.7724,4c2355531743
+collect-likely,246,top-p 0.9,sort-likely-2,512,2,5.7783,4c2355531743
+collect-likely,247,top-p 0.9,penalty,512,2,5.7706,4c2355531743
+collect-likely,248,top-p 0.9,collect-likely,512,2,4.0693,4c2355531743
+collect-likely,249,top-p 0.9,no-copy,512,2,20.3043,4c2355531743
+collect-likely,250,"top-p 0.9, penalty 1.1",collect-likely,512,2,4.0043,1a48366427fc
+collect-likely,251,"top-p 0.9, penalty 1.1",penalty,512,2,5.7546,1a48366427fc
+collect-likely,252,"top-p 0.9, penalty 1.1",sort-likely-2,512,2,5.7587,1a48366427fc
+collect-likely,253,"top-p 0.9, penalty 1.1",sort-likely,512,2,5.7661,1a48366427fc
+collect-likely,254,"top-k 50, top-p 0.9",sort-likely-2,1024,2,3.1442,36e41656c408
+collect-likely,255,"top-k 50, top-p 0.9",sort-likely,1024,2,3.1415,36e41656c408
+collect-likely,256,"top-k 50, top-p 0.9",collect-likely,1024,2,3.8920,36e41656c408
+collect-likely,257,"top-k 50, top-p 0.9",penalty,1024,2,3.1452,36e41656c408
+collect-likely,258,"top-k 50, top-p 0.9, penalty 1.1",penalty,1024,2,3.9308,aa15160b550a
+collect-likely,259,"top-k 50, top-p 0.9, penalty 1.1",sort-likely-2,1024,2,3.1675,aa15160b550a
+collect-likely,260,"top-k 50, top-p 0.9, penalty 1.1",sort-likely,1024,2,3.1733,aa15160b550a
+collect-likely,261,"top-k 50, top-p 0.9, penalty 1.1",collect-likely,1024,2,3.1616,aa15160b550a
+collect-likely,262,greedy,sort-likely,1024,2,3.1669,e39a16d1d0ed
+collect-likely,263,greedy,collect-likely,1024,2,3.1646,e39a16d1d0ed
+collect-likely,264,greedy,sort-likely-2,1024,2,3.1706,e39a16d1d0ed

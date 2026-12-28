@@ -2,6 +2,9 @@
 
 Global ADR index for the Lattice project. Numbered sequentially, grouped by crate.
 
+These records move to [`docs/decisions/`](../decisions/README.md) one topic at a time. A record that has moved names its
+successor below and in its old file.
+
 ## lattice-inference (ADR-001 to ADR-011, ADR-040 to ADR-053)
 
 | ADR                                            | Title                                                                                           |
@@ -16,7 +19,7 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [008](ADR-008-lora-injection.md)               | LoRA Injection via Trait Hook                                                                   |
 | [009](ADR-009-model-architectures.md)          | Model Architectures (BERT and Qwen3); clarification [090](ADR-090-shared-decoder-generation.md) |
 | [010](ADR-010-attention-mechanisms.md)         | Attention Mechanisms                                                                            |
-| [011](ADR-011-sampling-strategies.md)          | Sampling Strategies                                                                             |
+| [011](ADR-011-sampling-strategies.md)          | Sampling Strategies; moved to [GEN0001](../decisions/GEN-generation/0001-token-sampling/ADR.md) |
 | [040](ADR-040-gated-attention.md)              | Gated Attention (G1 SDPA-Output)                                                                |
 | [041](ADR-041-differential-attention.md)       | Differential Attention                                                                          |
 | [042](ADR-042-native-sparse-attention.md)      | Native Sparse Attention                                                                         |

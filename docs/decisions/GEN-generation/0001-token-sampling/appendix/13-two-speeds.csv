@@ -1,0 +1,105 @@
+run,order,round,settings,waiting_thread,busy_process,tokens,ms_per_token,cpu_ms,start_ms,gpu_ms,wake_ms
+busy-core,1,1,greedy,sleeps,no,1024,3.142,,,,
+busy-core,2,1,greedy,sleeps,yes,1024,3.098,,,,
+busy-core,3,1,top-p 0.9,sleeps,no,512,4.036,,,,
+busy-core,4,1,top-p 0.9,sleeps,yes,512,3.941,,,,
+busy-core,5,2,greedy,sleeps,yes,1024,3.098,,,,
+busy-core,6,2,top-p 0.9,sleeps,no,512,4.041,,,,
+busy-core,7,2,top-p 0.9,sleeps,yes,512,3.962,,,,
+busy-core,8,2,greedy,sleeps,no,1024,3.152,,,,
+busy-core,9,3,top-p 0.9,sleeps,no,512,4.163,,,,
+busy-core,10,3,top-p 0.9,sleeps,yes,512,3.883,,,,
+busy-core,11,3,greedy,sleeps,no,1024,3.934,,,,
+busy-core,12,3,greedy,sleeps,yes,1024,3.097,,,,
+busy-core,13,4,top-p 0.9,sleeps,yes,512,4.046,,,,
+busy-core,14,4,greedy,sleeps,no,1024,3.154,,,,
+busy-core,15,4,greedy,sleeps,yes,1024,3.092,,,,
+busy-core,16,4,top-p 0.9,sleeps,no,512,4.056,,,,
+busy-core,17,5,top-p 0.9,sleeps,yes,512,4.116,,,,
+busy-core,18,5,top-p 0.9,sleeps,no,512,4.034,,,,
+busy-core,19,5,greedy,sleeps,yes,1024,3.090,,,,
+busy-core,20,5,greedy,sleeps,no,1024,3.159,,,,
+busy-core,21,6,greedy,sleeps,no,1024,3.157,,,,
+busy-core,22,6,top-p 0.9,sleeps,yes,512,4.055,,,,
+busy-core,23,6,top-p 0.9,sleeps,no,512,4.032,,,,
+busy-core,24,6,greedy,sleeps,yes,1024,3.084,,,,
+busy-core,25,7,greedy,sleeps,yes,1024,3.090,,,,
+busy-core,26,7,greedy,sleeps,no,1024,3.989,,,,
+busy-core,27,7,top-p 0.9,sleeps,yes,512,3.952,,,,
+busy-core,28,7,top-p 0.9,sleeps,no,512,4.061,,,,
+busy-core,29,8,top-p 0.9,sleeps,no,512,4.037,,,,
+busy-core,30,8,greedy,sleeps,yes,1024,3.357,,,,
+busy-core,31,8,greedy,sleeps,no,1024,3.153,,,,
+busy-core,32,8,top-p 0.9,sleeps,yes,512,3.979,,,,
+busy-core,33,9,greedy,sleeps,no,1024,3.962,,,,
+busy-core,34,9,greedy,sleeps,yes,1024,3.081,,,,
+busy-core,35,9,top-p 0.9,sleeps,no,512,4.093,,,,
+busy-core,36,9,top-p 0.9,sleeps,yes,512,3.895,,,,
+busy-core,37,10,greedy,sleeps,yes,1024,3.090,,,,
+busy-core,38,10,top-p 0.9,sleeps,no,512,4.073,,,,
+busy-core,39,10,top-p 0.9,sleeps,yes,512,4.148,,,,
+busy-core,40,10,greedy,sleeps,no,1024,3.989,,,,
+parts,1,1,greedy,sleeps,no,1024,3.979,,,,
+parts,2,1,greedy,sleeps,no,1024,3.947,0.185,0.675,3.040,0.096
+parts,3,1,greedy,polls,no,1024,3.090,0.150,0.120,2.751,0.062
+parts,4,1,greedy,"sleeps, raised priority",no,1024,3.917,0.188,0.658,3.040,0.090
+parts,5,1,greedy,sleeps,yes,1024,3.433,0.164,0.131,2.748,0.069
+parts,6,1,top-p 0.9,sleeps,no,512,4.019,0.271,0.641,3.029,0.095
+parts,7,1,top-p 0.9,polls,no,512,3.721,0.227,0.133,3.025,0.064
+parts,8,1,top-p 0.9,"sleeps, raised priority",no,512,4.051,0.270,0.650,3.040,0.095
+parts,9,2,greedy,sleeps,no,1024,3.204,,,,
+parts,10,2,top-p 0.9,"sleeps, raised priority",no,512,4.048,0.272,0.639,3.039,0.095
+parts,11,2,top-p 0.9,polls,no,512,3.945,0.228,0.150,3.020,0.064
+parts,12,2,top-p 0.9,sleeps,no,512,4.037,0.271,0.643,3.038,0.096
+parts,13,2,greedy,sleeps,yes,1024,3.093,0.160,0.131,2.729,0.070
+parts,14,2,greedy,"sleeps, raised priority",no,1024,3.962,0.185,0.674,3.043,0.096
+parts,15,2,greedy,polls,no,1024,3.083,0.148,0.132,2.736,0.063
+parts,16,2,greedy,sleeps,no,1024,3.149,0.185,0.130,2.732,0.094
+parts,17,3,greedy,polls,no,1024,3.087,0.148,0.133,2.732,0.064
+parts,18,3,greedy,"sleeps, raised priority",no,1024,3.149,0.185,0.129,2.732,0.093
+parts,19,3,greedy,sleeps,yes,1024,3.088,0.155,0.129,2.728,0.070
+parts,20,3,top-p 0.9,sleeps,no,512,3.923,0.273,0.617,3.018,0.091
+parts,21,3,top-p 0.9,polls,no,512,3.949,0.228,0.579,2.995,0.064
+parts,22,3,top-p 0.9,"sleeps, raised priority",no,512,4.047,0.273,0.643,3.036,0.095
+parts,23,3,greedy,sleeps,no,1024,3.145,,,,
+parts,24,3,greedy,sleeps,no,1024,3.145,0.188,0.129,2.729,0.090
+parts,25,4,greedy,polls,no,1024,3.080,0.148,0.132,2.733,0.063
+parts,26,4,greedy,sleeps,no,1024,3.150,0.186,0.128,2.734,0.093
+parts,27,4,greedy,sleeps,no,1024,3.148,,,,
+parts,28,4,top-p 0.9,"sleeps, raised priority",no,512,4.133,0.274,0.672,3.040,0.091
+parts,29,4,top-p 0.9,polls,no,512,3.877,0.227,0.136,2.908,0.064
+parts,30,4,top-p 0.9,sleeps,no,512,4.044,0.273,0.644,3.030,0.095
+parts,31,4,greedy,sleeps,yes,1024,3.088,0.155,0.128,2.731,0.070
+parts,32,4,greedy,"sleeps, raised priority",no,1024,3.940,0.186,0.669,3.035,0.095
+parts,33,5,greedy,sleeps,yes,1024,3.091,0.154,0.129,2.731,0.070
+parts,34,5,top-p 0.9,sleeps,no,512,4.046,0.274,0.654,3.037,0.090
+parts,35,5,top-p 0.9,polls,no,512,3.896,0.227,0.137,3.031,0.064
+parts,36,5,top-p 0.9,"sleeps, raised priority",no,512,4.048,0.270,0.645,3.036,0.095
+parts,37,5,greedy,sleeps,no,1024,3.146,,,,
+parts,38,5,greedy,sleeps,no,1024,3.955,0.189,0.677,3.053,0.090
+parts,39,5,greedy,polls,no,1024,3.082,0.148,0.134,2.731,0.064
+parts,40,5,greedy,"sleeps, raised priority",no,1024,3.151,0.185,0.130,2.734,0.093
+parts,41,6,greedy,sleeps,yes,1024,3.091,0.155,0.130,2.732,0.069
+parts,42,6,greedy,"sleeps, raised priority",no,1024,3.933,0.186,0.669,3.047,0.096
+parts,43,6,greedy,polls,no,1024,3.092,0.156,0.135,2.733,0.064
+parts,44,6,greedy,sleeps,no,1024,3.971,0.188,0.681,3.042,0.090
+parts,45,6,greedy,sleeps,no,1024,3.887,,,,
+parts,46,6,top-p 0.9,"sleeps, raised priority",no,512,4.043,0.272,0.654,3.031,0.095
+parts,47,6,top-p 0.9,polls,no,512,3.850,0.230,0.136,2.982,0.063
+parts,48,6,top-p 0.9,sleeps,no,512,4.038,0.272,0.641,3.034,0.095
+parts,49,7,top-p 0.9,polls,no,512,3.931,0.231,0.155,3.027,0.063
+parts,50,7,top-p 0.9,"sleeps, raised priority",no,512,4.055,0.271,0.645,3.038,0.095
+parts,51,7,greedy,sleeps,no,1024,3.146,,,,
+parts,52,7,greedy,sleeps,no,1024,4.010,0.185,0.688,3.055,0.095
+parts,53,7,greedy,polls,no,1024,3.090,0.157,0.133,2.733,0.064
+parts,54,7,greedy,"sleeps, raised priority",no,1024,3.152,0.185,0.129,2.731,0.093
+parts,55,7,greedy,sleeps,yes,1024,3.089,0.155,0.130,2.730,0.070
+parts,56,7,top-p 0.9,sleeps,no,512,4.075,0.271,0.652,3.044,0.095
+parts,57,8,top-p 0.9,polls,no,512,3.952,0.238,0.515,3.029,0.067
+parts,58,8,top-p 0.9,sleeps,no,512,4.053,0.272,0.658,3.029,0.095
+parts,59,8,greedy,sleeps,yes,1024,3.090,0.154,0.130,2.731,0.070
+parts,60,8,greedy,"sleeps, raised priority",no,1024,3.154,0.190,0.130,2.732,0.094
+parts,61,8,greedy,polls,no,1024,3.092,0.158,0.134,2.735,0.063
+parts,62,8,greedy,sleeps,no,1024,3.159,0.191,0.131,2.732,0.093
+parts,63,8,greedy,sleeps,no,1024,3.153,,,,
+parts,64,8,top-p 0.9,"sleeps, raised priority",no,512,4.029,0.279,0.646,3.023,0.090
