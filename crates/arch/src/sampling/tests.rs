@@ -2150,6 +2150,78 @@ fn reference_ln_softmax(logits: &[f32]) -> Vec<f32> {
 }
 
 #[test]
+fn logprobs_keep_only_requested_slots_per_step() {
+    let logits = vec![0.0; 248_320];
+    for k in [5, 21, 0, 1, 20, 257] {
+        let kept: Vec<_> = (0..4)
+            .map(|id| compute_step_logprobs(&logits, id, 1.0, k).1)
+            .collect();
+        assert!(kept.iter().all(|v| v.len() == k), "count at k={k}");
+        let slots: usize = kept.iter().map(Vec::capacity).sum();
+        assert_eq!(slots, kept.len() * k, "retained slots at k={k}");
+    }
+}
+
+#[test]
+fn logprobs_match_full_sort_bitwise() {
+    let (neg, nan, m) = (f32::NEG_INFINITY, f32::NAN, f32::MAX);
+    let row: [f32; 137] = std::array::from_fn(|i| (i * 7 % 13) as f32 - 6.0);
+    let mut masked = [neg; 137];
+    masked[0] = nan;
+    masked[55] = nan;
+    masked[128] = 1.0;
+    let rows: &[&[f32]] = &[
+        &row,
+        &masked,
+        &[],
+        &[nan, neg],
+        &[1.0, f32::INFINITY],
+        &[0.6 * m, neg, -0.5 * m, -0.4 * m],
+        &[nan, 0.0, 2.5, neg, nan, -0.0, 2.5],
+        &[-0.0, 0.0, f32::from_bits(1), 1.0, 1.0],
+    ];
+    for &logits in rows {
+        for t in [0.0, 0.9, 1.0, 1.5, 3.0, m, nan] {
+            let scale = if t > 1.0 { 1.0 / t } else { 1.0 };
+            let key = |i: u32| logits[i as usize] * scale;
+            let mut ids: Vec<_> = (0..logits.len() as u32).collect();
+            // Stable sorting leaves lower IDs first on every tie, including NaNs.
+            ids.sort_by(|&a, &b| {
+                key(b)
+                    .partial_cmp(&key(a))
+                    .unwrap_or_else(|| key(a).is_nan().cmp(&key(b).is_nan()))
+            });
+            if ids.first().is_none_or(|&id| !key(id).is_finite()) {
+                ids = vec![2];
+            }
+            let bits = |id| compute_step_logprobs(logits, id, t, 0).0.to_bits();
+            for k in (0..=21).chain([31, 64, 137, usize::MAX]) {
+                let (lp, top) = compute_step_logprobs(logits, 2, t, k);
+                assert_eq!(lp.to_bits(), bits(2));
+                assert_eq!(top.len(), k.min(ids.len()));
+                for (entry, &id) in top.iter().zip(&ids) {
+                    assert_eq!(entry.token_id, id, "order at k={k}, T={t}");
+                    assert_eq!(entry.logprob.to_bits(), bits(id));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn logprob_selection_space_depends_on_k() {
+    for seed in [0.0, f32::NAN] {
+        let mut logits = [0.0; 1025];
+        logits[0] = seed;
+        for k in [0, 1, 20, 21, 257] {
+            let top = logprob_candidates(&logits, k, 1.0, seed.is_nan());
+            assert_eq!(top.len(), k);
+            assert!(top.capacity() <= 2 * k, "scratch at k={k}");
+        }
+    }
+}
+
+#[test]
 fn test_compute_step_logprobs_matches_hand_computed_softmax() {
     let logits = [1.0f32, 2.0, 3.0];
     let reference = reference_ln_softmax(&logits);

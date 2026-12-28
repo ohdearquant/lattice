@@ -928,7 +928,6 @@ pub fn compute_step_logprobs(
     temperature: f32,
     top_n: usize,
 ) -> (f32, Vec<TopLogprob>) {
-    let vocab_size = logits.len();
     let scale = if temperature_degenerate(temperature) {
         1.0
     } else {
@@ -980,8 +979,11 @@ pub fn compute_step_logprobs(
     }
     let log_sum = sum.ln();
 
-    let logprob_of = |idx: usize| -> f32 {
-        let lp = ((logits[idx] - center) * scale - max_scaled) - log_sum;
+    let logprob_of = |id: u32| {
+        let Some(&v) = logits.get(id as usize) else {
+            return LOGPROB_NEG_SENTINEL;
+        };
+        let lp = ((v - center) * scale - max_scaled) - log_sum;
         if lp.is_finite() {
             lp
         } else {
@@ -989,50 +991,46 @@ pub fn compute_step_logprobs(
         }
     };
 
-    let token_logprob = if (token_id as usize) < vocab_size {
-        logprob_of(token_id as usize)
-    } else {
-        LOGPROB_NEG_SENTINEL
-    };
+    // Borrow the winners. An owning map can transfer the selection buffer
+    // (including its unused capacity) into every retained token.
+    let top = logprob_candidates(logits, top_n, scale, log_sum.is_nan())
+        .iter()
+        .map(|c| TopLogprob {
+            token_id: c.token_id,
+            logprob: logprob_of(c.token_id),
+        })
+        .collect();
+    (logprob_of(token_id), top)
+}
 
-    let k = top_n.min(vocab_size);
-    let top = if k == 0 {
-        Vec::new()
+fn logprob_candidates(logits: &[f32], top_n: usize, scale: f32, has_nan: bool) -> Vec<Candidate> {
+    let k = top_n.min(logits.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    // Above 1, rank raw logits to avoid tying distinct tails that overflow
+    // when centered. Otherwise preserve ties introduced by scaling.
+    let scale = scale.min(1.0);
+    // The sampler heap maps NaN seeds to -inf and assumes increasing IDs.
+    let heap = k <= 20 && !has_nan && u32::try_from(logits.len()).is_ok();
+    let capacity = if heap { k } else { logits.len().min(2 * k) };
+    let mut top = CandidateSet::from_candidates(Vec::with_capacity(capacity));
+    if heap {
+        select_top_k(logits, k, scale, 0.0, &mut top.candidates);
     } else {
-        // Reuse the same descending-logit, NaN-last, lowest-token-id-wins
-        // total order as the Metal-parity top-k path (`candidate_order`)
-        // rather than inventing a second comparator.
-        //
-        // The ordering key is the raw logit when `scale > 1.0`: scaling by a
-        // positive factor preserves order, and the raw value cannot overflow.
-        // The centered value `logits[i] - center` can: on a row spanning more
-        // than `f32::MAX`, distinct finite tail logits all overflow to `-inf`
-        // and would then be ordered by token id instead of by logit. When
-        // `scale <= 1.0` the center is zero and the key is the scaled logit,
-        // exactly as before.
-        let mut candidates: Vec<Candidate> = (0..vocab_size)
-            .map(|i| Candidate {
-                token_id: i as u32,
-                logit: if scale > 1.0 {
-                    logits[i]
-                } else {
-                    (logits[i] - center) * scale
-                },
-            })
-            .collect();
-        candidates.select_nth_unstable_by(k - 1, candidate_order);
-        candidates.truncate(k);
-        candidates.sort_unstable_by(candidate_order);
-        candidates
-            .into_iter()
-            .map(|c| TopLogprob {
-                token_id: c.token_id,
-                logprob: logprob_of(c.token_id as usize),
-            })
-            .collect()
-    };
-
-    (token_logprob, top)
+        // A discarded entry already trails k others, so each linear
+        // selection only needs the previous winners and one more chunk.
+        for (batch, chunk) in logits.chunks(k).enumerate() {
+            top.candidates
+                .extend(chunk.iter().enumerate().map(|(i, &v)| Candidate {
+                    token_id: (batch * k + i) as u32,
+                    logit: v * scale,
+                }));
+            top.retain_top_k(k);
+        }
+    }
+    top.candidates.sort_unstable_by(candidate_order);
+    top.candidates
 }
 
 /// Fail-closed pre-scan for full-logit sampling paths: detects whether `logits`
