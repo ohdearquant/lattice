@@ -266,27 +266,84 @@ fn rounded_products_stay_close_to_the_steps() {
     }
 }
 
-/// A projection keeps its FP32 products if a weight could lie beyond half precision.
+/// The reference with a block that half precision may not hold in each of the `large` tensors.
+fn with_large_weights(large: fn(&str) -> bool) -> Reference {
+    let mut reference = metal_decoder::reference();
+    for (name, tensor) in &mut reference.weights.q4 {
+        if large(name) {
+            // Zeros in steps of 4,096: the weights stay small.
+            tensor.blocks[0] = Q4Block {
+                scale: 0x6c00,
+                bias: 0,
+                packed: [0; 16],
+            };
+        }
+    }
+    reference
+}
+
+/// The logits after one prompt of each length, from the decoder as shipped and from FP32 products.
+fn last_steps(device: &Device, reference: &Reference, counts: &[usize]) -> [Vec<DecoderStep>; 2] {
+    let longest = *counts.iter().max().unwrap();
+    // Repeated passages would leave ties between the groups of the sparse attention.
+    let inputs: Vec<_> = (0..longest as u32)
+        .map(|i| StepInput::text((37 * i + i / 97) % 97, i as usize))
+        .collect();
+    [shipped, load].map(|load| {
+        let mut decoder = load(device, reference, HistoryFormat::F32);
+        let mut sequence = decoder.sequence(longest).unwrap();
+        let step = |&count: &usize| {
+            sequence.reset();
+            decoder.prefill(&mut sequence, &inputs[..count]).unwrap()
+        };
+        counts.iter().map(step).collect()
+    })
+}
+
+/// Matrices keep their FP32 products if a weight could lie beyond half precision.
 #[test]
-fn projections_with_large_weights_are_not_rounded() {
+fn matrices_with_large_weights_are_not_rounded() {
     let Some(device) = device() else { return };
     let _gpu = gpu_test_lock();
-    let mut reference = metal_decoder::reference();
-    for tensor in reference.weights.q4.values_mut() {
-        // Zeros in steps of 4,096: the weights stay small.
-        tensor.blocks[0] = Q4Block {
-            scale: 0x6c00,
-            bias: 0,
-            packed: [0; 16],
-        };
+    let reference = with_large_weights(|_| true);
+    let [steps, expected] = last_steps(&device, &reference, &[40, ROUNDED_ROWS]);
+    for (step, expected) in steps.iter().zip(&expected) {
+        same(step, expected, 0.0, "large weights");
     }
-    let inputs: Vec<_> = reference.steps.iter().map(|(input, _)| *input).collect();
-    let run = |load: fn(&Device, &Reference, HistoryFormat) -> Decoder| {
-        let mut decoder = load(&device, &reference, HistoryFormat::F32);
-        let mut sequence = decoder.sequence(inputs.len()).unwrap();
-        decoder.prefill(&mut sequence, &inputs).unwrap()
-    };
-    same(&run(shipped), &run(load), 0.0, "large weights");
+}
+
+#[test]
+fn the_room_for_rounded_inputs_covers_every_expert_product() {
+    let mut config = metal_decoder::reference().config.text;
+    for place in 0..3 {
+        let [hidden, routed, shared] = [0, 1, 2].map(|i| if i == place { 96 } else { 32 });
+        config.hidden_size = hidden;
+        config.moe.expert_width = routed;
+        config.moe.shared_width = shared;
+        assert_eq!(widest(&config), 96, "{hidden}, {routed}, {shared}");
+    }
+}
+
+#[test]
+fn only_long_prompts_round_the_factors_of_the_experts() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    // No other matrix can round.
+    let reference = with_large_weights(|name| !name.contains("expert"));
+    let decoder = shipped(&device, &reference, HistoryFormat::F32);
+    if !decoder.kernels.round() {
+        eprintln!("[METAL_TEST_SKIP] context=qwen4 reason=requires_apple10");
+        return;
+    }
+    // The last prompt finds the room that the one before it left.
+    let counts = [ROUNDED_ROWS - 1, ROUNDED_ROWS, ROUNDED_ROWS - 1];
+    let [steps, expected] = last_steps(&device, &reference, &counts);
+    for ((step, expected), count) in steps.iter().zip(&expected).zip(counts) {
+        let exact = count < ROUNDED_ROWS;
+        let what = format!("a prompt of {count}");
+        same(step, expected, if exact { 0.0 } else { 2e-3 }, &what);
+        assert_eq!(step.logits == expected.logits, exact, "{what}");
+    }
 }
 
 #[test]

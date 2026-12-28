@@ -2,6 +2,7 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::dense::{DenseFormat, DenseMatrix};
+use lattice_metal_runtime::experts::{ExpertBank, SlotMatrices};
 use lattice_metal_runtime::half::HalfGemmQ4;
 use lattice_metal_runtime::norm::GroupNorm;
 use lattice_metal_runtime::q4::Q4Matrix;
@@ -133,6 +134,21 @@ impl<'a> Loader<'a> {
             rows,
             columns,
         })
+    }
+
+    /// The gate, up and down matrices of `slots` experts.
+    pub(super) fn bank(
+        &self,
+        shape: [usize; 2],
+        slots: usize,
+        [gate, up, down]: [SlotMatrices; 3],
+    ) -> Result<ExpertBank, InferenceError> {
+        let mut bank = ExpertBank::new(shape, slots, gate, up, down)?;
+        if self.half {
+            // SAFETY: as for the blocks of a projection.
+            unsafe { bank.round_weights() }?;
+        }
+        Ok(bank)
     }
 
     pub(super) fn dense(
