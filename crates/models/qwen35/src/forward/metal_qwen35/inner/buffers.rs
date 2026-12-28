@@ -1,5 +1,5 @@
 use super::*;
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_compute::forward::cpu::weight_matrix::WeightView;
 
 // ---------------------------------------------------------------------------
 // GPU Buffer Structures
@@ -536,7 +536,7 @@ pub(super) fn owned_bf16_tables(
 }
 
 /// Blocks of `width` weights in `parts`, or an error when a part does not fill whole ones.
-fn whole_blocks(parts: &[&WeightMatrix], width: usize, label: &str) -> Result<usize, String> {
+fn whole_blocks(parts: &[WeightView<'_>], width: usize, label: &str) -> Result<usize, String> {
     let mut blocks = 0;
     for len in parts.iter().map(|part| part.len()) {
         if !len.is_multiple_of(width) {
@@ -556,7 +556,7 @@ fn whole_blocks(parts: &[&WeightMatrix], width: usize, label: &str) -> Result<us
 /// counts blocks from the start of the buffer.
 pub(super) fn make_buffer_q8_0(
     device: &Device,
-    parts: &[&WeightMatrix],
+    parts: &[WeightView<'_>],
     label: &str,
 ) -> Result<Buffer, String> {
     let bytes = whole_blocks(parts, QK8_0, label)? * Q8_0_BLOCK_SIZE;
@@ -577,7 +577,7 @@ pub(super) fn make_buffer_q8_0(
 /// the buffer and not the block.
 pub(super) fn make_buffer_q4_0(
     device: &Device,
-    parts: &[&WeightMatrix],
+    parts: &[WeightView<'_>],
     label: &str,
 ) -> Result<Buffer, String> {
     const RUN: usize = 64;

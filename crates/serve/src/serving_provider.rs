@@ -19,6 +19,7 @@ use lattice_inference::forward::metal_qwen35::MetalQwen35State;
 use lattice_inference::model_format::ModelFormat;
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
+use lattice_model_qwen35::model::qwen35::CpuWeightStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -74,7 +75,7 @@ pub struct LatticeOpenOptions {
     /// [`DEFAULT_SERVE_MAX_CONTEXT`].
     pub max_context: Option<usize>,
     /// An explicit `--cpu-weight-store` override. `None` selects the Qwen3.5 CPU checkpoint default.
-    pub cpu_weight_store: Option<lattice_model_qwen35::model::qwen35::CpuWeightStore>,
+    pub cpu_weight_store: Option<CpuWeightStore>,
     /// Fixed context cap used by the `lattice` command.
     pub context_window: usize,
 }
@@ -220,12 +221,41 @@ pub struct ImplicitPooledEmbeddingPlan {
     pub disabled_line: Option<String>,
 }
 
+const MAPPED_WEIGHTS_UNSUPPORTED: &str = "unsupported_feature: --mapped-weights needs a dense Qwen3.5 safetensors checkpoint, on Linux or macOS";
+
+/// `~/.lattice`, made if missing: `--mapped-weights` keeps its private copies under it.
+///
+/// # Errors
+/// Returns an error when `HOME` is not set or the directory cannot be made.
+#[doc(hidden)]
+pub fn mapped_weights_root() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .ok_or(
+            "--mapped-weights keeps its private copy in the home directory, and HOME is not set",
+        )?;
+    let root = Path::new(&home).join(".lattice");
+    std::fs::create_dir_all(&root)
+        .and_then(|()| root.canonicalize())
+        .map_err(|error| format!("--mapped-weights: {}: {error}", root.display()))
+}
+
 pub(crate) trait LatticeRoutePlan {
     fn prepare_decider(
         &mut self,
         directory: &Path,
     ) -> Result<Option<DeciderServing>, SystemOneError> {
         DeciderServing::load(directory)
+    }
+    /// Copy and check the files `listing` pins, and read the weights in place from that copy.
+    fn map_weights(
+        &mut self,
+        listing: &Path,
+        cache_root: &Path,
+        requested: Option<CpuWeightStore>,
+    ) -> Result<(), String> {
+        let _ = (listing, cache_root, requested);
+        Err(MAPPED_WEIGHTS_UNSUPPORTED.to_owned())
     }
     fn supports_reasoning_budget(&self) -> bool {
         false
@@ -475,6 +505,26 @@ impl SelectedProvider<'_> {
             None => DeciderServing::load(dir)?,
         };
         Ok((self, decider))
+    }
+
+    /// Serve from a private copy, under `cache_root`, of the files `listing` pins. The large
+    /// matrices are read in place from the copy, which lasts until the opened model is dropped.
+    ///
+    /// # Errors
+    /// Returns an error when this route cannot map its weights, when `requested` asks for another
+    /// store, and when the listing, the checkpoint or its copy fails a check.
+    #[doc(hidden)]
+    pub fn with_mapped_weights(
+        mut self,
+        listing: &Path,
+        cache_root: &Path,
+        requested: Option<CpuWeightStore>,
+    ) -> Result<Self, String> {
+        self.lattice_plan
+            .as_mut()
+            .ok_or(MAPPED_WEIGHTS_UNSUPPORTED)?
+            .map_weights(listing, cache_root, requested)?;
+        Ok(self)
     }
 
     /// Set a default for requests that use thinking, before opening the selected model.

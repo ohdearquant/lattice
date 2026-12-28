@@ -10,7 +10,7 @@
 
 use super::compute_decay_gate_prefill;
 use crate::attention::gdn::{
-    GatedDeltaNetState, GatedDeltaNetWeights, gated_rms_norm, l2_normalize_vec,
+    GatedDeltaNetState, GatedDeltaNetWeightsView, gated_rms_norm, l2_normalize_vec,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
 use rayon::prelude::*;
@@ -102,7 +102,7 @@ impl Dims {
 #[cfg_attr(feature = "gdn-state-observer", allow(dead_code))]
 pub(super) fn scan_by_head(
     cfg: &Qwen35Config,
-    weights: &GatedDeltaNetWeights,
+    weights: &GatedDeltaNetWeightsView<'_>,
     state: &mut GatedDeltaNetState,
     seq_len: usize,
     rows: ScanRows<'_>,
@@ -119,7 +119,7 @@ pub(super) fn scan_by_head(
     let qkv = &mut qkv[..seq_len * d.qkv_dim];
     conv_in_place(
         &d,
-        &weights.conv1d_weight,
+        weights.conv1d_weight,
         &mut state.conv_buffer,
         qkv,
         work.conv_history,
@@ -205,7 +205,7 @@ struct HeadWork<'a> {
 #[cfg_attr(feature = "gdn-state-observer", allow(dead_code))]
 fn scan_head(
     d: &Dims,
-    weights: &GatedDeltaNetWeights,
+    weights: &GatedDeltaNetWeightsView<'_>,
     rows: HeadRows<'_>,
     h: usize,
     seq_len: usize,
@@ -372,7 +372,7 @@ fn conv_in_place(
 #[cfg(any(test, feature = "gdn-state-observer"))]
 pub(super) fn scan_per_token(
     cfg: &Qwen35Config,
-    weights: &GatedDeltaNetWeights,
+    weights: &GatedDeltaNetWeightsView<'_>,
     state: &mut GatedDeltaNetState,
     seq_len: usize,
     rows: ScanRows<'_>,
@@ -407,7 +407,7 @@ pub(super) fn scan_per_token(
         apply_causal_conv1d_prefill(
             qkv_row,
             &mut state.conv_buffer,
-            &weights.conv1d_weight,
+            weights.conv1d_weight,
             &mut work.conv_token[..qkv_dim],
             qkv_dim,
             kernel_size,
