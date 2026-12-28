@@ -5,7 +5,7 @@ use lattice_model_qwen35::qwen35_checkpoint_fixture::write_checkpoint_with_token
 use serde_json::json;
 use std::{fs, path::PathBuf};
 
-fn checkpoint() -> (tempfile::TempDir, PathBuf) {
+pub(super) fn checkpoint() -> (tempfile::TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("model");
     let mut vocab = json!({"<unk>":0, "a":1, "b":2, "c":3, "(":4, "Ċ":5, "<eos>":6});
@@ -29,7 +29,7 @@ fn checkpoint() -> (tempfile::TempDir, PathBuf) {
     (tmp, dir)
 }
 
-fn select(dir: &Path) -> SelectedProvider<'static> {
+pub(super) fn select(dir: &Path) -> SelectedProvider<'static> {
     serving_provider::select(
         serving_provider::inspect_checkpoint(dir),
         ServingEntry::Lattice,
@@ -37,9 +37,9 @@ fn select(dir: &Path) -> SelectedProvider<'static> {
     .unwrap()
 }
 
-fn open(
+pub(super) fn open(
     plan: SelectedProvider<'_>,
-    cpu_weight_store: CpuWeightStore,
+    cpu_weight_store: impl Into<Option<CpuWeightStore>>,
 ) -> Result<ServingHandle, String> {
     plan.open_lattice(
         LatticeOpenOptions {
@@ -50,7 +50,7 @@ fn open(
             preload_vision: false,
             restore_empty_reasoning: false,
             max_context: None,
-            cpu_weight_store: Some(cpu_weight_store),
+            cpu_weight_store: cpu_weight_store.into(),
             context_window: 0,
         },
         Arc::new(Semaphore::new(2)),
@@ -150,7 +150,7 @@ fn only_the_parsed_bytes_can_finish_the_open() {
     open(plan, CpuWeightStore::F32).unwrap();
 }
 
-async fn scores(model: &ServingHandle, decider: &DeciderServing) -> Vec<u32> {
+pub(super) async fn scores(model: &ServingHandle, decider: &DeciderServing) -> Vec<u32> {
     let prepared = prepare_request(
         decider.tokenizer.as_ref(),
         &decider.labels,

@@ -6,7 +6,7 @@
 //! configuration-taking step under its existing name.
 
 use crate::attention::gdn::{
-    GatedDeltaNetState, GatedDeltaNetWeights, require_qwen35_gdn_geometry,
+    GatedDeltaNetState, GatedDeltaNetWeights, GatedDeltaNetWeightsView, require_qwen35_gdn_geometry,
 };
 use lattice_arch::qwen35_config::Qwen35Config;
 use lattice_compute::lora_hook::LoraHook;
@@ -46,6 +46,30 @@ pub fn gated_delta_net_step_fused(
     layer_idx: usize,
 ) {
     lattice_compute::attention::gdn_fused::gated_delta_net_step_fused(
+        input,
+        state,
+        weights,
+        &require_qwen35_gdn_geometry(cfg),
+        scratch,
+        output,
+        lora,
+        layer_idx,
+    );
+}
+
+/// [`gated_delta_net_step_fused`] over borrowed weights, whatever stores them.
+#[inline]
+pub(crate) fn gated_delta_net_step_fused_view(
+    input: &[f32],
+    state: &mut GatedDeltaNetState,
+    weights: &GatedDeltaNetWeightsView<'_>,
+    cfg: &Qwen35Config,
+    scratch: &mut GatedDeltaNetFusedScratch,
+    output: &mut [f32],
+    lora: &dyn LoraHook,
+    layer_idx: usize,
+) {
+    lattice_compute::attention::gdn_fused::gated_delta_net_step_fused_view(
         input,
         state,
         weights,

@@ -1,5 +1,5 @@
 use super::*;
-use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_compute::forward::cpu::weight_matrix::{WeightMatrix, WeightView};
 
 fn test_device() -> Option<Device> {
     let device = Device::system_default();
@@ -186,9 +186,9 @@ fn quant_upload_matches_packing_the_whole_matrix() {
         for (a, b) in [(true, true), (false, false), (true, false)] {
             let (a, b) = (weights(first, 1, a), weights(second, 90_001, b));
             let whole = [a.to_f32(), b.to_f32()].concat();
-            let q8 = make_buffer_q8_0(&device, &[&a, &b], "parts").unwrap();
+            let q8 = make_buffer_q8_0(&device, &[a.view(), b.view()], "parts").unwrap();
             assert!(snapshot_shared_bytes(&q8) == old_q8(&whole));
-            let q4 = make_buffer_q4_0(&device, &[&a, &b], "parts").unwrap();
+            let q4 = make_buffer_q4_0(&device, &[a.view(), b.view()], "parts").unwrap();
             assert!(snapshot_shared_bytes(&q4) == quantize_row_q4_0(&whole).unwrap());
         }
     }
@@ -202,11 +202,11 @@ fn quant_upload_refuses_bad_weights_by_name() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut second = weights(3, 2, false);
         second.as_f32_mut().unwrap()[2 * 32 + 31] = bad;
-        let q8 = make_buffer_q8_0(&device, &[&first, &second], "L3.gate_up.q8").err();
+        let q8 = make_buffer_q8_0(&device, &[first.view(), second.view()], "L3.gate_up.q8").err();
         let start =
             format!("L3.gate_up.q8: Q8_0 weight block 67 contains a non-finite value ({bad})");
         assert!(q8.as_ref().is_some_and(|e| e.starts_with(&start)), "{q8:?}");
-        let q4 = make_buffer_q4_0(&device, &[&first, &second], "L3.gate_up.q4").err();
+        let q4 = make_buffer_q4_0(&device, &[first.view(), second.view()], "L3.gate_up.q4").err();
         assert!(
             q4.as_ref()
                 .is_some_and(|e| e.starts_with("L3.gate_up.q4: ") && e.contains("non-finite")),
@@ -220,7 +220,9 @@ fn quant_upload_refuses_bad_weights_by_name() {
     );
     for make in [make_buffer_q8_0, make_buffer_q4_0] {
         assert_eq!(
-            make(&device, &[&long, &short], "ragged").err().as_deref(),
+            make(&device, &[long.view(), short.view()], "ragged")
+                .err()
+                .as_deref(),
             Some("ragged: 33 weights do not fill blocks of 32")
         );
         assert!(make(&device, &[], "empty").is_err());
@@ -287,7 +289,7 @@ fn real_table_bytes() {
         .with_max_positions(1024)
         .with_cpu_weight_store(CpuWeightStore::Bf16);
     let model = Qwen35Model::from_safetensors_with_options(&dir, options).unwrap();
-    let WeightMatrix::Bf16(bits) = &model.weights().embed_tokens else {
+    let WeightView::Bf16(bits) = model.weights().embed_tokens.view() else {
         panic!("compact table required")
     };
     assert_eq!(

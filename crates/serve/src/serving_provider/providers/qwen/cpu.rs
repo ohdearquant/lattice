@@ -7,6 +7,7 @@ use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use lattice_model_qwen35::forward::batch_prefill::CpuOptionScorer;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, Qwen35LoadOptions};
+use lattice_weights::__internal::Snapshot;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,6 +16,15 @@ pub(super) type PreparedLoad = Box<
         + Send
         + Sync,
 >;
+
+/// Read the tokenizer from a verified private copy, and prepare a load that reads the large
+/// matrices from that copy in place.
+pub(super) fn prepare_mapped(
+    snapshot: Snapshot,
+) -> Result<(PreparedLoad, BpeTokenizer), lattice_inference::error::InferenceError> {
+    let (load, tokenizer) = Qwen35Model::prepare_mapped_cpu_service(snapshot)?;
+    Ok((Box::new(load), tokenizer))
+}
 
 pub(super) struct QwenCpuSource {
     scorer: CpuOptionScorer,

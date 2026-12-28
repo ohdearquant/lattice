@@ -345,6 +345,23 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// ignore it.
         #[arg(long, value_parser = parse_cpu_weight_store)]
         cpu_weight_store: Option<CpuWeightStore>,
+        /// Serve a dense Qwen3.5 BF16 checkpoint on the CPU from a private
+        /// copy, reading its large matrices in place instead of holding them
+        /// in memory. The value is a `sha256sum` listing, made inside the
+        /// checkpoint directory, of `config.json`, `tokenizer.json`,
+        /// `model.safetensors` and, where there is one, `decider_config.json`.
+        /// Startup copies those files under `~/.lattice/weight-snapshots`,
+        /// checks the copy against the listing and refuses a mismatch. Every
+        /// start pays for the copy, and it takes the checkpoint's size on
+        /// disk, 4 GiB at most with any other copies there. It is removed when
+        /// the server shuts down; one left by a server that was killed, or that
+        /// failed later in startup, is removed by the next start with files of
+        /// the same names and lengths. Pooled embeddings are off unless
+        /// `--embedding-model` names a directory. A sharded checkpoint, files
+        /// that are links and `--cpu-weight-store f32` are refused. Linux and
+        /// macOS only.
+        #[arg(long, value_name = "SHA256SUMS")]
+        mapped_weights: Option<PathBuf>,
         /// Time limit, in seconds, on scoring one `/v1/systemone` request; 0
         /// turns it off. The clock starts when the request starts scoring on
         /// its backend, not when it arrives, so time spent queued behind
@@ -786,6 +803,7 @@ async fn main() {
             cpu_threads,
             max_context,
             cpu_weight_store,
+            mapped_weights,
             systemone_time_limit_secs,
             max_resident_adapters,
             max_resident_adapter_bytes,
@@ -833,6 +851,16 @@ async fn main() {
                 fail(&backend::unloadable_format_message(model_path));
             };
             eprintln!("{marker}");
+            let selected = match mapped_weights {
+                Some(listing) => match lattice_serve::serving_provider::mapped_weights_root()
+                    .and_then(|root| {
+                        selected.with_mapped_weights(&listing, &root, cpu_weight_store)
+                    }) {
+                    Ok(selected) => selected,
+                    Err(error) => fail(&error),
+                },
+                None => selected,
+            };
             let implicit_embedding_plan = selected.implicit_embeddings(&model);
             #[cfg(feature = "metal-gpu")]
             let context_window = chat::chat_max_cache_len();
@@ -1713,6 +1741,24 @@ mod max_pending_cli_tests {
                 .map(std::num::NonZeroUsize::get),
             Some(4)
         );
+    }
+
+    #[test]
+    fn mapped_weights_is_off_until_a_listing_is_named() {
+        let parse = |args: &[&str]| {
+            let mut full = vec!["lattice", "serve", "--model", "/tmp/model"];
+            full.extend_from_slice(args);
+            match Cli::try_parse_from(full)?.command {
+                Command::Serve { mapped_weights, .. } => Ok::<_, clap::Error>(mapped_weights),
+                _ => panic!("expected Command::Serve, got a different Command variant"),
+            }
+        };
+        assert_eq!(parse(&[]).expect("no --mapped-weights"), None);
+        assert_eq!(
+            parse(&["--mapped-weights", "SHA256SUMS"]).expect("a listing"),
+            Some(PathBuf::from("SHA256SUMS"))
+        );
+        parse(&["--mapped-weights"]).expect_err("a listing must be named");
     }
 
     fn parse_resident_limits(args: &[&str]) -> Result<(usize, usize), clap::Error> {

@@ -213,6 +213,7 @@ pub(super) fn patterned_model() -> (Qwen35Config, ModelWeights) {
                 full.v_proj = projection(full.v_proj.len(), next_seed(), hidden, 1.0).into();
                 full.o_proj = projection(full.o_proj.len(), next_seed(), q_dim, 0.7).into();
             }
+            AttentionWeights::LinearMapped(_) => unreachable!("the fixture owns its weights"),
         }
         if let FeedForwardWeights::Dense(ffn) = &mut common.ffn {
             let intermediate = cfg.intermediate_size;
