@@ -91,7 +91,7 @@ fn hidden_parity_model() -> Option<crate::model::qwen35::Qwen35Model> {
     // pass while proving nothing about where the capture sits. Qwen3.5
     // uses the (1 + gamma) convention, so identity is gamma == 0.
     let gamma = &model.weights().final_norm;
-    let max_gamma = gamma.iter().fold(0.0f32, |m, g| m.max(g.abs()));
+    let max_gamma = finite_max_abs(gamma);
     println!(
         "control: final_norm has {} channels, max |gamma| = {max_gamma:.4}",
         gamma.len()
@@ -175,11 +175,7 @@ fn hidden_state_cpu_and_metal_embed_tokens_agree_on_real_weights() {
         );
 
         let cos = hidden_parity_cosine(&cpu, &gpu);
-        let mad = cpu
-            .iter()
-            .zip(&gpu)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
+        let mad = max_abs_diff(&cpu, &gpu);
         println!("{label}: cosine {cos:.6}, max abs diff {mad:.3e}, spread {cpu_spread:.3}");
         assert!(
             cos >= HIDDEN_PARITY_MIN_COSINE,
