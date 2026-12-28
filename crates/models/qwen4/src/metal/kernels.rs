@@ -111,11 +111,16 @@ impl Kernels {
         let element = |name: &str| make_pipeline(device, library, name, ELEMENT_THREADS, runtime);
         Ok(Self {
             products: if grouped {
+                let half = HalfGemmQ4::new(device, runtime)?;
+                let experts = GroupedExperts::new(device, library, runtime)?;
                 Some(Products {
                     q4: GemmQ4::new(device, library, runtime)?,
-                    half: HalfGemmQ4::new(device, runtime)?,
                     dense: GemmBf16::new(device, library, runtime)?,
-                    experts: GroupedExperts::new(device, library, runtime)?,
+                    experts: match &half {
+                        Some(half) => experts.with_half(half),
+                        None => experts,
+                    },
+                    half,
                 })
             } else {
                 None

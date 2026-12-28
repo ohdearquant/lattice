@@ -10,13 +10,17 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLS
 use objc::runtime::{BOOL, NO, Sel};
 
 use crate::context::floats;
+use crate::experts::HalfExperts;
 use crate::gemm::{Shape, check_product};
 use crate::q4::{Q4_BLOCK_BYTES, Q4Matrix, check_range, invalid};
-use crate::{At, bind, compile_library, msl, scalar, simd_pipeline};
+use crate::{At, bind, compile_library, concat_msl, msl, scalar, simd_pipeline};
 
-const THREADS: u32 = 128;
+const SOURCE: &str = concat_msl!(msl::GEMM_HALF, msl::HALF_EXPERTS);
+pub(crate) const THREADS: u32 = 128;
 /// Weight rows and columns of a tile, as in the shader.
-const SIDE: u32 = 64;
+pub(crate) const SIDE: u32 = 64;
+/// The most vectors in a tile of any kernel.
+pub(crate) const MOST_VECTORS: u32 = 128;
 /// The vectors per tile of each kernel.
 const TILES: [u32; 3] = [16, 32, 64];
 
@@ -35,11 +39,39 @@ fn matrix_units(
     Ok(answer != NO)
 }
 
-/// Room for the rounded inputs of one product at a time.
+/// Whether the scale and the offset of every block are below 4,096, which leaves no weight above
+/// 16 × 4,094 = 65,504.
+///
+/// # Errors
+///
+/// Returns an error if the buffer is not in shared memory.
+///
+/// # Safety
+///
+/// The buffer holds `bytes` bytes from `at` on, and no submitted command or other thread writes
+/// them during the call.
+pub(crate) unsafe fn blocks_fit(at: At<'_>, bytes: u64) -> Result<bool, InferenceError> {
+    let start = at.buffer.contents().cast::<u8>();
+    if start.is_null() {
+        return Err(invalid("a 4-bit matrix is not in shared memory".into()));
+    }
+    // SAFETY: the caller vouches for the range and keeps every writer away.
+    let blocks =
+        unsafe { std::slice::from_raw_parts(start.add(at.offset as usize), bytes as usize) };
+    // Both are half values. 0x1400 carries the magnitudes from 4,096 = 0x6c00 on into the sign.
+    let carried = blocks.chunks_exact(Q4_BLOCK_BYTES).fold(0, |all, block| {
+        let pair = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        all | ((pair & 0x7fff_7fff) + 0x1400_1400)
+    });
+    Ok(carried & 0x8000_8000 == 0)
+}
+
+/// Room for the rounded inputs of one product at a time. A clone shares it.
+#[derive(Clone)]
 pub struct HalfInputs {
-    values: Buffer,
+    pub(crate) values: Buffer,
     /// What the products of each vector are multiplied with, to undo the scaling of its values.
-    scales: Buffer,
+    pub(crate) scales: Buffer,
 }
 
 impl HalfInputs {
@@ -64,6 +96,21 @@ impl HalfInputs {
             scales: floats(device, "input scales", &[vectors])?,
         })
     }
+
+    /// Refuse products of `vectors` vectors with `columns` values that have no room here.
+    pub(crate) fn check(&self, vectors: u32, columns: u32) -> Result<(), InferenceError> {
+        let padded = |n: u32| u64::from(n).next_multiple_of(SIDE.into());
+        // The kernels index a tile of the padded inputs with an int.
+        if i32::try_from(u64::from(MOST_VECTORS) * padded(columns)).is_err() {
+            return Err(invalid(format!(
+                "unsupported half-precision inputs of {columns} columns"
+            )));
+        }
+        let values = padded(vectors) * padded(columns);
+        check_range("half-precision inputs", &self.values, 0, 2 * values)?;
+        check_range("input scales", &self.scales, 0, 4 * u64::from(vectors))?;
+        Ok(())
+    }
 }
 
 /// The kernel for a product, by its place in [`TILES`].
@@ -84,6 +131,7 @@ fn tile(vectors: u32, rows: u32) -> usize {
 pub struct HalfGemmQ4 {
     inputs: ComputePipelineState,
     products: [ComputePipelineState; TILES.len()],
+    pub(crate) experts: HalfExperts,
 }
 
 impl HalfGemmQ4 {
@@ -99,7 +147,7 @@ impl HalfGemmQ4 {
         if !matrix_units(device, runtime)? {
             return Ok(None);
         }
-        let library = compile_library(device, msl::GEMM_HALF, runtime)?;
+        let library = compile_library(device, SOURCE, runtime)?;
         let pipeline = |name| simd_pipeline(device, &library, name, THREADS.into(), runtime);
         Ok(Some(Self {
             inputs: pipeline("gemm_half_inputs")?,
@@ -108,6 +156,7 @@ impl HalfGemmQ4 {
                 pipeline("gemm_half_q4_32")?,
                 pipeline("gemm_half_q4_64")?,
             ],
+            experts: HalfExperts::new(device, &library, runtime)?,
         }))
     }
 
@@ -122,22 +171,10 @@ impl HalfGemmQ4 {
     ///
     /// No submitted command or other thread may write the matrix during the call.
     pub unsafe fn fits(matrix: &Q4Matrix) -> Result<bool, InferenceError> {
-        // 4,096. A smaller scale and offset leave no weight above 16 × 4,094 = 65,504.
-        const LIMIT: u16 = 0x6c00;
         let (weights, bytes, _) = matrix.stored()?;
-        let start = weights.buffer.contents().cast::<u8>();
-        if start.is_null() {
-            return Err(invalid("a 4-bit matrix is not in shared memory".into()));
-        }
         // SAFETY: `Q4Matrix::new` checked that the blocks lie in the buffer, and the caller keeps
         // every writer away.
-        let blocks = unsafe {
-            std::slice::from_raw_parts(start.add(weights.offset as usize), bytes as usize)
-        };
-        Ok(blocks.chunks_exact(Q4_BLOCK_BYTES).all(|block| {
-            let below = |at| u16::from_le_bytes([block[at], block[at + 1]]) & 0x7fff < LIMIT;
-            below(0) && below(2)
-        }))
+        unsafe { blocks_fit(weights, bytes) }
     }
 
     /// Multiply `vectors` consecutive FP32 inputs by `matrix` and write the FP32 results
@@ -162,21 +199,7 @@ impl HalfGemmQ4 {
         let (weights, bytes, [rows, columns]) = matrix.stored()?;
         let shape = Shape::new([vectors, rows, columns])?;
         check_product(shape, weights, bytes, input, output)?;
-        let padded = |n: u32| u64::from(n).next_multiple_of(SIDE.into());
-        let values = padded(shape.vectors) * padded(shape.columns);
-        // The kernels index the padded inputs with an int.
-        if i32::try_from(values).is_err() {
-            return Err(invalid(format!(
-                "unsupported half-precision inputs {vectors} by {columns}"
-            )));
-        }
-        check_range("half-precision inputs", &rounded.values, 0, 2 * values)?;
-        check_range(
-            "input scales",
-            &rounded.scales,
-            0,
-            4 * u64::from(shape.vectors),
-        )?;
+        rounded.check(shape.vectors, shape.columns)?;
 
         let threads = MTLSize::new(THREADS.into(), 1, 1);
         enc.set_compute_pipeline_state(&self.inputs);

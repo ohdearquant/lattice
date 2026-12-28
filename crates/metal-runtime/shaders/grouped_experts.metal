@@ -52,13 +52,26 @@ kernel void expert_ballots(
     }
 }
 
+// Up to most[0] rows of an expert make tasks of the first tier, up to most[1]
+// of the second. A task takes up to rows[tier] of them. grid has the groups of
+// a task: the first products of the three tiers, then the down products.
+struct ExpertTiles {
+    uint most[2];
+    uint rows[3];
+    uint grid[6];
+};
+
+static_assert(sizeof(ExpertTiles) == 44, "expert tile layout");
+
 // One group of 8 SIMD groups scans the row count and all three job counts.
-// At most 2 single rows or 2 small tiles per expert. Each large tile costs
-// at least 33/2 choices on average within its expert, so at most 496 fit.
+// With FP32 tiles, at most 2 single rows or 2 small tiles per expert. Each
+// large tile costs at least 33/2 choices on average within its expert, so at
+// most 496 fit. Half-precision tiles are larger, so they need fewer tasks.
 kernel void expert_jobs(
     device const uint*    masks [[buffer(0)]],
     device ExpertWork*    work  [[buffer(1)]],
     constant ExpertBatch& p     [[buffer(2)]],
+    constant ExpertTiles& t     [[buffer(3)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]])
 {
@@ -68,8 +81,8 @@ kernel void expert_jobs(
     if (e < p.experts) {
         for (uint w = 0; w < words; ++w) { n += popcount(masks[e * words + w]); }
     }
-    const uint tier = n <= 2u ? 0u : n <= 16u ? 1u : 2u;
-    const uint tile = tier == 0u ? 1u : tier == 1u ? 8u : 32u;
+    const uint tier = n <= t.most[0] ? 0u : n <= t.most[1] ? 1u : 2u;
+    const uint tile = t.rows[tier];
     const uint jobs = (n + tile - 1u) / tile;
     uint4 size(n, 0u, 0u, 0u);
     size[1u + tier] = jobs;
@@ -95,10 +108,9 @@ kernel void expert_jobs(
         const uint count = valid ? total[1u + e] : 0u;
         work->counts[e] = count;
         for (uint pass = 0; pass < 2; ++pass) {
-            const uint x = pass == 0u ? p.width / (e == 0u ? 1u : 32u)
-                                     : p.stripe / (e == 0u ? 8u : 32u);
-            device uint* args = work->grid[3u * pass + e];
-            args[0] = count == 0u ? 1u : x;
+            const uint i = 3u * pass + e;
+            device uint* args = work->grid[i];
+            args[0] = count == 0u ? 1u : t.grid[i];
             args[1] = max(count, 1u);
             args[2] = 1u;
             args[3] = 0u;

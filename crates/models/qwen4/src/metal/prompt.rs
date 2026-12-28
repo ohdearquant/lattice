@@ -3,7 +3,7 @@
 use lattice_metal_runtime::At;
 use lattice_metal_runtime::context::COMMANDS;
 
-use super::moe::Records;
+use super::moe::{ROUNDED_ROWS, Records, widest};
 use super::*;
 
 const MIN_ROWS: usize = 8;
@@ -19,15 +19,17 @@ pub(super) struct Prompt {
 impl Prompt {
     fn new(decoder: &Decoder, capacity: usize) -> Result<Self, InferenceError> {
         let device = &decoder.context.device;
+        let round = decoder.kernels.round();
+        let rounded = (round && capacity >= ROUNDED_ROWS).then(|| widest(&decoder.config));
         let mut records = Vec::new();
         // Only the single row that produces logits runs the last layer's experts.
         for layer in &decoder.layers[..decoder.layers.len() - 1] {
-            let next = layer.moe.records(device, capacity, records.first())?;
+            let next = (layer.moe).records(device, capacity, records.first(), rounded)?;
             records.push(next);
         }
         Ok(Self {
             capacity,
-            streams: Streams::new(device, &decoder.config, capacity, decoder.kernels.round())?,
+            streams: Streams::new(device, &decoder.config, capacity, round)?,
             rotations: floats(
                 device,
                 "prompt rotations",
