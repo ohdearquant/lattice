@@ -2107,12 +2107,7 @@ fn test_uncapped_history_penalizes_tokens_beyond_64() {
     );
 }
 
-/// Penalize-once / no compounding: a token repeated many times in history is
-/// penalized exactly once, not penalty^N times.
-///
-/// Mutation-sensitive: reverting the HashSet dedup to per-occurrence penalty
-/// compounds to penalty^4 = 16.0, reducing the adjusted logit from 5.0 to 0.625,
-/// so token 0 wins instead of token 1.
+/// Compounding a repeated token's penalty would change the greedy winner.
 #[test]
 fn test_penalty_applied_exactly_once_for_repeated_history_token() {
     let config = SamplingConfig {
@@ -2125,14 +2120,11 @@ fn test_penalty_applied_exactly_once_for_repeated_history_token() {
     let mut sampler = Sampler::new(config).with_seed(1);
     // Token 1 repeated 4 times in history.
     sampler.seed_history(&[1, 1, 1, 1]);
-    // Once penalized: 10.0/2.0 = 5.0 > 4.9 → token 1 wins (correct).
-    // Per-occurrence (penalty^4): 10.0/16.0 = 0.625 < 4.9 → token 0 wins (wrong).
+    // Once gives 5.0 > 4.9. Four penalties give 0.625 < 4.9.
     let token = sampler.sample(&[4.9, 10.0]);
     assert_eq!(
         token, 1,
-        "token 1 repeated 4× must be penalized once (5.0 > 4.9, token 1 wins); \
-             per-occurrence compounding yields 0.625 and wrongly selects token 0 \
-             (mutation: replace HashSet dedup with per-occurrence penalty)"
+        "token 1 must keep its once-penalized score of 5.0 across four appearances"
     );
 }
 
@@ -2547,6 +2539,8 @@ fn old_full_vocab_sample(
 fn dense_sampling_matches_reference_and_borrows_clean_rows() {
     let logits = [2.0, 1.0, 0.0, -1.0, 2.0, -2.0];
     let repeated = &[0, 0, u32::MAX][..];
+    let mut long = [1; 10_000];
+    long[..4].copy_from_slice(&[0, u32::MAX, 3, 3]);
     let sentinel = [123.0];
     for (history, penalty, copy) in [
         (&[][..], 1.1, false),
@@ -2555,6 +2549,8 @@ fn dense_sampling_matches_reference_and_borrows_clean_rows() {
         (repeated, 0.0, false),
         (repeated, 1.1, true),
         (repeated, 0.5, true),
+        (&long[..], 1.1, true),
+        (&long[..], 0.5, true),
     ] {
         for (temperature, top_k) in [(0.0, 1), (1.0, 0), (1.0, 3)] {
             let config = SamplingConfig {
@@ -2591,6 +2587,13 @@ fn dense_sampling_matches_reference_and_borrows_clean_rows() {
                 assert_eq!((sampled, sampler.rng.state), (id, expected_state));
                 assert_eq!(sampler.recent_tokens.last(), Some(&id));
                 assert_eq!(sampler.scratch.logit_scratch != sentinel, copy);
+                if copy {
+                    for (i, &raw) in logits.iter().enumerate() {
+                        let seen = history.contains(&(i as u32));
+                        let want = penalized_logit(raw, if seen { penalty } else { 1.0 });
+                        assert_eq!(sampler.scratch.logit_scratch[i].to_bits(), want.to_bits());
+                    }
+                }
 
                 FULL_LOGIT_SCRATCH.with_borrow_mut(|s| s.logit_scratch = sentinel.to_vec());
                 let mut state = seed;
@@ -2660,8 +2663,7 @@ fn microbench_sample_full_logits_default_issue_config() {
             (h as f32 / u64::MAX as f32) * 20.0 - 10.0
         })
         .collect();
-    // A 64-token recent-history window, as a real decode loop would pass
-    // (previous_ids = prompt + generated-so-far), with duplicates.
+    // Keep the original 64 distinct IDs for comparison with earlier runs.
     let previous_ids: Vec<u32> = (0..64u32).map(|i| (i * 4099) % VOCAB_SIZE as u32).collect();
 
     let cfg = SamplingConfig {
