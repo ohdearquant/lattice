@@ -811,7 +811,7 @@ fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
         let mut padded = vec![0x55; 32];
         padded.extend_from_slice(&packed);
         let mut offset = q8_test_buffer(&device, &padded);
-        offset.payload_offset = 16;
+        offset.payload_offset = 32;
         let max = *rows.last().unwrap();
         let xs: Vec<_> = (0..max * k + 8)
             .map(|i| ((i * 79 + i / 53) % 293) as f32 / 147.0 - 1.0)
@@ -841,7 +841,7 @@ fn gemm_q8_short_matches_tiled_bits_at_both_offsets() {
                 let cmd = queue.new_command_buffer();
                 let enc = cmd.new_compute_command_encoder();
                 state.dispatch_gemm(enc, &x, 0, &plain, &a, 32, mm, nn, kk);
-                state.dispatch_gemm_at(enc, &x_at, 32, &offset, 16, &b, 32, mm, nn, kk);
+                state.dispatch_gemm(enc, &x_at, 32, &offset, &b, 32, mm, nn, kk);
                 enc.end_encoding();
                 cmd.commit();
                 cmd.wait_until_completed();

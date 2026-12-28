@@ -467,10 +467,8 @@ impl MetalQwen35Engine {
                     debug_assert_eq!(d.gate_proj.len(), cfg.intermediate_size * cfg.hidden_size);
                     debug_assert_eq!(d.up_proj.len(), cfg.intermediate_size * cfg.hidden_size);
                     MetalFfnWeights::Dense {
-                        gate_up_proj: make_buffer_quant(
-                            &[d.gate_proj.view(), d.up_proj.view()],
-                            &format!("L{i}.gate_up"),
-                        )?,
+                        gate_proj: make_buffer_quant(&[d.gate_proj.view()], &format!("L{i}.gate"))?,
+                        up_proj: make_buffer_quant(&[d.up_proj.view()], &format!("L{i}.up"))?,
                         down_proj: make_buffer_quant(&[d.down_proj.view()], &format!("L{i}.down"))?,
                     }
                 }
