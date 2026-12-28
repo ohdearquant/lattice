@@ -180,7 +180,14 @@ fn prepare_tokenized_generation(
     check_prompt_not_empty(prompt_len)?;
     contract.validate_prompt_ids(&prompt_ids, vocab_size)?;
 
-    if gen_cfg.max_new_tokens == 0 {
+    let count_only = gen_cfg.max_new_tokens == 0;
+    // A capped prefix turn must finish before restore. Otherwise the driver skips
+    // prefill and the save path tries to commit a prompt it has never processed.
+    #[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
+    let count_only = count_only
+        || (contract == GenerationEntryContract::MetalPrefixCacheStreaming
+            && gen_cfg.total_token_cap == Some(0));
+    if count_only {
         return Ok(GenerationPreparation::Complete(GenerateOutput {
             text: String::new(),
             token_ids: Vec::new(),
