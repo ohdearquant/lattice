@@ -234,49 +234,14 @@ impl MetalQwen35State {
             crate::model::qwen35::GenerationPreparation::Ready(plan) => plan,
         };
 
-        // #835: validate the suffix a reuse plan would select for this
-        // slot BEFORE calling `_inner` at all -- same reasoning as the
-        // `check_logprobs_not_set`/`check_mtp_not_requested` guards
-        // `prepare_generation` already ran above, ahead of tokenization
-        // (PR #787, #1354): the `match` below unconditionally calls
-        // `reset_state()` and evicts the cache slot on ANY `Err` from
-        // `_inner`, so a suffix-validation-only rejection (out-of-vocab
-        // token, empty suffix, or a suffix overflowing `max_cache_len`)
-        // must return here, before `_inner` runs `restore_cross_turn_prefix`
-        // (or `_inner`'s own destructive-on-`Err` recovery is even
-        // reachable), or a valid pre-existing cross-turn entry this call
-        // never touched would be destroyed alongside it.
-        //
-        // `prepare_generation`'s zero-budget short-circuit above already
-        // returned for `max_new_tokens == 0`, so `max_new_tokens > 0` is
-        // guaranteed from here on.
+        // Any error from the inner run resets live state and evicts the slot.
+        // Reject an invalid suffix (#835) and reasoning marker before that
+        // boundary so an untouched history survives, as for #787 and #1354.
         let metadata = self.cross_turn_metadata(tokenizer);
         let plan = self.plan_cross_turn_reuse(slot_id, &metadata, &gen_plan.prompt_ids);
         self.plan_prefix_request(&gen_plan.prompt_ids, &plan)?;
 
-        // Budget forcing: validate the </think> token id here too,
-        // before `_inner` is even called -- same reasoning as the
-        // suffix-plan preflight immediately above (#835) and the
-        // `check_logprobs_not_set`/`check_mtp_not_requested` preflights
-        // above that (PR #787). `_inner` resolves this again (defense
-        // in depth, mirroring the suffix-plan double-check), but only
-        // THIS early return -- before the destructive `match` below
-        // runs `restore_cross_turn_prefix` or `reset_state()` --
-        // guarantees a missing/out-of-range </think> token never
-        // destroys a valid pre-existing cross-turn entry the request
-        // never touched.
-        //
-        // Gated on `max_new_tokens > 0`, same as the suffix-plan
-        // preflight above: `_inner`'s own zero-budget guard (before its
-        // `resolve_reasoning_close_token` call) is
-        // unreachable-before-return for a zero-token request, so an
-        // unconditional resolve here would disagree with every other
-        // generation path (plain CPU `generate()`, non-cached-prefix
-        // Metal `generate_streaming()`) -- both short-circuit
-        // `max_new_tokens == 0` to a zero-token `StopReason::Length`
-        // BEFORE resolving the close marker, so a `reasoning_budget`
-        // set alongside `max_new_tokens == 0` succeeds there even with
-        // a missing/invalid `</think>` marker.
+        // Zero-budget requests require no </think> marker on any backend.
         if gen_cfg.max_new_tokens > 0 {
             crate::model::qwen35::resolve_reasoning_close_token(
                 tokenizer,
@@ -369,13 +334,14 @@ impl MetalQwen35State {
         // The session borrows the state for the whole run and tears the
         // sampling route down when it drops, before the commit below.
         let eos_token_id = self.engine.config.eos_token_id;
+        let environment = SamplingRouteEnvironment::current();
         let (run, turn_checkpoint) = {
             let mut session = QwenMetalSession::over_restored_state(
                 self,
                 gen_plan,
                 plan.suffix_start,
                 gen_cfg,
-                SamplingRouteEnvironment::current(),
+                environment,
             )?
             .with_turn_checkpoint_at(turn_checkpoint_at);
             let run = run_prefix_cache_streaming(
@@ -402,7 +368,14 @@ impl MetalQwen35State {
                 if silent_step && let Some(&last_pushed_id) = run.output.token_ids.last() {
                     let seq_len = self.session.kv_cache.seq_len;
                     if seq_len < self.session.kv_cache.max_cache_len {
-                        self.forward_step_decode(last_pushed_id, seq_len)?;
+                        let emit_head = self.silent_step_needs_head(environment);
+                        self.forward_step_mrope(
+                            last_pushed_id,
+                            seq_len,
+                            None,
+                            emit_head,
+                            crate::forward::signpost::Scope::Decode,
+                        )?;
                     }
                 }
                 let represented_len = self.session.kv_cache.seq_len;

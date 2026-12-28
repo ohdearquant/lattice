@@ -33,6 +33,8 @@ use lattice_compute::kv_cache::{CrossTurnSlotId, PrefixReuseMode};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
+mod silent;
+
 const SLOT: CrossTurnSlotId = CrossTurnSlotId::DEFAULT;
 
 /// How a request is cut short, if it is.
