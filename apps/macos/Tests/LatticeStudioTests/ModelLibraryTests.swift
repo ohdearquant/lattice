@@ -571,6 +571,20 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertEqual(store.selection, opened)
             XCTAssertEqual(store.shownModel, model)
         }
+        // Before a chat model was ever chosen, Chat does not claim a text encoder.
+        let fresh = AppStore(restoringSession: false)
+        fresh.models = [encoder]
+        fresh.selection = .chat
+        XCTAssertNil(fresh.shownModel)
+        fresh.selectSidebarModel(encoder)
+        XCTAssertEqual(fresh.selection, .embed)
+        XCTAssertEqual(fresh.shownModel, encoder)
+        fresh.models = [encoder, chat]
+        fresh.selection = .chat
+        XCTAssertEqual(fresh.shownModel, chat)
+        fresh.models = [try inspect("other", #"{"model_type":"qwen3_5"}"#), chat]
+        fresh.chatSelectedModelName = chat.name
+        XCTAssertEqual(fresh.shownModel, chat)
     }
 
     func testLayerKindsHaveReadableNames() throws {

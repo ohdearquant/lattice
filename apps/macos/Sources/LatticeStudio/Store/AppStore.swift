@@ -418,7 +418,7 @@ final class AppStore {
     var shownModel: ModelInfo? {
         switch selection {
         case .embed: embedModel
-        case .chat: model(named: chatSelectedModelName) ?? targetModel
+        case .chat: model(named: chatSelectedModelName) ?? [targetModel, defaultModel].compactMap { $0 }.first(where: \.canServe)
         default: targetModel
         }
     }
