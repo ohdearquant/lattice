@@ -181,8 +181,9 @@ impl SquaredExpertKernels {
         } = &layer.bank;
         let chosen = layer.params.chosen as usize;
         ExpertVectors::check_count(route, chosen)?;
-        // The product with the router checks that the scores fit too.
-        let written = bank.check(&vectors, chosen * bank.width as usize)?;
+        // The router writes every score into inner before the chosen experts reuse it.
+        let scratch = (chosen * bank.width as usize).max(layer.params.experts as usize);
+        let written = bank.check(&vectors, scratch)?;
         ExpertVectors::check_weights(written, [layer.router.span()?])?;
         self.dense
             .encode(enc, &layer.router, vectors.input, vectors.inner)?;
