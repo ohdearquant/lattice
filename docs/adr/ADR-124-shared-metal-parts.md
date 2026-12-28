@@ -41,6 +41,8 @@ The record of a family names its rounded products and their results. A pass of o
 
 The second rule covers prompts only. Checking drafted tokens keeps the rule of identical ids.
 
+The limits for a product and for an expert step below, 1e-5 and 1e-4 against the CPU, hold for exact products. A rounded product may differ from the exact sum by as much as one rounding of each factor to 16 bits and the 32-bit sum allow, and no more. Its test computes that bound from the factors.
+
 ## Context
 
 Lattice is to run five recent model families on Apple GPUs: Qwen4-35B-A3B, Inkling-2-Mini, Nemotron-Labs-Cascade-3-30B-A3B, Muse-Glimmer-1.5-30B and DeepSeek-V4.1-Flash. Four of them are mixture-of-experts models, and no two use the same attention. Built one at a time, each would bring its own expert, attention and convolution kernels.
