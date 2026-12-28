@@ -115,6 +115,8 @@ pub(crate) fn q4_pipeline(
 #[derive(Debug, Clone, Copy)]
 pub struct Q4;
 
+impl crate::blocks::sealed::Format for Q4 {}
+
 impl BlockFormat for Q4 {
     const BITS: usize = 4;
     const GEMV: [&'static str; 2] = ["gemv_q4", "gemv_q4_narrow"];

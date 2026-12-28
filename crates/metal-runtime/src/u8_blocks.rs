@@ -9,6 +9,8 @@ use crate::blocks::{BlockFormat, BlockMatrix, GemmBlocks, GemvBlocks};
 #[derive(Debug, Clone, Copy)]
 pub struct U8;
 
+impl crate::blocks::sealed::Format for U8 {}
+
 impl BlockFormat for U8 {
     const BITS: usize = 8;
     const GEMV: [&'static str; 2] = ["gemv_u8", "gemv_u8_narrow"];

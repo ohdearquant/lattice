@@ -53,7 +53,8 @@ fn matrix_units(
 /// The buffer holds `bytes` bytes from `at` on, and no submitted command or other thread writes
 /// them during the call.
 pub(crate) unsafe fn blocks_fit(at: At<'_>, bytes: u64) -> Result<bool, InferenceError> {
-    // The address of private memory is not always null.
+    // The address of private memory is not always null, and the CPU can see an older copy of managed
+    // memory than the GPU reads.
     if at.buffer.storage_mode() != MTLStorageMode::Shared {
         return Err(invalid("a 4-bit matrix is not in shared memory".into()));
     }

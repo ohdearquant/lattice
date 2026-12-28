@@ -15,8 +15,13 @@ use crate::{At, scalar};
 /// Weights of one row that share a scale and an offset.
 pub const BLOCK_WEIGHTS: usize = 32;
 
-/// The codes of a block, and the kernels that read them.
-pub trait BlockFormat {
+/// Keeps the formats to those whose bytes the kernels of this crate can read.
+pub(crate) mod sealed {
+    pub trait Format {}
+}
+
+/// The codes of a block, and the kernels that read them. Only this crate implements it.
+pub trait BlockFormat: sealed::Format {
     /// Bits of one code.
     const BITS: usize;
     /// Bytes of one block.
