@@ -1,4 +1,4 @@
-//! One step of a mixture-of-experts layer: choose experts, run them from their 4-bit matrices and
+//! One step of a mixture-of-experts layer: choose experts, multiply their packed matrices and
 //! add their weighted outputs.
 //!
 //! A step takes the same number of dispatches however many experts are chosen, and the CPU does
@@ -25,6 +25,8 @@ use crate::{At, bind, make_pipeline, scalar, upload_bytes};
 mod grouped;
 pub(crate) use grouped::HalfExperts;
 pub use grouped::{ExpertBatch, GroupedExperts};
+mod packed;
+pub use packed::{CappedExperts, CappedOptions, ExpertEncoding, PackedExpertKernels, PackedSlots};
 
 /// Most experts a router can score.
 pub const MAX_EXPERTS: usize = 1024;
@@ -61,6 +63,10 @@ impl SlotMatrices {
         let bytes = q4_matrix_bytes(rows, columns)?;
         check_aligned(name, self.offset)?;
         check_aligned(name, self.stride)?;
+        self.byte_span(name, slots, bytes)
+    }
+
+    fn byte_span(&self, name: &str, slots: usize, bytes: u64) -> Result<Span<'_>, InferenceError> {
         let last = (slots as u64)
             .checked_sub(1)
             .ok_or_else(|| invalid("an expert bank needs at least one slot".into()))?;
@@ -157,8 +163,9 @@ impl ExpertBank {
 
 /// A layer that chooses experts for each token.
 #[derive(Debug)]
-pub struct ExpertLayer {
-    bank: ExpertBank,
+pub struct ExpertLayer<B = ExpertBank> {
+    bank: B,
+    slot_count: usize,
     router: DenseMatrix,
     slots: Buffer,
     params: RouteParams,
@@ -185,34 +192,63 @@ impl ExpertLayer {
         router: DenseMatrix,
         chosen: usize,
     ) -> Result<Self, InferenceError> {
+        let params = RouteParams::new(&router, chosen, bank.slots, bank.hidden as usize)?;
+        Self::from_bank(device, bank.slots, bank, router, params)
+    }
+}
+
+impl RouteParams {
+    fn new(
+        router: &DenseMatrix,
+        chosen: usize,
+        slots: usize,
+        hidden: usize,
+    ) -> Result<Self, InferenceError> {
         let [experts, columns] = router.sides();
         if experts > MAX_EXPERTS || chosen == 0 || chosen > MAX_CHOSEN.min(experts) {
             return Err(invalid(format!(
                 "cannot choose {chosen} of {experts} experts: the limits are {MAX_CHOSEN} of {MAX_EXPERTS}"
             )));
         }
-        if bank.slots > experts {
+        if slots > experts {
             return Err(invalid(format!(
-                "{} slots are more than the {experts} experts",
-                bank.slots
+                "{slots} slots are more than the {experts} experts"
             )));
         }
-        if columns != bank.hidden as usize {
+        if columns != hidden {
             return Err(invalid(format!(
-                "a router with {columns} columns cannot score inputs of {} values",
-                bank.hidden
+                "a router with {columns} columns cannot score inputs of {hidden} values"
             )));
         }
-        let table: Vec<u32> = (0..experts)
-            .map(|id| if id < bank.slots { id as u32 } else { NO_SLOT })
+        Ok(Self {
+            experts: experts as u32,
+            chosen: chosen as u32,
+        })
+    }
+}
+
+impl<B> ExpertLayer<B> {
+    fn from_bank(
+        device: &Device,
+        slot_count: usize,
+        bank: B,
+        router: DenseMatrix,
+        params: RouteParams,
+    ) -> Result<Self, InferenceError> {
+        let table: Vec<u32> = (0..params.experts)
+            .map(|id| {
+                if (id as usize) < slot_count {
+                    id
+                } else {
+                    NO_SLOT
+                }
+            })
             .collect();
         Ok(Self {
             router,
             slots: words(device, "expert slots", &table)?,
-            params: RouteParams {
-                experts: experts as u32,
-                chosen: chosen as u32,
-            },
+            params,
+            slot_count,
             bank,
         })
     }
@@ -225,7 +261,7 @@ impl ExpertLayer {
     ///
     /// Returns an error if the expert or the slot does not exist.
     pub fn set_slot(&mut self, expert: usize, slot: Option<usize>) -> Result<(), InferenceError> {
-        let (experts, slots) = (self.params.experts as usize, self.bank.slots);
+        let (experts, slots) = (self.params.experts as usize, self.slot_count);
         if expert >= experts || slot.is_some_and(|slot| slot >= slots) {
             return Err(invalid(format!(
                 "expert {expert} cannot take slot {slot:?}: there are {experts} experts and {slots} slots"
@@ -390,14 +426,19 @@ impl ExpertVectors<'_> {
         route: &ExpertRoute,
         chosen: usize,
     ) -> Result<(), InferenceError> {
+        Self::check_count(route, chosen)?;
+        let [scores, _] = scoring.sides();
+        self.check_buffers(bank, scoring, 1, scores.max(chosen * bank.width as usize))
+    }
+
+    fn check_count(route: &ExpertRoute, chosen: usize) -> Result<(), InferenceError> {
         if route.chosen != chosen {
             return Err(invalid(format!(
                 "the route has room for {} experts, the step chooses {chosen}",
                 route.chosen
             )));
         }
-        let [scores, _] = scoring.sides();
-        self.check_buffers(bank, scoring, 1, scores.max(chosen * bank.width as usize))
+        Ok(())
     }
 
     /// The same for `count` rows and `scratch` values of scratch space.
@@ -408,12 +449,7 @@ impl ExpertVectors<'_> {
         count: usize,
         scratch: usize,
     ) -> Result<(), InferenceError> {
-        let words = count * bank.hidden as usize;
-        let input = check_words("expert input", self.input, words)?;
-        let inner = check_words("expert scratch", self.inner, scratch)?;
-        let output = check_words("expert output", self.output, words)?;
-        check_apart("expert input and scratch", input, inner)?;
-        check_apart("expert scratch and output", inner, output)?;
+        let written = self.written(count * bank.hidden as usize, scratch)?;
         let (hidden, width) = (bank.hidden as usize, bank.width as usize);
         let weights = [
             scoring.span()?,
@@ -421,8 +457,24 @@ impl ExpertVectors<'_> {
             bank.up.span("expert up", bank.slots, width, hidden)?,
             bank.down.span("expert down", bank.slots, hidden, width)?,
         ];
+        Self::check_weights(written, weights)
+    }
+
+    fn written(&self, words: usize, scratch: usize) -> Result<[Span<'_>; 2], InferenceError> {
+        let input = check_words("expert input", self.input, words)?;
+        let inner = check_words("expert scratch", self.inner, scratch)?;
+        let output = check_words("expert output", self.output, words)?;
+        check_apart("expert input and scratch", input, inner)?;
+        check_apart("expert scratch and output", inner, output)?;
+        Ok([inner, output])
+    }
+
+    fn check_weights<const N: usize>(
+        written: [Span<'_>; 2],
+        weights: [Span<'_>; N],
+    ) -> Result<(), InferenceError> {
         for weights in weights {
-            for written in [inner, output] {
+            for written in written {
                 check_apart("expert weights and a written vector", weights, written)?;
             }
         }
@@ -430,10 +482,10 @@ impl ExpertVectors<'_> {
     }
 }
 
-fn rank_rows(
+fn rank_rows<B>(
     enc: &ComputeCommandEncoderRef,
     pipeline: &ComputePipelineState,
-    layer: &ExpertLayer,
+    layer: &ExpertLayer<B>,
     scores: &Buffer,
     routes: &Buffer,
     count: u32,

@@ -17,26 +17,52 @@ struct GroupNormParams {
 
 const THREADS: u64 = 8 * SIMD_LANES;
 
-/// The weights of an RMS norm that treats each group of values on its own. A stored weight is the
-/// scale minus one.
+/// How to scale the normalized values of a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormScale {
+    /// Multiply by one plus the stored value.
+    OnePlus,
+    /// Multiply by the stored value.
+    Direct,
+    /// No weights.
+    Unit,
+}
+
+/// An RMS norm that treats each group of values on its own.
 #[derive(Debug, Clone)]
 pub struct GroupNorm {
-    weight: Buffer,
+    weight: Option<Buffer>,
+    scale: NormScale,
     groups: usize,
     params: GroupNormParams,
 }
 
 impl GroupNorm {
-    /// A norm of `groups` groups of `width` values. `weight` holds one f32 value for each of them.
+    /// A norm of `groups` groups of `width` values. Each f32 weight is the scale minus one.
     ///
     /// # Errors
     ///
     /// Returns an error if a size is zero or too large, or if `weight` is too short.
-    pub fn new(
-        weight: &Buffer,
+    pub fn new(weight: &Buffer, shape: [usize; 2], epsilon: f32) -> Result<Self, InferenceError> {
+        Self::with_scale(NormScale::OnePlus, Some(weight), shape, epsilon)
+    }
+
+    /// Use a specified scale. Only [`NormScale::Unit`] takes no weights.
+    ///
+    /// # Errors
+    ///
+    /// Refuses missing or unexpected weights, an invalid shape or short storage.
+    pub fn with_scale(
+        scale: NormScale,
+        weight: Option<&Buffer>,
         [groups, width]: [usize; 2],
         epsilon: f32,
     ) -> Result<Self, InferenceError> {
+        if (scale == NormScale::Unit) != weight.is_none() {
+            return Err(invalid(
+                "group norm weights differ from the requested scale".into(),
+            ));
+        }
         let values = elements("group norm", groups, width, invalid)?;
         if values == 0 {
             return Err(invalid(format!(
@@ -44,9 +70,12 @@ impl GroupNorm {
             )));
         }
         check_lanes("group norm", width)?;
-        check_words("group norm", weight, values)?;
+        if let Some(weight) = weight {
+            check_words("group norm", weight, values)?;
+        }
         Ok(Self {
-            weight: weight.clone(),
+            scale,
+            weight: weight.cloned(),
             groups,
             params: GroupNormParams {
                 width: width as u32,
@@ -59,6 +88,7 @@ impl GroupNorm {
 /// Runs a [`GroupNorm`].
 pub struct GroupNormKernel {
     pipeline: ComputePipelineState,
+    scale: NormScale,
 }
 
 impl GroupNormKernel {
@@ -72,8 +102,28 @@ impl GroupNormKernel {
         library: &Library,
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
+        Self::with_scale(device, library, NormScale::OnePlus, runtime)
+    }
+
+    /// Build the kernel for a [`NormScale`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the library lacks this kernel or the device cannot run it.
+    pub fn with_scale(
+        device: &Device,
+        library: &Library,
+        scale: NormScale,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        let name = match scale {
+            NormScale::OnePlus => "group_norm",
+            NormScale::Direct => "group_norm_direct",
+            NormScale::Unit => "group_norm_unit",
+        };
         Ok(Self {
-            pipeline: simd_pipeline(device, library, "group_norm", THREADS, runtime)?,
+            pipeline: simd_pipeline(device, library, name, THREADS, runtime)?,
+            scale,
         })
     }
 
@@ -81,7 +131,7 @@ impl GroupNormKernel {
     ///
     /// # Errors
     ///
-    /// Returns an error, encoding nothing, if a vector does not lie in its buffer or if `output`
+    /// Returns an error, encoding nothing, if the scale differs, a vector is out of bounds or `output`
     /// overlaps the input or the weights.
     pub fn encode<'a>(
         &self,
@@ -98,7 +148,7 @@ impl GroupNormKernel {
     ///
     /// # Errors
     ///
-    /// Refuses an empty or oversized batch, a short range, or an output overlapping
+    /// Refuses a different scale, an empty or oversized batch, short storage or an output overlapping
     /// an input or the weights before encoding anything.
     pub fn encode_rows<'a>(
         &self,
@@ -108,6 +158,9 @@ impl GroupNormKernel {
         input: impl Into<At<'a>>,
         output: impl Into<At<'a>>,
     ) -> Result<(), InferenceError> {
+        if self.scale != norm.scale {
+            return Err(invalid("group norm scale differs from the kernel".into()));
+        }
         let (input, output) = (input.into(), output.into());
         let width = norm.groups * norm.params.width as usize;
         let values = elements("group norm rows", count, width, invalid)?;
@@ -116,13 +169,15 @@ impl GroupNormKernel {
         }
         let read = input.check("group norm input", Some(values), 4)?;
         let written = output.check("group norm output", Some(values), 4)?;
-        let weight = check_words("group norm", &norm.weight, width)?;
-        for read in [read, weight] {
-            check_apart("normalized groups and an input", read, written)?;
+        check_apart("normalized groups and an input", read, written)?;
+        if let Some(weight) = &norm.weight {
+            let weight = check_words("group norm", weight, width)?;
+            check_apart("normalized groups and a weight", weight, written)?;
         }
         enc.set_compute_pipeline_state(&self.pipeline);
         input.bind(enc, 0);
-        bind(enc, 1, &norm.weight);
+        // The unit specialization never reads its second argument.
+        bind(enc, 1, norm.weight.as_ref().unwrap_or(input.buffer));
         output.bind(enc, 2);
         scalar(enc, 3, &norm.params);
         enc.dispatch_thread_groups(

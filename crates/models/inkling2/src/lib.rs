@@ -1,4 +1,5 @@
-//! The Inkling 2 looped mixture-of-experts text decoder, run on the CPU (ADR-106).
+//! The Inkling 2 looped mixture-of-experts text decoder, run on the CPU and, with the
+//! `metal-gpu` feature, on Apple GPUs (ADR-106).
 //!
 //! [`Inkling2Model`] runs the text decoder from a validated
 //! `lattice_arch::inkling2_config::Inkling2TextConfig` and the weights in [`Inkling2Weights`],
@@ -15,12 +16,16 @@
 //! Experts stay packed (NVFP4 or MXFP8) and are multiplied by the packed matrix-vector kernels
 //! of `lattice-weights`. Other matrices keep their stored element type and are widened to f32
 //! as they are read. Arithmetic is f32 throughout.
+//!
+//! `metal::Decoder` runs the same model on the GPU, one token at a time.
 
 mod attention;
 mod cache;
 mod conv;
 mod family;
 mod loader;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+pub mod metal;
 mod mixture;
 mod model;
 mod moe;
@@ -48,6 +53,8 @@ pub mod synthetic;
 mod generation_tests;
 #[cfg(test)]
 mod loader_tests;
+#[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
+mod probe;
 #[cfg(test)]
 mod reply_tests;
 #[cfg(test)]
