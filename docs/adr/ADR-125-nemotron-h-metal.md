@@ -18,7 +18,7 @@ Step 4 was missed with every matrix in lattice Q4. On the first 2,048 tokens of 
 3. The routing matrices and the embedding stay BF16. A token reads one row of the embedding, so its 0.70 GB take memory and add almost nothing to the reads.
 4. The other tensors keep their published values. Together with point 3 that makes 238 tensors.
 
-With these formats perplexity is 9.22 on the same tokens, 0.18 above the published weights. On the next 2,048 tokens, which had no part in the choice, it is 11.88 against 11.77. Step 4 is met.
+With these formats perplexity is 9.22 on the same tokens, 0.18 above the published weights. On the next 2,048 tokens, which had no part in the choice, it is 11.88 against 11.77. That meets the perplexity limit of step 4. Its other two conditions, that every tensor name is claimed and that the conversion takes at most 1 GB, are checked with the converter.
 
 - Converted: 21.15 GB together.
 - Read for one decoded token: 2.95 GB. Mamba takes 34.0 percent of it, routed experts 29.2, shared experts 17.5, the output head 13.4, attention 5.4 and the routing matrices 0.5.
@@ -30,7 +30,7 @@ Step 7 follows the two rules of ADR-124, Amendment 1. On GPUs with matrix units,
 
 - With every product exact, a prompt of 1,024 tokens ran 8.0 to 9.0 times as fast as single steps, below the limit of 10.
 - With every matrix rounded it ran 17 times as fast. The 32 tokens after the prompt were not the same as after single steps, so the rule of identical ids was missed.
-- With only the routed experts rounded it runs 11.5 times as fast, in 1.09 s. On 504 windows, 16,632 scored tokens, the loss rises by 0.0005 (0.0028 at the end of the interval that counts), right first choices rise by 0.12 points (0.01), and 99.77 percent of the first choices with a lead above 0.5 stay the same (99.58). All three conditions hold. Of the 504 windows, 25 share text with a window of the trial before them. They do not decide the result: without them all three conditions hold as well, the third with 99.56 percent at the end that counts.
+- With only the routed experts rounded it runs 11.5 times as fast, in 1.09 s. On 504 windows, 16,632 scored tokens, the loss rises by 0.0005 (0.0028 at the end of the interval that counts), right first choices rise by 0.12 points (0.01), and 99.77 percent of the first choices with a lead above 0.5 stay the same (99.58). All three conditions hold. Of the 504 windows, 25 share text with a window of the trial before them. This was found after the run. Without them, on 479 windows, all three conditions hold as well: at the ends that count, the loss rises by 0.0032, right first choices rise by 0.04 points and 99.56 percent stay the same. The runs of eight keep their places in the text, so a run that lost windows is shorter.
 
 In a separate look at eight prompts, two of them went on with other tokens within the next 32.
 

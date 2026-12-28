@@ -21,7 +21,7 @@ Each kind was compared on 504 windows, 16,632 scored tokens, on an M5 Pro. The n
 | A and B | A             | +0.0005 (+0.0024) | +0.07 points (-0.07) | 99.86% (99.78%)                  | 962 to 748 ms          |
 | A and B | all exact     | +0.0011 (+0.0031) | +0.05 points (-0.10) | 99.80% (99.72%)                  | not timed              |
 
-Between the first two comparisons other changes made the prompt faster. At 748 ms it is 17 times as fast as the one-token loop.
+The last two rows come from one run on the same windows. The first row was measured earlier, on other windows, so the first two rows do not add up to the third. Between the first two comparisons other changes made the prompt faster. At 748 ms it is 17 times as fast as the one-token loop.
 
 An earlier rule for A looked at all first choices, near ties included. Rounded and exact prompts could agree at most one point less often than exact prompts and single steps do. The rule was missed, with 97.2 percent against 98.5. Most of the changes are between choices that are almost equal, and the choice of experts carries any rounding on to later layers. The three conditions replaced that rule before the comparisons above were run.
 
