@@ -15,8 +15,8 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Libr
 
 use crate::q4::{check_apart, check_lanes, check_words, invalid};
 use crate::{
-    At, ELEMENT_THREADS, SIMD_LANES, bind, element_dispatch, elements, scalar, simd_pipeline,
-    upload_bytes,
+    At, ELEMENT_THREADS, SIMD_LANES, bind, element_dispatch, elements, make_pipeline, scalar,
+    simd_pipeline, upload_bytes,
 };
 
 /// Most entries of a [`PositionList`].
@@ -331,6 +331,65 @@ struct ChosenParams {
     scale: f32,
 }
 
+/// Copies f32 values into a history.
+pub struct HistoryStore {
+    pipeline: ComputePipelineState,
+    format: HistoryFormat,
+}
+
+impl HistoryStore {
+    /// Build the kernel from a library that contains
+    /// [`msl::CHOSEN_ATTENTION`](crate::msl::CHOSEN_ATTENTION).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the library lacks the kernel or the device cannot run it.
+    pub fn new(
+        device: &Device,
+        library: &Library,
+        format: HistoryFormat,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<Self, InferenceError> {
+        let name = match format {
+            HistoryFormat::F16 => "attention_store_f16",
+            HistoryFormat::F32 => "attention_store_f32",
+        };
+        Ok(Self {
+            pipeline: make_pipeline(device, library, name, ELEMENT_THREADS, runtime)?,
+            format,
+        })
+    }
+
+    /// The format of the history.
+    pub fn format(&self) -> HistoryFormat {
+        self.format
+    }
+
+    /// Encode a copy of `values` f32 values into the format of the history.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, encoding nothing, if a buffer is too short or if input and output overlap.
+    pub fn encode(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        input: At<'_>,
+        values: usize,
+        output: At<'_>,
+    ) -> Result<(), InferenceError> {
+        let read = input.check("stored input", Some(values), 4)?;
+        let written = output.check("stored output", Some(values), self.format.bytes())?;
+        check_apart("stored input and output", read, written)?;
+        let values = count("stored values", values)?;
+        enc.set_compute_pipeline_state(&self.pipeline);
+        input.bind(enc, 0);
+        output.bind(enc, 1);
+        scalar(enc, 2, &values);
+        element_dispatch(enc, values);
+        Ok(())
+    }
+}
+
 /// The kernels, for one format of the history.
 pub struct ChosenAttention {
     format: HistoryFormat,
@@ -338,7 +397,7 @@ pub struct ChosenAttention {
     query_rows: ComputePipelineState,
     heads_to_history: ComputePipelineState,
     history_rows: ComputePipelineState,
-    store: ComputePipelineState,
+    store: HistoryStore,
     scores: ComputePipelineState,
     choose: ComputePipelineState,
     parts: ComputePipelineState,
@@ -373,7 +432,7 @@ impl ChosenAttention {
             query_rows: pipeline("attention_queries", SIMD_LANES)?,
             heads_to_history: pipeline(&format!("attention_heads_{suffix}"), SIMD_LANES)?,
             history_rows: pipeline(&format!("attention_history_{suffix}"), SIMD_LANES)?,
-            store: pipeline(&format!("attention_store_{suffix}"), GROUP_THREADS)?,
+            store: HistoryStore::new(device, library, format, runtime)?,
             scores: pipeline(&format!("index_scores_{suffix}"), GROUP_THREADS)?,
             choose: pipeline("choose_positions", GROUP_THREADS)?,
             parts: pipeline(&format!("chosen_parts_{suffix}"), SIMD_LANES)?,
@@ -565,16 +624,7 @@ impl ChosenAttention {
         values: usize,
         output: At<'_>,
     ) -> Result<(), InferenceError> {
-        let read = input.check("stored input", Some(values), 4)?;
-        let written = output.check("stored output", Some(values), self.format.bytes())?;
-        check_apart("stored input and output", read, written)?;
-        let values = count("stored values", values)?;
-        enc.set_compute_pipeline_state(&self.store);
-        input.bind(enc, 0);
-        output.bind(enc, 1);
-        scalar(enc, 2, &values);
-        element_dispatch(enc, values);
-        Ok(())
+        self.store.encode(enc, input, values, output)
     }
 
     /// Encode the score of every key: `scale` times the sum over `heads` query heads of the product

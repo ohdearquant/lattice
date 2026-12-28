@@ -540,7 +540,7 @@ impl Layer {
         format: HistoryFormat,
     ) -> Result<(), InferenceError> {
         let (enc, kernels, scratch) = (pass.enc, pass.kernels, pass.scratch);
-        let hidden = count(pass.config.hidden_size)?;
+        let hidden = pass.config.hidden_size;
         let looped = self.looped.as_ref().filter(|_| !run.sources.is_empty());
         if let Some(looped) = looped {
             pass.mix(
@@ -570,7 +570,7 @@ impl Layer {
         if run.opens {
             states.push(input);
         } else {
-            kernels.add(enc, residual, input, hidden);
+            kernels.add.encode(enc, residual, input, hidden)?;
         }
 
         states.push(residual);
@@ -612,8 +612,7 @@ impl Layer {
             divisor,
             None,
         )?;
-        kernels.add(enc, output, residual, hidden);
-        Ok(())
+        kernels.add.encode(enc, output, residual, hidden)
     }
 
     /// The inputs of the query, key and value projections, in the rows of [`Scratch::normed`].
@@ -722,7 +721,8 @@ impl Layer {
         )?;
         let unscaled = ClipParams { scale: 1.0, ..clip };
         kernels.clip(enc, &scratch.convolved, None, span.keys, unscaled);
-        kernels.store(enc, &scratch.convolved, place, count(values)?);
+        let store = &kernels.store;
+        store.encode(enc, (&scratch.convolved).into(), values, place)?;
         self.project_history(
             pass,
             span,
@@ -738,7 +738,7 @@ impl Layer {
             buffer: &state.values,
             ..place
         };
-        kernels.store(enc, &scratch.normalized, place, count(values)?);
+        store.encode(enc, (&scratch.normalized).into(), values, place)?;
 
         span.kernel.encode(
             enc,
