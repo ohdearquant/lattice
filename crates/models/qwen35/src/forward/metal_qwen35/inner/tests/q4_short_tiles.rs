@@ -193,7 +193,7 @@ fn q4_prefill_tail_matches_naive_at_both_offsets() {
         };
         let plain = make(&packed[32..]);
         let mut offset = make(&packed);
-        offset.payload_offset = 16;
+        offset.payload_offset = 32;
         let (nn, kk) = (n as u32, K as u32);
         // Each naive row is independent. Compute the entire reference once.
         let reference = f32_buf(&device, &vec![f32::NAN; MAX * n]);
@@ -221,7 +221,7 @@ fn q4_prefill_tail_matches_naive_at_both_offsets() {
                 let cmd = state.engine.queue.new_command_buffer();
                 let enc = cmd.new_compute_command_encoder();
                 state.dispatch_gemm(enc, &x, 0, &plain, &a, 32, m as u32, nn, kk);
-                state.dispatch_gemm_at(enc, &x_at, 32, &offset, 16, &b, 32, m as u32, nn, kk);
+                state.dispatch_gemm(enc, &x_at, 32, &offset, &b, 32, m as u32, nn, kk);
                 enc.end_encoding();
                 cmd.commit();
                 cmd.wait_until_completed();

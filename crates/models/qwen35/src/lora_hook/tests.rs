@@ -1,98 +1,43 @@
 use super::*;
 
-#[test]
-fn qwen35_projection_shape_covers_full_attention_modules() {
+fn assert_dense_shapes(layers: &[usize], cases: &[(&str, usize, usize)]) {
     let config = Qwen35Config::qwen35_0_8b();
-    let full_layer = 3;
-    let cases = [
-        (
-            "q_proj",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 4096,
-            },
-        ),
-        (
-            "k_proj",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 512,
-            },
-        ),
-        (
-            "v_proj",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 512,
-            },
-        ),
-        (
-            "o_proj",
-            LoraProjectionShape {
-                d_in: 2048,
-                d_out: 1024,
-            },
-        ),
-    ];
-
-    for (module, expected) in cases {
-        assert_eq!(
-            qwen35_projection_shape(&config, full_layer, module),
-            Ok(expected),
-            "unexpected shape for {module}"
-        );
+    for &layer in layers {
+        for &(module, d_in, d_out) in cases {
+            assert_eq!(
+                qwen35_projection_shape(&config, layer, module),
+                Ok(LoraProjectionShape { d_in, d_out }),
+                "unexpected shape for {module} on layer {layer}"
+            );
+        }
     }
 }
 
 #[test]
-fn qwen35_projection_shape_covers_gdn_modules_including_alpha_and_beta() {
-    let config = Qwen35Config::qwen35_0_8b();
-    let gdn_layer = 0;
-    let cases = [
-        (
-            "in_proj_qkv",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 6144,
-            },
-        ),
-        (
-            "in_proj_z",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 2048,
-            },
-        ),
-        (
-            "in_proj_b",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 16,
-            },
-        ),
-        (
-            "in_proj_a",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 16,
-            },
-        ),
-        (
-            "out_proj",
-            LoraProjectionShape {
-                d_in: 2048,
-                d_out: 1024,
-            },
-        ),
-    ];
+fn qwen35_projection_shape_covers_full_attention_modules() {
+    assert_dense_shapes(
+        &[3],
+        &[
+            ("q_proj", 1024, 4096),
+            ("k_proj", 1024, 512),
+            ("v_proj", 1024, 512),
+            ("o_proj", 2048, 1024),
+        ],
+    );
+}
 
-    for (module, expected) in cases {
-        assert_eq!(
-            qwen35_projection_shape(&config, gdn_layer, module),
-            Ok(expected),
-            "unexpected shape for {module}"
-        );
-    }
+#[test]
+fn qwen35_projection_shape_covers_gdn_modules_including_alpha_and_beta() {
+    assert_dense_shapes(
+        &[0],
+        &[
+            ("in_proj_qkv", 1024, 6144),
+            ("in_proj_z", 1024, 2048),
+            ("in_proj_b", 1024, 16),
+            ("in_proj_a", 1024, 16),
+            ("out_proj", 2048, 1024),
+        ],
+    );
 }
 
 #[test]
@@ -115,38 +60,23 @@ fn qwen35_projection_shape_uses_value_heads_for_gdn_alpha_and_beta() {
 
 #[test]
 fn qwen35_projection_shape_accepts_mlp_modules_on_both_layer_types() {
-    let config = Qwen35Config::qwen35_0_8b();
-    let cases = [
-        (
-            "gate_proj",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 3584,
-            },
-        ),
-        (
-            "up_proj",
-            LoraProjectionShape {
-                d_in: 1024,
-                d_out: 3584,
-            },
-        ),
-        (
-            "down_proj",
-            LoraProjectionShape {
-                d_in: 3584,
-                d_out: 1024,
-            },
-        ),
-    ];
+    assert_dense_shapes(
+        &[0, 3],
+        &[
+            ("gate_proj", 1024, 3584),
+            ("up_proj", 1024, 3584),
+            ("down_proj", 3584, 1024),
+        ],
+    );
+}
 
-    for layer_idx in [0, 3] {
-        for (module, expected) in cases {
-            assert_eq!(
-                qwen35_projection_shape(&config, layer_idx, module),
-                Ok(expected),
-                "unexpected shape for {module} on layer {layer_idx}"
-            );
+#[test]
+fn moe_rejects_dense_mlp_lora_on_both_layer_types() {
+    let config = Qwen35Config::qwen36_35b_a3b();
+    for layer in [0, 3] {
+        for module in ["gate_proj", "up_proj", "down_proj"] {
+            let error = qwen35_projection_shape(&config, layer, module).unwrap_err();
+            assert!(error.contains("MoE") && error.contains(module), "{error}");
         }
     }
 }
