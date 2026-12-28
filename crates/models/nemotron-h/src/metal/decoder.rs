@@ -563,8 +563,12 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if no token ran since the decoder was loaded or since a failure.
+    /// Returns an error before the first token and after a run that failed. A refused call keeps
+    /// the choices, as it keeps the logits.
     pub fn experts(&self) -> Result<Vec<Vec<ChosenExpert>>> {
+        if matches!(self.latest, Latest::Nothing) {
+            return Err(invalid("no token has run"));
+        }
         let mut all = Vec::new();
         for (index, layer) in self.layers.iter().enumerate() {
             let Mixer::Moe(moe) = &layer.mixer else {
@@ -572,10 +576,9 @@ impl Decoder {
             };
             let batch = self.prompt.as_ref().and_then(|p| p.batch(index));
             all.push(match (self.latest, batch) {
-                (Latest::Nothing, _) => return Err(invalid("no token has run")),
                 (Latest::Row(row), Some(batch)) => batch.read(row)?,
                 // The last layer runs alone for the last row of a prompt.
-                (Latest::Row(_), None) | (Latest::Single, _) => moe.route.read(),
+                _ => moe.route.read(),
             });
         }
         Ok(all)

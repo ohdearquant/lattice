@@ -29,7 +29,7 @@ fn bank(name: &str) -> Option<String> {
     Some(format!("{layer}.experts.{matrix}"))
 }
 
-fn output(spec: TensorSpec, packing: Packing) -> Output {
+fn output(spec: TensorSpec) -> Output {
     // A small change of a score can choose another expert, so routers keep their precision. The
     // embedding is only read by row.
     let kept = [".gate.weight", ".embeddings.weight"];
@@ -43,7 +43,7 @@ fn output(spec: TensorSpec, packing: Packing) -> Output {
             StoredElement::Bf16 => Stored::Bf16,
             StoredElement::F32 => Stored::F32,
         },
-        packed: packed.then_some(packing),
+        packed: packed.then_some(Packing::U8),
         parts: Vec::new(),
     }
 }
@@ -55,10 +55,15 @@ fn outputs(config: &NemotronHConfig) -> Vec<Output> {
     let mut banks = BTreeMap::<String, Output>::new();
     for spec in expected_tensors(config) {
         let Some(name) = bank(&spec.name) else {
-            outputs.push(output(spec, Packing::U8));
+            outputs.push(output(spec));
             continue;
         };
-        let expert = output(spec, Packing::Q4);
+        // The decoder reads experts in 4 bits only. The converter refuses rows that do not fill
+        // whole blocks.
+        let expert = Output {
+            packed: Some(Packing::Q4),
+            ..output(spec)
+        };
         let bank = banks.entry(name.clone()).or_insert_with(|| Output {
             name,
             shape: [&[0], expert.shape.as_slice()].concat(),

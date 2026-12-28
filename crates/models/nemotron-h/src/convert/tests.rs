@@ -110,6 +110,27 @@ fn the_published_layout_stacks_the_experts_and_gives_the_other_matrices_more_bit
     assert_eq!(kept, [238, 722_377_088]);
 }
 
+// The decoder reads experts in 4 bits only.
+#[test]
+fn experts_of_partial_blocks_are_refused_before_anything_is_written() {
+    for (field, matrix) in [
+        ("hidden_size", "up_proj"),
+        ("moe_intermediate_size", "down_proj"),
+    ] {
+        let mut config: serde_json::Value = serde_json::from_str(&small_config("E")).unwrap();
+        config[field] = json!(33);
+        let source = checkpoint(&config.to_string(), data);
+        let target = tempdir().unwrap();
+        let error = quantize(source.path(), target.path()).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains(matrix) && error.contains("whole blocks"),
+            "{error}"
+        );
+        assert!(fs::read_dir(target.path()).unwrap().next().is_none());
+    }
+}
+
 #[test]
 fn every_file_holds_the_bytes_of_its_tensors_in_order() {
     let config = small_config("ME*E");

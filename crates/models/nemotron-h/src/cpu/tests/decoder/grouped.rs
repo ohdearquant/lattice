@@ -263,5 +263,6 @@ fn refused_and_failed_prompts_leave_a_usable_sequence() {
         let mut sequence = decoder.sequence(40).unwrap();
         refused(decoder.prefill(&mut sequence, tokens), "non-finite");
         assert_eq!(sequence.tokens(), 0);
+        assert!(decoder.experts().is_err());
     }
 }
