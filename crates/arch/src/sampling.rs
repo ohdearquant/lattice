@@ -31,6 +31,16 @@ pub fn argmax_f32_first_wins(logits: &[f32]) -> u32 {
 ///
 /// NaNs are skipped; empty, all-NaN and all-negative-infinity slices return zero.
 pub fn argmax_f32_first_wins_usize(logits: &[f32]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    // Compare full indices before narrowing if a lane index could wrap.
+    if u32::try_from(logits.len()).is_ok() && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON is available and each load stays within the slice.
+        return unsafe { argmax_f32_neon(logits) } as usize;
+    }
+    argmax_usize_scalar(logits)
+}
+
+fn argmax_usize_scalar(logits: &[f32]) -> usize {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -1096,17 +1106,12 @@ unsafe fn scan_nan_or_nonfinite_max_neon(logits: &[f32]) -> (bool, f32) {
 }
 
 fn argmax_f32(logits: &[f32]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
-    // Compare full indices before narrowing if a lane index could wrap.
-    if u32::try_from(logits.len()).is_ok() && std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: NEON is available and each load stays within the slice.
-        return unsafe { argmax_f32_neon(logits) };
-    }
-    argmax_f32_scalar(logits)
+    argmax_f32_first_wins_usize(logits) as u32
 }
 
+#[cfg(test)]
 fn argmax_f32_scalar(logits: &[f32]) -> u32 {
-    argmax_f32_first_wins_usize(logits) as u32
+    argmax_usize_scalar(logits) as u32
 }
 
 /// NEON 4-wide f32 argmax.  Strict `>` means NaN always loses; ties keep the lowest token id.

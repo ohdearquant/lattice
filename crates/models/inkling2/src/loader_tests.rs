@@ -594,3 +594,21 @@ fn a_checkpoint_directory_opens_with_and_without_an_index() {
         "{refused}"
     );
 }
+
+#[test]
+fn packed_experts_refuse_non_finite_e4m3_values() {
+    let mut tensors = checkpoint_tensors(5);
+    let weight = "model.llm.layers.11.mlp.experts.w13_weight";
+    let scale = "model.llm.layers.0.mlp.experts.w2_weight_scale";
+    stored_mut(&mut tensors, weight).bytes[..4].copy_from_slice(&[0, 0x80, 0x7e, 0xfe]);
+    stored_mut(&mut tensors, scale).bytes[..2].copy_from_slice(&[0, 0x7e]);
+    load(&tensors).expect("finite E4M3 extremes and zeros");
+    for (name, byte) in [(weight, 0x7f), (weight, 0xff), (scale, 0x7f)] {
+        stored_mut(&mut tensors, name).bytes[0] = byte;
+        assert!(
+            load(&tensors).is_err_and(|err| err.to_string().contains(name)),
+            "{name} {byte:#x}"
+        );
+        stored_mut(&mut tensors, name).bytes[0] = 0;
+    }
+}

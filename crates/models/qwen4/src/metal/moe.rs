@@ -2,8 +2,7 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::experts::{
-    ExpertBank, ExpertBatch, ExpertLayer, ExpertOutput, ExpertRoute, ExpertVectors, GatedExpert,
-    SlotMatrices,
+    ExpertBatch, ExpertLayer, ExpertOutput, ExpertRoute, ExpertVectors, GatedExpert, SlotMatrices,
 };
 use lattice_metal_runtime::q4::q4_matrix_bytes;
 use metal::Device;
@@ -20,6 +19,18 @@ pub(super) fn inner(config: &Qwen4TextConfig) -> usize {
         .saturating_mul(m.experts_per_token)
         .max(m.shared_width)
         .max(m.num_experts)
+}
+
+/// The fewest tokens whose expert products round their factors on GPUs with matrix units.
+///
+/// Timed on Apple M5 Pro and M6 GPUs with experts of 2,048 by 512 values: up to 128 tokens spread
+/// too thinly over the experts to fill the tiles, and the FP32 products are as fast or faster.
+pub(super) const ROUNDED_ROWS: usize = 256;
+
+/// The most values in an input of the expert products.
+pub(super) fn widest(config: &Qwen4TextConfig) -> usize {
+    let m = &config.moe;
+    config.hidden_size.max(m.expert_width).max(m.shared_width)
 }
 
 pub(super) struct Records {
@@ -78,7 +89,7 @@ impl Moe {
             stride: q4_matrix_bytes(hidden, width)?,
         };
         let router = loader.bf16(&name("gate.weight"), experts, hidden)?;
-        let bank = ExpertBank::new([hidden, width], experts, gate, up, down)?;
+        let bank = loader.bank([hidden, width], experts, [gate, up, down])?;
 
         let width = moe.shared_width;
         let mut single = |tensor: &str, shape: [usize; 2]| {
@@ -90,13 +101,12 @@ impl Moe {
                 stride: 0,
             })
         };
-        let shared = ExpertBank::new(
-            [hidden, width],
-            1,
+        let matrices = [
             single("gate", [width, hidden])?,
             single("up", [width, hidden])?,
             single("down", [hidden, width])?,
-        )?;
+        ];
+        let shared = loader.bank([hidden, width], 1, matrices)?;
         let shared_gate = loader.bf16(&name("shared_expert_gate.weight"), 1, hidden)?;
         Ok(Self {
             shared: GatedExpert::new(shared, shared_gate)?,
@@ -106,15 +116,24 @@ impl Moe {
         })
     }
 
+    /// Storage for prompts of up to `capacity` tokens. All layers share most of that of the
+    /// `first`, which has room for `rounded` inputs of that width.
     pub(super) fn records(
         &self,
         device: &Device,
         capacity: usize,
         first: Option<&Records>,
+        rounded: Option<usize>,
     ) -> Result<Records, InferenceError> {
         let routed = match first {
             Some(other) => other.routed.next_layer(device, None)?,
-            None => ExpertBatch::new(device, &self.experts, capacity)?,
+            None => {
+                let mut batch = ExpertBatch::new(device, &self.experts, capacity)?;
+                if let Some(columns) = rounded {
+                    batch.round_inputs(device, columns, ROUNDED_ROWS as u32)?;
+                }
+                batch
+            }
         };
         let gate = routed.next_layer(device, Some(&self.shared))?;
         Ok(Records { routed, gate })

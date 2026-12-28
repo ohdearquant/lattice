@@ -68,7 +68,10 @@ pub(crate) fn moe(
     let mut gate_up = vec![0.0f32; 2 * p.intermediate];
     let mut activation = vec![0.0f32; p.intermediate];
     let mut down = vec![0.0f32; out.len()];
-    for (expert, weight) in route(p, &w.router, &w.selection_bias, x) {
+    let chosen = route(p, &w.router, &w.selection_bias, x);
+    #[cfg(all(test, target_os = "macos", feature = "metal-gpu"))]
+    crate::probe::record_experts(&chosen);
+    for (expert, weight) in chosen {
         w.gate_up.matvec(expert, x, &mut gate_up)?;
         for (a, pair) in activation.iter_mut().zip(gate_up.chunks_exact(2)) {
             *a = softcapped_swiglu(pair[0], pair[1], p.gate_cap, p.up_cap);

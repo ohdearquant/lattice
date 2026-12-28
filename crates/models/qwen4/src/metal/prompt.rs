@@ -3,7 +3,7 @@
 use lattice_metal_runtime::At;
 use lattice_metal_runtime::context::COMMANDS;
 
-use super::moe::Records;
+use super::moe::{ROUNDED_ROWS, Records, widest};
 use super::*;
 
 const MIN_ROWS: usize = 8;
@@ -12,21 +12,29 @@ const BLOCK: usize = 1024;
 pub(super) struct Prompt {
     pub(super) capacity: usize,
     streams: Streams,
+    rotations: Buffer,
     pub(super) records: Vec<Records>,
 }
 
 impl Prompt {
     fn new(decoder: &Decoder, capacity: usize) -> Result<Self, InferenceError> {
         let device = &decoder.context.device;
+        let round = decoder.kernels.round();
+        let rounded = (round && capacity >= ROUNDED_ROWS).then(|| widest(&decoder.config));
         let mut records = Vec::new();
         // Only the single row that produces logits runs the last layer's experts.
         for layer in &decoder.layers[..decoder.layers.len() - 1] {
-            let next = layer.moe.records(device, capacity, records.first())?;
+            let next = (layer.moe).records(device, capacity, records.first(), rounded)?;
             records.push(next);
         }
         Ok(Self {
             capacity,
-            streams: Streams::new(device, &decoder.config, capacity)?,
+            streams: Streams::new(device, &decoder.config, capacity, round)?,
+            rotations: floats(
+                device,
+                "prompt rotations",
+                &[capacity, decoder.config.rope.rotary_dim],
+            )?,
             records,
         })
     }
@@ -137,6 +145,7 @@ impl Decoder {
             // publish after every command and every expert record has been checked.
             let turns = Turns {
                 tokens: &self.rotations,
+                table: None,
                 saved: &sequence.group_turns,
                 pairs: self.config.rope.rotary_dim / 2,
                 first: sequence.tokens,
@@ -275,6 +284,14 @@ impl Decoder {
         let sequence = block.sequence;
         let len = self.layers.len();
         let parts = len.min(COMMANDS);
+        // SAFETY: the stage exclusively owns this shared buffer. Earlier commands
+        // have completed, the source is a separate host vector, and every part
+        // of this block is submitted after the copy and only reads the table.
+        unsafe { context::write_at(&stage.rotations, 0, block.turns.tokens.as_flattened()) };
+        let turns = Turns {
+            table: Some(&stage.rotations),
+            ..block.turns
+        };
         self.context.run_parts(0..parts, submitted, |enc, part| {
             if part == 0 {
                 sequence.copy_saved(&self.kernels, enc)?;
@@ -295,7 +312,7 @@ impl Decoder {
                     layer.encode(
                         &pass,
                         state,
-                        block.turns,
+                        turns,
                         &sequence.scores,
                         false,
                         Some(&mut stage.records[index]),
@@ -304,7 +321,7 @@ impl Decoder {
                     let logits = block.purpose == Purpose::Logits;
                     let count = block.count - usize::from(logits);
                     let prefix = Pass { count, ..pass };
-                    layer.encode(&prefix, state, block.turns, &sequence.scores, true, None)?;
+                    layer.encode(&prefix, state, turns, &sequence.scores, true, None)?;
                     if logits {
                         self.copy_row(
                             enc,

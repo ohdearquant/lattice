@@ -203,6 +203,17 @@ fn check_sizes(config: &Qwen4TextConfig) -> Result<(), InferenceError> {
             "linear attention heads of {linear_width} values are wider than {MAX_LINEAR_WIDTH}"
         )));
     }
+    // These dimensions become array bounds, divisors and the row stride in the shader.
+    if linear.key_head_dim == 0
+        || linear.value_head_dim == 0
+        || linear.num_key_heads == 0
+        || linear.num_value_heads == 0
+        || !linear.num_value_heads.is_multiple_of(linear.num_key_heads)
+        || linear.num_value_heads > u32::MAX as usize
+        || 2 * linear.key_width() + linear.value_width() > u32::MAX as usize
+    {
+        return Err(invalid("invalid linear attention geometry".into()));
+    }
     if sparse.head_dim > MAX_HEAD_WIDTH {
         return Err(invalid(format!(
             "attention heads of {} values are wider than {MAX_HEAD_WIDTH}",
@@ -248,8 +259,8 @@ impl Decoder {
                 "a decoder needs the rows of its n-gram table, and only its own".into(),
             ));
         }
-        let kernels = Kernels::new(device, format)?;
-        let mut loader = Loader::new(device, config, weights);
+        let kernels = Kernels::new(device, format, &config.linear_attention)?;
+        let mut loader = Loader::new(device, config, weights, kernels.round());
         let loader = &mut loader;
         let (vocab_size, hidden) = (config.vocab_size, config.hidden_size);
         let embedding = Embedding::load(loader, vocab_size, hidden)?;
@@ -266,7 +277,7 @@ impl Decoder {
             layers,
             mixer: ResidualMixer::load(loader, &mixer, config)?,
             head: loader.q4("lm_head.weight", vocab_size, hidden)?,
-            streams: Streams::new(device, config, 1)?,
+            streams: Streams::new(device, config, 1, false)?,
             sparse: SparseVectors::new(device, &config.sparse_attention)?,
             prompt: None,
             rotations: Vec::new(),
@@ -324,7 +335,9 @@ impl Decoder {
             Ok::<_, InferenceError>(LayerState {
                 ngram: ngram.transpose()?,
                 mixer: match &layer.mixer {
-                    Mixer::Linear(attention) => MixerState::Linear(attention.state(device)?),
+                    Mixer::Linear(attention) => {
+                        MixerState::Linear(attention.state(device, &self.config.linear_attention)?)
+                    }
                     Mixer::Sparse(attention) => {
                         MixerState::Sparse(attention.state(device, capacity, format)?)
                     }

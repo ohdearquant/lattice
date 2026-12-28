@@ -421,6 +421,88 @@ fn ties_and_non_finite_scores_follow_the_written_rules() {
 }
 
 #[test]
+fn eight_of_256_matches_every_word_of_the_generic_route() {
+    let _gpu = gpu_test_lock();
+    let Some(gpu) = Gpu::new() else { return };
+    let (inf, nan) = (f32::INFINITY, f32::NAN);
+    let mut rows = vec![
+        [1.0; 256],
+        [nan; 256],
+        [-inf; 256],
+        [inf; 256],
+        std::array::from_fn(|i| [-0.0, 0.0][i % 2]),
+        std::array::from_fn(|i| f32::from_bits(1.0f32.to_bits() + i as u32)),
+        std::array::from_fn(|i| f32::from_bits((-1.0f32).to_bits() + i as u32)),
+        std::array::from_fn(|i| (i % 17) as f32 - 8.0),
+    ];
+    let mut mixed = [nan; 256];
+    for (id, x) in [(255, inf), (5, -inf), (67, 0.0), (221, -0.0), (89, inf)] {
+        mixed[id] = x;
+    }
+    rows.push(mixed);
+    let mut edge = [-1.0; 256];
+    edge[254] = 0.0;
+    edge[128] = -0.0;
+    edge[3..10].fill(1.0);
+    rows.push(edge);
+    rows.push(std::array::from_fn(|i| {
+        f32::from_bits(0xffc0_0001 + i as u32)
+    }));
+    for lane in 0..32 {
+        let mut row = [-inf; 256];
+        for j in 0..8 {
+            row[lane + j * 32] = ((j * 3) % 8) as f32 - 4.0;
+        }
+        rows.push(row);
+    }
+
+    let source = Layer::new(&mut Random(171), [32, 32], 8);
+    let bank = source.bank(&gpu, &[0, 1, 2, 3, 4, 5, 6, 7], false);
+    // Appending one NaN at the highest id forces the generic ranker without changing the top eight.
+    let rank = |extra: bool| {
+        let n = 256 + usize::from(extra);
+        let matrix = router(&gpu, &vec![0.0; n * 32], n, DenseFormat::Bf16);
+        let mut layer = ExpertLayer::new(&gpu.device, bank.clone(), matrix, 8).unwrap();
+        layer.set_slot(2, None).unwrap();
+        layer.set_slot(255, Some(2)).unwrap();
+        let mut input = Vec::with_capacity(n * rows.len());
+        for row in &rows {
+            input.extend_from_slice(row);
+            if extra {
+                input.push(nan);
+            }
+        }
+        let scores = gpu.buffer(&input);
+        let len = rows.len() * 25;
+        let routes = gpu.buffer(&vec![0xa5a5_a5a5u32; len + 1]);
+        gpu.run(|enc| {
+            rank_rows(
+                enc,
+                &gpu.experts.route,
+                &layer,
+                &scores,
+                &routes,
+                rows.len() as u32,
+            );
+        });
+        let words = route_words(&routes, 0, len + 1);
+        assert_eq!(words[len], 0xa5a5_a5a5);
+        words[..len].to_vec()
+    };
+    let (got, expected) = (rank(false), rank(true));
+    for (i, row) in rows.iter().enumerate() {
+        let range = i * 25..(i + 1) * 25;
+        let words = &got[range.clone()];
+        assert_eq!(words, &expected[range], "row {i}");
+        let (ids, _) = reference_route(row, 8);
+        for (r, id) in ids.into_iter().enumerate() {
+            assert_eq!(words[r], id as u32, "row {i}, rank {r}");
+        }
+    }
+    eprintln!("@@eight-of-256 rows={} words={}", rows.len(), got.len());
+}
+
+#[test]
 fn more_experts_than_threads_are_ranked_with_their_ties() {
     let _gpu = gpu_test_lock();
     let Some(gpu) = Gpu::new() else { return };

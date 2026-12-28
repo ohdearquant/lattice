@@ -346,7 +346,11 @@ mod metal {
                     let proof = self.state.path_proof_snapshot();
                     let followup = mode != replay(HISTORY);
                     let kv = if followup && arm == "split" { 12 } else { 6 };
-                    let attention = if followup && matrix_for_60 { 12 } else { kv };
+                    let attention = if followup && matrix_for_60 && arm == "capture" {
+                        11
+                    } else {
+                        kv
+                    };
                     assert_eq!(proof.kv_f16, self.layout == "fp16");
                     assert_eq!(proof.prefill_kv_batch, kv, "{label} KV");
                     assert_eq!(proof.prefill_attn_batched, attention, "{label} attention");

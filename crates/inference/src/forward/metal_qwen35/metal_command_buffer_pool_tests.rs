@@ -13,6 +13,13 @@ const EXEMPT: &[(&str, &str)] = &[(
     "run_once",
 )];
 
+/// The file and name of a method that runs the closure it is given inside a pool. A
+/// wrapper next to that file may call it instead of opening a pool of its own.
+const POOLED_RUNNER: (&str, &str) = (
+    "models/qwen35/src/forward/metal_qwen35/inner/engine.rs",
+    "checked_commands",
+);
+
 /// Files this guard must find `new_command_buffer` in on every run — a floor under
 /// the directory walk, not its ceiling: any other file the walk turns up is still
 /// scanned and enforced. Catches the walk itself breaking (an exclusion rule drawn
@@ -212,6 +219,23 @@ fn every_production_command_buffer_creator_runs_inside_an_autorelease_pool() {
         src_root.display()
     );
 
+    let (runner_file, runner) = POOLED_RUNNER;
+    let runner_source = strip_comments_and_strings(
+        &std::fs::read_to_string(crates_root.join(runner_file))
+            .unwrap_or_else(|e| panic!("failed to read {runner_file}: {e}")),
+    );
+    let runner_start = runner_source
+        .find(&format!("fn {runner}<"))
+        .unwrap_or_else(|| panic!("{runner_file}: no function {runner}"));
+    let runner_end = body_end(&runner_source, runner_start)
+        .unwrap_or_else(|| panic!("{runner_file}: {runner} has no resolvable body"));
+    assert!(
+        runner_source[runner_start..runner_end]
+            .contains("objc::rc::autoreleasepool(|| operation(self))"),
+        "{runner_file}: {runner} must run its operation inside a pool (lattice#1630)"
+    );
+    let runner_directory = runner_file.trim_end_matches("engine.rs");
+
     let mut discovered: BTreeSet<String> = BTreeSet::new();
     let mut total_sites = 0usize;
 
@@ -288,9 +312,11 @@ fn every_production_command_buffer_creator_runs_inside_an_autorelease_pool() {
             let wrapper_end = body_end(&scrubbed, wrapper_start + 3)
                 .unwrap_or_else(|| panic!("{label}: wrapper {base} has no resolvable body"));
             let wrapper = &scrubbed[wrapper_start..wrapper_end];
+            let pooled = wrapper.contains("objc::rc::autoreleasepool")
+                || label.starts_with(runner_directory)
+                    && wrapper.contains(&format!("self.{runner}("));
             assert!(
-                wrapper.contains("objc::rc::autoreleasepool")
-                    && wrapper.contains(&format!("{name}(")),
+                pooled && wrapper.contains(&format!("{name}(")),
                 "{label}: {base} must be the pooling wrapper that calls {name} (lattice#1630)"
             );
         }

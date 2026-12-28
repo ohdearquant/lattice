@@ -21,27 +21,18 @@ pub(super) fn open(
         .as_deref()
         .unwrap_or(&model_dir)
         .join("tokenizer.json");
-    let tokenizer = Arc::new(
-        BpeTokenizer::from_tokenizer_json(&tokenizer_path)
-            .map_err(|e| format!("tokenizer load failed ({}): {e}", tokenizer_path.display()))?,
-    );
-    // The shared worker loader needs its own owned tokenizer (it renders and
-    // tokenizes the prompt once per request for the KV-window check,
-    // `check_prompt_fits_window`). Clone the `Arc` above rather than re-read
-    // from disk, so `tokenizer.json` is parsed exactly once. This is a
-    // one-time, startup-only in-memory clone, not a per-request cost.
-    let tokenizer_for_worker = (*tokenizer).clone();
-    // Preserve this binary's existing behavior: the context window is this
-    // fixed cap, not re-derived from `state.max_context()` after loading
-    // (unlike `providers::qwen::worker::load_model`). Pass it to the shared
-    // worker's `WorkerMetadata` too, so its internal
-    // `check_prompt_fits_window` invariant agrees with the HTTP-layer
-    // `check_context_window` preflight that already runs first in
-    // `prepare_chat_request`.
-    let context_window = options.context_window;
-    let vision_config = Qwen35Config::from_model_dir(&model_dir)
+    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)
+        .map_err(|e| format!("tokenizer load failed ({}): {e}", tokenizer_path.display()))?;
+    let cfg = Qwen35Config::from_model_dir(&model_dir)
         .map_err(|e| format!("config.json load failed: {e}"))?;
-    let mut vision_runtime = VisionRuntime::from_model_config(model_dir.clone(), &vision_config);
+    let tokenizer = Arc::new(tokenizer.into_context_window(
+        cfg.max_position_embeddings,
+        options.max_context,
+        options.context_window,
+    ));
+    let context_window = tokenizer.max_seq_len();
+    let tokenizer_for_worker = (*tokenizer).clone();
+    let mut vision_runtime = VisionRuntime::from_model_config(model_dir.clone(), &cfg);
     if options.preload_vision {
         // Eager-load now, on this startup thread, before the Metal worker
         // thread spawns. Lazy stays the default (see the `--preload-vision`
@@ -54,16 +45,17 @@ pub(super) fn open(
             );
         }
     }
-    let model_dir_for_loader = model_dir.clone();
-    let tokenizer_path_for_loader = tokenizer_path.clone();
     let (owner, client, _meta, _preparation) = AffineWorker::spawn_with_vision(
         ServingFactory::qwen_metal_with_history(
             move || {
-                let cfg = Qwen35Config::from_model_dir(&model_dir_for_loader)
-                    .map_err(|e| format!("config.json load failed: {e}"))?;
+                let mut cfg = cfg;
+                // Requests here leave `enable_mtp` unset, so without the switch the head goes unused.
+                if !lattice_model_io::env_switch_enabled("LATTICE_MTP") {
+                    cfg.mtp_num_hidden_layers = 0;
+                }
                 let state = MetalQwen35State::from_q4_dir(
-                    &model_dir_for_loader,
-                    &tokenizer_path_for_loader,
+                    &model_dir,
+                    &tokenizer_path,
                     &cfg,
                     context_window,
                 )
@@ -110,5 +102,6 @@ pub(super) fn open(
     // process exit never runs destructors, so any owner clone still alive at
     // that point is dropped without performing the bounded join.
     drop(owner);
+    eprintln!("[lattice serve] Q4 Metal context={context_window}");
     Ok(ServingHandle::affine_cli(client, tokenizer, context_window))
 }

@@ -3,7 +3,11 @@
 
 use super::*;
 use crate::dense::{DenseFormat, GemmBf16};
+use crate::half::{HalfGemmQ4, HalfInputs};
 use crate::{At, GemmGroup, simd_pipeline};
+
+mod half;
+pub(crate) use half::HalfExperts;
 
 const WORK_WORDS: usize = 28 + 257 + 512 + 512 + 496;
 
@@ -24,6 +28,27 @@ impl Shape {
 
     fn mask_words(self) -> usize {
         self.experts as usize * self.vectors.div_ceil(32) as usize
+    }
+}
+
+/// How the inputs of an expert are split into tasks, as in the shader's `ExpertTiles`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
+struct Tiles {
+    most: [u32; 2],
+    rows: [u32; 3],
+    grid: [u32; 6],
+}
+
+impl Tiles {
+    /// Those of the FP32 products.
+    fn full(p: Shape) -> Self {
+        let (first, down) = (p.width / 32, p.stripe / 32);
+        Self {
+            most: [2, 16],
+            rows: [1, 8, 32],
+            grid: [p.width, first, first, p.stripe / 8, down, down],
+        }
     }
 }
 
@@ -64,11 +89,12 @@ impl Grouping {
         );
     }
 
-    fn jobs(&self, enc: &ComputeCommandEncoderRef, p: Shape, t: &Tables) {
+    fn jobs(&self, enc: &ComputeCommandEncoderRef, p: Shape, tiles: Tiles, t: &Tables) {
         enc.set_compute_pipeline_state(&self.jobs);
         bind(enc, 0, &t.masks);
         bind(enc, 1, &t.work);
         scalar(enc, 2, &p);
+        scalar(enc, 3, &tiles);
         enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(ROUTE_THREADS, 1, 1));
     }
 
@@ -95,6 +121,14 @@ pub struct ExpertBatch {
     routes: Buffer,
     tables: Tables,
     contributions: Buffer,
+    rounded: Option<Rounded>,
+}
+
+/// The room for rounded vectors, and the fewest rows of a step that uses it.
+#[derive(Clone)]
+struct Rounded {
+    room: HalfInputs,
+    fewest: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +217,27 @@ impl ExpertBatch {
         Self::allocate(device, p, None)
     }
 
+    /// Allocate room for rounded vectors of up to `columns` values. Steps of `fewest` or more rows
+    /// with this batch, or with one made from it by [`next_layer`](Self::next_layer) afterwards,
+    /// then use the matrix units where [the kernels](GroupedExperts::with_half) and
+    /// [the weights](ExpertBank::round_weights) allow it. `columns` covers both the hidden size
+    /// and the inner width of all their experts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the size overflows or the allocation fails.
+    pub fn round_inputs(
+        &mut self,
+        device: &Device,
+        columns: usize,
+        fewest: u32,
+    ) -> Result<(), InferenceError> {
+        let vectors = half::vectors(self.limit.vectors * self.limit.chosen);
+        let room = HalfInputs::new(device, vectors as usize, columns)?;
+        self.rounded = Some(Rounded { room, fewest });
+        Ok(())
+    }
+
     /// Keep a second set of choices and indirect grids for a later, serialized layer.
     /// The ballot, index and product buffers have a single writer across the whole set.
     /// Use the same device and serialize the batches. With a gate, size the routing
@@ -230,6 +285,7 @@ impl ExpertBatch {
             contributions: storage("expert contributions", ranks * p.stripe as usize, |a| {
                 &a.contributions
             })?,
+            rounded: reuse.and_then(|previous| previous.rounded.clone()),
         })
     }
 
@@ -310,6 +366,16 @@ impl GroupedExperts {
         let bank = layer.bank;
         vectors.check_buffers(bank, layer.router, count, p.inner())?;
         let tile = GemmGroup::router(p.experts as usize, count)?;
+        let half = match (&self.half, &batch.rounded) {
+            (Some(kernels), Some(Rounded { room, fewest }))
+                if bank.rounds && p.vectors >= *fewest =>
+            {
+                let ranks = p.vectors * p.chosen;
+                room.check(half::vectors(ranks), bank.hidden.max(bank.width))?;
+                Some((kernels, room))
+            }
+            _ => None,
+        };
         Ok(Step {
             kernels: self,
             layer,
@@ -318,6 +384,7 @@ impl GroupedExperts {
             p,
             params: ExpertParams::new(bank, p.chosen, output),
             tile,
+            half,
         })
     }
 }
@@ -341,6 +408,7 @@ pub struct GroupedExperts {
     first: [ComputePipelineState; 3],
     down: [ComputePipelineState; 3],
     reduce: ComputePipelineState,
+    half: Option<HalfExperts>,
 }
 
 impl GroupedExperts {
@@ -375,7 +443,16 @@ impl GroupedExperts {
                 pipeline("expert_down_32")?,
             ],
             reduce: pipeline("expert_reduce")?,
+            half: None,
         })
+    }
+
+    /// Multiply on the matrix units in the steps of batches that
+    /// [round their inputs](ExpertBatch::round_inputs).
+    #[must_use]
+    pub fn with_half(mut self, kernels: &HalfGemmQ4) -> Self {
+        self.half = Some(kernels.experts.clone());
+        self
     }
 
     /// Encode all `count` input rows on a serial encoder. Input and output may coincide.
@@ -441,6 +518,7 @@ struct Step<'a> {
     p: Shape,
     params: ExpertParams,
     tile: Option<GemmGroup>,
+    half: Option<(&'a HalfExperts, &'a HalfInputs)>,
 }
 
 impl Step<'_> {
@@ -450,8 +528,12 @@ impl Step<'_> {
         let (p, t, r) = (self.p, &self.batch.tables, &self.batch.routes);
         let group = &self.kernels.group;
         group.ballots(enc, p, r, t);
-        group.jobs(enc, p, t);
+        group.jobs(enc, p, self.tiles(), t);
         group.indices(enc, p, r, t);
+        if let Some((kernels, room)) = self.half {
+            kernels.encode(enc, self, room);
+            return Ok(());
+        }
         for tier in 0..3 {
             self.first(enc, tier);
         }
@@ -462,6 +544,18 @@ impl Step<'_> {
             self.reduce(enc, start);
         }
         Ok(())
+    }
+
+    fn tiles(&self) -> Tiles {
+        match self.half {
+            Some(_) => Tiles::half(self.p),
+            None => Tiles::full(self.p),
+        }
+    }
+
+    fn slots(&self) -> &Buffer {
+        let routed = self.layer.routed;
+        routed.map_or(&self.kernels.zero_slot, |layer| &layer.slots)
     }
 
     fn scores(&self, enc: &ComputeCommandEncoderRef) -> Result<(), InferenceError> {
@@ -554,17 +648,19 @@ impl Step<'_> {
         bind(enc, 0, input);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
         enc.set_buffer(2, Some(&bank.up.buffer), bank.up.offset);
-        let slots = self
-            .layer
-            .routed
-            .map_or(&self.kernels.zero_slot, |layer| &layer.slots);
-        bind(enc, 3, slots);
+        bind(enc, 3, self.slots());
         bind(enc, 4, &t.work);
         bind(enc, 5, &t.index);
         bind(enc, 6, dest);
         scalar(enc, 7, &self.slice(start.unwrap_or(0)));
-        let offset = 16 * (1 + stage + tier) as u64;
-        enc.dispatch_thread_groups_indirect(&t.work, offset, MTLSize::new(Q4_THREADS, 1, 1));
+        self.dispatch_tasks(enc, stage + tier, Q4_THREADS);
+    }
+
+    /// Dispatch with the given one of the six grids.
+    fn dispatch_tasks(&self, enc: &ComputeCommandEncoderRef, grid: usize, threads: u64) {
+        let offset = 16 * (1 + grid) as u64;
+        let work = &self.batch.tables.work;
+        enc.dispatch_thread_groups_indirect(work, offset, MTLSize::new(threads, 1, 1));
     }
 
     fn reduce(&self, enc: &ComputeCommandEncoderRef, start: u32) {

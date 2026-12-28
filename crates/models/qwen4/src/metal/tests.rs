@@ -98,11 +98,22 @@ impl MetalWeights for Uploads<'_> {
     }
 }
 
-pub(super) fn load(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
+/// A decoder with the kernels that the device gets.
+pub(super) fn shipped(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
     let config = &reference.config.text;
     let mut uploads = Uploads::new(device, &reference.weights);
     let rows = NgramRows::load(config, &mut uploads.tensors, CpuWeightStore::F32).unwrap();
     Decoder::load(device, config, &mut uploads, rows, format).unwrap()
+}
+
+/// A decoder that rounds no factor of a product on any device, so that prompts can be held to
+/// what their steps leave.
+pub(super) fn load(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
+    let mut decoder = shipped(device, reference, format);
+    if let Some(products) = &mut decoder.kernels.products {
+        products.half = None;
+    }
+    decoder
 }
 
 fn greedy(logits: &[f32]) -> usize {
@@ -534,6 +545,12 @@ fn sizes_the_kernels_do_not_support_are_refused() {
         assert!(check_sizes(&config).is_err(), "{config:?}");
     };
     refused(|config| config.layers.clear());
+    refused(|config| config.linear_attention.key_head_dim = 0);
+    refused(|config| config.linear_attention.value_head_dim = 0);
+    refused(|config| config.linear_attention.num_key_heads = 0);
+    refused(|config| config.linear_attention.num_value_heads = 0);
+    refused(|config| config.linear_attention.num_key_heads = 3);
+    refused(|config| config.linear_attention.num_value_heads = 1 << 30);
     refused(|config| config.linear_attention.key_head_dim = 257);
     refused(|config| config.linear_attention.value_head_dim = 257);
     refused(|config| config.sparse_attention.head_dim = 260);
@@ -544,7 +561,7 @@ fn sizes_the_kernels_do_not_support_are_refused() {
 
 /// Run `encode` on the GPU and wait for it.
 fn on_gpu(device: &Device, encode: impl FnOnce(&Kernels, &ComputeCommandEncoderRef)) {
-    let kernels = Kernels::new(device, HistoryFormat::F32).unwrap();
+    let kernels = Kernels::new(device, HistoryFormat::F32, &published().linear_attention).unwrap();
     let context = Context::new(device).unwrap();
     context
         .run(|enc| {
@@ -596,6 +613,8 @@ fn linear_attention_keeps_its_memory_finite() {
     let dt_bias = pick(&BIASES, 1);
     let a_log = pick(&[-4.0, 100.0, -20.0, 0.5], 8);
     let gamma = spread(WIDTH, 9);
+    let kernels = Kernels::new(&device, HistoryFormat::F32, &published().linear_attention).unwrap();
+    let context = Context::new(&device).unwrap();
 
     for silu_gate in [0, 1] {
         let memory = floats(&device, "memory", &[VALUES, WIDTH]).unwrap();
@@ -621,17 +640,16 @@ fn linear_attention_keeps_its_memory_finite() {
                 .map(|values| buffer(&device, values));
             let [a, b, c, d, e, f, g] = &inputs;
             let params = LinearParams {
-                key_width: WIDTH as u32,
-                value_width: WIDTH as u32,
-                key_heads: HEADS as u32 / 2,
-                value_heads: HEADS as u32,
                 epsilon: EPSILON,
                 silu_gate,
                 count: 1,
             };
-            on_gpu(&device, |kernels, enc| {
-                kernels.linear_attention(enc, [a, b, c, d, e, f, g, &memory, &output], &params);
-            });
+            context
+                .run(|enc| {
+                    kernels.linear_attention(enc, [a, b, c, d, e, f, g, &memory, &output], &params);
+                    Ok(())
+                })
+                .unwrap();
 
             let mut heads = vec![0.0f32; VALUES];
             for head in 0..HEADS {
@@ -724,94 +742,13 @@ fn ngram_gates_follow_each_stream() {
     close(&read(&gated, 4 * WIDTH), &expected, "gated");
 }
 
+mod linear_scan;
+
 #[test]
 fn grouped_linear_attention_keeps_each_column_in_order() {
     let Some(device) = device() else { return };
     let _gpu = gpu_test_lock();
-    let kernels = Kernels::new(&device, HistoryFormat::F32).unwrap();
-    let context = Context::new(&device).unwrap();
-    println!(
-        "qwen4_linear_scan maxTotalThreadsPerThreadgroup = {}",
-        kernels.scan_threads()
-    );
-    // Include a partial SIMD group, a final strip narrower than four columns,
-    // the published widths, and the largest private-array extent.
-    for (kw, vw, heads, silu_gate) in [(37, 19, 4, 1), (128, 128, 32, 0), (256, 256, 2, 1)] {
-        let (n, h) = (11, heads / 2);
-        let (keys, values) = (kw * h, vw * heads);
-        let width = keys * 2 + values;
-        let params = LinearParams {
-            key_width: kw as u32,
-            value_width: vw as u32,
-            key_heads: h as u32,
-            value_heads: heads as u32,
-            epsilon: 1e-6,
-            silu_gate,
-            count: 1,
-        };
-        let mut qkv = spread(n * width, 5);
-        let z = spread(n * values, 73);
-        let a = spread(n * heads, 79);
-        let b = spread(n * heads, 811);
-        let fixed =
-            [spread(heads, 12), spread(heads, 13), spread(vw, 14)].map(|x| buffer(&device, &x));
-        let [rate, bias, gamma] = &fixed;
-        let mid = 5 * width;
-        qkv[mid..mid + kw].fill(0.0);
-        qkv[mid + 2 * keys - kw..mid + 2 * keys].fill(0.0);
-        let singles: Vec<_> = (0..n)
-            .map(|r| {
-                [
-                    buffer(&device, &qkv[r * width..(r + 1) * width]),
-                    buffer(&device, &z[r * values..(r + 1) * values]),
-                    buffer(&device, &a[r * heads..(r + 1) * heads]),
-                    buffer(&device, &b[r * heads..(r + 1) * heads]),
-                    buffer(&device, &vec![f32::NAN; values]),
-                ]
-            })
-            .collect();
-        // Non-finite Q and K must have exactly the effect of zeroing those heads alone.
-        qkv[mid + kw - 1] = f32::NAN;
-        qkv[mid + 2 * keys - 1] = f32::INFINITY;
-        let batch = [&qkv, &z, &a, &b].map(|x| buffer(&device, x));
-        let [x, gates, alpha, beta] = &batch;
-        let initial = spread(values * kw, 8);
-        let m1 = buffer(&device, &initial);
-        let m2 = buffer(&device, &initial);
-        let out = buffer(&device, &vec![f32::NAN; values * n]);
-        context
-            .run(|enc| {
-                for [x, g, d, w, o] in &singles {
-                    kernels.linear_attention(enc, [x, g, d, w, rate, bias, gamma, &m1, o], &params);
-                }
-                kernels.linear_attention(
-                    enc,
-                    [x, gates, alpha, beta, rate, bias, gamma, &m2, &out],
-                    &LinearParams {
-                        count: n as u32,
-                        ..params
-                    },
-                );
-                Ok(())
-            })
-            .unwrap();
-        let equal = |left: &[f32], right: &[f32]| {
-            assert!(left.iter().all(|x| x.is_finite()));
-            assert_eq!(left.len(), right.len());
-            if let Some(i) = left
-                .iter()
-                .zip(right)
-                .position(|(x, y)| x.to_bits() != y.to_bits())
-            {
-                panic!("K={kw}, V={vw}, {i}: {} vs {}", left[i], right[i]);
-            }
-        };
-        let all = read(&out, values * n);
-        for (r, one) in singles.iter().enumerate() {
-            equal(&read(&one[4], values), &all[r * values..(r + 1) * values]);
-        }
-        equal(&read(&m1, initial.len()), &read(&m2, initial.len()));
-    }
+    linear_scan::compare(&device);
 }
 
 /// Exercise the token stride independently of matrix products. Include an

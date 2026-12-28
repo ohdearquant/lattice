@@ -156,9 +156,13 @@ and an absolute tolerance. It cannot establish the quality of a rotated copy.
 
 `lattice doctor` checks the weight inventory and estimates memory for weights and
 the key/value cache. A missing `config.json` is an error. Check the selected path
-and rebuild an incomplete copy from the original. The Metal runtime has a
-4,096-token cache cap here. A successful preflight still needs a real generation
-test and does not establish quality.
+and rebuild an incomplete copy from the original. Confirm quality with a real
+generation test.
+
+Qwen3.5 Q4 on Metal has a window of 4,096 tokens by default, and `lattice chat`
+always uses it. Pass `--max-context 16384` to `lattice serve` or `chat_metal` for a
+larger window, up to the model's position limit. Check stderr for the effective window.
+A larger window reserves more KV memory. `lattice doctor --context 16384` estimates it.
 
 Build the CLI with Metal support. For a rotated copy, use `"$ROTATED_DIR"` in
 place of `"$Q4_DIR"` in both commands of the chosen pair. Keep the original tokenizer.

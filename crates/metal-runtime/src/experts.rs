@@ -15,13 +15,15 @@ use lattice_inference_core::InferenceError;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize};
 
 use crate::dense::{DenseMatrix, GemvDense};
+use crate::half::blocks_fit;
 use crate::q4::{
     Q4_THREADS, Span, check_aligned, check_apart, check_range, check_words, invalid,
     q4_matrix_bytes, q4_pipeline,
 };
-use crate::{bind, make_pipeline, scalar, upload_bytes};
+use crate::{At, bind, make_pipeline, scalar, upload_bytes};
 
 mod grouped;
+pub(crate) use grouped::HalfExperts;
 pub use grouped::{ExpertBatch, GroupedExperts};
 mod packed;
 pub use packed::{CappedExperts, CappedOptions, ExpertEncoding, PackedExpertKernels, PackedSlots};
@@ -93,6 +95,8 @@ pub struct ExpertBank {
     hidden: u32,
     width: u32,
     slots: usize,
+    /// Whether grouped products may round the weights to half precision.
+    rounds: bool,
 }
 
 impl ExpertBank {
@@ -121,7 +125,39 @@ impl ExpertBank {
             hidden: hidden as u32,
             width: width as u32,
             slots,
+            rounds: false,
         })
+    }
+
+    /// Let [`GroupedExperts`] round the weights to half precision if it has a value for each of
+    /// them, and return whether it has. The slots must not get weights without one afterwards:
+    /// their products would be infinities.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a matrix is not in shared memory.
+    ///
+    /// # Safety
+    ///
+    /// No submitted command or other thread may write the matrices during the call.
+    pub unsafe fn round_weights(&mut self) -> Result<bool, InferenceError> {
+        let (hidden, width) = (self.hidden as usize, self.width as usize);
+        let first = q4_matrix_bytes(width, hidden)?;
+        let down = q4_matrix_bytes(hidden, width)?;
+        let mut fit = true;
+        for (matrices, bytes) in [(&self.gate, first), (&self.up, first), (&self.down, down)] {
+            for slot in 0..self.slots as u64 {
+                let at = At {
+                    buffer: &matrices.buffer,
+                    offset: matrices.offset + slot * matrices.stride,
+                };
+                // SAFETY: `new` checked that the matrix of every slot lies in the buffer, and the
+                // caller keeps every writer away.
+                fit &= unsafe { blocks_fit(at, bytes) }?;
+            }
+        }
+        self.rounds = fit;
+        Ok(fit)
     }
 }
 

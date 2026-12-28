@@ -1,9 +1,9 @@
-#[cfg(feature = "bench-internals")]
-use super::{GDN_CHUNK_SIZE, bench_support, read_buffer_offset};
 use super::{
-    GpuCandidate, MetalLayerAttnWeights, MetalQwen35State, div_ceil, read_buffer,
+    CommandResult, GpuCandidate, MetalLayerAttnWeights, MetalQwen35State, div_ceil, read_buffer,
     resolve_block_local_k,
 };
+#[cfg(feature = "bench-internals")]
+use super::{GDN_CHUNK_SIZE, GdnChunkScratch, bench_support, read_buffer_offset};
 use metal::{MTLResourceOptions, MTLSize};
 use std::sync::atomic::Ordering;
 
@@ -55,17 +55,18 @@ impl MetalQwen35State {
         all_positions: bool,
         emit_logits: bool,
         capture_hidden: bool,
-    ) -> Vec<f32> {
+    ) -> CommandResult<Vec<f32>> {
         // A check that never fires never stops the chunk.
-        self.forward_prefill_batched_chunk_with_cancel(
-            token_ids,
-            start_pos,
-            all_positions,
-            emit_logits,
-            capture_hidden,
-            &mut || false,
+        crate::forward::batch_prefill::not_cancelled(
+            self.forward_prefill_batched_chunk_with_cancel(
+                token_ids,
+                start_pos,
+                all_positions,
+                emit_logits,
+                capture_hidden,
+                &mut || false,
+            )?,
         )
-        .unwrap_or_default()
     }
 
     /// [`Self::forward_prefill_batched_chunk`] for a caller that can stop between command
@@ -84,9 +85,9 @@ impl MetalQwen35State {
         emit_logits: bool,
         capture_hidden: bool,
         should_cancel: &mut dyn FnMut() -> bool,
-    ) -> Option<Vec<f32>> {
-        objc::rc::autoreleasepool(|| {
-            self.forward_prefill_batched_chunk_with_cancel_dispatch(
+    ) -> CommandResult<Option<Vec<f32>>> {
+        self.checked_commands(|state| {
+            state.forward_prefill_batched_chunk_with_cancel_dispatch(
                 token_ids,
                 start_pos,
                 all_positions,
@@ -126,7 +127,7 @@ impl MetalQwen35State {
         capture_hidden: bool,
         should_cancel: &mut dyn FnMut() -> bool,
         capture: Option<&super::prefix_cache::capture::Capture<'_>>,
-    ) -> Option<Vec<f32>> {
+    ) -> CommandResult<Option<Vec<f32>>> {
         let n = token_ids.len();
         debug_assert!(
             n <= self.session.max_prefill,
@@ -163,7 +164,7 @@ impl MetalQwen35State {
         #[cfg(feature = "bench-internals")]
         let next_command = || self.engine.queue.new_command_buffer();
         #[cfg(feature = "bench-internals")]
-        let mut spans = Chunk::new(&next_command, cmd);
+        let mut spans = Chunk::new(&next_command, cmd, &self.session.commands);
 
         for layer_i in 0..cfg.num_hidden_layers {
             if !cfg.is_layer_active(layer_i) {
@@ -178,13 +179,13 @@ impl MetalQwen35State {
 
             #[cfg(feature = "bench-internals")]
             if compact_idx != 0 {
-                enc = spans.split(enc, Group::Mlp);
+                enc = spans.split(enc, Group::Mlp)?;
             }
             if is_linear {
                 self.encode_gdn_inputs(enc, compact_idx, Some(layer_i), m);
                 #[cfg(feature = "bench-internals")]
                 {
-                    enc = spans.split(enc, Group::GdnIn);
+                    enc = spans.split(enc, Group::GdnIn)?;
                 }
                 self.encode_gdn_prefill_recurrence(
                     enc,
@@ -197,7 +198,7 @@ impl MetalQwen35State {
                 );
                 #[cfg(feature = "bench-internals")]
                 {
-                    enc = spans.split(enc, Group::GdnCore);
+                    enc = spans.split(enc, Group::GdnCore)?;
                 }
                 enc = self.encode_gdn_prefill_after_recurrence(
                     enc,
@@ -207,7 +208,7 @@ impl MetalQwen35State {
                     m,
                     #[cfg(feature = "bench-internals")]
                     Some(&mut spans),
-                );
+                )?;
                 linear_idx += 1;
             } else {
                 enc = self.encode_full_attention_prefill_layer(
@@ -222,14 +223,14 @@ impl MetalQwen35State {
                     capture.map(|cut| cut.rows),
                     #[cfg(feature = "bench-internals")]
                     Some(&mut spans),
-                );
+                )?;
                 full_idx += 1;
             }
         }
         #[cfg(feature = "bench-internals")]
         let cmd = {
             if emit_logits {
-                enc = spans.split(enc, Group::Mlp);
+                enc = spans.split(enc, Group::Mlp)?;
             }
             spans.command
         };
@@ -249,11 +250,7 @@ impl MetalQwen35State {
         // `mtp_active`, so a request that did not choose MTP copies no rows.
         let (cmd, enc) = if self.session.mtp.is_some() {
             enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-            if capture.is_some() && cmd.status() != metal::MTLCommandBufferStatus::Completed {
-                return None;
-            }
+            self.session.commands.submit(cmd, "prefill.mtp")?;
             if self.session.mtp_active {
                 // SAFETY: the command buffer just completed; `hidden` (the
                 // activations buffer, not the local `hidden: usize` row-length) is
@@ -265,11 +262,11 @@ impl MetalQwen35State {
 
             if !emit_logits {
                 self.session.set_position(start_pos + n);
-                return Some(vec![]);
+                return Ok(Some(vec![]));
             }
             if should_cancel() {
                 self.session.set_position(start_pos + n);
-                return None;
+                return Ok(None);
             }
 
             #[cfg(test)]
@@ -290,12 +287,11 @@ impl MetalQwen35State {
             // advanced. Still commit this chunk's layer command buffer and advance
             // the session cursor exactly as the emit_logits==true path does below.
             enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
+            self.session.commands.submit(cmd, "prefill.intermediate")?;
             #[cfg(feature = "bench-internals")]
             spans.record(Group::Mlp);
             self.session.set_position(start_pos + n);
-            return Some(vec![]);
+            return Ok(Some(vec![]));
         }
 
         // ---------- Final: RMSNorm + lm_head ----------
@@ -412,10 +408,9 @@ impl MetalQwen35State {
         };
 
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
-        if capture.is_some_and(|slot| !slot.complete(cmd)) {
-            return None;
+        self.session.commands.submit(cmd, "prefill.output")?;
+        if capture.is_some_and(|slot| !slot.complete()) {
+            return Ok(None);
         }
         #[cfg(feature = "bench-internals")]
         spans.record(Group::Head);
@@ -484,7 +479,7 @@ impl MetalQwen35State {
             }
             unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
         };
-        Some(logits)
+        Ok(Some(logits))
     }
 
     // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
@@ -496,12 +491,12 @@ impl MetalQwen35State {
         token_ids: &[u32],
         start_pos: usize,
         capture: &[bench_support::GdnCaptureRequest],
-    ) -> (
+    ) -> CommandResult<(
         bench_support::GdnIsolatedChunkTiming,
         Vec<bench_support::GdnLayerCapture>,
-    ) {
-        objc::rc::autoreleasepool(|| {
-            self.forward_prefill_chunk_gdn_isolated_dispatch(token_ids, start_pos, capture)
+    )> {
+        self.checked_commands(|state| {
+            state.forward_prefill_chunk_gdn_isolated_dispatch(token_ids, start_pos, capture)
         })
     }
 
@@ -566,10 +561,10 @@ impl MetalQwen35State {
         token_ids: &[u32],
         start_pos: usize,
         capture: &[bench_support::GdnCaptureRequest],
-    ) -> (
+    ) -> CommandResult<(
         bench_support::GdnIsolatedChunkTiming,
         Vec<bench_support::GdnLayerCapture>,
-    ) {
+    )> {
         let n = token_ids.len();
         assert!(
             n <= self.session.max_prefill,
@@ -588,7 +583,8 @@ impl MetalQwen35State {
         let mut full_idx = 0usize;
 
         let chunked_requested = self.use_gdn_chunked;
-        let chunked_supported = Self::supports_gdn_chunked_prefill(&cfg);
+        let scratch = self.session.activations.gdn_chunk.as_ref();
+        let chunked_supported = Self::supports_gdn_chunked_prefill(&cfg) && scratch.is_some();
         // Bench-internals path: fail LOUD instead of falling back. The
         // production path degrades gracefully to the serial recurrence, but a
         // bench that did the same would measure the serial path while the
@@ -624,8 +620,7 @@ impl MetalQwen35State {
 
                 // ---- GDN isolation boundary: close the pre-GDN (non-GDN) segment ----
                 enc.end_encoding();
-                cmd.commit();
-                cmd.wait_until_completed();
+                self.session.commands.submit(cmd, "isolate.input")?;
                 timing.non_gdn_ms += seg_start.elapsed().as_secs_f64() * 1000.0;
 
                 let gdn_cmd = self.engine.queue.new_command_buffer();
@@ -643,8 +638,9 @@ impl MetalQwen35State {
                 );
 
                 gdn_enc.end_encoding();
-                gdn_cmd.commit();
-                gdn_cmd.wait_until_completed();
+                self.session
+                    .commands
+                    .submit(gdn_cmd, "isolate.recurrence")?;
                 timing.gdn_ms += gdn_start.elapsed().as_secs_f64() * 1000.0;
                 timing.num_gdn_layers += 1;
 
@@ -655,8 +651,11 @@ impl MetalQwen35State {
                 // argument). `linear_idx` here is still this layer's index —
                 // it only increments at the bottom of this branch.
                 for req in capture {
-                    if req.linear_idx == linear_idx {
+                    if req.linear_idx == linear_idx
+                        && let Some(sc) = scratch
+                    {
                         captured.push(self.capture_gdn_chunk_scratch(
+                            sc,
                             linear_idx,
                             req.value_head,
                             n,
@@ -669,7 +668,7 @@ impl MetalQwen35State {
                 enc = cmd.new_compute_command_encoder();
                 seg_start = std::time::Instant::now();
 
-                self.encode_gdn_prefill_after_recurrence(enc, compact_idx, layer_i, &cfg, m, None);
+                self.encode_gdn_prefill_after_recurrence(enc, compact_idx, layer_i, &cfg, m, None)?;
                 linear_idx += 1;
             } else {
                 self.encode_full_attention_prefill_layer(
@@ -683,7 +682,7 @@ impl MetalQwen35State {
                     start_pos,
                     None,
                     None,
-                );
+                )?;
                 full_idx += 1;
             }
         }
@@ -692,12 +691,11 @@ impl MetalQwen35State {
         // return in forward_prefill_batched_chunk: still commit + advance the
         // session cursor, just never compute logits).
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.session.commands.submit(cmd, "isolate.output")?;
         timing.non_gdn_ms += seg_start.elapsed().as_secs_f64() * 1000.0;
 
         self.session.set_position(start_pos + n);
-        (timing, captured)
+        Ok((timing, captured))
     }
 
     /// gdn175 S1b: read-only capture of one (GDN layer, value head)'s
@@ -735,6 +733,7 @@ impl MetalQwen35State {
     #[cfg(feature = "bench-internals")]
     fn capture_gdn_chunk_scratch(
         &self,
+        sc: &GdnChunkScratch,
         linear_idx: usize,
         value_head: usize,
         n_tokens: usize,
@@ -756,7 +755,6 @@ impl MetalQwen35State {
         let num_chunks_active = n_tokens.div_ceil(GDN_CHUNK_SIZE);
         let tail = n_tokens - (num_chunks_active - 1) * GDN_CHUNK_SIZE;
 
-        let sc = &self.session.activations.gdn_chunk;
         let mut q = Vec::with_capacity(n_tokens * kd);
         let mut k = Vec::with_capacity(n_tokens * kd);
         let mut v = Vec::with_capacity(n_tokens * vd);

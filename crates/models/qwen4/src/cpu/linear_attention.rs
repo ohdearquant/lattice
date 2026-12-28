@@ -89,7 +89,7 @@ impl LinearAttention {
         gated_delta_net_step_with(
             input,
             &mut self.state,
-            &self.weights,
+            &self.weights.view(),
             &self.geometry,
             &mut self.scratch,
             &mut output,

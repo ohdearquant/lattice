@@ -108,7 +108,7 @@ fn mtp_forward_one_feeds_head_the_post_final_norm_hidden() {
     );
 
     state.session.last_pre_final_hidden = h;
-    let _ = state.mtp_forward_one(2u32, 0);
+    let _ = state.mtp_forward_one(2u32, 0).unwrap();
     let got = mtp_fused_hidden_half(&state);
 
     let to_post = max_abs_diff(&got, &expected_post);
@@ -154,7 +154,7 @@ fn mtp_prefill_append_feeds_head_the_post_final_norm_hidden() {
         "fixture must separate the two candidate inputs; max diff {separation}"
     );
 
-    state.mtp_prefill_append(2u32, &h, 3);
+    state.mtp_prefill_append(2u32, &h, 3).unwrap();
     let got = mtp_fused_hidden_half(&state);
 
     let to_post = max_abs_diff(&got, &expected_post);
@@ -215,7 +215,7 @@ fn mtp_rotated_checkpoint_keeps_the_pre_final_norm_hidden() {
         Some(MtpHiddenTap::PreFinalNorm)
     );
     decode_state.session.last_pre_final_hidden = h_rotated.clone();
-    let _ = decode_state.mtp_forward_one(2u32, 0);
+    let _ = decode_state.mtp_forward_one(2u32, 0).unwrap();
     assert_eq!(
         mtp_fused_hidden_half(&decode_state),
         unchanged,
@@ -228,7 +228,9 @@ fn mtp_rotated_checkpoint_keeps_the_pre_final_norm_hidden() {
         prefill_state.mtp_hidden_tap(),
         Some(MtpHiddenTap::PreFinalNorm)
     );
-    prefill_state.mtp_prefill_append(2u32, &h_rotated, 3);
+    prefill_state
+        .mtp_prefill_append(2u32, &h_rotated, 3)
+        .unwrap();
     assert_eq!(
         mtp_fused_hidden_half(&prefill_state),
         unchanged,
@@ -338,7 +340,7 @@ fn mtp_forward_one_uses_shifted_pre_fc_norm_convention() {
     // (zero-length / zeroed) so the hidden half of the concat contributes
     // nothing measurable here -- this test isolates the embedding-half norm.
     state.session.last_pre_final_hidden = vec![0.0f32; cfg.hidden_size];
-    let out = state.mtp_forward_one(2u32, 0);
+    let out = state.mtp_forward_one(2u32, 0).unwrap();
 
     assert_eq!(out.logits.len(), cfg.vocab_size);
     assert!(
@@ -428,7 +430,7 @@ fn mtp_prefill_append_row_matches_decode_draft_row_with_negative_pre_fc_weights(
 
     let mut decode_state = build_state();
     decode_state.session.last_pre_final_hidden = hidden_in.clone();
-    let _ = decode_state.mtp_forward_one(token, position);
+    let _ = decode_state.mtp_forward_one(token, position).unwrap();
     assert_eq!(
         decode_state.session.mtp.as_ref().unwrap().cache.seq_len,
         1,
@@ -446,7 +448,9 @@ fn mtp_prefill_append_row_matches_decode_draft_row_with_negative_pre_fc_weights(
     );
 
     let mut prefill_state = build_state();
-    prefill_state.mtp_prefill_append(token, &hidden_in, position);
+    prefill_state
+        .mtp_prefill_append(token, &hidden_in, position)
+        .unwrap();
     assert_eq!(
         prefill_state.session.mtp.as_ref().unwrap().cache.seq_len,
         1,
@@ -725,8 +729,9 @@ fn generate_greedy_mtp_restores_correct_hidden_after_k1_reject() {
     // ("pairs `pending_token`'s embedding with `last_pre_final_hidden` --
     // the hidden state that predicted it").
     let mut reference_state = metal_state_with_constant_zero_draft_mtp_for_test(&weights, &cfg);
-    let _ =
-        reference_state.forward_step_inner(2, 0, true, crate::forward::signpost::Scope::NotDecode);
+    let _ = reference_state
+        .forward_step_inner(2, 0, true, crate::forward::signpost::Scope::NotDecode)
+        .unwrap();
     let expected_hidden = reference_state.session.last_pre_final_hidden.clone();
     assert!(
         !expected_hidden.is_empty(),
@@ -970,7 +975,9 @@ fn full_accept_mtp_cache_row_pairs_accepted_token_with_target_hidden() {
     // `verify_out.first_pre_final_hidden` must equal per #1731's
     // pairing contract -- independent of the production round below.
     let mut h0_state = metal_state_with_nonzero_kv_mtp_for_test(&weights, &cfg);
-    let _ = h0_state.forward_step_inner(1, 0, true, crate::forward::signpost::Scope::NotDecode);
+    let _ = h0_state
+        .forward_step_inner(1, 0, true, crate::forward::signpost::Scope::NotDecode)
+        .unwrap();
     let h0 = h0_state.session.last_pre_final_hidden.clone();
     assert!(
         !h0.is_empty(),
@@ -986,7 +993,9 @@ fn full_accept_mtp_cache_row_pairs_accepted_token_with_target_hidden() {
     // hardcoded value, is the plausible wrong pairing a real mutation
     // produces.
     let mut wrong_state = metal_state_with_nonzero_kv_mtp_for_test(&weights, &cfg);
-    let _ = wrong_state.forward_step_inner(0, 0, true, crate::forward::signpost::Scope::NotDecode);
+    let _ = wrong_state
+        .forward_step_inner(0, 0, true, crate::forward::signpost::Scope::NotDecode)
+        .unwrap();
     let wrong_hidden = wrong_state.session.last_pre_final_hidden.clone();
     assert_ne!(
         h0, wrong_hidden,
@@ -1017,7 +1026,7 @@ fn full_accept_mtp_cache_row_pairs_accepted_token_with_target_hidden() {
     // feeds RoPE), which is why this reads row 0 here but row 1 from
     // the production state below.
     let mut correct_ref_state = metal_state_with_nonzero_kv_mtp_for_test(&weights, &cfg);
-    correct_ref_state.mtp_prefill_append(0, &h0, 1);
+    correct_ref_state.mtp_prefill_append(0, &h0, 1).unwrap();
     let correct_ref_k = read_row(
         &correct_ref_state.session.mtp.as_ref().unwrap().cache.k_buf,
         0,
@@ -1032,7 +1041,9 @@ fn full_accept_mtp_cache_row_pairs_accepted_token_with_target_hidden() {
     // Reference row: the same accepted token paired with the WRONG
     // hidden.
     let mut wrong_ref_state = metal_state_with_nonzero_kv_mtp_for_test(&weights, &cfg);
-    wrong_ref_state.mtp_prefill_append(0, &wrong_hidden, 1);
+    wrong_ref_state
+        .mtp_prefill_append(0, &wrong_hidden, 1)
+        .unwrap();
     let wrong_ref_k = read_row(
         &wrong_ref_state.session.mtp.as_ref().unwrap().cache.k_buf,
         0,
@@ -1156,7 +1167,7 @@ fn mtp_prefill_builds_kv_cache_from_prompt_prefix() {
         state.session.mtp_prefill_hidden.len(),
         prompt_len * cfg.hidden_size
     );
-    state.mtp_prefill(&prompt_ids);
+    state.mtp_prefill(&prompt_ids).unwrap();
 
     // One cache entry per prompt position beyond the first (position 0 has
     // no predecessor hidden state to pair with), so the cache scales
@@ -1172,7 +1183,7 @@ fn mtp_prefill_builds_kv_cache_from_prompt_prefix() {
     // attention dispatch sees cache_len == prompt_len, not 1.
     let before = state.session.mtp.as_ref().unwrap().cache.seq_len;
     let pending_token = 5u32;
-    let _ = state.mtp_forward_one(pending_token, prompt_len);
+    let _ = state.mtp_forward_one(pending_token, prompt_len).unwrap();
     let after = state.session.mtp.as_ref().unwrap().cache.seq_len;
     assert_eq!(after, before + 1);
     assert_eq!(
@@ -1409,7 +1420,7 @@ fn forward_step_decode_keeps_position_synced_with_seq_len() {
     assert_eq!(state.session.kv_cache.seq_len, tokens.len());
 
     let pos = state.session.kv_cache.seq_len;
-    let _ = state.forward_step_decode(7, pos);
+    let _ = state.forward_step_decode(7, pos).unwrap();
 
     assert_eq!(
         state.session.kv_cache.seq_len,
@@ -2134,7 +2145,7 @@ fn forward_prefill_with_hidden_rejects_noninitial_gdn_state_with_empty_kv() {
     assert_eq!(seeded_gdn.len(), 3, "fixture must contain three GDN layers");
     seeded_gdn[0].0[0] = 1.0;
     state.restore_gdn_states(&seeded_gdn);
-    let _ = state.forward_step_gdn_only(1, 0);
+    let _ = state.forward_step_gdn_only(1, 0).unwrap();
     assert_eq!(
         state.session.kv_cache.seq_len, 0,
         "GDN-only forward must leave the first fresh-session disjunct false"
@@ -2516,9 +2527,9 @@ fn assert_original_final_norm_ingress(draft: bool) {
         original_final_norm_ingress_state(&weights, &cfg, tmp.path(), rotation.clone());
     if draft {
         with_scale.session.last_pre_final_hidden = rotated.clone();
-        let _ = with_scale.mtp_forward_one(2, 0);
+        let _ = with_scale.mtp_forward_one(2, 0).unwrap();
     } else {
-        with_scale.mtp_prefill_append(2, &rotated, 3);
+        with_scale.mtp_prefill_append(2, &rotated, 3).unwrap();
     }
     let got = mtp_fused_hidden_half(&with_scale);
     assert_eq!(got.len(), expected.len());
@@ -2537,9 +2548,9 @@ fn assert_original_final_norm_ingress(draft: bool) {
     let mut without_scale = original_final_norm_ingress_state(&weights, &cfg, tmp.path(), rotation);
     if draft {
         without_scale.session.last_pre_final_hidden = rotated.clone();
-        let _ = without_scale.mtp_forward_one(2, 0);
+        let _ = without_scale.mtp_forward_one(2, 0).unwrap();
     } else {
-        without_scale.mtp_prefill_append(2, &rotated, 3);
+        without_scale.mtp_prefill_append(2, &rotated, 3).unwrap();
     }
     let legacy_got = mtp_fused_hidden_half(&without_scale);
     assert_eq!(legacy_got.len(), legacy_expected.len());
