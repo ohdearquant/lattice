@@ -76,26 +76,6 @@ pub use lattice_model_qwen35::forward::metal_qwen35::blend_lora_layer_data;
 #[doc(inline)]
 pub use lattice_model_qwen35::forward::metal_qwen35::MetalQwen35State;
 
-/// Bind the command's tokenizer to the same window used to allocate its Metal state.
-/// Both `chat_metal` and `lattice serve` pass the returned limit to the loader.
-#[cfg(any(test, all(target_os = "macos", feature = "metal-gpu")))]
-#[doc(hidden)]
-pub fn metal_chat_tokenizer(
-    tokenizer: crate::tokenizer::bpe::BpeTokenizer,
-    config: &crate::model::qwen35_config::Qwen35Config,
-    requested: Option<usize>,
-    default_window: usize,
-) -> crate::tokenizer::bpe::BpeTokenizer {
-    let window = requested
-        .unwrap_or(default_window)
-        .min(config.max_position_embeddings);
-    if window == tokenizer.max_seq_len() {
-        tokenizer
-    } else {
-        tokenizer.with_max_seq_len(window)
-    }
-}
-
 /// lattice#1630 (widening lattice#1584): no production Metal dispatch anywhere under
 /// `crates/inference/src` may create a command buffer outside an autorelease pool.
 ///
@@ -128,7 +108,6 @@ pub(crate) use lattice_model_qwen35::forward::metal_qwen35::CachedGenerateOutput
 
 #[cfg(test)]
 mod chat_window_tests {
-    use super::metal_chat_tokenizer;
     use crate::model::qwen35_config::Qwen35Config;
     use crate::tokenizer::{bpe::BpeTokenizer, common::Tokenizer};
 
@@ -148,7 +127,9 @@ mod chat_window_tests {
             Qwen35Config::qwen36_27b(),
         ] {
             let window = |cfg: &Qwen35Config, requested| {
-                metal_chat_tokenizer(tokenizer(), cfg, requested, 4096).max_seq_len()
+                tokenizer()
+                    .into_context_window(cfg.max_position_embeddings, requested, 4096)
+                    .max_seq_len()
             };
             assert_eq!(window(&cfg, None), 4096);
             assert_eq!(window(&cfg, Some(1024)), 1024);
@@ -164,12 +145,17 @@ mod chat_window_tests {
         let cfg = Qwen35Config::qwen35_0_8b();
         let text = "a".repeat(9999) + "b";
         let base = tokenizer();
-        let limited = metal_chat_tokenizer(base.clone(), &cfg, None, 4096).tokenize(&text);
+        let limited = base
+            .clone()
+            .into_context_window(cfg.max_position_embeddings, None, 4096)
+            .tokenize(&text);
         assert_eq!(
             (limited.real_length, limited.pre_truncation_len),
             (4096, 10_000)
         );
-        let wide = metal_chat_tokenizer(base, &cfg, Some(16_384), 4096).tokenize(&text);
+        let wide = base
+            .into_context_window(cfg.max_position_embeddings, Some(16_384), 4096)
+            .tokenize(&text);
         assert_eq!(
             (wide.real_length, wide.pre_truncation_len),
             (10_000, 10_000)

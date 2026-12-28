@@ -6,7 +6,7 @@ use crate::serving_provider::LatticeOpenOptions;
 use crate::serving_provider::providers::qwen::vision::VisionRuntime;
 use crate::serving_runtime_contract::WorkerMetadata;
 use crate::serving_worker::AffineWorker;
-use lattice_inference::forward::metal_qwen35::{MetalQwen35State, metal_chat_tokenizer};
+use lattice_inference::forward::metal_qwen35::MetalQwen35State;
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::tokenizer::bpe::BpeTokenizer;
 use std::path::PathBuf;
@@ -25,9 +25,8 @@ pub(super) fn open(
         .map_err(|e| format!("tokenizer load failed ({}): {e}", tokenizer_path.display()))?;
     let cfg = Qwen35Config::from_model_dir(&model_dir)
         .map_err(|e| format!("config.json load failed: {e}"))?;
-    let tokenizer = Arc::new(metal_chat_tokenizer(
-        tokenizer,
-        &cfg,
+    let tokenizer = Arc::new(tokenizer.into_context_window(
+        cfg.max_position_embeddings,
         options.max_context,
         options.context_window,
     ));

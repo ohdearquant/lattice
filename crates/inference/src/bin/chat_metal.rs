@@ -393,9 +393,7 @@ fn parse_serve_request_line(
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use lattice_inference::GenerateConfig;
-    use lattice_inference::forward::metal_qwen35::{
-        ChatMessage, MetalQwen35State, metal_chat_tokenizer,
-    };
+    use lattice_inference::forward::metal_qwen35::{ChatMessage, MetalQwen35State};
     use lattice_inference::kv_cache::CrossTurnSlotId;
     use lattice_inference::model::qwen35::Qwen35Model;
     use lattice_inference::model::qwen35_config::{QWEN_CHAT_IM_END_TOKEN_ID, Qwen35Config};
@@ -492,8 +490,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tokenizer_dir.display()
         )
     })?;
-    let for_config =
-        |cfg: &Qwen35Config| metal_chat_tokenizer(base_tokenizer, cfg, max_context, 4096);
+    let for_config = |cfg: &Qwen35Config| {
+        base_tokenizer.into_context_window(cfg.max_position_embeddings, max_context, 4096)
+    };
     let tokenizer;
 
     // ── Load model ───────────────────────────────────────────────────────────

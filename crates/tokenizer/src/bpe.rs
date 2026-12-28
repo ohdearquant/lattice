@@ -533,6 +533,17 @@ impl BpeTokenizer {
         self.clone().into_limited(max_seq_len)
     }
 
+    /// Limit the tokenizer to the requested or default window, bounded by the model.
+    #[doc(hidden)]
+    pub fn into_context_window(
+        self,
+        model_limit: usize,
+        requested: Option<usize>,
+        default_window: usize,
+    ) -> Self {
+        self.into_limited(requested.unwrap_or(default_window).min(model_limit))
+    }
+
     pub(super) fn into_limited(mut self, max_seq_len: usize) -> Self {
         self.max_seq_len = max_seq_len;
         self
