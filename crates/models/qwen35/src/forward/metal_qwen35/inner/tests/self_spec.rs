@@ -53,7 +53,9 @@ fn self_spec_round_respects_room_and_returns_next_at_committed_boundary() {
             );
 
             let mut metrics = SpeculativeMetrics::self_spec();
-            let round = state.speculative_round(&mut metrics, 0, room, &|_| false);
+            let round = state
+                .speculative_round(&mut metrics, 0, room, &|_| false)
+                .unwrap();
             let SpeculativeMetrics::SelfSpec(metrics) = metrics else {
                 panic!("self-spec route required");
             };
@@ -148,7 +150,9 @@ fn self_spec_accepted_stop_restores_committed_kv_and_gdn_state() {
         );
 
         let mut metrics = SpeculativeMetrics::self_spec();
-        let round = state.speculative_round(&mut metrics, 0, 3, &|id| id == 2);
+        let round = state
+            .speculative_round(&mut metrics, 0, 3, &|id| id == 2)
+            .unwrap();
         let SpeculativeMetrics::SelfSpec(metrics) = metrics else {
             panic!("self-spec route required");
         };
@@ -220,7 +224,9 @@ fn decode_profile_splits_gdn_only_when_enabled() {
     assert!(cfg.num_active_linear_attention_layers() > 0);
     // Each dense layer has three mixer buffers and one MLP buffer, plus one head per step.
     let buffers = 4 * cfg.num_active_layers() + 1;
-    let step = state.forward_step_inner(2, 0, false, crate::forward::signpost::Scope::Decode);
+    let step = state
+        .forward_step_inner(2, 0, false, crate::forward::signpost::Scope::Decode)
+        .unwrap();
     let (count, parts, mixer) = step.decode_profile;
     if lattice_model_io::env_switch_enabled("LATTICE_DECODE_PROFILE") {
         assert_eq!(count, buffers);

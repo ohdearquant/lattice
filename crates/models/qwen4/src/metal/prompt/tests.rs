@@ -1,15 +1,17 @@
 //! Continue at the failed token, including on a real short read of the fourth table head.
 
 use lattice_metal_runtime::measurement::gpu_test_lock;
+use lattice_weights::q4_weights::Q4Block;
 use lattice_weights::{TensorSource, open_manifest_entry_once};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::super::tests::{device, load, read, reference, same};
+use super::super::tests::{device, load, read, reference, same, shipped};
 use super::*;
-use crate::cpu::{NgramFiles, metal_decoder::GeneratedTensors};
+use crate::cpu::NgramFiles;
+use crate::cpu::metal_decoder::{self, GeneratedTensors, Reference};
 use crate::{ModelPart, expected_tensors};
 
 fn table(root: &Path) -> (NgramRows, PathBuf, Vec<u8>, usize) {
@@ -228,6 +230,122 @@ fn the_last_block_switches_to_grouped_experts_at_eight_rows() {
     }
 }
 
+/// Prompts on GPUs with matrix units, whose products round their factors.
+#[test]
+fn rounded_products_stay_close_to_the_steps() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let steps = &reference().steps;
+    let inputs: Vec<_> = (0..1034)
+        .map(|i| StepInput::text(steps[i % steps.len()].0.token, i))
+        .collect();
+    for format in [HistoryFormat::F32, HistoryFormat::F16] {
+        let mut rounded = shipped(&device, reference(), format);
+        let products = rounded.kernels.products.as_ref();
+        if products.is_none_or(|products| products.half.is_none()) {
+            eprintln!("[METAL_TEST_SKIP] context=qwen4 reason=requires_apple10");
+            return;
+        }
+        let mut exact = load(&device, reference(), format);
+        // The first products of several vectors come at 24 tokens.
+        for prompt in [23, 24, 32, 33, 40, 64, 65, 130, 1024, 1033] {
+            let run = |decoder: &mut Decoder| {
+                let mut sequence = decoder.sequence(prompt + 1).unwrap();
+                let last = decoder.prefill(&mut sequence, &inputs[..prompt]).unwrap();
+                [last, decoder.step(&mut sequence, inputs[prompt]).unwrap()]
+            };
+            let (steps, expected) = (run(&mut rounded), run(&mut exact));
+            for (step, expected) in steps.iter().zip(&expected) {
+                let what = format!("{format:?}, a prompt of {prompt}");
+                let limit = if prompt < 24 { 0.0 } else { 2e-3 };
+                same(step, expected, limit, &what);
+                // Equal logits would mean that nothing was rounded.
+                assert_eq!(step.logits == expected.logits, prompt < 24, "{what}");
+            }
+        }
+    }
+}
+
+/// The reference with a block that half precision may not hold in each of the `large` tensors.
+fn with_large_weights(large: fn(&str) -> bool) -> Reference {
+    let mut reference = metal_decoder::reference();
+    for (name, tensor) in &mut reference.weights.q4 {
+        if large(name) {
+            // Zeros in steps of 4,096: the weights stay small.
+            tensor.blocks[0] = Q4Block {
+                scale: 0x6c00,
+                bias: 0,
+                packed: [0; 16],
+            };
+        }
+    }
+    reference
+}
+
+/// The logits after one prompt of each length, from the decoder as shipped and from FP32 products.
+fn last_steps(device: &Device, reference: &Reference, counts: &[usize]) -> [Vec<DecoderStep>; 2] {
+    let longest = *counts.iter().max().unwrap();
+    // Repeated passages would leave ties between the groups of the sparse attention.
+    let inputs: Vec<_> = (0..longest as u32)
+        .map(|i| StepInput::text((37 * i + i / 97) % 97, i as usize))
+        .collect();
+    [shipped, load].map(|load| {
+        let mut decoder = load(device, reference, HistoryFormat::F32);
+        let mut sequence = decoder.sequence(longest).unwrap();
+        let step = |&count: &usize| {
+            sequence.reset();
+            decoder.prefill(&mut sequence, &inputs[..count]).unwrap()
+        };
+        counts.iter().map(step).collect()
+    })
+}
+
+/// Matrices keep their FP32 products if a weight could lie beyond half precision.
+#[test]
+fn matrices_with_large_weights_are_not_rounded() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let reference = with_large_weights(|_| true);
+    let [steps, expected] = last_steps(&device, &reference, &[40, ROUNDED_ROWS]);
+    for (step, expected) in steps.iter().zip(&expected) {
+        same(step, expected, 0.0, "large weights");
+    }
+}
+
+#[test]
+fn the_room_for_rounded_inputs_covers_every_expert_product() {
+    let mut config = metal_decoder::reference().config.text;
+    for place in 0..3 {
+        let [hidden, routed, shared] = [0, 1, 2].map(|i| if i == place { 96 } else { 32 });
+        config.hidden_size = hidden;
+        config.moe.expert_width = routed;
+        config.moe.shared_width = shared;
+        assert_eq!(widest(&config), 96, "{hidden}, {routed}, {shared}");
+    }
+}
+
+#[test]
+fn only_long_prompts_round_the_factors_of_the_experts() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    // No other matrix can round.
+    let reference = with_large_weights(|name| !name.contains("expert"));
+    let decoder = shipped(&device, &reference, HistoryFormat::F32);
+    if !decoder.kernels.round() {
+        eprintln!("[METAL_TEST_SKIP] context=qwen4 reason=requires_apple10");
+        return;
+    }
+    // The last prompt finds the room that the one before it left.
+    let counts = [ROUNDED_ROWS - 1, ROUNDED_ROWS, ROUNDED_ROWS - 1];
+    let [steps, expected] = last_steps(&device, &reference, &counts);
+    for ((step, expected), count) in steps.iter().zip(&expected).zip(counts) {
+        let exact = count < ROUNDED_ROWS;
+        let what = format!("a prompt of {count}");
+        same(step, expected, if exact { 0.0 } else { 2e-3 }, &what);
+        assert_eq!(step.logits == expected.logits, exact, "{what}");
+    }
+}
+
 #[test]
 fn three_sequences_resume_independently_when_one_read_fails_and_another_starts_over() {
     let Some(device) = device() else { return };
@@ -367,6 +485,62 @@ fn a_failed_replacement_keeps_the_previous_position() {
             let fresh = d.prefill(&mut clean, &data[4..]).unwrap();
             same(&replay, &fresh, 0.0, "retry from the saved position");
             matching(&d, &seq, &clean);
+        }
+    }
+}
+
+#[test]
+fn the_prompt_reuses_one_current_rotation_table() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    if !device.supports_family(metal::MTLGPUFamily::Apple7) {
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "needs grouped prompts"
+        );
+        return;
+    }
+    let inputs = failures(72);
+    for format in [HistoryFormat::F32, HistoryFormat::F16] {
+        let mut decoder = load(&device, reference(), format);
+        let mut seq = decoder.sequence(inputs.len()).unwrap();
+        let mut start = 0;
+        let mut saved = None;
+        let mut capacity = 0;
+        for count in [7, 9, 1, 8, 17, 16, 7] {
+            let end = start + count;
+            let rows = &inputs[start..end];
+            decoder.prefill(&mut seq, rows).unwrap();
+            assert_eq!(seq.tokens(), end);
+            let rope = &decoder.config.rope;
+            let group = decoder.config.sparse_attention.group_size;
+            let first = (end - 1) / group * group;
+            let expected: Vec<_> = rope.turns(inputs[first].position).collect();
+            assert_eq!(seq.group_turns, expected, "open rotation");
+            if count >= MIN_ROWS {
+                let stage = decoder.prompt.as_ref().unwrap();
+                if count <= capacity {
+                    assert_eq!(saved, Some(stage.rotations.contents()), "table reuse");
+                }
+                capacity = capacity.max(count);
+                assert_eq!(stage.capacity, capacity);
+                saved = Some(stage.rotations.contents());
+                let expected: Vec<_> = rows
+                    .iter()
+                    .flat_map(|r| rope.turns(r.position))
+                    .flatten()
+                    .map(f32::to_bits)
+                    .collect();
+                let actual: Vec<_> = read(&stage.rotations, expected.len())
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                assert_eq!(actual, expected, "prompt rotation table");
+            } else if saved.is_none() {
+                assert!(decoder.prompt.is_none(), "no single step allocation");
+            }
+            println!("@@prompt {format:?} start={start} rows={count} capacity={capacity}");
+            start = end;
         }
     }
 }

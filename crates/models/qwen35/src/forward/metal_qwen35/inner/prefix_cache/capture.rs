@@ -131,9 +131,8 @@ impl Capture<'_> {
         }
     }
 
-    pub(in super::super) fn complete(&self, cmd: &CommandBufferRef) -> bool {
-        cmd.status() == MTLCommandBufferStatus::Completed
-            && self.next_layer.get() == Some(self.slot.layout.layers)
+    pub(in super::super) fn complete(&self) -> bool {
+        self.next_layer.get() == Some(self.slot.layout.layers)
     }
 }
 
@@ -355,8 +354,8 @@ impl MetalQwen35State {
             slot: &slot,
             next_layer: Cell::new(Some(0)),
         };
-        let result = objc::rc::autoreleasepool(|| {
-            self.forward_prefill_batched_chunk_with_cancel_dispatch(
+        let result = self.checked_commands(|state| {
+            state.forward_prefill_batched_chunk_with_cancel_dispatch(
                 ids,
                 start,
                 false,
@@ -365,7 +364,7 @@ impl MetalQwen35State {
                 &mut || false,
                 Some(&capture),
             )
-        });
+        })?;
         let Some(logits) = result else {
             self.reset_state();
             return Err(InferenceError::Inference(

@@ -86,14 +86,14 @@ impl GemmGroup {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
-struct Shape {
-    vectors: u32,
-    rows: u32,
-    columns: u32,
+pub(crate) struct Shape {
+    pub(crate) vectors: u32,
+    pub(crate) rows: u32,
+    pub(crate) columns: u32,
 }
 
 impl Shape {
-    fn new(sizes: [usize; 3]) -> Result<Self, InferenceError> {
+    pub(crate) fn new(sizes: [usize; 3]) -> Result<Self, InferenceError> {
         let error = || invalid(format!("unsupported grouped product {sizes:?}"));
         let [Ok(vectors), Ok(rows), Ok(columns)] = sizes.map(u32::try_from) else {
             return Err(error());
@@ -115,6 +115,23 @@ impl Shape {
             columns,
         })
     }
+}
+
+/// Refuse vectors or `bytes` bytes of weights outside their buffers, and an output that overlaps
+/// either factor.
+pub(crate) fn check_product(
+    shape: Shape,
+    weights: At<'_>,
+    bytes: u64,
+    input: At<'_>,
+    output: At<'_>,
+) -> Result<(), InferenceError> {
+    let count = |width: u32| Some((shape.vectors * width) as usize);
+    let read = input.check("grouped input", count(shape.columns), 4)?;
+    let written = output.check("grouped output", count(shape.rows), 4)?;
+    let stored = check_range("grouped weights", weights.buffer, weights.offset, bytes)?;
+    check_apart("grouped input and output", read, written)?;
+    check_apart("grouped weights and output", stored, written)
 }
 
 pub(crate) struct Plan {
@@ -164,12 +181,7 @@ impl Products {
         output: At<'_>,
     ) -> Result<(), InferenceError> {
         let shape = plan.shape;
-        let count = |width: u32| Some((shape.vectors * width) as usize);
-        let read = input.check("grouped input", count(shape.columns), 4)?;
-        let written = output.check("grouped output", count(shape.rows), 4)?;
-        let stored = check_range("grouped weights", weights.buffer, weights.offset, bytes)?;
-        check_apart("grouped input and output", read, written)?;
-        check_apart("grouped weights and output", stored, written)?;
+        check_product(shape, weights, bytes, input, output)?;
 
         enc.set_compute_pipeline_state(if plan.tile == 8 {
             &self.short

@@ -1629,8 +1629,8 @@ fn mtp_draft_logit_equivalence_with_quarot_counter_rotation() {
     reference_state.session.last_pre_final_hidden = h_original;
     rotated_state.session.last_pre_final_hidden = h_rotated;
 
-    let reference = reference_state.mtp_forward_one(42_u32, 0_usize);
-    let rotated = rotated_state.mtp_forward_one(42_u32, 0_usize);
+    let reference = reference_state.mtp_forward_one(42_u32, 0_usize).unwrap();
+    let rotated = rotated_state.mtp_forward_one(42_u32, 0_usize).unwrap();
 
     assert_eq!(reference.logits.len(), cfg.vocab_size);
     assert_eq!(rotated.logits.len(), cfg.vocab_size);

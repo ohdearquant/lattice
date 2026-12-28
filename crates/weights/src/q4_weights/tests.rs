@@ -1768,12 +1768,10 @@ fn test_quantize_block_rejects_inf_input() {
 // (the pre-fix behavior) would accept a same-size tampered/stale merged
 // file. `test_merged_qkvz_cache_rejects_same_size_corrupted_payload` and
 // `test_merged_qkvz_cache_rejects_same_size_stale_source` are the
-// discriminating tests: reverting the fingerprint comparison back to a
+// discriminating tests: reverting the payload comparison back to a
 // bare `metadata.len() == expected_size` check makes both pass
 // incorrectly (`is_valid` would wrongly return `true`), so they fail
-// under the reverted code. Verified manually per the task's mutation-test
-// protocol — see the session report for the reverse-apply/touch/restore
-// proof.
+// under the reverted code.
 // -----------------------------------------------------------------------
 
 /// Write a minimal valid 2-D `.q4` source file (`shape = [rows, cols]`,
@@ -1926,8 +1924,8 @@ fn test_write_merged_qkvz_then_cache_is_valid() {
 #[test]
 fn test_write_merged_qkvz_rejects_oversized_source_payload() {
     // A source file whose payload exceeds MAX_Q4_MERGE_PAYLOAD_LEN must
-    // fail closed BEFORE any payload allocation — the rebuild path uses
-    // the same bounded reader as the validator. `set_len` produces a
+    // fail closed BEFORE any payload byte is copied — the rebuild path
+    // opens its sources the same way as the validator. `set_len` produces a
     // sparse file, so this asserts the cap without 2 GiB of disk I/O.
     let (qkv_p, z_p, merged_p) = merge_test_paths("oversized_source");
     write_test_q4_source(&qkv_p, 4, 8, 1.0);
@@ -2033,7 +2031,9 @@ fn test_write_merged_qkvz_accepts_unaligned_z_after_aligned_qkv() {
         &qkv_p,
         &z_p
     ));
-    let (hdr, _) = read_q4_payload_bounded(&merged_p, MAX_Q4_MERGE_PAYLOAD_LEN).unwrap();
+    let hdr = Q4PayloadStream::open(&merged_p, MAX_Q4_MERGE_PAYLOAD_LEN)
+        .unwrap()
+        .header;
     assert_eq!(hdr.shape, vec![5, 40]);
     assert_eq!(hdr.original_len, 200);
 
@@ -2222,35 +2222,56 @@ fn test_merged_qkvz_cache_rejects_same_size_stale_source() {
 }
 
 #[test]
-fn q4_fingerprint_matches_sha2_0_10_and_the_fips_180_2_vector() {
-    use sha2::{Digest, Sha256};
-    assert_eq!(
-        q4_sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
-    for len in [0usize, 1, 55, 56, 63, 64, 65, 1_048_579] {
-        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
-        assert_eq!(
-            q4_sha256_hex(&bytes),
-            format!("{:x}", Sha256::digest(&bytes)),
-            "length {len}"
-        );
-    }
-}
-
-#[test]
-fn test_merged_qkvz_source_fingerprint_matches_file_fingerprint_after_write() {
-    let (qkv_p, z_p, merged_p) = merge_test_paths("fingerprint");
-    write_test_q4_source(&qkv_p, 4, 8, 2.0);
-    write_test_q4_source(&z_p, 4, 8, 6.0);
+fn merged_qkvz_payload_is_written_and_checked_across_buffer_boundaries() {
+    // Neither payload is a whole number of compare buffers, so the check has
+    // to carry a short last read into the next source.
+    let (qkv_p, z_p, merged_p) = merge_test_paths("buffer_boundaries");
+    write_test_q4_source(&qkv_p, 64, 4096, 1.0);
+    write_test_q4_source(&z_p, 32, 4096, 5.0);
     write_merged_qkvz(&qkv_p, &z_p, &merged_p).unwrap();
 
-    let source_fp = merged_qkvz_source_fingerprint(&qkv_p, &z_p).unwrap();
-    let file_fp = merged_qkvz_file_fingerprint(&merged_p).unwrap();
-    assert_eq!(
-        source_fp, file_fp,
-        "a freshly written merged file's payload fingerprint must equal its sources' fingerprint"
-    );
+    let payload_offset = |bytes: &[u8]| {
+        let header = read_q4_header(&mut std::io::Cursor::new(bytes)).unwrap();
+        usize::try_from(header.payload_offset).unwrap()
+    };
+    let qkv = std::fs::read(&qkv_p).unwrap();
+    let z = std::fs::read(&z_p).unwrap();
+    let merged = std::fs::read(&merged_p).unwrap();
+    let qkv_payload = &qkv[payload_offset(&qkv)..];
+    let z_payload = &z[payload_offset(&z)..];
+    let qkv_start = payload_offset(&merged);
+    assert!(qkv_payload.len() > 2 * Q4_MERGE_COMPARE_BUFFER_LEN);
+    assert!(z_payload.len() > Q4_MERGE_COMPARE_BUFFER_LEN);
+    assert_ne!(qkv_payload.len() % Q4_MERGE_COMPARE_BUFFER_LEN, 0);
+    assert_ne!(z_payload.len() % Q4_MERGE_COMPARE_BUFFER_LEN, 0);
+    assert_eq!(merged[qkv_start..], [qkv_payload, z_payload].concat());
+
+    let expected_size = merged_qkvz_expected_size(qkv.len() as u64, z.len() as u64).unwrap();
+    let is_valid = || merged_qkvz_cache_is_valid(&merged_p, expected_size, &qkv_p, &z_p);
+    assert!(is_valid());
+
+    let z_start = qkv_start + qkv_payload.len();
+    for position in [
+        qkv_start,
+        qkv_start + Q4_MERGE_COMPARE_BUFFER_LEN - 1,
+        qkv_start + Q4_MERGE_COMPARE_BUFFER_LEN,
+        z_start - 1,
+        z_start,
+        z_start + Q4_MERGE_COMPARE_BUFFER_LEN,
+        merged.len() - 1,
+    ] {
+        let mut changed = merged.clone();
+        changed[position] ^= 1;
+        std::fs::write(&merged_p, &changed).unwrap();
+        assert!(!is_valid(), "changed byte {position} was accepted");
+    }
+    std::fs::write(&merged_p, &merged).unwrap();
+    assert!(is_valid());
+
+    // The same sizes with the two sources' bytes in the other order.
+    let swapped = [&merged[..qkv_start], z_payload, qkv_payload].concat();
+    std::fs::write(&merged_p, swapped).unwrap();
+    assert!(!is_valid());
 
     std::fs::remove_dir_all(merged_p.parent().unwrap()).ok();
 }

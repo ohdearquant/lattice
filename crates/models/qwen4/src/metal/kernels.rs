@@ -5,6 +5,7 @@ use lattice_metal_runtime::attention::{ChosenAttention, HistoryFormat};
 use lattice_metal_runtime::conv::ConvKernel;
 use lattice_metal_runtime::dense::{GemmBf16, GemvDense};
 use lattice_metal_runtime::experts::{ExpertKernels, GroupedExperts};
+use lattice_metal_runtime::half::HalfGemmQ4;
 use lattice_metal_runtime::norm::GroupNormKernel;
 use lattice_metal_runtime::q4::{GemmQ4, GemvQ4};
 use lattice_metal_runtime::{
@@ -16,19 +17,13 @@ use metal::{
 };
 
 use super::invalid;
+use crate::config::LinearAttentionConfig;
 
 fn runtime(message: String) -> InferenceError {
     InferenceError::Inference(message)
 }
 
-// Keep the private array extent and the grid in agreement.
-macro_rules! columns {
-    ($n:literal) => {
-        const COLUMNS: u32 = $n;
-        const SCAN: &str = concat!("#define QWEN4_COLUMNS ", stringify!($n), "u\n");
-    };
-}
-columns!(4);
+const COLUMNS: usize = 4;
 
 const SOURCE: &str = concat_msl!(
     msl::GEMV_Q4,
@@ -37,7 +32,6 @@ const SOURCE: &str = concat_msl!(
     msl::GEMV_DENSE,
     msl::CAUSAL_CONV,
     msl::GROUP_NORM,
-    SCAN,
     include_str!("../../shaders/decoder.metal"),
 );
 
@@ -45,14 +39,13 @@ const GROUPED: &str = concat_msl!(SOURCE, msl::GEMM, msl::GROUPED_EXPERTS);
 
 pub(super) struct Products {
     pub(super) q4: GemmQ4,
+    /// Takes the place of `q4` where the GPU has matrix units.
+    pub(super) half: Option<HalfGemmQ4>,
     pub(super) dense: GemmBf16,
     pub(super) experts: GroupedExperts,
 }
 
-/// Threads that share one head of the linear attention.
-const LINEAR_THREADS: u64 = 4 * SIMD_LANES;
-
-/// The largest head of the linear attention, as the shader has room for it.
+/// Largest supported head of the linear attention.
 pub(super) const MAX_LINEAR_WIDTH: usize = 256;
 
 /// Rows of values, as the shader counts them.
@@ -67,10 +60,6 @@ pub(super) struct Rows {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::NoUninit)]
 pub(super) struct LinearParams {
-    pub(super) key_width: u32,
-    pub(super) value_width: u32,
-    pub(super) key_heads: u32,
-    pub(super) value_heads: u32,
     pub(super) epsilon: f32,
     pub(super) silu_gate: u32,
     pub(super) count: u32,
@@ -88,6 +77,7 @@ pub(super) struct Kernels {
     copy: ComputePipelineState,
     prepare: ComputePipelineState,
     scan: ComputePipelineState,
+    scan_grid: MTLSize,
     finish: ComputePipelineState,
     silu_mean: ComputePipelineState,
     mix: ComputePipelineState,
@@ -95,21 +85,42 @@ pub(super) struct Kernels {
     head_gate: ComputePipelineState,
     ngram_gate: ComputePipelineState,
     ngram_add: ComputePipelineState,
-    linear_attention: ComputePipelineState,
 }
 
 impl Kernels {
-    pub(super) fn new(device: &Device, format: HistoryFormat) -> Result<Self, InferenceError> {
+    pub(super) fn new(
+        device: &Device,
+        format: HistoryFormat,
+        shape: &LinearAttentionConfig,
+    ) -> Result<Self, InferenceError> {
         let grouped = device.supports_family(MTLGPUFamily::Apple7);
-        let library = &compile_library(device, if grouped { GROUPED } else { SOURCE }, runtime)?;
+        let body = if grouped { GROUPED } else { SOURCE };
+        let (kw, vw) = (shape.key_head_dim, shape.value_head_dim);
+        let (keys, values) = (shape.num_key_heads, shape.num_value_heads);
+        let columns = COLUMNS.min(vw);
+        let source = format!(
+            "#define QWEN4_COLUMNS {columns}u\n\
+             #define QWEN4_LANES {SIMD_LANES}u\n\
+             #define QWEN4_KEY_WIDTH {kw}u\n\
+             #define QWEN4_VALUE_WIDTH {vw}u\n\
+             #define QWEN4_KEY_HEADS {keys}u\n\
+             #define QWEN4_VALUE_HEADS {values}u\n{body}"
+        );
+        let library = &compile_library(device, &source, runtime)?;
         let linear = |name| simd_pipeline(device, library, name, SIMD_LANES, runtime);
         let element = |name: &str| make_pipeline(device, library, name, ELEMENT_THREADS, runtime);
         Ok(Self {
             products: if grouped {
+                let half = HalfGemmQ4::new(device, runtime)?;
+                let experts = GroupedExperts::new(device, library, runtime)?;
                 Some(Products {
                     q4: GemmQ4::new(device, library, runtime)?,
                     dense: GemmBf16::new(device, library, runtime)?,
-                    experts: GroupedExperts::new(device, library, runtime)?,
+                    experts: match &half {
+                        Some(half) => experts.with_half(half),
+                        None => experts,
+                    },
+                    half,
                 })
             } else {
                 None
@@ -117,6 +128,7 @@ impl Kernels {
             copy: element("attention_store_f32")?,
             prepare: linear("qwen4_linear_prepare")?,
             scan: linear("qwen4_linear_scan")?,
+            scan_grid: MTLSize::new(vw.div_ceil(columns) as u64, values as u64, 1),
             finish: linear("qwen4_linear_finish")?,
             q4: GemvQ4::new(device, library, runtime)?,
             dense: GemvDense::new(device, library, runtime)?,
@@ -130,14 +142,13 @@ impl Kernels {
             head_gate: element("qwen4_head_gate")?,
             ngram_gate: simd_pipeline(device, library, "qwen4_ngram_gate", SIMD_LANES, runtime)?,
             ngram_add: element("qwen4_ngram_add")?,
-            linear_attention: simd_pipeline(
-                device,
-                library,
-                "qwen4_linear_attention",
-                LINEAR_THREADS,
-                runtime,
-            )?,
         })
+    }
+
+    /// Whether prompts round the factors of their 4-bit products to half precision.
+    pub(super) fn round(&self) -> bool {
+        let products = self.products.as_ref();
+        products.is_some_and(|products| products.half.is_some())
     }
 
     pub(super) fn copy(
@@ -239,32 +250,23 @@ impl Kernels {
         self.scan.max_total_threads_per_threadgroup()
     }
 
-    /// The grouped preparation consumes qkv, alpha and beta in place.
+    /// Preparation consumes qkv, alpha and beta in place, even for a single token.
     pub(super) fn linear_attention(
         &self,
         enc: &ComputeCommandEncoderRef,
         buffers: [&Buffer; 9],
         params: &LinearParams,
     ) {
-        if params.count > 1 {
-            let [qkv, z, a, b, rate, bias, scale, memory, out] = buffers;
-            let heads = u64::from(params.value_heads);
-            let grid = MTLSize::new(heads, u64::from(params.count), 1);
-            let simd = MTLSize::new(SIMD_LANES, 1, 1);
-            arguments(enc, &self.prepare, &[qkv, a, b, rate, bias], params);
-            enc.dispatch_thread_groups(grid, simd);
-            arguments(enc, &self.scan, &[qkv, a, b, memory, out], params);
-            let tiles = u64::from(params.value_width.div_ceil(COLUMNS));
-            enc.dispatch_thread_groups(MTLSize::new(tiles, heads, 1), simd);
-            arguments(enc, &self.finish, &[out, z, scale], params);
-            enc.dispatch_thread_groups(grid, simd);
-            return;
-        }
-        arguments(enc, &self.linear_attention, &buffers, params);
-        enc.dispatch_thread_groups(
-            MTLSize::new(u64::from(params.value_heads), 1, 1),
-            MTLSize::new(LINEAR_THREADS, 1, 1),
-        );
+        let [qkv, z, a, b, rate, bias, scale, memory, out] = buffers;
+        let heads = self.scan_grid.height;
+        let grid = MTLSize::new(heads, u64::from(params.count), 1);
+        let simd = MTLSize::new(SIMD_LANES, 1, 1);
+        buffers_only(enc, &self.prepare, &[qkv, a, b, rate, bias]);
+        enc.dispatch_thread_groups(grid, simd);
+        arguments(enc, &self.scan, &[qkv, a, b, memory, out], params);
+        enc.dispatch_thread_groups(self.scan_grid, simd);
+        arguments(enc, &self.finish, &[out, z, scale], params);
+        enc.dispatch_thread_groups(grid, simd);
     }
 }
 
@@ -275,9 +277,17 @@ fn arguments<T: bytemuck::NoUninit>(
     buffers: &[&Buffer],
     params: &T,
 ) {
+    buffers_only(enc, pipeline, buffers);
+    scalar(enc, buffers.len() as u64, params);
+}
+
+fn buffers_only(
+    enc: &ComputeCommandEncoderRef,
+    pipeline: &ComputePipelineState,
+    buffers: &[&Buffer],
+) {
     enc.set_compute_pipeline_state(pipeline);
     for (index, buffer) in (0..).zip(buffers) {
         bind(enc, index, buffer);
     }
-    scalar(enc, buffers.len() as u64, params);
 }

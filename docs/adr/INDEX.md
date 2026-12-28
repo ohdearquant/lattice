@@ -148,6 +148,21 @@ Global ADR index for the Lattice project. Numbered sequentially, grouped by crat
 | [118](ADR-118-prompt-fork-checkpoints.md)                     | Owned prompt checkpoints for repeated requests over one document                                             | Proposed (2026-12-20) | ADR-047, ADR-062, ADR-071, ADR-073, ADR-102                                    |
 | [122](ADR-122-mapped-bf16-weights.md)                         | Read-only BF16 weights for dense CPU inference                                                               | Proposed (2026-12-23) | ADR-107                                                                        |
 | [123](ADR-123-qwen4-moe-metal.md)                             | Running Qwen4-35B-A3B on Metal                                                                               | Proposed (2026-12-26) | ADR-053, ADR-072, ADR-073, ADR-075, ADR-081, ADR-103                           |
+| [124](ADR-124-shared-metal-parts.md)                          | Shared Metal parts for five model families                                                                   | Proposed (2026-12-26) | ADR-052, ADR-053, ADR-081, ADR-102, ADR-103, ADR-106, ADR-123                  |
+| [125](ADR-125-nemotron-h-metal.md)                            | Running Nemotron-Labs-Cascade-3-30B-A3B on Metal                                                             | Proposed (2026-12-26) | ADR-052, ADR-103, ADR-118, ADR-124                                             |
+| [126](ADR-126-muse-glimmer-metal.md)                          | Running Muse-Glimmer-1.5-30B on Metal                                                                        | Proposed (2026-12-26) | ADR-081, ADR-103, ADR-124                                                      |
+
+### Model families on Metal
+
+The parts these families share are decided in ADR-124. The order is the order of work.
+
+| Order | Family                          | Record        | Metal state                    |
+| ----- | ------------------------------- | ------------- | ------------------------------ |
+| 1     | Qwen4-35B-A3B                   | ADR-123       | in progress                    |
+| 2     | Inkling-2-Mini                  | ADR-106       | planned; text runs on the CPU  |
+| 3     | Nemotron-Labs-Cascade-3-30B-A3B | ADR-125       | planned                        |
+| 4     | Muse-Glimmer-1.5-30B            | ADR-126       | planned                        |
+| 5     | DeepSeek-V4.1-Flash             | to be written | planned; needs experts on disk |
 
 ## pretraining (ADR-108 to ADR-117)
 

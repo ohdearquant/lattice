@@ -2,6 +2,8 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::dense::{DenseFormat, DenseMatrix};
+use lattice_metal_runtime::experts::{ExpertBank, SlotMatrices};
+use lattice_metal_runtime::half::HalfGemmQ4;
 use lattice_metal_runtime::norm::GroupNorm;
 use lattice_metal_runtime::q4::Q4Matrix;
 use lattice_metal_runtime::{At, GemmGroup};
@@ -40,7 +42,11 @@ pub trait MetalWeights {
 }
 
 enum Matrix {
-    Q4(Q4Matrix),
+    Q4 {
+        blocks: Q4Matrix,
+        /// Whether the products of the decoder may round the weights to half precision.
+        half: bool,
+    },
     Bf16(DenseMatrix),
 }
 
@@ -62,9 +68,14 @@ impl Projection {
         if let Some(group) = GemmGroup::standalone(self.rows, pass.count)?
             && let Some(products) = &k.products
         {
-            return match &self.matrix {
-                Matrix::Q4(m) => products.q4.encode(enc, m, input, to, group),
-                Matrix::Bf16(m) => products.dense.encode(enc, m, input, to, group),
+            return match (&self.matrix, &products.half, &pass.streams.rounded) {
+                (Matrix::Q4 { blocks, half: true }, Some(half), Some(rounded)) => {
+                    half.encode(enc, blocks, input, to, pass.count, rounded)
+                }
+                (Matrix::Q4 { blocks, .. }, ..) => {
+                    products.q4.encode(enc, blocks, input, to, group)
+                }
+                (Matrix::Bf16(m), ..) => products.dense.encode(enc, m, input, to, group),
             };
         }
         for i in 0..pass.count {
@@ -77,7 +88,7 @@ impl Projection {
                 ..to
             };
             match &self.matrix {
-                Matrix::Q4(m) => k.q4.encode(enc, m, x, y)?,
+                Matrix::Q4 { blocks, .. } => k.q4.encode(enc, blocks, x, y)?,
                 Matrix::Bf16(m) => k.dense.encode(enc, m, x, y)?,
             }
         }
@@ -89,6 +100,8 @@ pub(super) struct Loader<'a> {
     pub(super) device: &'a Device,
     pub(super) source: &'a mut dyn MetalWeights,
     pub(super) epsilon: f32,
+    /// Whether the decoder has the kernels that round weights to half precision.
+    pub(super) half: bool,
 }
 
 impl<'a> Loader<'a> {
@@ -96,11 +109,13 @@ impl<'a> Loader<'a> {
         device: &'a Device,
         config: &Qwen4TextConfig,
         source: &'a mut dyn MetalWeights,
+        half: bool,
     ) -> Self {
         Self {
             device,
             source,
             epsilon: config.rms_norm_eps as f32,
+            half,
         }
     }
 
@@ -111,12 +126,29 @@ impl<'a> Loader<'a> {
         columns: usize,
     ) -> Result<Projection, InferenceError> {
         let (buffer, offset) = self.source.q4(name, &[rows, columns])?;
-        let matrix = Matrix::Q4(Q4Matrix::new(&buffer, offset, rows, columns)?);
+        let blocks = Q4Matrix::new(&buffer, offset, rows, columns)?;
+        // SAFETY: a source hands out buffers that nothing writes any more.
+        let half = self.half && unsafe { HalfGemmQ4::fits(&blocks) }?;
         Ok(Projection {
-            matrix,
+            matrix: Matrix::Q4 { blocks, half },
             rows,
             columns,
         })
+    }
+
+    /// The gate, up and down matrices of `slots` experts.
+    pub(super) fn bank(
+        &self,
+        shape: [usize; 2],
+        slots: usize,
+        [gate, up, down]: [SlotMatrices; 3],
+    ) -> Result<ExpertBank, InferenceError> {
+        let mut bank = ExpertBank::new(shape, slots, gate, up, down)?;
+        if self.half {
+            // SAFETY: as for the blocks of a projection.
+            unsafe { bank.round_weights() }?;
+        }
+        Ok(bank)
     }
 
     pub(super) fn dense(

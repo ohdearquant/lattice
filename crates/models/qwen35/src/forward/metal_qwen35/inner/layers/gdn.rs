@@ -15,7 +15,7 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         prof: &mut StepProfile,
         profiling: bool,
-    ) -> usize {
+    ) -> CommandResult<usize> {
         self.encode_gdn_layer_split(
             enc,
             compact_idx,
@@ -24,9 +24,9 @@ impl MetalQwen35State {
             cfg,
             prof,
             profiling,
-            std::convert::identity,
+            |_, enc| Ok(enc),
         )
-        .1
+        .map(|(_, dispatches)| dispatches)
     }
 
     /// Only the decode profile replaces the encoder at the two projection boundaries.
@@ -39,8 +39,11 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         prof: &mut StepProfile,
         profiling: bool,
-        mut split: impl FnMut(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
-    ) -> (&'a ComputeCommandEncoderRef, usize) {
+        mut split: impl FnMut(
+            &Commands,
+            &'a ComputeCommandEncoderRef,
+        ) -> CommandResult<&'a ComputeCommandEncoderRef>,
+    ) -> CommandResult<(&'a ComputeCommandEncoderRef, usize)> {
         let hidden = cfg.hidden_size;
         let (
             w_in_proj_qkvz,
@@ -128,7 +131,7 @@ impl MetalQwen35State {
             "in_proj_z",
         );
         // in_proj_b and in_proj_a: rejected at load time (consumed inside fused kernels).
-        enc = split(enc);
+        enc = split(&self.session.commands, enc)?;
 
         // Conv1d + SiLU (GPU)
         // SAFETY: Encoder commands reference live Metal buffers owned by
@@ -291,7 +294,7 @@ impl MetalQwen35State {
         if let Some(t0) = gdn_t0 {
             prof.gdn_recurrence_ns += t0.elapsed().as_nanos();
         }
-        enc = split(enc);
+        enc = split(&self.session.commands, enc)?;
 
         // Output projection — reads norm output from Z portion of fused buffer.
         // SAFETY: w_out_proj and gdn_qkvz are live for this command buffer;
@@ -326,6 +329,6 @@ impl MetalQwen35State {
             "out_proj",
         );
 
-        (enc, 1) // one GDN recurrence per layer
+        Ok((enc, 1)) // one GDN recurrence per layer
     }
 }

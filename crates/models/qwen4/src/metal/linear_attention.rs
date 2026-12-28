@@ -8,7 +8,7 @@ use metal::{Buffer, Device};
 use super::Pass;
 use super::kernels::LinearParams;
 use super::weights::{Loader, Projection};
-use crate::config::{OutputGate, Qwen4TextConfig};
+use crate::config::{LinearAttentionConfig, OutputGate, Qwen4TextConfig};
 
 /// What a sequence keeps for one layer.
 pub(super) struct LinearState {
@@ -35,6 +35,8 @@ pub(super) struct LinearAttention {
     filter: CausalConv,
     scale: Buffer,
     output: Projection,
+    #[cfg(test)]
+    pub(super) poison_inputs: Option<(Buffer, [Buffer; 3])>,
 }
 
 impl LinearAttention {
@@ -49,11 +51,9 @@ impl LinearAttention {
         let name = |tensor: &str| format!("{prefix}.{tensor}");
         let filter = loader.f32(&name("conv1d.weight"), &[projected, 1, linear.conv_kernel])?;
         Ok(Self {
+            #[cfg(test)]
+            poison_inputs: None,
             params: LinearParams {
-                key_width: linear.key_head_dim as u32,
-                value_width: linear.value_head_dim as u32,
-                key_heads: linear.num_key_heads as u32,
-                value_heads: heads as u32,
                 epsilon: loader.epsilon,
                 count: 1,
                 silu_gate: u32::from(linear.output_gate == OutputGate::Silu),
@@ -78,9 +78,16 @@ impl LinearAttention {
         })
     }
 
-    pub(super) fn state(&self, device: &Device) -> Result<LinearState, InferenceError> {
-        let p = &self.params;
-        let memory = [p.value_heads, p.value_width, p.key_width].map(|size| size as usize);
+    pub(super) fn state(
+        &self,
+        device: &Device,
+        linear: &LinearAttentionConfig,
+    ) -> Result<LinearState, InferenceError> {
+        let memory = [
+            linear.num_value_heads,
+            linear.value_head_dim,
+            linear.key_head_dim,
+        ];
         Ok(LinearState {
             memory: floats(device, "linear attention memory", &memory)?,
             filter: floats(device, "kept projections", &[self.filter.kept_values()])?,
@@ -129,6 +136,17 @@ impl LinearAttention {
                 ..self.params
             },
         );
+        #[cfg(test)]
+        if let Some((poison, seen)) = &self.poison_inputs {
+            for (input, saved) in [filtered, &streams.alpha, &streams.beta]
+                .into_iter()
+                .zip(seen)
+            {
+                let len = (input.length() / 4) as usize;
+                kernels.copy(enc, poison.into(), input.into(), len)?;
+                kernels.copy(enc, input.into(), saved.into(), len)?;
+            }
+        }
         if !history_only {
             self.output.encode(pass, heads, &streams.output)?;
         }

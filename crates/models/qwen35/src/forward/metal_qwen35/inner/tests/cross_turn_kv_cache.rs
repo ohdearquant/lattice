@@ -235,14 +235,7 @@ fn cross_turn_cache_chat_completion_matches_full_reprefill() {
 /// fresh state. If checkpoint replay ever perturbs a single sampled
 /// token, this test goes red.
 ///
-/// Mutation sensitivity: reverting the #590 restore arm to its old
-/// fail-closed error makes the edited turn error out (the plan
-/// selects `ReplayFromCheckpoint`, which the old arm rejected);
-/// reverting the ring carry in `save_cross_turn_prefix` leaves the
-/// plan at `FullRefill` and the mode assertion fails; disabling the
-/// carry-time `checkpoint_survives_save` pruning lets the stale
-/// turn-2 boundary survive the edit and the turn-5 probe's
-/// `checkpoint_len == l1_len` assertion fails.
+/// A stale deeper boundary would select the wrong replay point on turn five.
 #[test]
 fn cross_turn_replay_from_checkpoint_matches_full_reprefill() {
     let Some(_) = metal::Device::system_default() else {
@@ -621,5 +614,208 @@ fn cross_turn_thinking_off_continuation_replays_from_the_turn_start() {
 
         previous_turn_start = Some(turn_start);
         history.push(("assistant", cached_out.output.text.clone()));
+    }
+}
+
+#[test]
+fn cross_turn_replaying_identical_ids_discards_overwritten_boundaries() {
+    let _guard = gpu_test_lock();
+    if metal::Device::system_default().is_none() {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    }
+    let (cfg, weights) = tiny_hybrid_fixture();
+    let mut state = MetalQwen35State::new(&weights, &cfg, 32).unwrap();
+    let metadata = state.cross_turn_metadata(&single_char_vocab_tokenizer());
+    let slot = lattice_compute::kv_cache::CrossTurnSlotId::DEFAULT;
+    let ids: Vec<u32> = (1..=11).collect();
+    for end in (2..=10).step_by(2) {
+        let plan = state.plan_cross_turn_reuse(slot, &metadata, &ids[..end]);
+        let retained = state.restore_cross_turn_prefix(slot, &plan).unwrap();
+        let start = plan.suffix_start;
+        state
+            .forward_prefill_from(&ids[start..end], start, false)
+            .unwrap();
+        state
+            .save_cross_turn_prefix(slot, metadata.clone(), ids[..end].to_vec(), retained, None)
+            .unwrap();
+    }
+    let boundaries = |s: &MetalQwen35State| {
+        s.cross_turn_prefix_cache
+            .get(slot)
+            .unwrap()
+            .checkpoints
+            .iter()
+            .map(|cp| cp.len)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(boundaries(&state), [4, 6, 8]);
+
+    // The prompt ends on 8, so the last two prompt rows are replayed.
+    // Tokens 9 and 10 now come from decode instead of a batched prefill.
+    let plan = state.plan_cross_turn_reuse(slot, &metadata, &ids[..8]);
+    assert_eq!(plan.reusable_len, 6);
+    let retained = state.restore_cross_turn_prefix(slot, &plan).unwrap();
+    state.forward_prefill_from(&ids[6..8], 6, false).unwrap();
+    for (pos, &token) in ids.iter().enumerate().skip(8) {
+        state.try_forward_step(token, pos).unwrap();
+    }
+    state
+        .save_cross_turn_prefix(slot, metadata.clone(), ids, retained, None)
+        .unwrap();
+    assert_eq!(boundaries(&state), [4, 6]);
+    let plan = state.plan_cross_turn_reuse(slot, &metadata, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+    assert_eq!(plan.reusable_len, 6);
+}
+
+#[test]
+fn cross_turn_and_owned_restores_preserve_two_steps_bit_for_bit() {
+    use lattice_compute::kv_cache::{CrossTurnSlotId, PrefixReuseMode};
+
+    let _guard = gpu_test_lock();
+    if !prefix_cache_disposition::metal_device_present() {
+        return;
+    }
+    let (cfg, weights) = prefix_cache_route::patterned_model();
+    let request: Vec<u32> = (1..=21).collect();
+    let prefix = &request[..19];
+    let other: Vec<u32> = (4..=22).rev().collect();
+    let layers = cfg.num_full_attention_layers();
+    let recurrent = 2 * cfg.num_linear_attention_layers();
+    assert_eq!((layers, recurrent), (1, 6));
+    let width = cfg.num_key_value_heads * cfg.head_dim;
+    for kv_f16 in [false, true] {
+        let fresh = || {
+            let mut state = MetalQwen35State::new(&weights, &cfg, 32).unwrap();
+            state.session.kv_cache =
+                MetalKvCache::new(&state.engine.device, layers, width, 32, kv_f16);
+            state.use_kv_f16 = kv_f16;
+            state
+        };
+        let row_bytes = width * if kv_f16 { 2 } else { 4 };
+        let payload = |s: &MetalQwen35State, rows: usize| {
+            assert_eq!(s.session.position(), rows, "checkpoint cursor");
+            let kv = &s.session.kv_cache;
+            let mut data = snapshot_gdn_bytes(s);
+            assert_eq!(data.len(), recurrent);
+            for buf in kv.k_bufs.iter().chain(&kv.v_bufs) {
+                assert_eq!(buf.length() as usize, 32 * row_bytes);
+                data.push(snapshot_initialized_bytes(buf, rows * row_bytes));
+            }
+            assert_eq!(data.len(), recurrent + 2 * layers);
+            data
+        };
+        // The same two single-row dispatches in both arms keep accumulation order fixed.
+        let advance = |s: &mut MetalQwen35State, pos: usize| {
+            let logits = s.try_forward_step(request[pos], pos).unwrap();
+            assert_eq!(logits.len(), cfg.vocab_size);
+            assert!(logits.iter().all(|x| x.is_finite()));
+            assert!(logits.iter().any(|&x| x != 0.0));
+            (
+                logits.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                payload(s, pos + 1),
+            )
+        };
+        let n = prefix.len();
+        let mut state = fresh();
+        state.try_forward_prefill(prefix).unwrap();
+        let expected = payload(&state, n);
+        let steps = [n, n + 1].map(|pos| advance(&mut state, pos));
+        assert_ne!(steps[0].0, steps[1].0);
+        drop(state);
+        let compare = |s: &mut MetalQwen35State, route: &str| {
+            for (i, (saved, live)) in expected.iter().zip(payload(s, n)).enumerate() {
+                assert!(
+                    saved.as_slice() == live.as_slice(),
+                    "{route} buffer {i} kv_f16={kv_f16}"
+                );
+            }
+            for (pos, (want, after)) in [n, n + 1].into_iter().zip(&steps) {
+                let (got, live) = advance(s, pos);
+                assert_eq!(&got, want, "{route} logits pos={pos} kv_f16={kv_f16}");
+                assert!(
+                    live.as_slice() == after.as_slice(),
+                    "{route} live pos={pos} kv_f16={kv_f16}"
+                );
+            }
+        };
+
+        let mut state = fresh();
+        let slot = CrossTurnSlotId::DEFAULT;
+        let meta = state.cross_turn_metadata(&single_char_vocab_tokenizer());
+        // Diverge after the saved boundary. The prefix KV rows stay in place.
+        let mut branch = prefix.to_vec();
+        branch.push(27);
+        let (_, checkpoint) = state.prefill_with_turn_checkpoint(prefix, 0, n).unwrap();
+        assert!(payload(&state, n) == expected, "checkpoint capture");
+        state.try_forward_step(branch[n], n).unwrap();
+        for (i, live) in snapshot_gdn_bytes(&state).iter().enumerate() {
+            assert!(
+                live.as_slice() != expected[i].as_slice(),
+                "unchanged branch layer buffer {i}"
+            );
+        }
+        state
+            .save_cross_turn_prefix(slot, meta.clone(), branch, None, Some(checkpoint))
+            .unwrap();
+        let plan = state.plan_cross_turn_reuse(slot, &meta, &request[..=n]);
+        assert_eq!(
+            plan.mode,
+            PrefixReuseMode::ReplayFromCheckpoint { checkpoint_len: n }
+        );
+        assert_eq!((plan.reusable_len, plan.suffix_start), (n, n));
+        assert!(
+            state
+                .restore_cross_turn_prefix(slot, &plan)
+                .unwrap()
+                .is_some()
+        );
+        compare(&mut state, "replay");
+
+        // An owned checkpoint must survive overwriting every live row as well.
+        state.set_prompt_checkpoint_budget(usize::MAX);
+        assert!(state.store_prompt_checkpoint(prefix).unwrap());
+        assert!(payload(&state, n) == expected, "stored prefix");
+        state.reset_state();
+        state.try_forward_prefill(&other).unwrap();
+        for (i, (saved, live)) in expected.iter().zip(payload(&state, n)).enumerate() {
+            let half = kv_f16 && i >= recurrent;
+            let mut nonzero = false;
+            for bytes in saved.chunks(if half { 2 } else { 4 }) {
+                let x = if half {
+                    f16_to_f32(u16::from_ne_bytes(bytes.try_into().unwrap()))
+                } else {
+                    f32::from_ne_bytes(bytes.try_into().unwrap())
+                };
+                assert!(x.is_finite(), "non-finite buffer {i}");
+                nonzero |= x != 0.0;
+            }
+            assert!(nonzero, "empty buffer {i}");
+            let unit = if i < recurrent {
+                saved.len()
+            } else {
+                row_bytes
+            };
+            for (row, (a, b)) in saved
+                .chunks_exact(unit)
+                .zip(live.chunks_exact(unit))
+                .enumerate()
+            {
+                assert!(a != b, "unchanged buffer {i} row {row}");
+            }
+        }
+
+        state.reset_state();
+        assert_eq!(state.restore_prompt_checkpoint(&request[..=n]).unwrap(), n);
+        let stats = state.prompt_checkpoint_stats();
+        assert_eq!((stats.checkpoints, stats.restores, stats.misses), (1, 1, 0));
+        let restored = state.last_prompt_checkpoint_restore().unwrap();
+        assert_eq!(restored.len, n);
+        assert_eq!(restored.bytes, expected.iter().map(Vec::len).sum::<usize>());
+        compare(&mut state, "owned");
+        eprintln!(
+            "@@restore replay+owned kv_f16={kv_f16} rows={n} bytes={} steps=2",
+            restored.bytes
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Matrices in lattice's 4-bit format, multiplied on the GPU without expanding them.
 //!
-//! The kernel is [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
+//! The kernels are in [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
 
 use lattice_inference_core::InferenceError;
 use metal::foreign_types::ForeignType;
@@ -161,27 +161,61 @@ impl Q4Matrix {
             },
         })
     }
+
+    /// Where the blocks lie, how many bytes they take, and the rows and columns.
+    pub(crate) fn stored(&self) -> Result<(At<'_>, u64, [usize; 2]), InferenceError> {
+        let sizes = [self.size.rows as usize, self.size.columns as usize];
+        let place = At {
+            buffer: &self.buffer,
+            offset: self.offset,
+        };
+        Ok((place, q4_matrix_bytes(sizes[0], sizes[1])?, sizes))
+    }
+}
+
+/// Columns that one simdgroup covers: 8 blocks. The kernel for narrow matrices takes no more.
+const NARROW_COLUMNS: u32 = 8 * Q4_BLOCK_WEIGHTS as u32;
+
+/// A kernel and the rows that one of its threadgroups computes.
+#[derive(Clone)]
+struct RowKernel {
+    pipeline: ComputePipelineState,
+    rows: u32,
 }
 
 /// Multiplies a 4-bit matrix with one vector.
 pub struct GemvQ4 {
-    pipeline: ComputePipelineState,
+    wide: RowKernel,
+    /// For at most [`NARROW_COLUMNS`] columns. It gives the same bits as `wide`.
+    narrow: RowKernel,
 }
 
 impl GemvQ4 {
-    /// Build the kernel from a library that contains [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
+    /// Build the kernels from a library that contains [`msl::GEMV_Q4`](crate::msl::GEMV_Q4).
     ///
     /// # Errors
     ///
-    /// Returns an error if the library lacks the kernel or the device cannot run it.
+    /// Returns an error if the library lacks a kernel or the device cannot run it.
     pub fn new(
         device: &Device,
         library: &Library,
         runtime: fn(String) -> InferenceError,
     ) -> Result<Self, InferenceError> {
+        let kernel = |name, rows| {
+            q4_pipeline(device, library, name, runtime).map(|pipeline| RowKernel { pipeline, rows })
+        };
         Ok(Self {
-            pipeline: q4_pipeline(device, library, "gemv_q4", runtime)?,
+            wide: kernel("gemv_q4", 2)?,
+            narrow: kernel("gemv_q4_narrow", 8)?,
         })
+    }
+
+    fn kernel(&self, columns: u32) -> &RowKernel {
+        if columns <= NARROW_COLUMNS {
+            &self.narrow
+        } else {
+            &self.wide
+        }
     }
 
     /// Encode `output = matrix * input`.
@@ -205,13 +239,14 @@ impl GemvQ4 {
         let bytes = q4_matrix_bytes(rows as usize, columns as usize)?;
         let stored = check_range("4-bit matrix", &matrix.buffer, matrix.offset, bytes)?;
         check_apart("4-bit matrix and product", stored, written)?;
-        enc.set_compute_pipeline_state(&self.pipeline);
+        let kernel = self.kernel(columns);
+        enc.set_compute_pipeline_state(&kernel.pipeline);
         input.bind(enc, 0);
         enc.set_buffer(1, Some(&matrix.buffer), matrix.offset);
         output.bind(enc, 2);
         scalar(enc, 3, &matrix.size);
         enc.dispatch_thread_groups(
-            MTLSize::new(u64::from(rows.div_ceil(2)), 1, 1),
+            MTLSize::new(u64::from(rows.div_ceil(kernel.rows)), 1, 1),
             MTLSize::new(Q4_THREADS, 1, 1),
         );
         Ok(())
@@ -251,19 +286,17 @@ impl GemmQ4 {
         output: impl Into<At<'a>>,
         group: crate::GemmGroup,
     ) -> Result<(), InferenceError> {
-        let rows = matrix.size.rows as usize;
-        let columns = matrix.size.columns as usize;
-        let bytes = q4_matrix_bytes(rows, columns)?;
+        let (weights, bytes, [rows, columns]) = matrix.stored()?;
         self.0.encode(
             enc,
             group.plan(rows, columns)?,
-            At {
-                buffer: &matrix.buffer,
-                offset: matrix.offset,
-            },
+            weights,
             bytes,
             input.into(),
             output.into(),
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

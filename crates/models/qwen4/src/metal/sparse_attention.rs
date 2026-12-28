@@ -6,8 +6,8 @@
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::At;
 use lattice_metal_runtime::attention::{
-    AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, IndexKeys, MAX_PAIRS,
-    MAX_QUERIES, PositionList,
+    AttentionSizes, HeadLayout, HeadNorm, History, HistoryFormat, HistoryRotations, IndexKeys,
+    MAX_PAIRS, MAX_QUERIES, PositionList,
 };
 use lattice_metal_runtime::context::floats;
 use metal::{Buffer, Device};
@@ -76,6 +76,7 @@ pub(super) struct SparseState {
 #[derive(Clone, Copy)]
 pub(super) struct Turns<'a> {
     pub(super) tokens: &'a [[f32; 2]],
+    pub(super) table: Option<&'a Buffer>,
     pub(super) saved: &'a [[f32; 2]],
     pub(super) pairs: usize,
     pub(super) first: usize,
@@ -93,9 +94,21 @@ impl<'a> Turns<'a> {
         }
     }
 
+    fn rows(&self, start: usize, groups: usize) -> Result<HistoryRotations<'a>, InferenceError> {
+        let table = self
+            .table
+            .ok_or_else(|| super::invalid("missing prompt rotations".into()))?;
+        Ok(HistoryRotations {
+            table: at(table, start * self.pairs * 2 * F32),
+            pairs: self.pairs,
+            groups,
+        })
+    }
+
     pub(super) fn one(self, i: usize) -> Self {
         Self {
             tokens: self.token(i),
+            table: None,
             saved: self.group(i),
             first: self.first + i,
             ..self
@@ -200,14 +213,28 @@ impl SparseAttention {
         let kept = s.num_kv_heads * s.head_dim;
         let layout = HeadLayout::row(s.num_kv_heads, s.head_dim);
         self.key.encode(pass, input, projection)?;
-        for i in 0..pass.count {
+        let single = pass.count == 1;
+        let keys = at(&state.keys, pass.tokens * kept * bytes);
+        if single {
             a.encode_heads_to_history(
                 enc,
                 &self.key_norm,
-                at(projection, i * kept * F32),
+                projection.into(),
                 layout,
-                turns.token(i),
-                at(&state.keys, (pass.tokens + i) * kept * bytes),
+                turns.token(0),
+                keys,
+            )?;
+        } else {
+            a.encode_history_rows(
+                enc,
+                &self.key_norm,
+                projection.into(),
+                HeadLayout {
+                    row_stride: kept,
+                    ..layout
+                },
+                turns.rows(0, pass.count)?,
+                keys,
             )?;
         }
         self.value.encode(pass, input, projection)?;
@@ -221,7 +248,6 @@ impl SparseAttention {
         let (g, width) = (s.group_size, s.index_head_dim);
         let stride = self.index_row();
         let prior = pass.tokens % g;
-        let single = pass.count == 1;
         let projected = if single {
             at(&state.open, prior * stride * F32)
         } else {
@@ -230,41 +256,49 @@ impl SparseAttention {
         self.index.encode(pass, input, projected)?;
         // Only groups touching a boundary need the persistent FP32 rows. Finish
         // the old group before writing the next open group over its first row.
+        let layout = HeadLayout {
+            heads: 1,
+            stride: width,
+            rows: g,
+            row_stride: stride,
+        };
+        let key = s.index_query_heads * width;
         let mut i = 0;
         while i < pass.count {
             let position = pass.tokens + i;
             let held = position % g;
-            let take = (g - held).min(pass.count - i);
-            let source = if held != 0 || take != g || single {
-                if !single {
-                    pass.kernels.copy(
-                        enc,
-                        at(index, i * stride * F32),
-                        at(&state.open, held * stride * F32),
-                        take * stride,
-                    )?;
-                }
-                at(&state.open, 0)
-            } else {
-                at(index, i * stride * F32)
-            };
+            let left = pass.count - i;
+            let output = at(&state.index, position / g * width * bytes);
+            if !single && held == 0 && left >= g {
+                let groups = left / g;
+                a.encode_history_rows(
+                    enc,
+                    &self.index_key_norm,
+                    at(index, (i * stride + key) * F32),
+                    layout,
+                    turns.rows(i, groups)?,
+                    output,
+                )?;
+                i += groups * g;
+                continue;
+            }
+            let take = (g - held).min(left);
+            if !single {
+                pass.kernels.copy(
+                    enc,
+                    at(index, i * stride * F32),
+                    at(&state.open, held * stride * F32),
+                    take * stride,
+                )?;
+            }
             if held + take == g {
-                let input = At {
-                    offset: source.offset + (s.index_query_heads * width * F32) as u64,
-                    ..source
-                };
                 a.encode_heads_to_history(
                     enc,
                     &self.index_key_norm,
-                    input,
-                    HeadLayout {
-                        heads: 1,
-                        stride: width,
-                        rows: g,
-                        row_stride: stride,
-                    },
+                    at(&state.open, key * F32),
+                    layout,
                     turns.group(i),
-                    at(&state.index, position / g * width * bytes),
+                    output,
                 )?;
             }
             i += take;
@@ -477,7 +511,8 @@ mod tests {
             let words =
                 |b: &Buffer, n| read(b, n).into_iter().map(f32::to_bits).collect::<Vec<_>>();
             let run = |chunks: &[usize], capacity: usize| {
-                let streams = Streams::new(&device, &d.config, capacity).unwrap();
+                let streams = Streams::new(&device, &d.config, capacity, false).unwrap();
+                let table = floats(&device, "block rotations", &[capacity, pairs, 2]).unwrap();
                 let mut lists = Vec::new();
                 let state = a.state(&device, N, format).unwrap();
                 let mut b = 0;
@@ -486,8 +521,10 @@ mod tests {
                     let end = b + count;
                     write_at(&streams.mixed, 0, &x[b * width..end * width]);
                     let start = b - b % g;
+                    write_at(&table, 0, rotations[b * pairs..end * pairs].as_flattened());
                     let turns = Turns {
                         tokens: &rotations[b * pairs..end * pairs],
+                        table: Some(&table),
                         saved: &rotations[start * pairs..(start + 1) * pairs],
                         pairs,
                         first: b,

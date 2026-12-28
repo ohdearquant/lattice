@@ -31,6 +31,55 @@ inline bool expert_ranks_above(float a, uint ia, float b, uint ib)
     return ia < ib;
 }
 
+// Zero marks a consumed candidate. All NaNs tie below -infinity, and both zeros tie.
+inline uint expert_score_key(float score)
+{
+    if (expert_is_nan(score)) { return 1u; }
+    const uint bits = score == 0.0f ? 0u : as_type<uint>(score);
+    return (bits >> 31) ? ~bits : bits ^ 0x80000000u;
+}
+
+inline void expert_rank(device const float* scores, threadgroup uint* ranked,
+                        constant ExpertRouteParams& p, uint tid, uint tcount)
+{
+    if (p.experts == 256u && p.chosen == 8u) {
+        // One SIMD group owns the row. Its lane order need not match threadgroup order.
+        if (simd_min(tid) != 0u) { return; }
+        tid = simd_prefix_exclusive_sum(1u);
+        tcount = simd_sum(1u);
+        if (tcount == 32u) {
+            uint keys[8];
+            #pragma unroll
+            for (uint j = 0; j < 8; ++j) {
+                keys[j] = expert_score_key(scores[tid + 32u * j]);
+            }
+            for (uint r = 0; r < 8; ++r) {
+                uint best = 0u, id = 256u;
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    if (keys[j] > best) { best = keys[j]; id = tid + 32u * j; }
+                }
+                const uint top = simd_max(best);
+                const uint winner = simd_min(best == top ? id : 256u);
+                if (tid == 0u) { ranked[r] = winner; }
+                #pragma unroll
+                for (uint j = 0; j < 8; ++j) {
+                    if (tid + 32u * j == winner) { keys[j] = 0u; }
+                }
+            }
+            return;
+        }
+    }
+    for (uint e = tid; e < p.experts; e += tcount) {
+        const float score = scores[e];
+        uint rank = 0u;
+        for (uint other = 0u; other < p.experts; other++) {
+            rank += uint(expert_ranks_above(scores[other], other, score, e));
+        }
+        if (rank < p.chosen) { ranked[rank] = e; }
+    }
+}
+
 // Keeps the K experts with the best scores and weighs them by a softmax over these scores, which
 // equals a softmax over all scores divided by the share of the chosen ones. Experts are ranked by
 // score, because the rounding of a softmax can make two different scores equal.
@@ -47,14 +96,7 @@ kernel void expert_route(
     threadgroup uint ranked[EXPERT_MAX_CHOSEN];
     device const float* scores = all_scores + token * p.experts;
     device uint* route = all_routes + token * (3u * p.chosen + 1u);
-    for (uint e = tid; e < p.experts; e += tcount) {
-        const float score = scores[e];
-        uint rank = 0u;
-        for (uint other = 0u; other < p.experts; other++) {
-            rank += uint(expert_ranks_above(scores[other], other, score, e));
-        }
-        if (rank < p.chosen) { ranked[rank] = e; }
-    }
+    expert_rank(scores, ranked, p, tid, tcount);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid != 0u) { return; }
 
