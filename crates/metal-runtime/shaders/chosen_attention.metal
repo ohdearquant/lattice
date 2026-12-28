@@ -25,9 +25,9 @@ inline float heads_mean(device const float* x, uint i, constant HeadsParams& p)
 }
 
 // RMS norm of each head with the weight 1 + w, then the rotation.
-template <typename T>
+template <typename T, typename Table>
 inline void normalized_head(device const float* x, device const float* weight,
-                            constant float2* rotation, device T* output,
+                            Table rotation, device T* output,
                             constant HeadsParams& p, uint lane, uint lanes)
 {
     float squares = 0.0f;
@@ -66,6 +66,28 @@ kernel void attention_heads(
 }
 CHOSEN_INSTANTIATE("attention_heads_f32", attention_heads, float)
 CHOSEN_INSTANTIATE("attention_heads_f16", attention_heads, half)
+
+// The group uses the position of its first row, including when rows are averaged.
+// Dispatch: threadgroups=(heads, groups, 1), threads=(32, 1, 1).
+template <typename T>
+kernel void attention_history(
+    device const float*    input     [[buffer(0)]],
+    device const float*    weight    [[buffer(1)]],
+    device const float2*   rotation  [[buffer(2)]],
+    device T*              output    [[buffer(3)]],
+    constant HeadsParams&  p         [[buffer(4)]],
+    uint2 at   [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint lanes [[threads_per_simdgroup]])
+{
+    const uint first = at.y * p.rows;
+    normalized_head(input + first * p.row_stride + at.x * p.input_stride,
+                    weight, rotation + first * p.pairs,
+                    output + (at.y * grid.x + at.x) * p.width, p, lane, lanes);
+}
+CHOSEN_INSTANTIATE("attention_history_f32", attention_history, float)
+CHOSEN_INSTANTIATE("attention_history_f16", attention_history, half)
 
 // Each half of the rows has its own inline turns, below the setBytes limit.
 // Dispatch: threadgroups=(heads, queries, 1), threads=(32, 1, 1).

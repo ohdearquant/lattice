@@ -1195,3 +1195,5 @@ fn later_keys_are_invisible_even_if_listed() {
     result.unwrap();
     assert_eq!(v.output(), [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
 }
+
+mod history_rows;
