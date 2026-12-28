@@ -491,20 +491,20 @@ enum LatticeBridge {
             } else if let layerTypes = cfg["layer_types"] as? [String] {
                 // Derive layer summary from real `layer_types` array when available.
                 // Count each type and surface all non-zero counts.
-                var gdn = 0
-                var gqa = 0
+                var linear = 0
+                var full = 0
                 var other: [String: Int] = [:]
                 for t in layerTypes {
                     switch t {
-                    case "linear_attention": gdn += 1
-                    case "full_attention":   gqa += 1
+                    case "linear_attention": linear += 1
+                    case "full_attention":   full += 1
                     default:
                         other[t, default: 0] += 1
                     }
                 }
                 var parts: [String] = []
-                if gdn > 0 { parts.append("\(gdn) GDN") }
-                if gqa > 0 { parts.append("\(gqa) GQA") }
+                if linear > 0 { parts.append("\(linear) linear") }
+                if full > 0 { parts.append("\(full) full attention") }
                 for (typeName, count) in other.sorted(by: { $0.key < $1.key }) {
                     parts.append("\(count) \(typeName)")
                 }

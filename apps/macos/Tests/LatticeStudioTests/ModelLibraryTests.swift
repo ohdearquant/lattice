@@ -554,6 +554,45 @@ final class ModelLibraryTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenPageAndSidebarAgreeOnTheModel() throws {
+        let chat = try inspect("renamed", #"{"model_type":"qwen3_5"}"#)
+        let encoder = try inspect("all-minilm-l6-v2", #"{"model_type":"bert"}"#, tokenizer: "vocab.txt")
+        let store = AppStore(restoringSession: false)
+        store.models = [chat, encoder]
+        for screen in Screen.allCases {
+            store.selection = screen
+            XCTAssertEqual(store.shownModel, screen == .embed ? encoder : chat, screen.rawValue)
+        }
+        // A click opens a page that works on the model, unless the open page already does.
+        for (screen, model, opened) in [(Screen.embed, chat, Screen.chat), (.chat, encoder, .embed),
+                                        (.quantize, encoder, .quantize), (.embed, encoder, .embed)] {
+            store.selection = screen
+            store.selectSidebarModel(model)
+            XCTAssertEqual(store.selection, opened)
+            XCTAssertEqual(store.shownModel, model)
+        }
+        // Before a chat model was ever chosen, Chat does not claim a text encoder.
+        let fresh = AppStore(restoringSession: false)
+        fresh.models = [encoder]
+        fresh.selection = .chat
+        XCTAssertNil(fresh.shownModel)
+        fresh.selectSidebarModel(encoder)
+        XCTAssertEqual(fresh.selection, .embed)
+        XCTAssertEqual(fresh.shownModel, encoder)
+        fresh.models = [encoder, chat]
+        fresh.selection = .chat
+        XCTAssertEqual(fresh.shownModel, chat)
+        fresh.models = [try inspect("other", #"{"model_type":"qwen3_5"}"#), chat]
+        fresh.chatSelectedModelName = chat.name
+        XCTAssertEqual(fresh.shownModel, chat)
+    }
+
+    func testLayerKindsHaveReadableNames() throws {
+        let config = #"{"model_type":"qwen3_5","layer_types":["linear_attention","linear_attention","full_attention"]}"#
+        XCTAssertEqual(try inspect("renamed", config).layerSummary, "2 linear · 1 full attention")
+    }
+
+    @MainActor
     func testStandaloneLauncherNeverReceivesInkling() throws {
         // See the_standalone_server_refuses_an_inkling2_checkpoint_by_name in the Inkling 2 provider tests.
         // Only lattice serve admits safetensors on CPU. Neither format goes to lattice_serve.

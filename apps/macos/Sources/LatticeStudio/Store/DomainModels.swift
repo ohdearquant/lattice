@@ -70,7 +70,7 @@ struct ModelInfo: Identifiable, Equatable {
     var sizeBytes: Int64
     var fileCount: Int
     var hasTokenizer: Bool
-    var layerSummary: String?   // e.g. "18 GDN · 6 GQA"
+    var layerSummary: String?   // e.g. "18 linear · 6 full attention"
     var hidden: Int?
     var vocab: Int?
     var contextLength: Int?     // max_position_embeddings; nil when config.json absent

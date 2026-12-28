@@ -187,10 +187,10 @@ private struct ModelInspection: View {
         if model.gdnKeyHeads != nil || model.gdnValueHeads != nil {
             let k = model.gdnKeyHeads.map(String.init) ?? "—"
             let v = model.gdnValueHeads.map(String.init) ?? "—"
-            ws.append(well("GDN HEADS", "\(k)/\(v)"))
+            ws.append(well("LINEAR HEADS", "\(k) key · \(v) value"))
         }
         if let layers = model.layerSummary { ws.append(well("LAYERS", layers)) }
-        ws.append(well("TOKENIZER", model.hasTokenizer ? "yes" : "—"))
+        ws.append(well("TOKENIZER", model.hasTokenizer ? "Included" : "Missing"))
         return ws
     }
 }

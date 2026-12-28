@@ -104,6 +104,7 @@ struct TrainTab: View {
                         Text(error).foregroundStyle(Theme.Palette.error)
                     } else {
                         VStack(alignment: .leading, spacing: 3) {
+                            Text(config.summary)
                             Text("Up to \(config.maxTrain) training examples · \(config.seqLen) tokens each")
                             Text(config.hasValidation && Int(config.maxValid) != 0 ? "Up to \(config.maxValid) held-out examples" : "Validation off")
                                 .foregroundStyle(Theme.Palette.inkDim)
@@ -136,9 +137,9 @@ struct TrainTab: View {
                 Button(applied ? "Preset applied" : "Apply preset") { store.training = preset }
                     .disabled(applied)
             }
-            Text("Rank \(preset.rank) · Alpha \(Int(preset.alpha)) · Layers \(preset.firstLayer)–23 · \(preset.steps) steps · Learning rate \(String(preset.lr))")
+            Text("\(applied ? "In use" : "Would set"): rank \(preset.rank) · alpha \(Int(preset.alpha)) · layers \(preset.firstLayer)–23 · \(preset.steps) steps · learning rate \(String(preset.lr))")
                 .monospacedDigit()
-            Text("Check average loss at every step on up to \(preset.maxTrain) training examples and \(preset.maxValid) held-out examples if available. Examples over \(preset.seqLen) tokens are skipped.")
+            Text("\(applied ? "Checks" : "Would check") average loss at every step on up to \(preset.maxTrain) training examples and \(preset.maxValid) held-out examples if available. Examples over \(preset.seqLen) tokens are skipped.")
             Text("Small runs can memorize answers. \(caution)")
                 .foregroundStyle(Theme.Palette.inkDim)
         }

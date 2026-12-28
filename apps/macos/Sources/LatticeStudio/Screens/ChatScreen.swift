@@ -530,7 +530,7 @@ struct ChatScreen: View {
         "Explain how attention works, simply.",
         "Write a Python function to dedupe a list.",
         "Draft a polite follow-up email.",
-        "Give me three ideas for a weekend project."
+        "Suggest three weekend projects."
     ]
 
     private var exampleChips: some View {
@@ -547,9 +547,9 @@ struct ChatScreen: View {
                         .font(Theme.Fonts.caption)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                                 .fill(Theme.Palette.surfaceRaised)

@@ -13,7 +13,8 @@ The following plan extends the shipped model sidebar and six tools. Each
 control requires support from the bundled engine. Preview features are labelled.
 
 Use actual Studio screens with isolated sample data for Xcode previews. Keep
-design studies in the historical record.
+design studies in the historical record. `scripts/draw-pages.sh` draws the
+screens to PNG files in light and dark without Xcode or an open window.
 
 1. **Models.** Keep the library visible from the sidebar. Search by name or use,
    see sizes, open local models, reveal them in Finder or copy a source link.
