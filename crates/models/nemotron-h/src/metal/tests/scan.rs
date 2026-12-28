@@ -69,25 +69,26 @@ impl Inputs {
     fn run(&self, ws: &mut Workspace, memory: &Buffer, start: usize, count: usize) -> Vec<f32> {
         let width = ws.config.mamba_width();
         for (buffer, source, size) in [
-            (&ws.io, &self.xbc, ws.channels),
-            (&ws.time, &self.time, ws.config.raw.mamba_num_heads),
-            (&ws.gate, &self.gate, width),
+            (&ws.rows.io, &self.xbc, ws.channels),
+            (&ws.rows.time, &self.time, ws.config.raw.mamba_num_heads),
+            (&ws.rows.gate, &self.gate, width),
         ] {
             // SAFETY: the shared buffers are private and no command is outstanding.
             unsafe { context::write_at(buffer, 0, &source[start * size..(start + count) * size]) };
         }
         let [bias, a, skip] = &self.weights;
+        let Rows { io, time, gate, .. } = &ws.rows;
         ws.context
             .run(|enc| {
                 ws.kernels.scan(
                     enc,
-                    [&ws.io, &ws.time, bias, a, skip, memory, &ws.gate],
+                    [io, time, bias, a, skip, memory, gate],
                     &ws.params(count),
                 );
                 Ok(())
             })
             .unwrap();
-        read(&ws.gate, width * count)
+        read(gate, width * count)
     }
 }
 

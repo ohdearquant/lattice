@@ -31,10 +31,7 @@ impl NemotronHConfig {
     ///
     /// Returns an error for unreadable files or any error from [`Self::from_json`].
     pub fn from_dir(dir: &Path) -> Result<Self, InferenceError> {
-        Self::from_json(&read_config_json_bounded(
-            &dir.join("config.json"),
-            "Nemotron-H config",
-        )?)
+        Self::from_json(&read_config(dir)?)
     }
 
     /// Parse the Cascade 3 variant of `nemotron_h`.
@@ -76,6 +73,10 @@ impl NemotronHConfig {
     pub fn mamba_width(&self) -> usize {
         self.raw.mamba_num_heads * self.raw.mamba_head_dim
     }
+}
+
+pub(crate) fn read_config(dir: &Path) -> Result<String, InferenceError> {
+    read_config_json_bounded(&dir.join("config.json"), "Nemotron-H config")
 }
 
 fn error(message: impl std::fmt::Display) -> InferenceError {
