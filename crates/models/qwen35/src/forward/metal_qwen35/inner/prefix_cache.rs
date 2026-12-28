@@ -1,3 +1,4 @@
+use super::prefill_chunk::ChunkOutput;
 use super::*;
 use crate::forward::metal_qwen35::ChatHistoryReasoning;
 
@@ -519,8 +520,13 @@ impl MetalQwen35State {
         }
         let mut logits = Vec::new();
         for chunk in token_ids.chunks(max_prefill) {
-            let emit = emit_last && pos + chunk.len() == start_pos + token_ids.len();
-            logits = self.forward_prefill_batched_chunk(chunk, pos, all_positions, emit, false)?;
+            let last = pos + chunk.len() == start_pos + token_ids.len();
+            let output = if all_positions {
+                ChunkOutput::All
+            } else {
+                ChunkOutput::prefix(chunk.len(), last, emit_last)
+            };
+            logits = self.prefill_chunk(chunk, pos, output)?;
             pos += chunk.len();
         }
         Ok(logits)

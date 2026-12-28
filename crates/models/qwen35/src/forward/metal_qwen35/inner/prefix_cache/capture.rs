@@ -273,7 +273,7 @@ impl Snapshot {
     }
 }
 
-fn compatible(state: &MetalQwen35State) -> bool {
+pub(in super::super) fn compatible(state: &MetalQwen35State) -> bool {
     let s = &state.session;
     state.use_gdn_chunked
         && state.engine.quant_format == QuantFormat::Q4_0
@@ -358,9 +358,7 @@ impl MetalQwen35State {
             state.forward_prefill_batched_chunk_with_cancel_dispatch(
                 ids,
                 start,
-                false,
-                true,
-                false,
+                ChunkOutput::Last,
                 &mut || false,
                 Some(&capture),
             )
