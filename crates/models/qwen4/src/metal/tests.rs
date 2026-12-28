@@ -545,6 +545,12 @@ fn sizes_the_kernels_do_not_support_are_refused() {
         assert!(check_sizes(&config).is_err(), "{config:?}");
     };
     refused(|config| config.layers.clear());
+    refused(|config| config.linear_attention.key_head_dim = 0);
+    refused(|config| config.linear_attention.value_head_dim = 0);
+    refused(|config| config.linear_attention.num_key_heads = 0);
+    refused(|config| config.linear_attention.num_value_heads = 0);
+    refused(|config| config.linear_attention.num_key_heads = 3);
+    refused(|config| config.linear_attention.num_value_heads = 1 << 30);
     refused(|config| config.linear_attention.key_head_dim = 257);
     refused(|config| config.linear_attention.value_head_dim = 257);
     refused(|config| config.sparse_attention.head_dim = 260);
@@ -555,7 +561,7 @@ fn sizes_the_kernels_do_not_support_are_refused() {
 
 /// Run `encode` on the GPU and wait for it.
 fn on_gpu(device: &Device, encode: impl FnOnce(&Kernels, &ComputeCommandEncoderRef)) {
-    let kernels = Kernels::new(device, HistoryFormat::F32).unwrap();
+    let kernels = Kernels::new(device, HistoryFormat::F32, &published().linear_attention).unwrap();
     let context = Context::new(device).unwrap();
     context
         .run(|enc| {
@@ -607,6 +613,8 @@ fn linear_attention_keeps_its_memory_finite() {
     let dt_bias = pick(&BIASES, 1);
     let a_log = pick(&[-4.0, 100.0, -20.0, 0.5], 8);
     let gamma = spread(WIDTH, 9);
+    let kernels = Kernels::new(&device, HistoryFormat::F32, &published().linear_attention).unwrap();
+    let context = Context::new(&device).unwrap();
 
     for silu_gate in [0, 1] {
         let memory = floats(&device, "memory", &[VALUES, WIDTH]).unwrap();
@@ -632,17 +640,16 @@ fn linear_attention_keeps_its_memory_finite() {
                 .map(|values| buffer(&device, values));
             let [a, b, c, d, e, f, g] = &inputs;
             let params = LinearParams {
-                key_width: WIDTH as u32,
-                value_width: WIDTH as u32,
-                key_heads: HEADS as u32 / 2,
-                value_heads: HEADS as u32,
                 epsilon: EPSILON,
                 silu_gate,
                 count: 1,
             };
-            on_gpu(&device, |kernels, enc| {
-                kernels.linear_attention(enc, [a, b, c, d, e, f, g, &memory, &output], &params);
-            });
+            context
+                .run(|enc| {
+                    kernels.linear_attention(enc, [a, b, c, d, e, f, g, &memory, &output], &params);
+                    Ok(())
+                })
+                .unwrap();
 
             let mut heads = vec![0.0f32; VALUES];
             for head in 0..HEADS {

@@ -1,6 +1,6 @@
 //! Keep the former one-token dispatch independent of the decoder library.
 
-use lattice_metal_runtime::{bind, compile_library, scalar, simd_pipeline};
+use lattice_metal_runtime::{compile_library, scalar, simd_pipeline};
 use metal::{ComputePipelineState, MTLSize};
 
 use super::*;
@@ -9,15 +9,29 @@ fn old_step(
     enc: &ComputeCommandEncoderRef,
     pipeline: &ComputePipelineState,
     buffers: [&Buffer; 9],
-    params: &LinearParams,
+    params: &[u32; 7],
+    row: usize,
 ) {
     enc.set_compute_pipeline_state(pipeline);
-    for (i, buffer) in (0..).zip(buffers) {
-        bind(enc, i, buffer);
+    let [kw, vw, h, heads, _, _, _] = *params;
+    let values = vw * heads;
+    let steps = [
+        2 * kw * h + values,
+        values,
+        heads,
+        heads,
+        0,
+        0,
+        0,
+        0,
+        values,
+    ];
+    for (i, (buffer, stride)) in (0..).zip(buffers.into_iter().zip(steps)) {
+        enc.set_buffer(i, Some(buffer), 4 * row as u64 * u64::from(stride));
     }
     scalar(enc, 9, params);
     enc.dispatch_thread_groups(
-        MTLSize::new(u64::from(params.value_heads), 1, 1),
+        MTLSize::new(u64::from(heads), 1, 1),
         MTLSize::new(128, 1, 1),
     );
 }
@@ -31,7 +45,6 @@ fn exact(expected: &[f32], actual: &[f32], what: &str) {
 }
 
 pub(super) fn compare(device: &Device) {
-    let kernels = Kernels::new(device, HistoryFormat::F32).unwrap();
     let context = Context::new(device).unwrap();
     let source = include_str!("linear_step.metal");
     let library = compile_library(device, source, InferenceError::Inference).unwrap();
@@ -43,10 +56,6 @@ pub(super) fn compare(device: &Device) {
         InferenceError::Inference,
     )
     .unwrap();
-    println!(
-        "qwen4_linear_scan maxTotalThreadsPerThreadgroup = {}",
-        kernels.scan_threads()
-    );
     for (kw, vw, h, heads) in [
         (37, 19, 2, 4),
         (128, 128, 16, 32),
@@ -54,6 +63,19 @@ pub(super) fn compare(device: &Device) {
         (31, 33, 3, 3),
         (1, 1, 1, 1),
     ] {
+        let mut config = published().linear_attention;
+        config.key_head_dim = kw;
+        config.value_head_dim = vw;
+        config.num_key_heads = h;
+        config.num_value_heads = heads;
+        let kernels = Kernels::new(device, HistoryFormat::F32, &config).unwrap();
+        println!(
+            "qwen4_linear_scan K={kw} V={vw} maxTotalThreadsPerThreadgroup = {}",
+            kernels.scan_threads()
+        );
+        if (kw, vw, h, heads) == (128, 128, 16, 32) {
+            prefixes(device, &context, &kernels, &old);
+        }
         let n = 11;
         let (keys, values) = (kw * h, vw * heads);
         let width = keys * 2 + values;
@@ -78,14 +100,19 @@ pub(super) fn compare(device: &Device) {
         let [rate, bias, gamma] = &fixed;
         for silu_gate in [0, 1] {
             let params = LinearParams {
-                key_width: kw as u32,
-                value_width: vw as u32,
-                key_heads: h as u32,
-                value_heads: heads as u32,
                 epsilon: 1e-6,
                 silu_gate,
                 count: 1,
             };
+            let legacy = [
+                kw as u32,
+                vw as u32,
+                h as u32,
+                heads as u32,
+                params.epsilon.to_bits(),
+                silu_gate,
+                1,
+            ];
             let grouped = |x: &[f32]| {
                 let inputs = [x, &z, &a, &b].map(|v| buffer(device, v));
                 let [q, g, d, w] = &inputs;
@@ -132,7 +159,8 @@ pub(super) fn compare(device: &Device) {
                             enc,
                             &old,
                             [x, g, d, w, rate, bias, gamma, &before, o],
-                            &params,
+                            &legacy,
+                            0,
                         );
                         let [x, g, d, w, o] = &single;
                         kernels.linear_attention(
@@ -163,6 +191,115 @@ pub(super) fn compare(device: &Device) {
             }
             exact(&read(&before, initial.len()), &final_state, "grouped state");
             println!("old vs single vs grouped: K={kw} V={vw} SiLU={silu_gate} rows={n}");
+        }
+    }
+}
+
+// The earlier step and the grouped call consume independent states. Replay only
+// the new rows of the reference, but restart the grouped arm at each length.
+fn prefixes(device: &Device, ctx: &Context, kernels: &Kernels, old: &ComputePipelineState) {
+    use lattice_metal_runtime::At;
+    const LENGTHS: [usize; 17] = [
+        1, 2, 7, 8, 11, 31, 32, 33, 63, 64, 65, 255, 256, 257, 784, 1023, 1024,
+    ];
+    const N: usize = 1024;
+    const GUARD: usize = 16;
+    const MEMORY: usize = 4096 * 128;
+    let mut qkv = spread(8192 * N, 5);
+    qkv[32 * 8192 + 127] = f32::NAN;
+    qkv[255 * 8192 + 4095] = f32::INFINITY;
+    qkv[(N - 1) * 8192 + 2048] = 1e20;
+    let data = [
+        qkv,
+        spread(N * 4096, 73),
+        spread(N * 32, 79),
+        spread(N * 32, 811),
+        spread(32, 12),
+        spread(32, 13),
+        spread(128, 14),
+        spread(MEMORY, 8),
+        vec![f32::NAN; N * 4096],
+    ];
+    let alloc = |n| floats(device, "linear prefixes", &[n]).unwrap();
+    let buffers = data.each_ref().map(|s| alloc(s.len() + GUARD));
+    let guards = alloc(9 * GUARD);
+    for gate in [0, 1] {
+        let params = LinearParams {
+            epsilon: 1e-6,
+            silu_gate: gate,
+            count: 1,
+        };
+        let legacy = [128, 128, 16, 32, params.epsilon.to_bits(), gate, 1];
+        let before = buffer(device, &data[7]);
+        let expected = buffer(device, &data[8]);
+        let mut control = buffers.each_ref();
+        control[7] = &before;
+        control[8] = &expected;
+        let mut first = 0;
+        for rows in LENGTHS {
+            let lengths = [
+                rows * 8192,
+                rows * 4096,
+                rows * 32,
+                rows * 32,
+                32,
+                32,
+                128,
+                MEMORY,
+                rows * 4096,
+            ];
+            for (i, (dst, src)) in buffers.iter().zip(&data).enumerate() {
+                write_at(dst, 0, &src[..lengths[i]]);
+                let tail: [f32; GUARD] = std::array::from_fn(|j| (1 + i * GUARD + j) as f32);
+                write_at(dst, lengths[i], &tail);
+            }
+            write_at(&guards, 0, &[f32::NAN; 9 * GUARD]);
+            ctx.run(|enc| {
+                for row in first..rows {
+                    old_step(enc, old, control, &legacy, row);
+                }
+                kernels.linear_attention(
+                    enc,
+                    buffers.each_ref(),
+                    &LinearParams {
+                        count: rows as u32,
+                        ..params
+                    },
+                );
+                for (i, buf) in buffers.iter().enumerate() {
+                    let src = At {
+                        buffer: buf,
+                        offset: (lengths[i] * 4) as u64,
+                    };
+                    let dst = At {
+                        buffer: &guards,
+                        offset: (i * GUARD * 4) as u64,
+                    };
+                    kernels.copy(enc, src, dst, GUARD)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            for (i, v) in read(&guards, 9 * GUARD).iter().enumerate() {
+                assert_eq!(
+                    *v,
+                    (i + 1) as f32,
+                    "prefix guard slot {} rows={rows}",
+                    i / GUARD
+                );
+            }
+            exact(
+                &read(&expected, lengths[8]),
+                &read(&buffers[8], lengths[8]),
+                &format!("prefix output rows={rows} gate={gate}"),
+            );
+            exact(
+                &read(&before, MEMORY),
+                &read(&buffers[7], MEMORY),
+                &format!("prefix state rows={rows} gate={gate}"),
+            );
+            println!("linear prefix rows={rows} SiLU={gate}");
+            first = rows;
         }
     }
 }
