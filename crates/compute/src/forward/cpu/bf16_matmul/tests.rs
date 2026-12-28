@@ -158,6 +158,20 @@ fn matmul_bt_bf16_takes_the_dot_product_path_up_to_twelve_rows() {
 }
 
 #[test]
+fn scratch_capacity_checks_its_shape_only_above_the_dot_path_rows() {
+    assert_eq!(
+        Bf16MatmulScratch::with_capacity(FUSED_MAX_M, usize::MAX).held_elements(),
+        0
+    );
+}
+
+#[test]
+#[should_panic(expected = "tile*k")]
+fn scratch_capacity_panics_on_an_overflowing_shape_above_the_dot_path_rows() {
+    let _ = Bf16MatmulScratch::with_capacity(FUSED_MAX_M + 1, usize::MAX);
+}
+
+#[test]
 fn matmul_bt_bf16_places_every_tile_in_its_own_columns() {
     // Three full tiles and a partial one. Row j of B is (j % 256, j / 256, 1, 0), all exact in
     // bf16, and row r of A picks out entry r % 3, so the output rows name the B row each column
@@ -262,4 +276,63 @@ fn matmul_bt_bf16_rejects_overflow() {
         usize::MAX,
         &mut Bf16MatmulScratch::new(),
     );
+}
+
+#[test]
+fn wide_bf16_matches_each_packed_panel_bit_for_bit() {
+    for (m, k, n) in [
+        (13, 7, 1025),
+        (17, 64, 2048),
+        (64, 33, 3584),
+        (13, 128, 6144),
+    ] {
+        let a = activations(8, m * k);
+        let bits = weight_bits(7, n * k);
+        let mut got = vec![f32::NEG_INFINITY; m * n + 5];
+        let mut scratch = Bf16MatmulScratch::new();
+        matmul_bt_bf16(&a, &bits, &mut got, m, k, n, &mut scratch);
+        let mut packed = vec![0.0; m * BF16_TILE_ROWS];
+        for col in (0..n).step_by(BF16_TILE_ROWS) {
+            let t = (n - col).min(BF16_TILE_ROWS);
+            let b: Vec<_> = bits[col * k..(col + t) * k]
+                .iter()
+                .map(|&x| widen(x))
+                .collect();
+            matmul_bt(&a, &b, &mut packed, m, k, t);
+            for row in 0..m {
+                for j in 0..t {
+                    let pos = row * n + col + j;
+                    assert_eq!(
+                        got[pos].to_bits(),
+                        packed[row * t + j].to_bits(),
+                        "packed panel mismatch at {pos}, m={m} n={n} k={k}"
+                    );
+                }
+            }
+        }
+        assert_eq!(&got[m * n..], &[f32::NEG_INFINITY; 5]);
+        assert_eq!(
+            scratch.c_tile.capacity() == 0,
+            cfg!(target_os = "macos"),
+            "unexpected output scratch"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn output_stride_preserves_gaps_and_accepts_an_unpadded_last_row() {
+    use super::super::blas::accelerate_matmul_bt_rows;
+    let mut c = [9.; 6];
+    accelerate_matmul_bt_rows(&[1., 2.], &[3., 4.], &mut c, 2, 2, 1, 4);
+    assert_eq!(c, [3., 4., 9., 9., 6., 8.]);
+    accelerate_matmul_bt_rows(&[], &[], &mut c, 2, 2, 0, 4);
+    assert_eq!(c, [0., 0., 9., 9., 0., 0.]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[should_panic(expected = "invalid output stride or span")]
+fn output_stride_rejects_a_short_last_row() {
+    super::super::blas::accelerate_matmul_bt_rows(&[], &[], &mut [0.; 5], 2, 2, 0, 4);
 }

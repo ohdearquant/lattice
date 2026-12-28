@@ -297,6 +297,7 @@ fn fixture_from(cfg: EmbeddingGemma2Config, list: Vec<NamedTensor>) -> Fixture {
             vision: LazyVision::unavailable(),
             image_parts: None,
             load_report: None,
+            normalization: Normalization::L2,
         },
     }
 }
@@ -845,6 +846,60 @@ fn pooling_covers_every_token_including_the_prompt() {
 }
 
 #[test]
+fn gemma_and_ordered_l2_match_on_the_measured_inputs() {
+    fn compare(case: &str, input: &[f32]) {
+        let mut native = input.to_vec();
+        let mut ordered = input.to_vec();
+        l2_normalize(&mut native).unwrap();
+        lattice_compute::pool::l2_normalize_ordered(&mut ordered).unwrap();
+        for (i, (&a, b)) in native.iter().zip(ordered).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{case} d={} index {i}: Gemma {a:?}, ordered {b:?}",
+                input.len()
+            );
+        }
+    }
+
+    compare("golden", &[1.0, 3.0, -0.0]);
+    let dense: [f32; 384] = std::array::from_fn(|i| ((1543 * i + 97) % 8191) as f32 - 4095.0);
+    compare("golden", &dense);
+    let sparse: [f32; 1024] = std::array::from_fn(|i| match i {
+        0 => 8.0,
+        1 => 1.0 / 512.0,
+        _ => ((73 * i % 509) as f32 - 254.0) / 4_294_967_296.0,
+    });
+    compare("golden", &sparse);
+    compare("rounding", &[1.0, 3.0, 0.0]);
+    compare("overflow", &[f32::MAX, 0.0]);
+    let full: [f32; 768] =
+        std::array::from_fn(|i| ((257 * i + 51) % 4093) as f32 / 131_072.0 - 0.015625);
+    for width in 1..=full.len() {
+        compare("prefix", &full[..width]);
+    }
+}
+
+#[test]
+fn gemma_preserves_its_original_f64_kernel_and_orders_only_the_prefix() {
+    let model = fixture().model;
+    let mut row = vec![0.0; model.cfg.embedding_dim];
+    row[..3].copy_from_slice(&[1.0, 3.0, 0.0]);
+    let native = model.pool_widths(&row, 1, &[3]).unwrap();
+    assert_eq!(native[0][1].to_bits(), 0x3f72dce9);
+    row[0] = f32::MAX;
+    row[1] = 0.0;
+    assert_eq!(model.pool_widths(&row, 1, &[2]).unwrap()[0], [1.0, 0.0]);
+
+    let model = model.with_ordered_l2();
+    row[..3].copy_from_slice(&[1.0, 3.0, f32::NAN]);
+    let prefix = model.pool_widths(&row, 1, &[2]).unwrap();
+    assert_eq!(prefix[0], native[0][..2]);
+    let error = model.pool_widths(&row, 1, &[3]).unwrap_err();
+    assert!(error.to_string().contains("index 2"));
+}
+
+#[test]
 fn embeddings_are_unit_length_at_every_width() {
     let fx = fixture();
     for dim in [None, Some(10), Some(8), Some(5), Some(1)] {
@@ -1288,6 +1343,49 @@ fn text_only_parts_reproduce_encode_ids_at_widths() {
     assert!(encoding.image_stages.is_empty());
     assert_eq!(encoding.counts.image_rows, 0);
     assert_eq!(encoding.counts.sequence_length, encoding.input_ids.len());
+}
+
+#[test]
+fn only_image_slots_replace_text_even_when_the_ids_match() {
+    let mut fx = fixture_with_image_parts();
+    fx.model.image_parts.as_mut().unwrap().image_token_id = A;
+    let widths = [8, 4];
+    let parts = [
+        EmbeddingGemma2Part::Text("a".into()),
+        EmbeddingGemma2Part::Image(tiny_rgb8(48, 200)),
+        EmbeddingGemma2Part::Text("a".into()),
+    ];
+    let text = fx
+        .model
+        .encode_parts_at_widths(&parts[..1], &widths, &mut || false)
+        .unwrap();
+    assert_eq!(text.input_ids, [2, A, 1]);
+    let direct = fx
+        .model
+        .encode_ids_at_widths(&text.input_ids, &widths)
+        .unwrap();
+    assert_eq!(
+        text.embeddings, direct,
+        "text id must keep its own embedding"
+    );
+
+    let mixed = fx
+        .model
+        .encode_parts_at_widths(&parts, &widths, &mut || false)
+        .unwrap();
+    let soft = mixed.counts.image_rows;
+    assert!(soft > 0);
+    assert_eq!(&mixed.input_ids[..3], &[2, A, BOI_TOKEN]);
+    assert!(mixed.input_ids[3..3 + soft].iter().all(|&id| id == A));
+    assert_eq!(&mixed.input_ids[3 + soft..], &[EOI_TOKEN, A, 1]);
+
+    fx.model.image_parts.as_mut().unwrap().image_token_id = u32::MAX;
+    let distinct = fx
+        .model
+        .encode_parts_at_widths(&parts, &widths, &mut || false)
+        .unwrap();
+    assert_eq!(mixed.embeddings, distinct.embeddings);
+    assert!(fx.model.combine_rows(&[u32::MAX], &[], &[]).is_err());
 }
 
 #[test]
@@ -1991,12 +2089,9 @@ mod layer_scratch_tests {
             "scratch placement leaf coverage"
         );
         for (layer, stages) in events.placements.chunks_exact(6).enumerate() {
-            let (q, tile_ctx) = if layer % 2 == 0 { (144, 36) } else { (288, 72) };
+            let (q, tile_ctx, attention_len) = [(144, 36, 752), (288, 72, 1072)][layer % 2];
             let expected = [
-                (
-                    "attention",
-                    vec![("q", q), ("k", 72), ("v", 72), ("context", q)],
-                ),
+                ("attention", vec![("q", q), ("k", 72), ("v", 72)]),
                 ("attention-input", vec![("x", 72)]),
                 (
                     "attention-work",
@@ -2008,7 +2103,7 @@ mod layer_scratch_tests {
                         ("tile-context", tile_ctx),
                     ],
                 ),
-                ("attention-output", vec![("output", 72)]),
+                ("attention-output", vec![("context", q), ("output", 72)]),
                 (
                     "ffn",
                     vec![("x", 72), ("gate", 144), ("up", 144), ("output", 72)],
@@ -2049,6 +2144,14 @@ mod layer_scratch_tests {
                     );
                 }
             }
+            let queries = &stages[0];
+            let projection = &stages[3];
+            assert_eq!(
+                queries.leaves[0].1, projection.leaves[0].1,
+                "context must reuse query storage in layer {layer}"
+            );
+            assert_eq!(queries.extent, attention_len);
+            assert_eq!(projection.extent, attention_len);
         }
         println!("GEMMA_SCRATCH_ABSOLUTE_PLACEMENT_COMPLETE");
     }

@@ -107,20 +107,23 @@ impl MetalQwen35State {
                 &mut self.session.compact_topk,
                 &mut self.session.compact_result,
             );
+            // Whether this request takes the MTP path (#1336 round 2) is set
+            // before prefill: downstream pre-final-hidden-capture gates, the
+            // prompt-row capture in prefill among them, key off this, not off
+            // `self.session.mtp.is_some()` (which only reports whether the
+            // checkpoint carries MTP weights, not whether this request uses
+            // them). A refused prefill clears it again.
+            self.session.mtp_active = use_mtp;
             // Through the fallible entry point: a multi-token prompt on an MoE model
             // has no batched schedule and must come back as `UnsupportedModel`.
-            let prefill_logits = self.try_forward_prefill(&prompt_ids)?;
+            let prefill_logits = self
+                .try_forward_prefill(&prompt_ids)
+                .inspect_err(|_| self.session.mtp_active = false)?;
             if use_mtp {
-                // This request has committed to the MTP path (#1336 round 2) —
-                // downstream pre-final-hidden-capture gates key off this, not
-                // off `self.session.mtp.is_some()` (which only reports whether
-                // the checkpoint carries MTP weights, not whether this request
-                // uses them).
-                self.session.mtp_active = true;
                 // #1340: rebuild the MTP draft head's KV cache from the prompt
                 // before the first draft round, so it attends to the prompt prefix
                 // instead of the single row `reset_state` left it with.
-                self.mtp_prefill(&prompt_ids);
+                self.mtp_prefill(&prompt_ids)?;
                 return self.generate_greedy_mtp(&prefill_logits, prompt_len, tokenizer, gen_cfg);
             }
             return self.generate_greedy_self_spec(&prefill_logits, prompt_len, tokenizer, gen_cfg);
@@ -353,7 +356,7 @@ impl MetalQwen35State {
             // point (v1 work item per ADR-049).  The generate_multimodal API surface
             // and types are correct and tested; the actual visual features require
             // v1 Metal kernel integration.
-            let _logits = self.forward_step(0u32, vt);
+            let _logits = self.try_forward_step(0u32, vt)?;
         }
 
         // Step 2: Run the text portion using the existing sequential path.
@@ -365,7 +368,7 @@ impl MetalQwen35State {
         // Process all text tokens sequentially at their offset positions.
         let mut last_logits = Vec::new();
         for (t, &id) in text_ids.iter().enumerate() {
-            last_logits = self.forward_step(id, visual_tokens + t);
+            last_logits = self.try_forward_step(id, visual_tokens + t)?;
         }
 
         // If no text tokens were given, we have no last logits — just return empty.
@@ -426,7 +429,7 @@ impl MetalQwen35State {
                 stop_reason = StopReason::Eos;
                 break;
             }
-            let step_logits = self.forward_step_decode(last_token, pos);
+            let step_logits = self.forward_step_decode(last_token, pos)?;
             pos += 1;
             let next_id =
                 sample_decode_traced(None, &step_logits, gen_cfg, &all_ids, &mut rng_state);
@@ -735,7 +738,7 @@ impl MetalQwen35State {
                     cos_sin,
                     emit_head,
                     crate::forward::signpost::Scope::NotDecode,
-                );
+                )?;
             } else {
                 last_logits = self.forward_step_mrope(
                     token_id,
@@ -743,7 +746,7 @@ impl MetalQwen35State {
                     cos_sin,
                     emit_head,
                     crate::forward::signpost::Scope::NotDecode,
-                );
+                )?;
             }
         }
         if Self::multimodal_cancel_requested(&mut should_cancel) {
@@ -835,7 +838,7 @@ impl MetalQwen35State {
                 mrope_cos_sin,
                 true,
                 crate::forward::signpost::Scope::Decode,
-            );
+            )?;
             if let Some(probe) = decode_logits_probe.as_deref_mut() {
                 probe.push(step_logits.clone());
             }

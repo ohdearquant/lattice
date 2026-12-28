@@ -38,15 +38,26 @@
 //! out; `calls` and `base_calls` on the line give how many were counted. The
 //! run refuses when a reply adds other than its own tokens to the prefill.
 //!
-//! Requires a real Qwen3.5 model at `~/.lattice/models/qwen3.5-0.8b/`
-//! (config.json + safetensors + tokenizer.json). A missing or unloadable model
-//! panics: a run that measured nothing must not read as a pass.
+//! `cross_turn_cold_reasoning_frame` times a cold request up to its first token
+//! when the rendered prompt goes on after the assistant opener, here with the
+//! empty reasoning block. The chat calls above end their prompt at the opener.
 //!
-//! Run: `cargo bench -p lattice-inference --features metal-gpu,f16 -- cross_turn_prefix_cache`
+//! `prefill_rows` measures a cold prefill through the last-token logits at
+//! tile boundaries and longer lengths. Reset and finite-logit checks are outside
+//! the clock. The 1024-ID control keeps the production 512-row chunk boundary.
+//!
+//! The default uses safetensors in `~/.lattice/models/qwen3.5-0.8b` (Q8).
+//! Set only `LATTICE_MODEL_DIR` for another safetensors directory. Set both
+//! `LATTICE_MODEL_DIR` and `LATTICE_TOKENIZER_DIR` for Q4. A missing or
+//! unloadable fixture fails the run.
+//!
+//! Run `cargo bench -p lattice-inference --features metal-gpu,f16 --bench cross_turn_prefix_cache_bench -- prefill_rows`.
 #![allow(clippy::field_reassign_with_default)]
 
-use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use std::path::PathBuf;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+use criterion::{BatchSize, BenchmarkId};
+use criterion::{Criterion, criterion_group, criterion_main};
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 use std::time::Duration;
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
@@ -94,30 +105,48 @@ const LONG_REPLY_REQUEST: &str =
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 const LONG_REPLY_FOLLOW_UP: &str = "Summarize that in one sentence.";
 
-fn safetensors_model_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = PathBuf::from(format!("{home}/.lattice/models/qwen3.5-0.8b"));
-    if dir.join("config.json").exists() {
-        Some(dir)
-    } else {
-        None
-    }
-}
-
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
-fn load_state_and_tokenizer() -> Result<(MetalQwen35State, BpeTokenizer), String> {
-    use lattice_inference::model::qwen35::Qwen35Model;
-    let dir = safetensors_model_dir().ok_or_else(|| {
-        "no config.json under ~/.lattice/models/qwen3.5-0.8b (or HOME is unset)".to_string()
-    })?;
-    let model = Qwen35Model::from_safetensors(&dir)
-        .map_err(|error| format!("loading the safetensors weights failed: {error}"))?;
-    let cfg = model.config().clone();
-    let state = MetalQwen35State::new(model.weights(), &cfg, 4096)
-        .map_err(|error| format!("building the Metal state failed: {error}"))?;
-    let tokenizer = BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
+fn load_state_and_tokenizer() -> Result<(MetalQwen35State, BpeTokenizer, usize), String> {
+    use lattice_inference::model::{qwen35::Qwen35Model, qwen35_config::Qwen35Config};
+    use std::path::PathBuf;
+
+    let model_dir = std::env::var_os("LATTICE_MODEL_DIR").map(PathBuf::from);
+    let (state, tokenizer_path, format, vocab) =
+        if let Some(dir) = std::env::var_os("LATTICE_TOKENIZER_DIR") {
+            let q4 = model_dir.ok_or("Q4 requires LATTICE_MODEL_DIR")?;
+            let path = PathBuf::from(dir).join("tokenizer.json");
+            let cfg = Qwen35Config::from_model_dir(&q4).map_err(|e| e.to_string())?;
+            (
+                MetalQwen35State::from_q4_dir(&q4, &path, &cfg, 4096)?,
+                path,
+                "Q4",
+                cfg.vocab_size,
+            )
+        } else {
+            let dir = model_dir
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(|home| PathBuf::from(home).join(".lattice/models/qwen3.5-0.8b"))
+                })
+                .ok_or("no model directory or HOME")?;
+            let model = Qwen35Model::from_safetensors(&dir)
+                .map_err(|error| format!("loading the safetensors weights failed: {error}"))?;
+            let state = MetalQwen35State::new(model.weights(), model.config(), 4096)
+                .map_err(|error| format!("building the Metal state failed: {error}"))?;
+            (
+                state,
+                dir.join("tokenizer.json"),
+                "Q8",
+                model.config().vocab_size,
+            )
+        };
+    let tokenizer = BpeTokenizer::from_tokenizer_json(&tokenizer_path)
         .map_err(|error| format!("loading tokenizer.json failed: {error}"))?;
-    Ok((state, tokenizer))
+    eprintln!(
+        "PREFILL_MODEL format={format} vocab={vocab} mtp={}",
+        state.has_mtp()
+    );
+    Ok((state, tokenizer, vocab))
 }
 
 /// Replays `prior_turns` real exchanges through the prefix-cache path from an
@@ -775,6 +804,103 @@ fn bench_fixed_reply(c: &mut Criterion, state: &mut MetalQwen35State, tokenizer:
     }
 }
 
+/// A first request as a chat client renders it with reasoning off: the empty
+/// reasoning block follows the assistant opener, so the prompt runs on past the
+/// turn checkpoint and is prefilled in two segments.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn closed_reasoning_prompt() -> String {
+    format!(
+        "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
+         <|im_start|>user\n{}<|im_end|>\n\
+         <|im_start|>assistant\n<think>\n\n</think>\n\n",
+        USER_TURNS[0]
+    )
+}
+
+/// Times a cold request whose prompt continues after the assistant opener, up
+/// to its first token.
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn bench_cold_reasoning_frame(
+    c: &mut Criterion,
+    state: &mut MetalQwen35State,
+    tokenizer: &BpeTokenizer,
+) {
+    let gen_cfg = bench_gen_cfg(1);
+    let slot_id = CrossTurnSlotId::DEFAULT;
+    let prompt = closed_reasoning_prompt();
+    let prompt_tokens = std::cell::Cell::new(None::<usize>);
+
+    let mut group = c.benchmark_group("cross_turn_cold_reasoning_frame");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    group.sample_size(20);
+    let state_cell = std::cell::RefCell::new(state);
+    group.bench_function("first_token", |b| {
+        b.iter_batched(
+            || {
+                let mut state = state_cell.borrow_mut();
+                state.reset_state();
+                state.clear_cross_turn_prefix_cache();
+            },
+            |()| {
+                let out = state_cell
+                    .borrow_mut()
+                    .generate_streaming_with_prefix_cache(
+                        slot_id,
+                        &prompt,
+                        tokenizer,
+                        &gen_cfg,
+                        |_delta, _id| true,
+                    )
+                    .expect("cold request must succeed");
+                require_arm(
+                    "first_token",
+                    out.cache.mode,
+                    PrefixReuseMode::FullRefill,
+                    out.output.generated_tokens,
+                );
+                prompt_tokens.set(Some(out.cache.prompt_tokens));
+                out
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+
+    if let Some(prompt) = prompt_tokens.get() {
+        println!("TOKENS cross_turn_cold_reasoning_frame/first_token prompt={prompt}");
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+fn bench_prefill_rows(c: &mut Criterion, state: &mut MetalQwen35State, vocab: usize) {
+    let mut group = c.benchmark_group("prefill_rows");
+    group.warm_up_time(Duration::from_secs(2));
+    group.measurement_time(Duration::from_secs(8));
+    group.sample_size(20);
+    let ids: Vec<u32> = (1000..2024).collect();
+    for rows in [33, 40, 41, 48, 49, 63, 64, 65, 82, 128, 1024] {
+        group.throughput(criterion::Throughput::Elements(rows as u64));
+        group.bench_function(BenchmarkId::new("forward_prefill", rows), |b| {
+            b.iter_custom(|iters| {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iters {
+                    state.reset_state();
+                    let start = std::time::Instant::now();
+                    let logits = state
+                        .try_forward_prefill(&ids[..rows])
+                        .expect("prefill_rows");
+                    elapsed += start.elapsed();
+                    assert_eq!(logits.len(), vocab);
+                    assert!(logits.iter().all(|x| x.is_finite()));
+                }
+                elapsed
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_cross_turn_prefix_cache(c: &mut Criterion) {
     #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
     {
@@ -784,20 +910,16 @@ fn bench_cross_turn_prefix_cache(c: &mut Criterion) {
 
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     {
-        let (mut state, tokenizer) = match load_state_and_tokenizer() {
-            Ok(loaded) => loaded,
-            Err(reason) => panic!(
-                "cross_turn_prefix_cache bench requires a real model at \
-                 ~/.lattice/models/qwen3.5-0.8b (config.json + safetensors + tokenizer.json): \
-                 {reason}"
-            ),
-        };
+        let (mut state, tokenizer, vocab) =
+            load_state_and_tokenizer().expect("cross-turn model and tokenizer");
 
         bench_depth(c, &mut state, &tokenizer, 2, "2_prior_turns");
         bench_depth(c, &mut state, &tokenizer, 8, "8_prior_turns");
         bench_long_reply(c, &mut state, &tokenizer, 64);
         bench_long_reply(c, &mut state, &tokenizer, 256);
         bench_fixed_reply(c, &mut state, &tokenizer);
+        bench_cold_reasoning_frame(c, &mut state, &tokenizer);
+        bench_prefill_rows(c, &mut state, vocab);
     }
 }
 

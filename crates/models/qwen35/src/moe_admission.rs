@@ -63,6 +63,8 @@ use std::io::BufRead;
 
 use serde::{Deserialize, Serialize};
 
+pub mod replay;
+
 // ---------------------------------------------------------------------------
 // Trace reading
 // ---------------------------------------------------------------------------
@@ -104,24 +106,26 @@ impl std::error::Error for TraceReadError {}
 /// malformed rows would corrupt the temporal LRU sequence for every layer,
 /// not just the record itself.
 pub fn read_trace<R: BufRead>(reader: R) -> Result<Vec<TraceRecord>, TraceReadError> {
-    let mut records = Vec::new();
-    for (i, line) in reader.lines().enumerate() {
+    trace_rows(reader).collect()
+}
+
+fn trace_rows(reader: impl BufRead) -> impl Iterator<Item = Result<TraceRecord, TraceReadError>> {
+    reader.lines().enumerate().filter_map(|(i, line)| {
         let line_no = i + 1;
-        let line = line.map_err(|e| TraceReadError {
-            line_no,
-            message: format!("I/O error: {e}"),
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        match line {
+            Ok(text) if text.trim().is_empty() => None,
+            Ok(text) => Some(
+                serde_json::from_str(text.trim()).map_err(|e| TraceReadError {
+                    line_no,
+                    message: format!("JSON parse error: {e}"),
+                }),
+            ),
+            Err(e) => Some(Err(TraceReadError {
+                line_no,
+                message: format!("I/O error: {e}"),
+            })),
         }
-        let record: TraceRecord = serde_json::from_str(trimmed).map_err(|e| TraceReadError {
-            line_no,
-            message: format!("JSON parse error: {e}"),
-        })?;
-        records.push(record);
-    }
-    Ok(records)
+    })
 }
 
 /// Group trace records by `layer_idx`, sorting each layer's records by

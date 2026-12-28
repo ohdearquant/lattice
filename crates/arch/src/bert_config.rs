@@ -103,7 +103,8 @@ impl BertConfig {
     /// `from_directory` performs internally. Used by
     /// `BertModel::from_bytes`; unlike `from_directory`, there is no
     /// fallback to inferring the config from safetensors tensor shapes when a
-    /// required key is missing.
+    /// required key is missing. An omitted `hidden_act` selects GELU. An explicit
+    /// value must name the same activation used by the feed-forward kernel.
     pub fn from_json_str(config_json: &str) -> Result<Self, InferenceError> {
         let config = parse_config_json_str(config_json)?;
         config.validate().map_err(|error| match error {
@@ -200,6 +201,8 @@ struct BertConfigFields {
     type_vocab_size: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present_raw")]
     layer_norm_eps: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default, deserialize_with = "present_raw")]
+    hidden_act: Option<Box<serde_json::value::RawValue>>,
     #[serde(default)]
     model_type: Option<String>,
     #[serde(default, deserialize_with = "present_raw")]
@@ -272,6 +275,16 @@ fn parse_config_json_str(text: &str) -> Result<BertConfig, InferenceError> {
             )));
         }
     };
+    if let Some(raw) = fields.hidden_act {
+        let activation: String = serde_json::from_str(raw.get()).map_err(|_| {
+            InferenceError::Inference("invalid config.json: hidden_act must be a string".into())
+        })?;
+        if activation != "gelu" {
+            return Err(InferenceError::UnsupportedModel(
+                "BERT supports only hidden_act=\"gelu\"".into(),
+            ));
+        }
+    }
     Ok(BertConfig {
         vocab_size: get_usize(&fields.vocab_size, "vocab_size")?,
         hidden_size: get_usize(&fields.hidden_size, "hidden_size")?,

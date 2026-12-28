@@ -16,6 +16,8 @@ pub mod cpu_f16;
 pub mod cpu_q8;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod gdn_chunk_ref;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod metal_command;
 pub mod metal_gemm;
 pub mod metal_qwen35;
 pub mod moe_expert_cache;

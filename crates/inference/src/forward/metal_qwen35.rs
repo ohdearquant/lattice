@@ -105,3 +105,61 @@ mod public_scheduling_entry_point_tests;
     feature = "serving-support"
 ))]
 pub(crate) use lattice_model_qwen35::forward::metal_qwen35::CachedGenerateOutput;
+
+#[cfg(test)]
+mod chat_window_tests {
+    use crate::model::qwen35_config::Qwen35Config;
+    use crate::tokenizer::{bpe::BpeTokenizer, common::Tokenizer};
+
+    fn tokenizer() -> BpeTokenizer {
+        BpeTokenizer::from_vocab_and_merges(
+            [("a".to_owned(), 0), ("b".to_owned(), 1)].into(),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn metal_chat_omission_is_bounded_for_every_size() {
+        for mut cfg in [
+            Qwen35Config::qwen35_0_8b(),
+            Qwen35Config::qwen35_2b(),
+            Qwen35Config::qwen36_27b(),
+        ] {
+            let window = |cfg: &Qwen35Config, requested| {
+                tokenizer()
+                    .into_context_window(cfg.max_position_embeddings, requested, 4096)
+                    .max_seq_len()
+            };
+            assert_eq!(window(&cfg, None), 4096);
+            assert_eq!(window(&cfg, Some(1024)), 1024);
+            assert_eq!(window(&cfg, Some(16_384)), 16_384);
+            cfg.max_position_embeddings = 3072;
+            assert_eq!(window(&cfg, None), 3072);
+            assert_eq!(window(&cfg, Some(usize::MAX)), 3072);
+        }
+    }
+
+    #[test]
+    fn metal_chat_explicit_window_preserves_the_ten_thousandth_id() {
+        let cfg = Qwen35Config::qwen35_0_8b();
+        let text = "a".repeat(9999) + "b";
+        let base = tokenizer();
+        let limited = base
+            .clone()
+            .into_context_window(cfg.max_position_embeddings, None, 4096)
+            .tokenize(&text);
+        assert_eq!(
+            (limited.real_length, limited.pre_truncation_len),
+            (4096, 10_000)
+        );
+        let wide = base
+            .into_context_window(cfg.max_position_embeddings, Some(16_384), 4096)
+            .tokenize(&text);
+        assert_eq!(
+            (wide.real_length, wide.pre_truncation_len),
+            (10_000, 10_000)
+        );
+        assert_eq!(wide.input_ids[9999], 1);
+    }
+}

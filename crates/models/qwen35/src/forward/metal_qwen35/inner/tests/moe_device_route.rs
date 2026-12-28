@@ -929,9 +929,11 @@ fn encode_route_witness_token<'a>(
         HIDDEN as u32,
     );
     let mut profile = StepProfile::default();
-    state.encode_mlp_block(enc, 0, 0, position, cfg, &mut profile, false, |_| {
-        panic!("route witness must not fall back to the host router")
-    })
+    state
+        .encode_mlp_block(enc, 0, 0, position, cfg, &mut profile, false, |_, _| {
+            panic!("route witness must not fall back to the host router")
+        })
+        .unwrap()
 }
 
 fn run_route_publication_witness(two_tokens_in_one_command: bool) {

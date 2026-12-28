@@ -15,28 +15,27 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+pub use lattice_arch::qwen35_config::METAL_DEFAULT_CONTEXT;
 use lattice_arch::qwen35_tensors::{
     FLAT_MODEL_EMBED, LANGUAGE_MODEL_EMBED, inspect_q4_embedding_anchor, q4_tensor_filename,
     qwen_required_tensor_names_with_prefix, resolve_inventory_tensor_prefix,
 };
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_model_qwen35::model::qwen35::{CpuWeightStore, bf16_store_holds_as_bits};
+use lattice_serve::serving_provider::resolve_cpu_weight_store;
 use lattice_weights::mmap_trust::{TrustedMmapFile, open_trusted_mmap_file};
 
 use super::diagnostics::write_report_diagnostic;
 
-/// Bytes per KV-cache element `MetalQwen35Engine::new_session` would use:
-/// f32 (4 bytes) unless `LATTICE_KV_F16=1`/`true` — matches that
-/// function's own `use_kv_f16` check exactly
-/// (`forward/metal_qwen35/inner/engine.rs`).
-fn kv_cache_dtype_bytes() -> usize {
-    if matches!(
-        std::env::var("LATTICE_KV_F16").as_deref(),
-        Ok("1") | Ok("true")
-    ) {
-        2
-    } else {
-        4
+/// Bytes per KV-cache element the report's placement would use. Metal
+/// (`MetalQwen35Engine::new_session`) uses f32 (4 bytes) unless
+/// `LATTICE_KV_F16=1`/`true` — matching that function's own `use_kv_f16`
+/// check exactly (`forward/metal_qwen35/inner/engine.rs`). The CPU KV cache
+/// keeps f32 K and V even with bf16 weights, so the variable does not change it.
+fn kv_cache_dtype_bytes(placement: Placement, metal_f16: Option<&str>) -> usize {
+    match (placement, metal_f16) {
+        (Placement::Metal, Some("1" | "true")) => 2,
+        _ => 4,
     }
 }
 
@@ -143,27 +142,15 @@ pub fn plan_memory(
     }
 }
 
-/// `Placement::Metal`'s actual runtime path (`MetalChatBackend`, see its
-/// `MAX_CACHE_LEN` doc comment) hard-caps the KV cache at 4096 tokens
-/// regardless of `max_position_embeddings` -- without this, doctor
-/// could report a context length the CLI's own chat/serve commands
-/// would never actually allow. `MetalChatBackend` itself is
-/// `metal-gpu`-only, and `doctor` must build without that feature too,
-/// so the value is mirrored here (matching the existing
-/// `load_q4_config` fallback in `build_report`) rather than shared
-/// across the cfg-gate.
-pub const METAL_RUNTIME_MAX_CACHE_LEN: usize = 4096;
-
-/// The `max_position_embeddings` value doctor should actually plan
-/// against: the model's own architectural ceiling, further capped by
-/// [`METAL_RUNTIME_MAX_CACHE_LEN`] for `Placement::Metal` (the
-/// CPU/safetensors path has no equivalent runtime cap).
+/// Metal reserves the requested window at load, bounded by the model.
+/// CPU requests reserve KV on demand.
 pub fn effective_max_position_embeddings(
     placement: Placement,
     max_position_embeddings: usize,
+    requested_context: Option<usize>,
 ) -> usize {
     if placement == Placement::Metal {
-        max_position_embeddings.min(METAL_RUNTIME_MAX_CACHE_LEN)
+        max_position_embeddings.min(requested_context.unwrap_or(METAL_DEFAULT_CONTEXT))
     } else {
         max_position_embeddings
     }
@@ -766,11 +753,10 @@ pub struct DoctorReport {
     pub weight_bytes: u64,
     pub kv_bytes_per_token: u64,
     pub max_position_embeddings: usize,
-    /// `Some(4096)` for `Placement::Metal` -- the actual runtime cap
-    /// `MetalChatBackend::MAX_CACHE_LEN` imposes regardless of the
-    /// model's own `max_position_embeddings`. `None` for `Placement::Cpu`,
-    /// which has no equivalent hard cap.
-    pub metal_runtime_cache_cap: Option<usize>,
+    /// The KV window this report plans for on `Placement::Metal`, which
+    /// allocates it at load. `None` for `Placement::Cpu`, which reserves KV
+    /// per request.
+    pub metal_context: Option<usize>,
     pub available_memory_bytes: Option<u64>,
     pub max_context_len: Option<usize>,
     pub requested_context: Option<usize>,
@@ -823,23 +809,25 @@ impl std::fmt::Display for DoctorReport {
                 "CPU weight store: bf16 (matrices stored as BF16 are counted at their on-disk size)"
             )?;
         }
+        let window = self.metal_context.unwrap_or(METAL_DEFAULT_CONTEXT);
         writeln!(
             f,
-            "KV cache        : {}/token ({} bytes/token; at 4096 tokens ~= {})",
+            "KV cache        : {}/token ({} bytes/token; at {window} tokens ~= {})",
             human_bytes(self.kv_bytes_per_token),
             self.kv_bytes_per_token,
-            human_bytes(self.kv_bytes_per_token.saturating_mul(4096))
+            human_bytes(self.kv_bytes_per_token.saturating_mul(window as u64))
         )?;
         writeln!(
             f,
             "Model max context (max_position_embeddings): {}",
             self.max_position_embeddings
         )?;
-        if let Some(cap) = self.metal_runtime_cache_cap {
+        if let Some(context) = self.metal_context {
             writeln!(
                 f,
-                "Metal runtime cache cap: {cap} tokens (MetalChatBackend::MAX_CACHE_LEN; \
-                     the chat/serve binaries never allow more, even if memory allows it)"
+                "Metal context   : {context} tokens, allocated at load (default \
+                     {METAL_DEFAULT_CONTEXT}). Set --max-context for `lattice serve` or \
+                     `chat_metal`. `lattice chat` always uses the default."
             )?;
         }
         match self.available_memory_bytes {
@@ -942,32 +930,36 @@ pub fn build_report(
         tokenizer_dir,
         requested_context,
         available_memory_override,
-        CpuWeightStore::F32,
+        None,
     )
 }
 
-/// [`build_report`] with the CPU weight estimate for `cpu_weight_store`.
+/// Estimate the same CPU weight store as `lattice serve`, including an omitted flag.
 pub fn build_report_in_store(
     model_dir: &Path,
     tokenizer_dir: Option<&Path>,
     requested_context: Option<usize>,
     available_memory_override: Option<u64>,
-    cpu_weight_store: CpuWeightStore,
+    requested_store: Option<CpuWeightStore>,
 ) -> Result<DoctorReport, String> {
     let format = crate::backend::detect_format(model_dir);
 
-    let (placement, cfg, inventory) = match format {
+    let (placement, cfg, inventory, cpu_weight_store) = match format {
         crate::backend::ModelFormat::Safetensors => {
             let cfg = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|e| format!("config.json load failed: {e}"))?;
-            let inventory = inspect_safetensors_dir_in_store(model_dir, &cfg, cpu_weight_store)?;
-            (Placement::Cpu, cfg, inventory)
+            let (store, _) = resolve_cpu_weight_store(model_dir, requested_store, Some(&cfg))?;
+            let inventory = inspect_safetensors_dir_in_store(model_dir, &cfg, store)?;
+            (Placement::Cpu, cfg, inventory, store)
         }
         crate::backend::ModelFormat::Q4 => {
+            if requested_context == Some(0) {
+                return Err("--context must be positive for Q4 on Metal".into());
+            }
             let cfg = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|e| format!("config.json load failed: {e}"))?;
             let inventory = inspect_q4_dir(model_dir, &cfg)?;
-            (Placement::Metal, cfg, inventory)
+            (Placement::Metal, cfg, inventory, CpuWeightStore::F32)
         }
         crate::backend::ModelFormat::Unknown => {
             return Err(crate::backend::unrecognized_format_message(model_dir));
@@ -983,11 +975,16 @@ pub fn build_report_in_store(
     let tokenizer_path = tokenizer_dir.unwrap_or(model_dir).join("tokenizer.json");
     let tokenizer_present = tokenizer_path.exists();
 
-    let kv_bytes_per_token = cfg.kv_bytes_per_token(kv_cache_dtype_bytes()) as u64;
+    let metal_f16 = std::env::var("LATTICE_KV_F16");
+    let element_bytes = kv_cache_dtype_bytes(placement, metal_f16.as_deref().ok());
+    let kv_bytes_per_token = cfg.kv_bytes_per_token(element_bytes) as u64;
     let available_memory_bytes = available_memory_override.or_else(detect_total_memory_bytes);
 
-    let effective_max_position_embeddings =
-        effective_max_position_embeddings(placement, cfg.max_position_embeddings);
+    let effective_max_position_embeddings = effective_max_position_embeddings(
+        placement,
+        cfg.max_position_embeddings,
+        requested_context,
+    );
 
     let (max_context_len, requested_fits) = match available_memory_bytes {
         Some(avail) => {
@@ -1003,10 +1000,6 @@ pub fn build_report_in_store(
         None => (None, None),
     };
 
-    let cpu_weight_store = match placement {
-        Placement::Cpu => cpu_weight_store,
-        Placement::Metal => CpuWeightStore::F32,
-    };
     let mut blocking_reasons = Vec::new();
     if cpu_weight_store == CpuWeightStore::Bf16 && cfg.is_moe() {
         blocking_reasons.push(
@@ -1077,8 +1070,7 @@ pub fn build_report_in_store(
         weight_bytes: inventory.total_bytes,
         kv_bytes_per_token,
         max_position_embeddings: cfg.max_position_embeddings,
-        metal_runtime_cache_cap: (placement == Placement::Metal)
-            .then_some(METAL_RUNTIME_MAX_CACHE_LEN),
+        metal_context: (placement == Placement::Metal).then_some(effective_max_position_embeddings),
         available_memory_bytes,
         max_context_len,
         requested_context,

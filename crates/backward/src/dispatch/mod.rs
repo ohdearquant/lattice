@@ -482,6 +482,9 @@ impl ForcedDispatch {
     }
 
     /// Execute `gqa_backward` through the portable scalar implementation.
+    ///
+    /// The q_norm and k_norm backward use epsilon `1e-6`; for a forward run with
+    /// another epsilon use [`Self::gqa_backward_with_norm_eps`].
     pub fn gqa_backward(
         &self,
         dy_out: &[f32],
@@ -499,6 +502,31 @@ impl ForcedDispatch {
         lora_rank: usize,
         lora_scale: f32,
     ) -> Result<crate::attention_gqa::AttnGrads, ForcedExecutionError> {
+        self.gqa_backward_with_norm_eps(
+            dy_out, cache, w_q, w_k, w_v, w_o, q_norm_w, k_norm_w, lora_a_q, lora_b_q, lora_a_v,
+            lora_b_v, lora_rank, lora_scale, 1e-6,
+        )
+    }
+
+    /// [`Self::gqa_backward`] for a forward pass that normed q and k with `norm_eps`.
+    pub fn gqa_backward_with_norm_eps(
+        &self,
+        dy_out: &[f32],
+        cache: &crate::attention_gqa::AttnCache,
+        w_q: &[f32],
+        w_k: &[f32],
+        w_v: &[f32],
+        w_o: &[f32],
+        q_norm_w: &[f32],
+        k_norm_w: &[f32],
+        lora_a_q: Option<&[f32]>,
+        lora_b_q: Option<&[f32]>,
+        lora_a_v: Option<&[f32]>,
+        lora_b_v: Option<&[f32]>,
+        lora_rank: usize,
+        lora_scale: f32,
+        norm_eps: f32,
+    ) -> Result<crate::attention_gqa::AttnGrads, ForcedExecutionError> {
         composite::gqa_backward(
             self.begin(Operation::GqaBackward)?,
             dy_out,
@@ -515,6 +543,7 @@ impl ForcedDispatch {
             lora_b_v,
             lora_rank,
             lora_scale,
+            norm_eps,
         )
     }
 

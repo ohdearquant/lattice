@@ -375,6 +375,26 @@ class EmptyGatingSetTest(unittest.TestCase):
 
         self.assertEqual(len(PARITY.gating_results(rows)), 2)
 
+    def test_report_separates_waived_outcomes(self):
+        required = [verdict_row(True) for _ in range(3)]
+        for passed, counts, label in (
+            (True, "1 matched, 0 diverged", "XPASS"),
+            (False, "0 matched, 1 diverged", "KNOWN-DIVERGENT"),
+        ):
+            with self.subTest(passed=passed):
+                rows = required + [verdict_row(passed, "#535")]
+                report = PARITY.render_report(rows)
+                self.assertIn("**PASS**: all 3 gating prompts match", report)
+                self.assertIn(
+                    f"Waived prompts (#535) excluded from the verdict. {counts}", report
+                )
+                self.assertIn(f"{label} (#535)", report)
+                self.assertNotIn("remove the entry", report)
+
+        rows = required + [verdict_row(False), verdict_row(True, "#535")]
+        failed = PARITY.render_report(rows)
+        self.assertIn("**FAIL**: 1/4 gating prompts diverged", failed)
+
     def test_empty_gating_reason_claims_only_the_cases_it_owns(self):
         self.assertIsNone(
             PARITY.empty_gating_reason([verdict_row(True), verdict_row(False, "#535")])

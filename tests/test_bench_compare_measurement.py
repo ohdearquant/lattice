@@ -1414,93 +1414,38 @@ class BenchCompareMeasurementGuard(unittest.TestCase):
         )
         self.assertIn("fixture rsync: partial baseline transfer", result.stderr)
 
-    def test_each_bench_target_gets_a_distinct_criterion_root(self):
-        """Target identity must be structural, not reconstructed from group names.
-
-        Mutation-sensitive: point EMBED_CRITERION_ROOT at the inference root (or
-        drop either CRITERION_HOME assignment) and the observed path set has one
-        member or includes `<unset>`, reproducing the shared namespace behind
-        #1090. The stub emits only its inherited CRITERION_HOME; no benchmark
-        implementation is duplicated here.
-
-        Roots are keyed by bench TARGET as well as by crate (lattice#bench-
-        criterion-root-per-target): every root's path includes the exact
-        target name as its own path component, not just the crate name, so
-        two different targets under the same crate can never collide.
-        """
+    def _assert_criterion_roots(self, inference, **options):
+        # Each run uses a fresh repo. Comparing absolute paths across runs
+        # would hide a collision between targets in the same crate.
+        repos = []
         result = _run(
-            [], stub_cargo=STALE_CHANGE_CARGO, emit_criterion_home=True
+            [], stub_cargo=STALE_CHANGE_CARGO, emit_criterion_home=True,
+            post_run=repos.append, **options,
         )
         self.assertEqual(
             result.returncode, 0,
             f"reporter-mode probe failed\nstdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}")
-        roots = set(re.findall(r"criterion-home=(\S+)", result.stdout))
-        self.assertEqual(
-            len(roots), 8,
-            f"expected isolated ABBA roots per target, saw {roots}\n"
-            f"stdout:\n{result.stdout}")
-        self.assertNotIn("<unset>", roots)
-        self.assertTrue(
-            any("/inference/elementwise_cpu_bench/criterion" in path for path in roots),
-            roots,
+            f"stderr:\n{result.stderr}",
         )
-        self.assertTrue(
-            any("/embed/simd/criterion" in path for path in roots), roots
-        )
+        self.assertEqual(len(repos), 1)
+        root = repos[0] / ".cache" / "bench-compare-criterion"
+        expected = {
+            str(root / arm / crate / target / "criterion")
+            for arm in ("base", "head", "order-control/head", "order-control/base")
+            for crate, target in (("inference", inference), ("embed", "simd"))
+        }
+        self.assertEqual(set(re.findall(r"criterion-home=(.+)", result.stdout)), expected)
+
+    def test_each_bench_target_gets_a_distinct_criterion_root(self):
+        """Both crates need their own target directory in every ABBA arm."""
+        self._assert_criterion_roots("elementwise_cpu_bench")
 
     def test_different_bench_targets_get_different_criterion_roots(self):
-        """The actual defect: two runs choosing different BENCHES_INFERENCE
-        values must never write into the same Criterion root.
-
-        Mutation-sensitive: drop the target-name path segment (key the root by
-        crate alone, as the pre-fix script did) and both invocations report
-        the same criterion-home path.
-        """
-        def add_f16_convert_bench_source(root):
-            # STALE_CHANGE_CARGO picks its fabricated group name (rms_norm)
-            # from the CRATE in argv, not the --bench target, so the fixture
-            # source declares the same group name regardless of target — this
-            # test asserts path distinctness, not group-content reconciliation
-            # (that is covered separately by the reconciliation tests below).
-            # The file must be committed, not just written: bench-compare
-            # reads it from a `git worktree add --detach` checkout of HEAD,
-            # which only contains tracked, committed content.
-            path = root / "crates" / "inference" / "benches" / "f16_convert_bench.rs"
-            path.write_text('let mut group = c.benchmark_group("rms_norm");\n')
-            subprocess.run([*GIT, "-C", str(root), "add", "-f", str(path)], check=True)
-            subprocess.run(
-                [*GIT, "-C", str(root), "commit", "-qm", "add f16_convert_bench fixture"],
-                check=True,
-                env={
-                    **os.environ,
-                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
-                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
-                },
-            )
-
-        first = _run(
-            [], stub_cargo=STALE_CHANGE_CARGO, emit_criterion_home=True
-        )
-        self.assertEqual(first.returncode, 0, first.stderr)
-        second = _run(
-            [],
-            stub_cargo=STALE_CHANGE_CARGO,
-            emit_criterion_home=True,
+        """Selecting f16 must move all four inference roots off the default target."""
+        self._assert_criterion_roots(
+            "f16_convert_bench",
             extra_env={"BENCHES_INFERENCE": "f16_convert_bench"},
-            setup=add_f16_convert_bench_source,
-        )
-        self.assertEqual(second.returncode, 0, second.stderr)
-        first_roots = set(re.findall(r"criterion-home=(\S+)", first.stdout))
-        second_roots = set(re.findall(r"criterion-home=(\S+)", second.stdout))
-        inference_first = {p for p in first_roots if "/inference/" in p}
-        inference_second = {p for p in second_roots if "/inference/" in p}
-        self.assertTrue(inference_first, first.stdout)
-        self.assertTrue(inference_second, second.stdout)
-        self.assertFalse(
-            inference_first & inference_second,
-            f"different BENCHES_INFERENCE values shared a root: "
-            f"{inference_first} vs {inference_second}",
+            setup=_add_inference_bench_source,
         )
 
     def test_bench_source_without_literal_group_names_refuses_with_its_reason(self):

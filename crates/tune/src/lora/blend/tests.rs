@@ -1,61 +1,46 @@
 use super::*;
 use std::collections::HashMap;
 
-// Build a minimal single-layer adapter with a random-ish A and B.
-fn make_adapter(rank: usize, d_in: usize, d_out: usize, seed: f32) -> LoraAdapter {
+fn projections(alpha: f32, query: LoraLayer, value: Option<LoraLayer>) -> LoraAdapter {
+    let rank = query.rank;
+    let mut layers = HashMap::from([((0, "q_proj".into()), query)]);
+    let mut target_modules = vec!["q_proj".into()];
+    if let Some(value) = value {
+        layers.insert((0, "v_proj".into()), value);
+        target_modules.push("v_proj".into());
+    }
+    let config = LoraConfig {
+        rank,
+        alpha,
+        target_modules,
+        dtype: "f32".into(),
+    };
+    LoraAdapter::new(config, layers).expect("valid adapter config")
+}
+
+fn seeded_layer(rank: usize, d_in: usize, d_out: usize, seed: f32) -> LoraLayer {
     let a: Vec<f32> = (0..rank * d_in).map(|i| (i as f32 + seed) * 0.1).collect();
     let b: Vec<f32> = (0..d_out * rank)
         .map(|i| (i as f32 + seed) * 0.05)
         .collect();
-    let mut layers = HashMap::new();
-    layers.insert(
-        (0, "q_proj".to_string()),
-        LoraLayer {
-            a,
-            b,
-            d_in,
-            d_out,
-            rank,
-        },
-    );
-    LoraAdapter::new(
-        LoraConfig {
-            rank,
-            alpha: rank as f32, // scale = 1.0
-            target_modules: vec!["q_proj".into()],
-            dtype: "f32".into(),
-        },
-        layers,
-    )
-    .expect("valid adapter config")
+    LoraLayer {
+        a,
+        b,
+        d_in,
+        d_out,
+        rank,
+    }
 }
 
-// Apply a LoraAdapter to x and return the delta (excludes base output).
+fn make_adapter(rank: usize, d_in: usize, d_out: usize, seed: f32) -> LoraAdapter {
+    projections(rank as f32, seeded_layer(rank, d_in, d_out, seed), None)
+}
+
 fn lora_delta(adapter: &LoraAdapter, x: &[f32]) -> Vec<f32> {
-    let (_, layer) = adapter.layers().iter().next().unwrap();
-    let scale = adapter.config().scale();
-    let rank = layer.rank;
-    let d_in = layer.d_in;
-    let d_out = layer.d_out;
-
-    // intermediate = A @ x
-    let mut inter = vec![0.0f32; rank];
-    for r in 0..rank {
-        inter[r] = (0..d_in).map(|c| layer.a[r * d_in + c] * x[c]).sum();
-    }
-
-    // delta = scale * B @ inter
-    let mut delta = vec![0.0f32; d_out];
-    for row in 0..d_out {
-        delta[row] = scale
-            * (0..rank)
-                .map(|c| layer.b[row * rank + c] * inter[c])
-                .sum::<f32>();
-    }
-    delta
+    let layer = adapter.layers().values().next().unwrap();
+    layer_delta(layer, adapter.config().scale(), x)
 }
 
-// Apply a LoraLayer (with explicit scale) to x and return the delta.
 fn layer_delta(layer: &LoraLayer, scale: f32, x: &[f32]) -> Vec<f32> {
     let rank = layer.rank;
     let d_in = layer.d_in;
@@ -224,27 +209,14 @@ fn blend_rank_exceeds_cap_returns_error() {
     let d_out = 1;
     let a: Vec<f32> = vec![0.1f32; rank * d_in];
     let b: Vec<f32> = vec![0.1f32; d_out * rank];
-    let mut layers = HashMap::new();
-    layers.insert(
-        (0, "q_proj".to_string()),
-        LoraLayer {
-            a,
-            b,
-            d_in,
-            d_out,
-            rank,
-        },
-    );
-    let adapter = LoraAdapter::new(
-        LoraConfig {
-            rank,
-            alpha: rank as f32,
-            target_modules: vec!["q_proj".into()],
-            dtype: "f32".into(),
-        },
-        layers,
-    )
-    .expect("valid adapter config");
+    let query = LoraLayer {
+        a,
+        b,
+        d_in,
+        d_out,
+        rank,
+    };
+    let adapter = projections(rank as f32, query, None);
     let result = blend_lora_adapters(&[(&adapter, 1.0)]);
     assert!(
         result.is_err(),
@@ -352,29 +324,9 @@ fn blend_folds_alpha_rank_scale_once() {
     let d_out = 3usize;
     let w = 0.5f32;
 
-    let a: Vec<f32> = (0..rank * d_in).map(|i| (i as f32 + 1.0) * 0.1).collect();
-    let b: Vec<f32> = (0..d_out * rank).map(|i| (i as f32 + 1.0) * 0.05).collect();
-    let mut layers = HashMap::new();
-    layers.insert(
-        (0, "q_proj".to_string()),
-        LoraLayer {
-            a: a.clone(),
-            b: b.clone(),
-            d_in,
-            d_out,
-            rank,
-        },
-    );
-    let adapter = LoraAdapter::new(
-        LoraConfig {
-            rank,
-            alpha,
-            target_modules: vec!["q_proj".into()],
-            dtype: "f32".into(),
-        },
-        layers,
-    )
-    .expect("valid adapter config");
+    let query = seeded_layer(rank, d_in, d_out, 1.0);
+    let adapter = projections(alpha, query.clone(), None);
+    let LoraLayer { a, b, .. } = query;
 
     let blended = blend_lora_adapters(&[(&adapter, w)]).unwrap();
     let blended_layer = blended.layers().get(&(0, "q_proj".to_string())).unwrap();
@@ -404,6 +356,43 @@ fn blend_folds_alpha_rank_scale_once() {
         max_diff < 1e-6,
         "alpha/rank scale must be folded exactly once; max-diff={max_diff}"
     );
+}
+
+#[test]
+fn blend_apply_keeps_unit_scale_across_projection_ranks() {
+    let query = LoraLayer {
+        rank: 2,
+        d_in: 2,
+        d_out: 2,
+        a: vec![1., 2., -1., 1.],
+        b: vec![2., -1., 1., 3.],
+    };
+    let value = query.clone();
+    let first = projections(3., query, Some(value));
+    let second = projections(
+        2.,
+        LoraLayer {
+            rank: 1,
+            d_in: 2,
+            d_out: 2,
+            a: vec![1., -1.],
+            b: vec![1., 2.],
+        },
+        None,
+    );
+    let mixed = blend_lora_adapters(&[(&first, 0.5), (&second, -0.25)]).unwrap();
+    assert_eq!((mixed.config().rank, mixed.config().alpha), (3, 3.));
+    assert_eq!(mixed.layers()[&(0, "q_proj".into())].rank, 3);
+    assert_eq!(mixed.layers()[&(0, "v_proj".into())].rank, 2);
+
+    // Both receive 3/4 * (6, -11). Only q receives -1/2 * (4, 8).
+    let x = [3., -1.];
+    let mut q = [1., -2.];
+    let mut v = q;
+    mixed.apply(0, "q_proj", &x, &mut q);
+    mixed.apply(0, "v_proj", &x, &mut v);
+    assert_eq!(q, [3.5, -14.25]);
+    assert_eq!(v, [5.5, -10.25]);
 }
 
 // -----------------------------------------------------------------------

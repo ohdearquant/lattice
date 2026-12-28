@@ -600,29 +600,26 @@ pub fn qwen_framed_prompt_len(
     crate::serving_provider::providers::qwen::framed::framed_prompt_ids(tokenizer, framed).len()
 }
 
-#[cfg(test)]
-fn fixtures() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../inference/tests/fixtures/gemma4")
-}
-
 /// The committed tokenizer and chat-template fixtures around a tiny
 /// zero-weight model: real prompt rendering, a model small enough to run
 /// without a checkpoint.
 #[cfg(test)]
 pub(crate) fn tiny_zero_serving() -> GemmaCpuServing {
+    static TOKENIZER: std::sync::OnceLock<GemmaBpeTokenizer> = std::sync::OnceLock::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../inference/tests/fixtures/gemma4");
     let matrix: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(fixtures().join("chat_template_matrix.json"))
+        &std::fs::read_to_string(fixtures.join("chat_template_matrix.json"))
             .expect("committed chat template matrix"),
     )
     .expect("matrix is JSON");
     let dir = tempfile::tempdir().expect("temp checkpoint dir");
     std::fs::copy(
-        fixtures().join("e2b_config.json"),
+        fixtures.join("e2b_config.json"),
         dir.path().join("config.json"),
     )
     .expect("copy config.json");
     std::fs::copy(
-        fixtures().join("tokenizer").join("tokenizer_config.json"),
+        fixtures.join("tokenizer/tokenizer_config.json"),
         dir.path().join("tokenizer_config.json"),
     )
     .expect("copy tokenizer_config.json");
@@ -638,16 +635,19 @@ pub(crate) fn tiny_zero_serving() -> GemmaCpuServing {
     // are all in range.
     let model = lattice_inference::model::gemma4_model::tiny_zero_model_with_vocab(262_144);
     let max_context = model.config().max_position_embeddings;
-    let tokenizer = GemmaBpeTokenizer::from_tokenizer_json(
-        &fixtures().join("tokenizer").join("tokenizer.json"),
-    )
-    .expect("committed Gemma tokenizer")
-    .with_max_seq_len(max_context);
-    let adapter =
-        GemmaPromptAdapter::from_model_dir(dir.path(), &tokenizer).expect("Gemma adapter");
+    let tokenizer = TOKENIZER.get_or_init(|| {
+        GemmaBpeTokenizer::from_tokenizer_json(&fixtures.join("tokenizer/tokenizer.json"))
+            .expect("committed Gemma tokenizer")
+            .with_max_seq_len(max_context)
+    });
+    assert_eq!(
+        lattice_inference::Tokenizer::max_seq_len(tokenizer),
+        max_context
+    );
+    let adapter = GemmaPromptAdapter::from_model_dir(dir.path(), tokenizer).expect("Gemma adapter");
     GemmaCpuServing {
         model,
-        tokenizer,
+        tokenizer: tokenizer.clone(),
         adapter,
         max_context,
     }

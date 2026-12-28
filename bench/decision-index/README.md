@@ -187,7 +187,40 @@ Per-row notes:
 The table's rows ran step 3 in chunks (at most 100 rows per server, 10 rows per in-process engine) with the restart
 and retest rules above; a single unchunked run can queue requests behind an abandoned one when a request times out.
 
-Every file here is byte-identical to the copy that produced the table except six, which differ only in comments:
+The scripts used for the table are byte-identical to the original copies except six, which differ only in comments:
 `run_engine.py`, `latency_summary.py`, `subset500.py`, `servers/jev_style_serve_mlx.sh`, `servers/onejev_serve.sh` and
 `servers/decider08_serve.sh`; the last also locates `serve_mps.py` beside itself instead of through an absolute path,
 and `subset500.py` ran under a different file name.
+
+## Check a CPU weight store
+
+```sh
+python3.12 -I bench/decision-index/check_store.py \
+  --lattice target/release/lattice --model "$MODEL_DIR" --store "$STORE" \
+  --url http://127.0.0.1:8000 --probe target/release/examples/decision_hidden \
+  --row0-ids "$HIDDEN/row0.ids.txt" --row0-hidden "$HIDDEN/row0.ref.f32" \
+  --row233-ids "$HIDDEN/row233q0.ids.txt" --row233-hidden "$HIDDEN/row233q0.ref.f32" \
+  --reference-capture "$HIDDEN/capture.json" --sample "$SAMPLE" \
+  --prefix-reference "$PREFIX_REFERENCE" --reference-results "$REFERENCE_RESULTS" \
+  --kit-python "$KIT_VENV/bin/python" --suite-dir "$SUITE_DIR" --out "$OUTPUT/$STORE"
+```
+
+From the repository root, build the CPU server as above and run
+`cargo build --locked --release -p lattice-model-qwen35 --features train-backward --example decision_hidden`.
+Use the decider-0.8b checkpoint, the full sample above and a free loopback port. Run `f32` first. If it
+passes, repeat with `bf16` from the same build. The probe exits before the driver starts its own server.
+Rerun the same command to resume completed chunks. Use `--self-test` alone for synthetic checks.
+
+The original raw dumps lack a capture record. Re-capture the first question of rows 0 and 233 in the
+reference framework at the final norm output after the last decoder layer. Each IDs file lists tokens
+followed on the next line by the decision slot and optionally the final position. Write one little-endian
+f32 vector per listed position. At capture time, record a JSON object with `point` set to
+`final_norm_after_last_decoder_layer`, `dtype` set to `f32le`, `width` and a `prompts` array in row order.
+Each entry contains `row`, `slot`, `ids_sha256` and `hidden_sha256` for the exact files.
+
+[ADR-098 decision 7](../../docs/adr/ADR-098-decision-readout.md) checks both slots, option probabilities
+and argmax against full-prompt answers, and the sample index through [`score_sample.py`](score_sample.py).
+`--prefix-reference` takes the corrected prefix or a full collection starting with it. Collections contain `id`, HTTP
+`status`, `wall_s` and `body` in sample order. For the index, supply a full collection or kit results in
+sample order, or use `--reference-index` with `--reference-refused`. A refused prefix request fails the
+comparison. The kit counts refused requests as wrong across the full sample.

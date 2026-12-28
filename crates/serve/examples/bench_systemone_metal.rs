@@ -18,10 +18,8 @@
 //!   perrow2  the same as `perrow`, run again: the control for the spread two
 //!            identical arms show on this machine.
 //!
-//! The three arms of one request run adjacent in time and their order
-//! rotates with the round, so slow drift lands on every arm. Each row's
-//! logits are compared across rounds bit for bit and between `shared` and
-//! `perrow`.
+//! Require a finite logit per label in every rotating arm and bitwise agreement
+//! of both full-prompt controls. CHECK compares first maxima before calibration.
 //!
 //! The checkpoint (safetensors or Q4) is loaded at the window `lattice serve`
 //! serves by default (`DEFAULT_SERVE_MAX_CONTEXT`, or the checkpoint's own
@@ -50,11 +48,19 @@
 //!     ms=<f> start_unix_ms=<n>
 //!   CHECK req=<i> rows=<N> shared_identical=<0|1> perrow_identical=<0|1>
 //!     perrow2_identical=<0|1> perrow_vs_perrow2_identical=<0|1>
-//!     shared_vs_perrow_max_abs=<f, NaN when either arm gave a NaN logit>
-//!     argmax_disagree=<rows that pick a different option under `shared` than
-//!     under `perrow`>/<N>
+//!     shared_vs_perrow_max_abs=<f>
+//!     argmax_disagree=<first-max changes between shared and perrow>/<N>
+//!   PERROW req=<i> sha256_le=<SHA-256 of row-major little-endian f32 logits>
 //!   END requests=<n> rounds=<n>
 //!   SKIP reason=<...>   (exit status 2: built without the Metal features)
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "metal-gpu",
+    feature = "bench-internals"
+))]
+#[path = "support/systemone_scores.rs"]
+mod systemone_scores;
 
 fn main() {
     if let Err(error) = run_metal() {
@@ -93,7 +99,7 @@ fn run_metal() -> Result<(), String> {
     use std::path::PathBuf;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    type Logits = Vec<Vec<f32>>;
+    use systemone_scores::{Logits, compare, exact_rows, record, same_bits};
 
     fn env_usize(name: &str, default: usize) -> Result<usize, String> {
         match std::env::var(name) {
@@ -104,46 +110,40 @@ fn run_metal() -> Result<(), String> {
         }
     }
 
-    fn bits(logits: &Logits) -> Vec<Vec<u32>> {
-        logits
+    fn describe_request(index: usize, line: usize, count: usize, rows: &[ScoreRow]) {
+        let pairs: Vec<(&[u32], &[u32])> = rows
             .iter()
-            .map(|row| row.iter().map(|value| value.to_bits()).collect())
+            .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
+            .collect();
+        let shared_prefix = if rows.len() > 1 {
+            shared_scoring_prefix_len(&pairs)
+        } else {
+            0
+        };
+        println!(
+            "REQ req={index} line={line} rows={count} shared_prefix={shared_prefix} row_tokens={}",
+            rows.iter().map(|row| row.ids.len()).sum::<usize>(),
+        );
+    }
+
+    fn score_rows(
+        rows: &[ScoreRow],
+        shared: bool,
+        score: &impl Fn(Vec<ScoreRow>) -> Result<Logits, String>,
+    ) -> Result<Logits, String> {
+        if shared {
+            return score(rows.to_vec());
+        }
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                score(vec![row.clone()])
+                    .and_then(|reply| exact_rows(reply, 1))
+                    .map_err(|err| format!("row {i}: {err}"))?
+                    .pop()
+                    .ok_or_else(|| format!("row {i}: missing one-row reply"))
+            })
             .collect()
-    }
-
-    fn max_abs(a: &Logits, b: &Logits) -> Result<f32, String> {
-        if a.len() != b.len() {
-            return Err(format!("arms returned {} and {} rows", a.len(), b.len()));
-        }
-        if let Some((row, (x, y))) = a
-            .iter()
-            .zip(b)
-            .enumerate()
-            .find(|(_, (x, y))| x.len() != y.len())
-        {
-            return Err(format!(
-                "row {row}: arms returned {} and {} logits",
-                x.len(),
-                y.len()
-            ));
-        }
-        Ok(a.iter()
-            .zip(b)
-            .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
-            .fold(0.0, |largest, difference| {
-                if largest.is_nan() || difference.is_nan() {
-                    f32::NAN
-                } else {
-                    largest.max(difference)
-                }
-            }))
-    }
-
-    fn argmax(row: &[f32]) -> Option<usize> {
-        row.iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(index, _)| index)
     }
 
     let model_dir = PathBuf::from(
@@ -324,19 +324,7 @@ fn run_metal() -> Result<(), String> {
     );
 
     for (index, (line, count, rows)) in requests.iter().enumerate() {
-        let pairs: Vec<(&[u32], &[u32])> = rows
-            .iter()
-            .map(|row| (row.ids.as_slice(), row.labels.as_slice()))
-            .collect();
-        let shared_prefix = if rows.len() > 1 {
-            shared_scoring_prefix_len(&pairs)
-        } else {
-            0
-        };
-        println!(
-            "REQ req={index} line={line} rows={count} shared_prefix={shared_prefix} row_tokens={}",
-            rows.iter().map(|row| row.ids.len()).sum::<usize>(),
-        );
+        describe_request(index, *line, *count, rows);
     }
 
     let score = |rows: Vec<ScoreRow>| -> Result<Logits, String> {
@@ -354,41 +342,28 @@ fn run_metal() -> Result<(), String> {
         for (index, (_, count, rows)) in requests.iter().enumerate() {
             for order in 0..arm_names.len() {
                 let slot = (order + round + index) % arm_names.len();
+                let context =
+                    |e: String| format!("round {round} req {index} {}: {e}", arm_names[slot]);
                 let start_unix_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |elapsed| elapsed.as_millis());
                 let started = Instant::now();
-                let logits = if slot == 0 {
-                    score(rows.clone())
-                } else {
-                    rows.iter()
-                        .map(|row| {
-                            score(vec![row.clone()])?
-                                .pop()
-                                .ok_or_else(|| "a one-row request returned no row".to_string())
-                        })
-                        .collect()
-                }
-                .map_err(|error| format!("req {index} {}: {error}", arm_names[slot]))?;
+                let logits = score_rows(rows, slot == 0, &score).map_err(context)?;
                 let ms = started.elapsed().as_secs_f64() * 1e3;
-                if logits.len() != rows.len() {
-                    return Err(format!(
-                        "req {index} {}: {} rows returned for {}",
-                        arm_names[slot],
-                        logits.len(),
-                        rows.len()
-                    ));
-                }
+                record(
+                    &mut first[index],
+                    &mut identical[index],
+                    slot,
+                    logits,
+                    rows.iter().map(|row| row.labels.len()),
+                )
+                .map_err(context)?;
                 if round > 0 {
                     println!(
                         "RESULT round={round} req={index} rows={count} arm={} order={order} \
                          ms={ms:.3} start_unix_ms={start_unix_ms}",
                         arm_names[slot]
                     );
-                }
-                match &first[index][slot] {
-                    Some(earlier) => identical[index][slot] &= bits(earlier) == bits(&logits),
-                    None => first[index][slot] = Some(logits),
                 }
             }
         }
@@ -397,13 +372,7 @@ fn run_metal() -> Result<(), String> {
         let [Some(shared), Some(perrow), Some(perrow2)] = kept else {
             return Err(format!("req {index}: an arm kept no logits"));
         };
-        let shared_vs_perrow =
-            max_abs(shared, perrow).map_err(|error| format!("req {index}: {error}"))?;
-        let disagree = shared
-            .iter()
-            .zip(perrow)
-            .filter(|(a, b)| argmax(a) != argmax(b))
-            .count();
+        let (shared_vs_perrow, disagree) = compare(shared, perrow);
         println!(
             "CHECK req={index} rows={} shared_identical={} perrow_identical={} \
              perrow2_identical={} perrow_vs_perrow2_identical={} \
@@ -412,9 +381,13 @@ fn run_metal() -> Result<(), String> {
             u8::from(identical[index][0]),
             u8::from(identical[index][1]),
             u8::from(identical[index][2]),
-            u8::from(bits(perrow) == bits(perrow2)),
+            u8::from(same_bits(perrow, perrow2)),
             shared_vs_perrow,
             perrow.len(),
+        );
+        println!(
+            "PERROW req={index} sha256_le={}",
+            systemone_scores::perrow_digest(perrow)
         );
     }
     println!("END requests={} rounds={rounds}", requests.len());

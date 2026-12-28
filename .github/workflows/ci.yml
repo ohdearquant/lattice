@@ -77,6 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      harness: ${{ steps.filter.outputs.harness }}
       oslist: ${{ steps.oslist.outputs.oslist }}
       featureoslist: ${{ steps.oslist.outputs.featureoslist }}
     steps:
@@ -96,6 +97,7 @@ jobs:
           fi
           if [ "$CI_BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "harness=true" >> "$GITHUB_OUTPUT"
             echo "→ all-zero base revision: full matrix REQUIRED"
             exit 0
           fi
@@ -119,6 +121,24 @@ jobs:
           CHANGED=$(<"$CHANGED_FILE")
           echo "Changed files:"
           echo "$CHANGED"
+          # The harness scans scripts recursively and checks that the root README exists.
+          harness=false
+          while IFS= read -r path; do
+            case "$path" in
+              .gitignore|scripts/*|README.md|docs/bench_results/context_scaling.tsv|docs/e2e-parity-frozen-reference.md)
+                if [ "$path" = README.md ] && [ -f README.md ]; then
+                  continue
+                fi
+                harness=true
+                break
+                ;;
+            esac
+          done <<<"$CHANGED"
+          if [ "$harness" = true ]; then
+            echo "harness=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "harness=false" >> "$GITHUB_OUTPUT"
+          fi
           # Non-Rust set: **/*.md, docs/**, LICENSE*, .gitignore, and the
           # macOS Studio app (apps/macos/**). Everything else counts as code,
           # including workflow files, Cargo.*, Makefile*, and scripts/**.
@@ -405,6 +425,9 @@ jobs:
       - name: qwen35 — GDN state observer clippy (macOS)
         if: matrix.os == 'macos-latest'
         run: cargo clippy --locked -p lattice-model-qwen35 --features gdn-state-observer --lib -- -D warnings
+      - name: tune — pretraining checks
+        if: matrix.os == 'ubuntu-latest'
+        run: ./scripts/ci-pretrain.sh
       # The `--no-run` step compiles every test target under these features
       # (lib, integration tests, feature-gated bins) and executes none of them,
       # so a lib test that panicked on every run still passed it (#1375). Keep
@@ -745,9 +768,9 @@ jobs:
               exit 1
             }
           done
-          count=$(grep -Ec '^test result: ok\. 95 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log" || true)
+          count=$(grep -Ec '^test result: ok\. 96 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log" || true)
           if [ "$count" -ne 1 ]; then
-            echo "GUARD FAILED: expected one complete 95-test router-state result."
+            echo "GUARD FAILED: expected one complete 96-test router-state result."
             exit 1
           fi
       - name: inference — image decoding compiled out (CPU, no default features but qwen35)
@@ -1129,13 +1152,6 @@ jobs:
             echo "bench_suite exited 2 but did not print the certification refusal" >&2
             exit 1
           fi
-      # Metal kernels only exist on macOS; gate so Linux does not try to build them.
-      - name: inference — metal-gpu (macOS only)
-        if: runner.os == 'macOS'
-        run: cargo build -p lattice-inference --features metal-gpu
-      - name: embed — metal-gpu (macOS only)
-        if: runner.os == 'macOS'
-        run: cargo build -p lattice-embed --features metal-gpu
       # bench_serve_http is the HTTP measurement harness for `lattice serve`. Its
       # tests check that it refuses to certify a run that measured nothing (a
       # missing checkpoint or binary, a server that never listens, a response
@@ -1200,6 +1216,188 @@ jobs:
             exit 1
           fi
           cat "$scratch/stdout"
+      # The target is excluded from default tests because its other cases load checkpoints.
+      - name: inference - CPU logprobs golden comparator controls
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-/tmp}/serve-cpu-logprobs-contract.log"
+          if cargo test --locked -p lattice-serve --test serve_cpu_isolation \
+            -- logprobs_contract_ --nocapture --color never >"$log" 2>&1; then
+            cat "$log"
+          else
+            test_status=$?
+            cat "$log"
+            exit "$test_status"
+          fi
+          for test_name in \
+            logprobs_contract_accepts_cpu_drift \
+            logprobs_contract_rejects_bad_numeric_leaves \
+            logprobs_contract_rejects_structure_changes
+          do
+            grep -Fx "test ${test_name} ... ok" "$log"
+          done
+          test "$(grep -c '^test result: ' "$log")" -eq 1
+          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log"
+      # This filter names exactly one test. Refuse a successful empty selection.
+      - name: quant — QuaRot rotated+Q4 composed forward gate
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP:-/tmp}/quarot-rotated-q4-forward-test.log"
+          if ! cargo test -p lattice-quant --lib quarot_rotated_q4_forward_matches_f64_reference -- --nocapture >"$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+
+  # The benchmark harnesses live behind their own feature flags / target gates
+  # and are never built by `cargo test`. A `Qwen35Config` field added to the
+  # struct but not to the bench's literal initializer (exactly what happened
+  # with `quarot_rotation_seed`) only surfaces when the benches are compiled.
+  # Runs on Apple Silicon because the inference benches are NEON (aarch64) code;
+  # on x86 they are cfg'd out and the gate would be vacuous.
+
+  # MSRV gate (#568). Every other job pins 1.94.1, so an API that stabilized in
+  # 1.94 compiles green across all of CI while breaking every user on an older
+  # stable — exactly how the nightly-gated NEON f16 intrinsics (stabilized in
+  # 1.94, rust-lang/rust#136306) shipped and broke a stable-1.93 user's build.
+  # This job compiles the workspace at the declared rust-version instead.
+  # macos-latest because it is aarch64 Apple Silicon: the NEON and Metal
+  # surfaces only compile there. --all-targets because one of the three #568
+  # intrinsic copies lived in a bench target. check (not test): the gate is
+  # "compiles at MSRV", behavior is covered by the 1.94.1 jobs above.
+  msrv:
+    name: msrv (1.93, f16+metal-gpu)
+    needs: changes
+    # This job is macOS and is NOT matrix-driven, so the oslist selector that
+    # defers `ci` and `feature-matrix` on drafts does not reach it. It carries
+    # the draft condition directly, matching the form the parity workflow uses
+    # on its own single-runner macOS jobs. ci-gate's draft branch exits before
+    # it reads this job's result, so skipping here cannot produce a false green.
+    if: needs.changes.outputs.code == 'true' && github.event.pull_request.draft != true
+    runs-on: macos-latest
+    # RUSTUP_TOOLCHAIN pins every rustup-mediated invocation in this job to 1.93.1.
+    # Without it, rustup's checked-in rust-toolchain.toml (1.94.1, repo dev/CI pin)
+    # outranks the action's `rustup default 1.93.1`, so `rustup which cargo` and
+    # `cargo check` below would silently resolve to 1.94.1 and this gate would stop
+    # proving anything about the declared MSRV (see rust-toolchain.toml precedence:
+    # https://rust-lang.github.io/rustup/overrides.html).
+    env:
+      RUSTUP_TOOLCHAIN: "1.93.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Held one release behind every other rust-toolchain pin in this repository
+      # on purpose: this ref installs the MSRV compiler, which RUSTUP_TOOLCHAIN
+      # above then selects. The ref tracks rust-version rather than the newest
+      # action revision, so automated updates for this action are turned off in
+      # .github/dependabot.yml. Installing is not selecting: dropping
+      # RUSTUP_TOOLCHAIN while keeping this ref would let rust-toolchain.toml
+      # outrank the action's `rustup default`, which is the regression the
+      # comment above describes.
+      - uses: dtolnay/rust-toolchain@683cb613d4ff7d29ceb2fe421b81294b4319512a # 1.93.1
+      - name: Pin the real toolchain bin on PATH
+        run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          shared-key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: assert selected compiler is 1.93.1
+        run: rustc --version | grep -F 1.93.1
+      - name: workspace — check at MSRV (f16,metal-gpu, all targets)
+        run: cargo check --workspace --features f16,metal-gpu --all-targets
+
+  # iOS cross-compilation cross-check. lattice-inference is expected to build
+  # for aarch64-apple-ios with `std,f16` and no default features. That property
+  # held when it was measured by hand, but nothing in CI held it, so the first
+  # dependency bump or `cfg` change to break it would have broken it silently.
+  #
+  # The iOS check compiles the library and attests its target. It never runs
+  # on a device or simulator. The subsequent tests run natively on macOS.
+  #
+  # The attestation is a whole-population check over the archive's Mach-O
+  # members, not a spot check on one of them, and both of its arms were
+  # measured before it was written. Against the iOS rlib: 256 object members,
+  # 256 carrying LC_VERSION_MIN_IPHONEOS, and no macOS platform load command.
+  # Against a host rlib built from the same tree with the same feature flags:
+  # zero iOS load commands and 257 macOS ones. (257 rather than 256 because
+  # otool also walks the `lib.rmeta` wrapper object, which carries no platform
+  # load command on the iOS side -- which is why the iOS arm counts `.o`
+  # members rather than every Mach-O header.) So a host build substituted for
+  # the iOS one fails this step instead of passing it.
+  #
+  # If a future toolchain encodes the iOS platform as LC_BUILD_VERSION
+  # platform 2 rather than LC_VERSION_MIN_IPHONEOS, this step fails loudly and
+  # the predicate wants widening. That direction is deliberate: the macOS
+  # branch below is what rejects a host build, and it holds under either
+  # encoding.
+  #
+  # Gated on the existing `code` selector rather than a narrower
+  # `crates/inference/**` one: the `changes` job's selector set is pinned
+  # statement-for-statement by tests/test_ci_changed_files.py, so minting a
+  # selector for a single job is a larger change than the narrowing buys.
+  ios-cross:
+    name: ios-cross (aarch64-apple-ios lib)
+    needs: changes
+    # macOS and not matrix-driven, so the oslist selector that defers `ci` and
+    # `feature-matrix` on drafts does not reach it. It carries the draft
+    # condition directly, the same way `msrv` above does. ci-gate's draft
+    # branch exits before it reads this job's result, so skipping here cannot
+    # produce a false green.
+    if: needs.changes.outputs.code == 'true' && github.event.pull_request.draft != true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-ios
+          shared-key: ios-cross
+          cache-on-failure: true
+      - name: build lattice-inference for aarch64-apple-ios
+        run: |
+          cargo build -p lattice-inference --target aarch64-apple-ios \
+            --no-default-features --features std,f16 --lib
+      - name: assert the artifact targets iOS and not the host
+        run: |
+          RLIB=target/aarch64-apple-ios/debug/liblattice_inference.rlib
+          if [ ! -f "$RLIB" ]; then
+            echo "::error::$RLIB was not produced, so there is nothing to attest."
+            exit 1
+          fi
+          OBJECTS="$(ar t "$RLIB" | grep -c '\.o$' || true)"
+          IOS="$(otool -l "$RLIB" | grep -c 'LC_VERSION_MIN_IPHONEOS' || true)"
+          MACOS="$(otool -l "$RLIB" | grep -A2 'LC_BUILD_VERSION' \
+            | grep -c 'platform 1$' || true)"
+          echo "objects=$OBJECTS ios_load_commands=$IOS macos_load_commands=$MACOS"
+          if [ "$OBJECTS" -eq 0 ]; then
+            echo "::error::the archive holds no object members, so these counts attest nothing."
+            exit 1
+          fi
+          if [ "$MACOS" -ne 0 ]; then
+            echo "::error::$MACOS macOS platform load commands found in an artifact that must target iOS."
+            exit 1
+          fi
+          if [ "$IOS" -ne "$OBJECTS" ]; then
+            echo "::error::$IOS of $OBJECTS object members carry LC_VERSION_MIN_IPHONEOS; every one must."
+            exit 1
+          fi
+          echo "All $OBJECTS object members target iOS; no macOS platform load command present."
+      # Keep the target build and archive check independent of the host profile.
+      - name: Prepare macOS host checks
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = macOS
+          cargo_bin="$(rustup which cargo)"
+          test -x "$cargo_bin"
+          dirname "$cargo_bin" >> "$GITHUB_PATH"
+          echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+      - name: Rebuild workspace crates for macOS
+        run: cargo clean --workspace
+      - name: inference — metal-gpu (macOS only)
+        run: cargo build -p lattice-inference --features metal-gpu
+      - name: embed — metal-gpu (macOS only)
+        run: cargo build -p lattice-embed --features metal-gpu
       # The two metal-gpu legs above build the lattice-inference and lattice-embed
       # libraries (the embed leg pulls in lattice-inference/metal-gpu transitively),
       # so a stale-field constructor in either library is already caught there. What
@@ -1210,7 +1408,6 @@ jobs:
       # `ci` job cannot see the metal-gpu surface at all. Compile-only workspace
       # check closes that gap.
       - name: workspace — metal-gpu check (macOS only)
-        if: runner.os == 'macOS'
         run: cargo check --workspace --features metal-gpu
       # The required `ci` job runs `cargo clippy --workspace` with DEFAULT
       # features only, so the entire metal-gpu surface — including the ~18K-line
@@ -1223,12 +1420,10 @@ jobs:
       # The router subcommand also requires mixture; separate Metal and mixture
       # builds leave their combined production branch uncompiled.
       - name: inference — metal-gpu + mixture clippy (macOS only)
-        if: runner.os == 'macOS'
         run: cargo clippy --locked -p lattice-inference --all-targets --features f16,metal-gpu,mixture -- -D warnings
       # Linux cannot lint Metal-gated serving fixtures. Keep the feature-off
       # step above as well: some integration fixtures exclude test-utils.
       - name: inference - metal-gpu + mixture + test-utils clippy (macOS only)
-        if: runner.os == 'macOS'
         run: cargo clippy --locked -p lattice-inference --all-targets --features f16,metal-gpu,mixture,test-utils -- -D warnings
       # `bench-internals` gates the bench binaries under `src/bin/` (e.g.
       # `bench_vision_prefill_ab`) and their `bench_support` module — without
@@ -1243,13 +1438,11 @@ jobs:
       # in a plain debug clippy pass, and forcing --release onto the fast
       # debug lint above would slow it for everything else it covers.
       - name: inference — metal-gpu bench clippy, release (macOS only)
-        if: runner.os == 'macOS'
         run: cargo clippy --release -p lattice-inference --all-targets --features f16,metal-gpu,bench-internals -- -D warnings
       # The timestamp regressions for #1882 need the macOS/Metal module but use
       # temporary lock paths without GPU work. The handoff test also runs a
       # one-test child harness; only the parent has a two-test summary.
       - name: metal-runtime — measurement lock timestamp regressions (macOS only)
-        if: runner.os == 'macOS'
         run: |
           lock_refresh_log="${RUNNER_TEMP:-/tmp}/measurement-lock-refresh-tests.log"
           if cargo test --locked -p lattice-metal-runtime --lib --features metal-gpu \
@@ -1280,14 +1473,12 @@ jobs:
       # unit tests: the shared shader concatenation and the GPU test lock's own tests
       # (temporary lock paths, no Metal device).
       - name: metal-runtime — lib tests (macOS only)
-        if: runner.os == 'macOS'
         run: cargo test --locked -p lattice-metal-runtime --lib --features metal-gpu -- --test-threads=1
       # The worker module is macOS/metal-gpu-gated, but this lifecycle test
       # uses only a blocking thread-local destructor and never acquires a
       # Metal device. Run it explicitly so compiling the test is not mistaken
       # for exercising the deadline, and fail if the exact selector goes stale.
       - name: inference — Metal worker shutdown deadline (macOS only)
-        if: runner.os == 'macOS'
         run: |
           log="${RUNNER_TEMP:-/tmp}/metal-worker-shutdown-deadline-test.log"
           if cargo test -p lattice-serve --features f16,metal-gpu \
@@ -1310,7 +1501,6 @@ jobs:
       # match zero tests without failing, so the passed count is checked
       # explicitly (at least the three named cases must actually run).
       - name: inference - measurement worker guard lifetime (macOS only)
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/measurement-worker-guard-lifetime-test.log"
@@ -1321,7 +1511,6 @@ jobs:
           test -n "$passed"
           test "$passed" -ge 3
       - name: embed — metal-gpu clippy (macOS only)
-        if: runner.os == 'macOS'
         run: cargo clippy -p lattice-embed --features metal-gpu -- -D warnings
       # `lattice_serve` and `chat_metal` require the metal-gpu feature (see
       # required-features in crates/inference/Cargo.toml), so their `#[cfg(test)]`
@@ -1340,7 +1529,6 @@ jobs:
       # renderers would compile and lint clean while the test that guards
       # against it never ran. Run it alongside the other two serve binaries.
       - name: inference — serve-surface capability-matrix fixtures (macOS only)
-        if: runner.os == 'macOS'
         run: |
           # test-utils (issue #828) gates the real tiny tokenizer
           # `lattice_serve.rs`'s own `parity_table`/`production_adapter_
@@ -1418,28 +1606,6 @@ jobs:
               exit 1
             fi
           done
-      # The target is excluded from default tests because its other cases load checkpoints.
-      - name: inference - CPU logprobs golden comparator controls
-        run: |
-          set -euo pipefail
-          log="${RUNNER_TEMP:-/tmp}/serve-cpu-logprobs-contract.log"
-          if cargo test --locked -p lattice-serve --test serve_cpu_isolation \
-            -- logprobs_contract_ --nocapture --color never >"$log" 2>&1; then
-            cat "$log"
-          else
-            test_status=$?
-            cat "$log"
-            exit "$test_status"
-          fi
-          for test_name in \
-            logprobs_contract_accepts_cpu_drift \
-            logprobs_contract_rejects_bad_numeric_leaves \
-            logprobs_contract_rejects_structure_changes
-          do
-            grep -Fx "test ${test_name} ... ok" "$log"
-          done
-          test "$(grep -c '^test result: ' "$log")" -eq 1
-          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log"
       # The standalone server's startup routing, Gemma refusals and unchanged
       # startup errors run against the shipped `lattice_serve` binary with stub
       # model directories. The three real-checkpoint cases report
@@ -1447,7 +1613,6 @@ jobs:
       # present on the runner; the exact count keeps a renamed or deleted test
       # from turning this step into a no-op.
       - name: inference - standalone server routing and startup refusals (macOS only)
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/serve-standalone-route.log"
@@ -1458,7 +1623,6 @@ jobs:
           cat "$log"
           grep -Eq '^test result: ok\. 11 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference - serving startup error goldens (macOS only)
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/serve-startup-golden.log"
@@ -1472,7 +1636,6 @@ jobs:
       # and BERT checkpoints written by the test-utils fixtures. The exact count
       # keeps a renamed or deleted test from turning this step into a no-op.
       - name: inference - embedding startup goldens (macOS only)
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/serve-startup-embedding-golden.log"
@@ -1485,40 +1648,12 @@ jobs:
       # These checkpoint targets are test = false, so --all-targets does not
       # compile them. Lint each target by name with the features it requires.
       - name: inference - serving checkpoint target lint (macOS only)
-        if: runner.os == 'macOS'
         run: |
           cargo clippy -p lattice-serve --test serve_request_refusals --features f16,metal-gpu -- -D warnings
           cargo clippy -p lattice-serve --test serve_worker_live --features f16,metal-gpu -- -D warnings
           cargo clippy -p lattice-serve --test serve_cpu_isolation -- -D warnings
-      # The metal-gpu surface was BUILT and linted above but never RUN, so Metal
-      # correctness tests (e.g. the Q4 decode dispatch-geometry regression #384)
-      # were local-only — a green CI here verified compilation, not behavior.
-      # Run the Q4 Metal correctness tests on the Apple-silicon runner.
-      # LATTICE_METAL_TEST_ENFORCE=1 makes the dispatch regression fail closed if
-      # the runner ever loses its Apple7 GPU, rather than skip-passing silently.
-      # Both steps below select tests by NAME, and a libtest name filter that
-      # matches nothing does not fail: it prints `running 0 tests` and exits 0.
-      # Every other filtered step in this file already guards that with a
-      # `test result:` grep; these two did not, so a rename, a moved module or
-      # a deleted test would have turned them into green no-ops that report
-      # success having executed nothing. The two counts differ in kind on
-      # purpose. The QuaRot filter names exactly one test, so it pins 1 and
-      # will also catch a duplicate. The `q4` filter is a broad substring that
-      # matches many tests, so pinning an exact number there would make this
-      # step a sibling of every q4 test anyone adds later; non-zero is the
-      # property that actually matters and the only one that stays true.
-      - name: quant — QuaRot rotated+Q4 composed forward gate
-        run: |
-          set -euo pipefail
-          log="${RUNNER_TEMP:-/tmp}/quarot-rotated-q4-forward-test.log"
-          if ! cargo test -p lattice-quant --lib quarot_rotated_q4_forward_matches_f64_reference -- --nocapture >"$log" 2>&1; then
-            cat "$log"
-            exit 1
-          fi
-          cat "$log"
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+      # A broad name filter must still run tests when a fixture is renamed.
       - name: qwen35 — metal-gpu Q4 tests (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1555,7 +1690,6 @@ jobs:
       # that crate's lib tests. Adding or removing a test in that module
       # requires updating this count in the same PR.
       - name: qwen3 — metal-gpu fused_attention fail-closed gate (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1584,7 +1718,6 @@ jobs:
       # LATTICE_METAL_TEST_ENFORCE. The exact "1 passed" grep guards against
       # a silently zero-matching filter the same way those steps do.
       - name: inference — compact Metal min-p forwarding gate (macOS only)
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/metal-compact-min-p-test.log"
@@ -1600,7 +1733,6 @@ jobs:
       # converts a missing Metal device from a green early return into failure;
       # the exact test path and exact one-test count prevent filter skip-passes.
       - name: inference — Metal hidden-prefill noninitial-GDN refusal (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1621,7 +1753,6 @@ jobs:
       # boundary that exit saves. No other step here selects it, and without the env var a
       # runner with no Metal device would return early and report it as passed.
       - name: inference — Metal prefix-cache boundary after a grammar rejection (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1643,7 +1774,6 @@ jobs:
       # The count is read from the last `test result:` line of the output, matched whole,
       # so text a test prints cannot stand in for the harness summary.
       - name: inference — Metal prefix-cache disposition per exit path (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1669,7 +1799,6 @@ jobs:
       # runner with no Metal device from a green early return into a failure, which is the
       # only condition under which these steps could otherwise lie.
       - name: inference — Metal GDN Q/K epsilon, scale sensitivity (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1686,7 +1815,6 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference — Metal GDN Q/K epsilon, no cliff at the old guard (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1718,7 +1846,6 @@ jobs:
       # guards against a silently zero-matching filter the same way those
       # steps do.
       - name: inference — Metal GDN state buffer geometry and recurrence (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1731,7 +1858,6 @@ jobs:
           cat "$log"
           grep -Eq '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference — Metal MTP cursor preflight (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1750,7 +1876,6 @@ jobs:
       # MTP-loaded raw step regression: establish live KV/GDN/hidden state,
       # then require an in-range stale position to fail before any state changes.
       - name: inference — Metal raw-step cursor preflight (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1769,7 +1894,6 @@ jobs:
       # MTP-loaded raw prefill regression: both fixed-zero public siblings must
       # reject a live KV/GDN session before hidden readback or buffer mutation.
       - name: inference — Metal raw-prefill fresh-session preflight (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1790,7 +1914,6 @@ jobs:
       # stale-cursor refusal against live KV/GDN state and fail when Metal is
       # unavailable instead of allowing an early-returning test to pass.
       - name: inference — Metal bench-prefill cursor preflight (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1813,7 +1936,6 @@ jobs:
       # added. A missing Metal device made them silent greens that executed
       # nothing; this step forces the successful-readback path to run.
       - name: inference — Metal explicit-hidden-readback step proof (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1830,7 +1952,6 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference — Metal explicit-hidden-readback prefill proof (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1850,7 +1971,6 @@ jobs:
       # layers, so neither one exercises explicit hidden readback on a hybrid
       # GDN+full-attention session. This closes that gap on tiny_hybrid_fixture.
       - name: inference — Metal explicit-hidden-readback hybrid GDN proof (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1867,7 +1987,6 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: serve - real route marker rejects a bypassing adapter
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/shared-route-rejects-bypass.log"
@@ -1882,7 +2001,6 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: serve - BERT text loader accepts a missing model_type and refuses an unknown one
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP:-/tmp}/bert-text-loader-model-type.log"
@@ -1896,38 +2014,24 @@ jobs:
             exit "$test_status"
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
-      - name: serve - Qwen Metal text marker reads its driver trace (macOS only)
-        if: runner.os == 'macOS'
+      - name: serve - Qwen Metal scoring prefixes and route markers (macOS only)
         run: |
           set -euo pipefail
-          log="${RUNNER_TEMP:-/tmp}/qwen-metal-text-route-marker.log"
-          if cargo test -p lattice-serve --features f16,metal-gpu --lib \
-            'serving_runtime::qwen_metal::tests::text_requests_report_the_prefix_cache_driver_trace' \
-            -- --exact --nocapture >"$log" 2>&1; then
-            cat "$log"
-          else
-            test_status=$?
-            cat "$log"
-            exit "$test_status"
-          fi
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
-      - name: serve - Qwen Metal vision marker declares its bypass (macOS only)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          log="${RUNNER_TEMP:-/tmp}/qwen-metal-vision-route-marker.log"
-          if cargo test -p lattice-serve --features f16,metal-gpu --lib \
-            'serving_runtime::qwen_metal::tests::vision_requests_report_a_bypassed_route' \
-            -- --exact --nocapture >"$log" 2>&1; then
-            cat "$log"
-          else
-            test_status=$?
-            cat "$log"
-            exit "$test_status"
-          fi
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
+          log="${RUNNER_TEMP:-/tmp}/qwen-metal-serving.log"
+          tests=(
+            serving_runtime::qwen_metal::tests::the_kept_scoring_prefix_ends_on_the_grid_and_leaves_no_one_token_row
+            serving_runtime::qwen_metal::tests::a_kept_prefix_that_saves_fewer_than_64_tokens_is_dropped
+            serving_runtime::qwen_metal::tests::an_aligned_prefix_steps_back_for_a_one_token_middle_row
+            serving_runtime::qwen_metal::tests::text_requests_report_the_prefix_cache_driver_trace
+            serving_runtime::qwen_metal::tests::vision_requests_report_a_bypassed_route
+          )
+          cargo test --locked -p lattice-serve --features f16,metal-gpu --lib -- \
+            --exact --nocapture --color never --test-threads=1 "${tests[@]}" 2>&1 | tee "$log"
+          for name in "${tests[@]}"; do
+            test "$(grep -Fxc "test $name ... ok" "$log")" = 1 || { echo "::error::Expected one pass for $name"; exit 1; }
+          done
+          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference - Metal vision generation remains outside shared driver (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1944,7 +2048,6 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
       - name: inference - Metal text-plus-patch generation remains outside shared driver (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -1979,7 +2082,6 @@ jobs:
       # Metal path. LATTICE_METAL_TEST_ENFORCE=1 makes the tests panic instead
       # of returning in that case, matching the Q4/f16-KV steps' convention.
       - name: inference — Metal grammar fail-closed gate (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -2005,7 +2107,6 @@ jobs:
       # successful stop, not a fail-closed case — see
       # `*_completed_grammar_is_success` below.)
       - name: inference — Metal grammar fail-closed decode-loop gate (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
         run: |
@@ -2030,7 +2131,6 @@ jobs:
       # and the grep below rejects a zero-test filter match as well as a run
       # that never prints the runtime capability marker.
       - name: inference - f16 KV-cache Metal path (macOS only)
-        if: runner.os == 'macOS'
         env:
           LATTICE_METAL_TEST_ENFORCE: '1'
           LATTICE_KV_F16: '1'
@@ -2047,140 +2147,6 @@ jobs:
           fi
           grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$log"
           grep -Fq '[METAL_F16_KV_CAPABILITY] supported=true' "$log"
-
-  # The benchmark harnesses live behind their own feature flags / target gates
-  # and are never built by `cargo test`. A `Qwen35Config` field added to the
-  # struct but not to the bench's literal initializer (exactly what happened
-  # with `quarot_rotation_seed`) only surfaces when the benches are compiled.
-  # Runs on Apple Silicon because the inference benches are NEON (aarch64) code;
-  # on x86 they are cfg'd out and the gate would be vacuous.
-
-  # MSRV gate (#568). Every other job pins 1.94.1, so an API that stabilized in
-  # 1.94 compiles green across all of CI while breaking every user on an older
-  # stable — exactly how the nightly-gated NEON f16 intrinsics (stabilized in
-  # 1.94, rust-lang/rust#136306) shipped and broke a stable-1.93 user's build.
-  # This job compiles the workspace at the declared rust-version instead.
-  # macos-latest because it is aarch64 Apple Silicon: the NEON and Metal
-  # surfaces only compile there. --all-targets because one of the three #568
-  # intrinsic copies lived in a bench target. check (not test): the gate is
-  # "compiles at MSRV", behavior is covered by the 1.94.1 jobs above.
-  msrv:
-    name: msrv (1.93, f16+metal-gpu)
-    needs: changes
-    # This job is macOS and is NOT matrix-driven, so the oslist selector that
-    # defers `ci` and `feature-matrix` on drafts does not reach it. It carries
-    # the draft condition directly, matching the form the parity workflow uses
-    # on its own single-runner macOS jobs. ci-gate's draft branch exits before
-    # it reads this job's result, so skipping here cannot produce a false green.
-    if: needs.changes.outputs.code == 'true' && github.event.pull_request.draft != true
-    runs-on: macos-latest
-    # RUSTUP_TOOLCHAIN pins every rustup-mediated invocation in this job to 1.93.1.
-    # Without it, rustup's checked-in rust-toolchain.toml (1.94.1, repo dev/CI pin)
-    # outranks the action's `rustup default 1.93.1`, so `rustup which cargo` and
-    # `cargo check` below would silently resolve to 1.94.1 and this gate would stop
-    # proving anything about the declared MSRV (see rust-toolchain.toml precedence:
-    # https://rust-lang.github.io/rustup/overrides.html).
-    env:
-      RUSTUP_TOOLCHAIN: "1.93.1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Held one release behind every other rust-toolchain pin in this repository
-      # on purpose: this ref installs the MSRV compiler, which RUSTUP_TOOLCHAIN
-      # above then selects. The ref tracks rust-version rather than the newest
-      # action revision, so automated updates for this action are turned off in
-      # .github/dependabot.yml. Installing is not selecting: dropping
-      # RUSTUP_TOOLCHAIN while keeping this ref would let rust-toolchain.toml
-      # outrank the action's `rustup default`, which is the regression the
-      # comment above describes.
-      - uses: dtolnay/rust-toolchain@683cb613d4ff7d29ceb2fe421b81294b4319512a # 1.93.1
-      - name: Pin the real toolchain bin on PATH
-        run: dirname "$(rustup which cargo)" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          shared-key: msrv
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: assert selected compiler is 1.93.1
-        run: rustc --version | grep -F 1.93.1
-      - name: workspace — check at MSRV (f16,metal-gpu, all targets)
-        run: cargo check --workspace --features f16,metal-gpu --all-targets
-
-  # iOS cross-compilation cross-check. lattice-inference is expected to build
-  # for aarch64-apple-ios with `std,f16` and no default features. That property
-  # held when it was measured by hand, but nothing in CI held it, so the first
-  # dependency bump or `cfg` change to break it would have broken it silently.
-  #
-  # Scope, stated so a green check is not read as more than it is: this job
-  # COMPILES the library and attests the artifact's compile target. It links
-  # nothing, runs nothing on a device or a simulator, and tests no behaviour.
-  #
-  # The attestation is a whole-population check over the archive's Mach-O
-  # members, not a spot check on one of them, and both of its arms were
-  # measured before it was written. Against the iOS rlib: 256 object members,
-  # 256 carrying LC_VERSION_MIN_IPHONEOS, and no macOS platform load command.
-  # Against a host rlib built from the same tree with the same feature flags:
-  # zero iOS load commands and 257 macOS ones. (257 rather than 256 because
-  # otool also walks the `lib.rmeta` wrapper object, which carries no platform
-  # load command on the iOS side -- which is why the iOS arm counts `.o`
-  # members rather than every Mach-O header.) So a host build substituted for
-  # the iOS one fails this step instead of passing it.
-  #
-  # If a future toolchain encodes the iOS platform as LC_BUILD_VERSION
-  # platform 2 rather than LC_VERSION_MIN_IPHONEOS, this step fails loudly and
-  # the predicate wants widening. That direction is deliberate: the macOS
-  # branch below is what rejects a host build, and it holds under either
-  # encoding.
-  #
-  # Gated on the existing `code` selector rather than a narrower
-  # `crates/inference/**` one: the `changes` job's selector set is pinned
-  # statement-for-statement by tests/test_ci_changed_files.py, so minting a
-  # selector for a single job is a larger change than the narrowing buys.
-  ios-cross:
-    name: ios-cross (aarch64-apple-ios lib)
-    needs: changes
-    # macOS and not matrix-driven, so the oslist selector that defers `ci` and
-    # `feature-matrix` on drafts does not reach it. It carries the draft
-    # condition directly, the same way `msrv` above does. ci-gate's draft
-    # branch exits before it reads this job's result, so skipping here cannot
-    # produce a false green.
-    if: needs.changes.outputs.code == 'true' && github.event.pull_request.draft != true
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/rust-setup
-        with:
-          targets: aarch64-apple-ios
-          shared-key: ios-cross
-          cache-on-failure: true
-      - name: build lattice-inference for aarch64-apple-ios
-        run: |
-          cargo build -p lattice-inference --target aarch64-apple-ios \
-            --no-default-features --features std,f16 --lib
-      - name: assert the artifact targets iOS and not the host
-        run: |
-          RLIB=target/aarch64-apple-ios/debug/liblattice_inference.rlib
-          if [ ! -f "$RLIB" ]; then
-            echo "::error::$RLIB was not produced, so there is nothing to attest."
-            exit 1
-          fi
-          OBJECTS="$(ar t "$RLIB" | grep -c '\.o$' || true)"
-          IOS="$(otool -l "$RLIB" | grep -c 'LC_VERSION_MIN_IPHONEOS' || true)"
-          MACOS="$(otool -l "$RLIB" | grep -A2 'LC_BUILD_VERSION' \
-            | grep -c 'platform 1$' || true)"
-          echo "objects=$OBJECTS ios_load_commands=$IOS macos_load_commands=$MACOS"
-          if [ "$OBJECTS" -eq 0 ]; then
-            echo "::error::the archive holds no object members, so these counts attest nothing."
-            exit 1
-          fi
-          if [ "$MACOS" -ne 0 ]; then
-            echo "::error::$MACOS macOS platform load commands found in an artifact that must target iOS."
-            exit 1
-          fi
-          if [ "$IOS" -ne "$OBJECTS" ]; then
-            echo "::error::$IOS of $OBJECTS object members carry LC_VERSION_MIN_IPHONEOS; every one must."
-            exit 1
-          fi
-          echo "All $OBJECTS object members target iOS; no macOS platform load command present."
 
   # Supply-chain gate. licenses/bans/sources are deterministic and REQUIRED:
   # a green main cannot turn red without a manifest/lockfile change. Advisories
@@ -2294,7 +2260,7 @@ jobs:
           pin-cargo-path: true
           shared-key: actionlint
           cache-on-failure: true
-      - uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+      - uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
         with:
           version: '1.7.12'
       - name: Install workflow parser
@@ -2303,6 +2269,10 @@ jobs:
         run: python3 tests/test_lint_docs_modes.py -v
       - name: merge-queue config tests
         run: python3 tests/test_ci_changed_files.py -v
+      - name: tune module scope tests
+        run: python3 tests/test_ci_tune_scope.py -v
+      - name: service module scope tests
+        run: python3 tests/test_ci_serve_scope.py -v
       - name: post-merge benchmark progression tests
         run: python3 tests/test_perf_postmerge_base.py -v
       - name: post-merge perf workflow contract tests
@@ -2353,8 +2323,12 @@ jobs:
   # produced or validated by this job — reading it as bench evidence is
   # exactly the misread its old name ("bench-decode-harness-tests")
   # invited on the #813 migration PRs.
+  # The harness also reads the committed context table, parity runbook and
+  # ignore rules. Check changes to those inputs without building the engine.
   decode-harness-unit-tests:
     name: decode-harness-unit-tests (no engine)
+    needs: changes
+    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.harness == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2633,9 +2607,8 @@ jobs:
   # safe required context: a matrix job skipped at job level never creates
   # its per-combination check runs at all, and a plain gated job that skips
   # reports success even if `changes` itself blew up. This job passes when
-  # there is nothing to compile (docs-only), still requires the unconditional
-  # harness unit tests, and mirrors the other gated jobs'
-  # results when there is, exactly like `parity-gate` in e2e-parity.yml and
+  # there is nothing to compile (docs-only), and mirrors the other gated jobs'
+  # results, the harness unit tests included, when there is, exactly like `parity-gate` in e2e-parity.yml and
   # `app-binaries-gate` in app-binaries.yml.
   ci-gate:
     name: ci-gate
@@ -2657,6 +2630,7 @@ jobs:
         run: |
           CHANGES_RESULT="${{ needs.changes.result }}"
           CODE="${{ needs.changes.outputs.code }}"
+          HARNESS="${{ needs.changes.outputs.harness }}"
           CI_RESULT="${{ needs.ci.result }}"
           FEATURE_MATRIX_RESULT="${{ needs.feature-matrix.result }}"
           MSRV_RESULT="${{ needs.msrv.result }}"
@@ -2664,19 +2638,26 @@ jobs:
           SEMVER_RESULT="${{ needs.semver-checks.result }}"
           DECODE_HARNESS_RESULT="${{ needs.decode-harness-unit-tests.result }}"
           DOCS_LINT_RESULT="${{ needs.docs-lint.result }}"
-          echo "changes=$CHANGES_RESULT code=$CODE ci=$CI_RESULT feature-matrix=$FEATURE_MATRIX_RESULT msrv=$MSRV_RESULT ios-cross=$IOS_CROSS_RESULT semver-checks=$SEMVER_RESULT decode-harness-unit-tests=$DECODE_HARNESS_RESULT docs-lint=$DOCS_LINT_RESULT"
+          echo "changes=$CHANGES_RESULT code=$CODE harness=$HARNESS ci=$CI_RESULT feature-matrix=$FEATURE_MATRIX_RESULT msrv=$MSRV_RESULT ios-cross=$IOS_CROSS_RESULT semver-checks=$SEMVER_RESULT decode-harness-unit-tests=$DECODE_HARNESS_RESULT docs-lint=$DOCS_LINT_RESULT"
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::change-detection did not succeed, failing closed."
-            exit 1
-          fi
-          if [ "$DECODE_HARNESS_RESULT" != "success" ]; then
-            echo "::error::decode-harness-unit-tests did not succeed (result=$DECODE_HARNESS_RESULT)."
             exit 1
           fi
           if [ "$CODE" != "true" ] && [ "$CODE" != "false" ]; then
             echo "::error::code selector output is missing or invalid (value=$CODE)."
             exit 1
           fi
+          if [ "$HARNESS" != "true" ] && [ "$HARNESS" != "false" ]; then
+            echo "::error::harness selector output is missing or invalid (value=$HARNESS)."
+            exit 1
+          fi
+          case "$DECODE_HARNESS_RESULT:$CODE:$HARNESS" in
+            success:*|skipped:false:false) ;;
+            *)
+              echo "::error::decode-harness-unit-tests did not succeed (result=$DECODE_HARNESS_RESULT)."
+              exit 1
+              ;;
+          esac
           # docs-lint runs only on a docs-only change and is skipped otherwise,
           # so skipped is accepted here; any other non-success result refuses.
           if [ "$DOCS_LINT_RESULT" != "success" ] && [ "$DOCS_LINT_RESULT" != "skipped" ]; then
@@ -2688,7 +2669,7 @@ jobs:
               echo "::error::Docs-only change: docs-lint must run and succeed (result=$DOCS_LINT_RESULT)."
               exit 1
             fi
-            echo "Docs-only change, heavy compile jobs not required; docs-lint PASSED."
+            echo "No Rust build required. Docs lint and any required harness checks PASSED."
             exit 0
           fi
           # Fail closed on drafts. The macOS leg of `feature-matrix`, which also

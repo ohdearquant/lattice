@@ -321,20 +321,20 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// outside these pools. Ignored by the Q4/Metal backend.
         #[arg(long)]
         cpu_threads: Option<std::num::NonZeroUsize>,
-        /// Context window a Qwen3.5 safetensors (CPU) checkpoint serves, in
-        /// tokens. Chat completions and `/v1/systemone` refuse input longer
-        /// than this, and each admitted request reserves KV memory for its length,
-        /// so the window is a resource bound. Omitted, the server serves the
-        /// smaller of the model's `max_position_embeddings` and 32768. A value
-        /// above the model's window serves the model's window. Other backends
-        /// ignore it: the Q4/Metal window is fixed.
+        /// Qwen3.5 context window in tokens. This option previously applied
+        /// only to CPU and now also applies to Q4/Metal. Defaults to 4096 on
+        /// Metal and 32768 on CPU, capped at the model's position limit.
+        /// Metal allocates KV for the window at startup. CPU requests reserve
+        /// KV for their admitted length. The window also bounds CPU
+        /// /v1/systemone input. Other backends ignore this option.
         #[arg(
             long,
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
         )]
         max_context: Option<usize>,
         /// How a Qwen3.5 safetensors (CPU) checkpoint holds its embedding,
-        /// output head and projection matrices: `f32` (the default) or `bf16`.
+        /// output head and projection matrices. Dense checkpoints with
+        /// `decider_config.json` default to `bf16`. Others default to `f32`.
         /// With `bf16`, each of those matrices the checkpoint stores as BF16
         /// stays in its two-byte form, which halves the memory those matrices
         /// take, and is widened to f32 in tiles as each product runs, which
@@ -342,8 +342,25 @@ a macOS Metal build. The default bind address is 127.0.0.1."#)]
         /// tensor, stay f32. Startup prints how many tensors were held each
         /// way. A mixture-of-experts checkpoint refuses `bf16`. Other backends
         /// ignore it.
-        #[arg(long, default_value = "f32", value_parser = parse_cpu_weight_store)]
-        cpu_weight_store: CpuWeightStore,
+        #[arg(long, value_parser = parse_cpu_weight_store)]
+        cpu_weight_store: Option<CpuWeightStore>,
+        /// Serve a dense Qwen3.5 BF16 checkpoint on the CPU from a private
+        /// copy, reading its large matrices in place instead of holding them
+        /// in memory. The value is a `sha256sum` listing, made inside the
+        /// checkpoint directory, of `config.json`, `tokenizer.json`,
+        /// `model.safetensors` and, where there is one, `decider_config.json`.
+        /// Startup copies those files under `~/.lattice/weight-snapshots`,
+        /// checks the copy against the listing and refuses a mismatch. Every
+        /// start pays for the copy, and it takes the checkpoint's size on
+        /// disk, 4 GiB at most with any other copies there. It is removed when
+        /// the server shuts down; one left by a server that was killed, or that
+        /// failed later in startup, is removed by the next start with files of
+        /// the same names and lengths. Pooled embeddings are off unless
+        /// `--embedding-model` names a directory. A sharded checkpoint, files
+        /// that are links and `--cpu-weight-store f32` are refused. Linux and
+        /// macOS only.
+        #[arg(long, value_name = "SHA256SUMS")]
+        mapped_weights: Option<PathBuf>,
         /// Time limit, in seconds, on scoring one `/v1/systemone` request; 0
         /// turns it off. The clock starts when the request starts scoring on
         /// its backend, not when it arrives, so time spent queued behind
@@ -505,11 +522,11 @@ A failed inspection or an unusable configuration returns a nonzero exit status."
         /// co-located tokenizer; safetensors directories always ship one).
         #[arg(long)]
         tokenizer_dir: Option<String>,
-        /// Estimate the CPU weight memory of `lattice serve --cpu-weight-store`
-        /// with this store: `f32` (the default) or `bf16`. Ignored for a Q4
-        /// directory.
-        #[arg(long, default_value = "f32", value_parser = parse_cpu_weight_store)]
-        cpu_weight_store: CpuWeightStore,
+        /// Estimate `lattice serve` CPU weight memory with `f32` or `bf16`.
+        /// Dense Qwen3.5 safetensors with `decider_config.json` default to
+        /// `bf16`. Others default to `f32`. Q4 directories ignore this flag.
+        #[arg(long, value_parser = parse_cpu_weight_store)]
+        cpu_weight_store: Option<CpuWeightStore>,
     },
     /// Score layer importance on a calibration corpus and PPL-gate a pruning plan.
     ///
@@ -785,6 +802,7 @@ async fn main() {
             cpu_threads,
             max_context,
             cpu_weight_store,
+            mapped_weights,
             systemone_time_limit_secs,
             max_resident_adapters,
             max_resident_adapter_bytes,
@@ -832,23 +850,28 @@ async fn main() {
                 fail(&backend::unloadable_format_message(model_path));
             };
             eprintln!("{marker}");
+            let selected = match mapped_weights {
+                Some(listing) => match lattice_serve::serving_provider::mapped_weights_root()
+                    .and_then(|root| {
+                        selected.with_mapped_weights(&listing, &root, cpu_weight_store)
+                    }) {
+                    Ok(selected) => selected,
+                    Err(error) => fail(&error),
+                },
+                None => selected,
+            };
             let implicit_embedding_plan = selected.implicit_embeddings(&model);
             #[cfg(feature = "metal-gpu")]
             let context_window = chat::chat_max_cache_len();
             #[cfg(not(feature = "metal-gpu"))]
             let context_window = 0;
-            // A decider checkpoint is refused here, before the model loads,
-            // rather than on its first request.
-            let decider =
-                match lattice_serve::serve::systemone::http::DeciderServing::load(model_path) {
-                    Ok(decider) => decider.map(|decider| {
-                        Arc::new(
-                            decider
-                                .with_time_limit(systemone_time_limit(systemone_time_limit_secs)),
-                        )
-                    }),
-                    Err(error) => fail(&error.to_string()),
-                };
+            let (selected, decider) = match selected.prepare_decider() {
+                Ok(ready) => ready,
+                Err(error) => fail(&error.to_string()),
+            };
+            let decider = decider.map(|decider| {
+                Arc::new(decider.with_time_limit(systemone_time_limit(systemone_time_limit_secs)))
+            });
             let cpu_admission = Arc::new(Semaphore::new(max_cpu_requests));
             let serving_model = match selected.open_lattice(
                 lattice_serve::serving_provider::LatticeOpenOptions {
@@ -1587,7 +1610,8 @@ mod cpu_serve_prompt_tests {
         );
         let metal_arm = source_between(qwen_open, "ModelFormat::Q4 => {", "_ => {");
         assert!(
-            cpu_arm.contains("cpu::load_with_max_context(")
+            cpu_arm.contains("cpu::resolve_cpu_weight_store(")
+                && cpu_arm.contains("cpu::load_with_max_context(")
                 && cpu_arm.contains("&self.evidence,")
                 && cpu_arm.contains("options.max_context,")
                 && cpu_arm.contains("options.cpu_weight_store,")
@@ -1600,17 +1624,22 @@ mod cpu_serve_prompt_tests {
             !provider.contains("pub(super) fn load("),
             "every CPU load goes through the window-bounding loader"
         );
-        let server_loader_body = source_between(
+        let loader = source_between(
             provider,
             "pub(super) fn load_with_max_context(",
             "\n}\n\n/// Resolve the served window",
         );
+        let (options, load) = loader
+            .split_once("Qwen35Model::from_safetensors_for_cpu_service(")
+            .expect("load with options");
+        assert!(options.contains(
+            ".with_max_positions(requested.unwrap_or(super::context::DEFAULT_SERVE_MAX_CONTEXT))"
+        ));
         assert!(
-            server_loader_body.contains("Qwen35Model::from_safetensors_with_options(")
-                && server_loader_body.contains(".with_cpu_weight_store(store)")
-                && server_loader_body.contains("model.weight_load_report()")
-                && server_loader_body.contains("bound_served_window(&mut model, requested)")
-                && server_loader_body.contains("Ok(from_model(model))"),
+            options.contains(".with_cpu_weight_store(store)")
+                && load.contains("model.weight_load_report()")
+                && load.contains("bound_served_window(&mut model, requested)")
+                && load.contains("Ok(from_model(model))"),
             "the serving loader must bound the window, then use the tokenizer-initializing constructor"
         );
         let initialization = provider
@@ -1711,6 +1740,24 @@ mod max_pending_cli_tests {
                 .map(std::num::NonZeroUsize::get),
             Some(4)
         );
+    }
+
+    #[test]
+    fn mapped_weights_is_off_until_a_listing_is_named() {
+        let parse = |args: &[&str]| {
+            let mut full = vec!["lattice", "serve", "--model", "/tmp/model"];
+            full.extend_from_slice(args);
+            match Cli::try_parse_from(full)?.command {
+                Command::Serve { mapped_weights, .. } => Ok::<_, clap::Error>(mapped_weights),
+                _ => panic!("expected Command::Serve, got a different Command variant"),
+            }
+        };
+        assert_eq!(parse(&[]).expect("no --mapped-weights"), None);
+        assert_eq!(
+            parse(&["--mapped-weights", "SHA256SUMS"]).expect("a listing"),
+            Some(PathBuf::from("SHA256SUMS"))
+        );
+        parse(&["--mapped-weights"]).expect_err("a listing must be named");
     }
 
     fn parse_resident_limits(args: &[&str]) -> Result<(usize, usize), clap::Error> {
@@ -1916,7 +1963,7 @@ mod max_pending_cli_tests {
 mod cpu_weight_store_cli_tests {
     use super::*;
 
-    fn parse(command: &str, args: &[&str]) -> Result<CpuWeightStore, clap::Error> {
+    fn parse(command: &str, args: &[&str]) -> Result<Option<CpuWeightStore>, clap::Error> {
         let mut full = vec!["lattice", command, "--model", "/tmp/model"];
         full.extend_from_slice(args);
         match Cli::try_parse_from(full)?.command {
@@ -1931,21 +1978,17 @@ mod cpu_weight_store_cli_tests {
     }
 
     #[test]
-    fn cpu_weight_store_defaults_to_f32_and_accepts_bf16() {
+    fn cpu_weight_store_distinguishes_omission_from_both_explicit_stores() {
         for command in ["serve", "doctor"] {
-            assert_eq!(
-                parse(command, &[]).unwrap(),
-                CpuWeightStore::F32,
-                "{command}"
-            );
+            assert_eq!(parse(command, &[]).unwrap(), None, "{command}");
             assert_eq!(
                 parse(command, &["--cpu-weight-store", "f32"]).unwrap(),
-                CpuWeightStore::F32,
+                Some(CpuWeightStore::F32),
                 "{command}"
             );
             assert_eq!(
                 parse(command, &["--cpu-weight-store", "bf16"]).unwrap(),
-                CpuWeightStore::Bf16,
+                Some(CpuWeightStore::Bf16),
                 "{command}"
             );
         }

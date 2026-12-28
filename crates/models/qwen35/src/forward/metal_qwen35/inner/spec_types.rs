@@ -85,6 +85,8 @@ pub(crate) struct MetalMtpSession {
 /// Stores up to `max_tokens + 1` snapshots (slot 0 = base, slot k = after k tokens).
 pub(crate) struct MetalGdnCheckpointPool {
     pub(super) max_tokens: usize,
+    // Retain storage across rounds but never restore a suffix from a prior verification.
+    pub(super) valid_slots: usize,
     pub(super) conv_slots: Vec<Vec<Buffer>>, // [slot][linear_layer]
     pub(super) s_slots: Vec<Vec<Buffer>>,    // [slot][linear_layer]
     pub(super) active_base_seq_len: Option<usize>,
@@ -94,49 +96,41 @@ pub(crate) struct MetalGdnCheckpointPool {
 }
 
 impl MetalGdnCheckpointPool {
-    pub(super) fn new(device: &Device, max_tokens: usize, state: &MetalGdnState) -> Self {
-        let num_layers = state.len();
+    pub(super) fn new(_device: &Device, max_tokens: usize, state: &MetalGdnState) -> Self {
         let geometry = state.geometry();
-        debug_assert_eq!(geometry.allocated_layers, num_layers);
+        debug_assert_eq!(geometry.allocated_layers, state.len());
         debug_assert!(geometry.active_layers <= geometry.architectural_layers);
         debug_assert_eq!(state.precision(), MetalGdnStatePrecision::F32);
         let slots = max_tokens + 1;
-        let conv_slots = (0..slots)
-            .map(|slot| {
-                (0..num_layers)
-                    .map(|i| {
-                        let buf = device.new_buffer(
-                            state.layer(i).conv_buffer().length(),
-                            MTLResourceOptions::StorageModeShared,
-                        );
-                        buf.set_label(&format!("gdn_ckpt_conv_s{slot}_l{i}"));
-                        buf
-                    })
-                    .collect()
-            })
-            .collect();
-        let s_slots = (0..slots)
-            .map(|slot| {
-                (0..num_layers)
-                    .map(|i| {
-                        let buf = device.new_buffer(
-                            state.layer(i).s_matrix().length(),
-                            MTLResourceOptions::StorageModeShared,
-                        );
-                        buf.set_label(&format!("gdn_ckpt_s_s{slot}_l{i}"));
-                        buf
-                    })
-                    .collect()
-            })
-            .collect();
         Self {
             max_tokens,
-            conv_slots,
-            s_slots,
+            valid_slots: 0,
+            conv_slots: vec![Vec::new(); slots],
+            s_slots: vec![Vec::new(); slots],
             active_base_seq_len: None,
             mtp_base_seq_len: None,
             batch_repair_token: None,
         }
+    }
+
+    // Serial greedy MTP needs no snapshots. The batch verifier needs only
+    // the base, while self-speculation can fill the whole pool.
+    pub(super) fn ensure_slot(&mut self, device: &Device, state: &MetalGdnState, slot: usize) {
+        if !self.s_slots[slot].is_empty() {
+            return;
+        }
+        let buffers = state.layers().enumerate().map(|(i, layer)| {
+            let allocate = |source: &Buffer, kind: &str| {
+                let buf = device.new_buffer(source.length(), MTLResourceOptions::StorageModeShared);
+                buf.set_label(&format!("gdn_ckpt_{kind}_s{slot}_l{i}"));
+                buf
+            };
+            (
+                allocate(layer.conv_buffer(), "conv"),
+                allocate(layer.s_matrix(), "s"),
+            )
+        });
+        (self.conv_slots[slot], self.s_slots[slot]) = buffers.unzip();
     }
 }
 
@@ -145,23 +139,9 @@ pub(super) struct MetalVerifyOutput {
     #[allow(dead_code)]
     // pre-final hidden retained for MTP chaining; not yet consumed by callers
     pub(super) final_hidden: Vec<f32>, // pre-final hidden of last verified row
-    // Raw (pre-final-RMSNorm) hidden state of the FIRST verified row (the
-    // pending token's own position), i.e. the state that predicted
-    // `tokens[1]`. Two consumers:
-    // - On a full MTP accept the second verified row commits as a real
-    //   token, and its MTP-cache entry pairs that token's embedding with
-    //   this hidden state, matching the pairing `mtp_prefill_append`'s doc
-    //   comment establishes (lattice#1396).
-    // - On a K=1 draft rejection on the sequential verifier, the caller
-    //   restores `self.session.last_pre_final_hidden` to this value rather
-    //   than leaving it at whatever `forward_step_inner`'s capture-hidden
-    //   side effect last wrote for `tokens[1]` -- the *draft* token's
-    //   hidden, from a verify step whose KV/GDN mutations get rolled back
-    //   but whose `last_pre_final_hidden` write does not. The batch-GEMM
-    //   verifier's own repair-replay already restores it, so that caller
-    //   does not read this field on reject.
-    // The batch-GEMM path leaves it empty when the session carries no MTP
-    // head.
+    // Batch-GEMM acceptance appends the draft's MTP-cache row using the
+    // pending token's pre-final hidden (#1396). Sequential MTP uses the
+    // pending step directly. Other verifiers leave this empty.
     pub(super) first_pre_final_hidden: Vec<f32>,
     // Raw (pre-final-RMSNorm) hidden state of every verified row, in token
     // order. Filled only by `verify_tokens_batched_impl(.., keep_all_rows =
@@ -172,6 +152,8 @@ pub(super) struct MetalVerifyOutput {
 }
 
 pub(super) struct MetalStepOutput {
+    #[cfg(test)]
+    pub(super) decode_profile: (usize, [f64; 3], f64),
     pub(super) logits: Vec<f32>,
     pub(super) pre_final_hidden: Vec<f32>,
     // Kept alive by binding the returned struct (not discarding it),
@@ -192,6 +174,8 @@ pub(super) struct MetalMtpForwardOutput {
 /// Decoding metrics emitted when LATTICE_MTP=1.
 #[derive(Default)]
 pub(crate) struct MetalMtpDecodeMetrics {
+    #[cfg(test)]
+    pub(super) forced_draft: Option<u32>,
     pub(super) rounds: usize,
     pub(super) mtp_forwards: usize,
     pub(super) verify_calls: usize,

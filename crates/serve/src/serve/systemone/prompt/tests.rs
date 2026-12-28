@@ -228,39 +228,27 @@ fn unique_tokens_counts_the_prefix_once() {
 
 #[test]
 fn the_prompt_token_budget_admits_its_limit_and_refuses_one_row_more() {
-    let state = "w".repeat(4000);
-    let planned = |count: usize| -> Vec<PlannedRow> {
-        (0..count).flat_map(|_| rows("?", &["a", "b"])).collect()
+    const FIT: usize = 512;
+    let state = "w".repeat(8139);
+    let mut planned: Vec<_> = (0..=FIT).flat_map(|_| rows("?", &["a", "b"])).collect();
+    let build = |rows: &[PlannedRow]| {
+        assemble_prompt(&ScriptedTokenizer, &state, rows, &config(32768), &table(10))
     };
-    let one = assemble_prompt(
-        &ScriptedTokenizer,
-        &state,
-        &planned(1),
-        &config(32768),
-        &table(10),
-    )
-    .expect("one row");
-    let fit = MAX_PROMPT_TOKENS_PER_REQUEST / one.rows[0].ids.len();
-    let admitted = assemble_prompt(
-        &ScriptedTokenizer,
-        &state,
-        &planned(fit),
-        &config(32768),
-        &table(10),
-    )
-    .expect("a request at the budget assembles");
-    assert_eq!(admitted.rows.len(), fit);
-    assert!(admitted.rows.iter().all(|row| row.ids == one.rows[0].ids));
-    match assemble_prompt(
-        &ScriptedTokenizer,
-        &state,
-        &planned(fit + 1),
-        &config(32768),
-        &table(10),
-    ) {
+    let one = build(&planned[..1]).expect("one row");
+    let ids = &one.rows[0].ids;
+    assert_eq!(FIT * ids.len(), MAX_PROMPT_TOKENS_PER_REQUEST);
+    let admitted = build(&planned[..FIT]).expect("exactly at the token budget");
+    assert_eq!(admitted.rows.len(), FIT);
+    assert!(admitted.rows.iter().all(|row| row.ids == *ids));
+    assert_eq!(admitted.unique_tokens(), ids.len());
+
+    let refused = |rows: &[PlannedRow]| match build(rows) {
         Err(SystemOneError::Refused(message)) => {
             assert!(message.contains(&MAX_PROMPT_TOKENS_PER_REQUEST.to_string()));
         }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+        Ok(_) => panic!("expected a token budget refusal for {} rows", rows.len()),
+    };
+    refused(&planned);
+    planned[FIT - 1].question.push('?');
+    refused(&planned[..FIT]);
 }

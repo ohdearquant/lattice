@@ -57,10 +57,16 @@ fn serve(dir: &Path) -> Run {
 }
 
 fn serve_with(dir: &Path, args: &[&str]) -> Run {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lattice"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lattice"));
+    command
         .args(["serve", "--host", "127.0.0.1", "--port", "0", "--model"])
         .arg(dir)
-        .args(args)
+        .args(args);
+    run_to_exit(command)
+}
+
+fn run_to_exit(mut command: Command) -> Run {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -92,6 +98,115 @@ fn serve_with(dir: &Path, args: &[&str]) -> Run {
         run.stderr.trim_end()
     );
     run
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mapped_weights {
+    use super::*;
+    use lattice_inference::qwen35_checkpoint_fixture::write_checkpoint;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A checkpoint that loads, its listing, and a home directory to keep the copy in.
+    struct Setup(tempfile::TempDir);
+
+    impl Setup {
+        fn new() -> Self {
+            let this = Self(tempfile::tempdir().expect("temporary directory"));
+            write_checkpoint(&this.path("model")).expect("write checkpoint");
+            fs::create_dir(this.path("home")).expect("create home");
+            this
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.path().join(name)
+        }
+
+        fn list(&self, names: &[&str]) {
+            let mut listing = String::new();
+            for name in names {
+                let bytes = fs::read(self.path("model").join(name)).expect("read checkpoint");
+                listing += &format!("{:x}  {name}\n", Sha256::digest(bytes));
+            }
+            fs::write(self.path("SHA256SUMS"), listing).expect("write listing");
+        }
+
+        fn serve(&self, home: &Path, args: &[&str]) -> Run {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_lattice"));
+            command
+                .args(["serve", "--host", "127.0.0.1", "--port", "0", "--model"])
+                .arg(self.path("model"))
+                .arg("--mapped-weights")
+                .arg(self.path("SHA256SUMS"))
+                .args(args)
+                .env("HOME", home);
+            let run = run_to_exit(command);
+            assert_eq!(run.code, Some(1), "{}", run.stderr);
+            assert!(run.stderr.contains("[route] selected"), "{}", run.stderr);
+            run
+        }
+
+        /// What the server left under the home directory besides its lock.
+        fn copies(&self) -> Option<usize> {
+            let copies = self.path("home/.lattice/weight-snapshots");
+            Some(fs::read_dir(copies).ok()?.count() - 1)
+        }
+    }
+
+    const FILES: [&str; 4] = [
+        "config.json",
+        "tokenizer.json",
+        "model.safetensors",
+        "decider_config.json",
+    ];
+
+    #[test]
+    fn a_start_that_cannot_map_is_refused_before_any_copy() {
+        let setup = Setup::new();
+        let home = setup.path("home");
+        for (listed, home, args, why) in [
+            (
+                &FILES[..3],
+                home.as_path(),
+                &["--cpu-weight-store", "f32"][..],
+                "SHA256SUMS: the weights are read as bf16, so --cpu-weight-store f32",
+            ),
+            (
+                &FILES[..2],
+                &home,
+                &[],
+                "SHA256SUMS: model.safetensors is not listed",
+            ),
+            (&FILES[..3], Path::new(""), &[], "HOME is not set"),
+        ] {
+            setup.list(listed);
+            let run = setup.serve(home, args);
+            assert!(
+                run.stderr.contains("Error: --mapped-weights "),
+                "{}",
+                run.stderr
+            );
+            assert!(run.stderr.contains(why), "{why}: {}", run.stderr);
+            assert_eq!(setup.copies(), None, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_start_that_fails_after_the_copy_leaves_none_behind() {
+        let setup = Setup::new();
+        fs::write(setup.path("model").join(FILES[3]), "{}").expect("write decider config");
+        setup.list(&FILES);
+        let run = setup.serve(&setup.path("home"), &[]);
+        assert!(
+            run.stderr
+                .contains("mapped weights: copied and checked 4 files"),
+            "{}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("decider config"), "{}", run.stderr);
+        assert_eq!(setup.copies(), Some(0));
+    }
 }
 
 #[test]

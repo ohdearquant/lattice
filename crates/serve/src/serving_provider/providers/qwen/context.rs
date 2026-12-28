@@ -80,3 +80,31 @@ pub fn resolve_serve_context(
         None => (model_context, ServeContextSource::Model),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ServeContextSource::{DefaultCap, Flag, Model};
+    use super::{DEFAULT_SERVE_MAX_CONTEXT as CAP, resolve_serve_context};
+
+    #[test]
+    fn serve_context_defaults_to_the_cap_below_a_long_model_window() {
+        assert_eq!(resolve_serve_context(262_144, None), (CAP, DefaultCap));
+    }
+
+    #[test]
+    fn serve_context_keeps_a_model_window_at_or_below_the_cap() {
+        assert_eq!(resolve_serve_context(4096, None), (4096, Model));
+        assert_eq!(resolve_serve_context(CAP, None), (CAP, Model));
+    }
+
+    #[test]
+    fn serve_context_honours_the_flag_up_to_the_model_window() {
+        let model = 262_144;
+        assert_eq!(resolve_serve_context(model, Some(8192)), (8192, Flag));
+        assert_eq!(resolve_serve_context(model, Some(model)), (model, Flag));
+        assert_eq!(
+            resolve_serve_context(model, Some(1_000_000)),
+            (model, Model)
+        );
+    }
+}

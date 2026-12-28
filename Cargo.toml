@@ -27,6 +27,7 @@ members = [
     "crates/models/ernie45",
     "crates/models/qwen35",
     "crates/models/inkling2",
+    "crates/models/qwen4",
     "crates/router",
 ]
 
@@ -124,6 +125,7 @@ mime = "0.3"
 # Testing
 allocation-counter = "0.8.1"
 proptest = "1.0"
+rustix = { version = "1.1.4", features = ["fs"] }
 tempfile = "3.10"
 proc-macro2 = { version = "1.0", features = ["span-locations"] }
 syn = { version = "2.0", features = ["full", "visit"] }
@@ -138,6 +140,7 @@ http-body-util = "0.1"
 tower = "0.5"
 
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+block = "0.1.6"
 metal = "0.33"
 objc = "0.2"
 approx = "0.5"

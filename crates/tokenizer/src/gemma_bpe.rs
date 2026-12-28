@@ -489,6 +489,40 @@ fn flush_byte_fallback_run(pending: &mut Vec<u8>, out: &mut String) {
     }
 }
 
+/// Incremental counterpart of Gemma's batch decoder.
+///
+/// A malformed continuation invalidates the whole run, including any complete
+/// scalars before it. Emit a byte run only when another token closes it or at EOF.
+pub struct IncrementalByteFallbackDetokenizer<'a> {
+    tokenizer: &'a GemmaBpeTokenizer,
+    pending: Vec<u8>,
+}
+
+impl<'a> IncrementalByteFallbackDetokenizer<'a> {
+    /// Start a new stream with no pending bytes.
+    pub fn new(tokenizer: &'a GemmaBpeTokenizer) -> Self {
+        Self {
+            tokenizer,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Return the text that cannot change with the next token.
+    pub fn push(&mut self, id: u32) -> String {
+        let mut text = String::new();
+        self.tokenizer
+            .append_token(id, &mut self.pending, &mut text);
+        text
+    }
+
+    /// Flush the last run on natural completion.
+    pub fn finish(&mut self) -> String {
+        let mut text = String::new();
+        flush_byte_fallback_run(&mut self.pending, &mut text);
+        text
+    }
+}
+
 impl Tokenizer for GemmaBpeTokenizer {
     fn tokenize(&self, text: &str) -> TokenizedInput {
         let (ids, pre_truncation_len) = self.tokenize_to_ids(text);
@@ -1132,6 +1166,39 @@ mod tests {
             unknown_spelling_active_ids(&tokenizer, "éaé"),
             vec![7, 1, 7]
         );
+    }
+
+    #[test]
+    fn fallback_stream_closes_on_text_and_preserves_skipped_tokens() {
+        let json = unknown_spelling_fixture(
+            "",
+            r#""<pad>":0,"a":1,"▁":2,"<0xC3>":3,"<0xA9>":4,"<0xFF>":5"#,
+        );
+        let tokenizer = GemmaBpeTokenizer::from_tokenizer_json_str(&json).unwrap();
+        let mut stream = super::IncrementalByteFallbackDetokenizer::new(&tokenizer);
+        for id in [3, u32::MAX, 4] {
+            assert_eq!(stream.push(id), "");
+        }
+        assert_eq!(stream.push(2), "é ");
+        for id in [3, 4, 5] {
+            assert_eq!(stream.push(id), "");
+        }
+        assert_eq!(stream.push(1), "\u{FFFD}\u{FFFD}\u{FFFD}a");
+        assert_eq!(stream.finish(), "");
+        let ids = [1, 2, 3, 4, 5, u32::MAX];
+        for &a in &ids {
+            for &b in &ids {
+                for &c in &ids {
+                    let mut decoder = super::IncrementalByteFallbackDetokenizer::new(&tokenizer);
+                    let mut output = decoder.push(a);
+                    output.push_str(&decoder.push(b));
+                    output.push_str(&decoder.push(c));
+                    output.push_str(&decoder.finish());
+                    assert_eq!(output, tokenizer.decode(&[a, b, c]).unwrap());
+                    assert_eq!(decoder.finish(), "");
+                }
+            }
+        }
     }
 
     #[test]

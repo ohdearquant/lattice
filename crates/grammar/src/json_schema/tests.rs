@@ -735,11 +735,9 @@ fn typed_string_enum_empty_and_duplicate_members() {
 }
 
 // -----------------------------------------------------------------------
-// Issue #473 — Tier 1 fixes: a `$ref` to a string schema, a pure nested
-// `anyOf`/`oneOf`, and an untyped mixed `enum` now fold into the hoisted
-// string entry instead of being shadowed by it. Tier 2 (an untyped `{}`
-// and a `{"type":[...]}` union) remains a documented, pinned limitation
-// — fixing it needs parallel-stack matching, not a compile-time fold.
+// A broad string reference, a pure nested union and an untyped mixed enum
+// can fold into the string entry. An untyped schema or a type array
+// stays a separate branch so its non-string values remain reachable.
 // -----------------------------------------------------------------------
 
 /// FIXED (issue #473, shape 1): a `$ref` to a broad-string rule, listed
@@ -1473,17 +1471,56 @@ fn anyof_untyped_sibling_accepts_any_string() {
     );
 }
 
-/// A `{"type":["string","number"]}` sibling accepts both strings and
-/// numbers. This compiler does not special-case a `type` ARRAY:
-/// `compile_schema_inner` dispatches on `Value::as_str`, which is `None`
-/// for a JSON array (same as an absent `type`), so it falls to the
-/// untyped `any_value_alts` path, identically to `{}`. There is no fixed
-/// literal set to fold (the branch's string language is unbounded); the
-/// string inputs are reachable because the matcher keeps this branch alive
-/// next to the hoisted const trie.
+#[test]
+fn type_array_restricts_nullable_strings() {
+    let g = compile_ok(r#"{"type":["string","null"]}"#);
+    assert!(accepts(&g, br#""a""#) && accepts(&g, b"null"));
+    let unexpected: Vec<_> = ["42", "{}", "[]"]
+        .into_iter()
+        .filter(|s| accepts(&g, s.as_bytes()))
+        .collect();
+    assert!(unexpected.is_empty(), "unexpected values {unexpected:?}");
+}
+
+#[test]
+fn type_array_preserves_branch_constraints() {
+    let g = compile_ok(
+        r#"{
+        "type":["object","array","boolean"],
+        "properties":{"id":{"type":["integer","null"]}}, "required":["id"],
+        "items":{"type":"integer"}, "minItems":1, "maxItems":1
+    }"#,
+    );
+    for s in [r#"{"id":2}"#, r#"{"id":null}"#, "[4]", "false"] {
+        assert!(accepts(&g, s.as_bytes()), "{s}");
+    }
+    for s in ["{}", r#"{"id":1.5}"#, "[]", "[true]", "[1,2]", "null", "4"] {
+        assert!(rejects(&g, s.as_bytes()), "{s}");
+    }
+    let g = compile_ok(r#"{"type":["integer","number","number"]}"#);
+    assert!(accepts(&g, b"42") && accepts(&g, b"-3.5") && rejects(&g, b"true"));
+}
+
+#[test]
+fn type_array_skips_empty_branches_and_reports_invalid_schemas() {
+    let g = compile_ok(r#"{"type":["array","null"],"items":false,"minItems":1}"#);
+    assert!(accepts(&g, b"null") && rejects(&g, b"[]"));
+    for schema in [
+        serde_json::json!({"type":[]}),
+        serde_json::json!({"type":["string","unknown"]}),
+        serde_json::json!({"type":["number",false]}),
+        serde_json::json!({"type":["array"],"items":false,"minItems":1}),
+        serde_json::json!({"type":["null","array"],"items":{"type":"unknown"}}),
+    ] {
+        assert!(compile(&schema).is_err(), "{schema}");
+    }
+}
+
+/// The mixed branch contributes both strings and numbers alongside the const trie.
 #[test]
 fn anyof_mixed_type_array_sibling_accepts_strings() {
     let g = compile_ok(r#"{"anyOf":[{"const":"abc"},{"type":["string","number"]}]}"#);
+    assert!(rejects(&g, b"null"));
     assert!(accepts(&g, b"\"abc\""), "const \"abc\" still accepted");
     assert!(
         accepts(&g, b"42"),

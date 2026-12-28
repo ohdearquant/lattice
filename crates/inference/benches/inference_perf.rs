@@ -695,9 +695,8 @@ fn bench_tokenizer_bpe(c: &mut Criterion) {
 // The low-level `matmul_q8_neon` wrapper benchmarks above cannot prove
 // caller-level allocation removal; this group can.
 //
-// Two cases:
-//   pos0       — first token, seq_len=0, cold KV cache
-//   warm_seq128 — one additional step after 128 tokens of warmup
+// Time one step with a cold cache or after 128 or 2048 warmup tokens.
+// Borrow state in both Q8 groups to keep its destruction outside the timer.
 //
 // Compile with: --features bench-internals
 // Run with:
@@ -719,30 +718,27 @@ fn bench_q8_neon_forward(c: &mut Criterion) {
 
         // pos0: cold start, seq_len=0
         group.bench_function("forward_step_synthetic_2layer_pos0", |b| {
-            b.iter_batched(
+            b.iter_batched_ref(
                 || fixture.state_with_capacity(0, 1),
-                |mut state| black_box(fixture.step(&mut state, 42)),
+                |state| black_box(fixture.step(state, 42)),
                 BatchSize::LargeInput,
             );
         });
 
         // warm_seq128: pre-warmed with 128 tokens, measure one additional step
         group.bench_function("forward_step_synthetic_2layer_warm_seq128", |b| {
-            b.iter_batched(
+            b.iter_batched_ref(
                 || fixture.state_with_capacity(128, 1),
-                |mut state| black_box(fixture.step(&mut state, 42)),
+                |state| black_box(fixture.step(state, 42)),
                 BatchSize::LargeInput,
             );
         });
 
         group.bench_function("forward_step_synthetic_2layer_warm_seq2048", |b| {
             let warmed = fixture.state_with_capacity(2048, 1);
-            b.iter_batched(
+            b.iter_batched_ref(
                 || fixture.fork_with_fresh_scratch(&warmed, 1),
-                |mut state| {
-                    let value = black_box(fixture.step(&mut state, 42));
-                    (state, value)
-                },
+                |state| black_box(fixture.step(state, 42)),
                 BatchSize::LargeInput,
             );
         });
@@ -804,12 +800,12 @@ fn bench_q8_neon_forward_allocations(c: &mut Criterion) {
 
             // Criterion latency measurement (structural — keeps group alive).
             group.bench_function("synthetic_2layer_allocation_gate", |b| {
-                b.iter_batched(
+                b.iter_batched_ref(
                     || fixture.state_with_capacity(warm_len, measured_tokens),
-                    |mut state| {
+                    |state| {
                         let start = AllocationSnapshot::capture();
                         for t in 0..measured_tokens {
-                            let _ = black_box(fixture.step(&mut state, t as u32 + 42));
+                            let _ = black_box(fixture.step(state, t as u32 + 42));
                         }
                         let delta = AllocationSnapshot::delta_since(&start);
                         black_box(delta.alloc_calls)
@@ -841,12 +837,12 @@ fn bench_q8_neon_forward_allocations(c: &mut Criterion) {
             );
 
             group.bench_function("qwen35_24layer_shape_allocation_gate", |b| {
-                b.iter_batched(
+                b.iter_batched_ref(
                     || fixture.state_with_capacity(warm_len, measured_tokens),
-                    |mut state| {
+                    |state| {
                         let start = AllocationSnapshot::capture();
                         for t in 0..measured_tokens {
-                            let _ = black_box(fixture.step(&mut state, t as u32 + 42));
+                            let _ = black_box(fixture.step(state, t as u32 + 42));
                         }
                         let delta = AllocationSnapshot::delta_since(&start);
                         black_box(delta.alloc_calls)

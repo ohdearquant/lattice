@@ -29,8 +29,8 @@ it **ranks the remaining prefill levers** so engineering effort lands on the one
 measured profile says matters, and it records which levers are already closed so they
 are not re-tried.
 
-The target is Metal-only (no CUDA), f32/f16 compute (Apple GPUs expose
-`simdgroup_matrix`, not a low-precision matrix unit), 32 KiB threadgroup memory on
+The target is Metal-only (no CUDA), f32/f16 compute (through
+`simdgroup_matrix`, which computes in 16-bit or 32-bit floats only), 32 KiB threadgroup memory on
 Apple7+, unified memory. Any numerics change is gated by greedy-token agreement plus a
 PPL delta budget (≤0.3 conservative, ≤1.0 aggressive).
 
@@ -144,10 +144,15 @@ on double-buffer (M5) and f32→half staging (M6), and had flagged BN=64's regis
 kill condition as a live risk before we measured it.
 
 **Out of scope (a hardware exclusion, not a measured kill).** Tensor-core /
-non-`simdgroup_matrix` GEMM paths: the M2 Max / Apple7–8 target exposes no low-precision
-matrix unit, so this is excluded by hardware capability, not by an M5/M7-style negative
-measurement. Reopen only if a future Apple family (e.g. Apple9 / M3+ cooperative-tensor)
-plus a measured A/B justify it.
+non-`simdgroup_matrix` GEMM paths: the M2 Max / Apple7–8 target has no matrix
+hardware, so this is excluded by hardware capability, not by a negative measurement like rows M5 and
+M7. Reopen only if a GPU family with matrix hardware plus a measured A/B justify it. Earlier text
+named Apple9 (M3 and later) as the example, which was wrong. Tensor support alone does not show the
+hardware: Apple's [feature set tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+list it from Apple7 on, and on GPUs without the hardware tensor operations
+[run as ordinary shader code](https://developer.apple.com/videos/play/tech-talks/111432/). The
+hardware starts with the M5 generation, which
+[the tables list as Apple10](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
 
 ## Consequences
 
