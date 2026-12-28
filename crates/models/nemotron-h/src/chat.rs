@@ -77,8 +77,10 @@ impl Default for ChatOptions {
 /// The conversation `messages` as pieces, with `tools` on offer.
 ///
 /// Each tool is the JSON text of a function schema, alone or inside
-/// `{"type": "function", "function": ...}`. The first turn is always a system turn, empty when
-/// there is nothing to say in it. Consecutive tool results share one turn.
+/// `{"type": "function", "function": ...}`. The format writes the names and descriptions of a
+/// tool as they are, without escaping, so schemas have to come from the application and not from a
+/// user. The first turn is always a system turn, empty when there is nothing to say in it.
+/// Consecutive tool results share one turn.
 ///
 /// # Errors
 ///
@@ -232,19 +234,18 @@ impl Prompt {
     }
 
     /// Text in which the delimiters of a reasoning block are control tokens.
-    fn answer(&mut self, mut text: &str) {
-        let next = |text: &str| {
-            [REASONING_OPEN, REASONING_CLOSE]
-                .into_iter()
-                .filter_map(|spelling| Some((text.find(spelling)?, spelling)))
-                .min()
-        };
-        while let Some((place, spelling)) = next(text) {
-            self.text(&text[..place]);
-            self.control(spelling);
-            text = &text[place + spelling.len()..];
+    fn answer(&mut self, text: &str) {
+        let mut written = 0;
+        for (place, _) in text.match_indices('<') {
+            for spelling in [REASONING_OPEN, REASONING_CLOSE] {
+                if text[place..].starts_with(spelling) {
+                    self.text(&text[written..place]);
+                    self.control(spelling);
+                    written = place + spelling.len();
+                }
+            }
         }
-        self.text(text);
+        self.text(&text[written..]);
     }
 
     fn tools(&mut self, tools: &[&str]) -> Result<(), InferenceError> {

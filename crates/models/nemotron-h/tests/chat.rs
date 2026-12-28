@@ -276,6 +276,35 @@ fn an_earlier_answer_brings_back_the_delimiters_of_its_reasoning_and_no_others()
 }
 
 #[test]
+fn the_delimiters_of_reasoning_are_found_next_to_each_other_and_to_a_bracket() {
+    let answer = Message::Assistant {
+        reasoning: "",
+        content: "a<<think>b<think></think></think>c<",
+        tool_calls: Vec::new(),
+    };
+    let options = ChatOptions {
+        open_answer: false,
+        ..ChatOptions::default()
+    };
+    let text = |text: &str| Piece::Text(text.to_owned());
+    assert_eq!(
+        chat::render(&[answer], &[], &options).unwrap()[4..],
+        [
+            Piece::Control("<|im_start|>"),
+            text("assistant\na<"),
+            Piece::Control("<think>"),
+            text("b"),
+            Piece::Control("<think>"),
+            Piece::Control("</think>"),
+            Piece::Control("</think>"),
+            text("c<"),
+            Piece::Control("<|im_end|>"),
+            text("\n"),
+        ]
+    );
+}
+
+#[test]
 fn what_the_format_cannot_spell_is_refused_with_its_reason() {
     let refused = |messages: &[Message<'_>], tools: &[&str]| {
         chat::render(messages, tools, &ChatOptions::default())
