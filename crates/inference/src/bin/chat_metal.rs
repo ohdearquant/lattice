@@ -392,6 +392,7 @@ fn parse_serve_request_line(
 
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use lattice_arch::qwen35_config::METAL_DEFAULT_CONTEXT as DEFAULT_WINDOW;
     use lattice_inference::GenerateConfig;
     use lattice_inference::forward::metal_qwen35::{ChatMessage, MetalQwen35State};
     use lattice_inference::kv_cache::CrossTurnSlotId;
@@ -473,7 +474,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // ── Detect model format ──────────────────────────────────────────────────
 
     let dir = model_dir.as_path();
-
     let format = model_format::detect_format(dir);
 
     // Tokenizer lives alongside the model; for Q4 models --tokenizer-dir or env var override.
@@ -491,7 +491,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
     })?;
     let for_config = |cfg: &Qwen35Config| {
-        base_tokenizer.into_context_window(cfg.max_position_embeddings, max_context, 4096)
+        base_tokenizer.into_context_window(cfg.max_position_embeddings, max_context, DEFAULT_WINDOW)
     };
     let tokenizer;
 

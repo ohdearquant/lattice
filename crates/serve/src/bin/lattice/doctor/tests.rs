@@ -75,7 +75,9 @@ fn effective_max_position_embeddings_plans_the_window_metal_would_allocate() {
     // refuse to serve.
     for (requested, model, expected) in [
         (None, 131_072, METAL_DEFAULT_CONTEXT),
-        (Some(1024), 131_072, METAL_DEFAULT_CONTEXT),
+        (Some(1), 131_072, 1),
+        (Some(1024), 131_072, 1024),
+        (Some(1024), 2048, 1024),
         (Some(4097), 131_072, 4097),
         (Some(16_384), 131_072, 16_384),
         (Some(16_384), 8192, 8192),
@@ -1909,6 +1911,7 @@ fn build_report_happy_path_is_ready() {
     write_complete_safetensors_fixture(&dir, &cfg);
 
     let report = build_report(&dir, None, Some(4096), Some(1u64 << 40)).unwrap();
+    assert!(build_report(&dir, None, Some(0), Some(1u64 << 40)).is_ok());
     assert!(
         report.is_ready(),
         "blocking reasons: {:?}",
@@ -2220,21 +2223,16 @@ fn build_report_q4_missing_config_json_is_hard_error() {
 fn build_report_q4_plans_a_requested_window_above_the_default() {
     let dir = tempdir("report-q4-window");
     let cfg = Qwen35Config::qwen35_0_8b();
-    write_config_json(&dir, &cfg);
-    let name = "model.language_model.embed_tokens.weight";
-    write_fake_q4_file(&dir.join("embed.q4"), 2, &[32], 32, 5);
-    let index = serde_json::json!([
-        {"name": name, "file": "embed.q4", "quantized": true, "shape": [32], "numel": 32},
-    ]);
-    fs::write(
-        dir.join("quantize_index.json"),
-        serde_json::to_vec(&index).unwrap(),
-    )
-    .unwrap();
+    write_expanded_q4_fixture(&dir, &cfg);
+    assert_eq!(
+        build_report(&dir, None, Some(0), Some(1u64 << 40)).unwrap_err(),
+        "--context must be positive for Q4 on Metal"
+    );
     let limit = cfg.max_position_embeddings;
     assert!(limit > 16_384);
     for (requested, context, fits) in [
         (None, METAL_DEFAULT_CONTEXT, None),
+        (Some(1024), 1024, Some(true)),
         (Some(4096), METAL_DEFAULT_CONTEXT, Some(true)),
         (Some(16_384), 16_384, Some(true)),
         (Some(limit + 1), limit, Some(false)),
@@ -2244,7 +2242,10 @@ fn build_report_q4_plans_a_requested_window_above_the_default() {
         assert_eq!(report.metal_context, Some(context), "{requested:?}");
         assert_eq!(report.max_context_len, Some(context), "{requested:?}");
         assert_eq!(report.requested_fits, fits, "{requested:?}");
-        assert!(format!("{report}").contains(&format!(": {context} tokens, allocated at load")));
+        let text = report.to_string();
+        assert!(text.contains(&format!(": {context} tokens, allocated at load")));
+        let size = human_bytes(report.kv_bytes_per_token * context as u64);
+        assert!(text.contains(&format!("at {context} tokens ~= {size}")));
     }
     // 1 GiB does not hold the KV of the whole model window.
     let report = build_report(&dir, None, Some(limit), Some(1 << 30)).unwrap();

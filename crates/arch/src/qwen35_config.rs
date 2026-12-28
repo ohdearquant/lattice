@@ -227,6 +227,9 @@ pub(crate) const MAX_LINEAR_NUM_KEY_HEADS: usize = 8_192;
 /// small `value_heads` still reaches multi-gigabyte chunk-scratch allocation).
 pub(crate) const MAX_LINEAR_NUM_VALUE_HEADS: usize = 8_192;
 
+/// KV window used by the Qwen3.5 Metal commands when no size is requested.
+pub const METAL_DEFAULT_CONTEXT: usize = 4096;
+
 /// Chunk size used to bound Metal GatedDeltaNet scratch allocation. The Metal
 /// engine keeps its own value, checked against this one in its gated tests.
 #[doc(hidden)]
