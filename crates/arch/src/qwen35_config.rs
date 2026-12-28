@@ -1051,19 +1051,19 @@ struct HfFlatRopePresenceFile {
     text_config: Option<HfFlatRopePresence>,
 }
 
-// Whether the config object spells `layer_types` at all. Qwen35Config is #[serde(default)], so
-// a parsed `layer_types` cannot tell an array the file supplied from the preset's own, and
-// `validate` replaces a wrong-length array with the computed pattern.
+// Preset defaults and normalization lose the distinction between missing and explicit arrays.
 #[derive(Debug, Default, serde::Deserialize)]
-struct HfLayerTypesPresence {
+struct HfLayerPresence {
     #[serde(default)]
     layer_types: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    layer_mask: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct HfLayerTypesPresenceFile {
+struct HfLayerPresenceFile {
     #[serde(default)]
-    text_config: Option<HfLayerTypesPresence>,
+    text_config: Option<HfLayerPresence>,
 }
 
 /// Top-level `config.json` `model_type` values of the checkpoints this parser reads: the
@@ -1497,34 +1497,35 @@ impl Qwen35Config {
             }
         };
 
-        // A `layer_types` array the file supplies is the checkpoint's own per-layer pattern;
-        // one whose length disagrees with `num_hidden_layers` is refused here rather than
-        // replaced by the computed pattern in `validate`, which would load a layer mix the
-        // file never declared.
-        let (layer_types_supplied, field_prefix) = if flat_top_level {
-            let presence = serde_json::from_str::<HfLayerTypesPresence>(json)
+        // Reject mismatches before validation can replace the checkpoint's pruning or layer mix.
+        let (presence, field_prefix) = if flat_top_level {
+            let presence = serde_json::from_str::<HfLayerPresence>(json)
                 .map_err(|e| InferenceError::Inference(format!("invalid Qwen config.json: {e}")))?;
-            (presence.layer_types.is_some(), "")
+            (presence, "")
         } else {
-            let presence = serde_json::from_str::<HfLayerTypesPresenceFile>(json)
+            let presence = serde_json::from_str::<HfLayerPresenceFile>(json)
                 .map_err(|e| InferenceError::Inference(format!("invalid Qwen config.json: {e}")))?
                 .text_config
                 .unwrap_or_default();
-            (presence.layer_types.is_some(), "text_config.")
+            (presence, "text_config.")
         };
-        if layer_types_supplied && cfg.layer_types.len() != cfg.num_hidden_layers {
-            return Err(InferenceError::Inference(format!(
-                "invalid Qwen config.json: {field_prefix}layer_types has {} entries but \
-                 {field_prefix}num_hidden_layers is {}",
-                cfg.layer_types.len(),
-                cfg.num_hidden_layers
-            )));
+        for (field, supplied, len) in [
+            ("layer_types", &presence.layer_types, cfg.layer_types.len()),
+            ("layer_mask", &presence.layer_mask, cfg.layer_mask.len()),
+        ] {
+            if supplied.is_some() && len != cfg.num_hidden_layers {
+                return Err(InferenceError::Inference(format!(
+                    "invalid Qwen config.json: {field_prefix}{field} has {len} entries but \
+                     {field_prefix}num_hidden_layers is {}",
+                    cfg.num_hidden_layers
+                )));
+            }
         }
         // Without a file `layer_types` the parsed array is the default preset's pattern, which
         // follows the file's `full_attention_interval` only when the two intervals happen to
         // agree and the layer counts happen to match. Drop it so `validate` computes the
         // pattern from the interval the file declares.
-        if !layer_types_supplied {
+        if presence.layer_types.is_none() {
             cfg.layer_types.clear();
         }
 

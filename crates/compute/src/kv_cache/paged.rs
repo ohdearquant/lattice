@@ -1359,14 +1359,28 @@ impl PagedKVCache {
 
     /// **Unstable**: read K values for a given layer across the full sequence.
     ///
-    /// Writes into `dst` which must have length `seq_len * kv_dim`.
+    /// # Panics
+    /// Panics if `layer` is out of range or `dst` has length other than `seq_len * kv_dim`.
     pub fn gather_k(&self, layer: usize, dst: &mut [f32]) {
+        self.assert_layer(layer);
         self.gather(layer, false, dst);
     }
 
     /// **Unstable**: read V values for a given layer across the full sequence.
+    ///
+    /// # Panics
+    /// Same layer and output-length requirements as [`Self::gather_k`].
     pub fn gather_v(&self, layer: usize, dst: &mut [f32]) {
+        self.assert_layer(layer);
         self.gather(layer, true, dst);
+    }
+
+    /// Q8 offsets address the entire pool, so a bad layer can alias the next page.
+    fn assert_layer(&self, layer: usize) {
+        assert!(
+            layer < self.config.num_layers,
+            "layer {layer} is out of range"
+        );
     }
 
     fn gather(&self, layer: usize, value_cache: bool, dst: &mut [f32]) {

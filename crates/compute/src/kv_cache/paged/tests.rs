@@ -1567,3 +1567,29 @@ fn legacy_prefix_entry_is_a_miss_before_destination_allocation() {
         PagedPagePool::Q8(_) => panic!("fixture must use F32"),
     }
 }
+
+#[test]
+fn gather_rejects_an_invalid_layer_before_copying() {
+    for kind in [CacheType::Q8, CacheType::F32] {
+        let cfg = make_config(2);
+        let layers = cfg.num_layers;
+        let token = vec![1.0; cfg.kv_dim()];
+        let mut cache = PagedKVCache::try_with_cache_type(cfg, kind).unwrap();
+        assert!(cache.try_append_kv_layer(layers, &token, &token).is_err());
+        for layer in 0..layers {
+            cache.append_kv_layer(layer, &token, &token);
+        }
+        cache.advance();
+        for gather in [PagedKVCache::gather_k, PagedKVCache::gather_v] {
+            let mut row = vec![0.0; token.len()];
+            gather(&cache, layers - 1, &mut row);
+            assert!(row.iter().all(|&x| x > 0.0));
+            row.fill(-1.0);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gather(&cache, layers, &mut row);
+            }));
+            assert!(result.is_err());
+            assert!(row.iter().all(|&x| x == -1.0));
+        }
+    }
+}

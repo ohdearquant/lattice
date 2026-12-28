@@ -34,27 +34,20 @@ impl MetalQwen35State {
         )
     }
 
-    /// Same as `forward_step_inner`, but attributes GDN state traffic to the
-    /// given scope instead of the `Decode` default. Used by the MTP verify and
-    /// speculative-repair paths so their state traffic is not misattributed to
-    /// (and does not double count against) normal decode.
-    #[cfg(feature = "gdn-state-counters")]
-    pub(super) fn forward_step_inner_with_traffic_scope(
+    /// Verifier and repair steps capture hidden state and share a traffic
+    /// bucket separate from normal autoregressive decode.
+    pub(super) fn forward_verify_step(
         &mut self,
         token_id: u32,
         position: usize,
-        capture_hidden: bool,
-        scope: GdnStateTrafficScope,
     ) -> MetalStepOutput {
-        // Both callers (repair replay, batched verifier) are MTP-verify
-        // work, never autoregressive decode — always `NotDecode`.
         self.forward_step_inner_impl(
             token_id,
             position,
-            capture_hidden,
+            true,
             false,
             true,
-            scope,
+            GdnStateTrafficScope::MtpVerify,
             None,
             None,
             crate::forward::signpost::Scope::NotDecode,
