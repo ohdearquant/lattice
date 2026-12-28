@@ -5,8 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Nemotron-H hybrid decoder configuration and checkpoint layout for Lattice"
-# Stays off crates.io until it can run a model.
+description = "Nemotron-H hybrid mixture-of-experts models for Lattice: configuration, weight converter, conversation format, a CPU reference and a Metal decoder"
 publish = false
 
 [lints]
@@ -28,3 +27,6 @@ serde_json = { workspace = true, features = ["raw_value"] }
 bytemuck = { workspace = true, optional = true }
 lattice-metal-runtime = { workspace = true, optional = true }
 metal = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

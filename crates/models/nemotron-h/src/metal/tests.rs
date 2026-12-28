@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
 use lattice_metal_runtime::measurement::gpu_test_lock;
-use lattice_weights::q4_weights::{
-    Q4Block, Q4Tensor, dequantize_q4_to_f32, q4_block_bytes, q4_f32_to_f16,
-};
+use lattice_metal_runtime::upload_bytes;
+use lattice_weights::q4_weights::q4_f32_to_f16;
+use lattice_weights::u8_blocks::unpack;
 
 use super::*;
 use crate::cpu::tests::tiny;
@@ -82,51 +82,40 @@ impl MetalWeights for Fixture<'_> {
         let [rows, cols] = shape;
         let seed = self.check(name, &shape);
         let n = rows * cols;
-        let upload = |prefix: &[u8], bytes: &[u8]| {
-            upload_bytes(
-                self.device,
-                prefix.len() + bytes.len(),
-                name,
-                [Ok(prefix), Ok(bytes)],
-            )
-            .map_err(InferenceError::Inference)
+        let upload = |bytes: &[u8]| {
+            upload_bytes(self.device, bytes.len(), name, [Ok(bytes)])
+                .map_err(InferenceError::Inference)
         };
         if !cols.is_multiple_of(32) {
             let bits: Vec<u16> = series(seed, n)
                 .into_iter()
                 .map(|x| ((x * 0.5).to_bits() >> 16) as u16)
                 .collect();
-            let matrix = Matrix::Bf16(upload(&[], bytemuck::cast_slice(&bits))?);
+            let matrix = Matrix::Bf16(upload(bytemuck::cast_slice(&bits))?);
             self.matrices
                 .insert(name.to_owned(), WeightMatrix::Bf16(bits));
             return Ok(matrix);
         }
         let mut rng = Random(seed);
-        let blocks = (0..n / 32)
-            .map(|i| {
-                let scale = if i.is_multiple_of(2) {
-                    1.0 / 256.0
-                } else {
-                    -1.0 / 256.0
-                };
-                Q4Block {
-                    scale: q4_f32_to_f16(scale),
-                    bias: q4_f32_to_f16(-7.5 * scale),
-                    packed: std::array::from_fn(|_| rng.next()),
-                }
-            })
-            .collect();
-        let tensor = Q4Tensor {
-            shape: shape.to_vec(),
-            blocks,
-            original_len: n,
-        };
-        let matrix = Matrix::Q4(upload(&[0xff; 44], q4_block_bytes(&tensor.blocks))?, 44);
-        self.matrices.insert(
-            name.to_owned(),
-            WeightMatrix::F32(dequantize_q4_to_f32(&tensor)),
-        );
+        let mut blocks = Vec::new();
+        for i in 0..n / 32 {
+            let scale = if i.is_multiple_of(2) {
+                1.0 / 4096.0
+            } else {
+                -1.0 / 4096.0
+            };
+            blocks.extend(q4_f32_to_f16(scale).to_le_bytes());
+            blocks.extend(q4_f32_to_f16(-127.5 * scale).to_le_bytes());
+            blocks.extend(std::iter::repeat_with(|| rng.next()).take(32));
+        }
+        let matrix = Matrix::U8(upload(&blocks)?);
+        self.matrices
+            .insert(name.to_owned(), WeightMatrix::F32(unpack(&blocks)));
         Ok(matrix)
+    }
+
+    fn slots(&mut self, _: &[String], _: [usize; 2]) -> Result<SlotMatrices> {
+        unreachable!("a Mamba block has no experts")
     }
 
     fn values(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
@@ -280,10 +269,10 @@ fn invalid_calls_do_not_encode_or_change_history() {
     assert_eq!(state.tokens(), 3);
 
     for (i, buffer) in [
-        &ws.io,
-        &ws.gate,
-        &ws.xbc,
-        &ws.time,
+        &ws.rows.io,
+        &ws.rows.gate,
+        &ws.rows.xbc,
+        &ws.rows.time,
         &state.memory,
         &state.ring,
     ]
@@ -298,10 +287,10 @@ fn invalid_calls_do_not_encode_or_change_history() {
         let replace = |w: &mut Workspace, s: &mut State, b| {
             std::mem::replace(
                 match i {
-                    0 => &mut w.io,
-                    1 => &mut w.gate,
-                    2 => &mut w.xbc,
-                    3 => &mut w.time,
+                    0 => &mut w.rows.io,
+                    1 => &mut w.rows.gate,
+                    2 => &mut w.rows.xbc,
+                    3 => &mut w.rows.time,
                     4 => &mut s.memory,
                     _ => &mut s.ring,
                 },
@@ -339,16 +328,19 @@ fn invalid_sizes_and_weights_are_refused() {
     let dense = Matrix::Bf16(buffer.clone());
     assert!(dense.view(id ^ 1, 0, 2, 4).is_err());
     assert!(dense.view(id, 3, 2, 8).is_err());
-    assert!(matches!(
-        Matrix::Q4(buffer.clone(), u64::MAX).view(id, 1, 2, 32),
-        Err(e) if e.to_string().contains("projection offset overflow")
-    ));
-    assert!(Matrix::Q4(buffer, 8).view(id, 2, 1, 32).is_err());
+    // The buffer has room for one row of 36 bytes.
+    let packed = Matrix::U8(buffer);
+    assert!(packed.view(id, 0, 1, 32).is_ok());
+    assert!(packed.view(id, 1, 1, 32).is_err());
+    assert!(packed.view(id, 0, 1, 48).is_err());
 
     struct Bad<'a>(Fixture<'a>, usize);
     impl MetalWeights for Bad<'_> {
         fn matrix(&mut self, name: &str, shape: [usize; 2]) -> Result<Matrix> {
             self.0.matrix(name, shape)
+        }
+        fn slots(&mut self, names: &[String], shape: [usize; 2]) -> Result<SlotMatrices> {
+            self.0.slots(names, shape)
         }
         fn values(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
             let mut values = self.0.values(name, shape)?;
@@ -388,7 +380,8 @@ pub(crate) fn account(ws: &Workspace, state: &State, count: usize) {
     let fused = products(width + ws.channels + heads);
     assert_eq!(ws.kernels.products.get(), split + products(hidden));
     let bytes = state.memory.length() + state.ring.length();
-    let work = ws.io.length() + ws.gate.length() + ws.xbc.length() + ws.time.length();
+    let rows = &ws.rows;
+    let work = rows.io.length() + rows.gate.length() + rows.xbc.length() + rows.time.length();
     let dispatches = ws.kernels.products.get() + 3;
     let extra = split - fused;
     println!(

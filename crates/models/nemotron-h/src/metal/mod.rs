@@ -1,8 +1,11 @@
-//! One Mamba-2 block, from normalized input to the projection before the residual sum.
+//! The decoder on the GPU.
 //!
-//! A workspace is shared by blocks of the same model. Only a sequence's convolution
-//! ring and recurrent matrix persist between calls. Both use 32-bit floats.
+//! [`Decoder`] runs the whole model. [`Workspace`] runs one Mamba-2 block, from normalized
+//! input to the projection before the residual sum. It is shared by blocks of the same model.
+//! Only a sequence's convolution ring and recurrent matrix persist between calls of a block.
+//! Both use 32-bit floats.
 
+mod decoder;
 mod kernels;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -13,19 +16,23 @@ use std::sync::Arc;
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::context::{self, Context, floats};
 use lattice_metal_runtime::conv::{CausalConv, ConvActivation, ConvSizes};
+use lattice_metal_runtime::elements;
 use lattice_metal_runtime::norm::{GroupNorm, NormScale};
-use lattice_metal_runtime::{elements, upload_bytes};
 use metal::{Buffer, ComputeCommandEncoderRef, Device};
 
 use self::kernels::{Kernels, Params};
-use self::weights::Projection;
-pub use self::weights::{Matrix, MetalWeights};
+use self::weights::{Projection, finite, upload};
 use crate::{LayerKind, NemotronHConfig};
+
+pub use self::decoder::{Decoder, Sequence};
+pub use self::weights::{Matrix, MetalWeights};
+pub use lattice_metal_runtime::attention::HistoryFormat;
+pub use lattice_metal_runtime::experts::{ChosenExpert, SlotMatrices};
 
 type Result<T> = std::result::Result<T, InferenceError>;
 
 fn invalid(reason: &str) -> InferenceError {
-    InferenceError::InvalidInput(format!("Nemotron-H Mamba: {reason}"))
+    InferenceError::InvalidInput(format!("Nemotron-H Metal: {reason}"))
 }
 
 /// Read-only weights for one Mamba-2 layer.
@@ -80,18 +87,43 @@ impl State {
     }
 }
 
+/// Values of one row in the convolution of a block.
+fn channels(config: &NemotronHConfig) -> usize {
+    config.mamba_width() + 2 * config.raw.n_groups * config.raw.ssm_state_size
+}
+
+/// Room for the rows that run together through one block at a time.
+struct Rows {
+    capacity: usize,
+    /// The input of a block, and then its output.
+    io: Buffer,
+    gate: Buffer,
+    xbc: Buffer,
+    time: Buffer,
+}
+
+impl Rows {
+    fn new(device: &Device, config: &NemotronHConfig, capacity: usize) -> Result<Self> {
+        let channels = channels(config);
+        let rows = |name, size| floats(device, name, &[capacity, size]);
+        Ok(Self {
+            capacity,
+            io: rows("Mamba activations", channels.max(config.hidden_size()))?,
+            gate: rows("Mamba gate", config.mamba_width())?,
+            xbc: rows("Mamba convolution input", channels)?,
+            time: rows("Mamba time", config.raw.mamba_num_heads)?,
+        })
+    }
+}
+
 /// Scratch space and kernels reused across blocks and sequences on one device.
 pub struct Workspace {
     identity: Arc<()>,
     context: Context,
     kernels: Kernels,
     config: NemotronHConfig,
-    capacity: usize,
     channels: usize,
-    io: Buffer,
-    gate: Buffer,
-    xbc: Buffer,
-    time: Buffer,
+    rows: Rows,
     #[cfg(test)]
     encodes: usize,
     #[cfg(test)]
@@ -113,26 +145,20 @@ impl Workspace {
         if c.ssm_state_size > 128 {
             return Err(invalid("more than 128 columns of recurrent state"));
         }
-        let width = config.mamba_width();
-        let channels = width + 2 * c.n_groups * c.ssm_state_size;
+        let channels = channels(config);
         elements(
             "convolution",
             channels,
             c.conv_kernel,
             InferenceError::InvalidInput,
         )?;
-        let rows = |name, size| floats(device, name, &[capacity, size]);
         Ok(Self {
             identity: Arc::new(()),
             context: Context::new(device)?,
             kernels: Kernels::new(device)?,
             config: config.clone(),
-            capacity,
             channels,
-            io: rows("Mamba activations", channels.max(config.hidden_size()))?,
-            gate: rows("Mamba gate", width)?,
-            xbc: rows("Mamba convolution input", channels)?,
-            time: rows("Mamba time", c.mamba_num_heads)?,
+            rows: Rows::new(device, config, capacity)?,
             #[cfg(test)]
             encodes: 0,
             #[cfg(test)]
@@ -161,13 +187,7 @@ impl Workspace {
         let output = source.matrix(&name("out_proj.weight"), [hidden, width])?;
         let mut tensor = |suffix: &str, shape: &[usize]| -> Result<Buffer> {
             let name = name(suffix);
-            let mut data = source.values(&name, shape)?;
-            if data.len() != shape.iter().product::<usize>() || !data.iter().all(|v| v.is_finite())
-            {
-                return Err(invalid(&format!(
-                    "wrong length or non-finite data in {name}"
-                )));
-            }
+            let mut data = finite(source, &name, shape)?;
             if suffix == "A_log" {
                 for v in &mut data {
                     *v = -v.exp();
@@ -176,8 +196,7 @@ impl Workspace {
                     }
                 }
             }
-            let bytes: &[u8] = bytemuck::cast_slice(&data);
-            upload_bytes(device, bytes.len(), &name, [Ok(bytes)]).map_err(InferenceError::Inference)
+            upload(device, &name, &data)
         };
         let device_id = device.registry_id();
         let filter = tensor("conv1d.weight", &[channels, 1, c.conv_kernel])?;
@@ -269,20 +288,20 @@ impl Workspace {
             return Err(invalid("partial input row"));
         }
         let count = input.len() / hidden;
-        if !(1..=self.capacity).contains(&count) {
+        if !(1..=self.rows.capacity).contains(&count) {
             return Err(invalid("empty or oversized chunk"));
         }
         let next = state
             .tokens
             .checked_add(count)
             .ok_or_else(|| invalid("token count overflow"))?;
-        let c = &self.config.raw;
+        let (c, rows) = (&self.config.raw, &self.rows);
         let width = self.config.mamba_width();
         for (buffer, words) in [
-            (&self.io, count * hidden.max(self.channels)),
-            (&self.gate, count * width),
-            (&self.xbc, count * self.channels),
-            (&self.time, count * c.mamba_num_heads),
+            (&rows.io, count * hidden.max(self.channels)),
+            (&rows.gate, count * width),
+            (&rows.xbc, count * self.channels),
+            (&rows.time, count * c.mamba_num_heads),
             (&state.memory, width * c.ssm_state_size),
             (&state.ring, block.conv.kept_values()),
         ] {
@@ -295,7 +314,7 @@ impl Workspace {
         assert!(!self.forbid, "a rejected call reached the input write");
         // SAFETY: private shared storage, checked above. The previous submission has
         // finished and exclusive access to the workspace rules out an input alias.
-        unsafe { context::write_at(&self.io, 0, input) };
+        unsafe { context::write_at(&rows.io, 0, input) };
         #[cfg(test)]
         {
             self.encodes += 1;
@@ -305,12 +324,13 @@ impl Workspace {
         let result = self
             .context
             .run_parts(std::iter::once(()), &mut submitted, |enc, ()| {
-                self.encode(enc, block, state, count)
+                self.encode(enc, block, state, &self.rows, count)
             });
         state.finish(next, submitted, result)?;
+        let first = self.rows.io.contents().cast::<f32>();
         // SAFETY: io comes from floats, is aligned and covers the checked output.
         // All GPU writes have finished. Its next use requires a new exclusive borrow.
-        Ok(unsafe { std::slice::from_raw_parts(self.io.contents().cast::<f32>(), input.len()) })
+        Ok(unsafe { std::slice::from_raw_parts(first, input.len()) })
     }
 
     fn encode(
@@ -318,46 +338,45 @@ impl Workspace {
         enc: &ComputeCommandEncoderRef,
         block: &Block,
         state: &State,
+        rows: &Rows,
         count: usize,
     ) -> Result<()> {
         let kernels = &self.kernels;
-        block
-            .gate
-            .encode(enc, kernels, &self.io, &self.gate, count)?;
-        block.xbc.encode(enc, kernels, &self.io, &self.xbc, count)?;
-        block
-            .time
-            .encode(enc, kernels, &self.io, &self.time, count)?;
+        let Rows {
+            io,
+            gate,
+            xbc,
+            time,
+            ..
+        } = rows;
+        let product = |matrix: &Projection, input: &Buffer, output: &Buffer| {
+            matrix.encode(enc, kernels, input, output, count)
+        };
+        product(&block.gate, io, gate)?;
+        product(&block.xbc, io, xbc)?;
+        product(&block.time, io, time)?;
         // The projections have consumed the input. Reuse it for the filtered rows,
         // then the raw convolution input for the normalized readout.
-        kernels.conv.encode_rows(
-            enc,
-            &block.conv,
-            state.tokens,
-            count,
-            &self.xbc,
-            &state.ring,
-            &self.io,
-        )?;
+        kernels
+            .conv
+            .encode_rows(enc, &block.conv, state.tokens, count, xbc, &state.ring, io)?;
         kernels.scan(
             enc,
             [
-                &self.io,
-                &self.time,
+                io,
+                time,
                 &block.dt_bias,
                 &block.a,
                 &block.skip,
                 &state.memory,
-                &self.gate,
+                gate,
             ],
             &self.params(count),
         );
         kernels
             .norm
-            .encode_rows(enc, &block.norm, count, &self.gate, &self.xbc)?;
-        block
-            .output
-            .encode(enc, kernels, &self.xbc, &self.io, count)
+            .encode_rows(enc, &block.norm, count, gate, xbc)?;
+        product(&block.output, xbc, io)
     }
 
     fn params(&self, count: usize) -> Params {

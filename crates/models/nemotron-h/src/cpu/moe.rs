@@ -2,8 +2,8 @@
 
 use std::cmp::Ordering;
 
-use lattice_compute::attention::gdn::sigmoid;
 use lattice_compute::forward::cpu::weight_matrix::WeightMatrix;
+use lattice_inference_core::routing_sigmoid;
 
 use super::{Raw, project};
 
@@ -41,7 +41,7 @@ pub(super) fn route<'a>(
 ) -> &'a [Choice] {
     let (entries, groups) = scratch.split_at_mut(scores.len());
     for v in scores.iter_mut() {
-        *v = sigmoid(*v);
+        *v = routing_sigmoid(*v);
     }
     let width = scores.len() / c.n_group;
     let fill = |row: &mut [Choice], group: usize| {

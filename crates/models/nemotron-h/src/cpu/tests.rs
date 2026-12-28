@@ -1,4 +1,6 @@
 #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
+mod decoder;
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 mod metal;
 mod reference;
 
@@ -26,6 +28,23 @@ fn tiny_json() -> Value {
         .unwrap()
         .extend(fields.as_object().unwrap().clone());
     raw
+}
+
+/// The text of a small model whose matrices can be packed.
+pub(crate) fn small_config(pattern: &str) -> String {
+    let mut raw = tiny_json();
+    let fields = json!({
+        "hybrid_override_pattern": pattern, "num_hidden_layers": pattern.len(),
+        "hidden_size": 64, "vocab_size": 96, "max_position_embeddings": 4096,
+        "mamba_num_heads": 8, "mamba_head_dim": 4, "n_groups": 2, "ssm_state_size": 16,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+        "n_routed_experts": 12, "num_experts_per_tok": 4, "n_group": 1, "topk_group": 1,
+        "moe_intermediate_size": 32, "moe_shared_expert_intermediate_size": 160,
+    });
+    raw.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    raw.to_string()
 }
 
 pub(crate) fn tiny() -> NemotronHConfig {
@@ -344,7 +363,7 @@ fn routing_ties_and_nonfinite_scores_are_ordered() {
     let mut buf = [Choice::default(); 12];
     let tied = moe::route(&c, &mut [f32::NEG_INFINITY; 9], &[0.0; 9], &mut buf);
     assert_eq!(tied.iter().map(|p| p.id).collect::<Vec<_>>(), [0, 1, 2]);
-    assert!(tied.iter().all(|p| p.score == 0.0));
+    assert!(tied.iter().all(|p| p.score < 1e-12));
     c.topk_group = 3;
     c.num_experts_per_tok = 9;
     let mut x = [

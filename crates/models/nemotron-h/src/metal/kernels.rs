@@ -2,7 +2,7 @@ use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::conv::{ConvKernel, ConvMode};
 use lattice_metal_runtime::dense::{GemmBf16, GemvDense};
 use lattice_metal_runtime::norm::{GroupNormKernel, NormScale};
-use lattice_metal_runtime::q4::{GemmQ4, GemvQ4};
+use lattice_metal_runtime::u8_blocks::{GemmU8, GemvU8};
 use lattice_metal_runtime::{
     SIMD_LANES, bind, compile_library, concat_msl, msl, scalar, simd_pipeline,
 };
@@ -12,12 +12,13 @@ use metal::{
 
 const SOURCE: &str = concat_msl!(
     msl::GEMV_Q4,
+    msl::GEMV_U8,
     msl::GEMV_DENSE,
     msl::CAUSAL_CONV,
     msl::GROUP_NORM,
     include_str!("../../shaders/mamba.metal"),
 );
-const GROUPED: &str = concat_msl!(SOURCE, msl::GEMM);
+const GROUPED: &str = concat_msl!(SOURCE, msl::GEMM, msl::GEMM_U8);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::NoUninit)]
@@ -32,9 +33,9 @@ pub(super) struct Params {
 }
 
 pub(super) struct Kernels {
-    pub q4: GemvQ4,
+    pub blocks: GemvU8,
     pub dense: GemvDense,
-    pub grouped: Option<(GemmQ4, GemmBf16)>,
+    pub grouped: Option<(GemmU8, GemmBf16)>,
     pub conv: ConvKernel,
     pub norm: GroupNormKernel,
     scan: ComputePipelineState,
@@ -50,11 +51,11 @@ impl Kernels {
         Ok(Self {
             #[cfg(test)]
             products: std::cell::Cell::new(0),
-            q4: GemvQ4::new(device, lib, error)?,
+            blocks: GemvU8::new(device, lib, error)?,
             dense: GemvDense::new(device, lib, error)?,
             grouped: if grouped {
                 Some((
-                    GemmQ4::new(device, lib, error)?,
+                    GemmU8::new(device, lib, error)?,
                     GemmBf16::new(device, lib, error)?,
                 ))
             } else {
