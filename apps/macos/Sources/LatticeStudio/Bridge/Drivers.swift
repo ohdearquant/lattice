@@ -54,7 +54,7 @@ struct TrainConfig: Equatable {
     }
 
     var summary: String {
-        (self == microLoRA ? "Micro-LoRA · " : "") + "Rank \(rank) · layers \(firstLayer)–23 · \(steps) steps · \(scoreAll ? "train" : "sample") NLL"
+        (self == microLoRA ? "Micro-LoRA · " : "") + "Rank \(rank) · layers \(firstLayer)–23 · \(steps) steps · loss on \(scoreAll ? "all examples" : "one example")"
     }
 
     private func invalid(_ description: String) -> NSError {

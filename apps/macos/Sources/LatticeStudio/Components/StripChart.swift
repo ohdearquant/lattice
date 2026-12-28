@@ -159,12 +159,12 @@ struct StripChart: View {
         if let mark = series.mark(for: point) {
             switch mark {
             case let .dot(index, loss):
-                PointMark(x: x, y: .value("Sample NLL", loss))
+                PointMark(x: x, y: .value("Loss on one example", loss))
                     .symbolSize(36)
                     .zIndex(1)
                     .foregroundStyle(Theme.Palette.signal)
                     .accessibilityLabel("Step \(point.step), sample \(index), before update")
-                    .accessibilityValue(Text("NLL \(loss, specifier: "%.4f")"))
+                    .accessibilityValue(Text("Loss \(loss, specifier: "%.4f")"))
             case let .curve(value):
                 let y = PlottableValue.value(series.label, value)
                 AreaMark(x: x, y: y)

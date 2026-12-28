@@ -21,13 +21,14 @@ struct GetModelsSheet: View {
     }
 
     nonisolated static func terms(_ entry: CuratedModel) -> String {
-        ([entry.repo, entry.title, entry.detail] + entry.taskWords).joined(separator: " ")
+        ([entry.repo, entry.title, entry.detail] + entry.taskWords + (entry.isEmbedding ? [] : ["Q4"]))
+            .joined(separator: " ")
     }
 
     nonisolated static func terms(_ model: ModelInfo) -> String {
         let entry = model.catalogEntry
-        return ([model.name, model.format.rawValue, entry?.repo ?? "", entry?.title ?? "", entry?.detail ?? ""]
-            + model.taskWords).joined(separator: " ")
+        return ([model.name, model.title, model.format.rawValue, model.format.label, entry?.repo ?? "", entry?.detail ?? ""]
+            + model.taskWords + (model.canQuantize ? ["Q4"] : [])).joined(separator: " ")
     }
 
     var offline = offlineMode(ProcessInfo.processInfo.environment["LATTICE_OFFLINE"])
@@ -194,7 +195,7 @@ struct GetModelsSheet: View {
         else if screen == .train { title = "LoRA…" }
         else { title = screen.map { $0.title + "…" } ?? "Open" }
         let active = serving ? store.serveDisplayServingModel : (status ? run?.modelName : nil)
-        let name = active ?? local.model.name
+        let name = active.map { store.title(of: $0) } ?? local.model.title
         return Button {
             local.open(in: store, on: screen)
             dismiss()
@@ -223,8 +224,8 @@ struct GetModelsSheet: View {
                     .background(color.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
                     .accessibilityLabel(badge.label)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(entry?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
-                    Text(store.downloads[id] == nil ? (entry?.detail ?? model?.format.rawValue ?? "") : "Downloading and verifying…")
+                    Text(entry?.title ?? model?.title ?? id).font(Theme.Fonts.bodyStrong).help(id)
+                    Text(store.downloads[id] == nil ? (entry?.detail ?? model?.detail ?? "") : "Downloading and verifying…")
                         .font(.callout).foregroundStyle(Theme.Palette.inkDim)
                     if model == nil, let error = store.downloadErrors[id] {
                         Text(error).font(.callout).foregroundStyle(Theme.Palette.error)

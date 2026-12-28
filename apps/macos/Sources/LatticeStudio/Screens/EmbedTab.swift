@@ -41,7 +41,7 @@ struct EmbedTab: View {
                     if run.isActive {
                         HStack {
                             ProgressView().controlSize(.small)
-                            Text(run.cancelled ? "Stopping…" : "Embedding with \(run.modelName)…").lineLimit(1)
+                            Text(run.cancelled ? "Stopping…" : "Embedding with \(store.title(of: run.modelName))…").lineLimit(1)
                             Spacer()
                             Button("Stop") { store.stopJob() }.disabled(run.cancelled)
                         }
@@ -75,7 +75,7 @@ struct EmbedTab: View {
                         }
                     })) {
                         ForEach(store.embedModels) { model in
-                            Text(model.embedPickerTitle).tag(model.path)
+                            Text(model.title).tag(model.path)
                         }
                     }
                     Spacer()

@@ -37,10 +37,11 @@ struct MainColumn: View {
             // Title + spec on one baseline (mockup), not stacked: the muted metadata sits inline
             // to the right of the model name.
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                Text(store.shownModel?.name ?? "No model")
+                Text(store.shownModel?.title ?? "No model")
                     .font(Theme.Fonts.screenTitle)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
+                    .help(store.shownModel?.name ?? "Open the model library to get one")
                 if let meta = metaLine {
                     Text(meta)
                         .font(.system(size: 12, weight: .regular, design: .monospaced))
@@ -49,9 +50,9 @@ struct MainColumn: View {
                 }
             }
             Spacer(minLength: Theme.Space.md)
-            if store.selection != .embed, store.shownModel?.format != .inkling { residency }
+            if store.selection == .chat, let model = store.shownModel { residency(of: model) }
             // New-chat + settings reveal on header hover so the resting corner matches the mockup's
-            // clean "● Resident"; both stay reachable on hover (and via ⌘\ / the inspector).
+            // clean "● Loaded"; both stay reachable on hover (and via ⌘\ / the inspector).
             headerControls
                 .opacity(headerHovered ? 1 : 0)
                 .allowsHitTesting(headerHovered)
@@ -62,22 +63,21 @@ struct MainColumn: View {
         .onHover { headerHovered = $0 }
     }
 
-    @ViewBuilder
-    private var residency: some View {
-        let resident = store.selection == .chat ? store.loadedForChat(store.shownModel)
-            : store.residentModel?.id == store.shownModel?.id && store.shownModel != nil && !store.isChatModelLoading
-        let loading = store.isChatModelLoading
-            && store.chatWarmModelName == store.shownModel?.name
-        HStack(spacing: 6) {
-            Circle()
-                .fill(resident ? Theme.Palette.success
-                      : (loading ? Theme.Palette.signal : Theme.Palette.idle))
-                .frame(width: 7, height: 7)
-            Text(resident ? "Resident" : (loading ? "Loading…" : "Not loaded"))
-                .font(Theme.Fonts.controlText)
-                .foregroundStyle(resident ? Theme.Palette.success
-                                 : (loading ? Theme.Palette.signal : Theme.Palette.textTertiary))
+    /// The one place Chat says whether its model is in memory.
+    private func residency(of model: ModelInfo) -> some View {
+        let (text, dot, ink, help) = switch store.residency(of: model) {
+        case .loaded: ("Loaded", Theme.Palette.success, Theme.Palette.success, "In GPU memory for Chat")
+        case .loading: ("Loading…", Theme.Palette.signal, Theme.Palette.signal, "Loading into GPU memory")
+        case .perMessage: ("Loads for each message", Theme.Palette.idle, Theme.Palette.textTertiary,
+                           "On the CPU, Chat loads the model for every message and releases it after the answer.")
+        case .notLoaded: ("Not loaded", Theme.Palette.idle, Theme.Palette.textTertiary,
+                          "Chat loads the model with the first message on the GPU.")
         }
+        return HStack(spacing: 6) {
+            Circle().fill(dot).frame(width: 7, height: 7)
+            Text(text).font(Theme.Fonts.controlText).foregroundStyle(ink)
+        }
+        .help(help)
     }
 
     // Quiet plain icons so the green residency pill stays the prominent element in the header,
@@ -85,7 +85,7 @@ struct MainColumn: View {
     // the gear only reaches the advanced sampling/generation knobs.
     @ViewBuilder
     private var headerControls: some View {
-        if store.selection.hasInspector {
+        if store.selection.hasInspector, !store.hasNoModels {
             Button { store.newChatConversation() } label: {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 14, weight: .regular))
@@ -106,25 +106,16 @@ struct MainColumn: View {
 
     private var metaLine: String? {
         guard let model = store.shownModel else { return nil }
-        var parts: [String] = []
-        if let params = model.params { parts.append(params) }
-        parts.append(formatLabel(model.format))
-        if let ctx = model.contextLength { parts.append(ctxLabel(ctx)) }
+        // The title of a catalog model already names its size, and that of a 4-bit copy its format.
+        var parts = [model.params, model.format.label].compactMap { $0 }.filter { !model.title.contains($0) }
+        if let ctx = model.contextLength { parts.append(contextLabel(ctx)) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private func formatLabel(_ f: ModelFormat) -> String {
-        switch f {
-        case .bf16, .inkling, .q4, .unknown: return f.rawValue
-        case .quarot: return "Q4 rotated"
-        case .embedding: return "Embedding"
-        }
-    }
-
-    private func ctxLabel(_ ctx: Int) -> String {
-        if ctx >= 1024 && ctx % 1024 == 0 { return "\(ctx / 1024)k ctx" }
-        if ctx >= 1000 { return "\(ctx / 1000)k ctx" }
-        return "\(ctx) ctx"
+    private func contextLabel(_ ctx: Int) -> String {
+        if ctx >= 1024 && ctx % 1024 == 0 { return "\(ctx / 1024)k context" }
+        if ctx >= 1000 { return "\(ctx / 1000)k context" }
+        return "\(ctx) context"
     }
 
     // MARK: Verb tab bar
@@ -136,6 +127,8 @@ struct MainColumn: View {
                         active: store.selection == screen) {
                     store.selection = screen
                 }
+                .disabled(!store.canOpen(screen))
+                .help(store.canOpen(screen) ? "" : "\(screen.title) needs a model")
             }
             Spacer()
         }

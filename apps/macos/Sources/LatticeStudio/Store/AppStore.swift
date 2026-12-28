@@ -69,6 +69,8 @@ final class AppStore {
     var commandBarOpen = false
     // Drives the Get Models sheet, presented at the shell root and triggered from the sidebar.
     var getModelsPresented = false
+    /// True once Studio has looked for models. Before that an empty list says nothing.
+    var searchedForModels = false
     var binariesReady = false
     var rowComfortable = false
 
@@ -388,6 +390,7 @@ final class AppStore {
 
     func publishModels(_ found: [ModelInfo], adapters: [AdapterInfo], embed: LaunchSpec?) async {
         guard !Task.isCancelled else { return }
+        searchedForModels = true
         func show(_ list: [ModelInfo]) {
             models = list
             if let id = workingModel?.id { workingModel = list.first { $0.id == id } }
@@ -408,6 +411,25 @@ final class AppStore {
     }
 
     func model(named name: String) -> ModelInfo? { models.first { $0.name == name } }
+    /// The title of the model in folder `name`, or the folder's name once the model is gone.
+    func title(of name: String) -> String { model(named: name)?.title ?? name }
+
+    var hasNoModels: Bool { searchedForModels && models.isEmpty }
+
+    /// Whether a page has something to work on. Chat always opens: it leads to the first model.
+    func canOpen(_ screen: Screen) -> Bool {
+        screen == .chat || !hasNoModels || jobsRunning > 0 || serveDisplayRunning
+    }
+
+    enum Residency { case loaded, loading, perMessage, notLoaded }
+
+    /// Whether Chat holds `model` in memory. On the CPU it runs one process per message, so the
+    /// model never stays between two of them. A 4-bit copy runs on the GPU only.
+    func residency(of model: ModelInfo) -> Residency {
+        if !chatUseGPU, model.supportsChat(useGPU: false) { return .perMessage }
+        if isChatModelLoading { return chatWarmModelName == model.name ? .loading : .notLoaded }
+        return loadedForChat(model) ? .loaded : .notLoaded
+    }
 
     // The model currently targeted across TRAIN / QUANTIZE / CHAT. Set from MODELS via `use(_:on:)`.
     var workingModel: ModelInfo?

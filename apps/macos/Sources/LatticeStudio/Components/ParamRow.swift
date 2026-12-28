@@ -9,7 +9,7 @@ import SwiftUI
 //   - Text/label only (read-only)
 //   - TextField (editable string)
 //   - Slider (with live mono readout showing current value in the track)
-//   - Picker / segmented (for method selection)
+//   - Menu (for a choice of model)
 //   - Toggle
 
 // MARK: Text ParamRow
@@ -32,6 +32,7 @@ struct ParamRow: View {
                 .font(Theme.Fonts.readout)
                 .foregroundStyle(Theme.Palette.ink)
                 .monospacedDigit()
+                .lineLimit(1).truncationMode(.middle)
         }
         .frame(height: Theme.Space.rowHeight)
         .padding(.horizontal, Theme.Space.lg)
@@ -245,47 +246,13 @@ struct ParamRowStepper: View {
     }
 }
 
-// MARK: Picker ParamRow
-
-/// A label + segmented picker on a hairline-ruled line.
-///
-/// ```swift
-/// ParamRowPicker(label: "METHOD", options: ["Q4", "QuaRot"], selection: $method)
-/// ```
-struct ParamRowPicker: View {
-    let label: String
-    let options: [String]
-    @Binding var selection: String
-
-    var body: some View {
-        HStack {
-            Text(label)
-                .instrumentLabel()
-            Spacer()
-            Picker("", selection: $selection) {
-                ForEach(options, id: \.self) { opt in
-                    Text(opt).tag(opt)
-                }
-            }
-            .pickerStyle(.segmented).accessibilityLabel(Text(label))
-            .frame(maxWidth: 200)
-            .labelsHidden()
-        }
-        .frame(height: Theme.Space.rowHeightComfortable)
-        .padding(.horizontal, Theme.Space.lg)
-        .overlay(alignment: .bottom) {
-            Theme.Palette.hairline.frame(height: 1)
-        }
-    }
-}
-
 // MARK: Menu ParamRow
 
 /// A label + dropdown menu picker on a hairline-ruled line.
 ///
-/// Use this (not `ParamRowPicker`) for selections with many or long options — e.g. MODEL —
-/// where a segmented control would overflow the panel. The dropdown stays a fixed-width button
-/// showing the current selection and never grows with the option count.
+/// Use this for selections with many or long options — e.g. MODEL — where a segmented control
+/// would overflow the panel. The dropdown stays a fixed-width button showing the current
+/// selection and never grows with the option count.
 ///
 /// ```swift
 /// ParamRowMenu(label: "MODEL", options: modelNames, selection: $selectedModelName)
@@ -294,6 +261,8 @@ struct ParamRowMenu: View {
     let label: String
     let options: [String]
     @Binding var selection: String
+    /// What the menu shows for an option.
+    var title: (String) -> String = { $0 }
 
     var body: some View {
         HStack {
@@ -302,7 +271,7 @@ struct ParamRowMenu: View {
             Spacer()
             Picker("", selection: $selection) {
                 ForEach(options, id: \.self) { opt in
-                    Text(opt).tag(opt)
+                    Text(title(opt)).tag(opt)
                 }
             }
             .pickerStyle(.menu).accessibilityLabel(Text(label))
@@ -354,7 +323,6 @@ struct ParamRowToggle: View {
     @Previewable @State var lr: Double = 2e-4
     @Previewable @State var steps: Double = 25
     @Previewable @State var firstLayer: Double = 19
-    @Previewable @State var method: String = "Q4"
     @Previewable @State var dataset: String = "claude-lora.jsonl"
     @Previewable @State var comfortable: Bool = false
 
@@ -366,7 +334,6 @@ struct ParamRowToggle: View {
         ParamRowStepper(label: "STEPS", value: $steps, range: 1...500, step: 1, format: "%.0f",
                         caption: "stepper with caption · \(Int(steps)) steps")
         ParamRowStepper(label: "LR (TYPED)", value: $lr, range: 1e-5...5e-3, format: "%.1e")
-        ParamRowPicker(label: "METHOD", options: ["Q4", "QuaRot"], selection: $method)
         ParamRowField(label: "DATASET", text: $dataset, placeholder: "path/to/data.jsonl")
         ParamRowToggle(label: "COMFORTABLE ROWS", isOn: $comfortable)
     }
