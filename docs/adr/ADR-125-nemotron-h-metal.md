@@ -30,7 +30,7 @@ Step 7 follows the two rules of ADR-124, Amendment 1. On GPUs with matrix units,
 
 - With every product exact, a prompt of 1,024 tokens ran 8.0 to 9.0 times as fast as single steps, below the limit of 10.
 - With every matrix rounded it ran 17 times as fast. The 32 tokens after the prompt were not the same as after single steps, so the rule of identical ids was missed.
-- With only the routed experts rounded it runs 11.5 times as fast, in 1.09 s. On 504 windows, 16,632 scored tokens, the loss rises by 0.0005 (0.0028 at the end of the interval that counts), right first choices rise by 0.12 points (0.01), and 99.77 percent of the first choices with a lead above 0.5 stay the same (99.58). All three conditions hold.
+- With only the routed experts rounded it runs 11.5 times as fast, in 1.09 s. On 504 windows, 16,632 scored tokens, the loss rises by 0.0005 (0.0028 at the end of the interval that counts), right first choices rise by 0.12 points (0.01), and 99.77 percent of the first choices with a lead above 0.5 stay the same (99.58). All three conditions hold. Of the 504 windows, 25 share text with a window of the trial before them. They do not decide the result: without them all three conditions hold as well, the third with 99.56 percent at the end that counts.
 
 In a separate look at eight prompts, two of them went on with other tokens within the next 32.
 
