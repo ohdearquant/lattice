@@ -1,17 +1,26 @@
 //! The Qwen4 conversation format: messages and tools to prompt pieces, and pieces to token ids.
 //!
-//! The format is a list of pieces and not one string. Only the format itself writes a
-//! [`ControlToken`]. Everything a message or a tool carries is a [`Piece::Text`], so the spelling
-//! of a control token inside a message is encoded as the characters it is made of. Every text piece
-//! is encoded alone, because joining two pieces can change the ids where they meet.
+//! The format is a list of pieces and not one string. Every text piece is encoded alone, because
+//! joining two pieces can change the ids where they meet.
 
 use std::collections::HashMap;
 
 use lattice_inference_core::InferenceError;
-use lattice_tokenizer::bpe::BpeTokenizer;
+use lattice_tokenizer::prompt::is_python_space;
+use lattice_tokenizer::prompt::json::{self, Members};
+pub use lattice_tokenizer::prompt::{Piece, encode};
 use serde_json::value::RawValue;
 
-use crate::json::{self, Members};
+const TURN_OPEN: &str = "<|im_start|>";
+const TURN_CLOSE: &str = "<|im_end|>";
+const REASONING_OPEN: &str = "<think>";
+const REASONING_CLOSE: &str = "</think>";
+const CALL_OPEN: &str = "<tool_call>";
+const CALL_CLOSE: &str = "</tool_call>";
+const VISION_OPEN: &str = "<|vision_start|>";
+const VISION_CLOSE: &str = "<|vision_end|>";
+const IMAGE: &str = "<|image_pad|>";
+const VIDEO: &str = "<|video_pad|>";
 
 /// How long the model is asked to reason before it answers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -132,58 +141,6 @@ impl Default for ChatOptions {
     }
 }
 
-/// A token only the format writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlToken {
-    /// Opens a turn.
-    TurnOpen,
-    /// Closes a turn.
-    TurnClose,
-    /// Opens a reasoning block.
-    ReasoningOpen,
-    /// Closes a reasoning block.
-    ReasoningClose,
-    /// Opens a function call.
-    CallOpen,
-    /// Closes a function call.
-    CallClose,
-    /// Opens an image or a video.
-    VisionOpen,
-    /// Closes an image or a video.
-    VisionClose,
-    /// Stands for the features of an image.
-    Image,
-    /// Stands for the features of a video.
-    Video,
-}
-
-impl ControlToken {
-    /// The token as the vocabulary spells it.
-    pub const fn spelling(self) -> &'static str {
-        match self {
-            Self::TurnOpen => "<|im_start|>",
-            Self::TurnClose => "<|im_end|>",
-            Self::ReasoningOpen => "<think>",
-            Self::ReasoningClose => "</think>",
-            Self::CallOpen => "<tool_call>",
-            Self::CallClose => "</tool_call>",
-            Self::VisionOpen => "<|vision_start|>",
-            Self::VisionClose => "<|vision_end|>",
-            Self::Image => "<|image_pad|>",
-            Self::Video => "<|video_pad|>",
-        }
-    }
-}
-
-/// One piece of a rendered conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Piece {
-    /// A token of the format.
-    Control(ControlToken),
-    /// Text that is encoded alone and matches no control token.
-    Text(String),
-}
-
 /// The conversation `messages` as pieces, with `tools` on offer.
 ///
 /// Each tool is the JSON text of a function schema, alone or inside
@@ -233,11 +190,11 @@ pub fn render(
                 tool_calls,
             } => {
                 prompt.open_turn("assistant");
-                prompt.control(ControlToken::ReasoningOpen);
+                prompt.control(REASONING_OPEN);
                 if last_user.is_none_or(|last| index > last) {
                     prompt.text(reasoning.trim_matches(is_python_space));
                 }
-                prompt.control(ControlToken::ReasoningClose);
+                prompt.control(REASONING_CLOSE);
                 prompt.content(&trimmed(content));
                 for call in tool_calls {
                     prompt.call(call)?;
@@ -254,34 +211,12 @@ pub fn render(
 
     if options.open_answer {
         prompt.open_turn("assistant");
-        prompt.control(ControlToken::ReasoningOpen);
+        prompt.control(REASONING_OPEN);
         if options.effort == ReasoningEffort::Off {
-            prompt.control(ControlToken::ReasoningClose);
+            prompt.control(REASONING_CLOSE);
         }
     }
     Ok(prompt.pieces)
-}
-
-/// The token ids of `pieces`.
-///
-/// # Errors
-///
-/// Returns an error when `tokenizer` has no id for a control token of the format, or when it does
-/// not reproduce a text piece byte for byte.
-pub fn encode(pieces: &[Piece], tokenizer: &BpeTokenizer) -> Result<Vec<u32>, InferenceError> {
-    let mut ids = Vec::new();
-    for piece in pieces {
-        match piece {
-            Piece::Control(token) => {
-                let spelling = token.spelling();
-                ids.push(tokenizer.special_token_id(spelling).ok_or_else(|| {
-                    InferenceError::Tokenizer(format!("the vocabulary has no token {spelling}"))
-                })?);
-            }
-            Piece::Text(text) => ids.extend(tokenizer.encode_ordinary(text)?),
-        }
-    }
-    Ok(ids)
 }
 
 #[derive(Default)]
@@ -290,8 +225,8 @@ struct Prompt {
 }
 
 impl Prompt {
-    fn control(&mut self, token: ControlToken) {
-        self.pieces.push(Piece::Control(token));
+    fn control(&mut self, spelling: &'static str) {
+        self.pieces.push(Piece::Control(spelling));
     }
 
     fn text(&mut self, text: &str) {
@@ -301,12 +236,12 @@ impl Prompt {
     }
 
     fn open_turn(&mut self, role: &str) {
-        self.control(ControlToken::TurnOpen);
+        self.control(TURN_OPEN);
         self.text(&format!("{role}\n"));
     }
 
     fn close_turn(&mut self) {
-        self.control(ControlToken::TurnClose);
+        self.control(TURN_CLOSE);
         self.text("\n");
     }
 
@@ -317,12 +252,12 @@ impl Prompt {
                     self.text(text);
                     continue;
                 }
-                ContentPart::Image => ControlToken::Image,
-                ContentPart::Video => ControlToken::Video,
+                ContentPart::Image => IMAGE,
+                ContentPart::Video => VIDEO,
             };
-            self.control(ControlToken::VisionOpen);
+            self.control(VISION_OPEN);
             self.control(place);
-            self.control(ControlToken::VisionClose);
+            self.control(VISION_CLOSE);
         }
     }
 
@@ -338,7 +273,7 @@ impl Prompt {
             self.text("\n");
         }
         self.text("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
-        self.control(ControlToken::CallOpen);
+        self.control(CALL_OPEN);
         self.text("\n");
         self.text(
             "<function={function-name}>\n\
@@ -347,7 +282,7 @@ impl Prompt {
              </parameter>\n\
              </function>\n",
         );
-        self.control(ControlToken::CallClose);
+        self.control(CALL_CLOSE);
         Ok(())
     }
 
@@ -357,10 +292,10 @@ impl Prompt {
             body.push_str(&format!("<parameter={name}>\n{value}\n</parameter>\n"));
         }
         body.push_str("</function>\n");
-        self.control(ControlToken::CallOpen);
+        self.control(CALL_OPEN);
         self.text("\n");
         self.text(&body);
-        self.control(ControlToken::CallClose);
+        self.control(CALL_CLOSE);
         Ok(())
     }
 }
@@ -472,9 +407,4 @@ fn trimmed<'a>(content: &[ContentPart<'a>]) -> Vec<ContentPart<'a>> {
         text.trim_end_matches(is_python_space)
     });
     parts
-}
-
-/// Whether Python's `str.strip()` removes `c`.
-fn is_python_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }

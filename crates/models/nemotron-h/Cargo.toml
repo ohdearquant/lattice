@@ -19,9 +19,10 @@ metal-gpu = ["dep:metal", "dep:bytemuck", "dep:lattice-metal-runtime", "lattice-
 [dependencies]
 lattice-compute.workspace = true
 lattice-inference-core.workspace = true
+lattice-tokenizer.workspace = true
 lattice-weights.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 bytemuck = { workspace = true, optional = true }
