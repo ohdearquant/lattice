@@ -244,7 +244,7 @@ pub(super) fn mmap_q3_weight(
     Ok(Q3WeightBuf::from_mmap(buf, header.payload_offset, mmap))
 }
 
-/// Reusable activation buffers on GPU (pre-allocated for single-token decode).
+/// One session's activation scratch. The fields below may share storage across disjoint phases.
 pub(crate) struct MetalQwen35Activations {
     pub(super) hidden: Buffer,      // [hidden_size]
     pub(super) residual: Buffer,    // [hidden_size]
@@ -299,20 +299,39 @@ impl MetalQwen35Activations {
         let qkv_dim = cfg.linear_qkv_dim();
         let output_dim = cfg.linear_output_dim();
         let inter = cfg.intermediate_size;
+        let gate = make_zero_buffer(device, bp.max(2) * inter, "act_gate");
+        let up = make_zero_buffer(device, bp * inter, "act_up");
+        // The MLP only writes gate/up after consuming the attention result.
+        // Match the largest views first so smaller ones can use any remaining slot.
+        let (projection, z, q_separated) = {
+            let mut free = [&gate, &up].into_iter().peekable();
+            let mut scratch = |width: usize, label: &str| {
+                let n = bp * width;
+                free.next_if(|b| b.length() / 4 >= n as u64)
+                    .cloned()
+                    .unwrap_or_else(|| make_zero_buffer(device, n, label))
+            };
+            // Attention writes its result after Q scatter or the last QKV history read.
+            (
+                scratch((2 * q_dim).max(qkv_dim).max(hidden), "act_projection"),
+                scratch(q_dim.max(output_dim), "act_z"),
+                scratch(q_dim, "act_q"),
+            )
+        };
         Self {
             hidden: make_zero_buffer(device, bp * hidden, "act_hidden"),
             residual: make_zero_buffer(device, bp * hidden, "act_residual"),
-            attn_out: make_zero_buffer(device, bp * q_dim.max(hidden), "act_attn_out"),
-            q: make_zero_buffer(device, bp * 2 * q_dim, "act_q_interleaved"),
-            q_separated: make_zero_buffer(device, bp * q_dim, "act_q"),
-            gate_z: make_zero_buffer(device, bp * q_dim, "act_gate_z"),
+            attn_out: projection.clone(),
+            q: projection.clone(),
+            q_separated,
+            gate_z: z.clone(),
             k: make_zero_buffer(device, bp * kv_dim, "act_k"),
             v: make_zero_buffer(device, bp * kv_dim, "act_v"),
-            gate: make_zero_buffer(device, bp.max(2) * inter, "act_gate"),
-            up: make_zero_buffer(device, bp * inter, "act_up"),
+            gate,
+            up,
             ffn_out: make_zero_buffer(device, bp * hidden, "act_ffn_out"),
-            gdn_qkv: make_zero_buffer(device, bp * qkv_dim, "act_gdn_qkv"),
-            gdn_z: make_zero_buffer(device, bp * output_dim, "act_gdn_z"),
+            gdn_qkv: projection,
+            gdn_z: z,
             gdn_qkvz: make_zero_buffer(device, qkv_dim + output_dim, "act_gdn_qkvz"),
             gdn_key_scratch: make_zero_buffer(
                 device,
