@@ -34,9 +34,9 @@ struct MetalChatBackend {
 
 #[cfg(feature = "metal-gpu")]
 impl MetalChatBackend {
-    /// `max_cache_len` bounds the KV cache (and therefore the usable context
-    /// window). 4096 matches the cap used by `chat_metal.rs`.
-    const MAX_CACHE_LEN: usize = 4096;
+    /// Interactive chat always opens the default window. Only `serve` and
+    /// `chat_metal` accept a different size.
+    const MAX_CACHE_LEN: usize = lattice_arch::qwen35_config::METAL_DEFAULT_CONTEXT;
 
     /// `tokenizer_dir` overrides where `tokenizer.json` is read from, for Q4
     /// directories that were produced without a co-located tokenizer. `None`

@@ -15,6 +15,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+pub use lattice_arch::qwen35_config::METAL_DEFAULT_CONTEXT;
 use lattice_arch::qwen35_tensors::{
     FLAT_MODEL_EMBED, LANGUAGE_MODEL_EMBED, inspect_q4_embedding_anchor, q4_tensor_filename,
     qwen_required_tensor_names_with_prefix, resolve_inventory_tensor_prefix,
@@ -141,30 +142,15 @@ pub fn plan_memory(
     }
 }
 
-/// The KV window `Placement::Metal` allocates at load unless a larger one is
-/// asked for, whatever `max_position_embeddings` says -- without this, doctor
-/// could report a context length the CLI's own commands would refuse.
-/// `lattice serve` and `chat_metal` take `--max-context`; `lattice chat`
-/// always uses this value (`MetalChatBackend`, see its `MAX_CACHE_LEN` doc
-/// comment). `MetalChatBackend` itself is `metal-gpu`-only, and `doctor` must
-/// build without that feature too, so the value is mirrored here (matching the
-/// existing `load_q4_config` fallback in `build_report`) rather than shared
-/// across the cfg-gate.
-pub const METAL_DEFAULT_CONTEXT: usize = 4096;
-
-/// The `max_position_embeddings` value doctor should actually plan
-/// against: the model's own architectural ceiling, further capped for
-/// `Placement::Metal` by the window to allocate. That is
-/// [`METAL_DEFAULT_CONTEXT`], or `requested_context` when it is larger (the
-/// CPU/safetensors path has no equivalent cap).
+/// Metal reserves the requested window at load, bounded by the model.
+/// CPU requests reserve KV on demand.
 pub fn effective_max_position_embeddings(
     placement: Placement,
     max_position_embeddings: usize,
     requested_context: Option<usize>,
 ) -> usize {
     if placement == Placement::Metal {
-        let window = requested_context.unwrap_or(0).max(METAL_DEFAULT_CONTEXT);
-        max_position_embeddings.min(window)
+        max_position_embeddings.min(requested_context.unwrap_or(METAL_DEFAULT_CONTEXT))
     } else {
         max_position_embeddings
     }
@@ -823,12 +809,13 @@ impl std::fmt::Display for DoctorReport {
                 "CPU weight store: bf16 (matrices stored as BF16 are counted at their on-disk size)"
             )?;
         }
+        let window = self.metal_context.unwrap_or(METAL_DEFAULT_CONTEXT);
         writeln!(
             f,
-            "KV cache        : {}/token ({} bytes/token; at 4096 tokens ~= {})",
+            "KV cache        : {}/token ({} bytes/token; at {window} tokens ~= {})",
             human_bytes(self.kv_bytes_per_token),
             self.kv_bytes_per_token,
-            human_bytes(self.kv_bytes_per_token.saturating_mul(4096))
+            human_bytes(self.kv_bytes_per_token.saturating_mul(window as u64))
         )?;
         writeln!(
             f,
@@ -839,8 +826,8 @@ impl std::fmt::Display for DoctorReport {
             writeln!(
                 f,
                 "Metal context   : {context} tokens, allocated at load (default \
-                     {METAL_DEFAULT_CONTEXT}; a larger one needs --max-context, which \
-                     `lattice serve` and `chat_metal` take and `lattice chat` does not)"
+                     {METAL_DEFAULT_CONTEXT}). Set --max-context for `lattice serve` or \
+                     `chat_metal`. `lattice chat` always uses the default."
             )?;
         }
         match self.available_memory_bytes {
@@ -966,6 +953,9 @@ pub fn build_report_in_store(
             (Placement::Cpu, cfg, inventory, store)
         }
         crate::backend::ModelFormat::Q4 => {
+            if requested_context == Some(0) {
+                return Err("--context must be positive for Q4 on Metal".into());
+            }
             let cfg = Qwen35Config::from_model_dir(model_dir)
                 .map_err(|e| format!("config.json load failed: {e}"))?;
             let inventory = inspect_q4_dir(model_dir, &cfg)?;
