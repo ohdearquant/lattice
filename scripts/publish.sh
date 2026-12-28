@@ -34,7 +34,7 @@ esac
 #           -> gemma4                 depends on arch, compute, inference-core, tokenizer, weights
 #           -> ernie45                depends on arch, compute, inference-core, tokenizer, weights and optional metal-runtime
 #           -> qwen35                 depends on arch, compute, fann, grammar, inference-core, model-io, quant, tokenizer, weights and optional metal-runtime
-#           -> inkling2               depends on arch, inference-core, tokenizer, weights
+#           -> inkling2               depends on arch, inference-core, tokenizer, weights and optional metal-runtime
 #           -> router                 depends on tokenizer, weights and optional compute, fann, quant, qwen35 (so it waits for qwen35's index)
 #           -> backward               depends on arch, compute (qwen35 only as a dev-dependency, so it waits for qwen35's index)
 #             -> inference            depends on every model family and fann (via `mixture` or `metal-gpu`), inference-core, tokenizer, grammar, weights, quant, arch, compute, model-io, metal-runtime, router and optional backward
@@ -109,13 +109,14 @@ publish_crate lattice-fann
 
 echo "--- Tier 2: tokenizer, grammar, weights, metal-runtime and model-io (depend on inference-core) ---"
 publish_crate lattice-tokenizer
-# lattice-grammar's tests depend on the lattice-tokenizer release just uploaded.
+publish_crate lattice-weights
+# The tests of lattice-grammar and lattice-metal-runtime depend on the lattice-tokenizer
+# and lattice-weights releases just uploaded.
 if [ -z "$FLAG" ]; then
     echo "Waiting for crates.io indexing..."
     sleep 30
 fi
 publish_crate lattice-grammar
-publish_crate lattice-weights
 publish_crate lattice-metal-runtime
 publish_crate lattice-model-io
 

@@ -43,5 +43,9 @@ libc = { version = "0.2", optional = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Packed-product tests use the CPU decoder. Keep weights independent of this crate.
+lattice-weights.workspace = true
+
 [lints]
 workspace = true
