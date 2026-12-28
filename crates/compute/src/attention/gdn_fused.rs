@@ -5,12 +5,13 @@
 //! uses SIMD (AVX2/NEON) for L2 normalization, matrix-vector products, decay +
 //! rank-1 updates, and gated RMS norm. The two implementations are numerically
 //! equivalent within floating-point tolerance; tests verify parity.
+//! A sigmoid output gate takes the scalar norm in both.
 //!
 //! Both modules coexist — callers choose which to use.
 
 use crate::attention::gdn::{
-    GatedDeltaNetState, GatedDeltaNetWeights, GatedDeltaNetWeightsView, GdnGeometry, sigmoid,
-    softplus,
+    GatedDeltaNetState, GatedDeltaNetWeights, GatedDeltaNetWeightsView, GdnGeometry, GdnOutputGate,
+    sigmoid, sigmoid_gated_rms_norm, softplus,
 };
 use crate::forward::cpu::bf16_matmul::Bf16MatmulScratch;
 use crate::forward::cpu::{matmul_bt, validate_gemm_nn};
@@ -598,16 +599,16 @@ pub fn gated_delta_net_step_fused_view(
     let gamma = &weights.norm_weight[..value_dim];
     debug_assert_eq!(gamma.len(), value_dim);
 
+    let eps = geometry.rms_norm_eps();
     for h in 0..value_heads {
-        let start = h * value_dim;
-        let end = start + value_dim;
-        simd_gated_rms_norm(
-            &scratch.output_heads[start..end],
-            &scratch.z_proj[start..end],
-            gamma,
-            &mut scratch.gated_norm_buf[start..end],
-            geometry.rms_norm_eps(),
-        );
+        let head = h * value_dim..(h + 1) * value_dim;
+        let x = &scratch.output_heads[head.clone()];
+        let z = &scratch.z_proj[head.clone()];
+        let out = &mut scratch.gated_norm_buf[head];
+        match geometry.output_gate() {
+            GdnOutputGate::Silu => simd_gated_rms_norm(x, z, gamma, out, eps),
+            GdnOutputGate::Sigmoid => sigmoid_gated_rms_norm(x, z, gamma, out, eps),
+        }
     }
 
     // Output projection

@@ -14,6 +14,38 @@ pub const FLASH_ATTENTION: &str = include_str!("../shaders/flash_attention.metal
 /// The rotary-embedding kernel over compact cosine and sine tables.
 pub const ERNIE45_ROPE: &str = include_str!("../shaders/ernie45_rope.metal");
 
+/// The product of a 4-bit matrix and a vector, and the block helpers behind it.
+pub const GEMV_Q4: &str = include_str!("../shaders/gemv_q4.metal");
+
+/// The mixture-of-experts step. It uses the helpers of [`GEMV_Q4`], which must come before it.
+pub const EXPERTS: &str = include_str!("../shaders/experts.metal");
+
+/// Group up to 1,024 tokens by expert. Compile after [`GEMV_Q4`], [`EXPERTS`] and [`GEMM`].
+pub const GROUPED_EXPERTS: &str = include_str!("../shaders/grouped_experts.metal");
+
+/// Head norms, index scores, the choice of positions and the attention over them.
+pub const CHOSEN_ATTENTION: &str = include_str!("../shaders/chosen_attention.metal");
+
+/// The product of a matrix of f32 or BF16 values and a vector.
+pub const GEMV_DENSE: &str = include_str!("../shaders/gemv_dense.metal");
+
+/// Grouped Q4 and BF16 products with FP32 input and output. Requires Metal 3 and Apple7 or later.
+pub const GEMM: &str = include_str!("../shaders/gemm.metal");
+
+/// Grouped Q4 products on half-precision factors. Compile it in a library of its own. Requires
+/// Metal 4, and gains from the matrix units of Apple10 and later.
+pub const GEMM_HALF: &str = include_str!("../shaders/gemm_half.metal");
+
+/// The products of [`GROUPED_EXPERTS`] on half-precision factors. Compile it after [`GEMM_HALF`],
+/// in the same library.
+pub const HALF_EXPERTS: &str = include_str!("../shaders/half_experts.metal");
+
+/// A convolution over the latest tokens, each channel on its own.
+pub const CAUSAL_CONV: &str = include_str!("../shaders/causal_conv.metal");
+
+/// The RMS norm of consecutive groups.
+pub const GROUP_NORM: &str = include_str!("../shaders/group_norm.metal");
+
 /// Total byte length of `parts`, for [`concat_msl!`](crate::concat_msl).
 #[doc(hidden)]
 pub const fn concat_len(parts: &[&str]) -> usize {

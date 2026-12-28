@@ -1809,6 +1809,7 @@ version = "0.21.0"
 dependencies = [
  "regex",
  "safetensors",
+ "serde",
  "serde_json",
 ]
 
@@ -1816,11 +1817,14 @@ dependencies = [
 name = "lattice-metal-runtime"
 version = "0.21.0"
 dependencies = [
+ "block",
  "bytemuck",
  "lattice-inference-core",
  "libc",
+ "memmap2",
  "metal 0.33.0",
  "objc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -1975,6 +1979,24 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "lattice-model-qwen4"
+version = "0.21.0"
+dependencies = [
+ "bytemuck",
+ "lattice-compute",
+ "lattice-inference-core",
+ "lattice-lora",
+ "lattice-metal-runtime",
+ "lattice-tokenizer",
+ "lattice-weights",
+ "metal 0.33.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

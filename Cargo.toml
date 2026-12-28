@@ -27,6 +27,7 @@ members = [
     "crates/models/ernie45",
     "crates/models/qwen35",
     "crates/models/inkling2",
+    "crates/models/qwen4",
     "crates/router",
 ]
 
@@ -139,6 +140,7 @@ http-body-util = "0.1"
 tower = "0.5"
 
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+block = "0.1.6"
 metal = "0.33"
 objc = "0.2"
 approx = "0.5"
