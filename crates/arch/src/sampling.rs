@@ -260,6 +260,58 @@ impl CandidateSet {
         self.sample_min_p_top_p_with_scratch(0.0, top_p, r, probs)
     }
 
+    // Only disposable dense scratch can change order. Public sets may be sampled again.
+    fn sample_dense(
+        &mut self,
+        cfg: &SamplingConfig,
+        raw_max: f32,
+        scaled_max: f32,
+        r: f32,
+        probs: &mut Vec<f32>,
+    ) -> u32 {
+        if cfg.top_k == 0
+            && cfg.min_p == 0.0
+            && raw_max.to_bits() != (-0.0f32).to_bits()
+            && let Some(n) = self.dense_prefix(scaled_max)
+        {
+            let head = &mut self.candidates[..n];
+            // Token indices break ties, so the dense prefix needs no stable sort.
+            head.sort_unstable_by(candidate_order);
+            if let Some(id) = Self::draw_sorted(head, 0.0, cfg.top_p, r, probs, true) {
+                self.candidates.truncate(probs.len());
+                return id;
+            }
+        }
+        self.sample_min_p_top_p_with_scratch(cfg.min_p, cfg.top_p, r, probs)
+    }
+
+    // The sorted f32 sum starts at exp(0) = 1. Each omitted addend is below
+    // 2^-26 (exp(-18.25)), less than half an ulp even at 1. Preserve every
+    // candidate for the full sort if the nucleus or the draw misses the prefix.
+    fn dense_prefix(&mut self, max: f32) -> Option<usize> {
+        if !max.is_finite() || max.to_bits() == (-0.0f32).to_bits() {
+            return None;
+        }
+        let mut found = false;
+        let mut n = 0;
+        for i in 0..self.candidates.len() {
+            let logit = self.candidates[i].logit;
+            if logit == max {
+                if found {
+                    return None;
+                }
+                found = true;
+            }
+            if logit - max >= -18.25 {
+                if n != i {
+                    self.candidates.swap(n, i);
+                }
+                n += 1;
+            }
+        }
+        (found && n < self.candidates.len()).then_some(n)
+    }
+
     /// Same as [`CandidateSet::sample_min_p_top_p`] but reuses the caller's
     /// probability buffer to avoid allocation.
     fn sample_min_p_top_p_with_scratch(
@@ -279,58 +331,53 @@ impl CandidateSet {
             min_p.clamp(0.0, 1.0)
         };
 
-        // #328: normalise top_p into a defined regime before the `top_p < 1.0`
-        // gate below. The raw argument is otherwise interpreted by undefined
-        // behaviour: NaN makes `top_p < 1.0` false and silently disables nucleus
-        // truncation (full distribution sampled); a negative top_p passes the
-        // gate and the `cumsum >= top_p` cutoff matches on the first (largest)
-        // token, collapsing to greedy. Mapping NaN/+Inf/>1 → 1.0 (no truncation)
-        // and clamping the rest into [0, 1] preserves today's behaviour exactly
-        // while making it explicit and refactor-safe. `f32::clamp` returns NaN
-        // for a NaN input, so NaN is handled before the clamp.
+        if min_p > 0.0 {
+            if let Err(id) = self.min_p_prefilter_and_sort(min_p) {
+                return id;
+            }
+        } else {
+            self.candidates.sort_by(candidate_order);
+            if !self.candidates[0].logit.is_finite() {
+                return self.candidates[0].token_id;
+            }
+        }
+        let selected = Self::draw_sorted(&self.candidates, min_p, top_p, r, probs, false);
+        self.candidates.truncate(probs.len());
+        selected.unwrap_or_else(|| {
+            self.candidates
+                .iter()
+                .zip(probs.iter())
+                .rfind(|(_, p)| **p > 0.0)
+                .map(|(candidate, _)| candidate.token_id)
+                .unwrap_or_else(|| self.candidates.last().map(|c| c.token_id).unwrap_or(0))
+        })
+    }
+
+    // Leave candidates intact until a draw succeeds. Only a complete ordering
+    // can resolve the last positive probability when the CDF falls short.
+    fn draw_sorted(
+        candidates: &[Candidate],
+        min_p: f32,
+        top_p: f32,
+        r: f32,
+        probs: &mut Vec<f32>,
+        partial: bool,
+    ) -> Option<u32> {
+        let max_logit = candidates[0].logit;
+        // NaN disables nucleus filtering. Nonpositive values keep the first item.
         let top_p = if top_p.is_nan() {
             1.0
         } else {
             top_p.clamp(0.0, 1.0)
         };
 
-        // With min-p on, the tail is rejected before the sort, so the sort
-        // runs over the survivors only. With `top_k == 0` the full sort is
-        // the dominant cost of this call, not the `exp` of the tail. See
-        // `min_p_prefilter_and_sort` for why the result is identical to
-        // sorting everything first.
-        let max_logit = if min_p > 0.0 {
-            match self.min_p_prefilter_and_sort(min_p) {
-                Ok(max_logit) => max_logit,
-                Err(token_id) => return token_id,
-            }
-        } else {
-            // Keep the pre-#1394 full sort when min-p filtering is disabled.
-            self.candidates.sort_by(candidate_order);
-
-            // Softmax — reuse the provided scratch buffer.
-            let max_logit = self.candidates[0].logit;
-            // A non-finite max (+INF, or all-NaN/-INF) makes (logit - max).exp() produce
-            // NaN probabilities, which the weighted-sample loop never selects — it would
-            // fall through to the worst candidate. The argmax (candidates[0] after the
-            // descending sort) is the correct answer for an infinite-logit token.
-            if !max_logit.is_finite() {
-                return self.candidates[0].token_id;
-            }
-            max_logit
-        };
-
         probs.clear();
-        probs.extend(self.candidates.iter().map(|c| (c.logit - max_logit).exp()));
+        probs.extend(candidates.iter().map(|c| (c.logit - max_logit).exp()));
 
         if min_p > 0.0 {
-            // Dead in practice after the NaN check above (no remaining candidate
-            // can carry a NaN logit, and none but a possible index 0 can be +inf,
-            // which `max_logit.is_finite()` already excluded) — kept as the same
-            // defense-in-depth fail-closed check the pre-existing algorithm ran,
-            // now scoped to the (small) surviving prefix instead of the full set.
+            // Never let a non-finite weight disappear behind the cutoff.
             if probs.iter().any(|weight| !weight.is_finite()) {
-                return self.candidates[0].token_id;
+                return Some(candidates[0].token_id);
             }
             let cutoff = probs
                 .iter()
@@ -338,19 +385,12 @@ impl CandidateSet {
                 .unwrap_or(probs.len())
                 .max(1);
             probs.truncate(cutoff);
-            self.candidates.truncate(cutoff);
         }
 
         let sum: f32 = probs.iter().sum();
-        // A finite max does not guarantee a finite sum: a NaN logit in a
-        // non-max position (NaN sorts last, so it does not become `max_logit`)
-        // makes its `exp()` NaN, poisoning `sum` and every normalised prob, and
-        // the weighted-sample loop below — `r < cumsum` is always false for a
-        // NaN cumsum — would fall through to the worst candidate. Fall back to
-        // the argmax (candidates[0] after the descending sort) instead, matching
-        // the non-finite-max guard above.
+        // Without min-p, a trailing NaN can still poison a finite maximum's sum.
         if !sum.is_finite() || sum <= 0.0 {
-            return self.candidates[0].token_id;
+            return Some(candidates[0].token_id);
         }
         for p in probs.iter_mut() {
             *p /= sum;
@@ -367,8 +407,10 @@ impl CandidateSet {
                     break;
                 }
             }
+            if partial && cumsum < top_p {
+                return None;
+            }
             probs.truncate(cutoff);
-            self.candidates.truncate(cutoff);
             // Re-normalise.
             let sum: f32 = probs.iter().sum();
             for p in probs.iter_mut() {
@@ -378,53 +420,21 @@ impl CandidateSet {
 
         // Weighted sample.
         let mut cumsum = 0.0f32;
-        for (c, &p) in self.candidates.iter().zip(probs.iter()) {
+        for (c, &p) in candidates.iter().zip(probs.iter()) {
             cumsum += p;
             if r < cumsum {
-                return c.token_id;
+                return Some(c.token_id);
             }
         }
-        self.candidates
-            .iter()
-            .zip(probs.iter())
-            .rfind(|(_, p)| **p > 0.0)
-            .map(|(candidate, _)| candidate.token_id)
-            .unwrap_or_else(|| self.candidates.last().map(|c| c.token_id).unwrap_or(0))
+        None
     }
 
-    /// #1394 item 2: reject the min-p tail in logit space *before* sorting,
-    /// then sort only the survivors. Only called from
-    /// [`CandidateSet::sample_min_p_top_p_with_scratch`] when `min_p > 0.0`
-    /// (both call sites enforce this; the caller's `min_p == 0.0` path never
-    /// reaches here at all).
-    ///
-    /// A single linear pass over the still-unsorted candidates finds the
-    /// `candidate_order`-minimum -- the element `sort_by(candidate_order)`
-    /// would place at index 0 -- and whether any NaN logit is present, in
-    /// one scan. `candidate_order` is a total order over distinct token ids
-    /// (non-NaN ties break on ascending token_id; NaN sorts after every
-    /// non-NaN, NaN ties also break on ascending token_id), so the running
-    /// minimum under that comparator, after visiting every element, equals
-    /// `self.candidates[0]` after a full `sort_by(candidate_order)` -- without
-    /// ever materializing that sort.
-    ///
-    /// Returns `Err(token_id)` for the two fail-closed fallbacks the old,
-    /// unconditional post-sort checks used to cover; the caller must return
-    /// that token id directly, exactly as the pre-#1394 algorithm did:
-    /// - Any NaN logit anywhere in the set. `candidate_order` sorting NaN
-    ///   last means the running minimum is still the true numeric argmax
-    ///   whenever at least one non-NaN candidate exists (a NaN elsewhere can
-    ///   never displace it), and is the smallest-token-id NaN candidate --
-    ///   matching what a full sort would have put first -- when every
-    ///   candidate is NaN. Both cases are answered correctly by returning
-    ///   the running minimum's token id unconditionally.
-    /// - A non-finite (but non-NaN, i.e. +-inf) numeric maximum, once no NaN
-    ///   is present.
-    ///
-    /// Returns `Ok(max_logit)` once `self.candidates` has been narrowed to
-    /// the min-p survivors and sorted with the identical `candidate_order`
-    /// comparator, ready for the unchanged `exp` / p-space-cutoff / top-p /
-    /// sample tail shared with the `min_p == 0.0` path.
+    /// For positive min-p, reject the tail in logit space and sort the survivors.
+    /// The minimum under candidate_order is exactly the first element of a full
+    /// sort, including the smallest ID on ties or an all-NaN input. Return that
+    /// ID on a non-finite maximum or any NaN, even one behind the cutoff that
+    /// would have poisoned the original sum. Otherwise the sorted survivors are
+    /// the original prefix, still subject to the exact probability cutoff.
     fn min_p_prefilter_and_sort(&mut self, min_p: f32) -> Result<f32, u32> {
         let mut order_min = self.candidates[0];
         let mut has_nan = order_min.logit.is_nan();
@@ -435,10 +445,7 @@ impl CandidateSet {
             }
         }
 
-        if has_nan {
-            return Err(order_min.token_id);
-        }
-        if !order_min.logit.is_finite() {
+        if has_nan || !order_min.logit.is_finite() {
             return Err(order_min.token_id);
         }
         let max_logit = order_min.logit;
@@ -466,16 +473,7 @@ impl CandidateSet {
         let safe_threshold = logit_threshold - margin;
         self.candidates.retain(|c| c.logit >= safe_threshold);
 
-        // Every discarded candidate has `logit < safe_threshold <= max_logit`
-        // and every survivor has `logit >= safe_threshold`, and neither side
-        // carries a NaN (the `has_nan` check above already returned
-        // otherwise), so every survivor's logit is strictly greater than
-        // every discarded candidate's logit -- `candidate_order` therefore
-        // ranks every survivor strictly before every discarded candidate,
-        // regardless of how the survivors sort among themselves. Sorting
-        // only the survivors reproduces exactly the prefix (of the same
-        // length as the survivor count) that sorting the full set would
-        // have produced.
+        // The strict gap across the threshold keeps equal logits together.
         self.candidates.sort_by(candidate_order);
         Ok(max_logit)
     }
@@ -732,9 +730,10 @@ impl FullLogitScratch {
         }
 
         let mut cs = CandidateSet::from_candidates(std::mem::take(&mut self.candidate_scratch));
-        let token = cs.sample_min_p_top_p_with_scratch(
-            cfg.min_p,
-            cfg.top_p,
+        let token = cs.sample_dense(
+            cfg,
+            max_logit,
+            (max_logit - center) * inv_temp,
             draw(),
             &mut self.prob_scratch,
         );
