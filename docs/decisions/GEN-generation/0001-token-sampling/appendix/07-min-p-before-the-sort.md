@@ -12,21 +12,21 @@ command: scripts/bench-compare.sh --full, bench inference_perf, group sampler_al
 
 ## Question
 
-With min-p on and top-k off, the sort of the whole vocabulary takes most of the time
+With min-p on and top-k off, the sampler sorted the whole vocabulary before it dropped a word
 ([appendix 02](02-skip-the-exponential.md)). Is the call faster when the words below the limit are dropped before
 the sort, and is the result still the same?
 
 ## Change
 
-The sampler finds the best score, drops every word whose score lies below it by more than the logarithm of the limit
-and a margin, and sorts the rest. The exact limit is applied to the weights after the sort, as before.
+The sampler finds the best scaled score, drops every word with `score < best + ln(min_p) - margin`, and sorts the
+rest. The exact limit is applied to the weights after the sort, as before.
 
 ## Method
 
 The numbers of the first table are copied from the description of pull request
 [1750](https://github.com/ohdearquant/lattice/pull/1750), which compared its commit `39c780f6e1` with `2be754a26b`. The
 commit above is the one that brought it into main. Order of the runs: base, change, change, base. The bench has 151,936
-made-up scores, spread evenly from -2 to 2, at temperature 0.7.
+made-up scores, spread evenly from -2 to 2, at temperature 0.7 in every arm but the greedy one.
 
 ## Numbers
 
@@ -46,7 +46,8 @@ It helps, by an uncertain amount.
 
 ## Cause
 
-Fewer words to sort. In this bench min-p 0.05 keeps about 52% of the vocabulary, so only half of the sort is saved.
+Not measured. The likely reason is the shorter list to sort. In this bench min-p 0.05 keeps about 52% of the
+vocabulary, so about half of the words still have to be sorted.
 
 ## The error it brought
 

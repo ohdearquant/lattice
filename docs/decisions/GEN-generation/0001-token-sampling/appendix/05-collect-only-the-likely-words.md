@@ -5,7 +5,7 @@ kind: evidence
 date: 2026-12-28
 commit: eaa01184f6104e77a6e040e545eb1633e1e4cd43
 machine: Apple M5 Pro, 64 GB, macOS 27.3.1
-command: chat_metal --json --prompt '...' --seed 42 --max-tokens N --temperature 0.7 --top-k K --top-p P --repetition-penalty R
+command: chat_metal --json --prompt '...' --seed 42 --max-tokens N --temperature T --top-k K --top-p P --repetition-penalty R
 ---
 
 # Collecting only the likely words
@@ -24,7 +24,8 @@ enter the list. The ways back to the complete row stay as they were.
 ## Method
 
 **A whole token.** As in [appendix 08](08-two-decode-speeds.md), with two copies of the base in every row and the
-program from before appendix 04 in the first row. The limits were written down before the run.
+program from before appendix 04 in the first row. The temperature is 0 in the greedy row and 0.7 in the others. The
+limits were written down before the run.
 
 **The step alone.** Before is the code after appendix 04. 256 rows of scores recorded from a real answer, three
 times, and the nine made-up rows of appendix 04, 36 trials each in three processes. The time is that of the whole

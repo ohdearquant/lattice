@@ -37,8 +37,9 @@ No gain. The range includes zero. The change did not go in.
 
 ## Cause
 
-The sort takes most of the time of this call, and it still ran over the whole vocabulary. Dropping the same words
-before the sort took 22.75% off the same bench ([appendix 07](07-min-p-before-the-sort.md)).
+Not measured. The likely reason is the sort. It comes before the changed step and still ran over the whole
+vocabulary, and dropping the same words before it took 22.75% off the same bench
+([appendix 07](07-min-p-before-the-sort.md)).
 
 ## Not measured
 

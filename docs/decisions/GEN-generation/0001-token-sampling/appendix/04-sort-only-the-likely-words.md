@@ -5,7 +5,7 @@ kind: evidence
 date: 2026-12-28
 commit: 2eb4375e1d05d01c56291266ed1f091b0f5e4d3c
 machine: Apple M5 Pro, 64 GB, macOS 27.3.1, for a whole token; Apple M6, 16 GB, macOS 27.2, for the step alone
-command: chat_metal --json --prompt '...' --seed 42 --max-tokens N --temperature 0.7 --top-k K --top-p P --repetition-penalty 1.0
+command: chat_metal --json --prompt '...' --seed 42 --max-tokens N --temperature T --top-k K --top-p P --repetition-penalty 1.0
 ---
 
 # Sorting only the likely words
@@ -25,8 +25,8 @@ top-p or the drawn word is not in that part, the sampler sorts everything as bef
 **A whole token.** The programs, the model, the prompt and the way a process becomes one number are those of
 [appendix 08](08-two-decode-speeds.md). Two copies of the base ran in turns with the change. In the first row one copy
 ran, beside two copies of the program from before [appendix 06](06-read-the-row-in-place.md), which took 19.38 and
-19.37 ms. The limits were written down before the run. The limit of the first row was set after a trial round that
-gave 0.31.
+19.37 ms. The temperature is 0 in the greedy row and 0.7 in the others. The limits were written
+down before the run. The limit of the first row was set after a trial round that gave 0.31.
 
 **The step alone.** Nine made-up rows of 248,320 scores, 12 trials each. The time runs from the finished list of all
 words to the drawn word, so it covers the cut, the sort and the draw, and it leaves out building the list. A trial

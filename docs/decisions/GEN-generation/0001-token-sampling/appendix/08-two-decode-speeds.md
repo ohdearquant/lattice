@@ -5,7 +5,7 @@ kind: evidence
 date: 2026-12-28
 commit: eaa01184f6104e77a6e040e545eb1633e1e4cd43
 machine: Apple M5 Pro, 64 GB, macOS 27.3.1
-command: chat_metal --json --prompt '...' --seed 42 --max-tokens 1024 --temperature 0 --repetition-penalty 1.0
+command: chat_metal --json --prompt '...' --seed 42 --max-tokens N --temperature T --top-k K --top-p P --repetition-penalty 1.0
 ---
 
 # Two decode speeds of one program
@@ -20,7 +20,9 @@ of one percent be timed beside that, and where do the 0.8 ms go?
 **One process.** `chat_metal`, built with `--release --features metal-gpu,f16` by Rust 1.94.1, writes one answer and
 ends. The model is Qwen3.5 0.8B with 4-bit weights, without the files of its extra prediction head, so each token is
 one ordinary step. The prompt is "Write a long story about a lighthouse keeper and the sea.", 13 tokens, with seed 42.
-The value of a process is the time after its first token, divided by the number of tokens after the first.
+The value of a process is the time after its first token, divided by the number of tokens after the first. Two answers
+count as the same text when their fingerprints agree: the first twelve hex digits of a SHA-256 over the printed
+tokens, the last column of [appendix 09](09-processes.csv).
 
 **One timing.** The programs run in turns, and the order changes from round to round. Each process waits 2 s before it
 starts, and nothing else runs. The base runs as two copies of one file. A row counts only when the two agree: within
@@ -34,7 +36,9 @@ fastest half in every row.
 **The parts of a step.** Two later runs looked for the cause. They had no limit set. In the first, a second process ran
 an empty loop on another core. In the second, a private build of the decoder noted the time around every command for
 the GPU, and the GPU's own start and end. It could also ask for the state of the command in a loop instead of sleeping
-until the GPU is done, or raise the priority of the waiting thread. That build is not in the repository.
+until the GPU is done, or raise the priority of the waiting thread. An environment variable chose between the three.
+In both runs the greedy processes wrote 1,024 tokens at temperature 0, and the top-p 0.9 ones 512 tokens at
+temperature 0.7 without top-k. The build and the script that started it are not in the repository.
 
 ## Numbers
 

@@ -17,13 +17,15 @@ token faster when the sampler reads the buffer itself?
 
 ## Change
 
-Without a grammar, a sampled reply of the Metal decoder of Qwen3.5 now reads the row inside a callback, while the
-buffer cannot change. Greedy decoding read the buffer before as well.
+In a chat reply, the Metal decoder of Qwen3.5 now lets the sampler read the row inside a callback, while the buffer
+cannot change. It does so for every word after the first, when the choice is random and there is no grammar. Greedy
+replies keep their route, copy included, so the greedy row below only shows that they did not get slower.
 
 ## Method
 
-As in [appendix 08](08-two-decode-speeds.md), with two copies of the base in every row. The limits were written down
-before the runs. The third row comes from a later run than the first two.
+As in [appendix 08](08-two-decode-speeds.md), with two copies of the base in every row. The temperature is 0 in the
+greedy row and 0.7 in the others. The limits were written down before the runs. The third row comes from a later run
+than the first two.
 
 ## Numbers
 
@@ -67,8 +69,11 @@ The peak memory of the process did not change.
 
 ## Not measured
 
-Other entries into the decoder, and requests with a grammar. Both still copy the row.
+Greedy chat replies without the copy, the first word of a reply, requests with a grammar, and the decoder's other
+entries. All of them still copy the row, except greedy decoding through the direct entry, which read the buffer
+before this change as well.
 
 ## When to try again
 
-For requests with a grammar, if their decoding becomes a target. A larger vocabulary makes the copy larger.
+For greedy chat replies, which could use the same callback. For requests with a grammar, if their decoding becomes a
+target. A larger vocabulary makes the copy larger.

@@ -16,8 +16,8 @@ was: ADR-011
 ## Instruction
 
 Turn the scores a decoder gives for one position into one token id. Offer the usual controls: temperature,
-top-k, top-p, min-p and a repetition penalty. The same scores, settings and seed give the same token on
-every path, and the choice takes as little of a token's time as the settings allow.
+top-k, top-p, min-p and a repetition penalty. The same scores, settings, earlier words and random state give
+the same token on every path, and the choice takes as little of a token's time as the settings allow.
 
 ## Context
 
@@ -93,14 +93,15 @@ penalised.
 With `top_k` 1, or a temperature that cannot scale the scores, the sampler returns the word with the highest
 score after the penalty, the lowest id among equals, and draws no random number. A temperature cannot scale
 the scores when it is zero, negative or not finite, or when a score of 10,000 divided by it would
-overflow.
+overflow. The direct entry of the Metal decoder of Qwen3.5 runs the same search over the GPU's buffer without
+calling the sampler, for a greedy request that has no penalty and no grammar.
 
 Violated when: a greedy request returns anything but the first highest score, or moves the random state.
 
 ### D6: Damaged scores
 
-When a row holds a NaN, or its highest score is not finite, the sampler returns the highest number in the row
-and draws no random number. One NaN would otherwise spread through the sum into every probability and the
+When a row holds a NaN, or its highest score is not finite, the sampler returns the word with the highest score,
+NaN left out, and draws no random number. One NaN would otherwise spread through the sum into every probability and the
 word would be arbitrary. A row with nothing above minus infinity gives id 0.
 
 Violated when: a row with a NaN leads to a random choice.
@@ -115,13 +116,14 @@ Violated when: the kept words differ from the first k of a complete sort.
 
 ### D8: Without top-k and min-p, collect and sort only the likely words
 
-With top-k and min-p both off, the sampler collects only the words whose scaled score lies within 18.25 of
-the best, and sorts and draws from those. A word further down has a weight below e^-18.25. That is less than
+With `top_k` 0 and `min_p` 0, the sampler collects only the words whose scaled score lies within 18.25 of the
+best, and sorts and draws from those. A word further down has a weight below e^-18.25. That is less than
 half a step of the running sum, which starts at one, so the sum is the same without it.
 
 The sampler goes back to the complete row, with the same random number, when the collected words do not
 reach `top_p` or the drawn number, when two words share the best score, and when the best score is minus
-zero. The token is therefore the one a complete sort gives.
+zero. The token is therefore the one a complete sort gives. A `min_p` that is NaN or below zero turns that step
+off as well, but such a request sorts the complete row.
 
 Violated when: a row, a seed and settings give another token than a complete sort does.
 
@@ -150,17 +152,19 @@ same rows.
 ### D11: The row is copied only when it has to change
 
 The sampler reads the caller's scores in place and copies them only when a repetition penalty with a history,
-or the cut by standard deviations, changes them ([appendix 06](appendix/06-read-the-row-in-place.md)). Its work
-buffers are kept from one token to the next.
+or the cut by standard deviations, may change them. Its work buffers are kept from one token to the next. In a
+chat reply with a random choice and no grammar, the Metal decoder of Qwen3.5 lets it read the GPU's buffer
+itself ([appendix 06](appendix/06-read-the-row-in-place.md)).
 
-Violated when: a request without a penalty copies the row.
+Violated when: the sampler copies a row that neither a penalty nor the cut can change.
 
 ### D12: Selecting on the GPU stays opt-in
 
-The Metal decoder of Qwen3.5 hands the complete row to the CPU unless `LATTICE_COMPACT_TOPK` is set. With it
-the GPU returns the best 1, 8, 16, 40 or 64 scores, for the matching `top_k`. A `top_p` below 1 then also needs
-`LATTICE_COMPACT_TOPP_APPROX`, and `top_k` 50 needs `LATTICE_COMPACT_TOPK_SELECT` instead. A request with a
-grammar, with token log probabilities, or with a penalty and a history always reads the complete row.
+The Metal decoder of Qwen3.5 chooses from the complete row on the CPU unless `LATTICE_COMPACT_TOPK` is set. With
+it the GPU returns the best 1, 8, 16, 40 or 64 scores, for the matching `top_k`, and for a `top_p` below 1 only
+if `LATTICE_COMPACT_TOPP_APPROX` is set too. For `top_k` 50 the second switch is `LATTICE_COMPACT_TOPK_SELECT`,
+whatever `top_p` is. A request with a grammar, with token log probabilities, or with a penalty and a history
+always reads the complete row.
 
 Violated when: a request without these switches chooses from a row the GPU has cut.
 
@@ -239,6 +243,12 @@ Violated when: a request without these switches chooses from a row the GPU has c
 
 ## Open
 
+- D5, D10: with `LATTICE_COMPACT_TOPK` set, a request with `top_k` 1 and a temperature above zero still draws a
+  random number, because the step after the GPU looks only at the temperature. There is one word to draw from,
+  so the token does not depend on it, but the random state moves. `lattice-model-qwen35`.
+- D11: the Metal decoder still copies the row out of the GPU's buffer for the first word of a reply, for greedy
+  chat replies, for requests with a grammar, and in its other entries except for direct greedy decoding.
+  `lattice-model-qwen35`.
 - D8: for scores that lie close together, today's sampler was never timed against a complete sort on one
   machine. `lattice-arch`.
 - D10: a request to the batch worker has no field for a seed, so its text cannot be repeated.
