@@ -30,7 +30,7 @@ On macOS, the `metal-gpu` feature adds the `metal` module. `metal::Decoder::load
 
 `decoder.sequence(capacity)` allocates the Mamba states, the convolution windows and the attention keys and values of one conversation. `HistoryFormat` stores the keys and values in 32 or 16 bits. `step` runs one token as one GPU command and returns the logits for the next. `prefill` runs up to 1,024 tokens of a prompt together, and fewer than 8 one by one. `experts` reports the experts that the last token used. One decoder can run several sequences in turn, and a failed step asks for a `reset` of its sequence.
 
-The tests run a small model with random weights on both decoders. After each of 4,096 single tokens the logits differ by at most 1e-4 and the chosen experts are the same. Prompts that run together meet the same limit in 32-bit arithmetic. GPUs with matrix units round the factors of the routed experts' products to half precision in prompts of 256 or more tokens, and the limit of the small model is then 1e-2.
+The tests run a small model with random weights on both decoders. After each of 300 single tokens the logits differ by at most 1e-4 and the chosen experts are the same. A test that has to be asked for by name does this for 4,096 tokens. Prompts that run together meet the same limit in 32-bit arithmetic. GPUs with matrix units round the factors of the routed experts' products to half precision in prompts of 256 or more tokens, and the limit of the small model is then 1e-2.
 
 ## Conversations
 
