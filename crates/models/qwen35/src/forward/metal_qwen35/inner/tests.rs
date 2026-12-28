@@ -1556,3 +1556,43 @@ fn single_char_grammar_cfg(gbnf: &str, max_new_tokens: usize) -> crate::generati
         config
     }
 }
+
+#[test]
+fn attention_scratch_reuses_the_two_mlp_buffers() {
+    let Some(device) = Device::system_default() else {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    };
+    let _gpu = gpu_test_lock();
+    let small = Qwen35Config::qwen35_0_8b();
+    let wide = Qwen35Config::qwen35_2b();
+    // Widths are in floats per allocation, including the second decode row at bp=1.
+    for (cfg, bp, floats, borrowed) in [
+        (&small, 1, [7168u64, 3584, 2048], [0usize, 1]),
+        (&small, 2, [12288, 7168, 7168], [1, 2]),
+        (&wide, 2, [12288, 12288, 4096], [0, 1]),
+    ] {
+        let a = MetalQwen35Activations::new(&device, cfg, bp, bp);
+        let views = [&a.q, &a.gate_z, &a.q_separated];
+        assert_eq!(views.map(|b| b.length() / 4), floats);
+        let ids = views.map(|b| b.contents());
+        assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
+        assert_eq!(a.gdn_qkv.contents(), ids[0]);
+        assert_eq!(a.attn_out.contents(), ids[0]);
+        assert_eq!(a.gdn_z.contents(), ids[1]);
+        assert_eq!(
+            [a.gate.contents(), a.up.contents()],
+            borrowed.map(|i| ids[i])
+        );
+    }
+    for inter in [64, 1023, 1024, 1025, 3584, 6144] {
+        let mut cfg = small.clone();
+        cfg.intermediate_size = inter;
+        let a = MetalQwen35Activations::new(&device, &cfg, 1, 1);
+        assert_eq!(a.up.length(), (4 * inter) as u64);
+        assert_eq!(a.ffn_out.contents() == a.up.contents(), inter >= 1024);
+        assert!(a.ffn_out.length() >= 4096);
+        assert_ne!(a.attn_out.contents(), a.ffn_out.contents());
+        assert_ne!(a.gate.contents(), a.ffn_out.contents());
+    }
+}
