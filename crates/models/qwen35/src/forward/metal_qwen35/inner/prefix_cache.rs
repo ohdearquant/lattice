@@ -432,13 +432,30 @@ impl MetalQwen35State {
         start_pos: usize,
         terminal: bool,
     ) -> Result<Vec<f32>, lattice_inference_core::InferenceError> {
-        let emit = terminal
-            || self.session.mtp.is_some()
+        let emit = terminal || self.prefix_needs_head();
+        self.prefill_segment(token_ids, start_pos, false, emit)
+    }
+
+    fn prefix_needs_head(&self) -> bool {
+        self.session.mtp.is_some()
             || self.session.capture_final_hidden
             || self.session.compact_topk != 0
             || !matches!(self.session.compact_route, GpuTopkRoute::CpuFallback)
-            || self.lora.is_some();
-        self.prefill_segment(token_ids, start_pos, false, emit)
+            || self.lora.is_some()
+    }
+
+    pub(super) fn silent_step_needs_head(&self, environment: SamplingRouteEnvironment) -> bool {
+        // The decoder has already disengaged compact sampling at this boundary.
+        environment.compact
+            || self.prefix_needs_head()
+            || self.engine.has_moe_layer
+            || self.session.mtp_active
+            || self.session.speculative_route.is_some()
+            || self.session.gdn_checkpoints.is_some()
+            || lattice_model_io::env_switch_enabled("LATTICE_PROFILE")
+            || lattice_model_io::env_switch_enabled("LATTICE_DECODE_PROFILE")
+            || lattice_model_io::env_switch_enabled("LATTICE_GDN_CPU")
+            || std::env::var_os("LATTICE_HIDDEN_DUMP").is_some()
     }
 
     fn prefill_segment(

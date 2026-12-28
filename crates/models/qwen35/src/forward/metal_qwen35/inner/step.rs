@@ -228,17 +228,9 @@ impl MetalQwen35State {
         let cfg = self.engine.config.clone();
         let hidden = cfg.hidden_size;
 
-        // A caller that wants pre-final hidden capture (MTP) still needs the
-        // terminal RMSNorm dispatched even if it passed `emit_head=false`
-        // (only the multimodal prefill loop does today, and never with MTP
-        // active) — this keeps the flag safe by construction rather than by
-        // caller discipline. `mtp_active` is this request's own commitment
-        // to the MTP path (set by `generate()`'s `use_mtp`, cleared by
-        // `reset_state()`), not `self.session.mtp.is_some()`: the latter
-        // reports only that the checkpoint carries MTP weights, which stays
-        // true even when this request runs with `enable_mtp: Some(false)`
-        // (#1336 round 2 — that combination must still honor
-        // `emit_head=false` for the multimodal prefill loop).
+        // Multimodal prefill may skip the head with idle MTP weights (#1336).
+        // A silent history update also protects the cached hidden row before
+        // reaching this point, even when the caller disabled MTP.
         let run_head = emit_head || capture_hidden || self.session.mtp_active;
 
         // Build the single-token M-RoPE cos/sin buffers once for this step (all
