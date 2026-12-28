@@ -24,9 +24,11 @@ use crate::{At, bind, make_pipeline, scalar, upload_bytes};
 
 mod grouped;
 pub(crate) use grouped::HalfExperts;
-pub use grouped::{ExpertBatch, GroupedExperts};
+pub use grouped::{ExpertBatch, GroupedExperts, GroupedSquaredExperts};
 mod packed;
 pub use packed::{CappedExperts, CappedOptions, ExpertEncoding, PackedExpertKernels, PackedSlots};
+mod squared;
+pub use squared::{SquaredBank, SquaredExpertKernels, SquaredExperts};
 
 /// Most experts a router can score.
 pub const MAX_EXPERTS: usize = 1024;
@@ -81,6 +83,24 @@ impl SlotMatrices {
             .and_then(|distance| distance.checked_add(bytes))
             .ok_or_else(|| invalid(format!("{name}: the size of {slots} slots overflows")))?;
         check_range(name, &self.buffer, self.offset, all)
+    }
+
+    /// Whether half precision has a value for each weight of the matrices, of `bytes` bytes each.
+    ///
+    /// # Safety
+    ///
+    /// The matrix of every slot lies in the buffer, and nothing writes it during the call.
+    unsafe fn fit_half(&self, slots: usize, bytes: u64) -> Result<bool, InferenceError> {
+        let mut fit = true;
+        for slot in 0..slots as u64 {
+            let at = At {
+                buffer: &self.buffer,
+                offset: self.offset + slot * self.stride,
+            };
+            // SAFETY: the caller vouches for both.
+            fit &= unsafe { blocks_fit(at, bytes) }?;
+        }
+        Ok(fit)
     }
 }
 
@@ -146,15 +166,9 @@ impl ExpertBank {
         let down = q4_matrix_bytes(hidden, width)?;
         let mut fit = true;
         for (matrices, bytes) in [(&self.gate, first), (&self.up, first), (&self.down, down)] {
-            for slot in 0..self.slots as u64 {
-                let at = At {
-                    buffer: &matrices.buffer,
-                    offset: matrices.offset + slot * matrices.stride,
-                };
-                // SAFETY: `new` checked that the matrix of every slot lies in the buffer, and the
-                // caller keeps every writer away.
-                fit &= unsafe { blocks_fit(at, bytes) }?;
-            }
+            // SAFETY: `new` checked that the matrix of every slot lies in the buffer, and the
+            // caller keeps every writer away.
+            fit &= unsafe { matrices.fit_half(self.slots, bytes) }?;
         }
         self.rounds = fit;
         Ok(fit)
@@ -383,13 +397,18 @@ struct ExpertParams {
 }
 
 impl ExpertParams {
-    fn new(bank: &ExpertBank, chosen: u32, output: ExpertOutput) -> Self {
+    fn new(
+        [gate_stride, up_stride, down_stride]: [u64; 3],
+        [hidden, width]: [u32; 2],
+        chosen: u32,
+        output: ExpertOutput,
+    ) -> Self {
         Self {
-            gate_stride: bank.gate.stride,
-            up_stride: bank.up.stride,
-            down_stride: bank.down.stride,
-            hidden: bank.hidden,
-            width: bank.width,
+            gate_stride,
+            up_stride,
+            down_stride,
+            hidden,
+            width,
             chosen,
             add: u32::from(output == ExpertOutput::Add),
         }
@@ -428,7 +447,15 @@ impl ExpertVectors<'_> {
     ) -> Result<(), InferenceError> {
         Self::check_count(route, chosen)?;
         let [scores, _] = scoring.sides();
-        self.check_buffers(bank, scoring, 1, scores.max(chosen * bank.width as usize))
+        let (hidden, width) = (bank.hidden as usize, bank.width as usize);
+        let written = self.written(hidden, scores.max(chosen * width))?;
+        let weights = [
+            scoring.span()?,
+            bank.gate.span("expert gate", bank.slots, width, hidden)?,
+            bank.up.span("expert up", bank.slots, width, hidden)?,
+            bank.down.span("expert down", bank.slots, hidden, width)?,
+        ];
+        Self::check_weights(written, weights)
     }
 
     fn check_count(route: &ExpertRoute, chosen: usize) -> Result<(), InferenceError> {
@@ -441,25 +468,8 @@ impl ExpertVectors<'_> {
         Ok(())
     }
 
-    /// The same for `count` rows and `scratch` values of scratch space.
-    fn check_buffers(
-        &self,
-        bank: &ExpertBank,
-        scoring: &DenseMatrix,
-        count: usize,
-        scratch: usize,
-    ) -> Result<(), InferenceError> {
-        let written = self.written(count * bank.hidden as usize, scratch)?;
-        let (hidden, width) = (bank.hidden as usize, bank.width as usize);
-        let weights = [
-            scoring.span()?,
-            bank.gate.span("expert gate", bank.slots, width, hidden)?,
-            bank.up.span("expert up", bank.slots, width, hidden)?,
-            bank.down.span("expert down", bank.slots, hidden, width)?,
-        ];
-        Self::check_weights(written, weights)
-    }
-
+    /// Check vectors of `words` values and scratch space for `scratch`, and return the places that
+    /// a step writes.
     fn written(&self, words: usize, scratch: usize) -> Result<[Span<'_>; 2], InferenceError> {
         let input = check_words("expert input", self.input, words)?;
         let inner = check_words("expert scratch", self.inner, scratch)?;
@@ -499,6 +509,73 @@ fn rank_rows<B>(
         MTLSize::new(count.into(), 1, 1),
         MTLSize::new(ROUTE_THREADS, 1, 1),
     );
+}
+
+/// What a choice by sigmoid scores reads besides the scores.
+#[derive(Debug)]
+struct BiasedRoute {
+    /// Three values for each expert: the bias that only the ranking sees, and a factor for each of
+    /// its two products.
+    factors: Buffer,
+    /// Factor of the normalized weights.
+    scale: f32,
+}
+
+impl BiasedRoute {
+    fn new(
+        device: &Device,
+        experts: u32,
+        bias: &[f32],
+        products: Option<&[[f32; 2]]>,
+        scale: f32,
+    ) -> Result<Self, InferenceError> {
+        if !scale.is_normal() || scale < 0.0 {
+            return Err(invalid(format!("invalid expert route scale {scale}")));
+        }
+        if bias.len() != experts as usize {
+            return Err(invalid("expected a selection bias per expert".into()));
+        }
+        let factors: Vec<u32> = bias
+            .iter()
+            .enumerate()
+            .flat_map(|(id, &bias)| {
+                let [first, second] = products.map_or([1.0; 2], |products| products[id]);
+                [bias, first, second].map(f32::to_bits)
+            })
+            .collect();
+        Ok(Self {
+            factors: words(device, "expert factors", &factors)?,
+            scale,
+        })
+    }
+
+    fn pipeline(
+        device: &Device,
+        library: &Library,
+        runtime: fn(String) -> InferenceError,
+    ) -> Result<ComputePipelineState, InferenceError> {
+        make_pipeline(
+            device,
+            library,
+            "expert_biased_route",
+            ROUTE_THREADS,
+            runtime,
+        )
+    }
+
+    /// Choose for `count` rows of scores.
+    fn encode<B>(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineState,
+        layer: &ExpertLayer<B>,
+        [scores, routes]: [&Buffer; 2],
+        count: u32,
+    ) {
+        bind(enc, 4, &self.factors);
+        scalar(enc, 5, &self.scale);
+        rank_rows(enc, pipeline, layer, scores, routes, count);
+    }
 }
 
 /// The kernels of a step.
@@ -601,7 +678,9 @@ impl ExpertKernels {
         vectors: ExpertVectors<'_>,
         output: ExpertOutput,
     ) {
-        let params = ExpertParams::new(bank, route.chosen as u32, output);
+        let strides = [&bank.gate, &bank.up, &bank.down].map(|matrices| matrices.stride);
+        let sides = [bank.hidden, bank.width];
+        let params = ExpertParams::new(strides, sides, route.chosen as u32, output);
         let threads = MTLSize::new(Q4_THREADS, 1, 1);
 
         enc.set_compute_pipeline_state(&self.first);

@@ -1,7 +1,8 @@
 //! The shader library, and the kernels that only this decoder has.
 
 use lattice_inference_core::InferenceError;
-use lattice_metal_runtime::attention::HistoryFormat;
+use lattice_metal_runtime::add::AddKernel;
+use lattice_metal_runtime::attention::{HistoryFormat, HistoryStore};
 use lattice_metal_runtime::conv::{ConvKernel, ConvMode};
 use lattice_metal_runtime::dense::GemvDense;
 use lattice_metal_runtime::experts::PackedExpertKernels;
@@ -22,6 +23,7 @@ pub(super) fn runtime(message: String) -> InferenceError {
 const SOURCE: &str = concat_msl!(
     msl::GEMV_Q4,
     msl::EXPERTS,
+    msl::BIASED_ROUTE,
     msl::GEMV_PACKED,
     msl::PACKED_EXPERTS,
     msl::CHOSEN_ATTENTION,
@@ -29,6 +31,7 @@ const SOURCE: &str = concat_msl!(
     msl::GEMV_DENSE,
     msl::CAUSAL_CONV,
     msl::GROUP_NORM,
+    msl::VECTOR_ADD,
     msl::STATE_MIXTURE,
     include_str!("../../shaders/decoder.metal"),
 );
@@ -78,14 +81,15 @@ pub(super) struct Kernels {
     /// Some of the taps come from the token.
     pub(super) token_conv: ConvKernel,
     pub(super) experts: PackedExpertKernels,
+    pub(super) add: AddKernel,
+    /// Writes keys and values in the format of the history.
+    pub(super) store: HistoryStore,
     clip: ComputePipelineState,
     scaled_clip: ComputePipelineState,
     distance_bias: ComputePipelineState,
     message_gate: ComputePipelineState,
     output_gate: ComputePipelineState,
-    add: ComputePipelineState,
     softcap: ComputePipelineState,
-    store: ComputePipelineState,
 }
 
 impl Kernels {
@@ -109,17 +113,14 @@ impl Kernels {
                 runtime,
             )?,
             experts: PackedExpertKernels::new(device, library, runtime)?,
+            add: AddKernel::new(device, library, runtime)?,
+            store: HistoryStore::new(device, library, format, runtime)?,
             clip: head("inkling2_clip")?,
             scaled_clip: head("inkling2_scaled_clip")?,
             distance_bias: element("inkling2_distance_bias")?,
             message_gate: element("inkling2_message_gate")?,
             output_gate: element("inkling2_output_gate")?,
-            add: element("inkling2_add")?,
             softcap: element("inkling2_softcap")?,
-            store: element(match format {
-                HistoryFormat::F16 => "attention_store_f16",
-                HistoryFormat::F32 => "attention_store_f32",
-            })?,
         })
     }
 
@@ -187,17 +188,6 @@ impl Kernels {
         element_dispatch(enc, count);
     }
 
-    pub(super) fn add(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        values: At<'_>,
-        addend: At<'_>,
-        count: u32,
-    ) {
-        arguments(enc, &self.add, &[values, addend], &count);
-        element_dispatch(enc, count);
-    }
-
     /// `values = cap * tanh(values / cap)`
     pub(super) fn softcap(
         &self,
@@ -212,18 +202,6 @@ impl Kernels {
             &[values.into()],
             &CapParams { count, cap },
         );
-        element_dispatch(enc, count);
-    }
-
-    /// Write `values` into a history in its format.
-    pub(super) fn store(
-        &self,
-        enc: &ComputeCommandEncoderRef,
-        values: &Buffer,
-        history: At<'_>,
-        count: u32,
-    ) {
-        arguments(enc, &self.store, &[values.into(), history], &count);
         element_dispatch(enc, count);
     }
 }

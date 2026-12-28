@@ -629,7 +629,7 @@ fn gates_sums_and_the_logit_cap_are_accurate() {
 
         let output = with_mark(&state);
         let actual = bench.run(&output, count + 1, |enc, kernels| {
-            kernels.add(enc, (&output).into(), (&b).into(), count as u32);
+            kernels.add.encode(enc, &output, &b, count).unwrap();
         });
         check(actual, expect(|[s, m, _, _]| s + m), "sum");
     }

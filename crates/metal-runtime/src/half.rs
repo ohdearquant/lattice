@@ -7,7 +7,8 @@
 
 use lattice_inference_core::InferenceError;
 use metal::{
-    Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLSize, MTLStorageMode,
+    Buffer, ComputeCommandEncoderRef, ComputePipelineState, Device, Library, MTLSize,
+    MTLStorageMode,
 };
 use objc::runtime::{BOOL, NO, Sel};
 
@@ -137,6 +138,8 @@ pub struct HalfGemmQ4 {
     inputs: ComputePipelineState,
     products: [ComputePipelineState; TILES.len()],
     pub(crate) experts: HalfExperts,
+    /// For the kernels that only some models build.
+    pub(crate) library: Library,
 }
 
 impl HalfGemmQ4 {
@@ -162,6 +165,7 @@ impl HalfGemmQ4 {
                 pipeline("gemm_half_q4_64")?,
             ],
             experts: HalfExperts::new(device, &library, runtime)?,
+            library,
         }))
     }
 

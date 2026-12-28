@@ -13,6 +13,8 @@ use metal::{
 use lattice_inference_core::InferenceError;
 
 #[cfg(feature = "metal-gpu")]
+pub mod add;
+#[cfg(feature = "metal-gpu")]
 pub mod attention;
 #[cfg(feature = "metal-gpu")]
 pub mod blocks;
