@@ -141,27 +141,30 @@ pub fn plan_memory(
     }
 }
 
-/// `Placement::Metal`'s actual runtime path (`MetalChatBackend`, see its
-/// `MAX_CACHE_LEN` doc comment) hard-caps the KV cache at 4096 tokens
-/// regardless of `max_position_embeddings` -- without this, doctor
-/// could report a context length the CLI's own chat/serve commands
-/// would never actually allow. `MetalChatBackend` itself is
-/// `metal-gpu`-only, and `doctor` must build without that feature too,
-/// so the value is mirrored here (matching the existing
-/// `load_q4_config` fallback in `build_report`) rather than shared
+/// The KV window `Placement::Metal` allocates at load unless a larger one is
+/// asked for, whatever `max_position_embeddings` says -- without this, doctor
+/// could report a context length the CLI's own commands would refuse.
+/// `lattice serve` and `chat_metal` take `--max-context`; `lattice chat`
+/// always uses this value (`MetalChatBackend`, see its `MAX_CACHE_LEN` doc
+/// comment). `MetalChatBackend` itself is `metal-gpu`-only, and `doctor` must
+/// build without that feature too, so the value is mirrored here (matching the
+/// existing `load_q4_config` fallback in `build_report`) rather than shared
 /// across the cfg-gate.
-pub const METAL_RUNTIME_MAX_CACHE_LEN: usize = 4096;
+pub const METAL_DEFAULT_CONTEXT: usize = 4096;
 
 /// The `max_position_embeddings` value doctor should actually plan
-/// against: the model's own architectural ceiling, further capped by
-/// [`METAL_RUNTIME_MAX_CACHE_LEN`] for `Placement::Metal` (the
-/// CPU/safetensors path has no equivalent runtime cap).
+/// against: the model's own architectural ceiling, further capped for
+/// `Placement::Metal` by the window to allocate. That is
+/// [`METAL_DEFAULT_CONTEXT`], or `requested_context` when it is larger (the
+/// CPU/safetensors path has no equivalent cap).
 pub fn effective_max_position_embeddings(
     placement: Placement,
     max_position_embeddings: usize,
+    requested_context: Option<usize>,
 ) -> usize {
     if placement == Placement::Metal {
-        max_position_embeddings.min(METAL_RUNTIME_MAX_CACHE_LEN)
+        let window = requested_context.unwrap_or(0).max(METAL_DEFAULT_CONTEXT);
+        max_position_embeddings.min(window)
     } else {
         max_position_embeddings
     }
@@ -764,11 +767,10 @@ pub struct DoctorReport {
     pub weight_bytes: u64,
     pub kv_bytes_per_token: u64,
     pub max_position_embeddings: usize,
-    /// `Some(4096)` for `Placement::Metal` -- the actual runtime cap
-    /// `MetalChatBackend::MAX_CACHE_LEN` imposes regardless of the
-    /// model's own `max_position_embeddings`. `None` for `Placement::Cpu`,
-    /// which has no equivalent hard cap.
-    pub metal_runtime_cache_cap: Option<usize>,
+    /// The KV window this report plans for on `Placement::Metal`, which
+    /// allocates it at load. `None` for `Placement::Cpu`, which reserves KV
+    /// per request.
+    pub metal_context: Option<usize>,
     pub available_memory_bytes: Option<u64>,
     pub max_context_len: Option<usize>,
     pub requested_context: Option<usize>,
@@ -833,11 +835,12 @@ impl std::fmt::Display for DoctorReport {
             "Model max context (max_position_embeddings): {}",
             self.max_position_embeddings
         )?;
-        if let Some(cap) = self.metal_runtime_cache_cap {
+        if let Some(context) = self.metal_context {
             writeln!(
                 f,
-                "Metal runtime cache cap: {cap} tokens (MetalChatBackend::MAX_CACHE_LEN; \
-                     the chat/serve binaries never allow more, even if memory allows it)"
+                "Metal context   : {context} tokens, allocated at load (default \
+                     {METAL_DEFAULT_CONTEXT}; a larger one needs --max-context, which \
+                     `lattice serve` and `chat_metal` take and `lattice chat` does not)"
             )?;
         }
         match self.available_memory_bytes {
@@ -987,8 +990,11 @@ pub fn build_report_in_store(
     let kv_bytes_per_token = cfg.kv_bytes_per_token(element_bytes) as u64;
     let available_memory_bytes = available_memory_override.or_else(detect_total_memory_bytes);
 
-    let effective_max_position_embeddings =
-        effective_max_position_embeddings(placement, cfg.max_position_embeddings);
+    let effective_max_position_embeddings = effective_max_position_embeddings(
+        placement,
+        cfg.max_position_embeddings,
+        requested_context,
+    );
 
     let (max_context_len, requested_fits) = match available_memory_bytes {
         Some(avail) => {
@@ -1074,8 +1080,7 @@ pub fn build_report_in_store(
         weight_bytes: inventory.total_bytes,
         kv_bytes_per_token,
         max_position_embeddings: cfg.max_position_embeddings,
-        metal_runtime_cache_cap: (placement == Placement::Metal)
-            .then_some(METAL_RUNTIME_MAX_CACHE_LEN),
+        metal_context: (placement == Placement::Metal).then_some(effective_max_position_embeddings),
         available_memory_bytes,
         max_context_len,
         requested_context,

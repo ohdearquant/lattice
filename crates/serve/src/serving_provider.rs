@@ -70,13 +70,12 @@ pub struct LatticeOpenOptions {
     /// earlier assistant turn without reasoning is rendered with the empty block the generation
     /// prompt held, which departs from the published chat template. Off by default.
     pub restore_empty_reasoning: bool,
-    /// `--max-context` for a CPU model: caps the served context window.
-    /// `None` serves the smaller of the model window and
-    /// [`DEFAULT_SERVE_MAX_CONTEXT`].
+    /// Qwen3.5 `--max-context`, capped at the model limit. The CPU default
+    /// is [`DEFAULT_SERVE_MAX_CONTEXT`]. Metal defaults to [`Self::context_window`].
     pub max_context: Option<usize>,
     /// An explicit `--cpu-weight-store` override. `None` selects the Qwen3.5 CPU checkpoint default.
     pub cpu_weight_store: Option<CpuWeightStore>,
-    /// Fixed context cap used by the `lattice` command.
+    /// Default Q4 Metal window when `--max-context` is omitted.
     pub context_window: usize,
 }
 
