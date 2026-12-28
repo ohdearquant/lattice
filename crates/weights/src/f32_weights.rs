@@ -627,6 +627,16 @@ impl SafetensorsFile {
         self.tensors.get(name).map(|m| m.dtype.name())
     }
 
+    /// Byte range on the same open file, for dropping the mapping before streaming its data.
+    #[doc(hidden)]
+    pub fn tensor_file_range(&self, name: &str) -> Result<Range<usize>, InferenceError> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| InferenceError::MissingTensor(name.to_owned()))?;
+        self.payload_span(meta)
+    }
+
     fn payload_bytes(&self, meta: &TensorMeta) -> Result<&[u8], InferenceError> {
         Ok(&self.data.as_slice()[self.payload_span(meta)?])
     }
@@ -982,7 +992,9 @@ fn validate_bf16_payload(
     validate_bf16_chunk(&validator, 0, bytes)
 }
 
-fn validate_bf16_chunk(
+/// Check a whole number of little-endian BF16 values at a given element offset.
+#[doc(hidden)]
+pub fn validate_bf16_chunk(
     validator: &crate::ingress::DecodedTensorValidator<'_>,
     first: usize,
     bytes: &[u8],
