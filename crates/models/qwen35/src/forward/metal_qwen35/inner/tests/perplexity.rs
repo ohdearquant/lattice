@@ -35,9 +35,7 @@ fn metal_compute_token_nlls_matches_manual_forward_loop() {
                 &logits[..cfg.vocab_size],
                 tokens[pos + 1] as usize,
             ));
-            let max_abs_logit = logits[..cfg.vocab_size]
-                .iter()
-                .fold(0.0_f32, |m, &l| m.max(l.abs()));
+            let max_abs_logit = finite_max_abs(&logits[..cfg.vocab_size]);
             tolerance.push((max_abs_logit * 2.0_f32.powi(-9)).max(1e-4));
         }
     }

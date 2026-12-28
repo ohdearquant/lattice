@@ -78,11 +78,7 @@ fn metal_qwen35_chunked_prefill_long_prompt_matches_step_loop() {
     assert_eq!(step_logits.len(), model.config().vocab_size);
     assert_eq!(prefill_logits.len(), model.config().vocab_size);
 
-    let max_abs_diff = step_logits
-        .iter()
-        .zip(prefill_logits.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&step_logits, &prefill_logits);
 
     eprintln!(
         "chunked prefill parity: max_abs_diff={max_abs_diff:.6}, \
@@ -190,11 +186,7 @@ fn metal_qwen35_chunked_prefill_length_1_final_chunk_matches_step_loop() {
     assert_eq!(step_logits.len(), model.config().vocab_size);
     assert_eq!(prefill_logits.len(), model.config().vocab_size);
 
-    let max_abs_diff = step_logits
-        .iter()
-        .zip(prefill_logits.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&step_logits, &prefill_logits);
 
     eprintln!(
         "length-1 final-chunk parity: max_abs_diff={max_abs_diff:.6}, \
@@ -368,11 +360,7 @@ fn metal_qwen35_prefill_all_logits_long_prompt_no_longer_panics() {
         step_logits = state.forward_step(tok, pos);
     }
 
-    let max_abs_diff = step_logits
-        .iter()
-        .zip(final_row.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&step_logits, final_row);
 
     eprintln!(
         "all-logits final-row parity: max_abs_diff={max_abs_diff:.6}, \

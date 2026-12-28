@@ -240,11 +240,7 @@ fn lora_gemv_kernel_matches_cpu_reference() {
     let y_gpu: &[f32] =
         unsafe { std::slice::from_raw_parts(y_buf.contents() as *const f32, n as usize) };
 
-    let max_diff = y_expected
-        .iter()
-        .zip(y_gpu.iter())
-        .map(|(e, g)| (e - g).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = max_abs_diff(&y_expected, y_gpu);
     assert!(
         max_diff < 1e-3,
         "LoRA GEMV GPU vs CPU diverged: max_abs_diff={max_diff}"
@@ -335,11 +331,7 @@ fn load_adapter_and_dispatch_lora_if_active() {
     // SAFETY: y_buf is StorageModeShared, GPU work completed, length matches allocation.
     let y_gpu: &[f32] =
         unsafe { std::slice::from_raw_parts(y_buf.contents() as *const f32, hidden) };
-    let max_diff = y_expected
-        .iter()
-        .zip(y_gpu.iter())
-        .map(|(e, g)| (e - g).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = max_abs_diff(&y_expected, y_gpu);
     assert!(
         max_diff < 1e-3,
         "dispatch_lora_if_active GPU vs CPU: max_abs_diff={max_diff}"
@@ -1076,7 +1068,7 @@ fn gemm_q4_tiled_edge_scale_activation_coverage() {
         unsafe { std::slice::from_raw_parts(y_tiled_buf.contents() as *const f32, m * n) };
 
     let abs_diff = max_abs_diff(y_tiled, &y_ref);
-    let ref_max = y_ref.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let ref_max = finite_max_abs(&y_ref);
     // Relative error = abs_diff / max(|y_ref|), expected < 0.5 % (half-staging rounding
     // on top of Q4 quantization; accumulators stay f32 so error is bounded by Q4 step).
     let rel_err = if ref_max > 1.0 {
@@ -1135,7 +1127,7 @@ fn gemm_q4_tiled_edge_scale_activation_coverage() {
     let y_nz: &[f32] =
         unsafe { std::slice::from_raw_parts(y_nz_buf.contents() as *const f32, m * n) };
     let nz_abs = max_abs_diff(y_nz, &y_nz_ref);
-    let nz_ref_max = y_nz_ref.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let nz_ref_max = finite_max_abs(&y_nz_ref);
     eprintln!("[edge-scale near-zero] tiled_vs_ref abs={nz_abs:.4e}  ref_max={nz_ref_max:.2e}");
     // |w|≲0.002 × |x|≲500 × 32 terms ⇒ |y| on the order of tens, never thousands.
     assert!(
