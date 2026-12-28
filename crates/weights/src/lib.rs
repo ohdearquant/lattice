@@ -14,6 +14,9 @@ pub mod aligned_f32;
 pub mod bounded_config;
 pub mod bounded_read;
 pub mod consumed;
+/// **Unstable**: conversion of a checkpoint into one file per tensor, shared by the model crates.
+#[doc(hidden)]
+pub mod converted;
 pub mod f16_encode;
 pub mod f16_weights;
 pub mod f32_weights;
@@ -43,6 +46,7 @@ pub mod q8_weights;
 pub mod safetensors_layout;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod snapshot;
+pub mod u8_blocks;
 
 // Re-export from f32_weights (the primary/base weight types)
 pub use self::f32_weights::*;
