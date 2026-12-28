@@ -12,7 +12,7 @@ use super::prefix_cache_route::{patterned_model, projection};
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-enum Head {
+pub(super) enum Head {
     /// Embedding-half identity and zero layers: the draft repeats the pending token.
     Copy,
     /// Nonzero everywhere: the draft is an unrelated guess.
@@ -96,7 +96,7 @@ fn mtp_head(device: &Device, cfg: &Qwen35Config, head: Head) -> MetalMtpWeights 
 }
 
 /// The patterned hybrid model with an MTP head attached.
-fn mtp_state(
+pub(super) fn mtp_state(
     weights: &ModelWeights,
     cfg: &Qwen35Config,
     head: Head,
@@ -652,7 +652,7 @@ fn speculative_route_rejection_restores_state_and_next_tokens_equal_ordinary() {
     let prefill = state
         .try_forward_prefill(&plan.prompt_ids)
         .expect("prefill");
-    state.mtp_prefill(&plan.prompt_ids);
+    state.mtp_prefill(&plan.prompt_ids).unwrap();
 
     let eos = state.engine.config.eos_token_id;
     let is_stop = move |id: u32| id == eos;
@@ -660,7 +660,9 @@ fn speculative_route_rejection_restores_state_and_next_tokens_equal_ordinary() {
     let mut pending = crate::sampling::argmax_f32_first_wins(&prefill);
     let mut committed: Vec<u32> = Vec::new();
     while committed.len() < 16 {
-        let round = state.speculative_round(&mut metrics, pending, usize::MAX / 2, &is_stop);
+        let round = state
+            .speculative_round(&mut metrics, pending, usize::MAX / 2, &is_stop)
+            .unwrap();
         assert!(!round.cache_full);
         committed.extend_from_slice(&round.committed);
         assert_eq!(
@@ -876,7 +878,9 @@ fn speculative_route_batch_gemm_loop_is_marked_excluded_and_never_shared() {
     let gen_cfg = greedy_cfg(4, &[], true);
 
     let mut legacy = metal_state_with_constant_zero_draft_mtp_for_test(&weights, &cfg);
-    let out = legacy.generate_greedy_mtp_batch_gemm_legacy(&logits, 0, &tokenizer, &gen_cfg);
+    let out = legacy
+        .generate_greedy_mtp_batch_gemm_legacy(&logits, 0, &tokenizer, &gen_cfg)
+        .unwrap();
     assert!(!out.token_ids.is_empty());
     let record = legacy.session.speculative_route.expect("legacy record");
     assert_eq!(record.route, SpeculativeRoute::MtpBatchGemmLegacy);
@@ -1156,7 +1160,7 @@ fn real_sequential_mtp_matches_greedy_replay() {
         let prefill = state.try_forward_prefill(&plan.prompt_ids).unwrap();
         assert_eq!(crate::sampling::argmax_f32_first_wins(&prefill), ids[0]);
         state.session.mtp_active = true;
-        state.mtp_prefill(&plan.prompt_ids);
+        state.mtp_prefill(&plan.prompt_ids).unwrap();
         let mtp_base = state.session.mtp.as_ref().unwrap().cache.seq_len;
         assert_eq!(mtp_base, pos - 1);
         #[cfg(feature = "gdn-state-counters")]
@@ -1170,7 +1174,9 @@ fn real_sequential_mtp_matches_greedy_replay() {
             forced_draft: Some(forced),
             ..Default::default()
         });
-        let round = state.speculative_round(&mut metrics, ids[0], 3, &|_| false);
+        let round = state
+            .speculative_round(&mut metrics, ids[0], 3, &|_| false)
+            .unwrap();
         #[cfg(feature = "gdn-state-counters")]
         if let Some(report) = state.gdn_state_traffic_report() {
             eprintln!(
@@ -1244,7 +1250,9 @@ fn sequential_mtp_forwards_only_agreed_rows_without_checkpoints() {
             forced_draft: Some(draft),
             ..Default::default()
         });
-        let round = state.speculative_round(&mut metrics, 1, 3, &|_| false);
+        let round = state
+            .speculative_round(&mut metrics, 1, 3, &|_| false)
+            .unwrap();
         assert_eq!(round.committed.len(), rows);
         let report = state.gdn_state_traffic_report().unwrap();
         let verify = report.mtp_verify;
@@ -1286,7 +1294,9 @@ fn gdn_checkpoints_allocate_on_demand_and_reject_stale_suffixes() {
     assert!(one_slot > 0);
     assert!(buffers(&state).is_empty());
     state.session.mtp_active = true;
-    let round = state.speculative_round(&mut SpeculativeMetrics::mtp(), 1, 3, &|_| false);
+    let round = state
+        .speculative_round(&mut SpeculativeMetrics::mtp(), 1, 3, &|_| false)
+        .unwrap();
     assert!(!round.committed.is_empty());
     assert!(buffers(&state).is_empty());
 

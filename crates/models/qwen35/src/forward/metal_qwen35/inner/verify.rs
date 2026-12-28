@@ -36,7 +36,7 @@ impl MetalQwen35State {
         slot: usize,
         save: bool,
     ) -> Result<(), lattice_inference_core::InferenceError> {
-        objc::rc::autoreleasepool(|| self.blit_gdn_slot_dispatch(slot, save))
+        self.checked_commands(|state| state.blit_gdn_slot_dispatch(slot, save))
     }
 
     // Validates before creating an encoder, which must not be dropped un-ended.
@@ -73,8 +73,14 @@ impl MetalQwen35State {
             }
         }
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.session.commands.submit(
+            cmd,
+            if save {
+                "verify.save"
+            } else {
+                "verify.restore"
+            },
+        )?;
         pool.valid_slots = slot + 1;
         Ok(())
     }
@@ -114,7 +120,7 @@ impl MetalQwen35State {
         )?;
         if let Some((repair_token, repair_pos)) = replay {
             self.session.rewind_position(repair_pos);
-            let out = self.forward_verify_step(repair_token, repair_pos);
+            let out = self.forward_verify_step(repair_token, repair_pos)?;
             self.session.last_pre_final_hidden = out.pre_final_hidden;
             self.session.mark_pre_final_hidden(repair_pos + 1);
         }
@@ -175,7 +181,7 @@ impl MetalQwen35State {
         let mut final_hidden = Vec::new();
         let mut pre_final_hidden_rows: Vec<Vec<f32>> = Vec::new();
         for (i, &token) in tokens.iter().enumerate() {
-            let out = self.forward_verify_step(token, start_pos + i);
+            let out = self.forward_verify_step(token, start_pos + i)?;
             self.checkpoint_gdn_to_slot(i + 1, GdnStateTrafficScope::MtpVerify)?;
             all_logits.push(out.logits);
             if keep_all_rows {
@@ -199,7 +205,7 @@ impl MetalQwen35State {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<MetalVerifyOutput, lattice_inference_core::InferenceError> {
-        objc::rc::autoreleasepool(|| self.verify_tokens_batch_gemm_dispatch(tokens, start_pos))
+        self.checked_commands(|state| state.verify_tokens_batch_gemm_dispatch(tokens, start_pos))
     }
 
     /// Batch-GEMM verifier (activate with `LATTICE_MTP_BATCH=1`).
@@ -839,8 +845,7 @@ impl MetalQwen35State {
         );
 
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.session.commands.submit(cmd, "verify.batch")?;
         #[cfg(feature = "gdn-state-counters")]
         self.record_gdn_layer_access(GdnStateTrafficScope::MtpVerify, gdn_verify_layer_dispatches);
 

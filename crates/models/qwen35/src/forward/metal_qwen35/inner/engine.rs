@@ -125,6 +125,7 @@ pub struct MetalQwen35Engine {
 /// sampling state. One instance is required per concurrent inference request.
 /// Created via `MetalQwen35Engine::new_session(max_cache_len)`.
 pub struct InferenceSession {
+    pub(super) commands: crate::forward::metal_command::Commands,
     pub(crate) activations: MetalQwen35Activations,
     pub(crate) gdn_gpu_state: MetalGdnState,
     pub(crate) gdn_gpu_conv_out: Buffer, // [qkv_dim] temporary conv1d output
@@ -897,6 +898,7 @@ impl MetalQwen35Engine {
         };
 
         Ok(InferenceSession {
+            commands: Default::default(),
             activations,
             gdn_gpu_state,
             gdn_gpu_conv_out,
@@ -1010,6 +1012,18 @@ impl MetalQwen35State {
     ///
     /// Reset all recurrent state for a new generation.
     pub fn reset_state(&mut self) {
+        if self.session.commands.failed() {
+            super::MOE_DEVICE_ROUTE_PENDING.with(|pending| pending.borrow_mut().clear());
+            self.session
+                .final_hidden_captured
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Some(pool) = &mut self.session.gdn_checkpoints {
+                pool.valid_slots = 0;
+                pool.mtp_base_seq_len = None;
+                pool.batch_repair_token = None;
+            }
+            self.session.commands.reset();
+        }
         // Zero GPU GDN buffers
         for layer in self.session.gdn_gpu_state.layers() {
             let buf = layer.conv_buffer();
@@ -1063,6 +1077,29 @@ impl MetalQwen35State {
         // logits even though the caller expects the full-logit exact path.
         self.disengage_compact_route();
         self.session.compact_result.clear();
+    }
+
+    pub(super) fn checked_commands<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> crate::forward::metal_command::Result<T>,
+    ) -> crate::forward::metal_command::Result<T> {
+        #[cfg(test)]
+        let cursors =
+            |s: &InferenceSession| (s.position(), s.mtp.as_ref().map(|m| m.cache.seq_len));
+        #[cfg(test)]
+        let before = cursors(&self.session);
+        let output = objc::rc::autoreleasepool(|| operation(self));
+        if let Err(error) = self.session.commands.check() {
+            #[cfg(test)]
+            assert_eq!(
+                cursors(&self.session),
+                before,
+                "failed command advanced a live cursor"
+            );
+            self.reset_state();
+            return Err(error);
+        }
+        output
     }
 
     /// Select the GDN prefill scan at runtime: `true` = chunked-parallel (default),

@@ -523,16 +523,18 @@ impl DecoderSession for QwenMetalSession<'_> {
         }
 
         self.readback = match self.mode {
-            ReadbackMode::Dense => {
-                Readback::Dense(self.state.forward_step_decode(accepted.final_id, position))
-            }
+            ReadbackMode::Dense => Readback::Dense(
+                self.state
+                    .forward_step_decode(accepted.final_id, position)?,
+            ),
             ReadbackMode::Compact { .. } => {
-                self.state.forward_step_decode(accepted.final_id, position);
+                self.state
+                    .forward_step_decode(accepted.final_id, position)?;
                 Readback::Compact
             }
             ReadbackMode::GreedyArgmax => Readback::Argmax(
                 self.state
-                    .forward_step_greedy_argmax(accepted.final_id, position),
+                    .forward_step_greedy_argmax(accepted.final_id, position)?,
             ),
         };
 
@@ -1098,9 +1100,8 @@ impl SpeculativeSession for QwenMetalSpeculativeSession<'_> {
         room: usize,
         is_stop: &dyn Fn(u32) -> bool,
     ) -> Result<VerifiedRound, InferenceError> {
-        Ok(self
-            .state
-            .speculative_round(&mut self.metrics, pending, room, is_stop))
+        self.state
+            .speculative_round(&mut self.metrics, pending, room, is_stop)
     }
 
     fn finish(&mut self, _disposition: FinishDisposition) -> Result<(), InferenceError> {

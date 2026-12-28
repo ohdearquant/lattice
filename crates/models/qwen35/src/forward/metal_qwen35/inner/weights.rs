@@ -1387,6 +1387,7 @@ impl MetalQwen35State {
                 ),
             },
             session: InferenceSession {
+                commands: Default::default(),
                 activations,
                 gdn_gpu_state,
                 gdn_gpu_conv_out,

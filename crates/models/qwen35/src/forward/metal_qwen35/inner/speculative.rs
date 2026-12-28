@@ -1,5 +1,5 @@
 use super::{
-    GdnStateTrafficScope, MetalMtpDecodeMetrics, MetalQwen35State, MtpHiddenTap,
+    CommandResult, GdnStateTrafficScope, MetalMtpDecodeMetrics, MetalQwen35State, MtpHiddenTap,
     SELF_SPEC_MAX_DRAFT, SelfSpecMetrics, SpeculativeMetrics, SpeculativeRoute,
     SpeculativeRouteRecord, decode_tokens,
 };
@@ -32,12 +32,12 @@ impl MetalQwen35State {
             self.lora.is_some(),
         );
         if use_batch {
-            return Ok(self.generate_greedy_mtp_batch_gemm_legacy(
+            return self.generate_greedy_mtp_batch_gemm_legacy(
                 prefill_logits,
                 prompt_len,
                 tokenizer,
                 gen_cfg,
-            ));
+            );
         }
         self.generate_speculative_shared(
             SpeculativeMetrics::mtp(),
@@ -133,7 +133,7 @@ impl MetalQwen35State {
         pending: u32,
         room: usize,
         is_stop: &dyn Fn(u32) -> bool,
-    ) -> crate::decoder::VerifiedRound {
+    ) -> CommandResult<crate::decoder::VerifiedRound> {
         match metrics {
             SpeculativeMetrics::Mtp(m) => self.mtp_sequential_round(m, pending, room, is_stop),
             SpeculativeMetrics::SelfSpec(m) => self.self_spec_round(m, pending, room, is_stop),
@@ -191,16 +191,16 @@ impl MetalQwen35State {
         pending_token: u32,
         room: usize,
         is_stop: &dyn Fn(u32) -> bool,
-    ) -> crate::decoder::VerifiedRound {
+    ) -> CommandResult<crate::decoder::VerifiedRound> {
         use crate::decoder::VerifiedRound;
         let pos = self.session.kv_cache.seq_len;
         if pos >= self.session.kv_cache.max_cache_len.saturating_sub(2) {
             // Not enough room for 2 more tokens: commit pending and stop.
-            return VerifiedRound {
+            return Ok(VerifiedRound {
                 committed: vec![pending_token],
                 next: None,
                 cache_full: true,
-            };
+            });
         }
 
         // This route never creates rollback slots. An earlier verification
@@ -212,7 +212,7 @@ impl MetalQwen35State {
         }
 
         let t_mtp = std::time::Instant::now();
-        let draft_token = self.mtp_forward_one(pending_token, pos).token_id;
+        let draft_token = self.mtp_forward_one(pending_token, pos)?.token_id;
         #[cfg(test)]
         let draft_token = metrics.forced_draft.take().unwrap_or(draft_token);
         metrics.mtp_ms += t_mtp.elapsed().as_secs_f64() * 1000.0;
@@ -221,12 +221,12 @@ impl MetalQwen35State {
         // The greedy branch of rejection_sample_draft uses this same first-wins
         // argmax. A mismatch already gives us the target's replacement (#237).
         let t_verify = std::time::Instant::now();
-        let pending = self.forward_verify_step(pending_token, pos);
+        let pending = self.forward_verify_step(pending_token, pos)?;
         let choice = crate::sampling::argmax_f32_first_wins(&pending.logits);
         drop(pending.logits);
         let accepted = choice == draft_token;
         let bonus_token = if accepted {
-            let next = self.forward_verify_step(draft_token, pos + 1);
+            let next = self.forward_verify_step(draft_token, pos + 1)?;
             crate::sampling::argmax_f32_first_wins(&next.logits)
         } else {
             choice
@@ -237,7 +237,7 @@ impl MetalQwen35State {
         if accepted {
             // The draft head wrote just the pending row. Pair the next row
             // with the hidden state that predicted it (#1341, #1396).
-            self.mtp_prefill_append(draft_token, &pending.pre_final_hidden, pos + 1);
+            self.mtp_prefill_append(draft_token, &pending.pre_final_hidden, pos + 1)?;
             metrics.accepted_extra_tokens += 1;
         }
 
@@ -246,39 +246,47 @@ impl MetalQwen35State {
         // exceeds `max_new_tokens`. Plain greedy `generate()` enters only
         // `max_new_tokens - 1` decode steps, so it stops at the cap even when the
         // next token would be EOS.
-        match super::mtp_greedy_round(pending_token, draft_token, accepted, bonus_token, is_stop) {
-            super::MtpRoundOutcome::EmitAndStop(mut tokens) => {
-                // Stop-token contract (#613): `tokens` holds only the committed
-                // (non-stop) tokens for this round. The stop token that ended it is
-                // reported as `next`, and the driver counts it as a stop only when the
-                // request still had room for it (#632).
-                let stop = if accepted && is_stop(draft_token) {
-                    draft_token
-                } else {
-                    bonus_token
-                };
-                tokens.truncate(room);
-                VerifiedRound {
-                    committed: tokens,
-                    next: Some(stop),
-                    cache_full: false,
+        Ok(
+            match super::mtp_greedy_round(
+                pending_token,
+                draft_token,
+                accepted,
+                bonus_token,
+                is_stop,
+            ) {
+                super::MtpRoundOutcome::EmitAndStop(mut tokens) => {
+                    // Stop-token contract (#613): `tokens` holds only the committed
+                    // (non-stop) tokens for this round. The stop token that ended it is
+                    // reported as `next`, and the driver counts it as a stop only when the
+                    // request still had room for it (#632).
+                    let stop = if accepted && is_stop(draft_token) {
+                        draft_token
+                    } else {
+                        bonus_token
+                    };
+                    tokens.truncate(room);
+                    VerifiedRound {
+                        committed: tokens,
+                        next: Some(stop),
+                        cache_full: false,
+                    }
                 }
-            }
-            super::MtpRoundOutcome::EmitAndContinue {
-                mut emit,
-                next_pending,
-            } => {
-                if emit.len() < room {
-                    metrics.rounds += 1;
+                super::MtpRoundOutcome::EmitAndContinue {
+                    mut emit,
+                    next_pending,
+                } => {
+                    if emit.len() < room {
+                        metrics.rounds += 1;
+                    }
+                    emit.truncate(room);
+                    VerifiedRound {
+                        committed: emit,
+                        next: Some(next_pending),
+                        cache_full: false,
+                    }
                 }
-                emit.truncate(room);
-                VerifiedRound {
-                    committed: emit,
-                    next: Some(next_pending),
-                    cache_full: false,
-                }
-            }
-        }
+            },
+        )
     }
 
     /// One GDN-first self-speculative round: drafts up to `SELF_SPEC_MAX_DRAFT`
@@ -292,7 +300,7 @@ impl MetalQwen35State {
         pending_token: u32,
         room: usize,
         is_stop: &dyn Fn(u32) -> bool,
-    ) -> crate::decoder::VerifiedRound {
+    ) -> CommandResult<crate::decoder::VerifiedRound> {
         use crate::decoder::VerifiedRound;
         // Shared first-wins argmax helper (ADR-080 C3, #783) rather than a
         // hand-rolled `max_by` closure, which kept the LAST tied maximum
@@ -301,11 +309,11 @@ impl MetalQwen35State {
 
         let pos = self.session.kv_cache.seq_len;
         if pos + SELF_SPEC_MAX_DRAFT + 1 >= self.session.kv_cache.max_cache_len {
-            return VerifiedRound {
+            return Ok(VerifiedRound {
                 committed: vec![pending_token],
                 next: None,
                 cache_full: true,
-            };
+            });
         }
 
         // --- Draft phase: K GDN-only forwards ---
@@ -324,35 +332,31 @@ impl MetalQwen35State {
         // mutates the live GDN buffers; if we did not capture pre-draft state here,
         // the slot-based rollback (which expects verify_tokens_batched's slots
         // 1..=K to be full-model forwards from this pre-draft base) would be
-        // computed against a contaminated reference. With no checkpoint pool, or a
-        // failed capture, fall through to a single-token decode.
-        if self.session.gdn_checkpoints.is_none()
-            || self
-                .checkpoint_gdn_to_slot(0, GdnStateTrafficScope::Decode)
-                .is_err()
-        {
+        // computed against a contaminated reference. Only an absent pool can
+        // fall back before dispatch. A failed submission invalidates the session.
+        if self.session.gdn_checkpoints.is_none() {
             let logits = self
                 .forward_step_inner(
                     pending_token,
                     pos,
                     false,
                     crate::forward::signpost::Scope::Decode,
-                )
+                )?
                 .logits;
             let next = argmax_logits(&logits);
             if !is_stop(next) && 1 < room {
                 metrics.fallback_tokens += 1;
             }
-            return VerifiedRound {
+            return Ok(VerifiedRound {
                 committed: vec![pending_token],
                 next: Some(next),
                 cache_full: false,
-            };
+            });
         }
-
+        self.checkpoint_gdn_to_slot(0, GdnStateTrafficScope::Decode)?;
         let mut draft_tokens: Vec<u32> = Vec::with_capacity(SELF_SPEC_MAX_DRAFT);
         let mut later_draft_stopped = false;
-        let first_draft_logits = self.forward_step_gdn_only(pending_token, pos);
+        let first_draft_logits = self.forward_step_gdn_only(pending_token, pos)?;
         let first_draft = argmax_logits(&first_draft_logits);
         metrics.draft_forwards += 1;
         if !is_stop(first_draft) {
@@ -360,7 +364,7 @@ impl MetalQwen35State {
             let mut cur_draft = first_draft;
             for _ in 1..SELF_SPEC_MAX_DRAFT {
                 let d_pos = pos + draft_tokens.len();
-                let logits = self.forward_step_gdn_only(cur_draft, d_pos);
+                let logits = self.forward_step_gdn_only(cur_draft, d_pos)?;
                 let next = argmax_logits(&logits);
                 metrics.draft_forwards += 1;
                 // A stop is a prediction, not a token to write into target state.
@@ -388,28 +392,9 @@ impl MetalQwen35State {
         // on top of the GDN-only draft mutations, producing slots that do NOT
         // match the canonical "pre-draft + N full-model tokens" semantics that
         // slot-based rollback relies on.
-        let restore_ok = self
-            .restore_gdn_slot_blocking(0, GdnStateTrafficScope::Decode)
-            .is_ok();
-
+        self.restore_gdn_slot_blocking(0, GdnStateTrafficScope::Decode)?;
         let t_verify = std::time::Instant::now();
-        let Ok(verify_out) = (if restore_ok {
-            self.verify_tokens_batched(&verify_input, pos)
-        } else {
-            Err(lattice_inference_core::InferenceError::Inference(
-                "GDN pre-verify restore failed".into(),
-            ))
-        }) else {
-            // Verification failed: commit pending; the first draft stays unverified
-            // and is only a candidate for the driver to check.
-            self.session.rewind_position(pos + 1);
-            metrics.fallback_tokens += 1;
-            return VerifiedRound {
-                committed: vec![pending_token],
-                next: Some(argmax_logits(&first_draft_logits)),
-                cache_full: false,
-            };
-        };
+        let verify_out = self.verify_tokens_batched(&verify_input, pos)?;
         metrics.verify_ms += t_verify.elapsed().as_secs_f64() * 1000.0;
         metrics.verify_calls += 1;
 
@@ -445,16 +430,16 @@ impl MetalQwen35State {
         if let Some(next_token) = rejection_next {
             // Partial or full rejection: roll back GDN/KV to accepted prefix boundary.
             let t_rb = std::time::Instant::now();
-            let _ = self.rollback_speculative_state_to(pos + accepted_drafts + 1);
+            self.rollback_speculative_state_to(pos + accepted_drafts + 1)?;
             metrics.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
             if !is_stop(next_token) && committed.len() < room {
                 metrics.rounds += 1;
             }
-            return VerifiedRound {
+            return Ok(VerifiedRound {
                 committed,
                 next: Some(next_token),
                 cache_full: false,
-            };
+            });
         }
 
         // Full acceptance: next pending = full-model prediction after last verified token.
@@ -473,11 +458,11 @@ impl MetalQwen35State {
         if !(later_draft_stopped && committed.len() < room && is_stop(next_pending)) {
             metrics.rounds += 1;
         }
-        VerifiedRound {
+        Ok(VerifiedRound {
             committed,
             next: Some(next_pending),
             cache_full: false,
-        }
+        })
     }
 
     /// The legacy batch-GEMM MTP loop (`LATTICE_MTP_BATCH` on, no adapter loaded).
@@ -491,7 +476,7 @@ impl MetalQwen35State {
         prompt_len: usize,
         tokenizer: &BpeTokenizer,
         gen_cfg: &GenerateConfig,
-    ) -> GenerateOutput {
+    ) -> CommandResult<GenerateOutput> {
         self.record_speculative_route(
             SpeculativeRoute::MtpBatchGemmLegacy,
             crate::decoder::SpeculativeTrace::default(),
@@ -504,7 +489,7 @@ impl MetalQwen35State {
         // token the caller did not ask for — including the case-A prefill-EOS path
         // below, which would otherwise emit one stop token for a zero budget.
         if decode_cap == 0 {
-            return GenerateOutput {
+            return Ok(GenerateOutput {
                 text: String::new(),
                 token_ids: vec![],
                 prompt_tokens: prompt_len,
@@ -512,7 +497,7 @@ impl MetalQwen35State {
                 stopped: false,
                 stop_reason: Some(StopReason::Length),
                 token_logprobs: vec![],
-            };
+            });
         }
 
         // Greedy argmax from prefill logits. Shared first-wins helper
@@ -528,7 +513,7 @@ impl MetalQwen35State {
             // from token_ids/text. effective decode cap == 0 already returned above,
             // so budget was available for this token — this is a genuine
             // stop, not one clipped by the cap.
-            return GenerateOutput {
+            return Ok(GenerateOutput {
                 text: String::new(),
                 token_ids: vec![],
                 prompt_tokens: prompt_len,
@@ -536,7 +521,7 @@ impl MetalQwen35State {
                 stopped: true,
                 stop_reason: Some(StopReason::Eos),
                 token_logprobs: vec![],
-            };
+            });
         }
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(decode_cap);
@@ -564,7 +549,7 @@ impl MetalQwen35State {
             // cursor reads when *they* run, which is already past that row (#1341).
             let mtp_seq_len_pre_draft = self.session.mtp.as_ref().map(|m| m.cache.seq_len);
             let t_mtp = std::time::Instant::now();
-            let draft = self.mtp_forward_one(pending_token, pos);
+            let draft = self.mtp_forward_one(pending_token, pos)?;
             metrics.mtp_ms += t_mtp.elapsed().as_secs_f64() * 1000.0;
             metrics.mtp_forwards += 1;
 
@@ -578,16 +563,8 @@ impl MetalQwen35State {
             // --- Verify phase (LATTICE_MTP_BATCH=1 selects batch-GEMM verifier,
             // unless an adapter is loaded: that verifier applies none) ---
             let t_verify = std::time::Instant::now();
-            let verify_result =
-                self.verify_tokens_batch_gemm(&[pending_token, draft.token_id], pos);
-            let Ok(verify_out) = verify_result else {
-                // Fallback: accept pending, advance normally.
-                self.session.rewind_position(pos + 1);
-                generated_ids.push(pending_token);
-                metrics.fallback_tokens += 1;
-                pending_token = draft.token_id;
-                continue;
-            };
+            let verify_out =
+                self.verify_tokens_batch_gemm(&[pending_token, draft.token_id], pos)?;
             metrics.verify_ms += t_verify.elapsed().as_secs_f64() * 1000.0;
             metrics.verify_calls += 1;
             // Correct the base the verifier just captured: it read the MTP cursor
@@ -661,11 +638,11 @@ impl MetalQwen35State {
                     draft.token_id,
                     &verify_out.first_pre_final_hidden,
                     pos + 1,
-                );
+                )?;
                 metrics.accepted_extra_tokens += 1;
             } else {
                 let t_rb = std::time::Instant::now();
-                let _ = self.rollback_speculative_state_to(pos + 1);
+                self.rollback_speculative_state_to(pos + 1)?;
                 metrics.rollback_ms += t_rb.elapsed().as_secs_f64() * 1000.0;
                 // The batch-GEMM verifier's own repair-replay restores
                 // `last_pre_final_hidden`, so nothing is restored here.
@@ -753,7 +730,7 @@ impl MetalQwen35State {
         }
 
         let text = decode_tokens(tokenizer, &generated_ids);
-        GenerateOutput {
+        Ok(GenerateOutput {
             text,
             token_ids: generated_ids.clone(),
             prompt_tokens: prompt_len,
@@ -761,7 +738,7 @@ impl MetalQwen35State {
             stopped,
             stop_reason: Some(stop_reason),
             token_logprobs: vec![],
-        }
+        })
     }
 
     /// **Unstable**: greedy n-gram speculative generation over raw token ids.

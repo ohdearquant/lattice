@@ -49,7 +49,7 @@ pub struct LmHeadBenchOutput {
 }
 
 pub struct LmHeadBenchFixture {
-    state: MetalQwen35State,
+    pub(super) state: MetalQwen35State,
 }
 
 impl LmHeadBenchFixture {
@@ -68,7 +68,7 @@ impl LmHeadBenchFixture {
     /// Dispatches the real head route once and reads back a minimal
     /// marker to force GPU completion — mirrors what
     /// `LATTICE_DECODE_PROFILE`'s head timing observes in
-    /// production.
+    /// production. Panics after resetting the session if Metal fails.
     pub fn run_once(&mut self, route: LmHeadBenchRoute) -> LmHeadBenchOutput {
         let (gpu_route, topk) = match route {
             LmHeadBenchRoute::Full => (GpuTopkRoute::CpuFallback, 0usize),
@@ -95,8 +95,10 @@ impl LmHeadBenchFixture {
             .state
             .encode_final_head(enc, &cfg, false, &mut prof, false);
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        if let Err(error) = self.state.session.commands.submit(cmd, "bench.head") {
+            self.state.reset_state();
+            panic!("{error}");
+        }
 
         let marker = match which {
             Some(slot) => {
@@ -185,7 +187,7 @@ pub fn forward_prefill_gdn_isolated_chunk(
         start_pos,
     )?;
     Ok(state
-        .forward_prefill_chunk_gdn_isolated(token_ids, start_pos, &[])
+        .forward_prefill_chunk_gdn_isolated(token_ids, start_pos, &[])?
         .0)
 }
 
@@ -247,7 +249,7 @@ pub fn forward_prefill_gdn_isolated_chunk_capture(
         token_ids,
         start_pos,
     )?;
-    Ok(state.forward_prefill_chunk_gdn_isolated(token_ids, start_pos, capture))
+    state.forward_prefill_chunk_gdn_isolated(token_ids, start_pos, capture)
 }
 
 /// The model's vocab size, exposed so harness bins can validate token ids
@@ -350,7 +352,7 @@ pub fn forward_prefill_production_chunk(
         token_ids,
         start_pos,
     )?;
-    let _ = state.forward_prefill_batched_chunk(token_ids, start_pos, true, false, false);
+    let _ = state.forward_prefill_batched_chunk(token_ids, start_pos, true, false, false)?;
     Ok(())
 }
 
@@ -430,7 +432,7 @@ pub fn vision_prefill_fixture(
 /// `generate_multimodal_vision_emit_head_skip_matches_always_emit_reference`'s
 /// `run_prefill` closure.
 ///
-/// Returns nothing: like [`forward_prefill_production_chunk`], every
+/// Returns the final logits. Like [`forward_prefill_production_chunk`], every
 /// `forward_step_mrope`/`forward_step_injected_mrope` call already
 /// waits for its own command buffer before returning, so the caller
 /// times the call from outside with a plain CPU `Instant` — no
@@ -459,21 +461,25 @@ pub fn run_multimodal_prefill(
             let row_end = row_start + request.decoder_hidden_size;
             let row = &request.post_merger_rows[row_start..row_end];
             visual_row += 1;
-            last_logits = state.forward_step_injected_mrope(
-                row,
-                pos,
-                cos_sin,
-                emit_head,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            last_logits = state
+                .forward_step_injected_mrope(
+                    row,
+                    pos,
+                    cos_sin,
+                    emit_head,
+                    crate::forward::signpost::Scope::NotDecode,
+                )
+                .map_err(|e| e.to_string())?;
         } else {
-            last_logits = state.forward_step_mrope(
-                token_id,
-                pos,
-                cos_sin,
-                emit_head,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            last_logits = state
+                .forward_step_mrope(
+                    token_id,
+                    pos,
+                    cos_sin,
+                    emit_head,
+                    crate::forward::signpost::Scope::NotDecode,
+                )
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(last_logits)
@@ -696,6 +702,7 @@ fn decode_attention_partition_sweep_dispatch(
         f64::from(scale),
     );
 
+    let commands = crate::forward::metal_command::Commands::default();
     let mut results = Vec::with_capacity(partitions.len());
     let mut first_out: Option<Vec<f32>> = None;
     for &partition_tokens in partitions {
@@ -704,17 +711,12 @@ fn decode_attention_partition_sweep_dispatch(
             let enc = cmd.new_compute_command_encoder();
             encode(enc, &kv_bufs[0].0, &kv_bufs[0].1, partition_tokens);
             enc.end_encoding();
-            cmd.commit();
-            cmd.wait_until_completed();
-            if cmd.status() != metal::MTLCommandBufferStatus::Completed {
-                return Err(format!(
-                    "partition {partition_tokens}: check command buffer ended as {:?}",
-                    cmd.status()
-                ));
-            }
+            commands
+                .submit(cmd, "bench.check")
+                .map_err(|e| format!("partition {partition_tokens}: {e}"))?;
             // SAFETY: the command buffer completed above, and out_buf holds q_dim
             // f32 values written by the reduce kernel.
-            Ok(unsafe { read_buffer(&out_buf, q_dim as usize) })
+            Ok::<_, String>(unsafe { read_buffer(&out_buf, q_dim as usize) })
         })?;
         if let Some(lane) = out.iter().position(|value| !value.is_finite()) {
             return Err(format!(
@@ -758,8 +760,9 @@ fn decode_attention_partition_sweep_dispatch(
                     encode(enc, k_buf, v_buf, partition_tokens);
                 }
                 enc.end_encoding();
-                cmd.commit();
-                cmd.wait_until_completed();
+                commands
+                    .submit(cmd, "bench.sweep")
+                    .map_err(|e| e.to_string())?;
                 lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(cmd)
                     .map_err(|e| e.to_string())
             })?;

@@ -581,6 +581,10 @@ const IN_CRATE_COMMAND_BUFFER_TESTS: &[(&str, &str)] = &[
     ),
     (
         "../models/qwen35",
+        "src/forward/metal_qwen35/inner/tests/command_failures.rs::successful_later_command_cannot_mask_an_earlier_failure",
+    ),
+    (
+        "../models/qwen35",
         "src/forward/metal_qwen35/inner/tests.rs::test_gemv_decode_numerical",
     ),
     (

@@ -402,7 +402,7 @@ impl MetalQwen35State {
                 if silent_step && let Some(&last_pushed_id) = run.output.token_ids.last() {
                     let seq_len = self.session.kv_cache.seq_len;
                     if seq_len < self.session.kv_cache.max_cache_len {
-                        let _ = self.forward_step_decode(last_pushed_id, seq_len);
+                        self.forward_step_decode(last_pushed_id, seq_len)?;
                     }
                 }
                 let represented_len = self.session.kv_cache.seq_len;

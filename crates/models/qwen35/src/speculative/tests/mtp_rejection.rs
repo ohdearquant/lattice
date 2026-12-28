@@ -761,6 +761,104 @@ fn mtp_verify_draft_target_hidden_missing_input_leaves_cache_as_drafted() {
 }
 
 #[test]
+fn mtp_cleanup_restores_gdn_only_at_a_successfully_rewound_cursor() {
+    use lattice_inference_core::InferenceError;
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        Verify,
+        Rows,
+        Proposals,
+        Rewrite,
+    }
+    struct Target<'a> {
+        scenario: &'a HiddenScenario,
+        fault: Fault,
+        position: usize,
+        rollback_ok: bool,
+        rewind: bool,
+        restored: bool,
+    }
+    impl MtpTargetVerifier for Target<'_> {
+        fn cache_position(&self) -> usize {
+            self.position
+        }
+        fn rollback_cache_to(&mut self, len: usize) -> Result<(), InferenceError> {
+            // A fully accepted draft rewinds to its accepted boundary first.
+            if len > HS_POSITION + 1 {
+                self.position = len;
+                return Ok(());
+            }
+            self.position = if self.rewind { len } else { 0 };
+            if self.rollback_ok {
+                Ok(())
+            } else {
+                Err(InferenceError::Inference("rollback".into()))
+            }
+        }
+        fn verify_tokens(
+            &mut self,
+            tokens: &[u32],
+            _: usize,
+        ) -> Result<Vec<Vec<f32>>, InferenceError> {
+            self.position += tokens.len();
+            match self.fault {
+                Fault::Verify => Err(InferenceError::Inference("target failed".into())),
+                Fault::Proposals => Ok(Vec::new()),
+                _ => Ok(hs_step_logits(self.scenario, 3)),
+            }
+        }
+        fn last_hidden(&self) -> Option<Vec<f32>> {
+            Some(Vec::new())
+        }
+        #[allow(clippy::type_complexity)]
+        fn verify_tokens_with_hidden(
+            &mut self,
+            tokens: &[u32],
+            pos: usize,
+        ) -> Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>), InferenceError> {
+            let count = if matches!(self.fault, Fault::Rows) {
+                0
+            } else {
+                tokens.len()
+            };
+            Ok((
+                self.verify_tokens(tokens, pos)?,
+                Some(vec![Vec::new(); count]),
+            ))
+        }
+        fn snapshot_gdn_states(&self) -> crate::attention::gdn::GdnSnapshot {
+            Vec::new()
+        }
+        fn restore_gdn_states(&mut self, _: &crate::attention::gdn::GdnSnapshot) {
+            self.restored = true;
+        }
+    }
+    let s = hidden_scenario(3, false, 8);
+    for (fault, reason) in [
+        (Fault::Verify, "target failed"),
+        (Fault::Rows, "hidden rows"),
+        (Fault::Proposals, "target_logits len"),
+        (Fault::Rewrite, "previous_hidden len"),
+    ] {
+        for (rollback_ok, rewind) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut t = Target {
+                scenario: &s,
+                fault,
+                position: HS_POSITION + 1,
+                rollback_ok,
+                rewind,
+                restored: false,
+            };
+            let Err(error) = hs_run(&s, &hs_initial_logits(&s, 3), &mut t) else {
+                panic!("{fault:?}")
+            };
+            assert!(error.to_string().contains(reason), "{fault:?}: {error}");
+            assert_eq!(t.restored, rollback_ok && rewind, "{fault:?}");
+        }
+    }
+}
+
+#[test]
 fn mtp_verify_draft_target_hidden_row_count_mismatch_errs_and_restores_target() {
     let s = hidden_scenario(3, false, 8);
     let all = distinct_hidden_rows(3, s.cfg.hidden_size);

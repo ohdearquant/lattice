@@ -481,7 +481,7 @@ impl MetalQwen35State {
                 // The batched schedulers have no MoE schedule; per-token steps do.
                 let mut last_logits = Vec::new();
                 for (i, &id) in token_ids.iter().enumerate() {
-                    last_logits = self.forward_step(id, start_pos + i);
+                    last_logits = self.try_forward_step(id, start_pos + i)?;
                 }
                 return Ok(last_logits);
             }
@@ -495,7 +495,7 @@ impl MetalQwen35State {
         if all_positions && token_ids.len() > max_prefill {
             let mut logits = Vec::with_capacity(token_ids.len() * vocab);
             for chunk in token_ids.chunks(max_prefill) {
-                logits.extend(self.forward_prefill_batched_chunk(chunk, pos, true, true, false));
+                logits.extend(self.forward_prefill_batched_chunk(chunk, pos, true, true, false)?);
                 pos += chunk.len();
             }
             return Ok(logits);
@@ -503,7 +503,7 @@ impl MetalQwen35State {
         let mut logits = Vec::new();
         for chunk in token_ids.chunks(max_prefill) {
             let emit = emit_last && pos + chunk.len() == start_pos + token_ids.len();
-            logits = self.forward_prefill_batched_chunk(chunk, pos, all_positions, emit, false);
+            logits = self.forward_prefill_batched_chunk(chunk, pos, all_positions, emit, false)?;
             pos += chunk.len();
         }
         Ok(logits)
