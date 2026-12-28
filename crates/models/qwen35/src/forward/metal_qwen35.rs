@@ -778,14 +778,14 @@ mod inner {
     #[cfg(feature = "bench-internals")]
     use buffers::read_buffer_offset;
     use buffers::{
-        GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf,
-        Q4_0_BLOCK_SIZE, Q4WeightBuf, Q8_0_BLOCK_SIZE, QK4_0, QK8_0, div_ceil, make_buffer,
-        make_buffer_f16, make_buffer_q4_0, make_buffer_q8_0, make_zero_buffer, mmap_q4_weight,
-        read_buffer, write_buffer,
+        GemmParams, GpuCandidate, MetalKvCache, MetalQwen35Activations, Q3WeightBuf, Q4WeightBuf,
+        Q8_0_BLOCK_SIZE, QK8_0, div_ceil, make_buffer, make_buffer_f16, make_buffer_q4_0,
+        make_buffer_q8_0, make_zero_buffer, mmap_q4_weight, read_buffer, write_buffer,
     };
     #[cfg(test)]
     use buffers::{
-        convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, quantize_row_q8_0, read_buffer_f16,
+        QK4_0, convert_f16_row, f16_to_f32, f32_to_f16, mmap_q3_weight, quantize_row_q8_0,
+        read_buffer_f16,
     };
     #[cfg(test)]
     use diagnostics::{
@@ -845,6 +845,7 @@ mod inner {
     use lora::MetalLoraAdapter;
     pub use lora::{LoraLayerData, blend_lora_layer_data};
     use metal::*;
+    #[cfg(not(test))]
     use pipelines::build_pipelines;
     use prefix_cache::MetalCrossTurnPrefixCache;
     pub(crate) use prefix_cache::MetalGdnCheckpoint;
@@ -868,6 +869,8 @@ mod inner {
         MetalVerifyOutput, MtpQ4LoadResult,
     };
     use std::sync::atomic::Ordering;
+    #[cfg(test)]
+    use tests::prefix_pipelines::for_upload as build_pipelines;
 
     // ---------------------------------------------------------------------------
     // MSL Compute Shaders
@@ -1014,8 +1017,9 @@ mod inner {
     /// Per-layer FFN weights on GPU: either dense SwiGLU or MoE.
     enum MetalFfnWeights {
         Dense {
-            gate_up_proj: Q4WeightBuf, // [2 * intermediate, hidden] — gate || up, Q4/Q8
-            down_proj: Q4WeightBuf,    // [hidden, intermediate] — Q4/Q8
+            gate_proj: Q4WeightBuf, // [intermediate, hidden] — Q4/Q8
+            up_proj: Q4WeightBuf,   // [intermediate, hidden] — Q4/Q8
+            down_proj: Q4WeightBuf, // [hidden, intermediate] — Q4/Q8
         },
         Moe(Box<MoeMetalBuffers>),
     }
@@ -1084,9 +1088,11 @@ mod inner {
     const SELF_SPEC_MAX_DRAFT: usize = 4;
 
     /// Compiled MSL pipeline state objects.
+    #[cfg_attr(test, derive(Clone))]
     pub(crate) struct MetalQwen35Pipelines {
         gemv_decode: ComputePipelineState,
         gemv_q8: ComputePipelineState,
+        gemv_q8_pair: ComputePipelineState,
         rms_norm: ComputePipelineState,
         partial_rope: ComputePipelineState,
         per_head_rms_norm: ComputePipelineState,
@@ -1098,6 +1104,7 @@ mod inner {
         copy: ComputePipelineState,
         copy_offset: ComputePipelineState,
         gemv_q4: ComputePipelineState,
+        gemv_q4_pair: ComputePipelineState,
         gemm_q4: ComputePipelineState,
         gemm_q4_tiled: Option<ComputePipelineState>,
         gemm_q4_short: Option<[ComputePipelineState; 3]>,

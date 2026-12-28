@@ -970,18 +970,17 @@ impl MetalQwen35State {
                     // resident, never a guess.
                     Self::load_moe_ffn_q4(&device, q4_dir, cfg, &prefix, i, layer_weights.len())?
                 } else {
-                    let t = std::time::Instant::now();
-                    let gate = format!("{prefix}.mlp.gate_proj.weight");
-                    let up = format!("{prefix}.mlp.up_proj.weight");
-                    let gate_up_proj = Self::load_q4_pair(
-                        &device,
-                        (&Self::q4_tensor_path(q4_dir, &gate, "q4"), &[inter, hidden]),
-                        (&Self::q4_tensor_path(q4_dir, &up, "q4"), &[inter, hidden]),
-                        &format!("L{i}.gate_up.q4"),
-                    )?;
-                    dur_c_cell.set(dur_c_cell.get() + t.elapsed());
                     MetalFfnWeights::Dense {
-                        gate_up_proj,
+                        gate_proj: load_q4_buf(
+                            &format!("{prefix}.mlp.gate_proj.weight"),
+                            &format!("L{i}.gate.q4"),
+                            &[inter, hidden],
+                        )?,
+                        up_proj: load_q4_buf(
+                            &format!("{prefix}.mlp.up_proj.weight"),
+                            &format!("L{i}.up.q4"),
+                            &[inter, hidden],
+                        )?,
                         down_proj: load_q4_buf(
                             &format!("{prefix}.mlp.down_proj.weight"),
                             &format!("L{i}.down.q4"),
