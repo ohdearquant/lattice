@@ -275,6 +275,11 @@ fn only_weights_with_a_half_precision_value_fit() {
             assert!(!fits(block, 0x3c00, above), "the offset of block {block}");
         }
     }
+    let mode = metal::MTLResourceOptions::StorageModePrivate;
+    let matrix = Q4Matrix::new(&gpu.device.new_buffer(120, mode), 0, 3, 64).unwrap();
+    // SAFETY: no command uses the buffer.
+    let error = unsafe { HalfGemmQ4::fits(&matrix) }.unwrap_err();
+    assert!(error.to_string().contains("shared memory"), "{error}");
 }
 
 #[test]

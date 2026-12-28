@@ -5,7 +5,27 @@ use metal::{
     Buffer, CommandQueue, ComputeCommandEncoderRef, Device, Library, MTLCommandBufferStatus,
 };
 
+use crate::blocks::{BLOCK_WEIGHTS, BlockFormat};
 use crate::{compile_library, upload_bytes};
+
+/// Run each check on both formats of blocks.
+macro_rules! both_formats {
+    ($($name:ident),+ $(,)?) => {
+        mod four_bits {
+            $(#[test]
+            fn $name() {
+                super::$name::<$crate::q4::Q4>();
+            })+
+        }
+        mod eight_bits {
+            $(#[test]
+            fn $name() {
+                super::$name::<$crate::u8_blocks::U8>();
+            })+
+        }
+    };
+}
+pub(crate) use both_formats;
 
 pub(crate) struct Gpu {
     pub(crate) device: Device,
@@ -87,6 +107,30 @@ impl Random {
             .map(|_| ((self.next() >> 56) as f32 - 128.0) * step)
             .collect()
     }
+
+    /// The codes of one block.
+    pub(crate) fn codes<F: BlockFormat>(&mut self) -> [u8; BLOCK_WEIGHTS] {
+        std::array::from_fn(|_| (self.next() >> (64 - F::BITS)) as u8)
+    }
+}
+
+/// A value and its bits in half precision.
+pub(crate) type Half = (f32, u16);
+
+/// Append a block with a scale, an offset and codes, and the weights that it decodes to.
+pub(crate) fn push_block<F: BlockFormat>(
+    packed: &mut Vec<u8>,
+    weights: &mut Vec<f32>,
+    [scale, offset]: [Half; 2],
+    codes: [u8; BLOCK_WEIGHTS],
+) {
+    packed.extend(scale.1.to_le_bytes());
+    packed.extend(offset.1.to_le_bytes());
+    match F::BITS {
+        4 => packed.extend(codes.chunks_exact(2).map(|pair| pair[0] | (pair[1] << 4))),
+        _ => packed.extend(codes),
+    }
+    weights.extend(codes.map(|code| f32::from(code) * scale.0 + offset.0));
 }
 
 pub(crate) fn wide(values: &[f32]) -> Vec<f64> {

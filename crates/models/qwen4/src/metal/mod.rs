@@ -27,7 +27,7 @@ use lattice_metal_runtime::attention::{MAX_HEAD_WIDTH, MAX_PAIRS};
 use lattice_metal_runtime::context::{self, Context, floats};
 use lattice_metal_runtime::q4::{Q4_BLOCK_BYTES, Q4_BLOCK_WEIGHTS, Q4Matrix};
 use lattice_weights::q4_weights::dequantize_row_q4_0;
-use metal::{Buffer, ComputeCommandEncoderRef, Device};
+use metal::{Buffer, ComputeCommandEncoderRef, Device, MTLStorageMode};
 
 pub use lattice_metal_runtime::attention::HistoryFormat;
 
@@ -110,7 +110,7 @@ impl Embedding {
         let (buffer, offset) = loader.source.q4(&name, &[vocab_size, hidden])?;
         // Refuses a matrix that does not lie in the buffer.
         Q4Matrix::new(&buffer, offset, vocab_size, hidden)?;
-        if buffer.contents().is_null() {
+        if buffer.storage_mode() != MTLStorageMode::Shared {
             return Err(invalid(format!("{name} is not in shared memory")));
         }
         Ok(Self {
