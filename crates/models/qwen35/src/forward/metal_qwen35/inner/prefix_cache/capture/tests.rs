@@ -492,4 +492,41 @@ mod with_model {
         sample(&mut state, &tokenizer, 60, 4, true);
         eprintln!("TURN_DONE cases=166 fallback=5 guards=8 injected_failures=1");
     }
+
+    mod prefix_blocks;
+}
+
+#[test]
+fn prefix_chunk_keeps_the_final_block_even_without_logits() {
+    use ChunkOutput::{Last, Layers, Prefix};
+
+    for (len, skips) in [
+        (511usize, 0),
+        (512, 0),
+        (513, 1),
+        (1023, 1),
+        (1024, 1),
+        (1025, 2),
+        (10_000, 19),
+    ] {
+        for emit in [false, true] {
+            let mut remaining = len;
+            let mut selected = 0;
+            while remaining != 0 {
+                let rows = remaining.min(512);
+                remaining -= rows;
+                let output = ChunkOutput::prefix(rows, remaining == 0, emit);
+                if remaining == 0 {
+                    assert_eq!(output, if emit { Last } else { Layers });
+                } else {
+                    assert_eq!(output, Prefix);
+                    selected += 1;
+                }
+            }
+            assert_eq!(selected, skips);
+        }
+    }
+    for rows in [1, 2, 64, 74, 511] {
+        assert_eq!(ChunkOutput::prefix(rows, false, true), Layers);
+    }
 }

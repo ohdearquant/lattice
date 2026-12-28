@@ -42,7 +42,7 @@ pub(in super::super) struct Chunk<'a> {
     commands: &'a super::super::Commands,
     next_command: &'a dyn Fn() -> &'a CommandBufferRef,
     pub(in super::super) command: &'a CommandBufferRef,
-    active: bool,
+    pub(in super::super) active: bool,
 }
 
 impl<'a> Chunk<'a> {

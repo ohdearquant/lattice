@@ -1,3 +1,4 @@
+use super::prefill_chunk::ChunkOutput;
 use super::{
     CommandResult, GDN_CHUNK_SIZE, GdnChunkParams, GdnChunkedWeights, MetalCommonLayerWeights,
     MetalFfnWeights, MetalLayerAttnWeights, MetalQwen35State, Qwen35Config, div_ceil,
@@ -349,9 +350,7 @@ impl MetalQwen35State {
             let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                 chunk,
                 pos,
-                false,
-                is_last,
-                false,
+                ChunkOutput::last(is_last),
                 should_cancel,
             )?
             else {
@@ -557,9 +556,11 @@ impl MetalQwen35State {
             return self.forward_prefill_batched_chunk_with_cancel(
                 token_ids,
                 0,
-                all_positions,
-                true,
-                false,
+                if all_positions {
+                    ChunkOutput::All
+                } else {
+                    ChunkOutput::Last
+                },
                 should_cancel,
             );
         }
@@ -578,9 +579,7 @@ impl MetalQwen35State {
                 let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                     chunk,
                     start_pos,
-                    true,
-                    true,
-                    false,
+                    ChunkOutput::All,
                     should_cancel,
                 )?
                 else {
@@ -604,9 +603,7 @@ impl MetalQwen35State {
                 let Some(logits) = self.forward_prefill_batched_chunk_with_cancel(
                     chunk,
                     start_pos,
-                    false,
-                    is_last,
-                    false,
+                    ChunkOutput::last(is_last),
                     should_cancel,
                 )?
                 else {
@@ -964,6 +961,7 @@ impl MetalQwen35State {
         m: u32,
         start_pos: usize,
         checkpoint_rows: Option<u32>,
+        history_only: bool,
         #[cfg(feature = "bench-internals")] mut spans: Option<&mut groups::Chunk<'a>>,
     ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let hidden = cfg.hidden_size;
@@ -1114,6 +1112,11 @@ impl MetalQwen35State {
             kv_dim as u32,
             base_pos,
         );
+        if history_only {
+            // No later layer reads this residual. The next block rewrites hidden
+            // from embeddings, and all recurrent layers have already advanced.
+            return Ok(enc);
+        }
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         if self
