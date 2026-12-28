@@ -2,6 +2,7 @@
 
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::context::floats;
+use lattice_metal_runtime::half::HalfInputs;
 use lattice_metal_runtime::norm::GroupNorm;
 use metal::{Buffer, Device};
 
@@ -22,6 +23,8 @@ pub(super) struct Streams {
     pub(super) alpha: Buffer,
     pub(super) beta: Buffer,
     pub(super) embedding: Option<Buffer>,
+    /// Room for the inputs of one product at a time, for the kernels that round them.
+    pub(super) rounded: Option<HalfInputs>,
     pub(super) rows: Rows,
     rank: u32,
 }
@@ -31,6 +34,7 @@ impl Streams {
         device: &Device,
         config: &Qwen4TextConfig,
         capacity: usize,
+        round: bool,
     ) -> Result<Self, InferenceError> {
         let (hidden, residual) = (config.hidden_size, &config.residual);
         let width = config.residual_width();
@@ -72,6 +76,14 @@ impl Streams {
                 .as_ref()
                 .map(|n| rows("n-gram rows", n.embed_dim))
                 .transpose()?,
+            rounded: if round {
+                // The widest input of a projection.
+                let ngram = config.ngram.as_ref().map_or(0, |n| n.embed_dim);
+                let widest = width.max(values).max(q).max(residual.rank).max(ngram);
+                Some(HalfInputs::new(device, capacity, widest)?)
+            } else {
+                None
+            },
             rows: Rows {
                 width: hidden as u32,
                 rows: residual.streams as u32,

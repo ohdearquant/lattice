@@ -1,15 +1,17 @@
 //! Continue at the failed token, including on a real short read of the fourth table head.
 
 use lattice_metal_runtime::measurement::gpu_test_lock;
+use lattice_weights::q4_weights::Q4Block;
 use lattice_weights::{TensorSource, open_manifest_entry_once};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::super::tests::{device, load, read, reference, same};
+use super::super::tests::{device, load, read, reference, same, shipped};
 use super::*;
-use crate::cpu::{NgramFiles, metal_decoder::GeneratedTensors};
+use crate::cpu::NgramFiles;
+use crate::cpu::metal_decoder::{self, GeneratedTensors, Reference};
 use crate::{ModelPart, expected_tensors};
 
 fn table(root: &Path) -> (NgramRows, PathBuf, Vec<u8>, usize) {
@@ -226,6 +228,65 @@ fn the_last_block_switches_to_grouped_experts_at_eight_rows() {
             );
         }
     }
+}
+
+/// Prompts on GPUs with matrix units, whose products round their factors.
+#[test]
+fn rounded_products_stay_close_to_the_steps() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let steps = &reference().steps;
+    let inputs: Vec<_> = (0..1034)
+        .map(|i| StepInput::text(steps[i % steps.len()].0.token, i))
+        .collect();
+    for format in [HistoryFormat::F32, HistoryFormat::F16] {
+        let mut rounded = shipped(&device, reference(), format);
+        let products = rounded.kernels.products.as_ref();
+        if products.is_none_or(|products| products.half.is_none()) {
+            eprintln!("[METAL_TEST_SKIP] context=qwen4 reason=requires_apple10");
+            return;
+        }
+        let mut exact = load(&device, reference(), format);
+        // The first products of several vectors come at 24 tokens.
+        for prompt in [23, 24, 32, 33, 40, 64, 65, 130, 1024, 1033] {
+            let run = |decoder: &mut Decoder| {
+                let mut sequence = decoder.sequence(prompt + 1).unwrap();
+                let last = decoder.prefill(&mut sequence, &inputs[..prompt]).unwrap();
+                [last, decoder.step(&mut sequence, inputs[prompt]).unwrap()]
+            };
+            let (steps, expected) = (run(&mut rounded), run(&mut exact));
+            for (step, expected) in steps.iter().zip(&expected) {
+                let what = format!("{format:?}, a prompt of {prompt}");
+                let limit = if prompt < 24 { 0.0 } else { 2e-3 };
+                same(step, expected, limit, &what);
+                // Equal logits would mean that nothing was rounded.
+                assert_eq!(step.logits == expected.logits, prompt < 24, "{what}");
+            }
+        }
+    }
+}
+
+/// A projection keeps its FP32 products if a weight could lie beyond half precision.
+#[test]
+fn projections_with_large_weights_are_not_rounded() {
+    let Some(device) = device() else { return };
+    let _gpu = gpu_test_lock();
+    let mut reference = metal_decoder::reference();
+    for tensor in reference.weights.q4.values_mut() {
+        // Zeros in steps of 4,096: the weights stay small.
+        tensor.blocks[0] = Q4Block {
+            scale: 0x6c00,
+            bias: 0,
+            packed: [0; 16],
+        };
+    }
+    let inputs: Vec<_> = reference.steps.iter().map(|(input, _)| *input).collect();
+    let run = |load: fn(&Device, &Reference, HistoryFormat) -> Decoder| {
+        let mut decoder = load(&device, &reference, HistoryFormat::F32);
+        let mut sequence = decoder.sequence(inputs.len()).unwrap();
+        decoder.prefill(&mut sequence, &inputs).unwrap()
+    };
+    same(&run(shipped), &run(load), 0.0, "large weights");
 }
 
 #[test]

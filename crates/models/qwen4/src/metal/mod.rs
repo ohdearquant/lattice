@@ -249,7 +249,7 @@ impl Decoder {
             ));
         }
         let kernels = Kernels::new(device, format)?;
-        let mut loader = Loader::new(device, config, weights);
+        let mut loader = Loader::new(device, config, weights, kernels.round());
         let loader = &mut loader;
         let (vocab_size, hidden) = (config.vocab_size, config.hidden_size);
         let embedding = Embedding::load(loader, vocab_size, hidden)?;
@@ -266,7 +266,7 @@ impl Decoder {
             layers,
             mixer: ResidualMixer::load(loader, &mixer, config)?,
             head: loader.q4("lm_head.weight", vocab_size, hidden)?,
-            streams: Streams::new(device, config, 1)?,
+            streams: Streams::new(device, config, 1, false)?,
             sparse: SparseVectors::new(device, &config.sparse_attention)?,
             prompt: None,
             rotations: Vec::new(),

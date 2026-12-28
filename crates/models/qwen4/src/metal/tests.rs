@@ -98,11 +98,22 @@ impl MetalWeights for Uploads<'_> {
     }
 }
 
-pub(super) fn load(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
+/// A decoder with the kernels that the device gets.
+pub(super) fn shipped(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
     let config = &reference.config.text;
     let mut uploads = Uploads::new(device, &reference.weights);
     let rows = NgramRows::load(config, &mut uploads.tensors, CpuWeightStore::F32).unwrap();
     Decoder::load(device, config, &mut uploads, rows, format).unwrap()
+}
+
+/// A decoder that rounds no factor of a product on any device, so that prompts can be held to
+/// what their steps leave.
+pub(super) fn load(device: &Device, reference: &Reference, format: HistoryFormat) -> Decoder {
+    let mut decoder = shipped(device, reference, format);
+    if let Some(products) = &mut decoder.kernels.products {
+        products.half = None;
+    }
+    decoder
 }
 
 fn greedy(logits: &[f32]) -> usize {
