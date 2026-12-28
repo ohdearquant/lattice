@@ -32,8 +32,9 @@
 //!   compact route and no grammar. Prefill returns dense logits (the
 //!   prefill-derived token is sampled from them, as the direct loop does);
 //!   every decode step returns the argmax id straight from the GPU buffer.
-//! - `ReadbackMode::Dense`: every other request; each forward pass returns
-//!   the full-vocabulary logit row.
+//! - `ReadbackMode::Dense`: every other request has a full-vocabulary row.
+//!   Sampled prefix decode without grammar leaves it in shared storage
+//!   until selection. Prefill and the other entries keep an owned row.
 //!
 //! The mode is never re-planned per step.
 //!
@@ -138,13 +139,31 @@ pub(crate) enum ReadbackMode {
     GreedyArgmax,
 }
 
+enum DenseRow {
+    Owned(Vec<f32>),
+    // The session exclusively owns the state, so no GPU writer can run
+    // between decode and selection. Only the first read ends decode.step.
+    Shared(Option<crate::forward::signpost::Interval>),
+}
+
+impl DenseRow {
+    fn read<T>(&mut self, state: &mut MetalQwen35State, read: impl FnOnce(&[f32]) -> T) -> T {
+        match self {
+            Self::Owned(logits) => read(logits),
+            Self::Shared(step) => {
+                let _step = step.take();
+                state.with_decode_logits(read)
+            }
+        }
+    }
+}
+
 /// What the most recent forward pass left for `select` and `metadata`.
-#[derive(Debug)]
 enum Readback {
     /// No forward pass since construction, or the last one was consumed.
     Empty,
     /// A full-vocabulary logit row. Grammar masking is applied to it in place.
-    Dense(Vec<f32>),
+    Dense(DenseRow),
     /// Candidates live in the state's `compact_result`.
     Compact,
     /// The argmax id of the last decode step.
@@ -174,6 +193,18 @@ fn readback_mode(
     } else {
         ReadbackMode::Dense
     }
+}
+
+fn defer_dense_row(
+    profile: MetalEntryProfile,
+    mode: ReadbackMode,
+    config: &GenerateConfig,
+) -> bool {
+    profile == MetalEntryProfile::PrefixCacheStreaming
+        && mode == ReadbackMode::Dense
+        && config.grammar.is_none()
+        && config.top_k != 1
+        && !crate::sampling::temperature_degenerate(config.temperature)
 }
 
 /// Grammar masking and logprob scoring read the full-vocabulary logit row, so
@@ -230,6 +261,7 @@ pub(crate) struct QwenMetalSession<'state> {
     profile: MetalEntryProfile,
     capabilities: ExecutionCapabilities,
     mode: ReadbackMode,
+    defer_dense: bool,
     prompt_ids: Vec<u32>,
     /// Where the suffix the prefix-cache profile prefills begins; 0 otherwise.
     suffix_start: usize,
@@ -398,6 +430,7 @@ impl<'state> QwenMetalSession<'state> {
                 MetalEntryProfile::PrefixCacheStreaming => PREFIX_CACHE_CAPABILITIES,
             },
             mode,
+            defer_dense: defer_dense_row(profile, mode, gen_cfg),
             prompt_ids: plan.prompt_ids,
             suffix_start,
             turn_checkpoint_at: None,
@@ -461,6 +494,9 @@ impl DecoderSession for QwenMetalSession<'_> {
             return Err(InferenceError::Inference("cancelled before prefill".into()));
         }
         self.ledger.reset();
+        if matches!(self.readback, Readback::Dense(DenseRow::Shared(_))) {
+            self.readback = Readback::Empty;
+        }
         let logits = if self.profile == MetalEntryProfile::PrefixCacheStreaming {
             let start = self.suffix_start;
             let prompt_len = self.prompt_ids.len();
@@ -491,7 +527,9 @@ impl DecoderSession for QwenMetalSession<'_> {
         };
         self.readback = match self.mode {
             ReadbackMode::Compact { .. } => Readback::Compact,
-            ReadbackMode::Dense | ReadbackMode::GreedyArgmax => Readback::Dense(logits),
+            ReadbackMode::Dense | ReadbackMode::GreedyArgmax => {
+                Readback::Dense(DenseRow::Owned(logits))
+            }
         };
         self.prefill_token_pending = true;
         Ok(StepStamp::new(self.state.session.position(), None))
@@ -523,10 +561,16 @@ impl DecoderSession for QwenMetalSession<'_> {
         }
 
         self.readback = match self.mode {
-            ReadbackMode::Dense => Readback::Dense(
+            ReadbackMode::Dense if self.defer_dense => {
+                let step = self
+                    .state
+                    .forward_step_deferred(accepted.final_id, position)?;
+                Readback::Dense(DenseRow::Shared(Some(step)))
+            }
+            ReadbackMode::Dense => Readback::Dense(DenseRow::Owned(
                 self.state
                     .forward_step_decode(accepted.final_id, position)?,
-            ),
+            )),
             ReadbackMode::Compact { .. } => {
                 self.state
                     .forward_step_decode(accepted.final_id, position)?;
@@ -552,8 +596,20 @@ impl DecoderSession for QwenMetalSession<'_> {
                     "select needs a readback from prefill or decode".into(),
                 ));
             }
-            Readback::Dense(logits) => {
+            Readback::Dense(row) => {
                 if let Some(mask) = request.grammar_mask {
+                    // The low-level session also accepts a mask on a later
+                    // select. Preserve those writes for metadata and reselect.
+                    if let DenseRow::Shared(step) = row {
+                        let _step = step.take();
+                        *row = DenseRow::Owned(
+                            self.state
+                                .copy_decode_logits(crate::forward::signpost::Scope::Decode),
+                        );
+                    }
+                    let DenseRow::Owned(logits) = row else {
+                        unreachable!()
+                    };
                     // Decode-step masking is timed and the prefill-derived step is not,
                     // as in every other Metal decode loop.
                     let _signpost_grammar = (!prefill_token).then(|| {
@@ -566,17 +622,30 @@ impl DecoderSession for QwenMetalSession<'_> {
                         return Ok(SelectOutcome::GrammarExhausted);
                     }
                 }
-                if prefill_token {
-                    sample_token(logits, request.config, request.history, &mut self.rng_state)
-                } else {
-                    sample_decode_traced(
-                        None,
-                        logits,
-                        request.config,
-                        request.history,
-                        &mut self.rng_state,
-                    )
-                }
+                #[cfg(test)]
+                let shared =
+                    matches!(row, DenseRow::Shared(_)).then(|| self.state.decode_logits_address());
+                row.read(self.state, |logits| {
+                    #[cfg(test)]
+                    if let Some(address) = shared {
+                        assert_eq!(
+                            logits.as_ptr().addr(),
+                            address,
+                            "sample must borrow the Metal logit row"
+                        );
+                    }
+                    if prefill_token {
+                        sample_token(logits, request.config, request.history, &mut self.rng_state)
+                    } else {
+                        sample_decode_traced(
+                            None,
+                            logits,
+                            request.config,
+                            request.history,
+                            &mut self.rng_state,
+                        )
+                    }
+                })
             }
             Readback::Compact | Readback::Argmax(_) if request.grammar_mask.is_some() => {
                 return Err(InferenceError::Inference(format!(
@@ -632,14 +701,15 @@ impl DecoderSession for QwenMetalSession<'_> {
         if !self.ledger.is_live(prediction) {
             return Err(PredictionError::Stale.into());
         }
-        let Readback::Dense(logits) = &self.readback else {
+        let Readback::Dense(row) = &mut self.readback else {
             return Err(InferenceError::Inference(format!(
                 "token metadata needs the dense logit readback, but this session reads back {:?}",
                 self.mode
             )));
         };
-        let (final_logprob, top) =
-            compute_step_logprobs(logits, final_token, self.temperature, top_n);
+        let (final_logprob, top) = row.read(self.state, |logits| {
+            compute_step_logprobs(logits, final_token, self.temperature, top_n)
+        });
         Ok(TokenMetadata::new(
             prediction,
             final_token,
@@ -1315,6 +1385,32 @@ mod tests {
     }
 
     #[test]
+    fn only_unmasked_dense_prefix_sampling_borrows_a_row() {
+        use MetalEntryProfile::{Direct, PrefixCacheStreaming as Prefix, Streaming};
+        let mut config = sampled_block_topk();
+        let dense = ReadbackMode::Dense;
+        let compact = mode_for(Prefix, &config, COMPACT_ENV);
+        assert!(defer_dense_row(Prefix, dense, &config));
+        assert!(!defer_dense_row(Prefix, compact, &config), "compact");
+        assert!(!defer_dense_row(Direct, dense, &config), "direct");
+        assert!(
+            !defer_dense_row(Streaming, dense, &config),
+            "ordinary streaming"
+        );
+        config.grammar = Some(a_grammar());
+        assert!(!defer_dense_row(Prefix, dense, &config), "grammar");
+        config.grammar = None;
+        config.top_k = 1;
+        assert!(!defer_dense_row(Prefix, dense, &config), "greedy");
+        config.top_k = 0;
+        assert!(defer_dense_row(Prefix, dense, &config), "unbounded top-k");
+        for t in [0.0, -1.0, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN] {
+            config.temperature = t;
+            assert!(!defer_dense_row(Prefix, dense, &config), "temperature {t}");
+        }
+    }
+
+    #[test]
     fn grammar_and_logprobs_are_refused_outside_the_dense_mode() {
         let compact = ReadbackMode::Compact {
             route: GpuTopkRoute::BlockArgmax,
@@ -1566,7 +1662,7 @@ mod tests {
             MetalEntryProfile::Streaming,
             DENSE_ENV,
         );
-        s.readback = Readback::Dense(dense_row(5));
+        s.readback = Readback::Dense(DenseRow::Owned(dense_row(5)));
         s.prefill_token_pending = true;
 
         let first = candidate(s.select(&request(&gen_cfg, &history)).expect("select"));
@@ -1784,12 +1880,179 @@ mod tests {
             assert_eq!(stamp.evaluated_len, prompt.len());
             assert_eq!(s.state.session.position(), legacy.session.position());
             match &s.readback {
-                Readback::Dense(logits) => assert_eq!(logits, &expected),
-                other => panic!("expected a dense readback, got {other:?}"),
+                Readback::Dense(DenseRow::Owned(logits)) => assert_eq!(logits, &expected),
+                _ => panic!("expected an owned prefill row"),
             }
             let c = candidate(s.select(&request(&gen_cfg, &prompt)).expect("select"));
             assert_eq!(c.candidate_id, argmax(&expected));
         }
+    }
+
+    #[test]
+    fn sampled_prefix_decode_matches_owned_rows_without_copying_each_step() {
+        let _gpu = gpu_test_lock();
+        if metal::Device::system_default().is_none() {
+            assert!(
+                std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+                "sampled prefix decode requires Metal"
+            );
+            eprintln!("[METAL_TEST_SKIP] context=prefix_decode reason=no_device");
+            return;
+        }
+        let (cfg, weights) = varied_fixture();
+        let prompt = [1, 2, 3, 4, 5];
+        let run = |penalty, force_owned, late_mask, fault: Option<&'static str>| {
+            let mut state = state_restored_to(&weights, &cfg, &prompt[..3]);
+            state.path_proof_enabled = true;
+            let mut config = sampled_block_topk();
+            config.temperature = 0.7;
+            config.top_k = 50;
+            config.top_p = 0.9;
+            config.repetition_penalty = penalty;
+            let mut history = prompt.to_vec();
+            let mut s = QwenMetalSession::over_restored_state(
+                &mut state,
+                plan(history.clone(), 42),
+                3,
+                &config,
+                DENSE_ENV,
+            )
+            .unwrap();
+            if force_owned {
+                s.defer_dense = false;
+            }
+            s.prefill(&|| false).unwrap();
+            assert!(matches!(s.readback, Readback::Dense(DenseRow::Owned(_))));
+            s.state.reset_path_proof_counters();
+            let mut trace = Vec::new();
+            for step in 0..=5 {
+                let mask = |logits: &mut [f32]| {
+                    logits.fill(f32::NEG_INFINITY);
+                    logits[7] = 1.0;
+                    Ok(())
+                };
+                let mut select = |masked| {
+                    let mut req = request(&config, &history);
+                    if masked {
+                        req = req.with_grammar_mask(&mask);
+                    }
+                    let c = candidate(s.select(&req).unwrap());
+                    let meta = s
+                        .metadata(
+                            c.prediction,
+                            c.candidate_id,
+                            &MetadataRequest::with_top_logprobs(TINY_VOCAB),
+                        )
+                        .unwrap();
+                    assert_eq!(meta.top.len(), TINY_VOCAB);
+                    trace.push((
+                        c.candidate_id,
+                        s.rng_state,
+                        meta.final_logprob.to_bits(),
+                        meta.top
+                            .iter()
+                            .map(|t| (t.token_id, t.logprob.to_bits()))
+                            .collect::<Vec<_>>(),
+                    ));
+                    c
+                };
+                let first = select(false);
+                let mut chosen = first;
+                if step == 2 {
+                    chosen = select(late_mask);
+                    if late_mask {
+                        assert_eq!(chosen.candidate_id, 7);
+                        chosen = select(false);
+                        assert_eq!(chosen.candidate_id, 7, "mask must survive reselection");
+                    }
+                    assert!(!s.ledger.is_live(first.prediction));
+                }
+                assert!(s.ledger.is_live(chosen.prediction));
+                let shared = step > 0 && !force_owned && !(late_mask && step == 2);
+                assert_eq!(
+                    matches!(s.readback, Readback::Dense(DenseRow::Shared(None))),
+                    shared,
+                    "expected row ownership after step {step}"
+                );
+                let stats = s.state.logit_readback_path_proof_snapshot();
+                let copies = if force_owned {
+                    step
+                } else {
+                    u64::from(late_mask && step >= 2)
+                };
+                assert_eq!(
+                    (stats.decode_full_vocab, stats.decode_full_vocab_bytes),
+                    (copies, copies * (TINY_VOCAB * 4) as u64),
+                    "unexpected dense prefix copy at step {step}"
+                );
+                assert_eq!(stats.decode_compact_candidate, 0);
+                if step < 5 {
+                    history.push(chosen.candidate_id);
+                    let accepted = AcceptedToken::new(chosen.candidate_id, chosen.prediction);
+                    if step == 1 {
+                        assert!(s.decode(&accepted, &|| true).is_err());
+                        assert!(s.ledger.is_live(chosen.prediction));
+                        assert_eq!(s.state.session.position() + 1, history.len());
+                    }
+                    let stamp = s.decode(&accepted, &|| false).unwrap();
+                    assert_eq!(stamp.evaluated_len, history.len());
+                } else if let Some(site) = fault {
+                    let accepted = AcceptedToken::new(chosen.candidate_id, chosen.prediction);
+                    MetalQwen35State::expect_failed_decode(site, || s.decode(&accepted, &|| false));
+                    assert_eq!(s.state.session.position(), 0);
+                    assert!(!s.ledger.is_live(chosen.prediction));
+                    assert!(matches!(s.readback, Readback::Empty));
+                    assert!(s.select(&request(&config, &history)).is_err());
+                    assert!(
+                        s.metadata(
+                            chosen.prediction,
+                            chosen.candidate_id,
+                            &MetadataRequest::with_top_logprobs(TINY_VOCAB)
+                        )
+                        .is_err()
+                    );
+                    let after = s.state.logit_readback_path_proof_snapshot();
+                    assert_eq!(after.decode_full_vocab, copies);
+                }
+            }
+            if !force_owned && fault.is_none() {
+                // A refused refill must not expose the previous decode through a new prediction.
+                s.suffix_start = s.prompt_ids.len();
+                assert!(s.prefill(&|| false).is_err());
+                assert!(
+                    s.select(&request(&config, &history)).is_err(),
+                    "stale shared row"
+                );
+            }
+            trace
+        };
+        for penalty in [1.0, 1.1] {
+            for late_mask in [false, true] {
+                assert_eq!(
+                    run(penalty, false, late_mask, None),
+                    run(penalty, true, late_mask, None)
+                );
+            }
+        }
+
+        for site in ["decode.output", "decode.profile"] {
+            assert_eq!(
+                run(1.0, false, false, Some(site)),
+                run(1.0, true, false, Some(site))
+            );
+        }
+
+        let mut state = state_restored_to(&weights, &cfg, &prompt[..3]);
+        let row = state.forward_step_decode(prompt[3], 3).unwrap();
+        let mut direct = state_restored_to(&weights, &cfg, &prompt[..3]);
+        assert_eq!(
+            direct.forward_step_greedy_argmax(prompt[3], 3).unwrap(),
+            argmax(&row)
+        );
+        MetalQwen35State::expect_failed_decode("decode.output", || {
+            direct.forward_step_greedy_argmax(prompt[4], 4)
+        });
+        assert_eq!(direct.session.position(), 0);
     }
 
     #[test]
