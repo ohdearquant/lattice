@@ -108,7 +108,7 @@ fn tail_call(stmt: &Stmt) -> bool {
     };
     call.attrs.is_empty()
         && path_is(&call.func, &["run_on_metal_state"])
-        && call.args.len() == 10
+        && call.args.len() == 6
         && first.attrs.is_empty()
         && first.mutability.is_some()
         && path_is(&first.expr, &["state"])
@@ -314,12 +314,18 @@ fn one_function<'a>(file: &'a syn::File, name: &str) -> Result<&'a ItemFn, &'sta
     let [function] = functions.as_slice() else {
         return Err("required function changed");
     };
-    if function.sig.asyncness.is_some()
-        || function
-            .attrs
-            .iter()
-            .any(|attr| !attr.path().is_ident("doc") && !attr.path().is_ident("allow"))
+    let mut extra = function
+        .attrs
+        .iter()
+        .filter(|attr| !attr.path().is_ident("doc") && !attr.path().is_ident("allow"));
+    if name == "run_metal_model_dir"
+        && !extra
+            .next()
+            .is_some_and(|attr| metal_cfg(std::slice::from_ref(attr)))
     {
+        return Err("Metal loader gate changed");
+    }
+    if function.sig.asyncness.is_some() || extra.next().is_some() {
         return Err("function attributes changed");
     }
     Ok(function)
@@ -369,7 +375,7 @@ fn check(source: &str) -> Result<(), &'static str> {
     let model = one_function(&file, "run_metal_model_dir")?;
     let helper = one_function(&file, "run_on_metal_state")?;
     check_caller(q4, "from_q4_dir", 4)?;
-    check_caller(model, "new", 3)?;
+    check_caller(model, "from_staged_model", 2)?;
     if helper
         .block
         .stmts
@@ -436,27 +442,36 @@ fn reject(mutant: String, expected: &str) {
 #[test]
 fn both_metal_perplexity_callers_keep_a_live_guard() {
     assert_eq!(check(SOURCE), Ok(()));
-    // An adapter API can change without changing the guarded call chain.
-    let renamed = replace_once(
-        SOURCE,
-        "state.load_lora_adapter(",
-        "state.future_adapter_method(",
-    );
-    assert_eq!(check(&renamed), Ok(()));
+    let work = "    let report = match state.compute_perplexity(tokens, ppl_cfg) {";
+    let extra = replace_once(SOURCE, work, &format!("    state.future_method();\n{work}"));
+    assert_eq!(check(&extra), Ok(()));
 }
 
 #[test]
 fn eval_perplexity_contract_rejects_guard_and_call_chain_mutations() {
     let lock = "    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n";
     let cfg = "    #[cfg(all(target_os = \"macos\", feature = \"metal-gpu\"))]\n";
-    let tail = "    run_on_metal_state(\n        &mut state,";
+    let tail = "    run_on_metal_state(&mut state,";
     let work = "    let report = match state.compute_perplexity(tokens, ppl_cfg) {";
     assert_eq!(SOURCE.matches(lock).count(), 2);
     assert_eq!(SOURCE.matches(tail).count(), 2);
+    reject(
+        SOURCE.replacen(tail, &format!("{tail} extra,"), 1),
+        "guard does not enclose construction and helper",
+    );
     let first = SOURCE.replacen(lock, "", 1);
     let mut last = SOURCE.to_owned();
     let offset = last.rfind(lock).expect("last lock mutation anchor");
     last.replace_range(offset..offset + lock.len(), "");
+    let function = "fn run_metal_model_dir(";
+    let gated = format!("{}{function}", cfg.trim_start());
+    reject(
+        replace_once(SOURCE, &gated, function),
+        "Metal loader gate changed",
+    );
+    let staged = "MetalQwen35State::from_staged_model(";
+    let old = replace_once(SOURCE, staged, "MetalQwen35State::new(");
+    reject(old, "guard or state construction changed");
     reject(first.clone(), "guard or state construction changed");
     reject(last, "guard or state construction changed");
     let late = first.replacen(tail, &format!("{cfg}{lock}{tail}"), 1);
@@ -476,13 +491,12 @@ fn eval_perplexity_contract_rejects_guard_and_call_chain_mutations() {
     reject(
         SOURCE.replacen(
             tail,
-            "    let _saved = run_on_metal_state;\n    run_on_metal_state(\n        &mut state,",
+            "    let _saved = run_on_metal_state;\n    run_on_metal_state(&mut state,",
             1,
         ),
         "unreviewed helper or guard use",
     );
-    let extra =
-        format!("{SOURCE}\nfn extra() {{ let _ = run_on_metal_state(a,b,c,d,e,f,g,h,i,j); }}\n");
+    let extra = format!("{SOURCE}\nfn extra() {{ let _ = run_on_metal_state(a,b,c,d,e,f); }}\n");
     reject(extra, "unreviewed helper or guard use");
     let extra_perplexity = format!(
         "{SOURCE}\nfn extra(state: &mut u8) {{ let _ = state.compute_perplexity(1, 2); }}\n"
@@ -548,7 +562,7 @@ fn rejects_unguarded_full_precision_constructor_reference() {
     let no_guard = "    let label = \"Metal BF16 safetensors\";\n";
     let mutant = replace_once(SOURCE, early_guard, no_guard);
     let state_time = "    let t_state = Instant::now();";
-    let unguarded = "    let _other = MetalQwen35State::new(model.weights(), model.config(), max_cache_len);\n    #[cfg(all(target_os = \"macos\", feature = \"metal-gpu\"))]\n    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n\n";
+    let unguarded = "    let _other = MetalQwen35State::from_staged_model(&mut checkpoint, max_cache_len);\n    #[cfg(all(target_os = \"macos\", feature = \"metal-gpu\"))]\n    let _gpu_lock = lattice_inference::measurement::gpu_test_lock();\n\n";
     let mutant = replace_once(&mutant, state_time, &format!("{unguarded}{state_time}"));
     reject(mutant, "unreviewed constructor reference");
 }

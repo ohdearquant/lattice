@@ -2746,6 +2746,154 @@ mod read_window_tests {
             );
         }
     }
+
+    #[test]
+    fn indexed_window_uses_the_checked_file_and_keeps_small_tensors_mapped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let index = dir.join("model.safetensors.index.json");
+        let first = dir.join("a.safetensors");
+        let words = half_bits_fixture(WORDS + 7, 3, 0x7f80);
+        let mut raw = (-1.25f32).to_le_bytes().to_vec();
+        raw.extend(le_bytes_of_u16(&words));
+        let header = serde_json::json!({
+            "norm":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},
+            "a":{"dtype":"BF16","shape":[words.len()],"data_offsets":[4,raw.len()]},
+        });
+        write_raw_safetensors(&first, &header.to_string(), &raw);
+        fs::write(&index,r#"{"weight_map":{"a":"a.safetensors","missing":"a.safetensors","norm":"a.safetensors"}}"#).unwrap();
+        let mut plain = ShardedSafetensors::open_index(&index).unwrap();
+        let mut owned = ShardedSafetensors::open_index(&index).unwrap();
+        let expected = plain.get_bf16_bits_owned("a").unwrap().unwrap();
+        assert!(expected.0 == words, "mapped baseline changed");
+        assert!(
+            plain.shards["a.safetensors"].tensors["a"]
+                .validated
+                .get()
+                .is_some()
+        );
+        let enabled = owned
+            .check_bf16_window(|src| {
+                assert_eq!(src.tensor_shape("a")?, Some(vec![words.len()]));
+                fs::rename(&first, dir.join("original.safetensors")).unwrap();
+                write_raw_tensor(&first, "a", "BF16", &[1], &[0, 0]);
+                Ok(src.tensor_dtype("a")?.as_deref() == Some("BF16"))
+            })
+            .unwrap();
+        assert!(enabled && owned.window.is_some());
+        for _ in 0..2 {
+            let got = owned.get_bf16_bits_owned("a").unwrap().unwrap();
+            assert!(
+                got == expected,
+                "windowed words or shape differ from mapping"
+            );
+            assert_eq!(owned.get_bf16_bits_owned("norm").unwrap(), None);
+            assert_eq!(
+                owned.get_f32_tensor_owned("norm").unwrap(),
+                (vec![-1.25], vec![1])
+            );
+        }
+        let file = &owned.shards["a.safetensors"];
+        assert!(
+            file.tensors["a"].validated.get().is_none(),
+            "mapped BF16 payload"
+        );
+        assert!(!converted_is_cached(file, "a"));
+        assert_eq!(owned.tensor_dtype("missing").unwrap(), None);
+        for name in ["missing", "not_in_index"] {
+            assert!(
+                matches!(owned.get_bf16_bits_owned(name), Err(InferenceError::MissingTensor(n)) if n == name)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_window_skips_multiple_shards_reports_and_unselected_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let index = dir.join("model.safetensors.index.json");
+        write_raw_tensor(&dir.join("a.safetensors"), "a", "BF16", &[1], &[0, 0x3f]);
+        fs::write(&index, r#"{"weight_map":{"a":"a.safetensors"}}"#).unwrap();
+        let open = || ShardedSafetensors::open_index(&index).unwrap();
+        let mut full = ShardedSafetensors::open_index_with_full_report(&index).unwrap();
+        let mut fallback = open();
+        assert!(
+            !fallback
+                .check_bf16_window(|src| Ok(src.tensor_dtype("a")?.as_deref() == Some("F32")))
+                .unwrap()
+        );
+        assert!(fallback.window.is_none());
+        let mut pinned = open();
+        pinned.tensor_dtype("a").unwrap();
+        fs::write(
+            &index,
+            r#"{"weight_map":{"a":"a.safetensors","unused":"absent.safetensors"}}"#,
+        )
+        .unwrap();
+        let mut multi = open();
+        for src in [&mut full, &mut pinned, &mut multi] {
+            assert!(
+                src.check_bf16_window(|s| Ok(s.tensor_dtype("a")?.as_deref() == Some("BF16")))
+                    .unwrap()
+            );
+            assert!(src.window.is_none());
+            assert_eq!(src.shards.len(), 1);
+            assert_eq!(src.get_bf16_bits_owned("a").unwrap().unwrap().0, [0x3f00]);
+            assert!(
+                src.shards["a.safetensors"].tensors["a"]
+                    .validated
+                    .get()
+                    .is_some()
+            );
+        }
+        assert_eq!(full.full_report().unwrap().shards.len(), 1);
+        assert!(multi.tensor_dtype("unused").is_err());
+    }
+
+    #[test]
+    fn indexed_window_rejects_nonfinite_values_at_the_tensor_offset() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let index = dir.join("model.safetensors.index.json");
+        fs::write(&index, r#"{"weight_map":{"bad":"bad.safetensors"}}"#).unwrap();
+        for first in [WORDS - 1, WORDS, WORDS + 1, WORDS + 6] {
+            let mut bits = vec![0x3f80; WORDS + 7];
+            bits[WORDS + 6] = 0xff80;
+            bits[first] = 0x7fc1;
+            write_raw_tensor(
+                &dir.join("bad.safetensors"),
+                "bad",
+                "BF16",
+                &[bits.len()],
+                &le_bytes_of_u16(&bits),
+            );
+            let mut owned = ShardedSafetensors::open_index(&index).unwrap();
+            assert!(
+                owned
+                    .check_bf16_window(
+                        |src| Ok(src.tensor_dtype("bad")?.as_deref() == Some("BF16"))
+                    )
+                    .unwrap()
+            );
+            let mut plain = ShardedSafetensors::open_index(&index).unwrap();
+            let expected = plain.get_bf16_bits_owned("bad").unwrap_err().to_string();
+            for _ in 0..2 {
+                let err = owned.get_bf16_bits_owned("bad").unwrap_err();
+                assert_eq!(err.to_string(), expected);
+                let InferenceError::InvalidSafetensors(msg) = err else {
+                    panic!("{err}")
+                };
+                assert!(
+                    msg.contains(&format!("element index {first} of {}", bits.len())),
+                    "{msg}"
+                );
+                assert!(
+                    msg.contains("tensor bad (BF16)") && msg.contains("bad.safetensors"),
+                    "{msg}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

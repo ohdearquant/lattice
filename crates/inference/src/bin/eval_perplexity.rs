@@ -7,14 +7,10 @@
 //!   checkpoint via [`Qwen35Model::from_safetensors`] (the baseline shipped in
 //!   step 4a).
 //! - `--metal-model-dir <PATH>`: Metal GPU forward path on a BF16/F16/F32
-//!   safetensors checkpoint (same directory layout as `--model-dir`), via
-//!   [`MetalQwen35State::new`] on weights loaded through
-//!   [`Qwen35Model::from_safetensors`]. This is the full-precision
-//!   configuration actually served over Metal — the CPU path above
-//!   approximates it but does not exercise the Metal kernels (f16
-//!   accumulation, kernel-specific rounding) that drift can hide in.
-//!   Carries its own tokenizer from the checkpoint directory, same as
-//!   `--model-dir`; does not take `--tokenizer-dir`.
+//!   safetensors checkpoint. Like `chat_metal`, this reads the directory's own
+//!   tokenizer and stages one layer at a time. The checkpoint dtype describes
+//!   the input files. Metal packs the projections at upload (Q8 for the
+//!   default 0.8B configuration).
 //! - `--q4-dir <PATH>`: Metal Q4 forward path via
 //!   [`MetalQwen35State::from_q4_dir`] on a directory produced by
 //!   `bin/quantize_q4` (unrotated 4-bit weights).
@@ -40,7 +36,7 @@
 //!   --corpus-file wiki.test.raw \
 //!   --window 512 --stride 256
 //!
-//! # Metal BF16 safetensors (full-precision Metal serving path)
+//! # Metal safetensors (BF16, F16 or F32 input)
 //! cargo run --release --features f16,metal-gpu --bin eval_perplexity -- \
 //!   --metal-model-dir ~/.lattice/models/qwen3.5-0.8b \
 //!   --corpus-file wiki.test.raw \
@@ -65,10 +61,8 @@
 //!   + `tokenizer.json`. Loaded via [`Qwen35Model::from_safetensors`].
 //! - `--metal-model-dir <PATH>`: Metal BF16/F16/F32 mode. Same directory
 //!   layout as `--model-dir` (`config.json` + safetensors + `tokenizer.json`).
-//!   Loaded via [`Qwen35Model::from_safetensors`], then its weights and config
-//!   are handed to [`MetalQwen35State::new`]. Requires the `metal-gpu` feature
-//!   on macOS to actually run; without it, state construction fails at
-//!   runtime with a capability error, same as the other Metal modes.
+//!   Requires macOS with `metal-gpu`. Other builds report a capability error
+//!   before loading the checkpoint.
 //! - `--q4-dir <PATH>`: Metal Q4 mode. Directory with `.q4` / `.f16` /
 //!   `config.json` / `quantize_index.json` produced by `bin/quantize_q4`.
 //! - `--quarot-q4-dir <PATH>`: Metal Q4 mode on a `bin/quantize_quarot`
@@ -91,12 +85,10 @@
 //! - `--delta-threshold <F64>`: dual-Q4 mode only. Finite PPL delta threshold for
 //!   the ADR-044 acceptance gate. Default `0.5`. Exit code `1` if the
 //!   measured `quarot - unrotated` delta meets or exceeds this value.
-//! - `--random-lora-rank <N>`: Load a random rank-N LoRA adapter with one
-//!   of `--metal-model-dir`, `--q4-dir`, or `--quarot-q4-dir`. Dual-Q4
-//!   acceptance records base-model perplexities and excludes adapters.
-//! - `--quarot-seed <N>`: u64 seed for QuaRot counter-rotation and random
-//!   A/B matrix generation. Passed as `Some(seed)` to `load_lora_adapter`.
-//! - `--lora-scale <F>`: LoRA scale factor. Default `1.0`.
+//! - `--random-lora-rank <N>` is rejected before loading the corpus or model.
+//!   Scoring every position requires the base model without an adapter.
+//! - `--quarot-seed <N>` and `--lora-scale <F>` still accept numeric values
+//!   for compatibility. Neither changes base-model scoring.
 //! - `-h, --help`: print usage.
 //!
 //! Exit codes:
@@ -116,7 +108,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use lattice_inference::error::InferenceError;
-use lattice_inference::forward::metal_qwen35::{LoraLayerData, MetalQwen35State};
+use lattice_inference::forward::metal_qwen35::MetalQwen35State;
 use lattice_inference::model::qwen35::{PerplexityConfig, PerplexityReport, Qwen35Model};
 use lattice_inference::model::qwen35_config::Qwen35Config;
 use lattice_inference::quant::quarot::convert::record_ppl_gate_result;
@@ -161,9 +153,6 @@ struct ParsedArgs {
     max_tokens: Option<usize>,
     resolved_max_cache_len: usize,
     delta_threshold: Option<f64>,
-    random_lora_rank: Option<usize>,
-    quarot_seed: Option<u64>,
-    lora_scale: Option<f32>,
     emit_json: bool,
     json_label: Option<String>,
 }
@@ -185,9 +174,7 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
     let mut max_tokens: Option<usize> = None;
     let mut max_cache_len: Option<usize> = None;
     let mut delta_threshold: Option<f64> = None;
-    let mut random_lora_rank: Option<usize> = None;
-    let mut quarot_seed: Option<u64> = None;
-    let mut lora_scale: Option<f32> = None;
+    let mut adapter_requested = false;
     let mut emit_json: bool = false;
     let mut json_label: Option<String> = None;
 
@@ -292,30 +279,25 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
                 let Some(v) = args.get(i) else {
                     return Err("--random-lora-rank requires an argument".to_string());
                 };
-                random_lora_rank = Some(match v.parse::<usize>() {
-                    Ok(n) => n,
-                    Err(e) => return Err(format!("--random-lora-rank: invalid usize: {e}")),
-                });
+                v.parse::<usize>()
+                    .map_err(|e| format!("--random-lora-rank: invalid usize: {e}"))?;
+                adapter_requested = true;
             }
             "--quarot-seed" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return Err("--quarot-seed requires an argument".to_string());
                 };
-                quarot_seed = Some(match v.parse::<u64>() {
-                    Ok(n) => n,
-                    Err(e) => return Err(format!("--quarot-seed: invalid u64: {e}")),
-                });
+                v.parse::<u64>()
+                    .map_err(|e| format!("--quarot-seed: invalid u64: {e}"))?;
             }
             "--lora-scale" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return Err("--lora-scale requires an argument".to_string());
                 };
-                lora_scale = Some(match v.parse::<f32>() {
-                    Ok(n) => n,
-                    Err(e) => return Err(format!("--lora-scale: invalid f32: {e}")),
-                });
+                v.parse::<f32>()
+                    .map_err(|e| format!("--lora-scale: invalid f32: {e}"))?;
             }
             "--json" => {
                 emit_json = true;
@@ -337,16 +319,8 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
         return Err("--corpus-file is required".to_string());
     };
 
-    // ------------------------------------------------------------------
-    // Mode mutual-exclusion / requirement rules. `metal_paths_used` covers
-    // the two Q4 modes (they share the "requires --tokenizer-dir" rule,
-    // since neither `quantize_q4` nor `quantize_quarot` output ships a
-    // tokenizer); `metal_model_used` is the new BF16-on-Metal mode, which
-    // carries its own tokenizer like `--model-dir` and so is deliberately
-    // NOT part of `metal_paths_used`. `any_metal_used` is every mode that
-    // constructs a `MetalQwen35State` and therefore shares the Metal
-    // KV-cache-size rule and the `--random-lora-rank` requirement.
-    // ------------------------------------------------------------------
+    // Q4 directories share an external tokenizer. The Metal safetensors
+    // directory carries its own. All three share the KV window and LoRA rules.
     let metal_paths_used = q4_dir.is_some() || quarot_q4_dir.is_some();
     let metal_model_used = metal_model_dir.is_some();
     let any_metal_used = metal_paths_used || metal_model_used;
@@ -375,15 +349,15 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
             "--tokenizer-dir is required when using --q4-dir or --quarot-q4-dir".to_string(),
         );
     }
-    if random_lora_rank.is_some() && q4_dir.is_some() && quarot_q4_dir.is_some() {
+    if adapter_requested && q4_dir.is_some() && quarot_q4_dir.is_some() {
         return Err(
-            "--random-lora-rank cannot be used for dual-Q4 acceptance. Test one model at a time."
+            "--random-lora-rank cannot be used for dual-Q4 acceptance. Omit the adapter."
                 .to_string(),
         );
     }
-    if random_lora_rank.is_some() && !any_metal_used {
+    if adapter_requested && !any_metal_used {
         return Err(
-            "--random-lora-rank requires --metal-model-dir, --q4-dir, or --quarot-q4-dir (Metal mode only)"
+            "--random-lora-rank is unsupported for CPU scoring. It also cannot be used with --metal-model-dir."
                 .to_string(),
         );
     }
@@ -401,6 +375,10 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
         ));
     }
 
+    if adapter_requested {
+        return Err("--random-lora-rank is unsupported for Metal perplexity scoring. Remove it to score the base model.".to_string());
+    }
+
     Ok(ArgsOutcome::Args(Box::new(ParsedArgs {
         model_dir,
         metal_model_dir,
@@ -412,9 +390,6 @@ fn parse_args(args: &[String]) -> Result<ArgsOutcome, String> {
         max_tokens,
         resolved_max_cache_len,
         delta_threshold,
-        random_lora_rank,
-        quarot_seed,
-        lora_scale,
         emit_json,
         json_label,
     })))
@@ -434,9 +409,6 @@ fn main() -> ExitCode {
         max_tokens,
         resolved_max_cache_len,
         delta_threshold,
-        random_lora_rank,
-        quarot_seed,
-        lora_scale,
         emit_json,
         json_label,
     } = match parse_args(&args) {
@@ -528,9 +500,17 @@ fn main() -> ExitCode {
 
     // -----------------------------------------------------------------------
     // Mode 2: Metal GPU forward path on a BF16/F16/F32 safetensors checkpoint
-    // (the full-precision configuration served over Metal).
     // -----------------------------------------------------------------------
     if let Some(metal_model_dir) = metal_model_dir {
+        #[cfg(not(all(target_os = "macos", feature = "metal-gpu")))]
+        {
+            eprintln!(
+                "ERROR: failed to construct Metal state from {}: Metal GPU not available (requires macOS + metal-gpu feature)",
+                metal_model_dir.display()
+            );
+            return ExitCode::FAILURE;
+        }
+        #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
         return match run_metal_model_dir(
             &metal_model_dir,
             resolved_max_cache_len,
@@ -538,9 +518,6 @@ fn main() -> ExitCode {
             &corpus_text,
             &corpus_file,
             &cfg,
-            random_lora_rank,
-            quarot_seed,
-            lora_scale.unwrap_or(1.0),
             emit_json,
             json_label.as_deref().or(Some("metal-bf16")),
         ) {
@@ -582,9 +559,6 @@ fn main() -> ExitCode {
             &tokens,
             &cfg,
             "unrotated Q4",
-            random_lora_rank,
-            quarot_seed,
-            lora_scale.unwrap_or(1.0),
             emit_json,
             json_label.as_deref().or(Some("q4")),
         ) {
@@ -608,9 +582,6 @@ fn main() -> ExitCode {
             &tokens,
             &cfg,
             "QuaRot Q4",
-            random_lora_rank,
-            quarot_seed,
-            lora_scale.unwrap_or(1.0),
             emit_json,
             json_label.as_deref().or(Some("quarot")),
         ) {
@@ -716,9 +687,6 @@ fn run_metal_q4(
     tokens: &[u32],
     ppl_cfg: &PerplexityConfig,
     label: &str,
-    random_lora_rank: Option<usize>,
-    quarot_seed: Option<u64>,
-    lora_scale: f32,
     emit_json: bool,
     json_label: Option<&str>,
 ) -> Result<PerplexityReport, ExitCode> {
@@ -742,31 +710,12 @@ fn run_metal_q4(
         };
     eprintln!("[{label}] loaded in {}ms", t_load.elapsed().as_millis());
 
-    run_on_metal_state(
-        &mut state,
-        cfg_loaded,
-        tokens,
-        ppl_cfg,
-        label,
-        random_lora_rank,
-        quarot_seed,
-        lora_scale,
-        emit_json,
-        json_label,
-    )
+    run_on_metal_state(&mut state, tokens, ppl_cfg, label, emit_json, json_label)
 }
 
-/// Load a BF16/F16/F32 safetensors checkpoint (the same directory layout
-/// `--model-dir` reads) and run it through the Metal GPU forward path
-/// instead of the CPU path. Reuses [`Qwen35Model::from_safetensors`] for
-/// loading (weights, config, and tokenizer all come from there — this mode
-/// carries its own tokenizer exactly like `--model-dir`, unlike the Q4
-/// modes) and [`run_on_metal_state`] for the LoRA-attach + perplexity +
-/// report sequence, which is identical to the Q4 modes because
-/// `MetalQwen35State::compute_perplexity` is loading-path-agnostic — it
-/// drives the same shared `run_strided_perplexity` window walk regardless
-/// of whether the state came from `new` or `from_q4_dir`.
+/// Upload without retaining a second model for CPU inference.
 #[allow(clippy::too_many_arguments)]
+#[cfg(all(target_os = "macos", feature = "metal-gpu"))]
 fn run_metal_model_dir(
     metal_model_dir: &std::path::Path,
     max_cache_len: usize,
@@ -774,9 +723,6 @@ fn run_metal_model_dir(
     corpus_text: &str,
     corpus_file: &std::path::Path,
     ppl_cfg: &PerplexityConfig,
-    random_lora_rank: Option<usize>,
-    quarot_seed: Option<u64>,
-    lora_scale: f32,
     emit_json: bool,
     json_label: Option<&str>,
 ) -> Result<PerplexityReport, ExitCode> {
@@ -785,20 +731,18 @@ fn run_metal_model_dir(
     #[cfg(all(target_os = "macos", feature = "metal-gpu"))]
     let _gpu_lock = lattice_inference::measurement::gpu_test_lock();
 
-    let t_load = Instant::now();
-    let model = match Qwen35Model::from_safetensors(metal_model_dir) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("ERROR: failed to load model: {e}");
-            return Err(ExitCode::FAILURE);
-        }
+    let load_error = |e: InferenceError| {
+        eprintln!("ERROR: failed to load model: {e}");
+        ExitCode::FAILURE
     };
-    eprintln!("Model loaded in {}ms", t_load.elapsed().as_millis());
-
-    let tokens = tokenize_with(model.tokenizer(), corpus_text, max_tokens, corpus_file)?;
+    let tokenizer = BpeTokenizer::from_tokenizer_json(&metal_model_dir.join("tokenizer.json"))
+        .map_err(load_error)?;
+    let tokens = tokenize_with(&tokenizer, corpus_text, max_tokens, corpus_file)?;
+    drop(tokenizer);
 
     let t_state = Instant::now();
-    let mut state = match MetalQwen35State::new(model.weights(), model.config(), max_cache_len) {
+    let mut checkpoint = Qwen35Model::stage_for_metal(metal_model_dir, None).map_err(load_error)?;
+    let mut state = match MetalQwen35State::from_staged_model(&mut checkpoint, max_cache_len) {
         Ok(s) => s,
         Err(e) => {
             eprintln!(
@@ -808,57 +752,23 @@ fn run_metal_model_dir(
             return Err(ExitCode::FAILURE);
         }
     };
+    drop(checkpoint);
     eprintln!(
         "[{label}] Metal state constructed in {}ms",
         t_state.elapsed().as_millis()
     );
 
-    run_on_metal_state(
-        &mut state,
-        model.config(),
-        &tokens,
-        ppl_cfg,
-        label,
-        random_lora_rank,
-        quarot_seed,
-        lora_scale,
-        emit_json,
-        json_label,
-    )
+    run_on_metal_state(&mut state, &tokens, ppl_cfg, label, emit_json, json_label)
 }
 
-/// Shared tail for every Metal mode once a [`MetalQwen35State`] has been
-/// constructed (regardless of whether it came from `from_q4_dir` or `new`):
-/// optionally attach a random synthetic LoRA adapter, then run and report
-/// perplexity via the state's own `compute_perplexity`.
-#[allow(clippy::too_many_arguments)]
 fn run_on_metal_state(
     state: &mut MetalQwen35State,
-    cfg_loaded: &Qwen35Config,
     tokens: &[u32],
     ppl_cfg: &PerplexityConfig,
     label: &str,
-    random_lora_rank: Option<usize>,
-    quarot_seed: Option<u64>,
-    lora_scale: f32,
     emit_json: bool,
     json_label: Option<&str>,
 ) -> Result<PerplexityReport, ExitCode> {
-    if let Some(rank) = random_lora_rank {
-        let layers = generate_random_lora_layers(cfg_loaded, rank, quarot_seed.unwrap_or(0));
-        let module_count = layers.len();
-        match state.load_lora_adapter(layers, lora_scale, quarot_seed) {
-            Ok(()) => {}
-            Err(e) => {
-                eprintln!("ERROR ({label}): failed to load random LoRA adapter: {e}");
-                return Err(ExitCode::FAILURE);
-            }
-        }
-        eprintln!(
-            "[{label}] loaded random LoRA adapter: rank={rank}, modules={module_count}, quarot_seed={quarot_seed:?}"
-        );
-    }
-
     let t_ppl = Instant::now();
     let report = match state.compute_perplexity(tokens, ppl_cfg) {
         Ok(r) => r,
@@ -897,61 +807,6 @@ fn print_report(label: &str, report: &PerplexityReport, secs: f64) {
     println!("Wall time:          {secs:.2}s ({toks_per_sec:.1} tok/s)");
 }
 
-fn generate_random_lora_layers(cfg: &Qwen35Config, rank: usize, seed: u64) -> Vec<LoraLayerData> {
-    let hidden = cfg.hidden_size;
-    let inter = cfg.intermediate_size;
-    let mut layers = Vec::new();
-    let mut rng_state = seed;
-
-    let mut next_f32 = || -> f32 {
-        rng_state = rng_state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((rng_state >> 11) as u32 as f32 / u32::MAX as f32) - 0.5
-    };
-
-    for layer_idx in 0..cfg.num_hidden_layers {
-        let is_full = cfg.is_full_attention(layer_idx);
-
-        let attn_modules: Vec<(&str, usize, usize)> = if is_full {
-            vec![
-                ("q_proj", hidden, 2 * cfg.full_q_dim()),
-                ("k_proj", hidden, cfg.full_kv_dim()),
-                ("v_proj", hidden, cfg.full_kv_dim()),
-                ("o_proj", cfg.full_q_dim(), hidden),
-            ]
-        } else {
-            vec![
-                ("in_proj_qkv", hidden, cfg.linear_qkv_dim()),
-                ("in_proj_z", hidden, cfg.linear_output_dim()),
-                ("out_proj", cfg.linear_output_dim(), hidden),
-            ]
-        };
-
-        let mlp_modules: Vec<(&str, usize, usize)> = vec![
-            ("gate_proj", hidden, inter),
-            ("up_proj", hidden, inter),
-            ("down_proj", inter, hidden),
-        ];
-
-        for (module, d_in, d_out) in attn_modules.into_iter().chain(mlp_modules.into_iter()) {
-            let a: Vec<f32> = (0..rank * d_in).map(|_| next_f32() * 0.02).collect();
-            let b: Vec<f32> = (0..d_out * rank).map(|_| next_f32() * 0.02).collect();
-            layers.push(LoraLayerData {
-                layer_idx,
-                module: module.to_string(),
-                a,
-                b,
-                rank,
-                d_in,
-                d_out,
-            });
-        }
-    }
-
-    layers
-}
-
 fn usage(msg: &str) -> ExitCode {
     eprintln!("ERROR: {msg}\n");
     eprintln!("{USAGE}");
@@ -967,7 +822,7 @@ text corpus (ADR-044 step 4). Four measurement modes:
   CPU safetensors (step 4a):
     --model-dir <PATH>     Directory with config.json + safetensors + tokenizer.json.
 
-  Metal BF16 safetensors (full-precision Metal serving path):
+  Metal safetensors (BF16, F16 or F32 input):
     --metal-model-dir <PATH>
                            Same directory layout as --model-dir. Carries its
                            own tokenizer; does not take --tokenizer-dir.
@@ -999,15 +854,10 @@ options:
                            Default max(window, 4096).
   --delta-threshold <F64>  Dual-Q4 mode only. Finite PPL delta threshold.
                            Default 0.5. Exit 1 if measured delta >= threshold.
-  --random-lora-rank <N>   Load a random rank-N LoRA adapter across all supported
-                           modules and layers. Use one of --metal-model-dir,
-                           --q4-dir, or --quarot-q4-dir. Dual-Q4 acceptance
-                           evaluates base models and excludes adapters.
-  --quarot-seed <N>        u64 seed passed as quarot_seed to load_lora_adapter.
-                           Also seeds the random A/B matrix generation. Default:
-                           omitted (None passed to load_lora_adapter, seed 0 for
-                           matrix generation).
-  --lora-scale <F>         LoRA scale factor (alpha/rank). Default 1.0.
+  --random-lora-rank <N>   Unsupported. Perplexity scoring requires a base model
+                           without an adapter.
+  --quarot-seed <N>        Accepted for compatibility. No effect on scoring.
+  --lora-scale <F>         Accepted for compatibility. No effect on scoring.
   --json                   Emit a structured @@lattice line to stdout for each target
                            evaluated (machine-readable output for the macOS app).
   --label <STRING>         Label to use in the --json event (overrides per-target default).
@@ -1145,18 +995,13 @@ mod tests {
     fn random_adapter_cannot_record_a_dual_q4_promotion() {
         let mut args = vec!["--corpus-file", "c", "--tokenizer-dir", "t"];
         args.extend(["--q4-dir", "u", "--quarot-q4-dir", "r"]);
-        assert!(expect_args(&args).random_lora_rank.is_none());
+        expect_args(&args);
         args.extend(["--random-lora-rank", "8"]);
         let err = expect_err(&args);
         assert!(
             err.contains("--random-lora-rank") && err.contains("dual-Q4"),
             "{err}"
         );
-        for model in ["--q4-dir", "--quarot-q4-dir"] {
-            args.truncate(4);
-            args.extend([model, "m", "--random-lora-rank", "8"]);
-            assert_eq!(expect_args(&args).random_lora_rank, Some(8));
-        }
     }
 
     #[test]
@@ -1216,19 +1061,51 @@ mod tests {
     }
 
     #[test]
-    fn metal_model_dir_accepts_random_lora_rank() {
-        // --random-lora-rank requires "Metal mode"; --metal-model-dir builds
-        // a MetalQwen35State exactly like the Q4 modes do, via the same
-        // load_lora_adapter API, so it must count as Metal mode too.
-        let p = expect_args(&[
-            "--metal-model-dir",
-            "/tmp/m",
-            "--corpus-file",
-            "/tmp/c.txt",
+    fn random_adapter_rejected_before_scoring_each_metal_source() {
+        for model in ["--metal-model-dir", "--q4-dir", "--quarot-q4-dir"] {
+            let mut args = vec![model, "m", "--corpus-file", "c"];
+            if model != "--metal-model-dir" {
+                args.extend(["--tokenizer-dir", "t"]);
+            }
+            expect_args(&args);
+            args.extend(["--random-lora-rank", "8"]);
+            let error = expect_err(&args);
+            assert!(
+                error.contains("--random-lora-rank is unsupported for Metal perplexity scoring"),
+                "{model}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_options_keep_numeric_checks_and_error_priority() {
+        let base = ["--metal-model-dir", "m", "--corpus-file", "c"];
+        let mut tuning = base.to_vec();
+        tuning.extend(["--quarot-seed", "123", "--lora-scale", "0.5"]);
+        expect_args(&tuning);
+        for (flag, ty) in [
+            ("--random-lora-rank", "usize"),
+            ("--quarot-seed", "u64"),
+            ("--lora-scale", "f32"),
+        ] {
+            let mut args = base.to_vec();
+            args.push(flag);
+            assert_eq!(expect_err(&args), format!("{flag} requires an argument"));
+            args.push("bad");
+            assert!(expect_err(&args).starts_with(&format!("{flag}: invalid {ty}:")));
+        }
+        let mut args = base.to_vec();
+        args.extend([
             "--random-lora-rank",
-            "8",
+            "0",
+            "--window",
+            "513",
+            "--max-cache-len",
+            "512",
         ]);
-        assert_eq!(p.random_lora_rank, Some(8));
+        assert!(expect_err(&args).starts_with("--max-cache-len"));
+        args.truncate(base.len() + 2);
+        assert!(expect_err(&args).starts_with("--random-lora-rank is unsupported"));
     }
 
     // -- pre-existing rules: still rejected, original message text --------

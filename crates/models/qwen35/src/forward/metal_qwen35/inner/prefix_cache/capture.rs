@@ -273,10 +273,18 @@ impl Snapshot {
     }
 }
 
-pub(in super::super) fn compatible(state: &MetalQwen35State) -> bool {
+fn compatible(state: &MetalQwen35State) -> bool {
+    // Capturing a restored suffix in one pass is validated only for Q4.
+    state.engine.quant_format == QuantFormat::Q4_0 && prefix_compatible(state)
+}
+
+pub(in super::super) fn prefix_compatible(state: &MetalQwen35State) -> bool {
     let s = &state.session;
     state.use_gdn_chunked
-        && state.engine.quant_format == QuantFormat::Q4_0
+        && matches!(
+            state.engine.quant_format,
+            QuantFormat::Q4_0 | QuantFormat::Q8_0
+        )
         && !state.engine.has_moe_layer
         && state.lora.is_none()
         && !s.mtp_active

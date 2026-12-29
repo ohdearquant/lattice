@@ -341,6 +341,30 @@ fn the_pieces_of_a_word_do_not_depend_on_the_text_before_it() {
 }
 
 #[test]
+fn a_tab_and_a_line_break_divide_words_as_a_space_does() {
+    // The published table puts a space in for each of the three. A unit holds its byte, the bit of a
+    // node with an entry, and from bit 10 the way to that entry, which is unit 1 here.
+    let mut units = [0_u32; 256];
+    for byte in [9, 10, 13] {
+        units[byte] = byte as u32 | 256 | (byte as u32 ^ 1) << 10;
+    }
+    units[1] = 1 << 31;
+    let bytes = write_small_model(|parts| {
+        parts.tokenizer.units = units.to_vec().leak();
+        parts.tokenizer.pool = " \0";
+    });
+    let encoder = Encoder::open(file(&bytes.unwrap())).unwrap();
+    // Recorded from version 0.22.2 of the `tokenizers` crate with these tables.
+    for (text, pieces) in [
+        ("a\tb\r\nab", &[8, 4, 6, 4, 7][..]),
+        ("\n\nab\t\n a\rb", &[4, 7, 8, 4, 6]),
+    ] {
+        let read = encoder.tokenize(Role::Passage, text).unwrap();
+        assert_eq!(read, [&[0, 4, 6, 9], pieces, &[2]].concat(), "{text:?}");
+    }
+}
+
+#[test]
 fn the_number_of_pieces_is_that_of_the_whole_text() {
     let encoder = small_encoder();
     let b = |count| "b".repeat(count);

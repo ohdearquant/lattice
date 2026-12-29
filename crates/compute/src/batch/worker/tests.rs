@@ -438,49 +438,48 @@ fn floats_per_page_ext() {
 // --- Overflow hardening tests (#460) ---
 
 #[test]
-fn batch_worker_try_new_overflow_floats_per_page_returns_invalid_input() {
+#[allow(deprecated)]
+fn worker_reserves_page_ids_without_allocating_kv_vectors() {
+    let cfg = test_kv_config();
+    let real = PagePool::try_new(cfg.max_pages, cfg.floats_per_page_pub()).unwrap();
+    assert_eq!(real.page_data(0).len(), 128);
+    let legacy = BatchWorker::new(BatchConfig::default(), cfg.clone(), 1, 1, None);
+    for worker in [test_worker(), legacy] {
+        assert_eq!(worker.kv_pool.payload_capacity(), 0);
+        assert_eq!(worker.kv_pool.free_count(), cfg.max_pages);
+        assert!(worker.kv_pool.page_data(0).is_empty());
+    }
+}
+
+fn assert_invalid_geometry(page_size: usize, max_pages: usize, num_layers: usize, head_dim: usize) {
     let config = BatchConfig {
         max_batch_size: 1,
         max_seq_len: 8,
         chunk_size: 1,
         prefill_reserve_pages: 0,
     };
-    let kv_pool_config = PagedKVCacheConfig {
-        page_size: 8,
-        max_pages: 1,
-        num_layers: usize::MAX / 16 + 2,
+    let kv = PagedKVCacheConfig {
+        page_size,
+        max_pages,
+        num_layers,
         num_kv_heads: 1,
-        head_dim: 1,
+        head_dim,
         eviction: EvictionPolicy::None,
     };
-    let r = BatchWorker::try_new(config, kv_pool_config, 1, 1, None);
-    assert!(
-        matches!(r, Err(InferenceError::InvalidInput(_))),
-        "expected InvalidInput on worker KV page overflow"
-    );
+    let result = BatchWorker::try_new(config, kv, 1, 1, None);
+    assert!(matches!(result, Err(InferenceError::InvalidInput(_))));
+}
+
+#[test]
+fn batch_worker_try_new_overflow_floats_per_page_returns_invalid_input() {
+    assert_invalid_geometry(8, 1, usize::MAX / 16 + 2, 1);
 }
 
 #[test]
 fn batch_worker_try_new_overflow_page_pool_capacity_returns_invalid_input() {
-    let config = BatchConfig {
-        max_batch_size: 1,
-        max_seq_len: 8,
-        chunk_size: 1,
-        prefill_reserve_pages: 0,
-    };
-    let kv_pool_config = PagedKVCacheConfig {
-        page_size: 1,
-        max_pages: usize::MAX,
-        num_layers: 1,
-        num_kv_heads: 1,
-        head_dim: 1,
-        eviction: EvictionPolicy::None,
-    };
-    let r = BatchWorker::try_new(config, kv_pool_config, 1, 1, None);
-    assert!(
-        matches!(r, Err(InferenceError::InvalidInput(_))),
-        "expected InvalidInput on worker PagePool capacity overflow"
-    );
+    assert_invalid_geometry(1, usize::MAX, 1, 1);
+    assert_invalid_geometry(1, 1, 1, isize::MAX as usize / 8 + 1);
+    assert_invalid_geometry(1, 1, 1, usize::MAX / 8 + 1);
 }
 
 #[test]
