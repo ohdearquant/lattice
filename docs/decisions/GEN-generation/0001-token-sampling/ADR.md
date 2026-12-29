@@ -167,7 +167,11 @@ if `LATTICE_COMPACT_TOPP_APPROX` is set too. For `top_k` 50 the second switch is
 whatever `top_p` is. A request with a grammar, with token log probabilities, or with a penalty and a history
 always reads the complete row.
 
-Violated when: a request without these switches chooses from a row the GPU has cut.
+The scores the GPU returns go through the later steps of D2. With `top_k` 1 the GPU returns one score. Its word
+is the token, and no random number is drawn, as in D5.
+
+Violated when: a request without these switches chooses from a row the GPU has cut, or the GPU's one score for
+`top_k` 1 moves the random state.
 
 ## Alternatives
 
@@ -242,6 +246,7 @@ Violated when: a request without these switches chooses from a row the GPU has c
 - D11 appendix 06
 - D12 test `crates/models/qwen35/src/forward/metal_qwen35/inner/tests/decode_attention.rs::sampling_route_block_helper_gate`
 - D12 test `crates/models/qwen35/src/forward/metal_qwen35/inner/tests/decode_attention.rs::sampling_route_plan_composes_block_first_then_legacy_fallback`
+- D12 test `crates/models/qwen35/src/forward/metal_qwen35/inner/min_p_compact_sampling_tests.rs::compact_top_one_preserves_rng`
 - D12 appendix 03
 
 ## Open
