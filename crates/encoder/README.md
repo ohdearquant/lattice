@@ -105,6 +105,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
 - `kernels.rs`: The arithmetic of the encoder.
 - `lanes.rs`: Four `f32` lanes, and all unsafe code of this crate.
 - `lib.rs`: The multilingual-e5-small sentence encoder on the CPU, with the standard library alone.
+- `strict.rs`: A blocking encoder for callers that compare vectors across requests.
 - `tests.rs`
 - `tokenizer.rs`: SentencePiece for multilingual-e5-small.
 - `write.rs`: Writing a model file.
@@ -123,8 +124,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area   | Files | Code | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ------ | ----- | ---- | ------- | ----- | ----- | ----------- | -------- |
-| `src/` | 8     | 1960 | 211     | 139   | 17    | 17          | 12       |
-| total  | 8     | 1960 | 211     | 139   | 17    | 17          | 12       |
+| `src/` | 9     | 2716 | 305     | 185   | 25    | 34          | 12       |
+| total  | 9     | 2716 | 305     | 185   | 25    | 34          | 12       |
 
 Other tracked files (the README excluded):
 
@@ -158,6 +159,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 - Depends on: no other crate in this workspace
 - Used by: no other crate in this workspace
+- Used in tests by: `lattice-model-bert`
 
 <!-- generated:dependencies:end -->
 
