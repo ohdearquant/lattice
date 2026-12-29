@@ -156,7 +156,7 @@ fn all_small_projections_round_trip_in_the_original_model_tree() {
     }
     // Digest of the 5,504 independently generated rank-two coefficients in layer/target order.
     assert_eq!(
-        format!("{:x}", digest.finalize()),
+        lattice_inference_core::hex_lower(&digest.finalize()),
         "f8a37a5f1c959c3f038c99d1a60660d475b8f446016747915f24457b8d37beb8"
     );
     let targets = serde_json::json!({"r":2,"lora_alpha":4,"target_modules":TARGETS});

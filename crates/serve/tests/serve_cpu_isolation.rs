@@ -1104,26 +1104,14 @@ fn checkpoint_manifest(root: &Path) -> (String, usize) {
         digest.update(size.to_le_bytes());
     }
     let output = digest.finalize();
-    (digest_hex(&output), file_count)
+    (lattice_inference_core::hex_lower(&output), file_count)
 }
 
 fn hash_file(path: &Path) -> String {
-    let mut file = fs::File::open(path).expect("open lattice binary");
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).expect("read lattice binary");
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
-    }
-    let output = digest.finalize();
-    digest_hex(&output)
-}
-
-fn digest_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let file = fs::File::open(path).expect("open lattice binary");
+    lattice_model_io::download::sha256_reader(file)
+        .expect("read lattice binary")
+        .1
 }
 
 struct WireResponse {

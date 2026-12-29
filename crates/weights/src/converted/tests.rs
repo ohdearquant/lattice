@@ -105,7 +105,7 @@ fn checkpoint(files: &[(&str, &[Tensor])]) -> TempDir {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lattice_inference_core::hex_lower(&Sha256::digest(bytes))
 }
 
 fn records(root: &Path) -> Vec<Value> {

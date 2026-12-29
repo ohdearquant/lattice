@@ -200,11 +200,11 @@ fn run_metal() -> Result<(), String> {
     if stop == "first" {
         let answer = serde_json::to_vec(&response.to_serde_json()).map_err(|e| e.to_string())?;
         println!(
-            "EVD_STOP stop=first route={route} wide={wide} compact={compact} first={:x} second={:x} request={:x} response={:x} questions={} input_tokens={}",
-            Sha256::digest(&bits[0]),
-            Sha256::digest(&bits[1]),
-            Sha256::digest(BODY.as_bytes()),
-            Sha256::digest(answer),
+            "EVD_STOP stop=first route={route} wide={wide} compact={compact} first={} second={} request={} response={} questions={} input_tokens={}",
+            lattice_inference_core::hex_lower(&Sha256::digest(&bits[0])),
+            lattice_inference_core::hex_lower(&Sha256::digest(&bits[1])),
+            lattice_inference_core::hex_lower(&Sha256::digest(BODY.as_bytes())),
+            lattice_inference_core::hex_lower(&Sha256::digest(answer)),
             response.answers.len(),
             response.input_tokens
         );
@@ -233,9 +233,9 @@ fn run_metal() -> Result<(), String> {
         "EVD_PHASE stop=full store={held} context={measured} wide={wide} compact={compact} cpu_ns={cpu_ns} metal_ns={metal_ns} return_ns={load_ns} route={route}"
     );
     println!(
-        "EVD_BITS first={:x} second={:x}",
-        Sha256::digest(a),
-        Sha256::digest(b)
+        "EVD_BITS first={} second={}",
+        lattice_inference_core::hex_lower(&Sha256::digest(a)),
+        lattice_inference_core::hex_lower(&Sha256::digest(b))
     );
     println!("EVD_LOAD mode=off load_ns={load_ns} weight_digest_ns=0");
     println!(
@@ -245,9 +245,9 @@ fn run_metal() -> Result<(), String> {
     println!("EVD_RECORD null");
     println!("EVD_ROWS null");
     println!(
-        "EVD_END request={:x} response={:x} repeats={} questions={} input_tokens={}",
-        Sha256::digest(BODY.as_bytes()),
-        Sha256::digest(answer),
+        "EVD_END request={} response={} repeats={} questions={} input_tokens={}",
+        lattice_inference_core::hex_lower(&Sha256::digest(BODY.as_bytes())),
+        lattice_inference_core::hex_lower(&Sha256::digest(answer)),
         warm.len(),
         response.answers.len(),
         response.input_tokens

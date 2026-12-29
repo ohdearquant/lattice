@@ -1024,27 +1024,34 @@ fn create_model_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn sha256_hex(path: &Path) -> Result<String, InferenceError> {
-    use sha2_11::{Digest, Sha256};
-    use std::io::Read;
+    Ok(sha256_reader(std::fs::File::open(path)?)?.1)
+}
 
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+/// Read through EOF once, returning the byte count and lowercase SHA-256.
+/// A caller that expects a fixed length can limit the reader to one extra byte.
+///
+/// # Errors
+/// Propagates read failures and rejects a byte count that would overflow.
+#[doc(hidden)]
+pub fn sha256_reader(mut input: impl std::io::Read) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Error, ErrorKind};
+    let mut hash = Sha256::new();
+    let mut count = 0_u64;
+    let mut block = [0; 64 * 1024];
     loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
+        let n = match input.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        count = count
+            .checked_add(n as u64)
+            .ok_or_else(|| Error::other("byte count overflow"))?;
+        hash.update(&block[..n]);
     }
-    let digest = hasher.finalize();
-    let bytes: &[u8] = digest.as_ref();
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
+    Ok((count, lattice_inference_core::hex_lower(&hash.finalize())))
 }
 
 #[cfg(all(test, feature = "download", not(target_arch = "wasm32")))]

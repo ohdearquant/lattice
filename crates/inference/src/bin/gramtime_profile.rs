@@ -120,7 +120,7 @@ fn load_profile_input(path: Option<&OsStr>, vocab_size: usize) -> Result<Profile
         .map_err(|error| format!("diagnostic tokenizer path: {error}"))?;
     let text = std::fs::read_to_string(&path)
         .map_err(|error| format!("diagnostic tokenizer {}: {error}", path.display()))?;
-    let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let sha256 = lattice_inference_core::hex_lower(&Sha256::digest(text.as_bytes()));
     let tokenizer = lattice_tokenizer::BpeTokenizer::from_tokenizer_json_str(&text)
         .map_err(|error| format!("diagnostic tokenizer {}: {error}", path.display()))?;
     let vocab = tokenizer

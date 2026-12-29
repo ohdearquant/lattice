@@ -41,8 +41,10 @@ impl Setup {
         let lines: String = names
             .iter()
             .map(|name| {
-                let digest = Sha256::digest(fs::read(self.dir.join(name)).unwrap());
-                format!("{digest:x}  {name}\n")
+                let digest = lattice_inference_core::hex_lower(&Sha256::digest(
+                    fs::read(self.dir.join(name)).unwrap(),
+                ));
+                format!("{digest}  {name}\n")
             })
             .collect();
         fs::write(&self.listing, lines).unwrap();

@@ -55,8 +55,14 @@ fn direct_and_streamed_weights_give_identical_files_routes_and_logit_bits() {
         assert_eq!(entry["name"], name.as_str());
         assert_eq!(entry["shape"], json!(spec.shape));
         assert_eq!(entry["numel"], spec.shape.iter().product::<usize>());
-        assert_eq!(entry["source_sha256"], format!("{:x}", Sha256::digest(raw)));
-        assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(
+            entry["source_sha256"],
+            lattice_inference_core::hex_lower(&Sha256::digest(raw))
+        );
+        assert_eq!(
+            entry["sha256"],
+            lattice_inference_core::hex_lower(&Sha256::digest(&bytes))
+        );
         let pack = packed(spec);
         assert_eq!(entry["quantized"], pack, "{name}");
         let (expected, actual) = if pack {

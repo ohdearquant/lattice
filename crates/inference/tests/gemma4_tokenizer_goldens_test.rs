@@ -138,9 +138,7 @@ fn load_expansion_goldens() -> ExpansionGoldens {
 
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    format!("{:x}", hasher.finalize())
+    lattice_inference_core::hex_lower(&Sha256::digest(data))
 }
 
 // ---------------------------------------------------------------------

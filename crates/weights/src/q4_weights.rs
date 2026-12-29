@@ -1525,25 +1525,19 @@ impl Q4PayloadStream {
 /// SHA-256 over windows of a file, for a converter that streams its source and its output.
 #[doc(hidden)]
 #[derive(Default)]
-pub struct Q4Digest(sha2_11::Sha256);
+pub struct Q4Digest(sha2::Sha256);
 
 impl Q4Digest {
     /// Append one window of the source or destination.
     pub fn update(&mut self, bytes: &[u8]) {
-        use sha2_11::Digest;
+        use sha2::Digest;
         self.0.update(bytes);
     }
 
     /// Complete the SHA-256 in lowercase hexadecimal.
     pub fn finish(self) -> String {
-        use sha2_11::Digest;
-        let digest = self.0.finalize();
-        let mut hex = String::with_capacity(digest.len() * 2);
-        for byte in digest.as_slice() {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        hex
+        use sha2::Digest;
+        lattice_inference_core::hex_lower(&self.0.finalize())
     }
 }
 

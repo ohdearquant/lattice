@@ -9,7 +9,6 @@
 //! wrong prefix is visible at once, and the SHA-256 of the weights.
 use lattice_compute::pool::BertPooling;
 use lattice_model_bert::BertModel;
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Instant;
 
@@ -141,11 +140,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("cosine question {language} document {other} {cosine:.4}");
         }
     }
-    let mut digest = Sha256::new();
-    std::io::copy(
-        &mut std::fs::File::open(Path::new(directory).join("model.safetensors"))?,
-        &mut digest,
-    )?;
-    println!("model.safetensors sha256 {:x}", digest.finalize());
+    let (_, digest) = lattice_model_io::download::sha256_reader(std::fs::File::open(
+        Path::new(directory).join("model.safetensors"),
+    )?)?;
+    println!("model.safetensors sha256 {digest}");
     Ok(())
 }

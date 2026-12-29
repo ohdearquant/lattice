@@ -39,6 +39,7 @@ mixture = ["lattice-fann/online-router", "lattice-inference?/mixture"]
 simulated-teacher = []
 
 [dependencies]
+lattice-inference-core.workspace = true
 lattice-arch = { workspace = true, optional = true }
 lattice-lora.workspace = true
 lattice-fann = { version = "0.22.0", path = "../fann" }

@@ -349,7 +349,10 @@ pub fn checkpoint_hashes(dir: &Path) -> Result<BTreeMap<String, String>, String>
             let path = dir.join(name);
             let bytes =
                 fs::read(&path).map_err(|error| format!("hash {}: {error}", path.display()))?;
-            Ok((name.to_string(), format!("{:x}", Sha256::digest(&bytes))))
+            Ok((
+                name.to_string(),
+                lattice_inference_core::hex_lower(&Sha256::digest(&bytes)),
+            ))
         })
         .collect()
 }

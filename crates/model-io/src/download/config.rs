@@ -210,7 +210,7 @@ fn verify_bytes(bytes: &[u8], expected: &str, path: &Path) -> Result<(), Inferen
     if bytes.is_empty() {
         return Err(InferenceError::Download("empty config is invalid".into()));
     }
-    let actual = format!("{:x}", Sha256::digest(bytes));
+    let actual = lattice_inference_core::hex_lower(&Sha256::digest(bytes));
     if actual != expected {
         return Err(InferenceError::ChecksumMismatch {
             file: path.display().to_string(),
