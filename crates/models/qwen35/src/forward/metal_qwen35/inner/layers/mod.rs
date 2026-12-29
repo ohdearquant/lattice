@@ -119,7 +119,7 @@ impl MetalQwen35State {
 
     /// Encode the MLP tail shared by every layer (both GDN and GQA).
     ///
-    /// Dispatches: fused residual-add-norm → gate_up_proj GEMV → LoRA(gate/up) →
+    /// Dispatches: fused residual-add-norm → gate_proj and up_proj GEMV pair → LoRA(gate/up) →
     /// silu_mul → down_proj GEMV → LoRA(down) → residual-add-copy.
     ///
     /// The caller completes the encoded norm before returning a fresh encoder
@@ -141,8 +141,11 @@ impl MetalQwen35State {
         cfg: &Qwen35Config,
         prof: &mut StepProfile,
         profiling: bool,
-        complete_norm: impl FnOnce(&'a ComputeCommandEncoderRef) -> &'a ComputeCommandEncoderRef,
-    ) -> &'a ComputeCommandEncoderRef {
+        complete_norm: impl FnOnce(
+            &Commands,
+            &'a ComputeCommandEncoderRef,
+        ) -> CommandResult<&'a ComputeCommandEncoderRef>,
+    ) -> CommandResult<&'a ComputeCommandEncoderRef> {
         let hidden = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let (_, common_w) = &self.engine.layer_weights[compact_idx];
@@ -165,27 +168,24 @@ impl MetalQwen35State {
             MetalFfnWeights::Dense { .. } => false,
         };
         if matches!(&common_w.ffn, MetalFfnWeights::Moe(_)) && !device_route {
-            enc = complete_norm(enc);
+            enc = complete_norm(&self.session.commands, enc)?;
         }
         // SAFETY: FFN weight buffers are live for the command buffer lifetime.
         match &common_w.ffn {
             MetalFfnWeights::Dense {
-                gate_up_proj,
+                gate_proj,
+                up_proj,
                 down_proj,
             } => {
-                let w_gate_up = gate_up_proj as *const Q4WeightBuf;
                 let w_down = down_proj as *const Q4WeightBuf;
-                unsafe {
-                    self.dispatch_matmul(
-                        enc,
-                        &self.session.activations.hidden,
-                        &*w_gate_up,
-                        &self.session.activations.gate,
-                        1,
-                        (2 * inter) as u32,
-                        hidden as u32,
-                    );
-                }
+                self.dispatch_matmul_pair(
+                    enc,
+                    &self.session.activations.hidden,
+                    [gate_proj, up_proj],
+                    &self.session.activations.gate,
+                    inter as u32,
+                    hidden as u32,
+                );
                 self.dispatch_lora_if_active(
                     enc,
                     &self.session.activations.hidden,
@@ -252,7 +252,7 @@ impl MetalQwen35State {
         if let Some(t0) = mlp_t0 {
             prof.mlp_ns += t0.elapsed().as_nanos();
         }
-        enc
+        Ok(enc)
     }
 
     /// Encode a MoE FFN step into an already-open compute command encoder.

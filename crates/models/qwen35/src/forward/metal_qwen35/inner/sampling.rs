@@ -239,19 +239,11 @@ pub(crate) fn sample_from_candidates(
     previous_ids: &[u32],
     rng_state: &mut u64,
 ) -> u32 {
-    // `min_p` is read from `GenerateConfig` (0.0 = disabled, its default,
-    // when no caller sets it).
-    sample_from_candidates_impl(candidates, cfg, previous_ids, rng_state, cfg.min_p)
-}
-
-fn sample_from_candidates_impl(
-    candidates: &[crate::sampling::Candidate],
-    cfg: &GenerateConfig,
-    previous_ids: &[u32],
-    rng_state: &mut u64,
-    min_p: f32,
-) -> u32 {
     use crate::sampling::CandidateSet;
+
+    if let (1, [only]) = (cfg.top_k, candidates) {
+        return only.token_id;
+    }
     let mut cs = CandidateSet::from_candidates(candidates.to_vec());
 
     if cfg.repetition_penalty != 1.0 {
@@ -264,22 +256,10 @@ fn sample_from_candidates_impl(
     }
     cs.apply_temperature(cfg.temperature);
 
-    let raw = xorshift64(rng_state);
-    // #351: `(raw as f64 / u64::MAX as f64) as f32` rounds up to exactly 1.0
-    // when raw == u64::MAX, and sample_top_p with r == 1.0 can select the
-    // worst-probability token. Route through the canonical [0, 1) helper
-    // (provably < 1.0), matching the CPU sampling path.
+    let raw = crate::sampling::xorshift64_next(rng_state);
+    // Rounding the draw up to 1.0 could select the least likely token (#351).
     let r = crate::sampling::uniform_f32_from_u64(raw);
-    cs.sample_min_p_top_p(min_p, cfg.top_p, r)
-}
-
-fn xorshift64(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
+    cs.sample_min_p_top_p(cfg.min_p, cfg.top_p, r)
 }
 
 /// Full-logit sampling fallback (used when top_k == 0 or top_k > MAX_TOP_K).

@@ -64,3 +64,17 @@ pub trait LoraTargetGeometry {
         module: &str,
     ) -> Result<LoraProjectionShape, String>;
 }
+
+/// The layer path and projection table of a model, borrowed for adapter I/O.
+///
+/// With the `safetensors` feature, `decode` and `encode` use the same table in both
+/// directions. A key consists of a layer number and the complete path within that
+/// layer. The table can compute the shape directly from a model configuration.
+#[derive(Clone, Copy)]
+pub struct LoraLayout<'a> {
+    /// Path to the numbered layers on the base model, e.g. `model.language_model.layers`.
+    /// Omit the PEFT wrapper and the trailing dot.
+    pub layers: &'a str,
+    /// Maps e.g. `(3, "mlp.shared_expert.gate_proj")` to its input and output widths.
+    pub targets: &'a dyn LoraTargetGeometry,
+}

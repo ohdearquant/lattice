@@ -1,6 +1,7 @@
 pub(super) use crate::reference_scoring_fixture::{option_scoring_fixture, tiny_hybrid_fixture};
 mod checkpoint_refusals;
 mod chunked_prefill;
+mod command_failures;
 mod cross_turn_kv_cache;
 mod decode_attention;
 mod dispatch;
@@ -27,6 +28,7 @@ mod prefill_attention;
 mod prefix_cache_disposition;
 mod prefix_cache_route;
 mod prefix_cache_slots;
+pub(super) mod prefix_pipelines;
 mod prompt_checkpoints;
 mod q3;
 mod q4_short_tiles;
@@ -58,6 +60,7 @@ use super::super::mtp_weights::{
 use super::*;
 use crate::model::qwen35::{
     CommonLayerWeights, DenseFfnWeights, FeedForwardWeights, FullAttentionLayerWeights,
+    Qwen35Checkpoint, Qwen35Model,
 };
 use lattice_arch::qwen35_config::LayerType;
 use lattice_metal_runtime::measurement::gpu_test_lock;
@@ -795,15 +798,11 @@ fn metal_state_with_constant_zero_draft_mtp_for_test(
 
 fn assert_forward_rows_close(label: &str, left: &[f32], right: &[f32]) {
     assert_eq!(left.len(), right.len(), "{label}: row lengths must match");
-    let max_abs_diff = left
-        .iter()
-        .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(left, right);
     assert!(max_abs_diff < 1e-4, "{label}: max_abs_diff={max_abs_diff}");
 }
 
-fn snapshot_initialized_bytes(buf: &Buffer, len: usize) -> Vec<u8> {
+pub(super) fn snapshot_initialized_bytes(buf: &Buffer, len: usize) -> Vec<u8> {
     assert!(len as u64 <= buf.length());
     // SAFETY: Tests pass initialized shared buffers before submission or after
     // wait_until_completed, with no CPU or GPU writes during the copy.
@@ -943,21 +942,32 @@ fn cpu_matmul_ref(x: &[f32], w_deq: &[f32], m: usize, n: usize, k: usize) -> Vec
     y
 }
 
-// NaN-honest max|a-b|: a `.fold(0.0, f32::max)` silently drops a NaN/Inf
-// operand (IEEE maxNum keeps the non-NaN side), letting a catastrophically
-// wrong output read as 0.0 and slip past a `<= tol` gate. Surface it instead.
+// A non-finite gap must fail before a max reduction or a lower-bound assertion.
+#[track_caller]
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-    let mut max = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let d = (x - y).abs();
-        if !d.is_finite() {
-            return d;
-        }
-        if d > max {
-            max = d;
-        }
+    lm_head::finite_vocab_gap(a, b, a.len()).expect("invalid comparison")
+}
+
+#[track_caller]
+fn finite_max_abs(values: &[f32]) -> f32 {
+    let mut peak = 0.0_f32;
+    for &v in values {
+        assert!(v.is_finite(), "non-finite magnitude {v}");
+        peak = peak.max(v.abs());
     }
-    max
+    peak
+}
+
+#[test]
+#[should_panic(expected = "non-finite gap at token 1")]
+fn comparison_rejects_a_nan_between_finite_gaps() {
+    max_abs_diff(&[1.0, f32::NAN, 2.0], &[0.0; 3]);
+}
+
+#[test]
+#[should_panic(expected = "non-finite magnitude")]
+fn comparison_rejects_a_nan_between_finite_magnitudes() {
+    finite_max_abs(&[1.0, f32::NAN, 2.0]);
 }
 
 fn make_valid_layer(hidden: usize, rank: usize) -> LoraLayerData {
@@ -1253,7 +1263,7 @@ fn cpu_topk_token_ids(logits: &[f32], k: usize) -> Vec<u32> {
     idx
 }
 
-fn load_real_qwen35_0_8b_or_skip() -> Option<crate::model::qwen35::Qwen35Model> {
+fn real_qwen35_dir_or_skip() -> Option<std::path::PathBuf> {
     let model_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
         .join(".lattice/models/qwen3.5-0.8b");
     // Mirror `Qwen35Model::from_safetensors`: weights are present in
@@ -1272,9 +1282,42 @@ fn load_real_qwen35_0_8b_or_skip() -> Option<crate::model::qwen35::Qwen35Model> 
         );
         return None;
     }
-    Some(
-        crate::model::qwen35::Qwen35Model::from_safetensors(&model_dir).expect("load qwen3.5-0.8b"),
-    )
+    Some(model_dir)
+}
+
+// Keep tokenizer validation, but release it before uploading any weights. Call
+// under gpu_test_lock so parallel tests don't even stage checkpoints together.
+fn stage_real_checkpoint(dir: &std::path::Path) -> Qwen35Checkpoint {
+    let checkpoint = Qwen35Model::stage_for_metal(dir, None).expect("open qwen3.5-0.8b");
+    BpeTokenizer::from_tokenizer_json(&dir.join("tokenizer.json")).expect("load real tokenizer");
+    checkpoint
+}
+
+const REAL_CACHE_LEN: usize = 128;
+
+fn upload_real_checkpoint(mut checkpoint: Qwen35Checkpoint) -> MetalQwen35State {
+    MetalQwen35State::from_staged_model(&mut checkpoint, REAL_CACHE_LEN)
+        .expect("real-checkpoint state")
+}
+
+fn new_real_session(state: &MetalQwen35State) -> InferenceSession {
+    state
+        .engine
+        .new_session(REAL_CACHE_LEN)
+        .expect("independent real-checkpoint session")
+}
+
+// The comparison arms run synchronously, without prefix reuse. Share just
+// the engine, keeping KV, GDN, activations and compact outputs independent.
+fn with_real_session<T>(
+    state: &mut MetalQwen35State,
+    session: &mut InferenceSession,
+    run: impl FnOnce(&mut MetalQwen35State) -> T,
+) -> T {
+    std::mem::swap(&mut state.session, session);
+    let result = run(state);
+    std::mem::swap(&mut state.session, session);
+    result
 }
 
 /// Qwen3.5 vision (ADR-069 Metal S5, MP2) capability gate: a Metal
@@ -1285,9 +1328,7 @@ fn load_real_qwen35_0_8b_or_skip() -> Option<crate::model::qwen35::Qwen35Model> 
 /// convention — otherwise a runner without a Metal device or
 /// checkpoint would report these tests as passing without ever
 /// exercising the injection path.
-fn require_metal_and_real_checkpoint_or_skip(
-    context: &str,
-) -> Option<crate::model::qwen35::Qwen35Model> {
+fn require_metal_and_real_checkpoint_or_skip(context: &str) -> Option<std::path::PathBuf> {
     let enforce = std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_some();
     if Device::system_default().is_none() {
         assert!(
@@ -1297,8 +1338,8 @@ fn require_metal_and_real_checkpoint_or_skip(
         eprintln!("[METAL_TEST_SKIP] context={context} reason=no_metal_device");
         return None;
     }
-    match load_real_qwen35_0_8b_or_skip() {
-        Some(model) => Some(model),
+    match real_qwen35_dir_or_skip() {
+        Some(dir) => Some(dir),
         None => {
             assert!(
                 !enforce,
@@ -1554,5 +1595,45 @@ fn single_char_grammar_cfg(gbnf: &str, max_new_tokens: usize) -> crate::generati
         config.reasoning_budget = None;
         config.logprobs = None;
         config
+    }
+}
+
+#[test]
+fn attention_scratch_reuses_the_two_mlp_buffers() {
+    let Some(device) = Device::system_default() else {
+        assert!(std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none());
+        return;
+    };
+    let _gpu = gpu_test_lock();
+    let small = Qwen35Config::qwen35_0_8b();
+    let wide = Qwen35Config::qwen35_2b();
+    // Widths are in floats per allocation, including the second decode row at bp=1.
+    for (cfg, bp, floats, borrowed) in [
+        (&small, 1, [7168u64, 3584, 2048], [0usize, 1]),
+        (&small, 2, [12288, 7168, 7168], [1, 2]),
+        (&wide, 2, [12288, 12288, 4096], [0, 1]),
+    ] {
+        let a = MetalQwen35Activations::new(&device, cfg, bp, bp);
+        let views = [&a.q, &a.gate_z, &a.q_separated];
+        assert_eq!(views.map(|b| b.length() / 4), floats);
+        let ids = views.map(|b| b.contents());
+        assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
+        assert_eq!(a.gdn_qkv.contents(), ids[0]);
+        assert_eq!(a.attn_out.contents(), ids[0]);
+        assert_eq!(a.gdn_z.contents(), ids[1]);
+        assert_eq!(
+            [a.gate.contents(), a.up.contents()],
+            borrowed.map(|i| ids[i])
+        );
+    }
+    for inter in [64, 1023, 1024, 1025, 3584, 6144] {
+        let mut cfg = small.clone();
+        cfg.intermediate_size = inter;
+        let a = MetalQwen35Activations::new(&device, &cfg, 1, 1);
+        assert_eq!(a.up.length(), (4 * inter) as u64);
+        assert_eq!(a.ffn_out.contents() == a.up.contents(), inter >= 1024);
+        assert!(a.ffn_out.length() >= 4096);
+        assert_ne!(a.attn_out.contents(), a.ffn_out.contents());
+        assert_ne!(a.gate.contents(), a.ffn_out.contents());
     }
 }

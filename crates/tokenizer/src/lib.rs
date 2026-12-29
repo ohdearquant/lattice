@@ -2,7 +2,8 @@
 //!
 //! The crate provides WordPiece, SentencePiece, Qwen-style byte-level BPE, and
 //! Gemma BPE tokenizers behind the [`Tokenizer`] trait, together with model
-//! directory auto-detection.
+//! directory auto-detection. [`prompt`] holds what the conversation formats of
+//! model families share.
 //!
 //! The default `parallel` feature uses Rayon for sufficiently large WordPiece
 //! batches. Disable default features to use serial batches without this crate's
@@ -13,6 +14,7 @@ pub mod bpe_train;
 pub mod common;
 mod detokenize;
 pub mod gemma_bpe;
+pub mod prompt;
 pub mod sentencepiece;
 pub mod wordpiece;
 

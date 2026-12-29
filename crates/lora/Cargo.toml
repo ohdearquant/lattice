@@ -17,9 +17,10 @@ workspace = true
 [features]
 # PEFT/MLX safetensors decoding and encoding (`lattice_lora::codec`), and the
 # PEFT `adapter_config.json` reader.
-safetensors = ["dep:safetensors", "dep:serde_json", "dep:regex"]
+safetensors = ["dep:safetensors", "dep:serde", "dep:serde_json", "dep:regex"]
 
 [dependencies]
 safetensors = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }

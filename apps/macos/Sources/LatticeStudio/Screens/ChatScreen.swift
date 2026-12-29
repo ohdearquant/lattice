@@ -244,7 +244,9 @@ struct ChatScreen: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 GatePill(exists ? .pass : .fail, label: exists ? "ON DISK" : "NOT FOUND")
-                                if modelLoading {
+                                if store.isClosingChat {
+                                    GatePill(.run, label: "CLOSING CHAT")
+                                } else if modelLoading {
                                     GatePill(.run, label: "LOADING MODEL")
                                 } else if selectedLoaded {
                                     GatePill(.pass, label: "LOADED")
@@ -256,7 +258,7 @@ struct ChatScreen: View {
                                         .foregroundStyle(Theme.Palette.inkDim)
                                 }
                                 if let liveRun = store.liveRun(matching: [.chat]),
-                                   liveRun.status == .running {
+                                   liveRun.status == .running, !store.isChatTurnWaiting {
                                     // Empty genText = prefill (TTFT) phase, not model load — label it
                                     // honestly so a slow prefill doesn't read as a stuck model load.
                                     GatePill(.run, label: liveRun.genText.isEmpty ? "PREFILL" : "GEN")
@@ -265,7 +267,11 @@ struct ChatScreen: View {
                             }
                             // Explicit "what is in GPU memory right now" line — suppressed mid-load
                             // since the model is not actually resident until `ready` arrives.
-                            if let warmName, !modelLoading {
+                            if store.isClosingChat {
+                                Text("Waiting for chat_metal to exit. If it stalls, check Activity Monitor.")
+                                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else if let warmName, !modelLoading {
                                 HStack(spacing: 4) {
                                     Text("IN MEMORY")
                                         .font(Theme.Fonts.cell)
@@ -288,12 +294,17 @@ struct ChatScreen: View {
                         // doesn't pay the multi-second cold model load. GPU mode only; the CPU path
                         // is a one-shot subprocess with no persistent session to warm.
                         if store.chatUseGPU {
-                            let canLoad = !modelLoading && !selectedLoaded && store.jobsRunning == 0
+                            let cancel = store.cancelChatSwitchAction
+                            let canLoad = cancel != nil || (!modelLoading && !selectedLoaded && store.jobsRunning == 0)
                             Button {
-                                store.warmChatSession(store.chatConfig(for: model))
+                                if let cancel { cancel() }
+                                else { store.warmChatSession(store.chatConfig(for: model)) }
                             } label: {
                                 HStack(spacing: 6) {
-                                    if modelLoading {
+                                    if cancel != nil {
+                                        Image(systemName: "xmark.circle")
+                                        Text("Cancel switch")
+                                    } else if modelLoading {
                                         ProgressView().controlSize(.small)
                                         Text("Loading model…")
                                     } else if selectedLoaded {
@@ -324,7 +335,8 @@ struct ChatScreen: View {
                             .disabled(!canLoad)
                             .padding(.vertical, Theme.Space.sm)
                             .padding(.horizontal, Theme.Space.lg)
-                            .help(selectedLoaded ? "Model is resident in GPU memory"
+                            .help(cancel != nil ? "Cancel the pending load or message"
+                                  : selectedLoaded ? "Model is resident in GPU memory"
                                 : "Preload the model into GPU memory before sending")
                         }
                     }
@@ -518,7 +530,7 @@ struct ChatScreen: View {
         "Explain how attention works, simply.",
         "Write a Python function to dedupe a list.",
         "Draft a polite follow-up email.",
-        "Give me three ideas for a weekend project."
+        "Suggest three weekend projects."
     ]
 
     private var exampleChips: some View {
@@ -535,9 +547,9 @@ struct ChatScreen: View {
                         .font(Theme.Fonts.caption)
                         .foregroundStyle(Theme.Palette.textSecondary)
                         .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                                 .fill(Theme.Palette.surfaceRaised)
@@ -688,7 +700,8 @@ struct ChatScreen: View {
             HStack(spacing: Theme.Space.xs) {
                 TypingDots()
                 let liveText = store.liveRun(matching: [.chat])?.genText ?? ""
-                Text(liveText.isEmpty ? "Loading model…" : "Thinking…")
+                Text(store.isChatTurnWaiting ? "Waiting for the previous model to close…"
+                     : liveText.isEmpty ? "Loading model…" : "Thinking…")
                     .font(Theme.Fonts.caption)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
@@ -795,7 +808,7 @@ struct ChatScreen: View {
             if let cfg = turn.retryConfig {
                 transcriptIconButton("arrow.counterclockwise",
                                      active: false,
-                                     help: "Regenerate") {
+                                     help: cpuNotice(for: cfg) ?? "Regenerate") {
                     retryTurn(turn: turn, config: cfg)
                 }
                 .disabled(store.jobsRunning > 0)
@@ -822,9 +835,14 @@ struct ChatScreen: View {
         .help(help)
     }
 
+    private func cpuNotice(for config: GenConfig) -> String? {
+        guard !config.useGPU, store.hasChatSession else { return nil }
+        return store.isClosingChat ? "Retry on CPU after GPU Chat closes" : "Unload GPU model and retry on CPU"
+    }
+
     private func retryButton(_ turn: ChatTurn, _ cfg: GenConfig) -> some View {
         Button { retryTurn(turn: turn, config: cfg) } label: {
-            Label("Retry", systemImage: "arrow.clockwise")
+            Label(cpuNotice(for: cfg) ?? "Retry", systemImage: "arrow.clockwise")
                 .font(Theme.Fonts.caption)
         }
         .buttonStyle(LatticeSecondaryButtonStyle())
@@ -840,6 +858,13 @@ struct ChatScreen: View {
     private var composerBar: some View {
         VStack(spacing: 8) {
             weightsPicker
+            if !store.chatUseGPU, selectedModel != nil, store.hasChatSession, store.jobsRunning == 0 {
+                Text(store.isClosingChat ? "CPU messages will wait for GPU Chat to close."
+                                         : "Sending on CPU unloads the GPU model and keeps this conversation.")
+                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             composerField
             composerFooter
         }
@@ -995,7 +1020,7 @@ struct ChatScreen: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isGPU ? "GPU Metal (bf16 + Q4)" : "CPU bf16")
+        .help(isGPU ? "GPU Metal (bf16 + Q4)" : "CPU reads BF16 files and holds the weights in F32")
     }
 
     @ViewBuilder

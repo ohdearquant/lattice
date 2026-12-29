@@ -254,21 +254,22 @@ impl Tokenizer<'_> {
         path: &mut Vec<u8>,
         ids: &mut Vec<u32>,
     ) -> Result<(), &'static str> {
-        // A boundary can be reached only from the preceding 255 bytes.
+        // A boundary can be reached only from the preceding 255 bytes. The sums are f64: rounded to
+        // f32, they would make the pieces of a word depend on the text before it.
         let bytes = text.as_bytes();
-        let mut scores = [f32::NEG_INFINITY; 256];
+        let mut scores = [f64::NEG_INFINITY; 256];
         scores[0] = 0.0;
         path.clear();
         path.resize(bytes.len(), 0);
         for (start, ch) in text.char_indices() {
-            let base = std::mem::replace(&mut scores[start % 256], f32::NEG_INFINITY);
+            let base = std::mem::replace(&mut scores[start % 256], f64::NEG_INFINITY);
             if !base.is_finite() {
                 continue;
             }
             let mut single = false;
             let mut offer = |len: u8, cost: f32| {
                 let end = start + usize::from(len);
-                let score = base + cost;
+                let score = base + f64::from(cost);
                 if score > scores[end % 256] {
                     scores[end % 256] = score;
                     path[end - 1] = len;

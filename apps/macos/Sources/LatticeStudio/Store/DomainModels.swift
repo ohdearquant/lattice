@@ -48,10 +48,16 @@ enum ModelFormat: String, Equatable {
     case q4 = "Q4"
     case quarot = "QuaRot Q4"
     case embedding = "Embed"
+    case inkling = "Inkling 2"
     case unknown = "—"
 
     var badge: String { self == .quarot ? "rotated" : rawValue }
     var isQuantized: Bool { self == .q4 || self == .quarot }
+}
+
+enum ImageEncoder: Equatable {
+    case qwen(Int)
+    case gemma
 }
 
 struct ModelInfo: Identifiable, Equatable {
@@ -64,7 +70,7 @@ struct ModelInfo: Identifiable, Equatable {
     var sizeBytes: Int64
     var fileCount: Int
     var hasTokenizer: Bool
-    var layerSummary: String?   // e.g. "18 GDN · 6 GQA"
+    var layerSummary: String?   // e.g. "18 linear · 6 full attention"
     var hidden: Int?
     var vocab: Int?
     var contextLength: Int?     // max_position_embeddings; nil when config.json absent
@@ -77,7 +83,40 @@ struct ModelInfo: Identifiable, Equatable {
     var isEmbedding: Bool = false
     var adapters: [AdapterInfo] = []
     var canTrain = false
-    var imageAlignment: Int?
+    var imageEncoder: ImageEncoder?
+
+    struct Loop: Equatable {
+        let prelude, core, passes, coda: Int
+
+        var stored: Int { prelude + core + coda }
+        var applications: Int { stored + core * (passes - 1) }
+
+        init?(_ value: Any?) {
+            guard let text = value as? [String: Any],
+                  let loop = text["loop_config"] as? [String: Any] else { return nil }
+            if let type = text["model_type"], !(type is NSNull), type as? String != "inkling2_loop_text" { return nil }
+            if let flag = loop["is_varloop"], !(flag is NSNull) {
+                guard let n = flag as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID(), !n.boolValue else { return nil }
+            }
+            // JSON booleans and integral doubles can both cast to Int. Match the engine's
+            // integer bounds, which cap the product below 2^31 even for 64 passes.
+            func count(_ value: Any?) -> Int? {
+                guard let n = value as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(),
+                      !CFNumberIsFloatType(n), let i = Int(exactly: n), (1...16_777_216).contains(i) else { return nil }
+                return i
+            }
+            guard let layers = count(text["num_hidden_layers"]),
+                  let block = count(text["n_layers_per_attn_res_block"]),
+                  let start = count(loop["core_start"]), let end = count(loop["core_end"]),
+                  let repeats = count(loop["num_passes"]), repeats <= 64,
+                  start < end, end <= layers, start % block == 0, end % block == 0 else { return nil }
+            prelude = start
+            core = end - start
+            passes = repeats
+            coda = layers - end
+        }
+    }
+    var loop: Loop?
 
     func supportsChat(useGPU: Bool) -> Bool {
         !isEmbedding && (format == .bf16 || (useGPU && format.isQuantized))
@@ -92,7 +131,7 @@ struct ModelInfo: Identifiable, Equatable {
     }
 
     var chatAdapters: [AdapterInfo] {
-        guard !isEmbedding else { return [] }
+        guard canServe else { return [] }
         return adapters.filter { adapter in
             guard let base = adapter.baseModel?.split(separator: "/").last,
                   adapter.weightFile != nil else { return false }
@@ -133,29 +172,35 @@ struct ModelInfo: Identifiable, Equatable {
     /// The catalog entry the Model library shows for this folder: the one its name matches,
     /// unless the folder holds a model of the other task.
     var catalogEntry: CuratedModel? {
-        curatedCatalog.first { $0.id == name && $0.isEmbedding == isEmbedding }
+        guard let entry = curatedByID[name.lowercased()], entry.libraryTask == libraryTask else { return nil }
+        return entry
     }
 
     var canServe: Bool { supportsChat(useGPU: true) }
+    enum LibraryTask { case chat, embed, inspect }
+    var libraryTask: LibraryTask { isEmbedding ? .embed : canServe ? .chat : .inspect }
     var canEmbedText: Bool { encoder != nil }
     var canServeEmbeddings: Bool { encoder?.purpose == .bert }
     var canQuantize: Bool { format == .bf16 && !isEmbedding }
 
+    static let trainingWords = ["train", "training", "lora", "micro-lora", "microlora"]
+    static let quantizationWords = ["quantize", "quantization"]
+
     /// Model library search words for the Studio actions detected in this folder.
     var taskWords: [String] {
-        var words: [String] = []
+        var words = encoder?.taskWords ?? []
         if canServe { words += ["chat", "serve", "host"] }
-        if canServeEmbeddings { words += ["serve", "encoder"] }
-        if canTrain { words += ["train", "training"] }
-        if canQuantize { words += ["quantize", "quantization"] }
-        if canEmbedText { words += ["embed", "embedding", "text", "compare", "comparison"] }
-        if imageAlignment != nil { words += ["image", "compare", "comparison"] }
+        if canTrain { words += Self.trainingWords }
+        if canQuantize { words += Self.quantizationWords }
+        if imageEncoder != nil { words += ["image", "compare", "comparison"] }
         return words
     }
 
+    var embedPickerTitle: String { catalogEntry?.title ?? name }
+
     private var encoder: CuratedModel? {
         guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
-        return curatedCatalog.first { $0.isEmbedding && $0.id == name.lowercased() }
+        return catalogEntry
     }
 }
 
@@ -246,12 +291,13 @@ struct CuratedModel: Identifiable {
     var id: String { String(repo.split(separator: "/").last ?? "").lowercased() }
     var source: URL? { URL(string: "https://huggingface.co/\(repo)") }
     var isEmbedding: Bool { purpose != .chat }
+    var libraryTask: ModelInfo.LibraryTask { isEmbedding ? .embed : .chat }
 
     /// Model library search words for the Studio actions this download offers once installed.
     var taskWords: [String] {
         switch purpose {
-        case .chat: ["chat", "serve", "host", "train", "training", "quantize", "quantization",
-                     "image", "compare", "comparison"]
+        case .chat: ["chat", "serve", "host", "image", "compare", "comparison"]
+            + ModelInfo.trainingWords + ModelInfo.quantizationWords
         case .bert: ["embed", "embedding", "text", "compare", "comparison", "serve", "encoder"]
         case .text: ["embed", "embedding", "text", "compare", "comparison"]
         }
@@ -286,6 +332,8 @@ let curatedCatalog: [CuratedModel] = [
     if $0.isEmbedding != $1.isEmbedding { return !$0.isEmbedding }
     return ($0.megabytes, $0.id) < ($1.megabytes, $1.id)
 }
+
+let curatedByID = Dictionary(uniqueKeysWithValues: curatedCatalog.map { ($0.id, $0) })
 
 // MARK: - Chat domain models (owned by AppStore; moved here from ChatScreen so the store can persist them)
 
@@ -453,6 +501,7 @@ final class LiveRun {
     // Embed (embed --json mode)
     // Exactly one embed_done event is expected per run (batch mode: all texts in one call).
     var embedConfig: EmbedConfig?
+    var expectsTokenCounts = false
     var embed: LatticeEvent.EmbedDone? = nil
 
     // Completion hook — fired by AppStore.finish() after status and RunRecord are set.

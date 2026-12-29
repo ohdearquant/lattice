@@ -425,7 +425,7 @@ fn lm_head_real_checkpoint_greedy_agreement_10k_positions() {
     let Some(_) = Device::system_default() else {
         return;
     };
-    let Some(model) = load_real_qwen35_0_8b_or_skip() else {
+    let Some(model_dir) = real_qwen35_dir_or_skip() else {
         return;
     };
     let _guard = gpu_test_lock();
@@ -435,14 +435,12 @@ fn lm_head_real_checkpoint_greedy_agreement_10k_positions() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(10_000);
     let reset_every = 64usize;
+    let model = stage_real_checkpoint(&model_dir);
     let vocab = model.config().vocab_size;
-
-    let mut baseline = MetalQwen35State::new(model.weights(), model.config(), 128)
-        .expect("baseline real-checkpoint state");
-    let mut blocked = MetalQwen35State::new(model.weights(), model.config(), 128)
-        .expect("blocked real-checkpoint state");
-    blocked.session.compact_route = GpuTopkRoute::BlockArgmax;
-    blocked.session.compact_topk = 1;
+    let mut baseline = upload_real_checkpoint(model);
+    let mut blocked = new_real_session(&baseline);
+    blocked.compact_route = GpuTopkRoute::BlockArgmax;
+    blocked.compact_topk = 1;
 
     let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
     let mut accepted_ties = 0usize;
@@ -450,7 +448,7 @@ fn lm_head_real_checkpoint_greedy_agreement_10k_positions() {
     for step in 0..num_positions {
         if pos_in_window >= reset_every {
             baseline.reset_state();
-            blocked.reset_state();
+            with_real_session(&mut baseline, &mut blocked, MetalQwen35State::reset_state);
             // `reset_state` clears `compact_route`/`compact_topk` (issue #171
             // — a prior generation's compact request
             // must not leak into the next one). This test drives `forward_step`
@@ -459,8 +457,8 @@ fn lm_head_real_checkpoint_greedy_agreement_10k_positions() {
             // after every reset, exactly as a real caller starting a fresh
             // `generate_*` call after a KV-cache-clearing reset would via that
             // route-decision block.
-            blocked.session.compact_route = GpuTopkRoute::BlockArgmax;
-            blocked.session.compact_topk = 1;
+            blocked.compact_route = GpuTopkRoute::BlockArgmax;
+            blocked.compact_topk = 1;
             pos_in_window = 0;
         }
         let token = (xorshift64_next(&mut rng) % vocab as u64) as u32;
@@ -468,10 +466,12 @@ fn lm_head_real_checkpoint_greedy_agreement_10k_positions() {
         let full_logits = baseline.forward_step(token, pos_in_window);
         let expected = cpu_topk_token_ids(&full_logits, 1)[0];
 
-        let empty = blocked.forward_step(token, pos_in_window);
+        let empty = with_real_session(&mut baseline, &mut blocked, |state| {
+            state.forward_step(token, pos_in_window)
+        });
         assert!(empty.is_empty(), "compact route must return empty logits");
-        assert_eq!(blocked.session.compact_result.len(), 1);
-        let got = blocked.session.compact_result[0].token_id;
+        assert_eq!(blocked.compact_result.len(), 1);
+        let got = blocked.compact_result[0].token_id;
 
         // Greedy (k=1) is the SET agreement comparator specialized to a
         // singleton set: the full-logit GEMV (`baseline`, this test's CPU-side
@@ -527,7 +527,7 @@ fn lm_head_real_checkpoint_topk_set_agreement() {
     let Some(_) = Device::system_default() else {
         return;
     };
-    let Some(model) = load_real_qwen35_0_8b_or_skip() else {
+    let Some(model_dir) = real_qwen35_dir_or_skip() else {
         return;
     };
     let _guard = gpu_test_lock();
@@ -537,22 +537,16 @@ fn lm_head_real_checkpoint_topk_set_agreement() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(500);
     let reset_every = 64usize;
+    let model = stage_real_checkpoint(&model_dir);
     let vocab = model.config().vocab_size;
     let ks = [8usize, 16, 40, 64];
-
-    let mut baseline = MetalQwen35State::new(model.weights(), model.config(), 128)
-        .expect("baseline real-checkpoint state");
-    let mut blocked_states: Vec<MetalQwen35State> = ks
-        .iter()
-        .map(|_| {
-            MetalQwen35State::new(model.weights(), model.config(), 128)
-                .expect("blocked real-checkpoint state")
-        })
-        .collect();
-    for (i, &k) in ks.iter().enumerate() {
-        blocked_states[i].session.compact_route = GpuTopkRoute::BlockTopK { local_k: k as u32 };
-        blocked_states[i].session.compact_topk = k;
-    }
+    let mut baseline = upload_real_checkpoint(model);
+    let mut blocked = ks.map(|k| {
+        let mut session = new_real_session(&baseline);
+        session.compact_route = GpuTopkRoute::BlockTopK { local_k: k as u32 };
+        session.compact_topk = k;
+        session
+    });
 
     let mut rng: u64 = 0xFEED_FACE_C0FF_EE00;
     let mut accepted_ties = [0usize; 4];
@@ -567,11 +561,10 @@ fn lm_head_real_checkpoint_topk_set_agreement() {
             // compact-route configuration after every reset, exactly as a
             // real caller starting a fresh `generate_*` call would via that
             // route-decision block.
-            for (i, &k) in ks.iter().enumerate() {
-                blocked_states[i].reset_state();
-                blocked_states[i].session.compact_route =
-                    GpuTopkRoute::BlockTopK { local_k: k as u32 };
-                blocked_states[i].session.compact_topk = k;
+            for (session, k) in blocked.iter_mut().zip(ks) {
+                with_real_session(&mut baseline, session, MetalQwen35State::reset_state);
+                session.compact_route = GpuTopkRoute::BlockTopK { local_k: k as u32 };
+                session.compact_topk = k;
             }
             pos_in_window = 0;
         }
@@ -581,11 +574,12 @@ fn lm_head_real_checkpoint_topk_set_agreement() {
         for (i, &k) in ks.iter().enumerate() {
             let expected: std::collections::HashSet<u32> =
                 cpu_topk_token_ids(&full_logits, k).into_iter().collect();
-            let empty = blocked_states[i].forward_step(token, pos_in_window);
+            let empty = with_real_session(&mut baseline, &mut blocked[i], |state| {
+                state.forward_step(token, pos_in_window)
+            });
             assert!(empty.is_empty());
-            assert_eq!(blocked_states[i].session.compact_result.len(), k);
-            let got: std::collections::HashSet<u32> = blocked_states[i]
-                .session
+            assert_eq!(blocked[i].compact_result.len(), k);
+            let got: std::collections::HashSet<u32> = blocked[i]
                 .compact_result
                 .iter()
                 .map(|c| c.token_id)
@@ -635,7 +629,7 @@ fn lm_head_real_checkpoint_topk_set_agreement() {
 /// Resolve the on-disk Q4 checkpoint dir + parsed config for the
 /// real Qwen3.5-0.8B Q4 checkpoint, or `None` (with an `eprintln!`
 /// explanation) if the checkpoint isn't present locally. Mirrors
-/// `load_real_qwen35_0_8b_or_skip` but for the `from_q4_dir` loading
+/// `real_qwen35_dir_or_skip` but for the `from_q4_dir` loading
 /// path (issue #171 Task 3: extend real-checkpoint agreement
 /// coverage from Q8-equivalent f16 to Q4).
 fn load_real_qwen35_0_8b_q4_dir_or_skip() -> Option<(std::path::PathBuf, Qwen35Config)> {

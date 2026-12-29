@@ -16,7 +16,7 @@ superseded_by: []
 
 Give an application that accepts no outside packages one small crate that turns a text into the vector of
 multilingual-e5-small. The crate builds with the standard library alone, and one person can read all of its source
-before they take it. Its vectors are the ones the existing encoder gives, up to rounding.
+before they take it. Its vectors are the ones the published model gives, up to rounding.
 
 ## Context
 
@@ -43,18 +43,25 @@ of 17 pieces reads 17 rows of the table.
 
 The crate `lattice-encoder` lives in `crates/encoder`, and its list of dependencies is empty. It runs encoders built
 like multilingual-e5-small: Unigram word pieces, learned positions, a normalization after the attention and after the
-feed-forward matrices of each layer, GELU in its tanh form as the existing encoder has it, and the mean over all
-pieces. The sizes may differ within the limits of D5. A model that is built in another way needs another record. The
-crate builds on Unix systems, because it reads its file at given positions.
+feed-forward matrices of each layer, GELU as its definition says and not in the tanh form, and the mean over all pieces.
+The sizes may differ within the limits of D5. A model that is built in another way needs another record. The crate
+builds on Unix systems, because it reads its file at given positions.
 
 Violated when: the manifest names a dependency, or the crate has a setting that no supported model uses.
 
-### D2: The vectors are those of the existing encoder, up to rounding
+### D2: The vectors are those of the published model, up to rounding
 
-For every text the word pieces equal those of `lattice-tokenizer`, and each number of the vector lies within 1e-6 of the
-one that `lattice-model-bert` gives in full precision. Equal bits are not asked for, because that encoder takes another
-matrix kernel on each system. The comparison is a test of `lattice-model-bert`, so this crate stays without
-dependencies, and a copy of its source needs nothing else to build.
+The word pieces of a text are the ones that the `tokenizers` library finds with the `tokenizer.json` of the model,
+except that a space at the end of a text gives no piece. For 35,003 texts this was so ([appendix
+04](appendix/04-published-pieces.md)). Each number of the vector lies within 1e-6 of the one that the Python package
+`transformers` gives in full precision. For five texts the largest difference was 1.3e-7 ([appendix
+03](appendix/03-exact-gelu.md)). Equal bits are not asked for, because that package takes other matrix kernels on other
+systems. The comparison is a test of `lattice-model-bert`, so this crate stays without dependencies, and a copy of its
+source needs nothing else to build.
+
+The older code differs in two ways. `lattice-model-bert` computes GELU in its tanh form. That moved the numbers of the
+five vectors by up to 2e-4. `lattice-tokenizer` adds the scores of the pieces in `f32`. With such sums 8 of 33,777 real
+texts got other pieces. This crate did both at first and gave them up before any vector was stored.
 
 Violated when: one text gives another piece, or one number of a vector lies further away.
 
@@ -65,7 +72,7 @@ with one order for all additions and with products that are added in a single ro
 instructions, and in plain Rust for every other processor. On x86-64 the plain form is compiled a second time for AVX2
 and FMA, which changes the speed and not the bits. An x86-64 processor without these two runs the plain form as it is.
 Each product with a single rounding is then computed in software, which is slow. The crate accepts such a processor and
-does not warn. The exponential and the tanh are computed in the crate, because the mathematical library of a system may
+does not warn. The exponential and the GELU are computed in the crate, because the mathematical library of a system may
 round in its own way. The name of the vector space (D9) therefore names no processor.
 
 The promise is about numbers, not about the bits inside a NaN, and it does not cover a process that has changed how its
@@ -137,8 +144,8 @@ that it cut. `pieces` gives the number of pieces of a text with its role before 
 The whole text is normalized before the cut, so the memory of a call grows with the length of its text, and an
 application that takes texts from outside limits them itself.
 
-Violated when: the pieces of a long text differ from those of the existing encoder, or `pieces` gives another number
-than the whole text has.
+Violated when: a long text keeps other pieces than its first 510, or `pieces` gives another number than the whole text
+has.
 
 ### D9: A text has a role, and a vector has a space
 
@@ -167,8 +174,9 @@ Violated when: another file of the crate allows unsafe code.
 - **Weights in full precision.** The file took 481,444,351 bytes instead of 246,827,263, with the same vectors.
 - **Weights in 8 bits.** They would make the file smaller and the matrix products faster. They change the vectors, so
   they need a measurement of quality of their own. The file has a version, so they can come later.
-- **The bits of the existing encoder.** That encoder has one matrix kernel for each system, and this crate would need
-  all of them.
+- **The vectors of the existing encoder.** For equal bits this crate would need its matrix kernel of each system. Its
+  tanh form of GELU is a thousand times further from the published model than rounding is, and not faster
+  ([appendix 03](appendix/03-exact-gelu.md)).
 - **Three classes of characters in the source, without ranges.** Two clusters came out in other pieces than in the
   existing tokenizer: U+00A9 U+200D U+2139 U+0301 and U+0915 U+094D U+0958 U+0301.
 - **A function for many texts at once.** It would start threads, and the callers it was meant for have their own.
@@ -176,6 +184,7 @@ Violated when: another file of the crate allows unsafe code.
 ## Consequences
 
 - An application ships the converted file. It cannot start from a published checkpoint alone.
+- An application that changes from `lattice-model-bert` to this crate encodes its texts again.
 - The matrix kernels exist twice until `lattice-compute` takes them from here.
 - A change to the arithmetic moves the recorded bits, and a test says so. Stored vectors can still be compared as long
   as D2 holds.
@@ -184,7 +193,11 @@ Violated when: another file of the crate allows unsafe code.
 ## Evidence
 
 - D1 test `crates/encoder/src/tests.rs::the_crate_has_no_dependency`
-- D2 planned a test of `lattice-model-bert` that compares pieces and vectors for the published model
+- D2 test `crates/encoder/src/tests.rs::softmax_and_gelu_are_close_to_their_definitions`
+- D2 test `crates/encoder/src/tests.rs::the_pieces_of_a_word_do_not_depend_on_the_text_before_it`
+- D2 planned a test of `lattice-model-bert` that compares pieces and vectors with those of the published model
+- D2 appendix 03
+- D2 appendix 04
 - D3 test `crates/encoder/src/tests.rs::a_vector_has_the_recorded_bits`
 - D3 test `crates/encoder/src/tests.rs::both_kinds_of_lanes_give_the_same_bits`
 - D4 test `crates/encoder/src/tests.rs::a_model_file_has_the_recorded_bytes`
@@ -204,10 +217,8 @@ Violated when: another file of the crate allows unsafe code.
 
 ## Open
 
-- D1: the published configuration names `gelu`, whose definition uses the error function. This crate and the existing
-  encoder compute the tanh form. The difference to the published implementation is not measured. `lattice-encoder`.
-- D2: the tool that reads the published files and calls the writer, and the comparison with the existing encoder. The
-  crate is not on crates.io before that. `lattice-model-bert`.
+- D2: the tool that reads the published files and calls the writer, and the comparison with the published model as a
+  test. The crate is not on crates.io before that. `lattice-model-bert`.
 - D3: the time of one text against the existing encoder, on Linux on arm64. `lattice-encoder`.
 - D3: the time of one text on an x86-64 processor without AVX2 and FMA. `lattice-encoder`.
 - D3: a run of the recorded texts on Linux on arm64 itself. `lattice-encoder`.
@@ -215,9 +226,11 @@ Violated when: another file of the crate allows unsafe code.
 
 ## References
 
-| No. | File                                                  | Kind     | What it is                                                  |
-| --- | ----------------------------------------------------- | -------- | ----------------------------------------------------------- |
-| 01  | [01-half-precision.md](appendix/01-half-precision.md) | evidence | Half precision holds all 117,653,760 published values       |
-| 02  | [02-word-rows.md](appendix/02-word-rows.md)           | evidence | What reading word rows costs, from the disk and from memory |
+| No. | File                                                      | Kind     | What it is                                                  |
+| --- | --------------------------------------------------------- | -------- | ----------------------------------------------------------- |
+| 01  | [01-half-precision.md](appendix/01-half-precision.md)     | evidence | Half precision holds all 117,653,760 published values       |
+| 02  | [02-word-rows.md](appendix/02-word-rows.md)               | evidence | What reading word rows costs, from the disk and from memory |
+| 03  | [03-exact-gelu.md](appendix/03-exact-gelu.md)             | evidence | What the tanh form of GELU changes, and what it costs       |
+| 04  | [04-published-pieces.md](appendix/04-published-pieces.md) | evidence | The pieces of 35,003 texts against the published tokenizer  |
 
 - multilingual-e5: Wang et al., 2024, <https://arxiv.org/abs/2402.05672>

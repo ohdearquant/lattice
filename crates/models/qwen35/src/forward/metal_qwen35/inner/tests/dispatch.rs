@@ -202,3 +202,83 @@ fn dispatch_matmul_q4_writes_all_rows() {
         "dispatch_matmul_q4 result diverges from CPU dequant ref: max_abs_diff={diff:.4e}"
     );
 }
+
+/// One dispatch over two matrices writes the bits that two single dispatches write. The odd row
+/// count leaves the last threadgroup of each matrix half empty, and each payload starts inside its
+/// buffer as it does in a mapped weight file.
+#[test]
+fn dispatch_matmul_pair_matches_two_single_dispatches() {
+    use super::checkpoint_refusals::make_q8_weight_bytes;
+    use super::rms_reduce_854_parity::{f32_buf, read_f32};
+    let _gpu_guard = gpu_test_lock();
+    let Some(device) = Device::system_default() else {
+        assert!(
+            std::env::var_os("LATTICE_METAL_TEST_ENFORCE").is_none(),
+            "LATTICE_METAL_TEST_ENFORCE=1 but no Metal device present"
+        );
+        return;
+    };
+    let (cfg, weights) = tiny_metal_qwen35_fixture();
+    let mut state =
+        MetalQwen35State::new(&weights, &cfg, 4).expect("tiny MetalQwen35State fixture");
+    const SENTINEL: f32 = -123_456.0;
+    for format in [QuantFormat::Q4_0, QuantFormat::Q8_0] {
+        state.engine.quant_format = format;
+        for (n, k) in [(6usize, 64usize), (5, 288)] {
+            let weight = |seed: u64, offset: usize| {
+                let packed = match format {
+                    QuantFormat::Q4_0 => {
+                        let (buf, _) = make_q4_weight_ref(&device, seed, n, k);
+                        // SAFETY: a shared buffer of `length` bytes that no GPU work uses.
+                        unsafe {
+                            std::slice::from_raw_parts(
+                                buf.contents() as *const u8,
+                                buf.length() as usize,
+                            )
+                        }
+                        .to_vec()
+                    }
+                    QuantFormat::Q8_0 => make_q8_weight_bytes(seed, n, k).0,
+                };
+                let bytes = [vec![0xA5; offset], packed].concat();
+                let mut weight = Q4WeightBuf::from_buffer(device.new_buffer_with_data(
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u64,
+                    MTLResourceOptions::StorageModeShared,
+                ));
+                weight.payload_offset = offset as u64;
+                weight
+            };
+            let (first, second) = (weight(0x0FF0_1234, 64), weight(0x7A31_99C5, 128));
+            let x: Vec<f32> = (0..k).map(|i| (i as f32 * 0.37).sin()).collect();
+            let x = f32_buf(&device, &x);
+            let run = |pair: bool| {
+                let y = f32_buf(&device, &vec![SENTINEL; 2 * n + 2]);
+                let cmd = state.engine.queue.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                let (rows, keys) = (n as u32, k as u32);
+                if pair {
+                    state.dispatch_matmul_pair(enc, &x, [&first, &second], &y, rows, keys);
+                } else {
+                    state.dispatch_gemm(enc, &x, 0, &first, &y, 0, 1, rows, keys);
+                    state.dispatch_gemm(enc, &x, 0, &second, &y, (n * 4) as u64, 1, rows, keys);
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                read_f32(&y, 2 * n + 2)
+            };
+            let single = run(false);
+            assert!(
+                single[..2 * n]
+                    .iter()
+                    .all(|v| v.is_finite() && *v != SENTINEL)
+            );
+            assert_eq!(single[2 * n..], [SENTINEL; 2]);
+            assert_ne!(single[..n], single[n..2 * n]);
+            let bits = |y: &[f32]| y.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&run(true)), bits(&single), "{format:?} {n}x{k}");
+        }
+    }
+}

@@ -1,0 +1,3 @@
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	delta < deltaThreshold	delta <= deltaThreshold	QuantizationTests/testRecordedQuaRotUsesStrictThresholdAndReloadsTheSameFolder
+apps/macos/Sources/LatticeStudio/Bridge/LatticeBridge.swift	gate.delta == gate.quarotPpl - gate.unrotatedPpl,		QuantizationTests/testInspectRefusesContradictoryOrMalformedRecords
+apps/macos/Sources/LatticeStudio/Screens/InspectTab.swift	if a != b && left == right	if a == b && left == right	QuantizationTests/testInspectDoesNotRoundDistinctScoresOrThresholdToATie

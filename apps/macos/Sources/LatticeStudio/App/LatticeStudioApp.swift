@@ -110,7 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let statusLine: String
-        if serve.isRunning {
+        if serve.isClosing {
+            statusLine = serve.restartPending ? "API server restart queued" : "Stopping API server…"
+        } else if serve.isRunning {
             let name = serve.servingModelName.map { " · \($0)" } ?? ""
             statusLine = "API server: running on :\(serve.port)\(name)"
         } else if let err = serve.lastError {
@@ -122,8 +124,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItemRow.isEnabled = false
         menu.addItem(statusItemRow)
 
-        if serve.isRunning {
-            let stop = NSMenuItem(title: "Stop API Server", action: #selector(toggleServer), keyEquivalent: "")
+        if serve.restartPending {
+            let cancel = NSMenuItem(title: "Cancel API Server Restart", action: #selector(cancelRestart), keyEquivalent: "")
+            cancel.target = self
+            menu.addItem(cancel)
+        } else if serve.isRunning {
+            let stop = NSMenuItem(title: "Stop API Server", action: #selector(stopServer), keyEquivalent: "")
             stop.target = self
             menu.addItem(stop)
 
@@ -132,8 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(copy)
         } else {
             let target = serveTargetModel()
-            let title = target.map { "Start API Server — \($0.name)" } ?? "Start API Server (no model)"
-            let start = NSMenuItem(title: title, action: #selector(toggleServer), keyEquivalent: "")
+            let verb = serve.isClosing ? "Start When Stopped" : "Start API Server"
+            let title = target.map { "\(verb) — \($0.name)" } ?? "Start API Server (no model)"
+            let start = NSMenuItem(title: title, action: #selector(startServer), keyEquivalent: "")
             start.target = self
             start.isEnabled = target != nil
             menu.addItem(start)
@@ -145,12 +152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quit)
     }
 
-    @objc private func toggleServer() {
-        if serve.isRunning {
-            serve.stop()
-        } else if let model = serveTargetModel() {
-            serve.start(model: model)
-        }
+    @objc private func cancelRestart() { serve.cancelRestart() }
+    @objc private func stopServer() { serve.stop() }
+
+    @objc private func startServer() {
+        guard !serve.isRunning, !serve.restartPending, let model = serveTargetModel() else { return }
+        serve.start(model: model)
     }
 
     @objc private func copyEndpoint() {

@@ -1,9 +1,9 @@
 #[cfg(doc)]
 use super::MetalCrossTurnPrefixCache;
 use super::{
-    GdnStateTrafficScope, GpuCandidate, MetalLayerAttnWeights, MetalQwen35State, MetalStepOutput,
-    Qwen35Config, StepProfile, div_ceil, make_buffer, publish_moe_device_routes, read_buffer,
-    resolve_block_local_k,
+    CommandResult, Commands, GdnStateTrafficScope, GpuCandidate, MetalLayerAttnWeights,
+    MetalQwen35State, MetalStepOutput, Qwen35Config, StepProfile, div_ceil, make_buffer,
+    publish_moe_device_routes, read_buffer, resolve_block_local_k,
 };
 use metal::{Buffer, ComputeCommandEncoderRef, MTLSize};
 use std::sync::atomic::Ordering;
@@ -20,7 +20,7 @@ impl MetalQwen35State {
         position: usize,
         capture_hidden: bool,
         signpost_scope: crate::forward::signpost::Scope,
-    ) -> MetalStepOutput {
+    ) -> CommandResult<MetalStepOutput> {
         self.forward_step_inner_impl(
             token_id,
             position,
@@ -34,27 +34,20 @@ impl MetalQwen35State {
         )
     }
 
-    /// Same as `forward_step_inner`, but attributes GDN state traffic to the
-    /// given scope instead of the `Decode` default. Used by the MTP verify and
-    /// speculative-repair paths so their state traffic is not misattributed to
-    /// (and does not double count against) normal decode.
-    #[cfg(feature = "gdn-state-counters")]
-    pub(super) fn forward_step_inner_with_traffic_scope(
+    /// Verifier and repair steps capture hidden state and share a traffic
+    /// bucket separate from normal autoregressive decode.
+    pub(super) fn forward_verify_step(
         &mut self,
         token_id: u32,
         position: usize,
-        capture_hidden: bool,
-        scope: GdnStateTrafficScope,
-    ) -> MetalStepOutput {
-        // Both callers (repair replay, batched verifier) are MTP-verify
-        // work, never autoregressive decode — always `NotDecode`.
+    ) -> CommandResult<MetalStepOutput> {
         self.forward_step_inner_impl(
             token_id,
             position,
-            capture_hidden,
+            true,
             false,
             true,
-            scope,
+            GdnStateTrafficScope::MtpVerify,
             None,
             None,
             crate::forward::signpost::Scope::NotDecode,
@@ -78,7 +71,11 @@ impl MetalQwen35State {
     /// retained because unit tests exercise the MP2 injection contract in
     /// isolation, without the M-RoPE table machinery.
     #[allow(dead_code)] // exercised by injection-only unit tests, see doc comment
-    pub(super) fn forward_step_injected(&mut self, embedding: &[f32], position: usize) -> Vec<f32> {
+    pub(super) fn forward_step_injected(
+        &mut self,
+        embedding: &[f32],
+        position: usize,
+    ) -> CommandResult<Vec<f32>> {
         self.cross_turn_prefix_cache.clear();
         // Never reached on a production path (see doc comment) — always `NotDecode`.
         self.forward_step_inner_impl(
@@ -92,7 +89,7 @@ impl MetalQwen35State {
             None,
             crate::forward::signpost::Scope::NotDecode,
         )
-        .logits
+        .map(|step| step.logits)
     }
 
     /// Qwen3.5 vision (ADR-069 Metal MP3): same REPLACE-injection contract as
@@ -114,7 +111,7 @@ impl MetalQwen35State {
         mrope_cos_sin: Option<(&[f32], &[f32])>,
         emit_head: bool,
         signpost_scope: crate::forward::signpost::Scope,
-    ) -> Vec<f32> {
+    ) -> CommandResult<Vec<f32>> {
         self.cross_turn_prefix_cache.clear();
         self.forward_step_inner_impl(
             0,
@@ -127,7 +124,7 @@ impl MetalQwen35State {
             mrope_cos_sin,
             signpost_scope,
         )
-        .logits
+        .map(|step| step.logits)
     }
 
     /// Qwen3.5 vision (ADR-069 Metal MP3): ordinary token-id embedding lookup
@@ -145,7 +142,7 @@ impl MetalQwen35State {
         mrope_cos_sin: Option<(&[f32], &[f32])>,
         emit_head: bool,
         signpost_scope: crate::forward::signpost::Scope,
-    ) -> Vec<f32> {
+    ) -> CommandResult<Vec<f32>> {
         self.cross_turn_prefix_cache.clear();
         self.forward_step_inner_impl(
             token_id,
@@ -158,7 +155,7 @@ impl MetalQwen35State {
             mrope_cos_sin,
             signpost_scope,
         )
-        .logits
+        .map(|step| step.logits)
     }
 
     // lattice#1584: `new_command_buffer` hands back a borrowed reference to an
@@ -180,9 +177,9 @@ impl MetalQwen35State {
         injected_embedding: Option<&[f32]>,
         mrope_cos_sin: Option<(&[f32], &[f32])>,
         signpost_scope: crate::forward::signpost::Scope,
-    ) -> MetalStepOutput {
-        objc::rc::autoreleasepool(|| {
-            self.forward_step_inner_impl_dispatch(
+    ) -> CommandResult<MetalStepOutput> {
+        self.checked_commands(|state| {
+            state.forward_step_inner_impl_dispatch(
                 token_id,
                 position,
                 capture_hidden,
@@ -223,7 +220,7 @@ impl MetalQwen35State {
         injected_embedding: Option<&[f32]>,
         mrope_cos_sin: Option<(&[f32], &[f32])>,
         signpost_scope: crate::forward::signpost::Scope,
-    ) -> MetalStepOutput {
+    ) -> CommandResult<MetalStepOutput> {
         let _signpost_step = crate::forward::signpost::interval_in(
             signpost_scope,
             crate::forward::signpost::Label::DecodeStep,
@@ -231,17 +228,9 @@ impl MetalQwen35State {
         let cfg = self.engine.config.clone();
         let hidden = cfg.hidden_size;
 
-        // A caller that wants pre-final hidden capture (MTP) still needs the
-        // terminal RMSNorm dispatched even if it passed `emit_head=false`
-        // (only the multimodal prefill loop does today, and never with MTP
-        // active) — this keeps the flag safe by construction rather than by
-        // caller discipline. `mtp_active` is this request's own commitment
-        // to the MTP path (set by `generate()`'s `use_mtp`, cleared by
-        // `reset_state()`), not `self.session.mtp.is_some()`: the latter
-        // reports only that the checkpoint carries MTP weights, which stays
-        // true even when this request runs with `enable_mtp: Some(false)`
-        // (#1336 round 2 — that combination must still honor
-        // `emit_head=false` for the multimodal prefill loop).
+        // Multimodal prefill may skip the head with idle MTP weights (#1336).
+        // A silent history update also protects the cached hidden row before
+        // reaching this point, even when the caller disabled MTP.
         let run_head = emit_head || capture_hidden || self.session.mtp_active;
 
         // Build the single-token M-RoPE cos/sin buffers once for this step (all
@@ -260,6 +249,9 @@ impl MetalQwen35State {
         // --- Per-phase timing (enabled by env LATTICE_PROFILE=1) ---
         let profiling = lattice_model_io::env_switch_enabled("LATTICE_PROFILE");
         let decode_profiling = lattice_model_io::env_switch_enabled("LATTICE_DECODE_PROFILE");
+        #[cfg(test)]
+        let decode_profiling =
+            crate::forward::metal_command::fault::Injection::decode_profile(decode_profiling);
 
         if lattice_model_io::env_switch_enabled("LATTICE_GDN_CPU") {
             #[cfg(not(debug_assertions))]
@@ -321,27 +313,16 @@ impl MetalQwen35State {
         let queue = self.engine.queue.clone();
 
         if decode_profiling {
-            let submit = |command: &metal::CommandBufferRef| {
+            let submit = |commands: &Commands,
+                          command: &metal::CommandBufferRef|
+             -> CommandResult<(u128, f64)> {
                 let start = std::time::Instant::now();
-                {
-                    let _signpost_commit = crate::forward::signpost::interval_in(
-                        signpost_scope,
-                        crate::forward::signpost::Label::DecodeCbCommit,
-                    );
-                    command.commit();
-                }
-                {
-                    let _signpost_wait = crate::forward::signpost::interval_in(
-                        signpost_scope,
-                        crate::forward::signpost::Label::DecodeCbWait,
-                    );
-                    command.wait_until_completed();
-                }
+                commands.submit_in(command, "decode.profile", signpost_scope)?;
                 let wall_us = start.elapsed().as_micros();
                 let span_ms =
                     lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms(command)
                         .unwrap_or(f64::NAN);
-                (wall_us, span_ms)
+                Ok((wall_us, span_ms))
             };
             // Serialize only the decode profile. The two cuts in either mixer separate
             // input projections, the attention or recurrence, and the output projection.
@@ -361,15 +342,15 @@ impl MetalQwen35State {
                 let mut split_wall_us = 0u128;
                 let mut split_spans = [f64::NAN; 2];
                 let mut splits = 0usize;
-                let split = |enc: &ComputeCommandEncoderRef| {
+                let split = |commands: &Commands, enc: &ComputeCommandEncoderRef| {
                     enc.end_encoding();
-                    let (wall, span) = submit(layer_cmd);
+                    let (wall, span) = submit(commands, layer_cmd)?;
                     split_wall_us += wall;
                     split_spans[splits] = span;
                     splits += 1;
                     let next = queue.new_command_buffer();
                     layer_cmd = next;
-                    next.new_compute_command_encoder()
+                    Ok(next.new_compute_command_encoder())
                 };
                 let last_enc = if is_linear {
                     let (enc, dispatches) = self.encode_gdn_layer_split(
@@ -381,7 +362,7 @@ impl MetalQwen35State {
                         &mut prof,
                         profiling,
                         split,
-                    );
+                    )?;
                     gdn_gpu_dispatches += dispatches;
                     #[cfg(feature = "gdn-state-counters")]
                     self.record_gdn_layer_access(_traffic_scope, dispatches);
@@ -400,12 +381,12 @@ impl MetalQwen35State {
                         profiling,
                         mrope_override,
                         split,
-                    );
+                    )?;
                     full_idx += 1;
                     enc
                 };
                 last_enc.end_encoding();
-                let (out_wall, out) = submit(layer_cmd);
+                let (out_wall, out) = submit(&self.session.commands, layer_cmd)?;
                 debug_assert_eq!(splits, 2, "decode profile split count");
                 let [proj, core] = split_spans;
                 let wall = split_wall_us + out_wall;
@@ -437,19 +418,19 @@ impl MetalQwen35State {
                     &cfg,
                     &mut prof,
                     false,
-                    |enc| {
+                    |commands, enc| {
                         enc.end_encoding();
-                        let (wall, span) = submit(mlp_cmd);
+                        let (wall, span) = submit(commands, mlp_cmd)?;
                         norm_gpu_us += wall;
                         norm_span_ms += span;
                         norm_buffers += 1;
                         let next_cmd = queue.new_command_buffer();
                         mlp_cmd = next_cmd;
-                        next_cmd.new_compute_command_encoder()
+                        Ok(next_cmd.new_compute_command_encoder())
                     },
-                );
+                )?;
                 mlp_enc.end_encoding();
-                let (mlp_wall, mlp_span) = submit(mlp_cmd);
+                let (mlp_wall, mlp_span) = submit(&self.session.commands, mlp_cmd)?;
                 prof.gpu_mlp_us += norm_gpu_us + mlp_wall;
                 prof.gpu_span_mlp_ms += norm_span_ms + mlp_span;
                 prof.gpu_span_buffers += norm_buffers + 1;
@@ -466,7 +447,7 @@ impl MetalQwen35State {
                 None
             };
             head_enc.end_encoding();
-            let (head_wall, head_span) = submit(head_cmd);
+            let (head_wall, head_span) = submit(&self.session.commands, head_cmd)?;
             prof.gpu_lm_head_us += head_wall;
             prof.gpu_span_lm_head_ms += head_span;
             prof.gpu_span_buffers += 1;
@@ -638,32 +619,17 @@ impl MetalQwen35State {
                 self.session.compact_result = candidates;
                 vec![]
             } else {
-                if self.path_proof_enabled {
-                    self.path_proof
-                        .decode_full_vocab_logit_readback
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.path_proof
-                        .decode_full_vocab_logit_readback_bytes
-                        .fetch_add(
-                            (cfg.vocab_size * std::mem::size_of::<f32>()) as u64,
-                            Ordering::Relaxed,
-                        );
-                }
-                let _signpost_host_read = crate::forward::signpost::interval_in(
-                    signpost_scope,
-                    crate::forward::signpost::Label::DecodeHostScalarRead,
-                );
-                unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+                self.copy_decode_logits(signpost_scope)
             };
             self.session.kv_cache.seq_len += 1;
 
-            return MetalStepOutput {
+            return Ok(MetalStepOutput {
                 #[cfg(test)]
                 decode_profile: (prof.gpu_span_buffers, gdn_ms, prof.gpu_span_gdn_mixer_ms),
                 logits,
                 pre_final_hidden,
                 _signpost_step,
-            };
+            });
         }
 
         let mut profile_gpu_ms = 0.0f64;
@@ -693,7 +659,7 @@ impl MetalQwen35State {
                     &cfg,
                     &mut prof,
                     profiling,
-                );
+                )?;
                 gdn_gpu_dispatches += gdn_dispatches_this_layer;
                 #[cfg(feature = "gdn-state-counters")]
                 self.record_gdn_layer_access(_traffic_scope, gdn_dispatches_this_layer);
@@ -710,8 +676,8 @@ impl MetalQwen35State {
                     &mut prof,
                     profiling,
                     mrope_override,
-                    |enc| enc,
-                );
+                    |_, enc| Ok(enc),
+                )?;
                 full_idx += 1;
             }
             enc = self.encode_mlp_block(
@@ -722,23 +688,10 @@ impl MetalQwen35State {
                 &cfg,
                 &mut prof,
                 profiling,
-                |enc| {
+                |commands, enc| {
                     enc.end_encoding();
                     let split_commit_at = profiling.then(std::time::Instant::now);
-                    {
-                        let _signpost_commit = crate::forward::signpost::interval_in(
-                            signpost_scope,
-                            crate::forward::signpost::Label::DecodeCbCommit,
-                        );
-                        cmd.commit();
-                    }
-                    {
-                        let _signpost_wait = crate::forward::signpost::interval_in(
-                            signpost_scope,
-                            crate::forward::signpost::Label::DecodeCbWait,
-                        );
-                        cmd.wait_until_completed();
-                    }
+                    commands.submit_in(cmd, "decode.norm", signpost_scope)?;
                     if let Some(at) = split_commit_at {
                         profile_split_wait_ns += at.elapsed().as_nanos();
                     }
@@ -752,9 +705,9 @@ impl MetalQwen35State {
                     }
                     let next_cmd = queue.new_command_buffer();
                     cmd = next_cmd;
-                    next_cmd.new_compute_command_encoder()
+                    Ok(next_cmd.new_compute_command_encoder())
                 },
-            );
+            )?;
         } // end layer loop
 
         let topk_which = if run_head {
@@ -765,20 +718,9 @@ impl MetalQwen35State {
 
         enc.end_encoding();
         let commit_at = profiling.then(std::time::Instant::now);
-        {
-            let _signpost_commit = crate::forward::signpost::interval_in(
-                signpost_scope,
-                crate::forward::signpost::Label::DecodeCbCommit,
-            );
-            cmd.commit();
-        }
-        {
-            let _signpost_wait = crate::forward::signpost::interval_in(
-                signpost_scope,
-                crate::forward::signpost::Label::DecodeCbWait,
-            );
-            cmd.wait_until_completed();
-        }
+        self.session
+            .commands
+            .submit_in(cmd, "decode.output", signpost_scope)?;
         let completed_at = profiling.then(std::time::Instant::now);
         if profiling {
             profile_buffers += 1;
@@ -904,34 +846,17 @@ impl MetalQwen35State {
             self.session.compact_result = candidates;
             vec![] // generate loop reads compact_result, not these logits
         } else {
-            // Full path: read vocab_size f32 logits back to host.
-            // SAFETY: GPU completed, buffer is StorageModeShared.
-            if self.path_proof_enabled {
-                self.path_proof
-                    .decode_full_vocab_logit_readback
-                    .fetch_add(1, Ordering::Relaxed);
-                self.path_proof
-                    .decode_full_vocab_logit_readback_bytes
-                    .fetch_add(
-                        (cfg.vocab_size * std::mem::size_of::<f32>()) as u64,
-                        Ordering::Relaxed,
-                    );
-            }
-            let _signpost_host_read = crate::forward::signpost::interval_in(
-                signpost_scope,
-                crate::forward::signpost::Label::DecodeHostScalarRead,
-            );
-            unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+            self.copy_decode_logits(signpost_scope)
         };
         self.session.kv_cache.seq_len += 1;
 
-        MetalStepOutput {
+        Ok(MetalStepOutput {
             #[cfg(test)]
             decode_profile: (prof.gpu_span_buffers, [0.0; 3], prof.gpu_span_gdn_mixer_ms),
             logits,
             pre_final_hidden,
             _signpost_step,
-        }
+        })
     }
 
     fn check_forward_step_capacity(
@@ -1333,7 +1258,7 @@ impl MetalQwen35State {
             position,
             false,
             crate::forward::signpost::Scope::NotDecode,
-        );
+        )?;
         Ok(output.logits)
     }
 
@@ -1372,7 +1297,7 @@ impl MetalQwen35State {
             position,
             true,
             crate::forward::signpost::Scope::NotDecode,
-        );
+        )?;
         Ok((output.logits, output.pre_final_hidden))
     }
 
@@ -1386,6 +1311,7 @@ impl MetalQwen35State {
     /// live cache cursor (`kv_cache.seq_len`), or if `position` or the next
     /// KV-cache row exceeds the session capacity. Use [`Self::try_forward_step`]
     /// to receive a typed input error. These checks run before GPU dispatch.
+    /// A failed Metal command resets the state before this wrapper panics.
     ///
     /// # Cross-turn cache invalidation (#516)
     ///
@@ -1424,7 +1350,11 @@ impl MetalQwen35State {
     /// Not `pub`: external consumers get the general-purpose
     /// `forward_step`, which stays `Scope::NotDecode` since it cannot
     /// know whether the caller is decoding or prefilling.
-    pub(crate) fn forward_step_decode(&mut self, token_id: u32, position: usize) -> Vec<f32> {
+    pub(crate) fn forward_step_decode(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<Vec<f32>> {
         self.cross_turn_prefix_cache.clear();
         self.forward_step_inner(
             token_id,
@@ -1432,18 +1362,50 @@ impl MetalQwen35State {
             false,
             crate::forward::signpost::Scope::Decode,
         )
-        .logits
+        .map(|step| step.logits)
     }
 
-    /// Zero-copy greedy argmax: run forward pass then scan GPU shared buffer
-    /// directly for the argmax token ID, avoiding 993KB allocation+copy.
-    pub(crate) fn forward_step_greedy_argmax(&mut self, token_id: u32, position: usize) -> u32 {
-        let vocab_size = self.engine.config.vocab_size;
-        // Binding (not discarding) the returned guard keeps `decode.step`
-        // alive through the host-read/argmax scan below, matching its
-        // documented span (through logits/top-k readback) — the scan is
-        // logically part of this step, not a separate one.
-        let _step_guard = self.forward_step_inner_impl(
+    /// Materialize a completed dense row, counting the transfer once.
+    pub(crate) fn copy_decode_logits(
+        &self,
+        signpost_scope: crate::forward::signpost::Scope,
+    ) -> Vec<f32> {
+        let cfg = &self.engine.config;
+        if self.path_proof_enabled {
+            self.path_proof
+                .decode_full_vocab_logit_readback
+                .fetch_add(1, Ordering::Relaxed);
+            self.path_proof
+                .decode_full_vocab_logit_readback_bytes
+                .fetch_add(
+                    (cfg.vocab_size * std::mem::size_of::<f32>()) as u64,
+                    Ordering::Relaxed,
+                );
+        }
+        let _signpost_host_read = crate::forward::signpost::interval_in(
+            signpost_scope,
+            crate::forward::signpost::Label::DecodeHostScalarRead,
+        );
+        // SAFETY: The head has completed and the shared buffer has one f32 per token.
+        unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+    }
+
+    /// Leave the full row in shared storage until the prefix session selects.
+    pub(crate) fn forward_step_deferred(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<crate::forward::signpost::Interval> {
+        self.cross_turn_prefix_cache.clear();
+        self.shared_logits_step(token_id, position)
+    }
+
+    fn shared_logits_step(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<crate::forward::signpost::Interval> {
+        self.forward_step_inner_impl(
             token_id,
             position,
             false,
@@ -1453,29 +1415,67 @@ impl MetalQwen35State {
             None,
             None,
             crate::forward::signpost::Scope::Decode,
-        );
+        )
+        .map(|step| step._signpost_step)
+    }
 
-        // Fused host read + greedy sample: this scan both reads the
-        // shared logits buffer off the GPU and picks the argmax token in
-        // the same pass (the whole point of the zero-copy path), so it
-        // carries both signpost labels for the span it covers.
+    #[cfg(test)]
+    pub(crate) fn expect_failed_decode<T>(
+        site: &'static str,
+        decode: impl FnOnce() -> CommandResult<T>,
+    ) {
+        let fault = crate::forward::metal_command::fault::Injection::at(site, 1);
+        let Err(error) = decode() else {
+            panic!("failed {site} yielded a decode result");
+        };
+        fault.check(0);
+        assert!(error.to_string().contains(site), "{site}: {error}");
+    }
+
+    /// The comparison address comes directly from the live Metal allocation.
+    #[cfg(test)]
+    pub(crate) fn decode_logits_address(&self) -> usize {
+        self.session.activations.logits.contents().addr()
+    }
+
+    /// Borrow the most recently completed full row only for this host operation.
+    pub(crate) fn with_decode_logits<T>(&mut self, read: impl FnOnce(&[f32]) -> T) -> T {
         let _signpost_host_read = crate::forward::signpost::interval(
             crate::forward::signpost::Label::DecodeHostScalarRead,
         );
-        let _signpost_sample =
-            crate::forward::signpost::interval(crate::forward::signpost::Label::DecodeSample);
-        let ptr = self.session.activations.logits.contents().cast::<f32>();
-        // SAFETY: The completed full-logit step wrote vocab_size f32 values to
-        // this shared buffer. No GPU write overlaps the borrowed scan.
-        let logits = unsafe { std::slice::from_raw_parts(ptr, vocab_size) };
-        crate::sampling::argmax_f32_first_wins(logits)
+        let buf = &self.session.activations.logits;
+        let len = self.engine.config.vocab_size;
+        // SAFETY: The shared f32 allocation holds vocab_size elements. Both
+        // submission paths wait for the head before returning. Exclusive state
+        // access prevents another GPU write and the slice cannot leave read.
+        let logits = unsafe { std::slice::from_raw_parts(buf.contents().cast::<f32>(), len) };
+        read(logits)
+    }
+
+    /// Zero-copy greedy argmax over the completed GPU buffer.
+    pub(crate) fn forward_step_greedy_argmax(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<u32> {
+        // Keep decode.step alive through the joint host-read and sample scan.
+        let _step_guard = self.shared_logits_step(token_id, position)?;
+        Ok(self.with_decode_logits(|logits| {
+            let _signpost_sample =
+                crate::forward::signpost::interval(crate::forward::signpost::Label::DecodeSample);
+            crate::sampling::argmax_f32_first_wins(logits)
+        }))
     }
 
     // lattice#1584: same autorelease contract as `forward_step_inner_impl`. This
     // dispatch creates command buffers on the same long-lived worker thread.
     // Unmeasured individually; fixed on the structural argument, not on numbers.
-    pub(super) fn forward_step_gdn_only(&mut self, token_id: u32, position: usize) -> Vec<f32> {
-        objc::rc::autoreleasepool(|| self.forward_step_gdn_only_dispatch(token_id, position))
+    pub(super) fn forward_step_gdn_only(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<Vec<f32>> {
+        self.checked_commands(|state| state.forward_step_gdn_only_dispatch(token_id, position))
     }
 
     /// Run a token through GDN layers only, skipping all GQA layers.
@@ -1486,7 +1486,11 @@ impl MetalQwen35State {
     /// GDN-only hidden state via final-norm + lm_head.
     ///
     /// Caller is responsible for checkpointing GDN state before calling.
-    fn forward_step_gdn_only_dispatch(&mut self, token_id: u32, position: usize) -> Vec<f32> {
+    fn forward_step_gdn_only_dispatch(
+        &mut self,
+        token_id: u32,
+        position: usize,
+    ) -> CommandResult<Vec<f32>> {
         let cfg = self.engine.config.clone();
         let hidden = cfg.hidden_size;
 
@@ -1527,7 +1531,7 @@ impl MetalQwen35State {
                     &cfg,
                     &mut prof,
                     false,
-                );
+                )?;
                 #[cfg(feature = "gdn-state-counters")]
                 self.record_gdn_layer_access(GdnStateTrafficScope::Decode, 1);
                 linear_idx += 1;
@@ -1539,15 +1543,14 @@ impl MetalQwen35State {
                     &cfg,
                     &mut prof,
                     false,
-                    |enc| {
+                    |commands, enc| {
                         enc.end_encoding();
-                        cmd.commit();
-                        cmd.wait_until_completed();
+                        commands.submit(cmd, "draft.norm")?;
                         let next_cmd = queue.new_command_buffer();
                         cmd = next_cmd;
-                        next_cmd.new_compute_command_encoder()
+                        Ok(next_cmd.new_compute_command_encoder())
                     },
-                );
+                )?;
             }
             // GQA layers: residual stream passes through without modification.
         }
@@ -1556,14 +1559,13 @@ impl MetalQwen35State {
         self.encode_final_head(enc, &cfg, false, &mut prof, false);
 
         enc.end_encoding();
-        cmd.commit();
-        cmd.wait_until_completed();
+        self.session.commands.submit(cmd, "draft.output")?;
         // SAFETY: every command buffer of this token has completed.
         unsafe { publish_moe_device_routes() };
 
         // Read logits — do NOT increment kv_cache.seq_len.
         // SAFETY: GPU completed, buffer is StorageModeShared.
-        unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) }
+        Ok(unsafe { read_buffer(&self.session.activations.logits, cfg.vocab_size) })
     }
 
     // ===================================================================

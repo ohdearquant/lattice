@@ -102,7 +102,7 @@ fn metal_gdn_state_layer_index_drives_each_real_recurrence_pair() {
     };
 
     let before = read_layers(&state);
-    let _ = state.forward_step_gdn_only(1, 0);
+    let _ = state.forward_step_gdn_only(1, 0).unwrap();
     let after = read_layers(&state);
 
     assert_eq!(before.len(), state.session.gdn_gpu_state.len());
@@ -129,7 +129,7 @@ fn forward_step_gdn_only_does_not_advance_kv_cache() {
     let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
 
     let seq_len_before = state.session.kv_cache.seq_len;
-    let logits = state.forward_step_gdn_only(0, 0);
+    let logits = state.forward_step_gdn_only(0, 0).unwrap();
 
     assert_eq!(
         state.session.kv_cache.seq_len, seq_len_before,
@@ -151,7 +151,7 @@ fn forward_step_gdn_only_returns_finite_logits() {
     let (cfg, weights) = tiny_hybrid_fixture();
     let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
 
-    let logits = state.forward_step_gdn_only(1, 0);
+    let logits = state.forward_step_gdn_only(1, 0).unwrap();
     assert!(
         logits.iter().all(|v| v.is_finite()),
         "all GDN-only logits must be finite"
@@ -189,7 +189,7 @@ fn forward_step_gdn_only_decay_gate_clamps_overflow() {
     }
 
     let mut state = MetalQwen35State::new(&weights, &cfg, 32).expect("tiny hybrid fixture");
-    let logits = state.forward_step_gdn_only(1, 0);
+    let logits = state.forward_step_gdn_only(1, 0).unwrap();
 
     assert!(
         logits.iter().all(|v| v.is_finite()),
@@ -263,11 +263,7 @@ fn test_metal_qwen35_golden_logit_snapshot_forward_step_token_42_pos_0() {
             );
         }
     }
-    let max_abs_diff = actual
-        .iter()
-        .zip(expected.iter())
-        .map(|(a, e)| (a - e).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(actual, &expected);
     assert!(
         max_abs_diff < 1e-4,
         "golden first-10 logits changed: actual={actual:?} expected={expected:?} max_abs_diff={max_abs_diff}"
@@ -318,11 +314,7 @@ fn test_metal_qwen35_kv_cache_determinism_replay_5_tokens() {
     assert_eq!(first_seq_len, tokens.len(), "first pass seq_len");
     assert_eq!(second_seq_len, tokens.len(), "second pass seq_len");
     for (step, (first, second)) in first_logits.iter().zip(second_logits.iter()).enumerate() {
-        let max_abs_diff = first
-            .iter()
-            .zip(second.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
+        let max_abs_diff = max_abs_diff(first, second);
         assert!(
             max_abs_diff < 1e-4,
             "replay logits diverged at step {step}: max_abs_diff={max_abs_diff}"

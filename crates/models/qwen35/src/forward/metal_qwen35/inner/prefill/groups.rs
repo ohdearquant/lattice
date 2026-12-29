@@ -1,5 +1,5 @@
 use super::super::MetalMtpSession;
-use super::{MetalQwen35State, QuantFormat};
+use super::super::{MetalQwen35State, QuantFormat};
 use lattice_inference_core::InferenceError;
 use lattice_metal_runtime::measurement::completed_command_buffer_gpu_ms;
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
@@ -39,18 +39,21 @@ impl Drop for Trace {
 }
 
 pub(in super::super) struct Chunk<'a> {
+    commands: &'a super::super::Commands,
     next_command: &'a dyn Fn() -> &'a CommandBufferRef,
     pub(in super::super) command: &'a CommandBufferRef,
-    active: bool,
+    pub(in super::super) active: bool,
 }
 
 impl<'a> Chunk<'a> {
     pub(in super::super) fn new(
         next_command: &'a dyn Fn() -> &'a CommandBufferRef,
         command: &'a CommandBufferRef,
+        commands: &'a super::super::Commands,
     ) -> Self {
         Self {
             next_command,
+            commands,
             command,
             active: TRACE.get().is_some(),
         }
@@ -60,17 +63,16 @@ impl<'a> Chunk<'a> {
         &mut self,
         enc: &'a ComputeCommandEncoderRef,
         group: Group,
-    ) -> &'a ComputeCommandEncoderRef {
+    ) -> Result<&'a ComputeCommandEncoderRef, InferenceError> {
         if !self.active {
-            return enc;
+            return Ok(enc);
         }
         enc.end_encoding();
-        self.command.commit();
-        self.command.wait_until_completed();
+        self.commands.submit(self.command, "prefill.group")?;
         self.record(group);
         let next = (self.next_command)();
         self.command = next;
-        next.new_compute_command_encoder()
+        Ok(next.new_compute_command_encoder())
     }
 
     pub(in super::super) fn record(&self, group: Group) {
@@ -124,6 +126,14 @@ struct Arm {
 }
 
 impl MetalQwen35State {
+    #[cfg(test)]
+    pub(in super::super) fn traced_prefill_for_test(
+        &mut self,
+        ids: &[u32],
+    ) -> Result<(), InferenceError> {
+        self.prefill_arm(ids, true).map(drop)
+    }
+
     fn prefill_arm(&mut self, ids: &[u32], probe: bool) -> Result<Arm, InferenceError> {
         self.reset_state();
         let trace = Trace;

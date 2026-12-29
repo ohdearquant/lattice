@@ -685,7 +685,7 @@ fn gdn_layer_weights_is_none_when_a_gdn_projection_or_ffn_matrix_is_bf16() {
             0 => &mut gdn.in_proj_qkv,
             1 => &mut gdn.in_proj_z,
             2 => &mut gdn.out_proj,
-            _ => &mut dense.gate_proj,
+            _ => dense.gate_proj.owned_mut(),
         };
         let bits = matrix
             .to_f32()
@@ -1362,6 +1362,44 @@ fn build_moe_model(seed: u64) -> Qwen35Model {
         });
     }
     model
+}
+
+#[test]
+fn moe_lora_changes_both_mixers_and_rejects_a_mixed_adapter_atomically() {
+    use lattice_compute::lora_hook::{LoraHook, LoraTargetGeometry};
+
+    struct Adapter(&'static [(usize, &'static str)]);
+    impl LoraHook for Adapter {
+        fn validate_geometry(&self, geometry: &dyn LoraTargetGeometry) -> Result<(), String> {
+            for &(layer, module) in self.0 {
+                geometry.projection_shape(layer, module)?;
+            }
+            Ok(())
+        }
+
+        fn apply(&self, layer: usize, module: &str, input: &[f32], output: &mut [f32]) {
+            if self.0.contains(&(layer, module)) {
+                output[0] += 256.0 * input[0];
+            }
+        }
+    }
+
+    let mut model = build_moe_model(0xA11C_E5ED);
+    let logits = |m: &Qwen35Model| hand_read_last_logits(m, &[1, 3, 5]);
+    let plain = logits(&model);
+    for targets in [&[(3, "o_proj")], &[(0, "out_proj")]] {
+        model.set_lora(Box::new(Adapter(targets))).unwrap();
+        let adapted = logits(&model);
+        assert!(plain.iter().chain(&adapted).all(|v| v.is_finite()));
+        assert_ne!(adapted, plain, "{targets:?}");
+
+        let mixed = Adapter(&[(3, "o_proj"), (0, "gate_proj")]);
+        let err = model.set_lora(Box::new(mixed)).unwrap_err().to_string();
+        assert!(err.contains("gate_proj") && err.contains("MoE"), "{err}");
+        assert_eq!(logits(&model), adapted);
+        model.set_lora(Box::new(NoopLoraHook)).unwrap();
+        assert_eq!(logits(&model), plain);
+    }
 }
 
 fn logit_bits(scores: &OptionScores) -> Vec<u32> {

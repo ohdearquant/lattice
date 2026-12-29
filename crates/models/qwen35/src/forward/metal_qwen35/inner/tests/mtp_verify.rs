@@ -156,7 +156,7 @@ fn verify_tokens_with_hidden_rows_equal_independent_post_final_hidden() {
                     .sum::<f64>() as f32
             })
             .collect();
-        let scale = reference_logits.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = finite_max_abs(&reference_logits);
         let head_diff = max_abs_diff(&logits[i], &reference_logits);
         assert!(
             scale > 1.0,
@@ -669,6 +669,34 @@ fn cpu_head_fixture(hidden: usize, vocab: usize, draft_length: usize) -> CpuHead
         embed,
         lm_head,
     }
+}
+
+pub(super) fn generic_round_under_fault(state: &mut MetalQwen35State) -> CommandResult<()> {
+    use crate::speculative::{MtpTargetVerifier as _, MtpVerifier, mtp_verify_draft_with_seed};
+    let cfg = &state.engine.config;
+    let head = cpu_head_fixture(cfg.hidden_size, cfg.vocab_size, 3);
+    let mut verifier =
+        MtpVerifier::new(head.cfg, &head.weights, &head.embed, &head.lm_head, 32).unwrap();
+    state.forward_step_with_hidden(ROUND_PREVIOUS_TOKEN, 0)?;
+    let predictor = state.last_hidden().unwrap();
+    let (logits, _) = state.forward_step_with_hidden(ROUND_PENDING_TOKEN, 1)?;
+    assert_gdn_state_is_nonzero(
+        &state.snapshot_gdn_states(),
+        "before generic MTP verification",
+    );
+    let result = mtp_verify_draft_with_seed(
+        &mut verifier,
+        ROUND_PENDING_TOKEN,
+        1,
+        &predictor,
+        &logits,
+        None,
+        state,
+        ROUND_TEMPERATURE,
+        Some(7),
+    );
+    assert_eq!(verifier.cache.seq_len(), 0);
+    result.map(drop)
 }
 
 fn mtp_kv_row(
@@ -1506,10 +1534,7 @@ fn mtp_generic_loop_on_real_checkpoint_matches_plain_greedy() {
         "the draft head here reads a tied head and one MTP layer"
     );
     let weights = model.weights();
-    let max_gamma = weights
-        .final_norm
-        .iter()
-        .fold(0.0f32, |m, g| m.max(g.abs()));
+    let max_gamma = finite_max_abs(&weights.final_norm);
     assert!(
         max_gamma > 1e-3,
         "final_norm is an identity on this checkpoint (max |gamma| = {max_gamma}), so a \

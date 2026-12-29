@@ -30,8 +30,8 @@ pub mod shaders {
     /// The unchanged `embeddinggemma2_vision.metal` source.
     pub const EMBEDDINGGEMMA2_VISION: &str =
         include_str!("../shaders/embeddinggemma2_vision.metal");
-    /// The unchanged `gemm_f32_sg.metal` source.
-    pub const GEMM_F32_SG: &str = include_str!("../shaders/gemm_f32_sg.metal");
+    /// The unchanged `gemm_f32_sg.metal` source, now shared from the Metal runtime.
+    pub const GEMM_F32_SG: &str = lattice_metal_runtime::msl::GEMM_F32_SG;
     /// The unchanged `attention_sg_hd64.metal` source.
     pub const ATTENTION_SG_HD64: &str = include_str!("../shaders/attention_sg_hd64.metal");
 }

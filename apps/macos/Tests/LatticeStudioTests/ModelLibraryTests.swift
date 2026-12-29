@@ -55,6 +55,7 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertTrue(installed.hasTokenizer, id)
             XCTAssertEqual(installed.dtype, "F32", id)
             XCTAssertEqual(installed.canEmbedText, entry.isEmbedding, id)
+            XCTAssertEqual(installed.libraryTask, entry.libraryTask, id)
             let backing = root.appendingPathComponent("regular")
             let missing = root.appendingPathComponent("missing")
             let partial = dir.appendingPathComponent("partial.q4")
@@ -145,10 +146,230 @@ final class ModelLibraryTests: XCTestCase {
 
     private let qwen3 = #"{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"]}"#
 
+    @MainActor
+    func testSearchByActionUsesTheCatalogAndCurrentFilter() {
+        let chat = curatedCatalog.filter { !$0.isEmbedding }.map(\.id)
+        let text = curatedCatalog.filter(\.isEmbedding).map(\.id)
+        let bert = curatedCatalog.filter { $0.purpose == .bert }.map(\.id)
+        for query in ["Train", "Trai", "LoRA", "Micro-LoRA", "Quan", "QUANTIZE", "  compare\nIMAGES", "image comparison", "image", "Serve host", "Chat Serve"] {
+            XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), chat, query)
+        }
+        for query in ["Serve encoder", "Embeddings serve", "Serve Embed"] {
+            XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), bert, query)
+        }
+        XCTAssertEqual(GetModelsSheet.search("Serve", in: []).catalog.map(\.id), chat + bert)
+        XCTAssertEqual(GetModelsSheet.search("Embed", in: [], filter: .embed).catalog.map(\.id), text)
+        XCTAssertEqual(GetModelsSheet.search("Inspect", in: []).catalog.map(\.id), curatedCatalog.map(\.id))
+        XCTAssertEqual(GetModelsSheet.search("embed MiniLM L6", in: []).catalog.map(\.id), ["all-minilm-l6-v2"])
+        XCTAssertTrue(GetModelsSheet.search("train", in: [], filter: .embed).catalog.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("serve images", in: []).catalog.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("Train impossible", in: []).catalog.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("", in: [], filter: .local).catalog.isEmpty)
+    }
+
+    @MainActor
+    func testLibrarySetupUsesLocalCapabilitiesAndNeverStartsAJob() throws {
+        let config = #"{"model_type":"qwen3_5","num_hidden_layers":24}"#
+        let base = try inspect("renamed", config)
+        let other = try inspect("qwen3.5-2b", config.replacingOccurrences(of: "24", with: "32"))
+        let encoder = try inspect("lora-quantize", #"{"model_type":"bert"}"#)
+        let store = AppStore(restoringSession: false)
+        store.models = [base, other, encoder]
+        store.selectSidebarModel(other)
+        store.training.rank = 16
+        let saved = store.training
+        for word in ["Train", "Training", "LoRA", "Micro-LoRA", "micro lora", "microLoRA"] {
+            let rows = GetModelsSheet.search(word, in: store.models).local
+            XCTAssertEqual(rows.map(\.id), word == "LoRA" ? [base.id, encoder.id] : [base.id], word)
+            if word == "LoRA" { XCTAssertNil(rows.last?.setup) }
+            let match = try XCTUnwrap(rows.first)
+            XCTAssertEqual(match.setup, .train, word)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .train)
+            XCTAssertEqual(store.targetModel, base)
+            XCTAssertEqual(store.chatSelectedModelName, other.name)
+            XCTAssertEqual(store.training, saved)
+            XCTAssertNil(store.liveRun)
+        }
+        for query in ["quantize 2b", "quantization 2b"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: store.models).local.first)
+            XCTAssertEqual(match.setup, .quantize)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .quantize)
+            XCTAssertEqual(store.targetModel, other)
+            XCTAssertNil(store.liveRun)
+        }
+        for query in ["renamed", "train quantize", "Trai"] {
+            let match = try XCTUnwrap(GetModelsSheet.search(query, in: [base]).local.first)
+            XCTAssertNil(match.setup)
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .chat)
+            XCTAssertEqual(store.chatSelectedModelName, base.name)
+        }
+        let row = try XCTUnwrap(GetModelsSheet.search("renamed", in: [base]).local.first)
+        for screen in [Screen.train, .quantize] {
+            row.open(in: store, on: screen)
+            XCTAssertEqual(store.selection, screen)
+            XCTAssertNil(store.liveRun)
+        }
+    }
+
+    @MainActor
+    func testLocalNameMatchDoesNotOpenUnsupportedSetup() throws {
+        let model = try inspect("demo-serve-train-quantize", #"{"model_type":"inkling2_loop"}"#)
+        let store = AppStore(restoringSession: false)
+        store.models = [model]
+        for query in ["SERVE", "demo train", "Quantize"] {
+            let row = try XCTUnwrap(GetModelsSheet.search(query, in: [model], filter: .local).local.first)
+            XCTAssertNil(row.setup, query)
+            row.open(in: store, on: row.setup)
+            XCTAssertEqual(store.selection, .inspect)
+            XCTAssertNil(store.liveRun)
+        }
+        XCTAssertTrue(GetModelsSheet.search("serve other", in: [model]).local.isEmpty)
+        XCTAssertTrue(GetModelsSheet.search("serve", in: [model], filter: .chat).local.isEmpty)
+    }
+
+    @MainActor
+    func testLibraryKeepsTrainingStatusAndCompletedHistory() throws {
+        let config = #"{"model_type":"qwen3_5","num_hidden_layers":24}"#
+        let first = try inspect("first", config)
+        let next = try inspect("next", config)
+        let store = AppStore(restoringSession: false)
+        store.models = [first, next]
+        store.selectSidebarModel(first)
+        let run = LiveRun(kind: .train, modelName: first.name)
+        run.train = store.training
+        XCTAssertTrue(store.begin(run))
+        store.lastTrain = run
+        let match = try XCTUnwrap(GetModelsSheet.search("lora next", in: store.models).local.first)
+        let tab = TrainTab(store: store)
+        for status in [RunStatus.running, .paused] {
+            run.status = status
+            match.open(in: store, on: match.setup)
+            XCTAssertEqual(store.selection, .train)
+            XCTAssertEqual(store.targetModel, first)
+            XCTAssertTrue(tab.displayedRun === run)
+            XCTAssertTrue(store.liveRun === run)
+            XCTAssertEqual(run.status, status)
+        }
+        store.finish(run, code: 0)
+        match.open(in: store, on: match.setup)
+        XCTAssertEqual(store.targetModel, next)
+        XCTAssertNil(tab.displayedRun)
+        XCTAssertTrue(store.lastTrain === run)
+        XCTAssertEqual(store.runs.map(\.model), [first.name])
+        store.selectSidebarModel(first)
+        XCTAssertTrue(tab.displayedRun === run)
+    }
+
+    @MainActor
+    func testRepositoryQueryKeepsTheOpenRowAfterDownload() throws {
+        for entry in curatedCatalog {
+            let name = entry.id
+            let tokenizer = name == "all-minilm-l6-v2" || name.hasPrefix("bge-") ? "vocab.txt" : "tokenizer.json"
+            let model = try inspect(name, "{}", tokenizer: tokenizer)
+            let query = entry.repo.uppercased()
+            XCTAssertEqual(GetModelsSheet.search(query, in: []).catalog.map(\.id), [name])
+            let installed = GetModelsSheet.search(query, in: [model])
+            XCTAssertTrue(installed.catalog.isEmpty, name)
+            XCTAssertEqual(installed.local.map(\.model.id), [model.id])
+            XCTAssertEqual(installed.local.first?.entry?.source, entry.source)
+            XCTAssertEqual(GetModelsSheet.search(query, in: [model], filter: .local).local.count, 1)
+        }
+    }
+
+    @MainActor
+    func testLocalTaskSearchUsesDetectedActionsDespiteNamesAndDescriptions() throws {
+        let base = try inspect("multilingual-e5-small", #"""
+        {"model_type":"qwen3_5","num_hidden_layers":24,"vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#)
+        var copy = try inspect("train-quantize-images", nil)
+        copy.format = .q4
+        let encoder = try inspect("all-minilm-l6-v2", nil, tokenizer: "vocab.txt")
+        let other = try inspect("qwen3.5-2b", #"{"model_type":"qwen3_5","num_hidden_layers":32}"#)
+        let models = [encoder, other, copy, base]
+        let tasks: [ModelInfo.LibraryTask] = models.map(\.libraryTask)
+        XCTAssertEqual(tasks, [.embed, .chat, .chat, .chat])
+        for query in ["train", "compare images", "image", "images"] {
+            let result = GetModelsSheet.search(query, in: models)
+            let expected = query == "compare images" ? [base.id] : [copy.id, base.id]
+            XCTAssertEqual(result.local.map(\.id), expected, query)
+            XCTAssertTrue(result.local.allSatisfy { $0.entry == nil })
+            XCTAssertNil(result.local.first { $0.id == copy.id }?.setup)
+        }
+        let wrong = GetModelsSheet.search("intfloat/multilingual-e5-small", in: models)
+        XCTAssertTrue(wrong.local.isEmpty && wrong.catalog.isEmpty)
+        XCTAssertEqual(GetModelsSheet.search("serve encoder", in: models).local.map(\.model.id), [encoder.id])
+        XCTAssertEqual(GetModelsSheet.search("serve host", in: models).local.count, 3)
+        let quantize = GetModelsSheet.search("quantize", in: models).local
+        XCTAssertEqual(quantize.map(\.id), [copy.id, other.id, base.id])
+        XCTAssertEqual(quantize.map(\.setup), [nil, .quantize, .quantize])
+        XCTAssertEqual(GetModelsSheet.search("Q4", in: [copy]).local.first?.id, copy.id)
+        XCTAssertEqual(GetModelsSheet.search("train-quantize", in: models).local.first?.id, copy.id)
+        XCTAssertTrue(GetModelsSheet.search("Q4", in: [copy], filter: .embed).local.isEmpty)
+        let local = GetModelsSheet.search(" \n", in: models, filter: .local)
+        XCTAssertEqual(local.local.map(\.id), [copy.id, other.id, base.id, encoder.id])
+        XCTAssertTrue(local.catalog.isEmpty)
+
+        let renamed = try inspect("qwen3.5-2b", #"{"model_type":"bert"}"#)
+        XCTAssertEqual(renamed.libraryTask, .embed)
+        XCTAssertFalse(renamed.canEmbedText)
+        let row = try XCTUnwrap(GetModelsSheet.search("2b", in: [renamed], filter: .embed).local.first)
+        XCTAssertNil(row.entry)
+        for query in ["chat", "train", "embed", "embedding", "serve", "Qwen/Qwen3.5-2B"] {
+            let result = GetModelsSheet.search(query, in: [renamed])
+            XCTAssertTrue(result.local.isEmpty, query)
+            XCTAssertFalse(result.catalog.contains { $0.id == renamed.name }, query)
+        }
+    }
+
+    func testEmbedPickerUsesCatalogTitlesOnlyForTheDetectedTask() throws {
+        let vision = #"""
+        {"model_type":"qwen3_5","vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#
+        let name = "Multilingual-E5-Small"
+        let local = try inspect(name, vision)
+        XCTAssertEqual(local.imageEncoder, .qwen(32))
+        XCTAssertEqual(local.embedPickerTitle, name)
+        XCTAssertFalse(local.canEmbedText)
+        XCTAssertEqual(try inspect("Qwen3.5-0.8B", vision).embedPickerTitle, "Qwen3.5 · 0.8B")
+
+        let encoder = try inspect(name, nil)
+        XCTAssertEqual(encoder.embedPickerTitle, "Multilingual E5 Small")
+        XCTAssertTrue(encoder.canServeEmbeddings)
+        let renamed = try inspect("Qwen3.5-2B", #"{"model_type":"bert"}"#)
+        XCTAssertEqual(renamed.embedPickerTitle, renamed.name)
+        XCTAssertFalse(renamed.canEmbedText)
+    }
+
     func testQwen3EmbeddingUsesCatalogTask() throws {
         let encoder = try inspect("Qwen3-Embedding-0.6B", qwen3)
         XCTAssertTrue(encoder.canEmbedText)
         XCTAssertFalse(encoder.supportsChat(useGPU: true))
+    }
+
+    @MainActor
+    func testCommandPrefersExactModelNameOverEarlierSubstring() throws {
+        let earlier = try inspect("a-local-model", qwen3)
+        let exact = try inspect("Local-Model", qwen3)
+        let qwen = try inspect("Qwen", qwen3)
+        let store = AppStore(restoringSession: false)
+        store.models = [earlier, exact, try inspect("other-Qwen", qwen3), qwen, try inspect("QWEN", qwen3)]
+        let view = ContentView(store: store)
+        view.handleCommand("chat", ["", "QWEN"])
+        XCTAssertEqual(store.chatSelectedModelName, qwen.name)
+        view.handleCommand("chat", ["LOCAL-model"])
+        XCTAssertEqual(store.targetModel, exact)
+        XCTAssertEqual(store.chatSelectedModelName, exact.name)
+        view.handleCommand("inspect", ["LoC"])
+        XCTAssertEqual(store.targetModel, earlier)
+        XCTAssertEqual(store.chatSelectedModelName, earlier.name)
+        view.handleCommand("serve", ["missing"])
+        XCTAssertEqual(store.targetModel, earlier)
+        XCTAssertEqual(store.selection, .serve)
     }
 
     func testQwen3DecoderKeepsChat() throws {
@@ -165,7 +386,7 @@ final class ModelLibraryTests: XCTestCase {
         """#)
         XCTAssertTrue(model.supportsChat(useGPU: false))
         XCTAssertTrue(model.canTrain)
-        XCTAssertEqual(model.imageAlignment, 32)
+        XCTAssertEqual(model.imageEncoder, .qwen(32))
     }
 
     func testBGENameKeepsTheRightTokenizer() throws {
@@ -258,9 +479,302 @@ final class ModelLibraryTests: XCTestCase {
             XCTAssertFalse(model.canEmbedText, family)
             XCTAssertFalse(model.canServeEmbeddings, family)
         }
-        for family in ["gemma4", "gemma4_text", "inkling2_loop", "inkling2_loop_text"] {
+        for family in ["gemma4", "gemma4_text", "inkling2_loop_text"] {
             XCTAssertTrue(try inspect("demo-embedding", #"{"model_type":"\#(family)"}"#).supportsChat(useGPU: false), family)
         }
+        XCTAssertFalse(try inspect("demo-embedding", #"{"model_type":"inkling2_loop"}"#).supportsChat(useGPU: false))
+    }
+
+    private let inkling = #"""
+    {"model_type":"inkling2_loop","text_config":{"model_type":"inkling2_loop_text","num_hidden_layers":24,
+     "n_layers_per_attn_res_block":6,"loop_config":{"core_start":6,"core_end":18,"num_passes":3,"is_varloop":false}}}
+    """#
+
+    func testInklingUsesStoredLayersAndSeparatePasses() throws {
+        let model = try inspect("inkling", inkling)
+        let loop = try XCTUnwrap(model.loop)
+        XCTAssertEqual([loop.prelude, loop.core, loop.passes, loop.coda], [6, 12, 3, 6])
+        XCTAssertEqual([loop.stored, loop.applications], [24, 48])
+        for (passes, count) in [(1, 24), (64, 780)] {
+            let config = inkling.replacingOccurrences(of: #""num_passes":3"#, with: #""num_passes":\#(passes)"#)
+            XCTAssertEqual(try inspect("inkling", config).loop?.applications, count)
+        }
+    }
+
+    func testInklingRejectsInvalidGeometryWithoutInferringChat() throws {
+        for (field, bad) in [
+            (#""core_start":6"#, ["0", "-6", "5", "18", "null"]),
+            (#""core_end":18"#, ["17", "30", "true"]),
+            (#""num_passes":3"#, ["0", "65", "true", "3.0", "3.5", #""3""#, "18446744073709551615"]),
+            (#""num_hidden_layers":24"#, ["16777217", "false"]),
+            (#""n_layers_per_attn_res_block":6"#, ["0", "4"]),
+            (#""is_varloop":false"#, ["true", "0"])
+        ] {
+            for value in bad {
+                let replacement = String(field.prefix { $0 != ":" }) + ":" + value
+                let model = try inspect("demo", inkling.replacingOccurrences(of: field, with: replacement))
+                XCTAssertEqual(model.format, .inkling)
+                XCTAssertNil(model.loop, replacement)
+                XCTAssertNil(model.layerSummary)
+            }
+        }
+    }
+
+    @MainActor
+    func testOnlyTopLevelInklingOverridesTheNameAndTextTower() throws {
+        let config = #"""
+        {"model_type":"inkling2_loop","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":24},
+         "vision_config":{"patch_size":16,"spatial_merge_size":2},
+         "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
+        """#
+        for name in ["qwen3.5-0.8b", "bge-small-en-v1.5", "demo-embedding"] {
+            var model = try inspect(name, config)
+            XCTAssertEqual(model.libraryTask, .inspect)
+            let matches = GetModelsSheet.search("inspect", in: [model]).local
+            XCTAssertEqual(matches.map(\.id), [model.id])
+            XCTAssertNil(try XCTUnwrap(matches.first).entry)
+            for task in ["Chat", "Host", "Serve", "Embed", "Train", "Quantize", "Images", "Compare"] {
+                let rows = GetModelsSheet.search(task, in: [model]).local
+                XCTAssertEqual(rows.map(\.id), name == "demo-embedding" && task == "Embed" ? [model.id] : [], task)
+                XCTAssertNil(rows.first?.setup)
+            }
+            for filter in [GetModelsSheet.Filter.chat, .embed] {
+                XCTAssertTrue(GetModelsSheet.search("", in: [model], filter: filter).local.isEmpty)
+            }
+            XCTAssertNil(model.loop)
+            XCTAssertFalse(model.canTrain)
+            XCTAssertFalse(model.canEmbedText)
+            XCTAssertFalse(model.canServeEmbeddings)
+            XCTAssertNil(model.imageEncoder)
+            model.adapters = [AdapterInfo(name: "A", path: model.path, sizeBytes: 1, baseModel: name, weightFile: model.path)]
+            XCTAssertTrue(model.chatAdapters.isEmpty)
+        }
+        let nested = #"{"model_type":"qwen3_5","text_config":{"model_type":"inkling2_loop"}}"#
+        XCTAssertTrue(try inspect("demo-embedding", nested).canServe)
+    }
+
+    @MainActor
+    func testOpenPageAndSidebarAgreeOnTheModel() throws {
+        let chat = try inspect("renamed", #"{"model_type":"qwen3_5"}"#)
+        let encoder = try inspect("all-minilm-l6-v2", #"{"model_type":"bert"}"#, tokenizer: "vocab.txt")
+        let store = AppStore(restoringSession: false)
+        store.models = [chat, encoder]
+        for screen in Screen.allCases {
+            store.selection = screen
+            XCTAssertEqual(store.shownModel, screen == .embed ? encoder : chat, screen.rawValue)
+        }
+        // A click opens a page that works on the model, unless the open page already does.
+        for (screen, model, opened) in [(Screen.embed, chat, Screen.chat), (.chat, encoder, .embed),
+                                        (.quantize, encoder, .quantize), (.embed, encoder, .embed)] {
+            store.selection = screen
+            store.selectSidebarModel(model)
+            XCTAssertEqual(store.selection, opened)
+            XCTAssertEqual(store.shownModel, model)
+        }
+        // Before a chat model was ever chosen, Chat does not claim a text encoder.
+        let fresh = AppStore(restoringSession: false)
+        fresh.models = [encoder]
+        fresh.selection = .chat
+        XCTAssertNil(fresh.shownModel)
+        fresh.selectSidebarModel(encoder)
+        XCTAssertEqual(fresh.selection, .embed)
+        XCTAssertEqual(fresh.shownModel, encoder)
+        fresh.models = [encoder, chat]
+        fresh.selection = .chat
+        XCTAssertEqual(fresh.shownModel, chat)
+        fresh.models = [try inspect("other", #"{"model_type":"qwen3_5"}"#), chat]
+        fresh.chatSelectedModelName = chat.name
+        XCTAssertEqual(fresh.shownModel, chat)
+    }
+
+    func testLayerKindsHaveReadableNames() throws {
+        let config = #"{"model_type":"qwen3_5","layer_types":["linear_attention","linear_attention","full_attention"]}"#
+        XCTAssertEqual(try inspect("renamed", config).layerSummary, "2 linear · 1 full attention")
+    }
+
+    @MainActor
+    func testStandaloneLauncherNeverReceivesInkling() throws {
+        // See the_standalone_server_refuses_an_inkling2_checkpoint_by_name in the Inkling 2 provider tests.
+        // Only lattice serve admits safetensors on CPU. Neither format goes to lattice_serve.
+        var calls = [[String]]()
+        let server = ServeController(launch: { args in calls.append(args); return nil })
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let header = Data(#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#.utf8)
+        let weights = withUnsafeBytes(of: UInt64(header.count).littleEndian) { Data($0) } + header + Data(count: 4)
+        for (file, data) in [("model.safetensors", weights), ("weights.q4", Data("q4".utf8))] {
+            let dir = root.appendingPathComponent(file)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try data.write(to: dir.appendingPathComponent(file))
+            let stale = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+            XCTAssertTrue(stale.canServe)
+            try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
+            let model = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+            XCTAssertEqual(model.format, .inkling)
+            XCTAssertNil(model.loop)
+            XCTAssertFalse(model.supportsChat(useGPU: false))
+            XCTAssertFalse(model.supportsChat(useGPU: true))
+            XCTAssertFalse(server.start(model: model))
+            XCTAssertFalse(server.start(model: stale))
+            XCTAssertTrue(calls.isEmpty, file)
+        }
+        let qwen = try inspect("qwen", #"{"model_type":"qwen3_5"}"#)
+        XCTAssertFalse(server.start(model: qwen))
+        XCTAssertEqual(calls, [["--model", qwen.path.path, "--host", "127.0.0.1", "--port", "11435"]])
+    }
+
+    @MainActor
+    func testInklingCommandAndSidebarKeepTheLastChatModel() throws {
+        let model = try inspect("local-inkling", inkling)
+        let qwen = try inspect("qwen", qwen3)
+        let store = AppStore(restoringSession: false)
+        store.models = [model, qwen]
+        XCTAssertEqual(store.defaultModel, qwen)
+        store.selectSidebarModel(qwen)
+        store.chatUseGPU = false
+        store.loadModel(model)
+        XCTAssertFalse(store.chatUseGPU)
+        XCTAssertEqual(store.targetModel, qwen)
+        let view = ContentView(store: store)
+        for screen in Screen.allCases {
+            store.selectSidebarModel(qwen)
+            store.selection = .chat
+            view.handleCommand(screen.rawValue, ["", "Inkling"])
+            XCTAssertEqual(store.selection, .inspect)
+            XCTAssertEqual(store.targetModel, model)
+            XCTAssertEqual(store.chatSelectedModelName, qwen.name)
+        }
+    }
+
+    private func mutableQwen() throws -> (ModelInfo, URL) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        try Data([1]).write(to: dir.appendingPathComponent("model.safetensors"))
+        let file = dir.appendingPathComponent("config.json")
+        try Data(qwen3.utf8).write(to: file)
+        return (try XCTUnwrap(LatticeBridge.inspectModelDir(dir)), file)
+    }
+
+    @MainActor
+    func testInklingBlocksPendingConversionAfterRefresh() throws {
+        let (before, file) = try mutableQwen()
+        let copies = [QuantMethod.q4, .quarot].map { QuantConfig(modelDir: before.path, method: $0, dryRun: true) }
+        for plan in copies { XCTAssertEqual(try plan.prepare(), 1) }
+        try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
+        for plan in copies {
+            XCTAssertThrowsError(try plan.prepare()) { XCTAssertTrue($0.localizedDescription.contains("Inkling 2")) }
+        }
+    }
+
+    @MainActor
+    private func staleRetries() throws -> (AppStore, [GenConfig], URL) {
+        let (before, file) = try mutableQwen()
+        let store = AppStore(restoringSession: false)
+        store.models = [before]
+        let retries = [false, true].map { GenConfig(modelDir: before.path, prompt: "Hello", useGPU: $0) }
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+        try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
+        for retry in retries { XCTAssertNotNil(retry.adapterError(in: store.models)) }
+        return (store, retries, file)
+    }
+
+    @MainActor
+    func testInklingBlocksRetryAfterRefresh() throws {
+        let (store, retries, file) = try staleRetries()
+        let before = try XCTUnwrap(store.models.first)
+        for retry in retries {
+            let reason = try XCTUnwrap(retry.adapterError(in: store.models))
+            XCTAssertTrue(reason.contains("Inkling 2"))
+            let active = LiveRun(kind: .chat, modelName: before.name)
+            XCTAssertTrue(store.begin(active))
+            XCTAssertEqual(store.runGenerate(retry).failureReason, reason)
+            XCTAssertTrue(store.liveRun === active)
+            store.liveRun = nil
+            if retry.useGPU {
+                let session = RunHandle()
+                try session.start(LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []))
+                defer { session.stop() }
+                store.installChatSession(session, for: retry, turn: nil)
+                store.warmChatSession(retry)
+                XCTAssertEqual(store.chatLoadError, reason)
+                XCTAssertTrue(store.isChatSessionWarm)
+            }
+        }
+        try Data(qwen3.utf8).write(to: file)
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+    }
+
+    @MainActor
+    func testRetryIgnoresNestedInklingConfig() throws {
+        let (store, retries, file) = try staleRetries()
+        try Data(#"{"model_type":"qwen3_5","text_config":{"model_type":"inkling2_loop"}}"#.utf8).write(to: file)
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+    }
+
+    @MainActor
+    func testRetryAllowsRemovedConfig() throws {
+        let (store, retries, file) = try staleRetries()
+        try FileManager.default.removeItem(at: file)
+        for retry in retries { XCTAssertNil(retry.adapterError(in: store.models)) }
+    }
+
+    @MainActor
+    func testCachedInklingStillBlocksRetryAfterConfigRestore() throws {
+        let (store, retries, file) = try staleRetries()
+        let dir = try XCTUnwrap(store.models.first?.path)
+        let after = try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        try Data(qwen3.utf8).write(to: file)
+        for retry in retries {
+            XCTAssertNil(retry.adapterError(in: store.models))
+            XCTAssertNotNil(retry.adapterError(in: [after]))
+            var restored = retry
+            restored.modelDir = URL(fileURLWithPath: dir.path, isDirectory: false)
+            XCTAssertNotNil(restored.adapterError(in: [after]))
+        }
+    }
+
+    @MainActor
+    func testStandaloneRechecksBothFoldersBeforeReplacingTheServer() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        func model(_ name: String, _ config: String, _ tokenizer: String) throws -> ModelInfo {
+            let dir = root.appendingPathComponent(name)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            for file in ["model.safetensors", tokenizer] {
+                try Data([1]).write(to: dir.appendingPathComponent(file))
+            }
+            try Data(config.utf8).write(to: dir.appendingPathComponent("config.json"))
+            return try XCTUnwrap(LatticeBridge.inspectModelDir(dir))
+        }
+        let qwen = try model("qwen", qwen3, "tokenizer.json")
+        let bert = try model("bge-small-en-v1.5", #"{"model_type":"bert"}"#, "vocab.txt")
+        var launches = 0
+        let first = RunHandle()
+        let server = ServeController(launch: { _ in
+            launches += 1
+            let spec = LaunchSpec(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [])
+            return (launches == 1 ? first : RunHandle(), spec)
+        })
+        defer { server.stop() }
+        XCTAssertTrue(server.start(model: qwen, embedding: bert))
+        first.onEvent?(.ready)
+        for entry in [qwen, bert] {
+            let file = entry.path.appendingPathComponent("config.json")
+            let original = try Data(contentsOf: file)
+            try Data(#"{"model_type":"inkling2_loop"}"#.utf8).write(to: file)
+            XCTAssertFalse(server.start(model: qwen, embedding: bert))
+            XCTAssertTrue(server.lastError?.contains("Inkling 2") == true)
+            XCTAssertEqual(launches, 1)
+            XCTAssertFalse(first.stopped)
+            XCTAssertTrue(server.isReady)
+            try original.write(to: file)
+        }
+        XCTAssertTrue(server.start(model: qwen, embedding: bert))
+        XCTAssertEqual(launches, 2)
     }
 
     func testNonStringNestedTypeUsesRootOnlyForClassification() throws {
@@ -322,6 +836,29 @@ final class ModelLibraryTests: XCTestCase {
         let quantized = try XCTUnwrap(LatticeBridge.inspectModelDir(root))
         XCTAssertEqual(quantized.format, .q4)
         XCTAssertEqual(quantized.dtype, "BF16")
+    }
+
+    @MainActor
+    func testDownloadUsesTheLibraryPathFromAnotherWorkingDirectory() async throws {
+        let store = AppStore(restoringSession: false)
+        let entry = try XCTUnwrap(curatedCatalog.first)
+        let fm = FileManager.default
+        let cwd = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: cwd, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: cwd) }
+
+        store.downloadModel(entry) { _, _ in
+            let check = #"test . -ef "$1" && test "$LATTICE_MODEL_CACHE" = "$2""#
+            return LaunchSpec(executable: URL(fileURLWithPath: "/bin/sh"),
+                              arguments: ["-c", check, "download", cwd.path, store.modelCachePath], cwd: cwd)
+        }
+        let transfer = try XCTUnwrap(store.downloads[entry.id])
+        let exit = expectation(description: "checked the download environment")
+        transfer.onExit = { code in
+            XCTAssertEqual(code, 0)
+            exit.fulfill()
+        }
+        await fulfillment(of: [exit], timeout: 5)
     }
 
     func testExitAloneCannotConfirmInstallation() {

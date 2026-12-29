@@ -153,39 +153,35 @@ pub(crate) fn weigh<L: Lanes>(row: &mut [f32], scale: f32) -> f32 {
     sum
 }
 
-/// The GELU activation with the tanh form.
+/// The GELU activation: `x` times the chance that a standard normal value lies below `x`.
 #[inline(always)]
 pub(crate) fn gelu<L: Lanes>(values: &mut [f32]) {
-    let (one, half) = (L::splat(1.0), L::splat(0.5));
-    let nine = L::splat(9.0);
+    let zero = L::splat(0.0);
     for x in values.as_chunks_mut::<4>().0 {
         let v = L::load(x);
-        let t = v
-            .plus_product(L::splat(0.044_715), v.mul(v).mul(v))
-            .mul(L::splat(0.797_884_6));
-        // tanh as a quotient of two polynomials, within 1e-6 of the exact value everywhere.
-        let t = t.max(L::splat(-9.0)).min(nine);
-        let t2 = t.mul(t);
-        let above = [
-            2.000188e-13,
-            -8.604672e-11,
-            5.1222973e-08,
-            1.48572235e-05,
-            6.3726195e-04,
-            4.8935246e-03,
+        // With `a = |x|` this is `max(x, 0) - a * above(a)`, where `above(a)` is the chance of a
+        // value above `a`. From 5.5 on that product is at most 1.1e-7, so `a` stops there.
+        let a = v.max(zero.sub(v)).min(L::splat(5.5));
+        // The eighth root of `above(a)`, as the polynomial of degree 8 with the smallest error of the
+        // product.
+        let root = [
+            7.4795475e-06,
+            -6.0257604e-05,
+            3.4294928e-05,
+            1.5043626e-03,
+            -6.719559e-04,
+            -3.1928077e-02,
+            -9.145741e-02,
+            9.17004e-01,
         ]
         .into_iter()
-        .fold(L::splat(-2.7607684e-16), |p, c| {
-            L::splat(c).plus_product(p, t2)
-        })
-        .mul(t);
-        let below = [1.1853471e-04, 2.2684347e-03, 4.893525e-03]
-            .into_iter()
-            .fold(L::splat(1.1982584e-06), |q, c| {
-                L::splat(c).plus_product(q, t2)
-            });
-        let tanh = above.div(below).max(L::splat(-1.0)).min(one);
-        half.mul(v).mul(one.add(tanh)).store(x);
+        .fold(L::splat(-2.9588153e-07), |p, c| {
+            L::splat(c).plus_product(p, a)
+        });
+        let square = root.mul(root);
+        let fourth = square.mul(square);
+        let above = fourth.mul(fourth);
+        v.max(zero).plus_product(a, zero.sub(above)).store(x);
     }
 }
 

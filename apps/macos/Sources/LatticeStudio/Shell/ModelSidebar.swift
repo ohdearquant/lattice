@@ -4,7 +4,8 @@ import SwiftUI
 //
 // The model-centric spine of the redesign: every discovered model, grouped into generative models
 // and embeddings. Selecting a row makes that model the working target for every verb tab (Chat,
-// Serve, Quantize, Train, Inspect). The green dot marks the model currently resident in GPU memory;
+// Serve, Quantize, Train, Inspect, Embed). The marked row is the model the open page works on.
+// The green dot marks the model currently resident in GPU memory;
 // hovering a non-resident generative model reveals a Load pill that warms it. Footer counts are
 // live — jobs running through the engine and discovered LoRA adapters.
 
@@ -131,10 +132,10 @@ private struct SidebarModelRow: View {
     let model: ModelInfo
     @State private var hovered = false
 
-    private var selected: Bool { store.targetModel?.id == model.id }
+    private var selected: Bool { store.shownModel?.id == model.id }
     private var resident: Bool { store.loadedForChat(model) }
     private var loading: Bool {
-        store.isChatModelLoading && store.chatWarmModelName == model.name
+        model.canServe && store.isChatModelLoading && store.chatWarmModelName == model.name
     }
 
     var body: some View {
@@ -203,7 +204,7 @@ private struct SidebarModelRow: View {
     // Trailing: a Load pill on hover (non-resident generative models), else the format badge.
     @ViewBuilder
     private var trailing: some View {
-        if hovered && !resident && !loading && !model.isEmbedding && store.jobsRunning == 0 {
+        if hovered && !resident && !loading && model.canServe && store.jobsRunning == 0 {
             Button { store.loadModel(model) } label: {
                 Text("Load")
                     .font(.system(size: 10, weight: .semibold))
@@ -229,7 +230,7 @@ private struct SidebarModelRow: View {
 
     private var badgeText: String? {
         switch model.format {
-        case .bf16: return "BF16"
+        case .bf16, .inkling: return model.format.rawValue
         case .q4, .quarot: return "Q4"
         case .embedding, .unknown: return nil
         }

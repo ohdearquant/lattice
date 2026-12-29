@@ -19,16 +19,16 @@ fn generate_multimodal_max_new_tokens_zero_returns_empty() {
     let Some(_) = Device::system_default() else {
         return;
     };
-    let Some(model) = load_real_qwen35_0_8b_or_skip() else {
+    let Some(model_dir) = real_qwen35_dir_or_skip() else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
-    let mut state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state = upload_real_checkpoint(model);
 
     let visual_tokens = 4usize;
-    let d_model = model.config().hidden_size;
+    let d_model = state.engine.config.hidden_size;
     let text_tokens = vec![1u32, 2, 3];
     let input = crate::vision::MultimodalInput {
         patch_embeddings: vec![0.0f32; visual_tokens * d_model],
@@ -299,12 +299,13 @@ fn generate_multimodal_vision_cancel_mid_decode_is_bounded_and_reuses_state() {
 /// steps).
 #[test]
 fn forward_step_injected_logits_differ_by_row_content() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "forward_step_injected_logits_differ_by_row_content",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let hidden = cfg.hidden_size;
@@ -315,12 +316,11 @@ fn forward_step_injected_logits_differ_by_row_content() {
     }
     let row_b: Vec<f32> = row_a.iter().map(|v| -v).collect();
 
-    let mut state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state = upload_real_checkpoint(model);
     state.reset_state();
-    let logits_a = state.forward_step_injected(&row_a, 0);
+    let logits_a = state.forward_step_injected(&row_a, 0).unwrap();
     state.reset_state();
-    let logits_b = state.forward_step_injected(&row_b, 0);
+    let logits_b = state.forward_step_injected(&row_b, 0).unwrap();
 
     let diff: f32 = logits_a
         .iter()
@@ -369,12 +369,13 @@ fn forward_step_injected_logits_differ_by_row_content() {
 /// fix was restored.
 #[test]
 fn generate_multimodal_vision_injection_is_mutation_sensitive() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "generate_multimodal_vision_injection_is_mutation_sensitive",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let tokenizer = minimal_bpe_tokenizer();
@@ -388,8 +389,7 @@ fn generate_multimodal_vision_injection_is_mutation_sensitive() {
         config
     };
 
-    let mut state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state = upload_real_checkpoint(model);
 
     let request_a = vision_gate_fixture(&cfg, 0.01);
     let out_a = state
@@ -440,12 +440,13 @@ fn generate_multimodal_vision_injection_is_mutation_sensitive() {
 /// restored the pass.
 #[test]
 fn injected_embedding_logits_are_independent_of_token_id() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "injected_embedding_logits_are_independent_of_token_id",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let hidden = cfg.hidden_size;
@@ -456,8 +457,7 @@ fn injected_embedding_logits_are_independent_of_token_id() {
         *v = 0.02 + 0.01 * ((i % 89) as f32 - 44.0);
     }
 
-    let mut state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state = upload_real_checkpoint(model);
 
     state.reset_state();
     let logits_id0 = state
@@ -472,6 +472,7 @@ fn injected_embedding_logits_are_independent_of_token_id() {
             None,
             crate::forward::signpost::Scope::NotDecode,
         )
+        .unwrap()
         .logits;
 
     state.reset_state();
@@ -488,14 +489,11 @@ fn injected_embedding_logits_are_independent_of_token_id() {
             None,
             crate::forward::signpost::Scope::NotDecode,
         )
+        .unwrap()
         .logits;
 
     assert_eq!(logits_id0.len(), logits_id_other.len());
-    let max_abs_diff = logits_id0
-        .iter()
-        .zip(&logits_id_other)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&logits_id0, &logits_id_other);
     assert!(
         max_abs_diff < 1e-6,
         "an injected row's logits must be independent of the token_id occupying the \
@@ -536,12 +534,13 @@ fn injected_embedding_logits_are_independent_of_token_id() {
 /// the attention distribution.
 #[test]
 fn forward_step_injected_mrope_logits_differ_by_position() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "forward_step_injected_mrope_logits_differ_by_position",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let hidden = cfg.hidden_size;
@@ -585,8 +584,7 @@ fn forward_step_injected_mrope_logits_differ_by_position() {
     let (cos_a, sin_a) = row_for(4, 4, 4);
     let (cos_b, sin_b) = row_for(4, 11, 11);
 
-    let mut state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state = upload_real_checkpoint(model);
 
     let prime = |s: &mut MetalQwen35State| {
         s.reset_state();
@@ -595,27 +593,27 @@ fn forward_step_injected_mrope_logits_differ_by_position() {
     };
 
     prime(&mut state);
-    let logits_a = state.forward_step_injected_mrope(
-        &row,
-        2,
-        Some((&cos_a, &sin_a)),
-        true,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let logits_a = state
+        .forward_step_injected_mrope(
+            &row,
+            2,
+            Some((&cos_a, &sin_a)),
+            true,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
     prime(&mut state);
-    let logits_b = state.forward_step_injected_mrope(
-        &row,
-        2,
-        Some((&cos_b, &sin_b)),
-        true,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let logits_b = state
+        .forward_step_injected_mrope(
+            &row,
+            2,
+            Some((&cos_b, &sin_b)),
+            true,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
 
-    let max_abs_diff = logits_a
-        .iter()
-        .zip(&logits_b)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&logits_a, &logits_b);
     assert!(
         max_abs_diff > 1e-3,
         "the same injected row at two different M-RoPE (t,h,w) positions must \
@@ -644,12 +642,13 @@ fn forward_step_injected_mrope_logits_differ_by_position() {
 /// it discarded `tables` and never wired the override through).
 #[test]
 fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "generate_multimodal_vision_routes_image_tokens_through_mrope_table",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let request = vision_gate_fixture(&cfg, 0.01);
@@ -659,8 +658,7 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
 
     // Real path: every position rotates with its genuine `tables.cos[pos]`/
     // `tables.sin[pos]` row, exactly as `generate_multimodal_vision` does.
-    let mut state_real =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state_real = upload_real_checkpoint(model);
     state_real.reset_state();
     let mut visual_row = 0usize;
     let mut last_logits_real = Vec::new();
@@ -671,28 +669,32 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
             let end = start + request.decoder_hidden_size;
             let row = &request.post_merger_rows[start..end];
             visual_row += 1;
-            last_logits_real = state_real.forward_step_injected_mrope(
-                row,
-                pos,
-                cos_sin,
-                true,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            last_logits_real = state_real
+                .forward_step_injected_mrope(
+                    row,
+                    pos,
+                    cos_sin,
+                    true,
+                    crate::forward::signpost::Scope::NotDecode,
+                )
+                .unwrap();
         } else {
-            last_logits_real = state_real.forward_step_mrope(
-                token_id,
-                pos,
-                cos_sin,
-                true,
-                crate::forward::signpost::Scope::NotDecode,
-            );
+            last_logits_real = state_real
+                .forward_step_mrope(
+                    token_id,
+                    pos,
+                    cos_sin,
+                    true,
+                    crate::forward::signpost::Scope::NotDecode,
+                )
+                .unwrap();
         }
     }
 
     // Forced-1-D path: identical injection sequence, but every call passes
     // `None` for `mrope_cos_sin`.
-    let mut state_forced =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state_forced = state_real;
+    state_forced.session = new_real_session(&state_forced);
     state_forced.reset_state();
     let mut visual_row = 0usize;
     let mut last_logits_forced = Vec::new();
@@ -702,17 +704,13 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
             let end = start + request.decoder_hidden_size;
             let row = &request.post_merger_rows[start..end];
             visual_row += 1;
-            last_logits_forced = state_forced.forward_step_injected(row, pos);
+            last_logits_forced = state_forced.forward_step_injected(row, pos).unwrap();
         } else {
             last_logits_forced = state_forced.forward_step(token_id, pos);
         }
     }
 
-    let max_abs_diff = last_logits_real
-        .iter()
-        .zip(&last_logits_forced)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
+    let max_abs_diff = max_abs_diff(&last_logits_real, &last_logits_forced);
     assert!(
         max_abs_diff > 1e-3,
         "generate_multimodal_vision's prefill must route image-token positions \
@@ -744,18 +742,18 @@ fn generate_multimodal_vision_routes_image_tokens_through_mrope_table() {
 /// every time, regardless of the flag).
 #[test]
 fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "forward_step_mrope_emit_head_false_skips_terminal_head_dispatch",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let probe_len = cfg.vocab_size.min(64);
     let sentinel: f32 = -12_345.679;
-    let mut state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state = upload_real_checkpoint(model);
 
     // SAFETY (both closures): `activations.logits` is StorageModeShared;
     // no GPU work is in flight between test steps (each
@@ -780,8 +778,9 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch() {
     // Control: emit_head=true must overwrite the poison.
     state.reset_state();
     poison(&state);
-    let control_logits =
-        state.forward_step_mrope(7, 0, None, true, crate::forward::signpost::Scope::NotDecode);
+    let control_logits = state
+        .forward_step_mrope(7, 0, None, true, crate::forward::signpost::Scope::NotDecode)
+        .unwrap();
     assert!(
         !control_logits.is_empty(),
         "emit_head=true must return full vocab logits"
@@ -797,13 +796,15 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch() {
     // Subject: emit_head=false must leave the poison untouched.
     state.reset_state();
     poison(&state);
-    let subject_logits = state.forward_step_mrope(
-        7,
-        0,
-        None,
-        false,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let subject_logits = state
+        .forward_step_mrope(
+            7,
+            0,
+            None,
+            false,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
     assert!(
         subject_logits.is_empty(),
         "emit_head=false must return no logits: nothing was computed this step"
@@ -908,13 +909,15 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch_with_mtp_weig
     );
     poison(&state);
 
-    let subject_logits = state.forward_step_mrope(
-        7,
-        0,
-        None,
-        false,
-        crate::forward::signpost::Scope::NotDecode,
-    );
+    let subject_logits = state
+        .forward_step_mrope(
+            7,
+            0,
+            None,
+            false,
+            crate::forward::signpost::Scope::NotDecode,
+        )
+        .unwrap();
     assert!(
         subject_logits.is_empty(),
         "emit_head=false must return no logits regardless of whether MTP weights are \
@@ -959,12 +962,13 @@ fn forward_step_mrope_emit_head_false_skips_terminal_head_dispatch_with_mtp_weig
 /// skip is real (mechanism test) and it is safe (this test).
 #[test]
 fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "generate_multimodal_vision_emit_head_skip_matches_always_emit_reference",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
     use crate::speculative::MtpTargetVerifier as _;
 
     let cfg = model.config().clone();
@@ -974,9 +978,7 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
         .expect("fixture request builds M-RoPE tables");
     let prompt_len = request.input_ids.len();
 
-    let run_prefill = |always_emit: bool| -> (Vec<f32>, MetalQwen35State) {
-        let mut state = MetalQwen35State::new(model.weights(), model.config(), 128)
-            .expect("real-checkpoint state");
+    let run_prefill = |state: &mut MetalQwen35State, always_emit: bool| {
         state.reset_state();
         let mut visual_row = 0usize;
         let mut last_logits = Vec::new();
@@ -988,28 +990,36 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
                 let end = start + request.decoder_hidden_size;
                 let row = &request.post_merger_rows[start..end];
                 visual_row += 1;
-                last_logits = state.forward_step_injected_mrope(
-                    row,
-                    pos,
-                    cos_sin,
-                    emit_head,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_injected_mrope(
+                        row,
+                        pos,
+                        cos_sin,
+                        emit_head,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             } else {
-                last_logits = state.forward_step_mrope(
-                    token_id,
-                    pos,
-                    cos_sin,
-                    emit_head,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_mrope(
+                        token_id,
+                        pos,
+                        cos_sin,
+                        emit_head,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             }
         }
-        (last_logits, state)
+        last_logits
     };
 
-    let (logits_reference, mut state_reference) = run_prefill(true);
-    let (logits_optimized, mut state_optimized) = run_prefill(false);
+    let mut state_reference = upload_real_checkpoint(model);
+    let mut optimized = new_real_session(&state_reference);
+    let logits_reference = run_prefill(&mut state_reference, true);
+    let logits_optimized = with_real_session(&mut state_reference, &mut optimized, |state| {
+        run_prefill(state, false)
+    });
 
     // Final-logit equivalence: bit-identical.
     assert!(
@@ -1028,7 +1038,9 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
 
     // GDN recurrent-state equivalence.
     let gdn_reference = state_reference.snapshot_gdn_states();
-    let gdn_optimized = state_optimized.snapshot_gdn_states();
+    let gdn_optimized = with_real_session(&mut state_reference, &mut optimized, |state| {
+        state.snapshot_gdn_states()
+    });
     assert_eq!(
         gdn_reference, gdn_optimized,
         "GDN recurrent state (conv + S-matrix buffers) diverged between the \
@@ -1053,7 +1065,7 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
                 used_bytes,
             );
             let k_opt = std::slice::from_raw_parts(
-                state_optimized.session.kv_cache.k_bufs[i].contents() as *const u8,
+                optimized.kv_cache.k_bufs[i].contents() as *const u8,
                 used_bytes,
             );
             assert_eq!(k_ref, k_opt, "K cache layer {i} diverged");
@@ -1062,7 +1074,7 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
                 used_bytes,
             );
             let v_opt = std::slice::from_raw_parts(
-                state_optimized.session.kv_cache.v_bufs[i].contents() as *const u8,
+                optimized.kv_cache.v_bufs[i].contents() as *const u8,
                 used_bytes,
             );
             assert_eq!(v_ref, v_opt, "V cache layer {i} diverged");
@@ -1073,26 +1085,32 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
     // exists for — a subsequent decode step must sample identically
     // off either state.
     let physical_pos_ref = state_reference.session.kv_cache.seq_len;
-    let physical_pos_opt = state_optimized.session.kv_cache.seq_len;
+    let physical_pos_opt = optimized.kv_cache.seq_len;
     assert_eq!(
         physical_pos_ref, physical_pos_opt,
         "KV cursor position diverged between the two prefill arms"
     );
     let decode_token = 5u32;
-    let decode_logits_ref = state_reference.forward_step_mrope(
-        decode_token,
-        physical_pos_ref,
-        None,
-        true,
-        crate::forward::signpost::Scope::Decode,
-    );
-    let decode_logits_opt = state_optimized.forward_step_mrope(
-        decode_token,
-        physical_pos_opt,
-        None,
-        true,
-        crate::forward::signpost::Scope::Decode,
-    );
+    let decode_logits_ref = state_reference
+        .forward_step_mrope(
+            decode_token,
+            physical_pos_ref,
+            None,
+            true,
+            crate::forward::signpost::Scope::Decode,
+        )
+        .unwrap();
+    let decode_logits_opt = with_real_session(&mut state_reference, &mut optimized, |state| {
+        state
+            .forward_step_mrope(
+                decode_token,
+                physical_pos_opt,
+                None,
+                true,
+                crate::forward::signpost::Scope::Decode,
+            )
+            .unwrap()
+    });
     assert_eq!(decode_logits_ref.len(), decode_logits_opt.len());
     for (i, (a, b)) in decode_logits_ref.iter().zip(&decode_logits_opt).enumerate() {
         assert_eq!(
@@ -1116,12 +1134,13 @@ fn generate_multimodal_vision_emit_head_skip_matches_always_emit_reference() {
 /// structural claim behaviorally.
 #[test]
 fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "generate_multimodal_vision_text_only_matches_plain_forward_bit_identical",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let tokenizer = minimal_bpe_tokenizer();
@@ -1153,14 +1172,13 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
         config
     };
 
-    let mut state_vision =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state_vision = upload_real_checkpoint(model);
     let out_vision = state_vision
         .generate_multimodal_vision(&request, &tokenizer, &gen_cfg)
         .expect("text-only multimodal generate succeeds");
 
-    let mut state_plain =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state_plain = state_vision;
+    state_plain.session = new_real_session(&state_plain);
     state_plain.reset_state();
     let mut all_ids = input_ids.clone();
     let mut last_logits = Vec::new();
@@ -1193,12 +1211,15 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
     // every prefill and decode step: `forward_step_mrope(.., None)` is
     // the exact call `generate_multimodal_vision` makes for text-only
     // requests, `forward_step` is the plain path.
-    let mut state_mrope_none =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
-    let mut state_plain_bits =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut state_mrope_none = state_plain;
+    state_mrope_none.session = new_real_session(&state_mrope_none);
+    let mut plain_bits = new_real_session(&state_mrope_none);
     state_mrope_none.reset_state();
-    state_plain_bits.reset_state();
+    with_real_session(
+        &mut state_mrope_none,
+        &mut plain_bits,
+        MetalQwen35State::reset_state,
+    );
 
     let assert_bits_equal = |a: &[f32], b: &[f32], step: usize| {
         assert_eq!(a.len(), b.len(), "logit width diverged at step {step}");
@@ -1214,14 +1235,18 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
 
     let mut bits_last = Vec::new();
     for (pos, &token_id) in input_ids.iter().enumerate() {
-        let a = state_mrope_none.forward_step_mrope(
-            token_id,
-            pos,
-            None,
-            true,
-            crate::forward::signpost::Scope::NotDecode,
-        );
-        let b = state_plain_bits.forward_step(token_id, pos);
+        let a = state_mrope_none
+            .forward_step_mrope(
+                token_id,
+                pos,
+                None,
+                true,
+                crate::forward::signpost::Scope::NotDecode,
+            )
+            .unwrap();
+        let b = with_real_session(&mut state_mrope_none, &mut plain_bits, |state| {
+            state.forward_step(token_id, pos)
+        });
         assert_bits_equal(&a, &b, pos);
         bits_last = a;
     }
@@ -1232,17 +1257,21 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
         bits_ids.push(next_id);
         let physical_pos = state_mrope_none.session.kv_cache.seq_len;
         assert_eq!(
-            physical_pos, state_plain_bits.session.kv_cache.seq_len,
+            physical_pos, plain_bits.kv_cache.seq_len,
             "physical KV positions diverged before decode step {step}"
         );
-        let a = state_mrope_none.forward_step_mrope(
-            next_id,
-            physical_pos,
-            None,
-            true,
-            crate::forward::signpost::Scope::NotDecode,
-        );
-        let b = state_plain_bits.forward_step(next_id, physical_pos);
+        let a = state_mrope_none
+            .forward_step_mrope(
+                next_id,
+                physical_pos,
+                None,
+                true,
+                crate::forward::signpost::Scope::NotDecode,
+            )
+            .unwrap();
+        let b = with_real_session(&mut state_mrope_none, &mut plain_bits, |state| {
+            state.forward_step(next_id, physical_pos)
+        });
         assert_bits_equal(&a, &b, input_ids.len() + step);
         bits_last = a;
     }
@@ -1278,12 +1307,13 @@ fn generate_multimodal_vision_text_only_matches_plain_forward_bit_identical() {
 ///   assertion fail; restoring it passes.
 #[test]
 fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "generate_multimodal_vision_decode_step_uses_rope_delta_coordinate",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let cfg = model.config().clone();
     let tokenizer = minimal_bpe_tokenizer();
@@ -1381,9 +1411,9 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
     // prefill + first greedy decode step, with the decode-time M-RoPE
     // coordinate either wired correctly or dropped to `None`. Returns
     // that decode step's full logits row.
-    let manual_decode_logits = |use_decode_coordinate: bool| -> Vec<f32> {
-        let mut state = MetalQwen35State::new(model.weights(), model.config(), 128)
-            .expect("real-checkpoint state");
+    let manual_decode_logits = |state: &mut MetalQwen35State,
+                                use_decode_coordinate: bool|
+     -> Vec<f32> {
         state.reset_state();
         let mut visual_row = 0usize;
         let mut last_logits = Vec::new();
@@ -1394,21 +1424,25 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
                 let end = start + request.decoder_hidden_size;
                 let row = &request.post_merger_rows[start..end];
                 visual_row += 1;
-                last_logits = state.forward_step_injected_mrope(
-                    row,
-                    pos,
-                    cos_sin,
-                    true,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_injected_mrope(
+                        row,
+                        pos,
+                        cos_sin,
+                        true,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             } else {
-                last_logits = state.forward_step_mrope(
-                    token_id,
-                    pos,
-                    cos_sin,
-                    true,
-                    crate::forward::signpost::Scope::NotDecode,
-                );
+                last_logits = state
+                    .forward_step_mrope(
+                        token_id,
+                        pos,
+                        cos_sin,
+                        true,
+                        crate::forward::signpost::Scope::NotDecode,
+                    )
+                    .unwrap();
             }
         }
         let mut all_ids = request.input_ids.clone();
@@ -1432,22 +1466,22 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
         } else {
             None
         };
-        state.forward_step_mrope(
-            first_id,
-            physical_pos,
-            cos_sin,
-            true,
-            crate::forward::signpost::Scope::NotDecode,
-        )
+        state
+            .forward_step_mrope(
+                first_id,
+                physical_pos,
+                cos_sin,
+                true,
+                crate::forward::signpost::Scope::NotDecode,
+            )
+            .unwrap()
     };
 
-    let logits_correct = manual_decode_logits(true);
-    let logits_regressed = manual_decode_logits(false);
-    let max_abs_diff = logits_correct
-        .iter()
-        .zip(&logits_regressed)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let mut state_fn = upload_real_checkpoint(model);
+    let logits_correct = manual_decode_logits(&mut state_fn, true);
+    state_fn.session = new_real_session(&state_fn);
+    let logits_regressed = manual_decode_logits(&mut state_fn, false);
+    let max_abs_diff = max_abs_diff(&logits_correct, &logits_regressed);
     assert!(
         max_abs_diff > 1e-3,
         "vacuity guard: the fixture's first decode-step logits must \
@@ -1457,8 +1491,7 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
                  below could pass vacuously"
     );
 
-    let mut state_fn =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    state_fn.session = new_real_session(&state_fn);
     let mut probed: Vec<Vec<f32>> = Vec::new();
     let out = state_fn
         .generate_multimodal_vision_impl(&request, &tokenizer, &gen_cfg, Some(&mut probed), None)
@@ -1493,12 +1526,13 @@ fn generate_multimodal_vision_decode_step_uses_rope_delta_coordinate() {
 /// paths agree with each other on all `max_new_tokens` tokens.
 #[test]
 fn generate_multimodal_vision_matches_cpu_oracle_on_real_fixture() {
-    let Some(model) = require_metal_and_real_checkpoint_or_skip(
+    let Some(model_dir) = require_metal_and_real_checkpoint_or_skip(
         "generate_multimodal_vision_matches_cpu_oracle_on_real_fixture",
     ) else {
         return;
     };
     let _guard = gpu_test_lock();
+    let model = stage_real_checkpoint(&model_dir);
 
     let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1602,26 +1636,22 @@ fn generate_multimodal_vision_matches_cpu_oracle_on_real_fixture() {
         config
     };
 
-    // The CPU oracle (`generate_multimodal_f16`) needs `F16ModelWeights`,
-    // a different weight representation than `Qwen35Model::weights()`
-    // (used by the Metal path below) — load it directly from the same
-    // checkpoint directory `require_metal_and_real_checkpoint_or_skip`
-    // resolved, mirroring `vision_s5b_e2e_gate_test.rs`'s loader.
-    let model_dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
-        .join(".lattice/models/qwen3.5-0.8b");
+    // The CPU oracle still reads its own F16 weights from the same file.
+    // Release the mapping and weights before the Metal upload.
     let safetensors_path = model_dir.join("model.safetensors");
     let sf = lattice_weights::f32_weights::SafetensorsFile::open(&safetensors_path)
         .expect("opening the checkpoint's safetensors file");
     let f16_weights = crate::weights::f16_weights::load_f16_weights(&sf, &cfg)
         .expect("real f16 decoder weights must load");
+    drop(sf);
 
     let cpu_out =
         crate::forward::cpu_f16::generate_multimodal_f16(&f16_weights, &cfg, &request, &gen_cfg)
             .expect("CPU oracle multimodal generate succeeds");
+    drop(f16_weights);
 
     let tokenizer = minimal_bpe_tokenizer();
-    let mut metal_state =
-        MetalQwen35State::new(model.weights(), model.config(), 128).expect("real-checkpoint state");
+    let mut metal_state = upload_real_checkpoint(model);
     let metal_out = metal_state
         .generate_multimodal_vision(&request, &tokenizer, &gen_cfg)
         .expect("Metal multimodal generate succeeds");

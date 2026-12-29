@@ -260,9 +260,9 @@ fn a_vector_has_the_recorded_bits() {
     assert_eq!(
         digests,
         [
-            0x5555_575d_28a6_0d94,
-            0xcac2_e67d_bf62_a9d0,
-            0x143b_45f3_94c1_0420
+            0xf8e9_f858_1020_6bc1,
+            0x72d9_6209_4dcd_cf34,
+            0x2d6c_f4d8_8534_912e
         ],
         "{digests:#x?}"
     );
@@ -322,6 +322,22 @@ fn a_long_text_is_cut_after_510_pieces() {
     assert_eq!(MAX_PIECES, 510);
     assert_eq!(count(&text), 510);
     assert_eq!(count(&longer), 511);
+}
+
+#[test]
+fn the_pieces_of_a_word_do_not_depend_on_the_text_before_it() {
+    // "ab" costs a little more than "a" and "b". After 400 pieces f32 has no digit for so little.
+    let bytes = write_small_model(|parts| {
+        let mut scores = parts.tokenizer.scores.to_vec();
+        scores[5..8].copy_from_slice(&[-1.0, -2.0, -3.00001]);
+        parts.tokenizer.scores = scores.leak();
+    });
+    let encoder = Encoder::open(file(&bytes.unwrap())).unwrap();
+    for before in [0, 400] {
+        let text = "b".repeat(before) + "ab";
+        let pieces = encoder.tokenize(Role::Passage, &text).unwrap();
+        assert_eq!(pieces[pieces.len() - 3..], [5, 6, 2], "{before}");
+    }
 }
 
 #[test]
@@ -619,13 +635,24 @@ fn softmax_and_gelu_are_close_to_their_definitions() {
     gelu::<Fast>(&mut outputs);
     for (x, y) in inputs.iter().zip(outputs) {
         let x = f64::from(*x);
-        let inside = (x + 0.044_715 * x.powi(3)) * std::f64::consts::FRAC_2_PI.sqrt();
-        let exact = 0.5 * x * (1.0 + inside.tanh());
+        let exact = x * normal_below(x);
         assert!(
-            (f64::from(y) - exact).abs() < 2e-6 * x.abs().max(1.0),
+            (f64::from(y) - exact).abs() < 1.6e-7 * x.abs().max(1.0),
             "{x}"
         );
     }
+}
+
+/// The chance that a standard normal value lies below `x`:
+/// `1/2 + density(x) * (x + x^3 / 3 + x^5 / (3 * 5) + ...)`.
+fn normal_below(x: f64) -> f64 {
+    let (mut term, mut sum, mut odd) = (x, x, 1.0);
+    while term.abs() > 1e-17 * sum.abs() {
+        odd += 2.0;
+        term *= x * x / odd;
+        sum += term;
+    }
+    0.5 + sum * (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
 }
 
 #[test]
@@ -646,7 +673,6 @@ fn both_kinds_of_lanes_give_the_same_bits() {
             a.add(b),
             a.sub(b),
             a.mul(b),
-            a.div(b),
             a.plus_product(b, b),
             a.max(b),
             a.min(b),

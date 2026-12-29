@@ -835,6 +835,7 @@ class ChangedFilesTests(_GitRepoTestCase):
             "Sources/LatticeStudio/Package.swift",
             "Sources/LatticeStudio/Info.plist",
             "scripts/build.swift",
+            "scripts/nested/draw-pages.swift",
             "Tests/OtherTests/Test.swift",
             "Tests/arms/nested/q4.tsv",
             "Tests/arms/q4.csv",
@@ -861,6 +862,16 @@ class ChangedFilesTests(_GitRepoTestCase):
         self._git("mv", arm, "outside.tsv")
         self._git("commit", "-q", "-m", "move control out")
         check(mixed, self._git("rev-parse", "HEAD"), "--workspace")
+
+        before = self._git("rev-parse", "HEAD")
+        pages = self._commit("apps/macos/scripts/draw-pages.swift", "draw")
+        check(before, pages, "STUDIO")
+        check(pages, before, "STUDIO")
+        check(before, pages, "--workspace", ref="main")
+        check(before, pages, "--workspace", event="push")
+        self._commit("apps/macos/scripts/draw-pages.sh", "# render")
+        check(before, self._commit(source, "screen"), "STUDIO")
+        check(before, self._commit("crates/serve/src/lib.rs", "update"), "--workspace")
 
     def test_rename_reports_the_relevant_source_and_destination(self) -> None:
         base = self._commit("crates/embed/src/moved.rs", "code\n")
@@ -1019,11 +1030,16 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
                 set -eu
                 kind=$1
                 shift
+                if [[ "$kind:$1" == test:list ]]; then
+                    kind=list
+                    shift
+                fi
+                [[ "$*" != *--skip-build* ]] || exit 84
                 [[ "$*" == "-c release --package-path apps/macos --disable-automatic-resolution"* ]] || exit 80
                 state=edited
                 if cmp -s base "Feature File.swift"; then state=base; fi
                 echo "$state $kind" >> calls
-                if [[ "$kind" == build ]]; then
+                if [[ "$kind" == build || "$kind" == list ]]; then
                     [[ "$scenario" != "$state-build" ]] || exit 2
                     if [[ "$state:$scenario" == edited:interrupt ]]; then kill -TERM "$PPID"; fi
                     exit 0
@@ -1093,7 +1109,7 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
         _, calls, _, _ = self.check("kill", None, ok=True, suite=True)
         self.assertEqual(calls.splitlines(), ["base build", "base test"])
         _, calls, _, _ = self.check("both", [self.arm()], ok=True, suite=True, extra=self.arm() + "Two")
-        self.assertEqual(calls.splitlines(), ["base build", "base test"] + ["edited build", "edited test"] * 2)
+        self.assertEqual(calls.splitlines(), ["base build", "base test"] + ["edited list", "edited test"] * 2)
         self.check("survives", [self.arm()], suite=True)
 
     def test_release_suite_refuses_incomplete_evidence_before_any_edit(self):
@@ -1117,7 +1133,7 @@ class SwiftLineRemovalControlsTests(unittest.TestCase):
         for mode in ("survives", "different", "crash", "edited-build", "interrupt"):
             with self.subTest(mode=mode):
                 log, calls, _, _ = self.check(mode, [self.arm()])
-                self.assertIn("edited build", calls)
+                self.assertIn("edited list", calls)
                 self.assertNotIn("KILLED", log)
                 if mode in ("edited-build", "interrupt"):
                     self.assertNotIn("edited test", calls)

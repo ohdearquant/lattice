@@ -1,4 +1,5 @@
 //! Safetensors metadata and f32 weight structs, including tensor, transformer-layer, BERT, cross-encoder, safetensors-file, and Qwen layer weights.
+pub(crate) mod mapped_bf16;
 mod read_window;
 
 use crate::bounded_read::{BoundedReadError, read_text_bounded};
@@ -11,8 +12,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DType {
@@ -251,8 +253,50 @@ impl CrossEncoderWeights {
 /// runtime) and for hosts that receive model weights as an in-memory buffer
 /// rather than a filesystem path (e.g. bytes handed in from JavaScript).
 enum SafetensorsBacking {
-    Mapped(Mmap),
+    Mapped(Arc<FileMap>),
     Owned(Vec<u8>),
+}
+
+/// A mapped file, together with whatever has to outlive the mapping.
+struct FileMap {
+    map: Mmap,
+    /// Declared after `map`, so the file is unmapped before its private copy is removed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    snapshot: Option<crate::snapshot::Snapshot>,
+}
+
+impl FileMap {
+    fn new(map: Mmap) -> Self {
+        Self {
+            map,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            snapshot: None,
+        }
+    }
+
+    /// Whether the mapping reads a verified private copy that it keeps, rather than a file the
+    /// caller named.
+    fn is_private_copy(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let private = self.snapshot.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let private = false;
+        private
+    }
+}
+
+impl std::ops::Deref for FileMap {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.map
+    }
+}
+
+impl std::fmt::Debug for FileMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.map.fmt(f)
+    }
 }
 
 impl SafetensorsBacking {
@@ -333,7 +377,31 @@ impl SafetensorsFile {
         let mmap = crate::mmap_trust::map_after_untrusted_open(file, path)
             .map_err(InferenceError::InvalidSafetensors)?;
 
-        Self::from_backing(SafetensorsBacking::Mapped(mmap), display_path)
+        Self::from_backing(
+            SafetensorsBacking::Mapped(Arc::new(FileMap::new(mmap))),
+            display_path,
+        )
+    }
+
+    /// Map the pinned file `name` of a private snapshot through the descriptor it was verified on.
+    ///
+    /// The mapping owns the snapshot, so the files stay until the last view of them is dropped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn from_snapshot(
+        snapshot: crate::snapshot::Snapshot,
+        name: &str,
+    ) -> Result<Self, InferenceError> {
+        let (file, path) = snapshot.file(name)?;
+        let map = crate::mmap_trust::map_after_untrusted_open(file, &path)
+            .map_err(InferenceError::InvalidSafetensors)?;
+        let map = FileMap {
+            map,
+            snapshot: Some(snapshot),
+        };
+        Self::from_backing(
+            SafetensorsBacking::Mapped(Arc::new(map)),
+            path.display().to_string(),
+        )
     }
 
     /// Capture the validated header and selected digest from this parsed backing.
@@ -559,7 +627,22 @@ impl SafetensorsFile {
         self.tensors.get(name).map(|m| m.dtype.name())
     }
 
+    /// Byte range on the same open file, for dropping the mapping before streaming its data.
+    #[doc(hidden)]
+    pub fn tensor_file_range(&self, name: &str) -> Result<Range<usize>, InferenceError> {
+        let meta = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| InferenceError::MissingTensor(name.to_owned()))?;
+        self.payload_span(meta)
+    }
+
     fn payload_bytes(&self, meta: &TensorMeta) -> Result<&[u8], InferenceError> {
+        Ok(&self.data.as_slice()[self.payload_span(meta)?])
+    }
+
+    /// Where a tensor's payload lies in the whole file, header included.
+    fn payload_span(&self, meta: &TensorMeta) -> Result<Range<usize>, InferenceError> {
         let start = self
             .data_offset
             .checked_add(meta.start)
@@ -568,7 +651,7 @@ impl SafetensorsFile {
             .data_offset
             .checked_add(meta.end)
             .ok_or_else(|| InferenceError::InvalidSafetensors("tensor end overflow".into()))?;
-        Ok(&self.data.as_slice()[start..end])
+        Ok(start..end)
     }
 
     pub(crate) fn u8_payload(&self, name: &str) -> Result<&[u8], InferenceError> {
@@ -909,7 +992,9 @@ fn validate_bf16_payload(
     validate_bf16_chunk(&validator, 0, bytes)
 }
 
-fn validate_bf16_chunk(
+/// Check a whole number of little-endian BF16 values at a given element offset.
+#[doc(hidden)]
+pub fn validate_bf16_chunk(
     validator: &crate::ingress::DecodedTensorValidator<'_>,
     first: usize,
     bytes: &[u8],
@@ -1305,9 +1390,11 @@ pub fn contained_shard_path(model_dir: &Path, shard_file: &str) -> Result<PathBu
     Ok(model_dir.join(rel))
 }
 
+const INDEX_FILE: &str = "model.safetensors.index.json";
+
 /// Parse `model.safetensors.index.json` from a model directory.
 pub fn parse_index(model_dir: &Path) -> Result<SafetensorsIndex, InferenceError> {
-    parse_index_recording(model_dir, None)
+    parse_index_file(&model_dir.join(INDEX_FILE), false).map(|(index, _)| index)
 }
 
 /// Capture the bounded bytes consumed by a single-shard index parse.
@@ -1315,22 +1402,20 @@ pub fn parse_index(model_dir: &Path) -> Result<SafetensorsIndex, InferenceError>
 pub fn parse_index_with_report(
     model_dir: &Path,
 ) -> Result<(SafetensorsIndex, ShardedFullReport), InferenceError> {
-    let mut report = None;
-    let index = parse_index_recording(model_dir, Some(&mut report))?;
+    let (index, report) = parse_index_file(&model_dir.join(INDEX_FILE), true)?;
     let report = report.ok_or_else(|| {
         InferenceError::InvalidSafetensors("index parser returned no load report".into())
     })?;
     Ok((index, report))
 }
 
-fn parse_index_recording(
-    model_dir: &Path,
-    report: Option<&mut Option<ShardedFullReport>>,
-) -> Result<SafetensorsIndex, InferenceError> {
-    let index_path = model_dir.join("model.safetensors.index.json");
+fn parse_index_file(
+    index_path: &Path,
+    record: bool,
+) -> Result<(SafetensorsIndex, Option<ShardedFullReport>), InferenceError> {
     // The shared reader checks the open handle and bounds its read to the same handle.
     let json =
-        read_text_bounded(&index_path, MAX_SAFETENSORS_INDEX_BYTES).map_err(
+        read_text_bounded(index_path, MAX_SAFETENSORS_INDEX_BYTES).map_err(
             |error| match error {
                 BoundedReadError::TooLarge { len, cap } => {
                     InferenceError::InvalidSafetensors(format!(
@@ -1349,20 +1434,20 @@ fn parse_index_recording(
     let index = serde_json::from_str(&json).map_err(|e| {
         InferenceError::InvalidSafetensors(format!("failed to parse {}: {e}", index_path.display()))
     })?;
-    if let Some(slot) = report {
+    let report = record.then(|| {
         let mut requests = Vec::new();
         let index_report = crate::consumed::ConsumedBytes::capture(
             json.as_bytes(),
-            "model.safetensors.index.json",
+            &index_path.file_name().unwrap_or_default().to_string_lossy(),
             &mut |request| requests.push(request),
         );
-        *slot = Some(ShardedFullReport {
+        ShardedFullReport {
             index: index_report,
             shards: Default::default(),
             requests,
-        });
-    }
-    Ok(index)
+        }
+    });
+    Ok((index, report))
 }
 
 /// Open a manifest-derived shard entry exactly once, returning the open [`File`] and the
@@ -1488,34 +1573,28 @@ pub fn load_sharded(model_dir: &Path) -> Result<HashMap<String, Tensor>, Inferen
 }
 
 impl ShardedSafetensors {
-    /// Parse `model.safetensors.index.json` and set up the lazy shard reader.
+    /// Parse the specified index file and resolve shards relative to its directory.
     pub fn open_index(index_path: &Path) -> Result<Self, InferenceError> {
-        let root = index_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let index = parse_index(&root)?;
-        Ok(Self {
-            root,
-            index,
-            shards: HashMap::new(),
-            full_report: None,
-        })
+        Self::open_index_file(index_path, false)
     }
 
     /// Open a lazy reader that captures Full evidence for its index and opened shards.
     #[doc(hidden)]
     pub fn open_index_with_full_report(index_path: &Path) -> Result<Self, InferenceError> {
+        Self::open_index_file(index_path, true)
+    }
+
+    fn open_index_file(index_path: &Path, record: bool) -> Result<Self, InferenceError> {
+        let (index, full_report) = parse_index_file(index_path, record)?;
         let root = index_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let (index, report) = parse_index_with_report(&root)?;
         Ok(Self {
             root,
             index,
             shards: HashMap::new(),
-            full_report: Some(report),
+            full_report,
         })
     }
 

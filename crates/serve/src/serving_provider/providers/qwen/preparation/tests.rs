@@ -89,10 +89,11 @@ fn metal_lattice_disabled_logprobs_preserve_request_preparation() {
 fn metal_logprobs_refusal_precedes_prompt_and_context_work() {
     for model in ["served-model", "wrong-model"] {
         let req = request(json!({"model": model, "logprobs": true}));
-        let error = prepare_chat_request_with_profile(
+        let error = prepare_chat_with_history(
             &req,
             GenerationDefaults::standard(64),
             ServeProfile::lattice("served-model", 4096).with_logprobs_support(false),
+            false,
             |_| panic!("unsupported logprobs must not tokenize"),
             || panic!("unsupported logprobs must not inspect context"),
         )
@@ -291,4 +292,94 @@ fn total_completion_cap_survives_public_preparation_paths() {
             .total_token_cap,
         Some(5)
     );
+}
+
+#[test]
+fn metal_lattice_preflight_counts_the_worker_history() {
+    use crate::serving_worker::{ContextWindowPolicy, render_text_prompt_within_window};
+
+    let vocab = ('!'..='~')
+        .chain(['Ċ', 'Ġ'])
+        .enumerate()
+        .map(|(id, c)| (c.to_string(), u32::try_from(id).unwrap()))
+        .collect();
+    let tokenizer = Arc::new(BpeTokenizer::from_vocab_and_merges(vocab, vec![]).unwrap());
+    let prepare = |req: &ChatRequest, window, restore| {
+        PreparationHandle::qwen_with_history(Arc::clone(&tokenizer), window, restore)
+            .prepare_lattice_with_config(req, "served-model", 64, 4096, true)
+    };
+    let chat = |reply: &str, thinking, last: serde_json::Value| {
+        request(json!({
+            "messages": [
+                {"role":"user","content":"a"},
+                {"role":"assistant","content":reply},
+                {"role":"user","content":last}
+            ],
+            "chat_template_kwargs":{"enable_thinking":thinking},
+            "max_tokens":null,
+            "max_completion_tokens":5,
+        }))
+    };
+    let admit =
+        |req: &ChatRequest, window, restore| prepare(req, window, restore).unwrap().prepared;
+    let reject = |req: &ChatRequest, window| {
+        assert_eq!(
+            prepare(req, window, true).err().map(|e| e.code()),
+            Some("context_length_exceeded")
+        );
+    };
+    for (reply, thinking, changes) in [
+        ("answer", false, true),
+        ("answer", true, false),
+        ("<think>\nreason\n</think>\n\nanswer", false, false),
+    ] {
+        let mut req = chat(reply, thinking, json!("b"));
+        let base = prepare(&req, 4096, false).unwrap();
+        assert_eq!(base.config.enable_thinking, thinking);
+        let cap = base.config.total_token_cap.unwrap();
+        let worker = |restore| {
+            render_text_prompt_within_window(
+                &tokenizer,
+                &base.prepared.messages,
+                ContextWindowPolicy::PromptAndMaxTokens,
+                4096,
+                &base.config,
+                thinking,
+                restore,
+            )
+            .unwrap()
+        };
+        let (template, plain) = worker(false);
+        let (restored, ids) = worker(true);
+        assert_eq!(base.prepared.prompt, template);
+        let plain_window = plain.len() + cap;
+        let window = ids.len() + cap;
+        assert_eq!(admit(&req, plain_window, false).prompt, template);
+        if changes {
+            assert!(window > plain_window);
+            reject(&req, plain_window);
+        } else {
+            assert_eq!(ids, plain);
+        }
+        assert_eq!(admit(&req, window, true).prompt, restored);
+        reject(&req, window - 1);
+
+        req.max_completion_tokens = None;
+        req.max_tokens = Some(cap);
+        reject(&req, window);
+        assert_eq!(admit(&req, window + 1, true).prompt, restored);
+    }
+
+    let url = crate::serve::embeddings::test_support::tiny_png_data_uri(0);
+    let req = chat(
+        "answer",
+        false,
+        json!([
+            {"type":"text","text":"b"},
+            {"type":"image_url","image_url":{"url":url}}
+        ]),
+    );
+    let image = admit(&req, 4096, true);
+    assert_eq!(image.messages[2].image.as_ref().unwrap().text_offset, 1);
+    assert_eq!(image.prompt, admit(&req, 4096, false).prompt);
 }

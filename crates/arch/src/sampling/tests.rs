@@ -2107,12 +2107,7 @@ fn test_uncapped_history_penalizes_tokens_beyond_64() {
     );
 }
 
-/// Penalize-once / no compounding: a token repeated many times in history is
-/// penalized exactly once, not penalty^N times.
-///
-/// Mutation-sensitive: reverting the HashSet dedup to per-occurrence penalty
-/// compounds to penalty^4 = 16.0, reducing the adjusted logit from 5.0 to 0.625,
-/// so token 0 wins instead of token 1.
+/// Compounding a repeated token's penalty would change the greedy winner.
 #[test]
 fn test_penalty_applied_exactly_once_for_repeated_history_token() {
     let config = SamplingConfig {
@@ -2125,14 +2120,11 @@ fn test_penalty_applied_exactly_once_for_repeated_history_token() {
     let mut sampler = Sampler::new(config).with_seed(1);
     // Token 1 repeated 4 times in history.
     sampler.seed_history(&[1, 1, 1, 1]);
-    // Once penalized: 10.0/2.0 = 5.0 > 4.9 → token 1 wins (correct).
-    // Per-occurrence (penalty^4): 10.0/16.0 = 0.625 < 4.9 → token 0 wins (wrong).
+    // Once gives 5.0 > 4.9. Four penalties give 0.625 < 4.9.
     let token = sampler.sample(&[4.9, 10.0]);
     assert_eq!(
         token, 1,
-        "token 1 repeated 4× must be penalized once (5.0 > 4.9, token 1 wins); \
-             per-occurrence compounding yields 0.625 and wrongly selects token 0 \
-             (mutation: replace HashSet dedup with per-occurrence penalty)"
+        "token 1 must keep its once-penalized score of 5.0 across four appearances"
     );
 }
 
@@ -2147,6 +2139,78 @@ fn reference_ln_softmax(logits: &[f32]) -> Vec<f32> {
     let sum: f32 = logits.iter().map(|&v| (v - max).exp()).sum();
     let log_sum = sum.ln();
     logits.iter().map(|&v| (v - max) - log_sum).collect()
+}
+
+#[test]
+fn logprobs_keep_only_requested_slots_per_step() {
+    let logits = vec![0.0; 248_320];
+    for k in [5, 21, 0, 1, 20, 257] {
+        let kept: Vec<_> = (0..4)
+            .map(|id| compute_step_logprobs(&logits, id, 1.0, k).1)
+            .collect();
+        assert!(kept.iter().all(|v| v.len() == k), "count at k={k}");
+        let slots: usize = kept.iter().map(Vec::capacity).sum();
+        assert_eq!(slots, kept.len() * k, "retained slots at k={k}");
+    }
+}
+
+#[test]
+fn logprobs_match_full_sort_bitwise() {
+    let (neg, nan, m) = (f32::NEG_INFINITY, f32::NAN, f32::MAX);
+    let row: [f32; 137] = std::array::from_fn(|i| (i * 7 % 13) as f32 - 6.0);
+    let mut masked = [neg; 137];
+    masked[0] = nan;
+    masked[55] = nan;
+    masked[128] = 1.0;
+    let rows: &[&[f32]] = &[
+        &row,
+        &masked,
+        &[],
+        &[nan, neg],
+        &[1.0, f32::INFINITY],
+        &[0.6 * m, neg, -0.5 * m, -0.4 * m],
+        &[nan, 0.0, 2.5, neg, nan, -0.0, 2.5],
+        &[-0.0, 0.0, f32::from_bits(1), 1.0, 1.0],
+    ];
+    for &logits in rows {
+        for t in [0.0, 0.9, 1.0, 1.5, 3.0, m, nan] {
+            let scale = if t > 1.0 { 1.0 / t } else { 1.0 };
+            let key = |i: u32| logits[i as usize] * scale;
+            let mut ids: Vec<_> = (0..logits.len() as u32).collect();
+            // Stable sorting leaves lower IDs first on every tie, including NaNs.
+            ids.sort_by(|&a, &b| {
+                key(b)
+                    .partial_cmp(&key(a))
+                    .unwrap_or_else(|| key(a).is_nan().cmp(&key(b).is_nan()))
+            });
+            if ids.first().is_none_or(|&id| !key(id).is_finite()) {
+                ids = vec![2];
+            }
+            let bits = |id| compute_step_logprobs(logits, id, t, 0).0.to_bits();
+            for k in (0..=21).chain([31, 64, 137, usize::MAX]) {
+                let (lp, top) = compute_step_logprobs(logits, 2, t, k);
+                assert_eq!(lp.to_bits(), bits(2));
+                assert_eq!(top.len(), k.min(ids.len()));
+                for (entry, &id) in top.iter().zip(&ids) {
+                    assert_eq!(entry.token_id, id, "order at k={k}, T={t}");
+                    assert_eq!(entry.logprob.to_bits(), bits(id));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn logprob_selection_space_depends_on_k() {
+    for seed in [0.0, f32::NAN] {
+        let mut logits = [0.0; 1025];
+        logits[0] = seed;
+        for k in [0, 1, 20, 21, 257] {
+            let top = logprob_candidates(&logits, k, 1.0, seed.is_nan());
+            assert_eq!(top.len(), k);
+            assert!(top.capacity() <= 2 * k, "scratch at k={k}");
+        }
+    }
 }
 
 #[test]
@@ -2475,6 +2539,8 @@ fn old_full_vocab_sample(
 fn dense_sampling_matches_reference_and_borrows_clean_rows() {
     let logits = [2.0, 1.0, 0.0, -1.0, 2.0, -2.0];
     let repeated = &[0, 0, u32::MAX][..];
+    let mut long = [1; 10_000];
+    long[..4].copy_from_slice(&[0, u32::MAX, 3, 3]);
     let sentinel = [123.0];
     for (history, penalty, copy) in [
         (&[][..], 1.1, false),
@@ -2483,6 +2549,8 @@ fn dense_sampling_matches_reference_and_borrows_clean_rows() {
         (repeated, 0.0, false),
         (repeated, 1.1, true),
         (repeated, 0.5, true),
+        (&long[..], 1.1, true),
+        (&long[..], 0.5, true),
     ] {
         for (temperature, top_k) in [(0.0, 1), (1.0, 0), (1.0, 3)] {
             let config = SamplingConfig {
@@ -2519,6 +2587,13 @@ fn dense_sampling_matches_reference_and_borrows_clean_rows() {
                 assert_eq!((sampled, sampler.rng.state), (id, expected_state));
                 assert_eq!(sampler.recent_tokens.last(), Some(&id));
                 assert_eq!(sampler.scratch.logit_scratch != sentinel, copy);
+                if copy {
+                    for (i, &raw) in logits.iter().enumerate() {
+                        let seen = history.contains(&(i as u32));
+                        let want = penalized_logit(raw, if seen { penalty } else { 1.0 });
+                        assert_eq!(sampler.scratch.logit_scratch[i].to_bits(), want.to_bits());
+                    }
+                }
 
                 FULL_LOGIT_SCRATCH.with_borrow_mut(|s| s.logit_scratch = sentinel.to_vec());
                 let mut state = seed;
@@ -2588,8 +2663,7 @@ fn microbench_sample_full_logits_default_issue_config() {
             (h as f32 / u64::MAX as f32) * 20.0 - 10.0
         })
         .collect();
-    // A 64-token recent-history window, as a real decode loop would pass
-    // (previous_ids = prompt + generated-so-far), with duplicates.
+    // Keep the original 64 distinct IDs for comparison with earlier runs.
     let previous_ids: Vec<u32> = (0..64u32).map(|i| (i * 4099) % VOCAB_SIZE as u32).collect();
 
     let cfg = SamplingConfig {
@@ -2916,3 +2990,5 @@ fn dense_sampling_seeded_ties_after_one_penalty() {
         }
     }
 }
+
+mod dense_top_p;

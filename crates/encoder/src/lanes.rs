@@ -13,7 +13,6 @@ pub(crate) trait Lanes: Copy {
     fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
-    fn div(self, other: Self) -> Self;
     /// `self + a * b`, rounded once.
     fn plus_product(self, a: Self, b: Self) -> Self;
     /// The larger of the two. A NaN on either side stays.
@@ -90,10 +89,6 @@ mod neon {
             Self(unsafe { vmulq_f32(self.0, other.0) })
         }
         #[inline(always)]
-        fn div(self, other: Self) -> Self {
-            Self(unsafe { vdivq_f32(self.0, other.0) })
-        }
-        #[inline(always)]
         fn plus_product(self, a: Self, b: Self) -> Self {
             Self(unsafe { vfmaq_f32(self.0, a.0, b.0) })
         }
@@ -156,10 +151,6 @@ impl Lanes for Plain {
     #[inline(always)]
     fn mul(self, other: Self) -> Self {
         self.each(other, |a, b| a * b)
-    }
-    #[inline(always)]
-    fn div(self, other: Self) -> Self {
-        self.each(other, |a, b| a / b)
     }
     #[inline(always)]
     fn plus_product(self, a: Self, b: Self) -> Self {

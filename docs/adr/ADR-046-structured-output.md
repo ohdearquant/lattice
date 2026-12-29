@@ -267,4 +267,5 @@ per-request. Mitigation: document that `GrammarEngine` must be constructed once 
 - SGLang structured output: `python/sglang/srt/constrained/`
 - Outlines: github.com/outlines-dev/outlines — Python reference for index-based constrained decoding
 - JSON Schema specification: json-schema.org/draft/2020-12
-- Prior lattice ADRs: ADR-011 (sampling strategies), ADR-025 (tokenizer BPE)
+- Prior lattice ADRs: [GEN0001](../decisions/GEN-generation/0001-token-sampling/ADR.md) (token sampling, was ADR-011),
+  ADR-025 (tokenizer BPE)

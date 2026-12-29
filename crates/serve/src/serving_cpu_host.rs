@@ -191,9 +191,11 @@ impl SharedCpuHandle {
                 drop(runtime);
                 end
             });
-            // The pool and then the capacity are returned before the reply, so a
-            // caller holding the reply can already admit the next request. With
-            // no pool to run on, the reply is dropped unsent.
+            // The pool, the source and then the capacity are given up before the
+            // reply, so a caller holding the reply can already admit the next
+            // request, or free the model by dropping its handles. With no pool
+            // to run on, the reply is dropped unsent.
+            drop(source);
             drop(permit);
             if let Some(outcome) = end.ok().and_then(|end| end.into_reply()) {
                 let _ = reply.send(outcome);

@@ -136,6 +136,12 @@ class Fixture:
             "crates/leaf/README.md": "# lattice-leaf\n\nHand-written prose.\n",
             "docs/adr/ADR-001-demo.md": "# ADR-001: Demo\n\nThis concerns `lattice-demo`.\n",
             "docs/adr/ADR-002-other.md": "# ADR-002: Other\n\nOnly lattice-demo-extra here.\n",
+            "docs/decisions/DEM-demo/0001-choice/ADR.md": (
+                "---\nid: DEM0001\n---\n\n# DEM0001: Choice\n\nHeld by `crates/demo/src/lib.rs`.\n"
+            ),
+            "docs/decisions/DEM-demo/0001-choice/appendix/01-numbers.md": (
+                "# Numbers\n\nMeasured on `lattice-demo`.\n"
+            ),
             ".github/workflows/bench-update.yml": BENCH_WORKFLOW,
         }
         for path, text in files.items():
@@ -345,6 +351,10 @@ class GeneratorTests(FixtureCase):
         self.assertIn("- Depends on: `lattice-leaf` (optional, enabled by `fast`)", text)
         self.assertIn("- [ADR-001: Demo](../../docs/adr/ADR-001-demo.md)", text)
         self.assertNotIn("ADR-002", text, "lattice-demo-extra is a different name")
+        self.assertIn(
+            "- [DEM0001: Choice](../../docs/decisions/DEM-demo/0001-choice/ADR.md)", text
+        )
+        self.assertNotIn("01-numbers", text, "an appendix is part of its record")
         self.assertIn("| `demo_group/inner` | 1.50 µs        |", text)
         self.assertIn("commit `0123456789ab`, recorded 2026-10-01T00:00:00+00:00", text)
         self.assertNotIn("999", text, "only the newest snapshot per architecture is read")
