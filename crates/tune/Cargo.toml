@@ -26,7 +26,7 @@ safetensors = ["dep:safetensors", "lattice-lora/safetensors"]
 # Enable `impl LoraHook for LoraAdapter` — lets lattice-tune adapters be passed
 # directly to inference model hooks. Requires lattice-inference as a dependency.
 # See ADR-031 §Downstream Usage and ADR-057 §D5.
-inference-hook = ["dep:lattice-inference"]
+inference-hook = ["dep:lattice-inference", "dep:lattice-model-qwen35"]
 train-backward = ["dep:rayon", "dep:lattice-arch", "dep:lattice-inference", "lattice-inference/train-backward", "lattice-inference/f16", "safetensors", "serde"]
 # Full-parameter pre-training support (the `pretrain` module).
 pretrain = ["dep:memmap2", "dep:lattice-arch", "dep:lattice-backward", "dep:lattice-weights", "dep:serde_json"]
@@ -69,6 +69,7 @@ rusqlite = { workspace = true, optional = true }
 
 # Inference hook and training backward pass (optional — for LoRA adapter injection and gradients)
 lattice-inference = { version = "0.21.0", path = "../inference", optional = true, features = ["f16", "qwen35"] }
+lattice-model-qwen35 = { workspace = true, optional = true }
 
 [[bin]]
 name = "generate_lora"

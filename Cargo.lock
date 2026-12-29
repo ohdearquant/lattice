@@ -2148,6 +2148,7 @@ dependencies = [
  "lattice-fann",
  "lattice-inference",
  "lattice-lora",
+ "lattice-model-qwen35",
  "lattice-tokenizer",
  "lattice-weights",
  "memmap2",
