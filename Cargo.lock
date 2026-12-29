@@ -1934,6 +1934,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lattice-model-muse-glimmer"
+version = "0.21.0"
+dependencies = [
+ "lattice-inference-core",
+ "lattice-weights",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lattice-model-nemotron-h"
 version = "0.21.0"
 dependencies = [
