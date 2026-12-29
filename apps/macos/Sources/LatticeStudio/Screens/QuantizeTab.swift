@@ -121,7 +121,7 @@ struct QuantizeTab: View {
         return OpaquePanel {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("\(run.modelName) · \(run.kind.rawValue)\(config.dryRun ? " · Dry run" : "")")
+                    Text("\(store.title(of: run.modelName)) · \(run.kind.rawValue)\(config.dryRun ? " · Dry run" : "")")
                         .font(Theme.Fonts.bodyStrong).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     GatePill(run.cancelled ? .warn : run.isActive ? .run : run.status == .done ? .pass : .fail, label: status)

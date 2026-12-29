@@ -146,7 +146,7 @@ struct ServeTab: View {
 
                 // 1. Header row: eyebrow label + status indicator
                 HStack(spacing: Theme.Space.xs) {
-                    Text("LOCAL SERVER · lattice_serve")
+                    Text("LOCAL SERVER")
                         .font(Theme.Fonts.sectionLabel)
                         .textCase(.uppercase)
                         .tracking(Theme.Space.labelTracking)
@@ -197,9 +197,10 @@ struct ServeTab: View {
     private var controlRow: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             if running || restarting {
-                Label(store.serveDisplayServingModel ?? "Local model", systemImage: "cube")
+                Label(store.serveDisplayServingModel.map { store.title(of: $0) } ?? "Local model", systemImage: "cube")
                 if let name = store.serve?.servingEncoder {
-                    Label(store.serve?.servingEncoderPath == nil ? "Environment · \(name)" : name, systemImage: "text.magnifyingglass")
+                    Label(store.serve?.servingEncoderPath == nil ? "Environment · \(name)" : store.title(of: name),
+                          systemImage: "text.magnifyingglass")
                 }
                 if restarting {
                     Text("The new model will load after the previous server exits.")
@@ -210,7 +211,7 @@ struct ServeTab: View {
                 }
             } else {
                 if let selected {
-                    Label(selected.name, systemImage: "cube")
+                    Label(selected.title, systemImage: "cube").help(selected.name)
                 }
                 if let issue = setupIssue {
                     Text(issue)
@@ -222,14 +223,15 @@ struct ServeTab: View {
                         Text("Unavailable").tag(Optional(id))
                     }
                     Text(store.serve?.environmentEncoder.map { "Environment · \($0)" } ?? "Off").tag(String?.none)
-                    ForEach(encoders) { Text($0.name).tag(Optional($0.id)) }
+                    ForEach(encoders) { Text($0.title).tag(Optional($0.id)) }
                 }
                 .disabled(encoders.isEmpty && store.serveEncoderID == nil)
                 if store.serveEncoderID == nil, store.serve?.environmentEncoder != nil {
-                    Text("Using LATTICE_SERVE_EMBEDDING_MODEL. Choose a local encoder to override it.")
+                    Text("Using the embedding model set in the environment. Choose a local one to override it.")
                         .foregroundStyle(Theme.Palette.textTertiary)
+                        .help("LATTICE_SERVE_EMBEDDING_MODEL")
                 } else if encoders.isEmpty && selected != nil {
-                    Button("Get a BERT encoder") { store.getModelsPresented = true }
+                    Button("Get an embedding model") { store.getModelsPresented = true }
                 }
                 Button(closing ? "Start When Stopped" : "Start Server") {
                     if let selected, setupIssue == nil { store.serve?.start(model: selected, embedding: encoder) }
@@ -307,7 +309,7 @@ struct ServeTab: View {
             Text("tokens")
                 .frame(width: 52, alignment: .trailing)
                 .help("Embeddings show input tokens for the whole batch. Generated replies show output tokens.")
-            Text("dur")
+            Text("took")
                 .frame(width: 52, alignment: .trailing)
         }
         .font(Theme.Fonts.micro)
@@ -482,7 +484,7 @@ struct ServeTab: View {
             VStack(alignment: .leading, spacing: Theme.Space.md) {
 
                 // 1. Eyebrow
-                Text("COPYABLE CLIENT BLOCKS")
+                Text("CONNECT AN APP")
                     .font(Theme.Fonts.sectionLabel)
                     .textCase(.uppercase)
                     .tracking(Theme.Space.labelTracking)

@@ -111,7 +111,7 @@ struct ModelSidebar: View {
 
     private var emptyHint: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text("NO MODELS")
+            Text("MODELS")
                 .font(Theme.Fonts.sectionLabel)
                 .textCase(.uppercase)
                 .tracking(Theme.Space.labelTracking)
@@ -144,10 +144,11 @@ private struct SidebarModelRow: View {
                 dot
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(model.name)
+                        Text(model.title)
                             .font(Theme.Fonts.bodyStrong)
                             .foregroundStyle(Theme.Palette.textPrimary)
                             .lineLimit(1)
+                            .help(model.name)
                         Spacer(minLength: 4)
                         trailing
                     }
@@ -230,15 +231,14 @@ private struct SidebarModelRow: View {
 
     private var badgeText: String? {
         switch model.format {
-        case .bf16, .inkling: return model.format.rawValue
-        case .q4, .quarot: return "Q4"
         case .embedding, .unknown: return nil
+        // The title of a catalog model's copy already says so.
+        default: return model.title.contains(model.format.label) ? nil : model.format.label
         }
     }
 
     private var subtitle: String {
         var parts = [compactSize(model.sizeBytes)]
-        if model.format == .quarot { parts.append("rotated") }
         if model.isEmbedding, let h = model.hidden { parts.append("\(h)-d") }
         return parts.joined(separator: " · ")
     }

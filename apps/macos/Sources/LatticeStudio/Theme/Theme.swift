@@ -20,6 +20,14 @@ extension Color {
             return NSColor(hex: isDark ? dark : light, alpha: alpha)
         })
     }
+
+    /// A thin layer over any surface: black in the light palette, white in the dark one.
+    static func shade(light: CGFloat, dark: CGFloat) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            return isDark ? NSColor(white: 1, alpha: dark) : NSColor(white: 0, alpha: light)
+        })
+    }
 }
 
 // MARK: - Theme: the single source of truth for the Lattice visual language.
@@ -148,16 +156,16 @@ enum Theme {
         /// 1px ruled borders — depth via line, not shadow.
         static let hairline        = Color.adaptive(light: 0xDCDFE5, dark: 0x2A2E37)
 
-        // ── Opacity-based border / overlay helpers (white-relative, use on dark surfaces) ──
+        // ── Borders and overlays that show on every surface of both palettes ───────
 
-        /// Default card border — white at 8%.
-        static let borderStandard  = Color.white.opacity(0.08)
+        /// Default card border.
+        static let borderStandard  = Color.shade(light: 0.10, dark: 0.08)
 
-        /// Selected/strong card border — white at 14%.
-        static let borderStrong    = Color.white.opacity(0.14)
+        /// Selected/strong card border.
+        static let borderStrong    = Color.shade(light: 0.18, dark: 0.14)
 
-        /// Hovered row/control overlay — white at 4%.
-        static let hoverOverlay    = Color.white.opacity(0.04)
+        /// Hovered row/control overlay, and the fill of a control at rest.
+        static let hoverOverlay    = Color.shade(light: 0.04, dark: 0.04)
 
         /// Accent selection fill — accent at 12%.
         static let selectionFill   = Color.adaptive(light: 0x5A60E0, dark: 0x7C82F6, alpha: 0.12)
@@ -168,11 +176,11 @@ enum Theme {
         /// Accent focus ring — accent at 55%.
         static let focusRing       = Color.adaptive(light: 0x5A60E0, dark: 0x7C82F6, alpha: 0.55)
 
-        /// Chart minor grid — white at 4%.
-        static let chartGridMinor  = Color.white.opacity(0.04)
+        /// Chart minor grid.
+        static let chartGridMinor  = Color.shade(light: 0.05, dark: 0.04)
 
-        /// Chart major grid — white at 8%.
-        static let chartGridMajor  = Color.white.opacity(0.08)
+        /// Chart major grid.
+        static let chartGridMajor  = Color.shade(light: 0.10, dark: 0.08)
     }
 
     // MARK: Typography — mono is the signature. SF Mono today; swap `mono()` to bundled JetBrains Mono later.

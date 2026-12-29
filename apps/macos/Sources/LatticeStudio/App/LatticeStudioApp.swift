@@ -113,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if serve.isClosing {
             statusLine = serve.restartPending ? "API server restart queued" : "Stopping API server…"
         } else if serve.isRunning {
-            let name = serve.servingModelName.map { " · \($0)" } ?? ""
+            let name = serve.servingModelName.map { " · \(store?.title(of: $0) ?? $0)" } ?? ""
             statusLine = "API server: running on :\(serve.port)\(name)"
         } else if let err = serve.lastError {
             statusLine = "API server: \(err)"
@@ -139,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             let target = serveTargetModel()
             let verb = serve.isClosing ? "Start When Stopped" : "Start API Server"
-            let title = target.map { "\(verb) — \($0.name)" } ?? "Start API Server (no model)"
+            let title = target.map { "\(verb) — \($0.title)" } ?? "Start API Server (no model)"
             let start = NSMenuItem(title: title, action: #selector(startServer), keyEquivalent: "")
             start.target = self
             start.isEnabled = target != nil

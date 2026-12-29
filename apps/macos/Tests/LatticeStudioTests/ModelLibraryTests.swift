@@ -309,6 +309,8 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(GetModelsSheet.search("Q4", in: [copy]).local.first?.id, copy.id)
         XCTAssertEqual(GetModelsSheet.search("train-quantize", in: models).local.first?.id, copy.id)
         XCTAssertTrue(GetModelsSheet.search("Q4", in: [copy], filter: .embed).local.isEmpty)
+        XCTAssertEqual(GetModelsSheet.search("Q4", in: []).catalog.map(\.id), ["qwen3.5-0.8b", "qwen3.5-2b"])
+        XCTAssertEqual(GetModelsSheet.search("4-bit", in: [copy]).local.first?.id, copy.id)
         let local = GetModelsSheet.search(" \n", in: models, filter: .local)
         XCTAssertEqual(local.local.map(\.id), [copy.id, other.id, base.id, encoder.id])
         XCTAssertTrue(local.catalog.isEmpty)
@@ -325,7 +327,7 @@ final class ModelLibraryTests: XCTestCase {
         }
     }
 
-    func testEmbedPickerUsesCatalogTitlesOnlyForTheDetectedTask() throws {
+    func testPagesShowCatalogTitlesOnlyForTheDetectedTask() throws {
         let vision = #"""
         {"model_type":"qwen3_5","vision_config":{"patch_size":16,"spatial_merge_size":2},
          "image_token_id":1,"vision_start_token_id":2,"vision_end_token_id":3}
@@ -333,16 +335,48 @@ final class ModelLibraryTests: XCTestCase {
         let name = "Multilingual-E5-Small"
         let local = try inspect(name, vision)
         XCTAssertEqual(local.imageEncoder, .qwen(32))
-        XCTAssertEqual(local.embedPickerTitle, name)
+        XCTAssertEqual(local.title, name)
         XCTAssertFalse(local.canEmbedText)
-        XCTAssertEqual(try inspect("Qwen3.5-0.8B", vision).embedPickerTitle, "Qwen3.5 · 0.8B")
+        XCTAssertEqual(try inspect("Qwen3.5-0.8B", vision).title, "Qwen3.5 · 0.8B")
 
         let encoder = try inspect(name, nil)
-        XCTAssertEqual(encoder.embedPickerTitle, "Multilingual E5 Small")
+        XCTAssertEqual(encoder.title, "Multilingual E5 Small")
         XCTAssertTrue(encoder.canServeEmbeddings)
         let renamed = try inspect("Qwen3.5-2B", #"{"model_type":"bert"}"#)
-        XCTAssertEqual(renamed.embedPickerTitle, renamed.name)
+        XCTAssertEqual(renamed.title, renamed.name)
+        XCTAssertEqual(renamed.detail, "Embedding model")
         XCTAssertFalse(renamed.canEmbedText)
+    }
+
+    func testSavedCopiesAreNamedAfterTheirModel() {
+        func saved(_ name: String, _ format: ModelFormat) -> ModelInfo {
+            ModelInfo(name: name, path: URL(fileURLWithPath: "/models/\(name)"), format: format, dtype: "", sizeBytes: 1,
+                      fileCount: 1, hasTokenizer: true)
+        }
+        XCTAssertEqual(saved("Qwen3.5-0.8B-q4", .q4).title, "Qwen3.5 · 0.8B · 4-bit")
+        XCTAssertEqual(saved("qwen3.5-2b-q4-quarot", .quarot).title, "Qwen3.5 · 2B · 4-bit rotated")
+        for (name, format) in [("qwen3.5-0.8b-q4-copy", ModelFormat.q4), ("qwen3.5-0.8b-q4", .quarot), ("qwen3.5-0.8b-q4", .bf16),
+                               ("my-model-q4", .q4), ("multilingual-e5-small-q4", .q4)] {
+            XCTAssertEqual(saved(name, format).title, name, "\(format)")
+        }
+        XCTAssertEqual(saved("my-model-q4", .q4).detail, "Chat · 4-bit")
+        XCTAssertEqual(saved("inkling-2-mini", .inkling).detail, "Inkling 2 · Studio can inspect it, not run it")
+    }
+
+    @MainActor
+    func testOtherPagesOpenWithTheFirstModel() async throws {
+        let store = AppStore(restoringSession: false)
+        XCTAssertTrue(store.canOpen(.train))
+        await store.publishModels([], adapters: [], embed: nil)
+        XCTAssertEqual(Screen.allCases.filter { store.canOpen($0) }, [.chat])
+        let view = ContentView(store: store)
+        view.handleCommand("train", [])
+        XCTAssertEqual(store.selection, .chat)
+        XCTAssertTrue(store.getModelsPresented)
+        await store.publishModels([try inspect("Qwen", qwen3)], adapters: [], embed: nil)
+        XCTAssertEqual(Screen.allCases.filter { store.canOpen($0) }, Screen.allCases)
+        view.handleCommand("train", [])
+        XCTAssertEqual(store.selection, .train)
     }
 
     func testQwen3EmbeddingUsesCatalogTask() throws {
