@@ -52,12 +52,12 @@ Violated when: the manifest names a dependency, or the crate has a setting that 
 ### D2: The vectors are those of the published model, up to rounding
 
 The word pieces of a text are the ones that the `tokenizers` library finds with the `tokenizer.json` of the model,
-except that a space at the end of a text gives no piece. For 35,003 texts this was so ([appendix
-04](appendix/04-published-pieces.md)). Each number of the vector lies within 1e-6 of the one that the Python package
-`transformers` gives in full precision. For five texts the largest difference was 1.3e-7 ([appendix
-03](appendix/03-exact-gelu.md)). Equal bits are not asked for, because that package takes other matrix kernels on other
-systems. The comparison is a test of `lattice-model-bert`, so this crate stays without dependencies, and a copy of its
-source needs nothing else to build.
+except that a space at the end of a text gives no piece. For 35,003 texts this was so
+([appendix 04](appendix/04-published-pieces.md)). Each number of the vector lies within 1e-6 of the one that the Python
+package `transformers` gives in full precision. For five texts the largest difference was 1.3e-7
+([appendix 03](appendix/03-exact-gelu.md)). Equal bits are not asked for, because that package takes other matrix
+kernels on other systems. The comparison is a test of `lattice-model-bert`, so this crate stays without dependencies,
+and a copy of its source needs nothing else to build.
 
 The older code differs in two ways. `lattice-model-bert` computes GELU in its tanh form. That moved the numbers of the
 five vectors by up to 2e-4. `lattice-tokenizer` adds the scores of the pieces in `f32`. With such sums 8 of 33,777 real

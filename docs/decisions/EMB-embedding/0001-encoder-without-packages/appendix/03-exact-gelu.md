@@ -26,7 +26,8 @@ polynomial of degree 8 and squares it three times. From 5.5 on the product is at
 
 The reference vectors are the five of `crates/embed/tests/fixtures/embed_parity_v1/multilingual_e5_small.json`, which
 the Python package `transformers` made from the published weights in full precision. One program holds all forms and
-encodes the five texts with each. Everything else in it is the same.
+encodes the five texts with each. Everything else in it is the same. The commit named above still has the tanh form. The
+four lanes that were measured are the code that the crate took with this record, with the same constants.
 
 The rule was set before the run: if the exact function brings the vectors at least ten times nearer to the reference,
 the crate takes it, as long as a text of 293 pieces takes at most 5% longer. The text that was timed has 268 pieces.

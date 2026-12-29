@@ -24,8 +24,11 @@ were `f32`, as in `lattice-tokenizer`.
 
 Version 0.22.2 of the `tokenizers` crate with the `tokenizer.json` of the model. The texts are the documents and the
 questions of two English collections of BEIR, ArguAna and the android part of CQADupStack, and 1,226 built texts, nearly
-all of them one letter or sign 2 to 39 times. Each text has the prefix `passage: `. The program compares all pieces of a
-text, and then the first 510, which are the ones that the model gets.
+all of them one letter or sign 2 to 39 times. Each text starts with `passage:` and one space. The program compares all
+pieces of a text, and then the first 510, which are the ones that the model gets.
+
+The commit named above still has the sums in `f32`. The sums in `f64` that were compared are the code that the crate
+took with this record.
 
 ## Numbers
 
