@@ -38,9 +38,11 @@ use super::{
     SelectionRequest, StepStamp, TokenMetadata,
 };
 use crate::attention::gdn::{GatedDeltaNetState, require_qwen35_gdn_geometry};
-use crate::forward::cpu_f16::forward_step_f16;
+use crate::forward::cpu_f16::{forward_step_f16, forward_step_f16_hidden};
 use crate::forward::cpu_q8::forward_step_q8_with_scratch;
-use crate::forward::neon_forward::{Q8NeonModel, forward_step_q8_neon};
+use crate::forward::neon_forward::{
+    Q8NeonModel, forward_step_q8_neon, forward_step_q8_neon_hidden,
+};
 use crate::generation::{GenerateConfig, GenerateOutput};
 use crate::model::qwen35::{
     ForwardScratch, GenerationEntryContract, GenerationPlan, GenerationPreparation, KvCache,
@@ -89,26 +91,6 @@ pub(crate) struct StandaloneCpuSession<'w> {
     prefilled: bool,
 }
 
-/// Resolves the Q8 matmul scratch column bound for `cfg` without allocating. The
-/// constructor sizes the request scratch from this, and `generate_with_trace` runs it
-/// ahead of `StandaloneCpuSession::new` so an overflowing config surfaces as a typed
-/// error instead of the panic the infallible constructor would raise.
-fn q8_scratch_max_cols(
-    cfg: &Qwen35Config,
-    model: &Q8ModelWeights,
-) -> Result<usize, InferenceError> {
-    let mut max_cols = cfg.hidden_size.max(cfg.intermediate_size);
-    for (attention, _) in model.layers.iter().take(cfg.num_hidden_layers) {
-        // Matrix metadata is checked later; it must not enlarge this early allocation.
-        let columns = match attention {
-            Q8AttentionWeights::Linear(_) => cfg.checked_linear_output_dim(),
-            Q8AttentionWeights::Full(_) => cfg.checked_full_q_dim(),
-        };
-        max_cols = max_cols.max(columns?);
-    }
-    Ok(max_cols)
-}
-
 impl<'w> StandaloneCpuSession<'w> {
     /// Allocates fresh recurrent state, KV cache and scratch for the planned prompt. The RNG
     /// state comes from the plan. Reject a separate output head before allocating the caches.
@@ -118,8 +100,24 @@ impl<'w> StandaloneCpuSession<'w> {
         rope: &'w RopeTable,
         plan: GenerationPlan,
     ) -> Result<Self, InferenceError> {
-        if let StandaloneWeights::F16(_) | StandaloneWeights::Q8(_) = weights {
-            require_tied_head(cfg.tie_word_embeddings)?;
+        let mut q8_scratch = Q8MatmulScratch::default();
+        match weights {
+            StandaloneWeights::Q8(model) => {
+                let mut max_cols = cfg.hidden_size.max(cfg.intermediate_size);
+                // Matrix metadata is checked later; it must not enlarge this early allocation.
+                for (attention, _) in model.layers.iter().take(cfg.num_hidden_layers) {
+                    max_cols = max_cols.max(match attention {
+                        Q8AttentionWeights::Linear(_) => cfg.checked_linear_output_dim()?,
+                        Q8AttentionWeights::Full(_) => cfg.checked_full_q_dim()?,
+                    });
+                }
+                require_tied_head(cfg.tie_word_embeddings)?;
+                if cfg.num_hidden_layers != 0 && !model.layers.is_empty() {
+                    q8_scratch.prepare(1, max_cols)?;
+                }
+            }
+            StandaloneWeights::F16(_) => require_tied_head(cfg.tie_word_embeddings)?,
+            StandaloneWeights::Q8Neon(_) => {}
         }
         let GenerationPlan {
             rng_state,
@@ -127,22 +125,6 @@ impl<'w> StandaloneCpuSession<'w> {
             prompt_len,
             required_capacity,
         } = plan;
-
-        let mut q8_scratch = Q8MatmulScratch::default();
-        if let StandaloneWeights::Q8(model) = weights {
-            // `generate_with_trace` resolves this first and propagates the typed error;
-            // reaching the panic here means a caller built a session outside that entry.
-            let max_cols = match q8_scratch_max_cols(cfg, model) {
-                Ok(max_cols) => max_cols,
-                Err(error) => panic!("{error}"),
-            };
-            if cfg.num_hidden_layers != 0
-                && !model.layers.is_empty()
-                && let Err(error) = q8_scratch.prepare(1, max_cols)
-            {
-                panic!("{error}");
-            }
-        }
 
         let gdn_geometry = require_qwen35_gdn_geometry(cfg);
         let gdn_states: Vec<GatedDeltaNetState> = (0..cfg.num_linear_attention_layers())
@@ -173,19 +155,27 @@ impl<'w> StandaloneCpuSession<'w> {
     }
 
     fn forward(&mut self, token_id: u32, position: usize) -> Result<(), InferenceError> {
+        let project_logits = position >= self.prompt_len.saturating_sub(1);
         match self.weights {
-            StandaloneWeights::F16(weights) => forward_step_f16(
-                weights,
-                self.cfg,
-                self.rope,
-                token_id,
-                position,
-                &mut self.gdn_states,
-                &mut self.kv_cache,
-                &mut self.scratch,
-                None,
-                None,
-            ),
+            StandaloneWeights::F16(weights) => {
+                let step = if project_logits {
+                    forward_step_f16
+                } else {
+                    forward_step_f16_hidden
+                };
+                step(
+                    weights,
+                    self.cfg,
+                    self.rope,
+                    token_id,
+                    position,
+                    &mut self.gdn_states,
+                    &mut self.kv_cache,
+                    &mut self.scratch,
+                    None,
+                    None,
+                )
+            }
             StandaloneWeights::Q8(weights) => {
                 forward_step_q8_with_scratch(
                     weights,
@@ -197,11 +187,17 @@ impl<'w> StandaloneCpuSession<'w> {
                     &mut self.kv_cache,
                     &mut self.scratch,
                     &mut self.q8_scratch,
+                    project_logits,
                 );
                 Ok(())
             }
             StandaloneWeights::Q8Neon(model) => {
-                forward_step_q8_neon(
+                let step = if project_logits {
+                    forward_step_q8_neon
+                } else {
+                    forward_step_q8_neon_hidden
+                };
+                step(
                     model,
                     self.cfg,
                     self.rope,
@@ -355,11 +351,6 @@ pub(crate) fn generate_with_trace(
     };
     let request = SessionRequest::new(plan.prompt_ids.clone(), gen_cfg.clone(), cfg.eos_token_id);
     let prompt_len = plan.prompt_len;
-    if let StandaloneWeights::Q8(model) = weights {
-        // Validate the scratch sizing before the constructor, which would otherwise turn
-        // an overflowing config into the panic inside `new`.
-        q8_scratch_max_cols(cfg, model)?;
-    }
     let mut session = StandaloneCpuSession::new(weights, cfg, rope, plan)?;
 
     let never_cancel = || false;
