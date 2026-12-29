@@ -17,13 +17,27 @@ fn main() -> Result<(), lattice_encoder::Error> {
 ```
 
 - **The same bits everywhere.** One model file and one text give the same vector on every processor and thread.
-- **One model file.** The crate reads a converted file, not the published ones. The feature `write` has the writer.
+- **One model file.** The crate reads a converted file, not the published ones. See
+  [Making the model file](#making-the-model-file).
 - **The caller owns threads, digests and logs.** Several threads can share one encoder. Check the digest of the model
   file before you open it: the crate finds wrong sizes, but not a changed weight.
 - **Long texts are cut** after 510 word pieces, the prefix among them. `Encoder::pieces` counts the pieces before the
   cut.
 - **Spaces at the end of a text are ignored**, as in the SentencePiece model that E5 was trained with. The published
   `tokenizer.json` adds one piece for them when Hugging Face's `tokenizers` reads it, so the two differ for such texts.
+
+## Making the model file
+
+Download `model.safetensors` and `tokenizer.json` of
+[multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small) into one directory. Then run this in the
+repository, with the revision of the model that you downloaded as the last argument:
+
+```sh
+cargo run --release -p lattice-model-bert --example convert_encoder -- MODEL_DIR multilingual-e5-small.lattice 614241f6
+```
+
+The same two files give the same bytes on every machine. The new file carries the SHA-256 of both. The converter refuses
+weights that half precision cannot hold exactly, and it never replaces an existing file.
 
 ## Stored vectors
 

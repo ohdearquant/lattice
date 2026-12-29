@@ -15,7 +15,11 @@ use std::path::Path;
 use std::sync::Arc;
 use tracing::warn;
 
+mod encoder;
 mod precompiled;
+
+#[doc(hidden)]
+pub use encoder::EncoderTables;
 
 const DEFAULT_SENTENCEPIECE_CACHE_CAPACITY: usize = 8_192;
 const DEFAULT_SENTENCEPIECE_MAX_SEQ_LEN: usize = 4_096;
