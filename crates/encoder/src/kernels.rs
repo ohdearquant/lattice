@@ -230,15 +230,24 @@ pub(crate) fn add_and_normalize<L: Lanes>(
     }
 }
 
-/// The mean of the rows, scaled to length 1.
+#[derive(Clone, Copy)]
+pub(crate) enum Output {
+    Unit,
+    Sum,
+}
+
+/// Sum the rows in the same order for both output policies.
 #[inline(always)]
-pub(crate) fn pool<L: Lanes>(rows: &[f32], width: usize) -> Vec<f32> {
+pub(crate) fn pool<L: Lanes>(rows: &[f32], width: usize, output: Output) -> Vec<f32> {
     // The number of rows cancels against the length, so the sum stands for the mean.
     let mut sum = vec![0.0; width];
     for row in rows.chunks_exact(width) {
         for (sum, x) in sum.iter_mut().zip(row) {
             *sum += x;
         }
+    }
+    if matches!(output, Output::Sum) {
+        return sum;
     }
     let mut squares = [L::splat(0.0); 4];
     for x in blocks(&sum) {

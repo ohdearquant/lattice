@@ -1,0 +1,357 @@
+//! A blocking encoder for callers that compare vectors across requests.
+
+use crate::{Encoder, Error, MAX_PIECES, Role, kernels::Output, lanes};
+use std::{fmt, fs::File};
+
+/// The caller supplies a fresh SHA-256 state from its existing implementation.
+pub trait Sha256 {
+    /// Absorb this slice in order.
+    fn update(&mut self, bytes: &[u8]);
+    /// Return the SHA-256 of the concatenated slices.
+    fn finish(self) -> [u8; 32];
+}
+
+/// Trusted installation data, obtained independently of the file being opened.
+#[derive(Clone, Copy, Debug)]
+pub struct Pin<'a> {
+    /// Exact length of the converted file.
+    pub bytes: u64,
+    /// SHA-256 of the entire converted file.
+    pub sha256: [u8; 32],
+    /// SHA-256 of the source model.safetensors, verified at conversion.
+    pub weights: [u8; 32],
+    /// SHA-256 of the source tokenizer.json, verified at conversion.
+    pub tokenizer: [u8; 32],
+    /// Original label written by the converter, including the model revision.
+    pub label: &'a str,
+    /// Number of output components.
+    pub dimension: u32,
+    /// Literal prefix for a query, including whitespace.
+    pub query_prefix: &'a str,
+    /// Literal prefix for a passage, including whitespace.
+    pub passage_prefix: &'a str,
+}
+
+/// How to retain word rows after hashing the entire file.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum WordStorage {
+    /// Keep the handle and read rows on demand. The host must prevent writes and
+    /// truncation from before loading until the last call returns. A read-only
+    /// handle alone does not guarantee this.
+    PrivateFile,
+    /// Retain the exact word bytes hashed during load. Release the handle.
+    Snapshot,
+}
+
+/// The verified vector space shared by both roles. Compare all fields.
+/// The application binds its own document projection and scoring policy separately.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Identity {
+    /// Source label, execution policy and converted-file digest, distinct from `Encoder::space`.
+    pub model: String,
+    /// Digest of the consumed artifact, including the converted tables and position rows.
+    pub sha256: [u8; 32],
+    /// Digest of the original weights as recorded by the trusted converter.
+    pub weights: [u8; 32],
+    /// Digest of the original tokenizer as recorded by the trusted converter.
+    pub tokenizer: [u8; 32],
+    /// Prefix actually applied to a query.
+    pub query_prefix: String,
+    /// Prefix actually applied to a passage.
+    pub passage_prefix: String,
+    /// Number of components in each vector.
+    pub dimension: u32,
+}
+
+/// A model with a verified identity. Each call runs on its caller's thread.
+pub struct StrictEncoder {
+    encoder: Encoder,
+    identity: Identity,
+}
+
+/// All rows in input order. A failed request yields no partial batch.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Batch<'a> {
+    /// Verified identity of the encoder that produced every row.
+    pub identity: &'a Identity,
+    /// The selected prefix.
+    pub role: Role,
+    /// One entry per input.
+    pub rows: Vec<Embedding>,
+}
+
+/// One unit vector and its actual input cost.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Embedding {
+    /// Number of tokens read, including prefix and both boundary marks.
+    pub tokens: usize,
+    /// Mean pooled in f32 and normalized once with ordered binary64 arithmetic.
+    pub vector: Vec<f32>,
+}
+
+/// Why an entire request was refused.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RequestError {
+    /// The batch has no items.
+    EmptyBatch,
+    /// A blank input.
+    Empty {
+        /// Zero-based position in the batch.
+        index: usize,
+    },
+    /// The first input that would require truncation.
+    TooLong {
+        /// Zero-based position in the batch.
+        index: usize,
+        /// Full count including the role prefix and both marks.
+        actual: usize,
+        /// Maximum supported count, including the same marks.
+        limit: usize,
+    },
+    /// The caller stopped the work or its deadline expired.
+    Stopped,
+    /// Reading or evaluating the model failed.
+    Model(Error),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyBatch => f.write_str("empty batch"),
+            Self::Empty { index } => write!(f, "blank text at index {index}"),
+            Self::TooLong {
+                index,
+                actual,
+                limit,
+            } => write!(
+                f,
+                "input at index {index} has {actual} tokens, limit {limit}"
+            ),
+            Self::Stopped => f.write_str("embedding request stopped"),
+            Self::Model(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Model(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut text = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+impl StrictEncoder {
+    /// Load from byte zero using positional reads. The host chooses the word storage
+    /// and supplies a fresh SHA-256 state. No path is opened and the cursor is unchanged.
+    ///
+    /// # Errors
+    /// Refuses malformed model data, read errors or any disagreement with the pin.
+    pub fn open(
+        file: File,
+        pin: Pin<'_>,
+        storage: WordStorage,
+        mut hash: impl Sha256,
+    ) -> Result<Self, Error> {
+        if file.metadata()?.len() != pin.bytes {
+            return Err(Error::File("unexpected file length"));
+        }
+        let mut bytes = 0;
+        let encoder = Encoder::read_file(file, Some(storage), |block| {
+            bytes += block.len() as u64;
+            hash.update(block);
+        })?;
+        let sha256 = hash.finish();
+        if bytes != pin.bytes || sha256 != pin.sha256 {
+            return Err(Error::File("file digest or byte count mismatch"));
+        }
+        let sources = format!(
+            "model.safetensors sha256={}\ntokenizer.json sha256={}",
+            hex(&pin.weights),
+            hex(&pin.tokenizer)
+        );
+        if encoder.sources != sources
+            || encoder.space.trim().is_empty()
+            || encoder.space != pin.label
+            || encoder.shape.width != pin.dimension as usize
+            || encoder.query_prefix == encoder.passage_prefix
+            || encoder.query_prefix != pin.query_prefix
+            || encoder.passage_prefix != pin.passage_prefix
+        {
+            return Err(Error::File("encoder manifest mismatch"));
+        }
+        let identity = Identity {
+            model: format!(
+                "{} lattice-encoder/cpu-v1 mean-f32 l2-ordered-f64-v1 sha256={}",
+                encoder.space,
+                hex(&sha256)
+            ),
+            sha256,
+            weights: pin.weights,
+            tokenizer: pin.tokenizer,
+            query_prefix: encoder.query_prefix.clone(),
+            passage_prefix: encoder.passage_prefix.clone(),
+            dimension: encoder.shape.width as u32,
+        };
+        Ok(Self { encoder, identity })
+    }
+
+    /// The space to use for count, embedding and comparison.
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    fn pieces(
+        &self,
+        role: Role,
+        text: &str,
+        index: usize,
+    ) -> Result<crate::tokenizer::Pieces, RequestError> {
+        if text.trim().is_empty() {
+            return Err(RequestError::Empty { index });
+        }
+        self.encoder
+            .split(role, text, usize::MAX)
+            .map_err(RequestError::Model)
+    }
+
+    /// Full count including the role prefix and both marks, even above 512.
+    /// Reads no word rows.
+    ///
+    /// # Errors
+    /// Rejects blank or unencodable inputs. The index for one text is zero.
+    pub fn count(&self, role: Role, text: &str) -> Result<usize, RequestError> {
+        Ok(self.pieces(role, text, 0)?.count)
+    }
+
+    /// Exact token IDs including the role prefix and both marks.
+    ///
+    /// # Errors
+    /// Rejects blank, overlong or unencodable inputs. The index for one text is zero.
+    /// Overlong errors carry the full count and the limit.
+    pub fn tokenize(&self, role: Role, text: &str) -> Result<Vec<u32>, RequestError> {
+        self.checked_ids(role, text, 0)
+    }
+
+    fn checked_ids(&self, role: Role, text: &str, index: usize) -> Result<Vec<u32>, RequestError> {
+        let pieces = self.pieces(role, text, index)?;
+        let limit = MAX_PIECES + 2;
+        if pieces.count > limit {
+            return Err(RequestError::TooLong {
+                index,
+                actual: pieces.count,
+                limit,
+            });
+        }
+        Ok(pieces.ids)
+    }
+
+    /// Apply the prefix once to each raw text. The host bounds batch bytes and
+    /// concurrency. Supply a stop or deadline check, or `|| false` for no deadline.
+    /// It runs before each tokenization, before each forward pass and before return.
+    ///
+    /// # Errors
+    /// Refuses empty batches and checks every text before reading any word rows.
+    /// Discards the entire result on cancellation, read failure or an invalid vector.
+    pub fn embed(
+        &self,
+        role: Role,
+        texts: &[&str],
+        mut stop: impl FnMut() -> bool,
+    ) -> Result<Batch<'_>, RequestError> {
+        let mut check = || {
+            if stop() {
+                Err(RequestError::Stopped)
+            } else {
+                Ok(())
+            }
+        };
+        if texts.is_empty() {
+            return Err(RequestError::EmptyBatch);
+        }
+        let inputs = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                check()?;
+                self.checked_ids(role, text, index)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = Vec::with_capacity(inputs.len());
+        let model = &self.encoder;
+        for ids in inputs {
+            check()?;
+            let hidden = model.embed(&ids).map_err(RequestError::Model)?;
+            let mut vector = lanes::forward(model.shape, &model.weights, hidden, Output::Sum);
+            ordered_mean(&mut vector, ids.len(), model.shape.width).map_err(RequestError::Model)?;
+            rows.push(Embedding {
+                tokens: ids.len(),
+                vector,
+            });
+        }
+        check()?;
+        Ok(Batch {
+            identity: &self.identity,
+            role,
+            rows,
+        })
+    }
+}
+
+// l2-ordered-f64-v1 over the f32 mean, before any other normalization.
+fn ordered_mean(vector: &mut [f32], count: usize, width: usize) -> Result<(), Error> {
+    if vector.len() != width || count == 0 {
+        return Err(Error::File("invalid pooled shape"));
+    }
+    let mut sum = 0.0_f64;
+    for x in vector.iter_mut() {
+        *x /= count as f32;
+        let y = f64::from(*x);
+        sum += y * y;
+    }
+    if !sum.is_finite() || sum == 0.0 {
+        return Err(Error::File("non-finite or zero mean"));
+    }
+    let norm = sum.sqrt();
+    for x in vector {
+        *x = (f64::from(*x) / norm) as f32;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_invalid_means() {
+    for x in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(ordered_mean(&mut [x, -x], 1, 2).is_err());
+    }
+    assert!(ordered_mean(&mut [1.0], 1, 2).is_err());
+    assert!(ordered_mean(&mut [1.0], 0, 1).is_err());
+    for x in [f32::MIN_POSITIVE, f32::MAX] {
+        let mut vector = [x, -x];
+        ordered_mean(&mut vector, 1, 2).unwrap();
+        assert_eq!(
+            vector,
+            [
+                std::f32::consts::FRAC_1_SQRT_2,
+                -std::f32::consts::FRAC_1_SQRT_2
+            ]
+        );
+    }
+}

@@ -1,6 +1,6 @@
 use crate::file::widen;
 use crate::forward::{Shape, layers};
-use crate::kernels::{PANEL, Rows, gelu, product, weigh};
+use crate::kernels::{Output, PANEL, Rows, gelu, product, weigh};
 use crate::lanes::{Lanes, Plain, forward};
 use crate::write::{Dense, Layer, Parts, narrow, write};
 use crate::{Encoder, Error, MAX_PIECES, Role, Tokenizer};
@@ -68,7 +68,13 @@ fn small_model() -> Vec<u8> {
 fn write_small_model(edit: impl FnOnce(&mut Parts<'_>)) -> std::io::Result<Vec<u8>> {
     let mut noise = Noise(7);
     let (width, wide) = (SHAPE.width, SHAPE.feed_forward);
-    let mut take = |count| -> &'static [f32] { noise.values(count).leak() };
+    let values = noise.values(SHAPE.weights() - 2 * width);
+    let mut rest = values.as_slice();
+    let mut take = |count| {
+        let (head, tail) = rest.split_at(count);
+        rest = tail;
+        head
+    };
     let mut dense = |inputs, outputs| Dense {
         weight: take(inputs * outputs),
         bias: take(outputs),
@@ -90,6 +96,8 @@ fn write_small_model(edit: impl FnOnce(&mut Parts<'_>)) -> std::io::Result<Vec<u
             }
         })
         .collect();
+
+    assert!(rest.is_empty());
 
     // Every beginning of a piece is one node of the trie.
     let mut nodes = BTreeMap::from([(&b""[..], u32::MAX)]);
@@ -344,13 +352,20 @@ fn the_pieces_of_a_word_do_not_depend_on_the_text_before_it() {
 fn a_tab_and_a_line_break_divide_words_as_a_space_does() {
     // The published table puts a space in for each of the three. A unit holds its byte, the bit of a
     // node with an entry, and from bit 10 the way to that entry, which is unit 1 here.
-    let mut units = [0_u32; 256];
-    for byte in [9, 10, 13] {
-        units[byte] = byte as u32 | 256 | (byte as u32 ^ 1) << 10;
-    }
-    units[1] = 1 << 31;
+    const UNITS: [u32; 256] = {
+        let mut units = [0_u32; 256];
+        let bytes = [9, 10, 13];
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            units[byte] = byte as u32 | 256 | (byte as u32 ^ 1) << 10;
+            i += 1;
+        }
+        units[1] = 1 << 31;
+        units
+    };
     let bytes = write_small_model(|parts| {
-        parts.tokenizer.units = units.to_vec().leak();
+        parts.tokenizer.units = &UNITS;
         parts.tokenizer.pool = " \0";
     });
     let encoder = Encoder::open(file(&bytes.unwrap())).unwrap();
@@ -728,10 +743,278 @@ fn both_kinds_of_lanes_give_the_same_bits() {
         let mut noise = Noise(count as u32);
         let hidden = noise.values(count * SHAPE.width);
         let weights = noise.values(SHAPE.weights());
+        for output in [Output::Unit, Output::Sum] {
+            assert_eq!(
+                bits(&forward(SHAPE, &weights, hidden.clone(), output)),
+                bits(&layers::<Plain>(SHAPE, &weights, hidden.clone(), output)),
+                "{count} pieces"
+            );
+        }
+    }
+}
+
+mod strict {
+    use super::*;
+    use crate::{Pin, RequestError, Sha256, StrictEncoder, WordStorage};
+    use std::io::Seek;
+
+    fn artifact() -> Vec<u8> {
+        write_small_model(|parts| {
+            parts.sources = concat!(
+               "model.safetensors sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+               "tokenizer.json sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            );
+        }).unwrap()
+    }
+
+    // An exact transcript oracle for this fixture. The consumer exercises real SHA-256.
+    struct Transcript<'a>(&'a [u8]);
+
+    impl Sha256 for Transcript<'_> {
+        fn update(&mut self, bytes: &[u8]) {
+            self.0 = self.0.strip_prefix(bytes).unwrap();
+        }
+        fn finish(self) -> [u8; 32] {
+            assert!(self.0.is_empty());
+            [0x5a; 32]
+        }
+    }
+
+    fn pin(bytes: &[u8]) -> Pin<'static> {
+        Pin {
+            bytes: bytes.len() as u64,
+            sha256: [0x5a; 32],
+            label: "small mean l2",
+            weights: [0xaa; 32],
+            tokenizer: [0xbb; 32],
+            dimension: SHAPE.width as u32,
+            query_prefix: "a: ",
+            passage_prefix: "b: ",
+        }
+    }
+
+    fn open(bytes: &[u8]) -> StrictEncoder {
+        StrictEncoder::open(
+            file(bytes),
+            pin(bytes),
+            WordStorage::PrivateFile,
+            Transcript(bytes),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pin_checks_every_field() {
+        let bytes = artifact();
+        let p = pin(&bytes);
+        for wrong in [
+            Pin {
+                bytes: p.bytes - 1,
+                ..p
+            },
+            Pin {
+                bytes: p.bytes + 1,
+                ..p
+            },
+            Pin {
+                sha256: [0; 32],
+                ..p
+            },
+            Pin {
+                weights: p.tokenizer,
+                ..p
+            },
+            Pin {
+                tokenizer: p.weights,
+                ..p
+            },
+            Pin {
+                label: "other",
+                ..p
+            },
+            Pin {
+                dimension: p.dimension + 1,
+                ..p
+            },
+            Pin {
+                query_prefix: p.passage_prefix,
+                ..p
+            },
+            Pin {
+                passage_prefix: p.query_prefix,
+                ..p
+            },
+        ] {
+            let attempt = StrictEncoder::open(
+                file(&bytes),
+                wrong,
+                WordStorage::PrivateFile,
+                Transcript(&bytes),
+            );
+            assert!(attempt.is_err(), "accepted {wrong:?}");
+        }
+    }
+
+    #[test]
+    fn same_rows_until_the_last_normalization() {
+        let bytes = artifact();
+        let checked = open(&bytes);
+        let old = Encoder::open(file(&bytes)).unwrap();
+        let role = Role::Query;
+        let text = "ab  é<pad>x";
+        let ids = checked.tokenize(role, text).unwrap();
+        assert_eq!(ids, [0, 8, 9, 4, 7, 4, 10, 1, 4, 3, 2]);
+        assert_eq!(ids, old.tokenize(role, text).unwrap());
         assert_eq!(
-            bits(&forward(SHAPE, &weights, hidden.clone())),
-            bits(&layers::<Plain>(SHAPE, &weights, hidden)),
-            "{count} pieces"
+            checked.count(role, text).unwrap(),
+            old.pieces(role, text).unwrap() + 2
         );
+        let old_vector = old.encode(role, text).unwrap();
+        assert_eq!(digest(bits(&old_vector)), 0xf8e9_f858_1020_6bc1);
+        let sum = layers::<Plain>(SHAPE, &old.weights, old.embed(&ids).unwrap(), Output::Sum);
+        assert_eq!(
+            bits(&crate::kernels::pool::<Plain>(
+                &sum,
+                SHAPE.width,
+                Output::Unit
+            )),
+            bits(&old_vector)
+        );
+        let reference = |mean: &[f32]| {
+            let length = mean
+                .iter()
+                .fold(0.0_f64, |acc, &x| acc + f64::from(x) * f64::from(x))
+                .sqrt();
+            mean.iter()
+                .map(|&x| ((f64::from(x) / length) as f32).to_bits())
+                .collect::<Vec<_>>()
+        };
+        let mean = sum.iter().map(|x| x / ids.len() as f32).collect::<Vec<_>>();
+        let batch = checked.embed(role, &[text], || false).unwrap();
+        assert_eq!(batch.identity, checked.identity());
+        assert_ne!(batch.identity.model, old.space());
+        assert!(batch.identity.model.contains("l2-ordered-f64-v1"));
+        assert_eq!(batch.identity.sha256, pin(&bytes).sha256);
+        assert_eq!(batch.identity.dimension, SHAPE.width as u32);
+        assert_eq!(batch.role, role);
+        assert_eq!(batch.rows[0].tokens, ids.len());
+        assert_eq!(bits(&batch.rows[0].vector), reference(&mean));
+        assert_ne!(bits(&batch.rows[0].vector), reference(&old_vector));
+    }
+
+    #[test]
+    fn snapshot_survives_changes_and_repeats_in_order() {
+        fn shared<T: Send + Sync>() {}
+        shared::<StrictEncoder>();
+        let bytes = artifact();
+        let model = open(&bytes);
+        let mut writer = file(&bytes);
+        let snapshot = StrictEncoder::open(
+            writer.try_clone().unwrap(),
+            pin(&bytes),
+            WordStorage::Snapshot,
+            Transcript(&bytes),
+        )
+        .unwrap();
+        assert_eq!(writer.stream_position().unwrap(), bytes.len() as u64);
+        writer.set_len(0).unwrap();
+        let texts = ["a", "b", "a"];
+        let run = |m: &StrictEncoder, role| {
+            let batch = m.embed(role, &texts, || false).unwrap();
+            assert_eq!(batch.identity, model.identity());
+            assert_eq!(batch.rows.len(), texts.len());
+            for (row, text) in batch.rows.iter().zip(texts) {
+                assert_eq!(row.tokens, m.count(role, text).unwrap());
+            }
+            batch
+                .rows
+                .iter()
+                .map(|row| (row.tokens, bits(&row.vector)))
+                .collect::<Vec<_>>()
+        };
+        let query = run(&model, Role::Query);
+        let passage = run(&model, Role::Passage);
+        assert_ne!(query, passage);
+        assert_eq!(query[0], query[2]);
+        assert_ne!(query[0], query[1]);
+        std::thread::scope(|s| {
+            let other = s.spawn(|| run(&snapshot, Role::Query));
+            assert_eq!(run(&snapshot, Role::Passage), passage);
+            assert_eq!(other.join().unwrap(), query);
+        });
+    }
+
+    #[test]
+    fn rejects_the_whole_batch_before_any_row_read() {
+        let bytes = artifact();
+        let writer = file(&bytes);
+        let model = StrictEncoder::open(
+            writer.try_clone().unwrap(),
+            pin(&bytes),
+            WordStorage::PrivateFile,
+            Transcript(&bytes),
+        )
+        .unwrap();
+        let at_limit = "b".repeat(506);
+        let over = format!("{at_limit}é");
+        let role = Role::Passage;
+        assert_eq!(model.count(role, &at_limit).unwrap(), 512);
+        assert_eq!(model.count(role, &over).unwrap(), 513);
+        assert!(matches!(
+            model.tokenize(role, &over),
+            Err(RequestError::TooLong {
+                index: 0,
+                actual: 513,
+                limit: 512
+            })
+        ));
+        let long = "b".repeat(4096);
+        assert_eq!(model.count(role, &long).unwrap(), 4102);
+        let all = small_encoder().split(role, &long, usize::MAX).unwrap();
+        assert_eq!((all.count, all.ids.len()), (4102, 512));
+        assert!(matches!(
+            model.embed(role, &["b", &long], || false),
+            Err(RequestError::TooLong {
+                index: 1,
+                actual: 4102,
+                limit: 512
+            })
+        ));
+        // Force a read failure if the first item is evaluated before validating the last.
+        writer.set_len(0).unwrap();
+        let embed = |texts: &[&str]| model.embed(role, texts, || false);
+        assert!(matches!(embed(&[]), Err(RequestError::EmptyBatch)));
+        for blank in ["", " \t\n"] {
+            assert!(matches!(
+                embed(&["b", blank]),
+                Err(RequestError::Empty { index: 1 })
+            ));
+        }
+        assert!(matches!(
+            embed(&["b", &over]),
+            Err(RequestError::TooLong {
+                index: 1,
+                actual: 513,
+                limit: 512
+            })
+        ));
+        assert!(matches!(
+            embed(&["b"]),
+            Err(RequestError::Model(Error::Io(_)))
+        ));
+    }
+
+    #[test]
+    fn stop_discards_even_a_fully_computed_batch() {
+        let model = open(&artifact());
+        for at in 1..=5 {
+            let mut n = 0;
+            let request = model.embed(Role::Query, &["a", "b"], || {
+                n += 1;
+                n == at
+            });
+            assert!(matches!(request, Err(RequestError::Stopped)));
+            assert_eq!(n, at);
+        }
     }
 }

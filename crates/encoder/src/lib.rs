@@ -18,19 +18,23 @@
 //! `&self`: several threads can share one encoder, and each text gets the same bits on every
 //! thread and on every processor.
 //!
-//! The word table stays in the file, and each text reads the rows of its own pieces. The first
-//! texts wait for the disk, unless the caller has read the file before: checking its digest does
-//! that, and is the caller's work. The file must not change while an encoder has it open.
+//! [`Encoder::open`] leaves the word table on disk and reads individual rows on demand.
+//! The caller verifies the file and keeps it unchanged while in use.
+//!
+//! [`StrictEncoder`] verifies the bytes during load and can retain an in-memory snapshot.
+//! It rejects truncation and returns counts and a separate identity for ordered normalization.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
-
-use std::fs::File;
 
 mod file;
 mod forward;
 mod kernels;
 mod lanes;
+mod strict;
 mod tokenizer;
+pub use strict::{
+    Batch, Embedding, Identity, Pin, RequestError, Sha256, StrictEncoder, WordStorage,
+};
 #[cfg(any(test, feature = "write"))]
 pub mod write;
 
@@ -54,9 +58,7 @@ pub enum Role {
 
 /// One model file, ready to encode.
 pub struct Encoder {
-    file: File,
-    /// Where the word rows start in the file.
-    words_at: u64,
+    words: file::Words,
     shape: forward::Shape,
     weights: Vec<f32>,
     positions: Vec<f32>,
@@ -88,8 +90,8 @@ impl Encoder {
     /// # Errors
     /// When a word row cannot be read, or the content of the file gives no vector.
     pub fn encode(&self, role: Role, text: &str) -> Result<Vec<f32>, Error> {
-        let hidden = self.embed(&self.split(role, text, MAX_PIECES)?)?;
-        let vector = lanes::forward(self.shape, &self.weights, hidden);
+        let hidden = self.embed(&self.tokenize(role, text)?)?;
+        let vector = lanes::forward(self.shape, &self.weights, hidden, kernels::Output::Unit);
         // Where the squares are too small or too large for f32, the length comes out wrong.
         let square: f32 = vector.iter().map(|x| x * x).sum();
         if (square - 1.0).abs() < 1e-3 {
@@ -107,16 +109,16 @@ impl Encoder {
     /// When the content of the file gives no pieces.
     pub fn pieces(&self, role: Role, text: &str) -> Result<usize, Error> {
         // The marks at the start and at the end are not counted.
-        Ok(self.split(role, text, usize::MAX)?.len() - 2)
+        Ok(self.split(role, text, usize::MAX)?.count - 2)
     }
 
     /// The pieces that [`Encoder::encode`] reads for `text`, with the marks around them.
     #[doc(hidden)]
     pub fn tokenize(&self, role: Role, text: &str) -> Result<Vec<u32>, Error> {
-        self.split(role, text, MAX_PIECES)
+        Ok(self.split(role, text, MAX_PIECES)?.ids)
     }
 
-    fn split(&self, role: Role, text: &str, most: usize) -> Result<Vec<u32>, Error> {
+    fn split(&self, role: Role, text: &str, most: usize) -> Result<tokenizer::Pieces, Error> {
         let prefix = match role {
             Role::Query => &self.query_prefix,
             Role::Passage => &self.passage_prefix,
@@ -157,6 +159,7 @@ impl Encoder {
 
 /// Why a model file could not be used.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Reading the file failed.
     Io(std::io::Error),

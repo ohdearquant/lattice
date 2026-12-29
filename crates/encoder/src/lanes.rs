@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use crate::forward::{Shape, layers};
+use crate::kernels::Output;
 
 pub(crate) trait Lanes: Copy {
     fn splat(x: f32) -> Self;
@@ -26,27 +27,27 @@ pub(crate) trait Lanes: Copy {
 }
 
 /// The forward pass, compiled for this processor.
-pub(crate) fn forward(shape: Shape, weights: &[f32], hidden: Vec<f32>) -> Vec<f32> {
+pub(crate) fn forward(shape: Shape, weights: &[f32], hidden: Vec<f32>, output: Output) -> Vec<f32> {
     #[cfg(target_arch = "aarch64")]
     {
-        layers::<Neon>(shape, weights, hidden)
+        layers::<Neon>(shape, weights, hidden, output)
     }
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2,fma")]
-        fn fused(shape: Shape, weights: &[f32], hidden: Vec<f32>) -> Vec<f32> {
-            layers::<Plain>(shape, weights, hidden)
+        fn fused(shape: Shape, weights: &[f32], hidden: Vec<f32>, output: Output) -> Vec<f32> {
+            layers::<Plain>(shape, weights, hidden, output)
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             // SAFETY: the processor has both features.
-            unsafe { fused(shape, weights, hidden) }
+            unsafe { fused(shape, weights, hidden, output) }
         } else {
-            layers::<Plain>(shape, weights, hidden)
+            layers::<Plain>(shape, weights, hidden, output)
         }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        layers::<Plain>(shape, weights, hidden)
+        layers::<Plain>(shape, weights, hidden, output)
     }
 }
 

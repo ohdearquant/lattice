@@ -368,15 +368,16 @@ No internal dependencies. AVX-512, AVX2+FMA, NEON and WASM SIMD128 kernels with 
 
 No dependencies at all, internal or external. Runs multilingual-e5-small on the CPU from one converted model file. What it promises is in `docs/decisions/EMB-embedding/0001-encoder-without-packages/ADR.md`.
 
-| Module         | Purpose                                    | Key Exports                |
-| -------------- | ------------------------------------------ | -------------------------- |
-| `lib.rs`       | Public interface                           | `Encoder`, `Role`, `Error` |
-| `file.rs`      | Reading the model file and its word rows   | `Encoder::open`            |
-| `tokenizer.rs` | Unigram word pieces from the file's tables | internal                   |
-| `forward.rs`   | The layers, for one text                   | internal                   |
-| `kernels.rs`   | Matrix product, softmax, GELU, norm, pool  | internal                   |
-| `lanes.rs`     | Four `f32` lanes, all unsafe code          | internal                   |
-| `write.rs`     | Writing a model file (the feature `write`) | `write::write`, `Parts`    |
+| Module         | Purpose                                                 | Key Exports                                  |
+| -------------- | ------------------------------------------------------- | -------------------------------------------- |
+| `lib.rs`       | Public interface                                        | `Encoder`, `Role`, `Error`                   |
+| `file.rs`      | Reading the model file and its word rows                | `Encoder::open`                              |
+| `tokenizer.rs` | Unigram word pieces from the file's tables              | internal                                     |
+| `forward.rs`   | The layers, for one text                                | internal                                     |
+| `kernels.rs`   | Matrix product, softmax, GELU, norm, pool               | internal                                     |
+| `lanes.rs`     | Four `f32` lanes, all unsafe code                       | internal                                     |
+| `strict.rs`    | The entry for stored vectors: a pinned file, no cutting | `StrictEncoder`, `Pin`, `Identity`, `Sha256` |
+| `write.rs`     | Writing a model file (the feature `write`)              | `write::write`, `Parts`                      |
 
 ### lattice-transport — Optimal transport
 

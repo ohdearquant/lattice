@@ -11,7 +11,7 @@
 
 use crate::forward::Shape;
 use crate::kernels::PANEL;
-use crate::{Encoder, Error};
+use crate::{Encoder, Error, WordStorage};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
@@ -91,16 +91,28 @@ pub(crate) fn widen(half: [u8; 2]) -> f32 {
     f32::from_bits(size.to_bits() | (half & 0x8000) << 16)
 }
 
-struct Reader<'a> {
+pub(super) enum Words {
+    File { file: File, at: u64 },
+    Snapshot(Vec<u8>),
+}
+
+struct Reader<'a, F> {
+    observe: F,
     file: &'a File,
     at: u64,
 }
 
-impl Reader<'_> {
+impl<F: FnMut(&[u8])> Reader<'_, F> {
+    fn read(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
+        self.file.read_exact_at(bytes, self.at)?;
+        (self.observe)(bytes);
+        self.at += bytes.len() as u64;
+        Ok(())
+    }
+
     fn bytes(&mut self, count: usize) -> Result<Vec<u8>, Error> {
         let mut bytes = vec![0; count];
-        self.file.read_exact_at(&mut bytes, self.at)?;
-        self.at += count as u64;
+        self.read(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -137,12 +149,25 @@ impl Encoder {
     /// When reading fails, or the file is not one that this crate can run. The sizes in the header
     /// are compared with the length of the file before any memory is reserved for them.
     pub fn open(file: File) -> Result<Self, Error> {
+        Self::read_file(file, None, |_| {})
+    }
+
+    pub(super) fn read_file(
+        file: File,
+        storage: Option<WordStorage>,
+        observe: impl FnMut(&[u8]),
+    ) -> Result<Self, Error> {
         let length = file.metadata()?.len();
         if length < HEADER {
             return Err(Error::File("it is shorter than its header"));
         }
         let mut head = [0; HEADER as usize];
-        file.read_exact_at(&mut head, 0)?;
+        let mut from = Reader {
+            file: &file,
+            at: 0,
+            observe,
+        };
+        from.read(&mut head)?;
         let (magic, numbers) = head.split_at(MAGIC.len());
         if magic != MAGIC {
             return Err(Error::File("it is not an encoder file of version 1"));
@@ -175,10 +200,6 @@ impl Encoder {
             added,
             ..,
         ] = header.map(|count| count as usize);
-        let mut from = Reader {
-            file: &file,
-            at: HEADER,
-        };
         let texts = from.text(texts)?;
         let pool = from.text(pool)?;
         let edge_byte = from.bytes(edges)?;
@@ -197,6 +218,25 @@ impl Encoder {
         }
         let mut texts = texts.split('\0').map(String::from);
         let mut text = || texts.next().ok_or(Error::File("a text is missing"));
+        // Hash the very bytes we decode. Reading the file again could see a different version.
+        debug_assert_eq!(from.at, words_at);
+        let words = match storage {
+            Some(WordStorage::Snapshot) => {
+                let count = usize::try_from(length - words_at)
+                    .map_err(|_| Error::File("word rows do not fit in memory"))?;
+                Words::Snapshot(from.bytes(count)?)
+            }
+            mode => {
+                if mode.is_some() {
+                    let mut block = vec![0; 64 * 1024];
+                    while from.at < length {
+                        let n = (length - from.at).min(block.len() as u64) as usize;
+                        from.read(&mut block[..n])?;
+                    }
+                }
+                Words::File { file, at: words_at }
+            }
+        };
         let encoder = Self {
             space: text()?,
             sources: text()?,
@@ -206,7 +246,7 @@ impl Encoder {
                 .into_iter()
                 .map(|id| Ok((text()?, id)))
                 .collect::<Result<_, Error>>()?,
-            words_at,
+            words,
             shape,
             weights,
             positions,
@@ -222,7 +262,6 @@ impl Encoder {
             bos,
             eos,
             unk,
-            file,
         };
         if texts.next().is_some() {
             return Err(Error::File("it has a text too many"));
@@ -235,13 +274,25 @@ impl Encoder {
     pub(crate) fn embed(&self, pieces: &[u32]) -> Result<Vec<f32>, Error> {
         let width = self.shape.width;
         let mut hidden = vec![0.0; pieces.len() * width];
-        let mut word = vec![0; 2 * width];
+        let mut word = match &self.words {
+            Words::File { .. } => vec![0; 2 * width],
+            Words::Snapshot(_) => Vec::new(),
+        };
         let rows = hidden.chunks_exact_mut(width);
         let positions = self.positions.chunks_exact(width);
         for ((piece, row), position) in pieces.iter().zip(rows).zip(positions) {
-            let at = self.words_at + u64::from(*piece) * word.len() as u64;
-            self.file.read_exact_at(&mut word, at)?;
-            for ((x, word), position) in row.iter_mut().zip(word.as_chunks().0).zip(position) {
+            let bytes = match &self.words {
+                Words::File { file, at } => {
+                    let offset = *at + u64::from(*piece) * word.len() as u64;
+                    file.read_exact_at(&mut word, offset)?;
+                    word.as_slice()
+                }
+                Words::Snapshot(data) => {
+                    let start = *piece as usize * 2 * width;
+                    &data[start..start + 2 * width]
+                }
+            };
+            for ((x, word), position) in row.iter_mut().zip(bytes.as_chunks().0).zip(position) {
                 *x = widen(*word) + position;
             }
         }
