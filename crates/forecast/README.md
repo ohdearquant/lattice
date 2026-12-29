@@ -100,7 +100,7 @@ The manifest declares no features.
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-forecast` or `crates/forecast/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-forecast` or `crates/forecast/`:
 
 - [ADR-101: Time-series forecasting models in lattice-inference](../../docs/adr/ADR-101-time-series-forecasting.md)
 - [Architecture Decision Records](../../docs/adr/INDEX.md)

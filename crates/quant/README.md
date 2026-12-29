@@ -144,7 +144,7 @@ The manifest declares no features.
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-quant` or `crates/quant/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-quant` or `crates/quant/`:
 
 - [ADR-044: QuaRot — Hadamard-Rotated 4-bit Quantization](../../docs/adr/ADR-044-quarot-rotated-quantization.md)
 - [ADR-045: QuaRot + LoRA Composition at Inference Time](../../docs/adr/ADR-045-quarot-lora-composition.md)

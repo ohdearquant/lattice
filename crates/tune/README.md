@@ -654,10 +654,10 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area        | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`      | 116   | 32800 | 4698    | 3548  | 651   | 779         | 0        |
+| `src/`      | 116   | 32993 | 4707    | 3561  | 656   | 779         | 0        |
 | `tests/`    | 10    | 2091  | 355     | 296   | 74    | 0           | 9        |
 | `examples/` | 1     | 244   | 4       | 10    | 0     | 0           | 0        |
-| total       | 127   | 35135 | 5057    | 3854  | 725   | 779         | 9        |
+| total       | 127   | 35328 | 5066    | 3867  | 730   | 779         | 9        |
 
 Other tracked files (the README excluded):
 
@@ -666,7 +666,7 @@ Other tracked files (the README excluded):
 | `.jsonl`       | 1     | 61 B      |
 | `.md`          | 18    | 193.0 KiB |
 | `.safetensors` | 1     | 26.6 KiB  |
-| `.toml`        | 1     | 4.2 KiB   |
+| `.toml`        | 1     | 4.3 KiB   |
 | `.txt`         | 1     | 695 B     |
 
 <!-- generated:stats:end -->
@@ -709,7 +709,7 @@ Default set: `sqlite`, `std`. Each description is the first sentence of the comm
 
 - `gpu`: GPU-accelerated training via lattice-fann Enables `lattice-fann/gpu`, `dep:wgpu`, `dep:bytemuck`.
 - `gpu-tests`: Enable GPU tests that require actual GPU hardware (disabled in CI by default) Enables `gpu`.
-- `inference-hook`: Enable `impl LoraHook for LoraAdapter` — lets lattice-tune adapters be passed directly to inference model hooks. Enables `dep:lattice-inference`.
+- `inference-hook`: Enable `impl LoraHook for LoraAdapter` — lets lattice-tune adapters be passed directly to inference model hooks. Enables `dep:lattice-inference`, `dep:lattice-model-qwen35`.
 - `mixture`: Online adapter-selector refit from preference feedback (experimental, bench-gated). Enables `lattice-fann/online-router`, `lattice-inference?/mixture`.
 - `pretrain`: Full-parameter pre-training support (the `pretrain` module). Enables `dep:memmap2`, `dep:lattice-arch`, `dep:lattice-backward`, `dep:lattice-weights`, `dep:serde_json`.
 - `safetensors`: Safe checkpoint serialization (recommended for production) Enables `dep:safetensors`, `lattice-lora/safetensors`.
@@ -725,7 +725,7 @@ Default set: `sqlite`, `std`. Each description is the first sentence of the comm
 
 ### Workspace dependencies
 
-- Depends on: `lattice-arch` (optional, enabled by `pretrain`, `train-backward`), `lattice-backward` (optional, enabled by `pretrain`), `lattice-fann`, `lattice-inference` (optional, enabled by `inference-hook`, `train-backward`; features `f16`, `qwen35`), `lattice-lora`, `lattice-weights` (optional, enabled by `pretrain`)
+- Depends on: `lattice-arch` (optional, enabled by `pretrain`, `train-backward`), `lattice-backward` (optional, enabled by `pretrain`), `lattice-fann`, `lattice-inference` (optional, enabled by `inference-hook`, `train-backward`; features `f16`, `qwen35`), `lattice-lora`, `lattice-model-qwen35` (optional, enabled by `inference-hook`), `lattice-weights` (optional, enabled by `pretrain`)
 - Dev-depends on: `lattice-tokenizer`
 - Used by: no other crate in this workspace
 
@@ -735,7 +735,7 @@ Default set: `sqlite`, `std`. Each description is the first sentence of the comm
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-tune` or `crates/tune/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-tune` or `crates/tune/`:
 
 <details>
 <summary>42 ADRs</summary>

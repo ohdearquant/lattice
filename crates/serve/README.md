@@ -271,8 +271,8 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 | ----------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
 | `src/`      | 158   | 60851 | 9031    | 4544  | 1259  | 626         | 0        |
 | `tests/`    | 18    | 9660  | 424     | 607   | 170   | 32          | 0        |
-| `examples/` | 10    | 5883  | 501     | 338   | 86    | 0           | 7        |
-| total       | 186   | 76394 | 9956    | 5489  | 1515  | 658         | 7        |
+| `examples/` | 10    | 5905  | 501     | 338   | 86    | 0           | 7        |
+| total       | 186   | 76416 | 9956    | 5489  | 1515  | 658         | 7        |
 
 Other tracked files (the README excluded):
 
@@ -326,7 +326,7 @@ Default set: `download`. Each description is the first sentence of the comment a
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-serve` or `crates/serve/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-serve` or `crates/serve/`:
 
 - [ADR-090: Shared decoder generation with model-owned execution sessions](../../docs/adr/ADR-090-shared-decoder-generation.md)
 - [ADR-098: A multi-slot decision read-out and a `/v1/systemone` endpoint](../../docs/adr/ADR-098-decision-readout.md)

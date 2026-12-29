@@ -45,7 +45,7 @@ The tracked files under `src/`; each Rust file shows the first sentence of its `
     - `ernie45_embed.metal`
 - `lib.rs`: ERNIE4.5 configuration, checkpoint loading, CPU and optional Metal execution.
 - `model/`
-  - `ernie45.rs`: ERNIE-4.5 dense text decoder (PaddleOCR-VL family): CPU f32 reference forward.
+  - `ernie45.rs`: PaddleOCR-VL's ERNIE-4.5 dense text decoder, CPU f32 reference.
   - `ernie45/`
     - `admission_tests.rs`
     - `decode_scratch_tests.rs`
@@ -81,9 +81,9 @@ Rust lines by kind (code, comment, blank; doc comments count as comment), test f
 
 | Area     | Files | Code  | Comment | Blank | Tests | `pub` items | `unsafe` |
 | -------- | ----- | ----- | ------- | ----- | ----- | ----------- | -------- |
-| `src/`   | 21    | 9635  | 1190    | 619   | 136   | 121         | 17       |
+| `src/`   | 21    | 9656  | 1169    | 620   | 136   | 121         | 17       |
 | `tests/` | 6     | 1513  | 310     | 142   | 20    | 18          | 0        |
-| total    | 27    | 11148 | 1500    | 761   | 156   | 139         | 17       |
+| total    | 27    | 11169 | 1479    | 762   | 156   | 139         | 17       |
 
 Other tracked files (the README excluded):
 
@@ -91,7 +91,7 @@ Other tracked files (the README excluded):
 | --------- | ----- | -------- |
 | `.json`   | 2     | 39.8 KiB |
 | `.metal`  | 2     | 3.4 KiB  |
-| `.toml`   | 1     | 1.6 KiB  |
+| `.toml`   | 1     | 1.7 KiB  |
 
 <!-- generated:stats:end -->
 
@@ -109,6 +109,7 @@ No Markdown files besides this README.
 
 Default set: empty. Each description is the first sentence of the comment above the feature in `Cargo.toml`.
 
+- `aarch64-gemm`: Enables `lattice-compute/aarch64-gemm`.
 - `f16`: Enables `lattice-weights/f16`.
 - `image`: Enables nothing.
 - `metal-gpu`: Enables `dep:metal`, `dep:objc`, `dep:bytemuck`, `dep:lattice-metal-runtime`, `lattice-metal-runtime/metal-gpu`.
@@ -130,7 +131,7 @@ Default set: empty. Each description is the first sentence of the comment above 
 
 ### Architecture decisions
 
-ADRs under `docs/adr/` that name `lattice-model-ernie45` or `crates/models/ernie45/`:
+ADRs under `docs/adr/` and `docs/decisions/` that name `lattice-model-ernie45` or `crates/models/ernie45/`:
 
 - [ADR-103: Splitting lattice-inference into focused crates behind a facade](../../../docs/adr/ADR-103-inference-crate-decomposition.md)
 
