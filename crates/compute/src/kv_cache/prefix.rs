@@ -4,13 +4,13 @@
 //! `PagedKVCache` instances copy those buffers into their owned `PagePool`
 //! before decode continues, so shared pages are never mutated.
 
-use indexmap::IndexMap;
+mod slots;
+
 use lattice_inference_core::InferenceError;
 use rustc_hash::FxHasher;
+use slots::Slots;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 use std::sync::Arc;
-
-type FxIndexMap<K, V> = IndexMap<K, V, BuildHasherDefault<FxHasher>>;
 
 /// Adapter ID for LoRA-aware prefix namespacing.
 ///
@@ -164,25 +164,31 @@ impl PrefixEntry {
 }
 
 struct StoredPrefixEntry {
-    entry: PrefixEntry,
+    // All accepted entries have the cache's page size.
+    prefix_len: usize,
+    pages: Vec<SharedPageRef>,
+    last_used: u64,
     token_ids: Option<Box<[u32]>>,
 }
 
 impl std::fmt::Debug for StoredPrefixEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&self.entry, f)
+        f.debug_struct("PrefixEntry")
+            .field("prefix_len", &self.prefix_len)
+            .field("pages", &self.pages)
+            .field("last_used", &self.last_used)
+            .finish()
     }
 }
 
 /// A hash-keyed LRU cache of immutable prefix pages.
 ///
-/// LRU ordering is maintained via `IndexMap` insertion order: lookups
-/// re-insert the entry at the back, eviction removes from the front.
-/// This bounds memory to O(capacity) with no auxiliary deque.
+/// Hits and replacements promote the slot. Token verification inspects a
+/// candidate without promoting it until the full identity matches.
 #[derive(Debug)]
 pub struct PrefixPageCache {
     config: PrefixPageCacheConfig,
-    entries: FxIndexMap<PrefixKey, StoredPrefixEntry>,
+    entries: Slots<PrefixKey, StoredPrefixEntry>,
     clock: u64,
 }
 
@@ -198,10 +204,7 @@ impl PrefixPageCache {
         );
         Self {
             config,
-            entries: IndexMap::with_capacity_and_hasher(
-                config.capacity,
-                BuildHasherDefault::<FxHasher>::default(),
-            ),
+            entries: Slots::new(config.capacity),
             clock: 0,
         }
     }
@@ -223,7 +226,7 @@ impl PrefixPageCache {
 
     /// Return `true` when `key` is retained.
     pub fn contains_key(&self, key: &PrefixKey) -> bool {
-        self.entries.contains_key(key)
+        self.entries.locate(key).is_some()
     }
 
     /// Look up a prefix entry and update LRU metadata on hit.
@@ -233,11 +236,19 @@ impl PrefixPageCache {
     /// data into a live `PagePool`.
     pub fn lookup(&mut self, key: &PrefixKey) -> Option<PrefixEntry> {
         let last_used = self.next_clock();
-        let mut entry = self.entries.shift_remove(key)?;
-        entry.entry.last_used = last_used;
-        let cloned = entry.entry.clone();
-        self.entries.insert(*key, entry);
-        Some(cloned)
+        let (slot, _) = self.entries.locate(key)?;
+        Some(self.share(slot, last_used))
+    }
+
+    fn share(&mut self, slot: usize, last_used: u64) -> PrefixEntry {
+        let entry = self.entries.touch(slot);
+        entry.last_used = last_used;
+        PrefixEntry::new(
+            entry.prefix_len,
+            self.config.prefix_page_size,
+            entry.pages.clone(),
+            last_used,
+        )
     }
 
     pub(super) fn lookup_for_tokens(
@@ -245,14 +256,14 @@ impl PrefixPageCache {
         key: &PrefixKey,
         token_ids: &[u32],
     ) -> Result<Option<PrefixEntry>, InferenceError> {
-        let Some(stored) = self.entries.get(key) else {
+        let Some((slot, stored)) = self.entries.locate(key) else {
             return Ok(None);
         };
-        if stored.entry.prefix_len != token_ids.len() {
+        if stored.prefix_len != token_ids.len() {
             return Err(InferenceError::PrefixCache(format!(
                 "prefix hash collision or invalid entry length: key length {}, entry length {}",
                 token_ids.len(),
-                stored.entry.prefix_len
+                stored.prefix_len
             )));
         }
         let Some(verified_tokens) = stored.token_ids.as_deref() else {
@@ -263,7 +274,8 @@ impl PrefixPageCache {
                 "prefix token identity mismatch".into(),
             ));
         }
-        Ok(self.lookup(key))
+        let last_used = self.next_clock();
+        Ok(Some(self.share(slot, last_used)))
     }
 
     pub(super) fn insert_for_tokens(
@@ -274,20 +286,14 @@ impl PrefixPageCache {
     ) -> Option<PrefixEntry> {
         let key = PrefixKey::from_token_ids(adapter_id, token_ids);
         let entry = PrefixEntry::new(token_ids.len(), self.config.prefix_page_size, pages, 0);
-        self.insert_stored_entry(
-            key,
-            StoredPrefixEntry {
-                entry,
-                token_ids: Some(token_ids.into()),
-            },
-        )
+        self.insert_stored_entry(key, entry, Some(token_ids.into()))
     }
 
     /// Insert prefix pages for `key`.
     ///
     /// The page count must match `prefix_len` and `config.prefix_page_size`.
-    /// Replaces and returns any existing entry for the same key. LRU eviction
-    /// runs after insertion until `len() <= capacity`. This token-free insertion
+    /// Replaces and returns any existing entry for the same key. A new key in
+    /// a full cache displaces its oldest entry. This token-free insertion
     /// cannot establish identity for `PagedKVCache::restore_prefix`; a length-consistent
     /// entry is a cache miss, including after replacing a verified entry.
     pub fn insert(
@@ -306,27 +312,30 @@ impl PrefixPageCache {
     /// As with [`Self::insert`], this token-free insertion does not establish
     /// identity for `PagedKVCache::restore_prefix`.
     pub fn insert_entry(&mut self, key: PrefixKey, entry: PrefixEntry) -> Option<PrefixEntry> {
-        self.insert_stored_entry(
-            key,
-            StoredPrefixEntry {
-                entry,
-                token_ids: None,
-            },
-        )
+        self.insert_stored_entry(key, entry, None)
     }
 
     fn insert_stored_entry(
         &mut self,
         key: PrefixKey,
-        mut stored: StoredPrefixEntry,
+        entry: PrefixEntry,
+        token_ids: Option<Box<[u32]>>,
     ) -> Option<PrefixEntry> {
-        self.validate_entry(&stored.entry);
-        let last_used = self.next_clock();
-        stored.entry.last_used = last_used;
-        let replaced = self.entries.shift_remove(&key);
-        self.entries.insert(key, stored);
-        self.evict_until_within_capacity();
-        replaced.map(|stored| stored.entry)
+        self.validate_entry(&entry);
+        let stored = StoredPrefixEntry {
+            prefix_len: entry.prefix_len,
+            pages: entry.pages,
+            last_used: self.next_clock(),
+            token_ids,
+        };
+        self.entries.insert(key, stored).map(|old| {
+            PrefixEntry::new(
+                old.prefix_len,
+                self.config.prefix_page_size,
+                old.pages,
+                old.last_used,
+            )
+        })
     }
 
     /// Evict one least-recently-used entry.
@@ -336,16 +345,10 @@ impl PrefixPageCache {
     /// eviction. Entries with external clones are still removed from the cache,
     /// but their memory is released only after those clones drop.
     pub fn evict_lru(&mut self) -> usize {
-        if self.entries.is_empty() {
+        let Some(entry) = self.entries.pop_lru() else {
             return 0;
-        }
-        #[expect(
-            clippy::expect_used,
-            reason = "the empty case returns on the preceding line"
-        )]
-        let (_key, entry) = self.entries.shift_remove_index(0).expect("non-empty");
+        };
         entry
-            .entry
             .pages
             .iter()
             .filter(|page| page.strong_count() == 1)
@@ -364,16 +367,6 @@ impl PrefixPageCache {
     fn next_clock(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
-    }
-
-    fn evict_until_within_capacity(&mut self) {
-        while self.entries.len() > self.config.capacity {
-            let before = self.entries.len();
-            let _ = self.evict_lru();
-            if self.entries.len() == before {
-                break;
-            }
-        }
     }
 
     fn validate_entry(&self, entry: &PrefixEntry) {
