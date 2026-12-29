@@ -10,6 +10,18 @@
 **Amendment (2026-10-27, #2265)**: Prefix restore requires exact token identity, not only a matching
 lookup key and prefix length. See §Amendment: exact prefix-token identity. Status stays Accepted.
 
+### Prefix storage in 0.23
+
+The original sketch below uses an ordered map. The prefix cache now keeps one
+key per slot in a private table in `lattice-compute`. Separate links track hash
+collisions and recency. A hit relinks its slot. A new key at capacity takes the
+oldest slot. Both operations leave unrelated slots in place.
+
+The adapter and FxHash select a candidate. Restore checks the length and every
+token before it promotes that same slot. Failed checks preserve the clock and
+order. All entries use the configured page size. Eviction releases the cache's
+page handles while active readers keep their own.
+
 ---
 
 ## Context

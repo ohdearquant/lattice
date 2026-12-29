@@ -1566,7 +1566,6 @@ dependencies = [
  "approx",
  "gemm",
  "half",
- "indexmap",
  "lattice-arch",
  "lattice-inference-core",
  "lattice-lora",

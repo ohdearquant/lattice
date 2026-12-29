@@ -111,10 +111,7 @@ impl PrefixPageCache {
         original: PrefixKey,
         selected: PrefixKey,
     ) {
-        let stored = self
-            .entries
-            .shift_remove(&original)
-            .expect("original entry");
+        let stored = self.entries.remove(&original).expect("original entry");
         assert!(self.entries.insert(selected, stored).is_none());
     }
 }
@@ -136,13 +133,15 @@ fn verified_identity_mismatch_preserves_cache_clock_and_order() {
         .expect("ordinary lookup selects A pages");
     assert_eq!(selected.prefix_len, tokens_b.len());
     assert_eq!(selected.pages[0].as_slice(), vec![7.0; 128]);
-    let stored = &cache.entries[&key_b];
+    // Keep a newer neighbor so an accidental promotion on rejection is observable.
+    cache.insert_for_tokens(AdapterId::new(66), &tokens_a, make_pages(config, 4, 9.0));
+    let stored = cache.entries.locate(&key_b).expect("selected entry").1;
     assert_eq!(stored.token_ids.as_deref(), Some(tokens_a.as_slice()));
     let token_pointer = stored.token_ids.as_ref().expect("verified tokens").as_ptr();
-    let page_pointer = stored.entry.pages[0].as_slice().as_ptr();
+    let page_pointer = stored.pages[0].as_slice().as_ptr();
     let clock = cache.clock;
     let order: Vec<_> = cache.entries.keys().copied().collect();
-    let last_used = stored.entry.last_used;
+    let last_used = stored.last_used;
 
     let error = cache
         .lookup_for_tokens(&key_b, &tokens_b)
@@ -152,15 +151,15 @@ fn verified_identity_mismatch_preserves_cache_clock_and_order() {
         if message == "prefix token identity mismatch"));
     assert_eq!(cache.clock, clock);
     assert_eq!(cache.entries.keys().copied().collect::<Vec<_>>(), order);
-    let stored = &cache.entries[&key_b];
-    assert_eq!(stored.entry.last_used, last_used);
+    let stored = cache.entries.locate(&key_b).expect("selected entry").1;
+    assert_eq!(stored.last_used, last_used);
     assert_eq!(stored.token_ids.as_deref(), Some(tokens_a.as_slice()));
     assert_eq!(
         stored.token_ids.as_ref().expect("verified tokens").as_ptr(),
         token_pointer
     );
-    assert_eq!(stored.entry.pages[0].as_slice().as_ptr(), page_pointer);
-    assert_eq!(stored.entry.pages[0].as_slice(), vec![7.0; 128]);
+    assert_eq!(stored.pages[0].as_slice().as_ptr(), page_pointer);
+    assert_eq!(stored.pages[0].as_slice(), vec![7.0; 128]);
 }
 
 #[test]
@@ -221,7 +220,15 @@ fn token_free_insert_invalidates_same_key_verified_identity() {
             .is_none()
     );
     assert_eq!(cache.clock, clock);
-    assert!(cache.entries[&key].token_ids.is_none());
+    assert!(
+        cache
+            .entries
+            .locate(&key)
+            .expect("stored entry")
+            .1
+            .token_ids
+            .is_none()
+    );
     assert_eq!(
         cache.lookup(&key).expect("replacement retained").pages[0].as_slice(),
         vec![9.0; 128]
@@ -253,7 +260,15 @@ fn token_free_insert_entry_invalidates_same_key_verified_identity() {
             .is_none()
     );
     assert_eq!(cache.clock, clock);
-    assert!(cache.entries[&key].token_ids.is_none());
+    assert!(
+        cache
+            .entries
+            .locate(&key)
+            .expect("stored entry")
+            .1
+            .token_ids
+            .is_none()
+    );
     let replacement = cache.lookup(&key).expect("replacement retained");
     assert_eq!(replacement.pages[0].as_slice(), vec![11.0; 128]);
     assert_ne!(replacement.last_used, 999);
@@ -369,4 +384,28 @@ fn replacement_refresh_preserves_other_entries_lru_order() {
     assert!(cache.contains_key(&d));
     let retained = cache.lookup(&a).expect("replacement remains cached");
     assert_eq!(retained.pages[0].as_slice()[0], 9.0);
+}
+
+#[test]
+fn replacement_promotes_and_releases_the_right_pages_across_clock_wrap() {
+    let config = make_config(2);
+    let mut cache = PrefixPageCache::new(config);
+    let [a, b, c] = [1, 2, 3].map(|id| PrefixKey::from_token_ids(AdapterId::BASE, &[id]));
+    cache.insert(a, 1, make_pages(config, 1, 1.0));
+    cache.insert(b, 1, make_pages(config, 1, 2.0));
+    cache.clock = u64::MAX;
+    let old = cache.insert(a, 1, make_pages(config, 1, 3.0)).unwrap();
+    assert_eq!(old.last_used, 1);
+    assert_eq!(old.pages[0].strong_count(), 1);
+    assert!(cache.contains_key(&b));
+    assert!(cache.insert(c, 1, make_pages(config, 1, 4.0)).is_none());
+    assert!(!cache.contains_key(&b));
+    let held = cache.lookup(&a).unwrap();
+    assert_eq!(held.last_used, 2);
+    assert_eq!(held.pages[0].as_slice()[0], 3.0);
+    assert_eq!(cache.evict_lru(), 1);
+    assert!(cache.contains_key(&a));
+    assert_eq!(cache.evict_lru(), 0);
+    assert_eq!(held.pages[0].strong_count(), 1);
+    assert!(cache.is_empty());
 }
