@@ -1328,22 +1328,9 @@ impl MetalQwen35State {
             )));
         }
 
-        // Single batch prefill producing logits at all n positions, then
-        // pick out the n-1 next-token NLLs. Same code path as production
-        // decode prefill (forward_prefill) — extended to emit per-position
-        // lm_head outputs via dispatch_gemm with m=n instead of m=1.
-        // Sequential forward_step from pos=0 with reset_state does NOT
-        // produce usable next-token distributions and is not used here.
         self.reset_state();
-        let flat = self.forward_prefill_all_logits(tokens)?;
-        debug_assert_eq!(flat.len(), tokens.len() * vocab_size);
-        let mut nlls = Vec::with_capacity(tokens.len() - 1);
-        for i in 0..tokens.len() - 1 {
-            let logits = &flat[i * vocab_size..(i + 1) * vocab_size];
-            let target = tokens[i + 1] as usize;
-            nlls.push(crate::model::qwen35::log_softmax_nll(logits, target));
-        }
-        Ok(nlls)
+        self.check_raw_prefill_fresh_session("forward_prefill_all_logits")?;
+        self.prefill_all_rows(tokens, super::prefill::AllRows::TokenNlls)
     }
 
     /// **Unstable**: Metal Q4 sibling of [`crate::model::qwen35::Qwen35Model::compute_perplexity`].
