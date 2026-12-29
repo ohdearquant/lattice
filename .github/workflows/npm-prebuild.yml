@@ -154,6 +154,10 @@ jobs:
         working-directory: npm/lattice-embed-native
         run: npm ci --ignore-scripts
 
+      - name: The tracked lock file fits the manifests
+        working-directory: npm/lattice-embed-native
+        run: cargo metadata --locked --format-version 1 > ${{ runner.temp }}/metadata.json
+
       - name: Build native binding (aarch64 GNU)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         working-directory: npm/lattice-embed-native

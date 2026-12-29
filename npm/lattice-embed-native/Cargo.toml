@@ -7,6 +7,10 @@
 # wasm-bindgen package, which is a plain member of `crates/embed` instead
 # (a different crate shape, since wasm-bindgen output lives inside the
 # `lattice-embed` crate itself via `src/wasm.rs`).
+#
+# The published binaries are built from the tracked `Cargo.lock` beside this
+# file. After a version bump, or a dependency change in a crate this one uses,
+# run `cargo metadata --format-version 1 > /dev/null` here and commit the lock.
 [workspace]
 
 [package]

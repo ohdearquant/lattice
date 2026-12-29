@@ -155,7 +155,7 @@ jobs:
           | parity-gate | Deferred | Linux parity, macOS e2e parity, Metal ratchet, layer-23 golden bridge, PaddleOCR Metal, Q4 and macOS vision |
           | Studio | Swift ($BUILD), baseline (${BASELINE:-absent}), controls selected ($ARMS), controls (${CONTROLS:-absent}) | |
           | app-binaries-gate | Deferred | App-shipped binaries and macOS Studio Swift release |
-          | cargo-audit-gate | Deferred | Both dependency audits |
+          | cargo-audit-gate | Deferred | Dependency audits and advisories |
           | cargo-deny | Deferred | Dependency policy |
           | typos | Deferred | Spelling |
           | actionlint | Deferred | Workflow checks |

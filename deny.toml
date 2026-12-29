@@ -2,13 +2,13 @@
 # Enforced in CI by `.github/workflows/ci.yml` (job `cargo-deny`) via
 # the pinned cargo-deny release binary.
 #
-# Split of concern (deliberate — keeps the merge gate smooth, never wedges):
-#   - licenses / bans / sources  → REQUIRED (deterministic; a green main cannot
-#     spontaneously turn red without a manifest or lockfile change).
-#   - advisories                 → INFORMATIONAL (run with continue-on-error in
-#     CI). New RUSTSEC entries land continuously with no code change of ours, so
-#     gating merges on them would let an unrelated upstream disclosure block the
-#     whole pipeline. They still surface in the job log for triage.
+# Split of concern:
+#   - licenses / bans / sources  → REQUIRED on every pull (deterministic; a green
+#     main cannot spontaneously turn red without a manifest or lockfile change).
+#   - advisories                 → REQUIRED on the pulls that change a manifest or
+#     a lock file, and run weekly (`.github/workflows/cargo-audit.yml`). New
+#     RUSTSEC entries land with no change of ours, so a pull that leaves the
+#     dependencies alone does not wait for them.
 
 [graph]
 all-features = true
@@ -54,16 +54,16 @@ unknown-git = "deny"
 
 [advisories]
 version = 2
-# Yanked crates are a real, deterministic problem — deny them. Vulnerability
-# advisories are denied by default under the v2 schema; in CI this whole check
-# runs continue-on-error (informational), so a fresh upstream disclosure cannot
-# wedge merges while still showing up in the log.
+# Vulnerabilities are always denied. The other three are written out because
+# their defaults differ: yanked versions only warn, and unsound advisories count
+# only for direct dependencies.
 yanked = "deny"
+unmaintained = "all"
+unsound = "all"
 ignore = [
-    # RUSTSEC-2024-0436 (paste 1.0.15): unmaintained-only advisory, no
-    # vulnerability. paste is a compile-time proc-macro that ships no runtime
-    # code. Every dependency path is transitive via metal / wgpu-hal /
-    # tokenizers, and no patched upgrade is available. Remove this entry once
-    # those upstreams drop paste.
-    { id = "RUSTSEC-2024-0436", reason = "unmaintained-only advisory (no vulnerability); paste is a compile-time proc-macro that ships no runtime code; all dependency paths are transitive via metal / wgpu-hal / tokenizers with no patched upgrade available; remove this entry when those upstreams drop paste" },
+    # `scripts/check-accepted-advisories.py` holds each row to this form, and
+    # fails once its date has passed. paste is a compile-time macro crate and
+    # ships no code in a binary. It arrives through metal, wgpu-hal and
+    # tokenizers; remove the row when they have dropped it.
+    { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, no known vulnerability, no upgrade available; read again by 2027-06-30" },
 ]
