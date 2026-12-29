@@ -1042,50 +1042,44 @@ impl MetalQwen35State {
                         Ok(buf)
                     };
 
+                let qkv_name = format!("{prefix}.linear_attn.in_proj_qkv.weight");
+                let z_name = format!("{prefix}.linear_attn.in_proj_z.weight");
+                let qkv = load_q4_buf(&qkv_name, &format!("L{i}.gdn.qkv.q4"), &[qkv_dim, hidden])?;
+                let z = load_q4_buf(&z_name, &format!("L{i}.gdn.z.q4"), &[output_dim, hidden])?;
+                let t_qkvz = std::time::Instant::now();
+                let label = format!("L{i}.gdn.qkvz.q4");
+                let [in_proj_qkv, in_proj_z, in_proj_qkvz] = match qkvz_merge_map.remove(&i) {
+                    Some(Some(path)) => Q4WeightBuf::mmap_gdn_q4(
+                        &device,
+                        &path,
+                        &label,
+                        [qkv, z],
+                        [qkv_dim, output_dim],
+                        hidden,
+                    )?,
+                    _ => [
+                        qkv,
+                        z,
+                        Self::load_q4_pair(
+                            &device,
+                            (
+                                &Self::q4_tensor_path(q4_dir, &qkv_name, "q4"),
+                                &[qkv_dim, hidden],
+                            ),
+                            (
+                                &Self::q4_tensor_path(q4_dir, &z_name, "q4"),
+                                &[output_dim, hidden],
+                            ),
+                            &label,
+                        )?,
+                    ],
+                };
+                dur_a += t_qkvz.elapsed();
+
                 MetalLayerAttnWeights::Linear(MetalGdnLayerWeights {
-                    in_proj_qkv: load_q4_buf(
-                        &format!("{prefix}.linear_attn.in_proj_qkv.weight"),
-                        &format!("L{i}.gdn.qkv.q4"),
-                        &[qkv_dim, hidden],
-                    )?,
-                    in_proj_z: load_q4_buf(
-                        &format!("{prefix}.linear_attn.in_proj_z.weight"),
-                        &format!("L{i}.gdn.z.q4"),
-                        &[output_dim, hidden],
-                    )?,
-                    in_proj_qkvz: {
-                        let t_qkvz = std::time::Instant::now();
-                        let r = match qkvz_merge_map.remove(&i) {
-                            Some(Some(merged_path)) => mmap_q4_weight(
-                                &device,
-                                &merged_path,
-                                &format!("L{i}.gdn.qkvz.q4"),
-                                &[qkv_dim + output_dim, hidden],
-                            )?,
-                            _ => {
-                                // Fallback: model dir is read-only — CPU concat path
-                                let pfx = format!("{tensor_prefix}layers.{i}");
-                                let qkv_p = Self::q4_tensor_path(
-                                    q4_dir,
-                                    &format!("{pfx}.linear_attn.in_proj_qkv.weight"),
-                                    "q4",
-                                );
-                                let z_p = Self::q4_tensor_path(
-                                    q4_dir,
-                                    &format!("{pfx}.linear_attn.in_proj_z.weight"),
-                                    "q4",
-                                );
-                                Self::load_q4_pair(
-                                    &device,
-                                    (&qkv_p, &[qkv_dim, hidden]),
-                                    (&z_p, &[output_dim, hidden]),
-                                    &format!("L{i}.gdn.qkvz.q4"),
-                                )?
-                            }
-                        };
-                        dur_a += t_qkvz.elapsed();
-                        r
-                    },
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_qkvz,
                     // in_proj_b and in_proj_a: Q4 on disk, but stored as f16 Metal buffers
                     in_proj_b: load_q4_as_f16_buf(
                         &format!("{prefix}.linear_attn.in_proj_b.weight"),

@@ -400,24 +400,8 @@ impl Fixture {
                 }
                 MetalLayerAttnWeights::Linear(gdn) => {
                     assert_eq!(i, 1);
-                    for (buf, name) in [
-                        (&gdn.in_proj_qkv, "in_proj_qkv"),
-                        (&gdn.in_proj_z, "in_proj_z"),
-                        (&gdn.out_proj, "out_proj"),
-                    ] {
-                        self.assert_q4_storage(buf, &format!("layers.1.linear_attn.{name}.weight"));
-                    }
-                    let mut fused = self
-                        .tensor("layers.1.linear_attn.in_proj_qkv.weight")
-                        .payload();
-                    fused.extend(
-                        self.tensor("layers.1.linear_attn.in_proj_z.weight")
-                            .payload(),
-                    );
-                    assert!(
-                        gdn.in_proj_qkvz.buffer.length()
-                            >= gdn.in_proj_qkvz.payload_offset + fused.len() as u64
-                    );
+                    self.assert_q4_storage(&gdn.out_proj, "layers.1.linear_attn.out_proj.weight");
+                    assert_gdn_bindings(self, state, self.cache_path().is_file());
                     for (buf, name) in
                         [(&gdn.in_proj_b, "in_proj_b"), (&gdn.in_proj_a, "in_proj_a")]
                     {
@@ -869,4 +853,122 @@ fn native_q4_gdn_merge_warm_fallback_and_same_size_stale_cache() {
         cache.is_dir(),
         "fallback must leave blocking directory in place"
     );
+}
+
+fn assert_gdn_bindings(f: &Fixture, state: &MetalQwen35State, shared: bool) {
+    let MetalLayerAttnWeights::Linear(gdn) = &state.engine.layer_weights[1].0 else {
+        panic!("expected linear layer");
+    };
+    let joined = &gdn.in_proj_qkvz;
+    let base = if shared { 36 } else { 0 };
+    assert_eq!(joined.payload_offset, base);
+    let mut payload = Vec::new();
+    for (part, suffix) in [
+        (&gdn.in_proj_qkv, "layers.1.linear_attn.in_proj_qkv.weight"),
+        (&gdn.in_proj_z, "layers.1.linear_attn.in_proj_z.weight"),
+    ] {
+        let tensor = f.tensor(suffix);
+        let original = std::fs::read(f.path(tensor, f.prefix)).unwrap();
+        let expected = &original[36..];
+        assert_eq!(
+            expected.len(),
+            tensor.payload().len(),
+            "{suffix}: payload size"
+        );
+        assert_eq!(part.buffer.contents() == joined.buffer.contents(), shared);
+        let off = part.payload_offset as usize;
+        assert_eq!(off, if shared { 36 + payload.len() } else { 36 });
+        let bytes = snapshot_initialized_bytes(&part.buffer, off + expected.len());
+        assert!(&bytes[off..] == expected, "{suffix}");
+        payload.extend_from_slice(expected);
+    }
+    let bytes = snapshot_initialized_bytes(&joined.buffer, base as usize + payload.len());
+    assert!(bytes[base as usize..] == payload[..], "step weights");
+}
+
+#[test]
+fn native_q4_gdn_shared_bytes_prefill_and_decode_match_cpu_concat() {
+    use super::super::tests::{snapshot_gdn_bytes, snapshot_kv_bytes};
+    let _guard = gpu_test_lock();
+    require_metal();
+    for prefix in [FLAT_MODEL_PREFIX, LANGUAGE_MODEL_PREFIX] {
+        let make = |shared: bool| {
+            let mut f = Fixture::new(prefix, true);
+            f.cfg.max_position_embeddings = 514;
+            if !shared {
+                std::fs::create_dir(f.cache_path()).unwrap();
+                std::fs::write(f.cache_path().join("block-rename"), b"x").unwrap();
+            }
+            let state =
+                MetalQwen35State::from_q4_dir(&f.dir, &f.dir.join("tokenizer.json"), &f.cfg, 514)
+                    .unwrap();
+            assert_gdn_bindings(&f, &state, shared);
+            (f, state)
+        };
+        let (files, mut a) = make(true);
+        let warm = files.load().unwrap();
+        assert_gdn_bindings(&files, &warm, true);
+        drop(warm);
+        let (_control, mut b) = make(false);
+        let same_state = |left: &MetalQwen35State, right: &MetalQwen35State, pos| {
+            assert_eq!(left.session.kv_cache.seq_len, pos);
+            assert_eq!(right.session.kv_cache.seq_len, pos);
+            assert!(
+                snapshot_kv_bytes(left) == snapshot_kv_bytes(right),
+                "KV at {pos}"
+            );
+            assert!(
+                snapshot_gdn_bytes(left) == snapshot_gdn_bytes(right),
+                "GDN at {pos}"
+            );
+        };
+        for n in [1, 2, 8, 9, 17, 32, 33, 64, 74, 513] {
+            a.reset_state();
+            b.reset_state();
+            let prompt: Vec<_> = (0..n).map(|i| ((7 * i + 1) % 31) as u32).collect();
+            let (logits, hidden) = a.forward_prefill_with_hidden(&prompt).unwrap();
+            let (reference, last) = b.forward_prefill_with_hidden(&prompt).unwrap();
+            assert_eq!(logits.len(), 32);
+            assert_eq!(hidden.len(), 256);
+            assert!(logits.iter().chain(&hidden).all(|v| v.is_finite()));
+            assert_same_logits(&logits, &reference);
+            assert_same_logits(&hidden, &last);
+            same_state(&a, &b, n);
+            assert_same_logits(
+                &a.try_forward_step(3, n).unwrap(),
+                &b.try_forward_step(3, n).unwrap(),
+            );
+            same_state(&a, &b, n + 1);
+        }
+    }
+}
+
+#[test]
+fn native_q4_gdn_warm_cache_cannot_mask_wrong_shapes_or_invalid_blocks() {
+    let _guard = gpu_test_lock();
+    require_metal();
+    for (index, corrupt_block) in [(0, false), (1, false), (2, false), (0, true), (1, true)] {
+        let f = Fixture::new(FLAT_MODEL_PREFIX, true);
+        let path = |name: &str| f.path(f.tensor(name), f.prefix);
+        let qkv = path("layers.1.linear_attn.in_proj_qkv.weight");
+        let z = path("layers.1.linear_attn.in_proj_z.weight");
+        let cache = f.cache_path();
+        lattice_weights::q4_weights::write_merged_qkvz(&qkv, &z, &cache).unwrap();
+        let selected = [&qkv, &z, &cache][index];
+        let mut bytes = std::fs::read(selected).unwrap();
+        if corrupt_block {
+            bytes[36..38].copy_from_slice(&0x7e00u16.to_le_bytes());
+        } else {
+            // Keep the element count, file length and full payload unchanged.
+            let rows = [192_u64, 64, 256][index];
+            bytes[12..20].copy_from_slice(&rows.to_le_bytes());
+            bytes[20..28].copy_from_slice(&512u64.to_le_bytes());
+        }
+        std::fs::write(selected, bytes).unwrap();
+        let err = f.load().err().expect("invalid Q4 weights must be refused");
+        assert!(
+            err.contains(selected.file_name().unwrap().to_str().unwrap()),
+            "{err}"
+        );
+    }
 }
