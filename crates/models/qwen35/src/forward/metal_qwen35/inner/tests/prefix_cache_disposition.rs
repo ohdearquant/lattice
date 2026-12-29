@@ -883,8 +883,42 @@ fn zero_token_budget_leaves_the_warm_slot_untouched() {
     let mut state = MetalQwen35State::new(&weights, &cfg, 64).expect("tiny hybrid fixture");
     let slot_id = CrossTurnSlotId::DEFAULT;
 
+    let mut capped = cross_turn_test_gen_cfg(7, 8);
+    capped.total_token_cap = Some(0);
+    let cold = state
+        .generate_streaming_with_prefix_cache(slot_id, "xyz", &tokenizer, &capped, |_, _| {
+            panic!("unexpected token")
+        })
+        .expect("count-only prompt");
+    assert_eq!(cold.output.prompt_tokens, 3);
+    assert_eq!(cold.output.generated_tokens, 0);
+    assert_eq!(cold.cache.mode, PrefixReuseMode::FullRefill);
+    assert_eq!(state.session.kv_cache.seq_len, 0);
+    assert_slot_empty(&state, slot_id, "zero total must not install a prefix");
+
     let warm_boundary =
         warm_the_slot_with_a_first_turn(&mut state, &weights, &cfg, &tokenizer, slot_id);
+
+    let mut append = warm_boundary.clone();
+    append.push(0);
+    let (empty, trace) = state
+        .generate_streaming_with_prefix_cache_ids_with_trace(
+            slot_id,
+            append,
+            &tokenizer,
+            &capped,
+            |_, _| panic!("unexpected token"),
+            || panic!("unexpected cancellation poll"),
+        )
+        .expect("count-only append");
+    assert_eq!(empty.output.prompt_tokens, warm_boundary.len() + 1);
+    assert_eq!(empty.output.stop_reason, Some(StopReason::Length));
+    assert_eq!((trace.opened, trace.consumed), (0, 0));
+    assert_eq!(
+        (empty.cache.reused_tokens, empty.cache.prefetched_tokens),
+        (0, 0)
+    );
+    assert_saved_boundary(&state, &weights, &cfg, slot_id, &warm_boundary);
 
     let turn2 = state
         .generate_streaming_with_prefix_cache(

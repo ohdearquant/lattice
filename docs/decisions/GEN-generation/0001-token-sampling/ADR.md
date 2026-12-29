@@ -218,6 +218,7 @@ Violated when: a request without these switches chooses from a row the GPU has c
 - D4 appendix 01
 - D5 test `crates/arch/src/sampling/tests.rs::test_temperature_degenerate_predicate`
 - D5 test `crates/models/qwen35/src/model/qwen35/sampling/tests.rs::test_greedy_tie_break_is_first_wins`
+- D5 test `crates/models/qwen35/src/forward/metal_qwen35/inner/min_p_compact_sampling_tests.rs::compact_top_one_preserves_rng`
 - D6 test `crates/arch/src/sampling/tests.rs::test_sampler_nan_fails_closed_to_argmax`
 - D6 test `crates/arch/src/sampling/tests/dense_top_p.rs::dense_poison_never_consumes_a_draw`
 - D7 test `crates/arch/src/sampling/tests.rs::test_select_top_k_full_vocab_parity`
@@ -235,6 +236,7 @@ Violated when: a request without these switches chooses from a row the GPU has c
 - D10 test `crates/arch/src/sampling/tests.rs::uniform_f32_from_u64_is_always_in_unit_interval`
 - D10 test `crates/arch/src/sampling/tests.rs::dense_sampling_keeps_lazy_draw_and_distinct_zero_seed_contracts`
 - D10 test `crates/models/qwen35/src/model/qwen35/sampling/tests.rs::canonical_rng_streams_match_across_sampling_paths`
+- D10 test `crates/models/qwen35/src/forward/metal_qwen35/inner/min_p_compact_sampling_tests.rs::compact_top_one_preserves_rng`
 - D11 test `crates/arch/src/sampling/tests.rs::dense_sampling_matches_reference_and_borrows_clean_rows`
 - D11 test `crates/models/qwen35/src/decoder/qwen_metal.rs::sampled_prefix_decode_matches_owned_rows_without_copying_each_step`
 - D11 appendix 06
@@ -244,10 +246,6 @@ Violated when: a request without these switches chooses from a row the GPU has c
 
 ## Open
 
-- D5, D10: with `LATTICE_COMPACT_TOPK` set, the GPU can return a single word for `top_k` 1, if `top_p` is 1 or
-  `LATTICE_COMPACT_TOPP_APPROX` is set too. The step after it then still draws a random number, unless the
-  temperature makes the request greedy. There is one word to draw from, so the token does not depend on the
-  number, but the random state moves. `lattice-model-qwen35`.
 - D11: the Metal decoder still copies the row out of the GPU's buffer for the first word of a reply, for greedy
   chat replies, for requests with a grammar, and in its other entries except for direct greedy decoding.
   `lattice-model-qwen35`.
