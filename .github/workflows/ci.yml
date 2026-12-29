@@ -83,7 +83,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 3 || 0 }}
       - id: filter
         env:
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -100,6 +100,11 @@ jobs:
             echo "harness=true" >> "$GITHUB_OUTPUT"
             echo "→ all-zero base revision: full matrix REQUIRED"
             exit 0
+          fi
+          # A refreshed merge ref can have a first parent newer than the event base.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -s .git/shallow ]] && ! /usr/bin/git --no-replace-objects merge-base --is-ancestor "$CI_BASE_SHA" HEAD 2>/dev/null; then
+            [[ "$CI_HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
+            /usr/bin/git --no-replace-objects fetch --no-tags --no-recurse-submodules --unshallow origin "$CI_HEAD_SHA"
           fi
           TRUSTED_DETECTOR=$(mktemp)
           CHANGED_FILE=$(mktemp)
@@ -210,11 +215,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      # ADR-102 D4 file-size gate. This is the only job in the workflow that both
-      # checks out with `fetch-depth: 0` and has the base revision, and the gate
-      # needs the base to recompute each ratchet's effective ceiling and to read
-      # the manifest diff. The real check reads both revisions through git, so a
-      # dirty checkout cannot change its verdict.
+      # ADR-102 D4 reads the ratchet and manifest at both revisions.
+      # Depth two includes the merge commit and both direct parents.
       #
       # On a pull_request the checked-out HEAD is the merge ref, and
       # `github.event.pull_request.base.sha` is the tip of main when the PR was

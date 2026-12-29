@@ -70,6 +70,13 @@ _BASE_FORMAT_BLOCK = (
     "exit 2",
     "fi",
 )
+_PR_CHECKOUT_DEPTH = "${{ github.event_name == 'pull_request' && 3 || 0 }}"
+_EXTEND_STALE_BASE = (
+    'if [[ "$GITHUB_EVENT_NAME" == pull_request && -s .git/shallow ]] && ! /usr/bin/git --no-replace-objects merge-base --is-ancestor "$CI_BASE_SHA" HEAD 2>/dev/null; then',
+    '[[ "$CI_HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]',
+    '/usr/bin/git --no-replace-objects fetch --no-tags --no-recurse-submodules --unshallow origin "$CI_HEAD_SHA"',
+    'fi',
+)
 _TEMPORARY_FILE_BLOCK = (
     "TRUSTED_DETECTOR=$(mktemp)",
     "CHANGED_FILE=$(mktemp)",
@@ -85,6 +92,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         'echo "→ all-zero base revision: full matrix REQUIRED"',
         "exit 0",
         "fi",
+        *_EXTEND_STALE_BASE,
         *_TEMPORARY_FILE_BLOCK,
     ),
     ".github/workflows/cargo-audit.yml": (
@@ -101,6 +109,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         'echo "→ all-zero base revision: audit REQUIRED"',
         "exit 0",
         "fi",
+        *_EXTEND_STALE_BASE,
         *_TEMPORARY_FILE_BLOCK,
     ),
     ".github/workflows/app-binaries.yml": (
@@ -118,6 +127,7 @@ _EXPECTED_FILTER_PROLOGUES = {
         'echo "→ all-zero base revision: app-binary and Swift builds REQUIRED"',
         "exit 0",
         "fi",
+        *_EXTEND_STALE_BASE,
         *_TEMPORARY_FILE_BLOCK,
     ),
     ".github/workflows/e2e-parity.yml": (
@@ -173,26 +183,6 @@ _EXPECTED_CHANGE_JOB_NAMES = {
     ".github/workflows/cargo-audit.yml": "detect-dependency-changes",
     ".github/workflows/app-binaries.yml": "detect-app-bin-changes",
     ".github/workflows/e2e-parity.yml": "detect-engine-changes",
-}
-_EXPECTED_CHANGE_JOB_OUTPUTS = {
-    ".github/workflows/ci.yml": {
-        "code": "${{ steps.filter.outputs.code }}",
-        "harness": "${{ steps.filter.outputs.harness }}",
-        "oslist": "${{ steps.oslist.outputs.oslist }}",
-        "featureoslist": "${{ steps.oslist.outputs.featureoslist }}",
-    },
-    ".github/workflows/cargo-audit.yml": {
-        "deps": "${{ steps.filter.outputs.deps }}",
-    },
-    ".github/workflows/app-binaries.yml": {
-        "bins": "${{ steps.filter.outputs.bins }}",
-        "swift": "${{ steps.filter.outputs.swift }}",
-    },
-    ".github/workflows/e2e-parity.yml": {
-        "engine": "${{ steps.filter.outputs.engine }}",
-        "tune": "${{ steps.filter.outputs.tune }}",
-        "model_parity": "${{ steps.filter.outputs.model_parity }}",
-    },
 }
 _EXPECTED_SELECTOR_OUTPUTS = {
     ".github/workflows/ci.yml": ("code", "harness"),
@@ -251,11 +241,12 @@ def _workflow_job(contents: str, job_id: str) -> str:
     return contents[start_match.start() : end]
 
 
-def _workflow_step(job: str, step_name: str) -> str:
-    marker = f"      - name: {step_name}\n"
+def _workflow_step(job: str, step_name: str, *, by: str = "name") -> str:
+    marker = f"      - {by}: {step_name}\n"
     start = job.find(marker)
     if start < 0:
-        raise AssertionError(f"workflow step {step_name!r} is missing")
+        kind = " id" if by == "id" else ""
+        raise AssertionError(f"workflow step{kind} {step_name!r} is missing")
     body_start = start + len(marker)
     next_match = re.search(
         r"^(?:      -(?: .*)?| {0,4}\S.*)$",
@@ -267,18 +258,7 @@ def _workflow_step(job: str, step_name: str) -> str:
 
 
 def _workflow_step_by_id(job: str, step_id: str) -> str:
-    marker = f"      - id: {step_id}\n"
-    start = job.find(marker)
-    if start < 0:
-        raise AssertionError(f"workflow step id {step_id!r} is missing")
-    body_start = start + len(marker)
-    next_match = re.search(
-        r"^(?:      -(?: .*)?| {0,4}\S.*)$",
-        job[body_start:],
-        re.MULTILINE,
-    )
-    end = len(job) if next_match is None else body_start + next_match.start()
-    return job[start:end]
+    return _workflow_step(job, step_id, by="id")
 
 
 def _workflow_run_script_from_contents(
@@ -298,12 +278,7 @@ def _workflow_run_script_from_contents(
 
 def _workflow_run_script(workflow: Path, job_id: str, step_id: str) -> str:
     contents = workflow.read_text(encoding="utf-8")
-    return _workflow_run_script_from_contents(
-        contents,
-        job_id,
-        step_id,
-        workflow.name,
-    )
+    return _workflow_run_script_from_contents(contents, job_id, step_id, workflow.name)
 
 
 def _workflow_contract_key(workflow: str) -> str:
@@ -357,7 +332,13 @@ def _assert_filter_execution_envelope(contents: str, workflow: str) -> str:
         )
 
     outputs = _require_mapping(job.get("outputs"), f"{workflow} changes outputs")
-    expected_outputs = _EXPECTED_CHANGE_JOB_OUTPUTS[contract_key]
+    expected_outputs = {
+        key: "${{ steps.filter.outputs." + key + " }}" for key in _EXPECTED_SELECTOR_OUTPUTS[contract_key]
+    }
+    if contract_key == ".github/workflows/ci.yml":
+        expected_outputs.update(
+            oslist="${{ steps.oslist.outputs.oslist }}", featureoslist="${{ steps.oslist.outputs.featureoslist }}"
+        )
     if outputs != expected_outputs:
         raise AssertionError(
             f"{workflow} changes job output mappings must be exactly "
@@ -375,7 +356,7 @@ def _assert_filter_execution_envelope(contents: str, workflow: str) -> str:
     checkout = _require_mapping(steps[0], f"{workflow} checkout step")
     expected_checkout = {
         "uses": _CHECKOUT_ACTION,
-        "with": {"fetch-depth": 0},
+        "with": {"fetch-depth": 0 if contract_key == ".github/workflows/e2e-parity.yml" else _PR_CHECKOUT_DEPTH},
     }
     if checkout != expected_checkout:
         raise AssertionError(
@@ -1349,6 +1330,36 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
         contents = output.read_text(encoding="utf-8") if output.exists() else ""
         return result, contents
 
+    def test_shallow_pull_request_keeps_the_event_base(self) -> None:
+        old = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text())
+        recent = self._commit("Cargo.toml", "new")
+        self._git("checkout", "-qb", "docs")
+        self._commit("docs/topic.md", "new")
+        self._git("checkout", "-q", "main")
+        self._commit("docs/main.md", "new")
+        self._git("merge", "-q", "--no-ff", "docs", "-m", "merge")
+        head = self._git("rev-parse", "HEAD")
+        origin = self.repo.as_uri()
+        for workflow, key in (
+            (_CI_WORKFLOW, "code"), (_APP_BINARIES_WORKFLOW, "bins"), (_CARGO_AUDIT_WORKFLOW, "deps")
+        ):
+            with self.subTest(workflow=workflow.name), tempfile.TemporaryDirectory() as work:
+                self.repo = Path(work)
+                self._git("clone", "-q", "--depth=3", origin, ".")
+                self._git("remote", "set-url", "origin", (self.repo / "absent").as_uri())
+                result, output = self._run_filter(workflow, recent, head, event="pull_request")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{key}=false", output.splitlines())
+                self.assertEqual(self._git("rev-parse", "--is-shallow-repository"), "true")
+                result, output = self._run_filter(workflow, old, head, event="pull_request")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output, "")
+                self._git("remote", "set-url", "origin", origin)
+                result, output = self._run_filter(workflow, old, head, event="pull_request")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"{key}=true", output.splitlines())
+                self.assertEqual(self._git("rev-parse", "HEAD"), head)
+
     def test_harness_inputs_do_not_expand_the_rust_matrix(self) -> None:
         base = self._commit("scripts/ci-changed-files.sh", _SCRIPT.read_text())
         runbook = "docs/e2e-parity-frozen-reference.md"
@@ -1616,28 +1627,16 @@ class ChangeDetectorWorkflowTests(_GitRepoTestCase):
                         self.assertIn(expected_output, output)
 
     def test_change_jobs_start_filter_immediately_after_checkout(self) -> None:
+        self.assertRegex(_CHECKOUT_ACTION, r"^actions/checkout@[0-9a-f]{40}$")
         for relative_path in _REQUIRED_WORKFLOWS:
             with self.subTest(workflow=relative_path):
                 contents = (_ROOT / relative_path).read_text(encoding="utf-8")
                 document = _parse_workflow(contents, relative_path)
-                job = _parsed_workflow_job(document, "changes", relative_path)
-                steps = job.get("steps")
+                steps = _parsed_workflow_job(document, "changes", relative_path)["steps"]
                 self.assertIsInstance(steps, list)
-                assert isinstance(steps, list)
                 self.assertGreaterEqual(len(steps), 2)
-                checkout = _require_mapping(
-                    steps[0],
-                    f"{relative_path} checkout step",
-                )
-                self.assertRegex(
-                    str(checkout.get("uses")),
-                    r"^actions/checkout@[0-9a-f]{40}$",
-                )
-                filter_step = _require_mapping(
-                    steps[1],
-                    f"{relative_path} filter step",
-                )
-                self.assertEqual(filter_step.get("id"), "filter")
+                self.assertEqual(steps[0]["uses"], _CHECKOUT_ACTION)
+                self.assertEqual(steps[1]["id"], "filter")
 
     def test_change_filter_prologues_match_declared_ordered_grammar(
         self,
