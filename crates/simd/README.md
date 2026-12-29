@@ -10,7 +10,8 @@ for every operation. On x86_64 and aarch64 the kernel is chosen at runtime from
 the detected CPU features (`SimdConfig`); on wasm32 it is chosen at compile time
 from `target_feature = "simd128"`.
 
-The crate has no internal dependencies. `lattice-embed` re-exports it as
+The library uses only the Rust standard library. Tests use `proptest`.
+`lattice-embed` re-exports it as
 `lattice_embed::simd`, so code written against either path uses the same items.
 
 ```rust

@@ -34,7 +34,6 @@ sha2 = { workspace = true }
 
 # Error handling
 lattice-inference-core.workspace = true
-thiserror = { workspace = true }
 
 # SIMD vector math (dot, cosine, distances, quantized tiers), re-exported as `lattice_embed::simd`.
 lattice-simd = { workspace = true }
