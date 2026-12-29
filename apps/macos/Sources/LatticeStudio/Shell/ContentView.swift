@@ -52,7 +52,8 @@ struct ContentView: View {
     }
 
     // Route a ⌘K command to a verb tab / action. A leading model-name argument preselects the
-    // working model, so `chat qwen3` opens Chat already pointed at that model.
+    // working model, so `chat qwen3` opens Chat already pointed at that model. A page that cannot
+    // open without a model leads to the Model library.
     func handleCommand(_ cmd: String, _ args: [String]) {
         func retarget() {
             guard let arg = args.first(where: { !$0.isEmpty }) else { return }
@@ -60,10 +61,10 @@ struct ContentView: View {
                 store.selectSidebarModel(m)
             }
         }
-        if let screen = Screen(rawValue: cmd) {
+        if let screen = Screen(rawValue: cmd), store.canOpen(screen) {
             store.selection = screen
             retarget()
-        } else if cmd == "get models" {
+        } else if cmd == "get models" || Screen(rawValue: cmd) != nil {
             store.getModelsPresented = true
         } else if cmd == "stop" {
             store.stopRun()
@@ -76,9 +77,11 @@ struct ContentView: View {
             ForEach(Screen.allCases) { s in
                 Button("") { store.selection = s }
                     .keyboardShortcut(s.shortcut, modifiers: .command)
+                    .disabled(!store.canOpen(s))
             }
             Button("") { store.commandBarOpen.toggle() }.keyboardShortcut("k", modifiers: .command)
             Button("") { store.inspectorPresented.toggle() }.keyboardShortcut("\\", modifiers: .command)
+                .disabled(store.hasNoModels)
         }
         .opacity(0)
         .frame(width: 0, height: 0)

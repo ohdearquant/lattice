@@ -51,7 +51,15 @@ enum ModelFormat: String, Equatable {
     case inkling = "Inkling 2"
     case unknown = "—"
 
-    var badge: String { self == .quarot ? "rotated" : rawValue }
+    /// The words pages show for this format.
+    var label: String {
+        switch self {
+        case .q4: "4-bit"
+        case .quarot: "4-bit rotated"
+        case .embedding: "Embedding"
+        case .bf16, .inkling, .unknown: rawValue
+        }
+    }
     var isQuantized: Bool { self == .q4 || self == .quarot }
 }
 
@@ -124,7 +132,7 @@ struct ModelInfo: Identifiable, Equatable {
 
     // Honest hardware label, snapshotted at send time, never changes after dispatch.
     func chatTurn(prompt: String, config: GenConfig, thinking: Bool) -> ChatTurn {
-        let formatName = format == .quarot ? "Q4 rotated" : format.rawValue.lowercased()
+        let formatName = format.label.lowercased()
         let backend = config.useGPU ? "GPU Metal" : "CPU"
         return ChatTurn(prompt: prompt, modelName: name, retryConfig: config,
                         inferenceLabel: "\(backend) \(formatName)", prefilledOpenThink: thinking)
@@ -196,7 +204,25 @@ struct ModelInfo: Identifiable, Equatable {
         return words
     }
 
-    var embedPickerTitle: String { catalogEntry?.title ?? name }
+    /// The name pages show: the catalog's title for a folder it knows or for the 4-bit copy Studio
+    /// saves beside one, the folder's own name for anything else.
+    var title: String {
+        if let entry = catalogEntry { return entry.title }
+        let folder = name.lowercased(), suffix = format == .quarot ? "-q4-quarot" : "-q4"
+        guard format.isQuantized, folder.hasSuffix(suffix),
+              let entry = curatedByID[String(folder.dropLast(suffix.count))],
+              entry.libraryTask == libraryTask else { return name }
+        return "\(entry.title) · \(format.label)"
+    }
+
+    /// What the Model library says about a folder outside its catalog.
+    var detail: String {
+        switch libraryTask {
+        case .chat: "Chat · \(format.label)"
+        case .embed: "Embedding model"
+        case .inspect: (format == .inkling ? "\(format.label) · " : "") + "Studio can inspect it, not run it"
+        }
+    }
 
     private var encoder: CuratedModel? {
         guard format == .embedding, isEmbedding, hasTokenizer else { return nil }
@@ -316,11 +342,11 @@ struct CuratedModel: Identifiable {
 
 let curatedCatalog: [CuratedModel] = [
     .init("BAAI/bge-small-en-v1.5", "BGE Small", "English search · 384 dimensions", 130, .bert),
-    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, Q4, LoRA and image embeddings", 1760, .chat, requiresConfig: true),
+    .init("Qwen/Qwen3.5-0.8B", "Qwen3.5 · 0.8B", "Chat, 4-bit copies, LoRA and image embeddings", 1760, .chat, requiresConfig: true),
     .init("google/embeddinggemma-2", "EmbeddingGemma 2", "Text embeddings · 768 dimensions", 1520, requiresConfig: true),
     .init("sentence-transformers/all-MiniLM-L6-v2", "MiniLM L6", "English similarity · 384 dimensions", 90, .bert),
     .init("intfloat/multilingual-e5-small", "Multilingual E5 Small", "Multilingual search · 384 dimensions", 490, .bert),
-    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, Q4, LoRA and image embeddings", 4560, .chat, requiresConfig: true),
+    .init("Qwen/Qwen3.5-2B", "Qwen3.5 · 2B", "Chat, 4-bit copies, LoRA and image embeddings", 4560, .chat, requiresConfig: true),
     .init("BAAI/bge-base-en-v1.5", "BGE Base", "English search · 768 dimensions", 440, .bert),
     .init("BAAI/bge-large-en-v1.5", "BGE Large", "English search · 1,024 dimensions", 1340, .bert),
     .init("intfloat/multilingual-e5-base", "Multilingual E5 Base", "Multilingual search · 768 dimensions", 1130, .bert, requiresConfig: true),

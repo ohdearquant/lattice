@@ -53,7 +53,7 @@ struct TrainTab: View {
         let config = store.training
         return OpaquePanel {
             VStack(alignment: .leading, spacing: 14) {
-                Text(model.name).font(Theme.Fonts.bodyStrong)
+                Text(model.title).font(Theme.Fonts.bodyStrong).help(model.name)
                 Text("Teach this model from examples. Training runs locally on CPU and saves a small adapter alongside your library. The original weights stay unchanged.")
                     .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
                 preview(config)
@@ -218,7 +218,7 @@ struct TrainTab: View {
         return OpaquePanel {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    Text(run.modelName).font(Theme.Fonts.bodyStrong)
+                    Text(store.title(of: run.modelName)).font(Theme.Fonts.bodyStrong).help(run.modelName)
                     Spacer()
                     GatePill(run.cancelled ? .warn : run.isActive ? .run : run.status == .done ? .pass : .fail, label: status)
                 }
@@ -252,24 +252,25 @@ struct TrainTab: View {
                     }
                     HStack {
                         if let loss = point.loss {
-                            let label = point.sample.map { "SAMPLE \($0) NLL" } ?? "TRAIN NLL"
+                            let label = point.sample.map { "LOSS ON EXAMPLE \($0)" } ?? "TRAINING LOSS"
                             ReadoutWell(label: label, value: String(format: "%.4f", loss))
                         }
                         if let held = point.valLoss {
-                            ReadoutWell(label: "HELD-OUT NLL", value: String(format: "%.4f", held))
+                            ReadoutWell(label: "HELD-OUT LOSS", value: String(format: "%.4f", held))
                         }
                         if let base = run.baseNLL, point.step != 0, point.sample == nil, run.trainingChange == nil {
-                            ReadoutWell(label: "BASE NLL", value: String(format: "%.4f", base))
+                            ReadoutWell(label: "STARTING LOSS", value: String(format: "%.4f", base))
                         }
                     }
                     if run.points.lazy.filter({ $0.loss != nil || $0.valLoss != nil }).prefix(2).count == 2 {
                         let cursor = Binding<Int?>(get: { point.step }, set: { scrub = $0 })
                         StripChart(points: run.points, scrubStep: cursor).frame(height: 145)
                     }
-                    Text("Lower negative log likelihood (NLL) means better predictions on the supplied answers. " +
+                    Text("A lower loss means better predictions of the supplied answers. " +
                          (point.valLoss == nil ? "" : "The dashed line shows the held-out mean at baseline and after updates. ") +
-                         (config.scoreAll && point.sample == nil ? "" : "Sample NLL is measured before the update. Dots can represent different examples."))
+                         (config.scoreAll && point.sample == nil ? "" : "The loss on one example is measured before the update. Dots can represent different examples."))
                         .foregroundStyle(Theme.Palette.inkDim).fixedSize(horizontal: false, vertical: true)
+                        .help("The loss is the mean negative log likelihood (NLL) of the answer tokens.")
                 }
                 comparison(run.trainingChange, run.heldOutChange)
                 if run.trainingChange != nil && run.heldOutChange == nil {
@@ -319,14 +320,14 @@ struct TrainTab: View {
         if train != nil || held != nil {
             Grid(alignment: .trailing, horizontalSpacing: 16, verticalSpacing: 6) {
                 GridRow {
-                    Text("Mean NLL").gridColumnAlignment(.leading)
+                    Text("Mean loss").gridColumnAlignment(.leading)
                     Text("Step 0")
                     Text("Final")
                     Text("Change")
                 }.foregroundStyle(Theme.Palette.inkDim)
                 if let train { scoreRow("Training", train) }
                 if let held { scoreRow("Held-out", held) }
-            }.monospacedDigit().help("Lower is better. Change is final mean NLL minus step zero.")
+            }.monospacedDigit().help("Lower is better. Change is the final mean loss minus the one at step zero.")
         }
     }
 
@@ -341,7 +342,7 @@ struct TrainTab: View {
             Text(delta).fontWeight(.medium)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(name) mean negative log likelihood")
+        .accessibilityLabel("\(name) mean loss")
         .accessibilityValue("Step zero \(start), final \(end), change \(delta)")
     }
 
@@ -354,10 +355,10 @@ struct TrainTab: View {
                 ForEach(previous) { record in
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(record.model + " · " + record.startedAt.formatted(date: .abbreviated, time: .shortened))
+                            Text(store.title(of: record.model) + " · " + record.startedAt.formatted(date: .abbreviated, time: .shortened))
                             Text(record.configSummary ?? record.status.rawValue).foregroundStyle(Theme.Palette.inkDim)
                             comparison(record.trainingChange, record.heldOutChange)
-                            if record.trainingChange == nil, let loss = record.lastLoss { Text(String(format: "Last NLL  %.4f", loss)).font(Theme.Fonts.codeFont) }
+                            if record.trainingChange == nil, let loss = record.lastLoss { Text(String(format: "Last loss  %.4f", loss)).font(Theme.Fonts.codeFont) }
                         }
                         Spacer()
                         if let path = record.adapterPath { reveal(path) }

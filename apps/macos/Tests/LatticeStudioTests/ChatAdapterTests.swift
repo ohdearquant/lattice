@@ -144,7 +144,7 @@ import XCTest
         store.chatUseGPU = true
         screen.applyDefaults()
         XCTAssertEqual(screen.chatModels.map(\.name), [base.name, plain.name, copy.name])
-        for (model, label) in [(copy, "GPU Metal Q4 rotated"), (plain, "GPU Metal q4"), (base, "GPU Metal bf16")] {
+        for (model, label) in [(copy, "GPU Metal 4-bit rotated"), (plain, "GPU Metal 4-bit"), (base, "GPU Metal bf16")] {
             store.selectSidebarModel(model)
             screen.applyDefaults()
             let visible = try XCTUnwrap(screen.selectedModel)
@@ -173,6 +173,7 @@ import XCTest
         XCTAssertEqual(screen.pickerNames, [copy.name])
         XCTAssertEqual(screen.metalChoice?.path, copy.path)
         XCTAssertNil(screen.selectedModel)
+        XCTAssertEqual(store.residency(of: copy), .notLoaded)
         store.selectSidebarModel(copy)
         store.models = []
         screen.applyDefaults()
@@ -449,11 +450,15 @@ import XCTest
         defer { h.closeInput() }
         store.chatUseGPU = true
         store.chatAdapter = adapter
+        XCTAssertEqual(store.residency(of: model), .notLoaded)
         store.installChatSession(h, for: store.chatConfig(for: model, environment: [:]), turn: nil)
         XCTAssertNil(store.unloadChatAction)
+        XCTAssertEqual(store.residency(of: model), .loading)
         h.onEvent?(.ready)
+        XCTAssertEqual(store.residency(of: model), .loaded)
 
         store.chatUseGPU = false
+        XCTAssertEqual(store.residency(of: model), .perMessage)
         let previous = ChatTurn(prompt: "Earlier", responseText: "Answer", status: .done)
         store.chatTurns = [previous]
         let training = LiveRun(kind: .train, modelName: model.name)

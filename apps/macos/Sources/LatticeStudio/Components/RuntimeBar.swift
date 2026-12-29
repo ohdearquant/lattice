@@ -38,7 +38,8 @@ struct LatticeMark: Shape {
     }
 }
 
-// MARK: Resident-model pill — which model is held in GPU memory right now. Honest states only.
+// MARK: Resident-model pill — which model is held in GPU memory right now. Drawn only while there is one,
+// or one is loading or closing: the header says when the shown model is not loaded.
 struct ResidentPill: View {
     @Bindable var store: AppStore
     var body: some View {
@@ -49,19 +50,19 @@ struct ResidentPill: View {
             return " · \(gb.formatted(.number.precision(.fractionLength(2)))) GB on disk"
         } ?? ""
         let resident = name != nil
-        let dot = resident ? Theme.Palette.success : (loading ? Theme.Palette.signal : Theme.Palette.idle)
 
         HStack(spacing: 6) {
-            Circle().fill(dot).frame(width: 6, height: 6)
+            Circle().fill(resident ? Theme.Palette.success : Theme.Palette.signal).frame(width: 6, height: 6)
             if let name {
-                Text(name)
+                let title = store.title(of: name)
+                Text(title)
                     .font(Theme.Fonts.controlText)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(1)
                     .help("Loaded for Chat" + diskSize)
                 if let unload = store.unloadChatAction {
                     Button(action: unload) {
-                        Label("Unload \(name) from Chat", systemImage: "eject.fill")
+                        Label("Unload \(title) from Chat", systemImage: "eject.fill")
                             .labelStyle(.iconOnly)
                             .frame(width: 22, height: 22)
                             .contentShape(Rectangle())
@@ -79,12 +80,9 @@ struct ResidentPill: View {
                         .accessibilityLabel("Cancel pending Chat switch")
                         .help("Cancel the pending load or message")
                 }
-            } else if loading {
-                Text("loading…").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textSecondary)
-                    .help("Loading model into GPU memory…")
             } else {
-                Text("no model resident").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textTertiary)
-                    .help("No model loaded — send a message or press Load")
+                Text("Loading…").font(Theme.Fonts.controlText).foregroundStyle(Theme.Palette.textSecondary)
+                    .help("Loading model into GPU memory…")
             }
         }
         .padding(.horizontal, 9).padding(.vertical, 4)
@@ -115,10 +113,10 @@ struct RAMMeter: View {
         let m = store.memoryUsage
         let current = m.currentGiB
         let capacity = m.installedGiB.formatted(.number.precision(.fractionLength(0)))
-        let summary = "\(value(current) ?? "—") / \(capacity) GiB"
+        let summary = value(current).map { "\($0) of \(capacity) GiB" }
         Button { showingProcesses.toggle() } label: {
             HStack(spacing: 7) {
-                Text("App RAM").font(Theme.Fonts.micro).tracking(0.5)
+                Text("Studio memory").font(Theme.Fonts.micro).tracking(0.5)
                 if let current, m.installedGiB > 0 {
                     let fraction = min(current / m.installedGiB, 1)
                     Capsule().fill(Theme.Palette.wellSink)
@@ -128,7 +126,7 @@ struct RAMMeter: View {
                                 .frame(width: CGFloat(fraction) * 46)
                         }
                 }
-                Text(summary).font(Theme.Fonts.cell).fixedSize()
+                if let summary { Text(summary).font(Theme.Fonts.cell).fixedSize() }
                 Image(systemName: "chevron.down").font(Theme.Fonts.micro)
             }
             .foregroundStyle(Theme.Palette.textSecondary)
@@ -137,7 +135,7 @@ struct RAMMeter: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Studio memory by process")
-        .accessibilityValue(current == nil ? "Current usage unavailable" : summary)
+        .accessibilityValue(summary ?? "Current usage unavailable")
         .help("Studio and its active processes compared with installed RAM. Click for details.")
         .popover(isPresented: $showingProcesses) {
             VStack(alignment: .leading, spacing: 12) {
@@ -181,14 +179,11 @@ struct ServeChip: View {
             Circle().fill(closing ? Theme.Palette.amber : (running ? Theme.Palette.success : Theme.Palette.idle))
                 .frame(width: 6, height: 6)
             // verbatim: plain-String interpolation, so the port never picks up a locale
-            // thousands separator (":11,435").
-            Text(verbatim: ":\(port)")
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
+            // thousands separator ("11,435").
+            Text(verbatim: closing ? "Server stopping" : running ? "Server on port \(port)" : "Server off")
+                .font(Theme.Fonts.controlText)
                 .foregroundStyle(running ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
                 .fixedSize()
-            if !running {
-                Text(closing ? "stopping" : "off").font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textTertiary)
-            }
         }
         .padding(.horizontal, 9).padding(.vertical, 4)
         .background(
@@ -212,8 +207,10 @@ struct RuntimeTelemetry: View {
     }
     var body: some View {
         HStack(spacing: 10) {
-            ResidentPill(store: store)
-            divider
+            if store.chatWarmModelName != nil || store.isChatModelLoading || store.isClosingChat {
+                ResidentPill(store: store)
+                divider
+            }
             RAMMeter(store: store)
             divider
             ServeChip(store: store)

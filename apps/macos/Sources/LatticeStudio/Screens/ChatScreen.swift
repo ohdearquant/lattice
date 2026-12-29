@@ -115,20 +115,6 @@ struct ChatScreen: View {
 
     private var conversation: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("CHAT STREAM")
-                    .font(Theme.Fonts.sectionLabel)
-                    .textCase(.uppercase)
-                    .tracking(Theme.Space.labelTracking)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-                Text(store.chatUseGPU ? "Metal · resident session" : "CPU · local generation")
-                    .font(Theme.Fonts.caption)
-                    .foregroundStyle(Theme.Palette.textTertiary)
-            }
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Theme.Palette.hairline.frame(height: 1)
             transcriptArea.frame(minHeight: 0, maxHeight: .infinity).clipped()
             composerBar
         }
@@ -140,7 +126,10 @@ struct ChatScreen: View {
         // Constrain the native split view to the space below the tools, even for an empty chat.
         GeometryReader { space in
             conversation.frame(height: space.size.height)
-                .inspector(isPresented: $store.inspectorPresented) {
+                .inspector(isPresented: Binding(
+                    get: { store.inspectorPresented && !store.hasNoModels },
+                    set: { if !store.hasNoModels { store.inspectorPresented = $0 } }
+                )) {
                     settingsInspector
                         // Fixed width, not a resizable range. The inspector holds greedy full-width
                         // content (status pills with Spacers, the Load button); auto-sizing to that
@@ -216,86 +205,65 @@ struct ChatScreen: View {
                 inspectorHeading(Text("TARGET"), top: 0)
 
                 VStack(spacing: 0) {
-                    // Model picker — menu (may have many options; segmented would overflow)
+                    // A menu where there is a choice, the model's name where there is none.
                     let names = pickerNames
-                    ParamRowMenu(label: "Model", options: names, selection: $store.chatSelectedModelName)
-                        .disabled(names.isEmpty || (names.count == 1 && names.first == store.chatSelectedModelName))
+                    if names.isEmpty || names == [store.chatSelectedModelName] {
+                        ParamRow(label: "Model", value: names.first.map { store.title(of: $0) } ?? "None")
+                    } else {
+                        ParamRowMenu(label: "Model", options: names, selection: $store.chatSelectedModelName,
+                                     title: { store.title(of: $0) })
+                    }
 
-                    // Backend — segmented CPU/GPU (two options; segmented is correct)
-                    ParamRowPicker(
-                        label: "Backend",
-                        options: ["CPU bf16", "GPU Metal"],
-                        selection: Binding(
-                            get: { store.chatUseGPU ? "GPU Metal" : "CPU bf16" },
-                            set: { store.chatUseGPU = ($0 == "GPU Metal") }
-                        )
-                    )
-
-                    // Disk + load state — honest. States exactly which model is resident in
-                    // memory, distinct from which is merely selected on disk.
+                    // The header says whether this model is loaded. A row appears here only for what the
+                    // header leaves out: a missing folder, a closing session, another model in memory.
                     if let model = selectedModel {
-                        let exists = FileManager.default.fileExists(atPath: model.path.path)
-                        let warmName = store.chatWarmModelName
-                        // `warmName` is set the instant the serve process spawns, which is BEFORE
-                        // the weights finish loading. Gate the resident state on the loading flag so
-                        // "LOADED" never shows while the model is still streaming off disk.
+                        let missing = !FileManager.default.fileExists(atPath: model.path.path)
                         let modelLoading = store.isChatModelLoading
                         let selectedLoaded = store.loadedForChat(model)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                GatePill(exists ? .pass : .fail, label: exists ? "ON DISK" : "NOT FOUND")
-                                if store.isClosingChat {
-                                    GatePill(.run, label: "CLOSING CHAT")
-                                } else if modelLoading {
-                                    GatePill(.run, label: "LOADING MODEL")
-                                } else if selectedLoaded {
-                                    GatePill(.pass, label: "LOADED")
-                                } else if warmName != nil {
-                                    GatePill(.warn, label: "WILL RELOAD")
-                                } else {
-                                    Text("not loaded")
-                                        .font(Theme.Fonts.cell)
-                                        .foregroundStyle(Theme.Palette.inkDim)
-                                }
-                                if let liveRun = store.liveRun(matching: [.chat]),
-                                   liveRun.status == .running, !store.isChatTurnWaiting {
-                                    // Empty genText = prefill (TTFT) phase, not model load — label it
-                                    // honestly so a slow prefill doesn't read as a stuck model load.
-                                    GatePill(.run, label: liveRun.genText.isEmpty ? "PREFILL" : "GEN")
-                                }
-                                Spacer()
-                            }
-                            // Explicit "what is in GPU memory right now" line — suppressed mid-load
-                            // since the model is not actually resident until `ready` arrives.
-                            if store.isClosingChat {
-                                Text("Waiting for chat_metal to exit. If it stalls, check Activity Monitor.")
-                                    .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            } else if let warmName, !modelLoading {
-                                HStack(spacing: 4) {
-                                    Text("IN MEMORY")
-                                        .font(Theme.Fonts.cell)
-                                        .foregroundStyle(Theme.Palette.inkDim)
-                                    Text(warmName + " · " + store.residentWeights).lineLimit(1)
-                                        .font(Theme.Fonts.readout)
-                                        .foregroundStyle(selectedLoaded ? Theme.Palette.signal : Theme.Palette.ink)
+                        // `chatWarmModelName` is set the instant the serve process spawns, which is BEFORE
+                        // the weights finish loading, so nothing counts as in memory while a model loads.
+                        let other = modelLoading || selectedLoaded ? nil : store.chatWarmModelName
+                        if missing || store.isClosingChat || other != nil {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    if missing { GatePill(.fail, label: "NOT FOUND") }
+                                    if store.isClosingChat {
+                                        GatePill(.run, label: "CLOSING CHAT")
+                                    } else if other != nil {
+                                        GatePill(.warn, label: "WILL RELOAD")
+                                    }
                                     Spacer()
                                 }
+                                if store.isClosingChat {
+                                    Text("Waiting for chat_metal to exit. If it stalls, check Activity Monitor.")
+                                        .font(Theme.Fonts.caption).foregroundStyle(Theme.Palette.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else if let other {
+                                    HStack(spacing: 4) {
+                                        Text("IN MEMORY")
+                                            .font(Theme.Fonts.cell)
+                                            .foregroundStyle(Theme.Palette.inkDim)
+                                        Text(store.title(of: other) + " · " + store.residentWeights).lineLimit(1)
+                                            .font(Theme.Fonts.readout)
+                                            .foregroundStyle(Theme.Palette.ink)
+                                        Spacer()
+                                    }
+                                }
                             }
-                        }
-                        .frame(minHeight: Theme.Space.rowHeight)
-                        .padding(.vertical, Theme.Space.xs)
-                        .padding(.horizontal, Theme.Space.lg)
-                        .overlay(alignment: .bottom) {
-                            Theme.Palette.hairline.frame(height: 1)
+                            .frame(minHeight: Theme.Space.rowHeight)
+                            .padding(.vertical, Theme.Space.xs)
+                            .padding(.horizontal, Theme.Space.lg)
+                            .overlay(alignment: .bottom) {
+                                Theme.Palette.hairline.frame(height: 1)
+                            }
                         }
 
                         // Explicit preload control — warms the serve session so the first message
                         // doesn't pay the multi-second cold model load. GPU mode only; the CPU path
                         // is a one-shot subprocess with no persistent session to warm.
-                        if store.chatUseGPU {
+                        if store.chatUseGPU, !selectedLoaded {
                             let cancel = store.cancelChatSwitchAction
-                            let canLoad = cancel != nil || (!modelLoading && !selectedLoaded && store.jobsRunning == 0)
+                            let canLoad = cancel != nil || (!modelLoading && store.jobsRunning == 0)
                             Button {
                                 if let cancel { cancel() }
                                 else { store.warmChatSession(store.chatConfig(for: model)) }
@@ -307,9 +275,6 @@ struct ChatScreen: View {
                                     } else if modelLoading {
                                         ProgressView().controlSize(.small)
                                         Text("Loading model…")
-                                    } else if selectedLoaded {
-                                        Image(systemName: "checkmark.circle.fill")
-                                        Text("Model loaded")
                                     } else {
                                         Image(systemName: "arrow.down.circle")
                                         Text("Load model")
@@ -336,39 +301,20 @@ struct ChatScreen: View {
                             .padding(.vertical, Theme.Space.sm)
                             .padding(.horizontal, Theme.Space.lg)
                             .help(cancel != nil ? "Cancel the pending load or message"
-                                  : selectedLoaded ? "Model is resident in GPU memory"
-                                : "Preload the model into GPU memory before sending")
+                                  : "Preload the model into GPU memory before sending")
                         }
                     }
                 }
                 .instrumentPanel()
                 .padding(.horizontal, Theme.Space.lg)
 
-                // ── THINK ──────────────────────────────────────────────────────────
+                // ── REASONING ──────────────────────────────────────────────────────
 
-                inspectorHeading(Text("THINK"))
+                inspectorHeading(Text("REASONING"))
 
                 VStack(spacing: 0) {
-                    // Think on/off — when off, a closed <think></think> is injected so the model
-                    // answers directly. Same boolean the composer bar "Reasoning" pill drives.
-                    HStack {
-                        Text("Think")
-                            .font(Theme.Fonts.bodyStrong)
-                            .foregroundStyle(Theme.Palette.textPrimary)
-                        Spacer()
-                        Toggle("", isOn: $store.chatEnableThinking)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .tint(Theme.Palette.signal)
-                    }
-                    .frame(height: Theme.Space.rowHeightComfortable)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .overlay(alignment: .bottom) {
-                        Theme.Palette.hairline.frame(height: 1)
-                    }
-
-                    // Thinking budget — cap on reasoning tokens before engine force-injects </think>.
-                    // 0 = no cap. Only meaningful when Reasoning is On. Step ±128, range 0–8192.
+                    // Cap on reasoning tokens before the engine force-injects </think>. 0 = no cap.
+                    // Reasoning itself is switched on beside the message, and nowhere else.
                     ParamRowStepper(
                         label: "Token budget",
                         value: Binding(
@@ -377,8 +323,10 @@ struct ChatScreen: View {
                         ),
                         range: 0...8192,
                         step: 128,
-                        format: "%.0f"
+                        format: "%.0f",
+                        caption: store.chatEnableThinking ? nil : "Used when Reasoning is on"
                     )
+                    .disabled(!store.chatEnableThinking)
                 }
                 .instrumentPanel()
                 .padding(.horizontal, Theme.Space.lg)
@@ -488,7 +436,8 @@ struct ChatScreen: View {
                 .foregroundStyle(Theme.Palette.signal)
 
             VStack(spacing: 6) {
-                Text(selectedModel?.name ?? metalChoice?.name ?? "No model loaded")
+                Text(selectedModel?.title ?? metalChoice?.title
+                     ?? (store.models.isEmpty ? "Get your first model" : "Get a chat model"))
                     .font(Theme.Fonts.display(22, .bold))
                     .foregroundStyle(Theme.Palette.ink)
                     .multilineTextAlignment(.center)
@@ -501,7 +450,7 @@ struct ChatScreen: View {
             if selectedModel != nil || metalChoice != nil {
                 exampleChips
             } else {
-                Button("Get a model") { store.getModelsPresented = true }
+                Button("Open model library") { store.getModelsPresented = true }
                     .buttonStyle(LatticePrimaryButtonStyle())
                     .padding(.top, Theme.Space.xs)
             }
@@ -513,12 +462,12 @@ struct ChatScreen: View {
 
     // Subline under the model name: params · size · "private and offline" — honest, no theater.
     private var heroSubline: String {
-        if metalChoice != nil { return "Select GPU below to chat with this Q4 copy." }
+        if metalChoice != nil { return "Select GPU below to chat with this 4-bit copy." }
         guard let m = selectedModel else {
             return "Add a model to start chatting locally. Private and offline, no account."
         }
         var parts: [String] = []
-        if let p = m.params { parts.append(p) }
+        if let p = m.params, !m.title.contains(p) { parts.append(p) }
         parts.append(chatByteFormatter.string(fromByteCount: m.sizeBytes))
         parts.append("private and offline")
         return parts.joined(separator: " · ")
@@ -617,7 +566,7 @@ struct ChatScreen: View {
                     .stroke(Theme.Palette.signal,
                             style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
                     .frame(width: 13, height: 13)
-                Text((turn.modelName ?? selectedModel?.name ?? "assistant").uppercased())
+                Text((turn.modelName.map { store.title(of: $0) } ?? selectedModel?.title ?? "assistant").uppercased())
                     .font(Theme.Fonts.sectionLabel)
                     .tracking(Theme.Space.labelTracking)
                     .foregroundStyle(Theme.Palette.textSecondary)
@@ -700,8 +649,10 @@ struct ChatScreen: View {
             HStack(spacing: Theme.Space.xs) {
                 TypingDots()
                 let liveText = store.liveRun(matching: [.chat])?.genText ?? ""
+                // A warm GPU session has its model: before the first word it reads the prompt.
+                let reading = turn.retryConfig?.useGPU == true && !store.isChatModelLoading
                 Text(store.isChatTurnWaiting ? "Waiting for the previous model to close…"
-                     : liveText.isEmpty ? "Loading model…" : "Thinking…")
+                     : !liveText.isEmpty ? "Thinking…" : reading ? "Reading the prompt…" : "Loading model…")
                     .font(Theme.Fonts.caption)
                     .foregroundStyle(Theme.Palette.textSecondary)
             }
@@ -952,8 +903,9 @@ struct ChatScreen: View {
     }
 
     private var composerPlaceholder: String {
-        if let name = selectedModel?.name { return "Message \(name)…" }
-        return metalChoice == nil ? "Message…" : "Select GPU to use this Q4 copy…"
+        if store.hasNoModels { return "Add a model to start" }
+        if let title = selectedModel?.title { return "Message \(title)…" }
+        return metalChoice == nil ? "Message…" : "Select GPU to use this 4-bit copy…"
     }
 
     // Reasoning on/off — when off, a closed <think></think> is injected so the model answers
@@ -987,7 +939,7 @@ struct ChatScreen: View {
                  : "Reasoning off — the model answers directly")
     }
 
-    // CPU bf16 vs GPU Metal — custom segmented control matched to the composer's visual language.
+    // CPU or GPU — the only place to choose. Custom segmented control in the composer's visual language.
     private var backendToggle: some View {
         HStack(spacing: 2) {
             backendSegment("CPU", isGPU: false)
@@ -1003,6 +955,9 @@ struct ChatScreen: View {
             RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
                 .strokeBorder(Theme.Palette.borderStandard, lineWidth: 1)
         )
+        .disabled(store.hasNoModels)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Run Chat on")
     }
 
     private func backendSegment(_ title: String, isGPU: Bool) -> some View {
@@ -1020,7 +975,9 @@ struct ChatScreen: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isGPU ? "GPU Metal (bf16 + Q4)" : "CPU reads BF16 files and holds the weights in F32")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(isGPU ? "The GPU runs BF16 models and 4-bit copies, and keeps the model in memory between messages"
+              : "The CPU reads BF16 files, holds the weights in F32 and loads them for each message")
     }
 
     @ViewBuilder

@@ -26,10 +26,6 @@ final class ParamRowTests: XCTestCase {
         try check("ParamRowStepper", #"Stepper("", value: $value, in: range, step: step)"#)
     }
 
-    func testBackendPickerName() throws {
-        try check("ParamRowPicker", ".pickerStyle(.segmented)")
-    }
-
     func testModelMenuName() throws {
         try check("ParamRowMenu", ".pickerStyle(.menu)")
     }

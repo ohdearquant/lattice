@@ -150,7 +150,7 @@ private struct ModelInspection: View {
 
     private func revealRow(_ model: ModelInfo) -> some View {
         HStack(spacing: Theme.Space.sm) {
-            Text(model.path.path)
+            Text((model.path.path as NSString).abbreviatingWithTildeInPath)
                 .font(Theme.Fonts.logFont)
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .lineLimit(1)

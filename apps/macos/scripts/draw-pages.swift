@@ -88,6 +88,7 @@ struct DrawPages {
             // The Serve page is drawn stopped, and nothing here may start a server.
             store.serve = ServeController(environment: [:], launch: { _ in nil })
             store.models = models
+            store.searchedForModels = true
             if let first = models.first { store.selectSidebarModel(first) }
             store.embedImageMode = false
             store.embedText = "A boat enters the harbor.\nA sailboat arrives in port.\nFresh bread from the oven."
