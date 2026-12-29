@@ -264,7 +264,8 @@ impl StrictEncoder {
 
     /// Apply the prefix once to each raw text. The host bounds batch bytes and
     /// concurrency. Supply a stop or deadline check, or `|| false` for no deadline.
-    /// It runs before each tokenization, before each forward pass and before return.
+    /// It runs before each tokenization, before each forward pass, between
+    /// successive layers and before return. A layer in progress runs to completion.
     ///
     /// # Errors
     /// Refuses empty batches and checks every text before reading any word rows.
@@ -275,8 +276,8 @@ impl StrictEncoder {
         texts: &[&str],
         mut stop: impl FnMut() -> bool,
     ) -> Result<Batch<'_>, RequestError> {
-        let mut check = || {
-            if stop() {
+        let check = |stopped: bool| {
+            if stopped {
                 Err(RequestError::Stopped)
             } else {
                 Ok(())
@@ -289,23 +290,25 @@ impl StrictEncoder {
             .iter()
             .enumerate()
             .map(|(index, text)| {
-                check()?;
+                check(stop())?;
                 self.checked_ids(role, text, index)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut rows = Vec::with_capacity(inputs.len());
         let model = &self.encoder;
         for ids in inputs {
-            check()?;
+            check(stop())?;
             let hidden = model.embed(&ids).map_err(RequestError::Model)?;
-            let mut vector = lanes::forward(model.shape, &model.weights, hidden, Output::Sum);
+            let mut vector =
+                lanes::forward(model.shape, &model.weights, hidden, Output::Sum, &mut stop)
+                    .ok_or(RequestError::Stopped)?;
             ordered_mean(&mut vector, ids.len(), model.shape.width).map_err(RequestError::Model)?;
             rows.push(Embedding {
                 tokens: ids.len(),
                 vector,
             });
         }
-        check()?;
+        check(stop())?;
         Ok(Batch {
             identity: &self.identity,
             role,
